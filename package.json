@@ -9,7 +9,8 @@
     "gen": "node scripts/treat.mjs gen",
     "build": "node scripts/treat.mjs build",
     "start": "node scripts/treat.mjs start",
-    "check": "node scripts/treat.mjs check"
+    "check": "node scripts/treat.mjs check",
+    "test": "bun test tests"
   },
   "packageManager": "bun@1.4.4",
   "dependencies": {

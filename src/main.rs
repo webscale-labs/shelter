@@ -282,8 +282,15 @@ fn load_or_create_auth_key(data_dir: &Path, explicit: Option<&str>) -> anyhow::R
     Ok(file.key.to_vec())
 }
 
+fn main() -> anyhow::Result<()> {
+    if server::parse_worker::run_if_worker()? {
+        return Ok(());
+    }
+    run()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -375,11 +382,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         tracing::warn!("GITHUB_CLIENT_ID is not set; GitHub OAuth sign-in is disabled");
     }
 
-    let nix_cache = Arc::new(
-        server::nix_cache::Cache::open(data_dir)
-            .context("failed to open the Nix binary cache key")?,
-    );
-    tracing::info!(key = %nix_cache.public_key(), "Nix binary cache public key");
+    let nix_cache = Arc::new(server::nix_cache::Cache::new(data_dir));
     let signer = Arc::new(
         server::server_signing::ServerSigner::open(data_dir, &db)
             .await
@@ -407,6 +410,9 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         live: server::live::Live::new(),
     };
     projects::reconcile(&state).await?;
+    server::releases::correct_pins(&state)
+        .await
+        .context("failed to correct the packages of older releases")?;
     server::proposals::indexer::reconcile(&state).await?;
     if let Err(error) = server::project_data::sweep(&state).await {
         tracing::warn!("could not look for the files of deleted projects: {error:#}");
@@ -465,6 +471,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
             server::page_cache::hint_account,
         ))
         .layer(treat::axum::middleware::from_fn(api::protobuf_errors))
+        .layer(treat::axum::middleware::from_fn(api::private_answers))
         .layer(treat::axum::middleware::from_fn(deny_framing))
         .layer(TraceLayer::new_for_http());
     let listener = treat::bind(args.listen)

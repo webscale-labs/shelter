@@ -91,8 +91,8 @@ function NoWiki({ path, view }: { path: string; view: WikiView }) {
   }
   return (
     <EmptyState title="No wiki yet" action={<SetUpWiki path={path} label="Set up wiki" />}>
-      The wiki is a repository of its own, <span className="font-mono wrap-anywhere">{path}+wiki</span>, with a Markdown
-      file for each page. Everyone who can read this project can read it and propose changes to it.
+      It gets a repository of its own, <span className="font-mono wrap-anywhere">{path}+wiki</span>, with a Markdown file
+      for each page.
       {!view.webCommits && " This project needs the signature of a user on each change, so you push the first page yourself."}
     </EmptyState>
   );

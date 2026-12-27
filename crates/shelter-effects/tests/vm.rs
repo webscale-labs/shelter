@@ -13,8 +13,13 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use playpen_nix::{CacheLimits, CacheScope, Limits, NixRunner, NixSession, RunnerConfig, SessionSpec};
-use shelter_effects::{Certificate, DRY_RUN_LIMIT, EffectHost, EffectSource, Executor, ExecutorConfig, STATE_HOST, STATE_RULE};
+use playpen_nix::{
+    CacheLimits, CacheScope, Limits, NixRunner, NixSession, RunnerConfig, SessionSpec,
+};
+use shelter_effects::{
+    Certificate, DRY_RUN_LIMIT, EffectHost, EffectSource, Executor, ExecutorConfig, STATE_HOST,
+    STATE_RULE,
+};
 use shelter_proto::runner::{EffectCredentialRuleRef, EffectJobConfig, RunnerJobStatus};
 
 const SYSTEM: &str = "x86_64-linux";
@@ -74,7 +79,11 @@ struct Session(NixSession);
 #[async_trait]
 impl EffectSource for Session {
     async fn manifest(&self) -> anyhow::Result<Vec<u8>> {
-        self.0.evaluate().await.map(|evaluation| evaluation.manifest).map_err(|failure| anyhow::anyhow!(failure.message))
+        self.0
+            .evaluate()
+            .await
+            .map(|evaluation| evaluation.manifest)
+            .map_err(|failure| anyhow::anyhow!(failure.message))
     }
 
     async fn export(&self, derivation: &str, target: &Path) -> anyhow::Result<()> {
@@ -148,7 +157,10 @@ async fn an_effect_runs_its_own_builder_and_a_dry_run_sends_nothing() {
         image: image.clone(),
         state_dir: dir.path().join("nix"),
         cgroups: playpen::CgroupMode::Off,
-        limits: Limits { memory_mib: 2048, ..Limits::default() },
+        limits: Limits {
+            memory_mib: 2048,
+            ..Limits::default()
+        },
         caches: CacheLimits::default(),
     })
     .unwrap();
@@ -164,31 +176,60 @@ async fn an_effect_runs_its_own_builder_and_a_dry_run_sends_nothing() {
     let source = dir.path().join("source");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(source.join("flake.nix"), FLAKE).unwrap();
-    let session = Session(nix.start(SessionSpec::new(&source, &CacheScope::None)).await.unwrap());
+    let session = Session(
+        nix.start(SessionSpec::new(&source, &CacheScope::None))
+            .await
+            .unwrap(),
+    );
 
     // Without a branch, the flake has no push effects.
     let names = async || {
-        let effects = shelter_effects::meta::effects(&session.manifest().await.unwrap(), SYSTEM).unwrap();
-        effects.into_iter().map(|effect| effect.name).collect::<Vec<_>>()
+        let effects =
+            shelter_effects::meta::effects(&session.manifest().await.unwrap(), SYSTEM).unwrap();
+        effects
+            .into_iter()
+            .map(|effect| effect.name)
+            .collect::<Vec<_>>()
     };
     assert_eq!(names().await, ["schedule.nightly.backup"]);
-    let repository = serde_json::json!({ "branch": "main", "rev": "0123456789abcdef", "name": "app" });
+    let repository =
+        serde_json::json!({ "branch": "main", "rev": "0123456789abcdef", "name": "app" });
     session.0.set_repository(&repository).await.unwrap();
-    assert_eq!(names().await, ["deploy", "inputless", "notify", "schedule.nightly.backup", "slow"]);
+    assert_eq!(
+        names().await,
+        [
+            "deploy",
+            "inputless",
+            "notify",
+            "schedule.nightly.backup",
+            "slow"
+        ]
+    );
 
     // The trunk session builds the inputs, and only those.
     let export = async |name: &str| {
         let closure = dir.path().join(format!("{name}.tar"));
-        shelter_effects::export(&session, SYSTEM, name, &closure).await.map(|_| closure)
+        shelter_effects::export(&session, SYSTEM, name, &closure)
+            .await
+            .map(|_| closure)
     };
     let error = export("inputless").await.unwrap_err().to_string();
-    assert!(error.contains("no-luck") && error.contains("inputs do not build"), "{error}");
+    assert!(
+        error.contains("no-luck") && error.contains("inputs do not build"),
+        "{error}"
+    );
     let closure = export("deploy").await.unwrap();
 
     let host = Arc::new(Host::default());
-    let report = executor.run(&config("deploy"), &closure, host.clone()).await;
+    let report = executor
+        .run(&config("deploy"), &closure, host.clone())
+        .await;
     let log = &report.log;
-    assert_eq!((report.status, report.summary.exit_code), (RunnerJobStatus::Failed, Some(7)), "{log}");
+    assert_eq!(
+        (report.status, report.summary.exit_code),
+        (RunnerJobStatus::Failed, Some(7)),
+        "{log}"
+    );
     for line in [
         "message: built-in-trunk",
         "note: a file",
@@ -199,56 +240,130 @@ async fn an_effect_runs_its_own_builder_and_a_dry_run_sends_nothing() {
     ] {
         assert!(log.contains(line), "{line} is not in {log}");
     }
-    assert!(!log.contains("hunter2") && !log.contains("real-state-token"), "{log}");
+    assert!(
+        !log.contains("hunter2") && !log.contains("real-state-token"),
+        "{log}"
+    );
     assert_eq!(host.state.lock().unwrap()["app"], "hello");
     assert_eq!(report.summary.secrets_used, ["KEY"]);
 
     // Two effects at once, one of which runs out of time.
     let closure = export("slow").await.unwrap();
-    let slow = EffectJobConfig { timeout_secs: 5, ..config("slow") };
+    let slow = EffectJobConfig {
+        timeout_secs: 5,
+        ..config("slow")
+    };
     let (first, second) = tokio::join!(
         executor.run(&slow, &closure, host.clone()),
         executor.run(&slow, &closure, host.clone())
     );
     for report in [first, second] {
         assert_eq!(report.status, RunnerJobStatus::TimedOut, "{}", report.log);
-        assert!(report.log.contains("started\nThe effect did not finish in 5 seconds."), "{}", report.log);
+        assert!(
+            report
+                .log
+                .contains("started\nThe effect did not finish in 5 seconds."),
+            "{}",
+            report.log
+        );
     }
     // A cancelled one still tells what it used.
     let stop = async {
         host.logs.lock().unwrap().clear();
-        while !host.logs.lock().unwrap().iter().any(|log| log.contains("started")) {
+        while !host
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|log| log.contains("started"))
+        {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     };
-    let report = executor.run_until(&config("slow"), &closure, host.clone(), stop).await;
+    let report = executor
+        .run_until(&config("slow"), &closure, host.clone(), stop)
+        .await;
     assert_eq!(report.status, RunnerJobStatus::Cancelled, "{}", report.log);
     assert_eq!(report.summary.secrets_used, ["KEY"]);
-    assert!(host.logs.lock().unwrap().iter().any(|log| log.ends_with("started\n")), "the log did not stream");
+    assert!(
+        host.logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|log| log.ends_with("started\n")),
+        "the log did not stream"
+    );
 
     let template = EffectJobConfig {
         dry_run: true,
         recorded_hosts: vec!["prod.example".into()],
         ..config("notify")
     };
-    let report = shelter_effects::dry_run(&executor, &session, &template, SYSTEM, host.clone(), dir.path(), DRY_RUN_LIMIT).await.unwrap();
+    let report = shelter_effects::dry_run(
+        &executor,
+        &session,
+        &template,
+        SYSTEM,
+        host.clone(),
+        dir.path(),
+        DRY_RUN_LIMIT,
+    )
+    .await
+    .unwrap();
     assert_eq!(report.status, RunnerJobStatus::Passed, "{}", report.log);
     let recorded: Vec<_> = report
         .recorded
         .iter()
-        .map(|request| (&*request.method, &*request.host, &*request.path, request.content_length))
+        .map(|request| {
+            (
+                &*request.method,
+                &*request.host,
+                &*request.path,
+                request.content_length,
+            )
+        })
         .collect();
-    assert!(recorded.starts_with(&[("POST", "prod.example", "/v1/deploys", 4)]), "{recorded:?}\n{}", report.log);
+    assert!(
+        recorded.starts_with(&[("POST", "prod.example", "/v1/deploys", 4)]),
+        "{recorded:?}\n{}",
+        report.log
+    );
     // Over TLS too, which the proxy opens for the recorder.
-    assert!(recorded.iter().any(|request| request.2 == "/file"), "{recorded:?}\n{}", report.log);
-    assert!(recorded.contains(&("CONNECT", "other.example", "", 0)), "{recorded:?}\n{}", report.log);
+    assert!(
+        recorded.iter().any(|request| request.2 == "/file"),
+        "{recorded:?}\n{}",
+        report.log
+    );
+    assert!(
+        recorded.contains(&("CONNECT", "other.example", "", 0)),
+        "{recorded:?}\n{}",
+        report.log
+    );
 
     // However long an effect may run, the whole has its own limit.
-    let template = EffectJobConfig { dry_run: true, ..config("slow") };
+    let template = EffectJobConfig {
+        dry_run: true,
+        ..config("slow")
+    };
     let limit = std::time::Duration::from_secs(8);
-    let report =
-        shelter_effects::dry_run(&executor, &session, &template, SYSTEM, host, dir.path(), limit).await.unwrap();
+    let report = shelter_effects::dry_run(
+        &executor,
+        &session,
+        &template,
+        SYSTEM,
+        host,
+        dir.path(),
+        limit,
+    )
+    .await
+    .unwrap();
     assert_eq!(report.status, RunnerJobStatus::TimedOut, "{}", report.log);
-    assert!(report.log.contains("The dry run did not finish in 8 seconds."), "{}", report.log);
+    assert!(
+        report
+            .log
+            .contains("The dry run did not finish in 8 seconds."),
+        "{}",
+        report.log
+    );
     session.0.close().await;
 }

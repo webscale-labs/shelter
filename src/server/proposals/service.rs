@@ -611,7 +611,7 @@ async fn overlay_stack(
 ) -> ApiResult<Stack> {
     let overlay = project.load_overlay(packs).await?;
     push::check_commits(project, &overlay).await?;
-    project.with_graph(|graph| {
+    let mut commits = project.with_graph(|graph| {
         let base_node = graph.lookup(base).ok_or_else(|| {
             ApiError::internal(format!(
                 "bookmark target {} is not in the graph",
@@ -655,9 +655,7 @@ async fn overlay_stack(
             }
         }
         let server = graph.missing(&frontier, &[base_node]);
-        if server.len() + new.len() > MAX_STACK_COMMITS {
-            return Err(stack::stack_too_large());
-        }
+        stack::check_walk(server.len())?;
         let to_stack = |id: &Bytes, commit: &pb::Commit| StackCommit {
             commit_id: CommitId::new(id.to_vec()),
             change_id: ChangeId::new(commit.change_id.to_vec()),
@@ -681,12 +679,16 @@ async fn overlay_stack(
             commits.push(to_stack(id, commit));
         }
         commits.extend(new.iter().map(|(id, commit)| to_stack(id, commit)));
-        Ok(Stack::new(
-            CommitId::new(base.to_vec()),
-            CommitId::new(head.to_vec()),
-            commits,
-        ))
-    })
+        Ok(commits)
+    })?;
+    let ids: Vec<CommitId> = (commits.iter())
+        .map(|commit| commit.commit_id.clone())
+        .collect();
+    let base = CommitId::new(base.to_vec());
+    let landed = stack::landed(project, &base, &ids).await?;
+    let kept: HashSet<CommitId> = stack::unlanded(ids, &landed)?.into_iter().collect();
+    commits.retain(|commit| kept.contains(&commit.commit_id));
+    Ok(Stack::new(base, CommitId::new(head.to_vec()), commits).with_landed(landed))
 }
 
 /// The issue IDs of the issue numbers `closes`; an unknown number is `400 issue_not_found`. A
@@ -790,7 +792,7 @@ pub(super) async fn create_locked(
             )
         }
     };
-    if stack.is_empty() {
+    if stack.is_empty() || stack.is_landed() {
         return Err(ApiError::bad_request(
             "empty_proposal",
             format!("the changes are already in {to_bookmark}"),
@@ -1418,7 +1420,7 @@ impl Inputs {
         let keys = KeyRing::load(&state.db).await?;
         let runner = rules.checks_pass
             && (state.ci.is_some()
-                || ci_runners::has_enabled_runner(&state.db, Some(&target.row.id)).await?);
+                || ci_runners::checks_configured(&state.db, &target.row.id).await?);
         #[cfg(test)]
         let runner = runner || merge::hooks::CHECKS.lock().contains(&target.row.path);
         Ok(Self {
@@ -2310,7 +2312,7 @@ pub async fn detail<'a>(
             .first()
             .and_then(|group| group.merged_base_commit_id.clone())
     } else if let Some(stack) = &evaluation.stack {
-        let range = (stack.base().clone(), stack.head().clone());
+        let range = (stack.start().clone(), stack.head().clone());
         match snapshot.combined_base(vec![range]).await {
             Err(err) if timed_out(&err) => None,
             base => base?.map(|id| id.hex()),

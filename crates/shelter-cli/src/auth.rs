@@ -209,10 +209,10 @@ pub async fn cmd_auth(ui: &mut Ui, subcommand: AuthCommand) -> Result<(), Comman
                     "{server_url}: signed in ({source} is accepted)"
                 )?;
             } else {
-                return Err(user_error(format!(
-                    "{server_url} rejected {source} (HTTP 401)"
-                ))
-                .hinted(format!("Sign in again with `shl auth login {server_url}`.")));
+                return Err(
+                    user_error(format!("{server_url} rejected {source} (HTTP 401)"))
+                        .hinted(format!("Sign in again with `shl auth login {server_url}`.")),
+                );
             }
         }
         AuthCommand::Logout { server } => {

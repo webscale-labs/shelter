@@ -20,6 +20,7 @@ import { Time } from "@/components/time";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Snippet } from "@/components/ui/snippet";
+import { shellWord } from "@/lib/commands";
 import { SearchArea } from "@/components/shell/command-palette";
 import { plural, shortId } from "@/lib/format";
 import { changeHref, codeHref, commitRev, projectHref, proposalHref, rawHref, resolveRepoPath, rootPath, scopedNumber, subprojectSlug, withSearch } from "@/lib/project-route";
@@ -156,15 +157,14 @@ function Actor({ name, avatarUrl }: { name: string | null; avatarUrl?: string | 
 
 function ConflictNotice({ path, detail, changeHref }: { path: string; detail: ProposalDetail; changeHref: string }) {
   const { proposal: item } = detail;
-  const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
   const fromCli = item.source_kind === "anonymous";
-  const fetch = fromCli ? `shl pr checkout ${item.number}` : `shl fetch -b ${quote(item.source_ref)}`;
-  const edit = item.head_commit_id ? `\njj edit ${quote(commitRev(item.head_commit_id))}` : "";
+  const fetch = fromCli ? `shl pr checkout ${item.number}` : `shl fetch -b ${shellWord(item.source_ref)}`;
+  const edit = item.head_commit_id ? `\njj edit ${shellWord(commitRev(item.head_commit_id))}` : "";
   return (
     <Card className="border-destructive/65 bg-secondary">
       <strong>This proposal contains conflicts</strong>
       <p>Resolve the conflicts {subprojectSlug(path) ? <>in a clone of <code>{path}</code></> : "locally"} and push a new revision. <a href={changeHref} className="underline">Inspect the conflicted change</a>.</p>
-      <Snippet prompt copyButton="text">{`${fetch}${fromCli ? "" : edit}\njj resolve\n${fromCli ? "shl pr" : `shl push -b ${quote(item.source_ref)}`}`}</Snippet>
+      <Snippet prompt copyButton="text">{`${fetch}${fromCli ? "" : edit}\njj resolve\n${fromCli ? "shl pr" : `shl push -b ${shellWord(item.source_ref)}`}`}</Snippet>
     </Card>
   );
 }
@@ -437,7 +437,7 @@ async function Checks({ path, number, detail, hrefs, groupId }: {
       <div className={sideLayout}>
         <div className="flex min-w-0 flex-col gap-4">
           {tip && check ? <CiRunControls key={tip} path={path} number={number} commit={tip} group={group?.id ?? ""} scope={scopeNumber ? <LiningFigures>{`Group ${scopeNumber}`}</LiningFigures> : "Proposal tip"}
-            wiki={check.wiki} enabled={check.enabled} canRun={check.canRun} eligible={eligible} run={check.run} systemRuns={check.systemRuns} privateInputs={check.privateInputs} />
+            wiki={check.wiki} enabled={check.enabled} notice={check.notice} canRun={check.canRun} eligible={eligible} run={check.run} systemRuns={check.systemRuns} privateInputs={check.privateInputs} />
             : <Card className="p-4">
               <h2 className="font-semibold">Sandbox check</h2>
               <p className={caption}>No check target: this group has no boundary commit.</p>

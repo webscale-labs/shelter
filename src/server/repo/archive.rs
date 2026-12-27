@@ -53,6 +53,8 @@ pub struct Archive {
     pub bytes: Vec<u8>,
     /// The commit's root directory has a `flake.nix` file, so the archive is a flake.
     pub has_flake: bool,
+    /// The commit has submodules, which the archive leaves out.
+    pub has_submodules: bool,
 }
 
 /// The committer time of `commit` in Unix seconds, which files made from the commit have as their
@@ -84,6 +86,7 @@ impl Snapshot {
             let mut tar = Tar::new(commit_mtime(&commit));
             let mut input = 0u64;
             let mut has_flake = false;
+            let mut has_submodules = false;
             // jj holds the folders around the one it lists.
             job::count_reads(job::Reads::Diff);
             for (path, value) in commit.tree().entries() {
@@ -96,7 +99,8 @@ impl Snapshot {
                 };
                 let name = format!("{prefix}/{}", path.as_internal_file_string());
                 match value {
-                    None | Some(TreeValue::GitSubmodule(_)) => {}
+                    None => {}
+                    Some(TreeValue::GitSubmodule(_)) => has_submodules = true,
                     Some(TreeValue::File { id, executable, .. }) => {
                         input =
                             input.saturating_add(backend.file_size(id).await.map_err(backend_err)?);
@@ -128,6 +132,7 @@ impl Snapshot {
             Ok(Archive {
                 bytes: tar.finish()?,
                 has_flake,
+                has_submodules,
             })
         })
         .await

@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleChevron, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { formatSeconds, plural } from "@/lib/format";
-import { codeHref, commitRev } from "@/lib/project-route";
+import { codeHref, commitRev, resolveRepoPath } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
 const caption = "text-caption text-muted-foreground";
@@ -371,8 +371,9 @@ function LinkedLogText({
     } else if (fileLoc && lineNum && projectPath && commit) {
       const colonIdx = fileLoc.indexOf(":");
       const relPath = colonIdx === -1 ? fileLoc : fileLoc.slice(0, colonIdx);
-      const cleanPath = relPath.replace(/^\.\//, "");
-      if (!cleanPath.includes("..")) {
+      // Compilers print the segments of an include as they are written: `src/./main.c`.
+      const cleanPath = resolveRepoPath("", relPath);
+      if (cleanPath !== null) {
         const href = `${codeHref(projectPath, commitRev(commit), cleanPath)}#L${lineNum}`;
         parts.push(
           <a key={`file-${key++}`} href={href} className="text-accent hover:underline">

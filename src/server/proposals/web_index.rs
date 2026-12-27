@@ -252,7 +252,7 @@ pub(super) async fn preview(
         &CommitId::new(head.to_vec()),
     )
     .await?;
-    if stack.is_empty() {
+    if stack.is_empty() || stack.is_landed() {
         return Err(ApiError::bad_request(
             "empty_proposal",
             format!("the changes are already in {to_bookmark}"),

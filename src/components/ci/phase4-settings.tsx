@@ -136,12 +136,6 @@ export function ReproducibilityAndScipSection({ path }: { path: string }) {
     <SettingsSection
       id="reproducibility-scip"
       title="Reproducibility, SCIP & scratch runs"
-      description={
-        <p className="text-caption text-muted-foreground">
-          Opt into scheduled bit-for-bit trunk rebuilds, manage SCIP cross-project package links,
-          and inspect or iterate on ephemeral scratch CI runs.
-        </p>
-      }
     >
       {error && (
         <p role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-caption text-destructive">

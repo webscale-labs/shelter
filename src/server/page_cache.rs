@@ -17,6 +17,13 @@
 //!
 //! One request at a time renders a page, and the others wait for it. A page is read completely
 //! before it is sent, so a slow reader holds up nobody.
+//!
+//! The pages of visitors, also those that are not kept, render within a limit of their own
+//! ([`Limits::visitor_renders`]), and the rest get a `503` ([`busy`]). A user doesn't wait for
+//! them: when visitors have no room, or use it up meanwhile, the user gets a page of their own. Who
+//! is a user, the session tells ([`auth::has_user`]), not that there is a cookie.
+//!
+//! [`Limits::visitor_renders`]: crate::server::project::Limits::visitor_renders
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
@@ -29,15 +36,16 @@ use futures::StreamExt as _;
 use lru::LruCache;
 use parking_lot::Mutex;
 use shelter_proto::http::split_subproject_path;
-use treat::axum::body::{Body, BodyDataStream};
+use tokio::sync::Notify;
+use treat::axum::body::{Body, BodyDataStream, HttpBody as _};
 use treat::axum::extract::{Request, State};
 use treat::axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use treat::axum::middleware::Next;
-use treat::axum::response::Response;
+use treat::axum::response::{Html, IntoResponse as _, Response};
 
 use crate::AppState;
 use crate::server::storage::ProjectPath;
-use crate::server::{access, error, projects, subprojects};
+use crate::server::{access, api, auth, error, git_http, projects, subprojects, visitors};
 
 /// How long a page answers without a new render, here and in a shared cache together.
 const FRESH: Duration = Duration::from_secs(60);
@@ -50,7 +58,7 @@ const SHARED: HeaderValue = HeaderValue::from_static("public, max-age=0, s-maxag
 /// Most bytes of all pages.
 const BUDGET: usize = 64 << 20;
 
-/// Most bytes of one page. A larger one is sent as it renders, and not kept.
+/// Most bytes of one page to keep.
 const MAX_PAGE: usize = 4 << 20;
 
 /// What a page costs beside its key and its body.
@@ -58,16 +66,28 @@ const OVERHEAD: usize = 1 << 10;
 
 /// The mark of the render of a page for the cache, in the extensions of its request.
 #[derive(Clone, Default)]
-pub struct Fill(Arc<AtomicBool>);
+pub struct Fill(Arc<Failure>);
+
+#[derive(Default)]
+struct Failure {
+    failed: AtomicBool,
+    now: Notify,
+}
 
 impl Fill {
     /// Keeps the page out of the cache, as a read of it failed.
     pub fn fail(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.failed.store(true, Ordering::Relaxed);
+        self.0.now.notify_one();
     }
 
     fn failed(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.failed.load(Ordering::Relaxed)
+    }
+
+    /// Waits for [`Fill::fail`]. One caller can wait.
+    async fn wait(&self) {
+        self.0.now.notified().await;
     }
 }
 
@@ -169,44 +189,123 @@ impl Page {
 
 /// The application layer that answers from the cache, and fills it.
 pub async fn serve(State(state): State<AppState>, request: Request, next: Next) -> Response {
-    let Some(target) = target(&request) else {
+    let path = request.uri().path();
+    if path.starts_with("/_treat/") {
+        return serve_call(&state, request, next).await;
+    }
+    if path == "/healthz" || git_http::is_reserved_prefix(path) || git_http::is_git(&request) {
+        // No pages. Git and the API have limits of their own.
         return next.run(request).await;
-    };
-    let Some(version) = version(&state, &target).await else {
+    }
+    if path == auth::GITHUB_CALLBACK && request.method() == Method::GET {
+        // It renders nothing, and would keep others from signing in while it waits for GitHub.
         return next.run(request).await;
+    }
+    let target = target(&request);
+    let mut of_user = None;
+    if !target.as_ref().is_some_and(|target| target.shared) {
+        if auth::has_user(&state, request.headers()).await {
+            return next.run(request).await;
+        }
+        of_user = Some(false);
+    }
+    let version = match &target {
+        Some(target) => version(&state, target).await,
+        None => None,
     };
-    let cache = &state.registry.caches().pages;
+    let caches = state.registry.caches();
+    let cache = &caches.pages;
     let key = request.uri().to_string();
-    let old = cache.get(&key, version);
+    let old = version.and_then(|version| cache.get(&key, version));
+    if let Some((page, target)) = old.as_ref().zip(target.as_ref())
+        && page.is_fresh()
+        && page.body.len() <= visitors::PIECE
+    {
+        return page.respond(target);
+    }
+    // Not before, as a small shared document that is fresh is for everybody, without a limit.
+    let of_user = match of_user {
+        Some(of_user) => of_user,
+        None => auth::has_user(&state, request.headers()).await,
+    };
+    let Some((target, version)) = target.zip(version) else {
+        return if of_user {
+            next.run(request).await
+        } else {
+            serve_visitor(&state, request, next).await
+        };
+    };
+    let answer = |page: &Page| {
+        let response = page.respond(&target);
+        if of_user {
+            response
+        } else {
+            sent(&state, response)
+        }
+    };
     if let Some(page) = old.as_ref().filter(|page| page.is_fresh()) {
-        return page.respond(&target);
+        return answer(page);
+    }
+    let full = || {
+        let project = target.project.as_ref();
+        caches.visitor_renders.available_permits() == 0
+            || caches.visitor_reads.available_permits() == 0
+            || project.is_some_and(|path| caches.visitor_projects.is_full(path))
+    };
+    if of_user && old.is_none() && full() {
+        return next.run(request).await;
     }
     let fill = cache.fill(&key);
     let filling = fill.try_lock();
     if filling.is_err() {
         if let Some(old) = old {
-            return old.respond(&target);
+            return answer(&old);
         }
         // When that render gives no page to keep, each request that waited renders its own.
         drop(fill.lock().await);
     }
     if let Some(page) = cache.get(&key, version).filter(|page| page.is_fresh()) {
-        return page.respond(&target);
+        return answer(&page);
     }
+    let permit = if of_user {
+        caches.visitor_renders.clone().try_acquire_owned().ok()
+    } else {
+        // Without a user, so there is a permit unless it fails.
+        (visitors::admit(&caches.visitor_renders, None).await).unwrap_or_default()
+    };
+    let Some(permit) = permit else {
+        return match old {
+            Some(old) => answer(&old),
+            None if of_user => next.run(request).await,
+            None => busy(),
+        };
+    };
 
     let (mut parts, _) = request.into_parts();
     // A user doesn't get the failed page of a visitor, whose limits don't hold for them.
-    let own = has_session(&parts.headers).then(|| (parts.clone(), next.clone()));
+    let own = of_user.then(|| (parts.clone(), next.clone()));
     parts.headers.remove(header::COOKIE);
     let mark = Fill::default();
     parts.extensions.insert(mark.clone());
     let errors = error::server_errors();
     let rendered = Instant::now();
-    let response = next.run(Request::from_parts(parts, Body::empty())).await;
-    let failed = response.status().is_server_error();
-    let (response, body) = read(response).await;
+    let render = async {
+        let response = next.run(Request::from_parts(parts, Body::empty())).await;
+        let failed = response.status().is_server_error();
+        let (response, body) = read(response).await;
+        (response, body, failed)
+    };
+    let done = tokio::select! {
+        done = render => Some(done),
+        // The rest of a page that nobody gets isn't worth the wait.
+        () = mark.wait(), if own.is_some() || old.is_some() => None,
+    };
+    let (response, body, failed) = match done {
+        Some((response, body, failed)) => (Some(response), body, failed),
+        None => (None, None, true),
+    };
     let failed = failed || mark.failed() || errors != error::server_errors();
-    if let Some(body) = body.filter(|_| !failed) {
+    if let Some((body, response)) = body.clone().zip(response.as_ref()).filter(|_| !failed) {
         let page = Arc::new(Page {
             version,
             rendered,
@@ -214,13 +313,92 @@ pub async fn serve(State(state): State<AppState>, request: Request, next: Next) 
             body,
         });
         cache.insert(key, page.clone());
-        return page.respond(&target);
+        return answer(&page);
     }
-    match (old.filter(|_| failed), own) {
-        (Some(old), _) => old.respond(&target),
-        (None, Some((parts, next))) => next.run(Request::from_parts(parts, Body::empty())).await,
-        (None, None) => response,
+    if let Some(old) = old.filter(|_| failed) {
+        return answer(&old);
     }
+    if let Some((parts, next)) = own {
+        drop(permit);
+        return next.run(Request::from_parts(parts, Body::empty())).await;
+    }
+    let response = response.expect("only a page with another one to show stops early");
+    complete(&state, response, permit).await
+}
+
+/// Answers a browser call. Its reads have limits of their own, but not its answer.
+async fn serve_call(state: &AppState, request: Request, next: Next) -> Response {
+    let headers = request.headers().clone();
+    let response = next.run(request).await;
+    let size = response.body().size_hint().exact();
+    let large = size.is_some_and(|size| size > visitors::PIECE as u64);
+    if !large || auth::has_user(state, &headers).await {
+        return response;
+    }
+    sent(state, response)
+}
+
+/// Answers a visitor's request for a page that the cache doesn't have, within the limit of such
+/// pages.
+async fn serve_visitor(state: &AppState, request: Request, next: Next) -> Response {
+    let (parts, body) = request.into_parts();
+    let form = match visitors::read_form(state, body).await {
+        Ok(form) => form,
+        Err(err) => return err.into_response(),
+    };
+    let request = Request::from_parts(parts, Body::from(form.bytes.clone()));
+    let caches = state.registry.caches();
+    let path = request.uri().path();
+    let limit = if matches!(path, "/sign-in" | "/device") || path.starts_with("/sign-in/") {
+        &caches.visitor_sign_ins
+    } else {
+        &caches.visitor_renders
+    };
+    match visitors::admit(limit, None).await {
+        Ok(permit) => complete(state, next.run(request).await, permit).await,
+        Err(_) => busy(),
+    }
+}
+
+/// A visitor's `response`, which has rendered to its end. Only then the `render` permit is free, so
+/// a client that reads slowly keeps no one from rendering.
+async fn complete<P>(state: &AppState, response: Response, render: P) -> Response {
+    let (parts, body) = response.into_parts();
+    let mut stream = body.into_data_stream();
+    let mut read = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(chunk) => read.extend_from_slice(&chunk),
+            Err(err) => {
+                // What is there tells how it ends.
+                read.truncate(visitors::PIECE);
+                let broken = resume(read, Err(err), stream);
+                return Response::from_parts(parts, broken);
+            }
+        }
+    }
+    drop(render);
+    sent(state, Response::from_parts(parts, Body::from(read)))
+}
+
+/// A visitor's `response`, which waits for its client only within the limit of such pages.
+fn sent(state: &AppState, response: Response) -> Response {
+    visitors::hold_page(state, response).unwrap_or_else(busy)
+}
+
+/// The page that a visitor gets when too many others render. It takes no render itself.
+fn busy() -> Response {
+    let page = Html(
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width\"><title>Busy</title>\
+         <p>Too many visitors are reading at once. <a href=\"/sign-in\">Sign in</a>, or try again \
+         in a few seconds.</p></html>",
+    );
+    let headers = [
+        (header::RETRY_AFTER, visitors::RETRY_AFTER),
+        (header::CACHE_CONTROL, api::PRIVATE),
+    ];
+    (StatusCode::SERVICE_UNAVAILABLE, headers, page).into_response()
 }
 
 /// A page that the cache may answer.
@@ -231,25 +409,25 @@ struct Target {
     shared: bool,
 }
 
-/// The page that `request` asks for, if the cache may answer it.
+/// The page that `request` asks for, if the cache may answer it. One that isn't shared is for
+/// visitors only.
 fn target(request: &Request) -> Option<Target> {
-    let (uri, headers) = (request.uri(), request.headers());
-    if request.method() != Method::GET || headers.contains_key(header::AUTHORIZATION) {
+    let uri = request.uri();
+    let authorized = request.headers().contains_key(header::AUTHORIZATION);
+    if request.method() != Method::GET || authorized {
         return None;
     }
-    let target = if uri.path() == "/" {
-        Target {
+    if uri.path() == "/" {
+        return Some(Target {
             project: None,
             shared: false,
-        }
-    } else {
-        let (path, page) = subprojects::page_project(uri)?;
-        Target {
-            project: Some(path),
-            shared: shared(page) && !for_navigation(uri),
-        }
-    };
-    (target.shared || !has_session(headers)).then_some(target)
+        });
+    }
+    let (path, page) = subprojects::page_project(uri)?;
+    Some(Target {
+        project: Some(path),
+        shared: shared(page) && !for_navigation(uri),
+    })
 }
 
 /// Whether the document at `page`, below the path of a public project, is the same for everybody.
@@ -278,16 +456,6 @@ fn shared(page: &str) -> bool {
 fn for_navigation(uri: &Uri) -> bool {
     let query = uri.query().unwrap_or_default();
     query.split('&').any(|pair| pair.starts_with("treat-build"))
-}
-
-/// Whether a request with `headers` may be of a user.
-fn has_session(headers: &HeaderMap) -> bool {
-    headers.get_all(header::COOKIE).iter().any(|cookies| {
-        // An unreadable one counts too.
-        cookies
-            .to_str()
-            .map_or(true, |text| text.contains("treat-auth"))
-    })
 }
 
 /// What the page `target` shows, as a number that changes with it. `None` for a page of a project

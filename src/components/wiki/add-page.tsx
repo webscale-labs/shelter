@@ -10,7 +10,6 @@ import {
   Dialog,
   DialogClose,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -54,7 +53,6 @@ export function AddPage({ path, version, folder }: { path: string; version: stri
         >
           <DialogHeader>
             <DialogTitle>Add a page</DialogTitle>
-            <DialogDescription>Nothing is saved until you have written it.</DialogDescription>
           </DialogHeader>
           <Field>
             <FieldLabel htmlFor={id}>Address</FieldLabel>

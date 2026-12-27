@@ -24,11 +24,17 @@ pub enum PktError {
     BadLength(String),
     #[error("truncated pkt-line payload")]
     TruncatedPayload,
+    #[error("more than {0} pkt-lines")]
+    TooMany(usize),
 }
 
-pub fn parse(mut input: &[u8]) -> Result<Vec<Pkt<'_>>, PktError> {
+/// The packets of `input`, at most `most`: an empty one takes 4 bytes there, and 24 in memory.
+pub fn parse(mut input: &[u8], most: usize) -> Result<Vec<Pkt<'_>>, PktError> {
     let mut packets = Vec::new();
     while !input.is_empty() {
+        if packets.len() == most {
+            return Err(PktError::TooMany(most));
+        }
         let (len_hex, rest) = input
             .split_first_chunk::<4>()
             .ok_or(PktError::TruncatedLength)?;
@@ -112,7 +118,7 @@ mod tests {
         push_fmt(&mut buf, format_args!("{}\n", "symrefs"));
         push_flush(&mut buf);
         assert_eq!(
-            parse(&buf).unwrap(),
+            parse(&buf, 4).unwrap(),
             vec![
                 Pkt::Data(b"command=ls-refs\n"),
                 Pkt::Delim,
@@ -120,9 +126,10 @@ mod tests {
                 Pkt::Flush,
             ]
         );
-        assert!(parse(b"0003").is_err());
-        assert!(parse(b"000").is_err());
-        assert!(parse(b"0010short").is_err());
-        assert!(parse(b"+005x").is_err());
+        assert!(matches!(parse(&buf, 3), Err(PktError::TooMany(3))));
+        assert!(parse(b"0003", 4).is_err());
+        assert!(parse(b"000", 4).is_err());
+        assert!(parse(b"0010short", 4).is_err());
+        assert!(parse(b"+005x", 4).is_err());
     }
 }

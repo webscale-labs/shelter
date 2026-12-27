@@ -11,7 +11,6 @@ use shelter_proto::pb::ref_update_result::Outcome;
 use treat::axum::Router;
 use treat::axum::http::StatusCode;
 
-
 use super::objects::{COMMIT_TIME, Objects, ROOT, commit_body, git_format, object_id};
 use super::{
     Reply, TestStore, TestUser, call, call_err, commit_count, create_project, error_code,
@@ -358,11 +357,15 @@ async fn push_requires_names_that_are_git_refs() {
     assert_eq!(response.results[0].message, "conflicts with bookmark a");
 
     // Tags are a separate namespace.
-    let tag = super::push(&app, PATH, pb::PushRequest {
-        packs: packs.clone(),
-        tags: vec![update("a/b", None, Some(&c1))],
-        ..Default::default()
-    })
+    let tag = super::push(
+        &app,
+        PATH,
+        pb::PushRequest {
+            packs: packs.clone(),
+            tags: vec![update("a/b", None, Some(&c1))],
+            ..Default::default()
+        },
+    )
     .await;
     assert!(tag.accepted, "{tag:?}");
 
@@ -520,10 +523,7 @@ async fn git_origin_commits_round_trip() {
     }
     let (status, body) = get_object(&app, "tree", &tree).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        object_id(ObjectKind::Tree, &body),
-        tree
-    );
+    assert_eq!(object_id(ObjectKind::Tree, &body), tree);
 }
 
 #[tokio::test]
@@ -612,11 +612,15 @@ async fn inline_pack_push() {
     let file = objects.raw(ObjectKind::File, b"inline\n");
     let tree = objects.tree_entries(&[("100644", "f", &file)]);
     let commit = objects.commit(1, &[], &tree, "inline");
-    let response = super::push(&app, PATH, pb::PushRequest {
-        bookmarks: vec![update("main", None, Some(&commit))],
-        pack: Bytes::from(objects.finish()),
-        ..Default::default()
-    })
+    let response = super::push(
+        &app,
+        PATH,
+        pb::PushRequest {
+            bookmarks: vec![update("main", None, Some(&commit))],
+            pack: Bytes::from(objects.finish()),
+            ..Default::default()
+        },
+    )
     .await;
     assert!(response.accepted, "{response:?}");
     let (_, body) = call(&app, "GET", &format!("{PROJECT}/ops?limit=1"), vec![]).await;
@@ -646,6 +650,59 @@ async fn inline_pack_push() {
     .await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(error.code, "too_large");
+}
+
+/// The log keeps the texts of a push for good, and gives up to 1,000 of them in one answer. An
+/// installed `shl` names every bookmark that it pushes, as does the text that the server generates.
+#[tokio::test]
+async fn long_texts_of_a_push_are_shortened_in_the_log() {
+    let store = TestStore::new().await;
+    let app = store.app(Limits::default()).await;
+    create_project(&app, PATH).await;
+    let mut objects = Objects::new();
+    let commit = objects.commit_files(1, &[], "one", &[("a.txt", "a\n")]);
+    let pack = Bytes::from(objects.finish());
+    let names: Vec<String> = (0..150)
+        .map(|n| format!("nea/{n:03}-{}", "ü".repeat(20)))
+        .collect();
+    let given = format!(
+        "push bookmarks {} to shelter remote origin",
+        names.join(", ")
+    );
+    let generated = format!("push: delete {}", names.join(", delete "));
+    let fits = "é".repeat(2048);
+    let push = async |new: Option<&Bytes>, description: &str, client: &str| {
+        let old = if new.is_some() { None } else { Some(&commit) };
+        let request = pb::PushRequest {
+            pack: pack.clone(),
+            bookmarks: (names.iter()).map(|name| update(name, old, new)).collect(),
+            description: description.to_owned(),
+            client: client.to_owned(),
+            ..Default::default()
+        };
+        let pushed = super::push(&app, PATH, request).await;
+        assert!(pushed.accepted, "{pushed:?}");
+        let (_, body) = call(&app, "GET", &format!("{PROJECT}/ops?limit=1"), vec![]).await;
+        let op = pb::OperationLog::decode(body).unwrap().operations.remove(0);
+        assert_eq!(op.changes.len(), names.len());
+        (op.description, op.client)
+    };
+    let shortened = |logged: &str, full: &str| {
+        let start = logged.strip_suffix('…').unwrap();
+        assert!(full.starts_with(start), "{logged}");
+        assert!((4093..=4096).contains(&logged.len()), "{}", logged.len());
+    };
+    let client = "ü".repeat(3000);
+    let (description, logged) = push(Some(&commit), &given, &client).await;
+    shortened(&description, &given);
+    shortened(&logged, &client);
+    let (description, logged) = push(None, "", &fits).await;
+    shortened(&description, &generated);
+    assert_eq!(logged, fits);
+    assert_eq!(
+        push(Some(&commit), &fits, "shl").await,
+        (fits.clone(), "shl".to_owned())
+    );
 }
 
 #[tokio::test]
@@ -690,12 +747,16 @@ async fn inline_pack_delta_bases_in_named_packs() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(error.code, "missing_delta_base");
 
-    let response = super::push(&app, PATH, pb::PushRequest {
-        packs: vec![pack_a.pack_id],
-        bookmarks: vec![update("main", None, Some(&c2))],
-        pack: inline,
-        ..Default::default()
-    })
+    let response = super::push(
+        &app,
+        PATH,
+        pb::PushRequest {
+            packs: vec![pack_a.pack_id],
+            bookmarks: vec![update("main", None, Some(&c2))],
+            pack: inline,
+            ..Default::default()
+        },
+    )
     .await;
     assert!(response.accepted, "{response:?}");
     let (status, body) = get_object(&app, "file", &f2).await;
@@ -900,10 +961,24 @@ async fn uploads_validate_known_objects_has_is_capped_and_etags_match_loosely() 
 
     let view = format!("{PROJECT}/view");
     for if_none_match in [r#"W/"op-1""#, r#""op-0", "op-1""#, "*"] {
-        let reply = send(&app, "GET", &view, &[("if-none-match", if_none_match)], Vec::new()).await;
+        let reply = send(
+            &app,
+            "GET",
+            &view,
+            &[("if-none-match", if_none_match)],
+            Vec::new(),
+        )
+        .await;
         assert_eq!(reply.status, StatusCode::NOT_MODIFIED, "{if_none_match}");
     }
-    let reply = send(&app, "GET", &view, &[("if-none-match", r#""op-0""#)], Vec::new()).await;
+    let reply = send(
+        &app,
+        "GET",
+        &view,
+        &[("if-none-match", r#""op-0""#)],
+        Vec::new(),
+    )
+    .await;
     assert_eq!(reply.status, StatusCode::OK);
 }
 
@@ -974,13 +1049,12 @@ async fn packs_are_compacted_and_other_processes_rebuild() {
     let app = store.app(limits.clone()).await;
     // A second server process sharing the store, which doesn't compact and
     // streams every fetch (no clone cache).
-    let observer = store.app(
-        Limits {
+    let observer = store
+        .app(Limits {
             clone_cache_max: 0,
             ..Limits::default()
-        },
-    )
-    .await;
+        })
+        .await;
     create_project(&app, PATH).await;
 
     // Five pushes, one pack each.
@@ -1133,7 +1207,14 @@ async fn reads_are_copies_deltas_forwarded_and_clones_cached() {
 
     // Objects: zstd passthrough and immutable caching.
     let object = format!("{PROJECT}/objects/file/{}", hex::encode(&f2));
-    let reply = send(&app, "GET", &object, &[("accept-encoding", "gzip, zstd")], Vec::new()).await;
+    let reply = send(
+        &app,
+        "GET",
+        &object,
+        &[("accept-encoding", "gzip, zstd")],
+        Vec::new(),
+    )
+    .await;
     assert_eq!(reply.headers["content-encoding"], "zstd");
     assert!(
         reply.headers["cache-control"]
@@ -1172,7 +1253,15 @@ async fn clones_redirect_to_immutable_snapshots_and_listing_is_cheap() {
 
     // A full clone is a 303 to a content-addressed snapshot.
     let fetch = format!("{PROJECT}/fetch");
-    let clone_request = || send(&app, "POST", &fetch, &[], pb::FetchRequest::default().encode_to_vec());
+    let clone_request = || {
+        send(
+            &app,
+            "POST",
+            &fetch,
+            &[],
+            pb::FetchRequest::default().encode_to_vec(),
+        )
+    };
     let reply = clone_request().await;
     assert_eq!(reply.status, StatusCode::SEE_OTHER);
     let location = reply.headers["location"].to_str().unwrap();
@@ -1183,7 +1272,14 @@ async fn clones_redirect_to_immutable_snapshots_and_listing_is_cheap() {
     let again = clone_request().await;
     assert_eq!(again.headers["location"], location);
 
-    let reply = send(&app, "GET", &format!("{PROJECT}/{location}"), &[], Vec::new()).await;
+    let reply = send(
+        &app,
+        "GET",
+        &format!("{PROJECT}/{location}"),
+        &[],
+        Vec::new(),
+    )
+    .await;
     assert_eq!(reply.status, StatusCode::OK);
     assert!(
         reply.headers["cache-control"]
@@ -1282,21 +1378,32 @@ async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writer
         .unwrap();
     let clone_location = || async {
         let fetch = format!("{PROJECT}/fetch");
-        let reply = send(&app, "POST", &fetch, &[], pb::FetchRequest::default().encode_to_vec()).await;
+        let reply = send(
+            &app,
+            "POST",
+            &fetch,
+            &[],
+            pb::FetchRequest::default().encode_to_vec(),
+        )
+        .await;
         assert_eq!(reply.status, StatusCode::SEE_OTHER);
         reply.headers["location"].to_str().unwrap().to_owned()
     };
     let clone_before = clone_location().await;
 
     // A protocol push cannot create a proposal ref or a bookmark named like one, or below one.
-    let response = super::push(&app, PATH, pb::PushRequest {
-        bookmarks: vec![
-            update("pr-2", None, Some(&c1)),
-            update("pr-1/x", None, Some(&c1)),
-        ],
-        proposals: vec![update("pr-1", None, Some(&c2))],
-        ..Default::default()
-    })
+    let response = super::push(
+        &app,
+        PATH,
+        pb::PushRequest {
+            bookmarks: vec![
+                update("pr-2", None, Some(&c1)),
+                update("pr-1/x", None, Some(&c1)),
+            ],
+            proposals: vec![update("pr-1", None, Some(&c2))],
+            ..Default::default()
+        },
+    )
     .await;
     assert!(!response.accepted);
     assert_eq!(
@@ -1346,10 +1453,14 @@ async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writer
     assert_eq!(log.operations[0].changes[0].kind(), pb::RefKind::Proposal);
 
     // Without write access (the protocol's default), a push can't move it.
-    let response = super::push(&app, PATH, pb::PushRequest {
-        proposals: vec![update("pr-1", Some(&c2), Some(&c3))],
-        ..Default::default()
-    })
+    let response = super::push(
+        &app,
+        PATH,
+        pb::PushRequest {
+            proposals: vec![update("pr-1", Some(&c2), Some(&c3))],
+            ..Default::default()
+        },
+    )
     .await;
     assert_eq!(
         outcomes(&response),
@@ -1546,13 +1657,23 @@ async fn protocol_and_git_requests_need_an_api_token() {
         ("GET", format!("{PROJECT}/view"), vec![]),
         ("POST", format!("{PROJECT}/has"), has.clone()),
         ("POST", format!("{PROJECT}/push"), vec![]),
-        ("POST", "/api/shelter/v1/projects/bob/new".to_owned(), vec![]),
+        (
+            "POST",
+            "/api/shelter/v1/projects/bob/new".to_owned(),
+            vec![],
+        ),
         ("PATCH", PROJECT.to_owned(), patch.clone()),
         ("DELETE", PROJECT.to_owned(), vec![]),
     ] {
         for authorization in [None, Some("Bearer wrong"), Some("Basic Z2l0Ondyb25n")] {
-            let Reply { status, headers, .. } = send_as(&app, method, &uri, authorization, body.clone()).await;
-            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri} {authorization:?}");
+            let Reply {
+                status, headers, ..
+            } = send_as(&app, method, &uri, authorization, body.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "{method} {uri} {authorization:?}"
+            );
             assert_eq!(error_code(&headers), "unauthorized", "{method} {uri}");
         }
     }
@@ -1579,12 +1700,16 @@ async fn protocol_and_git_requests_need_an_api_token() {
 
     let refs = "/alice/demo.git/info/refs?service=git-upload-pack";
     for authorization in [None, Some("Basic Z2l0Ondyb25n")] {
-        let Reply { status, headers, .. } = send_as(&app, "GET", refs, authorization, vec![]).await;
+        let Reply {
+            status, headers, ..
+        } = send_as(&app, "GET", refs, authorization, vec![]).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{authorization:?}");
         assert_eq!(headers["www-authenticate"], "Basic realm=\"Shelter\"");
     }
     for authorization in [bob.basic(), bob.bearer()] {
-        let Reply { status, headers, .. } = send_as(&app, "GET", refs, Some(&authorization), vec![]).await;
+        let Reply {
+            status, headers, ..
+        } = send_as(&app, "GET", refs, Some(&authorization), vec![]).await;
         assert_eq!(status, StatusCode::OK, "{authorization}");
         assert_eq!(
             headers["content-type"],
@@ -1611,7 +1736,9 @@ async fn creates_need_the_callers_owner_segment_and_writes_a_maintainer() {
     }
     .encode_to_vec();
 
-    let Reply { status, headers, .. } = send_as(
+    let Reply {
+        status, headers, ..
+    } = send_as(
         &app,
         "POST",
         "/api/shelter/v1/projects/alice/x",
@@ -1651,7 +1778,9 @@ async fn creates_need_the_callers_owner_segment_and_writes_a_maintainer() {
     .encode_to_vec();
     let uri = "/api/shelter/v1/projects/bob/x";
     for (method, body) in [("PATCH", edit.clone()), ("DELETE", vec![])] {
-        let Reply { status, headers, .. } = send_as(&app, method, uri, Some(&carol.bearer()), body).await;
+        let Reply {
+            status, headers, ..
+        } = send_as(&app, method, uri, Some(&carol.bearer()), body).await;
         assert_eq!(
             (status, error_code(&headers)),
             (StatusCode::FORBIDDEN, "forbidden"),
@@ -1666,7 +1795,9 @@ async fn creates_need_the_callers_owner_segment_and_writes_a_maintainer() {
         ..Default::default()
     }
     .encode_to_vec();
-    let Reply { status, headers, .. } = send_as(&app, "PATCH", uri, Some(&bob.bearer()), away).await;
+    let Reply {
+        status, headers, ..
+    } = send_as(&app, "PATCH", uri, Some(&bob.bearer()), away).await;
     assert_eq!(
         (status, error_code(&headers)),
         (StatusCode::FORBIDDEN, "forbidden")
@@ -1728,8 +1859,16 @@ async fn default_bookmark_changes_need_a_project_admin() {
         }
         .encode_to_vec()
     };
-    let Reply { status, headers, .. } =
-        send_as(&app, "PATCH", PROJECT, Some(&bob.bearer()), patch("release")).await;
+    let Reply {
+        status, headers, ..
+    } = send_as(
+        &app,
+        "PATCH",
+        PROJECT,
+        Some(&bob.bearer()),
+        patch("release"),
+    )
+    .await;
     assert_eq!(
         (status, error_code(&headers)),
         (StatusCode::FORBIDDEN, "forbidden")
@@ -1747,10 +1886,19 @@ async fn default_bookmark_changes_need_a_project_admin() {
     assert_eq!(edited.description, "edited");
     assert_eq!(edited.default_bookmark, info.default_bookmark);
 
-    let Reply { status, body, .. } =
-        send_as(&app, "PATCH", PROJECT, Some(&alice.bearer()), patch("release")).await;
+    let Reply { status, body, .. } = send_as(
+        &app,
+        "PATCH",
+        PROJECT,
+        Some(&alice.bearer()),
+        patch("release"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
-    assert_eq!(pb::ProjectInfo::decode(body).unwrap().default_bookmark, "release");
+    assert_eq!(
+        pb::ProjectInfo::decode(body).unwrap().default_bookmark,
+        "release"
+    );
 }
 
 /// A direct push that creates, moves, or deletes the default bookmark needs
@@ -1796,7 +1944,11 @@ async fn trunk_pushes_need_a_project_admin_and_follow_the_trunk_rules() {
         let response = pb::PushResponse::decode(body).unwrap();
         assert!(response.accepted, "{response:?}");
     };
-    let refused = |Reply { status, headers, body }: Reply,
+    let refused = |Reply {
+                       status,
+                       headers,
+                       body,
+                   }: Reply,
                    expected: (StatusCode, &str)| {
         assert_eq!((status, error_code(&headers)), expected, "{body:?}");
         pb::Error::decode(body).unwrap().message

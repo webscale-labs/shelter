@@ -28,8 +28,8 @@ use super::auth::signed_in_leah;
 use super::objects::{git_commit, git_format};
 use super::proposals_merge::{eventually, wait_at};
 use super::{
-    TestStore, call, call_err, create_project, delete_project, project_row, project_uri, push_pack, rest, send,
-    set_owner, update, user_with_token, view,
+    TestStore, call, call_err, create_project, delete_project, project_row, project_uri, push_pack,
+    rest, send, set_owner, update, user_with_token, view,
 };
 use crate::AppState;
 use crate::server::auth::SignedIn;
@@ -123,8 +123,10 @@ async fn rows(state: &AppState) -> Vec<project::Model> {
 /// at the same operation.
 async fn families(state: &AppState) -> Vec<project::Model> {
     let stored = stored(state).await;
-    let ids: BTreeMap<&str, &ProjectId> =
-        stored.iter().map(|(path, id, _)| (path.as_str(), id)).collect();
+    let ids: BTreeMap<&str, &ProjectId> = stored
+        .iter()
+        .map(|(path, id, _)| (path.as_str(), id))
+        .collect();
     let rows = rows(state).await;
     for row in &rows {
         let parent = split_subproject_path(&row.path).map(|(parent, _)| {
@@ -158,7 +160,11 @@ async fn assert_gone(store: &TestStore, id: StorageProjectId) {
     .await
     .unwrap();
     assert!(tables.len() >= 8, "{tables:?}");
-    for table in tables.iter().map(String::as_str).chain(["shelter_projects"]) {
+    for table in tables
+        .iter()
+        .map(String::as_str)
+        .chain(["shelter_projects"])
+    {
         let sql = format!("SELECT count(*) FROM {table} WHERE project_id = ?");
         let left: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(id.as_bytes())
@@ -171,8 +177,7 @@ async fn assert_gone(store: &TestStore, id: StorageProjectId) {
 }
 
 async fn patch(app: &Router, project: &str, request: pb::UpdateProjectRequest) {
-    let (status, body) =
-        call(app, "PATCH", &project_uri(project), request.encode_to_vec()).await;
+    let (status, body) = call(app, "PATCH", &project_uri(project), request.encode_to_vec()).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
 }
 
@@ -197,8 +202,7 @@ async fn move_err(app: &Router, from: &str, to: &str) -> (StatusCode, String, St
         description: Some("not written".into()),
         ..Default::default()
     };
-    let (status, error) =
-        call_err(app, "PATCH", &project_uri(from), request.encode_to_vec()).await;
+    let (status, error) = call_err(app, "PATCH", &project_uri(from), request.encode_to_vec()).await;
     (status, error.code, error.message)
 }
 
@@ -354,7 +358,12 @@ async fn requests_cannot_create_a_subproject() {
     .encode_to_vec();
 
     // Also of an unknown kind, and without a parent.
-    for path in [WIKI, "nea/shelter%2Bwiki", "nea/shelter+docs", "nea/none+wiki"] {
+    for path in [
+        WIKI,
+        "nea/shelter%2Bwiki",
+        "nea/shelter+docs",
+        "nea/none+wiki",
+    ] {
         let (status, error) = call_err(&app, "POST", &project_uri(path), request.clone()).await;
         assert_eq!(
             (status, error.code.as_str()),
@@ -372,7 +381,10 @@ async fn requests_cannot_create_a_subproject() {
             "{path}"
         );
     }
-    let stored = store.storage.list_projects(Listing::WithSubprojects, "", "", 10).await;
+    let stored = store
+        .storage
+        .list_projects(Listing::WithSubprojects, "", "", 10)
+        .await;
     assert_eq!(stored.unwrap().len(), 1);
 }
 
@@ -394,7 +406,10 @@ async fn projects_cannot_move_to_a_subproject_path() {
             (StatusCode::BAD_REQUEST, "bad_project_path"),
             "{from} to {to}"
         );
-        assert!(message.contains("a subproject path of nea/shelter"), "{message}");
+        assert!(
+            message.contains("a subproject path of nea/shelter"),
+            "{message}"
+        );
     }
     assert_eq!(info(&app, PARENT).await, parent);
     assert_eq!(info(&app, "nea/tools").await, tools);
@@ -428,7 +443,10 @@ async fn a_subproject_cannot_move_by_itself() {
     let (status, body) = call(&app, "PATCH", &uri, request.encode_to_vec()).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
     let edited = info(&app, WIKI).await;
-    assert_eq!((edited.path.as_str(), edited.description.as_str()), (WIKI, "docs"));
+    assert_eq!(
+        (edited.path.as_str(), edited.description.as_str()),
+        (WIKI, "docs")
+    );
 }
 
 #[tokio::test]
@@ -447,7 +465,10 @@ async fn create_makes_a_subproject_that_belongs_to_its_parent() {
     assert_eq!(info(&app, PARENT).await.subprojects, [WIKI]);
     create_project(&app, "nea/shelter-tools").await;
     for project in ["nea/shelter-tools", WIKI] {
-        assert!(info(&app, project).await.subprojects.is_empty(), "{project}");
+        assert!(
+            info(&app, project).await.subprojects.is_empty(),
+            "{project}"
+        );
     }
     delete_project(&state, "nea/shelter-tools").await;
 
@@ -457,7 +478,10 @@ async fn create_makes_a_subproject_that_belongs_to_its_parent() {
         (&parent, "Wiki", "unknown_subproject_kind"),
         (&wiki, "wiki", "bad_project_path"),
     ] {
-        let refused = subprojects::create(&state, parent, slug).await.err().unwrap();
+        let refused = subprojects::create(&state, parent, slug)
+            .await
+            .err()
+            .unwrap();
         assert_eq!(refused.code, code, "{slug} of {}", parent.key);
     }
     assert_eq!(families(&state).await, created);
@@ -471,11 +495,17 @@ async fn create_needs_the_parent_that_the_caller_loaded() {
     let parent = load(&state, PARENT).await;
 
     move_to(&app, PARENT, "nea/moved").await;
-    let refused = subprojects::create(&state, &parent, "wiki").await.err().unwrap();
+    let refused = subprojects::create(&state, &parent, "wiki")
+        .await
+        .err()
+        .unwrap();
     assert_eq!(refused.code, "project_not_found");
     // Another project at the old path is not the parent either.
     create_project(&app, PARENT).await;
-    let refused = subprojects::create(&state, &parent, "wiki").await.err().unwrap();
+    let refused = subprojects::create(&state, &parent, "wiki")
+        .await
+        .err()
+        .unwrap();
     assert_eq!(refused.code, "project_id_mismatch");
     assert_eq!(paths(&families(&state).await), ["nea/moved", PARENT]);
 }
@@ -518,8 +548,14 @@ async fn a_dropped_request_still_writes_the_rows() {
     written(&[PARENT]).await;
     create_wiki(&state, PARENT).await;
     let due = now_millis();
-    store.storage.schedule_deletion(parent.id, due - 1).await.unwrap();
-    wait_at(&BEFORE_ROWS, PARENT, || ()).cut(delete_due(&state, due)).await;
+    store
+        .storage
+        .schedule_deletion(parent.id, due - 1)
+        .await
+        .unwrap();
+    wait_at(&BEFORE_ROWS, PARENT, || ())
+        .cut(delete_due(&state, due))
+        .await;
     written(&[]).await;
 }
 
@@ -530,14 +566,22 @@ async fn a_wiki_whose_row_fails_is_undone_and_can_be_created_again() {
     create_project(&app, PARENT).await;
     let parent = load(&state, PARENT).await;
     let before = families(&state).await;
-    let fail = "CREATE TRIGGER no_rows BEFORE INSERT ON projects BEGIN SELECT RAISE(ABORT, 'no'); END";
+    let fail =
+        "CREATE TRIGGER no_rows BEFORE INSERT ON projects BEGIN SELECT RAISE(ABORT, 'no'); END";
     state.db.execute_unprepared(fail).await.unwrap();
     for _ in 0..2 {
-        let failed = subprojects::create(&state, &parent, "wiki").await.err().unwrap();
+        let failed = subprojects::create(&state, &parent, "wiki")
+            .await
+            .err()
+            .unwrap();
         assert_eq!(failed.code, "internal");
         assert_eq!(families(&state).await, before);
     }
-    state.db.execute_unprepared("DROP TRIGGER no_rows").await.unwrap();
+    state
+        .db
+        .execute_unprepared("DROP TRIGGER no_rows")
+        .await
+        .unwrap();
     create_wiki(&state, PARENT).await;
     let created = families(&state).await;
     assert_eq!(paths(&created), [PARENT, WIKI]);
@@ -552,11 +596,19 @@ async fn a_parent_deleted_during_a_creation_leaves_no_subproject() {
     let parent = load(&state, PARENT).await;
 
     // This transaction has the write lock, so the creation reads the parent, then waits.
-    let mut deletion = store.storage.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let mut deletion = store
+        .storage
+        .pool()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .unwrap();
     let creation = subprojects::create(&state, &parent, "wiki");
     tokio::pin!(creation);
     let waiting = tokio::time::timeout(Duration::from_millis(300), &mut creation).await;
-    assert!(waiting.is_err(), "the creation did not wait for the write lock");
+    assert!(
+        waiting.is_err(),
+        "the creation did not wait for the write lock"
+    );
     for table in ["shelter_operations", "shelter_projects"] {
         let sql = format!("DELETE FROM {table} WHERE project_id = ?");
         sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -584,7 +636,11 @@ async fn creations_and_deletions_in_a_race_leave_no_subproject() {
         let parent = load(&creating, &project).await;
         let creation = tokio::spawn({
             let creating = creating.clone();
-            async move { subprojects::create(&creating, &parent, "wiki").await.is_ok() }
+            async move {
+                subprojects::create(&creating, &parent, "wiki")
+                    .await
+                    .is_ok()
+            }
         });
         delete_project(&deleting, &project).await;
         creation.await.unwrap();
@@ -631,7 +687,10 @@ async fn a_move_takes_the_wiki_along() {
     assert_eq!(wiki.refresh().await.unwrap_err().code, "project_not_found");
 
     let after = families(&state).await;
-    assert_eq!(paths(&after), ["acme/kit", "acme/kit+wiki", "nea/shelter-tools"]);
+    assert_eq!(
+        paths(&after),
+        ["acme/kit", "acme/kit+wiki", "nea/shelter-tools"]
+    );
     assert_eq!(after[1].name, "kit+wiki");
     assert_eq!(families(&restart(&store).await).await, after);
 }
@@ -652,9 +711,18 @@ async fn a_replaced_project_is_loaded_again() {
     assert_eq!(gone.code, "project_not_found");
     let new = create_wiki(&state, PARENT).await.id;
     assert_ne!(new, old);
-    assert_eq!(&info(&second_app, WIKI).await.project_id[..], new.as_bytes());
+    assert_eq!(
+        &info(&second_app, WIKI).await.project_id[..],
+        new.as_bytes()
+    );
     let (pack, commit) = git_commit("first", &[], &[("README.md", b"# Wiki\n", None)]);
-    push_pack(&second_app, WIKI, pack, vec![update("main", None, Some(&commit))]).await;
+    push_pack(
+        &second_app,
+        WIKI,
+        pack,
+        vec![update("main", None, Some(&commit))],
+    )
+    .await;
     assert_eq!(view(&app, WIKI).await.bookmarks.len(), 1);
 }
 
@@ -668,7 +736,10 @@ async fn a_move_onto_a_taken_path_moves_nothing() {
 
     let before = families(&state).await;
     let (status, code, message) = move_err(&app, PARENT, "nea/tools").await;
-    assert_eq!((status, code.as_str()), (StatusCode::CONFLICT, "project_exists"));
+    assert_eq!(
+        (status, code.as_str()),
+        (StatusCode::CONFLICT, "project_exists")
+    );
     assert!(message.contains("project nea/tools already"), "{message}");
     assert_eq!(families(&state).await, before);
     assert_eq!(families(&restart(&store).await).await, before);
@@ -685,8 +756,14 @@ async fn a_move_onto_a_taken_path_moves_nothing() {
     .unwrap();
     let before = (stored(&state).await, rows(&state).await);
     let (status, code, message) = move_err(&app, PARENT, "nea/free").await;
-    assert_eq!((status, code.as_str()), (StatusCode::CONFLICT, "project_exists"));
-    assert!(message.contains("project nea/free+wiki already"), "{message}");
+    assert_eq!(
+        (status, code.as_str()),
+        (StatusCode::CONFLICT, "project_exists")
+    );
+    assert!(
+        message.contains("project nea/free+wiki already"),
+        "{message}"
+    );
     assert_eq!((stored(&state).await, rows(&state).await), before);
     assert_eq!(info(&app, PARENT).await.op_seq, 0);
 
@@ -708,9 +785,15 @@ async fn deleting_the_parent_deletes_everything_of_the_wiki() {
     let storage = &store.storage;
     let pack = store.pack_ids(wiki).await.remove(0);
     let body = Bytes::from_static(b"snapshot");
-    let clone = storage.put_clone(wiki, CloneKind::Git, "view", body).await.unwrap();
+    let clone = storage
+        .put_clone(wiki, CloneKind::Git, "view", body)
+        .await
+        .unwrap();
     let archive = storage.put_archive(wiki, b"archive").await.unwrap();
-    storage.schedule_deletion(wiki, now_millis() + 1_000_000).await.unwrap();
+    storage
+        .schedule_deletion(wiki, now_millis() + 1_000_000)
+        .await
+        .unwrap();
     for project in [PARENT, WIKI] {
         state.registry.snapshot(&path(project)).await.unwrap();
     }
@@ -721,9 +804,21 @@ async fn deleting_the_parent_deletes_everything_of_the_wiki() {
         assert_gone(&store, id).await;
     }
     // No reference keeps the bytes of the wiki's assets.
-    assert!(storage.read_pack(wiki, &pack, None).await.unwrap().is_none());
+    assert!(
+        storage
+            .read_pack(wiki, &pack, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(storage.read_clone(wiki, &clone).await.unwrap().is_none());
-    assert!(storage.read_archive(wiki, &archive).await.unwrap().is_none());
+    assert!(
+        storage
+            .read_archive(wiki, &archive)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let (status, error) = call_err(&app, "GET", &project_uri(WIKI), Vec::new()).await;
     assert_eq!(
         (status, error.code.as_str()),
@@ -731,7 +826,10 @@ async fn deleting_the_parent_deletes_everything_of_the_wiki() {
     );
 
     let left = families(&state).await;
-    assert_eq!(paths(&left), ["nea/shelter-tools", "nea/shelter-tools+wiki"]);
+    assert_eq!(
+        paths(&left),
+        ["nea/shelter-tools", "nea/shelter-tools+wiki"]
+    );
     assert_eq!(families(&restart(&store).await).await, left);
 }
 
@@ -805,8 +903,12 @@ async fn a_maintainer_of_the_parent_can_delete_the_wiki_by_itself() {
             confirmation: WIKI.into(),
             cancel,
         };
-        let form = ValidatedForm::validate(form, &state, &context).await.unwrap();
-        let viewer = SignedIn::from_treat_request(&context, &state).await.unwrap();
+        let form = ValidatedForm::validate(form, &state, &context)
+            .await
+            .unwrap();
+        let viewer = SignedIn::from_treat_request(&context, &state)
+            .await
+            .unwrap();
         // A redirect back to the settings is an error value too.
         settings::change_project_deletion(&state, Extract::for_test(viewer), form)
             .await
@@ -862,14 +964,20 @@ async fn reconcile_adds_the_missing_rows_of_a_creation() {
     create_project(&app, PARENT).await;
     assert!(insert_stored(&store.storage, WIKI, [7; 16]).await.unwrap());
     assert_eq!(paths(&rows(&state).await), [PARENT]);
-    assert_eq!(paths(&families(&restart(&store).await).await), [PARENT, WIKI]);
+    assert_eq!(
+        paths(&families(&restart(&store).await).await),
+        [PARENT, WIKI]
+    );
 
     // Without the parent's row either.
     for (project, id) in [("nea/tools", [8; 16]), ("nea/tools+wiki", [9; 16])] {
         assert!(insert_stored(&store.storage, project, id).await.unwrap());
     }
     let restarted = families(&restart(&store).await).await;
-    assert_eq!(paths(&restarted), [PARENT, WIKI, "nea/tools", "nea/tools+wiki"]);
+    assert_eq!(
+        paths(&restarted),
+        [PARENT, WIKI, "nea/tools", "nea/tools+wiki"]
+    );
 
     // The storage write itself refuses a subproject without its parent.
     let refused = insert_stored(&store.storage, "nea/none+wiki", [10; 16]).await;
@@ -910,7 +1018,10 @@ async fn reconcile_finishes_a_deletion() {
     let a = load(&state, "nea/a").await.id;
     assert_eq!(storage.delete_project(a).await.unwrap().len(), 2);
     let b = load(&state, "nea/b").await.id;
-    storage.schedule_deletion(b, now_millis() - 1).await.unwrap();
+    storage
+        .schedule_deletion(b, now_millis() - 1)
+        .await
+        .unwrap();
     assert_eq!(storage.delete_due(b, now_millis()).await.unwrap().len(), 2);
     let c_wiki = load(&state, "nea/c+wiki").await.id;
     assert_eq!(storage.delete_project(c_wiki).await.unwrap().len(), 1);
@@ -1017,7 +1128,11 @@ async fn an_existing_projects_table_gets_parents_without_a_foreign_key() {
         .execute(store.storage.pool())
         .await
         .unwrap();
-    assert!(insert_stored(&store.storage, PARENT, [8; 16]).await.unwrap());
+    assert!(
+        insert_stored(&store.storage, PARENT, [8; 16])
+            .await
+            .unwrap()
+    );
     let state = restart(&store).await;
     let keys: Vec<String> =
         sqlx::query_scalar("SELECT \"from\" FROM pragma_foreign_key_list('projects')")
@@ -1043,7 +1158,11 @@ async fn an_existing_projects_table_gets_parents_without_a_foreign_key() {
     assert!(families(&state).await.is_empty());
 
     // Nor does a key refuse the row of a wiki whose parent has none.
-    assert!(insert_stored(&store.storage, PARENT, [9; 16]).await.unwrap());
+    assert!(
+        insert_stored(&store.storage, PARENT, [9; 16])
+            .await
+            .unwrap()
+    );
     let parent = load(&state, PARENT).await;
     assert!(subprojects::create(&state, &parent, "wiki").await.is_err());
     assert!(rows(&state).await.is_empty());
@@ -1083,9 +1202,15 @@ async fn lists_leave_subprojects_out() {
     }
 
     let viewer = async || {
-        Extract::for_test(SignedIn::from_treat_request(&context, &state).await.unwrap())
+        Extract::for_test(
+            SignedIn::from_treat_request(&context, &state)
+                .await
+                .unwrap(),
+        )
     };
-    let home = all_projects(&state, super::guard(&context, &state).await).await.unwrap();
+    let home = all_projects(&state, super::guard(&context, &state).await)
+        .await
+        .unwrap();
     let home: Vec<_> = home.iter().map(|project| project.path.as_str()).collect();
     assert_eq!(home, ["nea/a", "nea/b", "nea/c"]);
 
@@ -1096,6 +1221,10 @@ async fn lists_leave_subprojects_out() {
     let username = leah.username.clone();
     let profile = user_profile(&state, viewer().await, username, ProfileSection::Projects);
     let profile = profile.await.unwrap().unwrap();
-    let maintained: Vec<_> = profile.projects.iter().map(|project| project.path.as_str()).collect();
+    let maintained: Vec<_> = profile
+        .projects
+        .iter()
+        .map(|project| project.path.as_str())
+        .collect();
     assert_eq!((profile.project_count, maintained), (1, vec!["nea/a"]));
 }

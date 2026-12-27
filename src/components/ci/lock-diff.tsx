@@ -52,14 +52,29 @@ export function LockDiffCards({ diffs }: { diffs: LockFileDiff[] }) {
               </Badge>
             )}
           </div>
-          <ul className="divide-y divide-border rounded-md border bg-card-muted">
-            {diff.entries.map((entry) => (
-              <LockDiffRow key={entry.name} entry={entry} />
-            ))}
-          </ul>
+          {diff.unreadable !== null ? (
+            <p className="text-caption text-destructive">The input changes can't be shown. {diff.unreadable}</p>
+          ) : (
+            <ul className="divide-y divide-border rounded-md border bg-card-muted">
+              {diff.entries.map((entry) => (
+                <LockDiffRow key={entry.name} entry={entry} />
+              ))}
+            </ul>
+          )}
         </Card>
       ))}
     </div>
+  );
+}
+
+const SIGNER_NOTE = "Shelter does not verify signatures of lock files.";
+
+/** The signer that a lock file names. Its author can write any name there, so this is no proof. */
+export function ClaimedSigner({ name }: { name: string }) {
+  return (
+    <Badge tone="outline" size="sm" className="max-w-full" title={`The lock file claims the signer ${name}. ${SIGNER_NOTE}`}>
+      <span className="truncate">claims signer {name}</span>
+    </Badge>
   );
 }
 
@@ -85,14 +100,24 @@ function LockDiffRow({ entry }: { entry: LockInputDiff }) {
           narHash changed
         </Badge>
       )}
-      {entry.newSignedBy && (
-        <Badge tone="success" size="sm" title={`Signed by ${entry.newSignedBy}`}>
-          signed
+      {entry.hostChanged && (
+        <Badge tone="danger" size="sm" className="h-auto max-w-full wrap-anywhere whitespace-normal">
+          host changed: {entry.oldHost ?? "none"} → {entry.newHost ?? "none"}
         </Badge>
       )}
+      {entry.kind === "updated" && (entry.signerChange === "removed" || entry.signerChange === "updated") && (
+        <Badge
+          tone="danger"
+          size="sm"
+          title={`The lock file claimed the signer ${entry.oldClaimedSigner} before. ${SIGNER_NOTE}`}
+        >
+          {entry.signerChange === "removed" ? "signature removed" : "claimed signer changed"}
+        </Badge>
+      )}
+      {entry.newClaimedSigner && <ClaimedSigner name={entry.newClaimedSigner} />}
       <div className="flex-1" />
       <span className="flex shrink-0 items-center gap-1.5 font-mono">
-        {entry.kind === "updated" && entry.oldRev && entry.newRev ? (
+        {entry.kind === "updated" && entry.oldRev && entry.newRev && entry.oldRev !== entry.newRev ? (
           entry.compareUrl ? (
             <a
               href={entry.compareUrl}

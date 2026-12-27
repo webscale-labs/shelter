@@ -820,7 +820,15 @@ impl Bisect {
             Ok(false) => return Ok(skip("The commit has no flake")),
             Err(error) => return Ok(skip(format!("{error:#}"))),
         }
-        let vm = guest::start(&self.state, runner, &checkout, None, CacheAccess::Read).await;
+        let vm = guest::start(
+            &self.state,
+            runner,
+            &checkout,
+            None,
+            None,
+            CacheAccess::Read,
+        )
+        .await;
         let vm = match vm {
             Ok(vm) => vm,
             Err(error) => return Ok(skip(format!("The VM could not start: {error:#}"))),
@@ -1113,14 +1121,12 @@ async fn idle_slot(
     runner: &Runner,
     system: &str,
 ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, DbErr> {
-    let waiting = db
-        .query_one_raw(statement(
-            "SELECT 1 FROM sandbox_jobs
-             WHERE status = 'queued' AND kind <> 'effect' AND target_system = ?
-             AND required_labels = '[]' LIMIT 1",
-            [system.into()],
-        ))
-        .await?;
+    let sql = format!(
+        "SELECT 1 FROM sandbox_jobs j
+         WHERE j.status = 'queued' AND j.kind <> 'effect' AND j.target_system = ? AND {} LIMIT 1",
+        super::ci_runners::local_serves("j.project_id")
+    );
+    let waiting = db.query_one_raw(statement(sql, [system.into()])).await?;
     if waiting.is_some() {
         return Ok(None);
     }

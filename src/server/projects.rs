@@ -575,10 +575,10 @@ pub async fn advance(state: &AppState, row: project::Model) -> Result<(), DbErr>
 /// Writes the paths, descriptions, and default bookmarks of the projects that
 /// [`Registry::update`](crate::server::project::Registry::update) edited or moved together, all
 /// or none of them. Their records are already committed, so a failure is only logged, and delays
-/// the rows until the next start. A move also refreshes the pages of the proposals linked with
-/// those of the moved projects, which show their paths, and the pages of a parent whose
-/// subprojects moved with it, at both paths. So does another trunk of a subproject for those of
-/// its parent, as the parent's wiki pages show it.
+/// the rows until the next start. A move also refreshes the pages of each project at both paths,
+/// so that an open one says that the project isn't there any more, and those of the proposals
+/// linked with theirs, which show their paths. Another trunk of a subproject refreshes the pages
+/// of its parent, as the parent's wiki pages show it.
 async fn edit(state: &AppState, updated: &[(pb::ProjectInfo, i64)]) {
     #[cfg(test)]
     hooks::before_rows(&updated[0].0.path).await;
@@ -587,15 +587,13 @@ async fn edit(state: &AppState, updated: &[(pb::ProjectInfo, i64)]) {
         .filter_map(|(info, updated_at)| from_info(info, *updated_at))
         .collect();
     let mut moved = Vec::new();
-    let mut subprojects = Vec::new();
+    let mut touched = Vec::new();
     let written = update_stored(state, rows, |stored, row| {
         if stored.path != row.path {
             moved.push(stored.id.clone());
-            if stored.parent_id.is_some() {
-                subprojects.extend([stored.path.clone(), row.path.clone()]);
-            }
+            touched.extend([stored.path.clone(), row.path.clone()]);
         } else if stored.parent_id.is_some() && stored.default_bookmark != row.default_bookmark {
-            subprojects.push(stored.path.clone());
+            touched.push(stored.path.clone());
         }
         Some(merged(stored, row))
     });
@@ -608,7 +606,7 @@ async fn edit(state: &AppState, updated: &[(pb::ProjectInfo, i64)]) {
         let linked = links::linked_projects(&state.db, &moved).await;
         links::touch_projects(state, linked).await;
     }
-    for path in subprojects {
+    for path in touched {
         state.live.touch(&path).await;
     }
 }
@@ -690,9 +688,7 @@ pub async fn remove(state: &AppState, deleted: &[(StorageProjectId, ProjectPath)
         tracing::warn!("could not delete the files of deleted projects: {err}");
     }
     for (_, path) in deleted {
-        if path.parent().is_some() {
-            state.live.touch(path.as_str()).await;
-        }
+        state.live.touch(path.as_str()).await;
     }
 }
 
@@ -712,13 +708,33 @@ pub mod hooks {
     }
 }
 
+/// The owner of a project whose row a stop during its creation lost: the user under whose name it is,
+/// so that they can open and delete it. A user who came later is somebody else with the same name.
+/// `None` for a subproject, which has the owner of its parent.
+async fn lost_owner(
+    db: &impl ConnectionTrait,
+    row: &project::Model,
+) -> Result<Option<UserId>, DbErr> {
+    if row.parent_id.is_some() {
+        return Ok(None);
+    }
+    let name = row.path.split('/').next().unwrap_or_default();
+    let owner = user::Entity::find()
+        .filter(user::Column::Username.eq(name))
+        .filter(user::Column::CreatedAt.lte(row.created_at))
+        .one(db)
+        .await?;
+    Ok(owner.map(|owner| owner.id))
+}
+
 /// Reconciles the SeaORM `projects` table with every project stored in `state.registry`: it
 /// inserts missing rows, brings paths, `parent_id`, and the other storage-owned fields up to
 /// date, and deletes the rows of projects that storage no longer has.
 ///
 /// That repairs what a stop between a storage write and its rows leaves behind: the missing row
 /// of a new project or subproject, the old paths of a moved project and its subprojects, and the
-/// rows of a deleted project and its subprojects.
+/// rows of a deleted project and its subprojects. A project without a row is private, and belongs to
+/// the user it is named after ([`lost_owner`]).
 pub async fn reconcile(state: &AppState) -> anyhow::Result<()> {
     let mut rows: Vec<project::Model> = Vec::new();
     // The ID of each stored path. The listing has a parent before its subprojects.
@@ -805,6 +821,8 @@ pub async fn reconcile(state: &AppState) -> anyhow::Result<()> {
 
     for row in rows {
         let Some(old) = stored.remove(&row.id) else {
+            let owner_id = lost_owner(&txn, &row).await?;
+            let row = project::Model { owner_id, ..row };
             row.into_active_model().reset_all().insert(&txn).await?;
             continue;
         };

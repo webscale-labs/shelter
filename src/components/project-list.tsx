@@ -59,10 +59,10 @@ export function ProjectList({ projects, query, visiting = false }: { projects: P
             {project.description && <ItemDescription>{project.description}</ItemDescription>}
           </ItemContent>
           <ItemActions>
-            <Badge tone="neutral" size="sm">
+            <Badge tone="neutral" size="sm" className="max-sm:hidden">
               <span className="font-mono">{project.defaultBookmark}</span>
             </Badge>
-            <span className="font-mono text-caption text-muted-foreground">op #{project.opSeq}</span>
+            <span className="font-mono text-caption text-muted-foreground max-sm:hidden">op #{project.opSeq}</span>
             <Time value={project.updatedAt} format="dateTime" className="text-caption text-muted-foreground" />
           </ItemActions>
         </Item>

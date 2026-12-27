@@ -12,6 +12,9 @@
 //! | --- | --- |
 //! | `GET /api/v1/user/project-invites` | `200`, the caller's open invites ([`ProjectInvite`]), newest first |
 //! | `POST /api/v1/user/project-invites/{id}` `{"accept"}` | `204`; `404 invite_not_found` |
+//!
+//! A role that ends also stops the CI runners that need it, with no write here: every query about a
+//! runner looks at the roles of who answers for it ([`crate::server::ci_runners`]).
 
 use chrono::{DateTime, Utc};
 use sea_orm::sea_query::{Expr, IntoCondition};
@@ -32,17 +35,18 @@ use treat::schema::issue as field_issue;
 
 use crate::AppState;
 use crate::server::access;
-use crate::server::api;
+use crate::server::api::{self, QueryPairs};
 use crate::server::auth::{SignedIn, normalize_github_login};
 use crate::server::entities::project_collaborator::{Column, Entity as Collaborators, Relation};
 use crate::server::entities::{project, project_collaborator, user};
 use crate::server::enums::ProjectRole;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::issues;
+use crate::server::project::check_guard;
 use crate::server::projects;
 use crate::server::proposals::links;
 use crate::server::rest;
-use crate::server::storage::ProjectPath;
+use crate::server::storage::{ProjectId as StorageProjectId, ProjectPath};
 use crate::server::typeid::{ProjectCollaboratorId, ProjectId};
 
 const FOLLOWS_PARENT: &str = "follows_parent";
@@ -86,20 +90,23 @@ pub async fn collaborator_settings(
     signed_in: Extract<SignedIn>,
     path: String,
 ) -> ApiResult<Option<CollaboratorSettings>> {
-    match list(state, signed_in.user(), &path).await {
+    match list(state, signed_in.user(), &path, None).await {
         Ok(settings) => Ok(Some(settings)),
         Err(err) if matches!(err.code, error_code::FORBIDDEN | FOLLOWS_PARENT) => Ok(None),
         Err(err) => Err(err),
     }
 }
 
-/// The people of the project at `path`, for a `viewer` who maintains it.
+/// The people of the project at `path`, for a `viewer` who maintains it. With a `guard`, only if it is
+/// the project with that ID.
 pub async fn list(
     state: &AppState,
     viewer: &user::Model,
     path: &str,
+    guard: Option<StorageProjectId>,
 ) -> ApiResult<CollaboratorSettings> {
     let project = access::readable(&state.db, &viewer.id, path).await?;
+    guarded(&project, guard)?;
     let role = projects::role_of(&state.db, &project.id, viewer).await?;
     if role.is_none_or(|role| role < ProjectRole::Maintainer) {
         return Err(ApiError::forbidden(
@@ -193,6 +200,12 @@ async fn managed_project(
     }
     check_no_subproject(&project)?;
     Ok(project)
+}
+
+/// Refuses a REST request that names another project than `project` as its `guard`.
+fn guarded(project: &project::Model, guard: Option<StorageProjectId>) -> ApiResult<()> {
+    let path = projects::storage_path(project).map_err(ApiError::internal)?;
+    check_guard(&path, projects::storage_id(project), Ok(guard))
 }
 
 /// Refuses a form that knew the project at its path as `id`, if another one took the path since.
@@ -645,7 +658,7 @@ pub struct CollaboratorPatch {
 
 /// The REST write `method` of `collaborators` or `collaborators/{username}` of the project at
 /// `path`, whose segments after `collaborators` are `person` ([`rest`]); `None` for one that
-/// doesn't exist.
+/// doesn't exist. The `project_id` in the `query` guards that it is still that project.
 pub async fn rest_write(
     state: &AppState,
     caller: &user::Model,
@@ -653,30 +666,38 @@ pub async fn rest_write(
     method: &Method,
     person: &[&str],
     body: &[u8],
+    query: &QueryPairs,
 ) -> ApiResult<Option<Response>> {
     let path = path.as_str();
+    let guard = api::query_guard(query)?;
+    let managed = async || {
+        let project = managed_project(state, caller, path, None).await?;
+        guarded(&project, guard)?;
+        ApiResult::Ok(project)
+    };
     let changed = match (method, person) {
         (&Method::POST, []) => {
             let body: NewCollaborator = rest::from_json(body)?;
-            let project = managed_project(state, caller, path, None).await?;
+            let project = managed().await?;
             let invited = invite(state, caller, &project, &body.username, body.role).await?;
             return Ok(Some((StatusCode::CREATED, Json(invited)).into_response()));
         }
         (&Method::DELETE, [COLLABORATOR_CALLER]) => {
             let project = access::readable(&state.db, &caller.id, path).await?;
+            guarded(&project, guard)?;
             leave(state, caller, &project).await?;
             return Ok(Some(StatusCode::NO_CONTENT.into_response()));
         }
         (&Method::PATCH, [username]) => {
             let patch: CollaboratorPatch = rest::from_json(body)?;
-            let project = managed_project(state, caller, path, None).await?;
+            let project = managed().await?;
             let mut person = find_person(state, &project, username).await?;
             change_role(state, caller, &project, &person.id, patch.role).await?;
             person.role = patch.role;
             person
         }
         (&Method::DELETE, [username]) => {
-            let project = managed_project(state, caller, path, None).await?;
+            let project = managed().await?;
             let person = find_person(state, &project, username).await?;
             remove(state, caller, &project, &person.id).await?;
             person

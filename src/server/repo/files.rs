@@ -17,6 +17,7 @@ use std::collections::HashSet;
 
 use bytes::Bytes;
 use jj_lib::backend::CommitId;
+use jj_lib::backend::FileId;
 use jj_lib::backend::TreeValue;
 use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::conflicts::ConflictMarkerStyle;
@@ -148,6 +149,27 @@ impl Snapshot {
         path: &RepoPath,
         cap: Option<usize>,
     ) -> ApiResult<PathRead> {
+        self.read_tree_path(commit, false, path, cap).await
+    }
+
+    /// Like [`Snapshot::read_path`], but in the merge of the parents of `commit`, which its own
+    /// changes start from ([`Snapshot::commit_diff`]).
+    pub async fn read_parents_path(
+        &self,
+        commit: &CommitId,
+        path: &RepoPath,
+        cap: Option<usize>,
+    ) -> ApiResult<PathRead> {
+        self.read_tree_path(commit, true, path, cap).await
+    }
+
+    async fn read_tree_path(
+        &self,
+        commit: &CommitId,
+        parents: bool,
+        path: &RepoPath,
+        cap: Option<usize>,
+    ) -> ApiResult<PathRead> {
         let commit = commit.clone();
         let path = path.to_owned();
         let limits = self.project.limits();
@@ -156,7 +178,13 @@ impl Snapshot {
             let store = repo.store();
             let commit = store.get_commit_async(&commit).await.map_err(backend_err)?;
             job::count_reads(job::Reads::Diff);
-            let tree = commit.tree();
+            let tree = if parents {
+                merges::parent_tree(repo.as_ref(), &commit)
+                    .await
+                    .map_err(backend_err)?
+            } else {
+                commit.tree()
+            };
             merges::check_width(&tree).await.map_err(backend_err)?;
             let trees = tree.trees().await.map_err(backend_err)?;
             if let Some(dir) = trees.sub_tree_recursive(&path).await.map_err(backend_err)? {
@@ -204,6 +232,29 @@ impl Snapshot {
             };
             Ok(PathRead::File(file))
         })
+        .await
+    }
+}
+
+impl Snapshot {
+    /// The ID of the file at `path` in `commit`; `None` if there is no file, or a conflict.
+    pub async fn file_id(&self, commit: &CommitId, path: &RepoPath) -> ApiResult<Option<FileId>> {
+        let commit = commit.clone();
+        let path = path.to_owned();
+        self.job(
+            self.project.limits().revset_timeout,
+            move |repo| async move {
+                let commit = (repo.store().get_commit_async(&commit).await).map_err(backend_err)?;
+                job::count_reads(job::Reads::Diff);
+                let tree = commit.tree();
+                merges::check_width(&tree).await.map_err(backend_err)?;
+                let value = tree.path_value(&path).await.map_err(backend_err)?;
+                Ok(match value.into_resolved() {
+                    Ok(Some(TreeValue::File { id, .. })) => Some(id),
+                    _ => None,
+                })
+            },
+        )
         .await
     }
 }

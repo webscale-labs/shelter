@@ -28,6 +28,11 @@ pub const LEASE_TOKEN_PREFIX: &str = "shlj_";
 /// Base path of the runner HTTP API on `shelter-server`.
 pub const RUNNER_API_PREFIX: &str = "/api/v1/runner";
 
+/// The version of this protocol. A server refuses the polls of a runner with another one, with
+/// `426 runner_outdated` and a message that says which of the two to update. Raise it with every change
+/// that one side can't ignore.
+pub const RUNNER_PROTOCOL: u32 = 2;
+
 /// Default lease lifetime in seconds before the server reaps a silent runner.
 pub const DEFAULT_LEASE_TTL_SECS: u64 = 60;
 
@@ -55,6 +60,8 @@ pub enum RunnerJobKind {
     Scratch,
     /// Rebuilds of trunk outputs, compared with the first build.
     Reproducibility,
+    /// Adds the packages of [`BuildPlan::packages`] to the project's binary cache, which lacks them.
+    Cache,
 }
 
 /// Terminal status reported by a runner when completing a job.
@@ -78,6 +85,9 @@ pub struct JobLimits {
     pub proposal_build_secs: u64,
     /// For output a trunk build only caches or indexes, such as a dev shell.
     pub optional_build_secs: u64,
+    /// For all packages of a cache job together. One that has started may finish within
+    /// [`Self::optional_build_secs`].
+    pub cache_total_secs: u64,
     /// For all rebuilds of a reproducibility job together. A rebuild that has started may finish
     /// within its own limit.
     pub rebuild_total_secs: u64,
@@ -92,6 +102,7 @@ impl Default for JobLimits {
         Self {
             proposal_build_secs: 600,
             optional_build_secs: 600,
+            cache_total_secs: 1800,
             rebuild_total_secs: 3600,
             rebuild_secs: 1800,
             rebuild_nar_bytes: 512 << 20,
@@ -168,9 +179,47 @@ pub fn derivation_file_name(derivation: &str) -> Option<&str> {
     (valid && name.starts_with('-') && name.ends_with(".drv")).then_some(hash)
 }
 
+/// Build caches of a project that a runner must delete: those from before their `generation`.
+///
+/// The server counts how often a project's build cache was cleared, and [`Self::cache_name`] puts that
+/// into [`ClaimedJob::project_cache_key`]. So a cleared cache is never used again, also on a runner that
+/// was not connected. This only frees its disk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheClear {
+    pub project: String,
+    pub generation: i64,
+}
+
+impl CacheClear {
+    /// The name of the build cache `cache` in `generation`. In the first one it has none.
+    pub fn cache_name(cache: &str, generation: i64) -> String {
+        if generation == 0 {
+            cache.to_owned()
+        } else {
+            format!("{cache}-g{generation}")
+        }
+    }
+
+    /// Whether `cache`, a [`Self::cache_name`], is one to delete. A project has one for each set of
+    /// private inputs, which goes on after its name with `-`.
+    pub fn covers(&self, cache: &str) -> bool {
+        let Some(rest) = cache.strip_prefix(&self.project) else {
+            return false;
+        };
+        let generation = rest
+            .rsplit_once("-g")
+            .and_then(|(_, generation)| generation.parse().ok())
+            .unwrap_or(0);
+        (rest.is_empty() || rest.starts_with('-')) && generation < self.generation
+    }
+}
+
 /// Request body of `POST /api/v1/runner/poll`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PollRequest {
+    /// The runner's [`RUNNER_PROTOCOL`]. The first runners sent none.
+    #[serde(default)]
+    pub protocol: u32,
     /// Nix systems this runner can execute natively (e.g. `["x86_64-linux"]`).
     pub systems: Vec<String>,
     /// Custom capability labels advertised by this runner (e.g. `["big-ram", "nvme"]`).
@@ -191,6 +240,39 @@ pub struct PollRequest {
     /// Optional long-poll timeout hint in seconds (clamped by server to `0..=25`).
     #[serde(default)]
     pub wait_secs: Option<u64>,
+    /// What the runner has deleted since its last poll that got an answer.
+    #[serde(default)]
+    pub cleared: Vec<CacheClear>,
+    /// What it is about to delete. The server doesn't ask for that again.
+    #[serde(default)]
+    pub clearing: Vec<CacheClear>,
+}
+
+impl PollRequest {
+    /// The first poll of a runner for `systems` that takes one job at a time.
+    pub fn new(systems: Vec<String>) -> Self {
+        Self {
+            protocol: RUNNER_PROTOCOL,
+            systems,
+            labels: Vec::new(),
+            image_id: None,
+            version: None,
+            active_jobs: 0,
+            max_jobs: default_max_jobs(),
+            wait_secs: None,
+            cleared: Vec::new(),
+            clearing: Vec::new(),
+        }
+    }
+}
+
+/// Response body of `POST /api/v1/runner/poll` with HTTP 200. HTTP 204 means that nothing came up before
+/// the poll window elapsed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "answer", rename_all = "snake_case")]
+pub enum PollAnswer {
+    Job(Box<ClaimedJob>),
+    ClearCaches { clears: Vec<CacheClear> },
 }
 
 fn default_max_jobs() -> u32 {
@@ -387,8 +469,7 @@ impl std::fmt::Debug for EffectJobConfig {
     }
 }
 
-/// Response body of `POST /api/v1/runner/poll` when a job is claimed (HTTP 200).
-/// HTTP 204 No Content means no matching job became available before the poll window elapsed.
+/// A job that a poll claimed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimedJob {
     /// Opaque server job identifier (e.g. `"42"` matching `sandbox_jobs.id`).
@@ -458,8 +539,8 @@ pub struct ScipBuild {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BuildPlan {
-    /// The derivations that decide the job's result, or for a reproducibility job those to rebuild,
-    /// in this order.
+    /// The derivations that decide the job's result, or those that a reproducibility job rebuilds or a
+    /// cache job adds, in this order.
     pub packages: Vec<String>,
     /// Derivations to cache with the packages. A failure is only logged.
     pub dev_shells: Vec<String>,
@@ -518,6 +599,19 @@ pub struct ArtifactUploadResponse {
     pub published: u64,
     pub total: u64,
     pub log: String,
+}
+
+/// A cache job's attempt to add a derivation to the binary cache.
+///
+/// One that fails counts only if the VM was fresh, so that a broken VM doesn't count against what comes
+/// after what broke it: the job ends at a failure after the first derivation and leaves it out, and the
+/// next job starts with it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheAttempt {
+    pub derivation: String,
+    /// Why it failed.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// How often the egress proxy used a credential rule.
@@ -611,6 +705,9 @@ pub struct CompleteRequest {
     /// The rebuilds of a reproducibility job.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repro: Vec<ReproOutcome>,
+    /// What a cache job tried to add.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempted: Vec<CacheAttempt>,
     /// Why an index of the plan was not made, by its name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scip_errors: BTreeMap<String, String>,
@@ -648,6 +745,7 @@ impl CompleteRequest {
             recorded_requests_json: None,
             snapshots_json: None,
             repro: Vec::new(),
+            attempted: Vec::new(),
             scip_errors: BTreeMap::new(),
             credential_hits: Vec::new(),
             ssh_signs: Vec::new(),
@@ -827,6 +925,24 @@ mod tests {
         let encoded = serde_json::to_string(&claim).unwrap();
         let decoded: ClaimedJob = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, claim);
+    }
+
+    #[test]
+    fn a_clear_covers_older_caches_of_its_project_only() {
+        let hash = "0123456789abcdef0123456789abcdef";
+        let private = format!("project_01-{hash}");
+        let clear = CacheClear {
+            project: "project_01".into(),
+            generation: 2,
+        };
+        for cache in ["project_01", &private] {
+            assert_eq!(CacheClear::cache_name(cache, 0), cache);
+            for (generation, covered) in [(0, true), (1, true), (2, false), (10, false)] {
+                let name = CacheClear::cache_name(cache, generation);
+                assert_eq!(clear.covers(&name), covered, "{name}");
+            }
+        }
+        assert!(!clear.covers("project_011") && !clear.covers("project_02"));
     }
 
     #[test]

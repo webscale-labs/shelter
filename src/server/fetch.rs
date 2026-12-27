@@ -176,12 +176,7 @@ fn select(
                 .chain(&request.wants)
                 .filter(|id| !new.contains(id));
             for id in parents {
-                let node = graph.lookup(id).ok_or_else(|| {
-                    ApiError::not_found(
-                        "unknown_commit",
-                        format!("commit {} not found", hex::encode(id)),
-                    )
-                })?;
+                let node = graph.lookup(id).ok_or_else(|| unknown_commit(id))?;
                 wants.push(node);
             }
             let haves: Vec<_> = request
@@ -231,6 +226,14 @@ fn select(
         hints,
         hidden,
     })
+}
+
+/// The error of a wanted commit that doesn't exist, or that the caller may not have.
+pub fn unknown_commit(id: &[u8]) -> ApiError {
+    ApiError::not_found(
+        "unknown_commit",
+        format!("commit {} not found", hex::encode(id)),
+    )
 }
 
 /// The commits of `hidden` that `wants` reach and that are not published, parents first.
@@ -419,8 +422,7 @@ fn stream_response(project: Arc<Project>, selection: Selection, abort_record: bo
 /// Answers a full clone with `303 See Other` to its content-addressed,
 /// immutable cache entry (`clones/{hash}`, relative to `.../fetch`),
 /// building the entry if needed. The redirect target is a plain `GET` that
-/// the client may cache forever (`private`: every request is authenticated,
-/// so no shared cache may keep it), and repeated clones of one view cost the
+/// the client may cache forever ([`IMMUTABLE_PRIVATE`]), and repeated clones of one view cost the
 /// server one tiny lookup. Only one task builds an entry at a time; concurrent
 /// cloners wait for it. Responses larger than the cache limit are streamed
 /// instead. Storing an entry retires the entries of earlier views; they stay

@@ -3,6 +3,7 @@
 import * as React from "react";
 
 import { Snippet } from "@/components/ui/snippet";
+import { shellWord } from "@/lib/commands";
 import { projectHref, subprojectSlug } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
@@ -32,7 +33,7 @@ export function useProjectAddress(path: string): string | null {
 }
 
 export function cloneCommand(address: string): string {
-  return `shl clone ${address}`;
+  return `shl clone ${shellWord(address)}`;
 }
 
 /** What cloning the repository at `path` is called: "Clone this wiki". */

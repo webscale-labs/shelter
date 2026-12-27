@@ -65,7 +65,8 @@ export function SettingsPanel({ path, general, collaborators, issueTypes, wiki, 
   danger: DangerSettings;
 }) {
   return (
-    <Card className="min-w-0 gap-0 divide-y p-0">
+    // The sections keep what they loaded, which is not that of another project.
+    <Card key={path} className="min-w-0 gap-0 divide-y p-0">
       <GeneralSettingsForm key={general.id} path={path} settings={general} />
       {collaborators && <CollaboratorsSection path={path} settings={collaborators} />}
       <IssueTypesSection path={path} settings={issueTypes} />
@@ -83,7 +84,6 @@ export function SettingsPanel({ path, general, collaborators, issueTypes, wiki, 
 function IssueTypesSection({ path, settings }: { path: string; settings: IssueTypeSettings }) {
   return (
     <SettingsSection id="issue-types" title="Issue types"
-      description={<p className="text-caption text-muted-foreground">People pick a type when they open an issue. Each type has its own form fields and default labels.</p>}
       action={<Button size="lg" render={<a href={projectHref(path, "/settings/issue-types/[key]", { key: "new" })} />}>New issue type</Button>}>
       <div className="overflow-hidden rounded-md border">
         <div aria-hidden className="hidden grid-cols-[minmax(0,1fr)_7rem_8rem_3.25rem] gap-3 bg-secondary px-3.5 py-2 text-caption sm:grid">
@@ -108,7 +108,6 @@ function IssueTypesSection({ path, settings }: { path: string; settings: IssueTy
           ))}
         </ul>
       </div>
-      <p className="text-caption text-muted-foreground">Types appear in this order when someone opens a new issue. Default labels are added automatically.</p>
     </SettingsSection>
   );
 }

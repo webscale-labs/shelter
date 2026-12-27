@@ -12,6 +12,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Snippet } from "@/components/ui/snippet";
+import { shellPath, shellWord } from "@/lib/commands";
 
 /** The New repository page: the form that creates a project under the viewer's name. */
 export function NewProjectForm({ owner }: { owner: string }) {
@@ -122,7 +123,7 @@ export function NewProjectForm({ owner }: { owner: string }) {
         <aside className="w-full shrink-0 lg:w-[300px]">
           <Card className="gap-2 p-3.5">
             <h2 className="text-label font-bold">Already have a jj repo?</h2>
-            <Snippet prompt lines={[`cd ${projectName}`, `shl project create ${address ?? path}`, "shl push --all"]} />
+            <Snippet prompt lines={[`cd ${shellPath(projectName)}`, `shl project create ${shellWord(address ?? path)}`, "shl push --all"]} />
             <p className="text-caption text-muted-foreground">
               Works with repos that aren’t git-colocated.
             </p>

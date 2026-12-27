@@ -4,13 +4,19 @@
 //! Surfaces added, updated, and removed pins with revision arrows, timestamp deltas, clickable
 //! upstream/Shelter compare URLs, and integrity warnings when a `narHash` changes on an unchanged
 //! commit revision.
+//!
+//! Whoever proposes a change writes these files, so a diff repeats only what they say: another host is
+//! named, and a signer is one that the file claims.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::server::flake::{self, LockNode, LockRef};
+use crate::server::flake::{self, FlakeLock, LockNode, LockRef};
+use crate::server::reads::FlakeFile;
 use crate::server::tack::{self, TackLockEntry};
 
 const MAX_DIFF_ENTRIES: usize = 256;
+/// The input names that the name of a nested input shows.
+const MAX_PATH_NAMES: usize = 8;
 
 #[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,12 +36,19 @@ pub enum LockChangeKind {
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LockInputDiff {
+    /// The input: in `flake.lock`, its path from the flake, such as `home-manager/nixpkgs`.
     pub name: String,
     pub kind: LockChangeKind,
     /// Tack input group when declared in `.tack/pins.toml`.
     pub group: Option<String>,
-    /// Compact human-readable source (`github:owner/repo`, `owner/project`, URL, …).
+    /// Compact human-readable source (`github:owner/repo`, `owner/project`, URL, …). It names the
+    /// host unless that is the usual one.
     pub source_label: String,
+    /// The host that the input comes from, if it has one.
+    pub old_host: Option<String>,
+    pub new_host: Option<String>,
+    /// An updated input comes from another host than before.
+    pub host_changed: bool,
     pub old_rev: Option<String>,
     pub new_rev: Option<String>,
     pub old_nar_hash: Option<String>,
@@ -43,12 +56,16 @@ pub struct LockInputDiff {
     /// Seconds since Unix epoch.
     pub old_modified: Option<i64>,
     pub new_modified: Option<i64>,
-    pub old_signed_by: Option<String>,
-    pub new_signed_by: Option<String>,
+    /// Who signed the revision according to the lock file. Shelter does not verify it, and anyone who
+    /// can edit the file can write any name.
+    pub old_claimed_signer: Option<String>,
+    pub new_claimed_signer: Option<String>,
+    /// How the claim of an updated input changed.
+    pub signer_change: Option<LockChangeKind>,
     /// True when the commit revision did not change but `narHash` changed.
     pub same_rev_hash_changed: bool,
     /// Clickable compare URL (GitHub, GitLab, SourceHut, or same-origin Shelter) when both
-    /// revisions are known.
+    /// revisions are known and of the same source.
     pub compare_url: Option<String>,
     /// Extra detail such as a changed ref/type/URL.
     pub detail: Option<String>,
@@ -63,248 +80,238 @@ pub struct LockFileDiff {
     pub updated: i64,
     pub removed: i64,
     pub entries: Vec<LockInputDiff>,
+    /// Why the versions of the file can't be compared. There are no entries then, whatever changed.
+    pub unreadable: Option<String>,
 }
 
-/// Computes a structural diff between two `flake.lock` texts. Returns `None` if neither side
-/// parses or no inputs changed.
+impl LockFileDiff {
+    fn new(kind: LockFileKind) -> Self {
+        let path = match kind {
+            LockFileKind::Flake => "flake.lock",
+            LockFileKind::Tack => ".tack/pins.lock.json",
+        };
+        Self {
+            path: path.to_owned(),
+            kind,
+            added: 0,
+            updated: 0,
+            removed: 0,
+            entries: Vec::new(),
+            unreadable: None,
+        }
+    }
+
+    fn push(&mut self, entry: LockInputDiff) {
+        *match entry.kind {
+            LockChangeKind::Added => &mut self.added,
+            LockChangeKind::Updated => &mut self.updated,
+            LockChangeKind::Removed => &mut self.removed,
+        } += 1;
+        if self.entries.len() < MAX_DIFF_ENTRIES {
+            self.entries.push(entry);
+        }
+    }
+
+    /// `None` if nothing changed.
+    fn finish(self) -> Option<Self> {
+        (!self.entries.is_empty() || self.unreadable.is_some()).then_some(self)
+    }
+}
+
+/// Parses both versions of a lock file, `None` for one that isn't there. The error says why one can't
+/// be read.
+fn parse_both<T>(
+    old: &FlakeFile,
+    new: &FlakeFile,
+    path: &str,
+    parse: impl Fn(&str) -> Result<T, String>,
+) -> Result<(Option<T>, Option<T>), String> {
+    let read = |file: &FlakeFile, version: &str| match file {
+        FlakeFile::Missing => Ok(None),
+        FlakeFile::Unreadable(problem) => Err(format!("{version}: {problem}")),
+        FlakeFile::Text(text) => match parse(text) {
+            Ok(lock) => Ok(Some(lock)),
+            Err(problem) => Err(format!("{version}: {path} {problem}")),
+        },
+    };
+    Ok((
+        read(old, "Before this change")?,
+        read(new, "With this change")?,
+    ))
+}
+
+/// Computes a structural diff between two versions of `flake.lock`. Returns `None` if no inputs
+/// changed.
+///
+/// Inputs are paired by their paths: Nix numbers the keys of nodes with the same name anew when an
+/// input is added.
 pub fn diff_flake_lock(
-    old_text: Option<&str>,
-    new_text: Option<&str>,
+    old: &FlakeFile,
+    new: &FlakeFile,
     shelter_origin: &str,
 ) -> Option<LockFileDiff> {
-    let old_map = old_text
-        .and_then(|text| flake::parse_lock(text).ok())
-        .map(|(lock, _)| flake_node_map(&lock))
-        .unwrap_or_default();
-    let new_map = new_text
-        .and_then(|text| flake::parse_lock(text).ok())
-        .map(|(lock, _)| flake_node_map(&lock))
-        .unwrap_or_default();
-    if old_map.is_empty() && new_map.is_empty() {
-        return None;
-    }
-
-    let mut names: BTreeSet<&str> = BTreeSet::new();
-    names.extend(old_map.keys().map(String::as_str));
-    names.extend(new_map.keys().map(String::as_str));
-
-    let mut entries = Vec::new();
-    let mut added = 0i64;
-    let mut updated = 0i64;
-    let mut removed = 0i64;
-
-    for name in names {
-        let old = old_map.get(name);
-        let new = new_map.get(name);
-        let item = match (old, new) {
-            (None, Some(n)) => {
-                added += 1;
-                LockInputDiff {
-                    name: name.to_owned(),
-                    kind: LockChangeKind::Added,
-                    group: None,
-                    source_label: flake_source_label(n, shelter_origin),
-                    old_rev: None,
-                    new_rev: n.locked.as_ref().and_then(|l| l.rev.clone()),
-                    old_nar_hash: None,
-                    new_nar_hash: n.locked.as_ref().and_then(|l| l.nar_hash.clone()),
-                    old_modified: None,
-                    new_modified: n.locked.as_ref().and_then(|l| l.last_modified),
-                    old_signed_by: None,
-                    new_signed_by: None,
-                    same_rev_hash_changed: false,
-                    compare_url: None,
-                    detail: None,
-                }
-            }
-            (Some(o), None) => {
-                removed += 1;
-                LockInputDiff {
-                    name: name.to_owned(),
-                    kind: LockChangeKind::Removed,
-                    group: None,
-                    source_label: flake_source_label(o, shelter_origin),
-                    old_rev: o.locked.as_ref().and_then(|l| l.rev.clone()),
-                    new_rev: None,
-                    old_nar_hash: o.locked.as_ref().and_then(|l| l.nar_hash.clone()),
-                    new_nar_hash: None,
-                    old_modified: o.locked.as_ref().and_then(|l| l.last_modified),
-                    new_modified: None,
-                    old_signed_by: None,
-                    new_signed_by: None,
-                    same_rev_hash_changed: false,
-                    compare_url: None,
-                    detail: None,
-                }
-            }
-            (Some(o), Some(n)) => {
-                let Some(diff) = diff_flake_node(name, o, n, shelter_origin) else {
-                    continue;
-                };
-                updated += 1;
-                diff
-            }
-            (None, None) => continue,
-        };
-        if entries.len() < MAX_DIFF_ENTRIES {
-            entries.push(item);
+    let mut diff = LockFileDiff::new(LockFileKind::Flake);
+    let parsed = parse_both(old, new, "flake.lock", |text| {
+        flake::parse_lock(text).map(|(lock, _)| lock)
+    });
+    let (old, new) = match parsed {
+        Ok((old, new)) => (old.map(Inputs::of), new.map(Inputs::of)),
+        Err(problem) => {
+            diff.unreadable = Some(problem);
+            return diff.finish();
         }
-    }
-
-    if entries.is_empty() {
-        return None;
-    }
-    Some(LockFileDiff {
-        path: "flake.lock".to_owned(),
-        kind: LockFileKind::Flake,
-        added,
-        updated,
-        removed,
-        entries,
-    })
-}
-
-fn flake_node_map(lock: &flake::FlakeLock) -> BTreeMap<String, LockNode> {
-    lock.nodes
-        .iter()
-        .filter(|node| node.key != lock.root)
-        .map(|node| (node.key.clone(), node.clone()))
-        .collect()
-}
-
-fn diff_flake_node(
-    name: &str,
-    old: &LockNode,
-    new: &LockNode,
-    shelter_origin: &str,
-) -> Option<LockInputDiff> {
-    let old_l = old.locked.as_ref();
-    let new_l = new.locked.as_ref();
-    let old_rev = old_l.and_then(|l| l.rev.clone());
-    let new_rev = new_l.and_then(|l| l.rev.clone());
-    let old_hash = old_l.and_then(|l| l.nar_hash.clone());
-    let new_hash = new_l.and_then(|l| l.nar_hash.clone());
-    let old_mod = old_l.and_then(|l| l.last_modified);
-    let new_mod = new_l.and_then(|l| l.last_modified);
-    let old_label = flake_source_label(old, shelter_origin);
-    let new_label = flake_source_label(new, shelter_origin);
-
-    let detail = describe_ref_changes(
-        old_l.and_then(|l| l.kind.as_deref()),
-        new_l.and_then(|l| l.kind.as_deref()),
-        old_l.and_then(|l| l.ref_name.as_deref()),
-        new_l.and_then(|l| l.ref_name.as_deref()),
-        &old_label,
-        &new_label,
-    );
-
-    if old_rev == new_rev && old_hash == new_hash && detail.is_none() {
-        return None;
-    }
-
-    let same_rev_hash_changed =
-        old_rev.is_some() && old_rev == new_rev && old_hash.is_some() && old_hash != new_hash;
-    let compare_url = match (&old_rev, &new_rev, new_l) {
-        (Some(from), Some(to), Some(locked)) if from != to => {
-            compare_url_for_ref(locked, from, to, shelter_origin)
-        }
-        _ => None,
     };
-
-    Some(LockInputDiff {
-        name: name.to_owned(),
-        kind: LockChangeKind::Updated,
-        group: None,
-        source_label: new_label,
-        old_rev,
-        new_rev,
-        old_nar_hash: old_hash,
-        new_nar_hash: new_hash,
-        old_modified: old_mod,
-        new_modified: new_mod,
-        old_signed_by: None,
-        new_signed_by: None,
-        same_rev_hash_changed,
-        compare_url,
-        detail,
-    })
-}
-
-fn flake_source_label(node: &LockNode, shelter_origin: &str) -> String {
-    if let Some(locked) = &node.locked {
-        if let Some(url) = locked.url.as_deref()
-            && let Some(project) = tack::shelter_project_from_url(url, shelter_origin)
-        {
-            return project;
+    let (old, new) = (old.unwrap_or_default(), new.unwrap_or_default());
+    let locked = |node: &LockNode| Locked::of_flake(node, shelter_origin);
+    // Nodes that several inputs share are compared once.
+    let mut compared = HashSet::new();
+    for (input, before) in new.found_in(&old).into_iter().enumerate().skip(1) {
+        let after = locked(new.node(input));
+        let entry = match before {
+            None => Some(after.added()),
+            Some(before) => {
+                compared.insert((before, new.inputs[input].node));
+                locked(&old.nodes[before]).updated(after, shelter_origin)
+            }
+        };
+        if let Some(mut entry) = entry {
+            entry.name = new.path(input);
+            diff.push(entry);
         }
-        return lock_ref_label(locked);
     }
-    if let Some(orig) = &node.original {
-        return lock_ref_label(orig);
+    for (input, after) in old.found_in(&new).into_iter().enumerate().skip(1) {
+        let before = locked(old.node(input));
+        let entry = match after {
+            None => Some(before.removed()),
+            Some(after) if compared.insert((old.inputs[input].node, after)) => {
+                before.updated(locked(&new.nodes[after]), shelter_origin)
+            }
+            Some(_) => None,
+        };
+        if let Some(mut entry) = entry {
+            entry.name = old.path(input);
+            diff.push(entry);
+        }
     }
-    node.key.clone()
+    diff.finish()
 }
 
-fn lock_ref_label(r: &LockRef) -> String {
-    match r.kind.as_deref() {
-        Some(kind @ ("github" | "gitlab" | "sourcehut")) => match (&r.owner, &r.repo) {
-            (Some(owner), Some(repo)) => format!("{kind}:{owner}/{repo}"),
-            _ => kind.to_owned(),
-        },
-        Some(kind) => r
-            .url
-            .clone()
-            .or_else(|| lock_ref_attr(r, "id").map(str::to_owned))
-            .unwrap_or_else(|| kind.to_owned()),
-        None => r.url.clone().unwrap_or_default(),
+/// The nodes of a `flake.lock`, each as the first input that is it, breadth first. The first one is
+/// the flake itself.
+#[derive(Default)]
+struct Inputs {
+    nodes: Vec<LockNode>,
+    by_key: HashMap<String, usize>,
+    inputs: Vec<Input>,
+}
+
+struct Input {
+    node: usize,
+    /// Which of [`Inputs::inputs`] it is an input of, and by what name.
+    parent: usize,
+    name: String,
+}
+
+impl Inputs {
+    fn of(lock: FlakeLock) -> Self {
+        let nodes = lock.nodes;
+        let by_key: HashMap<String, usize> = (nodes.iter().enumerate())
+            .map(|(index, node)| (node.key.clone(), index))
+            .collect();
+        let root = by_key.get(&lock.root).copied().unwrap_or_default();
+        let mut inputs = vec![Input {
+            node: root,
+            parent: 0,
+            name: String::new(),
+        }];
+        let mut seen = HashSet::from([root]);
+        let mut at = 0;
+        while at < inputs.len() {
+            for input in &nodes[inputs[at].node].inputs {
+                let node = input.node.as_ref().and_then(|key| by_key.get(key));
+                if let Some(&node) = node
+                    && seen.insert(node)
+                {
+                    inputs.push(Input {
+                        node,
+                        parent: at,
+                        name: input.name.clone(),
+                    });
+                }
+            }
+            at += 1;
+        }
+        Self {
+            nodes,
+            by_key,
+            inputs,
+        }
+    }
+
+    fn node(&self, input: usize) -> &LockNode {
+        &self.nodes[self.inputs[input].node]
+    }
+
+    /// The node in `other` that each input is at the same path, also where that `follows` another.
+    fn found_in(&self, other: &Self) -> Vec<Option<usize>> {
+        let named: Vec<HashMap<&str, usize>> = (other.nodes.iter())
+            .map(|node| {
+                let targets = node.inputs.iter().filter_map(|input| {
+                    let target = other.by_key.get(input.target.as_ref()?)?;
+                    Some((input.name.as_str(), *target))
+                });
+                targets.collect()
+            })
+            .collect();
+        let mut found: Vec<Option<usize>> = Vec::with_capacity(self.inputs.len());
+        for (index, input) in self.inputs.iter().enumerate() {
+            found.push(if index == 0 {
+                other.inputs.first().map(|root| root.node)
+            } else {
+                // An input comes after the one that it is in.
+                found[input.parent]
+                    .and_then(|parent| named[parent].get(input.name.as_str()).copied())
+            });
+        }
+        found
+    }
+
+    /// The path of an input, such as `home-manager/nixpkgs`, without the middle of a long one.
+    fn path(&self, input: usize) -> String {
+        let mut names = Vec::new();
+        let mut at = input;
+        while at != 0 {
+            names.push(self.inputs[at].name.as_str());
+            at = self.inputs[at].parent;
+        }
+        names.reverse();
+        if names.len() > MAX_PATH_NAMES {
+            let half = MAX_PATH_NAMES / 2;
+            names.splice(half..names.len() - half, ["…"]);
+        }
+        names.join("/")
     }
 }
 
-fn lock_ref_attr<'a>(r: &'a LockRef, name: &str) -> Option<&'a str> {
-    r.attrs
-        .iter()
-        .find(|attr| attr.name == name)
-        .map(|attr| attr.value.as_str())
-}
-
-fn compare_url_for_ref(
-    r: &LockRef,
-    old_rev: &str,
-    new_rev: &str,
-    shelter_origin: &str,
-) -> Option<String> {
-    compare_url_for_parts(
-        r.kind.as_deref(),
-        lock_ref_attr(r, "host"),
-        r.owner.as_deref(),
-        r.repo.as_deref(),
-        r.url.as_deref(),
-        old_rev,
-        new_rev,
-        shelter_origin,
-    )
-}
-
-/// Computes a structural diff between two `.tack/pins.lock.json` texts, optionally enriching
+/// Computes a structural diff between two versions of `.tack/pins.lock.json`, optionally enriching
 /// entries with Tack group names from `.tack/pins.toml`.
 pub fn diff_tack_lock(
-    old_text: Option<&str>,
-    new_text: Option<&str>,
+    old: &FlakeFile,
+    new: &FlakeFile,
     new_pins_toml: Option<&str>,
     shelter_origin: &str,
 ) -> Option<LockFileDiff> {
-    let old_map = old_text
-        .and_then(|text| tack::parse_pins_lock(text).ok())
-        .map(|(lock, _)| tack_entry_map(&lock))
-        .unwrap_or_default();
-    let new_map = new_text
-        .and_then(|text| tack::parse_pins_lock(text).ok())
-        .map(|(lock, _)| tack_entry_map(&lock))
-        .unwrap_or_default();
-    if old_map.is_empty() && new_map.is_empty() {
-        return None;
-    }
-
+    let mut diff = LockFileDiff::new(LockFileKind::Tack);
+    let parsed = parse_both(old, new, ".tack/pins.lock.json", |text| {
+        tack::parse_pins_lock(text).map(|(lock, _)| lock.entries)
+    });
+    let (old, new) = match parsed {
+        Ok((old, new)) => (old.unwrap_or_default(), new.unwrap_or_default()),
+        Err(problem) => {
+            diff.unreadable = Some(problem);
+            return diff.finish();
+        }
+    };
     let groups: BTreeMap<String, String> = new_pins_toml
         .and_then(|text| tack::parse_pins_toml(text).ok())
         .map(|(cfg, _)| {
@@ -314,263 +321,307 @@ pub fn diff_tack_lock(
                 .collect()
         })
         .unwrap_or_default();
-
-    let mut names: BTreeSet<&str> = BTreeSet::new();
-    names.extend(old_map.keys().map(String::as_str));
-    names.extend(new_map.keys().map(String::as_str));
-
-    let mut entries = Vec::new();
-    let mut added = 0i64;
-    let mut updated = 0i64;
-    let mut removed = 0i64;
-
-    for name in names {
-        let group = groups.get(name).cloned();
-        let item = match (old_map.get(name), new_map.get(name)) {
-            (None, Some(n)) => {
-                added += 1;
-                LockInputDiff {
-                    name: name.to_owned(),
-                    kind: LockChangeKind::Added,
-                    group,
-                    source_label: tack_source_label(n, shelter_origin),
-                    old_rev: None,
-                    new_rev: n.rev.clone(),
-                    old_nar_hash: None,
-                    new_nar_hash: n.nar_hash.clone().or_else(|| n.sha256.clone()),
-                    old_modified: None,
-                    new_modified: n.last_modified,
-                    old_signed_by: None,
-                    new_signed_by: n.signed_by.clone(),
-                    same_rev_hash_changed: false,
-                    compare_url: None,
-                    detail: None,
-                }
-            }
-            (Some(o), None) => {
-                removed += 1;
-                LockInputDiff {
-                    name: name.to_owned(),
-                    kind: LockChangeKind::Removed,
-                    group,
-                    source_label: tack_source_label(o, shelter_origin),
-                    old_rev: o.rev.clone(),
-                    new_rev: None,
-                    old_nar_hash: o.nar_hash.clone().or_else(|| o.sha256.clone()),
-                    new_nar_hash: None,
-                    old_modified: o.last_modified,
-                    new_modified: None,
-                    old_signed_by: o.signed_by.clone(),
-                    new_signed_by: None,
-                    same_rev_hash_changed: false,
-                    compare_url: None,
-                    detail: None,
-                }
-            }
-            (Some(o), Some(n)) => {
-                let Some(diff) = diff_tack_entry(name, group, o, n, shelter_origin) else {
-                    continue;
-                };
-                updated += 1;
-                diff
-            }
-            (None, None) => continue,
-        };
-        if entries.len() < MAX_DIFF_ENTRIES {
-            entries.push(item);
-        }
-    }
-
-    if entries.is_empty() {
-        return None;
-    }
-    Some(LockFileDiff {
-        path: ".tack/pins.lock.json".to_owned(),
-        kind: LockFileKind::Tack,
-        added,
-        updated,
-        removed,
-        entries,
-    })
-}
-
-fn tack_entry_map(lock: &tack::TackLock) -> BTreeMap<String, TackLockEntry> {
-    lock.entries
-        .iter()
-        .map(|entry| (entry.name.clone(), entry.clone()))
-        .collect()
-}
-
-fn diff_tack_entry(
-    name: &str,
-    group: Option<String>,
-    old: &TackLockEntry,
-    new: &TackLockEntry,
-    shelter_origin: &str,
-) -> Option<LockInputDiff> {
-    let old_hash = old.nar_hash.clone().or_else(|| old.sha256.clone());
-    let new_hash = new.nar_hash.clone().or_else(|| new.sha256.clone());
-    let old_label = tack_source_label(old, shelter_origin);
-    let new_label = tack_source_label(new, shelter_origin);
-    let detail = describe_ref_changes(
-        old.kind.as_deref(),
-        new.kind.as_deref(),
-        old.ref_name.as_deref(),
-        new.ref_name.as_deref(),
-        &old_label,
-        &new_label,
-    );
-
-    if old.rev == new.rev
-        && old_hash == new_hash
-        && old.signed_by == new.signed_by
-        && old.patched == new.patched
-        && detail.is_none()
-    {
-        return None;
-    }
-
-    let same_rev_hash_changed =
-        old.rev.is_some() && old.rev == new.rev && old_hash.is_some() && old_hash != new_hash;
-    let compare_url = match (&old.rev, &new.rev) {
-        (Some(from), Some(to)) if from != to => compare_url_for_parts(
-            new.kind.as_deref(),
-            new.host.as_deref(),
-            new.owner.as_deref(),
-            new.repo.as_deref(),
-            new.url.as_deref(),
-            from,
-            to,
-            shelter_origin,
-        ),
-        _ => None,
+    let by_name = |entries: &'_ [TackLockEntry]| -> BTreeMap<String, Locked> {
+        let locked = entries.iter();
+        let locked = locked.map(|it| (it.name.clone(), Locked::of_tack(it, shelter_origin)));
+        locked.collect()
     };
+    let (mut old, mut new) = (by_name(&old), by_name(&new));
+    let names: BTreeSet<String> = old.keys().chain(new.keys()).cloned().collect();
+    for name in names {
+        let entry = match (old.remove(&name), new.remove(&name)) {
+            (Some(old), Some(new)) => old.updated(new, shelter_origin),
+            (Some(old), None) => Some(old.removed()),
+            (None, new) => new.map(Locked::added),
+        };
+        if let Some(mut entry) = entry {
+            entry.group = groups.get(&name).cloned();
+            entry.name = name;
+            diff.push(entry);
+        }
+    }
+    diff.finish()
+}
 
-    Some(LockInputDiff {
-        name: name.to_owned(),
-        kind: LockChangeKind::Updated,
-        group,
-        source_label: new_label,
-        old_rev: old.rev.clone(),
-        new_rev: new.rev.clone(),
-        old_nar_hash: old_hash,
-        new_nar_hash: new_hash,
-        old_modified: old.last_modified,
-        new_modified: new.last_modified,
-        old_signed_by: old.signed_by.clone(),
-        new_signed_by: new.signed_by.clone(),
-        same_rev_hash_changed,
-        compare_url,
-        detail,
+/// What a lock file has of an input.
+#[derive(Default)]
+struct Locked {
+    label: String,
+    kind: Option<String>,
+    host: Option<String>,
+    owner: Option<String>,
+    repo: Option<String>,
+    url: Option<String>,
+    ref_name: Option<String>,
+    dir: Option<String>,
+    rev: Option<String>,
+    nar_hash: Option<String>,
+    modified: Option<i64>,
+    signer: Option<String>,
+    patched: bool,
+}
+
+impl Locked {
+    fn of_flake(node: &LockNode, shelter_origin: &str) -> Self {
+        let Some(from) = node.locked.as_ref().or(node.original.as_ref()) else {
+            return Self {
+                label: node.key.clone(),
+                ..Self::default()
+            };
+        };
+        let attr = |name: &str| lock_ref_attr(from, name).map(str::to_owned);
+        let mut this = Self {
+            kind: from.kind.clone(),
+            host: attr("host"),
+            owner: from.owner.clone(),
+            repo: from.repo.clone(),
+            url: from.url.clone(),
+            ref_name: from.ref_name.clone(),
+            dir: attr("dir"),
+            ..Self::default()
+        };
+        if let Some(locked) = &node.locked {
+            this.rev = locked.rev.clone();
+            this.nar_hash = locked.nar_hash.clone();
+            this.modified = locked.last_modified;
+        }
+        this.describe(shelter_origin, attr("id").or_else(|| attr("path")));
+        this
+    }
+
+    fn of_tack(entry: &TackLockEntry, shelter_origin: &str) -> Self {
+        let attr = |name: &str| {
+            let found = entry.attrs.iter().find(|attr| attr.key == name);
+            found.map(|attr| attr.value.clone())
+        };
+        let mut this = Self {
+            kind: entry.kind.clone(),
+            host: entry.host.clone(),
+            owner: entry.owner.clone(),
+            repo: entry.repo.clone(),
+            url: entry.url.clone(),
+            ref_name: entry.ref_name.clone(),
+            dir: attr("dir"),
+            rev: entry.rev.clone(),
+            nar_hash: entry.nar_hash.clone().or_else(|| entry.sha256.clone()),
+            modified: entry.last_modified,
+            signer: entry.claimed_signer.clone(),
+            patched: entry.patched,
+            ..Self::default()
+        };
+        this.describe(shelter_origin, attr("id").or_else(|| attr("path")));
+        this
+    }
+
+    /// Sets the label and the host. `other` names what has neither a repository nor a URL.
+    fn describe(&mut self, shelter_origin: &str, other: Option<String>) {
+        if let Some(project) = self.shelter_project(shelter_origin) {
+            self.label = project;
+            self.host = self.url.as_deref().and_then(url_host);
+            return;
+        }
+        let kind = self.kind.as_deref().unwrap_or_default();
+        self.label = match (default_host(kind), &self.owner, &self.repo) {
+            (Some(usual), Some(owner), Some(repo)) => {
+                let host = self.host.get_or_insert_with(|| usual.to_owned());
+                if host.eq_ignore_ascii_case(usual) {
+                    format!("{kind}:{owner}/{repo}")
+                } else {
+                    format!("{kind}:{owner}/{repo}?host={host}")
+                }
+            }
+            (Some(_), ..) => kind.to_owned(),
+            (None, ..) => {
+                self.host = self.url.as_deref().and_then(url_host);
+                match &self.url {
+                    // The rest has the revision, which is shown beside it.
+                    Some(url) if kind == "tarball" => {
+                        url.split('?').next().unwrap_or(url).to_owned()
+                    }
+                    Some(url) => url.clone(),
+                    None => other.unwrap_or_else(|| kind.to_owned()),
+                }
+            }
+        };
+    }
+
+    /// The project of this server that a `git` input is. The other kinds don't fetch their `url`.
+    fn shelter_project(&self, shelter_origin: &str) -> Option<String> {
+        let url = self.url.as_deref()?;
+        (self.kind.as_deref() == Some("git"))
+            .then(|| tack::shelter_project_from_url(url, shelter_origin))?
+    }
+
+    fn entry(kind: LockChangeKind) -> LockInputDiff {
+        LockInputDiff {
+            name: String::new(),
+            kind,
+            group: None,
+            source_label: String::new(),
+            old_host: None,
+            new_host: None,
+            host_changed: false,
+            old_rev: None,
+            new_rev: None,
+            old_nar_hash: None,
+            new_nar_hash: None,
+            old_modified: None,
+            new_modified: None,
+            old_claimed_signer: None,
+            new_claimed_signer: None,
+            signer_change: None,
+            same_rev_hash_changed: false,
+            compare_url: None,
+            detail: None,
+        }
+    }
+
+    fn added(self) -> LockInputDiff {
+        LockInputDiff {
+            source_label: self.label,
+            new_host: self.host,
+            new_rev: self.rev,
+            new_nar_hash: self.nar_hash,
+            new_modified: self.modified,
+            new_claimed_signer: self.signer,
+            ..Self::entry(LockChangeKind::Added)
+        }
+    }
+
+    fn removed(self) -> LockInputDiff {
+        LockInputDiff {
+            source_label: self.label,
+            old_host: self.host,
+            old_rev: self.rev,
+            old_nar_hash: self.nar_hash,
+            old_modified: self.modified,
+            old_claimed_signer: self.signer,
+            ..Self::entry(LockChangeKind::Removed)
+        }
+    }
+
+    /// What changed from `self` to `new`; `None` if nothing did.
+    fn updated(self, new: Self, shelter_origin: &str) -> Option<LockInputDiff> {
+        let mut notes = Vec::new();
+        let mut note = |what: &str, old: Option<&str>, new: Option<&str>| {
+            if old != new {
+                let (old, new) = (old.unwrap_or("none"), new.unwrap_or("none"));
+                notes.push(format!("{what} {old} → {new}"));
+            }
+        };
+        note("type", self.kind.as_deref(), new.kind.as_deref());
+        note("ref", self.ref_name.as_deref(), new.ref_name.as_deref());
+        note("dir", self.dir.as_deref(), new.dir.as_deref());
+        note("source", Some(&self.label), Some(&new.label));
+        note(
+            "claimed signer",
+            self.signer.as_deref(),
+            new.signer.as_deref(),
+        );
+        if self.patched != new.patched {
+            notes.push(if new.patched {
+                "patches added".to_owned()
+            } else {
+                "patches removed".to_owned()
+            });
+        }
+        if self.rev == new.rev && self.nar_hash == new.nar_hash && notes.is_empty() {
+            return None;
+        }
+        let host = |host: &Option<String>| host.as_ref().map(|host| host.to_ascii_lowercase());
+        let host_changed = host(&self.host) != host(&new.host);
+        let compare_url = match (&self.rev, &new.rev) {
+            (Some(from), Some(to)) if from != to && !host_changed && self.label == new.label => {
+                new.compare_url(from, to, shelter_origin)
+            }
+            _ => None,
+        };
+        Some(LockInputDiff {
+            source_label: new.label,
+            host_changed,
+            old_host: self.host,
+            new_host: new.host,
+            same_rev_hash_changed: self.rev.is_some()
+                && self.rev == new.rev
+                && self.nar_hash.is_some()
+                && self.nar_hash != new.nar_hash,
+            old_rev: self.rev,
+            new_rev: new.rev,
+            old_nar_hash: self.nar_hash,
+            new_nar_hash: new.nar_hash,
+            old_modified: self.modified,
+            new_modified: new.modified,
+            signer_change: match (&self.signer, &new.signer) {
+                (None, Some(_)) => Some(LockChangeKind::Added),
+                (Some(_), None) => Some(LockChangeKind::Removed),
+                (old, new) => (old != new).then_some(LockChangeKind::Updated),
+            },
+            old_claimed_signer: self.signer,
+            new_claimed_signer: new.signer,
+            compare_url,
+            detail: (!notes.is_empty()).then(|| notes.join("; ")),
+            ..Self::entry(LockChangeKind::Updated)
+        })
+    }
+
+    fn compare_url(&self, old_rev: &str, new_rev: &str, shelter_origin: &str) -> Option<String> {
+        if !is_safe_rev(old_rev) || !is_safe_rev(new_rev) {
+            return None;
+        }
+        if let Some(project) = self.shelter_project(shelter_origin) {
+            return Some(format!(
+                "/{project}/compare?from={old_rev}&to={new_rev}&fromId={old_rev}&toId={new_rev}"
+            ));
+        }
+        let kind = self.kind.as_deref()?;
+        if kind == "tarball" {
+            // Nixpkgs channels tarballs track NixOS/nixpkgs commits directly.
+            let url = self.url.as_deref()?;
+            let nixpkgs = url.starts_with("https://releases.nixos.org/nixpkgs/")
+                || url.starts_with("https://channels.nixos.org/nixpkgs");
+            return nixpkgs.then(|| {
+                format!("https://github.com/NixOS/nixpkgs/compare/{old_rev}...{new_rev}")
+            });
+        }
+        let page = match kind {
+            "github" => "compare",
+            "gitlab" => "-/compare",
+            _ => return None,
+        };
+        let (host, owner, repo) = (
+            self.host.as_deref()?,
+            self.owner.as_deref()?,
+            self.repo.as_deref()?,
+        );
+        (valid_host(host) && valid_slug(owner) && valid_slug(repo))
+            .then(|| format!("https://{host}/{owner}/{repo}/{page}/{old_rev}...{new_rev}"))
+    }
+}
+
+/// The host of a kind of input that names a repository on one.
+fn default_host(kind: &str) -> Option<&'static str> {
+    match kind {
+        "github" => Some("github.com"),
+        "gitlab" => Some("gitlab.com"),
+        "sourcehut" => Some("git.sr.ht"),
+        _ => None,
+    }
+}
+
+fn url_host(url: &str) -> Option<String> {
+    let url = reqwest::Url::parse(url).ok()?;
+    let host = url.host_str().filter(|host| !host.is_empty())?;
+    Some(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
     })
 }
 
-fn tack_source_label(entry: &TackLockEntry, shelter_origin: &str) -> String {
-    if let Some(url) = entry.url.as_deref()
-        && let Some(project) = tack::shelter_project_from_url(url, shelter_origin)
-    {
-        return project;
-    }
-    match entry.kind.as_deref() {
-        Some(kind @ ("github" | "gitlab" | "sourcehut")) => match (&entry.owner, &entry.repo) {
-            (Some(owner), Some(repo)) => format!("{kind}:{owner}/{repo}"),
-            _ => kind.to_owned(),
-        },
-        Some("tarball") => entry
-            .url
-            .as_deref()
-            .map(|url| url.split('?').next().unwrap_or(url).to_owned())
-            .unwrap_or_else(|| "tarball".to_owned()),
-        Some(kind) => entry.url.clone().unwrap_or_else(|| kind.to_owned()),
-        None => entry.url.clone().unwrap_or_default(),
-    }
-}
-
-fn describe_ref_changes(
-    old_kind: Option<&str>,
-    new_kind: Option<&str>,
-    old_ref: Option<&str>,
-    new_ref: Option<&str>,
-    old_label: &str,
-    new_label: &str,
-) -> Option<String> {
-    let mut notes = Vec::new();
-    if old_kind != new_kind {
-        notes.push(format!(
-            "type {} → {}",
-            old_kind.unwrap_or("none"),
-            new_kind.unwrap_or("none")
-        ));
-    }
-    if old_ref != new_ref {
-        notes.push(format!(
-            "ref {} → {}",
-            old_ref.unwrap_or("none"),
-            new_ref.unwrap_or("none")
-        ));
-    }
-    if old_label != new_label && !old_label.is_empty() && !new_label.is_empty() {
-        notes.push(format!("source {old_label} → {new_label}"));
-    }
-    (!notes.is_empty()).then(|| notes.join("; "))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compare_url_for_parts(
-    kind: Option<&str>,
-    host: Option<&str>,
-    owner: Option<&str>,
-    repo: Option<&str>,
-    url: Option<&str>,
-    old_rev: &str,
-    new_rev: &str,
-    shelter_origin: &str,
-) -> Option<String> {
-    if !is_safe_rev(old_rev) || !is_safe_rev(new_rev) {
-        return None;
-    }
-    if let Some(raw_url) = url
-        && let Some(project) = tack::shelter_project_from_url(raw_url, shelter_origin)
-    {
-        return Some(format!(
-            "/{project}/compare?from={old_rev}&to={new_rev}&fromId={old_rev}&toId={new_rev}"
-        ));
-    }
-    match kind {
-        Some("github") => {
-            let (owner, repo) = (owner?, repo?);
-            let host = host.unwrap_or("github.com");
-            if !valid_host(host) || !valid_slug(owner) || !valid_slug(repo) {
-                return None;
-            }
-            Some(format!(
-                "https://{host}/{owner}/{repo}/compare/{old_rev}...{new_rev}"
-            ))
-        }
-        Some("gitlab") => {
-            let (owner, repo) = (owner?, repo?);
-            let host = host.unwrap_or("gitlab.com");
-            if !valid_host(host) || !valid_slug(owner) || !valid_slug(repo) {
-                return None;
-            }
-            Some(format!(
-                "https://{host}/{owner}/{repo}/-/compare/{old_rev}...{new_rev}"
-            ))
-        }
-        Some("tarball") => {
-            // Nixpkgs channels tarballs track NixOS/nixpkgs commits directly.
-            let raw = url?;
-            if raw.starts_with("https://releases.nixos.org/nixpkgs/")
-                || raw.starts_with("https://channels.nixos.org/nixpkgs")
-            {
-                return Some(format!(
-                    "https://github.com/NixOS/nixpkgs/compare/{old_rev}...{new_rev}"
-                ));
-            }
-            None
-        }
-        _ => None,
-    }
+fn lock_ref_attr<'a>(r: &'a LockRef, name: &str) -> Option<&'a str> {
+    r.attrs
+        .iter()
+        .find(|attr| attr.name == name)
+        .map(|attr| attr.value.as_str())
 }
 
 fn is_safe_rev(rev: &str) -> bool {
@@ -598,6 +649,12 @@ fn valid_slug(slug: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ORIGIN: &str = "https://shelter.example";
+
+    fn text(text: &str) -> FlakeFile {
+        FlakeFile::Text(text.to_owned())
+    }
 
     #[test]
     fn diffs_flake_lock_added_updated_removed_and_same_rev_hash_warning() {
@@ -660,7 +717,7 @@ mod tests {
           "version": 7
         }"#;
 
-        let diff = diff_flake_lock(Some(old), Some(new), "https://shelter.example").unwrap();
+        let diff = diff_flake_lock(&text(old), &text(new), ORIGIN).unwrap();
         assert_eq!(diff.added, 1);
         assert_eq!(diff.updated, 2);
         assert_eq!(diff.removed, 1);
@@ -716,8 +773,7 @@ url = "github:niri-wm/niri"
           }
         }"#;
 
-        let diff =
-            diff_tack_lock(Some(old), Some(new), Some(toml), "https://shelter.example").unwrap();
+        let diff = diff_tack_lock(&text(old), &text(new), Some(toml), ORIGIN).unwrap();
         assert_eq!(diff.added, 1);
         assert_eq!(diff.updated, 1);
         let nixpkgs = diff.entries.iter().find(|e| e.name == "nixpkgs").unwrap();
@@ -730,6 +786,183 @@ url = "github:niri-wm/niri"
         );
         let niri = diff.entries.iter().find(|e| e.name == "niri").unwrap();
         assert_eq!(niri.group.as_deref(), Some("desktop"));
-        assert_eq!(niri.new_signed_by.as_deref(), Some("alice"));
+        assert_eq!(niri.new_claimed_signer.as_deref(), Some("alice"));
+    }
+
+    /// A `flake.lock` whose nodes have the `inputs` of the first and the revision or the attributes of
+    /// the second.
+    fn lock(nodes: &[(&str, serde_json::Value, serde_json::Value)]) -> FlakeFile {
+        let nodes = nodes.iter().map(|(key, inputs, locked)| {
+            let mut node = serde_json::json!({ "inputs": inputs });
+            if let Some(rev) = locked.as_str() {
+                node["locked"] = serde_json::json!({
+                    "type": "github", "owner": "o", "repo": "r", "rev": rev.repeat(40), "narHash": rev,
+                });
+            } else if locked.is_object() {
+                node["locked"] = locked.clone();
+            }
+            ((*key).to_owned(), node)
+        });
+        let nodes: serde_json::Map<_, _> = nodes.collect();
+        let lock = serde_json::json!({ "version": 7, "root": "root", "nodes": nodes });
+        FlakeFile::Text(lock.to_string())
+    }
+
+    fn changes(old: &FlakeFile, new: &FlakeFile) -> Vec<(String, LockChangeKind)> {
+        let diff = diff_flake_lock(old, new, ORIGIN);
+        let entries = diff.map(|diff| diff.entries).unwrap_or_default();
+        entries
+            .into_iter()
+            .map(|entry| (entry.name, entry.kind))
+            .collect()
+    }
+
+    #[test]
+    fn inputs_are_paired_by_their_paths() {
+        use LockChangeKind::*;
+        use serde_json::json;
+        let none = || json!({});
+        let before = lock(&[
+            ("root", json!({ "nixpkgs": "nixpkgs" }), json!(null)),
+            ("nixpkgs", none(), json!("1")),
+        ]);
+        // What `nix flake lock` does when `home` brings a `nixpkgs` of its own.
+        let after = lock(&[
+            (
+                "root",
+                json!({ "home": "home", "nixpkgs": "nixpkgs_2" }),
+                json!(null),
+            ),
+            ("home", json!({ "nixpkgs": "nixpkgs" }), json!("2")),
+            ("nixpkgs", none(), json!("3")),
+            ("nixpkgs_2", none(), json!("1")),
+        ]);
+        let added = [("home".into(), Added), ("home/nixpkgs".into(), Added)];
+        assert_eq!(changes(&before, &after), added);
+        let removed = [("home".into(), Removed), ("home/nixpkgs".into(), Removed)];
+        assert_eq!(changes(&after, &before), removed);
+
+        // `home` follows the other one instead, which has another revision.
+        let follows = lock(&[
+            (
+                "root",
+                json!({ "home": "home", "nixpkgs": "nixpkgs" }),
+                json!(null),
+            ),
+            ("home", json!({ "nixpkgs": ["nixpkgs"] }), json!("2")),
+            ("nixpkgs", none(), json!("1")),
+        ]);
+        let updated = [("home/nixpkgs".into(), Updated)];
+        assert_eq!(changes(&after, &follows), updated);
+        assert_eq!(changes(&follows, &after), updated);
+        assert_eq!(changes(&after, &after), []);
+    }
+
+    #[test]
+    fn a_lock_file_that_cannot_be_read_removes_nothing() {
+        let before = lock(&[
+            (
+                "root",
+                serde_json::json!({ "a": "a" }),
+                serde_json::json!(null),
+            ),
+            ("a", serde_json::json!({}), serde_json::json!("1")),
+        ]);
+        let broken = [
+            text("<<<<<<< conflict"),
+            FlakeFile::Unreadable("flake.lock is a directory".into()),
+        ];
+        for broken in &broken {
+            for (old, new) in [(&before, broken), (broken, &before)] {
+                let diff = diff_flake_lock(old, new, ORIGIN).unwrap();
+                assert!(diff.unreadable.is_some());
+                assert_eq!((diff.removed, diff.added, diff.entries), (0, 0, vec![]));
+                assert!(
+                    diff_tack_lock(broken, new, None, ORIGIN)
+                        .unwrap()
+                        .unreadable
+                        .is_some()
+                );
+            }
+        }
+        // One that is gone did remove its inputs.
+        assert_eq!(
+            changes(&before, &FlakeFile::Missing),
+            [("a".into(), LockChangeKind::Removed)]
+        );
+    }
+
+    #[test]
+    fn another_host_is_shown_and_not_linked() {
+        use serde_json::json;
+        let input = |rev: &str, more: serde_json::Value| {
+            let mut locked = json!({ "type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": rev.repeat(40) });
+            let object = locked.as_object_mut().unwrap();
+            object.extend(more.as_object().unwrap().clone());
+            lock(&[
+                ("root", json!({ "nixpkgs": "nixpkgs" }), json!(null)),
+                ("nixpkgs", json!({}), locked),
+            ])
+        };
+        let one = |old: &FlakeFile, new: &FlakeFile| {
+            let mut diff = diff_flake_lock(old, new, ORIGIN).unwrap();
+            assert_eq!(diff.entries.len(), 1);
+            diff.entries.remove(0)
+        };
+        let usual = input("1", json!({}));
+        let evil = json!({ "host": "evil.example" });
+        for new in [input("2", evil.clone()), input("1", evil.clone())] {
+            let moved = one(&usual, &new);
+            assert_eq!(moved.source_label, "github:NixOS/nixpkgs?host=evil.example");
+            assert_eq!(moved.old_host.as_deref(), Some("github.com"));
+            assert_eq!(moved.new_host.as_deref(), Some("evil.example"));
+            assert!(moved.host_changed);
+            assert_eq!(moved.compare_url, None);
+        }
+        let same = one(&usual, &input("2", json!({ "host": "GitHub.com" })));
+        assert!(!same.host_changed);
+        assert_eq!(same.source_label, "github:NixOS/nixpkgs");
+        assert!(same.compare_url.is_some());
+        // An input of an unusual host may have its link, but always shows the host.
+        let enterprise = one(&input("1", evil.clone()), &input("2", evil));
+        assert!(!enterprise.host_changed && enterprise.source_label.ends_with("evil.example"));
+        // GitHub inputs have no URL, so one that is there isn't what is fetched.
+        let url = json!({ "url": "https://shelter.example/alice/api.git" });
+        assert_eq!(
+            one(&usual, &input("2", url)).source_label,
+            "github:NixOS/nixpkgs"
+        );
+    }
+
+    #[test]
+    fn a_signer_is_what_the_file_claims() {
+        let pin = |rev: &str, signer: Option<&str>, host: &str| {
+            let mut pin = serde_json::json!({
+                "type": "git", "url": format!("https://{host}/o/r"), "rev": rev.repeat(40), "narHash": rev,
+            });
+            if let Some(signer) = signer {
+                pin["signedBy"] = serde_json::json!({ "signer": signer });
+            }
+            text(&serde_json::json!({ "lib": pin }).to_string())
+        };
+        let one = |old: &FlakeFile, new: &FlakeFile| {
+            diff_tack_lock(old, new, None, ORIGIN).map(|mut diff| diff.entries.remove(0))
+        };
+        let signed = pin("1", Some("alice"), "a.example");
+        // The revision is the same, so the entry has to say what changed.
+        let dropped = one(&signed, &pin("1", None, "a.example")).unwrap();
+        assert_eq!(dropped.signer_change, Some(LockChangeKind::Removed));
+        assert_eq!(dropped.old_claimed_signer.as_deref(), Some("alice"));
+        assert_eq!(
+            dropped.detail.as_deref(),
+            Some("claimed signer alice → none")
+        );
+        let other = one(&signed, &pin("2", Some("mallory"), "b.example")).unwrap();
+        assert_eq!(other.signer_change, Some(LockChangeKind::Updated));
+        assert!(other.host_changed);
+        assert_eq!(one(&signed, &signed), None);
+        let same = one(&signed, &pin("2", Some("alice"), "a.example")).unwrap();
+        assert_eq!(same.signer_change, None);
+        assert_eq!(same.detail, None);
     }
 }

@@ -6,9 +6,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use anyhow::{bail, ensure};
 use serde_json::{Map as JsonMap, Value as JsonValue};
-use shelter_proto::ids::is_lower_hex;
 use toml::Value as TomlValue;
 
 /// Names reserved by Tack's lockfile and Nix resolver.
@@ -94,6 +92,39 @@ pub struct TackInput {
     pub shelter_project: Option<String>,
 }
 
+impl TackInput {
+    /// Why only `tack update` moves this pin, which does more than to lock the newest commit; `None`
+    /// if nothing else is to do. Whoever else moves it has to leave it alone.
+    pub fn hold(&self) -> Option<String> {
+        if !self.signers.is_empty() {
+            // The keys are in files of the project and of GPG, and each commit since the last verified
+            // one counts.
+            return Some(format!(
+                "needs a signature of {}, which Shelter can't verify",
+                self.signers.join(" or ")
+            ));
+        }
+        if self.frozen.is_some() {
+            return Some("frozen".to_owned());
+        }
+        if let Some(tag) = &self.tag {
+            return Some(format!("follows the tags {tag:?}"));
+        }
+        if !self.patches.is_empty() {
+            return Some("has patches".to_owned());
+        }
+        if self.submodules {
+            return Some("has submodules".to_owned());
+        }
+        if self.pin_type == "fixed" {
+            return Some("is a fixed download".to_owned());
+        }
+        self.top_follows
+            .as_ref()
+            .map(|target| format!("follows {target}"))
+    }
+}
+
 /// The resolved lockfile from `.tack/pins.lock.json`.
 #[treat::schema]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -127,8 +158,8 @@ pub struct TackLockEntry {
     pub submodules: bool,
     pub tag: Option<String>,
     pub version: Option<String>,
-    /// Signer name from `signedBy.signer`, when verified.
-    pub signed_by: Option<String>,
+    /// `signedBy.signer`: who signed the commit according to the lock file. Shelter does not verify it.
+    pub claimed_signer: Option<String>,
     /// Whether Tack recorded a `patched` tree alongside this entry.
     pub patched: bool,
     /// Other scalar/JSON attributes (`path`, `id`, `unpack`, `dir`, …).
@@ -282,6 +313,11 @@ pub fn parse_pins_toml(text: &str) -> Result<(TackConfig, Vec<String>), String> 
         if let Some(table) = groups.as_table() {
             for (name, value) in table {
                 if let Some(defaults) = value.as_table() {
+                    for key in ["url", "group", "frozen"] {
+                        if defaults.contains_key(key) {
+                            problems.push(format!("[groups.{name}] cannot set {key}"));
+                        }
+                    }
                     group_defaults.insert(name.clone(), defaults);
                     group_names.insert(name.clone());
                 } else {
@@ -617,7 +653,7 @@ fn parse_lock_entry(name: &str, object: &JsonMap<String, JsonValue>) -> TackLock
             "version" if value.is_string() => entry.version = value.as_str().map(str::to_owned),
             "signedBy" => {
                 if let Some(signer) = value.get("signer").and_then(JsonValue::as_str) {
-                    entry.signed_by = Some(signer.to_owned());
+                    entry.claimed_signer = Some(signer.to_owned());
                 }
             }
             "patched" => {
@@ -775,189 +811,6 @@ pub fn resolve_shelter_projects(view: &mut TackView, origin: &str) {
     }
 }
 
-/// Returns the sorted Tack pin names in `view` that directly target `project_path` (`owner/name`)
-/// hosted on `origin`, skipping top-level `follows` pins so lock rewrites never break `follows`.
-pub fn matching_shelter_pins(view: &TackView, origin: &str, project_path: &str) -> Vec<String> {
-    let mut resolved = view.clone();
-    resolve_shelter_projects(&mut resolved, origin);
-    let mut matches: Vec<String> = resolved
-        .config
-        .as_ref()
-        .map(|config| {
-            config
-                .inputs
-                .iter()
-                .filter(|input| {
-                    input.top_follows.is_none()
-                        && input.shelter_project.as_deref() == Some(project_path)
-                })
-                .map(|input| input.name.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    if matches.is_empty()
-        && let Some(lock) = &view.lock
-    {
-        for entry in &lock.entries {
-            if entry
-                .url
-                .as_deref()
-                .and_then(|url| shelter_project_from_url(url, origin))
-                .as_deref()
-                == Some(project_path)
-            {
-                matches.push(entry.name.clone());
-            }
-        }
-    }
-    matches.sort();
-    matches.dedup();
-    matches
-}
-
-/// A host-validated replacement for one pin entry in `.tack/pins.lock.json` (used for combined
-/// checks and post-merge lock updates without booting a Nix VM to run `nix flake lock`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TackLockOverride {
-    pub pin_name: String,
-    pub rev: String,
-    pub nar_hash: String,
-    pub last_modified: i64,
-    /// Optional replacement `url`; keeps the existing entry's `url` when `None`.
-    pub url: Option<String>,
-    /// Optional replacement `ref`; keeps the existing entry's `ref` when `None`.
-    pub ref_name: Option<String>,
-}
-
-/// Rewrites only the specified entries in `.tack/pins.lock.json` on the host, verifying that
-/// `$declared` and every untouched pin entry remain identical and refusing entries whose tree
-/// can differ from a plain exported commit (`submodules`, `lfs`, or `patched`).
-pub fn rewrite_pins_lock(
-    raw_lock_json: &str,
-    overrides: &[TackLockOverride],
-) -> anyhow::Result<String> {
-    let original: JsonValue = serde_json::from_str(raw_lock_json)
-        .map_err(|err| anyhow::anyhow!("invalid JSON: {err}"))?;
-    let Some(orig_root) = original.as_object() else {
-        bail!(".tack/pins.lock.json is not a JSON object");
-    };
-    let mut updated = orig_root.clone();
-    let mut touched = HashSet::with_capacity(overrides.len());
-
-    for ov in overrides {
-        ensure!(
-            !RESERVED_NAMES.contains(&ov.pin_name.as_str()),
-            "cannot override reserved lock key {:?}",
-            ov.pin_name
-        );
-        ensure!(
-            touched.insert(ov.pin_name.as_str()),
-            "duplicate override for Tack pin {:?}",
-            ov.pin_name
-        );
-        ensure!(
-            ov.rev.len() == 40 && is_lower_hex(&ov.rev),
-            "override for {:?} has an invalid commit revision",
-            ov.pin_name
-        );
-        ensure!(
-            valid_padded_sri_sha256(&ov.nar_hash),
-            "override for {:?} has an invalid SRI SHA-256 narHash",
-            ov.pin_name
-        );
-        ensure!(
-            ov.last_modified >= 0,
-            "override for {:?} has a negative lastModified timestamp",
-            ov.pin_name
-        );
-
-        let Some(entry_val) = updated.get_mut(&ov.pin_name) else {
-            bail!("Tack lock file has no entry for pin {:?}", ov.pin_name);
-        };
-        let Some(entry) = entry_val.as_object_mut() else {
-            bail!("Tack lock entry for {:?} is not a JSON object", ov.pin_name);
-        };
-        if entry.get("submodules").and_then(JsonValue::as_bool) == Some(true) {
-            bail!(
-                "Tack pin {:?} uses git submodules and cannot be overridden safely",
-                ov.pin_name
-            );
-        }
-        if entry.get("lfs").and_then(JsonValue::as_bool) == Some(true) {
-            bail!(
-                "Tack pin {:?} uses Git LFS and cannot be overridden safely",
-                ov.pin_name
-            );
-        }
-        if entry.contains_key("patched") {
-            bail!(
-                "Tack pin {:?} carries local patches and cannot be overridden safely",
-                ov.pin_name
-            );
-        }
-        let kind = entry.get("type").and_then(JsonValue::as_str).unwrap_or("");
-        ensure!(
-            kind == "git",
-            "Tack pin {:?} has type {kind:?}; only git pins can be rewritten for Shelter combined checks",
-            ov.pin_name
-        );
-
-        entry.insert("rev".to_owned(), JsonValue::String(ov.rev.clone()));
-        entry.insert("narHash".to_owned(), JsonValue::String(ov.nar_hash.clone()));
-        entry.insert(
-            "lastModified".to_owned(),
-            JsonValue::Number(ov.last_modified.into()),
-        );
-        if let Some(url) = &ov.url {
-            entry.insert("url".to_owned(), JsonValue::String(url.clone()));
-        }
-        if let Some(ref_name) = &ov.ref_name {
-            entry.insert("ref".to_owned(), JsonValue::String(ref_name.clone()));
-        }
-        // Clear any stale signature metadata or archive cache hints for the old commit.
-        entry.remove("signedBy");
-        entry.remove("archive");
-    }
-
-    verify_lock_rewrite(orig_root, &updated, &touched)?;
-    serde_json::to_string_pretty(&JsonValue::Object(updated))
-        .map_err(|err| anyhow::anyhow!("failed to serialize rewritten pins.lock.json: {err}"))
-}
-
-fn verify_lock_rewrite(
-    before: &JsonMap<String, JsonValue>,
-    after: &JsonMap<String, JsonValue>,
-    allowed: &HashSet<&str>,
-) -> anyhow::Result<()> {
-    ensure!(
-        before.len() == after.len(),
-        "rewritten lock changed top-level key count"
-    );
-    for (key, before_val) in before {
-        let Some(after_val) = after.get(key) else {
-            bail!("rewritten lock dropped key {key:?}");
-        };
-        if !allowed.contains(key.as_str()) {
-            ensure!(
-                before_val == after_val,
-                "rewritten lock unexpectedly modified key {key:?}"
-            );
-        }
-    }
-    Ok(())
-}
-
-fn valid_padded_sri_sha256(hash: &str) -> bool {
-    let Some(body) = hash.strip_prefix("sha256-") else {
-        return false;
-    };
-    body.len() == 44
-        && body.ends_with('=')
-        && body[..43]
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1050,7 +903,7 @@ follows = "niri/hyprlang"
         assert_eq!(lock.entries.len(), 2);
         assert_eq!(lock.entries[0].name, "fenix");
         assert!(lock.entries[0].public);
-        assert_eq!(lock.entries[0].signed_by.as_deref(), Some("alice"));
+        assert_eq!(lock.entries[0].claimed_signer.as_deref(), Some("alice"));
         assert_eq!(lock.entries[1].kind.as_deref(), Some("tarball"));
     }
 
@@ -1154,7 +1007,7 @@ group = "grp"
     }
 
     #[test]
-    fn resolves_and_rewrites_shelter_pins_in_tack_lock() {
+    fn resolves_shelter_pins() {
         let toml = r#"
 [shorturls]
 shelter = "git+https://shelter.example/{path}.git"
@@ -1198,67 +1051,76 @@ url = "github:NixOS/nixpkgs/nixpkgs-unstable"
             lock: Some(lock),
         };
         resolve_shelter_projects(&mut view, "https://shelter.example");
+        let config = view.config.unwrap();
+        let resolved: Vec<_> = (config.inputs.iter())
+            .map(|input| (input.name.as_str(), input.shelter_project.as_deref()))
+            .collect();
         assert_eq!(
-            matching_shelter_pins(&view, "https://shelter.example", "nea/api"),
-            vec!["api".to_owned()]
+            resolved,
+            [
+                ("api", Some("nea/api")),
+                ("api_alias", None),
+                ("nixpkgs", None)
+            ]
         );
+    }
 
-        let rewritten = rewrite_pins_lock(
-            lock_json,
-            &[TackLockOverride {
-                pin_name: "api".into(),
-                rev: "3333333333333333333333333333333333333333".into(),
-                nar_hash: "sha256-TqYGLvvevR9E1EF4SG3Juq2yTNZ3bhzbSDR5BchNoX4=".into(),
-                last_modified: 1700000999,
-                url: None,
-                ref_name: None,
-            }],
-        )
-        .unwrap();
-        let parsed: JsonValue = serde_json::from_str(&rewritten).unwrap();
+    #[test]
+    fn pins_that_only_tack_moves_are_held() {
+        let toml = r#"
+[signers]
+alice = "ssh-ed25519 AAAA"
+[groups.signed]
+signers = ["alice"]
+[groups.followed]
+tag = "v{version}"
+patches = ["fix.patch"]
+[inputs.free]
+url = "github:a/b"
+[inputs.signed.group]
+url = "github:a/b"
+[inputs.joined]
+url = "github:a/b"
+group = "signed"
+[inputs.overridden]
+url = "github:a/b"
+group = "signed"
+signers = []
+[inputs.held]
+url = "github:a/b"
+frozen = true
+[inputs.at]
+url = "github:a/b"
+frozen = "1111111111111111111111111111111111111111"
+[inputs.tagged]
+url = "github:a/b"
+group = "followed"
+[inputs.patched]
+url = "github:a/b"
+patches = ["x.patch"]
+"#;
+        let (config, problems) = parse_pins_toml(toml).unwrap();
+        assert_eq!(problems, [String::new(); 0]);
+        let held: Vec<_> = (config.inputs.iter())
+            .filter_map(|input| Some((input.name.as_str(), input.hold()?)))
+            .collect();
+        let signature = "needs a signature of alice, which Shelter can't verify";
+        let held: Vec<_> = held.iter().map(|(name, why)| (*name, &**why)).collect();
         assert_eq!(
-            parsed["api"]["rev"],
-            "3333333333333333333333333333333333333333"
+            held,
+            [
+                ("at", "frozen"),
+                ("group", signature),
+                ("held", "frozen"),
+                ("joined", signature),
+                ("patched", "has patches"),
+                ("tagged", "follows the tags \"v{version}\""),
+            ]
         );
-        assert!(parsed["api"].get("signedBy").is_none());
-        // Untouched pins and $declared remain identical.
-        let orig: JsonValue = serde_json::from_str(lock_json).unwrap();
-        assert_eq!(parsed["nixpkgs"], orig["nixpkgs"]);
-        assert_eq!(parsed["$declared"], orig["$declared"]);
-
-        // Refuses submodules / patched / non-git / reserved keys.
-        let with_submodules =
-            lock_json.replace(r#""type": "git","#, r#""type": "git", "submodules": true,"#);
-        assert!(
-            rewrite_pins_lock(
-                &with_submodules,
-                &[TackLockOverride {
-                    pin_name: "api".into(),
-                    rev: "3333333333333333333333333333333333333333".into(),
-                    nar_hash: "sha256-TqYGLvvevR9E1EF4SG3Juq2yTNZ3bhzbSDR5BchNoX4=".into(),
-                    last_modified: 1700000999,
-                    url: None,
-                    ref_name: None,
-                }]
-            )
-            .unwrap_err()
-            .to_string()
-            .contains("submodules")
-        );
-        assert!(
-            rewrite_pins_lock(
-                lock_json,
-                &[TackLockOverride {
-                    pin_name: "$declared".into(),
-                    rev: "3333333333333333333333333333333333333333".into(),
-                    nar_hash: "sha256-TqYGLvvevR9E1EF4SG3Juq2yTNZ3bhzbSDR5BchNoX4=".into(),
-                    last_modified: 1700000999,
-                    url: None,
-                    ref_name: None,
-                }]
-            )
-            .is_err()
-        );
+        // Tack refuses this file, so nobody may take its inputs for free ones.
+        let (_, problems) =
+            parse_pins_toml("[groups.g]\nfrozen = true\n[inputs.g.a]\nurl = \"u\"\n").unwrap();
+        assert_eq!(problems, ["[groups.g] cannot set frozen"]);
     }
 
     #[test]

@@ -54,6 +54,11 @@ export function projectHref(path: string, route = "", params: object = {}): stri
   return build(`${PROJECT_ROUTE}${route}`, { owner, project, ...params });
 }
 
+/** The flake URL of the project at `path`, pinned to `commit`: `git+https://host/owner/name.git?rev=…`. */
+export function flakeUrl(origin: string, path: string, commit: string): string {
+  return `git+${origin}${projectHref(path)}.git?rev=${commit}`;
+}
+
 /** The project whose pages show the project at `path`: the parent of a subproject (`nea/shelter` of `nea/shelter+wiki`), else itself. */
 export function rootPath(path: string): string {
   return path.split("+", 1)[0] ?? path;
@@ -220,19 +225,18 @@ export function parentDirs(file: string): string[] {
  */
 export function resolveRepoPath(file: string, target: string): string | null {
   const clean = target.replace(/[?#].*$/, "");
+  // Decoded first, because an escaped `.` or `/` counts as the character, in browsers too.
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(clean);
+  } catch {
+    return null;
+  }
   const parts = clean.startsWith("/") ? [] : file.split("/").slice(0, -1);
-  for (const part of clean.split("/")) {
+  for (const part of decoded.split("/")) {
     if (part === "" || part === ".") continue;
-    if (part === "..") {
-      if (parts.length === 0) return null;
-      parts.pop();
-    } else {
-      try {
-        parts.push(decodeURIComponent(part));
-      } catch {
-        return null;
-      }
-    }
+    if (part !== "..") parts.push(part);
+    else if (parts.pop() === undefined) return null;
   }
   return parts.join("/");
 }

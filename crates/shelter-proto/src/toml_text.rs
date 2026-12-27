@@ -109,19 +109,37 @@ mod tests {
     fn deep_values_are_refused_without_recursion() {
         let key = vec!["a"; 80].join(".");
         // 6,400 levels in 13 kB.
-        refused(format!("{}a=1{}", format!("{key}={{").repeat(80), "}".repeat(80)), "names");
+        refused(
+            format!("{}a=1{}", format!("{key}={{").repeat(80), "}".repeat(80)),
+            "names",
+        );
         for (open, close) in [("a={", "}"), ("a=[{", "}]")] {
             let depth = 100_000;
-            refused(format!("{}a=1{}", open.repeat(depth), close.repeat(depth)), "brackets");
+            refused(
+                format!("{}a=1{}", open.repeat(depth), close.repeat(depth)),
+                "brackets",
+            );
         }
-        refused(format!("a = {}{}", "[".repeat(900_000), "]".repeat(900_000)), "brackets");
+        refused(
+            format!("a = {}{}", "[".repeat(900_000), "]".repeat(900_000)),
+            "brackets",
+        );
         refused(format!("[{}]", vec!["a"; 900_000].join(".")), "names");
         refused(format!("{} = 1", vec!["'a'"; 300_000].join(" . ")), "names");
         // Closing what isn't open doesn't hide what is.
-        refused("a = [ } [ } [ } [ } [ } [ } [ } [ } [ } [ } [".to_owned(), "closes nothing");
+        refused(
+            "a = [ } [ } [ } [ } [ } [ } [ } [ } [ } [ } [".to_owned(),
+            "closes nothing",
+        );
         refused(format!("{}\n", "x".repeat(3 << 20)), "larger than");
-        refused(format!("{} = 1", "x".repeat(1_000_000)), "name of more than");
-        refused(format!("a = [{{ {} = 1 }}]", "x".repeat(300)), "name of more than");
+        refused(
+            format!("{} = 1", "x".repeat(1_000_000)),
+            "name of more than",
+        );
+        refused(
+            format!("a = [{{ {} = 1 }}]", "x".repeat(300)),
+            "name of more than",
+        );
     }
 
     #[test]

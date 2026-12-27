@@ -37,6 +37,8 @@ pub struct Model {
     pub merged_by: BelongsTo<Option<super::user::Entity>>,
     #[sea_orm(has_many)]
     pub reviews: HasMany<super::proposal_review::Entity>,
+    #[sea_orm(has_many)]
+    pub landed_commits: HasMany<super::proposal_landed_commit::Entity>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

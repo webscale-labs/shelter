@@ -6,8 +6,9 @@
 //! pages that [`repo::pages`](crate::server::repo::pages) lists there: their title, their address,
 //! their headings, and their text ([`repo::page_text`](crate::server::repo::page_text)). A title is
 //! what the page shows as one: its first heading, or the last part of its address. A page that has a
-//! conflict, isn't text, or is over [`Limits::max_file_text`] is found by its name only, which is
-//! the title made of its address and the address itself.
+//! conflict, isn't text, is over [`Limits::max_file_text`], or takes its parser too long
+//! ([`parse_worker`](crate::server::parse_worker)) is found by its name only, which is the title made
+//! of its address and the address itself.
 //!
 //! # Matching
 //!
@@ -65,6 +66,7 @@ use crate::server::repo::page_text::{
 };
 use crate::server::repo::pages::{Page, Pages};
 use crate::server::storage::ProjectId;
+use crate::server::typeid::UserId;
 use crate::server::wiki::{ShownVersion, Wiki, project_of};
 
 /// Longest query, in characters. The fields of the web client take no more.
@@ -308,7 +310,12 @@ impl WikiTexts {
 }
 
 /// The texts of `commit`, read once for all who ask for them at the same time.
-pub async fn corpus(state: &AppState, wiki: &Wiki, commit: &CommitId) -> ApiResult<Arc<Corpus>> {
+pub async fn corpus(
+    state: &AppState,
+    wiki: &Wiki,
+    commit: &CommitId,
+    caller: Option<&UserId>,
+) -> ApiResult<Arc<Corpus>> {
     let project = wiki.snapshot.project();
     let texts = &project.caches().wiki_texts;
     let key = (project.id, commit.clone());
@@ -326,7 +333,7 @@ pub async fn corpus(state: &AppState, wiki: &Wiki, commit: &CommitId) -> ApiResu
         };
         let (read, limit) = wiki
             .snapshot
-            .page_texts(commit, &pages.pages, known, limits)
+            .page_texts(commit, &pages.pages, known, limits, caller)
             .await?;
         let corpus = Arc::new(Corpus::new(pages, read, limit));
         texts.count(&key, &cell, &corpus);
@@ -758,8 +765,8 @@ pub struct WikiMatchHeading {
 pub struct WikiSearchCoverage {
     /// Pages whose text was searched.
     pub pages: i32,
-    /// Pages that were searched by name only, because they have a conflict, aren't text, or are too
-    /// large.
+    /// Pages that were searched by name only, because they have a conflict, aren't text, are too
+    /// large, or take too long to parse.
     pub unreadable: i32,
     /// Pages that were searched by name only, because `limit` came before them.
     pub unread: i32,
@@ -809,7 +816,7 @@ pub async fn search(
     let Some(commit) = commit else {
         return Ok(answer);
     };
-    let corpus = corpus(state, &wiki, &commit).await?;
+    let corpus = corpus(state, &wiki, &commit, Some(&viewer.id)).await?;
     answer.coverage = corpus.coverage();
     if let Some(query) = query {
         let project = wiki.snapshot.project();

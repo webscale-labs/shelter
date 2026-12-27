@@ -416,20 +416,20 @@ function image(node: SyntaxNode, context: Context, key: number): React.ReactNode
   return <img key={key} src={src} alt={alt} loading="lazy" className="inline max-w-full" />;
 }
 
-const NAMED_ENTITIES: Record<string, string> = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: '"',
-  apos: "'",
-  nbsp: "\u00a0",
-  copy: "©",
-  reg: "®",
-  trade: "™",
-  hellip: "…",
-  mdash: "—",
-  ndash: "–",
-};
+const NAMED_ENTITIES = new Map([
+  ["amp", "&"],
+  ["lt", "<"],
+  ["gt", ">"],
+  ["quot", '"'],
+  ["apos", "'"],
+  ["nbsp", "\u00a0"],
+  ["copy", "©"],
+  ["reg", "®"],
+  ["trade", "™"],
+  ["hellip", "…"],
+  ["mdash", "—"],
+  ["ndash", "–"],
+]);
 
 function decodeEntity(entity: string): string {
   const body = entity.slice(1, -1);
@@ -438,5 +438,5 @@ function decodeEntity(entity: string): string {
     const code = Number.parseInt(body.slice(hex ? 2 : 1), hex ? 16 : 10);
     return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : entity;
   }
-  return NAMED_ENTITIES[body] ?? entity;
+  return NAMED_ENTITIES.get(body) ?? entity;
 }

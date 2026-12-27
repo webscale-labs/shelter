@@ -55,6 +55,7 @@ use treat::extract::FromTreatRequest as _;
 
 use crate::AppState;
 use crate::server::access;
+use crate::server::api::{self, MAX_QUERY_BODY, MAX_QUERY_ITEMS};
 use crate::server::auth::ProtocolReader;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
@@ -67,7 +68,7 @@ use crate::server::git_pack::PackChunk;
 use crate::server::git_pack::PackOptions;
 use crate::server::git_pack::git_type;
 use crate::server::pkt_line;
-use crate::server::pkt_line::Pkt;
+use crate::server::pkt_line::{Pkt, PktError};
 use crate::server::project::Project;
 use crate::server::project::ProjectSource;
 use crate::server::storage::CloneKind;
@@ -84,9 +85,6 @@ const CONTENT_TYPE_UPLOAD_PACK_RESULT: &str = "application/x-git-upload-pack-res
 const CONTENT_TYPE_RECEIVE_PACK_REQUEST: &str = "application/x-git-receive-pack-request";
 
 const AGENT: &str = concat!("shelter-server/", env!("CARGO_PKG_VERSION"));
-
-/// Largest `git-upload-pack` request body accepted (raw or after gzip decompression).
-const MAX_REQUEST_BYTES: usize = 64 << 20;
 
 /// Maximum payload bytes in a `side-band-64k` packet (65520 - 4 len - 1 band byte).
 const SIDEBAND_64K_MAX: usize = 65515;
@@ -114,6 +112,10 @@ enum GitRoute {
 /// user name is ignored) or as `Authorization: Bearer`, which takes `treat-auth`'s sign-in
 /// throttle. A refused request gets the status of the refusal; a `401` also gets
 /// `WWW-Authenticate: Basic realm="Shelter"`, so `git` asks its credential helper.
+///
+/// `git` sends its first request without credentials also when it has some. So a visitor gets the
+/// `401` of a project that isn't public before any limit applies, and a `401` instead of a `503`
+/// when the limit of the visitors is reached: `git` then comes back as a user, who has none.
 pub async fn serve(
     state: &AppState,
     context: &RequestContext,
@@ -132,24 +134,52 @@ pub async fn serve(
         Ok(reader) => reader.0.map(|user| user.id),
         Err(err) => return challenge(err.into_response()),
     };
-    let caller = caller.as_ref();
-    let limit = &state.registry.caches().visitor_transfers;
-    let permit = match visitors::admit(limit, caller).await {
-        Ok(permit) => permit,
-        Err(err) => return map_api_error(err),
-    };
+    let answer = answer(state, caller.as_ref(), route, request).await;
+    let mut response = challenge(answer.unwrap_or_else(|refusal| refusal));
+    api::keep_private(response.headers_mut());
+    response
+}
 
-    let response = match route {
-        GitRoute::ReceivePack => receive_pack_forbidden(),
+/// The answer to `request`, which matched `route`, or its refusal.
+async fn answer(
+    state: &AppState,
+    caller: Option<&UserId>,
+    route: GitRoute,
+    request: Request,
+) -> Result<Response, Response> {
+    let key = match &route {
+        GitRoute::ReceivePack => return Err(receive_pack_forbidden()),
         GitRoute::InfoRefs { key, service } => {
-            handle_info_refs(state, caller, &key, service.as_deref(), request.headers()).await
+            check_service(service.as_deref())?;
+            key
         }
-        GitRoute::UploadPack { key } => {
-            let (parts, body) = request.into_parts();
-            handle_upload_pack(state, caller, &key, &parts.headers, body).await
-        }
+        GitRoute::UploadPack { key } => key,
     };
-    visitors::hold(challenge(response), permit)
+    // Before the body, which a caller without access needn't send, and again after it, which may
+    // take long.
+    access::check(state, caller, key)
+        .await
+        .map_err(unreadable)?;
+    let (parts, body) = request.into_parts();
+    let query = match route {
+        GitRoute::UploadPack { .. } => {
+            let query = visitors::read_query(state, caller, body).await;
+            Some(query.map_err(map_api_error)?)
+        }
+        _ => None,
+    };
+    let limit = &state.registry.caches().visitor_transfers;
+    let permit = visitors::admit(limit, caller)
+        .await
+        .map_err(map_api_error)?;
+    let project = load_git_project(state, caller, key).await?;
+    let response = match &query {
+        Some(query) => {
+            handle_upload_pack(state, caller, project, &parts.headers, &query.bytes).await?
+        }
+        None => handle_info_refs(&project, &parts.headers),
+    };
+    Ok(visitors::hold(state, response, permit))
 }
 
 /// `response`, which asks `git` for credentials if it is a `401`.
@@ -163,8 +193,14 @@ fn challenge(mut response: Response) -> Response {
     response
 }
 
+/// Whether [`serve`] answers `request`.
+pub fn is_git(request: &Request) -> bool {
+    let uri = request.uri();
+    parse_route(request.method(), uri.path(), uri.query(), request.headers()).is_some()
+}
+
 /// Treat's own prefixes, which are never project paths.
-fn is_reserved_prefix(path: &str) -> bool {
+pub fn is_reserved_prefix(path: &str) -> bool {
     matches!(path, "/api" | "/_treat" | "/assets")
         || path.starts_with("/api/")
         || path.starts_with("/_treat/")
@@ -275,11 +311,15 @@ fn receive_pack_forbidden() -> Response {
     )
 }
 
-fn map_api_error(err: ApiError) -> Response {
+fn map_api_error(mut err: ApiError) -> Response {
+    let busy = err.code == visitors::BUSY;
+    if busy {
+        // For the credentials that `git` keeps back ([`serve`]).
+        err.status = StatusCode::UNAUTHORIZED;
+    }
     if err.status.is_server_error() {
         tracing::error!(code = err.code, "git-http error: {}", err.message);
     }
-    let busy = err.code == visitors::BUSY;
     let mut response = plain_error(err.status, err.message);
     if busy {
         let headers = response.headers_mut();
@@ -288,18 +328,23 @@ fn map_api_error(err: ApiError) -> Response {
     response
 }
 
+/// The answer to a request for a project that the caller can't read.
+fn unreadable(err: ApiError) -> Response {
+    if err.status == StatusCode::NOT_FOUND {
+        plain_error(StatusCode::NOT_FOUND, "repository not found")
+    } else {
+        map_api_error(err)
+    }
+}
+
 async fn load_git_project(
     state: &AppState,
     caller: Option<&UserId>,
     key: &ProjectPath,
 ) -> Result<Arc<Project>, Response> {
-    let project = access::project(state, caller, key).await.map_err(|err| {
-        if err.status == StatusCode::NOT_FOUND {
-            plain_error(StatusCode::NOT_FOUND, "repository not found")
-        } else {
-            map_api_error(err)
-        }
-    })?;
+    let project = access::project(state, caller, key)
+        .await
+        .map_err(unreadable)?;
     project.refresh().await.map_err(map_api_error)?;
     let format = project.format();
     if format.name != shelter_proto::git::FORMAT_NAME || format.object_id_length != 20 {
@@ -344,36 +389,24 @@ fn collect_refs(project: &Project, view: &pb::View) -> ProjectRefs {
     }
 }
 
-/// `GET /{path}[.git]/info/refs?service=git-upload-pack`.
-async fn handle_info_refs(
-    state: &AppState,
-    caller: Option<&UserId>,
-    key: &ProjectPath,
-    service: Option<&str>,
-    headers: &HeaderMap,
-) -> Response {
+/// Refuses `info/refs` for every service but the read-only one.
+fn check_service(service: Option<&str>) -> Result<(), Response> {
     match service {
-        Some(SERVICE_UPLOAD_PACK) => {}
-        Some(SERVICE_RECEIVE_PACK) => return receive_pack_forbidden(),
-        Some(other) => {
-            return plain_error(
-                StatusCode::FORBIDDEN,
-                format!("unsupported git service {other:?}"),
-            );
-        }
-        None => {
-            return plain_error(
-                StatusCode::FORBIDDEN,
-                "dumb HTTP protocol is not supported; use Smart HTTP (?service=git-upload-pack)",
-            );
-        }
+        Some(SERVICE_UPLOAD_PACK) => Ok(()),
+        Some(SERVICE_RECEIVE_PACK) => Err(receive_pack_forbidden()),
+        Some(other) => Err(plain_error(
+            StatusCode::FORBIDDEN,
+            format!("unsupported git service {other:?}"),
+        )),
+        None => Err(plain_error(
+            StatusCode::FORBIDDEN,
+            "dumb HTTP protocol is not supported; use Smart HTTP (?service=git-upload-pack)",
+        )),
     }
+}
 
-    let project = match load_git_project(state, caller, key).await {
-        Ok(project) => project,
-        Err(resp) => return resp,
-    };
-
+/// `GET /{path}[.git]/info/refs?service=git-upload-pack`.
+fn handle_info_refs(project: &Project, headers: &HeaderMap) -> Response {
     let mut out = Vec::new();
     pkt_line::push_line(&mut out, b"# service=git-upload-pack\n");
     pkt_line::push_flush(&mut out);
@@ -386,7 +419,7 @@ async fn handle_info_refs(
         pkt_line::push_line(&mut out, b"object-format=sha1\n");
         pkt_line::push_flush(&mut out);
     } else {
-        let project_refs = collect_refs(&project, &project.current_view());
+        let project_refs = collect_refs(project, &project.current_view());
         let mut caps = String::from(
             "multi_ack multi_ack_detailed thin-pack side-band side-band-64k ofs-delta shallow \
              no-progress include-tag",
@@ -427,7 +460,10 @@ async fn handle_info_refs(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static(CONTENT_TYPE_UPLOAD_PACK_ADVERTISEMENT),
             ),
-            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-cache"),
+            ),
         ],
         out,
     )
@@ -438,49 +474,34 @@ async fn handle_info_refs(
 async fn handle_upload_pack(
     state: &AppState,
     caller: Option<&UserId>,
-    key: &ProjectPath,
+    project: Arc<Project>,
     headers: &HeaderMap,
-    body: Body,
-) -> Response {
-    let project = match load_git_project(state, caller, key).await {
-        Ok(project) => project,
-        Err(resp) => return resp,
-    };
-
-    let raw_body = match read_upload_pack_body(headers, body).await {
-        Ok(bytes) => bytes,
-        Err(resp) => return resp,
-    };
-
-    let packets = match pkt_line::parse(&raw_body) {
-        Ok(packets) => packets,
-        Err(err) => return bad_request(err),
-    };
-
-    if wants_protocol_v2(headers) {
-        handle_v2_command(project, &packets).await
+    body: &Bytes,
+) -> Result<Response, Response> {
+    let body = unpack(headers, body)?;
+    let packets = pkt_line::parse(&body, MAX_QUERY_ITEMS).map_err(|err| match err {
+        PktError::TooMany(_) => plain_error(StatusCode::PAYLOAD_TOO_LARGE, err),
+        err => bad_request(err),
+    })?;
+    Ok(if wants_protocol_v2(headers) {
+        handle_v2_command(state, caller, project, &packets).await
     } else {
-        handle_v1_upload_pack(project, &packets).await
-    }
+        handle_v1_upload_pack(state, caller, project, &packets).await
+    })
 }
 
-async fn read_upload_pack_body(headers: &HeaderMap, body: Body) -> Result<Bytes, Response> {
-    let bytes = treat::axum::body::to_bytes(body, MAX_REQUEST_BYTES)
-        .await
-        .map_err(|err| {
-            let inner = err.into_inner();
-            if inner.is::<http_body_util::LengthLimitError>() {
-                plain_error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "git-upload-pack request body is too large",
-                )
-            } else {
-                bad_request(format!(
-                    "failed to read git-upload-pack request body: {inner}"
-                ))
-            }
-        })?;
+/// The refusal of a wanted commit that the project doesn't have, or that the caller may not have.
+fn unknown_want(id: &[u8]) -> Response {
+    err_response(format!(
+        "upload-pack: not our ref {}; the project changed since its refs were listed, run the \
+         command again",
+        hex::encode(id)
+    ))
+}
 
+/// The body of a `git-upload-pack` request, decompressed if it has to be, up to
+/// [`MAX_QUERY_BODY`] bytes.
+fn unpack(headers: &HeaderMap, body: &Bytes) -> Result<Bytes, Response> {
     let is_gzip = headers
         .get(header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
@@ -489,14 +510,17 @@ async fn read_upload_pack_body(headers: &HeaderMap, body: Body) -> Result<Bytes,
             v.eq_ignore_ascii_case("gzip") || v.eq_ignore_ascii_case("x-gzip")
         });
     if !is_gzip {
-        return Ok(bytes);
+        return Ok(body.clone());
     }
-    gunzip(&bytes, MAX_REQUEST_BYTES)
-        .map(Bytes::from)
-        .map_err(|err| bad_request(format!("invalid gzip body: {err}")))
+    match gunzip(body, MAX_QUERY_BODY as usize) {
+        Ok(Some(unpacked)) => Ok(unpacked.into()),
+        Ok(None) => Err(map_api_error(api::body_too_large(MAX_QUERY_BODY))),
+        Err(err) => Err(bad_request(format!("invalid gzip body: {err}"))),
+    }
 }
 
-fn gunzip(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, &'static str> {
+/// Decompresses `input`; `None` once that takes more than `max_bytes`.
+fn gunzip(input: &[u8], max_bytes: usize) -> Result<Option<Vec<u8>>, &'static str> {
     let mut inflate = zlib_rs::Inflate::new(true, 16 + 15);
     let mut out = Vec::new();
     let mut chunk = vec![0u8; 16 * 1024];
@@ -511,11 +535,11 @@ fn gunzip(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, &'static str> {
         let produced = (inflate.total_out() - before_out) as usize;
         in_pos += consumed;
         if out.len().saturating_add(produced) > max_bytes {
-            return Err("decompressed request body exceeds size limit");
+            return Ok(None);
         }
         out.extend_from_slice(&chunk[..produced]);
         match status {
-            zlib_rs::Status::StreamEnd => return Ok(out),
+            zlib_rs::Status::StreamEnd => return Ok(Some(out)),
             zlib_rs::Status::Ok | zlib_rs::Status::BufError => {
                 if consumed == 0 && produced == 0 {
                     return Err("truncated gzip stream");
@@ -533,7 +557,10 @@ fn upload_pack_response(body: Body) -> Response {
                 header::CONTENT_TYPE,
                 HeaderValue::from_static(CONTENT_TYPE_UPLOAD_PACK_RESULT),
             ),
-            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-cache"),
+            ),
         ],
         body,
     )
@@ -607,7 +634,12 @@ impl FetchArgs {
 }
 
 /// Handles a Protocol v2 `POST .../git-upload-pack` request (`ls-refs` or `fetch`).
-async fn handle_v2_command(project: Arc<Project>, packets: &[Pkt<'_>]) -> Response {
+async fn handle_v2_command(
+    state: &AppState,
+    caller: Option<&UserId>,
+    project: Arc<Project>,
+    packets: &[Pkt<'_>],
+) -> Response {
     let mut command: Option<&str> = None;
     let mut packets = packets.iter();
     for pkt in packets.by_ref() {
@@ -642,7 +674,7 @@ async fn handle_v2_command(project: Arc<Project>, packets: &[Pkt<'_>]) -> Respon
 
     match command {
         Some("ls-refs") => handle_v2_ls_refs(&project, &args),
-        Some("fetch") => handle_v2_fetch(project, &args).await,
+        Some("fetch") => handle_v2_fetch(state, caller, project, &args).await,
         Some(other) => bad_request(format!("unsupported protocol v2 command {other:?}")),
         None => bad_request("missing protocol v2 command"),
     }
@@ -698,7 +730,12 @@ fn handle_v2_ls_refs(project: &Project, args: &[&str]) -> Response {
     upload_pack_response(Body::from(out))
 }
 
-async fn handle_v2_fetch(project: Arc<Project>, lines: &[&str]) -> Response {
+async fn handle_v2_fetch(
+    state: &AppState,
+    caller: Option<&UserId>,
+    project: Arc<Project>,
+    lines: &[&str],
+) -> Response {
     let mut args = FetchArgs::default();
     let mut wait_for_done = false;
     for &line in lines {
@@ -723,7 +760,7 @@ async fn handle_v2_fetch(project: Arc<Project>, lines: &[&str]) -> Response {
         }
     }
 
-    let negotiation = match negotiate(&project, &args) {
+    let negotiation = match negotiate_for(state, caller, &project, &args).await {
         Ok(n) => n,
         Err(resp) => return resp,
     };
@@ -756,7 +793,12 @@ async fn handle_v2_fetch(project: Arc<Project>, lines: &[&str]) -> Response {
 }
 
 /// Handles a Protocol v1 `POST .../git-upload-pack` request.
-async fn handle_v1_upload_pack(project: Arc<Project>, packets: &[Pkt<'_>]) -> Response {
+async fn handle_v1_upload_pack(
+    state: &AppState,
+    caller: Option<&UserId>,
+    project: Arc<Project>,
+    packets: &[Pkt<'_>],
+) -> Response {
     let mut args = FetchArgs::default();
     let mut side_band_64k = false;
     let mut side_band = false;
@@ -834,7 +876,7 @@ async fn handle_v1_upload_pack(project: Arc<Project>, packets: &[Pkt<'_>]) -> Re
         }
     }
 
-    let negotiation = match negotiate(&project, &args) {
+    let negotiation = match negotiate_for(state, caller, &project, &args).await {
         Ok(n) => n,
         Err(resp) => return resp,
     };
@@ -935,6 +977,24 @@ impl Negotiation {
     }
 }
 
+/// [`negotiate`] for `caller`. A visitor who wants a commit that isn't public gets the refusal of
+/// one that doesn't exist. What they claim to have is no secret to them.
+async fn negotiate_for(
+    state: &AppState,
+    caller: Option<&UserId>,
+    project: &Project,
+    args: &FetchArgs,
+) -> Result<Negotiation, Response> {
+    if caller.is_none() {
+        let wants = args.wants.iter().map(|id| &id[..]);
+        let hidden = visitors::first_hidden(state, project, wants).await;
+        if let Some(id) = hidden.map_err(map_api_error)? {
+            return Err(unknown_want(id));
+        }
+    }
+    negotiate(project, args)
+}
+
 /// Resolves a fetch against the project's in-memory `CommitGraph`, with
 /// Git's shallow semantics: the client's shallow commits and the boundary of
 /// `deepen` count as having no parents, and a client shallow commit that the
@@ -944,11 +1004,7 @@ fn negotiate(project: &Project, args: &FetchArgs) -> Result<Negotiation, Respons
         let mut want_nodes = Vec::with_capacity(args.wants.len());
         for id in &args.wants {
             let Some(node) = graph.lookup(id) else {
-                return Err(err_response(format!(
-                    "upload-pack: not our ref {}; the project changed since its refs were \
-                     listed, run the command again",
-                    hex::encode(id)
-                )));
+                return Err(unknown_want(id));
             };
             want_nodes.push(node);
         }

@@ -5,12 +5,12 @@
 //! dry run's recorder ([`services`]). Whoever runs the effect supplies the rest with [`EffectHost`].
 
 pub mod agent;
+mod dry_run;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod executor;
-mod dry_run;
 mod mask;
 pub mod meta;
 mod services;
@@ -21,12 +21,12 @@ use shelter_proto::runner::{
     CompleteRequest, CredentialHit, EffectResultSummary, RunnerJobStatus, SshSignRef,
 };
 
+pub use dry_run::{DRY_RUN_LIMIT, DryRunReport, EffectSource, dry_run, export};
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub use executor::{ENVIRONMENT, Executor, ExecutorConfig, FILES, debug_files};
-pub use dry_run::{DRY_RUN_LIMIT, DryRunReport, EffectSource, dry_run, export};
 pub use mask::mask_fetch_error;
 pub use services::{MAX_STATE_BYTES, RecordedRequest, STATE_HOST, valid_state_name};
 

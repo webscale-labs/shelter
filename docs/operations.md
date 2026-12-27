@@ -103,7 +103,7 @@ these paths. Terminate TLS at the proxy: tokens travel in every request.
 Project URLs may include a path prefix
 (`https://example.com/vcs/alice/project`) if the proxy mounts the server
 under one. The CLI finds the prefix by probing `/api/shelter/v1/info`, which
-needs a token too.
+needs no token.
 
 ### Commit signing key
 
@@ -296,6 +296,25 @@ Merges and diffs that hold more than 32 MiB wait for each other: three run at
 once, in all projects together, and at most two of one project. One that waits
 longer than 5 seconds answers `503 merges_busy` with `Retry-After`.
 
+## Parser processes
+
+Some source files crash the parsers of the Code page's symbols and of the Flake
+page's module options, or make them take gigabytes or minutes. The server
+therefore runs these parsers, and that of wiki pages, in child processes, which
+`ps` shows as `shelter-server parse-worker`. They have no access to the server's
+environment variables. These limits are fixed:
+
+| Limit | Value | Beyond it |
+| --- | --- | --- |
+| Processes at once | 4, and 2 for one project, for one user, or for all signed-out visitors together | The request waits up to 5 seconds, and then answers `503 parsers_busy`. A wiki search answers without the pages that it couldn't read |
+| Memory of a process | 256 MiB, without the program itself | It ends |
+| Time | 2 seconds for the symbols of a file, 1 second for the module options of a file and 5 for a commit, 3 seconds for a wiki page, 5 seconds for a clean-up of `flake.nix` | It is stopped |
+
+So they take at most 4 cores and 1 GiB beside the server. The page says that the
+file has no symbols, or names the files whose options are missing. The log has a
+warning for each process that crashed or was stopped. A crash writes no core dump.
+The memory limit needs Linux.
+
 ## Wiki search
 
 The server has no search index for wikis. The first search in a version of a
@@ -308,9 +327,10 @@ searches. These limits are fixed:
 | Size of a page | 1 MiB | Found by name only |
 | Size of all pages of a version | 16 MiB | The rest is found by name only |
 | Time to read them | 5 seconds | The rest is found by name only until the next search, which reads on |
+| Time to parse one page | 3 seconds | Found by name only |
 | Kept text, for all projects | 128 MiB | The texts that were not searched for the longest time go |
 
-The results tell readers when one of the first four cut a search short. The kept
+The results tell readers when one of the first five cut a search short. The kept
 text comes on top of `--cache-mib`. Text takes a little more than twice the size
 of its files there. The server reads at most four wikis at once, and the text of
 each can take up to 64 MiB more until it is read. A restart drops all of it.
@@ -327,11 +347,44 @@ derivation sees only the inputs it declares, so a flake that reads undeclared
 files, such as tools in `/bin` or other store paths, fails even if it passes on a
 computer where the Nix sandbox is off.
 
+### Lockfile updates
+
+A project can let Shelter propose updates of `flake.lock` or `.tack/pins.lock.json`, by hand
+or on a schedule. An input whose newest commit can't be found or read makes the run count as
+failed, with the reason, and a schedule then tries again a day later at most. If someone else
+changed the lockfile in the open update proposal, Shelter leaves it alone until it is merged or
+closed. An update proposal from before Shelter recorded its own commits is left alone too, and the
+next update opens a new one; close the old one if nobody changed it.
+
+Some pins of a Tack project are only for `tack update`: those with `signers`, `tag`, `patches`,
+`frozen` or submodules, also when their group sets it. Shelter can't verify signatures of
+inputs. It skips these pins and names them, and never merges an update of one without a person.
+A `.tack/pins.toml` that Tack would refuse stops the update.
+
+A project can also let updates merge without a person. Shelter then merges one only if all checks pass, the
+flake evaluates without errors, a CVE scan of the packages that CI builds finds no new ones, and nobody else added a
+commit to the proposal. The trunk rules still apply. CI builds no NixOS or Home Manager hosts, dev shells, apps,
+or packages for systems without a runner. These are not scanned and don't stop a merge, but an update that changes
+only them is left for a person.
+
+GitHub allows few requests per hour without an account. `SHELTER_GITHUB_TOKEN` in the server's
+environment raises the limit for the updates of all projects. Use a token without any
+permission. Shelter uses it only for public repositories; a private one looks like one that
+doesn't exist, whatever the token can read.
+
+### Outputs that don't evaluate
+
+The check of a proposal fails if any output for its system doesn't evaluate, also one that
+`nix flake check` passes over: the hosts of `homeConfigurations` and `deploy.nodes`, and the effects of
+`herculesCI`. The build of the default bookmark would fail on it. An evaluation takes up to two
+minutes. A host that takes too long gets an error, and the other outputs still count.
+
 ### Evaluation cost
 
 Shelter evaluates each new tip of a proposal, after the checks that wait. The
 **Nix impact** card on its Checks tab then compares the outputs with those of
-the default bookmark, and what evaluating them cost: the memory Nix allocated,
+the commit of the default bookmark that the proposal branched off, and what
+evaluating them cost: the memory Nix allocated,
 and its thunks and function calls. These counts depend on the code, not on how
 busy the server is. The comparison is only information and never blocks a merge. It
 is missing if an output of either revision fails to evaluate, or if the guest
@@ -395,14 +448,56 @@ doesn't build, the log says so and the job still passes.
 `shelter-runner` runs CI jobs on another machine, such as an aarch64 one. It needs what the server needs for
 sandbox CI, but no open port: it asks the server for jobs over HTTPS. An admin adds a runner for all projects in
 the server's settings or with `shelter-server runner create`, and a project's maintainers add one for their
-project alone. Either way the token is shown once. `nix/runner-module.nix` is a NixOS module for it.
+project alone. Either way the token is shown once.
+
+On NixOS, use the module `nixosModules.shelter-runner` of Shelter's flake. It brings the runner, Playpen's VMM and
+the guest image, and the settings page shows the lines to copy once you add a runner. `tokenFile` can't be in the
+Nix store, where every user could read it. The runner's files are for its own user only, since they hold sources and
+builds of private projects. Elsewhere, build the program with `nix build .#shelter-runner`.
+
+Update the server first and then its runners. When their versions don't fit, the server refuses the runner with
+`runner_outdated`, says which of the two to update, and lists the runner as outdated. Jobs that it runs at the time of
+the server's update still end normally.
+
+#### Who answers for a runner
+
+A runner gets sources and secrets, and its results count. So it works only as long as whoever registered it may
+do that:
+
+| Runner | Stops when that person |
+| --- | --- |
+| of one project | is removed, leaves, gets a role below maintainer, or is banned |
+| of all projects | is no longer a server admin, or is banned |
+| from `shelter-server runner create` | never: the operator of the server answers for it |
+
+A stopped runner gets no more jobs, sources, secrets or certificates, and nothing that it still sends counts,
+also of a job that it is running. That job waits for another runner, except for an effect, which ends with an error. The
+runner can keep what it has already received, so replace the secrets that such a person could read.
+
+The settings show why a runner is stopped. Another maintainer, or an admin for runners of all projects, can **take
+it over**. They answer for it from then on, and it gets a new token, because the old one and perhaps the
+machine are still in the hands of the other person. Put the new token on the machine and restart the runner. If the
+person gets the role back instead, the runner goes on by itself.
+
+After an upgrade from a version without this, a runner belongs to the user who registered it. If they have lost that
+right since, it stops: look at the runners in the settings, or at `shelter-server runner list`.
+
+#### Which jobs a runner gets
 
 A push or a proposal gets one job for each system that a runner builds for, or the server itself. The checks of
 a proposal are pending until those of every system are over, and pass only if all of them do. A system whose
 last runner is gone doesn't count, for the effects of a push and for schedules either. One whose runner is only
-offline or paused does. A job goes to a
-runner of its system that has all the labels it asks for. Whoever runs a job, its result is the same: the server
-decides what to build, publishes and signs the packages, and queues the effects.
+offline, paused or stopped does. A job goes to a runner of its system. Whoever runs a job, its result is the same:
+the server decides what to build, publishes and signs the packages, and queues the effects.
+
+A project's settings can ask for labels, such as `big-ram`. Its jobs then only go to runners that were registered
+with all of them, and not to the server's own runner, which has none. The labels that a runner is started with don't
+count.
+
+If a project requires checks to merge, no change to its runners waives them: checks wait for a paused or stopped
+runner, and once the last runner is removed, a proposal without a passed check can't merge. The proposal's
+page says which runners are missing, or that none has the labels that the project asks for. Add a runner, or have a project admin turn the requirement off. Only a project that
+never had a runner, on a server without sandbox CI, merges without checks.
 
 * A job that takes secrets only goes to a runner that may have them: one of the project's own, or one that an
   admin allows to run effects. This is also true for every job of a project with a secret for private flake inputs.
@@ -413,7 +508,7 @@ decides what to build, publishes and signs the packages, and queues the effects.
   * Other jobs, such as proposal checks and effects, end with an error that says so. Start them again by hand.
 * A paused runner takes no jobs. What it was running stops and waits again, except for effects, and what waits for
   it stays until you resume or delete it. A push whose build waits doesn't deploy until then. While all runners for a
-  system are paused, new pushes and proposals get no jobs for it.
+  system are paused or stopped, new proposals still get checks for it, which wait, but new pushes get no builds.
 * A runner that gets no answer from the server for a minute stops its job, and so does one that is disabled or
   deleted. The job then goes to another runner once. Effects are the exception, as they may have changed something:
   they end with an error and don't run again by themselves.
@@ -421,6 +516,10 @@ decides what to build, publishes and signs the packages, and queues the effects.
   restart doesn't cut a deployment off. The NixOS module gives it `stopTimeoutSecs` for that, 2 hours by default.
   A unit of your own needs `KillMode=mixed` and a long `TimeoutStopSec=`.
 * After each job, a runner brings its caches below `--build-cache-mib` and `--public-cache-mib`.
+* Runners may send up to 16 files at once: 3 from the project runners that one user answers for, and 3 for each project
+  from other runners. Other uploads wait. State files of effects have places of their own. An upload fails if it sends
+  nothing for a minute, stays below 256 KiB a second on average after its first minute, or takes longer than half an
+  hour.
 * Restarting the server doesn't interrupt jobs on remote runners, if it is back within that minute.
 * The server signs what a runner sends for trunk with the project's cache key, after checking that every file has
   the hash it claims. It can't check that the runner built it from the source, so add only machines you trust to
@@ -500,6 +599,7 @@ per project ID:
 | `effect-state/` | The state files that effects keep | None |
 | `scip-indices/` | Indices for go to definition | The 64 newest indexed commits and 2 GiB of each project |
 | `runner-uploads/` | What remote runners sent for jobs that still run | Until the job ends |
+| `nix-cache-keys/` | The key that signs the project's [binary cache](#project-binary-caches). Back it up | None |
 
 They go when their project is deleted. A server that starts removes those of
 projects that no longer exist, such as when a job of a deleted project wrote
@@ -526,9 +626,72 @@ On top of the limits, leave room for the files of the running job:
   archive of up to 4 GiB, and its unpacked copy.
 * Up to 2 GiB while it publishes the packages of a trunk job.
 
-The project's [Nix binary cache](../agent-docs/nix-cache.md) is separate. It
-holds the packages that passing trunk jobs publish for users, it is stored with
-the pack files, and nothing removes its entries while the project exists.
+The [binary caches of the projects](#project-binary-caches) are separate.
+
+### Project binary caches
+
+Passing trunk jobs publish the packages they built, with what those need at run
+time, in the project's [Nix binary cache](../agent-docs/nix-cache.md) for its
+users. The files are stored with the pack files. Builds of proposals are never published.
+
+A release can offer packages from this cache. Its page shows how to install them, but `nix profile install`
+refuses some outputs, such as a single file. Use these from the store path, or unpack their NAR.
+
+**Keys.** Each project's cache is signed with a key of its own. The server creates
+it when it is first needed, in `nix-cache-keys/<project ID>/signing.key` in the data
+directory. It stays the same when the project moves, and is deleted with the project.
+The Flake page shows the public key, and so does
+`GET /api/v1/projects/<owner>/<name>/nix-cache/public-key`. Back up `nix-cache-keys/`:
+a project whose key is lost gets a new one, and its users have to replace theirs. To
+replace a key that leaked, stop the server, delete the project's directory there, and
+start the server again.
+
+**Cleanup.** Nothing removes packages by itself. A maintainer can clean the cache on
+the Flake page. What stays, each with all outputs of its derivation and what it needs
+at run time:
+
+* the packages of published releases,
+* the packages of the latest builds of trunk, as many as the maintainer chooses,
+* the packages that trunk has now, however old their build is.
+
+The cleanup refuses to run while a trunk job of the project runs, before CI has
+evaluated trunk once, and when it would remove more than the page showed. The server
+then deletes the files in the background.
+
+**Missing packages.** Each build of trunk adds what it changed. Afterwards, a job of its own adds packages that
+didn't change if the cache lacks them: because the build that made them failed its checks, or because a cleanup
+of an older version removed them although trunk still had them. Deployments of the push come first, and it makes
+room after the package at hand when builds, checks or deployments wait for the runner. It takes at most half an
+hour; another one adds the rest. What fails
+three times, for example because it needs more than 512 store paths, is left alone until its derivation changes
+or a maintainer starts the checks by hand. The Flake page lists it with the reason under **Not in the binary
+cache**. For a push that builds for several systems, this starts once all of them are done.
+
+A project without pushes gets no builds. There, a maintainer opens the Flake page of trunk and
+clicks **Run checks**. That runs the jobs of the last push again, on each system that has a
+runner and no such job waiting already. Effects that ran for the push
+don't run again. If the push had failed and passes now, its effects run, as they waited for it.
+
+#### Upgrading from the key for all projects
+
+Older servers signed the caches of all projects with one key, `shelter-cache`, in
+`nix-cache.key`. Whoever could publish to any project could so make packages that the
+users of every other one accepted. The server doesn't use that key any more: it serves
+all packages, also those published before, with the signature of their project's key.
+There is nothing to convert, but **everyone who uses a cache has to change their
+configuration**:
+
+1. Tell the users to remove `shelter-cache:…` from `trusted-public-keys` and to add the
+   key on the Flake page of each project they use, `shelter-cache-…:…`. Until then, Nix
+   ignores the caches ("not signed by any of the keys") and builds the packages
+   itself. `shl dev` and `shl nix` get the new key by themselves.
+2. Nix remembers the signatures it saw for up to 30 days. If it still refuses packages
+   with the new key, run the command once with `--refresh`.
+3. Users who keep the old key still trust what it signed before, from wherever it comes.
+   If people you don't trust could publish to a project, tell the users to check what
+   they installed from the caches.
+4. Delete `nix-cache.key` and its backups. The server logs a warning at each start
+   until it is gone.
 
 ### Effects and deployments
 
@@ -671,11 +834,25 @@ another project's.
    shelter-server clear-build-cache alice/project --data /path/to/data
    ```
 
-   The command refuses while the project has queued or running trunk jobs,
-   since those would save builds again. Such jobs run only while a server with
-   sandbox CI does, and one that crashed runs them again after its next start.
-   The command can't stop a job that is queued while it runs: if trunk moved
-   meanwhile, wait for that job and clear the cache again.
+   This covers remote runners too, also those that are not connected: from their
+   next job of the project on, they all use an empty cache. The old files, which
+   nothing uses any more, stay on a runner until it next asks for work. The
+   command lists the runners that still have to delete them, and so does
+   `shelter-server runner list` (`clears=`).
+
+   The command refuses while a trunk job of the project runs, or is queued for
+   this server or a connected runner, since it would save builds again. A
+   server that crashed runs its jobs again after its next start. Jobs that wait
+   for a runner that is not connected don't hold the command up, but it says
+   how many there are. If one of them builds a bad commit, clear the cache again
+   once it has finished. The same goes for a job that is queued while the
+   command runs because trunk moved.
+
+   The jobs that [add missing packages](#project-binary-caches) to the project's
+   binary cache save builds too. The command deletes those that wait. If one
+   runs, the command refuses once, and the job stops after the package that it
+   builds, within about 10 minutes; run the command again then. No new one
+   starts before the next build of trunk has passed.
 4. Push the fix or the revert. Its job starts from the empty cache.
 
 Then distrust what the project's [Nix binary
@@ -683,7 +860,7 @@ cache](../agent-docs/nix-cache.md) got in the meantime. Every trunk job that
 passed between the bad commit and step 3 published signed packages, and any of
 them may be built from bad entries, not only the bad commit's own. Clearing the
 build cache doesn't take them back, and a new commit doesn't replace them: a
-store path keeps its first entry until the project is deleted. Tell the users
+store path keeps its first entry for as long as the cache has it. Tell the users
 of that cache which packages not to use, and make sure that the fix gives them
 new store paths, for example with a new version.
 
@@ -738,15 +915,33 @@ that:
 * **Objects are immutable URLs.** `GET …/objects/{kind}/{id}` responses
   carry `Cache-Control: private, max-age=31536000, immutable` and an `ETag`,
   and are sent zstd-compressed as stored to clients that accept it. Without
-  credentials, which works for public projects only, they are `public` with
-  `s-maxage=60`, so a CDN may keep them for a minute at a time.
+  credentials, which works for the public commits of public projects only, they
+  are `public` with `s-maxage=60`, so a CDN may keep them for a minute at a time.
+* **People without an account have limits of their own**, so a crawler slows
+  down only other visitors:
+
+  | At once | Limit | Past it |
+  | --- | --- | --- |
+  | Pages that render | 12, half of what the server renders | `503` with `Retry-After`; a user gets a page of their own at once |
+  | Pages to sign in that render | 4 | `503` with `Retry-After` |
+  | Reads behind pages and REST | 16 in all, 2 for each project, of 32 and 4 jobs | they wait, then `503` |
+  | Clones, fetches, NARs, and other downloads | 16 | `503`; `401` for Git, which then sends the credentials it has |
+  | Pages and their data over 64 KiB that wait to be read | 128 MiB together | `503` with `Retry-After` |
+  | Request bodies | 64 MiB together, and 60 seconds to send one | `503`, `408` |
+
+  A download may be as slow as it likes, but a client that takes nothing for two
+  minutes loses its connection's place, and the download breaks off. When the
+  limit is reached, `git` asks people without an account for a user name; they
+  should try again later. A fetch request has at most 8 MiB, also unpacked, and
+  200,000 entries, whoever sends it (`413`).
 * **Pages of visitors are cached.** The server keeps the pages that it renders
   for people without an account in memory (up to 64 MiB), until the project
   changes or for 60 seconds, and renders each once however many ask for it.
   Pages of signed-in users render anew, except for the ones that a CDN may keep.
 * **A CDN or caching proxy** in front can keep the pages of public projects, also for signed-in users, whose browsers add what
   is theirs. Those pages and the public downloads say so with
-  `Cache-Control: public` and `s-maxage=60`. Everything else is `private`. So
+  `Cache-Control: public` and `s-maxage=60`. Every other page, and every other
+  answer of the API and of Git, says `private`. So
   the CDN needs no rule about cookies, but it must follow these headers, and
   key on the whole URL with its query.
 

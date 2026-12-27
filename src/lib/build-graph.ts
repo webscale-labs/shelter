@@ -24,11 +24,10 @@ export function reduceCheckStream(
   let run = initialRun;
   let graph: BuildGraph | null = null;
   for (const { value } of events) {
+    // The deltas after a snapshot continue from its graph, also when it has none.
     if (value.snapshot !== null) {
       run = value.snapshot;
-      if (value.snapshotGraph !== null) {
-        graph = value.snapshotGraph;
-      }
+      graph = value.snapshotGraph;
     }
     if (run !== null) {
       if (value.logReset !== null) {

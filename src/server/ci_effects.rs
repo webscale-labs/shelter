@@ -476,8 +476,6 @@ pub(crate) async fn remote_dry_run_config(
 pub(super) struct DebugEffect {
     pub name: String,
     pub derivation: Option<String>,
-    /// For [`guest::set_repository`].
-    pub repository: serde_json::Value,
     /// Those of a dry run, for [`shelter_effects::FILES`].
     pub files: [(&'static str, String); 3],
 }
@@ -496,7 +494,6 @@ pub(super) async fn debug_effect(
     let archive = closure_of(state, &job).await?;
     Ok(DebugEffect {
         derivation: job.effect_derivation.clone(),
-        repository: repository_info(state, project, commit, job.bookmark.as_deref()).await?,
         files: shelter_effects::debug_files(&config, archive.as_deref())?,
         name,
     })
@@ -957,6 +954,9 @@ pub(super) async fn release_waiting_pushes(state: &AppState) -> ApiResult<()> {
                 [job.id.into()],
             ))
             .await?;
+        if job.kind == "trunk" {
+            super::ci_automation::queue_cache_jobs(state, &job.project_id, *id).await;
+        }
     }
     Ok(())
 }
@@ -1188,7 +1188,6 @@ pub(crate) async fn run_dry(
     requester: &UserId,
 ) -> anyhow::Result<DryRunOutcome> {
     let template = dry_run_config(state, project_id, commit, effect, requester).await?;
-    guest::set_repository(vm, &repository_info(state, project_id, commit, None).await?).await?;
     let host = Arc::new(LocalHost {
         state: state.clone(),
         project: project_id.clone(),
@@ -1274,9 +1273,10 @@ async fn claim(db: &DatabaseConnection) -> Result<Option<JobRow>, DbErr> {
          WHERE status = 'queued' AND id = (
              SELECT j.id FROM sandbox_jobs j
              WHERE j.kind = 'effect' AND j.status = 'queued' AND j.target_system = ?
-               AND j.required_labels = '[]' AND {NO_EFFECT_RUNS}
+               AND {} AND {NO_EFFECT_RUNS}
              ORDER BY j.id LIMIT 1)
-         RETURNING {JOB_ROW}"
+         RETURNING {JOB_ROW}",
+        ci_runners::local_serves("j.project_id")
     );
     JobRow::find_by_statement(statement(&sql, [local_system().into()]))
         .one(db)
@@ -1336,16 +1336,16 @@ async fn build_closure(
 ) -> anyhow::Result<PathBuf> {
     let _slot = runner.slot.acquire().await?;
     let checkout = ci::export_source(state, &job.project_id, &job.commit_id).await?;
-    let vm = guest::start(state, runner, &checkout, Some(job.id), CacheAccess::Read).await?;
+    let vm = guest::start(
+        state,
+        runner,
+        &checkout,
+        Some(job.id),
+        job.bookmark.as_deref(),
+        CacheAccess::Read,
+    )
+    .await?;
     let built = async {
-        let repository = repository_info(
-            state,
-            &job.project_id,
-            &job.commit_id,
-            job.bookmark.as_deref(),
-        )
-        .await?;
-        guest::set_repository(&vm, &repository).await?;
         let file = tempfile::Builder::new()
             .prefix("closure-")
             .tempfile_in(runner.machine.scratch())?
@@ -2008,6 +2008,7 @@ mod tests {
             cached_nar_size: None,
             closure_size: None,
             closure_paths: None,
+            cache_error: None,
         }
     }
 
@@ -2268,7 +2269,7 @@ mod tests {
         let q = Queue::new("alice/gone").await;
         let db = &q.f.state.db;
         let outputs = [output("deploy", serde_json::json!({ "trigger": "push" }))];
-        let user = q.f.alice.user.id.as_str();
+        let user = q.f.dave.user.id.as_str();
         let systems = ["aarch64-linux".to_owned()];
         let runner = ci_runners::create_runner(db, None, "arm", &systems, &[], 1, user)
             .await
@@ -2333,7 +2334,7 @@ mod tests {
         );
         set(x86, "running", "x86_64-linux").await;
         set(arm, "queued", "aarch64-linux").await;
-        let user = q.f.alice.user.id.as_str();
+        let user = q.f.dave.user.id.as_str();
         let systems = ["aarch64-linux".to_owned()];
         let runner = ci_runners::create_runner(db, None, "arm", &systems, &[], 1, user)
             .await

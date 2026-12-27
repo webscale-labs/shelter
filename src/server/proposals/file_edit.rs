@@ -282,7 +282,7 @@ impl Save<'_> {
     }
 
     fn no_changes(&self, place: &str) -> ApiError {
-        let message = format!("{place} already has this text in {:?}", self.file());
+        let message = format!("{:?} has this text already on {place}", self.file());
         ApiError::conflict("no_changes", message)
     }
 

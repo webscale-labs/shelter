@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { type NixModuleOption, nixModuleOptions } from "$/nix_options";
+import { type NixModuleOptions, nixModuleOptions } from "$/nix_options";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { codeHref, commitRev } from "@/lib/project-route";
@@ -11,14 +11,14 @@ import { codeHref, commitRev } from "@/lib/project-route";
  * `mkEnableOption` declarations across `.nix` modules (zero VM boot).
  */
 export function NixModuleOptionsCard({ path, commit }: { path: string; commit: string }) {
-  const [options, setOptions] = React.useState<NixModuleOption[]>([]);
+  const [{ options, unread }, setFound] = React.useState<NixModuleOptions>({ options: [], unread: [] });
   const [query, setQuery] = React.useState("");
 
   React.useEffect(() => {
     let active = true;
     nixModuleOptions(path, commit).then(
       (data) => {
-        if (active) setOptions(data);
+        if (active) setFound(data);
       },
       () => {},
     );
@@ -39,7 +39,7 @@ export function NixModuleOptionsCard({ path, commit }: { path: string; commit: s
     );
   }, [options, query]);
 
-  if (options.length === 0) return null;
+  if (options.length === 0 && unread.length === 0) return null;
 
   return (
     <Card className="min-w-0 gap-2.5 p-3.5">
@@ -60,7 +60,14 @@ export function NixModuleOptionsCard({ path, commit }: { path: string; commit: s
           className="h-7 w-full rounded-md border border-input bg-background px-2 text-caption text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-ring"
         />
       )}
-      {filtered.length === 0 ? (
+      {unread.length > 0 && (
+        <p className="wrap-anywhere text-caption text-muted-foreground">
+          Not searched, because {unread.length === 1 ? "it is" : "they are"} too large or can’t be parsed in time:{" "}
+          <span className="font-mono">{unread.slice(0, 5).join(", ")}</span>
+          {unread.length > 5 && ` and ${unread.length - 5} more`}.
+        </p>
+      )}
+      {options.length === 0 ? null : filtered.length === 0 ? (
         <p className="text-caption text-muted-foreground">No options match “{query.trim()}”.</p>
       ) : (
         <ul className="max-h-96 divide-y divide-border overflow-auto rounded-md border bg-card-muted">

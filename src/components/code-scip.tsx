@@ -17,7 +17,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { PopoverContent, Popover } from "@/components/ui/popover";
 import { plural, shortId } from "@/lib/format";
-import { codeHref, commitRev } from "@/lib/project-route";
+import { codeHref, commitRev, hasUrl } from "@/lib/project-route";
 
 export type ScipFileContext = {
   projectPath: string;
@@ -88,7 +88,9 @@ function locationHref(link: ScipLocationLink, scip: ScipFileContext, filePath: s
         ...(link.pinned ? { fromPin: "1" } : {}),
       })
     : undefined;
-  return `${codeHref(link.projectPath, rev, link.relativePath, search)}#L${link.startLine + 1}`;
+  // An index can name any path, also one that no URL can have. The root stands in for that.
+  const file = hasUrl(link.relativePath) ? link.relativePath : "";
+  return `${codeHref(link.projectPath, rev, file, search)}#L${link.startLine + 1}`;
 }
 
 type JumpBack = { project: string; label: string; href: string; pinned: boolean };

@@ -10,8 +10,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use shelter_proto::runner::{
     ArtifactUploadResponse, BuildPlan, ClaimedJob, CompleteRequest, CompleteResponse,
-    HeartbeatRequest, HeartbeatResponse, PinnedTreeRef, PlanRequest, PollRequest, ProgressRequest,
-    ProgressResponse, RUNNER_API_PREFIX, RunnerFileKind, SshCertRequest, SshCertResponse,
+    HeartbeatRequest, HeartbeatResponse, PinnedTreeRef, PlanRequest, PollAnswer, PollRequest,
+    ProgressRequest, ProgressResponse, RUNNER_API_PREFIX, RunnerFileKind, SshCertRequest,
+    SshCertResponse,
 };
 use tokio::io::AsyncWriteExt as _;
 
@@ -108,8 +109,8 @@ impl RunnerClient {
             .with_context(|| format!("decode the answer to {path}"))
     }
 
-    /// Long-polls `POST /api/v1/runner/poll` for a matching queued job.
-    pub async fn poll(&self, req: &PollRequest) -> anyhow::Result<Option<ClaimedJob>> {
+    /// Long-polls `POST /api/v1/runner/poll` for something to do.
+    pub async fn poll(&self, req: &PollRequest) -> anyhow::Result<Option<PollAnswer>> {
         let request = self
             .http
             .post(format!("{}{RUNNER_API_PREFIX}/poll", self.base_url))
@@ -120,7 +121,10 @@ impl RunnerClient {
         if answer.status() == StatusCode::NO_CONTENT {
             return Ok(None);
         }
-        Ok(Some(answer.json().await.context("decode ClaimedJob")?))
+        let answer = answer.json().await;
+        Ok(Some(answer.context(
+            "decode the answer to a poll; a runner must not be newer than its server",
+        )?))
     }
 
     async fn download(&self, job: &ClaimedJob, url: &str, what: &str) -> anyhow::Result<Vec<u8>> {

@@ -649,9 +649,15 @@ pub(super) mod vm {
         let Some((f, runner)) = project(FLAKE).await else {
             return;
         };
-        let commit = f.target(shelter_proto::pb::RefKind::Bookmark, "main").await.unwrap();
-        let start = json!({ "commit_id": hex::encode(&commit), "change_id": "05".repeat(16), "packs": [] });
-        let (status, run) = f.rest(&f.alice, "POST", "scratch-runs", &[], Some(start)).await;
+        let commit = f
+            .target(shelter_proto::pb::RefKind::Bookmark, "main")
+            .await
+            .unwrap();
+        let start =
+            json!({ "commit_id": hex::encode(&commit), "change_id": "05".repeat(16), "packs": [] });
+        let (status, run) = f
+            .rest(&f.alice, "POST", "scratch-runs", &[], Some(start))
+            .await;
         assert_eq!(status, StatusCode::CREATED, "{run}");
         run_jobs(&f.state, &runner).await;
         let (job, status) = newest(&f.state, "scratch").await;

@@ -401,6 +401,9 @@ export function ProposalNixImpact({
                     <DrvDiffView diff={change.drvDiff} />
                   </div>
                 )}
+                {change.drvDiffNote && (
+                  <p className="ps-2 font-sans text-muted-foreground">{change.drvDiffNote}</p>
+                )}
               </li>
             ))}
           </ul>
@@ -414,8 +417,8 @@ export function ProposalNixImpact({
           {changes !== null
             ? "No lockfile or evaluated output changes against trunk."
             : impact?.evaluating
-              ? "No lockfile changes against trunk. The outputs show once this revision is evaluated."
-              : "No lockfile changes against trunk. The Nix outputs page shows the evaluation of this revision."}
+              ? "No lockfile changes against trunk. The outputs are still being evaluated."
+              : "No lockfile changes against trunk."}
         </p>
       )}
     </Card>

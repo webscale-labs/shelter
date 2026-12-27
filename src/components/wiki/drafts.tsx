@@ -6,7 +6,7 @@ import { Time } from "@/components/time";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { CopyButton } from "@/components/ui/copy-button";
-import { type Draft, dropDraft, keepDraft, openEditor, useAnyDraft, useDrafts } from "@/lib/drafts";
+import { type Draft, dropDraft, keepDraft, openEditor, useAnyDraft, useDrafts, useKeepsDrafts } from "@/lib/drafts";
 import { wikiEditHref } from "@/lib/project-route";
 
 /** Whose drafts the page may show; `null` for a visitor without an account. */
@@ -23,11 +23,12 @@ const KEEP_DELAY = 400;
 
 /**
  * Keeps `draft`, the unsaved edit `key` of the editor `at`, while it changes and when the page goes
- * away; `null` once there is nothing unsaved. `kept` is whether the browser takes it, and `giveUp`
- * deletes it before the user leaves the page.
+ * away; `null` once there is nothing unsaved. `kept` is whether the browser takes it, which it
+ * doesn't after a sign-out, and `giveUp` deletes it before the user leaves the page.
  */
 export function useKeptDraft(key: string, at: Pick<Draft, "path" | "version" | "page">, draft: Draft | null): { kept: boolean; giveUp: () => void } {
-  const [kept, setKept] = React.useState(true);
+  const [taken, setTaken] = React.useState(true);
+  const keeps = useKeepsDrafts();
   const latest = React.useRef<Draft | null>(null);
   const givenUp = React.useRef(false);
   React.useLayoutEffect(() => {
@@ -43,9 +44,9 @@ export function useKeptDraft(key: string, at: Pick<Draft, "path" | "version" | "
       dropDraft(key);
       return;
     }
-    const timer = window.setTimeout(() => setKept(keepDraft(draft)), KEEP_DELAY);
+    const timer = window.setTimeout(() => setTaken(keepDraft(draft)), KEEP_DELAY);
     return () => window.clearTimeout(timer);
-  }, [key, base, text, message]);
+  }, [key, base, text, message, keeps]);
 
   React.useEffect(() => {
     const flush = () => {
@@ -65,7 +66,7 @@ export function useKeptDraft(key: string, at: Pick<Draft, "path" | "version" | "
   }, []);
 
   return {
-    kept,
+    kept: taken && keeps,
     giveUp: () => {
       givenUp.current = true;
       dropDraft(key);
@@ -148,7 +149,7 @@ export function KeptDraftNote() {
   return (
     <Alert tone="accent">
       <AlertTitle>Your unsaved text is still here</AlertTitle>
-      <AlertDescription>This tab keeps it. Sign in again to go on with it.</AlertDescription>
+      <AlertDescription>Sign in again to go on with it.</AlertDescription>
     </Alert>
   );
 }

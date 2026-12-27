@@ -40,7 +40,8 @@ async fn loads_a_stack_with_a_merge_from_trunk() {
     )
     .await;
     let snapshot = state
-        .registry.snapshot(&ProjectPath::parse(PATH).unwrap())
+        .registry
+        .snapshot(&ProjectPath::parse(PATH).unwrap())
         .await
         .unwrap();
     let id = |bytes: &Bytes| CommitId::from_bytes(bytes);

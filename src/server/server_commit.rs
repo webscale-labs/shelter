@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 
 use bytes::Bytes;
-use jj_lib::backend::{ChangeId, CommitId, CopyId, TreeValue};
+use jj_lib::backend::{ChangeId, CommitId, CopyId, Signature, Timestamp, TreeValue};
 use jj_lib::merge::Merge;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
@@ -20,10 +20,10 @@ use shelter_proto::ObjectKind;
 use shelter_proto::pack::PackWriter;
 
 use crate::AppState;
+use crate::server::auth::GITHUB_PROVIDER;
 use crate::server::entities::user;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::ingest::ingest_pack;
-use crate::server::proposals::merge::signature;
 use crate::server::proposals::rows::project_id;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
@@ -46,6 +46,36 @@ pub(crate) struct Written {
     /// The packs to publish with it. On top of a commit that only a hidden ref keeps
     /// ([`HiddenRef`](crate::server::storage::HiddenRef)), those of that ref too.
     pub packs: Vec<String>,
+}
+
+/// `user` as a committer: of a merge, and of a commit that the server writes (also its author).
+/// Git has no way to write `<`, `>`, or a line break in a name or an address, and leaves them out of
+/// `user.name` too. Without anything else in the display name, it is the username.
+///
+/// Whoever may read the project sees the address, and that of the account is private. So it is the
+/// noreply address of their GitHub account, by which GitHub knows whose commit it is.
+pub(crate) async fn signature(state: &AppState, user: &user::Model) -> ApiResult<Signature> {
+    let clean = |text: &str| {
+        let text = text.replace(|c: char| matches!(c, '<' | '>') || c.is_control(), "");
+        text.trim().to_owned()
+    };
+    let accounts = state.auth.external_accounts(user).await;
+    let github = accounts.map_err(ApiError::internal)?.into_iter();
+    let id = github
+        .filter(|account| account.issuer.strip_prefix("oauth2:") == Some(GITHUB_PROVIDER))
+        .map(|account| account.subject + "+")
+        .next();
+    let login = clean(&user.username).to_lowercase();
+    let name = clean(&user.display_name);
+    Ok(Signature {
+        name: if name.is_empty() {
+            user.username.clone()
+        } else {
+            name
+        },
+        email: format!("{}{login}@users.noreply.github.com", id.unwrap_or_default()),
+        timestamp: Timestamp::now(),
+    })
 }
 
 /// Writes `commit` for `author` in the project of `snapshot`, which knows its parent. It fails
@@ -77,7 +107,7 @@ pub(crate) async fn write_entries(
     state.signer.ensure_current(&state.db).await?;
     let project = snapshot.project().clone();
     let repo = snapshot.repo().clone();
-    let signature = signature(author);
+    let signature = signature(state, author).await?;
     let signer = state.signer.clone();
     let timeout = project.limits().revset_timeout;
     let parent = commit.parent.clone();

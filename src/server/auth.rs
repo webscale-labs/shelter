@@ -14,6 +14,7 @@ use sea_orm::{
     RelationTrait, TransactionTrait,
 };
 use serde::Deserialize;
+use sha2::Digest as _;
 use treat::IntoError as _;
 use treat::axum::http::{HeaderMap, header};
 use treat::axum::response::Response;
@@ -25,7 +26,7 @@ use treat_auth::reqwest;
 use treat_auth::{
     Action, Auth, AuthStore as _, Bearer, BuildError, Callback, Caller, ClientAddress, Decision,
     Event, Identity, Mail, Mailer, MaybeSignedIn, NativeResponse, NewUser, Provider,
-    ServerSessions, Session, SignedOut, SqlStore, Users, codes,
+    SESSION_COOKIE, ServerSessions, Session, SessionKey, SignedOut, SqlStore, Users, codes,
 };
 
 use crate::AppState;
@@ -248,6 +249,9 @@ pub struct AuthRuntime {
     pub tokens: SqlStore,
 }
 
+/// How long GitHub may take for one answer.
+const GITHUB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub fn build_auth(
     db: DatabaseConnection,
     pool: treat::assets::sqlx::SqlitePool,
@@ -255,8 +259,9 @@ pub fn build_auth(
 ) -> Result<(Auth<ShelterUsers>, AuthRuntime), BuildError> {
     let http = reqwest::Client::builder()
         .user_agent(concat!("shelter-server/", env!("CARGO_PKG_VERSION")))
+        .timeout(GITHUB_TIMEOUT)
         .build()
-        .expect("a client with only a user agent builds");
+        .expect("a client with only a user agent and a timeout builds");
     let api_base = config
         .github_endpoints
         .api_base
@@ -371,6 +376,55 @@ impl Visitor {
     pub fn id(&self) -> Option<&UserId> {
         self.user().map(|user| &user.id)
     }
+}
+
+/// Whether a request with `headers` is of a user: its cookie is that of a live session of an
+/// account without a ban. For application layers, which have no request context; everything else
+/// takes [`Visitor`].
+///
+/// It keeps nothing, and a cookie that names no session costs one lookup by key, or none without
+/// the form of an ID. If the lookup fails, the request counts as a visitor's.
+pub async fn has_user(state: &AppState, headers: &HeaderMap) -> bool {
+    // Treat reads the one without the prefix in a development build, and the other in all others.
+    // A browser can have both, as cookies don't differ by port.
+    let unprefixed = SESSION_COOKIE.trim_start_matches("__Host-");
+    for name in [SESSION_COOKIE, unprefixed] {
+        let Some(key) = session_key(headers, name) else {
+            continue;
+        };
+        match is_live(&state.auth_runtime.tokens, &key).await {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(err) => tracing::warn!("a session could not be read: {err}"),
+        }
+    }
+    false
+}
+
+/// Whether the session with `key` has not ended, and its user has no ban.
+async fn is_live(store: &SqlStore, key: &SessionKey) -> treat::Result<bool> {
+    let Some(session) = store.session(key).await? else {
+        return Ok(false);
+    };
+    let now = Utc::now().timestamp();
+    if i64::try_from(session.expires).is_ok_and(|end| end <= now) {
+        return Ok(false);
+    }
+    // `None` for a user with a ban.
+    Ok(store.session_version(&session.user).await? == Some(session.session_version))
+}
+
+/// The key of the session that the first cookie `name` of `headers` names, as Treat reads it.
+fn session_key(headers: &HeaderMap, name: &str) -> Option<SessionKey> {
+    let id = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|cookies| cookies.to_str().ok())
+        .flat_map(|cookies| cookies.split(';'))
+        .filter_map(|cookie| cookie.split_once('='))
+        .find_map(|(key, id)| (key.trim() == name).then(|| id.trim()))?;
+    let form = id.len() == 64 && shelter_proto::ids::is_lower_hex(id);
+    form.then(|| SessionKey::from_bytes(sha2::Sha256::digest(id).into()))
 }
 
 /// A native-route caller: a cookie session or a bearer API token.
@@ -806,6 +860,10 @@ async fn resolve_github_email(
     format!("{}+{login_lower}@users.noreply.github.com", profile.id)
 }
 
+/// The route of [`github_callback`].
+pub const GITHUB_CALLBACK: &str = "/sign-in/github/callback";
+
+/// Ends a sign-in with GitHub. It renders nothing, and waits for GitHub.
 pub async fn github_callback(
     state: &AppState,
     context: &RequestContext,

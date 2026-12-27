@@ -39,10 +39,13 @@ pub fn plain(text: &str) -> String {
         match c {
             '\u{1b}' => match chars.next() {
                 // A control sequence ends with a letter or one of `@[\]^_`{|}~`.
-                Some('[') => while chars.next_if(|c| !matches!(c, '@'..='~')).is_some() {}
+                Some('[') => while chars.next_if(|c| !matches!(c, '@'..='~')).is_some() {},
                 // A string sequence, such as a title, ends with BEL or ESC \.
                 Some(']' | 'P' | 'X' | '^' | '_') => {
-                    while chars.next_if(|c| !matches!(c, '\u{7}' | '\u{1b}' | '\n')).is_some() {}
+                    while chars
+                        .next_if(|c| !matches!(c, '\u{7}' | '\u{1b}' | '\n'))
+                        .is_some()
+                    {}
                     if chars.next_if_eq(&'\u{1b}').is_some() {
                         chars.next_if_eq(&'\\');
                     }
@@ -56,7 +59,11 @@ pub fn plain(text: &str) -> String {
                 plain.push('\n');
                 continue;
             }
-            '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
+            '\u{61c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => {
                 continue;
             }
             '\n' | '\t' => {

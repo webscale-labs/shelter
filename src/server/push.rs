@@ -130,6 +130,9 @@ pub struct PushContext {
     /// always sets for a protocol push. `None` applies none: server publishes, which
     /// [`Authority::Server`] exempts anyway, and tests of the push logic alone.
     pub trunk: Option<TrunkRules>,
+    /// Write an operation also when it changes nothing: a merge is known by its operation, and may
+    /// find all its changes on the target.
+    pub always_record: bool,
 }
 
 /// The rules of a protocol push to the project's default bookmark (trunk), and to the bookmarks
@@ -169,12 +172,26 @@ pub struct Publish<'a> {
     /// Extra commits to pin, e.g. the heads a merge rewrote. Each must be on
     /// the server or in the published packs.
     pub pins: Vec<Bytes>,
-    /// Recorded in the operation log; empty for a generated description.
+    /// Recorded in the operation log, a long one shortened; empty for a generated description.
     pub description: String,
-    /// Recorded in the operation log.
+    /// Recorded in the operation log, a long one shortened.
     pub client: String,
     pub context: &'a PushContext,
     pub authority: Authority,
+}
+
+/// Most bytes of the description and of the client of a push in the operation log, which keeps them.
+const MAX_TEXT_BYTES: usize = 4096;
+
+/// `text` for the operation log: the start of one over [`MAX_TEXT_BYTES`], with `…` for the rest.
+/// Clients name every bookmark that they push, so a long one is no reason to refuse the push.
+fn logged(mut text: String) -> String {
+    const CUT: &str = "…";
+    if text.len() > MAX_TEXT_BYTES {
+        text.truncate(text.floor_char_boundary(MAX_TEXT_BYTES - CUT.len()));
+        text.push_str(CUT);
+    }
+    text
 }
 
 /// `POST .../push`: a [`publish`] of the request's updates (bookmarks,
@@ -227,7 +244,7 @@ pub async fn push(
 /// new operation's `op_seq`, or the rejection with per-update results (a
 /// STALE result means a concurrent change; re-read and retry). Nothing is
 /// written when every update is UNCHANGED and `request.pins` are all
-/// pinned already.
+/// pinned already, unless [`PushContext::always_record`] asks for it.
 pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::PushResponse> {
     let id_len = project.id_len();
     for (kind, update) in &request.updates {
@@ -372,7 +389,7 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
                 .filter(|id| !pinned.contains(*id))
                 .cloned(),
         );
-        if changes.is_empty() && added_pins.is_empty() {
+        if changes.is_empty() && added_pins.is_empty() && !request.context.always_record {
             return Ok(pb::PushResponse {
                 accepted: true,
                 op_seq: current.seq,
@@ -426,8 +443,8 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
         let op = pb::StoredOperation {
             seq,
             timestamp_millis: now_millis(),
-            description,
-            client: request.client.clone(),
+            description: logged(description),
+            client: logged(request.client.clone()),
             view: Some(pb::View {
                 op_seq: seq,
                 bookmarks: from_map(bookmarks),

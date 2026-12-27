@@ -13,10 +13,10 @@ use crate::server::entities::{
     label, project, project_collaborator, project_deploy_setting, project_fetch_host,
     project_input_grant, project_secret, project_ssh_ca_key, proposal, proposal_change_review,
     proposal_diff_comment, proposal_diff_thread, proposal_event, proposal_file_view,
-    proposal_issue, proposal_link, proposal_merge_group, proposal_review, proposal_review_commit,
-    proposal_revision, release, release_subproject_pin, secret_audit_event, server_invite,
-    server_signature, server_signing_key, signing_key, thread_comment, thread_comment_revision,
-    user, work_item, work_item_label,
+    proposal_issue, proposal_landed_commit, proposal_link, proposal_merge_group, proposal_review,
+    proposal_review_commit, proposal_revision, release, release_subproject_pin, secret_audit_event,
+    server_invite, server_signature, server_signing_key, signing_key, thread_comment,
+    thread_comment_revision, user, work_item, work_item_label,
 };
 use crate::server::query::statement;
 use crate::server::typeid::{ProjectId, WorkItemId};
@@ -133,6 +133,7 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         .register(issue_assignee::Entity)
         .register(proposal::Entity)
         .register(proposal_merge_group::Entity)
+        .register(proposal_landed_commit::Entity)
         .register(proposal_review::Entity)
         .register(proposal_review_commit::Entity)
         .register(proposal_issue::Entity)

@@ -178,8 +178,9 @@ Shelter fetches and Git clones (`git-upload-pack`) keep separate snapshots.
 
 A full-clone `POST …/fetch` answers `303 See Other` to
 `…/clones/{snapshot hash}`. That is a plain `GET` of an immutable,
-content-addressed URL that the client may cache forever. It is `private`:
-every request carries an API token, so no shared cache may keep it. The
+content-addressed URL that the client may cache forever. It is `private`,
+because only the project knows who may read it. Without an account, which works
+for public projects only, a shared cache may keep it for a minute. The
 server's work per repeat clone drops to one lookup and a copy of stored bytes.
 
 * The snapshot is keyed by the view's refs, so compaction doesn't
@@ -264,9 +265,15 @@ does not remove it: unpin every pin and move every ref that reaches it.
 Proposal revisions, reviews and threads that refer to a pruned commit can no
 longer show its contents.
 
-**Caches.** Clone snapshots and object URLs are served as `private` and
-immutable, so only clients that fetched them may keep them; no shared cache
-needs purging after a prune.
+**Caches.** Clone snapshots, object URLs, and raw files at a commit are served
+as immutable, so clients that fetched them may keep them. For users they are
+`private`. Those of a public project that someone fetched without an account
+are `public` with `s-maxage=60`, and so are its pages: a CDN in front can still
+serve them for up to a minute after a prune. Purge it to be sure.
+
+**Visitors.** People without an account can't read a commit any more as soon as
+no bookmark, tag, proposal, or published release of the public project has it
+in its history, before any prune. Users can, by its ID, until the prune.
 
 **Clients.** Clients that fetched the pruned commits keep them. A client
 whose remote-tracking refs pointed at pruned commits recovers on its own:

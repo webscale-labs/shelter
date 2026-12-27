@@ -1024,6 +1024,7 @@ pub(super) struct JobRow {
     pub(super) id: i64,
     pub(super) kind: String,
     pub(super) commit_id: String,
+    pub(super) bookmark: Option<String>,
     before_commit: Option<String>,
     proposal_id: Option<String>,
     proposal_number: Option<i64>,
@@ -1048,7 +1049,7 @@ async fn load_job(
     job_id: i64,
 ) -> Result<Option<JobRow>, DbErr> {
     JobRow::find_by_statement(statement(
-        "SELECT id, kind, commit_id, before_commit, proposal_id, proposal_number,
+        "SELECT id, kind, commit_id, bookmark, before_commit, proposal_id, proposal_number,
                 status, log, build_graph, changes, target_system
          FROM sandbox_jobs
          WHERE id = ? AND project_id = ?",
@@ -1411,7 +1412,7 @@ async fn drv_diffs(
     let recorded = job
         .changes
         .as_deref()
-        .and_then(|json| serde_json::from_str::<Vec<ci_automation::FlakeChange>>(json).ok());
+        .and_then(|json| ci_automation::stored_changes(json).ok());
     let changes = match recorded {
         Some(changes) => changes,
         None => {

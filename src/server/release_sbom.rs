@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use sea_orm::{DatabaseConnection, FromQueryResult};
+use sea_orm::{ConnectionTrait, FromQueryResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
 use sha2::{Digest as _, Sha256};
@@ -417,7 +417,7 @@ fn cyclonedx(subject: Subject<'_>, artifacts: &[SbomArtifact]) -> JsonValue {
 
 /// All rebuild results of `commit`, newest first.
 pub(crate) async fn repro_rows(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     project: &ProjectId,
     commit: &str,
 ) -> ApiResult<Vec<ReproRow>> {

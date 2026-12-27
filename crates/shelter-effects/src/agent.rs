@@ -59,7 +59,10 @@ pub fn parse_private_key(text: &str) -> anyhow::Result<PrivateKey> {
     let key = PrivateKey::from_openssh(text.trim()).map_err(|_| {
         anyhow!("The SSH key is not a private key in OpenSSH format (-----BEGIN OPENSSH PRIVATE KEY-----)")
     })?;
-    ensure!(!key.is_encrypted(), "The SSH key has a passphrase; remove it with ssh-keygen -p");
+    ensure!(
+        !key.is_encrypted(),
+        "The SSH key has a passphrase; remove it with ssh-keygen -p"
+    );
     ensure!(
         key.key_data().ed25519().is_some(),
         "The SSH key is not an Ed25519 key; create one with ssh-keygen -t ed25519"
@@ -75,10 +78,18 @@ pub struct SshAgentBuilder {
 
 impl SshAgentBuilder {
     /// Adds `key` with the certificate `openssh` that was signed for it.
-    pub fn certificate(&mut self, key: EphemeralKey, openssh: &str, key_id: &str) -> anyhow::Result<()> {
-        let certificate = Certificate::from_openssh(openssh).context("parse the signed SSH certificate")?;
+    pub fn certificate(
+        &mut self,
+        key: EphemeralKey,
+        openssh: &str,
+        key_id: &str,
+    ) -> anyhow::Result<()> {
+        let certificate =
+            Certificate::from_openssh(openssh).context("parse the signed SSH certificate")?;
         self.identities.push(Identity {
-            blob: certificate.to_bytes().context("encode the SSH certificate")?,
+            blob: certificate
+                .to_bytes()
+                .context("encode the SSH certificate")?,
             comment: key_id.to_owned(),
             secret_id: None,
             key: key.0,
@@ -88,10 +99,17 @@ impl SshAgentBuilder {
 
     /// Adds the SSH key secret `name`.
     pub fn secret_key(&mut self, secret_id: &str, name: &str, openssh: &str) -> anyhow::Result<()> {
-        let parsed = parse_private_key(openssh).with_context(|| format!("read the SSH key secret {name}"))?;
-        let pair = parsed.key_data().ed25519().expect("checked by parse_private_key");
+        let parsed = parse_private_key(openssh)
+            .with_context(|| format!("read the SSH key secret {name}"))?;
+        let pair = parsed
+            .key_data()
+            .ed25519()
+            .expect("checked by parse_private_key");
         self.identities.push(Identity {
-            blob: parsed.public_key().to_bytes().context("encode an SSH key")?,
+            blob: parsed
+                .public_key()
+                .to_bytes()
+                .context("encode an SSH key")?,
             comment: format!("secret:{name}"),
             secret_id: Some(secret_id.to_owned()),
             key: SigningKey::from_bytes(pair.private.as_ref()),
@@ -101,7 +119,9 @@ impl SshAgentBuilder {
 
     /// Serves the identities until the result is dropped. `known_hosts` names the hosts in the record.
     pub fn start(self, known_hosts: &str) -> anyhow::Result<SshAgent> {
-        let dir = tempfile::Builder::new().prefix("shelter-ssh-agent-").tempdir()?;
+        let dir = tempfile::Builder::new()
+            .prefix("shelter-ssh-agent-")
+            .tempdir()?;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
         let socket = dir.path().join("agent.sock");
         let listener = UnixListener::bind(&socket).context("bind the SSH agent's socket")?;
@@ -121,7 +141,12 @@ impl SshAgentBuilder {
             }
         })
         .abort_handle();
-        Ok(SshAgent { socket, _dir: dir, task, shared })
+        Ok(SshAgent {
+            socket,
+            _dir: dir,
+            task,
+            shared,
+        })
     }
 }
 
@@ -217,7 +242,10 @@ fn answer(message: &[u8], shared: &Shared, host: &mut Option<String>) -> Option<
         }
         SIGN_REQUEST => {
             let (blob, data) = (take(&mut body)?, take(&mut body)?);
-            let identity = shared.identities.iter().find(|identity| identity.blob == blob)?;
+            let identity = shared
+                .identities
+                .iter()
+                .find(|identity| identity.blob == blob)?;
             let mut signature = Vec::new();
             put(&mut signature, b"ssh-ed25519");
             put(&mut signature, &identity.key.sign(data).to_bytes());
@@ -236,7 +264,11 @@ fn answer(message: &[u8], shared: &Shared, host: &mut Option<String>) -> Option<
         }
         EXTENSION if take(&mut body)? == b"session-bind@openssh.com" => {
             let key = take(&mut body)?;
-            *host = shared.hosts.iter().find(|(known, _)| known == key).map(|(_, name)| name.clone());
+            *host = shared
+                .hosts
+                .iter()
+                .find(|(known, _)| known == key)
+                .map(|(_, name)| name.clone());
             Some(vec![SUCCESS])
         }
         _ => None,
@@ -264,18 +296,32 @@ mod tests {
     async fn signatures_are_recorded_with_the_host_they_are_for() {
         let key = EphemeralKey::generate().unwrap();
         let verifying = key.0.verifying_key();
-        let pem = PrivateKey::from(Ed25519Keypair::from_seed(&key.0.to_bytes())).to_openssh(LineEnding::LF).unwrap();
-        let host = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32])).public_key().clone();
+        let pem = PrivateKey::from(Ed25519Keypair::from_seed(&key.0.to_bytes()))
+            .to_openssh(LineEnding::LF)
+            .unwrap();
+        let host = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]))
+            .public_key()
+            .clone();
 
         let mut builder = SshAgentBuilder::default();
         builder.secret_key("sec_1", "DEPLOY", &pem).unwrap();
-        let agent = builder.start(&format!("# hosts\nweb1.example,10.0.0.1 {}\n", host.to_openssh().unwrap())).unwrap();
+        let agent = builder
+            .start(&format!(
+                "# hosts\nweb1.example,10.0.0.1 {}\n",
+                host.to_openssh().unwrap()
+            ))
+            .unwrap();
         let mut stream = UnixStream::connect(agent.socket()).await.unwrap();
 
         let mut identities = &ask(&mut stream, &[REQUEST_IDENTITIES]).await[5..];
         let blob = take(&mut identities).unwrap().to_vec();
         let mut bind = vec![EXTENSION];
-        for part in [b"session-bind@openssh.com".as_slice(), &host.to_bytes().unwrap(), b"session", b"signature"] {
+        for part in [
+            b"session-bind@openssh.com".as_slice(),
+            &host.to_bytes().unwrap(),
+            b"session",
+            b"signature",
+        ] {
             put(&mut bind, part);
         }
         bind.push(0);
@@ -303,7 +349,12 @@ mod tests {
 
     #[test]
     fn unusable_keys_are_refused_with_a_reason() {
-        assert!(parse_private_key("not a key").unwrap_err().to_string().contains("OpenSSH format"));
+        assert!(
+            parse_private_key("not a key")
+                .unwrap_err()
+                .to_string()
+                .contains("OpenSSH format")
+        );
         let encrypted = "-----BEGIN OPENSSH PRIVATE KEY-----\n\
             b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABAFlRMP5V\n";
         assert!(parse_private_key(encrypted).is_err());

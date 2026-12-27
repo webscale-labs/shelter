@@ -8,11 +8,10 @@ use treat::axum::Router;
 use treat::axum::http::StatusCode;
 
 use super::objects::git_commit;
-use super::{
-    TestStore, call, create_project, push_pack, storage_id, temp_project, update,
-};
+use super::{TestStore, call, create_project, push_pack, storage_id, temp_project, update};
 use crate::AppState;
 use crate::server::entities::project;
+use crate::server::enums::ProjectVisibility;
 use crate::server::project::Limits;
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::ProjectId;
@@ -154,10 +153,83 @@ async fn the_table_follows_edits_moves_and_deletes_and_reconciles_at_start() {
         .unwrap();
     config.description = "tools".into();
     let target = ProjectPath::parse("bob/kit").unwrap();
-    let updated = store.storage.update_project(kept, &target, &config).await.unwrap();
+    let updated = store
+        .storage
+        .update_project(kept, &target, &config)
+        .await
+        .unwrap();
     assert_eq!(updated.len(), 1);
     assert_eq!(updated[0].op.seq, 1);
     assert_eq!(rows(&restarted).await.len(), 2);
     let reconciled = store.state(Limits::default()).await;
     assert_eq!(rows(&reconciled).await, [row("bob/kit", "tools", "", 1)]);
+}
+
+/// A stop between the record of a new project and its row must not lock its creator out.
+#[tokio::test]
+async fn a_project_that_lost_its_row_belongs_to_the_user_it_is_named_after() {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let app = super::router(state.clone());
+    let alice = super::user_with_token(&state, "alice", false).await;
+    for path in [PATH, "later/demo"] {
+        create_project(&app, path).await;
+    }
+    // This user has the name only now.
+    let later = super::insert_user(&state, "later", false).await;
+    assert_eq!(
+        project::Entity::delete_many()
+            .exec(&state.db)
+            .await
+            .unwrap()
+            .rows_affected,
+        2
+    );
+
+    let restarted = store.state(Limits::default()).await;
+    let rows = project::Entity::find()
+        .order_by_asc(project::Column::Path)
+        .all(&restarted.db)
+        .await
+        .unwrap();
+    let owners: Vec<_> = rows
+        .iter()
+        .map(|row| (row.path.as_str(), row.owner_id.as_ref()))
+        .collect();
+    assert_eq!(owners, [(PATH, Some(&alice.id)), ("later/demo", None)]);
+    assert!(
+        rows.iter()
+            .all(|row| row.visibility == ProjectVisibility::Private)
+    );
+    assert_ne!(rows[1].owner_id.as_ref(), Some(&later.id));
+    let app = super::router(restarted);
+    let reply = super::rest(&app, &alice, "GET", PATH, "proposals", &[], None).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+}
+
+/// Open pages learn that a project moved or is gone, also one without a wiki or linked proposals.
+#[tokio::test]
+async fn pages_refresh_when_their_project_moves_or_goes() {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let app = super::router(state.clone());
+    create_project(&app, PATH).await;
+    let stamps = || [PATH, "alice/moved"].map(|path| state.live.stamp(path));
+    let before = stamps();
+    let request = pb::UpdateProjectRequest {
+        path: Some("alice/moved".into()),
+        ..Default::default()
+    };
+    let (status, body) = call(
+        &app,
+        "PATCH",
+        &super::project_uri(PATH),
+        request.encode_to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let moved = stamps();
+    assert!(moved[0] > before[0] && moved[1] > before[1]);
+    super::delete_project(&state, "alice/moved").await;
+    assert!(stamps()[1] > moved[1]);
 }

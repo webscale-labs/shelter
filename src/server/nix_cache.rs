@@ -18,15 +18,16 @@
 //! | `{hash}.narinfo` | the signed metadata of that NAR |
 //! | `nar/{hash}.nar` | the NAR bytes |
 //!
-//! The metadata is signed with a dedicated ed25519 key (`shelter-cache`), which an operator adds
-//! to `trusted-public-keys`; its seed lives beside the database like the auth key.
+//! Each project has an ed25519 key of its own, which signs the metadata when it is served. So a
+//! user of one project's cache trusts nobody but the people and runners of that project: a key for
+//! the whole server would vouch for whatever any project's runner uploads.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read as _, Seek as _};
-use std::os::unix::fs::FileExt as _;
-use std::path::Path;
+use std::os::unix::fs::{DirBuilderExt as _, FileExt as _};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context as _, bail, ensure};
@@ -42,13 +43,12 @@ use crate::server::error::{ApiError, ApiResult};
 use crate::server::key_file;
 use crate::server::nix_store::{self, HASH_LEN, SHA256_LEN, STORE_DIR};
 use crate::server::project::Project;
+use crate::server::project_data::ProjectFiles;
+use crate::server::proposals::rows::project_id;
 use crate::server::reads;
 use crate::server::storage::ProjectId as StorageProjectId;
-use crate::server::storage::Storage;
-use crate::server::storage::now_millis;
-
-/// The name Nix shows for the cache key and looks up in `trusted-public-keys`.
-const KEY_NAME: &str = "shelter-cache";
+use crate::server::storage::{NewNar, Storage, now_millis};
+use crate::server::typeid::ProjectId;
 
 /// The priority the cache advertises to Nix (lower is preferred).
 const PRIORITY: u8 = 40;
@@ -61,48 +61,99 @@ const MAX_NAR_BYTES: u64 = 512 << 20;
 
 const MAX_MANIFEST_BYTES: u64 = 4 << 20;
 
-/// The signing key of the binary cache, loaded once per process.
+/// The file of the key that signed the caches of all projects in older servers.
+const OLD_KEY_FILE: &str = "nix-cache.key";
+
+/// The binary caches' signing keys, one for each project.
 pub struct Cache {
-    key: SigningKey,
+    data_dir: PathBuf,
+    keys: parking_lot::Mutex<HashMap<ProjectId, Arc<CacheKey>>>,
 }
 
 impl Cache {
-    /// Loads the cache key from `dir/nix-cache.key`, creating it on the first start. The file is
-    /// 32 random bytes in hex; the public key is derived from them.
-    pub fn open(dir: &Path) -> anyhow::Result<Self> {
-        let path = dir.join("nix-cache.key");
-        let file = key_file::load_or_create(&path)?;
-        if file.created {
-            tracing::info!(
-                path = %path.display(),
-                "created the Nix binary cache key; add its public key to trusted-public-keys"
+    pub fn new(data_dir: &Path) -> Self {
+        let old = data_dir.join(OLD_KEY_FILE);
+        if old.exists() {
+            tracing::warn!(
+                path = %old.display(),
+                "this key signed the Nix binary caches of all projects and is not used any more; \
+                 each project has its own key now, so everyone who trusts `shelter-cache` must \
+                 replace it with the key on the project's Flake page (docs/operations.md); delete \
+                 the file to end this warning"
             );
         }
-        Ok(Self::from_seed(file.key))
+        Self {
+            data_dir: data_dir.to_owned(),
+            keys: Default::default(),
+        }
     }
 
-    pub(crate) fn from_seed(seed: [u8; 32]) -> Self {
+    /// The key of `project`, created when it is first asked for. The file, 32 random bytes in hex,
+    /// goes with the project ([`ProjectFiles`]).
+    pub async fn key(&self, project: &ProjectId) -> ApiResult<Arc<CacheKey>> {
+        if let Some(key) = self.keys.lock().get(project) {
+            return Ok(key.clone());
+        }
+        let dir = ProjectFiles::CacheKey.dir(&self.data_dir, project);
+        let seed = tokio::task::spawn_blocking(move || {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .with_context(|| format!("failed to create {}", dir.display()))?;
+            key_file::load_or_create(&dir.join("signing.key"))
+        })
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(|error| ApiError::internal(format!("Nix binary cache key: {error:#}")))?
+        .key;
+        let key = Arc::new(CacheKey::new(project, seed));
+        Ok(self
+            .keys
+            .lock()
+            .entry(project.clone())
+            .or_insert(key)
+            .clone())
+    }
+}
+
+/// The key that signs what one project's cache serves.
+pub struct CacheKey {
+    /// Nix looks a signature's key up by its name, so no two projects may have the same one. It is
+    /// made of the ID, which a project keeps when it moves.
+    name: String,
+    key: SigningKey,
+}
+
+impl CacheKey {
+    fn new(project: &ProjectId, seed: [u8; 32]) -> Self {
+        let id = project.as_str();
+        let id = id.rsplit_once('_').map_or(id, |(_, id)| id);
         Self {
+            name: format!("shelter-cache-{id}"),
             key: SigningKey::from_bytes(&seed),
         }
     }
 
-    /// The public key line an operator adds to `trusted-public-keys`:
-    /// `shelter-cache:<base64 ed25519 public key>`.
+    /// The line that users of the cache add to `trusted-public-keys`:
+    /// `shelter-cache-<project>:<base64 ed25519 public key>`.
     pub fn public_key(&self) -> String {
-        format!(
-            "{KEY_NAME}:{}",
-            BASE64.encode(self.key.verifying_key().to_bytes())
-        )
-    }
-
-    pub fn info(&self) -> String {
-        format!("StoreDir: {STORE_DIR}\nWantMassQuery: 1\nPriority: {PRIORITY}\n")
+        let key = self.key.verifying_key();
+        format!("{}:{}", self.name, BASE64.encode(key.to_bytes()))
     }
 
     fn sign(&self, fingerprint: &str) -> String {
         let signature = self.key.sign(fingerprint.as_bytes());
-        format!("{KEY_NAME}:{}", BASE64.encode(signature.to_bytes()))
+        format!("{}:{}", self.name, BASE64.encode(signature.to_bytes()))
+    }
+
+    /// The stored `.narinfo` `text` with this key's signature, and with no other: older servers
+    /// stored the one of their only key.
+    fn signed(&self, text: &str) -> anyhow::Result<String> {
+        let export = Export::from_narinfo(text)?;
+        let mut text = export.narinfo();
+        let _ = writeln!(text, "Sig: {}", self.sign(&export.fingerprint()));
+        Ok(text)
     }
 }
 
@@ -191,8 +242,9 @@ impl Export {
         )
     }
 
-    /// The `.narinfo` text, served at `nar/{nar_hash}.nar`, uncompressed.
-    pub(crate) fn narinfo(&self, cache: &Cache) -> String {
+    /// The `.narinfo` text without a signature. The NAR is served at `nar/{nar_hash}.nar`,
+    /// uncompressed.
+    pub(crate) fn narinfo(&self) -> String {
         let Self {
             store_path,
             nar_hash,
@@ -214,8 +266,34 @@ impl Export {
         if let Some(deriver) = &self.deriver {
             let _ = writeln!(text, "Deriver: {}", base_name(deriver));
         }
-        let _ = writeln!(text, "Sig: {}", cache.sign(&self.fingerprint()));
         text
+    }
+
+    /// Reads the text of [`Self::narinfo`], also with a signature.
+    fn from_narinfo(text: &str) -> anyhow::Result<Self> {
+        let field = |name: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
+        };
+        let required =
+            |name: &str| field(name).with_context(|| format!("a stored narinfo has no {name}"));
+        let nar_hash = required("NarHash")?;
+        let export = Self {
+            nar_hash: nar_hash
+                .strip_prefix("sha256:")
+                .unwrap_or(nar_hash)
+                .to_owned(),
+            store_path: required("StorePath")?.to_owned(),
+            nar_size: required("NarSize")?.parse()?,
+            references: field("References")
+                .into_iter()
+                .flat_map(str::split_whitespace)
+                .map(|name| format!("{STORE_DIR}/{name}"))
+                .collect(),
+            deriver: field("Deriver").map(|name| format!("{STORE_DIR}/{name}")),
+        };
+        export.validate()?;
+        Ok(export)
     }
 
     /// The store path's hash part, which Nix names its `.narinfo` request after.
@@ -230,11 +308,10 @@ fn base_name(path: &str) -> &str {
     nix_store::base_name(path).unwrap_or(path)
 }
 
-/// A validated export with its NAR: the metadata, the NAR's bytes, and their SHA-256.
+/// A validated export with its NAR.
 pub struct Entry {
     export: Export,
     nar: Vec<u8>,
-    nar_sha256: [u8; 32],
 }
 
 impl Entry {
@@ -244,19 +321,11 @@ impl Entry {
         export.validate()?;
         let nar_sha256 = sha2::Sha256::digest(&nar).into();
         export.validate_nar(nar.len() as u64, &nar_sha256)?;
-        Ok(Self {
-            export,
-            nar,
-            nar_sha256,
-        })
+        Ok(Self { export, nar })
     }
 
     pub fn export(&self) -> &Export {
         &self.export
-    }
-
-    pub fn nar_sha256(&self) -> &[u8; 32] {
-        &self.nar_sha256
     }
 }
 
@@ -277,7 +346,16 @@ fn no_nar(code: &'static str) -> ApiError {
 /// `GET .../nix-cache/nix-cache-info`: the cache's identity.
 pub async fn info(state: &AppState, path: &str) -> ApiResult<String> {
     project(state, path).await?;
-    Ok(state.nix_cache.info())
+    Ok(format!(
+        "StoreDir: {STORE_DIR}\nWantMassQuery: 1\nPriority: {PRIORITY}\n"
+    ))
+}
+
+/// `GET .../nix-cache/public-key`: the line for `trusted-public-keys`.
+pub async fn public_key(state: &AppState, path: &str) -> ApiResult<String> {
+    let project = project(state, path).await?;
+    let key = state.nix_cache.key(&project_id(&project)).await?;
+    Ok(key.public_key())
 }
 
 /// `GET .../nix-cache/{path hash}.narinfo`: the signed metadata of the store path whose hash
@@ -287,12 +365,11 @@ pub async fn narinfo(state: &AppState, path: &str, hash: &str) -> ApiResult<Stri
         return Err(no_nar("narinfo_not_found"));
     }
     let project = project(state, path).await?;
-    project
-        .storage
-        .read_narinfo(project.id, hash)
-        .await?
-        .map(|(narinfo, _)| narinfo)
-        .ok_or_else(|| no_nar("narinfo_not_found"))
+    let stored = project.storage.read_narinfo(project.id, hash).await?;
+    let (narinfo, _) = stored.ok_or_else(|| no_nar("narinfo_not_found"))?;
+    let key = state.nix_cache.key(&project_id(&project)).await?;
+    key.signed(&narinfo)
+        .map_err(|error| ApiError::internal(format!("narinfo of {hash}: {error:#}")))
 }
 
 /// `GET .../nix-cache/nar/{hash}.nar`: the NAR bytes of `hash`, or `404`, as an
@@ -322,24 +399,33 @@ pub async fn nar_response(state: &AppState, path: &str, hash: &str) -> ApiResult
     Ok(response)
 }
 
-/// Signs and stores one validated entry.
+/// What a cache holds for a store path.
+pub struct Stored {
+    pub export: Export,
+    /// The hex SHA-256 of the NAR.
+    pub nar_sha256: String,
+}
+
+/// Stores one validated entry, and gives what the cache holds for its path from then on: the first
+/// NAR it got, which differs from this one if the path doesn't build the same twice.
 pub async fn publish(
     storage: &Storage,
-    cache: &Cache,
     project: StorageProjectId,
     entry: &Entry,
-) -> ApiResult<()> {
+) -> ApiResult<Stored> {
     let export = &entry.export;
-    storage
-        .put_nar(
-            project,
-            export.path_hash(),
-            &export.nar_hash,
-            &export.narinfo(cache),
-            &entry.nar,
-            now_millis(),
-        )
-        .await
+    let nar = NewNar {
+        path_hash: export.path_hash(),
+        nar_hash: &export.nar_hash,
+        narinfo: &export.narinfo(),
+        deriver: export.deriver.as_deref(),
+        body: &entry.nar,
+    };
+    let (narinfo, nar_sha256) = storage.put_nar(project, nar, now_millis()).await?;
+    let export = Export::from_narinfo(&narinfo).map_err(|error| {
+        ApiError::internal(format!("narinfo of {}: {error:#}", export.store_path))
+    })?;
+    Ok(Stored { export, nar_sha256 })
 }
 
 /// A guest export on disk, all of it validated: the tar that the CI guest writes, with
@@ -507,13 +593,13 @@ mod tests {
              /nix/store/b595iz5p53fs9lgf9204vrcmis10b2pp-libidn2-2.3.8",
             "the fingerprint sorts and dedups references"
         );
-        let cache = Cache::from_seed([7u8; 32]);
-        let sig = cache.sign(&fingerprint);
-        let raw = BASE64
-            .decode(sig.strip_prefix("shelter-cache:").unwrap())
-            .unwrap();
+        let project = ProjectId::new();
+        let key = CacheKey::new(&project, [7u8; 32]);
+        let sig = key.sign(&fingerprint);
+        let (name, raw) = sig.split_once(':').unwrap();
+        let raw = BASE64.decode(raw).unwrap();
         let signature = Signature::from_bytes(&raw.try_into().unwrap());
-        let public = cache.key.verifying_key();
+        let public = key.key.verifying_key();
         assert!(
             public
                 .verify_strict(fingerprint.as_bytes(), &signature)
@@ -524,14 +610,24 @@ mod tests {
                 .verify_strict(b"another fingerprint", &signature)
                 .is_err()
         );
-        let narinfo = export.narinfo(&cache);
+        // Older servers stored the text with the signature of the key they had for all projects.
+        let narinfo = key
+            .signed(&format!("{}Sig: shelter-cache:AAAA\n", export.narinfo()))
+            .unwrap();
+        assert!(!narinfo.contains("Sig: shelter-cache:"));
         assert!(
             narinfo.contains("URL: nar/0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73.nar")
         );
         assert!(narinfo.contains("References: 5yk9i4x442q0gi3xhjwlkmzq30m8dxmr-xgcc-16.2.0-libgcc b595iz5p53fs9lgf9204vrcmis10b2pp-libidn2-2.3.8"));
         assert!(narinfo.contains("Deriver: gg1090xrkfl4b84w4a8csyn75q3qas1p-glibc-2.44-57.drv"));
         assert!(narinfo.contains(&format!("Sig: {sig}")));
-        assert!(cache.public_key().starts_with("shelter-cache:"));
+        assert!(key.public_key().starts_with(&format!("{name}:")));
+        // Nix takes the first of two keys with the same name.
+        assert_ne!(
+            name,
+            CacheKey::new(&ProjectId::new(), [7u8; 32]).name,
+            "another project"
+        );
     }
 
     const PATH_HASH: &str = "754mnxiiif3q5jm5qvczm0a0d50bp9z";
@@ -619,10 +715,6 @@ mod tests {
             let entry = bundle.entry(index).unwrap();
             assert_eq!(entry.export().nar_hash, hashes[index]);
             assert_eq!(entry.nar, nars[index]);
-            assert_eq!(
-                entry.nar_sha256()[..],
-                sha2::Sha256::digest(nars[index])[..]
-            );
         }
 
         refused(&bundle_tar(&manifest_text, &members[..2]), "lacks the NAR");

@@ -586,7 +586,10 @@ impl Progress {
         }
         self.last = Instant::now();
         self.shown = true;
-        eprint!("\rReceiving objects: {objects} ({})\x1b[K", human_bytes(bytes));
+        eprint!(
+            "\rReceiving objects: {objects} ({})\x1b[K",
+            human_bytes(bytes)
+        );
     }
 
     fn finish(&mut self, objects: usize, bytes: u64) {

@@ -260,11 +260,7 @@ pub fn cmd_server(ui: &mut Ui, subcommand: ServerCommand) -> Result<(), CommandE
         ServerCommand::List => {
             let mut stdout = ui.stdout();
             for (name, entry) in &servers.servers {
-                let mark = if servers.is_default(name) {
-                    '*'
-                } else {
-                    ' '
-                };
+                let mark = if servers.is_default(name) { '*' } else { ' ' };
                 writeln!(stdout, "{mark} {name} {}", entry.url)?;
             }
         }

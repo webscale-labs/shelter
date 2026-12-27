@@ -102,7 +102,12 @@ async fn threads_anchor_to_the_change_that_touched_the_line_and_follow_it() {
     let mut objects = Objects::new();
     let t1 = objects.commit_files(1, &[], "change", &[("f.txt", "1\n2\n3\n4\n5\n")]);
     let a = objects.commit_files(10, &[&t1], "change", &[("f.txt", "1\n2\nA\n3\n4\n5\n")]);
-    let b = objects.commit_files(11, &[&a], "change", &[("f.txt", "1\n2\nA\n3\n4\nB\n5\n"), ("big.txt", &big)]);
+    let b = objects.commit_files(
+        11,
+        &[&a],
+        "change",
+        &[("f.txt", "1\n2\nA\n3\n4\nB\n5\n"), ("big.txt", &big)],
+    );
     f.push(
         objects,
         vec![
@@ -111,7 +116,14 @@ async fn threads_anchor_to_the_change_that_touched_the_line_and_follow_it() {
         ],
     )
     .await;
-    let (status, detail) = f.rest(&f.alice, "POST", "proposals", &[], Some(json!({ "title": "Feature", "source": { "bookmark": "feature" } })))
+    let (status, detail) = f
+        .rest(
+            &f.alice,
+            "POST",
+            "proposals",
+            &[],
+            Some(json!({ "title": "Feature", "source": { "bookmark": "feature" } })),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{detail}");
 
@@ -176,13 +188,15 @@ async fn threads_anchor_to_the_change_that_touched_the_line_and_follow_it() {
             "bad_body",
         ),
     ] {
-        let (got, body) = f.rest(&f.bob, "POST", "proposals/1/threads", &[], Some(thread))
+        let (got, body) = f
+            .rest(&f.bob, "POST", "proposals/1/threads", &[], Some(thread))
             .await;
         assert_eq!((got, code(&body)), (status, expected), "{body}");
     }
     let mut too_large = new_thread(&b, &change(11), "new", 1, "big");
     too_large["file_path"] = json!("big.txt");
-    let (status, body) = f.rest(&f.bob, "POST", "proposals/1/threads", &[], Some(too_large))
+    let (status, body) = f
+        .rest(&f.bob, "POST", "proposals/1/threads", &[], Some(too_large))
         .await;
     assert_eq!(
         (status, code(&body)),
@@ -192,7 +206,12 @@ async fn threads_anchor_to_the_change_that_touched_the_line_and_follow_it() {
     // Revision 2 amends A elsewhere in the file: the thread on A moves down a line.
     let mut objects = Objects::new();
     let a2 = objects.commit_files(10, &[&t1], "change", &[("f.txt", "0\n1\n2\nA\n3\n4\n5\n")]);
-    let b2 = objects.commit_files(11, &[&a2], "change", &[("f.txt", "0\n1\n2\nA\n3\n4\nB\n5\n")]);
+    let b2 = objects.commit_files(
+        11,
+        &[&a2],
+        "change",
+        &[("f.txt", "0\n1\n2\nA\n3\n4\nB\n5\n")],
+    );
     f.push(objects, vec![update("feature", Some(&b), Some(&b2))])
         .await;
     let list = f.threads(&f.bob, None).await;
@@ -211,7 +230,8 @@ async fn threads_anchor_to_the_change_that_touched_the_line_and_follow_it() {
     // Revision 1 still shows the original lines.
     let first = f.threads(&f.bob, Some(1)).await;
     assert_eq!(thread(&first, &on_a["id"])["position"]["line"], 3);
-    let (status, body) = f.rest(&f.bob, "GET", "proposals/1/threads?revision=9", &[], None)
+    let (status, body) = f
+        .rest(&f.bob, "GET", "proposals/1/threads?revision=9", &[], None)
         .await;
     assert_eq!(
         (status, code(&body)),
@@ -220,9 +240,24 @@ async fn threads_anchor_to_the_change_that_touched_the_line_and_follow_it() {
 
     // Revision 3 only rebases onto a new trunk that changed another file: still current.
     let mut objects = Objects::new();
-    let t2 = objects.commit_files(2, &[&t1], "change", &[("f.txt", "1\n2\n3\n4\n5\n"), ("g.txt", "g\n")]);
-    let a3 = objects.commit_files(10, &[&t2], "change", &[("f.txt", "0\n1\n2\nA\n3\n4\n5\n"), ("g.txt", "g\n")]);
-    let b3 = objects.commit_files(11, &[&a3], "change", &[("f.txt", "0\n1\n2\nA\n3\n4\nB\n5\n"), ("g.txt", "g\n")]);
+    let t2 = objects.commit_files(
+        2,
+        &[&t1],
+        "change",
+        &[("f.txt", "1\n2\n3\n4\n5\n"), ("g.txt", "g\n")],
+    );
+    let a3 = objects.commit_files(
+        10,
+        &[&t2],
+        "change",
+        &[("f.txt", "0\n1\n2\nA\n3\n4\n5\n"), ("g.txt", "g\n")],
+    );
+    let b3 = objects.commit_files(
+        11,
+        &[&a3],
+        "change",
+        &[("f.txt", "0\n1\n2\nA\n3\n4\nB\n5\n"), ("g.txt", "g\n")],
+    );
     f.push(
         objects,
         vec![
@@ -242,8 +277,18 @@ async fn threads_anchor_to_the_change_that_touched_the_line_and_follow_it() {
 
     // Revision 4 rewrites the commented line: outdated, addressed in revision 4.
     let mut objects = Objects::new();
-    let a4 = objects.commit_files(10, &[&t2], "change", &[("f.txt", "0\n1\n2\nA2\n3\n4\n5\n"), ("g.txt", "g\n")]);
-    let b4 = objects.commit_files(11, &[&a4], "change", &[("f.txt", "0\n1\n2\nA2\n3\n4\nB\n5\n"), ("g.txt", "g\n")]);
+    let a4 = objects.commit_files(
+        10,
+        &[&t2],
+        "change",
+        &[("f.txt", "0\n1\n2\nA2\n3\n4\n5\n"), ("g.txt", "g\n")],
+    );
+    let b4 = objects.commit_files(
+        11,
+        &[&a4],
+        "change",
+        &[("f.txt", "0\n1\n2\nA2\n3\n4\nB\n5\n"), ("g.txt", "g\n")],
+    );
     f.push(objects, vec![update("feature", Some(&b3), Some(&b4))])
         .await;
     let list = f.threads(&f.bob, None).await;
@@ -283,7 +328,14 @@ async fn pending_comments_stay_private_and_resolving_is_restricted() {
         ],
     )
     .await;
-    let (status, detail) = f.rest(&f.alice, "POST", "proposals", &[], Some(json!({ "title": "Feature", "source": { "bookmark": "feature" } })))
+    let (status, detail) = f
+        .rest(
+            &f.alice,
+            "POST",
+            "proposals",
+            &[],
+            Some(json!({ "title": "Feature", "source": { "bookmark": "feature" } })),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{detail}");
 
@@ -301,7 +353,14 @@ async fn pending_comments_stay_private_and_resolving_is_restricted() {
         mine["files"],
         json!([{ "file_path": "f.txt", "threads": 1, "unresolved": 1 }])
     );
-    let (status, body) = f.rest(&f.alice, "POST", &format!("proposals/1/threads/{id}/comments"), &[], Some(json!({ "body": "Hi" })))
+    let (status, body) = f
+        .rest(
+            &f.alice,
+            "POST",
+            &format!("proposals/1/threads/{id}/comments"),
+            &[],
+            Some(json!({ "body": "Hi" })),
+        )
         .await;
     assert_eq!(
         (status, code(&body)),
@@ -314,10 +373,24 @@ async fn pending_comments_stay_private_and_resolving_is_restricted() {
         .await;
     let id = open["id"].as_str().unwrap();
     let comments = format!("proposals/1/threads/{id}/comments");
-    let (status, reply) = f.rest(&f.bob, "POST", &comments, &[], Some(json!({ "body": "Pending reply", "pending": true })))
+    let (status, reply) = f
+        .rest(
+            &f.bob,
+            "POST",
+            &comments,
+            &[],
+            Some(json!({ "body": "Pending reply", "pending": true })),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{reply}");
-    let (status, answer) = f.rest(&f.alice, "POST", &comments, &[], Some(json!({ "body": "Answer" })))
+    let (status, answer) = f
+        .rest(
+            &f.alice,
+            "POST",
+            &comments,
+            &[],
+            Some(json!({ "body": "Answer" })),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{answer}");
     assert_eq!(answer["author"], "alice");
@@ -341,7 +414,14 @@ async fn pending_comments_stay_private_and_resolving_is_restricted() {
 
     // Only a comment's author edits or deletes it.
     let own = format!("{comments}/{}", answer["id"].as_str().unwrap());
-    let (status, body) = f.rest(&f.bob, "PATCH", &own, &[], Some(json!({ "body": "Mine now" })))
+    let (status, body) = f
+        .rest(
+            &f.bob,
+            "PATCH",
+            &own,
+            &[],
+            Some(json!({ "body": "Mine now" })),
+        )
         .await;
     assert_eq!(
         (status, code(&body)),
@@ -353,7 +433,14 @@ async fn pending_comments_stay_private_and_resolving_is_restricted() {
         (status, code(&body)),
         (StatusCode::NOT_FOUND, "comment_not_found")
     );
-    let (status, edited) = f.rest(&f.alice, "PATCH", &own, &[], Some(json!({ "body": "Edited" })))
+    let (status, edited) = f
+        .rest(
+            &f.alice,
+            "PATCH",
+            &own,
+            &[],
+            Some(json!({ "body": "Edited" })),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{edited}");
     assert_eq!(edited["body"], "Edited");
@@ -393,10 +480,17 @@ async fn pending_comments_stay_private_and_resolving_is_restricted() {
     let (status, deleted) = f.rest(&f.bob, "DELETE", &draft_comment, &[], None).await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
     assert_eq!(deleted["thread_deleted"], true);
-    let (status, body) = f.rest(&f.bob, "PUT", &format!(
-        "proposals/1/threads/{}/resolved",
-        draft["id"].as_str().unwrap()
-    ), &[], None)
+    let (status, body) = f
+        .rest(
+            &f.bob,
+            "PUT",
+            &format!(
+                "proposals/1/threads/{}/resolved",
+                draft["id"].as_str().unwrap()
+            ),
+            &[],
+            None,
+        )
         .await;
     assert_eq!(
         (status, code(&body)),
@@ -414,7 +508,14 @@ async fn propose(f: &Fixture, objects: Objects, t1: &Bytes, head: &Bytes) {
         ],
     )
     .await;
-    let (status, detail) = f.rest(&f.alice, "POST", "proposals", &[], Some(json!({ "title": "Feature", "source": { "bookmark": "feature" } })))
+    let (status, detail) = f
+        .rest(
+            &f.alice,
+            "POST",
+            "proposals",
+            &[],
+            Some(json!({ "title": "Feature", "source": { "bookmark": "feature" } })),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{detail}");
 }
@@ -438,7 +539,13 @@ async fn replies_racing_the_deletion_of_the_last_comment_are_never_lost() {
         let id = opened["id"].as_str().unwrap();
         let comment = opened["comments"][0]["id"].as_str().unwrap();
         let comments = format!("proposals/1/threads/{id}/comments");
-        let reply = f.rest(&f.alice, "POST", &comments, &[], Some(json!({ "body": "Reply" })));
+        let reply = f.rest(
+            &f.alice,
+            "POST",
+            &comments,
+            &[],
+            Some(json!({ "body": "Reply" })),
+        );
         let own = format!("{comments}/{comment}");
         let delete = f.rest(&f.bob, "DELETE", &own, &[], None);
         let ((replied, reply_body), (deleted, delete_body)) = tokio::join!(reply, delete);

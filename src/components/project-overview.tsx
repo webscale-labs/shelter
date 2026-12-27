@@ -243,6 +243,10 @@ function ProjectSummary({ path, root, flake }: { path: string; root: PathView; f
   const more = entries.length - 3 + (root.entriesTruncated ? 1 : 0);
   const nixLabel = tackOnly ? "Tack" : "Flake";
   const nixFile = tackOnly ? ".tack/pins.toml" : "flake.nix";
+  // Visitors read the file itself: the Flake page needs an account.
+  const nixFileHref = codeHref(path, "trunk()", nixFile);
+  const nixDetail =
+    flake !== null && "failed" in flake ? "couldn’t be read" : `${inputs.length} ${plural(inputs.length, "input")}`;
   return (
     <>
       <Card className="gap-0 p-0 md:hidden">
@@ -256,13 +260,9 @@ function ProjectSummary({ path, root, flake }: { path: string; root: PathView; f
           }
         />
         {flake !== null && (
-          <SummaryRow
-            href={projectHref(path, "/flake")}
-            title={nixLabel}
-            detail={
-              "failed" in flake ? "couldn’t be read" : `${inputs.length} ${plural(inputs.length, "input")}`
-            }
-          />
+          <WithAccount otherwise={<SummaryRow className="border-t" href={nixFileHref} title={nixLabel} detail={nixDetail} />}>
+            <SummaryRow className="border-t" href={projectHref(path, "/flake")} title={nixLabel} detail={nixDetail} />
+          </WithAccount>
         )}
       </Card>
       <aside
@@ -303,12 +303,20 @@ function ProjectSummary({ path, root, flake }: { path: string; root: PathView; f
             ) : (
               <>
                 <FlakeSummary flake={flake} inputs={inputs} />
-                <OverviewNixQuickUse path={path} flake={flake} />
+                {(flake.nix !== null || flake.tack !== null) && (
+                  <OverviewNixQuickUse
+                    path={path}
+                    commit={flake.commit.commitId}
+                    hasFlake={flake.nix !== null}
+                    buildCount={flake.cacheSummary.buildCount}
+                    buildsBytes={flake.cacheSummary.buildsBytes}
+                  />
+                )}
               </>
             )}
             <WithAccount
               otherwise={
-                <a href={codeHref(path, "trunk()", nixFile)} className={cn("w-fit text-caption", ACCENT_LINK)}>
+                <a href={nixFileHref} className={cn("w-fit text-caption", ACCENT_LINK)}>
                   View {nixFile} →
                 </a>
               }
@@ -328,11 +336,11 @@ function entryLabel(entry: { name: string; kind: string }): string {
   return entry.kind === "directory" ? `${entry.name}/` : entry.name;
 }
 
-function SummaryRow({ href, title, detail }: { href: string; title: string; detail: string }) {
+function SummaryRow({ href, title, detail, className }: { href: string; title: string; detail: string; className?: string }) {
   return (
     <a
       href={href}
-      className="flex min-w-0 items-baseline gap-2.5 border-border px-4 py-3.5 not-first:border-t hover:bg-secondary/50"
+      className={cn("flex min-w-0 items-baseline gap-2.5 border-border px-4 py-3.5 hover:bg-secondary/50", className)}
     >
       <span className="text-label font-bold text-foreground">{title}</span>
       <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground">{detail}</span>

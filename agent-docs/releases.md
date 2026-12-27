@@ -24,9 +24,13 @@ Steps 1 to 4 write nothing. The others share no transaction, but publishing agai
 
 A release may pin flake packages, as the NAR of each output built at the release's exact commit. The trunk CI records every output it publishes in `shelter_builds` (see [nix-cache.md](nix-cache.md)); a draft's `packages` names `packages.<system>.<attr>` outputs, each resolved against the builds of the resolved commit. A selection whose package has no build at that commit is `409 build_not_ready` naming it, so a release never attaches a different commit's build. Publishing pins the resolved `{ attr, system, store_path, nar_hash, nar_sha256, size }` into `artifacts`, which never changes: a later tag move or revision can't swap a build underneath a published release. Each pinned artifact is a `ReleaseDownload` named `<attr>-<system>.nar`, `store_path` set so a caller can `nix copy` it from the project's binary cache.
 
+The runtime closure of a package needs an account (`closureSnapshot`). So visitors don't see its section, and for users it loads when they open it.
+
 ### SBOMs and reproducibility
 
 `release_sbom.rs`. Publishing a release with packages writes an SPDX 2.3 and a CycloneDX 1.5 document and stores them like the source archive (`releases.sboms` has their hashes), so they never change afterwards. They list the runtime closures of exactly the pinned packages, plus the direct inputs of each package's derivation when the evaluation recorded them. Licenses are `NOASSERTION`: Nix records none for a store path. If the closure of any pinned package isn't recorded completely (CI records at most 2,048 paths), the release is published without SBOMs and `sbomMissing` says why. Releases from before this have none.
+
+Older servers could pin the hash of a build that the cache never stored, as it had another build of the same path. A server that starts corrects these releases (`correct_pins`), unless an SBOM or a signed attestation may name that hash. Those stay as they are, and the download answers `404 package_never_stored` with the reason. `404 package_removed` is for a package that a cleanup by an older server removed.
 
 `{name}-{version}.repro-attestation.json` is an in-toto statement signed with the server's signing key. Its subjects are only the pinned packages whose newest rebuild ([reproducibility checks](nix-forge-plan.md#10-reproducibility-checks)) gave the very bytes that the release ships, matched by system, attribute, store path, and NAR hash; the source archive is never one. The badge counts the same packages. It is made for each request, because rebuilds may come after the release, and not at all once the server's key was replaced (`ServerSigner::ensure_current`).
 

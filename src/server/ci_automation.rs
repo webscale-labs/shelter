@@ -1,6 +1,6 @@
 //! Durable jobs for exact published refs and on-demand Flake page evaluation.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,7 +12,10 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::RepoPathBuf;
 use sea_orm::sea_query::StringLen;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult, TransactionTrait as _};
-use shelter_proto::runner::{BuildPlan, JobLimits, ReproOutcome, ReproStatus, RunnerFileKind};
+use shelter_proto::runner::{
+    BuildPlan, CacheAttempt, JobLimits, ReproOutcome, ReproStatus, RunnerFileKind,
+};
+use treat::assets::sqlx::{self, SqliteConnection};
 use treat::extract::Extract;
 
 use super::ci::guest::{self, PreparedGuest};
@@ -26,6 +29,7 @@ use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::built_closures;
 use crate::server::ci_cve::{ProposalCves, proposal_cves};
+use crate::server::entities::user;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::lock_diff::{self, LockFileDiff};
 use crate::server::nix_cache::{self, Bundle};
@@ -35,13 +39,17 @@ use crate::server::nix_diff::{
 use crate::server::nix_drv_diff::{ChangedInput, Changes, DrvDiff, DrvGraph, DrvSnapshot};
 use crate::server::nix_nixos_diff::{NixosHostDiff, NixosSummary};
 use crate::server::nix_store;
+use crate::server::num::saturating_i64;
 use crate::server::project::Project;
 use crate::server::query::statement;
-use crate::server::reads::project_path;
+use crate::server::reads::{self, FlakeFile, project_path};
 use crate::server::repo::files::{EntryKind, PathRead};
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::scip_index::{self, ScipResult};
-use crate::server::storage::{BuildArtifact, ProjectPath, now_millis};
+use crate::server::storage::{
+    BuildArtifact, CacheCleanup, CacheRoots, ProjectId as StorageProjectId, ProjectPath, Storage,
+    now_millis,
+};
 use crate::server::subprojects::is_wiki;
 use crate::server::typeid::{ProjectId, ProposalId, UserId};
 
@@ -55,6 +63,14 @@ const DEV_SHELLS: &str = "devShells";
 /// The system whose jobs have no suffix in their `job_key`, as those from before other systems.
 const BUILD_SYSTEM: &str = "x86_64-linux";
 const MAX_OUTPUTS: usize = 1024;
+/// The outputs of one derivation.
+const MAX_DRV_OUTPUTS: usize = 64;
+/// The end of the reason why a package is not in the binary cache.
+const MAX_EXPORT_ERROR_BYTES: usize = 2048;
+/// The derivations that one cache job adds. Another job takes the rest.
+const MAX_CACHE_JOB: usize = 64;
+/// The JSON of all derivation diffs of one [`compare`].
+const MAX_DRV_DIFF_BYTES: usize = 1 << 20;
 
 /// Native Nix system of this server's in-process runner.
 pub(super) fn local_system() -> &'static str {
@@ -77,7 +93,7 @@ const MAX_QUEUED_EVALUATIONS: i64 = 32;
 const SANDBOX_JOBS_DDL: &str = "CREATE TABLE IF NOT EXISTS sandbox_jobs (
      id INTEGER PRIMARY KEY AUTOINCREMENT,
      project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
-     kind TEXT NOT NULL CHECK (kind IN ('trunk', 'proposal', 'eval', 'effect', 'scratch', 'reproducibility', 'deploy')),
+     kind TEXT NOT NULL CHECK (kind IN ('trunk', 'proposal', 'eval', 'effect', 'scratch', 'reproducibility', 'cache', 'deploy')),
      job_key TEXT NOT NULL,
      commit_id TEXT NOT NULL,
      before_commit TEXT,
@@ -91,11 +107,11 @@ const SANDBOX_JOBS_DDL: &str = "CREATE TABLE IF NOT EXISTS sandbox_jobs (
      build_graph TEXT,
      eval_stats TEXT,
      target_system TEXT NOT NULL DEFAULT 'x86_64-linux',
-     required_labels TEXT NOT NULL DEFAULT '[]',
      runner_id TEXT,
      lease_token_hash TEXT,
      lease_expires_at INTEGER,
      attempt INTEGER NOT NULL DEFAULT 0,
+     earlier_attempts INTEGER NOT NULL DEFAULT 0,
      bookmark TEXT,
      effect_name TEXT,
      no_supersede INTEGER NOT NULL DEFAULT 0,
@@ -129,11 +145,11 @@ const JOB_COLUMNS: &[&str] = &[
     "build_graph",
     "eval_stats",
     "target_system",
-    "required_labels",
     "runner_id",
     "lease_token_hash",
     "lease_expires_at",
     "attempt",
+    "earlier_attempts",
     "bookmark",
     "effect_name",
     "no_supersede",
@@ -170,7 +186,7 @@ pub(super) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
     let complete = JOB_COLUMNS
         .iter()
         .all(|column| old.iter().any(|name| name == column))
-        && ["'deploy'", "'superseded'", "AUTOINCREMENT"]
+        && ["'deploy'", "'cache'", "'superseded'", "AUTOINCREMENT"]
             .iter()
             .all(|value| current.contains(value));
     if !complete {
@@ -193,12 +209,23 @@ pub(super) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
     for index in [
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_queued ON sandbox_jobs (kind, id) WHERE status = 'queued'",
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_commit ON sandbox_jobs (project_id, commit_id, kind, id)",
+        // A project's newest evaluations, without reading the manifests of all.
+        "CREATE INDEX IF NOT EXISTS sandbox_jobs_evaluated ON sandbox_jobs (project_id, target_system, id) WHERE kind = 'trunk' AND manifest IS NOT NULL",
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_proposal ON sandbox_jobs (proposal_id, commit_id, id)",
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_bookmark ON sandbox_jobs (project_id, bookmark, kind, status, id)",
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_lease ON sandbox_jobs (status, lease_expires_at) WHERE status = 'running'",
     ] {
         db.execute_raw(statement(index, [])).await?;
     }
+    // Older servers stored a derivation's diff once for each output that names it, up to many MiB.
+    db.execute_raw(statement(
+        "UPDATE sandbox_jobs SET changes = (
+             SELECT json_group_array(json_remove(change.value, '$.drvDiff'))
+             FROM json_each(sandbox_jobs.changes) change)
+         WHERE octet_length(changes) > ?",
+        [saturating_i64(4 * MAX_DRV_DIFF_BYTES).into()],
+    ))
+    .await?;
     Ok(())
 }
 
@@ -216,7 +243,7 @@ pub(super) async fn recover(db: &DatabaseConnection) -> Result<(), DbErr> {
              log = CASE kind WHEN 'effect'
                  THEN COALESCE(log, '') || '\nInterrupted by a server restart. Effects are not run again by themselves.'
                  ELSE 'The server stopped twice while this job ran; not retried.' END
-         WHERE status = 'running' AND runner_id IS NULL AND (kind = 'effect' OR attempt >= ?)",
+         WHERE status = 'running' AND runner_id IS NULL AND (kind = 'effect' OR attempt - earlier_attempts >= ?)",
         [now_millis().into(), MAX_ATTEMPTS.into()],
     ))
     .await?;
@@ -288,7 +315,7 @@ pub(crate) async fn queue_proposal(
     Ok(())
 }
 
-/// The checks of a commit of a proposal, on every system that has a runner.
+/// The checks of a commit of a proposal, on every system that has a runner. They wait for a paused one.
 pub(super) struct ProposalRun<'a> {
     pub(super) project: &'a ProjectId,
     pub(super) proposal: &'a str,
@@ -305,7 +332,7 @@ pub(super) async fn queue_checks(
     run: &ProposalRun<'_>,
     local: bool,
 ) -> Result<(), DbErr> {
-    for system in super::ci_runners::eligible_systems_conn(db, run.project, local).await? {
+    for system in super::ci_runners::check_systems(db, run.project, local).await? {
         let job_key = if system == BUILD_SYSTEM {
             run.key.clone()
         } else {
@@ -387,7 +414,10 @@ async fn queue_evaluation(
     proposal: Option<i32>,
     local: bool,
 ) -> Result<bool, DbErr> {
-    let systems = super::ci_runners::eligible_systems_conn(db, project, local).await?;
+    let mut systems = super::ci_runners::eligible_systems_conn(db, project, local).await?;
+    if systems.is_empty() {
+        systems = super::ci_runners::check_systems(db, project, local).await?;
+    }
     let target_system = systems
         .iter()
         .find(|s| s.as_str() == local_system())
@@ -470,6 +500,8 @@ pub struct FlakeOutput {
     pub closure_size: Option<i64>,
     /// Number of store paths in the runtime closure, when recorded.
     pub closure_paths: Option<i64>,
+    /// Why the project's binary cache lacks it, when the last try to add it failed.
+    pub cache_error: Option<String>,
 }
 
 #[treat::schema(rename_all = "snake_case")]
@@ -488,6 +520,9 @@ pub struct FlakeChange {
     pub change: Change,
     pub closure_diff: Option<ClosureDiff>,
     pub drv_diff: Option<DrvDiff>,
+    /// Why there is no `drv_diff` although the derivation changed: another output has the same one,
+    /// or there are too many.
+    pub drv_diff_note: Option<String>,
 }
 
 /// Whether CI builds the output `kind` for `target_system`.
@@ -539,6 +574,10 @@ pub(super) struct Manifest {
     pub(super) outputs: Vec<FlakeOutput>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) drvs: BTreeMap<String, DrvSnapshot>,
+    /// The names and store paths of the outputs of each package and dev shell, by derivation. A path is
+    /// `None` if Nix doesn't know it before the build. Older images say nothing here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    drv_outputs: BTreeMap<String, BTreeMap<String, Option<String>>>,
     /// What the outputs are built from, to explain a rebuild.
     #[serde(default, skip_serializing_if = "DrvGraph::is_empty")]
     graph: DrvGraph,
@@ -561,6 +600,23 @@ impl Manifest {
                 Some((derivation, output.name.clone(), output.system.clone()?))
             })
             .collect()
+    }
+
+    /// The store paths of all outputs of `derivation`, if the manifest says them.
+    fn outputs_of(&self, derivation: &str) -> Option<Vec<String>> {
+        self.drv_outputs
+            .get(derivation)?
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// The store path of `derivation` that stands for the package: `out`, or the first by name if it has
+    /// none. `None` if the manifest doesn't say.
+    fn main_output(&self, derivation: &str) -> Option<&str> {
+        let outputs = self.drv_outputs.get(derivation)?;
+        let main = outputs.get("out").or_else(|| outputs.values().next())?;
+        main.as_deref()
     }
 
     /// Adds what the host measured of the evaluation.
@@ -590,6 +646,8 @@ struct RawManifest {
     outputs: Vec<RawFlakeOutput>,
     #[serde(default)]
     drvs: BTreeMap<String, DrvSnapshot>,
+    #[serde(default)]
+    drv_outputs: BTreeMap<String, BTreeMap<String, Option<String>>>,
     #[serde(default)]
     graph: DrvGraph,
     #[serde(default)]
@@ -637,6 +695,7 @@ impl From<RawManifest> for Manifest {
                     cached_nar_size: None,
                     closure_size: None,
                     closure_paths: None,
+                    cache_error: None,
                 }
             })
             .collect();
@@ -654,6 +713,7 @@ impl From<RawManifest> for Manifest {
             eval_status,
             outputs,
             drvs: raw.drvs,
+            drv_outputs: raw.drv_outputs,
             graph: raw.graph,
             nixos_summaries,
             stats,
@@ -662,7 +722,7 @@ impl From<RawManifest> for Manifest {
 }
 
 /// Reads `sandbox_jobs.changes`: [`FlakeChange`]s, of which older jobs stored fewer fields.
-fn stored_changes(json: &str) -> Result<Vec<FlakeChange>, serde_json::Error> {
+pub(super) fn stored_changes(json: &str) -> Result<Vec<FlakeChange>, serde_json::Error> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct StoredChange {
@@ -672,6 +732,8 @@ fn stored_changes(json: &str) -> Result<Vec<FlakeChange>, serde_json::Error> {
         change: Change,
         #[serde(default)]
         drv_diff: Option<serde_json::Value>,
+        #[serde(default)]
+        drv_diff_note: Option<String>,
     }
     let changes: Vec<StoredChange> = serde_json::from_str(json)?;
     changes
@@ -691,6 +753,7 @@ fn stored_changes(json: &str) -> Result<Vec<FlakeChange>, serde_json::Error> {
                 change: item.change,
                 closure_diff: None,
                 drv_diff: drv_diff.transpose()?,
+                drv_diff_note: item.drv_diff_note,
             })
         })
         .collect()
@@ -723,6 +786,8 @@ pub struct FlakeEvaluation {
     pub system_runs: Vec<SystemRunStatus>,
     /// Only the status is there, as the rest can show inputs that the viewer can't read. `log` says so.
     pub output_hidden: bool,
+    /// The viewer may start the checks again, as this is trunk ([`run_trunk_checks`]).
+    pub can_run_checks: bool,
 }
 
 impl FlakeEvaluation {
@@ -737,6 +802,7 @@ impl FlakeEvaluation {
             graph: None,
             system_runs: Vec::new(),
             output_hidden: false,
+            can_run_checks: false,
         }
     }
 }
@@ -823,15 +889,12 @@ impl Revision {
         else {
             return Ok(None);
         };
-        let has_remote =
-            super::ci_runners::has_enabled_runner(&state.db, Some(&self.project_id)).await?;
-        if state.ci.is_none()
-            && !has_remote
-            && matches!(row.status, CheckStatus::Queued | CheckStatus::Running)
+        if row.status == CheckStatus::Queued
+            && let Some(why) = no_active_runner(state, &self.project_id).await?
         {
             return Ok(Some(FlakeEvaluation::empty(
                 EvaluationStatus::Disabled,
-                None,
+                Some(why),
             )));
         }
         let system_runs = self.system_runs(state).await?;
@@ -866,25 +929,45 @@ impl Revision {
             .map(stored_changes)
             .transpose()
             .map_err(invalid)?;
-        let project = state.registry.get(&self.path).await.ok();
-        let new_snaps = match &project {
-            Some(project) => project
-                .storage
-                .read_closure_snapshots(project.id, &self.commit)
-                .await
-                .unwrap_or_default(),
-            None => std::collections::BTreeMap::new(),
+        let project = state.registry.get(&self.path).await?;
+        // An older commit may have built what this one changed or what it changed from, such as
+        // when a push takes a change back.
+        let modified: HashSet<built_closures::OutputKey> = changes
+            .iter()
+            .flatten()
+            .filter(|change| change.kind == PACKAGES && change.change == Change::Modified)
+            .filter_map(|change| Some((change.system.clone()?, change.name.clone())))
+            .collect();
+        let closures = async |commit: &str, evaluated: Option<built_closures::Derivations>| {
+            let wanted = evaluated.map(|mut derivations| {
+                derivations.retain(|key, _| modified.contains(key));
+                derivations
+            });
+            built_closures::closures(&state.db, &project, commit, wanted.as_ref()).await
         };
-        if let Some(project) = &project {
+        let evaluated = built_closures::derivations_of(&manifest.outputs);
+        let new_snaps = closures(&self.commit, Some(evaluated)).await?;
+        let derivations = manifest
+            .outputs
+            .iter()
+            .filter_map(|o| o.derivation.as_deref());
+        let cache_errors = project
+            .storage
+            .export_errors(project.id, &derivations.collect())
+            .await?;
+        {
             let builds = project
                 .storage
                 .read_all_builds(project.id, &self.commit)
-                .await
-                .unwrap_or_default();
+                .await?;
             for output in &mut manifest.outputs {
                 if output.kind != PACKAGES && output.kind != DEV_SHELLS {
                     continue;
                 }
+                output.cache_error = output
+                    .derivation
+                    .as_ref()
+                    .and_then(|derivation| cache_errors.get(derivation).cloned());
                 let Some(system) = output.system.as_deref() else {
                     continue;
                 };
@@ -900,8 +983,8 @@ impl Revision {
                 } else {
                     (system.to_owned(), output.name.clone())
                 };
-                if let Some(snap_json) = new_snaps.get(&snap_key)
-                    && let Ok(snap) = ClosureSnapshot::parse(snap_json)
+                if let Some(built) = new_snaps.get(&snap_key)
+                    && let Ok(snap) = ClosureSnapshot::parse(&built.json)
                 {
                     let view = snap.to_view();
                     output.closure_size = Some(view.total_size);
@@ -909,14 +992,12 @@ impl Revision {
                 }
             }
         }
-        if let (Some(before), Some(list), Some(project)) =
-            (row.before_commit.as_deref(), changes.as_mut(), &project)
+        if let (Some(before), Some(list)) = (row.before_commit.as_deref(), changes.as_mut())
+            && !modified.is_empty()
         {
-            let old_snaps = project
-                .storage
-                .read_closure_snapshots(project.id, before)
-                .await
-                .unwrap_or_default();
+            let evaluated =
+                built_closures::derivations(&state.db, self.project_id.as_str(), before).await?;
+            let old_snaps = closures(before, evaluated).await?;
             for change in list.iter_mut() {
                 if change.kind != PACKAGES || change.change != Change::Modified {
                     continue;
@@ -925,10 +1006,10 @@ impl Revision {
                     continue;
                 };
                 let key = (system.to_owned(), change.name.clone());
-                if let (Some(old_json), Some(new_json)) = (old_snaps.get(&key), new_snaps.get(&key))
+                if let (Some(old), Some(new)) = (old_snaps.get(&key), new_snaps.get(&key))
                     && let (Ok(old_snap), Ok(new_snap)) = (
-                        ClosureSnapshot::parse(old_json),
-                        ClosureSnapshot::parse(new_json),
+                        ClosureSnapshot::parse(&old.json),
+                        ClosureSnapshot::parse(&new.json),
                     )
                 {
                     change.closure_diff = Some(ClosureDiff::between(&old_snap, &new_snap));
@@ -949,6 +1030,7 @@ impl Revision {
             graph,
             system_runs,
             output_hidden: false,
+            can_run_checks: false,
         }))
     }
 
@@ -988,7 +1070,19 @@ impl Revision {
     }
 }
 
-/// Closure diffs for every package output built at both `from` and `to` (REST & RPC helper).
+/// The closures of the outputs of `commit`, also of those that an older commit built.
+async fn closures_at(
+    state: &AppState,
+    project: &Project,
+    commit: &str,
+) -> ApiResult<built_closures::Closures> {
+    let id = crate::server::proposals::rows::project_id(project);
+    let evaluated = built_closures::derivations(&state.db, id.as_str(), commit).await?;
+    built_closures::closures(&state.db, project, commit, evaluated.as_ref()).await
+}
+
+/// Closure diffs for every output whose closure at `from` and `to` is recorded, but for those that
+/// both have from the same build.
 pub async fn compare_closures(
     state: &AppState,
     viewer: &UserId,
@@ -1004,22 +1098,20 @@ pub async fn compare_closures(
     for commit in [&from_id, &to_id] {
         require_ci_output(state, Some(viewer), &project_id, &commit.hex()).await?;
     }
-    let old_snaps = project
-        .storage
-        .read_closure_snapshots(project.id, &from_id.hex())
-        .await?;
-    let new_snaps = project
-        .storage
-        .read_closure_snapshots(project.id, &to_id.hex())
-        .await?;
+    let old_closures = closures_at(state, project, &from_id.hex()).await?;
+    let new_closures = closures_at(state, project, &to_id.hex()).await?;
     let mut diffs = Vec::new();
-    for ((system, attr), new_json) in new_snaps {
-        let Some(old_json) = old_snaps.get(&(system.clone(), attr.clone())) else {
+    for (key, new) in new_closures {
+        let Some(old) = old_closures.get(&key) else {
             continue;
         };
+        if old.commit == new.commit {
+            continue;
+        }
+        let (system, attr) = key;
         if let (Ok(old_snap), Ok(new_snap)) = (
-            ClosureSnapshot::parse(old_json),
-            ClosureSnapshot::parse(&new_json),
+            ClosureSnapshot::parse(&old.json),
+            ClosureSnapshot::parse(&new.json),
         ) {
             diffs.push(OutputClosureDiff {
                 attr,
@@ -1048,24 +1140,16 @@ pub async fn closure_diff(
     for commit in [&from_commit, &to_commit] {
         require_ci_output(state, Some(&viewer.user().id), &project_id, commit).await?;
     }
-    let Some(old_json) = project
-        .storage
-        .read_closure_snapshot(project.id, &from_commit, &system, &attr)
-        .await?
-    else {
+    let key = (system, attr);
+    let old = closures_at(state, &project, &from_commit).await?;
+    let new = closures_at(state, &project, &to_commit).await?;
+    let (Some(old), Some(new)) = (old.get(&key), new.get(&key)) else {
         return Ok(None);
     };
-    let Some(new_json) = project
-        .storage
-        .read_closure_snapshot(project.id, &to_commit, &system, &attr)
-        .await?
-    else {
-        return Ok(None);
-    };
-    let Ok(old_snap) = ClosureSnapshot::parse(&old_json) else {
-        return Ok(None);
-    };
-    let Ok(new_snap) = ClosureSnapshot::parse(&new_json) else {
+    let (Ok(old_snap), Ok(new_snap)) = (
+        ClosureSnapshot::parse(&old.json),
+        ClosureSnapshot::parse(&new.json),
+    ) else {
         return Ok(None);
     };
     Ok(Some(ClosureDiff::between(&old_snap, &new_snap)))
@@ -1158,8 +1242,8 @@ async fn eval_cost(
         .map(|(before, after)| EvalCost { before, after }))
 }
 
-/// Combined Nix impact of a proposal commit against the project's default bookmark (`trunk()`):
-/// lockfile changes, evaluated output changes, evaluation cost, and runtime closure deltas.
+/// Combined Nix impact of a proposal commit against the commit of the project's default bookmark
+/// (`trunk()`) that it branched off: lockfile changes, evaluated output changes, evaluation cost, and runtime closure deltas.
 #[treat::schema]
 pub struct ProposalNixImpact {
     pub base_commit: Option<String>,
@@ -1191,8 +1275,16 @@ pub struct ProposalNixImpact {
     pub output_hidden: Option<String>,
 }
 
+/// The commit of trunk that the impact of `commit` is measured against: the one that it branched off,
+/// so that what landed on trunk since doesn't show up reversed. If there are several, the tip.
+async fn impact_base(snapshot: &Snapshot, commit: &CommitId) -> ApiResult<CommitId> {
+    let trunk = snapshot.resolve("trunk()").await?;
+    let range = vec![(trunk.clone(), commit.clone())];
+    Ok(snapshot.combined_base(range).await?.unwrap_or(trunk))
+}
+
 /// Computes the Nix impact (lockfile diffs, evaluated output changes, and closure deltas) of
-/// `commit` against `trunk()` without booting a VM.
+/// `commit` against the commit of `trunk()` that it branched off, without booting a VM.
 #[treat::rpc(browser)]
 pub async fn proposal_nix_impact(
     state: &AppState,
@@ -1213,56 +1305,44 @@ pub(crate) async fn proposal_nix_impact_inner(
     let snapshot = state.registry.snapshot(&path).await?;
     let head_id = snapshot.resolve(commit).await?;
     let head_hex = head_id.hex();
-    let base_id = snapshot.resolve("trunk()").await.ok();
+    let base_id = impact_base(&snapshot, &head_id).await.ok();
     let base_hex = base_id.as_ref().map(|id| id.hex());
 
-    let read_text = async |id: &CommitId, name: &str| -> Option<String> {
-        let rp = RepoPathBuf::from_internal_string(name).ok()?;
-        match snapshot.read_path(id, &rp, Some(256 << 10)).await.ok()? {
-            PathRead::File(file) if file.kind == EntryKind::File && !file.truncated => {
-                crate::server::repo::files::text(&file.bytes).map(str::to_owned)
-            }
-            _ => None,
-        }
+    let read = async |id: Option<&CommitId>, name: &str| match id {
+        Some(id) => reads::flake_file(&snapshot, id, name)
+            .await
+            .unwrap_or_else(|err| FlakeFile::Unreadable(err.message)),
+        None => FlakeFile::Missing,
     };
-
-    let head_flake = read_text(&head_id, "flake.lock").await;
-    let head_tack = read_text(&head_id, ".tack/pins.lock.json").await;
-    let head_tack_toml = read_text(&head_id, ".tack/pins.toml").await;
-    let base_flake = match &base_id {
-        Some(id) => read_text(id, "flake.lock").await,
-        None => None,
-    };
-    let base_tack = match &base_id {
-        Some(id) => read_text(id, ".tack/pins.lock.json").await,
-        None => None,
-    };
-    let has_nix = head_flake.is_some()
-        || head_tack.is_some()
-        || head_tack_toml.is_some()
-        || base_flake.is_some()
-        || base_tack.is_some()
+    let (head, base) = (Some(&head_id), base_id.as_ref());
+    let head_flake = read(head, "flake.lock").await;
+    let head_tack = read(head, ".tack/pins.lock.json").await;
+    let head_tack_toml = read(head, ".tack/pins.toml").await;
+    let base_flake = read(base, "flake.lock").await;
+    let base_tack = read(base, ".tack/pins.lock.json").await;
+    let has_nix = [
+        &head_flake,
+        &head_tack,
+        &head_tack_toml,
+        &base_flake,
+        &base_tack,
+    ]
+    .iter()
+    .any(|file| **file != FlakeFile::Missing)
         || has_evaluable_nix(&snapshot, &head_id)
             .await
             .unwrap_or(false);
 
     let origin = &state.auth_runtime.origin;
     let mut lock_diffs = Vec::new();
-    if base_flake != head_flake
-        && let Some(diff) =
-            lock_diff::diff_flake_lock(base_flake.as_deref(), head_flake.as_deref(), origin)
-    {
-        lock_diffs.push(diff);
+    if base_flake != head_flake {
+        lock_diffs.extend(lock_diff::diff_flake_lock(&base_flake, &head_flake, origin));
     }
-    if base_tack != head_tack
-        && let Some(diff) = lock_diff::diff_tack_lock(
-            base_tack.as_deref(),
-            head_tack.as_deref(),
-            head_tack_toml.as_deref(),
-            origin,
-        )
-    {
-        lock_diffs.push(diff);
+    if base_tack != head_tack {
+        let toml = head_tack_toml.text();
+        lock_diffs.extend(lock_diff::diff_tack_lock(
+            &base_tack, &head_tack, toml, origin,
+        ));
     }
 
     let project = snapshot.project();
@@ -1368,13 +1448,8 @@ pub(crate) async fn proposal_nix_impact_inner(
 
     let mut cves = ProposalCves::default();
     if let (Some(base), Some(changes)) = (base_hex.as_deref(), output_changes.as_mut()) {
-        let closures = async |commit: &str| {
-            let evaluated =
-                built_closures::derivations(&state.db, &project_type_id, commit).await?;
-            built_closures::closures(&state.db, project, commit, evaluated.as_ref()).await
-        };
-        let old_closures = closures(base).await?;
-        let new_closures = closures(&head_hex).await?;
+        let old_closures = closures_at(state, project, base).await?;
+        let new_closures = closures_at(state, project, &head_hex).await?;
         for change in changes.iter_mut() {
             if change.kind != PACKAGES || change.change != Change::Modified {
                 continue;
@@ -1428,12 +1503,9 @@ pub(crate) async fn proposal_nix_impact_inner(
             ))
             .await?
             .is_some()
-        && (state.ci.is_some()
-            || super::ci_runners::has_enabled_runner(
-                &state.db,
-                Some(&crate::server::proposals::rows::project_id(project)),
-            )
-            .await?);
+        && no_active_runner(state, &crate::server::proposals::rows::project_id(project))
+            .await?
+            .is_none();
 
     Ok(ProposalNixImpact {
         base_commit: base_hex,
@@ -1602,6 +1674,8 @@ pub struct BinaryCacheGcStatus {
     pub reclaimable_nars: i64,
     pub protected_nars: i64,
     pub protected_commits: i64,
+    /// The builds that these numbers keep. A cleanup takes this and `reclaimable_nars`.
+    pub keep_trunk_builds: i64,
     pub can_maintain: bool,
 }
 
@@ -1611,68 +1685,149 @@ pub struct BinaryCacheGcResult {
     pub kept_nars: i64,
 }
 
-async fn protected_cache_commits(
-    state: &AppState,
+/// Plans a cleanup of the project's binary cache, and gives how many commits it keeps the builds of.
+///
+/// It keeps, with all outputs and the runtime closure of each, the packages of published releases,
+/// those of the latest `keep` commits that trunk jobs built something of, and those that trunk has
+/// now. CI builds only what a push changed, so the last ones can be older than any `keep`.
+///
+/// It fails while a job of trunk runs: that job publishes its NARs one by one, and names what they are
+/// only once all are there.
+async fn plan_cleanup(
+    tx: &mut SqliteConnection,
     project: &Project,
-    keep_trunk_builds: i64,
-) -> ApiResult<HashSet<String>> {
-    let mut keep = HashSet::new();
-    let project_type_id = crate::server::proposals::rows::project_id(project).to_string();
-    let release_rows = state
-        .db
-        .query_all_raw(statement(
-            "SELECT commit_id FROM releases WHERE project_id = ? AND commit_id IS NOT NULL",
-            [project_type_id.as_str().into()],
-        ))
-        .await?;
-    for row in release_rows {
-        if let Ok(commit) = row.try_get_by_index::<String>(0) {
-            keep.insert(commit);
+    keep: i64,
+) -> ApiResult<(CacheCleanup, usize)> {
+    let id = crate::server::proposals::rows::project_id(project);
+    let id = id.as_str();
+    let publishing: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sandbox_jobs
+                        WHERE project_id = ? AND kind IN ('trunk', 'cache') AND status = 'running')",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if publishing {
+        return Err(ApiError::conflict(
+            "cache_busy",
+            "A job of trunk is running and may be publishing packages. Try again once it has ended.",
+        ));
+    }
+    let mut commits: HashSet<String> = sqlx::query_scalar(
+        "SELECT commit_id FROM releases WHERE project_id = ? AND commit_id IS NOT NULL",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .collect();
+    commits.extend(Storage::recent_build_commits(tx, project.id, keep).await?);
+    let paths: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT json_extract(artifact.value, '$.store_path')
+         FROM releases, json_each(releases.artifacts) artifact WHERE project_id = ?",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    // What trunk has now is what its newest evaluation for each system says. If that failed, the
+    // one before still protects the packages it found.
+    const NEWEST: &str = "SELECT MAX(id) FROM sandbox_jobs
+        WHERE project_id = ?1 AND kind = 'trunk' AND manifest IS NOT NULL GROUP BY target_system";
+    let outputs: Vec<(String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT output.value ->> '$.kind', job.target_system, output.value ->> '$.name'
+         FROM sandbox_jobs job, json_each(job.manifest, '$.outputs') output
+         WHERE job.id IN ({NEWEST}) AND output.value ->> '$.system' = job.target_system"
+    )))
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let kept_commits = serde_json::to_string(&commits).map_err(ApiError::internal)?;
+    // The jobs first: a project keeps the manifest of every commit, and reading one takes a while.
+    let derivations: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "WITH newest (id) AS MATERIALIZED ({NEWEST}),
+              kept (id, whole) AS MATERIALIZED (
+                  SELECT id, 0 FROM newest
+                  UNION ALL
+                  SELECT job.id, 1 FROM json_each(?2) wanted CROSS JOIN sandbox_jobs job
+                  WHERE job.project_id = ?1 AND job.commit_id = wanted.value
+                      AND job.kind IN ('trunk', 'eval') AND job.manifest IS NOT NULL)
+         SELECT DISTINCT output.value ->> '$.derivation'
+         FROM kept CROSS JOIN sandbox_jobs job ON job.id = kept.id
+             CROSS JOIN json_each(job.manifest, '$.outputs') output
+         WHERE (kept.whole OR output.value ->> '$.system' = job.target_system)
+             AND output.value ->> '$.derivation' IS NOT NULL"
+    )))
+    .bind(id)
+    .bind(kept_commits)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let kept = commits.len();
+    let roots = CacheRoots {
+        commits,
+        derivations: derivations.into_iter().collect(),
+        outputs: outputs.into_iter().collect(),
+        paths: paths.into_iter().flatten().collect(),
+    };
+    let cleanup = Storage::plan_cache_cleanup(tx, project.id, &roots).await?;
+    if !cleanup.remove.is_empty() {
+        let evaluated: bool =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT EXISTS ({NEWEST})")))
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !evaluated {
+            return Err(ApiError::conflict(
+                "trunk_not_evaluated",
+                "CI has not evaluated trunk yet, so it is unknown which packages trunk still has.",
+            ));
         }
     }
-    let recent = project
-        .storage
-        .recent_build_commits(project.id, keep_trunk_builds.clamp(1, 100))
-        .await?;
-    keep.extend(recent);
-    Ok(keep)
+    Ok((cleanup, kept))
 }
 
-/// Previews binary-cache garbage collection (NARs unreachable from published releases + latest N
-/// trunk builds).
+/// The builds that a cleanup keeps for the number that someone asked for.
+fn kept_builds(asked: i64) -> i64 {
+    asked.clamp(1, 100)
+}
+
+/// What a cleanup of the project's binary cache that keeps the latest `keep_trunk_builds` trunk
+/// builds would remove ([`plan_cleanup`]).
 #[treat::rpc(browser)]
 pub async fn binary_cache_gc_preview(
     state: &AppState,
     viewer: Extract<SignedIn>,
     path: String,
-    keep_trunk_builds: Option<i64>,
+    keep_trunk_builds: i64,
 ) -> ApiResult<BinaryCacheGcStatus> {
     let project_path = access::project_path(state, &viewer.user().id, &path).await?;
     let project = state.registry.get(&project_path).await?;
     let project_type_id = crate::server::proposals::rows::project_id(&project);
     let can_maintain =
         crate::server::projects::can_maintain(&state.db, &project_type_id, viewer.user()).await?;
-    let keep = protected_cache_commits(state, &project, keep_trunk_builds.unwrap_or(10)).await?;
-    let (reclaimable_nars, protected_nars) = project
-        .storage
-        .preview_binary_cache_gc(project.id, &keep)
-        .await?;
+    let keep = kept_builds(keep_trunk_builds);
+    let mut tx = project.storage.read_tx().await?;
+    let (cleanup, commits) = plan_cleanup(&mut tx, &project, keep).await?;
     Ok(BinaryCacheGcStatus {
-        reclaimable_nars,
-        protected_nars,
-        protected_commits: i64::try_from(keep.len()).unwrap_or(i64::MAX),
+        reclaimable_nars: saturating_i64(cleanup.remove.len()),
+        protected_nars: saturating_i64(cleanup.kept),
+        protected_commits: saturating_i64(commits),
+        keep_trunk_builds: keep,
         can_maintain,
     })
 }
 
-/// Runs binary-cache garbage collection for a project (maintainers only), preserving every NAR
-/// reachable from published releases and the latest `keep_trunk_builds` trunk commits.
+/// Cleans the project's binary cache, for its maintainers. It removes at most the
+/// `reclaimable_nars` that the preview for the same `keep_trunk_builds` told them, and fails if
+/// there is more to remove by now.
 #[treat::rpc(browser)]
 pub async fn run_binary_cache_gc(
     state: &AppState,
     viewer: Extract<SignedIn>,
     path: String,
-    keep_trunk_builds: Option<i64>,
+    keep_trunk_builds: i64,
+    reclaimable_nars: i64,
 ) -> ApiResult<BinaryCacheGcResult> {
     let project_path = access::project_path(state, &viewer.user().id, &path).await?;
     let project = state.registry.get(&project_path).await?;
@@ -1682,11 +1837,34 @@ pub async fn run_binary_cache_gc(
             "Only project maintainers can run binary cache garbage collection.",
         ));
     }
-    let keep = protected_cache_commits(state, &project, keep_trunk_builds.unwrap_or(10)).await?;
-    let (removed_nars, kept_nars) = project.storage.gc_binary_cache(project.id, &keep).await?;
+    clean_binary_cache(&project, keep_trunk_builds, reclaimable_nars).await
+}
+
+pub(crate) async fn clean_binary_cache(
+    project: &Project,
+    keep_trunk_builds: i64,
+    reclaimable_nars: i64,
+) -> ApiResult<BinaryCacheGcResult> {
+    let storage = &project.storage;
+    // Planned and done in one write transaction: no job starts to publish, and no release pins a
+    // package, in between.
+    let mut tx = storage.write_tx().await?;
+    let (cleanup, _) = plan_cleanup(&mut tx, project, kept_builds(keep_trunk_builds)).await?;
+    let removed_nars = saturating_i64(cleanup.remove.len());
+    if removed_nars > reclaimable_nars {
+        return Err(ApiError::conflict(
+            "cache_changed",
+            format!(
+                "The cache changed: this would remove {removed_nars} NARs now, not \
+                 {reclaimable_nars}. Look at the new number and try again."
+            ),
+        ));
+    }
+    storage.clean_cache(&mut tx, project.id, &cleanup).await?;
+    tx.commit().await?;
     Ok(BinaryCacheGcResult {
         removed_nars,
-        kept_nars,
+        kept_nars: saturating_i64(cleanup.kept),
     })
 }
 
@@ -1698,7 +1876,195 @@ pub async fn flake_evaluation(
     path: String,
     commit: String,
 ) -> ApiResult<Option<FlakeEvaluation>> {
-    flake_evaluation_inner(state, &viewer.user().id, &path, &commit).await
+    let evaluation = flake_evaluation_inner(state, &viewer.user().id, &path, &commit).await?;
+    let Some(mut evaluation) = evaluation else {
+        return Ok(None);
+    };
+    evaluation.can_run_checks =
+        can_run_trunk_checks(state, viewer.user(), &path, &commit, &evaluation).await?;
+    Ok(Some(evaluation))
+}
+
+/// The trunk jobs of a commit.
+struct TrunkRuns {
+    /// The systems with a runner for the project on which no job of the commit waits or runs. A job
+    /// that waits for the runner of another system doesn't hold these up.
+    startable: Vec<String>,
+    /// Whether any system has a runner.
+    has_runner: bool,
+    /// The last push of the commit and what trunk was before, if that queued a job.
+    push: Option<(i64, Option<String>)>,
+}
+
+impl TrunkRuns {
+    async fn of(
+        db: &impl ConnectionTrait,
+        project: &ProjectId,
+        commit: &str,
+        local: bool,
+    ) -> Result<Self, DbErr> {
+        #[derive(FromQueryResult)]
+        struct Run {
+            seq: i64,
+            before_commit: Option<String>,
+            target_system: String,
+            pending: bool,
+        }
+        let mut systems = super::ci_runners::eligible_systems_conn(db, project, local).await?;
+        let has_runner = !systems.is_empty();
+        let runs = Run::find_by_statement(statement(
+            "SELECT CAST(job_key AS INTEGER) AS seq, before_commit, target_system,
+                    status IN ('queued', 'running') AS pending
+             FROM sandbox_jobs WHERE project_id = ? AND kind = 'trunk' AND commit_id = ?
+             ORDER BY seq DESC",
+            [project.as_str().into(), commit.into()],
+        ))
+        .all(db)
+        .await?;
+        systems.retain(|system| {
+            !runs
+                .iter()
+                .any(|run| run.pending && run.target_system == *system)
+        });
+        Ok(Self {
+            startable: systems,
+            has_runner,
+            push: runs
+                .into_iter()
+                .next()
+                .map(|run| (run.seq, run.before_commit)),
+        })
+    }
+}
+
+/// Why no evaluation of `project` starts now, if none does: nothing takes its jobs, or only a paused or
+/// stopped runner.
+async fn no_active_runner(state: &AppState, project: &ProjectId) -> Result<Option<String>, DbErr> {
+    let local = state.ci.is_some();
+    let ready = super::ci_runners::eligible_systems(&state.db, project, local).await?;
+    if !ready.is_empty() {
+        return Ok(None);
+    }
+    let why = super::ci_runners::missing_runner(&state.db, project, local).await?;
+    Ok(Some(why.unwrap_or_else(|| {
+        "Sandbox CI is not enabled on this server.".to_owned()
+    })))
+}
+
+/// Whether `user` may start the checks of `commit` with [`run_trunk_checks`], which was evaluated to
+/// `evaluation`.
+async fn can_run_trunk_checks(
+    state: &AppState,
+    user: &user::Model,
+    path: &str,
+    commit: &str,
+    evaluation: &FlakeEvaluation,
+) -> ApiResult<bool> {
+    if evaluation.output_hidden {
+        return Ok(false);
+    }
+    let path = project_path(path)?;
+    let project = state.registry.get(&path).await?;
+    let project_id = crate::server::proposals::rows::project_id(&project);
+    if is_wiki(path.as_str())
+        || !crate::server::projects::can_maintain(&state.db, &project_id, user).await?
+        || TrunkRuns::of(&state.db, &project_id, commit, state.ci.is_some())
+            .await?
+            .startable
+            .is_empty()
+    {
+        return Ok(false);
+    }
+    let snapshot = state.registry.snapshot(&path).await?;
+    Ok(snapshot
+        .resolve("trunk()")
+        .await
+        .is_ok_and(|trunk| trunk.hex() == commit))
+}
+
+/// Runs the trunk job of `commit` again, for a maintainer, on every system that has a runner
+/// and no such job already. `commit` has to be the tip of trunk still.
+///
+/// The job also adds the packages to the binary cache that it lacks, and tries those again that earlier
+/// jobs failed to add. It is the job of the same push: effects that ran don't run again, and those that
+/// waited for it, as it had failed, run once it passes.
+#[treat::rpc(browser)]
+pub async fn run_trunk_checks(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    commit: String,
+) -> ApiResult<()> {
+    let user = viewer.user();
+    let path = access::project_path(state, &user.id, &path).await?;
+    if is_wiki(path.as_str()) {
+        return Err(ApiError::bad_request(
+            "ci_disabled",
+            "A wiki has no sandbox checks",
+        ));
+    }
+    let project = state.registry.get(&path).await?;
+    let project_id = crate::server::proposals::rows::project_id(&project);
+    if !crate::server::projects::can_maintain(&state.db, &project_id, user).await? {
+        return Err(ApiError::forbidden(
+            "Only project maintainers can run checks",
+        ));
+    }
+    let snapshot = state.registry.snapshot(&path).await?;
+    let trunk = snapshot.resolve("trunk()").await?;
+    if trunk.hex() != commit {
+        return Err(ApiError::conflict(
+            "stale_state",
+            "Trunk moved. Open its page and try again.",
+        ));
+    }
+    require_ci_output(state, Some(&user.id), &project_id, &commit).await?;
+    let latest = project.storage.latest_seq(project.id).await?;
+    let local = state.ci.is_some();
+    project.storage.retry_exports(project.id).await?;
+    // Two at once must not both find that nothing runs.
+    let txn = state.db.begin_with_options(immediate()).await?;
+    let runs = TrunkRuns::of(&txn, &project_id, &commit, local).await?;
+    if !runs.has_runner {
+        return Err(ApiError::bad_request(
+            "ci_disabled",
+            "No active runner takes jobs of this project",
+        ));
+    }
+    if runs.startable.is_empty() {
+        return Err(ApiError::conflict(
+            "ci_busy",
+            "The checks of trunk are queued or running already",
+        ));
+    }
+    // Without a job, trunk moved here before the project had a runner.
+    let (seq, before) = runs
+        .push
+        .unwrap_or_else(|| (saturating_i64(latest.unwrap_or(0)), None));
+    txn.execute_raw(statement(
+        "UPDATE sandbox_jobs
+         SET status = 'queued', runner_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL,
+             finished_at = NULL, earlier_attempts = attempt
+         WHERE project_id = ?1 AND kind = 'trunk' AND commit_id = ?2
+           AND CAST(job_key AS INTEGER) = ?3
+           AND target_system IN (SELECT value FROM json_each(?4))",
+        [
+            project_id.as_str().into(),
+            commit.as_str().into(),
+            seq.into(),
+            serde_json::to_string(&runs.startable)
+                .map_err(ApiError::internal)?
+                .into(),
+        ],
+    ))
+    .await?;
+    // The systems that had no runner at the time of the push.
+    let push = u64::try_from(seq).map_err(ApiError::internal)?;
+    queue_trunk(&txn, &project_id, push, before.as_deref(), &commit, local).await?;
+    txn.commit().await?;
+    state.runner_hub.notify_jobs();
+    tracing::info!(project = %path, commit, user = %user.id, "started the checks of trunk again");
+    Ok(())
 }
 
 pub(crate) async fn flake_evaluation_inner(
@@ -1723,10 +2089,13 @@ pub async fn evaluate_flake(
     path: String,
     commit: String,
 ) -> ApiResult<FlakeEvaluation> {
-    let viewer = &viewer.user().id;
+    let user = viewer.user();
+    let viewer = &user.id;
     access::project_path(state, viewer, &path).await?;
     let revision = Revision::resolve(state, &path, commit).await?;
-    if let Some(evaluation) = revision.recorded(state, viewer).await? {
+    if let Some(mut evaluation) = revision.recorded(state, viewer).await? {
+        evaluation.can_run_checks =
+            can_run_trunk_checks(state, user, &path, &revision.commit, &evaluation).await?;
         return Ok(evaluation);
     }
     if is_wiki(revision.path.as_str()) {
@@ -1736,9 +2105,11 @@ pub async fn evaluate_flake(
         ));
     }
     let project_id = revision.project_id.clone();
-    let has_remote = super::ci_runners::has_enabled_runner(&state.db, Some(&project_id)).await?;
-    if state.ci.is_none() && !has_remote {
-        return Ok(FlakeEvaluation::empty(EvaluationStatus::Disabled, None));
+    if let Some(why) = no_active_runner(state, &project_id).await? {
+        return Ok(FlakeEvaluation::empty(
+            EvaluationStatus::Disabled,
+            Some(why),
+        ));
     }
     let snapshot = state.registry.snapshot(&revision.path).await?;
     if !has_evaluable_nix(&snapshot, &revision.id).await? {
@@ -1789,8 +2160,23 @@ pub(super) enum JobKind {
     Effect,
     Scratch,
     Reproducibility,
+    /// Adds packages of trunk to the binary cache that it lacks.
+    Cache,
     /// A build of a deploy bookmark that is not the default one. It publishes nothing.
     Deploy,
+}
+
+impl JobKind {
+    /// Whether jobs of this kind add to the project's binary cache and its build cache: they build what
+    /// is on trunk.
+    pub(super) fn publishes(self) -> bool {
+        matches!(self, Self::Trunk | Self::Cache)
+    }
+
+    /// Whether nobody waits for jobs of this kind, so that they end early for those of [`URGENT`].
+    pub(super) fn gives_way(self) -> bool {
+        matches!(self, Self::Reproducibility | Self::Cache)
+    }
 }
 
 /// What a runner has to know of a row of `sandbox_jobs`.
@@ -1807,23 +2193,34 @@ pub(super) struct Job {
     pub(super) bookmark: Option<String>,
     /// The effect of an effect job, or the output kind that a reproducibility job rebuilds.
     pub(super) effect_name: Option<String>,
+    /// Counts all runs of the job, so that what one of them left is never taken for another's.
     pub(super) attempt: i64,
+    /// The value of `attempt` when a maintainer last started the job again.
+    pub(super) earlier_attempts: i64,
 }
 
 /// The columns of a [`Job`].
 pub(super) const JOB_ROW: &str = "id, project_id, kind, commit_id, before_commit, proposal_id,
-    proposal_number, target_system, bookmark, effect_name, attempt";
+    proposal_number, target_system, bookmark, effect_name, attempt,
+    earlier_attempts";
 
 /// The order in which queued jobs `j` start: builds and checks, effects, scratch runs, evaluations for
-/// page visits, those of proposal tips, and rebuilds.
+/// page visits, those of proposal tips, additions to the binary cache, and rebuilds.
 pub(super) const JOB_ORDER: &str = "CASE j.kind
         WHEN 'effect' THEN 1
         WHEN 'scratch' THEN 2
         WHEN 'eval' THEN 3 + (j.proposal_number IS NOT NULL)
-        WHEN 'reproducibility' THEN 5
+        WHEN 'cache' THEN 5
+        WHEN 'reproducibility' THEN 6
         ELSE 0 END, j.id";
 
 impl Job {
+    /// How often the job ran since the push, or since a maintainer started it again. At most
+    /// [`MAX_ATTEMPTS`].
+    pub(super) fn tries(&self) -> i64 {
+        self.attempt - self.earlier_attempts
+    }
+
     /// Whether the job builds a bookmark that deploys: its result decides whether effects run.
     pub(super) fn builds_bookmark(&self) -> bool {
         matches!(self.kind, JobKind::Trunk | JobKind::Deploy)
@@ -1852,15 +2249,20 @@ pub(crate) fn spawn(state: &AppState) {
 }
 
 /// The condition for a queued job `j` that the in-process runner takes. Effects have a loop of their own.
-const LOCAL_JOB: &str = "j.status = 'queued' AND j.kind <> 'effect' AND j.target_system = ?1
-    AND j.required_labels = '[]'";
+fn local_job() -> String {
+    format!(
+        "j.status = 'queued' AND j.kind <> 'effect' AND j.target_system = ?1 AND {}",
+        super::ci_runners::local_serves("j.project_id")
+    )
+}
 
 /// Starts the next job for this server's own runner.
 async fn claim_next(db: &DatabaseConnection) -> Result<Option<Job>, DbErr> {
     let sql = format!(
         "UPDATE sandbox_jobs SET status = 'running', attempt = attempt + 1, log = NULL
-         WHERE id = (SELECT j.id FROM sandbox_jobs j WHERE {LOCAL_JOB} ORDER BY {JOB_ORDER} LIMIT 1)
-         RETURNING {JOB_ROW}"
+         WHERE id = (SELECT j.id FROM sandbox_jobs j WHERE {} ORDER BY {JOB_ORDER} LIMIT 1)
+         RETURNING {JOB_ROW}",
+        local_job()
     );
     Job::find_by_statement(statement(sql, [local_system().into()]))
         .one(db)
@@ -1868,7 +2270,7 @@ async fn claim_next(db: &DatabaseConnection) -> Result<Option<Job>, DbErr> {
 }
 
 pub(crate) async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr> {
-    let waiting = format!("SELECT 1 FROM sandbox_jobs j WHERE {LOCAL_JOB} LIMIT 1");
+    let waiting = format!("SELECT 1 FROM sandbox_jobs j WHERE {} LIMIT 1", local_job());
     let waiting = statement(waiting, [local_system().into()]);
     if state.db.query_one_raw(waiting).await?.is_none() {
         return Ok(false);
@@ -1957,6 +2359,9 @@ pub(super) async fn finished(state: &AppState, job: &Job) {
         )
         .await;
     }
+    if job.kind == JobKind::Trunk {
+        queue_cache_jobs(state, &job.project_id, job.id).await;
+    }
 }
 
 pub(super) struct Outcome {
@@ -2007,6 +2412,7 @@ async fn execute(state: &AppState, runner: &Arc<Runner>, job: &Job) -> anyhow::R
         JobKind::Proposal => ci::run(state, runner, job).await,
         JobKind::Scratch => super::ci_scratch::run(state, runner, job).await,
         JobKind::Reproducibility => run_reproducibility(state, runner, job).await,
+        JobKind::Cache => run_cache_job(state, runner, job).await,
         JobKind::Effect => anyhow::bail!("Effects have a queue of their own"),
     }
 }
@@ -2050,7 +2456,15 @@ async fn run_reproducibility(
             ci::NO_FLAKE.into(),
         ));
     }
-    let vm = guest::start(state, runner, &checkout, Some(job.id), CacheAccess::Read).await?;
+    let vm = guest::start(
+        state,
+        runner,
+        &checkout,
+        Some(job.id),
+        job.bookmark.as_deref(),
+        CacheAccess::Read,
+    )
+    .await?;
     let result = rebuild_outputs(state, runner, &vm, &checkout.project, job).await;
     vm.close().await;
     result
@@ -2171,14 +2585,15 @@ pub(super) async fn record_rebuild(
     Ok((outcome.status, line))
 }
 
-/// The condition that people wait for the job `j`, so that rebuilds make room for it.
-pub(super) const URGENT: &str = "j.kind IN ('trunk', 'deploy', 'proposal', 'scratch')";
+/// The condition that people wait for the job `j`, so that rebuilds and additions to the binary cache make
+/// room for it.
+pub(super) const URGENT: &str = "j.kind IN ('trunk', 'deploy', 'proposal', 'scratch', 'effect')";
 
 /// Whether a build or a check waits for this server's own runner.
 async fn urgent_job_waits(db: &DatabaseConnection) -> Result<bool, DbErr> {
     let sql = format!(
-        "SELECT 1 FROM sandbox_jobs j
-         WHERE {LOCAL_JOB} AND {URGENT} LIMIT 1"
+        "SELECT 1 FROM sandbox_jobs j WHERE {} AND {URGENT} LIMIT 1",
+        local_job()
     );
     let waiting = db.query_one_raw(statement(sql, [local_system().into()]));
     Ok(waiting.await?.is_some())
@@ -2192,6 +2607,28 @@ pub(super) fn has_eval_error(manifest: &Manifest, system: &str) -> bool {
             && output.kind != SCIP
             && output.system.as_deref().is_none_or(|own| own == system)
     })
+}
+
+/// Fails a check that passed although [`has_eval_error`], and says so in `log`. `nix flake check` leaves
+/// out what it doesn't know, such as `homeConfigurations`, `deploy` and `herculesCI`, and the build of
+/// trunk would fail on them.
+pub(super) fn fail_on_eval_errors(
+    manifest: &Manifest,
+    system: &str,
+    status: &mut CheckStatus,
+    log: &mut String,
+) {
+    if *status != CheckStatus::Passed || !has_eval_error(manifest, system) {
+        return;
+    }
+    *status = CheckStatus::Failed;
+    log.push_str("\n\nThe checks passed, but not every output evaluates:\n");
+    let errors = manifest.outputs.iter().filter(|output| {
+        output.kind != SCIP && output.system.as_deref().is_none_or(|own| own == system)
+    });
+    for error in errors.filter_map(|output| output.error.as_deref()).take(16) {
+        let _ = writeln!(log, "- {error}");
+    }
 }
 
 /// What `job` builds of `manifest`, whoever runs it. `changes` are those since the revision that its
@@ -2238,7 +2675,8 @@ pub(super) async fn plan_builds(
             }
         }
         JobKind::Proposal => {
-            return Ok(plan_proposal(state, project, &job.project_id, manifest, system).await);
+            let (id, commit) = (&job.project_id, &job.commit_id);
+            return Ok(plan_proposal(state, project, id, commit, manifest, system).await);
         }
         JobKind::Reproducibility => {
             let kind = job.effect_name.as_deref().unwrap_or(PACKAGES);
@@ -2263,6 +2701,24 @@ pub(super) async fn plan_builds(
             if plan.packages.is_empty() {
                 plan.note = format!("The flake has no {kind} for {system}.\n");
             }
+        }
+        JobKind::Cache => {
+            let mut missing =
+                missing_from_cache(state, project, &job.project_id, system, manifest).await?;
+            if let Some(first) = missing.first() {
+                // Should it take the job down, the next one starts with another.
+                let storage = &project.storage;
+                storage
+                    .start_export(project.id, first, now_millis())
+                    .await?;
+            }
+            let _ = writeln!(
+                plan.note,
+                "The binary cache lacks {} derivation(s) of trunk.",
+                missing.len()
+            );
+            missing.truncate(MAX_CACHE_JOB);
+            plan.packages = missing;
         }
         JobKind::Eval | JobKind::Scratch | JobKind::Effect => {}
     }
@@ -2307,9 +2763,8 @@ pub(super) async fn finish_trunk_job(
     }
     if job.kind == JobKind::Trunk {
         // A release of this commit can pin what is recorded here as package downloads.
-        if let Err(error) =
-            record_published(project, &job.commit_id, manifest, &artifacts.published).await
-        {
+        let recorded = record_exports(project, job, manifest, &[], &artifacts.published);
+        if let Err(error) = recorded.await {
             let _ = writeln!(
                 log,
                 "\nNix binary cache: could not record the build's outputs: {error:#}"
@@ -2363,6 +2818,15 @@ pub(super) async fn finish_trunk_job(
     )
     .await
     .context("Could not queue the effects")?;
+    if job.kind == JobKind::Trunk {
+        state
+            .db
+            .execute_raw(statement(
+                "UPDATE ci_projects SET cache_held = 0 WHERE project_id = ? AND cache_held = 1",
+                [job.project_id.as_str().into()],
+            ))
+            .await?;
+    }
     Ok(CheckStatus::Passed)
 }
 
@@ -2373,18 +2837,6 @@ async fn default_bookmark(db: &DatabaseConnection, project: &ProjectId) -> anyho
     ));
     let row = row.await?.context("The project no longer exists")?;
     Ok(row.try_get_by_index(0)?)
-}
-
-/// Gives `herculesCI` of the commit in `vm` the repository that `job` is for.
-async fn set_repository(state: &AppState, vm: &PreparedGuest, job: &Job) -> anyhow::Result<()> {
-    let info = super::ci_effects::repository_info(
-        state,
-        &job.project_id,
-        &job.commit_id,
-        job.bookmark.as_deref(),
-    )
-    .await?;
-    guest::set_repository(vm, &info).await
 }
 
 async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Result<Outcome> {
@@ -2428,9 +2880,16 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
     } else {
         CacheAccess::Read
     };
-    let vm = guest::start(state, runner, &checkout, Some(job.id), access).await?;
+    let vm = guest::start(
+        state,
+        runner,
+        &checkout,
+        Some(job.id),
+        job.bookmark.as_deref(),
+        access,
+    )
+    .await?;
     let result = async {
-        set_repository(state, &vm, job).await?;
         let manifest = match evaluate(&vm).await {
             Ok((manifest, diagnostic)) => {
                 log.push_str(&diagnostic);
@@ -2459,6 +2918,7 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
         }
         let project = &checkout.project;
         let plan = plan_builds(state, project, job, &manifest, changes.as_deref(), true).await?;
+        log.push_str(&plan.note);
         let (status, build_graph) =
             build_bookmark(state, runner, &vm, project, job, &manifest, &plan, &mut log).await?;
         let mut outcome = Outcome::without_manifest(status, log);
@@ -2498,7 +2958,7 @@ async fn build_bookmark(
         .tempdir_in(runner.machine.scratch())?;
     if status == CheckStatus::Passed {
         let mut publish = async |outputs: &[&str], log: &mut String| {
-            let (lines, published) = publish_cache(state, runner, vm, project, outputs).await;
+            let (lines, published) = publish_cache(runner, vm, project, outputs).await;
             log.push_str(&lines);
             artifacts.published.extend(published);
         };
@@ -2553,10 +3013,9 @@ pub(super) struct Published {
 
 /// Exports the built packages and their runtime closures from the guest and publishes them to
 /// the project's Nix binary cache. The host validates the whole export (hashes, sizes,
-/// references) before it signs any of it, then publishes one NAR at a time; a failure is reported
+/// references) before it stores any of it, then publishes one NAR at a time; a failure is reported
 /// in the build log, never silently. Returns the log and the entries that were published.
 async fn publish_cache(
-    state: &AppState,
     runner: &Runner,
     guest: &PreparedGuest,
     project: &Project,
@@ -2577,12 +3036,12 @@ async fn publish_cache(
             return (log, Vec::new());
         }
     };
-    publish_bundle(&state.nix_cache, project, bundle).await
+    publish_bundle(project, bundle).await
 }
 
-/// Publishes the entries of a validated export, as [`publish_cache`] says.
+/// Publishes the entries of a validated export, as [`publish_cache`] says. Gives none if one could not
+/// be stored, as a package without all of its closure is of no use. A later job tries it again.
 pub(super) async fn publish_bundle(
-    cache: &nix_cache::Cache,
     project: &Project,
     bundle: Arc<Bundle>,
 ) -> (String, Vec<Published>) {
@@ -2597,26 +3056,19 @@ pub(super) async fn publish_bundle(
                     log,
                     "\nNix binary cache: could not read the export: {error:#}"
                 );
-                continue;
+                return (log, Vec::new());
             }
         };
         let export = entry.export();
-        let Ok(nar_size) = i64::try_from(export.nar_size) else {
-            let _ = writeln!(
-                log,
-                "\nNix binary cache: the NAR of {} is too large to record",
-                export.store_path
-            );
-            continue;
-        };
-        match nix_cache::publish(&project.storage, cache, project.id, &entry).await {
-            Ok(()) => published.push(Published {
-                store_path: export.store_path.clone(),
-                nar_hash: export.nar_hash.clone(),
-                nar_sha256: hex::encode(entry.nar_sha256()),
-                nar_size,
+        match nix_cache::publish(&project.storage, project.id, &entry).await {
+            // What the cache holds, which may be an earlier build of the same path.
+            Ok(stored) => published.push(Published {
+                store_path: stored.export.store_path,
+                nar_hash: stored.export.nar_hash,
+                nar_sha256: stored.nar_sha256,
+                nar_size: saturating_i64(stored.export.nar_size),
                 deriver: export.deriver.clone(),
-                references: export.references.clone(),
+                references: stored.export.references,
             }),
             Err(error) => {
                 let _ = writeln!(
@@ -2624,14 +3076,14 @@ pub(super) async fn publish_bundle(
                     "\nNix binary cache: could not publish {}: {error}",
                     export.store_path
                 );
+                return (log, Vec::new());
             }
         }
     }
     let _ = writeln!(
         log,
-        "\nNix binary cache: published {} of {} store path(s).",
-        published.len(),
-        bundle.len()
+        "\nNix binary cache: published {} store path(s).",
+        published.len()
     );
     (log, published)
 }
@@ -2671,10 +3123,15 @@ pub(super) async fn record_published(
         .filter_map(|output| {
             let system = output.system.as_deref()?;
             let derivation = output.derivation.as_deref()?;
-            let entry = published
-                .iter()
-                .filter(|entry| entry.deriver.as_deref() == Some(derivation))
-                .min_by_key(|entry| !is_main_output(derivation, &entry.store_path))?;
+            // Another one of its outputs, such as `dev`, never stands for the package.
+            let main = manifest.main_output(derivation);
+            let entry = published.iter().find(|entry| match main {
+                Some(main) => entry.store_path == main,
+                None => {
+                    entry.deriver.as_deref() == Some(derivation)
+                        && is_main_output(derivation, &entry.store_path)
+                }
+            })?;
             Some(BuildArtifact {
                 kind: output.kind.clone(),
                 attr: output.name.clone(),
@@ -2728,6 +3185,321 @@ pub(super) async fn record_published(
     Ok(())
 }
 
+/// Records what `job` published, and which derivations are in the binary cache with all their outputs now.
+/// Those of `attempted` that are not have failed once more.
+async fn record_exports(
+    project: &Project,
+    job: &Job,
+    manifest: &Manifest,
+    attempted: &[CacheAttempt],
+    published: &[Published],
+) -> anyhow::Result<()> {
+    record_published(project, &job.commit_id, manifest, published).await?;
+    let held: HashSet<&str> = published
+        .iter()
+        .map(|entry| entry.store_path.as_str())
+        .collect();
+    // The closure of another package can bring some of its outputs, but not all.
+    let complete: BTreeSet<&str> = manifest
+        .drv_outputs
+        .keys()
+        .filter(|derivation| {
+            manifest
+                .outputs_of(derivation)
+                .is_some_and(|outputs| outputs.iter().all(|path| held.contains(path.as_str())))
+        })
+        .map(String::as_str)
+        .collect();
+    // A remote runner says what it attempted.
+    let failed: BTreeMap<&str, &str> = attempted
+        .iter()
+        .filter(|attempt| {
+            !complete.contains(attempt.derivation.as_str())
+                && manifest
+                    .outputs
+                    .iter()
+                    .any(|output| output.derivation.as_ref() == Some(&attempt.derivation))
+        })
+        .map(|attempt| {
+            let error = attempt.error.as_deref();
+            let error = error.unwrap_or("It was added, but maybe not with all of its outputs.");
+            let start = error.len().saturating_sub(MAX_EXPORT_ERROR_BYTES);
+            // The end of a log says most.
+            let error = &error[error.ceil_char_boundary(start)..];
+            (attempt.derivation.as_str(), error)
+        })
+        .collect();
+    let storage = &project.storage;
+    storage
+        .record_exports(project.id, &complete, &failed, now_millis())
+        .await?;
+    Ok(())
+}
+
+/// The packages for `system`, and the dev shell if the project caches it, that the binary
+/// cache lacks, in the order to add them.
+async fn missing_from_cache(
+    state: &AppState,
+    project: &Project,
+    project_id: &ProjectId,
+    system: &str,
+    manifest: &Manifest,
+) -> anyhow::Result<Vec<String>> {
+    let shells = project_caches_dev_shells(&state.db, project_id).await?;
+    let wanted = packages_to_build(manifest, None, system, shells)
+        .into_iter()
+        .map(|drv| (drv.to_owned(), manifest.outputs_of(drv)))
+        .collect();
+    Ok(project.storage.missing_exports(project.id, &wanted).await?)
+}
+
+/// Queues jobs that add what the binary cache lacks of trunk, once the push that the trunk job `id` is of has
+/// no job left that waits or runs. Its effects are queued then, so they come first.
+pub(super) async fn queue_cache_jobs(state: &AppState, project: &ProjectId, id: i64) {
+    #[derive(FromQueryResult)]
+    struct Build {
+        id: i64,
+        attempt: i64,
+        commit_id: String,
+        target_system: String,
+        status: CheckStatus,
+        pending: bool,
+        manifest: Option<String>,
+    }
+    let queue = async {
+        let builds = Build::find_by_statement(statement(
+            format!(
+                "SELECT j.id, j.attempt, j.commit_id, j.target_system, j.status, j.manifest,
+                        j.status = 'running' OR (j.status = 'queued' AND NOT {}) AS pending
+                 FROM sandbox_jobs own JOIN sandbox_jobs j
+                     ON j.project_id = own.project_id AND j.kind = own.kind
+                     AND CAST(j.job_key AS INTEGER) = CAST(own.job_key AS INTEGER)
+                 WHERE own.id = ? AND own.kind = 'trunk'",
+                super::ci_runners::abandoned(state.ci.is_some())
+            ),
+            [id.into()],
+        ))
+        .all(&state.db)
+        .await?;
+        if builds.iter().any(|build| build.pending) {
+            return Ok(());
+        }
+        let storage_id = StorageProjectId::new(*project.uuid().as_bytes());
+        let snapshot = state.registry.snapshot_by_id(storage_id).await?;
+        for build in builds {
+            let Some(manifest) = build.manifest else {
+                continue;
+            };
+            if build.status != CheckStatus::Passed {
+                continue;
+            }
+            let of = CacheJob {
+                project_id: project,
+                commit: &build.commit_id,
+                system: &build.target_system,
+                after: (build.id, build.attempt),
+            };
+            let manifest = decode_stored_manifest(&manifest)?;
+            queue_cache_job(state, snapshot.project(), of, &manifest).await?;
+        }
+        anyhow::Ok(())
+    };
+    // The builds are over, whatever becomes of this.
+    if let Err(error) = queue.await {
+        tracing::warn!(
+            project = project.as_str(),
+            job = id,
+            "could not look for packages that the binary cache lacks: {error:#}"
+        );
+    }
+}
+
+/// What a cache job is for.
+struct CacheJob<'a> {
+    project_id: &'a ProjectId,
+    commit: &'a str,
+    system: &'a str,
+    /// The job that it follows, and which attempt of that.
+    after: (i64, i64),
+}
+
+/// Queues a job that adds what the binary cache lacks of the flake `manifest`, if it is still trunk's, no
+/// other job does so now, and nobody clears the build cache
+/// ([`hold_cache_jobs`](super::ci_runners::hold_cache_jobs)). It takes the place of those that wait.
+async fn queue_cache_job(
+    state: &AppState,
+    project: &Project,
+    of: CacheJob<'_>,
+    manifest: &Manifest,
+) -> anyhow::Result<()> {
+    if missing_from_cache(state, project, of.project_id, of.system, manifest)
+        .await?
+        .is_empty()
+    {
+        return Ok(());
+    }
+    let values = || {
+        [
+            of.project_id.as_str().into(),
+            of.system.into(),
+            of.commit.into(),
+            of.after.0.into(),
+        ]
+    };
+    let txn = state.db.begin_with_options(immediate()).await?;
+    // An older commit must not take the place of a newer one's job.
+    let wanted = statement(
+        "SELECT 1 WHERE ?3 = (SELECT commit_id FROM sandbox_jobs
+                              WHERE project_id = ?1 AND kind = 'trunk' AND target_system = ?2
+                              ORDER BY id DESC LIMIT 1)
+             AND NOT EXISTS (SELECT 1 FROM sandbox_jobs
+                             WHERE project_id = ?1 AND kind = 'cache' AND target_system = ?2
+                                 AND commit_id = ?3 AND status = 'running' AND id <> ?4)
+             AND NOT EXISTS (SELECT 1 FROM ci_projects WHERE project_id = ?1 AND cache_held = 1)",
+        values(),
+    );
+    if txn.query_one_raw(wanted).await?.is_none() {
+        return Ok(());
+    }
+    let [project_id, system, commit, _] = values();
+    txn.execute_raw(statement(
+        "DELETE FROM sandbox_jobs
+         WHERE project_id = ? AND kind = 'cache' AND target_system = ? AND status <> 'running'",
+        [project_id.clone(), system.clone()],
+    ))
+    .await?;
+    txn.execute_raw(statement(
+        "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system)
+         VALUES (?, 'cache', ?, ?, ?)",
+        [
+            project_id,
+            format!("{}-{}:{}", of.after.0, of.after.1, of.system).into(),
+            commit,
+            system,
+        ],
+    ))
+    .await?;
+    txn.commit().await?;
+    state.runner_hub.notify_jobs();
+    Ok(())
+}
+
+/// What follows a cache job that `attempted` some derivations, on whichever runner: records what is
+/// there now, and queues another job for the rest. That ends, as every job attempts at least one, and
+/// each only a few times.
+pub(super) async fn finish_cache_job(
+    state: &AppState,
+    project: &Project,
+    job: &Job,
+    manifest: &Manifest,
+    attempted: &[CacheAttempt],
+    published: &[Published],
+    log: &mut String,
+) -> anyhow::Result<()> {
+    record_exports(project, job, manifest, attempted, published).await?;
+    let _ = writeln!(log, "Tried {} derivation(s).", attempted.len());
+    if !attempted.is_empty() {
+        let of = CacheJob {
+            project_id: &job.project_id,
+            commit: &job.commit_id,
+            system: &job.target_system,
+            after: (job.id, job.attempt),
+        };
+        queue_cache_job(state, project, of, manifest).await?;
+    }
+    Ok(())
+}
+
+async fn run_cache_job(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Result<Outcome> {
+    let checkout = ci::export_source(state, &job.project_id, &job.commit_id).await?;
+    if !checkout.has_nix_entrypoint()? {
+        return Ok(Outcome::without_manifest(
+            CheckStatus::Passed,
+            ci::NO_FLAKE.into(),
+        ));
+    }
+    let access = CacheAccess::ReadWrite;
+    let vm = guest::start(
+        state,
+        runner,
+        &checkout,
+        Some(job.id),
+        job.bookmark.as_deref(),
+        access,
+    )
+    .await?;
+    let result = fill_cache(state, runner, &vm, &checkout.project, job).await;
+    vm.close().await;
+    result
+}
+
+/// Adds to the binary cache what it lacks of the flake in `vm`, one derivation at a time. Stops early when
+/// more urgent jobs wait, as this one has the only slot.
+async fn fill_cache(
+    state: &AppState,
+    runner: &Runner,
+    vm: &PreparedGuest,
+    project: &Project,
+    job: &Job,
+) -> anyhow::Result<Outcome> {
+    let (manifest, mut log) = match evaluate(vm).await {
+        Ok(evaluated) => evaluated,
+        Err((status, error)) => return Ok(Outcome::without_manifest(status, error)),
+    };
+    let plan = plan_builds(state, project, job, &manifest, None, false).await?;
+    log.push_str(&plan.note);
+    let limits = JobLimits::default();
+    let started = Instant::now();
+    let mut attempted = Vec::new();
+    let mut published = Vec::new();
+    for (index, derivation) in plan.packages.iter().enumerate() {
+        let stop = if started.elapsed() >= Duration::from_secs(limits.cache_total_secs) {
+            Some("The time is up")
+        } else {
+            let stop = index > 0
+                && (urgent_job_waits(&state.db).await?
+                    || super::ci_runners::cache_jobs_held(&state.db, &job.project_id).await?);
+            stop.then_some("Other work goes first")
+        };
+        if let Some(reason) = stop {
+            let left = plan.packages.len() - index;
+            let _ = writeln!(
+                log,
+                "{reason}; {left} derivation(s) are left for the next run."
+            );
+            break;
+        }
+        let limit = Duration::from_secs(limits.optional_build_secs);
+        let error = match guest::build(vm, derivation, limit).await {
+            Ok(()) => {
+                let (lines, added) = publish_cache(runner, vm, project, &[derivation]).await;
+                log.push_str(&lines);
+                let failed = added.is_empty().then(|| lines.trim().to_owned());
+                published.extend(added);
+                failed
+            }
+            Err(error) => {
+                let _ = writeln!(log, "{derivation}: {error:#}");
+                Some(format!("It does not build: {error:#}"))
+            }
+        };
+        if error.is_some() && index > 0 {
+            // Perhaps the VM is at fault.
+            log.push_str("The next run tries it in a new VM.\n");
+            break;
+        }
+        attempted.push(CacheAttempt {
+            derivation: derivation.clone(),
+            error,
+        });
+    }
+    finish_cache_job(
+        state, project, job, &manifest, &attempted, &published, &mut log,
+    )
+    .await?;
+    Ok(Outcome::without_manifest(CheckStatus::Passed, log))
+}
+
 /// Maximum changed packages built during a proposal check for closure & CVE diffing (§9),
 /// keeping proposal check runtime bounded.
 const MAX_PROPOSAL_PACKAGES: usize = 16;
@@ -2738,16 +3510,18 @@ pub(super) async fn plan_proposal(
     state: &AppState,
     project: &Project,
     project_id: &ProjectId,
+    commit: &str,
     manifest: &Manifest,
     system: &str,
 ) -> BuildPlan {
     let base = async {
         let snapshot = state.registry.snapshot(&project.key).await.ok()?;
-        let base = snapshot.resolve("trunk()").await.ok()?.hex();
+        let commit = snapshot.resolve(commit).await.ok()?;
+        let base = impact_base(&snapshot, &commit).await.ok()?.hex();
         let saved = saved_manifest_for_commit(&state.db, project_id.as_str(), &base).await;
         decode_stored_manifest(&saved.ok()??).ok()
     };
-    // Without trunk's evaluation, every package may have changed.
+    // Without the evaluation of the base, every package may have changed.
     let changes = base.await.map(|before| compare(&before, manifest));
     let changed: HashSet<&str> = packages_to_build(manifest, changes.as_deref(), system, false)
         .into_iter()
@@ -2804,7 +3578,7 @@ pub(super) async fn record_proposal_snapshots(
         let entries = payload.snapshots.iter();
         let entry = entries
             .filter(|entry| entry.deriver.as_deref() == Some(drv))
-            .min_by_key(|entry| !is_main_output(drv, &entry.snapshot.path));
+            .find(|entry| is_main_output(drv, &entry.snapshot.path));
         let Some(entry) = entry else { continue };
         let json = entry
             .snapshot
@@ -2890,13 +3664,18 @@ async fn evaluate_baseline(
     if !checkout.has_nix_entrypoint()? {
         return Ok(Manifest::default());
     }
-    // Use the same mount path as the new revision: the path participates in Nix identities.
-    let vm = guest::start(state, runner, &checkout, Some(job.id), CacheAccess::Read).await?;
+    // Use the same mount path as the new revision: the path participates in Nix identities. And the same
+    // bookmark, or effects would seem to change with the branch.
+    let vm = guest::start(
+        state,
+        runner,
+        &checkout,
+        Some(job.id),
+        job.bookmark.as_deref(),
+        CacheAccess::Read,
+    )
+    .await?;
     let result = async {
-        // As for the new revision, or effects would seem to change with the branch.
-        let mut before = job.clone();
-        before.commit_id = commit.to_owned();
-        set_repository(state, &vm, &before).await?;
         evaluate(&vm)
             .await
             .map(|(manifest, _)| manifest)
@@ -3092,6 +3871,18 @@ pub(super) fn parse_manifest(bytes: &[u8]) -> anyhow::Result<Manifest> {
             .any(|pair| output_key(&pair[0]) == output_key(&pair[1])),
         "Duplicate flake output"
     );
+    let named: HashSet<&str> = manifest
+        .outputs
+        .iter()
+        .filter_map(|output| output.derivation.as_deref())
+        .collect();
+    manifest.drv_outputs.retain(|derivation, outputs| {
+        named.contains(derivation.as_str())
+            && (1..=MAX_DRV_OUTPUTS).contains(&outputs.len())
+            && outputs.iter().all(|(name, path)| {
+                name.len() <= 64 && path.as_deref().is_none_or(nix_store::is_store_path)
+            })
+    });
     manifest.drvs.retain(|path, _| nix_store::is_drv_path(path));
     if manifest.drvs.len() > 64 {
         manifest.drvs = manifest.drvs.into_iter().take(64).collect();
@@ -3127,30 +3918,51 @@ fn identities(manifest: &Manifest) -> BTreeMap<(&str, Option<&str>, &str), Optio
 pub(super) fn compare(old: &Manifest, new: &Manifest) -> Vec<FlakeChange> {
     let before = identities(old);
     let after = identities(new);
-    let entry = |(kind, system, name): (&str, Option<&str>, &str),
-                 change,
-                 drv_diff: Option<DrvDiff>| FlakeChange {
+    let entry = |(kind, system, name): (&str, Option<&str>, &str), change| FlakeChange {
         kind: kind.to_owned(),
         system: system.map(str::to_owned),
         name: name.to_owned(),
         change,
         closure_diff: None,
-        drv_diff,
+        drv_diff: None,
+        drv_diff_note: None,
     };
+    // Many outputs can name the same derivation. Only the first one gets its diff.
+    let mut diffs: BTreeMap<(&str, &str), String> = BTreeMap::new();
+    let mut room = MAX_DRV_DIFF_BYTES;
     let mut result = Vec::new();
     for (&key, drv) in &after {
         match before.get(&key) {
-            None => result.push(entry(key, Change::Added, None)),
+            None => result.push(entry(key, Change::Added)),
             Some(previous) if previous != drv => {
-                let drv_diff = match (*previous, *drv) {
-                    (Some(old_drv), Some(new_drv)) => old
-                        .drvs
-                        .get(old_drv)
-                        .zip(new.drvs.get(new_drv))
-                        .map(|(a, b)| DrvDiff::between(a, b)),
-                    _ => None,
-                };
-                result.push(entry(key, Change::Modified, drv_diff));
+                let mut change = entry(key, Change::Modified);
+                if let (Some(old_drv), Some(new_drv)) = (*previous, *drv)
+                    && let Some((a, b)) = old.drvs.get(old_drv).zip(new.drvs.get(new_drv))
+                {
+                    if let Some(note) = diffs.get(&(old_drv, new_drv)) {
+                        change.drv_diff_note = Some(note.clone());
+                    } else {
+                        let diff = DrvDiff::between(a, b);
+                        let size = serde_json::to_vec(&diff).map_or(usize::MAX, |json| json.len());
+                        let note = if size <= room {
+                            room -= size;
+                            change.drv_diff = Some(diff);
+                            let system = key.1.map(|system| format!(".{system}"));
+                            let system = system.unwrap_or_default();
+                            format!(
+                                "The derivation changed as that of {}{system}.{}.",
+                                key.0, key.2
+                            )
+                        } else {
+                            let note =
+                                "Too much changed to show how the derivation did.".to_owned();
+                            change.drv_diff_note = Some(note.clone());
+                            note
+                        };
+                        diffs.insert((old_drv, new_drv), note);
+                    }
+                }
+                result.push(change);
             }
             Some(_) => (),
         }
@@ -3159,7 +3971,7 @@ pub(super) fn compare(old: &Manifest, new: &Manifest) -> Vec<FlakeChange> {
         before
             .keys()
             .filter(|key| !after.contains_key(*key))
-            .map(|&key| entry(key, Change::Removed, None)),
+            .map(|&key| entry(key, Change::Removed)),
     );
     result
         .sort_unstable_by(|a, b| (&a.kind, &a.system, &a.name).cmp(&(&b.kind, &b.system, &b.name)));
@@ -3220,6 +4032,7 @@ mod tests {
             stats: None,
             description: None,
             eval_status: EvalStatus::Complete,
+            drv_outputs: BTreeMap::new(),
             drvs: BTreeMap::new(),
             graph: DrvGraph::default(),
             nixos_summaries: BTreeMap::new(),
@@ -3236,6 +4049,7 @@ mod tests {
                     cached_nar_size: None,
                     closure_size: None,
                     closure_paths: None,
+                    cache_error: None,
                 })
                 .collect(),
         }
@@ -3356,7 +4170,8 @@ mod tests {
     async fn database() -> DatabaseConnection {
         let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
         db.execute_unprepared(
-            "CREATE TABLE projects (id TEXT PRIMARY KEY);
+            "CREATE TABLE users (id TEXT PRIMARY KEY);
+             CREATE TABLE projects (id TEXT PRIMARY KEY);
              CREATE TABLE proposals (id TEXT PRIMARY KEY);
              INSERT INTO projects VALUES ('one'), ('two')",
         )
@@ -3684,12 +4499,8 @@ mod tests {
             let other = f.project().await;
             assert_ne!(checkout.project.id, other.id);
 
-            let (log, published) = publish_bundle(
-                &f.state.nix_cache,
-                &checkout.project,
-                bundle(&store_path, &derivation),
-            )
-            .await;
+            let (log, published) =
+                publish_bundle(&checkout.project, bundle(&store_path, &derivation)).await;
             record_published(&checkout.project, &commit, &manifest, &published)
                 .await
                 .unwrap();
@@ -3808,139 +4619,452 @@ mod tests {
         assert!(read[0].drv_diff.is_none() && read[0].closure_diff.is_none());
     }
 
+    fn hash_of(name: &str) -> String {
+        let hash = blake3::hash(name.as_bytes()).to_hex();
+        hash[..32].replace('e', "0")
+    }
+
+    fn path_of(name: &str) -> String {
+        format!("/nix/store/{}-{name}", hash_of(name))
+    }
+
+    /// An export of store paths: the name, content, references and deriver of each.
+    fn export(paths: &[(&str, &str, &[&str], &str)]) -> Arc<Bundle> {
+        let mut nars = Vec::new();
+        let mut entries = Vec::new();
+        for (name, content, references, deriver) in paths {
+            let nar = content.as_bytes().to_vec();
+            let hash = nix_cache::nar_hash(&nar);
+            entries.push(serde_json::json!({
+                "nar_hash": hash, "nar_size": nar.len(), "store_path": path_of(name),
+                "references": references.iter().map(|name| path_of(name)).collect::<Vec<_>>(),
+                "deriver": path_of(deriver),
+            }));
+            nars.push((format!("nar/{hash}.nar"), nar));
+        }
+        let manifest = serde_json::json!({ "entries": entries }).to_string();
+        nars.insert(0, ("manifest.json".to_owned(), manifest.into_bytes()));
+        let mut tar = tar::Builder::new(tempfile::tempfile().unwrap());
+        for (name, body) in nars {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, name, &body[..]).unwrap();
+        }
+        Arc::new(Bundle::open(tar.into_inner().unwrap()).unwrap())
+    }
+
+    /// Starts a trunk job of the commit `n`.
+    async fn start_trunk(db: &DatabaseConnection, project: &Project, n: usize) -> i64 {
+        let id = crate::server::proposals::rows::project_id(project);
+        let row = db.query_one_raw(statement(
+            "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, status)
+             VALUES (?, 'trunk', ?, ?, 'running') RETURNING id",
+            [
+                id.as_str().into(),
+                n.to_string().into(),
+                format!("{n:040x}").into(),
+            ],
+        ));
+        let row = row.await.unwrap().unwrap();
+        row.try_get_by_index(0).unwrap()
+    }
+
+    /// Runs a trunk job of the commit `n`, whose flake has `packages` (name and derivation) and
+    /// which built `paths`.
+    async fn trunk(
+        db: &DatabaseConnection,
+        project: &Project,
+        n: usize,
+        packages: &[(&str, &str)],
+        paths: &[(&str, &str, &[&str], &str)],
+    ) {
+        let job = start_trunk(db, project, n).await;
+        let packages: Vec<(&str, String)> = packages
+            .iter()
+            .map(|(name, drv)| (*name, path_of(drv)))
+            .collect();
+        let packages: Vec<(&str, &str, &str)> = packages
+            .iter()
+            .map(|(name, drv)| (BUILD_SYSTEM, *name, drv.as_str()))
+            .collect();
+        let manifest = manifest(&packages);
+        let (log, published) = publish_bundle(project, export(paths)).await;
+        assert_eq!(published.len(), paths.len(), "{log}");
+        record_published(project, &format!("{n:040x}"), &manifest, &published)
+            .await
+            .unwrap();
+        db.execute_raw(statement(
+            "UPDATE sandbox_jobs SET status = 'passed', manifest = ? WHERE id = ?",
+            [serde_json::to_string(&manifest).unwrap().into(), job.into()],
+        ))
+        .await
+        .unwrap();
+        // Builds are ordered by milliseconds.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    async fn is_cached(project: &Project, name: &str) -> bool {
+        let hash = hash_of(name);
+        let read = project.storage.read_narinfo(project.id, &hash).await;
+        read.unwrap().is_some()
+    }
+
     #[tokio::test]
-    async fn binary_cache_gc_protects_reachable_closures_and_reclaims_unreferenced_nars() {
+    async fn cleaning_the_cache_keeps_what_trunk_still_has_however_old() {
         let f = ProjectFixture::new("alice/cache-gc").await;
         let project = f.project().await;
-        let app_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let dep_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        let orphan_hash = "cccccccccccccccccccccccccccccccc";
-        let app_path = format!("/nix/store/{app_hash}-app-1.0");
-        let dep_path = format!("/nix/store/{dep_hash}-dep-1.0");
-        let orphan_path = format!("/nix/store/{orphan_hash}-orphan-0.1");
-
-        let app_narinfo =
-            format!("StorePath: {app_path}\nURL: nar/app.nar\nReferences: {dep_hash}-dep-1.0\n");
-        let dep_narinfo = format!("StorePath: {dep_path}\nURL: nar/dep.nar\nReferences:\n");
-        let orphan_narinfo =
-            format!("StorePath: {orphan_path}\nURL: nar/orphan.nar\nReferences:\n");
-
-        project
-            .storage
-            .put_nar(
-                project.id,
-                app_hash,
-                "nar-app",
-                &app_narinfo,
-                b"app-bytes",
-                1,
+        let db = &f.state.db;
+        let lib: &[(&str, &str, &[&str], &str)] = &[
+            ("lib", "lib", &["libc"], "lib.drv"),
+            ("lib-dev", "lib-dev", &["lib"], "lib.drv"),
+            ("libc", "libc", &[], "libc.drv"),
+        ];
+        let gone: (&str, &str, &[&str], &str) = ("gone", "gone", &[], "gone.drv");
+        let paths = [lib, &[gone]].concat();
+        let packages = [("lib", "lib.drv"), ("gone", "gone.drv")];
+        trunk(db, &project, 0, &packages, &paths).await;
+        // How a source is fetched changed, which gives the same outputs from another derivation.
+        let refetched = lib
+            .iter()
+            .map(|&(name, nar, refs, _)| (name, nar, refs, "lib2.drv"))
+            .collect::<Vec<_>>();
+        trunk(db, &project, 1, &[("lib", "lib2.drv")], &refetched[..2]).await;
+        for n in 2..=13 {
+            let (app, drv) = (format!("app-{n}"), format!("app-{n}.drv"));
+            trunk(
+                db,
+                &project,
+                n,
+                &[("lib", "lib2.drv"), ("app", &drv)],
+                &[(&app, &app, &["libc"], &drv)],
             )
-            .await
-            .unwrap();
-        project
-            .storage
-            .put_nar(
-                project.id,
-                dep_hash,
-                "nar-dep",
-                &dep_narinfo,
-                b"dep-bytes",
-                1,
-            )
-            .await
-            .unwrap();
-        project
-            .storage
-            .put_nar(
-                project.id,
-                orphan_hash,
-                "nar-orphan",
-                &orphan_narinfo,
-                b"orphan-bytes",
-                1,
-            )
+            .await;
+        }
+        // The evaluation of the tip failed.
+        let failed = start_trunk(db, &project, 14).await;
+        let end = "UPDATE sandbox_jobs SET status = 'failed' WHERE id = ?";
+        db.execute_raw(statement(end, [failed.into()]))
             .await
             .unwrap();
 
-        project
-            .storage
-            .record_builds(
-                project.id,
-                "commit-keep",
-                &[crate::server::storage::BuildArtifact {
-                    kind: PACKAGES.into(),
-                    attr: "app".into(),
-                    system: BUILD_SYSTEM.into(),
-                    store_path: app_path.clone(),
-                    nar_hash: "nar-app".into(),
-                    nar_sha256: "00".into(),
-                    nar_size: 9,
-                }],
-                10,
-            )
-            .await
-            .unwrap();
-        project
-            .storage
-            .record_builds(
-                project.id,
-                "commit-old",
-                &[crate::server::storage::BuildArtifact {
-                    kind: PACKAGES.into(),
-                    attr: "orphan".into(),
-                    system: BUILD_SYSTEM.into(),
-                    store_path: orphan_path,
-                    nar_hash: "nar-orphan".into(),
-                    nar_sha256: "11".into(),
-                    nar_size: 12,
-                }],
-                5,
-            )
-            .await
-            .unwrap();
-
-        let keep: HashSet<String> = ["commit-keep".to_owned()].into_iter().collect();
+        // The package that trunk no longer has, and the two builds before the last ten.
+        let refused = clean_binary_cache(&project, 10, 2).await.err().unwrap();
+        assert_eq!(refused.code, "cache_changed");
+        assert!(is_cached(&project, "gone").await);
+        let cleaned = clean_binary_cache(&project, 10, 3).await.unwrap();
+        assert_eq!((cleaned.removed_nars, cleaned.kept_nars), (3, 13));
+        for name in ["lib", "lib-dev", "libc", "app-4", "app-13"] {
+            assert!(is_cached(&project, name).await, "{name}");
+        }
+        for (n, name) in [(0, "gone"), (2, "app-2"), (3, "app-3")] {
+            assert!(!is_cached(&project, name).await, "{name}");
+            // Nothing offers a package that is gone for a release.
+            let commit = format!("{n:040x}");
+            let builds = project.storage.read_builds(project.id, &commit);
+            let builds = builds.await.unwrap();
+            assert!(builds.iter().all(|build| build.attr == "lib"), "{name}");
+        }
         assert_eq!(
+            clean_binary_cache(&project, 10, 0)
+                .await
+                .unwrap()
+                .removed_nars,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn cleaning_the_cache_during_builds_leaves_no_record_without_its_nar() {
+        let f = ProjectFixture::new("alice/cache-race").await;
+        let project = f.project().await;
+        let db = &f.state.db;
+        trunk(db, &project, 0, &[], &[]).await;
+        let running = start_trunk(db, &project, 1).await;
+        let refused = clean_binary_cache(&project, 1, i64::MAX).await.err();
+        assert_eq!(refused.unwrap().code, "cache_busy");
+        let end = "UPDATE sandbox_jobs SET status = 'error' WHERE id = ?";
+        db.execute_raw(statement(end, [running.into()]))
+            .await
+            .unwrap();
+
+        let cleaner = tokio::spawn({
+            let project = project.clone();
+            async move {
+                let mut removed = 0;
+                loop {
+                    match clean_binary_cache(&project, 1, i64::MAX).await {
+                        Ok(cleaned) => removed += cleaned.removed_nars,
+                        Err(error) => assert_eq!(error.code, "cache_busy"),
+                    }
+                    if is_cached(&project, "end").await {
+                        return removed;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        // Two versions take turns, so each build publishes paths that a cleanup just removed or is
+        // about to.
+        for n in 2..=25 {
+            let app = format!("app-{}", n % 2);
+            let (dev, dep, drv) = (
+                format!("{app}-dev"),
+                format!("{app}-dep"),
+                format!("{app}.drv"),
+            );
+            let paths: [(&str, &str, &[&str], &str); 3] = [
+                (&dep, &dep, &[], "dep.drv"),
+                (&app, &app, &[&dep], &drv),
+                (&dev, &dev, &[&app], &drv),
+            ];
+            trunk(db, &project, n, &[("app", &drv)], &paths).await;
+            // Whatever the job recorded is there, and so is all that belongs to it.
+            for name in [&app, &dev, &dep] {
+                assert!(is_cached(&project, name).await, "{n}: {name}");
+            }
+        }
+        trunk(db, &project, 26, &[], &[("end", "end", &[], "end.drv")]).await;
+        assert!(cleaner.await.unwrap() > 0);
+        let dangling = db.query_one_raw(statement(
+            "SELECT COUNT(*) FROM shelter_builds b WHERE NOT EXISTS (
+                 SELECT 1 FROM shelter_nars n WHERE n.project_id = b.project_id
+                 AND n.path_hash = substr(b.store_path, 12, 32) AND n.nar_hash = b.nar_hash)",
+            [],
+        ));
+        let dangling: i64 = dangling
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        assert_eq!(dangling, 0);
+        for (_, narinfo) in project.storage.read_all_narinfos(project.id).await.unwrap() {
+            let hash = narinfo.split("NarHash: sha256:").nth(1).unwrap();
+            let hash = hash.lines().next().unwrap();
+            let nar = project.storage.read_nar(project.id, hash, None).await;
+            assert!(nar.unwrap().is_some(), "{narinfo}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_package_is_in_the_cache_only_with_all_its_outputs() {
+        let f = ProjectFixture::new("alice/outputs").await;
+        let project = f.project().await;
+        let (app, lib) = (path_of("app.drv"), path_of("lib.drv"));
+        let mut flake = manifest(&[(BUILD_SYSTEM, "app", &app), (BUILD_SYSTEM, "lib", &lib)]);
+        let outputs = |names: &[(&str, &str)]| {
+            let paths = names
+                .iter()
+                .map(|(name, path)| ((*name).to_owned(), Some(path_of(path))));
+            paths.collect::<BTreeMap<_, _>>()
+        };
+        flake.drv_outputs = BTreeMap::from([
+            (app.clone(), outputs(&[("out", "app")])),
+            (lib.clone(), outputs(&[("dev", "lib-dev"), ("out", "lib")])),
+        ]);
+        let flake = parse_manifest(&serde_json::to_vec(&flake).unwrap()).unwrap();
+        let job = Job {
+            id: 1,
+            project_id: crate::server::proposals::rows::project_id(&project),
+            kind: JobKind::Trunk,
+            commit_id: "01".into(),
+            before_commit: None,
+            proposal_id: None,
+            proposal_number: None,
+            target_system: BUILD_SYSTEM.into(),
+            bookmark: None,
+            effect_name: None,
+            attempt: 1,
+            earlier_attempts: 0,
+        };
+        let missing = async || {
+            missing_from_cache(&f.state, &project, &job.project_id, BUILD_SYSTEM, &flake)
+                .await
+                .unwrap()
+        };
+        assert_eq!(missing().await.len(), 2);
+        // Only the export of `app` worked. It needs an output of `lib`.
+        let paths: [(&str, &str, &[&str], &str); 2] = [
+            ("app", "app", &["lib-dev"], "app.drv"),
+            ("lib-dev", "lib-dev", &[], "lib.drv"),
+        ];
+        let (_, published) = publish_bundle(&project, export(&paths)).await;
+        record_exports(&project, &job, &flake, &[], &published)
+            .await
+            .unwrap();
+        let builds = project.storage.read_builds(project.id, "01").await.unwrap();
+        let built: Vec<_> = builds.iter().map(|build| build.attr.as_str()).collect();
+        assert_eq!(built, ["app"], "`dev` is not the package");
+        assert_eq!(missing().await, [lib.clone()]);
+
+        // An older server left no records. The cache has all of `lib` only after this.
+        let forget = async || {
+            let sql = "DELETE FROM shelter_exports";
+            f.state.db.execute_unprepared(sql).await.unwrap();
+        };
+        forget().await;
+        assert_eq!(missing().await, [lib.clone()]);
+        let paths: [(&str, &str, &[&str], &str); 2] = [
+            ("lib", "lib", &["libc"], "lib.drv"),
+            ("libc", "libc", &[], "libc.drv"),
+        ];
+        publish_bundle(&project, export(&paths)).await;
+        forget().await;
+        assert!(missing().await.is_empty());
+        // But not without what it needs at run time.
+        forget().await;
+        let sql = format!(
+            "DELETE FROM shelter_nars WHERE path_hash = '{}'",
+            hash_of("libc")
+        );
+        f.state.db.execute_unprepared(&sql).await.unwrap();
+        assert_eq!(missing().await, [lib.clone()]);
+
+        // What fails, or takes its job down, goes behind the others.
+        project
+            .storage
+            .record_exports(
+                project.id,
+                &BTreeSet::new(),
+                &BTreeMap::from([(&*lib, "no")]),
+                1,
+            )
+            .await
+            .unwrap();
+        let sql = "UPDATE shelter_exports SET published = 0";
+        f.state.db.execute_unprepared(sql).await.unwrap();
+        assert_eq!(missing().await, [app.clone(), lib.clone()]);
+        let sql = "UPDATE shelter_exports SET tries = 0, tried_at = 0";
+        f.state.db.execute_unprepared(sql).await.unwrap();
+        let first = missing().await.remove(0);
+        project
+            .storage
+            .start_export(project.id, &first, 2)
+            .await
+            .unwrap();
+        assert_eq!(missing().await[1], first);
+    }
+
+    /// A path that doesn't build the same twice, on two runners.
+    #[tokio::test]
+    async fn a_build_is_recorded_with_the_nar_that_the_cache_serves() {
+        let f = ProjectFixture::new("alice/twice").await;
+        let project = f.project().await;
+        let db = &f.state.db;
+        for (n, content) in ["first", "the second"].into_iter().enumerate() {
+            let paths: [(&str, &str, &[&str], &str); 1] = [("app", content, &[], "app.drv")];
+            trunk(db, &project, n, &[("app", "app.drv")], &paths).await;
+            let commit = format!("{n:040x}");
+            let builds = project.storage.read_builds(project.id, &commit);
+            let build = builds.await.unwrap().pop().unwrap();
+            assert_eq!(build.nar_hash, nix_cache::nar_hash(b"first"));
+            assert_eq!(build.nar_size, 5);
+            assert_eq!(
+                build.nar_sha256,
+                hex::encode(<sha2::Sha256 as sha2::Digest>::digest("first"))
+            );
+            let nar = project.storage.read_nar(project.id, &build.nar_hash, None);
+            assert!(nar.await.unwrap().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn closures_are_kept_for_a_limited_number_of_builds() {
+        let f = ProjectFixture::new("alice/closures").await;
+        let project = f.project().await;
+        // Trunk built the package once, then proposals did, very often.
+        start_trunk(&f.state.db, &project, 0).await;
+        let snapshot = [("app".to_owned(), BUILD_SYSTEM.to_owned(), "{}".to_owned())];
+        let limit = crate::server::storage::MAX_CLOSURE_SNAPSHOTS;
+        for n in 0..=limit + 1 {
             project
                 .storage
-                .preview_binary_cache_gc(project.id, &keep)
+                .record_closure_snapshots(project.id, &format!("{n:040x}"), &snapshot, n)
                 .await
-                .unwrap(),
-            (1, 2),
-            "app + transitive dep should be protected, orphan reclaimable"
-        );
+                .unwrap();
+        }
+        let kept = async |n: i64| {
+            let commit = format!("{n:040x}");
+            let read = project.storage.read_closure_snapshots(project.id, &commit);
+            !read.await.unwrap().is_empty()
+        };
         assert_eq!(
-            project
-                .storage
-                .gc_binary_cache(project.id, &keep)
-                .await
-                .unwrap(),
-            (1, 2)
+            [
+                kept(0).await,
+                kept(1).await,
+                kept(2).await,
+                kept(limit + 1).await
+            ],
+            [true, false, true, true]
         );
-        assert!(
-            project
-                .storage
-                .read_narinfo(project.id, app_hash)
-                .await
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            project
-                .storage
-                .read_narinfo(project.id, dep_hash)
-                .await
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            project
-                .storage
-                .read_narinfo(project.id, orphan_hash)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        // Outputs under ever new names are limited too, but not what trunk has.
+        let manifest = manifest(&[(BUILD_SYSTEM, "app", &path_of("app.drv"))]);
+        f.state
+            .db
+            .execute_raw(statement(
+                "UPDATE sandbox_jobs SET manifest = ?",
+                [serde_json::to_string(&manifest).unwrap().into()],
+            ))
+            .await
+            .unwrap();
+        let many = crate::server::storage::MAX_PROJECT_CLOSURE_SNAPSHOTS;
+        let names: Vec<_> = (0..=many)
+            .map(|n| {
+                (
+                    format!("name-{n}"),
+                    BUILD_SYSTEM.to_owned(),
+                    "{}".to_owned(),
+                )
+            })
+            .collect();
+        project
+            .storage
+            .record_closure_snapshots(project.id, "ff", &names, 10 * many)
+            .await
+            .unwrap();
+        let rows = statement("SELECT count(*) FROM shelter_closure_snapshots", []);
+        let rows = f.state.db.query_one_raw(rows).await.unwrap().unwrap();
+        assert_eq!(rows.try_get_by_index::<i64>(0).unwrap(), many + 1);
+        assert!(kept(0).await && !kept(limit).await);
+        let trunk = project
+            .storage
+            .closure_commits(project.id, BUILD_SYSTEM, "app", 8);
+        assert_eq!(trunk.await.unwrap(), [format!("{:040x}", 0)]);
+    }
+
+    #[test]
+    fn outputs_with_the_same_derivation_share_one_diff() {
+        let snapshot = |drv: &str| DrvSnapshot {
+            drv_path: drv.to_owned(),
+            env: (0..64).map(|n| (n.to_string(), drv.repeat(8))).collect(),
+            ..Default::default()
+        };
+        let flake = |version: &str, derivations: usize| {
+            let mut result = Manifest::default();
+            for at in 0..1024 {
+                let drv = path_of(&format!("{version}-{}.drv", at % derivations));
+                let outputs = manifest(&[(BUILD_SYSTEM, &format!("app{at:04}"), &drv)]).outputs;
+                result.outputs.extend(outputs);
+                result.drvs.insert(drv.clone(), snapshot(&drv));
+            }
+            result
+        };
+        let changes = compare(&flake("old", 1), &flake("new", 1));
+        assert_eq!(changes.len(), 1024);
+        assert!(changes[0].drv_diff.is_some() && changes[0].drv_diff_note.is_none());
+        for change in &changes[1..] {
+            assert!(change.drv_diff.is_none());
+            let note = change.drv_diff_note.as_deref().unwrap();
+            assert!(note.contains("packages.x86_64-linux.app0000"), "{note}");
+        }
+        // Too many different ones.
+        let changes = compare(&flake("old", 1024), &flake("new", 1024));
+        let shown = changes.iter().filter(|change| change.drv_diff.is_some());
+        assert!((1..1024).contains(&shown.count()));
+        let stored = serde_json::to_string(&changes).unwrap();
+        assert!(stored.len() < 2 * MAX_DRV_DIFF_BYTES, "{}", stored.len());
+        assert_eq!(stored_changes(&stored).unwrap().len(), 1024);
     }
 
     #[tokio::test]
@@ -3985,7 +5109,7 @@ mod tests {
             &["aarch64-linux".into()],
             &[],
             2,
-            f.alice.user.id.as_str(),
+            f.dave.user.id.as_str(),
         )
         .await
         .unwrap();

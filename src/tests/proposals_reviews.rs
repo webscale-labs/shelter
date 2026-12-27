@@ -4,7 +4,6 @@
 
 use std::ops::Deref;
 
-
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::{Value, json};
@@ -316,8 +315,18 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
     assert_eq!(progress["files_viewed"], 0);
 
     let mut objects = Objects::new();
-    let c2b = objects.commit_files(11, &[&c1], "edit b", &[("a.txt", "a1\n"), ("b.txt", "b2\n")]);
-    let c3 = objects.commit_files(12, &[&c2b], "add c", &[("a.txt", "a1\n"), ("b.txt", "b2\n"), ("c.txt", "c\n")]);
+    let c2b = objects.commit_files(
+        11,
+        &[&c1],
+        "edit b",
+        &[("a.txt", "a1\n"), ("b.txt", "b2\n")],
+    );
+    let c3 = objects.commit_files(
+        12,
+        &[&c2b],
+        "add c",
+        &[("a.txt", "a1\n"), ("b.txt", "b2\n"), ("c.txt", "c\n")],
+    );
     f.push(objects, vec![update("feature", Some(&c2), Some(&c3))])
         .await;
     let progress = f.get(&f.bob, "proposals/1/progress", &[]).await;
@@ -346,8 +355,18 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
 
     let mut objects = Objects::new();
     let c1c = objects.commit_files(10, &[&t1], "edit a", &[("a.txt", "a2\n"), ("b.txt", "b\n")]);
-    let c2c = objects.commit_files(11, &[&c1c], "edit b", &[("a.txt", "a2\n"), ("b.txt", "b2\n")]);
-    let c3c = objects.commit_files(12, &[&c2c], "add c", &[("a.txt", "a2\n"), ("b.txt", "b2\n"), ("c.txt", "c\n")]);
+    let c2c = objects.commit_files(
+        11,
+        &[&c1c],
+        "edit b",
+        &[("a.txt", "a2\n"), ("b.txt", "b2\n")],
+    );
+    let c3c = objects.commit_files(
+        12,
+        &[&c2c],
+        "add c",
+        &[("a.txt", "a2\n"), ("b.txt", "b2\n"), ("c.txt", "c\n")],
+    );
     f.push(objects, vec![update("feature", Some(&c3), Some(&c3c))])
         .await;
     // b.txt's combined diff is unchanged, so it stays viewed.

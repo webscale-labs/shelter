@@ -2,9 +2,11 @@
 
 import * as React from "react";
 import type { TackView } from "$/tack";
+import { ClaimedSigner } from "@/components/ci/lock-diff";
 import { Time } from "@/components/time";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
+import { otherHost } from "@/lib/flake";
 import { shortId } from "@/lib/format";
 import { changeHref, projectHref } from "@/lib/project-route";
 import {
@@ -167,6 +169,7 @@ function TackPinRow({ pin }: { pin: TackPin }) {
   const shelterProject = pin.declared?.shelterProject ?? null;
   const lockedRev = pin.locked?.rev ?? null;
   const upstream = shelterProject === null ? tackUpstreamUrls(pin.locked) : { repoUrl: null, revUrl: null };
+  const host = otherHost(pin.locked?.kind ?? null, pin.locked?.host);
   const diag = tackPinDiagnostic(pin);
   return (
     <div className="flex min-w-0 items-center gap-1.5">
@@ -186,6 +189,11 @@ function TackPinRow({ pin }: { pin: TackPin }) {
           {shelterProject !== null && (
             <Badge tone="outline" size="sm" title={`Hosted on this Shelter server: ${shelterProject}`}>
               shelter
+            </Badge>
+          )}
+          {host !== null && (
+            <Badge tone="warning" size="sm" title={`.tack/pins.lock.json fetches this input from ${host}`}>
+              {host}
             </Badge>
           )}
           {pinType && pinType !== "flake" && (
@@ -208,11 +216,7 @@ function TackPinRow({ pin }: { pin: TackPin }) {
               frozen drift
             </Badge>
           )}
-          {pin.locked?.signedBy && (
-            <Badge tone="success" size="sm" title={`Signed by ${pin.locked.signedBy}`}>
-              signed
-            </Badge>
-          )}
+          {pin.locked?.claimedSigner && <ClaimedSigner name={pin.locked.claimedSigner} />}
           {pin.locked?.patched && (
             <Badge tone="outline" size="sm">
               patched

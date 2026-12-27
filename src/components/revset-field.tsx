@@ -15,15 +15,10 @@ import {
   ComboboxList,
   ComboboxTrigger,
 } from "@/components/ui/combobox";
-import { isBareSymbol, type RevsetRefs } from "@/lib/revset";
+import { refRevset, type RevsetRefs } from "@/lib/revset";
 
 type Suggestion = { label: string; value: string };
 type SuggestionGroup = { value: string; items: Suggestion[] };
-
-/** A ref as a jj symbol: as it is when it is one, else quoted. */
-function symbol(name: string): string {
-  return isBareSymbol(name) ? name : JSON.stringify(name);
-}
 
 /**
  * A revset text field that suggests the project's bookmarks and tags, and takes any revset typed
@@ -55,8 +50,8 @@ export function RevsetField({
   const groups = React.useMemo<SuggestionGroup[]>(() => {
     if (!refs) return [];
     const value = (ref: string) => {
-      if (!line) return symbol(ref);
-      return ref === refs.trunk ? "::trunk()" : `::${symbol(ref)}`;
+      if (!line) return refRevset(ref);
+      return ref === refs.trunk ? "::trunk()" : `::${refRevset(ref)}`;
     };
     // The default bookmark comes first: it is the line most people want.
     const bookmarks = [...refs.bookmarks].sort((a, b) => Number(b === refs.trunk) - Number(a === refs.trunk));

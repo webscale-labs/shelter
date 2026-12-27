@@ -1480,7 +1480,10 @@ pub async fn update_issue_detail(
     let (target, enabled) = (form.target.as_str(), form.enabled);
     let outcome = match form.kind {
         IssueChange::Assignee => {
-            update_assignee(db, viewer, &project, &issue, target, enabled, manager).await
+            // In one transaction, as whoever is assigned can lose their role in between.
+            let txn = projects::write_txn(state).await?;
+            update_assignee(&txn, viewer, &project, &issue, target, enabled, manager).await?;
+            Ok(txn.commit().await?)
         }
         IssueChange::Label => update_label(db, &project, &issue, target, enabled).await,
         IssueChange::Proposal => update_proposal_link(db, &project, &issue, target, enabled).await,

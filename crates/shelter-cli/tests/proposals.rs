@@ -84,10 +84,14 @@ struct ServerState {
     lose_next_create_response: bool,
     /// Close the connection without answering the current request.
     drop_response: bool,
+    /// Has no links yet, like an older server.
+    no_links: bool,
     /// Don't advertise the `proposals` capability.
     no_proposals: bool,
     /// Requests that change something (`METHOD path`).
     writes: Vec<String>,
+    /// The descriptions of the pushes.
+    descriptions: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -325,7 +329,11 @@ impl ServerState {
         if path == OTHER {
             return self.others.get(number).map(String::as_str);
         }
-        if self.elsewhere.get(number).is_some_and(|holder| holder == path) {
+        if self
+            .elsewhere
+            .get(number)
+            .is_some_and(|holder| holder == path)
+        {
             return Some("Elsewhere");
         }
         (path == PROJECT)
@@ -364,7 +372,10 @@ impl ServerState {
     ) -> (&'static str, serde_json::Value) {
         let refuse = |status, code: &str| {
             let message = format!("refused by {code}");
-            (status, serde_json::json!({"code": code, "message": message}))
+            (
+                status,
+                serde_json::json!({"code": code, "message": message}),
+            )
         };
         let (path, number) = request["to"].as_str().unwrap().rsplit_once('#').unwrap();
         let number = number.parse().unwrap();
@@ -459,7 +470,7 @@ impl ServerState {
                 Some(proposal) => ("200 OK", self.detail(proposal)),
                 None => missing(n),
             },
-            ("GET" | "POST", ["proposals", n, "links"]) => {
+            ("GET" | "POST", ["proposals", n, "links"]) if !self.no_links => {
                 let Some(index) = find(n).filter(|i| *i < self.rest.len()) else {
                     return missing(n);
                 };
@@ -547,6 +558,7 @@ impl ServerState {
     }
 
     fn push(&mut self, request: &pb::PushRequest) -> pb::PushResponse {
+        self.descriptions.push(request.description.clone());
         if !request.pack.is_empty() {
             self.ingest(&request.pack);
         }
@@ -679,12 +691,7 @@ impl MockServer {
     }
 }
 
-fn handle(
-    state: &Mutex<ServerState>,
-    method: &str,
-    target: &str,
-    body: &[u8],
-) -> Response {
+fn handle(state: &Mutex<ServerState>, method: &str, target: &str, body: &[u8]) -> Response {
     const PROTOBUF: &str = "application/x-protobuf";
     let ok = |message: Vec<u8>| ("200 OK", PROTOBUF, message);
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
@@ -1273,7 +1280,10 @@ fn a_proposal_of_the_wiki_is_refused_by_name() {
         &["pr", "checkout", "7"],
     ] {
         let stderr = shl.fails(&alice, args);
-        assert!(stderr.contains("proposal #7 is in alice/demo+wiki"), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("proposal #7 is in alice/demo+wiki"),
+            "{args:?}: {stderr}"
+        );
     }
     assert_eq!(server.writes(), before);
     assert_eq!(tracking_file(&alice), None);
@@ -1416,6 +1426,27 @@ fn stack_base_is_the_target_bookmark() {
     );
 }
 
+/// The operation logs of the server and of jj keep the description of a push.
+#[test]
+fn a_push_of_many_bookmarks_names_the_first_few() {
+    let server = MockServer::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
+    let alice = published_repo(&shl, &tmp, &server.project_url());
+    let names: Vec<String> = (0..120)
+        .map(|n| format!("many/{n:03}-{}", "x".repeat(40)))
+        .collect();
+    let mut create = vec!["bookmark", "create", "-r", "main"];
+    create.extend(names.iter().map(String::as_str));
+    shl.ok(&alice, &create);
+    shl.ok(&alice, &["push", "-b", "many/*"]);
+    let state = server.state.lock().unwrap();
+    assert!(names.iter().all(|name| state.bookmarks.contains_key(name)));
+    let first = names[..5].join(", ");
+    let description = format!("push bookmarks {first} and 115 more to shelter remote origin");
+    assert_eq!(state.descriptions.last(), Some(&description));
+}
+
 /// Server bookmarks named `pr-N/...` are skipped with a warning, so they
 /// can't break the Git ref of a tracked `pr-N`; `shl` refuses to push them.
 #[test]
@@ -1475,7 +1506,10 @@ fn folders_nested_too_deep_are_not_sent() {
     let before = server.writes();
     let stderr = shl.fails(&repo, &["push", "--named", "deep=@-"]);
     assert!(stderr.contains("Won't push commit"), "{stderr}");
-    assert!(stderr.contains("nested more than 512 folders deep"), "{stderr}");
+    assert!(
+        stderr.contains("nested more than 512 folders deep"),
+        "{stderr}"
+    );
     assert_eq!(server.writes(), before);
 }
 
@@ -1507,7 +1541,10 @@ fn merges_of_too_many_parents_are_not_sent() {
     sides.extend((0..1000).map(|n| commit(std::slice::from_ref(&base), &format!("side {n}"))));
     for (name, parents) in [("limit", 1000), ("wide", 1001)] {
         let merge = commit(&sides[..parents], name);
-        git_ok(&repo, &["update-ref", &format!("refs/heads/{name}"), &merge]);
+        git_ok(
+            &repo,
+            &["update-ref", &format!("refs/heads/{name}"), &merge],
+        );
     }
 
     shl.ok(&repo, &["push", "-b", "limit"]);
@@ -1517,7 +1554,10 @@ fn merges_of_too_many_parents_are_not_sent() {
         let stderr = shl.fails(&repo, args);
         let refusal = format!("Won't push commit {}", &wide[..12]);
         assert!(stderr.contains(&refusal), "{stderr}");
-        assert!(stderr.contains("1001 parents are more than the 1000 allowed"), "{stderr}");
+        assert!(
+            stderr.contains("1001 parents are more than the 1000 allowed"),
+            "{stderr}"
+        );
         assert_eq!(server.writes(), before);
     }
 }
@@ -1669,10 +1709,8 @@ fn group_numbers_skip_merged_groups() {
 /// [`OTHER`] has the proposals 1 and 2.
 fn linkable(shl: &Shl, tmp: &TempDir, server: &MockServer) -> PathBuf {
     let alice = published_repo(shl, tmp, &server.project_url());
-    server.state.lock().unwrap().others = BTreeMap::from([
-        (1, "Serve links".to_owned()),
-        (2, "Speed up".to_owned()),
-    ]);
+    server.state.lock().unwrap().others =
+        BTreeMap::from([(1, "Serve links".to_owned()), (2, "Speed up".to_owned())]);
     shl.ok(&alice, &["describe", "-m", "one"]);
     std::fs::write(alice.join("one.txt"), "one\n").unwrap();
     alice
@@ -1699,7 +1737,10 @@ fn links_proposals_of_two_projects() {
     let writes = server.writes();
     for reference in ["41", "#0", "#x", "bob#1", "bob/api"] {
         let stderr = shl.fails(&alice, &["pr", "--depends-on", reference]);
-        assert!(stderr.contains("write owner/name#N"), "{reference}: {stderr}");
+        assert!(
+            stderr.contains("write owner/name#N"),
+            "{reference}: {stderr}"
+        );
     }
     let (_, stderr) = shl.ok(&alice, &["pr", "--depends-on", "bob/api#1", "--dry-run"]);
     assert!(
@@ -1739,12 +1780,18 @@ fn links_proposals_of_two_projects() {
     std::fs::write(alice.join("two.txt"), "two\n").unwrap();
     shl.ok(&alice, &["bookmark", "create", "feat", "-r", "@"]);
     let (_, stderr) = shl.ok(&alice, &["pr", "-b", "feat", "--depends-on", "#1"]);
-    assert!(stderr.contains("Proposal #2 now depends on #1."), "{stderr}");
+    assert!(
+        stderr.contains("Proposal #2 now depends on #1."),
+        "{stderr}"
+    );
     let (_, stderr) = shl.ok(
         &alice,
         &["pr", "-b", "feat", "--depends-on=#1", "--related=bob/api#1"],
     );
-    assert!(stderr.contains("Proposal #2 already depends on #1."), "{stderr}");
+    assert!(
+        stderr.contains("Proposal #2 already depends on #1."),
+        "{stderr}"
+    );
     assert_eq!(
         links()[2..],
         [
@@ -1768,7 +1815,10 @@ fn an_existing_link_to_a_wiki_proposal_is_recognized() {
         state.others.insert(7, "Not that one".to_owned());
     }
     let (_, stderr) = shl.ok(&alice, &["pr", "--depends-on", "#7"]);
-    assert!(stderr.contains("Proposal #1 now depends on #7."), "{stderr}");
+    assert!(
+        stderr.contains("Proposal #1 now depends on #7."),
+        "{stderr}"
+    );
     for reference in ["#7", "alice/demo#7", "alice/demo+wiki#7"] {
         let (_, stderr) = shl.ok(&alice, &["pr", "--depends-on", reference]);
         let already = format!("Proposal #1 already depends on {reference}.");
@@ -1778,7 +1828,10 @@ fn an_existing_link_to_a_wiki_proposal_is_recognized() {
     let stderr = shl.fails(&alice, &["pr", "--related", "#7"]);
     assert!(stderr.contains("`link_exists`"), "{stderr}");
     let (_, stderr) = shl.ok(&alice, &["pr", "--depends-on", "bob/api#7"]);
-    assert!(stderr.contains("Proposal #1 now depends on bob/api#7."), "{stderr}");
+    assert!(
+        stderr.contains("Proposal #1 now depends on bob/api#7."),
+        "{stderr}"
+    );
     let state = server.state.lock().unwrap();
     let linked: Vec<&str> = state.links.iter().map(|link| link.to.0.as_str()).collect();
     assert_eq!(linked, ["alice/demo+wiki", "bob/api"]);
@@ -1794,22 +1847,34 @@ fn deleting_a_project_names_its_subprojects() {
     let url = server.project_url();
     let deletions = || {
         let writes = server.writes();
-        writes.iter().filter(|write| write.starts_with("DELETE")).count()
+        writes
+            .iter()
+            .filter(|write| write.starts_with("DELETE"))
+            .count()
     };
     let delete = ["project", "delete", &url];
     let alone = "deletes project alice/demo and all its history";
     let family = "project alice/demo, its subproject alice/demo+wiki, and all their history";
 
-    let out = shl.interactive().run_with_stdin(tmp.path(), &delete, "no\n");
+    let out = shl
+        .interactive()
+        .run_with_stdin(tmp.path(), &delete, "no\n");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && stderr.contains(alone), "{stderr}");
     server.state.lock().unwrap().subprojects = vec!["alice/demo+wiki".to_owned()];
     let stderr = shl.fails(tmp.path(), &delete);
-    assert!(stderr.contains(&format!("Refusing to delete {family}")), "{stderr}");
+    assert!(
+        stderr.contains(&format!("Refusing to delete {family}")),
+        "{stderr}"
+    );
     assert_eq!(deletions(), 0);
-    let (_, stderr) =
-        shl.interactive().ok_with_stdin(tmp.path(), &delete, "alice/demo\n");
-    assert!(stderr.contains(&format!("permanently deletes {family}")), "{stderr}");
+    let (_, stderr) = shl
+        .interactive()
+        .ok_with_stdin(tmp.path(), &delete, "alice/demo\n");
+    assert!(
+        stderr.contains(&format!("permanently deletes {family}")),
+        "{stderr}"
+    );
     assert_eq!(deletions(), 1);
 }
 
@@ -1899,6 +1964,14 @@ fn view_lists_the_links() {
              \n  related to 2 proposals in private projects\n"
         ),
         "{stdout}"
+    );
+
+    server.state.lock().unwrap().no_links = true;
+    let (stdout, stderr) = shl.ok(&alice, &["pr", "view", "1"]);
+    assert!(stdout.contains("Changes (oldest first):"), "{stdout}");
+    assert!(
+        stderr.contains("Could not load the linked proposals"),
+        "{stderr}"
     );
 }
 

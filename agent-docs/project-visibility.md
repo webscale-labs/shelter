@@ -58,7 +58,7 @@ Adding a link needs read access to both projects. `Reference::find` answers the 
 
 ## Page caching
 
-`src/server/page_cache.rs` keeps the rendered pages of visitors without an account in memory: the home page, and the pages of public projects, both as HTML and as the output for a navigation. A visitor's page holds nothing of its reader, so every visitor may get the same one. A request with an `Authorization` header skips the cache, and so does one with a session cookie, except for a shared document.
+`src/server/page_cache.rs` keeps the rendered pages of visitors without an account in memory: the home page, and the pages of public projects, both as HTML and as the output for a navigation. A visitor's page holds nothing of its reader, so every visitor may get the same one. A request with an `Authorization` header skips the cache, and so does one of a user, except for a shared document. A user is who has a live session (`auth::has_user`): a forged, ended, or banned one gets what a visitor gets, in every limit too. That is one lookup by key for each such page, and nothing of it is kept.
 
 ### Shared documents
 
@@ -84,6 +84,7 @@ Treat's own page cache (DR-60) isn't used. It refuses a render that calls a func
 - **Access:** each request reads the project's row and checks that it is public, before the cache. A project that becomes private is closed at once.
 - **Changes:** a page belongs to one state of its project: its row, whose operation number each push raises, and its live stamp, which `Live::touch` moves. The home page belongs to the rows of the public projects. Anything else that a page shows, such as a user's name or the result of a check, is up to 60 seconds old. A new kind of change that visitors should see at once has to touch the stamp.
 - **Not stored:** a read whose answer depends on the moment, or on who asks, calls `Visitor::fail_page` first. Then nobody else gets the page, and a user gets one of their own.
+- **Room:** the render of a visitor's page needs a permit (`Limits::visitor_renders`, half of Treat's render slots), also when the page isn't kept; the sign-in and device pages have four of their own (`Limits::visitor_sign_ins`), so that crawlers don't keep users out. Without one, a visitor gets the page from before or a `503`. A user never waits for them: if visitors have no room for renders or reads, or a read of the shared document fails, the user's own page renders at once.
 - **Failures:** pages show a failed read inside a `200`, so the status doesn't tell. A read that a visitor's limit refuses marks the page (`Visitor::fail_page`), and any other server error of a Treat call that ends meanwhile counts too (`error::server_errors`). Such a page isn't kept. The one from before stays, if the project hasn't changed.
 - One request at a time renders a page. Others wait, or get the page that has just become too old. If that render gives no page to keep, those who waited each render their own.
 - The pages take up to 64 MiB together, and one of more than 4 MiB isn't kept.
@@ -93,6 +94,7 @@ Treat's own page cache (DR-60) isn't used. It refuses a render that calls a func
 - A shared document carries `Cache-Control: public, max-age=0, s-maxage=60`, and an `Age` that counts from its render. So a CDN and Shelter together show it for 60 seconds at most. Every other page stays `private, no-store`, also a visitor's from the cache. So a CDN needs no rule about sessions.
 - A CDN can keep a page for that minute after its project becomes private. Don't add `stale-while-revalidate`, which lengthens that time.
 - What never changes (objects, clones, NARs, release files, raw files at a commit) is `private` for a user, and `public` with `s-maxage=60` for a visitor (`visitors::hold`), as its project is public then. A browser keeps it for a year.
+- Every other answer under `/api/` and of Git says `private` (`api::keep_private`): some CDNs store an answer without a `Cache-Control`, also one to a request with credentials. A new route needs nothing for that.
 
 ## Crawlers
 
@@ -106,16 +108,16 @@ The first visit to each URL misses the cache, so caching protects only as far as
 | The wiki at the trunk and at releases | Yes; at any other commit it needs an account |
 | Files at the trunk, a bookmark, or a tag | Yes |
 | The diff of one commit against its parents | Yes: one page per commit, which never changes |
-| A file or directory at any other commit | Yes, but nothing beside it, so that permalinks work |
+| A file or directory at any other public commit | Yes, but nothing beside it, so that permalinks work |
 | The log beside a file or directory, file history, custom revsets, Compare, search | No: slow, or endless combinations |
 | Flake evaluation | No: it starts a VM |
 | The operation log (`ops`) | No: it names commits that were removed |
 
 - The Code page of a visitor shows the file or directory without the Changes rail and the file's sidebar. The file at a commit never changes, but what stands beside it does.
-- A visitor who knows its ID can open any commit of a public project: its diff, its directories, and its files. That includes a commit that only a draft proposal has (user decision). Draft releases stay hidden.
+- A visitor can open every public commit of a public project: its diff, its directories, and its files. Public is what the bookmarks, tags, and proposal refs reach now, the published releases with their wiki versions, and the latest revision and the landed commits of each proposal, drafts included (user decision). What was moved away from is not, such as a secret that a force push replaced: `visitors::first_hidden` decides that by the commit, so it holds for every spelling (`<change>/1`, an ID, a prefix of one), and the answer is that for a revision that doesn't exist. Every entry point that takes a revision or a commit from a visitor has to ask (`page_read_at`, `check_reads`, `check_commit`). Trees and files by their object ID need an account, since finding out who has them would take a walk of all commits. Users can still open any commit by its ID until a prune.
 - Reading a project isn't enough for what its CI shows: a log can quote a private input. `ci_shelter_pins::may_see_ci_output` decides that per commit ([Trust](combined-checks.md#trust)); everyone who reads the project sees the status.
-- `visitors::check_rev` decides which revisions a visitor may name: the trunk, or one bookmark, tag, change, or commit by its name, and no other revset. `rest::check_visitor` lists the REST resources open to them. The project layout sends a visitor to sign in, and back, for the pages that aren't in its `OPEN_ROUTES`.
-- Reads for visitors run under limits of their own (`visitor_reads` for pages, `visitor_transfers` for the protocol, Git, and REST), so a crawler slows down only other visitors. When it is full, the answer is `503` with `Retry-After`, and the page offers to sign in.
+- `visitors::check_rev` decides how a visitor may name a revision: the trunk, or one bookmark, tag, change, or commit by its name, and no other revset. `rest::check_visitor` lists the REST resources open to them. The project layout sends a visitor to sign in, and back, for the pages that aren't in its `OPEN_ROUTES`.
+- Visitors have limits of their own (the table in `src/server/visitors.rs`), so a crawler slows down only other visitors: renders, reads (in all and for each project, below the limits of jj jobs), transfers, and request bodies. When one is full, the answer is `503` with `Retry-After`, and the page offers to sign in; Git gets a `401`. A request checks access first, then reads its body, and only then takes a permit, so neither a private project nor an unsent body takes one; that holds for forms too (`visitors::read_form`), whose first 64 KiB take no room of the bodies, so that signing in works when others use it up. A page renders to its end before anyone reads it, so a slow client keeps no render. From there, a page or the answer of a call of more than 64 KiB takes its bytes from the room of those that wait to be read (`visitors::hold_page`), also from the cache. The GitHub callback takes no permit: it renders nothing, and waits for GitHub. A response gives its permit back when its client takes nothing for two minutes. Its pieces are counted until the connection has sent them, so a layer that reads the body of a large one must drop each piece (`api::read_all`), and hold what it answers instead (`visitors::Room`).
 - Files at any commit are every file times every commit, the one endless set that stays open. If crawlers get through the limit, this read is the first to need an account.
 - Visitors open the diff of any commit, so what one diff may cost is bounded ([limits of merges](../docs/operations.md#limits-of-merges)). Past the limits the page says that it is too complex.
 - Wiki pages are open to visitors like other pages. Wiki search and archives of a revision need an account, as each can read many files.

@@ -13,7 +13,7 @@ use shelter_proto::pins::{ExtraFetchHost, GitPin, GitlabPin, SourcehutPin};
 #[cfg(doc)]
 use shelter_proto::runner::ReproOutput;
 use shelter_proto::runner::{
-    CredentialHit, FetchCredentialsRef, ReproOutcome, RunnerJobStatus, ScipBuild,
+    CacheClear, CredentialHit, FetchCredentialsRef, ReproOutcome, RunnerJobStatus, ScipBuild,
 };
 use tokio::io::AsyncWrite;
 
@@ -103,6 +103,9 @@ pub trait SandboxBackend: Send + Sync {
 
     /// Brings the caches on disk below their limits. Blocks.
     fn collect_caches(&self) -> anyhow::Result<()>;
+
+    /// Deletes the build caches that `clear` covers, once the jobs that use them are over. Blocks.
+    fn clear_caches(&self, clear: &CacheClear) -> anyhow::Result<()>;
 
     /// Starts an isolated session with `spec.source` mounted read-only and locked inputs imported.
     async fn start(&self, spec: BackendSessionSpec<'_>) -> anyhow::Result<Box<dyn SandboxSession>>;
@@ -243,8 +246,8 @@ mod linux_playpen {
     use shelter_effects::{Executor, ExecutorConfig};
     use shelter_proto::pins::SourcePins;
     use shelter_proto::runner::{
-        CredentialHit, ReproOutcome, ReproOutput, ReproStatus, RunnerFileKind, RunnerJobStatus,
-        ScipBuild,
+        CacheClear, CredentialHit, ReproOutcome, ReproOutput, ReproStatus, RunnerFileKind,
+        RunnerJobStatus, ScipBuild,
     };
     use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 
@@ -266,6 +269,7 @@ mod linux_playpen {
     pub struct PlaypenBackend {
         nix: NixRunner,
         effects: Executor,
+        state_dir: PathBuf,
         /// For the large files of running jobs. Empty when the runner starts.
         scratch: PathBuf,
         system: &'static str,
@@ -313,6 +317,7 @@ mod linux_playpen {
             Ok(Self {
                 nix,
                 effects,
+                state_dir: cfg.state_dir,
                 scratch,
                 system: host_nix_system(),
             })
@@ -377,6 +382,15 @@ mod linux_playpen {
         fn collect_caches(&self) -> anyhow::Result<()> {
             // The runner is not told which projects are gone. Their caches are the least recently used.
             Ok(self.nix.collect_caches(|_| true)?)
+        }
+
+        fn clear_caches(&self, clear: &CacheClear) -> anyhow::Result<()> {
+            for cache in playpen_nix::build_caches(&self.state_dir)? {
+                if clear.covers(&cache) {
+                    playpen_nix::clear_build_cache(&self.state_dir, &cache)?;
+                }
+            }
+            Ok(())
         }
 
         async fn start(
@@ -720,6 +734,9 @@ impl SandboxBackend for PlaypenBackend {
         Path::new("/tmp")
     }
     fn collect_caches(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn clear_caches(&self, _clear: &CacheClear) -> anyhow::Result<()> {
         Ok(())
     }
     async fn start(

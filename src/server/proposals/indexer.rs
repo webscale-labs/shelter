@@ -156,6 +156,17 @@ pub(super) async fn index_locked(
     index_locked_with(state, project, project_id, actor, state.ci.is_some()).await
 }
 
+/// Whether operations of the project at `path` queue jobs: this server (`local`) or a remote runner
+/// takes them, and the project is no wiki.
+async fn runs_jobs(
+    state: &AppState,
+    path: &str,
+    project_id: &ProjectId,
+    local: bool,
+) -> Result<bool, DbErr> {
+    Ok(!is_wiki(path) && (local || ci_runners::has_runner(&state.db, project_id).await?))
+}
+
 async fn index_locked_with(
     state: &AppState,
     project: &Project,
@@ -163,8 +174,7 @@ async fn index_locked_with(
     actor: Option<&Actor>,
     local: bool,
 ) -> ApiResult<()> {
-    let automation = !is_wiki(project.key.as_str())
-        && (local || ci_runners::has_enabled_runner(&state.db, Some(project_id)).await?);
+    let automation = runs_jobs(state, project.key.as_str(), project_id, local).await?;
     project.refresh().await?;
     merge::recover(state, project, project_id).await?;
     let current = project.current_op();
@@ -1000,12 +1010,11 @@ async fn reconcile_project(
     let stored = state.registry.storage().latest_op(storage_id).await?;
     let stored_view = stored.and_then(|op| op.view).unwrap_or_default();
     let unowned = !orphans(&stored_view, &owned_refs(&active, &pending)).is_empty();
-    // With sandbox CI, a backlog may hold trunk moves (a crash after publishing, before
-    // indexing), so walk it even when no proposal needs catching up.
-    let backlog = state.ci.is_some()
-        && !is_wiki(path.as_str())
-        && u64::try_from(row.op_seq).unwrap_or(0)
-            > u64::try_from(row.proposals_op_seq).unwrap_or(0);
+    // With sandbox CI, here or on a remote runner, a backlog may hold trunk moves (a crash after
+    // publishing, before indexing), so walk it even when no proposal needs catching up.
+    let backlog = u64::try_from(row.op_seq).unwrap_or(0)
+        > u64::try_from(row.proposals_op_seq).unwrap_or(0)
+        && runs_jobs(state, path.as_str(), project_id, state.ci.is_some()).await?;
     if active.is_empty() && pending.is_empty() && finished.is_empty() && !unowned && !backlog {
         advance_cursor(
             &state.db,

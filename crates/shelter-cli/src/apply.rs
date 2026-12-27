@@ -71,7 +71,9 @@ fn check_parents(root: &Path, dest: &Path) -> anyhow::Result<()> {
             ),
             Ok(_) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => break,
-            Err(err) => return Err(err).with_context(|| format!("failed to read {}", dir.display())),
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to read {}", dir.display()));
+            }
         }
     }
     Ok(())
@@ -160,7 +162,11 @@ fn plan(root: &Path, edits: &[Edit]) -> anyhow::Result<BTreeMap<PathBuf, Option<
         }
     }
     for (dest, _) in planned.iter().filter(|(_, new)| new.is_some()) {
-        if dest.ancestors().skip(1).any(|dir| matches!(planned.get(dir), Some(Some(_)))) {
+        if dest
+            .ancestors()
+            .skip(1)
+            .any(|dir| matches!(planned.get(dir), Some(Some(_))))
+        {
             let path = dest.strip_prefix(root)?.display();
             bail!("refusing to write {path}: a folder above it is a file or a symlink");
         }
@@ -232,7 +238,11 @@ fn write(root: &Path, dest: &Path, entry: &Entry) -> anyhow::Result<()> {
 /// that changed.
 pub fn apply(root: &Path, edits: &[Edit]) -> anyhow::Result<usize> {
     let planned = plan(root, edits)?;
-    for dest in planned.iter().filter(|(_, new)| new.is_none()).map(|(dest, _)| dest) {
+    for dest in planned
+        .iter()
+        .filter(|(_, new)| new.is_none())
+        .map(|(dest, _)| dest)
+    {
         fs::remove_file(dest).with_context(|| format!("failed to remove {}", dest.display()))?;
         remove_empty_parents(root, dest);
     }
@@ -313,9 +323,15 @@ mod tests {
         ];
         apply(&root, &trick).unwrap_err();
         // The link itself is replaced.
-        let base = Some(Entry::Symlink(outside.join("file").to_str().unwrap().into()));
+        let base = Some(Entry::Symlink(
+            outside.join("file").to_str().unwrap().into(),
+        ));
         apply(&root, &[edit("file", base, file("x"))]).unwrap();
-        assert!(!fs::symlink_metadata(root.join("file")).unwrap().is_symlink());
+        assert!(
+            !fs::symlink_metadata(root.join("file"))
+                .unwrap()
+                .is_symlink()
+        );
         assert_eq!(fs::read_to_string(outside.join("file")).unwrap(), "safe");
     }
 
@@ -362,9 +378,18 @@ mod tests {
         ];
         assert_eq!(apply(root, &edits).unwrap(), 6);
         assert_eq!(fs::read_to_string(root.join("dir")).unwrap(), "now a file");
-        assert_eq!(fs::read_to_string(root.join("was-file/inner")).unwrap(), "2");
-        assert_eq!(fs::read_link(root.join("link")).unwrap(), Path::new("run.sh"));
-        let mode = fs::metadata(root.join("run.sh")).unwrap().permissions().mode();
+        assert_eq!(
+            fs::read_to_string(root.join("was-file/inner")).unwrap(),
+            "2"
+        );
+        assert_eq!(
+            fs::read_link(root.join("link")).unwrap(),
+            Path::new("run.sh")
+        );
+        let mode = fs::metadata(root.join("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
         assert_ne!(mode & 0o100, 0);
         assert_eq!(apply(root, &edits).unwrap(), 0);
     }

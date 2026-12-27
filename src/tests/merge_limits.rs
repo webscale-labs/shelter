@@ -499,7 +499,11 @@ async fn large_merges_wait_for_memory() {
     };
     let state = f.store.state(limits).await;
     let project = state.registry.get(&f.project_path()).await.unwrap();
-    project.caches().large_merges.take(others[0], || true).unwrap();
+    project
+        .caches()
+        .large_merges
+        .take(others[0], || true)
+        .unwrap();
     let id = large.hex();
     let refused = reads::diff(&state, &f.project_path(), &id)
         .await
@@ -684,21 +688,24 @@ async fn a_proposal_past_the_limits_blocks_only_itself() {
     assert_eq!(status, StatusCode::OK, "{closed}");
 }
 
-/// A merge whose files are too large only shows when it is tried: nothing lands, with the reason.
+/// That files are too large to merge only shows when it is tried: nothing lands, with the reason. A
+/// squash doesn't merge the versions in between, so it may still work.
 #[tokio::test]
-async fn a_merge_that_turns_out_too_large_lands_nothing() {
+async fn a_rebase_that_turns_out_too_large_leaves_the_squash() {
     let mut history = History::new();
     let base = history.file(&[], &"base\n".repeat(1000));
-    let side = history.file(&[&base], &format!("side\n{}", "base\n".repeat(1000)));
-    let trunk = history.file(&[&base], &format!("{}trunk\n", "base\n".repeat(1000)));
     let f = pushed(history, "main", &base).await;
+    let mut history = History::from(1);
+    let large = history.file(
+        &[&base],
+        &format!("{}{}", "side\n".repeat(4000), "base\n".repeat(1000)),
+    );
+    let side = history.file(&[&large], &format!("side\n{}", "base\n".repeat(1000)));
+    let trunk = history.file(&[&base], &format!("{}trunk\n", "base\n".repeat(1000)));
     let updates = vec![
         update("main", Some(&base), Some(&trunk)),
         update("side", None, Some(&side)),
     ];
-    let mut history = History::from(1);
-    history.file(&[&base], &format!("side\n{}", "base\n".repeat(1000)));
-    history.file(&[&base], &format!("{}trunk\n", "base\n".repeat(1000)));
     f.push(history.objects, updates).await;
     f.configure(|row| row.trunk_merge_approvals_required = Set(0))
         .await;
@@ -706,32 +713,33 @@ async fn a_merge_that_turns_out_too_large_lands_nothing() {
     let (status, detail) = f.rest(&f.alice, "POST", "proposals", &[], Some(body)).await;
     assert_eq!(status, StatusCode::CREATED, "{detail}");
     let limits = Limits {
-        max_merge_path_bytes: 8_000,
+        max_merge_path_bytes: 20_000,
         ..Limits::default()
     };
     let app = router(f.store.state(limits).await);
-    let body = json!({ "head_commit_id": hex::encode(&side), "strategy": "rebase" });
-    let merge = "proposals/1/merge";
-    let reply = super::rest(&app, &f.dave, "POST", PATH, merge, &[], Some(body.clone())).await;
-    assert_eq!(
-        reply.status,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "{:?}",
-        reply.body
-    );
-    assert_eq!(reply.json()["code"], "too_complex");
-    // From then on the gates know it.
-    let reply = super::rest(&app, &f.dave, "GET", PATH, "proposals/1", &[], None)
-        .await
-        .json();
-    let gates = &reply["groups"][0]["gates"];
-    assert_eq!(
-        (&gates["mergeable"], &gates["complexity"]["satisfied"]),
-        (&json!(false), &json!(false))
-    );
+    let merge = async |strategy: &str, dry_run: &str| {
+        let body = json!({ "head_commit_id": hex::encode(&side), "strategy": strategy });
+        let query = [("dry_run", dry_run)];
+        let resource = "proposals/1/merge";
+        super::rest(&app, &f.dave, "POST", PATH, resource, &query, Some(body)).await
+    };
+    // The dialog previews the rebase first. The second time, nobody tries it again.
+    for dry_run in ["true", "false"] {
+        let reply = merge("rebase", dry_run).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{:?}",
+            reply.body
+        );
+        assert_eq!(reply.json()["code"], "too_complex");
+    }
     assert_eq!(f.target(RefKind::Bookmark, "main").await.unwrap(), trunk);
-    let (status, merged) = f.rest(&f.dave, "POST", merge, &[], Some(body)).await;
-    assert_eq!(status, StatusCode::OK, "{merged}");
+    for dry_run in ["true", "false"] {
+        let reply = merge("squash", dry_run).await;
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    }
+    assert_ne!(f.target(RefKind::Bookmark, "main").await.unwrap(), trunk);
 }
 
 /// jj starts reads of trees ahead and leaves them alone while it waits for a file. They must not keep
@@ -983,9 +991,16 @@ async fn a_diff_carries_a_bounded_answer() {
     let files = diff.unwrap().files;
     let patches = files.iter().filter(|file| file.patch.is_some()).count();
     assert!((2..5).contains(&patches), "{patches}");
-    let added: Vec<_> = files.iter().filter(|file| file.additions == 1_000).collect();
+    let added: Vec<_> = files
+        .iter()
+        .filter(|file| file.additions == 1_000)
+        .collect();
     assert_eq!(added.len(), 10);
-    assert!(added.iter().all(|file| file.patch.is_some() != file.patch_too_large));
+    assert!(
+        added
+            .iter()
+            .all(|file| file.patch.is_some() != file.patch_too_large)
+    );
 }
 
 /// Few objects can make very many folders, whose paths jj all holds at once.

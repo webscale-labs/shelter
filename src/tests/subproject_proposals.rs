@@ -5,9 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use sea_orm::{
-    ActiveModelTrait as _, ActiveValue::Set, ConnectionTrait as _, EntityTrait as _,
-};
+use sea_orm::{ActiveModelTrait as _, ActiveValue::Set, ConnectionTrait as _, EntityTrait as _};
 use serde_json::{Value, json};
 use shelter_proto::pb;
 use treat::axum::Router;
@@ -168,7 +166,10 @@ impl Family {
         let Err(ActionError::Error(redirect)) = self.issue(PARENT).await else {
             panic!("no redirect to the new issue");
         };
-        let number = redirect.location().unwrap().strip_prefix("/nea/shelter/issues/");
+        let number = redirect
+            .location()
+            .unwrap()
+            .strip_prefix("/nea/shelter/issues/");
         number.unwrap().parse().unwrap()
     }
 
@@ -178,13 +179,17 @@ impl Family {
         let (_, detail) = self.at(path, &self.leah, "GET", &resource, None).await;
         let body = json!({ "head_commit_id": detail["proposal"]["head_commit_id"] });
         let resource = format!("proposals/{number}/merge");
-        let (status, body) = self.at(path, &self.leah, "POST", &resource, Some(body)).await;
+        let (status, body) = self
+            .at(path, &self.leah, "POST", &resource, Some(body))
+            .await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
     async fn list(&self, path: &str, filter: ProposalFilter) -> ProposalPage {
         let path = ProjectPath::parse(path).unwrap();
-        service::list(&self.state, &self.leah, &path, filter).await.unwrap()
+        service::list(&self.state, &self.leah, &path, filter)
+            .await
+            .unwrap()
     }
 
     /// Every number of the parent and the wiki, in ascending order.
@@ -193,7 +198,9 @@ impl Family {
         for path in [PARENT, WIKI] {
             let project = find_by_path(&self.state.db, path).await.unwrap().unwrap();
             let items = work_item::Entity::find().all(&self.state.db).await.unwrap();
-            let items = items.into_iter().filter(|item| item.project_id == project.id);
+            let items = items
+                .into_iter()
+                .filter(|item| item.project_id == project.id);
             numbers.extend(items.map(|item| item.scoped_id));
         }
         numbers.sort_unstable();
@@ -208,7 +215,10 @@ impl Family {
 }
 
 fn numbers(page: &ProposalPage) -> Vec<i64> {
-    page.proposals.iter().map(|proposal| proposal.number).collect()
+    page.proposals
+        .iter()
+        .map(|proposal| proposal.number)
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -225,7 +235,10 @@ async fn concurrent_creations_never_share_a_number() {
                 f.open_anonymous(WIKI, &f.bob, n),
             );
             let (issue, code, docs, anonymous_code, anonymous_docs) = created;
-            ([issue, code, docs, anonymous_code, anonymous_docs], [anonymous_code, anonymous_docs])
+            (
+                [issue, code, docs, anonymous_code, anonymous_docs],
+                [anonymous_code, anonymous_docs],
+            )
         }
     }))
     .await;
@@ -250,7 +263,10 @@ async fn concurrent_creations_never_share_a_number() {
     let last = f.open(WIKI, &f.bob, 5, "docs").await;
     let wiki = find_by_path(&f.state.db, WIKI).await.unwrap().unwrap();
     let number = i32::try_from(last).unwrap();
-    let row = rows::by_number(&f.state.db, &wiki.id, number).await.unwrap().unwrap();
+    let row = rows::by_number(&f.state.db, &wiki.id, number)
+        .await
+        .unwrap()
+        .unwrap();
     rows::delete(&f.state.db, &row.proposal).await.unwrap();
     assert_eq!(f.parent_issue().await, last + 1);
 }
@@ -262,7 +278,10 @@ async fn a_wiki_has_no_issues_of_its_own() {
         panic!("the wiki took an issue");
     };
     assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
-    assert!(refused.to_string().contains("Open one in nea/shelter."), "{refused}");
+    assert!(
+        refused.to_string().contains("Open one in nea/shelter."),
+        "{refused}"
+    );
     assert_eq!(f.numbers().await, Vec::<i32>::new());
 }
 
@@ -282,12 +301,20 @@ async fn an_old_database_gives_the_wiki_the_sequence_of_its_parent() {
     for (from, to) in [(3, 2), (4, 5)] {
         let sql = "UPDATE work_items SET scoped_id = ? WHERE project_id = ? AND scoped_id = ?";
         let values = [to.into(), wiki.as_str().into(), from.into()];
-        f.state.db.execute_raw(statement(sql, values)).await.unwrap();
+        f.state
+            .db
+            .execute_raw(statement(sql, values))
+            .await
+            .unwrap();
     }
     for (id, last) in [(&parent, 2), (&wiki, 7)] {
         let sql = "INSERT OR REPLACE INTO work_item_numbers (project_id, last_id) VALUES (?, ?)";
         let values = [id.as_str().into(), last.into()];
-        f.state.db.execute_raw(statement(sql, values)).await.unwrap();
+        f.state
+            .db
+            .execute_raw(statement(sql, values))
+            .await
+            .unwrap();
     }
 
     let sequences = async |state: &AppState| -> Vec<(String, i64)> {
@@ -295,18 +322,31 @@ async fn an_old_database_gives_the_wiki_the_sequence_of_its_parent() {
              JOIN projects p ON p.id = n.project_id ORDER BY p.path";
         let rows = state.db.query_all_raw(statement(sql, [])).await.unwrap();
         rows.iter()
-            .map(|row| (row.try_get("", "path").unwrap(), row.try_get("", "last_id").unwrap()))
+            .map(|row| {
+                (
+                    row.try_get("", "path").unwrap(),
+                    row.try_get("", "last_id").unwrap(),
+                )
+            })
             .collect()
     };
     // A second start finds nothing left to do.
     for start in 1..=2 {
         let state = f.store.state(Limits::default()).await;
-        assert_eq!(sequences(&state).await, [(PARENT.to_owned(), 8)], "start {start}");
+        assert_eq!(
+            sequences(&state).await,
+            [(PARENT.to_owned(), 8)],
+            "start {start}"
+        );
         // The parent keeps #2, and the wiki's gets a number that nobody had.
         assert_eq!(f.numbers().await, [1, 2, 5, 8], "start {start}");
     }
     for (number, path) in [(1, PARENT), (2, PARENT), (5, WIKI), (8, WIKI)] {
-        assert_eq!(f.locate(PARENT, number).await.as_deref(), Ok(path), "#{number}");
+        assert_eq!(
+            f.locate(PARENT, number).await.as_deref(),
+            Ok(path),
+            "#{number}"
+        );
     }
     assert_eq!(f.open(WIKI, &f.bob, 3, "docs").await, 9);
     assert_eq!(f.parent_issue().await, 10);
@@ -324,12 +364,18 @@ async fn a_wiki_proposal_closes_an_issue_of_the_parent() {
     for number in [code, docs, 99] {
         let body = Some(json!({ "closes": [number] }));
         let (status, body) = f.at(WIKI, &f.bob, "PATCH", &resource, body).await;
-        assert_eq!((status, error_of(&body)), (StatusCode::BAD_REQUEST, "issue_not_found"));
+        assert_eq!(
+            (status, error_of(&body)),
+            (StatusCode::BAD_REQUEST, "issue_not_found")
+        );
     }
     let body = Some(json!({ "closes": [issue] }));
     let (status, detail) = f.at(WIKI, &f.bob, "PATCH", &resource, body).await;
     assert_eq!(status, StatusCode::OK, "{detail}");
-    assert_eq!(detail["issues"], json!([{ "number": issue, "title": "How?", "state": "open" }]));
+    assert_eq!(
+        detail["issues"],
+        json!([{ "number": issue, "title": "How?", "state": "open" }])
+    );
 
     // The issue's page shows the wiki's proposal, and can unlink and link it.
     let shown = async || {
@@ -339,8 +385,9 @@ async fn a_wiki_proposal_closes_an_issue_of_the_parent() {
     };
     let linked = async || {
         let proposals = shown().await.proposals.into_iter();
-        let mut linked: Vec<_> =
-            proposals.map(|proposal| (i64::from(proposal.number), proposal.linked)).collect();
+        let mut linked: Vec<_> = proposals
+            .map(|proposal| (i64::from(proposal.number), proposal.linked))
+            .collect();
         linked.sort_unstable();
         linked
     };
@@ -353,15 +400,22 @@ async fn a_wiki_proposal_closes_an_issue_of_the_parent() {
             target: format!("#{docs}"),
             enabled,
         };
-        let form = ValidatedForm::validate(form, &f.state, &f.context).await.unwrap();
-        update_issue_detail(&f.state, f.viewer().await, form).await.unwrap();
+        let form = ValidatedForm::validate(form, &f.state, &f.context)
+            .await
+            .unwrap();
+        update_issue_detail(&f.state, f.viewer().await, form)
+            .await
+            .unwrap();
         assert_eq!(linked().await, [(code, false), (docs, enabled)]);
     }
 
     let before = f.state.live.stamp(PARENT);
     f.merge(WIKI, docs).await;
     assert_eq!(shown().await.state, IssueState::Closed);
-    assert!(f.state.live.stamp(PARENT) > before, "the issue's open page refreshes");
+    assert!(
+        f.state.live.stamp(PARENT) > before,
+        "the issue's open page refreshes"
+    );
 }
 
 #[tokio::test]
@@ -389,8 +443,9 @@ async fn the_list_mixes_the_repositories_and_keeps_its_pages_full() {
     // One of each repository waits for one of the other.
     for (path, from, to) in [(PARENT, 3, "#7"), (WIKI, 5, "#1")] {
         let body = Some(json!({ "to": to, "kind": "depends_on" }));
-        let (status, links) =
-            f.at(path, leah, "POST", &format!("proposals/{from}/links"), body).await;
+        let (status, links) = f
+            .at(path, leah, "POST", &format!("proposals/{from}/links"), body)
+            .await;
         assert_eq!(status, StatusCode::CREATED, "{links}");
     }
     let close = Some(json!({ "state": "closed" }));
@@ -412,7 +467,10 @@ async fn the_list_mixes_the_repositories_and_keeps_its_pages_full() {
                 ..filter.clone()
             };
             let page = f.list(PARENT, filter).await;
-            assert!(page.proposals.len() == limit as usize || !page.more, "{found:?}");
+            assert!(
+                page.proposals.len() == limit as usize || !page.more,
+                "{found:?}"
+            );
             found.extend(numbers(&page));
             if !page.more {
                 return found;
@@ -434,7 +492,11 @@ async fn the_list_mixes_the_repositories_and_keeps_its_pages_full() {
                 ready_only,
                 ..open.clone()
             };
-            assert_eq!(paged(filter, limit).await, expected, "{repo:?} {ready_only} {limit}");
+            assert_eq!(
+                paged(filter, limit).await,
+                expected,
+                "{repo:?} {ready_only} {limit}"
+            );
         }
         let by_bob = ProposalFilter {
             author: Some("bob".into()),
@@ -465,17 +527,31 @@ async fn the_list_mixes_the_repositories_and_keeps_its_pages_full() {
     assert_eq!(numbers(&f.list(PARENT, ranked).await), [2, 1]);
     for proposal in f.list(PARENT, open.clone()).await.proposals {
         let docs = [2, 4, 5, 7].contains(&proposal.number);
-        let repo = if docs { ProposalRepo::Wiki } else { ProposalRepo::Code };
-        assert_eq!((proposal.repo, proposal.checks_required), (repo, !docs), "#{}", proposal.number);
+        let repo = if docs {
+            ProposalRepo::Wiki
+        } else {
+            ProposalRepo::Code
+        };
+        assert_eq!(
+            (proposal.repo, proposal.checks_required),
+            (repo, !docs),
+            "#{}",
+            proposal.number
+        );
         // Its stack is that of its own repository.
-        assert_eq!((proposal.gate_error, proposal.change_count), (None, Some(1)));
+        assert_eq!(
+            (proposal.gate_error, proposal.change_count),
+            (None, Some(1))
+        );
         let path = if docs { WIKI } else { PARENT };
         let heads = f.heads[path].iter().map(hex::encode).collect::<Vec<_>>();
         assert!(heads.contains(proposal.head_commit_id.as_ref().unwrap()));
     }
 
     let index = async |path: &str, repo| {
-        rpc::proposal_index(&f.state, f.viewer().await, path.into(), repo).await.unwrap()
+        rpc::proposal_index(&f.state, f.viewer().await, path.into(), repo)
+            .await
+            .unwrap()
     };
     for (repo, counts, authors) in [
         (None, [7, 0, 1, 1], &[leah.username.as_str(), "bob"][..]),
@@ -488,16 +564,25 @@ async fn the_list_mixes_the_repositories_and_keeps_its_pages_full() {
         assert_eq!([c.open, c.draft, c.merged, c.closed], counts, "{repo:?}");
         assert_eq!(index.authors, authors, "{repo:?}");
         let merged = index.recently_merged.iter().map(|proposal| proposal.number);
-        assert_eq!(merged.collect::<Vec<_>>(), if repo == code { vec![] } else { vec![8] });
+        assert_eq!(
+            merged.collect::<Vec<_>>(),
+            if repo == code { vec![] } else { vec![8] }
+        );
     }
     // The page of a project without a wiki has no filter.
     assert_eq!(index(OTHER, None).await.repos, []);
 
     // The header, the profile, and the personal list count the wiki's proposals too.
     for path in [PARENT, WIKI] {
-        let header = project_header(&f.state, f.viewer().await, path.into()).await.unwrap();
+        let header = project_header(&f.state, f.viewer().await, path.into())
+            .await
+            .unwrap();
         let header = header.unwrap();
-        assert_eq!((header.path.as_str(), header.open_proposals), (PARENT, 7), "{path}");
+        assert_eq!(
+            (header.path.as_str(), header.open_proposals),
+            (PARENT, 7),
+            "{path}"
+        );
     }
     let profile = user_profile(
         &f.state,
@@ -506,7 +591,10 @@ async fn the_list_mixes_the_repositories_and_keeps_its_pages_full() {
         ProfileSection::Projects,
     );
     let projects = profile.await.unwrap().unwrap().projects;
-    let mut counts: Vec<_> = projects.iter().map(|row| (&*row.path, row.open_proposals)).collect();
+    let mut counts: Vec<_> = projects
+        .iter()
+        .map(|row| (&*row.path, row.open_proposals))
+        .collect();
     counts.sort_unstable();
     assert_eq!(counts, [(OTHER, 0), (PARENT, 7)]);
     let mine = personal_proposals(&f.state, f.viewer().await, ProposalWorklistTab::Mine, 0);
@@ -563,7 +651,10 @@ async fn a_proposal_is_found_in_the_repository_that_has_it() {
         let body = (method != "GET").then(|| json!({ "head_commit_id": "ab" }));
         let (status, body) = f.at(path, caller, method, resource, body).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{path} {resource}: {body}");
-        (error_of(&body).to_owned(), body["message"].as_str().unwrap().to_owned())
+        (
+            error_of(&body).to_owned(),
+            body["message"].as_str().unwrap().to_owned(),
+        )
     };
     for (method, resource) in [
         ("GET", "proposals/2"),
@@ -573,10 +664,16 @@ async fn a_proposal_is_found_in_the_repository_that_has_it() {
     ] {
         let (code, message) = missing(&f.bob, PARENT, method, resource).await;
         assert_eq!(code, "proposal_not_found");
-        assert_eq!(message, "proposal #2 is in nea/shelter+wiki, not in nea/shelter");
+        assert_eq!(
+            message,
+            "proposal #2 is in nea/shelter+wiki, not in nea/shelter"
+        );
     }
     let (_, message) = missing(&f.bob, WIKI, "GET", "proposals/1").await;
-    assert_eq!(message, "proposal #1 is in nea/shelter, not in nea/shelter+wiki");
+    assert_eq!(
+        message,
+        "proposal #1 is in nea/shelter, not in nea/shelter+wiki"
+    );
     let (_, message) = missing(&f.bob, PARENT, "GET", "proposals/4").await;
     assert_eq!(message, "proposal #4 not found in nea/shelter");
 
@@ -588,7 +685,10 @@ async fn a_proposal_is_found_in_the_repository_that_has_it() {
         let hidden = missing(&f.bob, path, "GET", "proposals/2").await;
         let absent = missing(&f.bob, "nea/absent", "GET", "proposals/2").await;
         assert_eq!(hidden.0, "project_not_found");
-        assert_eq!(hidden.1.replace(path, "{}"), absent.1.replace("nea/absent", "{}"));
+        assert_eq!(
+            hidden.1.replace(path, "{}"),
+            absent.1.replace("nea/absent", "{}")
+        );
     }
 }
 
@@ -608,21 +708,42 @@ async fn a_code_and_a_wiki_proposal_link_and_merge_together() {
     let (status, links) = link(PARENT, code, format!("#{docs}"), "depends_on").await;
     assert_eq!(status, StatusCode::CREATED, "{links}");
     let outgoing = &links["outgoing"][0];
-    assert_eq!((&outgoing["path"], &outgoing["number"]), (&json!(WIKI), &json!(docs)));
+    assert_eq!(
+        (&outgoing["path"], &outgoing["number"]),
+        (&json!(WIKI), &json!(docs))
+    );
     for to in [format!("{PARENT}#{docs}"), format!("{WIKI}#{docs}")] {
         let (status, body) = link(PARENT, code, to, "related").await;
-        assert_eq!((status, error_of(&body)), (StatusCode::CONFLICT, "link_exists"));
+        assert_eq!(
+            (status, error_of(&body)),
+            (StatusCode::CONFLICT, "link_exists")
+        );
     }
     let (status, body) = link(WIKI, docs, format!("#{code}"), "depends_on").await;
-    assert_eq!((status, error_of(&body)), (StatusCode::CONFLICT, "link_cycle"));
+    assert_eq!(
+        (status, error_of(&body)),
+        (StatusCode::CONFLICT, "link_cycle")
+    );
     let (_, body) = link(PARENT, code, format!("#{code}"), "related").await;
     assert_eq!(error_of(&body), "self_link");
     let (_, body) = link(PARENT, code, "#99".into(), "related").await;
     assert_eq!(error_of(&body), "proposal_not_found");
 
     // The timeline and the removal name the same proposal.
-    let (_, timeline) = f.at(PARENT, leah, "GET", &format!("proposals/{code}/timeline"), None).await;
-    let added = timeline.as_array().unwrap().iter().find(|item| item["event"]["kind"] == "link_added");
+    let (_, timeline) = f
+        .at(
+            PARENT,
+            leah,
+            "GET",
+            &format!("proposals/{code}/timeline"),
+            None,
+        )
+        .await;
+    let added = timeline
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["event"]["kind"] == "link_added");
     let payload: Value =
         serde_json::from_str(added.unwrap()["event"]["payload"].as_str().unwrap()).unwrap();
     assert_eq!(payload["path"], WIKI);
@@ -634,17 +755,24 @@ async fn a_code_and_a_wiki_proposal_link_and_merge_together() {
     link(PARENT, code, format!("#{docs}"), "depends_on").await;
 
     // The code waits for its docs, until both merge as a set.
-    let (_, detail) = f.at(PARENT, leah, "GET", &format!("proposals/{code}"), None).await;
+    let (_, detail) = f
+        .at(PARENT, leah, "GET", &format!("proposals/{code}"), None)
+        .await;
     let unmerged = &detail["groups"][0]["gates"]["dependencies"]["unmerged"][0];
     assert_eq!(unmerged["path"], WIKI);
     let set = format!("proposals/{code}/merge-set");
     let dry_run = [("dry_run", "true")];
-    let plan = rest(&f.app, leah, "POST", PARENT, &set, &dry_run, None).await.json();
+    let plan = rest(&f.app, leah, "POST", PARENT, &set, &dry_run, None)
+        .await
+        .json();
     assert_eq!(plan["ready"], true, "{plan}");
     let confirmed: Vec<Value> = (plan["proposals"].as_array().unwrap().iter())
         .map(|planned| {
             let fields = ["path", "number", "head_commit_id"];
-            fields.map(|field| (field.to_owned(), planned[field].clone())).into_iter().collect()
+            fields
+                .map(|field| (field.to_owned(), planned[field].clone()))
+                .into_iter()
+                .collect()
         })
         .collect();
     let order: Vec<_> = confirmed.iter().map(|planned| &planned["path"]).collect();
@@ -654,7 +782,9 @@ async fn a_code_and_a_wiki_proposal_link_and_merge_together() {
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(result["merged"].as_array().unwrap().len(), 2);
     for (path, number) in [(PARENT, code), (WIKI, docs)] {
-        let (_, detail) = f.at(path, leah, "GET", &format!("proposals/{number}"), None).await;
+        let (_, detail) = f
+            .at(path, leah, "GET", &format!("proposals/{number}"), None)
+            .await;
         assert_eq!(detail["proposal"]["state"], "merged");
     }
 }
@@ -679,10 +809,19 @@ async fn pages_of_the_wiki_lead_to_those_of_its_parent() {
         ("/wiki", "/nea/shelter/wiki"),
         ("/wiki/docs%2Fv1/a%20b", "/nea/shelter/wiki/docs%2Fv1/a%20b"),
         ("/proposals", "/nea/shelter/proposals?repo=wiki"),
-        ("/proposals?state=merged&q=a%26b", "/nea/shelter/proposals?repo=wiki&state=merged&q=a%26b"),
-        ("/proposals/new?bookmark=p1", "/nea/shelter/proposals?repo=wiki"),
+        (
+            "/proposals?state=merged&q=a%26b",
+            "/nea/shelter/proposals?repo=wiki&state=merged&q=a%26b",
+        ),
+        (
+            "/proposals/new?bookmark=p1",
+            "/nea/shelter/proposals?repo=wiki",
+        ),
         ("/proposals/7", "/nea/shelter/proposals/7"),
-        ("/proposals/7/files?group=g", "/nea/shelter/proposals/7/files?group=g"),
+        (
+            "/proposals/7/files?group=g",
+            "/nea/shelter/proposals/7/files?group=g",
+        ),
         ("/issues", "/nea/shelter/issues"),
         ("/issues/3", "/nea/shelter/issues/3"),
         ("/issues/new/bug", "/nea/shelter/issues/new/bug"),
@@ -711,9 +850,19 @@ async fn pages_of_the_wiki_lead_to_those_of_its_parent() {
         assert_eq!(location(uri).await, None, "{uri}");
     }
     // A subproject that doesn't exist redirects too, so the answer doesn't tell.
-    assert_eq!(location("/nea/absent+wiki/issues").await.as_deref(), Some("/nea/absent/issues"));
+    assert_eq!(
+        location("/nea/absent+wiki/issues").await.as_deref(),
+        Some("/nea/absent/issues")
+    );
     // Only page loads redirect.
-    let reply = send(&f.app, "POST", "/nea/shelter+wiki/issues", &[], Bytes::new()).await;
+    let reply = send(
+        &f.app,
+        "POST",
+        "/nea/shelter+wiki/issues",
+        &[],
+        Bytes::new(),
+    )
+    .await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
 
     // Opening a proposal in the wiki leads to its page under the parent.
@@ -727,7 +876,9 @@ async fn pages_of_the_wiki_lead_to_those_of_its_parent() {
         cuts: Vec::new(),
         closes: Vec::new(),
     };
-    let form = ValidatedForm::validate(form, &f.state, &f.context).await.unwrap();
+    let form = ValidatedForm::validate(form, &f.state, &f.context)
+        .await
+        .unwrap();
     let created = rpc::create_proposal(&f.state, f.viewer().await, form).await;
     let Err(ActionError::Error(redirect)) = created else {
         panic!("no redirect to the new proposal");
@@ -760,14 +911,19 @@ async fn a_change_in_the_wiki_refreshes_the_pages_of_its_parent() {
         .await
         .unwrap();
     set_owner(&f.state, PARENT, &f.bob).await;
-    for (visibility, readable) in
-        [(ProjectVisibility::Members, true), (ProjectVisibility::Private, false)]
-    {
+    for (visibility, readable) in [
+        (ProjectVisibility::Members, true),
+        (ProjectVisibility::Private, false),
+    ] {
         let mut row = project_row(&f.state, PARENT).await;
         row.visibility = Set(visibility);
         row.update(&f.state.db).await.unwrap();
         for path in [PARENT, WIKI] {
-            let expected = if readable { None } else { Some("project_not_found") };
+            let expected = if readable {
+                None
+            } else {
+                Some("project_not_found")
+            };
             assert_eq!(stamp(path).await.err(), expected, "{path}");
         }
     }
@@ -799,14 +955,20 @@ async fn the_pages_of_the_parent_refresh_when_its_wiki_comes_moves_and_goes() {
     };
     let parent = ProjectPath::parse(PARENT).unwrap();
     let before = stamp("nea/moved");
-    projects::update(&state, &parent, Ok(None), request).await.unwrap();
+    projects::update(&state, &parent, Ok(None), request)
+        .await
+        .unwrap();
     changed("moved away");
     assert_ne!(stamp("nea/moved"), before);
 
     // Its own schedule.
     let before = stamp("nea/moved");
     let now = now_millis();
-    store.storage.schedule_deletion(wiki.id, now - 1).await.unwrap();
+    store
+        .storage
+        .schedule_deletion(wiki.id, now - 1)
+        .await
+        .unwrap();
     assert_eq!(delete_due(&state, now).await.unwrap().len(), 1);
     assert_ne!(stamp("nea/moved"), before);
 }
@@ -820,7 +982,8 @@ async fn a_leftover_row_of_the_wiki_breaks_nothing_of_the_parent() {
     let issue = f.parent_issue().await;
     let old = find_by_path(&f.state.db, WIKI).await.unwrap().unwrap();
 
-    let keep = "CREATE TRIGGER keep_rows BEFORE DELETE ON projects BEGIN SELECT RAISE(ABORT, 'no'); END";
+    let keep =
+        "CREATE TRIGGER keep_rows BEFORE DELETE ON projects BEGIN SELECT RAISE(ABORT, 'no'); END";
     f.state.db.execute_unprepared(keep).await.unwrap();
     super::delete_project(&f.state, WIKI).await;
     let left = async || {
@@ -850,7 +1013,9 @@ async fn a_leftover_row_of_the_wiki_breaks_nothing_of_the_parent() {
         let index = index.await.unwrap();
         assert_eq!(index.counts.open, all.len() as i64);
         assert_eq!(index.repos, repos);
-        let header = project_header(&f.state, f.viewer().await, PARENT.into()).await.unwrap();
+        let header = project_header(&f.state, f.viewer().await, PARENT.into())
+            .await
+            .unwrap();
         assert_eq!(header.unwrap().open_proposals, all.len() as i64);
         let viewer = f.viewer().await;
         let palette = project_palette_matches(&f.state, viewer, PARENT.into(), "teach".into());
@@ -859,11 +1024,20 @@ async fn a_leftover_row_of_the_wiki_breaks_nothing_of_the_parent() {
         assert_eq!(detail.await.unwrap().unwrap().proposals.len(), all.len());
     };
     check(&[], &[]).await;
-    assert_eq!(f.locate(PARENT, docs as i32).await, Err("proposal_not_found"));
+    assert_eq!(
+        f.locate(PARENT, docs as i32).await,
+        Err("proposal_not_found")
+    );
     // A release has no wiki to show.
     let release = json!({ "tag": "v1", "title": "One", "publish": true });
-    let (status, release) = f.at(PARENT, &f.leah, "POST", "releases", Some(release)).await;
-    assert_eq!((status, &release["wiki"]), (StatusCode::CREATED, &Value::Null), "{release}");
+    let (status, release) = f
+        .at(PARENT, &f.leah, "POST", "releases", Some(release))
+        .await;
+    assert_eq!(
+        (status, &release["wiki"]),
+        (StatusCode::CREATED, &Value::Null),
+        "{release}"
+    );
 
     // A new wiki takes the path, with the old row still there.
     create_wiki(&f.state, PARENT).await;
@@ -880,7 +1054,11 @@ async fn a_leftover_row_of_the_wiki_breaks_nothing_of_the_parent() {
     check(&[docs], &[ProposalRepo::Code, ProposalRepo::Wiki]).await;
 
     // The next start deletes the old one.
-    f.state.db.execute_unprepared("DROP TRIGGER keep_rows").await.unwrap();
+    f.state
+        .db
+        .execute_unprepared("DROP TRIGGER keep_rows")
+        .await
+        .unwrap();
     f.store.state(Limits::default()).await;
     assert!(!left().await);
     check(&[docs], &[ProposalRepo::Code, ProposalRepo::Wiki]).await;
@@ -924,7 +1102,12 @@ async fn the_title_of_an_issue_is_one_line_too() {
         }
         other => panic!("the title was accepted: {other:?}"),
     };
-    for title in ["Fix\nthis", "Fix\tthis", "Fix\u{1b}[2Kthis", "Fix\u{2028}this"] {
+    for title in [
+        "Fix\nthis",
+        "Fix\tthis",
+        "Fix\u{1b}[2Kthis",
+        "Fix\u{2028}this",
+    ] {
         refused(f.titled_issue(PARENT, title).await);
     }
     let number = i32::try_from(f.parent_issue().await).unwrap();
@@ -935,7 +1118,9 @@ async fn the_title_of_an_issue_is_one_line_too() {
             title: title.into(),
             body: body.into(),
         };
-        let form = ValidatedForm::validate(form, &f.state, &f.context).await.unwrap();
+        let form = ValidatedForm::validate(form, &f.state, &f.context)
+            .await
+            .unwrap();
         edit_issue(&f.state, f.viewer().await, form).await
     };
     let shown = async || {
@@ -952,9 +1137,15 @@ async fn the_title_of_an_issue_is_one_line_too() {
     let mut old: issue::ActiveModel = row.clone().into();
     old.name = Set("Old\ntitle".into());
     old.update(&f.state.db).await.unwrap();
-    assert!(matches!(edit("Old\ntitle", "New").await, Err(ActionError::Error(_))));
+    assert!(matches!(
+        edit("Old\ntitle", "New").await,
+        Err(ActionError::Error(_))
+    ));
     assert_eq!(shown().await, ("Old\ntitle".to_owned(), "New".to_owned()));
-    assert!(matches!(edit("New title", "New").await, Err(ActionError::Error(_))));
+    assert!(matches!(
+        edit("New title", "New").await,
+        Err(ActionError::Error(_))
+    ));
     assert_eq!(shown().await.0, "New title");
 }
 
@@ -968,7 +1159,13 @@ async fn a_title_from_a_description_is_one_the_server_takes() {
     let mut objects = Objects::new();
     let files = [("a.txt", "a\n"), ("tab.txt", "t\n")];
     let head = objects.commit_files(40, &[&trunk], "fix:\tthe tab\n\nWhy.", &files);
-    push_pack(&f.app, PARENT, objects.finish(), vec![update("tab", None, Some(&head))]).await;
+    push_pack(
+        &f.app,
+        PARENT,
+        objects.finish(),
+        vec![update("tab", None, Some(&head))],
+    )
+    .await;
     let viewer = f.viewer().await;
     let preview = rpc::proposal_preview(&f.state, viewer, PARENT.into(), "tab".into(), None).await;
     let preview = preview.unwrap();

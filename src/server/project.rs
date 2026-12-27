@@ -22,6 +22,8 @@ use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::StreamExt as _;
+use futures::stream::BoxStream;
 use jj_lib::backend::CommitId;
 use lru::LruCache;
 use parking_lot::Mutex;
@@ -34,6 +36,7 @@ use shelter_proto::pack::Encoding;
 use shelter_proto::pack::HEADER_LEN;
 use shelter_proto::pack::PackWriter;
 use shelter_proto::pack::ZstdHead;
+use shelter_proto::pack::ZstdPieces;
 use shelter_proto::pack::max_frame_header_len;
 use shelter_proto::pack::parse_frame_header;
 use shelter_proto::pack::parse_single_frame;
@@ -60,6 +63,7 @@ use crate::server::storage::ProjectPath;
 use crate::server::storage::Storage;
 use crate::server::storage::now_millis;
 use crate::server::storage::unknown_pack;
+use crate::server::visitors::ProjectReads;
 
 /// Server-wide limits and tuning knobs.
 #[derive(Clone, Debug)]
@@ -100,11 +104,28 @@ pub struct Limits {
     pub jj_jobs: usize,
     /// jj jobs running at once for one project.
     pub jj_project_jobs: usize,
-    /// Reads for the pages of visitors without an account that run at once in the process.
+    /// Pages of visitors without an account that render at once: half of the renders that Treat runs
+    /// at once, so the pages of users never wait for all of them.
+    pub visitor_renders: usize,
+    /// Pages to sign in that render at once. They are apart, so that crawlers don't keep users out.
+    pub visitor_sign_ins: usize,
+    /// Reads for the pages and the REST requests of visitors that run at once in the process. With
+    /// one job each, they leave half of `jj_jobs` to users.
     pub visitor_reads: usize,
-    /// Protocol, Git, and REST requests of visitors without an account that run at once in the process,
-    /// each until its response is sent.
+    /// Those of one project and its subprojects. They leave the rest of `jj_project_jobs` to users.
+    pub visitor_project_reads: usize,
+    /// Bytes of all pages, and answers of calls, together that wait for visitors to read them. The
+    /// small ones ([`visitors::PIECE`](crate::server::visitors::PIECE)) don't count.
+    pub visitor_page_bytes: usize,
+    /// Protocol, Git, and REST requests of visitors that run at once in the process, each until its
+    /// response is sent.
     pub visitor_transfers: usize,
+    /// How long such a response waits for a client that takes nothing of it. A slow one takes some.
+    pub visitor_idle: std::time::Duration,
+    /// Bytes of all bodies of visitors' requests together.
+    pub visitor_body_bytes: usize,
+    /// How long the body of a visitor's request may take to arrive.
+    pub visitor_body_time: std::time::Duration,
     /// Terms of one merge of trees that jj does for the server (`crate::server::repo::merges`).
     pub max_merge_terms: usize,
     /// Commits that finding those terms may look at in the history, some of them many times.
@@ -174,8 +195,15 @@ impl Default for Limits {
             jj_loaded_ops: 4,
             jj_jobs: 32,
             jj_project_jobs: 4,
+            visitor_renders: 12,
+            visitor_sign_ins: 4,
             visitor_reads: 16,
+            visitor_project_reads: 2,
+            visitor_page_bytes: 128 << 20,
             visitor_transfers: 16,
+            visitor_idle: std::time::Duration::from_secs(120),
+            visitor_body_bytes: 64 << 20,
+            visitor_body_time: std::time::Duration::from_secs(60),
             max_merge_terms: 4_000,
             max_merge_steps: 10_000_000,
             max_merge_path_bytes: 64 << 20,
@@ -271,13 +299,23 @@ pub struct Caches {
     pub(crate) jj_jobs: Arc<tokio::sync::Semaphore>,
     /// Permits of the merges and diffs that hold much in memory ([`Limits::large_merges`]).
     pub(crate) large_merges: Arc<LargeMerges>,
-    /// The stacks whose rebase turned out too complex, by target and head: that depends on nothing
-    /// else.
-    pub(crate) refused_rebases: Mutex<LruCache<(CommitId, CommitId), TooComplex>>,
-    /// Permits of the reads for the pages of visitors ([`crate::server::visitors`]).
+    /// The stacks whose rebase turned out too complex, by target, head, and number of commits, which
+    /// tells whether some landed before: that depends on nothing else.
+    pub(crate) refused_rebases: Mutex<LruCache<(CommitId, CommitId, usize), TooComplex>>,
+    /// The limits of visitors ([`crate::server::visitors`]): the renders of their pages,
+    pub(crate) visitor_renders: Arc<tokio::sync::Semaphore>,
+    /// those of the pages to sign in,
+    pub(crate) visitor_sign_ins: Arc<tokio::sync::Semaphore>,
+    /// their reads,
     pub(crate) visitor_reads: Arc<tokio::sync::Semaphore>,
-    /// Permits of the protocol, Git, and REST requests of visitors.
+    /// those of each project,
+    pub(crate) visitor_projects: ProjectReads,
+    /// their protocol, Git, and REST requests,
     pub(crate) visitor_transfers: Arc<tokio::sync::Semaphore>,
+    /// the bytes of their pages that wait to be read,
+    pub(crate) visitor_page_bytes: Arc<tokio::sync::Semaphore>,
+    /// and the bytes of the bodies of these.
+    pub(crate) visitor_body_bytes: Arc<tokio::sync::Semaphore>,
     /// The pages of visitors.
     pub(crate) pages: crate::server::page_cache::PageCache,
     /// The texts of wikis, for their search.
@@ -287,17 +325,23 @@ pub struct Caches {
 impl Caches {
     pub fn new(limits: &Limits) -> Self {
         let budget = limits.cache_bytes;
+        let permits = |count| Arc::new(tokio::sync::Semaphore::new(count));
         Self {
             payloads: ByteLru::new(budget / 4),
             pack_bytes: ByteLru::new(budget / 2),
             trees: ByteLru::new(budget / 4),
             reads: crate::server::cache::ReadCache::new(budget / 4),
             scratch: Arc::new(ScratchBudget::new(limits.jj_scratch_bytes)),
-            jj_jobs: Arc::new(tokio::sync::Semaphore::new(limits.jj_jobs.max(1))),
+            jj_jobs: permits(limits.jj_jobs.max(1)),
             large_merges: Arc::new(LargeMerges::new(limits.large_merges.max(1))),
             refused_rebases: Mutex::new(LruCache::new(REFUSED_REBASES)),
-            visitor_reads: Arc::new(tokio::sync::Semaphore::new(limits.visitor_reads)),
-            visitor_transfers: Arc::new(tokio::sync::Semaphore::new(limits.visitor_transfers)),
+            visitor_renders: permits(limits.visitor_renders),
+            visitor_sign_ins: permits(limits.visitor_sign_ins),
+            visitor_reads: permits(limits.visitor_reads),
+            visitor_projects: ProjectReads::new(limits.visitor_project_reads),
+            visitor_page_bytes: permits(limits.visitor_page_bytes),
+            visitor_transfers: permits(limits.visitor_transfers),
+            visitor_body_bytes: permits(limits.visitor_body_bytes),
             pages: crate::server::page_cache::PageCache::new(),
             wiki_texts: crate::server::wiki_search::WikiTexts::new(limits.wiki_text_cache_bytes),
         }
@@ -341,6 +385,14 @@ struct PackSet {
     packs: HashMap<String, Arc<PackMeta>>,
 }
 
+/// The commits that the refs of an operation reach.
+struct Reached {
+    op_seq: u64,
+    /// [`CommitGraph::identity`] of the graph whose nodes `nodes` counts.
+    graph: u64,
+    nodes: Vec<bool>,
+}
+
 pub struct Project {
     pub key: ProjectPath,
     pub id: ProjectId,
@@ -372,6 +424,8 @@ pub struct Project {
     last_used: AtomicI64,
     /// The project's jj repository, a cache on the local disk.
     pub(crate) jj: JjCache,
+    /// What the refs of the last operation asked for reach ([`Project::refs_reach`]).
+    reached: Mutex<Option<Arc<Reached>>>,
     /// Bytes of payloads decoded from packs ([`Project::decoded_bytes`]).
     decoded_bytes: AtomicU64,
 }
@@ -497,6 +551,7 @@ impl Project {
             hidden: RwLock::new(Arc::default()),
             last_used: AtomicI64::new(now_millis()),
             jj,
+            reached: Mutex::new(None),
             decoded_bytes: AtomicU64::new(0),
         }
     }
@@ -550,6 +605,7 @@ impl Project {
             .ok_or_else(|| ApiError::bad_request("bad_object_format", "missing object format"))?;
         validate_object_format(&format)?;
         let default_bookmark = validate_default_bookmark(request.default_bookmark)?;
+        validate_description(&request.description)?;
         let mut project_id = [0u8; 16];
         getrandom::fill(&mut project_id).map_err(ApiError::internal)?;
         let config = pb::ProjectConfig {
@@ -633,6 +689,47 @@ impl Project {
 
     pub fn with_graph<T>(&self, f: impl FnOnce(&CommitGraph) -> T) -> T {
         f(&self.graph.read())
+    }
+
+    /// Whether a bookmark, a tag, or a proposal ref has `commit` in its history now. Everyone who
+    /// may read the project can fetch what they reach.
+    pub fn refs_reach(&self, commit: &[u8]) -> bool {
+        let op = self.current_op();
+        self.with_graph(|graph| {
+            let Some(node) = graph.lookup(commit) else {
+                return false;
+            };
+            let mut reached = self.reached.lock();
+            let current = reached
+                .as_ref()
+                .filter(|reached| (reached.op_seq, reached.graph) == (op.seq, graph.identity()));
+            let current = match current {
+                Some(current) => current.clone(),
+                None => {
+                    let refs = op.view.iter().flat_map(|view| {
+                        (view.bookmarks.iter())
+                            .chain(&view.tags)
+                            .chain(&view.proposals)
+                    });
+                    let heads = refs
+                        .filter_map(|named| named.target.as_ref())
+                        .flat_map(|target| target.added_ids())
+                        .filter_map(|id| graph.lookup(id));
+                    let new = Arc::new(Reached {
+                        op_seq: op.seq,
+                        graph: graph.identity(),
+                        nodes: graph.ancestors(heads),
+                    });
+                    *reached = Some(new.clone());
+                    new
+                }
+            };
+            // A commit that came after the operation is none of its history.
+            current
+                .nodes
+                .get(node as usize)
+                .is_some_and(|reached| *reached)
+        })
     }
 
     fn cache_id(&self) -> u64 {
@@ -1227,6 +1324,104 @@ impl Project {
         Ok((head, header.size))
     }
 
+    /// The payload of an object in pieces, for one too large to hold in memory, and its size. It is
+    /// not cached.
+    pub(crate) async fn stream_payload(
+        self: &Arc<Self>,
+        kind: ObjectKind,
+        id: &[u8],
+    ) -> ApiResult<(u64, BoxStream<'static, ApiResult<Bytes>>)> {
+        /// Bytes read, and most bytes decoded, at once.
+        const READ: u64 = 1 << 20;
+        const PIECE: usize = 256 << 10;
+
+        /// What is left of the frame.
+        struct Rest {
+            project: Arc<Project>,
+            loc: ObjLoc,
+            at: u64,
+            end: u64,
+            /// Read, and not decoded yet.
+            data: Bytes,
+            decoder: Option<ZstdPieces>,
+            /// There can be more of `data` in the decoder.
+            more: bool,
+            /// Bytes of the payload still to send.
+            size: u64,
+        }
+
+        impl Rest {
+            async fn next(mut self) -> ApiResult<Option<(Bytes, Self)>> {
+                while self.size > 0 {
+                    if self.data.is_empty() && !self.more {
+                        let len = READ.min(self.end - self.at);
+                        if len == 0 {
+                            break;
+                        }
+                        let read =
+                            self.project
+                                .read_pack_range(&self.loc.pack, self.at, len as u32);
+                        self.data = read.await?;
+                        self.at += len;
+                    }
+                    let piece = match &mut self.decoder {
+                        None => std::mem::take(&mut self.data),
+                        Some(decoder) => {
+                            let (piece, taken) = decoder
+                                .decode(&self.data, PIECE)
+                                .map_err(ApiError::internal)?;
+                            if taken == 0 && piece.is_empty() && !self.data.is_empty() {
+                                break;
+                            }
+                            self.data = self.data.slice(taken..);
+                            self.more = piece.len() >= PIECE;
+                            Bytes::from(piece)
+                        }
+                    };
+                    if piece.len() as u64 > self.size {
+                        break;
+                    }
+                    if !piece.is_empty() {
+                        self.size -= piece.len() as u64;
+                        return Ok(Some((piece, self)));
+                    }
+                }
+                if self.size > 0 {
+                    return Err(ApiError::internal(format!(
+                        "an object of pack {} has another size than its frame declares",
+                        self.loc.pack.id
+                    )));
+                }
+                Ok(None)
+            }
+        }
+
+        let loc = self
+            .locate_any(None, kind, id)
+            .ok_or_else(|| object_not_found(kind, id))?;
+        let header = self.frame_header(&loc, kind, id).await?;
+        let at = loc.offset + header.len as u64;
+        let decoder = match header.encoding {
+            Encoding::Raw => None,
+            Encoding::Zstd => Some(ZstdPieces::new().map_err(ApiError::internal)?),
+            Encoding::ZstdDelta => unreachable!("frame_header refuses delta frames"),
+        };
+        let rest = Rest {
+            project: self.clone(),
+            at,
+            end: at + header.data_len,
+            data: Bytes::new(),
+            decoder,
+            more: false,
+            size: header.size,
+            loc,
+        };
+        Ok((
+            header.size,
+            futures::stream::try_unfold(rest, Rest::next).boxed(),
+        ))
+    }
+
     /// The header of the self-contained frame of an object at `loc`, read without its data.
     async fn frame_header(&self, loc: &ObjLoc, kind: ObjectKind, id: &[u8]) -> ApiResult<Header> {
         let len = max_frame_header_len(id.len()).min(loc.len as usize);
@@ -1410,6 +1605,19 @@ fn validate_default_bookmark(name: String) -> ApiResult<String> {
         ));
     }
     Ok(name)
+}
+
+/// Most bytes of the description of a project, as in the forms. The home page shows them all.
+const MAX_DESCRIPTION: usize = 2_048;
+
+fn validate_description(description: &str) -> ApiResult<()> {
+    if description.len() <= MAX_DESCRIPTION {
+        return Ok(());
+    }
+    Err(ApiError::bad_request(
+        "bad_description",
+        format!("a project's description has at most {MAX_DESCRIPTION} bytes"),
+    ))
 }
 
 fn project_info(key: &ProjectPath, config: &pb::ProjectConfig, op_seq: u64) -> pb::ProjectInfo {
@@ -1666,8 +1874,12 @@ impl Registry {
             config.default_bookmark = bookmark;
         }
         if let Some(description) = request.description {
-            edited |= description != config.description;
-            config.description = description;
+            // One from before the limit can stay.
+            if description != config.description {
+                validate_description(&description)?;
+                edited = true;
+                config.description = description;
+            }
         }
         if !moved && !edited {
             let op_seq = self.storage.latest_seq(id).await?.unwrap_or_default();

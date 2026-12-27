@@ -10,6 +10,7 @@ import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Time } from "@/components/time";
 import { copyWithToast } from "@/lib/clipboard";
+import { tomlString } from "@/lib/commands";
 import { plural, shortId } from "@/lib/format";
 import { changeHref } from "@/lib/project-route";
 
@@ -21,8 +22,8 @@ function severityTone(severity: string | null): "danger" | "warning" | "neutral"
 }
 
 function vulnixWhitelistSnippet(finding: CveFinding): string {
-  const pkg = `${finding.package}-${finding.version}`;
-  return `["${pkg}"]\ncve = ["${finding.cveId}"]\ncomment = "Reviewed on Shelter"\n`;
+  const pkg = tomlString(`${finding.package}-${finding.version}`);
+  return `[${pkg}]\ncve = [${tomlString(finding.cveId)}]\ncomment = "Reviewed on Shelter"\n`;
 }
 
 /** Rows of an output shown before "Show all". */

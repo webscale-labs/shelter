@@ -495,7 +495,7 @@ fn side_key(value: &MergedTreeValue, key: &mut String) {
 async fn combined_files(snapshot: &Snapshot, stack: &Stack) -> ApiResult<BTreeMap<String, String>> {
     let project = snapshot.project().clone();
     let repo = snapshot.repo().clone();
-    let (base, head) = (stack.base().clone(), stack.head().clone());
+    let (base, head) = (stack.start().clone(), stack.head().clone());
     let timeout = project.limits().revset_timeout;
     job::run(&project.clone(), Some(timeout), move || {
         futures::executor::block_on(async {

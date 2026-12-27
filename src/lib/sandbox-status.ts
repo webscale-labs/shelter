@@ -1,6 +1,6 @@
 /** The label and badge tone of each status of a sandbox job: a CI check or a flake evaluation. */
 export const SANDBOX_STATUS = {
-  disabled: { label: "Not enabled", tone: "neutral" },
+  disabled: { label: "Not run", tone: "neutral" },
   queued: { label: "Queued", tone: "neutral" },
   running: { label: "Running", tone: "warning" },
   passed: { label: "Passed", tone: "success" },

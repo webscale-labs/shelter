@@ -89,7 +89,11 @@ async fn git_http_status_codes_and_api_isolation() {
     // git-receive-pack is forbidden on both GET info/refs and POST git-receive-pack.
     let receive_pack = [("content-type", "application/x-git-receive-pack-request")];
     for (method, uri, headers) in [
-        ("GET", "/alice/demo.git/info/refs?service=git-receive-pack", &[][..]),
+        (
+            "GET",
+            "/alice/demo.git/info/refs?service=git-receive-pack",
+            &[][..],
+        ),
         ("GET", "/alice/demo/info/refs?service=git-receive-pack", &[]),
         ("POST", "/alice/demo.git/git-receive-pack", &receive_pack),
         ("POST", "/alice/demo/git-receive-pack", &receive_pack),
@@ -175,7 +179,13 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
     ]);
     let c2 = pack1.raw(
         ObjectKind::Commit,
-        &commit_body(&root_tree_2, &[&c1], COMMIT_TIME, "", "add files and symlink\n"),
+        &commit_body(
+            &root_tree_2,
+            &[&c1],
+            COMMIT_TIME,
+            "",
+            "add files and symlink\n",
+        ),
     );
 
     // Commit 3 on a feature branch: jj conflicted commit with `jj:trees` + synthesized tree.
@@ -199,7 +209,13 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
     );
     let c3 = pack1.raw(
         ObjectKind::Commit,
-        &commit_body(&synth_tree, &[&c2], COMMIT_TIME, &jj_trees_header, "conflicted commit\n"),
+        &commit_body(
+            &synth_tree,
+            &[&c2],
+            COMMIT_TIME,
+            &jj_trees_header,
+            "conflicted commit\n",
+        ),
     );
 
     push_inline(
@@ -389,7 +405,14 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
         ("content-encoding", "gzip"),
         ("git-protocol", "version=2"),
     ];
-    let reply = send(&app, "POST", "/acme/demo.git/git-upload-pack", &headers, gz_bytes).await;
+    let reply = send(
+        &app,
+        "POST",
+        "/acme/demo.git/git-upload-pack",
+        &headers,
+        gz_bytes,
+    )
+    .await;
     assert_eq!(reply.status, StatusCode::OK);
     let resp_str = String::from_utf8_lossy(&reply.body);
     assert!(
@@ -435,7 +458,13 @@ impl History {
             let parents: Vec<&Bytes> = self.commits.last().into_iter().collect();
             let commit = pack.raw(
                 ObjectKind::Commit,
-                &commit_body(&tree, &parents, COMMIT_TIME, "", &format!("version {version}\n")),
+                &commit_body(
+                    &tree,
+                    &parents,
+                    COMMIT_TIME,
+                    "",
+                    &format!("version {version}\n"),
+                ),
             );
             self.commits.push(commit);
         }
@@ -576,7 +605,10 @@ async fn git_authenticates_with_an_api_token_as_basic_password() {
     let mut pack = Objects::new();
     let file = pack.raw(ObjectKind::File, b"hello\n");
     let tree = pack.tree_entries(&[("100644", "a.txt", &file)]);
-    let commit = pack.raw(ObjectKind::Commit, &commit_body(&tree, &[], COMMIT_TIME, "", "one\n"));
+    let commit = pack.raw(
+        ObjectKind::Commit,
+        &commit_body(&tree, &[], COMMIT_TIME, "", "one\n"),
+    );
     push_inline(
         &app,
         "alice/demo",
@@ -595,7 +627,12 @@ async fn git_authenticates_with_an_api_token_as_basic_password() {
     let host = base.strip_prefix("http://").unwrap();
     let output = git_cmd(
         dir.path(),
-        &["-c", &anonymous, "ls-remote", &format!("{base}/alice/demo.git")],
+        &[
+            "-c",
+            &anonymous,
+            "ls-remote",
+            &format!("{base}/alice/demo.git"),
+        ],
     )
     .await;
     assert!(!output.status.success());
@@ -604,7 +641,20 @@ async fn git_authenticates_with_an_api_token_as_basic_password() {
     set_visibility(&state, "alice/demo", ProjectVisibility::Public).await;
     let url = format!("{base}/alice/demo.git");
     run_git(dir.path(), &["-c", &anonymous, "clone", &url, "public"]).await;
-    assert_eq!(std::fs::read(dir.path().join("public/a.txt")).unwrap(), b"hello\n");
+    assert_eq!(
+        std::fs::read(dir.path().join("public/a.txt")).unwrap(),
+        b"hello\n"
+    );
+    // Visitors use up what is theirs. `git` tries without its credentials first, and still clones.
+    let visitors = state.registry.caches().visitor_transfers.clone();
+    let all = visitors.available_permits() as u32;
+    let taken = visitors.acquire_many_owned(all).await.unwrap();
+    run_git(
+        dir.path(),
+        &["-c", &anonymous, "clone", &authenticated, "of-user"],
+    )
+    .await;
+    drop(taken);
     set_visibility(&state, "alice/demo", ProjectVisibility::Members).await;
     let refs = run_git(dir.path(), &["-c", &anonymous, "ls-remote", &authenticated]).await;
     assert!(

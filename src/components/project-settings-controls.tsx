@@ -84,7 +84,7 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
       </SettingsSection>
       <SettingsSection id="trunk-rules" title="Trunk rules" description={<>
         {settings.parent === null
-          ? <p className="text-caption text-muted-foreground">Set the project’s policy for operations that move trunk. Proposal merges follow these rules. A push that moves trunk directly needs “Let admins move trunk directly…” and a project admin, and its new changes must meet the signing and conflict rules.</p>
+          ? <p className="text-caption text-muted-foreground">Direct pushes to trunk follow the signing and conflict rules too.</p>
           : <p className="text-caption text-muted-foreground">The wiki follows the trunk rules of {settings.parent}, but never requires checks. Change them in the <a className="underline" href={`${projectHref(settings.parent, "/settings")}#trunk-rules`}>settings of {settings.parent}</a>.</p>}
         {lockedCaption}
       </>}>
@@ -100,7 +100,6 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
               </SelectContent>
             </Select>
           </div>
-          <p className="text-caption text-muted-foreground">Contributors can push bookmarks and open proposals.</p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5 text-label">
           <label className="flex items-center gap-2.5 has-data-disabled:text-muted-foreground">
@@ -197,7 +196,7 @@ function Visibility({ path, projectId, visibility }: { path: string; projectId: 
             </RadioGroup>
             {chosen.value === "public" && visibility !== "public" && (
               <p className="text-caption text-muted-foreground">
-                All commits become public with the names and email addresses of their authors, also those of closed proposals.
+                All commits become public with the names and email addresses of their authors, also those of closed proposals. So does the project’s Nix binary cache.
               </p>
             )}
             <FieldIssues field={chosen} />

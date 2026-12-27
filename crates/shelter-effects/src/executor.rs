@@ -1,8 +1,8 @@
 //! Boots the microVM of an effect and runs its builder there.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::PermissionsExt as _;
 use std::io::Read as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,7 +11,8 @@ use anyhow::Context as _;
 use parking_lot::Mutex;
 use playpen::egress::{CredentialRule, EgressPolicy, HostPattern, Route, Secret, Verdict};
 use playpen::{
-    ExecOptions, Image, Mount, Network, Output, Runtime, RuntimeConfig, Sandbox, SandboxSetup, SandboxSpec, SlotKind,
+    ExecOptions, Image, Mount, Network, Output, Runtime, RuntimeConfig, Sandbox, SandboxSetup,
+    SandboxSpec, SlotKind,
 };
 use shelter_proto::runner::{CredentialHit, EffectJobConfig, EffectResultSummary, RunnerJobStatus};
 use tokio::sync::{mpsc, watch};
@@ -81,7 +82,8 @@ impl Executor {
         runtime.enable_ssh_agent = true;
         runtime.fs_slots = vec![SlotKind::ReadOnly; 2];
         runtime.no_jail = false;
-        let mut spec = SandboxSpec::new(Image::open(&config.image).context("open the effects image")?);
+        let mut spec =
+            SandboxSpec::new(Image::open(&config.image).context("open the effects image")?);
         spec.cpus = config.cpus;
         spec.memory_mib = config.memory_mib;
         Ok(Self {
@@ -92,8 +94,14 @@ impl Executor {
 
     /// Runs the effect whose closure `playpen-nix-export-effect` wrote to `archive`. Dropping the future
     /// kills the VM.
-    pub async fn run(&self, config: &EffectJobConfig, archive: &Path, host: Arc<dyn EffectHost>) -> EffectReport {
-        self.run_until(config, archive, host, std::future::pending()).await
+    pub async fn run(
+        &self,
+        config: &EffectJobConfig,
+        archive: &Path,
+        host: Arc<dyn EffectHost>,
+    ) -> EffectReport {
+        self.run_until(config, archive, host, std::future::pending())
+            .await
     }
 
     /// Like [`Executor::run`], but when `stop` is over, the VM stops too, and the report says what the
@@ -117,24 +125,38 @@ impl Executor {
         let mut signs = Vec::new();
         let ended = async {
             let agent = start_agent(config, &*host, &mut seen.key_id).await?;
-            let ended = self.run_in_vm(config, archive, host.clone(), &agent, &mut seen, stop).await;
+            let ended = self
+                .run_in_vm(config, archive, host.clone(), &agent, &mut seen, stop)
+                .await;
             signs = agent.signs();
             ended
         }
         .await;
         let Ended { status, exit_code } = ended.unwrap_or_else(|error| {
-            seen.log.line(&format!("Shelter could not run the effect: {error:#}"));
-            Ended { status: RunnerJobStatus::Error, exit_code: None }
+            seen.log
+                .line(&format!("Shelter could not run the effect: {error:#}"));
+            Ended {
+                status: RunnerJobStatus::Error,
+                exit_code: None,
+            }
         });
 
         let mut secrets: BTreeSet<String> = seen.entered.iter().cloned().collect();
         for hit in seen.hits.iter().filter(|hit| hit.hits > 0) {
-            if let Some(rule) = config.http_rules.iter().find(|rule| rule.rule_id == hit.rule_id) {
+            if let Some(rule) = config
+                .http_rules
+                .iter()
+                .find(|rule| rule.rule_id == hit.rule_id)
+            {
                 secrets.insert(rule.secret_name.clone());
             }
         }
         for sign in &signs {
-            if let Some(key) = config.ssh_keys.iter().find(|key| Some(&key.secret_id) == sign.secret_id.as_ref()) {
+            if let Some(key) = config
+                .ssh_keys
+                .iter()
+                .find(|key| Some(&key.secret_id) == sign.secret_id.as_ref())
+            {
                 secrets.insert(key.name.clone());
             }
         }
@@ -181,12 +203,19 @@ impl Executor {
         let mut policy = egress(config, state.socket(), recorder.socket())?;
         let (events, mut requests) = mpsc::channel(1024);
         policy.events = Some(events);
-        let (hosts, blocked) = (seen.hosts.clone(), config.dry_run.then(|| seen.recorder.clone()));
+        let (hosts, blocked) = (
+            seen.hosts.clone(),
+            config.dry_run.then(|| seen.recorder.clone()),
+        );
         // Ends with the sandbox, which holds the sender.
         tokio::spawn(async move {
             while let Some(event) = requests.recv().await {
                 let port = event.port;
-                let name = if matches!(port, 80 | 443) { event.host } else { format!("{}:{port}", event.host) };
+                let name = if matches!(port, 80 | 443) {
+                    event.host
+                } else {
+                    format!("{}:{port}", event.host)
+                };
                 match (event.verdict, &blocked) {
                     _ if name == STATE_HOST => {}
                     (Verdict::Allowed | Verdict::Routed, _) => {
@@ -201,7 +230,9 @@ impl Executor {
             }
         });
 
-        let files = tempfile::Builder::new().prefix("shelter-effect-files-").tempdir()?;
+        let files = tempfile::Builder::new()
+            .prefix("shelter-effect-files-")
+            .tempdir()?;
         std::fs::set_permissions(files.path(), std::fs::Permissions::from_mode(0o700))?;
         for (name, text) in guest_files(config, &secrets.json)? {
             let path = files.path().join(name);
@@ -214,14 +245,19 @@ impl Executor {
         let closure = tempfile::Builder::new()
             .prefix("closure-")
             .tempdir_in(archive.parent().context("the closure has no directory")?)?;
-        std::fs::hard_link(archive, closure.path().join("effect.tar")).context("open the effect's closure")?;
+        std::fs::hard_link(archive, closure.path().join("effect.tar"))
+            .context("open the effect's closure")?;
 
         let mut setup = SandboxSetup::default()
             .mount(Mount::ro(files.path(), FILES))
             .mount(Mount::ro(closure.path(), ARCHIVE))
             .ssh_agent(agent.socket());
         setup.network = Network::Proxy(policy);
-        let sandbox = self.runtime.create(self.spec.clone(), setup).await.context("start the effect's VM")?;
+        let sandbox = self
+            .runtime
+            .create(self.spec.clone(), setup)
+            .await
+            .context("start the effect's VM")?;
 
         seen.entered = secrets.entered;
         let (updates, changed) = watch::channel(String::new());
@@ -265,7 +301,10 @@ fn guest_files(config: &EffectJobConfig, secrets_json: &str) -> anyhow::Result<G
     set("SHELTER_EFFECT_NAME", config.effect_name.clone());
     if config.dry_run {
         set("SHELTER_DRY_RUN", "1".into());
-        set("SHELTER_DRY_RUN_SSH", if config.ssh_enabled { "1" } else { "0" }.into());
+        set(
+            "SHELTER_DRY_RUN_SSH",
+            if config.ssh_enabled { "1" } else { "0" }.into(),
+        );
     }
     Ok([
         (secrets, secrets_json.to_owned()),
@@ -283,11 +322,17 @@ struct SecretsFile {
 /// The secrets file of an effect that names none.
 fn unmapped_secrets(config: &EffectJobConfig) -> anyhow::Result<SecretsFile> {
     if !config.only_mapped_secrets {
-        return Ok(SecretsFile { json: config.secrets_json.clone(), entered: config.enters_vm_secrets.clone() });
+        return Ok(SecretsFile {
+            json: config.secrets_json.clone(),
+            entered: config.enters_vm_secrets.clone(),
+        });
     }
     let mut file: BTreeMap<String, serde_json::Value> = serde_json::from_str(&config.secrets_json)?;
     file.retain(|name, _| name == STATE_SECRET);
-    Ok(SecretsFile { json: serde_json::to_string(&file)?, entered: Vec::new() })
+    Ok(SecretsFile {
+        json: serde_json::to_string(&file)?,
+        entered: Vec::new(),
+    })
 }
 
 /// The secrets file for the effect in `archive`. Effects of `hercules-ci-effects` name the secrets they
@@ -302,11 +347,21 @@ fn secrets_file(config: &EffectJobConfig, archive: &Path) -> anyhow::Result<Secr
         structured: serde_json::Map<String, serde_json::Value>,
     }
     let mut tar = tar::Archive::new(std::fs::File::open(archive)?);
-    let entry = tar.entries()?.next().context("the effect's closure is empty")??;
-    anyhow::ensure!(entry.path_bytes().as_ref() == b"effect.json", "the effect's closure does not start with the effect");
-    let effect: Effect = serde_json::from_reader(std::io::BufReader::new(entry.take(MAX_EFFECT_BYTES)))
-        .context("read the effect of its closure")?;
-    let map = effect.structured.get("secretsMap").or_else(|| effect.env.get("secretsMap"));
+    let entry = tar
+        .entries()?
+        .next()
+        .context("the effect's closure is empty")??;
+    anyhow::ensure!(
+        entry.path_bytes().as_ref() == b"effect.json",
+        "the effect's closure does not start with the effect"
+    );
+    let effect: Effect =
+        serde_json::from_reader(std::io::BufReader::new(entry.take(MAX_EFFECT_BYTES)))
+            .context("read the effect of its closure")?;
+    let map = effect
+        .structured
+        .get("secretsMap")
+        .or_else(|| effect.env.get("secretsMap"));
     let map: BTreeMap<String, serde_json::Value> = match map {
         None => return unmapped_secrets(config),
         Some(serde_json::Value::String(json)) => serde_json::from_str(json),
@@ -319,7 +374,9 @@ fn secrets_file(config: &EffectJobConfig, archive: &Path) -> anyhow::Result<Secr
     let mut entered = BTreeSet::new();
     for (name, wanted) in &map {
         let serde_json::Value::String(secret) = wanted else {
-            anyhow::bail!("the effect's secretsMap asks for {name} as {wanted}, but Shelter only has the project's own secrets");
+            anyhow::bail!(
+                "the effect's secretsMap asks for {name} as {wanted}, but Shelter only has the project's own secrets"
+            );
         };
         let value = all.get(secret).with_context(|| {
             format!(
@@ -336,7 +393,10 @@ fn secrets_file(config: &EffectJobConfig, archive: &Path) -> anyhow::Result<Secr
     if let Some(state) = all.get(STATE_SECRET) {
         file.insert(STATE_SECRET, state);
     }
-    Ok(SecretsFile { json: serde_json::to_string(&file)?, entered: entered.into_iter().collect() })
+    Ok(SecretsFile {
+        json: serde_json::to_string(&file)?,
+        entered: entered.into_iter().collect(),
+    })
 }
 
 async fn start_agent(
@@ -347,7 +407,10 @@ async fn start_agent(
     let mut agent = SshAgentBuilder::default();
     if config.ssh_enabled {
         let key = EphemeralKey::generate()?;
-        let certificate = host.certificate(&key.public_key()?).await.context("get an SSH certificate")?;
+        let certificate = host
+            .certificate(&key.public_key()?)
+            .await
+            .context("get an SSH certificate")?;
         agent.certificate(key, &certificate.openssh, &certificate.key_id)?;
         *key_id = Some(certificate.key_id);
     }
@@ -396,7 +459,11 @@ async fn supervise(
             Some(Output::Stderr(bytes)) => {
                 log.push(&bytes);
                 messages.extend_from_slice(&bytes);
-                if !running && messages.windows(STARTED.len()).any(|window| window == STARTED) {
+                if !running
+                    && messages
+                        .windows(STARTED.len())
+                        .any(|window| window == STARTED)
+                {
                     running = true;
                     messages = Vec::new();
                     deadline = Deadline::now() + Duration::from_secs(timeout_secs);
@@ -428,7 +495,8 @@ async fn publish(mut log: watch::Receiver<String>, host: &dyn EffectHost) {
 }
 
 fn pattern(host: &str) -> anyhow::Result<HostPattern> {
-    host.parse().with_context(|| format!("invalid host {host:?}"))
+    host.parse()
+        .with_context(|| format!("invalid host {host:?}"))
 }
 
 /// The port of `host[:port]`.
@@ -445,12 +513,19 @@ fn egress(config: &EffectJobConfig, state: &Path, recorder: &Path) -> anyhow::Re
         idle_timeout: Some(Duration::from_secs(config.timeout_secs.max(300) + 60)),
         ..EgressPolicy::default()
     };
-    policy.routes.push(Route { host: pattern(STATE_HOST)?, socket: state.to_owned() });
+    policy.routes.push(Route {
+        host: pattern(STATE_HOST)?,
+        socket: state.to_owned(),
+    });
 
     let mut recorded: BTreeSet<&str> = config.recorded_hosts.iter().map(String::as_str).collect();
     for entry in &config.allowed_deploy_hosts {
         let host = entry.host.as_str();
-        let allowed = if entry.allow_private { &mut policy.allow_private_hosts } else { &mut policy.allow };
+        let allowed = if entry.allow_private {
+            &mut policy.allow_private_hosts
+        } else {
+            &mut policy.allow
+        };
         // An entry without a port is for the web and for SSH. Any other port may speak anything.
         let (web, other) = match port(host) {
             None => (Some(host), Some(format!("{host}:22"))),
@@ -476,16 +551,26 @@ fn egress(config: &EffectJobConfig, state: &Path, recorder: &Path) -> anyhow::Re
             policy.allow.push(host.clone());
         }
         let mut credential =
-            CredentialRule::replace(host, &rule.placeholder, Secret::new(&rule.real_value)).with_id(&rule.rule_id);
+            CredentialRule::replace(host, &rule.placeholder, Secret::new(&rule.real_value))
+                .with_id(&rule.rule_id);
         if let Some(header) = &rule.header {
             credential = credential.with_header(header);
         }
-        policy.credentials.push(credential.with_plain_http(rule.allow_plain_http));
+        policy
+            .credentials
+            .push(credential.with_plain_http(rule.allow_plain_http));
     }
     for host in recorded {
-        policy.routes.push(Route { host: pattern(host)?, socket: recorder.to_owned() });
+        policy.routes.push(Route {
+            host: pattern(host)?,
+            socket: recorder.to_owned(),
+        });
         // The proxy only opens TLS, which the recorder does not speak, for hosts with a credential.
-        policy.credentials.push(CredentialRule::replace(pattern(host)?, "shelter-dry-run-placeholder", Secret::new("-")));
+        policy.credentials.push(CredentialRule::replace(
+            pattern(host)?,
+            "shelter-dry-run-placeholder",
+            Secret::new("-"),
+        ));
     }
     Ok(policy)
 }
@@ -508,18 +593,31 @@ mod tests {
             header.set_cksum();
             let archive = tempfile::NamedTempFile::new().unwrap();
             let mut tar = tar::Builder::new(archive.reopen().unwrap());
-            tar.append_data(&mut header, "effect.json", effect.as_bytes()).unwrap();
+            tar.append_data(&mut header, "effect.json", effect.as_bytes())
+                .unwrap();
             tar.finish().unwrap();
             secrets_file(&config, archive.path())
         };
         let mapped = file(serde_json::json!({ "secretsMap": r#"{"mine":"API"}"# })).unwrap();
-        assert_eq!(mapped.json, r#"{"hercules-ci":{"data":{"token":"t"}},"mine":{"data":{"value":"a"}}}"#);
+        assert_eq!(
+            mapped.json,
+            r#"{"hercules-ci":{"data":{"token":"t"}},"mine":{"data":{"value":"a"}}}"#
+        );
         assert_eq!(mapped.entered, ["API"]);
         let none = file(serde_json::json!({ "secretsMap": "{}" })).unwrap();
-        assert_eq!((none.json.as_str(), none.entered.len()), (r#"{"hercules-ci":{"data":{"token":"t"}}}"#, 0));
-        assert_eq!(file(serde_json::json!({})).unwrap().entered, ["API", "OTHER"]);
+        assert_eq!(
+            (none.json.as_str(), none.entered.len()),
+            (r#"{"hercules-ci":{"data":{"token":"t"}}}"#, 0)
+        );
+        assert_eq!(
+            file(serde_json::json!({})).unwrap().entered,
+            ["API", "OTHER"]
+        );
         // Not even their names, where the author of the effect may not know them.
-        let strict = EffectJobConfig { only_mapped_secrets: true, ..config.clone() };
+        let strict = EffectJobConfig {
+            only_mapped_secrets: true,
+            ..config.clone()
+        };
         let shown = debug_files(&strict, None).unwrap();
         assert_eq!(shown[0].1, r#"{"hercules-ci":{"data":{"token":"t"}}}"#);
         for map in [r#"{"mine":"MISSING"}"#, r#"{"mine":{"type":"GitToken"}}"#] {
@@ -543,27 +641,51 @@ mod tests {
             ssh_enabled,
             timeout_secs: 60,
             allowed_deploy_hosts: ["web.example", "db.example:5432", "api.example"]
-                .map(|host| EffectHostEntryRef { host: host.into(), allow_private: host.starts_with("db") })
+                .map(|host| EffectHostEntryRef {
+                    host: host.into(),
+                    allow_private: host.starts_with("db"),
+                })
                 .into(),
             http_rules: vec![rule("api.example")],
-            recorded_hosts: if dry_run { vec!["prod.example".into()] } else { Vec::new() },
+            recorded_hosts: if dry_run {
+                vec!["prod.example".into()]
+            } else {
+                Vec::new()
+            },
             ..EffectJobConfig::default()
         };
         egress(&config, Path::new("/state"), Path::new("/recorder")).unwrap()
     }
 
     fn reaches(policy: &EgressPolicy, host: &str, port: u16) -> &'static str {
-        if let Some(route) = policy.routes.iter().find(|route| route.host.matches(host, port)) {
-            return if route.socket == Path::new("/recorder") { "recorder" } else { "state" };
+        if let Some(route) = policy
+            .routes
+            .iter()
+            .find(|route| route.host.matches(host, port))
+        {
+            return if route.socket == Path::new("/recorder") {
+                "recorder"
+            } else {
+                "state"
+            };
         }
         let mut allowed = policy.allow.iter().chain(&policy.allow_private_hosts);
-        if allowed.any(|pattern| pattern.matches(host, port)) { "network" } else { "nothing" }
+        if allowed.any(|pattern| pattern.matches(host, port)) {
+            "network"
+        } else {
+            "nothing"
+        }
     }
 
     #[test]
     fn a_dry_run_only_reaches_hosts_with_a_dry_run_value() {
         let real = policy(false, true);
-        for (host, port) in [("web.example", 443), ("web.example", 22), ("db.example", 5432), ("api.example", 443)] {
+        for (host, port) in [
+            ("web.example", 443),
+            ("web.example", 22),
+            ("db.example", 5432),
+            ("api.example", 443),
+        ] {
             assert_eq!(reaches(&real, host, port), "network", "{host}:{port}");
         }
         assert_eq!(reaches(&real, "db.example", 443), "nothing");

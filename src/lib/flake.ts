@@ -1,4 +1,5 @@
 import type { FlakeLock, LockInput, LockNode, LockRef, NixInput } from "$/flake";
+import { nixAttrPath, nixString } from "@/lib/commands";
 
 /** An input of a flake, as flake.nix declares it and as the root node of flake.lock locks it. */
 export type FlakeInput = {
@@ -38,6 +39,17 @@ function firstByName<T extends { name: string }>(items: T[]): Map<string, T> {
   return first;
 }
 
+const DEFAULT_HOSTS = new Map([
+  ["github", "github.com"],
+  ["gitlab", "gitlab.com"],
+  ["sourcehut", "git.sr.ht"],
+]);
+
+/** The host that a lock entry of `kind` names in place of the usual one, else `null`: its source is not what `github:owner/repo` says. */
+export function otherHost(kind: string | null, host: string | null | undefined): string | null {
+  return host && host.toLowerCase() !== DEFAULT_HOSTS.get(kind ?? "") ? host : null;
+}
+
 /** A flake reference as a URL-like label: `github:owner/repo/ref`, the `url`, or `path:…`. */
 export function refLabel(ref: LockRef): string {
   const attr = (name: string) => ref.attrs.find((item) => item.name === name)?.value ?? "";
@@ -46,7 +58,7 @@ export function refLabel(ref: LockRef): string {
     case "github":
     case "gitlab":
     case "sourcehut":
-      return `${ref.kind}:${ref.owner}/${ref.repo}${suffix}`;
+      return `${ref.kind}:${ref.owner}/${ref.repo}${suffix}${hostSuffix(ref.kind, attr("host"))}`;
     case "indirect":
       return `${attr("id")}${suffix}`;
     case "path":
@@ -54,6 +66,12 @@ export function refLabel(ref: LockRef): string {
     default:
       return ref.url ?? ref.kind ?? "";
   }
+}
+
+/** `?host=…`, as a flake reference has it, for a host that isn't the usual one of `kind`. */
+export function hostSuffix(kind: string | null, host: string | null | undefined): string {
+  const other = otherHost(kind, host);
+  return other === null ? "" : `?host=${other}`;
 }
 
 const SAFE_HOST = /^[A-Za-z0-9.-]{1,200}$/;
@@ -153,10 +171,14 @@ function inputPaths(lock: FlakeLock): Map<string, string[]> {
 export function followsFix({ rootName, copies }: DuplicateFlakeInput): string {
   const paths = copies.flatMap((copy) => copy.referrers).sort((a, b) => a.split("/").length - b.split("/").length);
   const target = rootName ?? paths[0];
-  if (target === undefined) return "";
+  const follows = target === undefined ? null : nixString(target);
+  if (follows === null) return "";
   return paths
     .filter((path) => path !== target && path.includes("/"))
-    .map((path) => `inputs.${path.split("/").join(".inputs.")}.follows = "${target}";`)
+    .flatMap((path) => {
+      const attr = nixAttrPath([...path.split("/").flatMap((name) => ["inputs", name]), "follows"]);
+      return attr === null ? [] : [`${attr} = ${follows};`];
+    })
     .join("\n");
 }
 
@@ -255,4 +277,9 @@ export function flakeInputTree(lock: FlakeLock | null, maxDepth = 4): InputTreeE
   };
 
   return expand(root, 0, new Set([root.key]));
+}
+
+/** The name under which the server keeps the closure of the output `kind.<system>.name`. */
+export function closureAttr(kind: string, name: string): string {
+  return kind === "devShells" ? `devShells.${name}` : name;
 }

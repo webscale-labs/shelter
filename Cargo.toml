@@ -111,8 +111,9 @@ unicase = "2.10"
 # Parses `flake.nix` into a syntax tree (rowan's) for the static flake read; nothing is evaluated.
 rnix = "0.15"
 rowan = "0.17"
-# AST-based file outlines for the Code page's Symbols tab (`src/server/symbols.rs`). Every grammar
-# crate below is MIT or Apache-2.0 licensed.
+# AST-based file outlines for the Code page's Symbols tab (`src/server/symbols.rs`). Hostile files
+# crash the grammars, so they only run in the processes of `src/server/parse_worker.rs`. Every
+# grammar crate below is MIT or Apache-2.0 licensed.
 tree-sitter = "0.27"
 tree-sitter-bash = "0.25"
 tree-sitter-c = "0.24"
@@ -156,7 +157,7 @@ strum = { version = "0.28", features = ["derive"] }
 tempfile = "3"
 tar = "0.4"
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net", "process"] }
 tokio-stream.workspace = true
 toml.workspace = true
 tracing.workspace = true
@@ -168,8 +169,11 @@ uuid = { version = "1", default-features = false, features = ["v7"] }
 # Reads OSV's exports of advisories (`src/server/vuln_feed.rs`).
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
-[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+[target.'cfg(unix)'.dependencies]
+# Limits the processes that parse files (`src/server/parse_worker.rs`).
 libc = "0.2"
+
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 playpen = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "52719e8aa7cb0b28a7a4c16a00318689ff587704" }
 playpen-nix = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "52719e8aa7cb0b28a7a4c16a00318689ff587704" }
 

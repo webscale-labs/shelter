@@ -79,11 +79,18 @@ impl Mock {
 }
 
 fn json(status: &'static str, value: serde_json::Value) -> Response {
-    (status, "application/json", serde_json::to_vec(&value).unwrap())
+    (
+        status,
+        "application/json",
+        serde_json::to_vec(&value).unwrap(),
+    )
 }
 
 fn rest_error(status: &'static str, code: &str) -> Response {
-    json(status, serde_json::json!({ "code": code, "message": code.replace('_', " ") }))
+    json(
+        status,
+        serde_json::json!({ "code": code, "message": code.replace('_', " ") }),
+    )
 }
 
 fn handle(state: &Mutex<State>, url: &str, request: &Request) -> Response {
@@ -130,10 +137,7 @@ fn handle(state: &Mutex<State>, url: &str, request: &Request) -> Response {
             "application/x-protobuf",
             common::server_info(&["abort-record"]).encode_to_vec(),
         ),
-        ("GET", KEYS) => json(
-            "200 OK",
-            state.keys.iter().map(MockKey::json).collect(),
-        ),
+        ("GET", KEYS) => json("200 OK", state.keys.iter().map(MockKey::json).collect()),
         ("POST", KEYS) => {
             let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
             let public_key = body["public_key"].as_str().unwrap().to_owned();
@@ -184,15 +188,29 @@ fn token_login_and_status() {
     let stderr = shl.fails(dir, &["auth", "status", url]);
     assert!(stderr.contains("Not signed in"), "{stderr}");
     let stderr = shl.fails(dir, &["key", "list", "--server", url]);
-    assert!(stderr.contains(&format!("shl auth login {url}")), "{stderr}");
+    assert!(
+        stderr.contains(&format!("shl auth login {url}")),
+        "{stderr}"
+    );
     assert_eq!(mock.refused(), ["GET /api/v1/user/signing-keys"]);
 
-    shl.ok_with_stdin(dir, &["auth", "login", url, "--with-token"], "not-the-token\n");
+    shl.ok_with_stdin(
+        dir,
+        &["auth", "login", url, "--with-token"],
+        "not-the-token\n",
+    );
     let stderr = shl.fails(dir, &["auth", "status", url]);
     assert!(stderr.contains("401"), "{stderr}");
-    assert!(stderr.contains(&format!("shl auth login {url}")), "{stderr}");
+    assert!(
+        stderr.contains(&format!("shl auth login {url}")),
+        "{stderr}"
+    );
 
-    shl.ok_with_stdin(dir, &["auth", "login", url, "--with-token"], &format!("{TOKEN}\n"));
+    shl.ok_with_stdin(
+        dir,
+        &["auth", "login", url, "--with-token"],
+        &format!("{TOKEN}\n"),
+    );
     let (stdout, _) = shl.ok(dir, &["auth", "status", url]);
     assert!(stdout.contains("signed in"), "{stdout}");
     let (stdout, _) = shl.ok(dir, &["auth", "list"]);
@@ -240,7 +258,10 @@ fn key_add_list_remove() {
     assert_eq!(mock.keys()[0].title, "alice@laptop");
     assert_eq!(mock.keys()[0].public_key, KEY);
 
-    let stderr = shl.fails(dir, &["key", "add", public.to_str().unwrap(), "--server", url]);
+    let stderr = shl.fails(
+        dir,
+        &["key", "add", public.to_str().unwrap(), "--server", url],
+    );
     assert!(stderr.contains("key_exists"), "{stderr}");
 
     // jj's signing key: a private key path, whose `.pub` file is read.
@@ -265,7 +286,10 @@ fn key_add_list_remove() {
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 3, "{stdout}");
     assert!(lines[0].starts_with("FINGERPRINT"), "{stdout}");
-    assert!(lines[1].contains("ssh-ed25519") && lines[1].contains("2026-12-01"), "{stdout}");
+    assert!(
+        lines[1].contains("ssh-ed25519") && lines[1].contains("2026-12-01"),
+        "{stdout}"
+    );
     assert!(lines[2].contains("desk"), "{stdout}");
 
     let fingerprint = mock.keys()[0].fingerprint();

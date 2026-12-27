@@ -20,7 +20,7 @@ const PARSE_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_EDITED: usize = 256 << 10;
 
 /// An input of an input, by the names from the root, and the flake's own input that it follows.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Follow {
     pub path: Vec<String>,
     pub target: String,

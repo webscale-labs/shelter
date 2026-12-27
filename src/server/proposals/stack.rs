@@ -9,6 +9,8 @@
 //!
 //! - [`load`] → [`Stack`]: the commits of `P` parents first ([`StackCommit`]), at most
 //!   [`MAX_STACK_COMMITS`]. [`Stack::new`] builds one from commits already in that order.
+//!   Commits that a merge landed on the target under other commit IDs are no part of the stack
+//!   ([`landed`]), just as if they had landed as they are.
 //! - [`Stack::is_choke_point`] / [`Stack::choke_points`] / [`Stack::cut_index`]: where a cut
 //!   may go, and why a change cannot be one ([`CutProblem`]).
 //! - [`Stack::partition`] → [`Partition`]: the ordered unmerged [`Group`]s of a list of cuts
@@ -71,6 +73,7 @@ use crate::server::enums::ProposalState;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::num::saturating_i64;
+use crate::server::project::Project;
 use crate::server::projects::MergeRules;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::jj_repo::jj_err;
@@ -80,8 +83,13 @@ use crate::server::server_signing;
 use crate::server::signing::{CommitSignature, KeyRing};
 use crate::server::typeid::ProjectId;
 
-/// Most commits a stack may hold; [`load`] refuses a larger one with `stack_too_large`.
+/// Most commits a stack may hold; [`load`] refuses a larger one with `stack_too_large`. Those that
+/// landed before ([`landed`]) don't count.
 pub const MAX_STACK_COMMITS: usize = 1000;
+
+/// Most commits between the target and the head, with those that landed before: a source bookmark
+/// that stays when it merges keeps them forever. [`load`] reads no more of them than their IDs.
+pub const MAX_WALKED_COMMITS: usize = 20_000;
 
 /// One commit of a stack.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,6 +123,8 @@ pub struct Stack {
     base: CommitId,
     head: CommitId,
     commits: Vec<StackCommit>,
+    /// The commits of `base..head` that landed before, each with the commit that `base` has for it.
+    landed: HashMap<CommitId, CommitId>,
     by_commit: HashMap<CommitId, usize>,
     by_change: HashMap<ChangeId, Vec<usize>>,
     /// `choke_points[i]`: a cut may follow `commits[i]`.
@@ -197,9 +207,44 @@ impl Stack {
             base,
             head,
             commits,
+            landed: HashMap::new(),
             by_commit,
             by_change,
             choke_points,
+        }
+    }
+
+    /// This stack, whose commits are [`unlanded`] by `landed`.
+    pub fn with_landed(mut self, landed: HashMap<CommitId, CommitId>) -> Self {
+        self.landed = landed;
+        self
+    }
+
+    /// The commits between the base and the head that landed before, which the stack leaves out,
+    /// each with the commit that the base has for it.
+    pub fn landed(&self) -> &HashMap<CommitId, CommitId> {
+        &self.landed
+    }
+
+    /// Whether every commit landed before. The stack then still holds the head, for a merge to
+    /// record that.
+    pub fn is_landed(&self) -> bool {
+        self.landed.contains_key(&self.head)
+    }
+
+    /// Where a diff of what the stack changes starts, as the end of a range: at the base, or, when
+    /// the stack only builds on one commit that landed before, there.
+    pub fn start(&self) -> &CommitId {
+        let mut outside = (self.commits.iter())
+            .flat_map(|commit| &commit.parents)
+            .filter(|parent| !self.by_commit.contains_key(*parent));
+        match outside.next() {
+            Some(first)
+                if self.landed.contains_key(first) && outside.all(|parent| parent == first) =>
+            {
+                first
+            }
+            _ => &self.base,
         }
     }
 
@@ -349,6 +394,123 @@ pub fn stack_too_large() -> ApiError {
     )
 }
 
+/// Refuses to look at more than [`MAX_WALKED_COMMITS`] commits.
+pub(super) fn check_walk(commits: usize) -> ApiResult<()> {
+    if commits <= MAX_WALKED_COMMITS {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "stack_too_large",
+        format!(
+            "the source has more than {MAX_WALKED_COMMITS} commits that the target doesn't have, \
+             including those that landed as other commits"
+        ),
+    ))
+}
+
+/// How many records [`landed`] follows from one commit to the next: a merge of a part of a proposal
+/// rewrites the rest, which adds one each time. What takes more counts as not landed.
+const MAX_REWRITES: usize = 100;
+
+/// The commits among `ids`, which are `base..head` parents first, that merges of proposals landed
+/// under other commit IDs, each with that commit, which `base` has. It has a commit only together
+/// with all its ancestors among `ids`.
+///
+/// The records are of exact commits, so an amended change is another commit, and one whose merge
+/// was undone on the target counts again.
+pub(super) async fn landed(
+    project: &Project,
+    base: &CommitId,
+    ids: &[CommitId],
+) -> ApiResult<HashMap<CommitId, CommitId>> {
+    let mut found = HashMap::new();
+    // From each rewritten commit to those that replaced it.
+    let mut records: Vec<(CommitId, CommitId)> = Vec::new();
+    let mut seen: HashSet<CommitId> = ids.iter().cloned().collect();
+    let mut wanted: Vec<String> = ids.iter().map(CommitId::hex).collect();
+    for _ in 0..MAX_REWRITES {
+        if wanted.is_empty() {
+            break;
+        }
+        let rows = project.storage.landed_commits(project.id, &wanted).await?;
+        wanted.clear();
+        for (old, new) in rows {
+            let ids = CommitId::try_from_hex(&old).zip(CommitId::try_from_hex(&new));
+            let Some((old, new)) = ids else { continue };
+            if seen.insert(new.clone()) {
+                wanted.push(new.hex());
+            }
+            records.push((old, new));
+        }
+    }
+    if records.is_empty() {
+        return Ok(found);
+    }
+    project.with_graph(|graph| {
+        let Some(base) = graph.lookup(base.as_bytes()) else {
+            return;
+        };
+        let nodes: Vec<_> = (records.iter())
+            .filter_map(|(_, new)| graph.lookup(new.as_bytes()))
+            .collect();
+        let outside: HashSet<_> = graph.missing(&nodes, &[base]).into_iter().collect();
+        // Back from what the target has to all that it was before, each once.
+        let mut before: HashMap<&CommitId, Vec<&CommitId>> = HashMap::new();
+        let mut todo = Vec::new();
+        for (old, new) in &records {
+            before.entry(new).or_default().push(old);
+            if (graph.lookup(new.as_bytes())).is_some_and(|node| !outside.contains(&node)) {
+                todo.push((new, new));
+            }
+        }
+        let mut valid: HashMap<CommitId, CommitId> = HashMap::new();
+        while let Some((commit, on_target)) = todo.pop() {
+            for old in before.remove(commit).unwrap_or_default() {
+                if !valid.contains_key(old) {
+                    valid.insert(old.clone(), on_target.clone());
+                    todo.push((old, on_target));
+                }
+            }
+        }
+        let inside: HashSet<&[u8]> = ids.iter().map(CommitId::as_bytes).collect();
+        let mut left_out: HashSet<&[u8]> = HashSet::new();
+        for id in ids {
+            let Some(new) = valid.remove(id) else {
+                continue;
+            };
+            let alone = graph.commit(id.as_bytes()).is_some_and(|commit| {
+                (commit.parents.iter())
+                    .all(|parent| !inside.contains(&**parent) || left_out.contains(&**parent))
+            });
+            if alone {
+                left_out.insert(id.as_bytes());
+                found.insert(id.clone(), new);
+            }
+        }
+    });
+    Ok(found)
+}
+
+/// The commits of a stack: `ids`, which are `base..head` parents first, without those that `landed`
+/// before, or the head alone if all did. More than [`MAX_STACK_COMMITS`] are `stack_too_large`.
+pub(super) fn unlanded(
+    mut ids: Vec<CommitId>,
+    landed: &HashMap<CommitId, CommitId>,
+) -> ApiResult<Vec<CommitId>> {
+    if !landed.is_empty() {
+        let head = ids.last().cloned();
+        ids.retain(|id| !landed.contains_key(id));
+        if ids.is_empty() {
+            ids.extend(head);
+        }
+    }
+    if ids.len() > MAX_STACK_COMMITS {
+        return Err(stack_too_large());
+    }
+    Ok(ids)
+}
+
 /// Whether [`load`] failed because the stack cannot be read: a pruned commit, or too many.
 pub fn unreadable(err: &ApiError) -> bool {
     matches!(err.code, "object_not_found" | "stack_too_large")
@@ -357,13 +519,53 @@ pub fn unreadable(err: &ApiError) -> bool {
 /// Reads the stack `base..head` of `snapshot`, hidden commits included, as a job under
 /// [`Limits::revset_timeout`](crate::server::project::Limits::revset_timeout). An unknown
 /// `base` or `head` is `object_not_found`; more than [`MAX_STACK_COMMITS`] commits is
-/// `stack_too_large`.
+/// `stack_too_large`. Commits that [`landed`] before are left out.
 pub async fn load(snapshot: &Snapshot, base: &CommitId, head: &CommitId) -> ApiResult<Stack> {
     let project = snapshot.project().clone();
+    let ids = walk(snapshot, base, head).await?;
+    let landed = landed(&project, base, &ids).await?;
+    let ids = unlanded(ids, &landed)?;
     let repo = snapshot.repo().clone();
     let (base, head) = (base.clone(), head.clone());
     let timeout = project.limits().revset_timeout;
     job::run(&project.clone(), Some(timeout), move || {
+        futures::executor::block_on(async {
+            let raw: Vec<Bytes> = ids
+                .iter()
+                .map(|id| Bytes::copy_from_slice(id.as_bytes()))
+                .collect();
+            job::prefetch_signatures(&project, &raw).await?;
+            let mut commits = Vec::with_capacity(ids.len());
+            for id in ids {
+                job::check()?;
+                let commit = repo
+                    .store()
+                    .get_commit_async(&id)
+                    .await
+                    .map_err(backend_err)?;
+                commits.push(StackCommit {
+                    change_id: commit.change_id().clone(),
+                    parents: commit.parent_ids().to_vec(),
+                    conflicted: commit.has_conflict(),
+                    signed: commit.is_signed(),
+                    secure_sig: commit.store_commit().secure_sig.clone(),
+                    signature: CommitSignature::Unverified,
+                    commit_id: id,
+                });
+            }
+            Ok(Stack::new(base, head, commits).with_landed(landed))
+        })
+    })
+    .await
+}
+
+/// The commits `base..head`, parents first, as a job.
+async fn walk(snapshot: &Snapshot, base: &CommitId, head: &CommitId) -> ApiResult<Vec<CommitId>> {
+    let project = snapshot.project();
+    let repo = snapshot.repo().clone();
+    let (base, head) = (base.clone(), head.clone());
+    let timeout = project.limits().revset_timeout;
+    job::run(project, Some(timeout), move || {
         let jj = repo.as_ref();
         for id in [&base, &head] {
             if !jj.index().has_id(id).map_err(jj_err)? {
@@ -382,36 +584,11 @@ pub async fn load(snapshot: &Snapshot, base: &CommitId, head: &CommitId) -> ApiR
             let mut stream = evaluated.stream();
             while let Some(id) = stream.next().await {
                 job::check()?;
-                if ids.len() == MAX_STACK_COMMITS {
-                    return Err(stack_too_large());
-                }
                 ids.push(id?);
+                check_walk(ids.len())?;
             }
             ids.reverse();
-            let raw: Vec<Bytes> = ids
-                .iter()
-                .map(|id| Bytes::copy_from_slice(id.as_bytes()))
-                .collect();
-            job::prefetch_signatures(&project, &raw).await?;
-            let mut commits = Vec::with_capacity(ids.len());
-            for id in ids {
-                job::check()?;
-                let commit = jj
-                    .store()
-                    .get_commit_async(&id)
-                    .await
-                    .map_err(backend_err)?;
-                commits.push(StackCommit {
-                    change_id: commit.change_id().clone(),
-                    parents: commit.parent_ids().to_vec(),
-                    conflicted: commit.has_conflict(),
-                    signed: commit.is_signed(),
-                    secure_sig: commit.store_commit().secure_sig.clone(),
-                    signature: CommitSignature::Unverified,
-                    commit_id: id,
-                });
-            }
-            Ok(Stack::new(base, head, commits))
+            Ok(ids)
         })
     })
     .await
@@ -727,7 +904,8 @@ pub struct ComplexityGate {
     /// The changes of the stack that merge more than the server does
     /// ([`merges`](crate::server::repo::merges)), when a merge has to rebase them.
     pub complex_change_ids: Vec<String>,
-    /// There are none, and no attempt or preview of a merge found the rebase too complex.
+    /// There are none. A rebase can still turn out too complex on the way, which only its merge or
+    /// preview tells.
     pub satisfied: bool,
 }
 

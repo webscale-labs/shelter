@@ -32,8 +32,10 @@ const FLAKE: &str = "{ outputs = _: { }; }";
 
 /// A lock file whose root has the `inputs`.
 fn lock(inputs: &[(&str, Value)]) -> String {
-    let names: serde_json::Map<String, Value> =
-        inputs.iter().map(|(name, _)| ((*name).to_owned(), json!(name))).collect();
+    let names: serde_json::Map<String, Value> = inputs
+        .iter()
+        .map(|(name, _)| ((*name).to_owned(), json!(name)))
+        .collect();
     let mut nodes = json!({ "root": { "inputs": names } });
     for (name, locked) in inputs {
         nodes[name] = json!({ "locked": locked });
@@ -56,7 +58,9 @@ async fn add_fetch_secret(f: &ProjectFixture, value: &str) {
         dry_run_value: None,
     };
     let path = f.project_path();
-    secrets::upsert(&f.state, &f.alice.user, &path, secret).await.unwrap();
+    secrets::upsert(&f.state, &f.alice.user, &path, secret)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -88,14 +92,21 @@ async fn credentials_serve_only_pins_that_trunk_locks() {
     f.push(objects, refs.to_vec()).await;
     let project = rows::project_id(&*f.project().await);
     let inputs = async |commit: &[u8]| {
-        job_inputs(&f.state, &project, &hex::encode(commit)).await.unwrap()
+        job_inputs(&f.state, &project, &hex::encode(commit))
+            .await
+            .unwrap()
     };
     let fetched = |inputs: &ci_shelter_pins::JobInputs| -> Vec<String> {
         let Some(fetch) = &inputs.credentials else {
             return Vec::new();
         };
         assert!(fetch.pins.github.is_empty(), "no credential is for GitHub");
-        fetch.pins.gitlab.iter().map(|pin| pin.repo.clone()).collect()
+        fetch
+            .pins
+            .gitlab
+            .iter()
+            .map(|pin| pin.repo.clone())
+            .collect()
     };
 
     assert_eq!(fetched(&inputs(&trunk).await), ["lib"]);
@@ -104,7 +115,10 @@ async fn credentials_serve_only_pins_that_trunk_locks() {
     assert_eq!(fetched(&probed), ["lib"]);
     assert_eq!(probed.withheld, ["gitlab.com/acme/payroll at c9fe7d12cd78"]);
     let explained = probed.explain(anyhow::anyhow!("404")).to_string();
-    assert!(explained.starts_with("404") && explained.contains("acme/payroll"), "{explained}");
+    assert!(
+        explained.starts_with("404") && explained.contains("acme/payroll"),
+        "{explained}"
+    );
     let rehashed = inputs(&rehash).await;
     assert_eq!(fetched(&rehashed), Vec::<String>::new());
     assert_eq!(rehashed.withheld, ["gitlab.com/acme/lib at c9fe7d12cd78"]);
@@ -121,13 +135,21 @@ async fn credentials_serve_only_pins_that_trunk_locks() {
     assert_eq!(fetched(&inputs(&probe).await), Vec::<String>::new());
 
     // Only contributors see what such a fetch may have printed, also after the secret is gone.
-    let web = project_row(&f.state, "alice/web").await.try_into_model().unwrap();
+    let web = project_row(&f.state, "alice/web")
+        .await
+        .try_into_model()
+        .unwrap();
     let commit = hex::encode(&trunk);
-    f.collaborate(&f.carol.user, ProjectRole::Contributor, false).await;
+    f.collaborate(&f.carol.user, ProjectRole::Contributor, false)
+        .await;
     for deleted in [false, true] {
         if deleted {
             let path = f.project_path();
-            assert!(secrets::delete(&f.state, &f.alice.user, &path, "GITLAB").await.unwrap());
+            assert!(
+                secrets::delete(&f.state, &f.alice.user, &path, "GITLAB")
+                    .await
+                    .unwrap()
+            );
         }
         for (viewer, sees) in [
             (Some(&f.alice), true),
@@ -137,7 +159,9 @@ async fn credentials_serve_only_pins_that_trunk_locks() {
             (None, false),
         ] {
             let viewer = viewer.map(|viewer| &viewer.user.id);
-            let may = may_see_ci_output(&f.state, viewer, &web, &commit).await.unwrap();
+            let may = may_see_ci_output(&f.state, viewer, &web, &commit)
+                .await
+                .unwrap();
             assert_eq!(may, sees, "{viewer:?} {deleted}");
         }
     }
@@ -170,10 +194,14 @@ async fn web_with_private_input(f: &ProjectFixture) -> (ProjectId, ProjectId, St
     f.push(objects, refs.to_vec()).await;
     let web_id = rows::project_id(&*f.project().await);
     let api_id = project_row(state, "alice/api").await.id.unwrap();
-    ci_shelter_pins::grant_input_access(state, &api_id, &web_id, &f.alice.user.id).await.unwrap();
+    ci_shelter_pins::grant_input_access(state, &api_id, &web_id, &f.alice.user.id)
+        .await
+        .unwrap();
 
     let source = json!({ "title": "P", "source": { "bookmark": "p" } });
-    let (status, body) = f.rest(&f.alice, "POST", "proposals", &[], Some(source)).await;
+    let (status, body) = f
+        .rest(&f.alice, "POST", "proposals", &[], Some(source))
+        .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let (trunk, tip) = (hex::encode(trunk), hex::encode(tip));
     let output = |drv: char| {
@@ -187,10 +215,17 @@ async fn web_with_private_input(f: &ProjectFixture) -> (ProjectId, ProjectId, St
         )
     };
     let manifest = |drv| json!({ "description": "PRIVATE", "outputs": output(drv) });
-    let changes = r#"[{"kind":"packages","system":"x86_64-linux","name":"PRIVATE","change":"added"}]"#;
+    let changes =
+        r#"[{"kind":"packages","system":"x86_64-linux","name":"PRIVATE","change":"added"}]"#;
     for values in [
-        format!("'trunk', 't', '{trunk}', NULL, 'passed', 'PRIVATE', '{}', '{changes}', NULL", manifest('a')),
-        format!("'eval', 'e', '{tip}', '{trunk}', 'passed', 'PRIVATE', '{}', '{changes}', NULL", manifest('b')),
+        format!(
+            "'trunk', 't', '{trunk}', NULL, 'passed', 'PRIVATE', '{}', '{changes}', NULL",
+            manifest('a')
+        ),
+        format!(
+            "'eval', 'e', '{tip}', '{trunk}', 'passed', 'PRIVATE', '{}', '{changes}', NULL",
+            manifest('b')
+        ),
     ] {
         state.db.execute_unprepared(&sql(values)).await.unwrap();
     }
@@ -242,7 +277,13 @@ async fn a_viewer_who_cannot_read_an_input_sees_only_the_status() {
             assert_eq!(code == hidden, !reads, "{what}: {code:?}");
         };
 
-        let check = Box::pin(ci::proposal_check(state, viewer().await, path(), 1, tip.clone()));
+        let check = Box::pin(ci::proposal_check(
+            state,
+            viewer().await,
+            path(),
+            1,
+            tip.clone(),
+        ));
         let run = check.await.unwrap().run.unwrap();
         assert_eq!(run.status, ci::CheckStatus::Failed);
         assert_eq!(run.log == "PRIVATE", reads, "{}", run.log);
@@ -250,16 +291,21 @@ async fn a_viewer_who_cannot_read_an_input_sees_only_the_status() {
         let id = report.clone();
         let call = ci::proposal_check_report(state, viewer().await, path(), 1, tip.clone(), id);
         refused(Box::pin(call).await.err().map(|err| err.code), "report");
-        let call = ci::proposal_check_graph(state, viewer().await, path(), 1, tip.clone(), "x".into());
+        let call =
+            ci::proposal_check_graph(state, viewer().await, path(), 1, tip.clone(), "x".into());
         refused(Box::pin(call).await.err().map(|err| err.code), "graph");
         let events = ci::follow(state, &leah.id, &web, 1, &tip).await.unwrap();
         let events: Vec<_> = events.collect().await;
         assert_eq!(events.len(), 1);
 
         for commit in [&trunk, &tip] {
-            let call = ci_automation::flake_evaluation(state, viewer().await, path(), commit.clone());
+            let call =
+                ci_automation::flake_evaluation(state, viewer().await, path(), commit.clone());
             let evaluation = Box::pin(call).await.unwrap().unwrap();
-            assert!(matches!(evaluation.status, ci_automation::EvaluationStatus::Passed));
+            assert!(matches!(
+                evaluation.status,
+                ci_automation::EvaluationStatus::Passed
+            ));
             assert_eq!(evaluation.output_hidden, !reads);
             assert_eq!(evaluation.outputs.len(), usize::from(reads));
             assert_eq!(evaluation.changes.is_some(), reads);
@@ -272,16 +318,33 @@ async fn a_viewer_who_cannot_read_an_input_sees_only_the_status() {
         assert_eq!(impact.output_changes.is_some(), reads);
         let call = ci_automation::flake_history(state, viewer().await, path(), None);
         let history = Box::pin(call).await.unwrap();
-        assert_eq!((history.len(), history[0].outputs.len()), (1, usize::from(reads)));
+        assert_eq!(
+            (history.len(), history[0].outputs.len()),
+            (1, usize::from(reads))
+        );
         let (attr, system) = ("PRIVATE".to_owned(), "x86_64-linux".to_owned());
         let call = ci_automation::closure_snapshot(
-            state, viewer().await, path(), tip.clone(), attr.clone(), system.clone(),
+            state,
+            viewer().await,
+            path(),
+            tip.clone(),
+            attr.clone(),
+            system.clone(),
         );
         refused(Box::pin(call).await.err().map(|err| err.code), "closure");
         let call = ci_automation::closure_diff(
-            state, viewer().await, path(), trunk.clone(), tip.clone(), attr, system,
+            state,
+            viewer().await,
+            path(),
+            trunk.clone(),
+            tip.clone(),
+            attr,
+            system,
         );
-        refused(Box::pin(call).await.err().map(|err| err.code), "closure diff");
+        refused(
+            Box::pin(call).await.err().map(|err| err.code),
+            "closure diff",
+        );
         // Without a runner the recorded evaluation answers, and first the cache.
         for _ in 0..2 {
             let rev = Some(tip.clone());
@@ -289,7 +352,10 @@ async fn a_viewer_who_cannot_read_an_input_sees_only_the_status() {
             let call = nix_eval::inspect_flake_attr(state, viewer().await, path(), rev, attr);
             let value = Box::pin(call).await;
             refused(value.as_ref().err().map(|err| err.code), "eval");
-            assert_eq!(value.is_ok_and(|value| value.value_json.contains("PRIVATE")), reads);
+            assert_eq!(
+                value.is_ok_and(|value| value.value_json.contains("PRIVATE")),
+                reads
+            );
         }
     }
 
@@ -298,7 +364,9 @@ async fn a_viewer_who_cannot_read_an_input_sees_only_the_status() {
     let body = || json!({ "attrPath": "packages.x86_64-linux", "rev": tip });
     let compare = format!("compare/{trunk}/{tip}/closures");
     for (caller, allowed) in [(&f.bob, false), (&f.alice, true)] {
-        let (status, answer) = f.rest(caller, "POST", "flake/eval", &[], Some(body())).await;
+        let (status, answer) = f
+            .rest(caller, "POST", "flake/eval", &[], Some(body()))
+            .await;
         assert_eq!(status == StatusCode::OK, allowed, "{answer}");
         assert_eq!(answer.to_string().contains("PRIVATE"), allowed, "{answer}");
         let (status, answer) = f.rest(caller, "GET", &compare, &[], None).await;
@@ -321,7 +389,11 @@ async fn the_inputs_of_a_job_stay_private_when_their_project_moves_or_goes() {
     let sees = async |viewer: &UserId| {
         let audience = OutputAudience::of(state, &web, &trunk).await.unwrap();
         assert!(!audience.is_every_reader(state).await.unwrap());
-        audience.refusal(&state.db, Some(viewer)).await.unwrap().is_none()
+        audience
+            .refusal(&state.db, Some(viewer))
+            .await
+            .unwrap()
+            .is_none()
     };
     assert!(sees(&f.alice.user.id).await);
     assert!(!sees(&f.bob.user.id).await);
@@ -362,11 +434,16 @@ async fn a_maintainer_lets_exactly_one_commit_use_new_private_inputs() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let systems = ["x86_64-linux".to_owned()];
     let user = f.alice.user.id.as_str();
-    ci_runners::create_runner(&f.state.db, Some(&project), "ci", &systems, &[], 1, user).await.unwrap();
+    ci_runners::create_runner(&f.state.db, Some(&project), "ci", &systems, &[], 1, user)
+        .await
+        .unwrap();
 
     let fetched = async |commit: &str| -> Vec<String> {
         let inputs = job_inputs(&f.state, &project, commit).await.unwrap();
-        let pins = inputs.credentials.map(|fetch| fetch.pins.gitlab).unwrap_or_default();
+        let pins = inputs
+            .credentials
+            .map(|fetch| fetch.pins.gitlab)
+            .unwrap_or_default();
         pins.into_iter().map(|pin| pin.repo).collect()
     };
     let (state, leah, context) = signed_in_member(&f.store).await;
@@ -392,12 +469,17 @@ async fn a_maintainer_lets_exactly_one_commit_use_new_private_inputs() {
             group: group().await,
             private_inputs: private_inputs.to_owned(),
         };
-        let form = ValidatedForm::validate(form, state, &context).await.unwrap();
+        let form = ValidatedForm::validate(form, state, &context)
+            .await
+            .unwrap();
         Box::pin(ci::run_proposal_check(state, viewer().await, form)).await
     };
     let sql = "UPDATE sandbox_jobs SET status = 'failed' WHERE kind IN ('proposal', 'eval')";
     let count = async |sql: &str| -> i64 {
-        let row = state.db.query_one_raw(crate::server::query::statement(sql, [])).await;
+        let row = state
+            .db
+            .query_one_raw(crate::server::query::statement(sql, []))
+            .await;
         row.unwrap().unwrap().try_get_by_index(0).unwrap()
     };
     let approvals = "SELECT count(*) FROM ci_input_approvals";
@@ -410,7 +492,10 @@ async fn a_maintainer_lets_exactly_one_commit_use_new_private_inputs() {
         if let Some(role) = role {
             f.collaborate(&leah, role, false).await;
         }
-        assert!(check(&first_id).await.is_none(), "they don't learn what the secrets cover");
+        assert!(
+            check(&first_id).await.is_none(),
+            "they don't learn what the secrets cover"
+        );
         assert!(run(&first_id, name).await.is_err(), "{role:?}");
     }
     let promote = "UPDATE project_collaborators SET role = 'maintainer'";
@@ -424,12 +509,23 @@ async fn a_maintainer_lets_exactly_one_commit_use_new_private_inputs() {
     run(&first_id, name).await.unwrap();
     assert_eq!(fetched(&first_id).await, ["lib", "payroll"]);
     let shown = check(&first_id).await.unwrap();
-    assert_eq!((shown.withheld.len(), shown.approved_by), (0, Some(leah.username.clone())));
+    assert_eq!(
+        (shown.withheld.len(), shown.approved_by),
+        (0, Some(leah.username.clone()))
+    );
     let queued = "SELECT count(DISTINCT kind) FROM sandbox_jobs WHERE status = 'queued'";
-    assert_eq!(count(queued).await, 2, "the check and the evaluation run again");
+    assert_eq!(
+        count(queued).await,
+        2,
+        "the check and the evaluation run again"
+    );
 
     // The next push has the same inputs, but nobody has looked at its code.
-    f.push(Objects::new(), vec![update("p", Some(&first), Some(&second))]).await;
+    f.push(
+        Objects::new(),
+        vec![update("p", Some(&first), Some(&second))],
+    )
+    .await;
     assert_eq!(fetched(&second_id).await, ["lib"]);
     assert_eq!(check(&second_id).await.unwrap().withheld, [name]);
 
@@ -442,17 +538,22 @@ async fn a_maintainer_lets_exactly_one_commit_use_new_private_inputs() {
         let mut objects = Objects::new();
         let files = [("flake.nix", FLAKE), ("flake.lock", lock.as_str())];
         let bumped = objects.commit_files(4, &[&trunk], "update", &files);
-        f.push(objects, vec![update("updates", None, Some(&bumped))]).await;
+        f.push(objects, vec![update("updates", None, Some(&bumped))])
+            .await;
         hex::encode(bumped)
     };
     assert_eq!(fetched(&bumped).await, Vec::<String>::new());
     let commit_id = |id: &str| jj_lib::backend::CommitId::try_from_hex(id.to_owned()).unwrap();
-    lock_update::record_update(&state.db, &project, &commit_id(&bumped)).await.unwrap();
+    lock_update::record_update(&state.db, &project, &commit_id(&bumped))
+        .await
+        .unwrap();
     let inputs = job_inputs(&f.state, &project, &bumped).await.unwrap();
     assert_eq!(inputs.withheld, ["gitlab.com/acme/payroll at c9fe7d12cd78"]);
     assert_eq!(fetched(&bumped).await, ["lib"]);
     // Not on top of anyone else's commit.
-    lock_update::record_update(&state.db, &project, &commit_id(&second_id)).await.unwrap();
+    lock_update::record_update(&state.db, &project, &commit_id(&second_id))
+        .await
+        .unwrap();
     assert_eq!(fetched(&second_id).await, ["lib"]);
 }
 
@@ -460,8 +561,23 @@ async fn a_maintainer_lets_exactly_one_commit_use_new_private_inputs() {
 fn nar_of(name: &str, contents: &str) -> Vec<u8> {
     let mut nar = Vec::new();
     for token in [
-        "nix-archive-1", "(", "type", "directory", "entry", "(", "name", name, "node", "(", "type",
-        "regular", "contents", contents, ")", ")", ")",
+        "nix-archive-1",
+        "(",
+        "type",
+        "directory",
+        "entry",
+        "(",
+        "name",
+        name,
+        "node",
+        "(",
+        "type",
+        "regular",
+        "contents",
+        contents,
+        ")",
+        ")",
+        ")",
     ] {
         nar.extend((token.len() as u64).to_le_bytes());
         nar.extend(token.as_bytes());
@@ -473,7 +589,10 @@ fn nar_of(name: &str, contents: &str) -> Vec<u8> {
 /// Whoever reads `web` also reads the hash of its private input in the lock file, and a fixed-output
 /// derivation with that hash has the input's store path. Needs what the tests of playpen-nix need, and
 /// skips itself without it.
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_build_with_the_hash_of_a_private_input_does_not_get_it_from_a_cache() {
     use super::ci_debug::vm;
@@ -496,13 +615,21 @@ async fn a_build_with_the_hash_of_a_private_input_does_not_get_it_from_a_cache()
     set_visibility(&f.state, "alice/api", ProjectVisibility::Private).await;
     let web_id = rows::project_id(&*f.project().await);
     let api_id = project_row(&f.state, "alice/api").await.id.unwrap();
-    ci_shelter_pins::grant_input_access(&f.state, &api_id, &web_id, &f.alice.user.id).await.unwrap();
+    ci_shelter_pins::grant_input_access(&f.state, &api_id, &web_id, &f.alice.user.id)
+        .await
+        .unwrap();
     f.state.ci = Some(runner.clone());
     f.app = super::router(f.state.clone());
 
     let sha = sha2::Sha256::digest(nar_of("lib.nix", "TOP-SECRET\n"));
-    let hash = format!("sha256-{}", base64::engine::general_purpose::STANDARD.encode(sha));
-    let (url, rev) = (format!("{}/alice/api", f.state.auth_runtime.origin), hex::encode(&api));
+    let hash = format!(
+        "sha256-{}",
+        base64::engine::general_purpose::STANDARD.encode(sha)
+    );
+    let (url, rev) = (
+        format!("{}/alice/api", f.state.auth_runtime.origin),
+        hex::encode(&api),
+    );
     let lock = json!({ "version": 7, "root": "root", "nodes": {
         "root": { "inputs": { "api": "api" } },
         "api": {
@@ -539,7 +666,10 @@ async fn a_build_with_the_hash_of_a_private_input_does_not_get_it_from_a_cache()
     }}"#
     );
     let mut objects = Objects::new();
-    let files = [("flake.nix", uses.as_str()), ("flake.lock", &lock.to_string())];
+    let files = [
+        ("flake.nix", uses.as_str()),
+        ("flake.lock", &lock.to_string()),
+    ];
     let trunk = objects.commit_files(2, &[], "trunk", &files);
     let thief = objects.commit_files(3, &[&trunk], "thief", &[("flake.nix", &steals)]);
     let refs = [("main", &trunk), ("thief", &thief)].map(|(name, id)| update(name, None, Some(id)));
@@ -547,8 +677,18 @@ async fn a_build_with_the_hash_of_a_private_input_does_not_get_it_from_a_cache()
     vm::run_jobs(&f.state, &runner).await;
     let job = async |kind: &str| {
         let sql = "SELECT status, log FROM sandbox_jobs WHERE kind = ?";
-        let row = f.state.db.query_one_raw(crate::server::query::statement(sql, [kind.into()])).await.unwrap().unwrap();
-        let column = |at| row.try_get_by_index::<Option<String>>(at).unwrap().unwrap_or_default();
+        let row = f
+            .state
+            .db
+            .query_one_raw(crate::server::query::statement(sql, [kind.into()]))
+            .await
+            .unwrap()
+            .unwrap();
+        let column = |at| {
+            row.try_get_by_index::<Option<String>>(at)
+                .unwrap()
+                .unwrap_or_default()
+        };
         (column(0), column(1))
     };
     let (status, log) = job("trunk").await;
@@ -556,19 +696,30 @@ async fn a_build_with_the_hash_of_a_private_input_does_not_get_it_from_a_cache()
     // The source is in a cache, just not in the one of commits without the input.
     let caches = f.state.data_dir.join("playpen/build-caches");
     let holds_source = std::fs::read_dir(&caches).unwrap().any(|project| {
-        let images = std::fs::read_dir(project.unwrap().path()).into_iter().flatten();
-        images.flat_map(|image| std::fs::read_dir(image.unwrap().path()).unwrap()).any(|entry| {
-            let info = std::fs::read(entry.unwrap().path()).unwrap_or_default();
-            String::from_utf8_lossy(&info).lines().any(|line| line.starts_with("StorePath:") && line.ends_with("-source"))
-        })
+        let images = std::fs::read_dir(project.unwrap().path())
+            .into_iter()
+            .flatten();
+        images
+            .flat_map(|image| std::fs::read_dir(image.unwrap().path()).unwrap())
+            .any(|entry| {
+                let info = std::fs::read(entry.unwrap().path()).unwrap_or_default();
+                String::from_utf8_lossy(&info)
+                    .lines()
+                    .any(|line| line.starts_with("StorePath:") && line.ends_with("-source"))
+            })
     });
     assert!(holds_source);
 
     let input = json!({ "commit_id": hex::encode(&thief), "change_id": "01".repeat(16) });
-    let (status, scratch) = f.rest(&f.alice, "POST", "scratch-runs", &[], Some(input)).await;
+    let (status, scratch) = f
+        .rest(&f.alice, "POST", "scratch-runs", &[], Some(input))
+        .await;
     assert_eq!(status, StatusCode::CREATED, "{scratch}");
     vm::run_jobs(&f.state, &runner).await;
     let (status, log) = job("scratch").await;
     assert_eq!(status, "failed", "{log}");
-    assert!(log.contains("source") && !log.contains("TOP-SECRET"), "{log}");
+    assert!(
+        log.contains("source") && !log.contains("TOP-SECRET"),
+        "{log}"
+    );
 }

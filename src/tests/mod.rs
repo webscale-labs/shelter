@@ -21,6 +21,7 @@ mod git_http;
 mod markdown;
 mod merge_limits;
 mod nix_cache;
+mod nix_client;
 pub(crate) mod objects;
 mod page_cache;
 mod parent_limits;
@@ -36,18 +37,20 @@ mod proposals_stack;
 mod proposals_threads;
 mod prune;
 mod reads;
-mod runner;
 mod release_pins;
 mod releases;
 mod rest_wire;
-mod server_signing;
+mod runner;
+mod runner_rights;
 pub(crate) mod scip;
+mod server_signing;
 mod signing;
 mod subproject_proposals;
 mod subproject_roles;
 mod subprojects;
 mod tree_limits;
 mod visibility;
+mod visitors;
 mod wiki;
 mod wiki_edit;
 mod wiki_search;
@@ -60,7 +63,6 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
-use http_body_util::BodyExt as _;
 use percent_encoding::NON_ALPHANUMERIC;
 use percent_encoding::percent_decode_str;
 use percent_encoding::utf8_percent_encode;
@@ -134,11 +136,11 @@ use crate::server::work_item_search::WorkItemSearch;
 
 // Treat names the module of a route after the hash of its route path.
 use crate::routes::middleware_24c4b8ddbcb25a03 as project_pages;
-use crate::routes::route_02809f5bc2684887 as protocol_projects;
 use crate::routes::route_0b521e4c124e7ff6 as protocol_project;
 use crate::routes::route_3dc8cb06b4760635 as protocol_info;
 use crate::routes::route_5c9c9d4901ff4309 as server_signing_keys;
 use crate::routes::route_9ae973036ae869cc as rest_project;
+use crate::routes::route_02809f5bc2684887 as protocol_projects;
 use crate::routes::route_f0511d686b7de4b2 as healthz;
 
 /// A temporary store. Every app built on it shares it, like server processes sharing a database
@@ -187,7 +189,7 @@ impl TestStore {
             ci: None,
             runner_hub: crate::server::ci_runner_api::CiRunnerHub::new(),
             debug_hub: crate::server::ci_debug::DebugHub::new(Default::default()),
-            nix_cache: Arc::new(Cache::from_seed([9u8; 32])),
+            nix_cache: Arc::new(Cache::new(self.dir.path())),
             signer: Arc::new(signer),
             secrets: Arc::new(crate::server::secrets::SecretVault::from_seed([7u8; 32])),
             data_dir: self.dir.path().to_path_buf(),
@@ -333,8 +335,13 @@ async fn project_pages_middleware(
 ) -> Response {
     let (parts, body) = request.into_parts();
     let context = Context::for_test(request_head(&state, &parts));
-    project_pages::git_smart_http(State(state), context, Request::from_parts(parts, body), next)
-        .await
+    project_pages::git_smart_http(
+        State(state),
+        context,
+        Request::from_parts(parts, body),
+        next,
+    )
+    .await
 }
 
 /// The redirects of the pages of subprojects.
@@ -660,14 +667,17 @@ fn router(state: AppState) -> Router {
                 },
             )
             .patch(
-                |State(state): State<Arc<AppState>>, request: Request| async move {
+                |State(state): State<Arc<AppState>>,
+                 query: Query<QueryPairs>,
+                 request: Request| async move {
                     let (parts, body) = request.into_parts();
                     let caller = caller::<ApiCaller>(&state, &parts).await?;
                     let params = rest_project::Params {
                         rest: catch_all(&parts, REST_PROJECTS),
                     };
                     Ok::<_, Response>(
-                        rest_project::patch::handler(State(state), caller, params, body).await,
+                        rest_project::patch::handler(State(state), caller, params, query, body)
+                            .await,
                     )
                 },
             )
@@ -705,6 +715,7 @@ fn router(state: AppState) -> Router {
         .layer(from_fn(subproject_pages_middleware))
         .layer(from_fn_with_state(state.clone(), project_pages_middleware))
         .layer(from_fn(protobuf_errors))
+        .layer(from_fn(crate::server::api::private_answers))
         .layer(from_fn_with_state(
             (state.clone(), default_token),
             default_caller,
@@ -731,7 +742,13 @@ impl Reply {
 }
 
 pub(crate) async fn body_bytes(response: Response) -> Bytes {
-    response.into_body().collect().await.unwrap().to_bytes()
+    let mut chunks = response.into_body().into_data_stream();
+    let mut read = Vec::new();
+    // Not collected, as the body of a visitor goes on only when the first pieces are dropped.
+    while let Some(chunk) = futures::StreamExt::next(&mut chunks).await {
+        read.extend_from_slice(&chunk.unwrap());
+    }
+    read.into()
 }
 
 /// Sends a request with `headers` (name, value) to `app`.
@@ -742,7 +759,9 @@ pub(crate) async fn send(
     headers: &[(&str, &str)],
     body: impl Into<Body>,
 ) -> Reply {
-    let mut request = treat::axum::http::Request::builder().method(method).uri(uri);
+    let mut request = treat::axum::http::Request::builder()
+        .method(method)
+        .uri(uri);
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
@@ -795,7 +814,13 @@ pub(crate) async fn call(
     if reply.status == StatusCode::SEE_OTHER {
         let location = reply.headers[header::LOCATION].to_str().unwrap();
         let base = &uri[..uri.rfind('/').unwrap() + 1];
-        return Box::pin(call(app, "GET", &format!("{base}{location}"), Body::empty())).await;
+        return Box::pin(call(
+            app,
+            "GET",
+            &format!("{base}{location}"),
+            Body::empty(),
+        ))
+        .await;
     }
     (reply.status, reply.body)
 }
@@ -859,7 +884,9 @@ pub(crate) async fn delete_project(state: &AppState, path: &str) {
     let now = now_millis();
     storage.cancel_deletion(id).await.unwrap();
     storage.schedule_deletion(id, now).await.unwrap();
-    let deleted = crate::server::projects::delete_due(state, id, now).await.unwrap();
+    let deleted = crate::server::projects::delete_due(state, id, now)
+        .await
+        .unwrap();
     assert_eq!(deleted[0], (id, path));
 }
 
@@ -944,14 +971,7 @@ pub(crate) async fn rest(
         uri.push_str(&format!("{separator}{key}={value}"));
     }
     let body = body.map(|body| body.to_string()).unwrap_or_default();
-    send_as(
-        app,
-        method,
-        &uri,
-        Some(&caller.bearer()),
-        body,
-    )
-    .await
+    send_as(app, method, &uri, Some(&caller.bearer()), body).await
 }
 
 /// Decodes a fetch response into its header and the frames' (kind, id).

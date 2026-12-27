@@ -8,6 +8,11 @@ use anyhow::{Context as _, ensure};
 /// Maximum persisted size of a build graph JSON document (matches `playpen-nix`).
 const MAX_GRAPH_BYTES: usize = 256 << 10;
 const MAX_GRAPH_NODES: usize = 256;
+/// What a remote runner may send. `playpen-nix` trims a graph to the size above, unless it is large
+/// without its logs.
+const MAX_REMOTE_GRAPH_BYTES: usize = 4 * MAX_GRAPH_BYTES;
+/// The last lines of a log that a graph over its size keeps.
+const TRIMMED_LOG_LINES: usize = 20;
 
 #[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +58,23 @@ pub struct BuildNode {
     pub log_lines: Vec<String>,
     pub log_truncated: bool,
     pub phases: Vec<BuildPhase>,
+}
+
+impl BuildNode {
+    /// Keeps the last `count` lines of its log and of each phase's.
+    fn keep_log_lines(&mut self, count: usize) {
+        let logs = std::iter::once((&mut self.log_lines, &mut self.log_truncated)).chain(
+            self.phases
+                .iter_mut()
+                .map(|phase| (&mut phase.log_lines, &mut phase.log_truncated)),
+        );
+        for (lines, truncated) in logs {
+            if lines.len() > count {
+                lines.drain(..lines.len() - count);
+                *truncated = true;
+            }
+        }
+    }
 }
 
 /// Aggregate counts for a [`BuildGraph`].
@@ -231,8 +253,8 @@ impl BuildGraph {
         }
 
         ensure!(
-            json.len() <= MAX_GRAPH_BYTES,
-            "build graph is larger than {MAX_GRAPH_BYTES} bytes"
+            json.len() <= MAX_REMOTE_GRAPH_BYTES,
+            "build graph is larger than {MAX_REMOTE_GRAPH_BYTES} bytes"
         );
         let graph: Graph = serde_json::from_str(json).context("invalid build graph")?;
         ensure!(
@@ -274,9 +296,56 @@ impl BuildGraph {
         })
     }
 
+    /// The JSON to store, at most [`MAX_GRAPH_BYTES`] long: a larger graph loses logs first.
     pub(crate) fn to_json(&self) -> Option<String> {
         let json = serde_json::to_string(self).ok()?;
-        (json.len() <= MAX_GRAPH_BYTES).then_some(json)
+        if json.len() <= MAX_GRAPH_BYTES {
+            return Some(json);
+        }
+        let mut graph = self.clone();
+        graph.trim(json.len());
+        serde_json::to_string(&graph).ok()
+    }
+
+    /// Shortens the graph, whose JSON has `size` bytes, until it has at most [`MAX_GRAPH_BYTES`]:
+    /// drops the logs of what succeeded, then all but the last lines of the others, then these, the
+    /// phases, the last nodes, and the last diagnostics.
+    fn trim(&mut self, mut size: usize) {
+        fn json_len(value: &impl serde::Serialize) -> usize {
+            serde_json::to_vec(value).map_or(0, |json| json.len())
+        }
+        let steps: [fn(&mut BuildNode); 4] = [
+            |node| {
+                if node.status == BuildNodeStatus::Succeeded {
+                    node.keep_log_lines(0);
+                }
+            },
+            |node| node.keep_log_lines(TRIMMED_LOG_LINES),
+            |node| node.keep_log_lines(0),
+            |node| node.phases.clear(),
+        ];
+        for step in steps {
+            for node in &mut self.nodes {
+                if size <= MAX_GRAPH_BYTES {
+                    return;
+                }
+                let before = json_len(node);
+                step(node);
+                size -= before - json_len(node);
+            }
+        }
+        while size > MAX_GRAPH_BYTES
+            && let Some(node) = self.nodes.pop()
+        {
+            // The summary still counts it. The comma before it may go too, which only helps.
+            size -= json_len(&node);
+            self.summary.truncated_nodes = true;
+        }
+        while size > MAX_GRAPH_BYTES
+            && let Some(line) = self.diagnostics.pop()
+        {
+            size -= json_len(&line);
+        }
     }
 
     /// Computes a minimal delta from `prev` to `self` for incremental SSE delivery.
@@ -416,6 +485,49 @@ mod tests {
         assert_eq!(head.id.len(), 16);
         assert_eq!(head.summary, graph.summary);
         assert_eq!(BuildGraph::parse(&json).unwrap(), graph);
+    }
+
+    #[test]
+    fn a_graph_that_grows_over_the_limit_loses_logs_and_not_itself() {
+        // As `playpen-nix` leaves it: just below the limit in its own JSON, which has no nulls.
+        let mut graph = BuildGraph::default();
+        for id in 0..256 {
+            let status = match id {
+                200 => BuildNodeStatus::Failed,
+                _ => BuildNodeStatus::Succeeded,
+            };
+            let mut node = node(id, status, &["x".repeat(900).as_str()]);
+            node.phases = vec![BuildPhase {
+                name: "buildPhase".into(),
+                started_ms: 0,
+                elapsed_ms: None,
+                log_lines: Vec::new(),
+                log_truncated: false,
+            }];
+            graph.nodes.push(node);
+        }
+        assert!(serde_json::to_string(&graph).unwrap().len() > MAX_GRAPH_BYTES);
+        let json = graph.to_json().unwrap();
+        assert!(json.len() <= MAX_GRAPH_BYTES);
+        assert!(BuildGraphHead::of(&json).is_some());
+        let stored = BuildGraph::parse(&json).unwrap();
+        assert_eq!(stored.nodes.len(), 256);
+        assert_eq!(stored.nodes[200], graph.nodes[200]);
+        assert_eq!(
+            stored.nodes[255], graph.nodes[255],
+            "trimmed more than needed"
+        );
+        assert!(stored.nodes[0].log_truncated && stored.nodes[0].log_lines.is_empty());
+
+        // Too large even without its logs.
+        for node in &mut graph.nodes {
+            node.label = "\u{1}".repeat(512);
+        }
+        graph.diagnostics = vec!["y".repeat(2048); 64];
+        let json = graph.to_json().unwrap();
+        assert!(json.len() <= MAX_GRAPH_BYTES);
+        let stored = BuildGraph::parse(&json).unwrap();
+        assert!(stored.summary.truncated_nodes && !stored.nodes.is_empty());
     }
 
     #[test]

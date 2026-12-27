@@ -23,7 +23,7 @@ export function CollaboratorsSection({ path, settings }: { path: string; setting
   return (
     <SettingsSection id="collaborators" title="Collaborators" description={
       <p className="text-caption text-muted-foreground">
-        Contributors can see the project when it is private. Maintainers can also change its settings. Admins can also change trunk rules, visibility, and this list.
+        Contributors can read the project while it is private, maintainers can also change its settings, and admins also trunk rules, visibility, and this list.
         {!canManage && " Only project admins can change who is here."}
       </p>
     }>
@@ -107,7 +107,7 @@ function InviteForm({ path, projectId }: { path: string; projectId: string }) {
       </div>
       <FieldIssues field={username} />
       <FormErrors form={form} />
-      <p className="text-caption text-muted-foreground">They need an account here, and accept the invite on their home page. Shelter sends no email.</p>
+      <p className="text-caption text-muted-foreground">They accept the invite on their home page. Shelter sends no email.</p>
     </form>
   );
 }
@@ -143,7 +143,7 @@ function Remove({ path, projectId, person }: { path: string; projectId: string; 
             <AlertDialogDescription>
               {pendingInvite
                 ? "They can no longer accept it. You can invite them again."
-                : "They lose their role, and can’t open the project while it is private. They are unassigned from its open issues. Their work stays, and so do clones they already have."}
+                : "They keep their clones, but lose their role, their assigned issues, and access while the project is private, and the CI runners they registered here stop."}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <FormErrors form={form} />

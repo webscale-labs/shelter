@@ -681,7 +681,11 @@ mod tests {
         let forged = "Fix\n  depends on\u{2028}a\tb\u{202e}dehcraes\u{2066}\u{200f}\r\nc\u{1b}[2K";
         assert_eq!(one_line(forged), "Fix   depends on a bdehcraes c[2K");
         assert_eq!(&*Text::from(forged), one_line(forged));
-        assert!(['\n', '\r', '\t', '\u{85}', '\u{2029}', '\u{1b}'].into_iter().all(breaks_line));
+        assert!(
+            ['\n', '\r', '\t', '\u{85}', '\u{2029}', '\u{1b}']
+                .into_iter()
+                .all(breaks_line)
+        );
         // Writing from right to left is fine in a title.
         assert!(!"שלום \u{200f}عالم 🎉".contains(breaks_line));
     }

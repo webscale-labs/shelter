@@ -539,6 +539,9 @@ pub(crate) async fn latest_passed_trunk(
     struct Built {
         commit_id: String,
     }
+    // A build that passed and runs again (`ci_automation::run_trunk_checks`) still counts.
+    const AGAIN: &str = "(j.effects_ready = 1 AND j.status IN ('queued', 'running')
+                          AND j.manifest IS NOT NULL)";
     // The last build of a commit on a system decides.
     let sql = format!(
         "SELECT j.commit_id FROM sandbox_jobs j
@@ -546,9 +549,9 @@ pub(crate) async fn latest_passed_trunk(
            AND j.id = (SELECT max(o.id) FROM sandbox_jobs o
                        WHERE o.project_id = j.project_id AND o.commit_id = j.commit_id
                          AND o.kind = 'trunk' AND o.target_system = j.target_system)
-           AND NOT (j.effects_ready = 1 AND j.status <> 'passed')
+           AND (j.status = 'passed' OR j.effects_ready = 0 OR {AGAIN})
            AND NOT {}
-         GROUP BY j.commit_id HAVING min(j.status = 'passed') = 1
+         GROUP BY j.commit_id HAVING min(j.status = 'passed' OR {AGAIN}) = 1
          ORDER BY max(j.id) DESC LIMIT 32",
         super::ci_runners::abandoned(state.ci.is_some())
     );
@@ -788,6 +791,7 @@ mod tests {
             cached_nar_size: None,
             closure_size: None,
             closure_paths: None,
+            cache_error: None,
         };
         (output, meta)
     }

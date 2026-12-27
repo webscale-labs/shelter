@@ -135,14 +135,17 @@ pub async fn cmd_collaborators(
     command: &CommandHelper,
     subcommand: CollaboratorsCommand,
 ) -> Result<(), CommandError> {
+    // A remote names the project it was set up with, not another one that took over the path.
     let resolve = async |ui: &Ui, target: Option<String>| {
-        resolve_target(ui, command, target.as_deref()).await
+        let target = resolve_target(ui, command, target.as_deref()).await?;
+        let project_id = target.recorded_id()?;
+        Ok::<_, CommandError>((target, project_id))
     };
     let failed = |target: &Target, err| change_error(err, target, None);
     match subcommand {
         CollaboratorsCommand::List { target } => {
-            let target = resolve(ui, target).await?;
-            let people = net(target.client.collaborators())
+            let (target, id) = resolve(ui, target).await?;
+            let people = net(target.client.collaborators(id.as_deref()))
                 .await
                 .map_err(|err| failed(&target, err))?;
             print_people(ui, &people)?;
@@ -152,10 +155,10 @@ pub async fn cmd_collaborators(
             target,
             role,
         } => {
-            let target = resolve(ui, target).await?;
-            let invited = net(target.client.invite_collaborator(plain(&username), role))
-                .await
-                .map_err(|err| failed(&target, err))?;
+            let (target, id) = resolve(ui, target).await?;
+            let client = &target.client;
+            let invited = client.invite_collaborator(id.as_deref(), plain(&username), role);
+            let invited = net(invited).await.map_err(|err| failed(&target, err))?;
             writeln!(
                 ui.status(),
                 "Invited @{} to {} as {}",
@@ -174,10 +177,10 @@ pub async fn cmd_collaborators(
             role,
             target,
         } => {
-            let target = resolve(ui, target).await?;
-            let person = net(target.client.change_collaborator(plain(&username), role))
-                .await
-                .map_err(|err| failed(&target, err))?;
+            let (target, id) = resolve(ui, target).await?;
+            let client = &target.client;
+            let changed = client.change_collaborator(id.as_deref(), plain(&username), role);
+            let person = net(changed).await.map_err(|err| failed(&target, err))?;
             let whose = if person.pending_invite {
                 "The invite of "
             } else {
@@ -192,10 +195,10 @@ pub async fn cmd_collaborators(
             )?;
         }
         CollaboratorsCommand::Remove { username, target } => {
-            let target = resolve(ui, target).await?;
-            let person = net(target.client.remove_collaborator(plain(&username)))
-                .await
-                .map_err(|err| failed(&target, err))?;
+            let (target, id) = resolve(ui, target).await?;
+            let client = &target.client;
+            let removed = client.remove_collaborator(id.as_deref(), plain(&username));
+            let person = net(removed).await.map_err(|err| failed(&target, err))?;
             let path = target.client.project_path();
             if person.pending_invite {
                 writeln!(
@@ -208,7 +211,7 @@ pub async fn cmd_collaborators(
             }
         }
         CollaboratorsCommand::Leave { target, yes } => {
-            let target = resolve(ui, target).await?;
+            let (target, id) = resolve(ui, target).await?;
             let path = target.client.project_path();
             if !yes {
                 if !ui.can_prompt() {
@@ -224,7 +227,7 @@ pub async fn cmd_collaborators(
                     return Err(user_error(format!("You did not leave {path}")));
                 }
             }
-            net(target.client.leave_project())
+            net(target.client.leave_project(id.as_deref()))
                 .await
                 .map_err(|err| failed(&target, err))?;
             writeln!(ui.status(), "Left {path}")?;

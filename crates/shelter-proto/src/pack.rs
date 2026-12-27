@@ -447,6 +447,12 @@ impl PackWriter {
         self.object_count
     }
 
+    /// The bytes buffered but not yet taken. Until the first [`PackWriter::take_buffered`], an
+    /// offset in them is one in the pack.
+    pub fn buffered(&self) -> &[u8] {
+        &self.buf
+    }
+
     /// Number of bytes buffered but not yet taken.
     pub fn buffered_len(&self) -> usize {
         self.buf.len()
@@ -995,6 +1001,37 @@ impl ZstdHead {
     pub fn into_bytes(mut self) -> Vec<u8> {
         self.out.truncate(self.pos);
         self.out
+    }
+}
+
+/// Decodes the payload of a `zstd` frame piece by piece, for a reader that must not hold all of a
+/// large object.
+pub struct ZstdPieces(zstd_safe::DCtx<'static>);
+
+impl ZstdPieces {
+    /// A decoder with the window limit of [`decode_payload`].
+    pub fn new() -> Result<Self, PayloadError> {
+        window_limited_dctx().map(Self)
+    }
+
+    /// Decodes on from `data`, the next bytes of the frame, until they end or `size` bytes are
+    /// decoded. Returns the decoded bytes, and how many of `data` it took. After a
+    /// piece of `size` bytes, there can be more to decode without more data.
+    pub fn decode(&mut self, data: &[u8], size: usize) -> Result<(Vec<u8>, usize), PayloadError> {
+        let mut piece = Vec::with_capacity(size);
+        let mut input = zstd_safe::InBuffer::around(data);
+        let mut output = zstd_safe::OutBuffer::around(&mut piece);
+        loop {
+            let before = (input.pos(), output.pos());
+            self.0
+                .decompress_stream(&mut output, &mut input)
+                .map_err(decompress_err)?;
+            if output.pos() >= size || (input.pos(), output.pos()) == before {
+                break;
+            }
+        }
+        let taken = input.pos();
+        Ok((piece, taken))
     }
 }
 

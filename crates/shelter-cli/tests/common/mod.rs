@@ -108,7 +108,10 @@ impl Shl {
     }
 
     pub fn run_with_stdin(&self, cwd: &Path, args: &[&str], stdin: &str) -> Output {
-        let mut child = self.command(cwd, args).spawn().expect("failed to execute shl");
+        let mut child = self
+            .command(cwd, args)
+            .spawn()
+            .expect("failed to execute shl");
         child
             .stdin
             .take()
@@ -230,9 +233,7 @@ pub struct MockServer {
 impl MockServer {
     /// Answers each request with `handler(url, request)`; `None` closes the
     /// connection without an answer.
-    pub fn start(
-        handler: impl Fn(&str, &Request) -> Option<Response> + Send + 'static,
-    ) -> Self {
+    pub fn start(handler: impl Fn(&str, &Request) -> Option<Response> + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let stop = Arc::new(AtomicBool::new(false));

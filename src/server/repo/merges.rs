@@ -51,6 +51,8 @@ use jj_lib::diff::ContentDiff;
 use jj_lib::diff::DiffHunkKind;
 use jj_lib::files;
 use jj_lib::fileset::FilesetExpression;
+use jj_lib::index::IndexError;
+use jj_lib::index::ResolvedChangeTargets;
 use jj_lib::matchers::Matcher;
 use jj_lib::matchers::Visit;
 use jj_lib::merge::Merge;
@@ -402,6 +404,37 @@ pub async fn rebase_to_dest_parent(
         ],
     )
     .await
+}
+
+/// The commit in the history of `target` that has the change of `commit` with the same content:
+/// its tree is what `commit` would give on its parents. `None` also if `commit` builds on it, and
+/// so says something else.
+///
+/// jj's `find_duplicate_divergent_commits`, by which `jj rebase` leaves out what the destination has
+/// already, for one commit.
+pub async fn landed(
+    repo: &ReadonlyRepo,
+    target: &CommitId,
+    commit: &Commit,
+) -> BackendResult<Option<Commit>> {
+    let failed = |err: IndexError| BackendError::Other(err.into());
+    let versions = repo.resolve_change_id(commit.change_id()).map_err(failed)?;
+    let versions = versions.and_then(ResolvedChangeTargets::into_visible);
+    let index = repo.index();
+    for id in versions.unwrap_or_default() {
+        job::check().map_err(|err| BackendError::Other(err.into()))?;
+        if !index.is_ancestor(&id, target).await.map_err(failed)?
+            || index.is_ancestor(&id, commit.id()).await.map_err(failed)?
+        {
+            continue;
+        }
+        let version = repo.store().get_commit_async(&id).await?;
+        let tree = rebase_to_dest_parent(repo, commit, &version).await?;
+        if tree.tree_ids() == version.tree_ids() {
+            return Ok(Some(version));
+        }
+    }
+    Ok(None)
 }
 
 /// Fails with [`TooComplex`] if merging `commits` passes a limit before any file is read.

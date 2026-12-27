@@ -112,8 +112,18 @@ pub async fn project_path<'a>(
     path: &str,
 ) -> ApiResult<ProjectPath> {
     let path = reads::project_path(path)?;
-    stored_id(state, user.into(), &path).await?;
+    check(state, user, &path).await?;
     Ok(path)
+}
+
+/// Checks that there is a stored project at `path` that `user` may read, without loading it; else
+/// `project_not_found`.
+pub async fn check<'a>(
+    state: &AppState,
+    user: impl Into<Option<&'a UserId>>,
+    path: &ProjectPath,
+) -> ApiResult<()> {
+    stored_id(state, user.into(), path).await.map(drop)
 }
 
 /// The ID of the stored project at `path`, if `user` may read it; else `project_not_found`. It

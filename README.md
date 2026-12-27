@@ -124,6 +124,7 @@ npm run check            # sync bindings and typecheck TypeScript
 npm run build            # release-profile build of shelter-server
 npm start                # run target/release/shelter-server with the local runtime
 cargo test --workspace   # run protocol, server, and CLI tests
+npm test                 # run frontend helper tests
 scripts/e2e.sh           # end-to-end test with shl, stock jj, and git
 ```
 
@@ -187,11 +188,11 @@ When prompted for credentials, use any username with a Shelter API token as the 
 
 ## Project Nix binary cache
 
-Passing trunk CI builds automatically populate a signed per-project Nix binary cache. Add a project's cache to your Nix config using the public key `shelter-server` logs on startup (stored at `nix-cache.key` inside `--data`):
+Passing trunk CI builds automatically populate a signed per-project Nix binary cache. Each project signs with its own key. Add a project's cache to your Nix config with the public key that its Flake page shows (a configuration with the former key for all projects, `shelter-cache:…`, [has to change](docs/operations.md#upgrading-from-the-key-for-all-projects)):
 
 ```nix
 nix.settings.substituters = [ "https://<host>/api/v1/projects/<owner>/<name>/nix-cache" ];
-nix.settings.trusted-public-keys = [ "shelter-cache:<public-key>" ];
+nix.settings.trusted-public-keys = [ "shelter-cache-<project>:<public-key>" ];
 ```
 
 For private caches, authenticate with a Shelter API token through Nix's `netrc-file` (`machine <host> password <token>`).

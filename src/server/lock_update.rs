@@ -18,10 +18,20 @@
 //! and the evaluation of the commit passed, the scan for vulnerabilities ran and found no new one,
 //! and the updater wrote every commit of the stack (`lock_update_commits`). A commit of anyone else
 //! would land with the rights of that maintainer.
+//!
+//! # Pins of Tack
+//!
+//! `tack update` does more for some pins than to lock the newest commit: it verifies signatures,
+//! follows tags, applies patches, and leaves frozen ones alone. [`tack::TackInput::hold`] knows them,
+//! and an update skips them and says so. The settings can change after an update was proposed, so
+//! [`merge_refusal`] looks at them again.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::io::{Cursor, Read as _};
-use std::sync::Arc;
+use std::fs::File;
+use std::io::{BufWriter, Read, Seek as _, Write as _};
+use std::os::unix::fs::FileExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail, ensure};
@@ -32,12 +42,14 @@ use chrono::DateTime;
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::RefTarget;
-use jj_lib::repo_path::RepoPathBuf;
+use jj_lib::repo_path::{RepoPath, RepoPathBuf};
+use parking_lot::Mutex;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, EntityTrait as _, FromQueryResult};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use sha2::{Digest as _, Sha256};
 use shelter_proto::ids::is_lower_hex;
 use tar::EntryType;
+use tokio::io::AsyncWriteExt as _;
 use treat::extract::Extract;
 
 use crate::AppState;
@@ -94,6 +106,19 @@ const MAX_RUN: Duration = Duration::from_secs(600);
 
 /// Most runs at once.
 static RUNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// The projects of the runs that go on or wait. One project gets one of [`RUNS`] at most.
+static RUNNING: LazyLock<Mutex<HashSet<ProjectId>>> = LazyLock::new(Mutex::default);
+
+/// Most source trees that are hashed at once. The files of each take up to [`MAX_UNCOMPRESSED_TAR`] of
+/// disk, and the names of [`MAX_NAR_ENTRIES`] of them memory.
+static HASHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// When a schedule tries again after a run that could not check every input.
+const RETRY: i64 = DAY_MS;
+
+/// The inputs that a message names.
+const MAX_NAMED: usize = 5;
 
 const DAY_MS: i64 = 86_400_000;
 const WEEK_MS: i64 = 7 * DAY_MS;
@@ -206,7 +231,10 @@ pub struct SaveLockUpdateSchedule {
 pub struct LockUpdateRunResult {
     pub lock_file: String,
     pub updated: Vec<UpdatedInputSummary>,
+    /// Inputs that stay as they are on purpose, each with the reason.
     pub skipped: Vec<String>,
+    /// Inputs whose newest commit could not be found or read, each with the reason.
+    pub failed: Vec<String>,
     pub proposal_number: Option<i32>,
     pub reused_proposal: bool,
     pub message: String,
@@ -345,7 +373,7 @@ pub fn spawn_scheduler(state: AppState) {
 
 /// Runs every enabled schedule whose `next_run_at <= now`. Returns how many projects were processed.
 pub async fn run_due_schedules(state: &AppState, now: i64) -> ApiResult<usize> {
-    let resolver = Arc::new(HttpUpstreamResolver::default_live());
+    let resolver = Arc::new(HttpUpstreamResolver::default_live(&state.data_dir));
     run_due_schedules_with(state, now, resolver).await
 }
 
@@ -456,9 +484,17 @@ async fn run_due_schedules_with(
                 tracing::info!(
                     project = %project_path,
                     updated = result.updated.len(),
+                    failed = result.failed.len(),
                     proposal = ?result.proposal_number,
                     "scheduled lockfile update finished"
                 );
+                if !result.failed.is_empty() {
+                    retry_soon(&state.db, &project_id_str, now).await;
+                }
+            }
+            // That run records how it ends.
+            Err(err) if err.code == RUNS_ALREADY => {
+                retry_soon(&state.db, &project_id_str, now).await;
             }
             Err(err) => {
                 tracing::warn!(
@@ -476,10 +512,46 @@ async fn run_due_schedules_with(
                     None,
                 )
                 .await;
+                retry_soon(&state.db, &project_id_str, now).await;
             }
         }
     }
     Ok(processed)
+}
+
+/// Brings the next run of a schedule forward after one that failed: a month is long to wait for the
+/// end of an outage.
+async fn retry_soon(db: &DatabaseConnection, project_id: &str, now: i64) {
+    let sql = "UPDATE lock_update_schedules SET next_run_at = min(next_run_at, ?)
+         WHERE project_id = ? AND enabled = 1";
+    let retry = db.execute_raw(statement(sql, [(now + RETRY).into(), project_id.into()]));
+    if let Err(err) = retry.await {
+        tracing::warn!("a lockfile update can't be tried again soon: {err}");
+    }
+}
+
+/// The error code of a run while another one of the project goes on.
+const RUNS_ALREADY: &str = "update_running";
+
+/// The place of a project in [`RUNNING`].
+struct Running(ProjectId);
+
+impl Running {
+    fn start(project: &ProjectId) -> ApiResult<Self> {
+        if !RUNNING.lock().insert(project.clone()) {
+            return Err(ApiError::conflict(
+                RUNS_ALREADY,
+                "An update of the lockfile is running already.",
+            ));
+        }
+        Ok(Self(project.clone()))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.lock().remove(&self.0);
+    }
 }
 
 async fn read_schedule(db: &DatabaseConnection, project_id: &str) -> ApiResult<ScheduleRow> {
@@ -726,7 +798,7 @@ pub async fn trigger_lock_update(
     let effective_filter = filter_inputs
         .map(|s| normalize_filter_string(&s))
         .unwrap_or(sched.filter_inputs);
-    let resolver = HttpUpstreamResolver::default_live();
+    let resolver = HttpUpstreamResolver::default_live(&state.data_dir);
     execute_lock_update(
         state,
         &viewer.user().id,
@@ -745,7 +817,7 @@ pub(crate) async fn update_now(
     actor: &UserId,
     path: &ProjectPath,
 ) -> ApiResult<LockUpdateRunResult> {
-    let resolver = HttpUpstreamResolver::default_live();
+    let resolver = HttpUpstreamResolver::default_live(&state.data_dir);
     execute_lock_update(state, actor, path, LockUpdateTarget::Flake, "", &resolver).await
 }
 
@@ -776,6 +848,7 @@ async fn execute_lock_update(
             ),
         ));
     }
+    let _running = Running::start(&project_row.id)?;
     let _permit = RUNS.acquire().await.map_err(ApiError::internal)?;
     let snapshot = state.registry.snapshot(project_path).await?;
     let trunk = snapshot.resolve("trunk()").await?;
@@ -795,7 +868,10 @@ async fn execute_lock_update(
     };
     let updated = if let Some(lock) = tack_lock {
         let toml = read(".tack/pins.toml").await?;
-        update_tack_lock(&updater, &lock, toml.as_deref(), filter_inputs, resolver).await
+        let toml = toml.ok_or_else(|| {
+            missing("This repository has no .tack/pins.toml on trunk, which says what to update.")
+        })?;
+        update_tack_lock(&updater, &lock, &toml, filter_inputs, resolver).await
     } else if target == LockUpdateTarget::Tack {
         return Err(missing(
             "This repository has no .tack/pins.lock.json on trunk.",
@@ -822,23 +898,27 @@ async fn execute_lock_update(
         text: updated_json,
         updated,
         skipped,
+        failed,
     } = updated.map_err(|e| ApiError::bad_request("lock_update_failed", format!("{e:#}")))?;
 
     let now = now_millis();
     if updated.is_empty() {
-        let msg = if skipped.is_empty() {
-            format!("All eligible inputs in {lock_file} are already up to date.")
+        let (status, msg) = if failed.is_empty() {
+            let msg = if skipped.is_empty() {
+                format!("All eligible inputs in {lock_file} are already up to date.")
+            } else {
+                format!("No updates available in {lock_file}.")
+            };
+            ("up_to_date", msg)
         } else {
-            format!(
-                "No updates available in {lock_file} ({} skipped).",
-                skipped.len()
-            )
+            ("error", format!("No input in {lock_file} was updated."))
         };
+        let msg = with_reasons(msg, &skipped, &failed);
         record_run_outcome(
             &state.db,
             project_row.id.as_str(),
             now,
-            "up_to_date",
+            status,
             &msg,
             None,
             None,
@@ -848,13 +928,19 @@ async fn execute_lock_update(
             lock_file: lock_file.to_owned(),
             updated,
             skipped,
+            failed,
             proposal_number: None,
             reused_proposal: false,
             message: msg,
         });
     }
 
-    let message = format_proposal_commit_message(lock_file, &updated, &skipped);
+    let status = if failed.is_empty() {
+        "updated"
+    } else {
+        "error"
+    };
+    let message = format_proposal_commit_message(lock_file, &updated, &skipped, &failed);
     let edit_key = format!(
         "lock-update:{lock_file}:{}:{}",
         trunk.hex(),
@@ -862,7 +948,7 @@ async fn execute_lock_update(
     );
     let file_path = RepoPathBuf::from_internal_string(lock_file)
         .map_err(|err| ApiError::internal(format!("invalid lockfile path: {err}")))?;
-    let edit = FileEdit {
+    let mut edit = FileEdit {
         file: file_path,
         base: trunk,
         contents: updated_json,
@@ -880,6 +966,34 @@ async fn execute_lock_update(
         sched.open_proposal_number,
     )
     .await;
+
+    // The open proposal that a new one takes the place of.
+    let mut replaced = None;
+    let existing = match existing {
+        // On top of the head, the update would undo what someone else did, unless they did the same.
+        Some((number, Some(head)))
+            if !matches!(
+                flake_lock::read_text(&snapshot, &head, lock_file).await,
+                Ok(Some(text)) if text == edit.contents
+            ) && edited_by_others(state, &snapshot, &project_row.id, &head, &edit.file)
+                .await? =>
+        {
+            if !older_than_records(&state.db, &project_row.id, &head.hex()).await? {
+                return Err(ApiError::conflict(
+                    "edited_by_others",
+                    format!(
+                        "Someone else changed {lock_file} in proposal #{number}, so it is not updated. \
+                         Merge or close it to get new updates."
+                    ),
+                ));
+            }
+            // Else saving would take an equal edit of the old proposal for this one.
+            edit.key.push_str(&format!(":instead-of-{number}"));
+            replaced = Some(number);
+            None
+        }
+        existing => existing,
+    };
 
     let (saved, reused) = match existing {
         Some((number, proposal_head)) => {
@@ -904,11 +1018,17 @@ async fn execute_lock_update(
                     let msg = format!(
                         "Open proposal #{number} already contains the latest {lock_file} updates."
                     );
+                    let msg = with_reasons(msg, &skipped, &failed);
+                    let status = if failed.is_empty() {
+                        "up_to_date"
+                    } else {
+                        "error"
+                    };
                     record_run_outcome(
                         &state.db,
                         project_row.id.as_str(),
                         now,
-                        "up_to_date",
+                        status,
                         &msg,
                         Some(number),
                         Some(number),
@@ -918,6 +1038,7 @@ async fn execute_lock_update(
                         lock_file: lock_file.to_owned(),
                         updated,
                         skipped,
+                        failed,
                         proposal_number: Some(number),
                         reused_proposal: true,
                         message: msg,
@@ -966,11 +1087,17 @@ async fn execute_lock_update(
         ),
         None => format!("Updated {} inputs in {lock_file}.", updated.len()),
     };
+    let mut summary_msg = with_reasons(summary_msg, &skipped, &failed);
+    if let Some(number) = replaced {
+        summary_msg.push_str(&format!(
+            " Proposal #{number} {UNRECORDED}, so it stays as it is. Close it if nobody changed it."
+        ));
+    }
     record_run_outcome(
         &state.db,
         project_row.id.as_str(),
         now,
-        "updated",
+        status,
         &summary_msg,
         proposal_number,
         proposal_number,
@@ -980,6 +1107,7 @@ async fn execute_lock_update(
         lock_file: lock_file.to_owned(),
         updated,
         skipped,
+        failed,
         proposal_number,
         reused_proposal: reused,
         message: summary_msg,
@@ -990,6 +1118,7 @@ fn format_proposal_commit_message(
     lock_file: &str,
     updated: &[UpdatedInputSummary],
     skipped: &[String],
+    failed: &[String],
 ) -> String {
     let title = if updated.len() == 1 {
         format!("chore(nix): update {} in {lock_file}", updated[0].name)
@@ -1010,19 +1139,31 @@ fn format_proposal_commit_message(
             short_rev(&item.new_rev)
         ));
     }
-    if !skipped.is_empty() {
-        body.push_str(&format!(
-            "\nSkipped {} inputs ({}).\n",
-            skipped.len(),
-            skipped
-                .iter()
-                .take(8)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+    for (what, inputs) in [("Skipped", skipped), ("Could not check", failed)] {
+        if !inputs.is_empty() {
+            body.push_str(&format!("\n{what}: {}.\n", name_some(inputs)));
+        }
     }
     body
+}
+
+/// Adds the inputs that a run left out to what it did.
+fn with_reasons(mut message: String, skipped: &[String], failed: &[String]) -> String {
+    for (what, inputs) in [("Could not check", failed), ("Skipped", skipped)] {
+        if !inputs.is_empty() {
+            message.push_str(&format!(" {what}: {}.", name_some(inputs)));
+        }
+    }
+    message
+}
+
+fn name_some(inputs: &[String]) -> String {
+    let named = inputs.iter().take(MAX_NAMED);
+    let mut named: Vec<String> = named.map(|input| truncate_msg(input, 200)).collect();
+    if inputs.len() > MAX_NAMED {
+        named.push(format!("{} more", inputs.len() - MAX_NAMED));
+    }
+    named.join(", ")
 }
 
 fn short_rev(rev: &str) -> &str {
@@ -1130,11 +1271,17 @@ struct HttpUpstreamResolver {
     client: reqwest::Client,
     api_base: String,
     codeload_base: String,
+    /// For a higher rate limit. It serves the updates of every project, so it never gets anyone a
+    /// repository that is private.
     github_token: Option<String>,
+    /// The repositories that everyone can read.
+    public: Mutex<HashSet<String>>,
+    /// Where the files of a source go while they are hashed.
+    spool: PathBuf,
 }
 
 impl HttpUpstreamResolver {
-    fn default_live() -> Self {
+    fn default_live(spool: &Path) -> Self {
         let client = reqwest::Client::builder()
             .user_agent("shelter-lock-updater/0.1")
             .timeout(Duration::from_secs(60))
@@ -1149,7 +1296,47 @@ impl HttpUpstreamResolver {
             api_base: "https://api.github.com".to_owned(),
             codeload_base: "https://codeload.github.com".to_owned(),
             github_token,
+            public: Mutex::default(),
+            spool: spool.to_owned(),
         }
+    }
+
+    async fn api(&self, path: &str, token: Option<&str>) -> anyhow::Result<reqwest::Response> {
+        let request = self.client.get(format!("{}/repos/{path}", self.api_base));
+        let mut request = request.header("Accept", "application/vnd.github+json");
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        Ok(request.send().await?)
+    }
+
+    /// The token for a repository, if there is one. A private repository is an error, the same as for
+    /// one that doesn't exist: whoever locks it must not learn that the server can read it.
+    async fn token_for(&self, owner: &str, repo: &str) -> anyhow::Result<Option<&str>> {
+        #[derive(serde::Deserialize)]
+        struct Repository {
+            private: bool,
+        }
+        let Some(token) = self.github_token.as_deref() else {
+            return Ok(None);
+        };
+        let name = format!("{owner}/{repo}").to_lowercase();
+        if self.public.lock().contains(&name) {
+            return Ok(Some(token));
+        }
+        let response = self.api(&name, Some(token)).await;
+        let response =
+            response.with_context(|| format!("GitHub API request failed for {owner}/{repo}"))?;
+        let mut status = response.status();
+        if status.is_success() {
+            let found: Repository = (response.json().await).context("invalid JSON from GitHub")?;
+            if !found.private {
+                self.public.lock().insert(name);
+                return Ok(Some(token));
+            }
+            status = reqwest::StatusCode::NOT_FOUND;
+        }
+        bail!("GitHub API returned {status} for {owner}/{repo}")
     }
 }
 
@@ -1175,26 +1362,18 @@ impl UpstreamResolver for HttpUpstreamResolver {
             valid_github_segment(owner) && valid_github_segment(repo),
             "invalid GitHub repository {owner}/{repo}"
         );
-        let url = match ref_name {
+        let commits = match ref_name {
             Some(r) if !r.trim().is_empty() => {
                 let encoded = percent_encoding::utf8_percent_encode(
                     r.trim(),
                     percent_encoding::NON_ALPHANUMERIC,
                 );
-                format!("{}/repos/{owner}/{repo}/commits/{encoded}", self.api_base)
+                format!("{owner}/{repo}/commits/{encoded}")
             }
-            _ => format!("{}/repos/{owner}/{repo}/commits?per_page=1", self.api_base),
+            _ => format!("{owner}/{repo}/commits?per_page=1"),
         };
-        let mut req = self
-            .client
-            .get(&url)
-            .header("Accept", "application/vnd.github+json");
-        if let Some(token) = &self.github_token {
-            req = req.bearer_auth(token);
-        }
-        let resp = req
-            .send()
-            .await
+        let token = self.token_for(owner, repo).await?;
+        let resp = (self.api(&commits, token).await)
             .with_context(|| format!("GitHub API request failed for {owner}/{repo}"))?;
         let status = resp.status();
         if !status.is_success() {
@@ -1247,11 +1426,8 @@ impl UpstreamResolver for HttpUpstreamResolver {
             "invalid GitHub tarball coordinates {owner}/{repo}@{rev}"
         );
         let url = format!("{}/{owner}/{repo}/tar.gz/{rev}", self.codeload_base);
-        let mut req = self.client.get(&url);
-        if let Some(token) = &self.github_token {
-            req = req.bearer_auth(token);
-        }
-        let mut resp = req
+        // Without the token, which only private repositories would need.
+        let mut resp = (self.client.get(&url))
             .send()
             .await
             .with_context(|| format!("failed downloading tarball for {owner}/{repo}@{rev}"))?;
@@ -1259,17 +1435,26 @@ impl UpstreamResolver for HttpUpstreamResolver {
         if !status.is_success() {
             bail!("codeload returned {status} for {owner}/{repo}@{rev}");
         }
-        let mut compressed = Vec::new();
+        let _permit = HASHES.acquire().await?;
+        let mut compressed = tokio::fs::File::from_std(tempfile::tempfile_in(&self.spool)?);
+        let mut size = 0;
         while let Some(chunk) = resp.chunk().await? {
+            size += chunk.len();
             ensure!(
-                compressed.len().saturating_add(chunk.len()) <= MAX_TARBALL_DOWNLOAD,
+                size <= MAX_TARBALL_DOWNLOAD,
                 "tarball for {owner}/{repo}@{rev} exceeds {MAX_TARBALL_DOWNLOAD} bytes"
             );
-            compressed.extend_from_slice(&chunk);
+            compressed.write_all(&chunk).await?;
         }
-        tokio::task::spawn_blocking(move || fetched_source(&compressed))
-            .await
-            .context("NAR hashing task failed")?
+        compressed.flush().await?;
+        let mut compressed = compressed.into_std().await;
+        let spool = tempfile::tempfile_in(&self.spool)?;
+        tokio::task::spawn_blocking(move || {
+            compressed.rewind()?;
+            Tree::from_tar_gz(compressed, spool)?.source()
+        })
+        .await
+        .context("NAR hashing task failed")?
     }
 }
 
@@ -1304,6 +1489,7 @@ struct UpdatedLock {
     text: String,
     updated: Vec<UpdatedInputSummary>,
     skipped: Vec<String>,
+    failed: Vec<String>,
 }
 
 /// The commit that the Git reference `name` of an input stands for: a tag, or a bookmark by its
@@ -1329,33 +1515,77 @@ async fn newest_commit(snapshot: &Snapshot, name: Option<&str>) -> anyhow::Resul
         .with_context(|| format!("{name:?} has a conflict"))
 }
 
+/// What `.tack/pins.toml` in `text` says about the inputs. A file that Tack would refuse is an error, as
+/// what it means for an input isn't known.
+async fn tack_config(text: &str) -> anyhow::Result<tack::TackConfig> {
+    let text = text.to_owned();
+    flake_lock::background(move || {
+        let (config, problems) = tack::parse_pins_toml(&text)
+            .map_err(|problem| anyhow::anyhow!(".tack/pins.toml {problem}"))?;
+        if let Some(problem) = problems.first() {
+            bail!(".tack/pins.toml: {problem}");
+        }
+        Ok(config)
+    })
+    .await
+}
+
+/// Why the entry `pin` of a Tack lock file, which `input` declares, stays as it is; `None` if it may
+/// move to another commit.
+fn tack_hold(input: Option<&tack::TackInput>, pin: &JsonValue) -> Option<String> {
+    let Some(input) = input else {
+        return Some("not declared in .tack/pins.toml".to_owned());
+    };
+    input
+        .hold()
+        .or_else(|| pin.as_object().and_then(unmovable).map(str::to_owned))
+}
+
+/// What the entry `pin` of a Tack lock file has that a new commit alone doesn't give.
+fn unmovable(pin: &JsonMap<String, JsonValue>) -> Option<&'static str> {
+    let set = |name: &str| pin.get(name).and_then(JsonValue::as_bool) == Some(true);
+    if pin.contains_key("patched") {
+        Some("has patches")
+    } else if set("submodules") {
+        Some("has submodules")
+    } else if set("lfs") {
+        Some("uses Git LFS")
+    } else {
+        None
+    }
+}
+
+enum TackUpdate {
+    Done {
+        /// With the new commit.
+        pin: JsonMap<String, JsonValue>,
+        new_rev: String,
+        source: String,
+    },
+    Current,
+    Skipped(String),
+}
+
 /// Updates eligible inputs in `.tack/pins.lock.json` (GitHub inputs + same-instance Shelter
-/// projects).
+/// projects). It leaves those alone for which `tack update` does more ([`tack_hold`]).
 async fn update_tack_lock(
     updater: &Updater<'_>,
     lock_text: &str,
-    pins_toml_text: Option<&str>,
+    pins_toml: &str,
     filter_raw: &str,
     resolver: &dyn UpstreamResolver,
 ) -> anyhow::Result<UpdatedLock> {
-    let state = updater.state;
     let mut root: JsonValue =
         serde_json::from_str(lock_text).context("invalid .tack/pins.lock.json")?;
     let Some(obj) = root.as_object_mut() else {
         bail!(".tack/pins.lock.json must be a JSON object");
     };
     let filter = InputFilter::parse(filter_raw);
-    let toml = pins_toml_text.map(str::to_owned);
-    let config = flake_lock::background(move || {
-        let config = toml.and_then(|text| tack::parse_pins_toml(&text).ok());
-        Ok(config.map(|(config, _)| config).unwrap_or_default())
-    });
-    let config = config.await?;
+    let config = tack_config(pins_toml).await?;
     let inputs: HashMap<&str, &tack::TackInput> = (config.inputs.iter())
         .map(|input| (input.name.as_str(), input))
         .collect();
     let omitted: HashSet<&str> = config.omit_inputs.iter().map(String::as_str).collect();
-    let declared = obj.get("$declared").cloned().unwrap_or_default();
 
     let mut keys: Vec<String> = obj
         .keys()
@@ -1371,146 +1601,40 @@ async fn update_tack_lock(
     let started = tokio::time::Instant::now();
     let mut updated = Vec::new();
     let mut skipped = Vec::new();
+    let mut failed = Vec::new();
 
     for key in keys {
         if updated.len() >= MAX_UPDATES_PER_RUN || started.elapsed() >= MAX_RUN {
             skipped.push(format!("{key} (run limit)"));
             continue;
         }
-        let Some(pin) = obj.get(&key).and_then(JsonValue::as_object) else {
-            continue;
+        let input = inputs.get(key.as_str()).copied();
+        let done = match (tack_hold(input, &obj[&key]), input, obj[&key].as_object()) {
+            (None, Some(input), Some(pin)) => {
+                update_tack_pin(updater, input, &config.shorturls, pin, resolver).await
+            }
+            (hold, ..) => Ok(TackUpdate::Skipped(
+                hold.unwrap_or_else(|| "not an entry of Tack".to_owned()),
+            )),
         };
-        if pin.get("submodules").and_then(JsonValue::as_bool) == Some(true)
-            || pin
-                .get("patches")
-                .and_then(JsonValue::as_array)
-                .is_some_and(|a| !a.is_empty())
-        {
-            skipped.push(format!("{key} (submodules/patches)"));
-            continue;
-        }
-        let kind = pin.get("type").and_then(JsonValue::as_str).unwrap_or("");
-        let current_rev = pin
-            .get("rev")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let url = inputs
-            .get(key.as_str())
-            .and_then(|input| input.url.as_deref());
-        let url = url.map(|url| {
-            tack::expand_shorturl(url, &config.shorturls).unwrap_or_else(|_| url.to_owned())
-        });
-        let declared_url =
-            (url.as_deref()).or_else(|| declared.get(&key).and_then(JsonValue::as_str));
-
-        match kind {
-            "github" => {
-                let Some(owner) = pin
-                    .get("owner")
-                    .and_then(JsonValue::as_str)
-                    .map(str::to_owned)
-                else {
-                    continue;
-                };
-                let Some(repo) = pin
-                    .get("repo")
-                    .and_then(JsonValue::as_str)
-                    .map(str::to_owned)
-                else {
-                    continue;
-                };
-                let declared_ref = declared_url.and_then(parse_github_declared_ref);
-                if matches!(declared_ref, Some(DeclaredRef::FixedSha)) {
-                    skipped.push(format!("{key} (pinned rev)"));
-                    continue;
-                }
-                let ref_name = match declared_ref {
-                    Some(DeclaredRef::Branch(b)) => Some(b),
-                    _ => pin
-                        .get("ref")
-                        .and_then(JsonValue::as_str)
-                        .map(str::to_owned),
-                };
-                let resolved = match resolver
-                    .resolve_github(&owner, &repo, ref_name.as_deref())
-                    .await
-                {
-                    Ok(r) => r,
-                    Err(err) => {
-                        skipped.push(format!("{key} ({err})"));
-                        continue;
-                    }
-                };
-                if resolved.rev == current_rev {
-                    continue;
-                }
-                let nar_hash = match resolver.fetch_github(&owner, &repo, &resolved.rev).await {
-                    Ok(source) => source.nar_hash,
-                    Err(err) => {
-                        skipped.push(format!("{key} ({err})"));
-                        continue;
-                    }
-                };
-                if let Some(pin_mut) = obj.get_mut(&key).and_then(JsonValue::as_object_mut) {
-                    pin_mut.insert("rev".into(), JsonValue::String(resolved.rev.clone()));
-                    pin_mut.insert("narHash".into(), JsonValue::String(nar_hash));
-                    pin_mut.insert(
-                        "lastModified".into(),
-                        JsonValue::Number(resolved.last_modified.into()),
-                    );
-                    pin_mut.remove("signedBy");
-                }
+        match done {
+            Ok(TackUpdate::Done {
+                pin,
+                new_rev,
+                source,
+            }) => {
+                let old_rev = obj[&key].get("rev").and_then(JsonValue::as_str);
                 updated.push(UpdatedInputSummary {
-                    name: key,
-                    old_rev: current_rev,
-                    new_rev: resolved.rev,
-                    source: format!("github:{owner}/{repo}"),
-                });
-            }
-            "git" => {
-                let url = pin.get("url").and_then(JsonValue::as_str).unwrap_or("");
-                let Some(shelter_path) =
-                    tack::shelter_project_from_url(url, &state.auth_runtime.origin)
-                else {
-                    skipped.push(format!("{key} (external git)"));
-                    continue;
-                };
-                let Some(target_path) = updater.target(&shelter_path).await? else {
-                    skipped.push(format!("{key} ({NOT_AVAILABLE})"));
-                    continue;
-                };
-                let reference = pin.get("ref").and_then(JsonValue::as_str);
-                let meta = async {
-                    let snapshot = state.registry.snapshot(&target_path).await?;
-                    let newest = newest_commit(&snapshot, reference).await?;
-                    if newest.hex() == current_rev {
-                        return Ok(None);
-                    }
-                    anyhow::Ok(Some(ShelterCommit::at(&snapshot, newest).await?.meta))
-                };
-                let meta = match meta.await {
-                    Ok(Some(meta)) => meta,
-                    Ok(None) => continue,
-                    Err(err) => {
-                        skipped.push(format!("{key} ({err:#})"));
-                        continue;
-                    }
-                };
-                let new_rev = meta.rev.clone();
-                if let Some(pin) = obj.get_mut(&key).and_then(JsonValue::as_object_mut) {
-                    set_tack_pin(pin, &meta);
-                }
-                updated.push(UpdatedInputSummary {
-                    name: key,
-                    old_rev: current_rev,
+                    old_rev: old_rev.unwrap_or_default().to_owned(),
+                    name: key.clone(),
                     new_rev,
-                    source: format!("shelter:{shelter_path}"),
+                    source,
                 });
+                obj.insert(key, pin.into());
             }
-            other => {
-                skipped.push(format!("{key} ({other})"));
-            }
+            Ok(TackUpdate::Current) => {}
+            Ok(TackUpdate::Skipped(reason)) => skipped.push(format!("{key} ({reason})")),
+            Err(err) => failed.push(format!("{key} ({err:#})")),
         }
     }
 
@@ -1526,15 +1650,124 @@ async fn update_tack_lock(
         },
         updated,
         skipped,
+        failed,
     })
 }
 
+/// Looks for the newest commit of the entry `pin`, which `input` declares and nothing holds.
+async fn update_tack_pin(
+    updater: &Updater<'_>,
+    input: &tack::TackInput,
+    shorturls: &[tack::TackKeyValue],
+    pin: &JsonMap<String, JsonValue>,
+    resolver: &dyn UpstreamResolver,
+) -> anyhow::Result<TackUpdate> {
+    let skipped = |reason: &str| Ok(TackUpdate::Skipped(reason.to_owned()));
+    let text = |name: &str| pin.get(name).and_then(JsonValue::as_str);
+    let Some(url) = input.url.as_deref() else {
+        return skipped("has no URL");
+    };
+    let url = match tack::expand_shorturl(url, shorturls) {
+        Ok(url) => url,
+        Err(problem) => return Ok(TackUpdate::Skipped(problem)),
+    };
+    let declared = DeclaredSource::parse(&url);
+    if declared.pinned {
+        return skipped("pinned rev");
+    }
+    let current = text("rev").unwrap_or_default();
+    // An entry of an older URL is Tack's to replace, with what else depends on it.
+    const MOVED: &str = "its URL changed since `tack update`";
+    match text("type").unwrap_or_default() {
+        "github" => {
+            let (Some(owner), Some(repo)) = (text("owner"), text("repo")) else {
+                return skipped("no repository");
+            };
+            if text("host").is_some_and(|host| host != "github.com") {
+                return skipped("GitHub Enterprise");
+            }
+            let same = declared.github.as_ref().is_some_and(|(of, name)| {
+                of.eq_ignore_ascii_case(owner) && name.eq_ignore_ascii_case(repo)
+            });
+            if !same {
+                return skipped(MOVED);
+            }
+            let reference = declared.reference.as_deref().or(text("ref"));
+            let newest = resolver.resolve_github(owner, repo, reference).await?;
+            if newest.rev == current {
+                return Ok(TackUpdate::Current);
+            }
+            let source = resolver.fetch_github(owner, repo, &newest.rev).await?;
+            let mut pin = pin.clone();
+            move_tack_pin(
+                &mut pin,
+                &newest.rev,
+                &source.nar_hash,
+                newest.last_modified,
+            )?;
+            Ok(TackUpdate::Done {
+                pin,
+                new_rev: newest.rev,
+                source: format!("github:{owner}/{repo}"),
+            })
+        }
+        "git" => {
+            let state = updater.state;
+            let origin = &state.auth_runtime.origin;
+            let locked = text("url").and_then(|url| tack::shelter_project_from_url(url, origin));
+            let Some(project) = locked else {
+                return skipped("external git");
+            };
+            if tack::shelter_project_from_url(&url, origin).as_ref() != Some(&project) {
+                return skipped(MOVED);
+            }
+            let Some(target) = updater.target(&project).await? else {
+                return skipped(NOT_AVAILABLE);
+            };
+            let snapshot = state.registry.snapshot(&target).await?;
+            let reference = declared.reference.as_deref().or(text("ref"));
+            let newest = newest_commit(&snapshot, reference).await?;
+            if newest.hex() == current {
+                return Ok(TackUpdate::Current);
+            }
+            let meta = ShelterCommit::at(&snapshot, newest).await?.meta;
+            let mut pin = pin.clone();
+            set_tack_pin(&mut pin, &meta)?;
+            Ok(TackUpdate::Done {
+                pin,
+                new_rev: meta.rev,
+                source: format!("shelter:{project}"),
+            })
+        }
+        other => skipped(other),
+    }
+}
+
 /// Moves an entry of a Tack lock file to another commit of the same project.
-pub(crate) fn set_tack_pin(pin: &mut JsonMap<String, JsonValue>, meta: &ShelterCommitLockMeta) {
-    pin.insert("rev".into(), meta.rev.clone().into());
-    pin.insert("narHash".into(), meta.nar_hash.clone().into());
-    pin.insert("lastModified".into(), meta.last_modified.into());
-    pin.remove("signedBy");
+pub(crate) fn set_tack_pin(
+    pin: &mut JsonMap<String, JsonValue>,
+    meta: &ShelterCommitLockMeta,
+) -> anyhow::Result<()> {
+    move_tack_pin(pin, &meta.rev, &meta.nar_hash, meta.last_modified)
+}
+
+/// Moves `pin` to the commit `rev`, without what Tack recorded about the old one.
+fn move_tack_pin(
+    pin: &mut JsonMap<String, JsonValue>,
+    rev: &str,
+    nar_hash: &str,
+    last_modified: i64,
+) -> anyhow::Result<()> {
+    if let Some(reason) = unmovable(pin) {
+        bail!("only `tack update` can move an input that {reason}");
+    }
+    pin.insert("rev".into(), rev.into());
+    pin.insert("narHash".into(), nar_hash.into());
+    pin.insert("lastModified".into(), last_modified.into());
+    for of_old in ["signedBy", "tag", "version", "archive"] {
+        pin.remove(of_old);
+    }
+    Ok(())
 }
 
 /// Maximum commit ancestors walked when computing `revCount` for Shelter `flake.lock` entries.
@@ -1552,8 +1785,8 @@ pub(crate) struct ShelterCommitLockMeta {
 }
 
 /// The `revCount` of commits, which never changes, by project and commit.
-static REV_COUNTS: std::sync::LazyLock<parking_lot::Mutex<HashMap<(ProjectId, String), u64>>> =
-    std::sync::LazyLock::new(Default::default);
+static REV_COUNTS: LazyLock<Mutex<HashMap<(ProjectId, String), u64>>> =
+    LazyLock::new(Default::default);
 
 /// The number of commits in the history of `commit`; `None` if it is over [`MAX_REV_COUNT_WALK`], or
 /// takes too long to count.
@@ -1584,9 +1817,11 @@ impl<'a> ShelterCommit<'a> {
     /// Computes what a lock file has of the commit `id`.
     pub(crate) async fn at(snapshot: &'a Snapshot, id: CommitId) -> anyhow::Result<Self> {
         let commit = snapshot.commit(&id).await?;
+        let _permit = HASHES.acquire().await?;
         let archive = snapshot.archive(&id, "src").await?;
-        let bytes = archive.bytes;
-        let nar_hash = tokio::task::spawn_blocking(move || nar_hash_from_tar_gz(&bytes))
+        let spool = tempfile::tempfile_in(snapshot.project().storage.local_dir())?;
+        let hash = move || Tree::from_tar_gz(&archive.bytes[..], spool)?.nar_hash();
+        let nar_hash = tokio::task::spawn_blocking(hash)
             .await
             .context("NAR hashing task failed")??;
         let meta = ShelterCommitLockMeta {
@@ -1687,6 +1922,7 @@ async fn update_flake_lock(
     );
     let mut updated = Vec::new();
     let mut skipped = Vec::new();
+    let mut failed = Vec::new();
     let more = paths.len().saturating_sub(MAX_CHECKED_PER_RUN);
     paths.truncate(MAX_CHECKED_PER_RUN);
     let started = tokio::time::Instant::now();
@@ -1720,7 +1956,7 @@ async fn update_flake_lock(
                 (tree, text) = (next, new);
             }
             Ok(None) => {}
-            Err(err) => skipped.push(format!("{name} ({err:#})")),
+            Err(err) => failed.push(format!("{name} ({err:#})")),
         }
     }
     if more > 0 {
@@ -1731,6 +1967,7 @@ async fn update_flake_lock(
         text,
         updated,
         skipped,
+        failed,
     })
 }
 
@@ -1832,36 +2069,41 @@ async fn update_flake_input(
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum DeclaredRef {
-    FixedSha,
-    Branch(String),
+/// What the URL of a Tack input says about its commit.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DeclaredSource {
+    /// The owner and the name of a `github:` one.
+    github: Option<(String, String)>,
+    reference: Option<String>,
+    /// The URL names the commit itself.
+    pinned: bool,
 }
 
-fn parse_github_declared_ref(url: &str) -> Option<DeclaredRef> {
-    let rest = url.strip_prefix("github:")?;
-    let (path_part, query) = rest.split_once('?').unwrap_or((rest, ""));
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == "rev" && !v.is_empty() {
-                return Some(DeclaredRef::FixedSha);
+impl DeclaredSource {
+    fn parse(url: &str) -> Self {
+        let mut declared = Self::default();
+        let url = url.split('#').next().unwrap_or(url);
+        let (path, query) = url.split_once('?').unwrap_or((url, ""));
+        if let Some(path) = path.strip_prefix("github:") {
+            let mut parts = path.splitn(3, '/');
+            if let (Some(owner), Some(repo)) = (parts.next(), parts.next()) {
+                declared.github = Some((owner.to_owned(), repo.to_owned()));
             }
-            if k == "ref" && !v.is_empty() {
-                return Some(DeclaredRef::Branch(v.to_owned()));
+            let reference = parts.next().map(str::trim);
+            declared.reference = reference
+                .filter(|reference| !reference.is_empty())
+                .map(str::to_owned);
+        }
+        for (key, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+            match key {
+                "rev" if !value.is_empty() => declared.pinned = true,
+                "ref" if !value.is_empty() => declared.reference = Some(value.to_owned()),
+                _ => {}
             }
         }
-    }
-    let mut parts = path_part.splitn(3, '/');
-    let _owner = parts.next()?;
-    let _repo = parts.next()?;
-    let third = parts.next()?.trim();
-    if third.is_empty() {
-        return None;
-    }
-    if third.len() == 40 && is_lower_hex(third) {
-        Some(DeclaredRef::FixedSha)
-    } else {
-        Some(DeclaredRef::Branch(third.to_owned()))
+        declared.pinned |= (declared.reference.as_ref())
+            .is_some_and(|reference| reference.len() == 40 && is_lower_hex(reference));
+        declared
     }
 }
 
@@ -1870,7 +2112,12 @@ fn parse_github_declared_ref(url: &str) -> Option<DeclaredRef> {
 // ---------------------------------------------------------------------------
 
 enum NarNode {
-    File { executable: bool, bytes: Vec<u8> },
+    /// Its contents are in the spool of the [`Tree`].
+    File {
+        executable: bool,
+        offset: u64,
+        len: u64,
+    },
     Symlink(Vec<u8>),
     Directory(BTreeMap<Vec<u8>, NarNode>),
 }
@@ -1899,151 +2146,234 @@ impl NarNode {
     }
 }
 
-/// Decompresses a `.tar.gz` archive (stripping its single top-level directory prefix, matching
-/// Nix's `fetchTree` tarball unpacking) and returns its canonical SRI NAR hash (`sha256-...`).
-pub fn nar_hash_from_tar_gz(compressed: &[u8]) -> anyhow::Result<String> {
-    let tar_bytes = gunzip_bounded(compressed, MAX_UNCOMPRESSED_TAR)?;
-    nar_hash_from_tar(&tar_bytes)
+/// The files of a tarball without its single top-level directory, as Nix's `fetchTree` unpacks it.
+/// A NAR has them in another order, so their contents wait in a file: a source tree can take more
+/// memory than there is for it.
+struct Tree {
+    root: NarNode,
+    spool: File,
 }
 
-/// The hash of a `.tar.gz` archive ([`nar_hash_from_tar_gz`]) with the flakes in it.
-fn fetched_source(compressed: &[u8]) -> anyhow::Result<FetchedSource> {
-    let root = nar_from_tar(&gunzip_bounded(compressed, MAX_UNCOMPRESSED_TAR)?)?;
-    Ok(FetchedSource {
-        nar_hash: nar_hash(&root),
-        flakes: flakes_of(&root),
-    })
-}
+impl Tree {
+    /// Reads a `.tar.gz` archive. `spool` is an empty file. Blocks.
+    fn from_tar_gz(compressed: impl Read, spool: File) -> anyhow::Result<Self> {
+        Self::from_tar(Gunzip::new(compressed, MAX_UNCOMPRESSED_TAR), spool)
+    }
 
-/// The `flake.nix` and `flake.lock` files in `root`, by their paths.
-fn flakes_of(root: &NarNode) -> BTreeMap<String, String> {
-    let mut flakes = BTreeMap::new();
-    // The ones closest to the root count, so breadth first.
-    let mut left = VecDeque::from([(String::new(), root)]);
-    while let Some((path, node)) = left.pop_front() {
-        match node {
-            NarNode::Directory(entries) => {
-                for (name, child) in entries {
-                    let Ok(name) = std::str::from_utf8(name) else {
-                        continue;
+    fn from_tar(tar: impl Read, spool: File) -> anyhow::Result<Self> {
+        let mut archive = tar::Archive::new(tar);
+        let mut root = NarNode::Directory(BTreeMap::new());
+        let mut contents = BufWriter::new(&spool);
+        let mut offset = 0;
+        let mut count = 0usize;
+
+        for entry in archive.entries().context("invalid tar stream")? {
+            let mut entry = entry.context("corrupt tar entry")?;
+            let kind = entry.header().entry_type();
+            if matches!(
+                kind,
+                EntryType::XGlobalHeader
+                    | EntryType::XHeader
+                    | EntryType::GNULongName
+                    | EntryType::GNULongLink
+            ) {
+                continue;
+            }
+            count += 1;
+            ensure!(
+                count <= MAX_NAR_ENTRIES,
+                "tarball has more than {MAX_NAR_ENTRIES} entries"
+            );
+            let raw_path = entry.path_bytes().into_owned();
+            let parts = strip_top_level_components(&raw_path);
+            if parts.is_empty() {
+                continue;
+            }
+            ensure!(
+                parts.len() <= MAX_NAR_DEPTH,
+                "tarball has folders more than {MAX_NAR_DEPTH} deep"
+            );
+            match kind {
+                EntryType::Directory => {
+                    root.insert(&parts, NarNode::Directory(BTreeMap::new()))?;
+                }
+                EntryType::Regular | EntryType::Continuous => {
+                    let executable = entry.header().mode().unwrap_or(0) & 0o111 != 0;
+                    let len = std::io::copy(&mut entry, &mut contents)
+                        .context("failed reading tar entry")?;
+                    let file = NarNode::File {
+                        executable,
+                        offset,
+                        len,
                     };
-                    let flake = matches!(name, "flake.nix" | "flake.lock");
-                    if flake || matches!(child, NarNode::Directory(_)) {
-                        let separator = if path.is_empty() { "" } else { "/" };
-                        left.push_back((format!("{path}{separator}{name}"), child));
+                    offset += len;
+                    root.insert(&parts, file)?;
+                }
+                EntryType::Symlink => {
+                    let target = entry
+                        .link_name_bytes()
+                        .context("symlink tar entry missing target")?;
+                    root.insert(&parts, NarNode::Symlink(target.into_owned()))?;
+                }
+                _ => {}
+            }
+        }
+        contents.flush()?;
+        drop(contents);
+        Ok(Self { root, spool })
+    }
+
+    /// The hash of the tree with the flakes in it.
+    fn source(&self) -> anyhow::Result<FetchedSource> {
+        Ok(FetchedSource {
+            nar_hash: self.nar_hash()?,
+            flakes: self.flakes()?,
+        })
+    }
+
+    /// The canonical SRI hash of the tree's NAR (`sha256-...`).
+    fn nar_hash(&self) -> anyhow::Result<String> {
+        let mut hasher = Sha256::new();
+        nar_str(&mut hasher, b"nix-archive-1");
+        self.hash(&mut hasher, &self.root)?;
+        Ok(format!("sha256-{}", BASE64.encode(hasher.finalize())))
+    }
+
+    fn hash(&self, hasher: &mut Sha256, node: &NarNode) -> anyhow::Result<()> {
+        nar_str(hasher, b"(");
+        nar_str(hasher, b"type");
+        match node {
+            &NarNode::File {
+                executable,
+                mut offset,
+                len,
+            } => {
+                nar_str(hasher, b"regular");
+                if executable {
+                    nar_str(hasher, b"executable");
+                    nar_str(hasher, b"");
+                }
+                nar_str(hasher, b"contents");
+                hasher.update(len.to_le_bytes());
+                let mut chunk = [0; 16 << 10];
+                let end = offset + len;
+                while offset < end {
+                    let size = chunk.len().min(usize::try_from(end - offset)?);
+                    self.spool.read_exact_at(&mut chunk[..size], offset)?;
+                    hasher.update(&chunk[..size]);
+                    offset += size as u64;
+                }
+                nar_pad(hasher, len);
+            }
+            NarNode::Symlink(target) => {
+                nar_str(hasher, b"symlink");
+                nar_str(hasher, b"target");
+                nar_str(hasher, target);
+            }
+            NarNode::Directory(entries) => {
+                nar_str(hasher, b"directory");
+                for (name, child) in entries {
+                    nar_str(hasher, b"entry");
+                    nar_str(hasher, b"(");
+                    nar_str(hasher, b"name");
+                    nar_str(hasher, name);
+                    nar_str(hasher, b"node");
+                    self.hash(hasher, child)?;
+                    nar_str(hasher, b")");
+                }
+            }
+        }
+        nar_str(hasher, b")");
+        Ok(())
+    }
+
+    /// The `flake.nix` and `flake.lock` files, by their paths.
+    fn flakes(&self) -> anyhow::Result<BTreeMap<String, String>> {
+        let mut flakes = BTreeMap::new();
+        // The ones closest to the root count, so breadth first.
+        let mut left = VecDeque::from([(String::new(), &self.root)]);
+        while let Some((path, node)) = left.pop_front() {
+            match *node {
+                NarNode::Directory(ref entries) => {
+                    for (name, child) in entries {
+                        let Ok(name) = std::str::from_utf8(name) else {
+                            continue;
+                        };
+                        let flake = matches!(name, "flake.nix" | "flake.lock");
+                        if flake || matches!(child, NarNode::Directory(_)) {
+                            let separator = if path.is_empty() { "" } else { "/" };
+                            left.push_back((format!("{path}{separator}{name}"), child));
+                        }
                     }
                 }
-            }
-            NarNode::File { bytes, .. } if bytes.len() <= flake_lock::MAX_FILE => {
-                if let Ok(text) = std::str::from_utf8(bytes)
-                    && flakes.len() < MAX_FLAKE_FILES
+                NarNode::File { offset, len, .. }
+                    if len <= flake_lock::MAX_FILE as u64 && flakes.len() < MAX_FLAKE_FILES =>
                 {
-                    flakes.insert(path, text.to_owned());
+                    let mut bytes = vec![0; usize::try_from(len)?];
+                    self.spool.read_exact_at(&mut bytes, offset)?;
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        flakes.insert(path, text);
+                    }
                 }
+                NarNode::File { .. } | NarNode::Symlink(_) => {}
             }
-            NarNode::File { .. } | NarNode::Symlink(_) => {}
         }
+        Ok(flakes)
     }
-    flakes
 }
 
-fn gunzip_bounded(input: &[u8], limit: usize) -> anyhow::Result<Vec<u8>> {
-    let mut inflate = zlib_rs::Inflate::new(true, 16 + 15);
-    let mut out = Vec::new();
-    let mut in_pos = 0usize;
-    let mut chunk = vec![0u8; 64 << 10];
-    loop {
-        let before_in = inflate.total_in();
-        let before_out = inflate.total_out();
-        let status = inflate
-            .decompress(&input[in_pos..], &mut chunk, zlib_rs::InflateFlush::NoFlush)
-            .map_err(|err| anyhow::anyhow!("gzip decompression failed: {err:?}"))?;
-        let consumed = (inflate.total_in() - before_in) as usize;
-        let produced = (inflate.total_out() - before_out) as usize;
-        in_pos += consumed;
-        ensure!(
-            out.len().saturating_add(produced) <= limit,
-            "decompressed tarball exceeds {limit} bytes"
-        );
-        out.extend_from_slice(&chunk[..produced]);
-        match status {
-            zlib_rs::Status::StreamEnd => return Ok(out),
-            zlib_rs::Status::Ok | zlib_rs::Status::BufError => {
-                if consumed == 0 && produced == 0 {
-                    bail!("truncated gzip stream");
-                }
-            }
+/// Decompresses a gzip stream of at most `left` bytes.
+struct Gunzip<R> {
+    input: R,
+    inflate: zlib_rs::Inflate,
+    buffer: Vec<u8>,
+    /// What is left to decompress of `buffer`.
+    unread: std::ops::Range<usize>,
+    left: usize,
+    ended: bool,
+}
+
+impl<R: Read> Gunzip<R> {
+    fn new(input: R, limit: usize) -> Self {
+        Self {
+            input,
+            inflate: zlib_rs::Inflate::new(true, 16 + 15),
+            buffer: vec![0; 64 << 10],
+            unread: 0..0,
+            left: limit,
+            ended: false,
         }
     }
 }
 
-/// Computes the canonical Nix NAR SHA-256 SRI hash of a tar archive after stripping its single
-/// common top-level directory prefix.
-pub fn nar_hash_from_tar(tar_bytes: &[u8]) -> anyhow::Result<String> {
-    Ok(nar_hash(&nar_from_tar(tar_bytes)?))
-}
-
-fn nar_hash(root: &NarNode) -> String {
-    let mut hasher = Sha256::new();
-    nar_str(&mut hasher, b"nix-archive-1");
-    hash_nar_node(&mut hasher, root);
-    format!("sha256-{}", BASE64.encode(hasher.finalize()))
-}
-
-fn nar_from_tar(tar_bytes: &[u8]) -> anyhow::Result<NarNode> {
-    let mut archive = tar::Archive::new(Cursor::new(tar_bytes));
-    let mut root = NarNode::Directory(BTreeMap::new());
-    let mut count = 0usize;
-
-    for entry in archive.entries().context("invalid tar stream")? {
-        let mut entry = entry.context("corrupt tar entry")?;
-        let kind = entry.header().entry_type();
-        if matches!(
-            kind,
-            EntryType::XGlobalHeader
-                | EntryType::XHeader
-                | EntryType::GNULongName
-                | EntryType::GNULongLink
-        ) {
-            continue;
-        }
-        count += 1;
-        ensure!(
-            count <= MAX_NAR_ENTRIES,
-            "tarball has more than {MAX_NAR_ENTRIES} entries"
-        );
-        let raw_path = entry.path_bytes().into_owned();
-        let parts = strip_top_level_components(&raw_path);
-        if parts.is_empty() {
-            continue;
-        }
-        ensure!(
-            parts.len() <= MAX_NAR_DEPTH,
-            "tarball has folders more than {MAX_NAR_DEPTH} deep"
-        );
-        match kind {
-            EntryType::Directory => {
-                root.insert(&parts, NarNode::Directory(BTreeMap::new()))?;
+impl<R: Read> Read for Gunzip<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::Error;
+        while !self.ended && !out.is_empty() {
+            let mut at_end = false;
+            if self.unread.is_empty() {
+                self.unread = 0..self.input.read(&mut self.buffer)?;
+                at_end = self.unread.is_empty();
             }
-            EntryType::Regular | EntryType::Continuous => {
-                let executable = entry.header().mode().unwrap_or(0) & 0o111 != 0;
-                let mut bytes = Vec::with_capacity(entry.size().min(16 << 20) as usize);
-                entry
-                    .read_to_end(&mut bytes)
-                    .context("failed reading tar entry")?;
-                root.insert(&parts, NarNode::File { executable, bytes })?;
+            let before = (self.inflate.total_in(), self.inflate.total_out());
+            let input = &self.buffer[self.unread.clone()];
+            let status = (self.inflate)
+                .decompress(input, out, zlib_rs::InflateFlush::NoFlush)
+                .map_err(|err| Error::other(format!("gzip decompression failed: {err:?}")))?;
+            self.unread.start += (self.inflate.total_in() - before.0) as usize;
+            let produced = (self.inflate.total_out() - before.1) as usize;
+            self.ended = status == zlib_rs::Status::StreamEnd;
+            self.left = (self.left.checked_sub(produced))
+                .ok_or_else(|| Error::other("the decompressed tarball is too large"))?;
+            if produced > 0 {
+                return Ok(produced);
             }
-            EntryType::Symlink => {
-                let target = entry
-                    .link_name_bytes()
-                    .context("symlink tar entry missing target")?;
-                root.insert(&parts, NarNode::Symlink(target.into_owned()))?;
+            if at_end && !self.ended {
+                return Err(Error::other("truncated gzip stream"));
             }
-            _ => {}
         }
+        Ok(0)
     }
-
-    Ok(root)
 }
 
 fn strip_top_level_components(raw_path: &[u8]) -> Vec<&[u8]> {
@@ -2064,44 +2394,11 @@ fn strip_top_level_components(raw_path: &[u8]) -> Vec<&[u8]> {
 fn nar_str(hasher: &mut Sha256, data: &[u8]) {
     hasher.update((data.len() as u64).to_le_bytes());
     hasher.update(data);
-    let rem = data.len() % 8;
-    if rem != 0 {
-        hasher.update(&[0u8; 8][..8 - rem]);
-    }
+    nar_pad(hasher, data.len() as u64);
 }
 
-fn hash_nar_node(hasher: &mut Sha256, node: &NarNode) {
-    nar_str(hasher, b"(");
-    nar_str(hasher, b"type");
-    match node {
-        NarNode::File { executable, bytes } => {
-            nar_str(hasher, b"regular");
-            if *executable {
-                nar_str(hasher, b"executable");
-                nar_str(hasher, b"");
-            }
-            nar_str(hasher, b"contents");
-            nar_str(hasher, bytes);
-        }
-        NarNode::Symlink(target) => {
-            nar_str(hasher, b"symlink");
-            nar_str(hasher, b"target");
-            nar_str(hasher, target);
-        }
-        NarNode::Directory(entries) => {
-            nar_str(hasher, b"directory");
-            for (name, child) in entries {
-                nar_str(hasher, b"entry");
-                nar_str(hasher, b"(");
-                nar_str(hasher, b"name");
-                nar_str(hasher, name);
-                nar_str(hasher, b"node");
-                hash_nar_node(hasher, child);
-                nar_str(hasher, b")");
-            }
-        }
-    }
-    nar_str(hasher, b")");
+fn nar_pad(hasher: &mut Sha256, len: u64) {
+    hasher.update(&[0u8; 8][..(len.wrapping_neg() % 8) as usize]);
 }
 
 const IMPACT_START_MARKER: &str = "<!-- shelter-lock-impact:start -->";
@@ -2509,9 +2806,143 @@ async fn merge_refusal(
     }
     let snapshot = state.registry.snapshot(path).await?;
     if !only_updates(state, &snapshot, project_id, &impact.head_commit).await? {
+        if older_than_records(&state.db, project_id, &impact.head_commit).await? {
+            return Ok(Some(format!("it {UNRECORDED}")));
+        }
         return refusal("someone else added a commit to it");
     }
+    Ok(moves_held_pin(&snapshot, impact).await?)
+}
+
+/// Why the changes of the Tack lock file in `impact` need `tack update`, by the settings of the
+/// proposal and by those that trunk has now ([`tack_hold`]).
+async fn moves_held_pin(
+    snapshot: &Snapshot,
+    impact: &ProposalNixImpact,
+) -> ApiResult<Option<String>> {
+    let unreadable =
+        |err: anyhow::Error| ApiError::bad_request("unreadable_file", format!("{err:#}"));
+    let head = snapshot.resolve(&impact.head_commit).await?;
+    let trunk = snapshot.resolve("trunk()").await?;
+    let base = match &impact.base_commit {
+        Some(base) => snapshot.resolve(base).await?,
+        None => trunk.clone(),
+    };
+    let read = async |commit: &CommitId, name: &str| {
+        let text = flake_lock::read_text(snapshot, commit, name).await;
+        text.map_err(unreadable)
+    };
+    let entries = async |commit: &CommitId| -> ApiResult<JsonMap<String, JsonValue>> {
+        let text = read(commit, ".tack/pins.lock.json").await?;
+        let Some(text) = text else {
+            return Ok(JsonMap::new());
+        };
+        serde_json::from_str(&text).map_err(|err| unreadable(err.into()))
+    };
+    let (before, after) = (entries(&base).await?, entries(&head).await?);
+    let moved: Vec<&String> = (before.keys().chain(after.keys()))
+        .filter(|name| before.get(*name) != after.get(*name))
+        .collect();
+    if moved.is_empty() {
+        return Ok(None);
+    }
+    for commit in [&trunk, &head] {
+        let toml = read(commit, ".tack/pins.toml").await?.unwrap_or_default();
+        let config = match tack_config(&toml).await {
+            Ok(config) => config,
+            Err(err) => return Ok(Some(format!("{err:#}"))),
+        };
+        for name in &moved {
+            let input = config.inputs.iter().find(|input| input.name == **name);
+            for pin in [&before, &after]
+                .into_iter()
+                .filter_map(|all| all.get(*name))
+            {
+                if let Some(reason) = tack_hold(input, pin) {
+                    return Ok(Some(format!("it moves the input {name}: {reason}")));
+                }
+            }
+        }
+    }
     Ok(None)
+}
+
+/// The commits that a merge of `head` would land, each with whether someone else than the updater
+/// wrote it; `None` if they are more than [`MAX_AUTO_MERGE_COMMITS`].
+async fn landing(
+    state: &AppState,
+    snapshot: &Snapshot,
+    project_id: &ProjectId,
+    head: &str,
+) -> ApiResult<Option<Vec<(CommitId, bool)>>> {
+    let landing = format!("trunk()..commit_id({head})");
+    let landing = snapshot
+        .evaluate(&landing, 0, MAX_AUTO_MERGE_COMMITS + 1)
+        .await?;
+    if landing.items.len() > MAX_AUTO_MERGE_COMMITS {
+        return Ok(None);
+    }
+    let ids: Vec<String> = landing.items.iter().map(|commit| commit.id.hex()).collect();
+    let foreign = state
+        .db
+        .query_all_raw(statement(
+            "SELECT landing.value FROM json_each(?2) landing WHERE landing.value NOT IN
+                 (SELECT commit_id FROM lock_update_commits WHERE project_id = ?1)",
+            [
+                project_id.as_str().into(),
+                serde_json::json!(ids).to_string().into(),
+            ],
+        ))
+        .await?;
+    let foreign: HashSet<String> = foreign
+        .iter()
+        .map(|row| row.try_get_by_index(0))
+        .collect::<Result<_, DbErr>>()?;
+    let commits = landing.items.into_iter().map(|commit| {
+        let foreign = foreign.contains(&commit.id.hex());
+        (commit.id, foreign)
+    });
+    Ok(Some(commits.collect()))
+}
+
+/// Whether someone else than the updater changed `file` in the proposal with this `head`, or may have.
+async fn edited_by_others(
+    state: &AppState,
+    snapshot: &Snapshot,
+    project_id: &ProjectId,
+    head: &CommitId,
+    file: &RepoPath,
+) -> ApiResult<bool> {
+    let Some(commits) = landing(state, snapshot, project_id, &head.hex()).await? else {
+        return Ok(true);
+    };
+    for (commit, _) in commits.iter().filter(|(_, foreign)| *foreign) {
+        let before = snapshot.read_parents_path(commit, file, None).await?;
+        if snapshot.read_path(commit, file, None).await? != before {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What is true of a proposal that is [`older_than_records`].
+const UNRECORDED: &str = "is from before Shelter recorded which commits its updater wrote";
+
+/// Whether the proposal with this `head` is from before there was `lock_update_commits`: none of its
+/// revisions is in there, though the updater opened it. So nobody knows who wrote its commits.
+async fn older_than_records(
+    db: &DatabaseConnection,
+    project_id: &ProjectId,
+    head: &str,
+) -> Result<bool, DbErr> {
+    let recorded = db.query_one_raw(statement(
+        "SELECT 1 FROM proposal_revisions h
+         JOIN proposal_revisions r ON r.proposal_id = h.proposal_id
+         JOIN lock_update_commits c ON c.commit_id = r.head_commit_id AND c.project_id = ?1
+         WHERE h.head_commit_id = ?2 LIMIT 1",
+        [project_id.as_str().into(), head.into()],
+    ));
+    Ok(recorded.await?.is_none())
 }
 
 /// Whether the updater wrote every commit that a merge of `head` would land.
@@ -2521,26 +2952,8 @@ pub(crate) async fn only_updates(
     project_id: &ProjectId,
     head: &str,
 ) -> ApiResult<bool> {
-    let landing = format!("trunk()..commit_id({head})");
-    let landing = snapshot
-        .evaluate(&landing, 0, MAX_AUTO_MERGE_COMMITS + 1)
-        .await?;
-    if landing.items.is_empty() || landing.items.len() > MAX_AUTO_MERGE_COMMITS {
-        return Ok(false);
-    }
-    let ids: Vec<String> = landing.items.iter().map(|commit| commit.id.hex()).collect();
-    let foreign = state
-        .db
-        .query_one_raw(statement(
-            "SELECT 1 FROM json_each(?2) landing WHERE landing.value NOT IN
-                 (SELECT commit_id FROM lock_update_commits WHERE project_id = ?1) LIMIT 1",
-            [
-                project_id.as_str().into(),
-                serde_json::json!(ids).to_string().into(),
-            ],
-        ))
-        .await?;
-    Ok(foreign.is_none())
+    let landing = landing(state, snapshot, project_id, head).await?;
+    Ok(landing.is_some_and(|all| !all.is_empty() && all.iter().all(|(_, foreign)| !foreign)))
 }
 
 /// Merges proposal `#number` at `head` as the maintainer who saved the schedule.
@@ -2615,6 +3028,10 @@ mod tests {
         }
     }
 
+    fn tree(tar: &[u8]) -> anyhow::Result<Tree> {
+        Tree::from_tar(tar, tempfile::tempfile().unwrap())
+    }
+
     #[test]
     fn nar_hash_matches_canonical_nix_nar_encoding() {
         let mut tar = tar::Builder::new(Vec::new());
@@ -2635,7 +3052,7 @@ mod tests {
             .unwrap();
         let tar_bytes = tar.into_inner().unwrap();
 
-        let hash = nar_hash_from_tar(&tar_bytes).unwrap();
+        let hash = tree(&tar_bytes).unwrap().nar_hash().unwrap();
         // Exact SRI hash verified with `nix hash path --sri` on the same directory tree.
         assert_eq!(hash, "sha256-39TOmR6tz2lwYeOYF0CMlhcxq/Mh1n88WOhp451g0iA=");
         // Reordering entries in the tar produces the exact same canonical NAR hash.
@@ -2658,7 +3075,8 @@ mod tests {
         h2.set_cksum();
         tar2.append_data(&mut h2, "different-prefix/b.txt", &b"hello\n"[..])
             .unwrap();
-        let hash2 = nar_hash_from_tar(&tar2.into_inner().unwrap()).unwrap();
+        let hash2 = tree(&tar2.into_inner().unwrap()).unwrap();
+        let hash2 = hash2.nar_hash().unwrap();
         assert_eq!(hash, hash2);
     }
 
@@ -3181,12 +3599,12 @@ mod tests {
             .map(|at| format!("[inputs.a{at}]\nurl = \"s:o\"\n"))
             .collect();
         let toml = format!(
-            "[shorturls]\ns = \"github:o/{}{{path}}\"\n{inputs}",
+            "[shorturls]\ns = \"github:o/r/{}{{path}}\"\n{inputs}",
             "x".repeat(8_000)
         );
         let resolver = CountingResolver::default();
         let started = std::time::Instant::now();
-        let done = update_tack_lock(&updater, &lock, Some(&toml), "", &resolver)
+        let done = update_tack_lock(&updater, &lock, &toml, "", &resolver)
             .await
             .unwrap();
         assert!(
@@ -3198,6 +3616,409 @@ mod tests {
         let more = count - MAX_CHECKED_PER_RUN;
         assert_eq!(done.skipped, [format!("{more} more (run limit)")]);
         assert_eq!(done.updated, []);
+    }
+
+    /// Knows a new commit of every repository but `o/gone`.
+    struct NewCommits;
+
+    #[async_trait]
+    impl UpstreamResolver for NewCommits {
+        async fn resolve_github(
+            &self,
+            _: &str,
+            repo: &str,
+            _: Option<&str>,
+        ) -> anyhow::Result<ResolvedCommit> {
+            ensure!(repo != "gone", "GitHub API returned 502 Bad Gateway");
+            Ok(ResolvedCommit {
+                rev: "2".repeat(40),
+                last_modified: 2,
+            })
+        }
+
+        async fn fetch_github(&self, _: &str, _: &str, _: &str) -> anyhow::Result<FetchedSource> {
+            Ok(FetchedSource {
+                nar_hash: "sha256-new".into(),
+                flakes: BTreeMap::new(),
+            })
+        }
+    }
+
+    /// A Tack lock file with a GitHub input `o/<name>` for each of `pins`, with these fields too.
+    fn tack_lock(pins: &[(&str, JsonValue)]) -> String {
+        let mut lock = JsonMap::new();
+        for (name, more) in pins {
+            let mut pin = serde_json::json!({
+                "type": "github", "owner": "o", "repo": name, "rev": "1".repeat(40),
+                "narHash": "sha256-old", "lastModified": 1,
+            });
+            let fields = more.as_object().unwrap().clone();
+            pin.as_object_mut().unwrap().extend(fields);
+            lock.insert((*name).to_owned(), pin);
+        }
+        JsonValue::Object(lock).to_string()
+    }
+
+    /// Pushes a commit with `.tack` on `parent` to the trunk of `f`.
+    async fn push_tack(
+        f: &ProjectFixture,
+        (seed, parent): (u8, Option<&bytes::Bytes>),
+        toml: &str,
+        lock: &str,
+    ) -> bytes::Bytes {
+        let mut objects = Objects::new();
+        let files = [
+            ("pins.lock.json", lock.as_bytes()),
+            ("pins.toml", toml.as_bytes()),
+        ];
+        let dir = objects.tree(&files);
+        let root = objects.tree_entries(&[("40000", ".tack", &dir)]);
+        let parents: Vec<&bytes::Bytes> = parent.into_iter().collect();
+        let commit = objects.commit(seed, &parents, &root, "tack");
+        f.push(objects, vec![update("main", parent, Some(&commit))])
+            .await;
+        commit
+    }
+
+    #[tokio::test]
+    async fn pins_that_only_tack_moves_stay_and_are_named() {
+        let f = ProjectFixture::new("alice/tack-held").await;
+        let id = rows_id(&f).await;
+        let updater = Updater {
+            state: &f.state,
+            actor: &f.alice.user.id,
+            consumer: &id,
+        };
+        let toml = r#"
+[signers]
+alice = "ssh-ed25519 AAAA"
+[groups.trusted]
+signers = ["alice"]
+[inputs.free]
+url = "github:o/free"
+[inputs.signed]
+url = "github:o/signed"
+signers = ["alice"]
+[inputs.trusted.grouped]
+url = "github:o/grouped"
+[inputs.frozen]
+url = "github:o/frozen"
+frozen = true
+[inputs.tagged]
+url = "github:o/tagged"
+tag = "v{version}"
+[inputs.patched]
+url = "github:o/patched"
+patches = ["fix.patch"]
+[inputs.once-patched]
+url = "github:o/once-patched"
+[inputs.moved]
+url = "github:other/moved"
+[inputs.exact]
+url = "github:o/exact?rev=1111111111111111111111111111111111111111"
+"#;
+        let none = || serde_json::json!({});
+        let lock = tack_lock(&[
+            (
+                "free",
+                serde_json::json!({ "signedBy": { "signer": "bob" }, "archive": { "hash": "x" } }),
+            ),
+            ("signed", none()),
+            ("grouped", none()),
+            ("frozen", none()),
+            ("tagged", serde_json::json!({ "tag": "v1", "version": "1" })),
+            ("patched", none()),
+            ("once-patched", serde_json::json!({ "patched": {} })),
+            ("moved", none()),
+            ("exact", none()),
+            ("stale", none()),
+        ]);
+        let run = async |toml: &str| update_tack_lock(&updater, &lock, toml, "", &NewCommits).await;
+        let done = run(toml).await.unwrap();
+        let names: Vec<_> = done.updated.iter().map(|input| &*input.name).collect();
+        assert_eq!(names, ["free"]);
+        assert_eq!(done.failed, [String::new(); 0]);
+        for held in [
+            "signed (needs a signature of alice",
+            "grouped (needs a signature of alice",
+            "frozen (frozen)",
+            "tagged (follows the tags",
+            "patched (has patches)",
+            "once-patched (has patches)",
+            "moved (its URL changed",
+            "exact (pinned rev)",
+            "stale (not declared",
+        ] {
+            let named = done.skipped.iter().any(|skipped| skipped.starts_with(held));
+            assert!(named, "{held}: {:?}", done.skipped);
+        }
+        let (old, new): (JsonValue, JsonValue) = (
+            serde_json::from_str(&lock).unwrap(),
+            serde_json::from_str(&done.text).unwrap(),
+        );
+        for (name, pin) in old.as_object().unwrap() {
+            assert_eq!(*pin == new[name], name != "free", "{name}");
+        }
+        // Nothing of the old commit stays.
+        assert!(new["free"].get("signedBy").is_none() && new["free"].get("archive").is_none());
+
+        // Tack refuses this one, and the signers of the input aren't known.
+        let broken = toml.replace("signers = [\"alice\"]", "signers = \"alice\"");
+        let error = run(&broken).await.err().unwrap().to_string();
+        assert!(error.contains("must be an array"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_is_an_error_and_tried_again_soon() {
+        let f = ProjectFixture::new("alice/outage").await;
+        let toml = "[inputs.gone]\nurl = \"github:o/gone\"\n";
+        let lock = tack_lock(&[("gone", serde_json::json!({}))]);
+        push_tack(&f, (1, None), toml, &lock).await;
+        let id = rows_id(&f).await;
+        let now = now_millis();
+        let sql = "INSERT INTO lock_update_schedules (project_id, enabled, cadence, actor_user_id, next_run_at)
+             VALUES (?, 1, 'monthly', ?, ?)";
+        let values = [
+            id.as_str().into(),
+            f.alice.id.as_str().into(),
+            (now - 1).into(),
+        ];
+        f.state
+            .db
+            .execute_raw(statement(sql, values))
+            .await
+            .unwrap();
+        let ran = run_due_schedules_with(&f.state, now, Arc::new(NewCommits)).await;
+        assert_eq!(ran.unwrap(), 1);
+        let schedule = read_schedule(&f.state.db, id.as_str()).await.unwrap();
+        assert_eq!(schedule.last_status.as_deref(), Some("error"));
+        let message = schedule.last_message.unwrap();
+        assert!(
+            message.contains("gone (GitHub API returned 502"),
+            "{message}"
+        );
+        assert_eq!(schedule.next_run_at, Some(now + RETRY));
+
+        let running = Running::start(&id).unwrap();
+        let path = f.project_path();
+        let target = LockUpdateTarget::Tack;
+        let run = || execute_lock_update(&f.state, &f.alice.id, &path, target, "", &NewCommits);
+        assert_eq!(run().await.unwrap_err().code, RUNS_ALREADY);
+        drop(running);
+        let done = run().await.unwrap();
+        assert_eq!((done.updated.len(), done.failed.len()), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn an_update_neither_undoes_an_edit_nor_merges_a_held_pin() {
+        let f = ProjectFixture::new("alice/tack-merge").await;
+        let toml = "[inputs.lib]\nurl = \"github:o/lib\"\n";
+        let lock = tack_lock(&[("lib", serde_json::json!({}))]);
+        let base = push_tack(&f, (1, None), toml, &lock).await;
+        let id = rows_id(&f).await;
+        let path = f.project_path();
+        let target = LockUpdateTarget::Tack;
+        let run = || execute_lock_update(&f.state, &f.alice.id, &path, target, "", &NewCommits);
+        let number = run().await.unwrap().proposal_number.unwrap();
+        let proposal = f.row(number.into()).await.unwrap().proposal.id;
+        let head = async || {
+            let latest = proposal_rows::latest_revision(&f.state.db, &proposal).await;
+            latest.unwrap().unwrap().head_commit_id
+        };
+        let updated = head().await;
+        let finished = Finished {
+            passed: true,
+            evaluated: true,
+        };
+        let refusal = async || {
+            let impact = ProposalNixImpact {
+                base_commit: Some(hex::encode(&base)),
+                ..harmless(&updated)
+            };
+            merge_refusal(&f.state, &path, &id, &finished, &impact)
+                .await
+                .unwrap()
+        };
+        assert_eq!(refusal().await, None);
+
+        // Whoever edits another file of the proposal doesn't stop its updates.
+        let edit = async |file: &str, contents: &str| {
+            let edit = FileEdit {
+                file: RepoPathBuf::from_internal_string(file).unwrap(),
+                base: CommitId::try_from_hex(&head().await).unwrap(),
+                contents: contents.into(),
+                more: vec![],
+                message: "mine".into(),
+                key: file.into(),
+                updater: false,
+            };
+            let to = SaveTo::Proposal {
+                number,
+                to: "main".into(),
+            };
+            file_edit::save(&f.state, &f.alice.user.id, &path, edit, to)
+                .await
+                .unwrap();
+        };
+        edit("README", "x").await;
+        let again = run().await.unwrap();
+        assert_eq!(again.proposal_number, Some(number));
+        let mine = tack_lock(&[("lib", serde_json::json!({ "rev": "3".repeat(40) }))]);
+        edit(".tack/pins.lock.json", &mine).await;
+        let edited = head().await;
+        let refused = run().await.unwrap_err();
+        assert_eq!(refused.code, "edited_by_others");
+        assert_eq!(head().await, edited);
+
+        // Trunk asks for a signature by now.
+        let signed = format!("[signers]\na = \"ssh-ed25519 A\"\n{toml}signers = [\"a\"]\n");
+        push_tack(&f, (2, Some(&base)), &signed, &lock).await;
+        let refused = refusal().await.unwrap();
+        assert!(refused.contains("needs a signature of a"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn an_update_proposal_from_before_the_records_is_replaced() {
+        let f = ProjectFixture::new("alice/tack-upgrade").await;
+        let toml = "[inputs.lib]\nurl = \"github:o/lib\"\n";
+        let lock = tack_lock(&[("lib", serde_json::json!({}))]);
+        let base = push_tack(&f, (1, None), toml, &lock).await;
+        let id = rows_id(&f).await;
+        let path = f.project_path();
+        let target = LockUpdateTarget::Tack;
+        let run = async |resolver: &dyn UpstreamResolver| {
+            execute_lock_update(&f.state, &f.alice.id, &path, target, "", resolver)
+                .await
+                .unwrap()
+        };
+        let head = async |number: i32| {
+            let proposal = f.row(number.into()).await.unwrap().proposal.id;
+            let latest = proposal_rows::latest_revision(&f.state.db, &proposal).await;
+            latest.unwrap().unwrap().head_commit_id
+        };
+        let old = run(&NewCommits).await.proposal_number.unwrap();
+        let old_head = head(old).await;
+        // What a database of an earlier version has.
+        f.state
+            .db
+            .execute_unprepared(
+                "DELETE FROM lock_update_commits; DELETE FROM lock_update_proposals",
+            )
+            .await
+            .unwrap();
+
+        // It has the newest commit already.
+        let same = run(&NewCommits).await;
+        assert_eq!(
+            (same.proposal_number, same.reused_proposal),
+            (Some(old), true)
+        );
+        assert!(
+            same.message.contains("already contains"),
+            "{}",
+            same.message
+        );
+
+        // It doesn't merge by itself, and the reason is the real one.
+        let impact = ProposalNixImpact {
+            base_commit: Some(hex::encode(&base)),
+            ..harmless(&old_head)
+        };
+        let finished = Finished {
+            passed: true,
+            evaluated: true,
+        };
+        let refused = merge_refusal(&f.state, &path, &id, &finished, &impact);
+        let refused = refused.await.unwrap().unwrap();
+        assert!(refused.contains(UNRECORDED), "{refused}");
+
+        let lib = || ("o".to_owned(), "lib".to_owned());
+        let newer = |rev: &str| StubResolver {
+            commits: BTreeMap::from([(
+                lib(),
+                ResolvedCommit {
+                    rev: rev.repeat(40),
+                    last_modified: 3,
+                },
+            )]),
+            hashes: BTreeMap::from([(("o".into(), "lib".into(), rev.repeat(40)), "x".into())]),
+            flakes: BTreeMap::new(),
+        };
+        let done = run(&newer("3")).await;
+        let new = done.proposal_number.unwrap();
+        assert_ne!(new, old);
+        let named = format!("Proposal #{old} {UNRECORDED}");
+        assert!(done.message.contains(&named), "{}", done.message);
+        // Someone may have edited the old one.
+        assert_eq!(head(old).await, old_head);
+
+        // The next update goes to the new one.
+        let next = run(&newer("4")).await;
+        assert_eq!(
+            (next.proposal_number, next.reused_proposal),
+            (Some(new), true)
+        );
+        assert_eq!(head(old).await, old_head);
+    }
+
+    #[tokio::test]
+    async fn the_token_reads_no_private_repository() {
+        use treat::axum::http::{HeaderMap, StatusCode, Uri};
+        let seen: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+        let log = seen.clone();
+        let answer = move |uri: Uri, headers: HeaderMap| async move {
+            let path = uri.path().to_owned();
+            log.lock()
+                .push((path.clone(), headers.contains_key("authorization")));
+            let commit = serde_json::json!({
+                "sha": "2".repeat(40), "commit": { "committer": { "date": "2026-01-01T00:00:00Z" } },
+            });
+            match path.as_str() {
+                "/repos/o/open" => (StatusCode::OK, r#"{"private":false}"#.to_owned()),
+                "/repos/o/secret" => (StatusCode::OK, r#"{"private":true}"#.to_owned()),
+                "/repos/o/open/commits" | "/repos/o/secret/commits" => {
+                    (StatusCode::OK, serde_json::json!([commit]).to_string())
+                }
+                _ => (StatusCode::NOT_FOUND, String::new()),
+            }
+        };
+        let app = treat::axum::Router::new().fallback(answer);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { treat::axum::serve(listener, app).await });
+        let spool = tempfile::tempdir().unwrap();
+        let resolver = HttpUpstreamResolver {
+            api_base: base.clone(),
+            codeload_base: base,
+            github_token: Some("t".into()),
+            ..HttpUpstreamResolver::default_live(spool.path())
+        };
+        for _ in 0..2 {
+            let found = resolver.resolve_github("o", "open", None).await.unwrap();
+            assert_eq!(found.rev, "2".repeat(40));
+        }
+        let error = async |repo: &str| {
+            let error = resolver.resolve_github("o", repo, None).await.unwrap_err();
+            error.to_string().replace(repo, "")
+        };
+        assert_eq!(error("secret").await, error("nothing").await);
+        let rev = "2".repeat(40);
+        assert!(resolver.fetch_github("o", "secret", &rev).await.is_err());
+        server.abort();
+        let seen = seen.lock().clone();
+        assert!(
+            !seen
+                .iter()
+                .any(|(path, _)| path == "/repos/o/secret/commits")
+        );
+        assert_eq!(
+            seen.iter()
+                .filter(|(path, _)| path == "/repos/o/open")
+                .count(),
+            1
+        );
+        let tarball = seen.iter().find(|(path, _)| path.contains("tar.gz"));
+        assert!(!tarball.unwrap().1, "the download has the token");
     }
 
     #[tokio::test]
@@ -3238,7 +4059,7 @@ mod tests {
 
         let path = f.project_path();
         let id = rows_id(&f).await;
-        let resolver = HttpUpstreamResolver::default_live();
+        let resolver = HttpUpstreamResolver::default_live(&f.state.data_dir);
         let target = LockUpdateTarget::Flake;
         let run = execute_lock_update(&f.state, &f.alice.user.id, &path, target, "", &resolver);
         let number = run.await.unwrap().proposal_number.unwrap();
@@ -3429,14 +4250,30 @@ mod tests {
             tar.into_inner().unwrap()
         };
         let files = ["r/flake.nix", "r/sub/flake.lock", "r/sub/other.nix"];
-        let root = nar_from_tar(&tar(&files)).unwrap();
-        let flakes = flakes_of(&root);
+        let flakes = tree(&tar(&files)).unwrap().flakes().unwrap();
         assert_eq!(
             flakes.keys().collect::<Vec<_>>(),
             ["flake.nix", "sub/flake.lock"]
         );
         let deep = format!("r/{}x", "d/".repeat(MAX_NAR_DEPTH));
-        assert!(nar_from_tar(&tar(&[&deep])).is_err());
+        assert!(tree(&tar(&[&deep])).is_err());
+
+        // Compressed, it comes in parts, and may neither end early nor be too large.
+        let tar = tar(&files);
+        let mut gz = Vec::new();
+        let mut deflate = zlib_rs::Deflate::new(1, true, 16 + 15);
+        gz.resize(tar.len() + 1024, 0);
+        let done = deflate.compress(&tar, &mut gz, zlib_rs::DeflateFlush::Finish);
+        assert_eq!(done.unwrap(), zlib_rs::Status::StreamEnd);
+        gz.truncate(deflate.total_out() as usize);
+        let unpack = |gz: &[u8], limit: usize| {
+            Tree::from_tar(Gunzip::new(gz, limit), tempfile::tempfile().unwrap())
+        };
+        let hash = tree(&tar).unwrap().nar_hash().unwrap();
+        let unpacked = unpack(&gz, tar.len()).unwrap();
+        assert_eq!(unpacked.nar_hash().unwrap(), hash);
+        assert!(unpack(&gz, 600).is_err());
+        assert!(unpack(&gz[..40], tar.len()).is_err());
     }
 
     #[test]

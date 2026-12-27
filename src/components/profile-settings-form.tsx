@@ -22,7 +22,7 @@ export function ProfileSettingsForm({ user }: { user: CurrentUser }) {
       badge={<Badge size="sm" tone={user.isAdmin ? "accent" : "neutral"} className="font-normal">{user.isAdmin ? "Server admin" : "Member"}</Badge>}
       description={
         <p className="text-caption text-muted-foreground">
-          Your display name and bio are visible to signed-in members. GitHub manages your username, avatar, and private email.
+          Your display name and bio are visible to signed-in members. GitHub manages your username, avatar, and private email. Commits that Shelter writes for you have your GitHub noreply address instead.
         </p>
       }>
       <form {...form.props} className="grid min-w-0 gap-3.5">

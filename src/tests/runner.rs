@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use shelter_proto::runner::{
-    ClaimedJob, CompleteRequest, CredentialHit, PollRequest, ReproOutcome, ReproOutput,
-    ReproStatus, RunnerJobKind, RunnerJobStatus, ScipBuild, SshSignRef,
+    CacheClear, ClaimedJob, CompleteRequest, CredentialHit, PollAnswer, PollRequest, ReproOutcome,
+    ReproOutput, ReproStatus, RunnerJobKind, RunnerJobStatus, ScipBuild, SshSignRef,
 };
 use shelter_runner::archive::extract_source_tar_gz;
 use shelter_runner::backend::{
@@ -41,6 +41,7 @@ use crate::routes::{
 use crate::server::ci;
 use crate::server::ci_automation;
 use crate::server::ci_effects;
+use crate::server::ci_options::clear_build_cache;
 use crate::server::ci_repro;
 use crate::server::ci_runner_api::{end_abandoned_jobs, reap_expired_leases};
 use crate::server::ci_runners::{self, CreatedCiRunner};
@@ -53,31 +54,31 @@ use crate::server::storage::now_millis;
 use crate::server::typeid::ProjectId;
 use sea_orm::{ConnectionTrait as _, Set, TryGetable};
 
-const SYSTEM: &str = "aarch64-linux";
+pub(super) const SYSTEM: &str = "aarch64-linux";
 
 /// What the virtual machine does.
 #[derive(Default)]
-struct Script {
+pub(super) struct Script {
     /// By the contents of the checkout's `flake.nix`.
-    manifests: HashMap<String, Value>,
-    check: Option<RunnerJobStatus>,
+    pub(super) manifests: HashMap<String, Value>,
+    pub(super) check: Option<RunnerJobStatus>,
     /// Checks run until they are stopped, with output now and then.
-    endless: bool,
+    pub(super) endless: bool,
     /// The derivations whose rebuild differs.
-    unstable: Vec<String>,
+    pub(super) unstable: Vec<String>,
     /// What does not build.
-    broken: Vec<String>,
+    pub(super) broken: Vec<String>,
 }
 
-struct FakeVm {
+pub(super) struct FakeVm {
     scratch: tempfile::TempDir,
     script: Script,
     /// What the job asked of the VM, in order.
-    calls: Arc<Mutex<Vec<String>>>,
+    pub(super) calls: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeVm {
-    fn new(script: Script) -> Arc<Self> {
+    pub(super) fn new(script: Script) -> Arc<Self> {
         Arc::new(Self {
             scratch: tempfile::tempdir().unwrap(),
             script,
@@ -85,7 +86,7 @@ impl FakeVm {
         })
     }
 
-    fn calls(&self) -> Vec<String> {
+    pub(super) fn calls(&self) -> Vec<String> {
         std::mem::take(&mut *self.calls.lock())
     }
 }
@@ -106,6 +107,13 @@ impl SandboxBackend for FakeVm {
 
     fn collect_caches(&self) -> anyhow::Result<()> {
         self.calls.lock().push("collect".into());
+        Ok(())
+    }
+
+    fn clear_caches(&self, clear: &CacheClear) -> anyhow::Result<()> {
+        self.calls
+            .lock()
+            .push(format!("clear before {}", clear.generation));
         Ok(())
     }
 
@@ -306,7 +314,7 @@ impl SandboxSession for FakeSession {
     async fn close(self: Box<Self>) {}
 }
 
-fn drv(name: &str) -> String {
+pub(super) fn drv(name: &str) -> String {
     let letter = name.bytes().map(|byte| u32::from(byte)).sum::<u32>() % 10;
     format!("/nix/store/{}-{name}.drv", letter.to_string().repeat(32))
 }
@@ -314,7 +322,12 @@ fn drv(name: &str) -> String {
 /// The store path of the only output of a derivation.
 fn output_of(drv: &str) -> String {
     let name = names(&[drv]);
-    format!("/nix/store/{}-{name}", "z".repeat(32))
+    format!("/nix/store/{}-{name}", path_hash(&name))
+}
+
+fn path_hash(name: &str) -> String {
+    let hash = blake3::hash(name.as_bytes()).to_hex();
+    hash[..32].replace('e', "0")
 }
 
 /// A NAR of a single file.
@@ -337,7 +350,7 @@ fn nar_of(body: &str) -> Vec<u8> {
 }
 
 /// What `NixSession::export` writes for `packages`.
-fn bundle(packages: &[&str]) -> Vec<u8> {
+pub(super) fn bundle(packages: &[&str]) -> Vec<u8> {
     let nars: Vec<(String, Vec<u8>)> = packages
         .iter()
         .map(|drv| nar_of(drv))
@@ -368,8 +381,8 @@ fn bundle(packages: &[&str]) -> Vec<u8> {
 }
 
 /// A manifest with outputs `(kind, name)`, each with the derivation [`drv`] of the last item.
-fn manifest(outputs: &[(&str, &str, &str)]) -> Value {
-    let outputs: Vec<Value> = outputs
+pub(super) fn manifest(outputs_of: &[(&str, &str, &str)]) -> Value {
+    let outputs: Vec<Value> = outputs_of
         .iter()
         .map(|(kind, name, built)| {
             let fingerprint = (*kind == "effects").then(|| r#"{"trigger":"push"}"#);
@@ -378,13 +391,18 @@ fn manifest(outputs: &[(&str, &str, &str)]) -> Value {
         })
         .collect();
     let stats = json!({ "allocated_bytes": 1, "thunks": 2, "function_calls": 3 });
-    json!({ "description": "demo", "stats": stats, "outputs": outputs })
+    let drv_outputs: serde_json::Map<String, Value> = outputs_of
+        .iter()
+        .filter(|(kind, _, _)| ["packages", "devShells"].contains(kind))
+        .map(|(_, _, built)| (drv(built), json!({ "out": output_of(&drv(built)) })))
+        .collect();
+    json!({ "description": "demo", "stats": stats, "outputs": outputs, "drv_outputs": drv_outputs })
 }
 
-struct Runners {
-    f: ProjectFixture,
-    project: ProjectId,
-    url: String,
+pub(super) struct Runners {
+    pub(super) f: ProjectFixture,
+    pub(super) project: ProjectId,
+    pub(super) url: String,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -468,7 +486,7 @@ pub(super) fn routes(state: AppState) -> Router {
 }
 
 impl Runners {
-    async fn new(path: &'static str) -> Self {
+    pub(super) async fn new(path: &'static str) -> Self {
         let f = ProjectFixture::new(path).await;
         let project = rows::project_id(&*f.project().await);
         let (url, server) = spawn_server(routes(f.state.clone())).await;
@@ -481,38 +499,51 @@ impl Runners {
     }
 
     /// A runner of the project alone, or of the server.
-    async fn enroll(&self, own: bool) -> CreatedCiRunner {
+    pub(super) async fn enroll(&self, own: bool) -> CreatedCiRunner {
         let scope = own.then_some(&self.project);
-        let user = self.f.alice.user.id.as_str();
+        let user = if own { &self.f.alice } else { &self.f.dave };
+        let user = user.user.id.as_str();
         let systems = [SYSTEM.to_owned()];
         ci_runners::create_runner(&self.f.state.db, scope, "arm", &systems, &[], 1, user)
             .await
             .unwrap()
     }
 
-    fn client(&self, runner: &CreatedCiRunner) -> RunnerClient {
+    pub(super) fn client(&self, runner: &CreatedCiRunner) -> RunnerClient {
         RunnerClient::new(&self.url, runner.token.clone()).unwrap()
     }
 
-    async fn claim(&self, runner: &CreatedCiRunner) -> Option<ClaimedJob> {
+    pub(super) async fn claim(&self, runner: &CreatedCiRunner) -> Option<ClaimedJob> {
         self.claim_for(runner, SYSTEM).await
     }
 
-    async fn claim_for(&self, runner: &CreatedCiRunner, system: &str) -> Option<ClaimedJob> {
+    pub(super) async fn claim_for(
+        &self,
+        runner: &CreatedCiRunner,
+        system: &str,
+    ) -> Option<ClaimedJob> {
+        self.try_claim(&runner.token, system).await.unwrap()
+    }
+
+    /// Polls once with the runner token `token`. The error is the server's refusal.
+    pub(super) async fn try_claim(
+        &self,
+        token: &str,
+        system: &str,
+    ) -> anyhow::Result<Option<ClaimedJob>> {
         let request = PollRequest {
-            systems: vec![system.into()],
-            labels: Vec::new(),
-            image_id: None,
-            version: None,
-            active_jobs: 0,
-            max_jobs: 1,
             wait_secs: Some(0),
+            ..PollRequest::new(vec![system.into()])
         };
-        self.client(runner).poll(&request).await.unwrap()
+        let client = RunnerClient::new(&self.url, token.to_owned()).unwrap();
+        Ok(client.poll(&request).await?.map(|answer| match answer {
+            PollAnswer::Job(job) => *job,
+            PollAnswer::ClearCaches { clears } => panic!("asked to clear {clears:?}"),
+        }))
     }
 
     /// Claims the next job and runs it to its end in `vm`.
-    async fn run(&self, runner: &CreatedCiRunner, vm: &Arc<FakeVm>) -> ClaimedJob {
+    pub(super) async fn run(&self, runner: &CreatedCiRunner, vm: &Arc<FakeVm>) -> ClaimedJob {
         let job = self.claim(runner).await.expect("a job is queued");
         let active = Arc::new(AtomicU32::new(1));
         execute_job(&self.client(runner), vm, &active, job.clone()).await;
@@ -521,7 +552,7 @@ impl Runners {
     }
 
     /// Queues a job for [`SYSTEM`] and gives its ID.
-    async fn queue(
+    pub(super) async fn queue(
         &self,
         kind: &str,
         commit: &str,
@@ -553,18 +584,18 @@ impl Runners {
             .unwrap()
     }
 
-    async fn column<T: TryGetable>(&self, job: i64, column: &str) -> T {
+    pub(super) async fn column<T: TryGetable>(&self, job: i64, column: &str) -> T {
         let sql = format!("SELECT {column} FROM sandbox_jobs WHERE id = ?");
         let row = self.f.state.db.query_one_raw(statement(sql, [job.into()]));
         row.await.unwrap().unwrap().try_get_by_index(0).unwrap()
     }
 
-    async fn status(&self, job: i64) -> String {
+    pub(super) async fn status(&self, job: i64) -> String {
         self.column(job, "status").await
     }
 
     /// Pushes a commit whose `flake.nix` is `flake` on `parent` to `main`.
-    async fn commit(&self, seed: u8, flake: &str, parent: Option<&str>) -> String {
+    pub(super) async fn commit(&self, seed: u8, flake: &str, parent: Option<&str>) -> String {
         let mut objects = Objects::new();
         let parent = parent.map(|parent| bytes::Bytes::from(hex::decode(parent).unwrap()));
         let parents: Vec<&bytes::Bytes> = parent.iter().collect();
@@ -665,6 +696,10 @@ async fn a_trunk_build_publishes_what_changed_and_deploys_it() {
         all.iter()
             .any(|build| build.kind == "devShells" && build.attr == "default")
     );
+    // The Flake page asks for the shell's closure by this name (`closureAttr` in src/lib/flake.ts).
+    let closures = project.storage.read_closure_snapshots(project.id, &new);
+    let shell = (SYSTEM.to_owned(), "devShells.default".to_owned());
+    assert!(closures.await.unwrap().contains_key(&shell));
     let stats: String = r.column(second, "eval_stats").await;
     assert!(stats.contains(r#""durationMs":1200"#), "{stats}");
     assert!(
@@ -687,6 +722,477 @@ async fn a_trunk_build_publishes_what_changed_and_deploys_it() {
     }
     let uploads = ProjectFiles::RunnerUploads.dir(&r.f.state.data_dir, &r.project);
     assert_eq!(std::fs::read_dir(uploads).unwrap().count(), 0);
+}
+
+impl Runners {
+    async fn is_cached(&self, name: &str) -> bool {
+        let project = self.f.project().await;
+        let hash = path_hash(name);
+        let read = project.storage.read_narinfo(project.id, &hash).await;
+        read.unwrap().is_some()
+    }
+
+    /// Removes the package `name` from the cache as the cleanup of an older server did, which kept no
+    /// record of what trunk needs.
+    async fn lose(&self, name: &str) {
+        let hash = path_hash(name);
+        self.f
+            .state
+            .db
+            .execute_unprepared(&format!(
+                "DELETE FROM shelter_nars WHERE path_hash = '{hash}';
+                 DELETE FROM shelter_nar_derivers WHERE path_hash = '{hash}';
+                 DELETE FROM shelter_exports"
+            ))
+            .await
+            .unwrap();
+        assert!(!self.is_cached(name).await);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trunk_build_adds_unchanged_packages_that_the_cache_lost() {
+    let r = Runners::new("alice/lost").await;
+    let runner = r.enroll(true).await;
+    let flake = |app| {
+        manifest(&[
+            ("packages", "app", app),
+            ("packages", "lib", "lib"),
+            ("packages", "tool", "tool"),
+            ("effects", "deploy", "deploy"),
+        ])
+    };
+    let vm = FakeVm::new(Script {
+        manifests: HashMap::from([
+            ("one".into(), flake("app-1")),
+            ("two".into(), flake("app-2")),
+        ]),
+        ..Script::default()
+    });
+    let old = r.commit(1, "one", None).await;
+    let new = r.commit(2, "two", Some(&old)).await;
+    r.queue("trunk", &old, None, None).await;
+    r.run(&runner, &vm).await;
+    assert!(r.is_cached("lib").await);
+    vm.calls();
+
+    // A push that changes another package. Its deployment doesn't wait for the repair.
+    r.lose("lib").await;
+    let build = r.queue("trunk", &new, Some(&old), None).await;
+    r.run(&runner, &vm).await;
+    let log: String = r.column(build, "log").await;
+    assert_eq!(
+        vm.calls()[1..],
+        ["check app-2", "stopped", "export app-2", "effect deploy"],
+        "{log}"
+    );
+    let effects = async || {
+        let sql = "SELECT count(*) FROM sandbox_jobs WHERE kind = 'effect'";
+        let row = r.f.state.db.query_one_raw(statement(sql, [])).await;
+        let count: i64 = row.unwrap().unwrap().try_get_by_index(0).unwrap();
+        count
+    };
+    assert!(effects().await > 0);
+    // Effects run first.
+    let drop_effects = async || {
+        let sql = "UPDATE sandbox_jobs SET status = 'passed' WHERE kind = 'effect'";
+        r.f.state.db.execute_unprepared(sql).await.unwrap();
+    };
+    drop_effects().await;
+    let repair = async || {
+        let job = r.run(&runner, &vm).await;
+        assert_eq!(job.kind, RunnerJobKind::Cache);
+        let id = job.job_id.parse().unwrap();
+        let log: String = r.column(id, "log").await;
+        assert_eq!(r.status(id).await, "passed", "{log}");
+        // Only what was lost.
+        assert_eq!(vm.calls()[1..], ["build lib", "export lib"], "{log}");
+        assert!(r.is_cached("lib").await, "{log}");
+        assert!(r.claim(&runner).await.is_none(), "{log}");
+    };
+    repair().await;
+    // It belongs to this commit's build now, so that a release can have it.
+    let project = r.f.project().await;
+    let builds = project.storage.read_builds(project.id, &new).await.unwrap();
+    let built: Vec<_> = builds.iter().map(|build| build.attr.as_str()).collect();
+    assert_eq!(built, ["app", "lib"]);
+
+    // A project without pushes: a maintainer starts the build of trunk again.
+    r.lose("lib").await;
+    let deployed = effects().await;
+    assert!(deployed > 0);
+    // As the push of the commit would have named the job.
+    let key = format!("UPDATE sandbox_jobs SET job_key = '2:{SYSTEM}' WHERE id = {build}");
+    r.f.state.db.execute_unprepared(&key).await.unwrap();
+    let (web, _, context) = super::auth::signed_in_leah(&r.f.store).await;
+    let rerun = async |commit: &str| {
+        let viewer = super::guard(&context, &web).await;
+        let path = r.f.path.to_owned();
+        ci_automation::run_trunk_checks(&web, viewer, path, commit.to_owned()).await
+    };
+    let offered = async |commit: &str| {
+        let viewer = super::guard(&context, &web).await;
+        let path = r.f.path.to_owned();
+        let page = ci_automation::flake_evaluation(&web, viewer, path, commit.to_owned());
+        page.await.unwrap().unwrap().can_run_checks
+    };
+    assert_eq!((offered(&old).await, offered(&new).await), (false, true));
+    assert_eq!(rerun(&old).await.unwrap_err().code, "stale_state");
+    rerun(&new).await.unwrap();
+    assert_eq!(rerun(&new).await.unwrap_err().code, "ci_busy");
+    assert!(!offered(&new).await);
+    vm.calls();
+    r.run(&runner, &vm).await;
+    assert_eq!(r.status(build).await, "passed");
+    assert_eq!(effects().await, deployed, "it deployed again");
+    vm.calls();
+    repair().await;
+    // Nothing is missing any more.
+    r.queue("trunk", &new, Some(&new), None).await;
+    r.run(&runner, &vm).await;
+    drop_effects().await;
+    assert!(r.claim(&runner).await.is_none());
+    let calls = vm.calls();
+    assert!(
+        !calls.iter().any(|call| call.starts_with("export")),
+        "{calls:?}"
+    );
+}
+
+/// A push queues a job for each system, and nothing takes that of the other one.
+#[tokio::test(flavor = "multi_thread")]
+async fn trunk_checks_start_again_although_another_system_waits_for_its_runner() {
+    let r = Runners::new("alice/waiting").await;
+    let runner = r.enroll(true).await;
+    let commit = r.commit(1, "flake", None).await;
+    let db = &r.f.state.db;
+    let failed = r.queue("trunk", &commit, None, None).await;
+    let other = r.queue("trunk", &commit, None, None).await;
+    db.execute_unprepared(&format!(
+        "UPDATE sandbox_jobs SET job_key = '1:{SYSTEM}', status = 'failed', attempt = 2,
+             manifest = '{{\"outputs\":[]}}' WHERE id = {failed};
+         UPDATE sandbox_jobs SET job_key = '1', target_system = 'x86_64-linux' WHERE id = {other}"
+    ))
+    .await
+    .unwrap();
+    let (web, _, context) = super::auth::signed_in_leah(&r.f.store).await;
+    let offered = async || {
+        let viewer = super::guard(&context, &web).await;
+        let page = ci_automation::flake_evaluation(&web, viewer, r.f.path.into(), commit.clone());
+        page.await.unwrap().unwrap().can_run_checks
+    };
+    let start = async || {
+        let viewer = super::guard(&context, &web).await;
+        ci_automation::run_trunk_checks(&web, viewer, r.f.path.into(), commit.clone()).await
+    };
+    assert!(offered().await);
+    start().await.unwrap();
+    assert_eq!(r.status(failed).await, "queued");
+    assert_eq!(r.status(other).await, "queued");
+    assert!(!offered().await);
+    assert_eq!(start().await.unwrap_err().code, "ci_busy");
+    // It has all its tries again.
+    for expected in ["queued", "error"] {
+        r.claim(&runner).await.unwrap();
+        reap_expired_leases(&r.f.state, now_millis() + 120_000)
+            .await
+            .unwrap();
+        assert_eq!(r.status(failed).await, expected);
+    }
+    let log: String = r.column(failed, "log").await;
+    assert!(log.contains("ran 2 times"), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_package_that_the_cache_cannot_get_is_tried_a_few_times() {
+    let r = Runners::new("alice/stubborn").await;
+    let runner = r.enroll(true).await;
+    let commit = r.commit(1, "flake", None).await;
+    let vm = FakeVm::new(Script {
+        manifests: HashMap::from([("flake".into(), manifest(&[("packages", "lib", "lib")]))]),
+        broken: vec![drv("lib")],
+        ..Script::default()
+    });
+    // The commit was evaluated before, so that nothing changed for the build.
+    r.f.state
+        .db
+        .execute_raw(statement(
+            "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, status, manifest)
+             VALUES (?, 'eval', 'e', ?, 'passed', ?)",
+            [
+                r.project.as_str().into(),
+                commit.as_str().into(),
+                manifest(&[("packages", "lib", "lib")]).to_string().into(),
+            ],
+        ))
+        .await
+        .unwrap();
+    let project = r.f.project().await;
+    for _ in 0..2 {
+        r.queue("trunk", &commit, Some(&commit), None).await;
+        r.run(&runner, &vm).await;
+        for _ in 0..3 {
+            vm.calls();
+            assert_eq!(r.run(&runner, &vm).await.kind, RunnerJobKind::Cache);
+            assert!(vm.calls().contains(&"build lib".to_owned()));
+        }
+        assert!(r.claim(&runner).await.is_none());
+        // A push doesn't start over, but a maintainer does.
+        r.queue("trunk", &commit, Some(&commit), None).await;
+        r.run(&runner, &vm).await;
+        assert!(r.claim(&runner).await.is_none());
+        project.storage.retry_exports(project.id).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn additions_to_the_cache_give_way_and_only_count_what_they_tried() {
+    let r = Runners::new("alice/yields").await;
+    let runner = r.enroll(true).await;
+    let commit = r.commit(1, "flake", None).await;
+    let flake = manifest(&[
+        ("packages", "a", "a"),
+        ("packages", "b", "b"),
+        ("packages", "c", "c"),
+    ]);
+    let vm = FakeVm::new(Script {
+        manifests: HashMap::from([("flake".into(), flake)]),
+        broken: vec![drv("a"), drv("b"), drv("c")],
+        ..Script::default()
+    });
+    let cache = r.queue("cache", &commit, None, None).await;
+    // A check waits, and the runner has one place.
+    r.queue("trunk", &commit, None, None).await;
+    let sql = format!("UPDATE sandbox_jobs SET status = 'running' WHERE id <> {cache}");
+    r.f.state.db.execute_unprepared(&sql).await.unwrap();
+    let job = r.claim(&runner).await.unwrap();
+    let sql = format!("UPDATE sandbox_jobs SET status = 'queued' WHERE id <> {cache}");
+    r.f.state.db.execute_unprepared(&sql).await.unwrap();
+    let busy = "UPDATE ci_runners SET active_jobs = 1";
+    r.f.state.db.execute_unprepared(busy).await.unwrap();
+    let active = Arc::new(AtomicU32::new(1));
+    execute_job(&r.client(&runner), &vm, &active, job).await;
+    let builds = vm
+        .calls()
+        .iter()
+        .filter(|call| call.starts_with("build"))
+        .count();
+    assert_eq!(builds, 1);
+    let sql = "SELECT count(*), sum(tries) FROM shelter_exports";
+    let row = r.f.state.db.query_one_raw(statement(sql, [])).await;
+    let row = row.unwrap().unwrap();
+    assert_eq!(row.try_get_by_index::<i64>(0).unwrap(), 1);
+    assert_eq!(row.try_get_by_index::<i64>(1).unwrap(), 1);
+}
+
+/// Two systems, and two runners for one of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_jobs_follow_the_effects_of_all_systems_and_are_of_the_newest_commit() {
+    let r = Runners::new("alice/order").await;
+    let runner = r.enroll(true).await;
+    let db = &r.f.state.db;
+    let user = r.f.alice.user.id.as_str();
+    let x86 = ["x86_64-linux".to_owned()];
+    let intel = ci_runners::create_runner(db, Some(&r.project), "intel", &x86, &[], 1, user)
+        .await
+        .unwrap();
+    let old = r.commit(1, "old", None).await;
+    let new = r.commit(2, "new", Some(&old)).await;
+    let flake = manifest(&[
+        ("packages", "a", "a"),
+        ("packages", "b", "b"),
+        ("effects", "deploy", "deploy"),
+    ]);
+    let vm = FakeVm::new(Script {
+        manifests: HashMap::from([("old".into(), flake.clone()), ("new".into(), flake)]),
+        ..Script::default()
+    });
+    let active = || Arc::new(AtomicU32::new(1));
+    let queued = async || {
+        let sql = "SELECT group_concat(commit_id) FROM sandbox_jobs
+                   WHERE kind = 'cache' AND status = 'queued'";
+        let row = db.query_one_raw(statement(sql, [])).await;
+        let commits: Option<String> = row.unwrap().unwrap().try_get_by_index(0).unwrap();
+        commits
+    };
+    // A push builds for both. Its packages are lost before the second system is done.
+    let push = async |commit: &str, seq: i64| {
+        let arm = r.queue("trunk", commit, None, None).await;
+        let other = r.queue("trunk", commit, None, None).await;
+        db.execute_unprepared(&format!(
+            "UPDATE sandbox_jobs SET job_key = '{seq}:{SYSTEM}' WHERE id = {arm};
+             UPDATE sandbox_jobs SET job_key = '{seq}', target_system = 'x86_64-linux'
+             WHERE id = {other}"
+        ))
+        .await
+        .unwrap();
+        r.run(&runner, &vm).await;
+        assert_eq!(r.status(arm).await, "passed");
+        db.execute_unprepared("DELETE FROM shelter_exports; DELETE FROM shelter_nars")
+            .await
+            .unwrap();
+        let before = queued().await;
+        assert_ne!(before.as_deref(), Some(commit), "before the effects");
+        let job = r.claim_for(&intel, "x86_64-linux").await.unwrap();
+        execute_job(&r.client(&intel), &vm, &active(), job).await;
+        assert_eq!(r.status(other).await, "passed");
+    };
+    push(&old, 1).await;
+    assert_eq!(queued().await.as_deref(), Some(&*old));
+    let effect = r.claim(&runner).await.unwrap();
+    assert_eq!(effect.kind, RunnerJobKind::Effect);
+    let end = "UPDATE sandbox_jobs SET status = 'passed' WHERE kind = 'effect'";
+    db.execute_unprepared(end).await.unwrap();
+
+    // The job of the old commit runs while the new one passes on another runner. Then it ends with
+    // something left, as an effect waits.
+    let running = r.claim(&runner).await.unwrap();
+    assert_eq!(running.kind, RunnerJobKind::Cache);
+    push(&new, 2).await;
+    assert_eq!(queued().await.as_deref(), Some(&*new));
+    let waits = "UPDATE ci_runners SET active_jobs = 1;
+                 UPDATE sandbox_jobs SET status = 'superseded' WHERE kind = 'trunk' AND status = 'queued'";
+    db.execute_unprepared(waits).await.unwrap();
+    vm.calls();
+    execute_job(&r.client(&runner), &vm, &active(), running).await;
+    let calls = vm.calls();
+    let built = calls.iter().filter(|call| call.starts_with("build"));
+    assert_eq!(built.count(), 1, "an effect waits: {calls:?}");
+    assert_eq!(queued().await.as_deref(), Some(&*new));
+}
+
+/// What breaks the VM may be any of the packages before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_counts_only_in_a_new_vm_and_the_page_says_why() {
+    let r = Runners::new("alice/broken").await;
+    let runner = r.enroll(true).await;
+    let commit = r.commit(1, "flake", None).await;
+    let names = ["a", "b", "c", "d"];
+    let packages: Vec<_> = names
+        .iter()
+        .map(|name| ("packages", *name, *name))
+        .collect();
+    let vm = FakeVm::new(Script {
+        manifests: HashMap::from([("flake".into(), manifest(&packages))]),
+        broken: names[1..].iter().map(|name| drv(name)).collect(),
+        ..Script::default()
+    });
+    r.queue("trunk", &commit, None, None).await;
+    r.run(&runner, &vm).await;
+    let db = &r.f.state.db;
+    db.execute_unprepared("DELETE FROM shelter_exports; DELETE FROM shelter_nars")
+        .await
+        .unwrap();
+    r.queue("cache", &commit, None, None).await;
+    let tries = async || {
+        let sql = "SELECT coalesce(sum(tries), 0) FROM shelter_exports";
+        let row = db.query_one_raw(statement(sql, [])).await;
+        let tries: i64 = row.unwrap().unwrap().try_get_by_index(0).unwrap();
+        tries
+    };
+    // They are tried in the order of their derivations. "b" is the first to fail in a VM that others
+    // used, so the next job starts with it.
+    for (built, expected) in [(&["d", "a", "b"][..], 1), (&["b", "c"], 2)] {
+        vm.calls();
+        assert_eq!(r.run(&runner, &vm).await.kind, RunnerJobKind::Cache);
+        let calls = vm.calls();
+        let builds = calls.iter().filter_map(|call| call.strip_prefix("build "));
+        assert_eq!(builds.collect::<Vec<_>>(), built);
+        assert_eq!(tries().await, expected);
+    }
+    let user = &r.f.alice.user.id;
+    let page = ci_automation::flake_evaluation_inner(&r.f.state, user, r.f.path, &commit);
+    let outputs = page.await.unwrap().unwrap().outputs;
+    let failed: Vec<_> = outputs
+        .iter()
+        .filter_map(|output| output.cache_error.as_deref())
+        .collect();
+    assert_eq!(failed.len(), 2);
+    assert!(
+        failed
+            .iter()
+            .all(|error| error.contains("It does not build: ")),
+        "{failed:?}"
+    );
+    // It ends, however many fail.
+    let left = "SELECT 1 FROM sandbox_jobs WHERE kind = 'cache' AND status = 'queued'";
+    let mut jobs = 0;
+    while db
+        .query_one_raw(statement(left, []))
+        .await
+        .unwrap()
+        .is_some()
+    {
+        jobs += 1;
+        assert!(jobs < 20);
+        r.run(&runner, &vm).await;
+    }
+    assert_eq!(tries().await, 9);
+    assert!(r.is_cached("a").await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clearing_the_build_cache_ends_the_additions_to_the_binary_cache() {
+    let r = Runners::new("alice/cleared").await;
+    let runner = r.enroll(true).await;
+    let commit = r.commit(1, "flake", None).await;
+    let db = &r.f.state.db;
+    let packages = [
+        ("packages", "a", "a"),
+        ("packages", "b", "b"),
+        ("packages", "c", "c"),
+    ];
+    let vm = FakeVm::new(Script {
+        manifests: HashMap::from([("flake".into(), manifest(&packages))]),
+        ..Script::default()
+    });
+    let empty_cache = "DELETE FROM shelter_exports; DELETE FROM shelter_nars";
+    let trunk = async || {
+        r.queue("trunk", &commit, None, None).await;
+        r.run(&runner, &vm).await;
+        db.execute_unprepared(empty_cache).await.unwrap();
+        vm.calls();
+    };
+    trunk().await;
+    let clear = async || {
+        let path = r.f.project_path();
+        clear_build_cache(&r.f.store.storage, db, &r.f.state.data_dir, &path).await
+    };
+    let cache_jobs = async || {
+        let sql = "SELECT count(*) FROM sandbox_jobs WHERE kind = 'cache' AND status = 'queued'";
+        let row = db.query_one_raw(statement(sql, [])).await;
+        let count: i64 = row.unwrap().unwrap().try_get_by_index(0).unwrap();
+        count
+    };
+
+    // One runs, with two more packages to go.
+    r.queue("cache", &commit, None, None).await;
+    let job = r.claim(&runner).await.unwrap();
+    assert_eq!(job.kind, RunnerJobKind::Cache);
+    let refusal = clear().await.unwrap_err().to_string();
+    assert!(
+        refusal.contains("1 running job(s) that add packages"),
+        "{refusal}"
+    );
+    let active = Arc::new(AtomicU32::new(1));
+    execute_job(&r.client(&runner), &vm, &active, job).await;
+    let calls = vm.calls();
+    let built = calls.iter().filter(|call| call.starts_with("build"));
+    assert_eq!(built.count(), 1, "{calls:?}");
+    assert_eq!(cache_jobs().await, 0);
+    clear().await.unwrap();
+    // The runner has deleted its old files.
+    let deleted = "DELETE FROM ci_cache_clears";
+    db.execute_unprepared(deleted).await.unwrap();
+
+    // The next build of trunk goes on with it, and one that only waits holds nothing up.
+    r.queue("trunk", &commit, Some(&commit), None).await;
+    r.run(&runner, &vm).await;
+    assert_eq!(cache_jobs().await, 1);
+    clear().await.unwrap();
+    assert_eq!(cache_jobs().await, 0);
+    db.execute_unprepared(deleted).await.unwrap();
+    assert!(r.claim(&runner).await.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -958,12 +1464,19 @@ async fn who_follows_a_queued_run_sees_it_start() {
     let job = r.queue("scratch", &commit, None, None).await;
     let (state, user) = (&r.f.state, &r.f.alice.user.id);
     let followed = ci::Followed::Scratch(job);
-    let events = ci::follow_run(state, user, &r.project, followed, &commit).await.unwrap();
+    let events = ci::follow_run(state, user, &r.project, followed, &commit)
+        .await
+        .unwrap();
     let mut events = std::pin::pin!(events);
     let first = events.next().await.unwrap().snapshot.unwrap();
     assert_eq!(first.status, ci::CheckStatus::Queued);
     let _lease = r.claim(&runner).await.unwrap();
-    let started = events.next().await.unwrap().snapshot.expect("it says that the run started");
+    let started = events
+        .next()
+        .await
+        .unwrap()
+        .snapshot
+        .expect("it says that the run started");
     assert_eq!(started.status, ci::CheckStatus::Running);
     assert_eq!(started.target_system.as_deref(), Some(SYSTEM));
     assert_eq!(started.runner_name.as_deref(), Some("arm"));
@@ -1102,8 +1615,9 @@ async fn a_proposal_passes_once_the_checks_of_every_system_have() {
     remove(&intel).await;
     assert_eq!(end_abandoned_jobs(&r.f.state).await.unwrap(), 2);
     let (shown, gate, lock) = state().await;
-    assert!(shown.starts_with("error No runner can take"), "{shown}");
-    assert_eq!((gate.as_str(), lock), ("not_configured", Some(false)));
+    assert!(shown.starts_with("error No CI runner for"), "{shown}");
+    // Whoever removes the runners doesn't waive the check with that.
+    assert_eq!((gate.as_str(), lock), ("missing", Some(false)));
     let arm = r.enroll(true).await;
     let intel = ci_runners::create_runner(db, Some(&r.project), "intel", &systems, &[], 1, user)
         .await
@@ -1126,7 +1640,9 @@ async fn a_proposal_passes_once_the_checks_of_every_system_have() {
     let viewer = super::guard(&context, &web).await;
     let check = ci::proposal_check(&web, viewer, r.f.path.to_owned(), 1, tip.clone());
     let runs = check.await.unwrap().system_runs.into_iter();
-    let runs: Vec<_> = runs.map(|run| (run.system, run.runner_name, run.no_runner)).collect();
+    let runs: Vec<_> = runs
+        .map(|run| (run.system, run.runner_name, run.no_runner))
+        .collect();
     assert_eq!(
         runs,
         [
@@ -1574,6 +2090,8 @@ struct Left {
     rebuilt: Vec<(String, String, Vec<String>)>,
     /// The closures of the proposal's tip, by package.
     compared: Vec<String>,
+    /// What the cache has after a push that changed only `app`, when it had lost everything.
+    restored: Vec<String>,
 }
 
 /// Has `run` do all jobs that are queued, after each step.
@@ -1611,6 +2129,32 @@ async fn work(f: &ProjectFixture, run: impl AsyncFn()) -> Left {
     assert_eq!(status, 201, "{detail}");
     run().await;
 
+    let built = project
+        .storage
+        .read_all_builds(project.id, &commit)
+        .await
+        .unwrap();
+    db.execute_unprepared(
+        "DELETE FROM shelter_builds; DELETE FROM shelter_nars;
+         DELETE FROM shelter_nar_derivers; DELETE FROM shelter_exports",
+    )
+    .await
+    .unwrap();
+    let mut objects = Objects::new();
+    let files = [("flake.nix", FLAKE), ("value", "three\n")];
+    let next = objects.commit_files(3, &[&base], "next", &files);
+    f.push(objects, vec![update("main", Some(&base), Some(&next))])
+        .await;
+    run().await;
+    let next = hex::encode(&next);
+    let builds = project.storage.read_all_builds(project.id, &next).await;
+    let mut restored = Vec::new();
+    for build in builds.unwrap() {
+        let nar = project.storage.read_nar(project.id, &build.nar_hash, None);
+        assert!(nar.await.unwrap().is_some(), "{}", build.attr);
+        restored.push(build.attr);
+    }
+
     let jobs = db
         .query_all_raw(statement(
             "SELECT kind, status, log FROM sandbox_jobs ORDER BY id",
@@ -1627,11 +2171,6 @@ async fn work(f: &ProjectFixture, run: impl AsyncFn()) -> Left {
         eprintln!("--- {} {}\n{}", column(0), column(1), column(2));
         (column(0), column(1))
     });
-    let built = project
-        .storage
-        .read_all_builds(project.id, &commit)
-        .await
-        .unwrap();
     let view = ci_repro::get_reproducibility_inner(&f.state, &f.alice.user.id, &id, f.path);
     let rebuilt = view.await.unwrap().results.into_iter().map(|result| {
         let files = result.diff_files.into_iter().map(|file| file.path);
@@ -1650,7 +2189,168 @@ async fn work(f: &ProjectFixture, run: impl AsyncFn()) -> Left {
             .collect(),
         rebuilt: rebuilt.collect(),
         compared: closures.into_keys().map(|(_, name)| name).collect(),
+        restored,
     }
+}
+
+/// A runner of its own that boots VMs. Needs the variables that [`super::ci_debug::vm::runner`] checks.
+struct RemoteVms {
+    created: CreatedCiRunner,
+    backend: Arc<PlaypenBackend>,
+    _state: tempfile::TempDir,
+}
+
+impl RemoteVms {
+    async fn new(r: &Runners) -> Self {
+        let systems = ["x86_64-linux".to_owned()];
+        let server = ci_runners::SERVER;
+        let created =
+            ci_runners::create_runner(&r.f.state.db, None, "vm", &systems, &[], 1, server).await;
+        let state = tempfile::tempdir().unwrap();
+        let backend = PlaypenBackend::open(PlaypenBackendConfig {
+            vmm: std::env::var_os("PLAYPEN_VMM").unwrap().into(),
+            image: std::env::var_os("PLAYPEN_TEST_NIX_IMAGE").unwrap().into(),
+            state_dir: state.path().to_owned(),
+            cgroup: CgroupSelection::Off,
+            cpus: 2,
+            memory_mib: 2048,
+            check_timeout_secs: 300,
+            build_cache_mib: 1024,
+            public_cache_mib: 1024,
+        });
+        Self {
+            created: created.unwrap(),
+            backend: Arc::new(backend.unwrap()),
+            _state: state,
+        }
+    }
+
+    async fn run_jobs(&self, r: &Runners) {
+        let client = r.client(&self.created);
+        let request = PollRequest {
+            systems: vec!["x86_64-linux".to_owned()],
+            labels: Vec::new(),
+            image_id: None,
+            version: None,
+            active_jobs: 0,
+            max_jobs: 1,
+            wait_secs: Some(0),
+            ..PollRequest::new(Vec::new())
+        };
+        while let Some(PollAnswer::Job(job)) = client.poll(&request).await.unwrap() {
+            execute_job(&client, &self.backend, &Arc::new(AtomicU32::new(1)), *job).await;
+        }
+    }
+}
+
+/// Proposes a host that `nix flake check` passes over, and checks that the required check fails.
+async fn a_broken_home_fails_the_check(f: &ProjectFixture, run: impl AsyncFn()) {
+    let mut objects = Objects::new();
+    let flake = |more: &str| {
+        let unit = r#"derivation { name = "unit"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo > $out" ]; }"#;
+        format!("{{ outputs = _: {{ checks.x86_64-linux.unit = {unit}; {more} }}; }}\n")
+    };
+    let base = objects.commit_files(1, &[], "base", &[("flake.nix", &flake(""))]);
+    // The effect needs to know the repository, which is no mistake.
+    let broken = flake(
+        r#"homeConfigurations.nea = { }.nea;
+        herculesCI = { primaryRepo, branch, ... }: { onPush.default.outputs.effects.deploy = derivation {
+          name = "deploy"; system = "x86_64-linux"; builder = "/bin/sh"; isEffect = true;
+          target = primaryRepo.remoteHttpUrl + branch;
+        }; };"#,
+    );
+    let tip = objects.commit_files(2, &[&base], "tip", &[("flake.nix", &broken)]);
+    let moves = vec![
+        update("main", None, Some(&base)),
+        update("feature", None, Some(&tip)),
+    ];
+    f.push(objects, moves).await;
+    let log = failed_check_of_feature(f, run).await;
+    assert!(log.contains("The checks passed, but"), "{log}");
+    assert!(
+        log.contains("homeConfigurations.nea does not evaluate"),
+        "{log}"
+    );
+    assert!(
+        !log.contains("effects") && !log.contains("herculesCI"),
+        "{log}"
+    );
+}
+
+/// Proposes to break a package of a Tack project, and checks that its required check fails.
+async fn a_broken_tack_package_fails_the_check(f: &ProjectFixture, run: impl AsyncFn()) {
+    let mut objects = Objects::new();
+    let commit = |objects: &mut Objects, seed: u8, parents: &[&bytes::Bytes], greet: &str| {
+        let unit = r#"derivation { name = "unit"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo > $out" ]; }"#;
+        let ci = format!(
+            "{{ checks.x86_64-linux.unit = {unit}; packages.x86_64-linux.greet = {greet}; }}\n"
+        );
+        let pins = objects.tree(&[("pins.toml", b"".as_slice())]);
+        let ci = objects.raw(shelter_proto::ids::ObjectKind::File, ci.as_bytes());
+        let root = objects.tree_entries(&[("40000", ".tack", &pins), ("100644", "ci.nix", &ci)]);
+        objects.commit(seed, parents, &root, "c")
+    };
+    let good = r#"derivation { name = "greet"; system = "x86_64-linux"; builder = "/bin/sh"; }"#;
+    let base = commit(&mut objects, 1, &[], good);
+    let tip = commit(&mut objects, 2, &[&base], "throw \"no\"");
+    let moves = vec![
+        update("main", None, Some(&base)),
+        update("feature", None, Some(&tip)),
+    ];
+    f.push(objects, moves).await;
+    let log = failed_check_of_feature(f, run).await;
+    assert!(log.contains("packages.x86_64-linux.greet"), "{log}");
+}
+
+/// Proposes the bookmark `feature`, runs the jobs, and gives the log of its check, which has to fail.
+async fn failed_check_of_feature(f: &ProjectFixture, run: impl AsyncFn()) -> String {
+    let input =
+        json!({ "title": "t", "body": "", "cuts": [], "source": { "bookmark": "feature" } });
+    let (status, detail) = f
+        .rest(&f.alice, "POST", "proposals", &[], Some(input))
+        .await;
+    assert_eq!(status, 201, "{detail}");
+    run().await;
+    let sql = "SELECT status, log FROM sandbox_jobs WHERE kind = 'proposal'";
+    let job = f.state.db.query_one_raw(statement(sql, [])).await;
+    let job = job.unwrap().unwrap();
+    let (status, log): (String, String) = (
+        job.try_get_by_index(0).unwrap(),
+        job.try_get_by_index(1).unwrap(),
+    );
+    assert_eq!(status, "failed", "{log}");
+    log
+}
+
+/// Needs what the tests of playpen-nix need, and skips itself without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_output_that_does_not_evaluate_fails_the_check_on_every_runner() {
+    let mut local = ProjectFixture::new("alice/tack-local").await;
+    let Some(runner) = super::ci_debug::vm::runner(&local.state) else {
+        return;
+    };
+    local.state.ci = Some(runner.clone());
+    local.app = super::router(local.state.clone());
+    a_broken_tack_package_fails_the_check(&local, async || {
+        super::ci_debug::vm::run_jobs(&local.state, &runner).await
+    })
+    .await;
+
+    let r = Runners::new("alice/tack-remote").await;
+    let remote = RemoteVms::new(&r).await;
+    a_broken_tack_package_fails_the_check(&r.f, async || remote.run_jobs(&r).await).await;
+
+    let mut local = ProjectFixture::new("alice/home-local").await;
+    local.state.ci = super::ci_debug::vm::runner(&local.state);
+    let runner = local.state.ci.clone().unwrap();
+    local.app = super::router(local.state.clone());
+    a_broken_home_fails_the_check(&local, async || {
+        super::ci_debug::vm::run_jobs(&local.state, &runner).await
+    })
+    .await;
+    let r = Runners::new("alice/home-remote").await;
+    let remote = RemoteVms::new(&r).await;
+    a_broken_home_fails_the_check(&r.f, async || remote.run_jobs(&r).await).await;
 }
 
 /// Needs what the tests of playpen-nix need, and skips itself without it.
@@ -1673,6 +2373,8 @@ async fn this_server_and_a_remote_runner_leave_the_same_in_real_vms() {
             pair("reproducibility", "failed"),
             pair("proposal", "passed"),
             pair("eval", "passed"),
+            pair("trunk", "passed"),
+            pair("cache", "passed"),
         ],
         built: vec![
             pair("packages", "app"),
@@ -1685,44 +2387,12 @@ async fn this_server_and_a_remote_runner_leave_the_same_in_real_vms() {
         ],
         // `random` is the same derivation as in trunk.
         compared: vec!["app".into()],
+        restored: vec!["app".into(), "default".into(), "random".into()],
     };
     assert_eq!(here, expected);
 
     let r = Runners::new("alice/remote").await;
-    let systems = ["x86_64-linux".to_owned()];
-    let user = r.f.alice.user.id.as_str();
-    let db = &r.f.state.db;
-    let created = ci_runners::create_runner(db, None, "vm", &systems, &[], 1, user)
-        .await
-        .unwrap();
-    let state = tempfile::tempdir().unwrap();
-    let backend = PlaypenBackend::open(PlaypenBackendConfig {
-        vmm: std::env::var_os("PLAYPEN_VMM").unwrap().into(),
-        image: std::env::var_os("PLAYPEN_TEST_NIX_IMAGE").unwrap().into(),
-        state_dir: state.path().to_owned(),
-        cgroup: CgroupSelection::Off,
-        cpus: 2,
-        memory_mib: 2048,
-        check_timeout_secs: 300,
-        build_cache_mib: 1024,
-        public_cache_mib: 1024,
-    });
-    let backend = Arc::new(backend.unwrap());
-    let there = work(&r.f, async || {
-        let client = r.client(&created);
-        let request = PollRequest {
-            systems: systems.to_vec(),
-            labels: Vec::new(),
-            image_id: None,
-            version: None,
-            active_jobs: 0,
-            max_jobs: 1,
-            wait_secs: Some(0),
-        };
-        while let Some(job) = client.poll(&request).await.unwrap() {
-            execute_job(&client, &backend, &Arc::new(AtomicU32::new(1)), job).await;
-        }
-    })
-    .await;
+    let remote = RemoteVms::new(&r).await;
+    let there = work(&r.f, async || remote.run_jobs(&r).await).await;
     assert_eq!(there, expected);
 }

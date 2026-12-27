@@ -712,6 +712,13 @@ pub async fn wiki_links(
     let wiki = Wiki::require(state, &project).await?;
     let id_len = wiki.snapshot.project().id_len();
     let commit = reads::full_commit_id(&commit_id, id_len)?;
+    visitors::check_commit(
+        state,
+        visitor.id(),
+        &wiki.snapshot.project().key,
+        &commit_id,
+    )
+    .await?;
     wiki.links(state, &commit, &file, &targets).await
 }
 
@@ -731,13 +738,18 @@ impl Wiki {
         let inside = paths.iter().flatten().cloned().collect();
         let mut found = self.snapshot.find_pages(commit, inside).await?.into_iter();
         let mut links = Vec::with_capacity(paths.len());
+        // Only folders need the list of all pages, which is long.
+        let mut pages = None;
         for path in paths {
             // `found` has one entry for each path inside the repository.
             let found = path.as_ref().and_then(|_| found.next());
             let (kind, path) = match (found, path) {
                 (Some(Found::Page(page)), _) => (LinkKind::Page, Some(page.path)),
                 (Some(Found::Folder), Some(path)) => {
-                    let pages = self.pages(state, commit).await?;
+                    let pages = match &mut pages {
+                        Some(pages) => pages,
+                        pages => pages.insert(self.pages(state, commit).await?),
+                    };
                     let below = format!("{path}/");
                     let has_pages = path.is_empty()
                         || pages.truncated

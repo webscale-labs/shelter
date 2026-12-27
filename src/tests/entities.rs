@@ -27,9 +27,9 @@ use crate::server::entities::{
     thread_comment_revision, user, work_item, work_item_label,
 };
 use crate::server::enums::{
-    DiffSide, FormFieldType, IssueState, ProjectRole, ProjectVisibility, ProposalEventKind, ProposalGroupState,
-    ProposalMergeStrategy, ProposalReviewState, ProposalRevisionTrigger, ProposalSourceKind,
-    ProposalState, WorkItemKind,
+    DiffSide, FormFieldType, IssueState, ProjectRole, ProjectVisibility, ProposalEventKind,
+    ProposalGroupState, ProposalMergeStrategy, ProposalReviewState, ProposalRevisionTrigger,
+    ProposalSourceKind, ProposalState, WorkItemKind,
 };
 use crate::server::project::Limits;
 use crate::server::storage::ProjectId as StorageProjectId;
@@ -303,7 +303,8 @@ async fn users_and_projects_reconcile_and_foreign_keys() {
     );
 
     // Create project via HTTP POST and check ERD defaults.
-    let storage_project_id: StorageProjectId = super::storage_id(&super::create_project(&app, "alice/demo").await);
+    let storage_project_id: StorageProjectId =
+        super::storage_id(&super::create_project(&app, "alice/demo").await);
     let project_id = ProjectId::from_uuid(storage_project_id.uuid());
 
     let created = project::Entity::find_by_id(project_id.clone())

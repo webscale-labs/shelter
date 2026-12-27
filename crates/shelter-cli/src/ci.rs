@@ -367,7 +367,10 @@ impl DebugSessionCache {
     /// Keeps the 64 entries remembered last.
     fn evict(&mut self) {
         while self.sessions.len() > 64 {
-            let oldest = self.sessions.iter().min_by_key(|(_, entry)| entry.remembered_at);
+            let oldest = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, entry)| entry.remembered_at);
             let Some(oldest) = oldest.map(|(id, _)| id.clone()) else {
                 break;
             };
@@ -433,9 +436,7 @@ async fn resolve_session_client(
     command: &CommandHelper,
     args: &DebugSessionArgs,
 ) -> Result<(Client, i64), CommandError> {
-    let cached = DebugSessionCache::load()
-        .sessions
-        .remove(&args.session_id);
+    let cached = DebugSessionCache::load().sessions.remove(&args.session_id);
     // A session belongs to one job, so `--project` and `$SHELTER_PROJECT` only matter without it.
     if let Some(entry) = cached {
         let mut client = Client::new(&entry.server, &entry.project_path).map_err(user_error)?;
@@ -475,7 +476,10 @@ fn text(value: &Value, field: &str, default: &str) -> String {
 /// Says that the server cut `what`, if `value` is marked so.
 fn warn_truncated(ui: &Ui, value: &Value, what: &str) -> Result<(), CommandError> {
     if value["truncated"].as_bool().unwrap_or(false) {
-        writeln!(ui.warning_default(), "The server cut {what}, which is too long.")?;
+        writeln!(
+            ui.warning_default(),
+            "The server cut {what}, which is too long."
+        )?;
     }
     Ok(())
 }
@@ -571,9 +575,13 @@ async fn cmd_bisect(
                 break;
             }
             sleep(Duration::from_millis(750)).await;
-            run = poll(async || client.get_project_json(&format!("ci/bisect/{run_id}")).await)
-                .await
-                .map_err(|err| user_error_with_message("Failed to poll bisect run", err))?;
+            run = poll(async || {
+                client
+                    .get_project_json(&format!("ci/bisect/{run_id}"))
+                    .await
+            })
+            .await
+            .map_err(|err| user_error_with_message("Failed to poll bisect run", err))?;
         }
     }
 
@@ -1069,13 +1077,10 @@ async fn cmd_debug(
             json: as_json,
         } => {
             let (client, job_id) = resolve_session_client(ui, command, &session).await?;
-            let res = net(client.ci_debug_reset(
-                job_id,
-                &session.session_id,
-                checkpoint_id.as_deref(),
-            ))
-            .await
-            .map_err(|err| user_error_with_message("Failed to reset debug session", err))?;
+            let res =
+                net(client.ci_debug_reset(job_id, &session.session_id, checkpoint_id.as_deref()))
+                    .await
+                    .map_err(|err| user_error_with_message("Failed to reset debug session", err))?;
             if as_json {
                 return print_json(ui, &res);
             }
@@ -1105,7 +1110,10 @@ async fn cmd_debug(
         }
         DebugCommand::Apply { session } => {
             let args = command.string_args();
-            if args.iter().any(|arg| arg == "--token" || arg.starts_with("--token=")) {
+            if args
+                .iter()
+                .any(|arg| arg == "--token" || arg.starts_with("--token="))
+            {
                 return Err(user_error(
                     "`apply` changes the repo, whose operation log would record the token",
                 )
@@ -1147,7 +1155,13 @@ async fn cmd_debug(
         }
         DebugCommand::Shell { session, drv } => {
             let (client, job_id) = resolve_session_client(ui, command, &session).await?;
-            net(run_debug_shell(&client, job_id, &session.session_id, drv.as_deref())).await
+            net(run_debug_shell(
+                &client,
+                job_id,
+                &session.session_id,
+                drv.as_deref(),
+            ))
+            .await
         }
         DebugCommand::Stop { session } => {
             let (client, job_id) = resolve_session_client(ui, command, &session).await?;
@@ -1263,7 +1277,10 @@ impl Session<'_> {
             .map_err(|err| user_error_with_message("Failed to read a symlink", err))?;
         match (read["exit_code"].as_i64(), read["stdout"].as_str()) {
             (Some(0), Some(target)) => Ok(Some(Entry::Symlink(target.to_owned()))),
-            _ => Err(user_error(format!("Failed to read the symlink {}", one_line(&path)))),
+            _ => Err(user_error(format!(
+                "Failed to read the symlink {}",
+                one_line(&path)
+            ))),
         }
     }
 }
@@ -1367,8 +1384,8 @@ async fn run_debug_shell(
         }
     }
     let interactive = std::io::stdin().is_terminal();
-    let _raw = (interactive && crossterm::terminal::enable_raw_mode().is_ok())
-        .then_some(RawModeGuard);
+    let _raw =
+        (interactive && crossterm::terminal::enable_raw_mode().is_ok()).then_some(RawModeGuard);
 
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);

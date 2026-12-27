@@ -245,9 +245,16 @@ async fn fetch_commits(
         workspace_command.workspace_name(),
         command.string_args(),
     );
-    tx.repo_mut().index_commits(&commits).await.map_err(user_error)?;
-    tx.commit(format!("fetch {} commits from {}", commits.len(), entry.url))
-        .await?;
+    tx.repo_mut()
+        .index_commits(&commits)
+        .await
+        .map_err(user_error)?;
+    tx.commit(format!(
+        "fetch {} commits from {}",
+        commits.len(),
+        entry.url
+    ))
+    .await?;
     print_transfer(ui, &outcome)?;
     Ok(())
 }
@@ -557,9 +564,7 @@ pub async fn fetch_into(
     );
     for (name, id) in sent {
         let is_commit = git_repo
-            .find_header(
-                gix::ObjectId::try_from(id.as_bytes()).map_err(user_error)?,
-            )
+            .find_header(gix::ObjectId::try_from(id.as_bytes()).map_err(user_error)?)
             .is_ok_and(|header| header.kind() == gix::object::Kind::Commit);
         if !is_commit {
             return Err(user_error(format!(

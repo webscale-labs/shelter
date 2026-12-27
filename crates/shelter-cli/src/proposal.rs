@@ -58,12 +58,12 @@ use shelter_proto::rest::AUTHOR_CALLER;
 use shelter_proto::rest::AddProposalLink;
 use shelter_proto::rest::CheckStatus;
 use shelter_proto::rest::CreateProposal;
+use shelter_proto::rest::HiddenLinks;
 use shelter_proto::rest::ProposalDetail;
 use shelter_proto::rest::ProposalGroup;
 use shelter_proto::rest::ProposalGroupState;
 use shelter_proto::rest::ProposalLink;
 use shelter_proto::rest::ProposalLinkKind;
-use shelter_proto::rest::HiddenLinks;
 use shelter_proto::rest::ProposalLinks;
 use shelter_proto::rest::ProposalPatch;
 use shelter_proto::rest::ProposalSource;
@@ -980,7 +980,9 @@ impl Proposer<'_> {
                 .map_err(user_error)?;
         }
         if pushed || edited {
-            let detail = net(self.client.proposal(number)).await.map_err(user_error)?;
+            let detail = net(self.client.proposal(number))
+                .await
+                .map_err(user_error)?;
             writeln!(
                 self.ui.status(),
                 "Updated proposal #{number}: {} ({}).",
@@ -1002,7 +1004,11 @@ impl Proposer<'_> {
 
     fn print_planned_links(&self) -> Result<(), CommandError> {
         for (kind, to) in self.links() {
-            writeln!(self.ui.status(), "Would add a link: {} {to}.", link_verb(kind))?;
+            writeln!(
+                self.ui.status(),
+                "Would add a link: {} {to}.",
+                link_verb(kind)
+            )?;
         }
         Ok(())
     }
@@ -1474,19 +1480,25 @@ async fn cmd_view(
         writeln!(ui.stdout(), "{url}")?;
         return Ok(());
     }
-    let (detail, links) = net(futures::future::try_join(
+    let (detail, links, pins) = net(futures::future::join3(
         client.proposal(number),
         client.proposal_links(number),
+        client.proposal_pins(number),
     ))
-    .await
-    .map_err(user_error)?;
-    let pins = net(client.proposal_pins(number)).await;
+    .await;
+    let detail = detail.map_err(user_error)?;
     let mut out = ui.stdout();
     write_detail(&mut out, &detail, &url)?;
-    write_links(&mut out, links, &entry.path)?;
+    // The rest of the proposal doesn't need the links and pins, and older servers don't have them.
+    match links {
+        Ok(links) => write_links(&mut out, links, &entry.path)?,
+        Err(error) => writeln!(
+            ui.warning_default(),
+            "Could not load the linked proposals: {error}"
+        )?,
+    }
     match pins {
         Ok(pins) => write_pins(&mut out, &pins)?,
-        // The rest of the proposal doesn't need them, and older servers don't have them.
         Err(error) => writeln!(
             ui.warning_default(),
             "Could not load the pinned inputs: {error}"
@@ -1606,7 +1618,11 @@ fn write_pins(
         writeln!(out, "  warning: {warning}")?;
     }
     for pin in &pins.pins {
-        let action = if pin.can_update { " [update available]" } else { "" };
+        let action = if pin.can_update {
+            " [update available]"
+        } else {
+            ""
+        };
         writeln!(out, "  {}  {}{action}", pin.input, pin.summary)?;
         if let Some(warning) = &pin.warning {
             writeln!(out, "    warning: {warning}")?;

@@ -88,6 +88,9 @@ use shelter_proto::refs::is_reserved_bookmark_name;
 use shelter_proto::rest::one_line;
 use shelter_proto::walk::Planner;
 
+/// How many bookmarks the description of a push names.
+const MAX_NAMED: usize = 5;
+
 use crate::RemoteArg;
 use crate::client::Client;
 use crate::client::is_lost_pack_error;
@@ -351,10 +354,7 @@ pub async fn push_refs(
         options.dry_run,
     )
     .await?;
-    let Some(response) = delivery
-        .push(&old_targets, &updates, &description)
-        .await?
-    else {
+    let Some(response) = delivery.push(&old_targets, &updates, &description).await? else {
         return Ok(None);
     };
 
@@ -440,21 +440,19 @@ pub async fn reupload_head(
         .and_then(|mut pending| pending.forget_packs(lost))
         .map_err(user_error)?;
     writeln!(ui.warning_default(), "{LOST_PACKS_WARNING}")?;
-    Ok(
-        Delivery::start(
-            ui,
-            repo,
-            repo_path,
-            remote_name,
-            entry,
-            std::slice::from_ref(head),
-            false,
-        )
-        .await?
-        .upload()
-        .await?
-        .unwrap_or_default(),
+    Ok(Delivery::start(
+        ui,
+        repo,
+        repo_path,
+        remote_name,
+        entry,
+        std::slice::from_ref(head),
+        false,
     )
+    .await?
+    .upload()
+    .await?
+    .unwrap_or_default())
 }
 
 const LOST_PACKS_WARNING: &str =
@@ -607,7 +605,11 @@ impl<'a> Delivery<'a> {
             let Some((mut plan, packs)) = self.build(old_targets).await? else {
                 return Ok(None);
             };
-            let request = push_request(updates, description, std::mem::take(&mut plan.pending_packs));
+            let request = push_request(
+                updates,
+                description,
+                std::mem::take(&mut plan.pending_packs),
+            );
             let sent = send(
                 self.ui,
                 &self.client,
@@ -844,14 +846,19 @@ async fn select_updates(
             update.name.as_symbol(),
             remote.as_symbol()
         ),
-        _ => format!(
-            "push bookmarks {} to shelter remote {}",
-            updates
-                .iter()
+        _ => {
+            let names = (updates.iter().take(MAX_NAMED))
                 .map(|update| update.name.as_symbol())
-                .join(", "),
-            remote.as_symbol()
-        ),
+                .join(", ");
+            let more = match updates.len().saturating_sub(MAX_NAMED) {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            format!(
+                "push bookmarks {names}{more} to shelter remote {}",
+                remote.as_symbol()
+            )
+        }
     };
     Ok((updates, description))
 }
@@ -1717,10 +1724,7 @@ async fn plan_push(
             .add_commit_with_hints(&convert::id_bytes(id), hints)
             .await
             .map_err(|err| {
-                user_error_with_message(
-                    format!("Won't push commit {}", short_commit_hash(id)),
-                    err,
-                )
+                user_error_with_message(format!("Won't push commit {}", short_commit_hash(id)), err)
             })?;
     }
     Ok(PushPlan {

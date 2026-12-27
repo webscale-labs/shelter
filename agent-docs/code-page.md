@@ -62,7 +62,7 @@ Each renders in place, the rest of the page still there:
 | Revision or path not found, bad `rev` | `Problem` with the read's message in the main column; the rail beside it (no selected row, no `Browse files at`), so another revision can be picked for the same path |
 | Revset parse error, timeout | `Problem` inside the rail or History; the field keeps the text |
 | Empty revset or page | "The revset X has no changes" / "No change of X touches {path}" |
-| No outline | a note by `FileSymbols.unavailable` (unsupported language, binary, too large, conflicted, link or submodule); a failed `file_symbols` read says so |
+| No outline | a note by `FileSymbols.unavailable` (unsupported language, binary, too large, conflicted, link or submodule, too much for the parser); a failed `file_symbols` read says so |
 | Empty directory | `Entries`' empty state |
 | A render that fails anyway | `src/routes/root-error.tsx`: the status, the message, and the error digest of the server's log record |
 

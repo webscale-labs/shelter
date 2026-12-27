@@ -2,23 +2,21 @@
 //! order, with 1-based line numbers.
 //!
 //! Supported languages are parsed into syntax trees via `tree-sitter` (MIT/Apache-2.0 grammars)
-//! or `pulldown-cmark` for Markdown, with a strict parse time budget and iterative bounded tree
-//! traversal so untrusted files can never stall or overflow a worker thread.
+//! or `pulldown-cmark` for Markdown. A file can crash a grammar's C code, make it take gigabytes, or
+//! stall it, and nothing in the process can stop that. So the server never calls [`outline`] itself:
+//! it asks a process of [`parse_worker`](crate::server::parse_worker).
 //!
 //! Lines are counted as the code view counts them: by `\n`, the first line is 1.
 
-use std::ops::ControlFlow;
-use std::time::{Duration, Instant};
-
 use pulldown_cmark::{Event, Parser as MarkdownParser, Tag, TagEnd};
-use tree_sitter::{Node, ParseOptions, ParseState, Parser, Tree};
+use tree_sitter::{Node, Parser, Tree};
 
-/// Maximum wall-clock time spent parsing one file before aborting the tree-sitter parse.
-const PARSE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Maximum CST nesting depth traversed iteratively.
 const MAX_WALK_DEPTH: usize = 256;
 /// Maximum CST nodes visited in one file outline.
 const MAX_VISITED_NODES: usize = 250_000;
+/// Longest name, in bytes. Declarations in each other can all have most of the file as their name.
+const MAX_NAME: usize = 512;
 
 /// What a symbol declares.
 #[treat::schema(module = "reads", rename = "SymbolKind", rename_all = "snake_case")]
@@ -37,7 +35,7 @@ pub enum Kind {
 }
 
 /// One declaration.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Symbol {
     pub name: String,
     pub kind: Kind,
@@ -46,7 +44,7 @@ pub struct Symbol {
 }
 
 /// The languages with a syntax-tree outline extractor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Language {
     Rust,
     TypeScript,
@@ -140,38 +138,18 @@ impl Language {
     }
 }
 
-/// The declarations of `text` in `language`, at most `max` of them; `true` when there were more.
+/// The declarations of `text` in `language`, at most `max` of them; `true` when there may be more.
 pub fn outline(language: Language, text: &str, max: usize) -> (Vec<Symbol>, bool) {
     if language == Language::Markdown {
         return markdown_outline(text, max);
     }
-    let Some(ts_lang) = language.ts_language() else {
-        return (Vec::new(), false);
-    };
-    let Some(tree) = parse_bounded(ts_lang, text) else {
-        return (Vec::new(), false);
-    };
-    walk_tree(language, &tree, text, max)
-}
-
-fn parse_bounded(language: tree_sitter::Language, text: &str) -> Option<Tree> {
     let mut parser = Parser::new();
-    parser.set_language(&language).ok()?;
-    let deadline = Instant::now() + PARSE_TIMEOUT;
-    let mut callback = |_: &ParseState| {
-        if Instant::now() >= deadline {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    };
-    let options = ParseOptions::new().progress_callback(&mut callback);
-    let bytes = text.as_bytes();
-    parser.parse_with_options(
-        &mut |offset, _| bytes.get(offset..).unwrap_or(&[]),
-        None,
-        Some(options),
-    )
+    let tree = language
+        .ts_language()
+        .filter(|grammar| parser.set_language(grammar).is_ok())
+        .and_then(|_| parser.parse(text, None))
+        .expect("each other language has a grammar of this version, and nothing stops the parser");
+    walk_tree(language, &tree, text, max)
 }
 
 struct Collector {
@@ -190,7 +168,7 @@ impl Collector {
     }
 
     fn push(&mut self, kind: Kind, name: String, line: usize) {
-        let name = name.trim().to_owned();
+        let mut name = name.trim().to_owned();
         if name.is_empty() {
             return;
         }
@@ -198,29 +176,62 @@ impl Collector {
             self.truncated = true;
             return;
         }
+        if name.len() > MAX_NAME {
+            name.truncate(name.floor_char_boundary(MAX_NAME));
+            name.push('…');
+        }
         self.symbols.push(Symbol { name, kind, line });
+    }
+}
+
+/// Where a node is. To find a parent, tree-sitter searches from the root, so the walk brings along
+/// what is asked of the nodes above.
+#[derive(Clone, Copy, Default)]
+struct Place<'a> {
+    depth: usize,
+    /// The kinds of the parent and of its parent.
+    parent: &'a str,
+    grandparent: &'a str,
+    /// Nix attribute sets above.
+    attrsets: usize,
+}
+
+impl<'a> Place<'a> {
+    /// The place of the children of `node`, which is here.
+    fn below(self, node: Node<'a>) -> Self {
+        let parent = node.kind();
+        let attrset = matches!(parent, "attrset_expression" | "rec_attrset_expression");
+        Self {
+            depth: self.depth + 1,
+            parent,
+            grandparent: self.parent,
+            attrsets: self.attrsets + usize::from(attrset),
+        }
     }
 }
 
 fn walk_tree(language: Language, tree: &Tree, source: &str, max: usize) -> (Vec<Symbol>, bool) {
     let mut out = Collector::new(max);
-    let mut stack: Vec<(Node<'_>, usize)> = vec![(tree.root_node(), 0)];
+    let mut stack = vec![(tree.root_node(), Place::default())];
     let mut visited = 0usize;
 
-    while let Some((node, depth)) = stack.pop() {
-        if out.truncated || visited >= MAX_VISITED_NODES {
+    while let Some((node, place)) = stack.pop() {
+        if visited >= MAX_VISITED_NODES {
+            out.truncated = true;
+        }
+        if out.truncated {
             break;
         }
         visited += 1;
-        let descend = extract_node(language, node, source, &mut out);
-        if !descend || depth >= MAX_WALK_DEPTH {
+        let descend = extract_node(language, node, place, source, &mut out);
+        if !descend || place.depth >= MAX_WALK_DEPTH {
             continue;
         }
+        let below = place.below(node);
+        let first = stack.len();
         let mut cursor = node.walk();
-        let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
-        for child in children.into_iter().rev() {
-            stack.push((child, depth + 1));
-        }
+        stack.extend(node.named_children(&mut cursor).map(|child| (child, below)));
+        stack[first..].reverse();
     }
 
     (out.symbols, out.truncated)
@@ -248,16 +259,22 @@ fn first_child_of_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
 
 /// Visits `node`, emitting any declared symbols into `out`. Returns `true` to descend into
 /// `node`'s children.
-fn extract_node(language: Language, node: Node<'_>, source: &str, out: &mut Collector) -> bool {
+fn extract_node(
+    language: Language,
+    node: Node<'_>,
+    place: Place<'_>,
+    source: &str,
+    out: &mut Collector,
+) -> bool {
     match language {
         Language::Rust => extract_rust(node, source, out),
-        Language::TypeScript | Language::JavaScript => extract_script(node, source, out),
+        Language::TypeScript | Language::JavaScript => extract_script(node, place, source, out),
         Language::Python => extract_python(node, source, out),
-        Language::Go => extract_go(node, source, out),
-        Language::Nix => extract_nix(node, source, out),
+        Language::Go => extract_go(node, place, source, out),
+        Language::Nix => extract_nix(node, place, source, out),
         Language::C | Language::Cpp => extract_c_family(node, source, out),
         Language::Bash => extract_bash(node, source, out),
-        Language::Zig => extract_zig(node, source, out),
+        Language::Zig => extract_zig(node, place, source, out),
         Language::Java => extract_java(node, source, out),
         Language::CSharp => extract_csharp(node, source, out),
         Language::Ruby => extract_ruby(node, source, out),
@@ -340,7 +357,7 @@ fn clean_rust_ident(name: &str) -> String {
     name.strip_prefix("r#").unwrap_or(name).to_owned()
 }
 
-fn extract_script(node: Node<'_>, source: &str, out: &mut Collector) -> bool {
+fn extract_script(node: Node<'_>, place: Place<'_>, source: &str, out: &mut Collector) -> bool {
     match node.kind() {
         "function_declaration" | "generator_function_declaration" | "function_signature" => {
             if let Some(name) = field_text(node, "name", source) {
@@ -385,13 +402,8 @@ fn extract_script(node: Node<'_>, source: &str, out: &mut Collector) -> bool {
             true
         }
         "lexical_declaration" | "variable_declaration" => {
-            let is_top_level = match node.parent() {
-                Some(parent) if parent.kind() == "program" => true,
-                Some(parent) if parent.kind() == "export_statement" => parent
-                    .parent()
-                    .is_some_and(|grand| grand.kind() == "program"),
-                _ => false,
-            };
+            let is_top_level = place.parent == "program"
+                || (place.parent == "export_statement" && place.grandparent == "program");
             if is_top_level {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
@@ -443,7 +455,7 @@ fn extract_python(node: Node<'_>, source: &str, out: &mut Collector) -> bool {
     }
 }
 
-fn extract_go(node: Node<'_>, source: &str, out: &mut Collector) -> bool {
+fn extract_go(node: Node<'_>, place: Place<'_>, source: &str, out: &mut Collector) -> bool {
     match node.kind() {
         "function_declaration" | "method_declaration" => {
             if let Some(name) = field_text(node, "name", source) {
@@ -463,7 +475,7 @@ fn extract_go(node: Node<'_>, source: &str, out: &mut Collector) -> bool {
             false
         }
         "const_declaration" | "var_declaration" => {
-            if node.parent().is_some_and(|p| p.kind() == "source_file") {
+            if place.parent == "source_file" {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
                     if !matches!(child.kind(), "const_spec" | "var_spec") {
@@ -485,14 +497,13 @@ fn extract_go(node: Node<'_>, source: &str, out: &mut Collector) -> bool {
     }
 }
 
-fn extract_nix(node: Node<'_>, source: &str, out: &mut Collector) -> bool {
+fn extract_nix(node: Node<'_>, place: Place<'_>, source: &str, out: &mut Collector) -> bool {
     if node.kind() != "binding" {
         return true;
     }
     // Emit top-level let bindings and shallow attrset bindings (depth <= 2 attrsets), skipping
     // deeply nested option/package trees so large Nix files stay readable.
-    let attrset_depth = nix_attrset_ancestors(node);
-    if attrset_depth > 2 {
+    if place.attrsets > 2 {
         return false;
     }
     let Some(attrpath) = node.child_by_field_name("attrpath") else {
@@ -519,21 +530,7 @@ fn extract_nix(node: Node<'_>, source: &str, out: &mut Collector) -> bool {
                 | "function_expression"
                 | "let_expression"
         )
-    ) && attrset_depth < 2
-}
-
-fn nix_attrset_ancestors(mut node: Node<'_>) -> usize {
-    let mut depth = 0usize;
-    while let Some(parent) = node.parent() {
-        if matches!(
-            parent.kind(),
-            "attrset_expression" | "rec_attrset_expression"
-        ) {
-            depth += 1;
-        }
-        node = parent;
-    }
-    depth
+    ) && place.attrsets < 2
 }
 
 fn extract_c_family(node: Node<'_>, source: &str, out: &mut Collector) -> bool {
@@ -637,7 +634,7 @@ fn extract_bash(node: Node<'_>, source: &str, out: &mut Collector) -> bool {
     true
 }
 
-fn extract_zig(node: Node<'_>, source: &str, out: &mut Collector) -> bool {
+fn extract_zig(node: Node<'_>, place: Place<'_>, source: &str, out: &mut Collector) -> bool {
     match node.kind() {
         "function_declaration" => {
             if let Some(name) = field_text(node, "name", source) {
@@ -646,12 +643,10 @@ fn extract_zig(node: Node<'_>, source: &str, out: &mut Collector) -> bool {
             false
         }
         "variable_declaration" => {
-            let is_container_member = node.parent().is_some_and(|p| {
-                matches!(
-                    p.kind(),
-                    "source_file" | "struct_declaration" | "enum_declaration" | "union_declaration"
-                )
-            });
+            let is_container_member = matches!(
+                place.parent,
+                "source_file" | "struct_declaration" | "enum_declaration" | "union_declaration"
+            );
             if is_container_member {
                 if let Some(ident) = first_child_of_kind(node, "identifier") {
                     let name = node_text(ident, source).trim();
@@ -848,10 +843,12 @@ fn extract_toml(node: Node<'_>, source: &str, out: &mut Collector) -> bool {
 fn markdown_outline(text: &str, max: usize) -> (Vec<Symbol>, bool) {
     let mut out = Collector::new(max);
     let mut in_heading: Option<(usize, String)> = None;
+    let (mut line, mut counted) = (1, 0);
     for (event, range) in MarkdownParser::new(text).into_offset_iter() {
         match event {
             Event::Start(Tag::Heading { .. }) => {
-                let line = text[..range.start].bytes().filter(|&b| b == b'\n').count() + 1;
+                line += memchr::memchr_iter(b'\n', &text.as_bytes()[counted..range.start]).count();
+                counted = range.start;
                 in_heading = Some((line, String::new()));
             }
             Event::Text(chunk) | Event::Code(chunk) => {

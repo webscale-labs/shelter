@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { type FlakeEvaluation, type FlakeOutput, evaluateFlake, flakeEvaluation } from "$/ci_automation";
+import { type FlakeEvaluation, type FlakeOutput, evaluateFlake, flakeEvaluation, runTrunkChecks } from "$/ci_automation";
 import { BuildLog } from "@/components/ci/build-log";
 import { ClosureDiffView } from "@/components/ci/closure-diff";
 import { ClosureExplorer } from "@/components/ci/closure-explorer";
@@ -13,8 +13,9 @@ import { Badge, BadgeDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { outputCommand, shellWord } from "@/lib/commands";
 import { formatSeconds, formatSize, plural } from "@/lib/format";
-import { projectCacheHref, projectHref } from "@/lib/project-route";
+import { flakeUrl, projectCacheHref } from "@/lib/project-route";
 import { SANDBOX_STATUS } from "@/lib/sandbox-status";
 
 /** How often a queued or running evaluation is asked for its result again. */
@@ -159,37 +160,19 @@ function CopyOutputAction({
   const command = (() => {
     if (!origin) return null;
     if (hasFlake) {
-      const ref = `git+${origin}${projectHref(path)}.git?rev=${commit}`;
-      if (row.kind === "checks") {
-        const sys = row.bySystem.has("x86_64-linux")
-          ? "x86_64-linux"
-          : [...row.bySystem.keys()][0] ?? "x86_64-linux";
-        return `nix build "${ref}#checks.${sys}.${row.name}"`;
-      }
-      if (row.kind === "nixosConfigurations") {
-        return `nixos-rebuild build --flake "${ref}#${row.name}"`;
-      }
-      if (row.kind === "homeConfigurations") {
-        return `home-manager build --flake "${ref}#${row.name}"`;
-      }
-      if (row.kind === "deploy.nodes") {
-        return `deploy "${ref}#${row.name}"`;
-      }
-      if (row.kind === "templates") {
-        return `nix flake init -t "${ref}#${row.name}"`;
-      }
-      const target = row.kind === "packages" && row.name === "default" ? ref : `${ref}#${row.name}`;
-      return `${action} "${target}"`;
+      const system = cachedLinux ? "x86_64-linux" : ([...row.bySystem.keys()][0] ?? "x86_64-linux");
+      return outputCommand(flakeUrl(origin, path, commit), { kind: row.kind, system, name: row.name });
     }
     if (cachedLinux?.cachedStorePath) {
-      return `nix copy --from ${origin}${projectCacheHref(path)} ${cachedLinux.cachedStorePath}`;
+      return `nix copy --from ${shellWord(`${origin}${projectCacheHref(path)}`)} ${shellWord(cachedLinux.cachedStorePath)}`;
     }
     return null;
   })();
 
   const label = !hasFlake && cachedLinux?.cachedStorePath ? "nix copy" : action;
   if (!command) {
-    return <span className="text-caption font-mono text-muted-foreground">{action}</span>;
+    const unnamed = origin !== null && hasFlake ? `${label} can’t be given this name` : undefined;
+    return <span className="text-caption font-mono text-muted-foreground" title={unnamed}>{action}</span>;
   }
 
   return (
@@ -259,6 +242,8 @@ export function FlakeOutputs({
   const [absent, setAbsent] = React.useState(false);
   const [failure, setFailure] = React.useState<string | null>(null);
   const [attempt, setAttempt] = React.useState(0);
+  const [starting, setStarting] = React.useState(false);
+  const [startFailure, setStartFailure] = React.useState<string | null>(null);
   const [inspected, setInspected] = React.useState<FlakeOutput | null>(null);
   const [checksOpen, setChecksOpen] = React.useState(false);
 
@@ -290,12 +275,11 @@ export function FlakeOutputs({
     };
   }, [path, commit, evaluate, attempt]);
 
-  if (absent) return null;
-
   const status = evaluation?.status;
   const pending = status === "queued" || status === "running";
   const failed = status === "failed" || status === "timed_out" || status === "error";
-  const outputs = evaluation?.outputs ?? [];
+  const outputs = React.useMemo(() => evaluation?.outputs ?? [], [evaluation]);
+  const uncachedOutputs = outputs.filter((output) => output.cacheError !== null);
   const erroredOutputs = outputs.filter((output) => output.error !== null);
   const rows = rowsOf(outputs);
   const systems = systemsOf(outputs);
@@ -328,7 +312,7 @@ export function FlakeOutputs({
   }, [outputs]);
   const caption = "text-caption text-muted-foreground";
   const removed = !evaluate && (evaluation?.changes?.length ?? 0) > 0;
-  if (!evaluate && !pending && !failed && !removed) return null;
+  if (absent || (!evaluate && !pending && !failed && !removed)) return null;
 
   return (
     <Card className="min-w-0 gap-0 overflow-clip p-0">
@@ -345,7 +329,7 @@ export function FlakeOutputs({
             partial · {erroredOutputs.length} {plural(erroredOutputs.length, "error")}
           </Badge>
         )}
-        {evaluation && evaluation.systemRuns.length > 0 ? (
+        {evaluation && evaluation.systemRuns.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5">
             {evaluation.systemRuns.map((sr) => (
               <React.Fragment key={sr.system}>
@@ -358,8 +342,28 @@ export function FlakeOutputs({
               </React.Fragment>
             ))}
           </div>
-        ) : (
-          evaluate && <span className={caption}>offline · x86_64-linux built</span>
+        )}
+        {evaluation?.canRunChecks && !failure && (
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="ms-auto"
+            disabled={starting}
+            title="Also adds packages that the binary cache lacks"
+            onClick={() => {
+              setStarting(true);
+              setStartFailure(null);
+              runTrunkChecks(path, commit)
+                .then(
+                  () => setAttempt((value) => value + 1),
+                  (error: unknown) => setStartFailure(errorMessage(error)),
+                )
+                .finally(() => setStarting(false));
+            }}
+          >
+            {starting ? "Starting…" : "Run checks"}
+          </Button>
         )}
         {failure && (
           <Button
@@ -381,17 +385,20 @@ export function FlakeOutputs({
         {staticDescription === null && evaluation?.description && (
           <p className="text-caption text-foreground">{evaluation.description}</p>
         )}
+        {startFailure && (
+          <p className="text-caption text-destructive">Could not start the checks: {startFailure}</p>
+        )}
         {failure && (
           <p className="text-caption text-destructive">
             Could not evaluate the flake: {failure}
           </p>
         )}
         {!evaluation && !failure && <p className={caption}>Asking the server to evaluate this revision…</p>}
-        {status === "disabled" && <p className={caption}>Flake evaluation is not enabled on this server.</p>}
+        {status === "disabled" && <p className={caption}>{evaluation?.log ?? "Flake evaluation is not enabled on this server."}</p>}
         {status === "queued" && (
-          <p className={caption}>The evaluation is queued. Its outputs appear here when it finishes.</p>
+          <p className={caption}>The evaluation is queued.</p>
         )}
-        {status === "running" && <p className={caption}>The sandbox job is running. This table updates itself.</p>}
+        {status === "running" && <p className={caption}>The evaluation is running.</p>}
         {evaluation?.outputHidden && <p className={caption}>{evaluation.log}</p>}
         {status === "passed" && !evaluation?.outputHidden && outputs.length === 0 && (
           <p className={caption}>
@@ -418,7 +425,7 @@ export function FlakeOutputs({
               {rows.map((row) => (
                 <React.Fragment key={row.id}>
                   <TableRow>
-                    <TableCell className="h-10">
+                    <TableCell className="h-10 wrap-anywhere whitespace-normal max-sm:py-1.5">
                       <span className="flex flex-wrap items-center gap-1.5 font-mono font-bold text-foreground">
                         {row.counted ? (
                           <button
@@ -467,6 +474,11 @@ export function FlakeOutputs({
                             </span>
                           );
                         })}
+                        {row.bySystem.has("") && (
+                          <span>
+                            <span className="text-success">✓</span> any system
+                          </span>
+                        )}
                       </span>
                     </TableCell>
                     {row.bySystem.has("") && systems.length > 0 ? (
@@ -490,7 +502,9 @@ export function FlakeOutputs({
                               outputs={row.bySystem.get(system)}
                               onInspect={(output) =>
                                 setInspected((cur) =>
-                                  cur?.name === output.name && cur?.system === output.system ? null : output,
+                                  cur?.kind === output.kind && cur.name === output.name && cur.system === output.system
+                                    ? null
+                                    : output,
                                 )
                               }
                             />
@@ -540,13 +554,39 @@ export function FlakeOutputs({
 
         {inspected && inspected.system && (
           <ClosureExplorer
+            key={`${inspected.kind}/${inspected.system}/${inspected.name}`}
             path={path}
             commit={commit}
+            kind={inspected.kind}
             attr={inspected.name}
             system={inspected.system}
             storePath={inspected.cachedStorePath}
             onClose={() => setInspected(null)}
           />
+        )}
+
+        {uncachedOutputs.length > 0 && (
+          <details className="text-caption">
+            <summary className="cursor-pointer text-muted-foreground">
+              Not in the binary cache ({uncachedOutputs.length})
+            </summary>
+            <ul className="mt-1.5 flex flex-col gap-1.5 rounded-md border bg-card-muted px-3 py-2">
+              {uncachedOutputs.map((output) => (
+                <li
+                  key={`${output.kind}/${output.system ?? ""}/${output.name}`}
+                  className="flex min-w-0 flex-col gap-0.5"
+                >
+                  <span className="font-mono font-bold text-foreground">
+                    {output.kind}
+                    {output.system ? `.${output.system}` : ""}.{output.name}
+                  </span>
+                  <span className="font-mono text-[12px]/[18px] break-words whitespace-pre-wrap text-muted-foreground">
+                    {output.cacheError}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </details>
         )}
 
         {erroredOutputs.length > 0 && (
@@ -601,6 +641,9 @@ export function FlakeOutputs({
                         <DrvDiffView diff={change.drvDiff} />
                       </div>
                     )}
+                    {change.drvDiffNote && (
+                      <p className="ps-2 font-sans text-muted-foreground">{change.drvDiffNote}</p>
+                    )}
                   </li>
                 ))}
               </ul>
@@ -608,7 +651,7 @@ export function FlakeOutputs({
           </details>
         )}
 
-        {evaluation && !evaluation.outputHidden && (evaluation.log || evaluation.graph) && (
+        {evaluation && status !== "disabled" && !evaluation.outputHidden && (evaluation.log || evaluation.graph) && (
           <details open={failed || undefined} className="text-caption">
             <summary className="cursor-pointer text-muted-foreground">Sandbox log</summary>
             <div className="mt-2">

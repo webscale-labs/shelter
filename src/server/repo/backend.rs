@@ -180,7 +180,7 @@ impl ShelterBackend {
     }
 
     /// The kind a blob is stored under in the project, if the project has it.
-    fn stored_blob_kind(project: &Project, id: &[u8]) -> Option<ObjectKind> {
+    pub(crate) fn stored_blob_kind(project: &Project, id: &[u8]) -> Option<ObjectKind> {
         [ObjectKind::File, ObjectKind::Symlink]
             .into_iter()
             .find(|&kind| project.can_read(kind, id))

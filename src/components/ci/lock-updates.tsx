@@ -33,10 +33,8 @@ const TARGETS: { value: LockUpdateTarget; label: string }[] = [
 
 /** What `merge_refusal` in `lock_update.rs` asks for. */
 const AUTO_MERGE =
-  "Merge update proposals without a person if all checks passed, the flake evaluates without errors, "
-  + "a CVE scan of the packages that this project's CI builds found no new ones, and nobody else added a commit. "
-  + "CI builds no NixOS or Home Manager hosts, dev shells, apps, or packages for systems without a runner: they are not "
-  + "scanned and don't stop a merge, except when an update changes only them. The rules of trunk still apply.";
+  "Merge updates without a person if all checks pass and a CVE scan finds nothing new. "
+  + "Only packages that this project's CI builds are scanned, not hosts, dev shells, or apps.";
 
 function cadenceLabel(cadence: LockUpdateCadence): string {
   return CADENCES.find((c) => c.value === cadence)?.label ?? cadence;
@@ -298,6 +296,8 @@ export function LockUpdatesSettingsSection({ path }: { path: string }) {
   const [notice, setNotice] = React.useState<string | null>(null);
   const [runProposal, setRunProposal] = React.useState<number | null>(null);
   const [error, setError] = React.useState<string | null>(null);
+  const [loadError, setLoadError] = React.useState<string | null>(null);
+  const [attempt, setAttempt] = React.useState(0);
 
   const applyStatus = React.useCallback((next: LockUpdateStatus) => {
     setStatus(next);
@@ -310,18 +310,19 @@ export function LockUpdatesSettingsSection({ path }: { path: string }) {
 
   React.useEffect(() => {
     let active = true;
+    setLoadError(null);
     lockUpdateStatus(path).then(
       (res) => {
         if (active) applyStatus(res);
       },
       (err: unknown) => {
-        if (active) setError(errorMessage(err));
+        if (active) setLoadError(errorMessage(err));
       },
     );
     return () => {
       active = false;
     };
-  }, [path, applyStatus]);
+  }, [path, attempt, applyStatus]);
 
   const handleSave = (event: React.FormEvent) => {
     event.preventDefault();
@@ -377,10 +378,7 @@ export function LockUpdatesSettingsSection({ path }: { path: string }) {
       title="Nix lockfile updates"
       description={
         <p className="text-caption text-muted-foreground">
-          Automatically check upstream GitHub and Shelter inputs in{" "}
-          <span className="font-mono">.tack/pins.lock.json</span> or{" "}
-          <span className="font-mono">flake.lock</span> on a schedule and open or update a single
-          proposal targeting trunk.
+          Updates of GitHub and Shelter inputs go into a single proposal.
         </p>
       }
       action={
@@ -396,15 +394,26 @@ export function LockUpdatesSettingsSection({ path }: { path: string }) {
         ) : undefined
       }
     >
-      {status && !status.hasFlakeLock && !status.hasTackLock ? (
+      {/* Without the stored schedule, the form would offer to replace it with the defaults. */}
+      {!status ? (
+        loadError === null ? (
+          <p className="text-caption text-muted-foreground">Loading the schedule…</p>
+        ) : (
+          <div role="alert" className="flex flex-wrap items-center gap-2">
+            <p className="text-caption text-destructive">The schedule could not be loaded: {loadError}</p>
+            <Button type="button" size="sm" variant="secondary" onClick={() => setAttempt((count) => count + 1)}>
+              Try again
+            </Button>
+          </div>
+        )
+      ) : !status.hasFlakeLock && !status.hasTackLock ? (
         <p className="text-caption text-muted-foreground">
           No <span className="font-mono">.tack/pins.lock.json</span> or{" "}
-          <span className="font-mono">flake.lock</span> found on trunk yet. Once pushed, you can
-          enable scheduled updates here.
+          <span className="font-mono">flake.lock</span> on trunk.
         </p>
       ) : (
         <form onSubmit={handleSave} className="flex max-w-xl flex-col gap-3">
-          {status && !status.webCommitsAllowed && (
+          {!status.webCommitsAllowed && (
             <p className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-caption text-foreground">
               Enable server-signed web commits in Trunk rules to let Shelter open automated lockfile
               update proposals.
@@ -468,7 +477,7 @@ export function LockUpdatesSettingsSection({ path }: { path: string }) {
             />
             <span>{AUTO_MERGE}</span>
           </label>
-          {status && (status.openProposalNumber !== null || status.lastRunAt !== null) && (
+          {(status.openProposalNumber !== null || status.lastRunAt !== null) && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-muted-foreground">
               {status.openProposalNumber !== null && (
                 <span>
@@ -484,7 +493,7 @@ export function LockUpdatesSettingsSection({ path }: { path: string }) {
               {status.lastRunAt !== null && (
                 <Time value={new Date(status.lastRunAt).toISOString()} prefix="Last run" />
               )}
-              {status.lastMessage && <span>· {status.lastMessage}</span>}
+              {status.lastMessage && status.lastMessage !== notice && <span>{status.lastMessage}</span>}
             </div>
           )}
           <div className="flex flex-wrap items-center gap-2">

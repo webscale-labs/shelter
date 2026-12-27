@@ -621,6 +621,7 @@ async fn claim(f: &ProjectFixture, token: &str) -> ClaimedJob {
         active_jobs: 0,
         max_jobs: 1,
         wait_secs: Some(0),
+        ..PollRequest::new(Vec::new())
     };
     let reply = ci_runner_api::handle_poll(&f.state, bearer(token), json(&poll)).await;
     read(reply).await
@@ -648,9 +649,9 @@ async fn read<T: serde::de::DeserializeOwned>(reply: Response) -> T {
 #[tokio::test]
 async fn a_trunk_build_with_a_scip_output_leads_to_definitions() {
     let f = ProjectFixture::new("alice/web").await;
-    let alice = f.alice.user.id.as_str();
+    let server = ci_runners::SERVER;
     let systems = ["x86_64-linux".to_owned()];
-    let runner = ci_runners::create_runner(&f.state.db, None, "builder", &systems, &[], 1, alice)
+    let runner = ci_runners::create_runner(&f.state.db, None, "builder", &systems, &[], 1, server)
         .await
         .unwrap();
     let mut objects = Objects::new();
@@ -837,6 +838,7 @@ async fn a_dev_shell_makes_no_index_for_a_flake_that_does() {
         cached_nar_size: None,
         closure_size: None,
         closure_paths: None,
+        cache_error: None,
     };
     let (arm, x86) = ("aarch64-linux", "x86_64-linux");
     let shells = [

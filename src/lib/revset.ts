@@ -16,6 +16,11 @@ export function isBareSymbol(text: string): boolean {
   return /^[\w@](?:[\w./@+-]*[\w@])?$/.test(text) && !text.includes("..");
 }
 
+/** The bookmark or tag `name` as a revset: quoted when it isn't a symbol, or would name a remote bookmark (`a@b`). */
+export function refRevset(name: string): string {
+  return isBareSymbol(name) && !name.includes("@") ? name : JSON.stringify(name);
+}
+
 /**
  * Whether `text` can stand on a side of a `..` range without parentheses: a bare symbol, or a
  * call without arguments such as `trunk()`.

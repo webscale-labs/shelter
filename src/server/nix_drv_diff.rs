@@ -9,14 +9,11 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
-use serde_json::Value as JsonValue;
 use sha2::{Digest as _, Sha256};
 
 use crate::server::nix_diff::split_drv_name;
 use crate::server::nix_store;
 
-const MAX_ENV_KEYS: usize = 128;
-const MAX_ENV_VALUE_BYTES: usize = 512;
 const MAX_DIFF_ROWS: usize = 64;
 /// The derivation pairs that a search for a cause looks at.
 const MAX_CAUSE_PAIRS: usize = 4096;
@@ -24,6 +21,8 @@ const MAX_CAUSE_PAIRS: usize = 4096;
 /// Environment variables whose values always change when the output hash changes (noisy self-refs).
 const SELF_NOISE_ENV_KEYS: &[&str] = &["out", "bin", "dev", "doc", "lib", "man", "outputs"];
 
+/// A derivation as `attach-drvs.py` in Playpen describes it. It cuts long values, and ends those with
+/// a hash of the whole, so that two of them differ whenever the derivations do.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DrvSnapshot {
     pub drv_path: String,
@@ -34,112 +33,6 @@ pub struct DrvSnapshot {
     pub env: BTreeMap<String, String>,
     pub input_drvs: BTreeMap<String, Vec<String>>,
     pub input_srcs: Vec<String>,
-}
-
-impl DrvSnapshot {
-    /// Parses one derivation object from `nix derivation show` JSON (supporting both legacy
-    /// `inputDrvs: { path: [...] }` and Nix 2.34+ `inputs.drvs` shapes).
-    pub fn from_nix_json(drv_path: &str, obj: &JsonValue) -> Option<Self> {
-        let map = obj.as_object()?;
-        let system = map
-            .get("platform")
-            .or_else(|| map.get("system"))
-            .and_then(JsonValue::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let builder = map
-            .get("builder")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let args = map
-            .get("args")
-            .and_then(JsonValue::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(JsonValue::as_str)
-                    .take(64)
-                    .map(|s| truncate_str(s, MAX_ENV_VALUE_BYTES))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let mut env = BTreeMap::new();
-        if let Some(env_map) = map.get("env").and_then(JsonValue::as_object) {
-            for (k, v) in env_map.iter().take(MAX_ENV_KEYS) {
-                if let Some(val) = v.as_str() {
-                    env.insert(k.clone(), truncate_str(val, MAX_ENV_VALUE_BYTES));
-                }
-            }
-        }
-        let name = map
-            .get("name")
-            .and_then(JsonValue::as_str)
-            .or_else(|| env.get("name").map(String::as_str))
-            .unwrap_or_else(|| drv_short_name(drv_path))
-            .to_owned();
-
-        let mut input_drvs = BTreeMap::new();
-        if let Some(drvs) = map.get("inputDrvs").and_then(JsonValue::as_object) {
-            for (path, val) in drvs {
-                let outs = val
-                    .as_array()
-                    .or_else(|| val.get("outputs").and_then(JsonValue::as_array))
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(JsonValue::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                input_drvs.insert(normalize_drv_key(path), outs);
-            }
-        } else if let Some(drvs) = map
-            .get("inputs")
-            .and_then(|i| i.get("drvs"))
-            .and_then(JsonValue::as_object)
-        {
-            for (path, val) in drvs {
-                let outs = val
-                    .get("outputs")
-                    .and_then(JsonValue::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(JsonValue::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                input_drvs.insert(normalize_drv_key(path), outs);
-            }
-        }
-
-        let mut input_srcs: Vec<String> = map
-            .get("inputSrcs")
-            .or_else(|| map.get("inputs").and_then(|i| i.get("srcs")))
-            .and_then(JsonValue::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(JsonValue::as_str)
-                    .map(normalize_store_key)
-                    .collect()
-            })
-            .unwrap_or_default();
-        input_srcs.sort();
-        input_srcs.dedup();
-
-        Some(Self {
-            drv_path: drv_path.to_owned(),
-            name,
-            system,
-            builder,
-            args,
-            env,
-            input_drvs,
-            input_srcs,
-        })
-    }
 }
 
 #[treat::schema(rename_all = "snake_case")]
@@ -560,87 +453,40 @@ fn drv_short_name(drv_path: &str) -> &str {
     name.strip_suffix(".drv").unwrap_or(name)
 }
 
-fn normalize_drv_key(raw: &str) -> String {
-    if nix_store::is_drv_path(raw) {
-        raw.to_owned()
-    } else if raw.starts_with("/nix/store/") {
-        raw.to_owned()
-    } else {
-        format!("/nix/store/{raw}")
-    }
-}
-
-fn normalize_store_key(raw: &str) -> String {
-    if raw.starts_with("/nix/store/") {
-        raw.to_owned()
-    } else {
-        format!("/nix/store/{raw}")
-    }
-}
-
-fn truncate_str(text: &str, limit: usize) -> String {
-    if text.len() <= limit {
-        return text.to_owned();
-    }
-    let mut end = limit.saturating_sub(3);
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &text[..end])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn diffs_derivation_env_builder_inputs_and_srcs() {
-        let before_json = serde_json::json!({
-            "platform": "x86_64-linux",
-            "builder": "/nix/store/00000000000000000000000000000000-bash/bin/bash",
-            "args": ["-e", "builder.sh"],
-            "env": {
-                "name": "app-1.0",
-                "out": "/nix/store/00000000000000000000000000000000-app-1.0",
-                "NIX_CFLAGS_COMPILE": "-O2",
-                "OLD_FLAG": "1"
-            },
-            "inputs": {
-                "drvs": {
-                    "00000000000000000000000000000000-rustc-1.94.0.drv": { "outputs": ["out"] }
-                },
-                "srcs": ["00000000000000000000000000000000-source"]
+        let snapshot = |hash: &str, args: &[&str], env: &[(&str, &str)], drvs: &[&str]| {
+            let store = |name: &str| format!("/nix/store/{}-{name}", hash.repeat(32));
+            DrvSnapshot {
+                drv_path: store("app-1.0.drv"),
+                name: "app-1.0".into(),
+                system: "x86_64-linux".into(),
+                builder: format!("/nix/store/{}-bash/bin/bash", "0".repeat(32)),
+                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+                env: (env.iter())
+                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                    .chain([("out".to_owned(), store("app-1.0"))])
+                    .collect(),
+                input_drvs: drvs.iter().map(|drv| (store(drv), vec![])).collect(),
+                input_srcs: vec![store("source")],
             }
-        });
-        let after_json = serde_json::json!({
-            "platform": "x86_64-linux",
-            "builder": "/nix/store/00000000000000000000000000000000-bash/bin/bash",
-            "args": ["-e", "builder.sh", "--strict"],
-            "env": {
-                "name": "app-1.0",
-                "out": "/nix/store/11111111111111111111111111111111-app-1.0",
-                "NIX_CFLAGS_COMPILE": "-O3",
-                "NEW_FLAG": "yes"
-            },
-            "inputs": {
-                "drvs": {
-                    "11111111111111111111111111111111-rustc-1.95.0.drv": { "outputs": ["out"] },
-                    "22222222222222222222222222222222-pkg-config-0.29.drv": { "outputs": ["out"] }
-                },
-                "srcs": ["11111111111111111111111111111111-source"]
-            }
-        });
-
-        let before = DrvSnapshot::from_nix_json(
-            "/nix/store/00000000000000000000000000000000-app-1.0.drv",
-            &before_json,
-        )
-        .unwrap();
-        let after = DrvSnapshot::from_nix_json(
-            "/nix/store/11111111111111111111111111111111-app-1.0.drv",
-            &after_json,
-        )
-        .unwrap();
+        };
+        let before = snapshot(
+            "0",
+            &["-e", "builder.sh"],
+            &[("NIX_CFLAGS_COMPILE", "-O2"), ("OLD_FLAG", "1")],
+            &["rustc-1.94.0.drv"],
+        );
+        let after = snapshot(
+            "1",
+            &["-e", "builder.sh", "--strict"],
+            &[("NIX_CFLAGS_COMPILE", "-O3"), ("NEW_FLAG", "yes")],
+            &["rustc-1.95.0.drv", "pkg-config-0.29.drv"],
+        );
 
         let diff = DrvDiff::between(&before, &after);
         assert!(!diff.builder_changed);

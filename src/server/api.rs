@@ -10,8 +10,10 @@
 
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use anyhow::Context as _;
+use futures::StreamExt as _;
 use prost::Message;
 use prost::Name;
 use prost_reflect::DescriptorPool;
@@ -36,6 +38,7 @@ use shelter_proto::pb;
 use tracing::Instrument as _;
 use treat::axum::body::Body;
 use treat::axum::body::Bytes;
+use treat::axum::body::HttpBody as _;
 use treat::axum::extract::Request;
 use treat::axum::http::HeaderMap;
 use treat::axum::http::HeaderValue;
@@ -67,8 +70,21 @@ use crate::server::storage::ProjectPath;
 use crate::server::typeid::UserId;
 use crate::server::visitors;
 
-/// Smallest limit for request bodies other than pack uploads.
+/// Smallest limit for the bodies of pushes.
 const MIN_BODY_LIMIT: u64 = 64 << 20;
+
+/// Largest body that creates or edits a project.
+const MAX_SETTINGS_BODY: u64 = 1 << 20;
+
+/// Largest body of a request that only asks for objects (`fetch`, `has`, and `git-upload-pack`),
+/// also unpacked. Anyone may send one to a public project.
+pub const MAX_QUERY_BODY: u64 = 8 << 20;
+
+/// Most fields of such a request: an empty one takes 2 bytes there, and 32 in memory.
+pub const MAX_QUERY_ITEMS: usize = 200_000;
+
+/// How long a body may bring nothing until its request fails.
+const BODY_IDLE: Duration = Duration::from_secs(60);
 
 /// Default and largest page size of the project listing.
 const DEFAULT_LIST_LIMIT: usize = 100;
@@ -108,6 +124,24 @@ fn decode<T: Message + Default>(body: Bytes) -> ApiResult<T> {
     Ok(T::decode(body)?)
 }
 
+/// [`decode`] for a request that only asks for objects, with at most [`MAX_QUERY_ITEMS`] fields.
+/// They are counted before any of them takes memory.
+fn decode_query<T: Message + Default>(body: &Bytes) -> ApiResult<T> {
+    let mut rest = &body[..];
+    let mut items = 0;
+    while !rest.is_empty() {
+        let (tag, wire_type) = prost::encoding::decode_key(&mut rest)?;
+        prost::encoding::skip_field(wire_type, tag, &mut rest, Default::default())?;
+        items += 1;
+        if items > MAX_QUERY_ITEMS {
+            return Err(ApiError::too_large(format!(
+                "the request lists more than {MAX_QUERY_ITEMS} items"
+            )));
+        }
+    }
+    decode(body.clone())
+}
+
 /// The query parameters of a request, in order. `?base=` of a pack upload repeats.
 pub type QueryPairs = Vec<(String, String)>;
 
@@ -120,12 +154,43 @@ pub fn param<'a>(query: &'a QueryPairs, name: &str) -> Option<&'a str> {
 }
 
 /// The `Cache-Control` of a response that never changes, for its authenticated caller only:
-/// every request needs a session or a token, so no shared cache may keep it.
+/// only its project knows who may read it, so no shared cache may keep it.
 pub const IMMUTABLE_PRIVATE: &str = "private, max-age=31536000, immutable";
 
 /// [`IMMUTABLE_PRIVATE`] for a visitor, so of a public project ([`visitors::hold`]). A shared cache
 /// checks no access, so it asks again after a minute, in case the project isn't public any more.
 pub const IMMUTABLE_SHARED: &str = "public, max-age=31536000, s-maxage=60, immutable";
+
+/// The `Cache-Control` of an answer that says nothing about caches: it is for its caller only.
+pub const PRIVATE: HeaderValue = HeaderValue::from_static("private, no-store");
+
+/// Keeps shared caches from storing what doesn't allow it. Some store an answer without a
+/// `Cache-Control`, or with `no-cache`, also one to a request with credentials.
+pub fn keep_private(headers: &mut HeaderMap) {
+    let Some(value) = headers.get(header::CACHE_CONTROL) else {
+        headers.insert(header::CACHE_CONTROL, PRIVATE);
+        return;
+    };
+    let value = value.to_str().unwrap_or_default();
+    let decided = value.split(',').any(|directive| {
+        let directive = directive.trim().to_ascii_lowercase();
+        ["public", "private", "no-store"].contains(&&*directive)
+    });
+    if !decided {
+        let value = HeaderValue::from_str(&format!("private, {value}")).unwrap_or(PRIVATE);
+        headers.insert(header::CACHE_CONTROL, value);
+    }
+}
+
+/// The application layer that does [`keep_private`] for every answer under `/api/`.
+pub async fn private_answers(request: Request, next: Next) -> Response {
+    let api = request.uri().path().starts_with("/api/");
+    let mut response = next.run(request).await;
+    if api {
+        keep_private(response.headers_mut());
+    }
+    response
+}
 
 /// The `Content-Disposition` that downloads a file as `name`, with quotes and backslashes
 /// replaced; `None` when the name is no valid header value.
@@ -175,6 +240,16 @@ fn accepts_html(headers: &HeaderMap) -> bool {
     })
 }
 
+/// The bytes of a response's `body`. It drops each piece, as [`visitors::hold`] needs.
+async fn read_all(body: Body) -> Result<Vec<u8>, treat::axum::Error> {
+    let mut chunks = body.into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = chunks.next().await {
+        bytes.extend_from_slice(&chunk?);
+    }
+    Ok(bytes)
+}
+
 /// Marks a protobuf response as varying on `Accept`, and replaces its body with the JSON
 /// rendering when `as_text` is set.
 async fn negotiate(response: Response, as_text: bool) -> Response {
@@ -188,7 +263,8 @@ async fn negotiate(response: Response, as_text: bool) -> Response {
     if !as_text {
         return Response::from_parts(parts, body);
     }
-    let json = match treat::axum::body::to_bytes(body, usize::MAX).await {
+    let room = parts.extensions.remove::<visitors::Room>();
+    let json = match read_all(body).await {
         Ok(body) => to_json(&full_name(), &body),
         Err(err) => Err(anyhow::Error::new(err).context("failed to read the response body")),
     };
@@ -201,7 +277,13 @@ async fn negotiate(response: Response, as_text: bool) -> Response {
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
-    Response::from_parts(parts, Body::from(json))
+    let response = Response::from_parts(parts, Body::from(json));
+    match room {
+        Some(room) => room
+            .hold(response)
+            .unwrap_or_else(|| visitors::busy().into_response()),
+        None => response,
+    }
 }
 
 /// Renders the protobuf message `full_name` encoded in `body` as pretty-printed JSON. It keeps
@@ -428,10 +510,14 @@ pub async fn project_get(
     caller: Option<&user::Model>,
 ) -> ApiResult<Response> {
     let caller = caller.map(|caller| &caller.id);
+    if caller.is_none() {
+        // First, as only what is public needs a permit.
+        access::check(state, None, &split_project_path(rest)?.0).await?;
+    }
     let limit = &state.registry.caches().visitor_transfers;
     let permit = visitors::admit(limit, caller).await?;
     let response = read_project(state, rest, params, headers, caller).await?;
-    Ok(visitors::hold(response, permit))
+    Ok(visitors::hold(state, response, permit))
 }
 
 async fn read_project(
@@ -454,7 +540,7 @@ async fn read_project(
         Some(Endpoint::View) => view(access::project(state, caller, &key).await?, headers).await,
         Some(Endpoint::Ops) => {
             let project = access::project(state, caller, &key).await?;
-            // It names the commits that were removed, which who knows their IDs can read.
+            // It names the commits that were removed.
             caller.ok_or_else(access::sign_in_required)?;
             ops(project, params).await
         }
@@ -463,13 +549,8 @@ async fn read_project(
         }
         Some(Endpoint::Objects(rest)) => match rest.split_once('/') {
             Some((kind, id)) => {
-                object(
-                    access::project(state, caller, &key).await?,
-                    kind,
-                    id,
-                    headers,
-                )
-                .await
+                let project = access::project(state, caller, &key).await?;
+                object(state, project, kind, id, headers, caller).await
             }
             None => Err(no_endpoint(&Method::GET, endpoint)),
         },
@@ -479,7 +560,7 @@ async fn read_project(
 
 /// `POST /api/shelter/v1/projects/{rest}`, where `rest` is the decoded path after
 /// `/api/shelter/v1/projects/`. A visitor (`caller` is `None`) may only fetch from public projects
-/// and ask what they have, within [`visitors`]' limit. A create needs the owner segment
+/// and ask what they have, within [`visitors`]' limits. A create needs the owner segment
 /// of the path to be the caller's username, or a server admin ([`check_owner`]), and makes the
 /// caller the project's owner; uploads need any caller; a push is checked ref
 /// by ref ([`push::publish`]). The endpoint name is checked before the body is read (§4.7).
@@ -497,33 +578,42 @@ pub async fn project_post(
     let endpoint_kind = Endpoint::parse(endpoint);
     if let Some(read @ (Endpoint::Fetch | Endpoint::Has)) = endpoint_kind {
         let id = caller.map(|caller| &caller.id);
+        // Before the body, which a caller without access needn't send, and again after it, which
+        // may take long.
+        access::check(state, id, &key).await?;
+        let query = visitors::read_query(state, id, body).await?;
         let permit = visitors::admit(&registry.caches().visitor_transfers, id).await?;
-        // Before the body, which a caller without access needn't send.
         let project = access::project(state, id, &key).await?;
-        let body = read_body(body, inline_limit).await?;
         let response = match read {
             Endpoint::Fetch => {
-                let request: pb::FetchRequest = decode(body)?;
+                let request: pb::FetchRequest = decode_query(&query.bytes)?;
+                if id.is_none() {
+                    check_wants(state, &project, &request.wants).await?;
+                }
                 let hidden = ci_scratch::fetchable(state, caller, &project, &request.wants).await?;
                 fetch::fetch(project, request, hidden).await?
             }
-            _ => Proto(has(&project, decode(body)?).await?).into_response(),
+            _ => {
+                let request = decode_query(&query.bytes)?;
+                Proto(has(&project, request, id.is_none()).await?).into_response()
+            }
         };
-        return Ok(visitors::hold(response, permit));
+        return Ok(visitors::hold(state, response, permit));
     }
     let caller = caller.ok_or_else(access::sign_in_required)?;
     match endpoint_kind {
         Some(Endpoint::Project) => {
-            let body = read_body(body, inline_limit).await?;
             check_owner(caller, &key)?;
+            let body = read_body(body, MAX_SETTINGS_BODY).await?;
             let request: pb::CreateProjectRequest = decode(body)?;
             let project = projects::create(state, &key, request, &caller.id).await?;
             tracing::info!(project = %key, user = %caller.id, "created project");
             Ok((StatusCode::CREATED, Proto(project.info())).into_response())
         }
         Some(Endpoint::Packs) => {
-            let project = access::project(state, &caller.id, &key).await?;
+            access::check(state, &caller.id, &key).await?;
             let body = read_body(body, limits.max_pack_size).await?;
+            let project = access::project(state, &caller.id, &key).await?;
             let bases: Vec<String> = params
                 .into_iter()
                 .filter(|(name, _)| name == "base")
@@ -533,8 +623,9 @@ pub async fn project_post(
             Ok(Proto(ingested.response).into_response())
         }
         Some(Endpoint::Push) => {
-            let project = access::project(state, &caller.id, &key).await?;
+            access::check(state, &caller.id, &key).await?;
             let request: pb::PushRequest = decode(read_body(body, inline_limit).await?)?;
+            let project = access::project(state, &caller.id, &key).await?;
             // On a task of its own: a client that disconnects must not keep what it pushed from
             // being indexed.
             let (state, caller) = (state.clone(), caller.clone());
@@ -621,7 +712,7 @@ pub async fn project_patch(
     if !endpoint.is_empty() {
         return Err(no_endpoint(&Method::PATCH, endpoint));
     }
-    let mut request: pb::UpdateProjectRequest = decode(read_body(body, MIN_BODY_LIMIT).await?)?;
+    let mut request: pb::UpdateProjectRequest = decode(read_body(body, MAX_SETTINGS_BODY).await?)?;
     let project = check_maintainer(state, &key, caller).await?;
     if let Some(bookmark) = &request.default_bookmark {
         // `""` means `main` (§5.13.2).
@@ -686,14 +777,7 @@ pub async fn project_delete(
     };
     let project = check_maintainer(state, &key, caller).await?;
     // Checked once the project is known to exist (§5.14).
-    let guard = match param(params, "project_id") {
-        Some(hex) if !hex.is_empty() && is_lower_hex(hex) => hex::decode(hex)
-            .map_err(|_| bad_project_id())
-            .and_then(|bytes| project_id_guard(&bytes)),
-        Some(_) => Err(bad_project_id()),
-        None => Ok(None),
-    };
-    check_guard(&key, project.id, guard)?;
+    check_guard(&key, project.id, query_guard(params))?;
     if cancel {
         settings_deletion::cancel_deletion(state, project.id).await?;
         tracing::info!(project = %key, user = %caller.id, "cancelled the deletion of a project");
@@ -703,6 +787,17 @@ pub async fn project_delete(
     tracing::info!(project = %key, user = %caller.id, delete_at_millis, "scheduled the deletion of a project");
     let deletion = Proto(pb::ProjectDeletion { delete_at_millis });
     Ok((StatusCode::ACCEPTED, deletion).into_response())
+}
+
+/// The `project_id` guard in the query `params`: 32 lower-case hex characters, or absent for none.
+pub(crate) fn query_guard(params: &QueryPairs) -> ApiResult<Option<ProjectId>> {
+    match param(params, "project_id") {
+        Some(hex) if !hex.is_empty() && is_lower_hex(hex) => hex::decode(hex)
+            .map_err(|_| bad_project_id())
+            .and_then(|bytes| project_id_guard(&bytes)),
+        Some(_) => Err(bad_project_id()),
+        None => Ok(None),
+    }
 }
 
 /// Parses the `project_id` guard of an update or a delete: empty for none, else 16 bytes.
@@ -740,17 +835,59 @@ async fn mirror<F>(
     }
 }
 
+/// Reads a body of at most `limit` bytes, which may be slow, but must not stop for [`BODY_IDLE`].
+/// A larger one is refused before it is read if it says its length.
 pub async fn read_body(body: Body, limit: u64) -> ApiResult<Bytes> {
-    treat::axum::body::to_bytes(body, usize::try_from(limit).unwrap_or(usize::MAX))
+    check_length(&body, limit)?;
+    let chunks = futures::stream::unfold(body.into_data_stream(), async |mut chunks| {
+        match tokio::time::timeout(BODY_IDLE, chunks.next()).await {
+            Ok(chunk) => Some((chunk?.map_err(|err| err.into_inner()), chunks)),
+            Err(stalled) => Some((Err(stalled.into()), chunks)),
+        }
+    });
+    let limit_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
+    treat::axum::body::to_bytes(Body::from_stream(chunks), limit_bytes)
         .await
         .map_err(|err| {
             let err = err.into_inner();
             if err.is::<http_body_util::LengthLimitError>() {
-                ApiError::too_large(format!("request body exceeds the limit of {limit} bytes"))
+                body_too_large(limit)
             } else {
-                ApiError::bad_request("bad_message", format!("failed to read request body: {err}"))
+                unreadable_body(&err)
             }
         })
+}
+
+/// Refuses a body that says that it is longer than `limit`.
+pub fn check_length(body: &Body, limit: u64) -> ApiResult<()> {
+    if body.size_hint().lower() > limit {
+        return Err(body_too_large(limit));
+    }
+    Ok(())
+}
+
+pub fn body_too_large(limit: u64) -> ApiError {
+    ApiError::too_large(format!("request body exceeds the limit of {limit} bytes"))
+}
+
+pub fn body_timeout() -> ApiError {
+    ApiError::new(
+        StatusCode::REQUEST_TIMEOUT,
+        "request_timeout",
+        "the request body took too long to arrive",
+    )
+}
+
+/// The error of a body that broke off with `err`.
+pub fn unreadable_body(err: &treat::axum::BoxError) -> ApiError {
+    let mut cause: Option<&dyn std::error::Error> = Some(&**err);
+    while let Some(err) = cause {
+        if err.is::<tokio::time::error::Elapsed>() {
+            return body_timeout();
+        }
+        cause = err.source();
+    }
+    ApiError::bad_request("bad_message", format!("failed to read request body: {err}"))
 }
 
 /// `GET .../view`. Supports `If-None-Match` with the `ETag` of a previous
@@ -763,11 +900,25 @@ async fn view(project: Arc<Project>, headers: &HeaderMap) -> ApiResult<Response>
     if if_none_match(headers, &etag) {
         return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag_header)]).into_response());
     }
-    let no_cache = (header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    let no_cache = HeaderValue::from_static("private, no-cache");
+    let no_cache = (header::CACHE_CONTROL, no_cache);
     Ok(([(header::ETAG, etag_header), no_cache], Proto(view)).into_response())
 }
 
-async fn has(project: &Project, request: pb::HasRequest) -> ApiResult<pb::HasResponse> {
+/// Refuses a visitor who asks for a commit that isn't public, as if it didn't exist.
+async fn check_wants(state: &AppState, project: &Project, wants: &[Bytes]) -> ApiResult<()> {
+    match visitors::first_hidden(state, project, wants.iter().map(|id| &id[..])).await? {
+        Some(id) => Err(fetch::unknown_commit(id)),
+        None => Ok(()),
+    }
+}
+
+/// Which of the commits the project has; for a `visitor`, which ones its refs reach.
+async fn has(
+    project: &Project,
+    request: pb::HasRequest,
+    visitor: bool,
+) -> ApiResult<pb::HasResponse> {
     if request.commit_ids.len() > MAX_HAS_IDS {
         return Err(ApiError::too_large(format!(
             "has request lists {} commit ids; the limit is {MAX_HAS_IDS}",
@@ -777,7 +928,7 @@ async fn has(project: &Project, request: pb::HasRequest) -> ApiResult<pb::HasRes
     project.refresh().await?;
     let mut bitmap = vec![0u8; request.commit_ids.len().div_ceil(8)];
     for (i, id) in request.commit_ids.iter().enumerate() {
-        if project.has_object(ObjectKind::Commit, id) {
+        if project.has_object(ObjectKind::Commit, id) && (!visitor || project.refs_reach(id)) {
             bitmap[i / 8] |= 1 << (i % 8);
         }
     }
@@ -847,15 +998,18 @@ async fn ops(project: Arc<Project>, params: &QueryPairs) -> ApiResult<Response> 
 /// `GET .../objects/{kind}/{id}`: the raw Git object body.
 ///
 /// Objects are content-addressed and immutable, so clients may cache
-/// responses forever (`private`: every request is authenticated, so no
-/// shared cache may keep them). Objects stored
+/// responses forever ([`IMMUTABLE_PRIVATE`]). A visitor (`caller` is `None`) gets only the
+/// commits that are public ([`visitors::is_public`]): which commits have a tree or a file
+/// would take a walk of them all. Objects stored
 /// zstd-compressed are sent exactly as stored, with `Content-Encoding: zstd`,
 /// to clients that accept it, so serving them costs no CPU.
 async fn object(
+    state: &AppState,
     project: Arc<Project>,
     kind: &str,
     id: &str,
     headers: &HeaderMap,
+    caller: Option<&UserId>,
 ) -> ApiResult<Response> {
     let kind = ObjectKind::from_name(kind).ok_or_else(|| {
         ApiError::bad_request("bad_kind", format!("unknown object kind {kind:?}"))
@@ -866,7 +1020,12 @@ async fn object(
         .ok_or_else(|| {
             ApiError::bad_request("bad_object_id", format!("invalid object id {id:?}"))
         })?;
-    if !project.has_object(kind, &id) {
+    if caller.is_none() && kind != ObjectKind::Commit {
+        return Err(access::sign_in_required());
+    }
+    if !project.has_object(kind, &id)
+        || (caller.is_none() && !visitors::is_public(state, &project, &id).await?)
+    {
         return Err(ApiError::not_found(
             "object_not_found",
             format!("{kind} {} not found", hex::encode(&id)),

@@ -17,7 +17,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { ChangeId } from "@/components/ui/change-id";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Collapsible, CollapsibleChevron, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { SearchArea } from "@/components/shell/command-palette";
 import { firstLine, formatSize, plural, shortId } from "@/lib/format";
 import {
@@ -61,9 +61,6 @@ export async function ProjectReleases({ path, query }: { path: string; query: st
       <header className="flex min-w-0 items-start gap-3">
         <div className="flex min-w-0 flex-1 flex-col gap-1.5">
           <h1 className="font-display text-lead text-foreground">Releases</h1>
-          <p className="text-label text-foreground">
-            Each release tags a change on trunk. Its source archive is built from the tagged tree when it is published.
-          </p>
           {latest?.publishedAt && (
             <p className="text-caption text-muted-foreground">
               {list.total} {plural(list.total, "release")} ·{" "}
@@ -438,26 +435,34 @@ function Downloads({ path, release }: { path: string; release: ReleaseView }) {
       )}
       {release.commit &&
         files.some((file) => file.storePath !== null) && (
-          <div className="flex min-w-0 flex-col gap-1.5">
-            {files
-              .filter((file) => file.storePath !== null)
-              .map((file) => (
-                <details key={`closure-${file.name}`} className="text-caption">
-                  <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
-                    Inspect runtime closure of <span className="font-mono">{file.label}</span> ({file.system})
-                  </summary>
-                  <div className="mt-1.5">
-                    <ClosureExplorer
-                      path={path}
-                      commit={release.commit!.commitId}
-                      attr={file.label}
-                      system={file.system}
-                      storePath={file.storePath}
-                    />
-                  </div>
-                </details>
-              ))}
-          </div>
+          // Reading a closure needs an account. It loads when its section opens.
+          <WithAccount>
+            <div className="flex min-w-0 flex-col gap-1.5">
+              {files
+                .filter((file) => file.storePath !== null)
+                .map((file) => (
+                  <Collapsible key={`closure-${file.name}`} className="text-caption">
+                    <CollapsibleTrigger className="focus-ring flex items-center gap-1 rounded-sm text-start text-muted-foreground outline-transparent hover:text-foreground focus-visible:outline-ring">
+                      <CollapsibleChevron />
+                      <span className="min-w-0 wrap-anywhere">
+                        Inspect runtime closure of <span className="font-mono">{file.label}</span> ({file.system})
+                      </span>
+                    </CollapsibleTrigger>
+                    <CollapsibleContent>
+                      <div className="pt-1.5">
+                        <ClosureExplorer
+                          path={path}
+                          commit={release.commit!.commitId}
+                          attr={file.label}
+                          system={file.system}
+                          storePath={file.storePath}
+                        />
+                      </div>
+                    </CollapsibleContent>
+                  </Collapsible>
+                ))}
+            </div>
+          </WithAccount>
         )}
     </div>
   );

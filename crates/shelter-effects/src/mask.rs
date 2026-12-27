@@ -60,12 +60,21 @@ impl MaskedLog {
     pub(crate) fn push(&mut self, bytes: &[u8]) {
         self.pending.extend_from_slice(bytes);
         self.replace();
-        let held = self.secrets.iter().map(|secret| cut_secret(&self.pending, secret)).max();
+        let held = self
+            .secrets
+            .iter()
+            .map(|secret| cut_secret(&self.pending, secret))
+            .max();
         self.keep(self.pending.len() - held.unwrap_or(0));
     }
 
     pub(crate) fn line(&mut self, text: &str) {
-        if self.pending.last().or(self.tail.last()).is_some_and(|&last| last != b'\n') {
+        if self
+            .pending
+            .last()
+            .or(self.tail.last())
+            .is_some_and(|&last| last != b'\n')
+        {
             self.push(b"\n");
         }
         self.push(text.as_bytes());
@@ -75,7 +84,11 @@ impl MaskedLog {
     /// The log so far. What could be the start of a secret is left out until more output decides.
     pub(crate) fn render(&self) -> String {
         let text = String::from_utf8_lossy(&self.tail);
-        if self.truncated { format!("{TRUNCATED}{text}") } else { text.into_owned() }
+        if self.truncated {
+            format!("{TRUNCATED}{text}")
+        } else {
+            text.into_owned()
+        }
     }
 
     pub(crate) fn finish(mut self) -> String {
@@ -88,7 +101,8 @@ impl MaskedLog {
             let mut from = 0;
             while let Some(at) = find(&self.pending[from..], secret) {
                 let start = from + at;
-                self.pending.splice(start..start + secret.len(), MASK.iter().copied());
+                self.pending
+                    .splice(start..start + secret.len(), MASK.iter().copied());
                 from = start + MASK.len();
             }
         }
@@ -127,11 +141,16 @@ fn add_header(secrets: &mut BTreeSet<String>, value: &str) {
 /// How much of the end of `text` may be the start of `secret`.
 fn cut_secret(text: &[u8], secret: &[u8]) -> usize {
     let longest = text.len().min(secret.len() - 1);
-    (1..=longest).rev().find(|&length| text.ends_with(&secret[..length])).unwrap_or(0)
+    (1..=longest)
+        .rev()
+        .find(|&length| text.ends_with(&secret[..length]))
+        .unwrap_or(0)
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 fn strings(value: &serde_json::Value, each: &mut impl FnMut(&str)) {
@@ -154,7 +173,11 @@ fn add(secrets: &mut BTreeSet<String>, value: &str) {
         secrets.insert(base64::engine::general_purpose::STANDARD.encode(text));
     }
     if trimmed.contains('\n') {
-        for line in trimmed.lines().map(str::trim).filter(|line| line.len() >= MIN_LINE) {
+        for line in trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.len() >= MIN_LINE)
+        {
             // The armor of a key is no secret.
             if !line.starts_with("-----") {
                 secrets.insert(line.to_owned());
@@ -182,12 +205,19 @@ mod tests {
 
     #[test]
     fn a_secret_split_between_two_reads_is_masked() {
-        let mut log = log(&["hunter22", "-----BEGIN KEY-----\nAAAABBBBCCCCDDDD\n-----END KEY-----"]);
+        let mut log = log(&[
+            "hunter22",
+            "-----BEGIN KEY-----\nAAAABBBBCCCCDDDD\n-----END KEY-----",
+        ]);
         log.push(b"password=hunt");
         assert!(!log.render().contains("hunt"));
         log.push(b"er22 placeholder\nAAAABBBB");
         log.push(b"CCCCDDDD\n");
-        log.push(base64::engine::general_purpose::STANDARD.encode("hunter22").as_bytes());
+        log.push(
+            base64::engine::general_purpose::STANDARD
+                .encode("hunter22")
+                .as_bytes(),
+        );
         assert_eq!(log.finish(), "password=*** placeholder\n***\n***");
     }
 
@@ -202,7 +232,10 @@ mod tests {
     #[test]
     fn a_fetch_error_names_no_credential() {
         let error = "401 for Authorization: Bearer glpat-0123 (glpat-0123)";
-        assert_eq!(mask_fetch_error(error, ["Bearer glpat-0123"]), "401 for Authorization: *** (***)");
+        assert_eq!(
+            mask_fetch_error(error, ["Bearer glpat-0123"]),
+            "401 for Authorization: *** (***)"
+        );
     }
 
     #[test]

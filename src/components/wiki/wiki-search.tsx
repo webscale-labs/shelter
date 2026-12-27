@@ -331,7 +331,7 @@ function Results({ path, version, commit, text, page }: { path: string; version:
       )}
       {answer !== null && answer.coverage.unreadable > 0 && (
         <p className="text-caption text-muted-foreground">
-          {answer.coverage.unreadable === 1 ? "1 page was" : `${answer.coverage.unreadable} pages were`} searched by name only, because of a conflict, or a file that isn’t text or is too large.
+          {answer.coverage.unreadable === 1 ? "1 page was" : `${answer.coverage.unreadable} pages were`} searched by name only, because of a conflict, or a file that isn’t text, is too large, or takes too long to read.
         </p>
       )}
     </section>

@@ -26,22 +26,33 @@ pub fn check_sizes(nodes: &Map<String, Value>) -> Result<(), String> {
         }
         let long = |name: &Value| name.as_str().is_some_and(|name| name.len() > MAX_NAME);
         if names.iter().any(long) {
-            return Err(format!("has an input path with a name of more than {MAX_NAME} bytes"));
+            return Err(format!(
+                "has an input path with a name of more than {MAX_NAME} bytes"
+            ));
         }
         Ok(())
     };
     for (key, node) in nodes {
         if key.len() > MAX_KEY {
-            return Err(format!("has a node whose key has more than {MAX_KEY} bytes"));
+            return Err(format!(
+                "has a node whose key has more than {MAX_KEY} bytes"
+            ));
         }
-        for input in ["inputs", "parent"].iter().filter_map(|name| node.get(name)) {
+        for input in ["inputs", "parent"]
+            .iter()
+            .filter_map(|name| node.get(name))
+        {
             path(input)?;
             for (name, input) in input.as_object().into_iter().flatten() {
                 if name.len() > MAX_NAME {
-                    return Err(format!("has an input whose name has more than {MAX_NAME} bytes"));
+                    return Err(format!(
+                        "has an input whose name has more than {MAX_NAME} bytes"
+                    ));
                 }
                 if input.as_str().is_some_and(|key| key.len() > MAX_KEY) {
-                    return Err(format!("has an input that leads to a key of more than {MAX_KEY} bytes"));
+                    return Err(format!(
+                        "has an input that leads to a key of more than {MAX_KEY} bytes"
+                    ));
                 }
                 path(input)?;
             }
@@ -327,4 +338,3 @@ impl<'a> Follows<'a> {
         names.join(" -> ")
     }
 }
-

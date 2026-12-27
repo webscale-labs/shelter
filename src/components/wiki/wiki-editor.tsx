@@ -29,10 +29,12 @@ import { RadioGroup, RadioGroupCard } from "@/components/ui/radio-group";
 import { SingleToggleGroup } from "@/components/ui/single-toggle-group";
 import { Snippet } from "@/components/ui/snippet";
 import { Textarea } from "@/components/ui/textarea";
+import { shellPath, shellWord } from "@/lib/commands";
 import { type Base, type Draft, dropDraft, keepDraft, useDrafts } from "@/lib/drafts";
 import { commitAuthor, shortId } from "@/lib/format";
 import { readMarkdown } from "@/lib/markdown";
 import { changeHref, proposalHref, wikiEditHref, wikiHref } from "@/lib/project-route";
+import { refRevset } from "@/lib/revset";
 import { cn } from "@/lib/utils";
 
 import { DraftOffer, useKeptDraft, useViewerId } from "./drafts";
@@ -237,15 +239,12 @@ function NotEditable({ path, version, asked, view }: { path: string; version: st
           </div>
         }
       >
-        <span className={mono}>{view.version.requested}</span> shows one fixed change of the wiki. You can edit the page on trunk
-        instead, for the releases to come.
+        <span className={mono}>{view.version.requested}</span> is one fixed change of the wiki.
       </EmptyState>
     );
   }
   return (
-    <EmptyState title="This version has no pages to edit" action={back}>
-      The wiki says why.
-    </EmptyState>
+    <EmptyState title="This version has no pages to edit" action={back} />
   );
 }
 
@@ -280,10 +279,10 @@ function EditCommands({ view, base, text }: { view: EditorView; base: Base; text
           prompt
           lines={[
             cloneCommand(address),
-            `cd ${folder}`,
-            ...(other === null ? [] : [`shl new ${shellWord(`${other}@origin`)}`]),
-            ...(directory === null ? [] : [`mkdir -p ${shellWord(directory)}`]),
-            `$EDITOR ${shellWord(file)}`,
+            `cd ${shellPath(folder)}`,
+            ...(other === null ? [] : [`shl new ${shellWord(`${refRevset(other)}@origin`)}`]),
+            ...(directory === null ? [] : [`mkdir -p ${shellPath(directory)}`]),
+            `$EDITOR ${shellPath(file)}`,
             `shl commit -m ${shellWord(`${added ? "Add" : "Edit"} ${file}`)}`,
             other === null ? "shl pr" : `shl pr --to ${shellWord(other)}`,
           ]}
@@ -408,13 +407,14 @@ function Editing({ path, version, page, view, base, setBase, text, setText, mess
         await navigate(proposal === null ? wikiHref(path, version, page) : proposalHref(path, proposal));
       },
       (error) => {
-        const code = error instanceof TreatServerError ? error.code : null;
+        const answered = error instanceof TreatServerError && error.digest !== null;
+        const code = answered ? error.code : null;
         const message = errorMessage(error);
         if (code === "stale-state") {
           setRefused({ message, proposal: to.type === "proposal" ? to.value : null });
         } else if (code === "no-changes") {
           setProblem({ title: "There is nothing to save", message });
-        } else if (code === null) {
+        } else if (!answered) {
           setProblem({ title: "The server didn’t answer", message: "Your text is still here. Saving again never saves it twice." });
         } else {
           setProblem({ title: "Your edit isn’t saved", message });
@@ -423,7 +423,7 @@ function Editing({ path, version, page, view, base, setBase, text, setText, mess
         // Without an answer, the server is out of reach, and a refresh would load the page anew,
         // without the text. The same goes for a project that can't be read any more.
         if (code === "project-not-found") onGone();
-        else if (code !== null) void refresh().catch(() => {});
+        else if (answered) void refresh().catch(() => {});
       },
     );
   }
@@ -461,7 +461,7 @@ function Editing({ path, version, page, view, base, setBase, text, setText, mess
           <Alert tone="warning">
             <AlertTitle>The page changed while you were editing</AlertTitle>
             <AlertDescription className="flex flex-col items-start gap-2">
-              <p>{sentence(conflict.message)} Nothing is lost: your text is still here, and so is the other version.</p>
+              <p>{sentence(conflict.message)}</p>
               <div className="flex flex-wrap gap-2">
                 <Button size="sm" variant="secondary" disabled={pending !== null} status={pending === "theirs" ? "loading" : undefined} onClick={() => show(conflict)}>
                   Show their version beside mine
@@ -511,7 +511,7 @@ function Editing({ path, version, page, view, base, setBase, text, setText, mess
         </div>
         {!kept && (
           <p role="status" className="text-label text-muted-foreground">
-            Your browser has no room to keep a copy of this text. Save it before you reload or close this tab.
+            Your browser doesn’t keep a copy of this text. Save it before you reload or close this tab.
           </p>
         )}
       </div>
@@ -556,15 +556,13 @@ function Ways({ bookmark, mayCommit, proposals, to, onPick }: {
         }}
         className="gap-2"
       >
-        <RadioGroupCard value="propose" title="Propose it" description={<>Opens a proposal to {target} that others can review.</>} />
+        <RadioGroupCard value="propose" title={<>Propose it to {target}</>} />
         {newest !== undefined && (
           <RadioGroupCard
             value="proposal"
             title={proposals.length === 1 ? `Add it to your proposal #${newest.number}` : "Add it to a proposal of yours"}
             description={
-              <span className="wrap-anywhere">
-                {proposals.length === 1 ? newest.title : "Keeps edits together that belong together."}
-              </span>
+              proposals.length === 1 ? <span className="wrap-anywhere">{newest.title}</span> : undefined
             }
           />
         )}
@@ -721,11 +719,6 @@ function Theirs({ wikiPath, before, now, onHide }: { wikiPath: string | null; be
 function sentence(message: string): string {
   const text = /^\S+\//.test(message) ? message : message.charAt(0).toUpperCase() + message.slice(1);
   return /[.!?]$/.test(text) ? text : `${text}.`;
-}
-
-/** `word` as one word of a shell command. */
-function shellWord(word: string): string {
-  return /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`;
 }
 
 /** A random name for this edit, by which the server knows a second try. */

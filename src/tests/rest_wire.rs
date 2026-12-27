@@ -11,7 +11,8 @@ use crate::server::collaborators::{
     ProjectOwner,
 };
 use crate::server::enums::{
-    ProjectRole, ProposalGroupState, ProposalLinkKind, ProposalSourceKind, ProposalState, ReleaseState,
+    ProjectRole, ProposalGroupState, ProposalLinkKind, ProposalSourceKind, ProposalState,
+    ReleaseState,
 };
 use crate::server::proposals::dto::{
     GateError, ProposalCommit, ProposalDetail, ProposalGroup, ProposalPage, ProposalRepo,
@@ -35,24 +36,45 @@ fn reread<T: serde::de::DeserializeOwned>(value: &impl serde::Serialize) -> T {
 #[test]
 fn enums_match() {
     for state in ProposalState::iter() {
-        assert_eq!(reread::<rest::ProposalState>(&state).as_str(), state.as_str());
-        assert_eq!(reread::<ProposalState>(&reread::<rest::ProposalState>(&state)), state);
+        assert_eq!(
+            reread::<rest::ProposalState>(&state).as_str(),
+            state.as_str()
+        );
+        assert_eq!(
+            reread::<ProposalState>(&reread::<rest::ProposalState>(&state)),
+            state
+        );
     }
     for kind in ProposalSourceKind::iter() {
-        assert_eq!(reread::<rest::ProposalSourceKind>(&kind).as_str(), kind.as_str());
+        assert_eq!(
+            reread::<rest::ProposalSourceKind>(&kind).as_str(),
+            kind.as_str()
+        );
     }
     for state in ProposalGroupState::iter() {
-        assert_eq!(reread::<rest::ProposalGroupState>(&state).as_str(), state.as_str());
+        assert_eq!(
+            reread::<rest::ProposalGroupState>(&state).as_str(),
+            state.as_str()
+        );
     }
     for kind in ProposalLinkKind::iter() {
-        assert_eq!(reread::<rest::ProposalLinkKind>(&kind).as_str(), kind.as_str());
+        assert_eq!(
+            reread::<rest::ProposalLinkKind>(&kind).as_str(),
+            kind.as_str()
+        );
     }
     for status in CheckStatus::iter() {
-        assert_eq!(reread::<rest::CheckStatus>(&status).as_str(), status.to_value());
+        assert_eq!(
+            reread::<rest::CheckStatus>(&status).as_str(),
+            status.to_value()
+        );
     }
     for role in ProjectRole::iter() {
         assert_eq!(reread::<rest::ProjectRole>(&role).as_str(), role.as_str());
-        assert_eq!(reread::<ProjectRole>(&reread::<rest::ProjectRole>(&role)), role);
+        assert_eq!(
+            reread::<ProjectRole>(&reread::<rest::ProjectRole>(&role)),
+            role
+        );
     }
     for error in [
         GateError::TargetMissing,
@@ -159,8 +181,16 @@ fn responses_read_as_the_client_types() {
         checks: (state == ProposalState::Draft).then_some(CheckStatus::TimedOut),
     };
     let links: rest::ProposalLinks = reread(&ProposalLinks {
-        outgoing: vec![link(ProposalLinkKind::DependsOn, "nea/api", ProposalState::Closed)],
-        incoming: vec![link(ProposalLinkKind::Related, "nea/web", ProposalState::Draft)],
+        outgoing: vec![link(
+            ProposalLinkKind::DependsOn,
+            "nea/api",
+            ProposalState::Closed,
+        )],
+        incoming: vec![link(
+            ProposalLinkKind::Related,
+            "nea/web",
+            ProposalState::Draft,
+        )],
         hidden: links::HiddenLinks {
             depends_on: 2,
             related: 1,
@@ -171,7 +201,10 @@ fn responses_read_as_the_client_types() {
         panic!("{links:?}");
     };
     assert_eq!(to.kind, rest::ProposalLinkKind::DependsOn);
-    assert_eq!((&*to.path, to.number, &*to.title), ("nea/api", 41, "Linked"));
+    assert_eq!(
+        (&*to.path, to.number, &*to.title),
+        ("nea/api", 41, "Linked")
+    );
     assert_eq!(to.state, rest::ProposalState::Closed);
     assert_eq!(to.checks, None);
     assert_eq!(&*links.incoming[0].path, "nea/web");
@@ -202,8 +235,14 @@ fn responses_read_as_the_client_types() {
     let [blocked, ready] = plan.proposals.as_slice() else {
         panic!("{plan:?}");
     };
-    assert_eq!((&*blocked.path, blocked.number, &*blocked.title), ("nea/api", 41, "Planned"));
-    assert_eq!((blocked.state, &*blocked.to_bookmark), (rest::ProposalState::Open, "main"));
+    assert_eq!(
+        (&*blocked.path, blocked.number, &*blocked.title),
+        ("nea/api", 41, "Planned")
+    );
+    assert_eq!(
+        (blocked.state, &*blocked.to_bookmark),
+        (rest::ProposalState::Open, "main")
+    );
     assert_eq!(blocked.head_commit_id, Some("ab".repeat(20)));
     let error = blocked.error.as_ref().unwrap();
     assert_eq!(&*error.code, "merge_conflict");
@@ -224,9 +263,15 @@ fn responses_read_as_the_client_types() {
         not_tried: vec![proposal(42)],
     });
     let merged = &result.merged[0];
-    assert_eq!((&*merged.path, merged.number, &*merged.title), ("nea/api", 40, "Merged"));
+    assert_eq!(
+        (&*merged.path, merged.number, &*merged.title),
+        ("nea/api", 40, "Merged")
+    );
     let failed = result.failed.unwrap();
-    assert_eq!((failed.proposal.number, &*failed.error.code), (41, "merge_conflict"));
+    assert_eq!(
+        (failed.proposal.number, &*failed.error.code),
+        (41, "merge_conflict")
+    );
     assert_eq!(result.not_tried[0].number, 42);
 }
 
@@ -293,7 +338,10 @@ fn a_release_reads_as_the_client_type() {
 
     // Each kind that a client sends is the one the server reads.
     for &kind in rest::WikiVersionKind::ALL {
-        let name = matches!(kind, rest::WikiVersionKind::Bookmark | rest::WikiVersionKind::Change);
+        let name = matches!(
+            kind,
+            rest::WikiVersionKind::Bookmark | rest::WikiVersionKind::Change
+        );
         let sent = rest::SetReleaseWiki {
             wiki: rest::WikiVersion {
                 kind,
@@ -386,7 +434,10 @@ fn collaborators_read_as_the_client_types() {
     assert_eq!((&*owner.username, &*owner.display_name), ("alice", "Alice"));
     let bob = &people.people[0];
     assert_eq!((&*bob.username, &*bob.display_name), ("bob", "Bob"));
-    assert_eq!((bob.role, bob.pending_invite), (rest::ProjectRole::Maintainer, true));
+    assert_eq!(
+        (bob.role, bob.pending_invite),
+        (rest::ProjectRole::Maintainer, true)
+    );
 
     let id = ProjectCollaboratorId::new();
     let invite: rest::ProjectInvite = reread(&ProjectInvite {

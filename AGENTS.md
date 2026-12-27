@@ -7,6 +7,7 @@ Read [agent-docs/README.md](agent-docs/README.md) at the start of each session. 
 - Format Rust/TS files: `node scripts/treat.mjs fmt` (check only: `node scripts/treat.mjs fmt --check`)
 - Sync Treat RPCs/schemas & typecheck TypeScript: `npm run check`
 - Run Rust workspace tests: `cargo test --workspace`
+- Run frontend helper tests: `npm test`
 
 ## Visual checks
 

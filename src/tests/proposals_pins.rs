@@ -18,11 +18,15 @@ use super::fixture::ProjectFixture;
 use super::git_http::spawn_server;
 use super::objects::Objects;
 use super::visibility::set_visibility;
-use super::{TestStore, TestUser, auth_config, create_project, project_row, push_pack, set_owner, update};
+use super::{
+    TestStore, TestUser, auth_config, create_project, project_row, push_pack, set_owner, update,
+};
 use crate::AppState;
 use crate::server::ci_shelter_pins;
 use crate::server::entities::project;
-use crate::server::enums::{ProjectVisibility, ProposalLinkKind, ProposalMergeStrategy, ProposalState};
+use crate::server::enums::{
+    ProjectVisibility, ProposalLinkKind, ProposalMergeStrategy, ProposalState,
+};
 use crate::server::error::ApiResult;
 use crate::server::flake_lock::LockTree;
 use crate::server::project::Limits;
@@ -114,7 +118,9 @@ impl Net {
     async fn configure(&self, path: &str, edit: impl FnOnce(&mut project::ActiveModel)) {
         let mut row = project_row(self.state(), path).await.into_active_model();
         edit(&mut row);
-        sea_orm::ActiveModelTrait::update(row, &self.state().db).await.unwrap();
+        sea_orm::ActiveModelTrait::update(row, &self.state().db)
+            .await
+            .unwrap();
     }
 
     /// Pushes a commit of `files` on `parent` with the change ID `seed` to the bookmark `name`, which
@@ -130,7 +136,8 @@ impl Net {
         let mut objects = Objects::new();
         let parents: Vec<&Bytes> = parent.into_iter().collect();
         let commit = objects.commit_files(seed, &parents, &format!("c{seed}"), files);
-        self.push(path, objects, vec![update(name, old, Some(&commit))]).await;
+        self.push(path, objects, vec![update(name, old, Some(&commit))])
+            .await;
         commit
     }
 
@@ -174,7 +181,8 @@ impl Net {
     }
 
     async fn open(&self, path: &str, bookmark: &str) -> i32 {
-        self.propose(path, ProposalSource::Bookmark(bookmark.into())).await
+        self.propose(path, ProposalSource::Bookmark(bookmark.into()))
+            .await
     }
 
     async fn head(&self, path: &str, number: i32) -> String {
@@ -200,10 +208,17 @@ impl Net {
         pins::run_due(self.state(), now_millis()).await.unwrap();
     }
 
-    async fn pins_as(&self, viewer: Option<&TestUser>, path: &str, number: i32) -> Vec<ProposalPinEntry> {
+    async fn pins_as(
+        &self,
+        viewer: Option<&TestUser>,
+        path: &str,
+        number: i32,
+    ) -> Vec<ProposalPinEntry> {
         let path = ProjectPath::parse(path).unwrap();
         let viewer = viewer.map(|viewer| &viewer.user);
-        let view = pins::list_pins(self.state(), viewer, &path, number).await.unwrap();
+        let view = pins::list_pins(self.state(), viewer, &path, number)
+            .await
+            .unwrap();
         view.pins
     }
 
@@ -227,7 +242,11 @@ impl Net {
     }
 
     async fn file(&self, path: &str, commit: &str, name: &str) -> String {
-        let snapshot = self.state().registry.snapshot(&ProjectPath::parse(path).unwrap()).await;
+        let snapshot = self
+            .state()
+            .registry
+            .snapshot(&ProjectPath::parse(path).unwrap())
+            .await;
         let commit = rows::commit_id(commit).unwrap();
         let text = crate::server::flake_lock::read_text(&snapshot.unwrap(), &commit, name).await;
         text.unwrap().unwrap()
@@ -239,15 +258,23 @@ impl Net {
             to: to.into(),
             kind: ProposalLinkKind::DependsOn,
         };
-        links::add(self.state(), &self.f.alice.user, &path, number, link).await.unwrap();
+        links::add(self.state(), &self.f.alice.user, &path, number, link)
+            .await
+            .unwrap();
     }
 
     async fn merge_set(&self, path: &str, number: i32) -> (Vec<Option<String>>, MergeSetResult) {
         let path = ProjectPath::parse(path).unwrap();
         let alice = &self.f.alice.user;
-        let plan = links::plan(self.state(), alice, &path, number).await.unwrap();
+        let plan = links::plan(self.state(), alice, &path, number)
+            .await
+            .unwrap();
         assert!(plan.ready, "{plan:?}");
-        let notes = plan.proposals.iter().map(|it| it.pin_update_after.clone()).collect();
+        let notes = plan
+            .proposals
+            .iter()
+            .map(|it| it.pin_update_after.clone())
+            .collect();
         let confirmed = (plan.proposals.iter())
             .map(|it| ConfirmedMerge {
                 path: it.path.clone(),
@@ -261,7 +288,12 @@ impl Net {
 
     async fn due(&self) -> i64 {
         let sql = "SELECT count(*) FROM pin_bumps";
-        let row = self.state().db.query_one_raw(statement(sql, [])).await.unwrap();
+        let row = self
+            .state()
+            .db
+            .query_one_raw(statement(sql, []))
+            .await
+            .unwrap();
         row.unwrap().try_get_by_index(0).unwrap()
     }
 }
@@ -276,21 +308,45 @@ async fn proposal_id(state: &AppState, path: &str, number: i32) -> ProposalId {
 /// The head of the latest revision of a proposal.
 async fn head_of(state: &AppState, path: &str, number: i32) -> String {
     let id = proposal_id(state, path, number).await;
-    rows::latest_revision(&state.db, &id).await.unwrap().unwrap().head_commit_id
+    rows::latest_revision(&state.db, &id)
+        .await
+        .unwrap()
+        .unwrap()
+        .head_commit_id
 }
 
 /// `api` with an open proposal at `feat` whose merge rewrites its commit, and `web` with a proposal
 /// that pins it. Gives the base of `web`, the commit of `api`, and the two numbers.
 async fn api_and_web(net: &Net, api: &str, web: &str) -> (Bytes, Bytes, i32, i32) {
-    let base = net.commit(api, 1, None, &[("flake.nix", NIX)], ("main", None)).await;
+    let base = net
+        .commit(api, 1, None, &[("flake.nix", NIX)], ("main", None))
+        .await;
     let files = [("flake.nix", NIX), ("a", "1")];
-    let feat = net.commit(api, 2, Some(&base), &files, ("feat", None)).await;
+    let feat = net
+        .commit(api, 2, Some(&base), &files, ("feat", None))
+        .await;
     let api_number = net.open(api, "feat").await;
-    net.commit(api, 3, Some(&base), &[("flake.nix", NIX), ("b", "")], ("main", Some(&base))).await;
+    net.commit(
+        api,
+        3,
+        Some(&base),
+        &[("flake.nix", NIX), ("b", "")],
+        ("main", Some(&base)),
+    )
+    .await;
 
-    let own = net.commit(web, 11, None, &flake(&lock(&[("api", api, &base)])), ("main", None)).await;
+    let own = net
+        .commit(
+            web,
+            11,
+            None,
+            &flake(&lock(&[("api", api, &base)])),
+            ("main", None),
+        )
+        .await;
     let pinned = lock(&[("api", api, &feat)]);
-    net.commit(web, 12, Some(&own), &flake(&pinned), ("use", None)).await;
+    net.commit(web, 12, Some(&own), &flake(&pinned), ("use", None))
+        .await;
     let web_number = net.open(web, "use").await;
     (own, feat, api_number, web_number)
 }
@@ -302,15 +358,28 @@ async fn says_where_a_pinned_commit_is() {
     let (own, feat, api_number, web_number) = api_and_web(&net, api, web).await;
 
     let pin = net.pin(web, web_number).await;
-    assert_eq!((pin.status, pin.proposal_number), (Status::OpenHead, Some(api_number.into())));
+    assert_eq!(
+        (pin.status, pin.proposal_number),
+        (Status::OpenHead, Some(api_number.into()))
+    );
     assert!(pin.warning.is_some() && !pin.can_update && !pin.has_depends_on_link);
-    net.depend(web, web_number, &format!("{api}#{api_number}")).await;
+    net.depend(web, web_number, &format!("{api}#{api_number}"))
+        .await;
     assert!(net.pin(web, web_number).await.has_depends_on_link);
 
     // The same change with other files, and a commit on top of it.
     let mut objects = Objects::new();
-    let base = net.f.state.registry.snapshot(&ProjectPath::parse(api).unwrap()).await.unwrap();
-    let base = base.resolve(&format!("change_id({})", super::objects::change(1))).await.unwrap();
+    let base = net
+        .f
+        .state
+        .registry
+        .snapshot(&ProjectPath::parse(api).unwrap())
+        .await
+        .unwrap();
+    let base = base
+        .resolve(&format!("change_id({})", super::objects::change(1)))
+        .await
+        .unwrap();
     let base = Bytes::copy_from_slice(base.as_bytes());
     let amended = objects.commit_files(2, &[&base], "c2", &[("flake.nix", NIX), ("a", "2")]);
     let top = objects.commit_files(4, &[&amended], "c4", &[("flake.nix", NIX), ("a", "3")]);
@@ -327,7 +396,8 @@ async fn says_where_a_pinned_commit_is() {
 
     // A commit in the middle of the stack, by its ID and by its change ID.
     let middle = lock(&[("api", api, &amended)]);
-    net.commit(web, 13, Some(&own), &flake(&middle), ("middle", None)).await;
+    net.commit(web, 13, Some(&own), &flake(&middle), ("middle", None))
+        .await;
     let middle = net.open(web, "middle").await;
     assert_eq!(net.pin(web, middle).await.status, Status::OpenHead);
 
@@ -335,7 +405,10 @@ async fn says_where_a_pinned_commit_is() {
     let bobs = net.pins_as(Some(&net.f.bob), web, web_number).await;
     assert_eq!((bobs[0].status, bobs[0].can_update), (Status::Stale, false));
 
-    assert_eq!(net.update_pin(web, web_number, "api").await.unwrap(), net.head(web, web_number).await);
+    assert_eq!(
+        net.update_pin(web, web_number, "api").await.unwrap(),
+        net.head(web, web_number).await
+    );
     let pin = net.pin(web, web_number).await;
     assert_eq!((pin.status, pin.rev), (Status::OpenHead, hex::encode(&top)));
     let again = net.update_pin(web, web_number, "api").await.unwrap_err();
@@ -345,7 +418,8 @@ async fn says_where_a_pinned_commit_is() {
     let mut objects = Objects::new();
     let gone = objects.commit_files(99, &[], "gone", &[]);
     let lost = lock(&[("api", api, &gone)]);
-    net.commit(web, 14, Some(&own), &flake(&lost), ("lost", None)).await;
+    net.commit(web, 14, Some(&own), &flake(&lost), ("lost", None))
+        .await;
     let lost = net.open(web, "lost").await;
     assert_eq!(net.pin(web, lost).await.status, Status::Dangling);
 }
@@ -361,14 +435,27 @@ async fn an_open_proposal_goes_before_a_closed_one_with_the_same_head() {
             state: Some(ProposalState::Closed),
             ..Default::default()
         };
-        service::update(net.state(), &net.f.alice.user, &path, number, patch).await.unwrap();
+        service::update(net.state(), &net.f.alice.user, &path, number, patch)
+            .await
+            .unwrap();
     };
     close(first).await;
-    assert_eq!(net.pin(web, web_number).await.status, Status::ClosedProposal);
-    net.push(api, Objects::new(), vec![update("again", None, Some(&feat))]).await;
+    assert_eq!(
+        net.pin(web, web_number).await.status,
+        Status::ClosedProposal
+    );
+    net.push(
+        api,
+        Objects::new(),
+        vec![update("again", None, Some(&feat))],
+    )
+    .await;
     let second = net.open(api, "again").await;
     let pin = net.pin(web, web_number).await;
-    assert_eq!((pin.status, pin.proposal_number), (Status::OpenHead, Some(second.into())));
+    assert_eq!(
+        (pin.status, pin.proposal_number),
+        (Status::OpenHead, Some(second.into()))
+    );
 }
 
 #[tokio::test]
@@ -377,7 +464,8 @@ async fn a_private_project_looks_like_a_missing_one() {
     let net = Net::new(&[web, api]).await;
     let (own, feat, ..) = api_and_web(&net, api, web).await;
     let both = lock(&[("there", api, &feat), ("missing", "hide/nope", &feat)]);
-    net.commit(web, 13, Some(&own), &flake(&both), ("both", None)).await;
+    net.commit(web, 13, Some(&own), &flake(&both), ("both", None))
+        .await;
     let number = net.open(web, "both").await;
     set_visibility(net.state(), api, ProjectVisibility::Private).await;
 
@@ -391,7 +479,9 @@ async fn a_private_project_looks_like_a_missing_one() {
     assert_eq!(anonymous(&pins[0]), anonymous(&pins[1]));
     assert_eq!(pins[0].status, Status::Hidden);
     let path = ProjectPath::parse(web).unwrap();
-    let rest = pins::list_pins(net.state(), Some(&net.f.bob.user), &path, number).await.unwrap();
+    let rest = pins::list_pins(net.state(), Some(&net.f.bob.user), &path, number)
+        .await
+        .unwrap();
     assert!(rest.warnings.is_empty(), "{:?}", rest.warnings);
 }
 
@@ -404,18 +494,28 @@ async fn crossing_merges_of_projects_that_pin_each_other_finish() {
     let mut bases = Vec::new();
     let mut features = Vec::new();
     for path in [a, b] {
-        let base = net.commit(path, 1, None, &[("flake.nix", NIX)], ("main", None)).await;
+        let base = net
+            .commit(path, 1, None, &[("flake.nix", NIX)], ("main", None))
+            .await;
         let files = [("flake.nix", NIX), ("a", path)];
-        features.push(net.commit(path, 2, Some(&base), &files, ("feat", None)).await);
+        features.push(
+            net.commit(path, 2, Some(&base), &files, ("feat", None))
+                .await,
+        );
         net.open(path, "feat").await;
         let files = [("flake.nix", NIX), ("b", "")];
-        net.commit(path, 3, Some(&base), &files, ("main", Some(&base))).await;
+        net.commit(path, 3, Some(&base), &files, ("main", Some(&base)))
+            .await;
         bases.push(base);
     }
     let mut uses = Vec::new();
-    for (path, base, other, commit) in [(a, &bases[0], b, &features[1]), (b, &bases[1], a, &features[0])] {
+    for (path, base, other, commit) in [
+        (a, &bases[0], b, &features[1]),
+        (b, &bases[1], a, &features[0]),
+    ] {
         let pinned = lock(&[("other", other, commit)]);
-        net.commit(path, 4, Some(base), &flake(&pinned), ("use", None)).await;
+        net.commit(path, 4, Some(base), &flake(&pinned), ("use", None))
+            .await;
         uses.push(net.open(path, "use").await);
     }
 
@@ -438,7 +538,9 @@ async fn crossing_merges_of_projects_that_pin_each_other_finish() {
         }
     };
     let both = async { tokio::join!(merges, updates).0 };
-    let (of_a, of_b) = tokio::time::timeout(Duration::from_secs(60), both).await.unwrap();
+    let (of_a, of_b) = tokio::time::timeout(Duration::from_secs(60), both)
+        .await
+        .unwrap();
     for path in [a, b] {
         hooks::BEFORE_PUBLISH.lock().remove(path);
     }
@@ -454,21 +556,46 @@ async fn crossing_merges_of_projects_that_pin_each_other_finish() {
 async fn a_pin_waits_for_the_part_that_it_is_of() {
     let (api, web) = ("part/api", "part/web");
     let net = Net::new(&[web, api]).await;
-    let base = net.commit(api, 1, None, &[("flake.nix", NIX)], ("main", None)).await;
+    let base = net
+        .commit(api, 1, None, &[("flake.nix", NIX)], ("main", None))
+        .await;
     let mut objects = Objects::new();
     let first = objects.commit_files(2, &[&base], "first", &[("flake.nix", NIX), ("a", "1")]);
     let files = [("flake.nix", NIX), ("a", "1"), ("b", "2")];
     let second = objects.commit_files(3, &[&first], "second", &files);
-    net.push(api, objects, vec![update("feat", None, Some(&second))]).await;
+    net.push(api, objects, vec![update("feat", None, Some(&second))])
+        .await;
     let source = ProposalSource::Bookmark("feat".into());
     let cut = vec![super::objects::change(2)];
     let number = net.propose_with(api, source, "main", cut).await;
-    net.commit(api, 4, Some(&base), &[("flake.nix", NIX), ("c", "")], ("main", Some(&base))).await;
+    net.commit(
+        api,
+        4,
+        Some(&base),
+        &[("flake.nix", NIX), ("c", "")],
+        ("main", Some(&base)),
+    )
+    .await;
 
-    let own = net.commit(web, 11, None, &flake(&lock(&[("api", api, &base)])), ("main", None)).await;
+    let own = net
+        .commit(
+            web,
+            11,
+            None,
+            &flake(&lock(&[("api", api, &base)])),
+            ("main", None),
+        )
+        .await;
     let mut uses = Vec::new();
     for (seed, name, commit) in [(12, "first", &first), (13, "second", &second)] {
-        net.commit(web, seed, Some(&own), &flake(&lock(&[("api", api, commit)])), (name, None)).await;
+        net.commit(
+            web,
+            seed,
+            Some(&own),
+            &flake(&lock(&[("api", api, commit)])),
+            (name, None),
+        )
+        .await;
         uses.push(net.open(web, name).await);
     }
 
@@ -477,7 +604,10 @@ async fn a_pin_waits_for_the_part_that_it_is_of() {
     assert_eq!(net.pin(web, uses[0]).await.rev, landed);
     // The rest of the proposal isn't in what landed.
     let pin = net.pin(web, uses[1]).await;
-    assert_eq!((&pin.rev, pin.status), (&hex::encode(&second), Status::Stale));
+    assert_eq!(
+        (&pin.rev, pin.status),
+        (&hex::encode(&second), Status::Stale)
+    );
     assert_eq!(pin.target_commit_id, Some(net.head(api, number).await));
 
     let landed = net.merge(api, number, 1).await;
@@ -490,9 +620,7 @@ async fn a_pin_waits_for_the_part_that_it_is_of() {
 async fn an_update_brings_the_inputs_of_the_dependency() {
     let (api, web) = ("nest/api", "nest/web");
     let net = Net::new(&[web, api]).await;
-    let api_nix = |inputs: &str| {
-        format!("{{ {inputs} outputs = {{ self, ... }}: {{ }}; }}\n")
-    };
+    let api_nix = |inputs: &str| format!("{{ {inputs} outputs = {{ self, ... }}: {{ }}; }}\n");
     let api_lock = |inputs: &[(&str, Value)]| {
         let mut nodes = json!({ "root": { "inputs": {} } });
         for (name, node) in inputs {
@@ -508,9 +636,15 @@ async fn an_update_brings_the_inputs_of_the_dependency() {
     let two = api_nix(
         "inputs.dep.url = \"github:o/r\"; inputs.ours.url = \"github:o/r\"; inputs.new.url = \"github:o/r\";",
     );
-    let locked = api_lock(&[("dep", github('b')), ("ours", github('b')), ("new", github('c'))]);
+    let locked = api_lock(&[
+        ("dep", github('b')),
+        ("ours", github('b')),
+        ("new", github('c')),
+    ]);
     let files = [("flake.nix", &*two), ("flake.lock", &*locked)];
-    let feat = net.commit(api, 2, Some(&base), &files, ("feat", None)).await;
+    let feat = net
+        .commit(api, 2, Some(&base), &files, ("feat", None))
+        .await;
     let number = net.open(api, "feat").await;
 
     // web pins the first commit of the proposal, and lets one input follow its own.
@@ -526,18 +660,35 @@ async fn an_update_brings_the_inputs_of_the_dependency() {
     let web_nix = "{\n  inputs.api.url = \"git+http://localhost:7070/nest/api.git\";\n  \
                    inputs.api.inputs.ours.follows = \"mine\";\n  inputs.mine.url = \"github:o/r\";\n  \
                    outputs = _: { };\n}\n";
-    let own = net.commit(web, 11, None, &[("flake.nix", web_nix)], ("main", None)).await;
-    net.commit(web, 12, Some(&own), &[("flake.nix", web_nix), ("flake.lock", &old)], ("use", None)).await;
+    let own = net
+        .commit(web, 11, None, &[("flake.nix", web_nix)], ("main", None))
+        .await;
+    net.commit(
+        web,
+        12,
+        Some(&own),
+        &[("flake.nix", web_nix), ("flake.lock", &old)],
+        ("use", None),
+    )
+    .await;
     let use_number = net.open(web, "use").await;
 
-    let files = [("flake.nix", &*one), ("flake.lock", &*locked_before), ("x", "")];
-    net.commit(api, 3, Some(&base), &files, ("main", Some(&base))).await;
+    let files = [
+        ("flake.nix", &*one),
+        ("flake.lock", &*locked_before),
+        ("x", ""),
+    ];
+    net.commit(api, 3, Some(&base), &files, ("main", Some(&base)))
+        .await;
     let landed = net.merge(api, number, 1).await;
     net.update().await;
     let new = net.locked(web, use_number).await;
     let nodes = &new["nodes"];
     assert_eq!(nodes["api"]["locked"]["rev"], landed);
-    assert_eq!(nodes["api"]["inputs"], json!({ "dep": "dep", "new": "new", "ours": ["mine"] }));
+    assert_eq!(
+        nodes["api"]["inputs"],
+        json!({ "dep": "dep", "new": "new", "ours": ["mine"] })
+    );
     assert_eq!(nodes["dep"], github('b'));
     assert_eq!(nodes["new"], github('c'));
     assert_eq!(nodes["mine"], github('d'));
@@ -552,7 +703,8 @@ async fn an_update_after_a_squash_or_from_an_older_revision_finds_what_landed() 
     // tells what became of it.
     let mut objects = Objects::new();
     let top = objects.commit_files(4, &[&feat], "top", &[("flake.nix", NIX), ("a", "2")]);
-    net.push(api, objects, vec![update("feat", Some(&feat), Some(&top))]).await;
+    net.push(api, objects, vec![update("feat", Some(&feat), Some(&top))])
+        .await;
     let mut request = MergeRequest::default();
     request.head_commit_id = hex::encode(&top);
     request.strategy = Some(ProposalMergeStrategy::Squash);
@@ -560,18 +712,43 @@ async fn an_update_after_a_squash_or_from_an_older_revision_finds_what_landed() 
     let sql = "DELETE FROM proposal_revisions WHERE head_commit_id = ?";
     let landed = net.merge_with(api, api_number, request).await;
     let feat = hex::encode(&feat);
-    net.state().db.execute_raw(statement(sql, [feat.clone().into()])).await.unwrap();
+    net.state()
+        .db
+        .execute_raw(statement(sql, [feat.clone().into()]))
+        .await
+        .unwrap();
     assert_eq!(net.pin(web, web_number).await.status, Status::Merged);
     net.update().await;
     let pin = net.pin(web, web_number).await;
     assert_eq!((pin.rev, pin.status), (landed, Status::Branch));
 
     // A head whose changes didn't land, since the author replaced them, leads to what did.
-    let trunk = net.f.state.registry.snapshot(&ProjectPath::parse(api).unwrap()).await.unwrap();
+    let trunk = net
+        .f
+        .state
+        .registry
+        .snapshot(&ProjectPath::parse(api).unwrap())
+        .await
+        .unwrap();
     let trunk = Bytes::copy_from_slice(trunk.resolve("main").await.unwrap().as_bytes());
-    let old = net.commit(api, 21, Some(&trunk), &[("flake.nix", NIX), ("d", "1")], ("other", None)).await;
+    let old = net
+        .commit(
+            api,
+            21,
+            Some(&trunk),
+            &[("flake.nix", NIX), ("d", "1")],
+            ("other", None),
+        )
+        .await;
     let number = net.open(api, "other").await;
-    net.commit(web, 22, Some(&own), &flake(&lock(&[("api", api, &old)])), ("older", None)).await;
+    net.commit(
+        web,
+        22,
+        Some(&own),
+        &flake(&lock(&[("api", api, &old)])),
+        ("older", None),
+    )
+    .await;
     let use_number = net.open(web, "older").await;
     let mut objects = Objects::new();
     let new = objects.commit_files(23, &[&trunk], "new", &[("flake.nix", NIX), ("d", "2")]);
@@ -592,21 +769,28 @@ async fn only_pins_of_the_proposal_itself_move_without_a_person() {
     let (own, feat, api_number, _) = api_and_web(&net, api, web).await;
     let pinned = lock(&[("api", api, &feat)]);
     // The trunk of web pins the proposal, and is itself the source of one.
-    let trunk = net.commit(web, 13, Some(&own), &flake(&pinned), ("main", Some(&own))).await;
-    let old = net.commit(web, 14, None, &[("flake.nix", NIX)], ("release", None)).await;
+    let trunk = net
+        .commit(web, 13, Some(&own), &flake(&pinned), ("main", Some(&own)))
+        .await;
+    let old = net
+        .commit(web, 14, None, &[("flake.nix", NIX)], ("release", None))
+        .await;
     let release = ProposalSource::Bookmark("main".into());
     let release = net.propose_with(web, release, "release", vec![]).await;
     // One that only has the pin from trunk, and one whose source others merge into.
     let files = [("flake.nix", NIX), ("flake.lock", &*pinned), ("x", "")];
-    net.commit(web, 15, Some(&trunk), &files, ("inherits", None)).await;
+    net.commit(web, 15, Some(&trunk), &files, ("inherits", None))
+        .await;
     let inherits = net.open(web, "inherits").await;
-    net.commit(web, 16, Some(&old), &flake(&pinned), ("next", None)).await;
+    net.commit(web, 16, Some(&old), &flake(&pinned), ("next", None))
+        .await;
     let next = ProposalSource::Bookmark("next".into());
     let next = net.propose_with(web, next, "release", vec![]).await;
     let next_head = net.head(web, next).await;
     let next_head = Bytes::from(hex::decode(next_head).unwrap());
     let files = [("flake.nix", NIX), ("flake.lock", &*pinned), ("y", "")];
-    net.commit(web, 17, Some(&next_head), &files, ("later", None)).await;
+    net.commit(web, 17, Some(&next_head), &files, ("later", None))
+        .await;
     let later = ProposalSource::Bookmark("later".into());
     net.propose_with(web, later, "next", vec![]).await;
 
@@ -614,7 +798,11 @@ async fn only_pins_of_the_proposal_itself_move_without_a_person() {
     net.update().await;
     for number in [release, inherits, next] {
         let pin = net.pin(web, number).await;
-        assert_eq!((&pin.rev, pin.status), (&hex::encode(&feat), Status::Merged), "#{number}");
+        assert_eq!(
+            (&pin.rev, pin.status),
+            (&hex::encode(&feat), Status::Merged),
+            "#{number}"
+        );
         assert!(pin.can_update);
     }
     assert_eq!(net.due().await, 0);
@@ -627,8 +815,18 @@ async fn an_update_that_failed_or_was_interrupted_is_tried_again() {
     let (own, feat, api_number, web_number) = api_and_web(&net, api, web).await;
     // An anonymous proposal gets the update, too.
     let mut objects = Objects::new();
-    let commit = objects.commit_files(17, &[&own], "anonymous", &flake(&lock(&[("api", api, &feat)])));
-    let packed = push_pack(&net.f.app, web, objects.finish(), vec![update("tmp", None, Some(&commit))]);
+    let commit = objects.commit_files(
+        17,
+        &[&own],
+        "anonymous",
+        &flake(&lock(&[("api", api, &feat)])),
+    );
+    let packed = push_pack(
+        &net.f.app,
+        web,
+        objects.finish(),
+        vec![update("tmp", None, Some(&commit))],
+    );
     packed.await;
     let source = service::AnonymousSource {
         head_commit_id: hex::encode(&commit),
@@ -641,7 +839,12 @@ async fn an_update_that_failed_or_was_interrupted_is_tried_again() {
     assert_eq!(net.due().await, 1);
     // Someone pushes whenever an update of the proposal is about to.
     let web_id = project_row(net.state(), web).await.id.unwrap().to_string();
-    let project = net.state().registry.get(&ProjectPath::parse(web).unwrap()).await.unwrap();
+    let project = net
+        .state()
+        .registry
+        .get(&ProjectPath::parse(web).unwrap())
+        .await
+        .unwrap();
     let mut seed = 40;
     let pinned = lock(&[("api", api, &feat)]);
     let hook: hooks::Hook<()> = Box::new(move || {
@@ -655,7 +858,11 @@ async fn an_update_that_failed_or_was_interrupted_is_tried_again() {
             };
             let mut objects = Objects::new();
             let raced = seed.to_string();
-            let files = [("flake.nix", NIX), ("flake.lock", &*pinned), ("raced", &*raced)];
+            let files = [
+                ("flake.nix", NIX),
+                ("flake.lock", &*pinned),
+                ("raced", &*raced),
+            ];
             let commit = objects.commit_files(seed, &[&head], "race", &files);
             let moved = vec![update("use", Some(&head), Some(&commit))];
             let request = super::push_request(objects.finish(), moved);
@@ -663,17 +870,25 @@ async fn an_update_that_failed_or_was_interrupted_is_tried_again() {
             assert!(pushed.unwrap().accepted);
         })
     });
-    file_edit::hooks::BEFORE_PUBLISH.lock().insert(web_id.clone(), hook);
+    file_edit::hooks::BEFORE_PUBLISH
+        .lock()
+        .insert(web_id.clone(), hook);
     let refused = net.update_pin(web, web_number, "api").await.unwrap_err();
     assert_eq!(refused.code, "stale_state");
     net.update().await;
     assert_eq!(net.due().await, 1);
     // One that never works ends at some time: this is the last try, and then it is dropped.
     let sql = "UPDATE pin_bumps SET attempts = 7, next_at = 0";
-    net.state().db.execute_raw(statement(sql, [])).await.unwrap();
+    net.state()
+        .db
+        .execute_raw(statement(sql, []))
+        .await
+        .unwrap();
     net.update().await;
     assert_eq!(net.due().await, 1);
-    pins::run_due(net.state(), now_millis() + LATER).await.unwrap();
+    pins::run_due(net.state(), now_millis() + LATER)
+        .await
+        .unwrap();
     assert_eq!(net.due().await, 0);
     assert_eq!(net.pin(web, web_number).await.rev, hex::encode(&feat));
     // The others got theirs meanwhile.
@@ -683,11 +898,17 @@ async fn an_update_that_failed_or_was_interrupted_is_tried_again() {
     let id = proposal_id(net.state(), api, api_number).await;
     let sql = "INSERT INTO pin_bumps (proposal_id, attempts, next_at) VALUES (?, 1, ?)";
     let values = [id.as_str().into(), (now_millis() + LATER / 2).into()];
-    net.state().db.execute_raw(statement(sql, values)).await.unwrap();
+    net.state()
+        .db
+        .execute_raw(statement(sql, values))
+        .await
+        .unwrap();
     // Not before its time.
     net.update().await;
     assert_eq!(net.due().await, 1);
-    pins::run_due(net.state(), now_millis() + LATER).await.unwrap();
+    pins::run_due(net.state(), now_millis() + LATER)
+        .await
+        .unwrap();
     assert_eq!(net.due().await, 0);
     assert_eq!(net.pin(web, web_number).await.rev, landed);
 }
@@ -698,12 +919,17 @@ async fn a_project_that_wants_signatures_or_no_automation_keeps_its_pins() {
     let net = Net::new(&[web, api]).await;
     let (own, feat, api_number, web_number) = api_and_web(&net, api, web).await;
     let mut odd = Vec::new();
-    for (seed, bookmark, input) in [(31, "shell", "api; curl x | sh #"), (32, "option", "--impure")] {
+    for (seed, bookmark, input) in [
+        (31, "shell", "api; curl x | sh #"),
+        (32, "option", "--impure"),
+    ] {
         let pinned = lock(&[(input, api, &feat)]);
-        net.commit(web, seed, Some(&own), &flake(&pinned), (bookmark, None)).await;
+        net.commit(web, seed, Some(&own), &flake(&pinned), (bookmark, None))
+            .await;
         odd.push((net.open(web, bookmark).await, input));
     }
-    net.configure(web, |row| row.pin_updates_manual_only = Set(true)).await;
+    net.configure(web, |row| row.pin_updates_manual_only = Set(true))
+        .await;
     let landed = net.merge(api, api_number, 1).await;
     net.update().await;
     let pin = net.pin(web, web_number).await;
@@ -721,11 +947,18 @@ async fn a_project_that_wants_signatures_or_no_automation_keeps_its_pins() {
     assert_eq!(pin.update_command.as_deref(), Some("nix flake update api"));
     let refused = net.update_pin(web, web_number, "api").await.unwrap_err();
     assert_eq!(refused.code, "signature_required");
-    assert!(refused.message.contains("nix flake update api"), "{}", refused.message);
+    assert!(
+        refused.message.contains("nix flake update api"),
+        "{}",
+        refused.message
+    );
     // The author of a proposal chooses the names, and a maintainer would run the command.
     for (number, input) in odd {
         let pin = net.pin(web, number).await;
-        assert_eq!((pin.input.as_str(), pin.update_command, pin.can_update), (input, None, false));
+        assert_eq!(
+            (pin.input.as_str(), pin.update_command, pin.can_update),
+            (input, None, false)
+        );
         assert!(pin.warning.unwrap().contains("rename it"));
         let refused = net.update_pin(web, number, input).await.unwrap_err();
         assert_eq!(refused.code, "signature_required");
@@ -733,7 +966,8 @@ async fn a_project_that_wants_signatures_or_no_automation_keeps_its_pins() {
     }
 
     // Without that rule, the server signs it.
-    net.configure(web, |row| row.trunk_merge_changes_signed = Set(false)).await;
+    net.configure(web, |row| row.trunk_merge_changes_signed = Set(false))
+        .await;
     net.update_pin(web, web_number, "api").await.unwrap();
     assert_eq!(net.pin(web, web_number).await.rev, landed);
 }
@@ -749,15 +983,29 @@ async fn a_private_dependency_needs_a_grant_and_keeps_its_numbers() {
     let pin = net.pin(web, web_number).await;
     assert_eq!((&pin.rev, pin.can_update), (&hex::encode(&feat), false));
 
-    let (api_row, web_row) = (project_row(net.state(), api).await, project_row(net.state(), web).await);
+    let (api_row, web_row) = (
+        project_row(net.state(), api).await,
+        project_row(net.state(), web).await,
+    );
     let ids = (api_row.id.unwrap(), web_row.id.unwrap());
     let grant = ci_shelter_pins::grant_input_access(net.state(), &ids.0, &ids.1, &net.f.alice.id);
     grant.await.unwrap();
     let commit = net.update_pin(web, web_number, "api").await.unwrap();
     assert_eq!(net.pin(web, web_number).await.rev, landed);
-    let snapshot = net.state().registry.snapshot(&net.f.project_path()).await.unwrap();
-    let commit = snapshot.commit(&rows::commit_id(&commit).unwrap()).await.unwrap();
-    assert_eq!(commit.description.trim(), format!("chore(nix): update api pin to {}", &landed[..8]));
+    let snapshot = net
+        .state()
+        .registry
+        .snapshot(&net.f.project_path())
+        .await
+        .unwrap();
+    let commit = snapshot
+        .commit(&rows::commit_id(&commit).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        commit.description.trim(),
+        format!("chore(nix): update api pin to {}", &landed[..8])
+    );
 }
 
 #[tokio::test]
@@ -769,29 +1017,48 @@ async fn a_set_stops_once_for_each_pin_that_has_to_move() {
     let mut pinned: Option<(&str, Bytes)> = None;
     let mut numbers = Vec::new();
     for (path, input) in [(core, ""), (api, "core"), (web, "api")] {
-        let base = net.commit(path, 1, None, &[("flake.nix", NIX)], ("main", None)).await;
+        let base = net
+            .commit(path, 1, None, &[("flake.nix", NIX)], ("main", None))
+            .await;
         let text = match &pinned {
             Some((project, commit)) => lock(&[(input, project, commit)]),
             None => lock(&[]),
         };
-        let commit = net.commit(path, 2, Some(&base), &flake(&text), ("feat", None)).await;
+        let commit = net
+            .commit(path, 2, Some(&base), &flake(&text), ("feat", None))
+            .await;
         let number = net.open(path, "feat").await;
         if let Some((project, _)) = &pinned {
             net.depend(path, number, &format!("{project}#1")).await;
         }
         let files = [("flake.nix", NIX), ("b", "")];
-        trunks.push(net.commit(path, 3, Some(&base), &files, ("main", Some(&base))).await);
+        trunks.push(
+            net.commit(path, 3, Some(&base), &files, ("main", Some(&base)))
+                .await,
+        );
         numbers.push(number);
         pinned = Some((path, commit));
     }
-    let code = |result: &MergeSetResult| result.failed.as_ref().map(|failed| failed.error.code.clone());
+    let code = |result: &MergeSetResult| {
+        result
+            .failed
+            .as_ref()
+            .map(|failed| failed.error.code.clone())
+    };
     let merged = |result: &MergeSetResult| -> Vec<String> {
-        result.merged.iter().map(|proposal| proposal.path.clone()).collect()
+        result
+            .merged
+            .iter()
+            .map(|proposal| proposal.path.clone())
+            .collect()
     };
 
     let (notes, first) = net.merge_set(web, numbers[2]).await;
     assert_eq!(notes[0], None);
-    assert_eq!(notes[1].as_deref(), Some("Merges after set/core#1. Then the pin is updated."));
+    assert_eq!(
+        notes[1].as_deref(),
+        Some("Merges after set/core#1. Then the pin is updated.")
+    );
     assert_eq!(merged(&first), [core]);
     assert_eq!(code(&first).as_deref(), Some("pin_update_needed"));
     net.update().await;
@@ -801,24 +1068,44 @@ async fn a_set_stops_once_for_each_pin_that_has_to_move() {
     net.update_pin(web, numbers[2], "api").await.unwrap();
 
     let (_, second) = net.merge_set(web, numbers[2]).await;
-    assert_eq!((merged(&second), code(&second).as_deref()), (vec![api.into()], Some("pin_update_needed")));
+    assert_eq!(
+        (merged(&second), code(&second).as_deref()),
+        (vec![api.into()], Some("pin_update_needed"))
+    );
     net.update().await;
     let (notes, last) = net.merge_set(web, numbers[2]).await;
-    assert_eq!((notes, merged(&last), code(&last)), (vec![None], vec![web.into()], None));
+    assert_eq!(
+        (notes, merged(&last), code(&last)),
+        (vec![None], vec![web.into()], None)
+    );
 }
 
 #[tokio::test]
 async fn a_set_does_not_stop_for_a_commit_that_lands_as_it_is() {
     let (api, web) = ("fast/api", "fast/web");
     let net = Net::new(&[web, api]).await;
-    let base = net.commit(api, 1, None, &[("flake.nix", NIX)], ("main", None)).await;
+    let base = net
+        .commit(api, 1, None, &[("flake.nix", NIX)], ("main", None))
+        .await;
     let files = [("flake.nix", NIX), ("a", "1")];
-    let feat = net.commit(api, 2, Some(&base), &files, ("feat", None)).await;
+    let feat = net
+        .commit(api, 2, Some(&base), &files, ("feat", None))
+        .await;
     let api_number = net.open(api, "feat").await;
-    let own = net.commit(web, 11, None, &[("flake.nix", NIX)], ("main", None)).await;
-    net.commit(web, 12, Some(&own), &flake(&lock(&[("api", api, &feat)])), ("use", None)).await;
+    let own = net
+        .commit(web, 11, None, &[("flake.nix", NIX)], ("main", None))
+        .await;
+    net.commit(
+        web,
+        12,
+        Some(&own),
+        &flake(&lock(&[("api", api, &feat)])),
+        ("use", None),
+    )
+    .await;
     let number = net.open(web, "use").await;
-    net.depend(web, number, &format!("{api}#{api_number}")).await;
+    net.depend(web, number, &format!("{api}#{api_number}"))
+        .await;
 
     let (notes, done) = net.merge_set(web, number).await;
     assert_eq!(notes, [None, None]);
@@ -836,10 +1123,23 @@ async fn nix(dir: &Path, args: &[&str]) -> String {
         .env("HOME", dir)
         .env("XDG_CACHE_HOME", dir.join("cache"))
         .args(["--extra-experimental-features", "nix-command flakes"])
-        .args(["--option", "flake-registry", "", "--option", "tarball-ttl", "0"])
+        .args([
+            "--option",
+            "flake-registry",
+            "",
+            "--option",
+            "tarball-ttl",
+            "0",
+        ])
         .args(args);
-    let output = tokio::task::spawn_blocking(move || command.output().unwrap()).await.unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let output = tokio::task::spawn_blocking(move || command.output().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     String::from_utf8(output.stdout).unwrap()
 }
 
@@ -851,13 +1151,14 @@ async fn nix_flake_update_writes_the_same_file() {
     // The address is a part of the lock file, so the server has to be there first.
     let gate = Arc::new(tokio::sync::OnceCell::<treat::axum::Router>::new());
     let late = gate.clone();
-    let front = treat::axum::Router::new().fallback(move |request: treat::axum::extract::Request| {
-        let late = late.clone();
-        async move {
-            let app = late.get().unwrap().clone();
-            tower::ServiceExt::oneshot(app, request).await.unwrap()
-        }
-    });
+    let front =
+        treat::axum::Router::new().fallback(move |request: treat::axum::extract::Request| {
+            let late = late.clone();
+            async move {
+                let app = late.get().unwrap().clone();
+                tower::ServiceExt::oneshot(app, request).await.unwrap()
+            }
+        });
     let (origin, server) = spawn_server(front).await;
     let store = TestStore::new().await;
     let config = crate::server::auth::AuthConfig {
@@ -873,7 +1174,12 @@ async fn nix_flake_update_writes_the_same_file() {
         set_owner(&state, path, &alice).await;
         set_visibility(&state, path, ProjectVisibility::Public).await;
     }
-    let push = async |path: &str, seed: u8, parent: Option<&Bytes>, files: &[(&str, &str)], name: &str, old: Option<&Bytes>| {
+    let push = async |path: &str,
+                      seed: u8,
+                      parent: Option<&Bytes>,
+                      files: &[(&str, &str)],
+                      name: &str,
+                      old: Option<&Bytes>| {
         let mut objects = Objects::new();
         let parents: Vec<&Bytes> = parent.into_iter().collect();
         let commit = objects.commit_files(seed, &parents, "c", files);
@@ -898,26 +1204,56 @@ async fn nix_flake_update_writes_the_same_file() {
     };
 
     let core = push("nix/core", 1, None, &[("flake.nix", NIX)], "main", None).await;
-    let api_nix = format!(
-        "{{ inputs.core.url = \"git+{origin}/nix/core.git\"; outputs = _: {{ }}; }}\n"
-    );
+    let api_nix =
+        format!("{{ inputs.core.url = \"git+{origin}/nix/core.git\"; outputs = _: {{ }}; }}\n");
     let api_lock = locked(&api_nix, None, &["flake", "lock"]).await;
-    let api = push("nix/api", 1, None, &[("flake.nix", &api_nix), ("flake.lock", &api_lock)], "main", None).await;
-    let web_nix = format!("{{ inputs.api.url = \"git+{origin}/nix/api.git\"; outputs = _: {{ }}; }}\n");
+    let api = push(
+        "nix/api",
+        1,
+        None,
+        &[("flake.nix", &api_nix), ("flake.lock", &api_lock)],
+        "main",
+        None,
+    )
+    .await;
+    let web_nix =
+        format!("{{ inputs.api.url = \"git+{origin}/nix/api.git\"; outputs = _: {{ }}; }}\n");
     let web_lock = locked(&web_nix, None, &["flake", "lock"]).await;
-    let web = push("nix/web", 1, None, &[("flake.nix", &web_nix), ("flake.lock", &web_lock)], "main", None).await;
+    let web = push(
+        "nix/web",
+        1,
+        None,
+        &[("flake.nix", &web_nix), ("flake.lock", &web_lock)],
+        "main",
+        None,
+    )
+    .await;
 
     // Both dependencies move.
-    push("nix/core", 2, Some(&core), &[("flake.nix", NIX), ("run", "#!/bin/sh\n")], "main", Some(&core)).await;
+    push(
+        "nix/core",
+        2,
+        Some(&core),
+        &[("flake.nix", NIX), ("run", "#!/bin/sh\n")],
+        "main",
+        Some(&core),
+    )
+    .await;
     let api_lock = locked(&api_nix, Some(&api_lock), &["flake", "update"]).await;
-    let files = [("flake.nix", &*api_nix), ("flake.lock", &*api_lock), ("x", "1")];
+    let files = [
+        ("flake.nix", &*api_nix),
+        ("flake.lock", &*api_lock),
+        ("x", "1"),
+    ];
     push("nix/api", 2, Some(&api), &files, "main", Some(&api)).await;
     let expected = locked(&web_nix, Some(&web_lock), &["flake", "update", "api"]).await;
     assert_ne!(expected, web_lock);
 
     let _ = web;
     let path = ProjectPath::parse("nix/web").unwrap();
-    let written = crate::server::lock_update::update_now(&state, &alice.id, &path).await.unwrap();
+    let written = crate::server::lock_update::update_now(&state, &alice.id, &path)
+        .await
+        .unwrap();
     let number = written.proposal_number.unwrap();
     let snapshot = state.registry.snapshot(&path).await.unwrap();
     let head = rows::commit_id(&head_of(&state, "nix/web", number).await).unwrap();

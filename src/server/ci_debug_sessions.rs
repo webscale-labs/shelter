@@ -462,13 +462,19 @@ async fn start(
             guard = None;
             let mut wanted: Vec<&str> = failed_drvs.iter().map(String::as_str).collect();
             async {
-                let guest =
-                    guest::start(state, runner, &checkout, Some(job.id), CacheAccess::Read).await?;
+                let guest = guest::start(
+                    state,
+                    runner,
+                    &checkout,
+                    Some(job.id),
+                    job.bookmark.as_deref(),
+                    CacheAccess::Read,
+                )
+                .await?;
                 let Some(effect) = &effect else {
                     return guest.into_debug_vm(&checkout.source(), &wanted).await;
                 };
                 wanted.extend(effect.derivation.as_deref());
-                guest::set_repository(&guest, &effect.repository).await?;
                 let (vm, trees) = guest.into_debug_vm(&checkout.source(), &wanted).await?;
                 if let Err(error) = vm.add_files(shelter_effects::FILES, &effect.files).await {
                     vm.close().await;

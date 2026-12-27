@@ -1,6 +1,7 @@
 //! Releases ([`crate::server::releases`]) through the REST API.
 
 use bytes::Bytes;
+use sea_orm::ConnectionTrait as _;
 use serde_json::{Value, json};
 use sha2::Digest as _;
 use shelter_proto::pb;
@@ -10,14 +11,16 @@ use treat::axum::http::StatusCode;
 use super::fixture::ProjectFixture as Fixture;
 use super::objects::Objects;
 use super::{TestUser, update};
+use crate::server::ci_automation::clean_binary_cache;
 use crate::server::ci_repro;
 use crate::server::nix_cache;
 use crate::server::nix_diff::{ClosureEntry, ClosureSnapshot};
 use crate::server::nix_store;
 use crate::server::proposals::rows;
 use crate::server::release_sbom::ATTESTATION_NAMESPACE;
+use crate::server::releases::{correct_pins, hooks};
 use crate::server::server_signing::{ServerSigner, verify_namespace};
-use crate::server::storage::{BuildArtifact, now_millis};
+use crate::server::storage::{BuildArtifact, NewNar, now_millis};
 
 const PATH: &str = "alice/tool";
 
@@ -93,7 +96,11 @@ fn untar(tar: &[u8]) -> Vec<(String, u8, u32, Vec<u8>)> {
 
 /// Alice's project with `main` at `second` over `first`.
 async fn project() -> (Fixture, Bytes, Bytes) {
-    let f = Fixture::new(PATH).await;
+    project_at(PATH).await
+}
+
+async fn project_at(path: &'static str) -> (Fixture, Bytes, Bytes) {
+    let f = Fixture::new(path).await;
     let mut objects = Objects::new();
     let first = objects.commit_files(1, &[], "first", &[("a.txt", "a\n")]);
     let second = objects.commit_files(
@@ -304,8 +311,9 @@ async fn drafts_are_for_maintainers_and_tags_are_not_moved() {
 /// Seeds a build of `commit` for `attr`/`system` with the NAR `nar` published to the cache.
 async fn seed_build(f: &Fixture, commit: &Bytes, attr: &str, system: &str, nar: &[u8]) -> String {
     let project = f.project().await;
-    // Every attribute and system has its own path.
-    let id = hex::encode(sha2::Sha256::digest(format!("{attr}.{system}")));
+    // Every attribute, system and content has its own path.
+    let id = format!("{attr}.{system}.{}", hex::encode(nar));
+    let id = hex::encode(sha2::Sha256::digest(id));
     let path_hash = id[..nix_store::HASH_LEN].replace('e', "0");
     let store_path = format!("{}/{path_hash}-{attr}", nix_store::STORE_DIR);
     let nar_hash = nix_cache::nar_hash(nar);
@@ -314,10 +322,13 @@ async fn seed_build(f: &Fixture, commit: &Bytes, attr: &str, system: &str, nar: 
         .storage
         .put_nar(
             project.id,
-            &path_hash,
-            &nar_hash,
-            &narinfo,
-            nar,
+            NewNar {
+                path_hash: &path_hash,
+                nar_hash: &nar_hash,
+                narinfo: &narinfo,
+                deriver: None,
+                body: nar,
+            },
             now_millis(),
         )
         .await
@@ -477,12 +488,13 @@ async fn sboms_describe_exactly_the_pinned_packages_and_never_change() {
     };
     let spdx = read(&files[0]).await;
     let document: Value = serde_json::from_slice(&spdx).unwrap();
-    let packages: Vec<&str> = document["packages"]
+    let mut packages: Vec<&str> = document["packages"]
         .as_array()
         .unwrap()
         .iter()
         .map(|package| package["name"].as_str().unwrap())
         .collect();
+    packages.sort_unstable();
     assert_eq!(packages, ["glibc", "tool"]);
     let created = document["creationInfo"]["created"].as_str().unwrap();
     assert!(chrono::NaiveDateTime::parse_from_str(created, "%Y-%m-%dT%H:%M:%SZ").is_ok());
@@ -506,6 +518,88 @@ async fn sboms_describe_exactly_the_pinned_packages_and_never_change() {
     );
     let (status, _) = call(&f, &f.carol, "GET", "releases/v0/tool-0.spdx.json", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Older servers recorded, and releases pinned, the hash of a second build of a path that the cache
+/// didn't take.
+#[tokio::test]
+async fn a_release_that_pinned_a_build_that_was_never_stored_is_corrected_or_says_so() {
+    let (f, _, second) = project().await;
+    let nar = b"the build that the cache has";
+    let store_path = seed_build(&f, &second, "tool", "x86_64-linux", nar).await;
+    let body = release("v1", &second, "One", &["x86_64-linux"], true);
+    let (status, view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    let db = &f.state.db;
+    let break_pin = async |sboms: &str| {
+        db.execute_unprepared(&format!(
+            "UPDATE releases SET sboms = '{sboms}', artifacts = json_set(artifacts,
+                 '$[0].nar_hash', 'never-stored', '$[0].nar_sha256', '00', '$[0].size', 1)"
+        ))
+        .await
+        .unwrap();
+        correct_pins(&f.state).await.unwrap();
+    };
+    let file = "releases/v1/tool-x86_64-linux.nar";
+    let refused = async || {
+        let (status, body) = json_call(&f, &f.carol, "GET", file, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(
+            body["message"].as_str().unwrap().contains(&store_path),
+            "{body}"
+        );
+        body["code"].as_str().unwrap().to_owned()
+    };
+
+    // Nothing describes the build that is missing.
+    break_pin(r#"{"missing":"CI recorded no closure"}"#).await;
+    let (status, bytes) = call(&f, &f.carol, "GET", file, None).await;
+    assert_eq!((status, &bytes[..]), (StatusCode::OK, &nar[..]));
+    let (_, view) = json_call(&f, &f.carol, "GET", "releases/v1", None).await;
+    let downloads = view["downloads"].as_array().unwrap();
+    let package = downloads
+        .iter()
+        .find(|file| file["label"] == "tool")
+        .unwrap();
+    assert_eq!(package["sha256"], hex::encode(sha2::Sha256::digest(nar)));
+    assert_eq!(package["size"], nar.len());
+
+    // The release's SBOMs do.
+    break_pin(r#"{"files":[]}"#).await;
+    assert_eq!(refused().await, "package_never_stored");
+
+    // A signed attestation may.
+    let id = rows::project_id(&*f.project().await);
+    let outcome = ReproOutcome {
+        derivation: "tool.drv".into(),
+        status: ReproStatus::Reproducible,
+        outputs: vec![ReproOutput {
+            name: "out".into(),
+            store_path: store_path.clone(),
+            original_hash: "never-stored".into(),
+            rebuilt_hash: "never-stored".into(),
+            has_nars: false,
+        }],
+        log: String::new(),
+    };
+    let commit = hex::encode(&second);
+    let rebuilt = ci_repro::Rebuilt {
+        project: &id,
+        commit: &commit,
+        system: "x86_64-linux",
+        kind: "packages",
+        names: &["tool".to_owned()],
+    };
+    ci_repro::record(&f.state, &rebuilt, &outcome, None)
+        .await
+        .unwrap();
+    break_pin(r#"{"missing":"CI recorded no closure"}"#).await;
+    assert_eq!(refused().await, "package_never_stored");
+
+    db.execute_unprepared("DELETE FROM shelter_nars")
+        .await
+        .unwrap();
+    assert_eq!(refused().await, "package_removed");
 }
 
 /// Each system has a trunk job of its own for the same commit.
@@ -533,10 +627,84 @@ async fn a_release_has_the_packages_of_every_system_that_built_the_commit() {
     let body = release("v1", &second, "One", &systems, true);
     let (status, view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
     assert_eq!(status, StatusCode::CREATED, "{view}");
-    // The GC keeps the builds of all systems.
-    let keep = [hex::encode(&second)].into();
-    let preview = project.storage.preview_binary_cache_gc(project.id, &keep);
-    assert_eq!(preview.await.unwrap(), (0, 2));
+}
+
+/// A trunk job of `commit` that evaluated to no outputs.
+async fn evaluated_trunk(f: &Fixture, commit: &Bytes) {
+    let project = rows::project_id(&*f.project().await);
+    f.state
+        .db
+        .execute_unprepared(&format!(
+            "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, status, manifest)
+             VALUES ('{project}', 'trunk', 'e', '{}', 'passed', '{{\"outputs\":[]}}')",
+            hex::encode(commit)
+        ))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cleaning_the_cache_keeps_the_packages_of_a_release() {
+    let (f, first, second) = project().await;
+    let project = f.project().await;
+    evaluated_trunk(&f, &second).await;
+    for system in ["x86_64-linux", "aarch64-linux"] {
+        seed_build(&f, &first, "tool", system, system.as_bytes()).await;
+    }
+    seed_build(&f, &first, "unreleased", "x86_64-linux", b"unreleased").await;
+    let body = release(
+        "v1",
+        &first,
+        "One",
+        &["x86_64-linux", "aarch64-linux"],
+        true,
+    );
+    let (status, view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    // As if the records of the commit's builds were gone.
+    f.state
+        .db
+        .execute_unprepared("DELETE FROM shelter_builds; UPDATE releases SET commit_id = NULL")
+        .await
+        .unwrap();
+    seed_build(&f, &second, "tool", "x86_64-linux", b"newer").await;
+    let cleaned = clean_binary_cache(&project, 1, 1).await.unwrap();
+    assert_eq!((cleaned.removed_nars, cleaned.kept_nars), (1, 3));
+    for system in ["x86_64-linux", "aarch64-linux"] {
+        let file = format!("releases/v1/tool-{system}.nar");
+        let (status, _) = call(&f, &f.carol, "GET", &file, None).await;
+        assert_eq!(status, StatusCode::OK, "{system}");
+    }
+}
+
+#[tokio::test]
+async fn a_release_whose_package_leaves_the_cache_meanwhile_is_refused() {
+    // Hooks are for all tests, by path.
+    const PATH: &str = "alice/cleaned";
+    let (f, first, second) = project_at(PATH).await;
+    evaluated_trunk(&f, &second).await;
+    seed_build(&f, &first, "tool", "x86_64-linux", b"old").await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    seed_build(&f, &second, "tool", "x86_64-linux", b"new").await;
+    let project = f.project().await;
+    let hook: hooks::After = Box::new(move |step| {
+        let project = project.clone();
+        Box::pin(async move {
+            if step == hooks::Step::Tag {
+                let cleaned = clean_binary_cache(&project, 1, 1).await?;
+                assert_eq!(cleaned.removed_nars, 1);
+            }
+            Ok(())
+        })
+    });
+    hooks::AFTER.lock().insert(PATH.to_owned(), hook);
+    let body = release("v1", &first, "One", &["x86_64-linux"], true);
+    let (status, view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
+    hooks::AFTER.lock().remove(PATH);
+    assert_eq!(status, StatusCode::CONFLICT, "{view}");
+    assert_eq!(view["code"], "build_not_ready");
+    let (status, _) = json_call(&f, &f.alice, "GET", "releases/v1", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

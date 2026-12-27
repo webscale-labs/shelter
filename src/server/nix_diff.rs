@@ -508,9 +508,15 @@ fn classify_change(from: &[String], to: &[String]) -> ClosureChangeKind {
     ClosureChangeKind::Changed
 }
 
+/// The usual outputs of a package besides `out`, whose store paths end in their names.
+const OUTPUTS: &[&str] = &[
+    "bin", "data", "debug", "dev", "devdoc", "devman", "dist", "doc", "getent", "info", "lib",
+    "libgcc", "locale", "login", "man", "modules", "mount", "static", "sudo", "swap", "terminfo",
+];
+
 /// Splits a Nix store path into `(name, version)` following Nix's `DrvName` rule: the version
-/// starts at the first `-` followed by a digit (ignoring trailing output suffixes like `-bin` or
-/// `-lib` when they follow a version).
+/// starts at the first `-` followed by a digit, without the output that may follow it, like `-bin`
+/// or `-lib`: all outputs of a package have one version.
 pub fn split_drv_name(store_path: &str) -> (&str, &str) {
     let base = nix_store::parse(store_path)
         .map(|(_, name)| name)
@@ -522,7 +528,12 @@ pub fn split_drv_name(store_path: &str) -> (&str, &str) {
                 .get(index + 1)
                 .is_some_and(|next| next.is_ascii_digit())
         {
-            return (&base[..index], &base[index + 1..]);
+            let version = &base[index + 1..];
+            let version = match version.rsplit_once('-') {
+                Some((version, output)) if OUTPUTS.contains(&output) => version,
+                _ => version,
+            };
+            return (&base[..index], version);
         }
     }
     (base, "")
@@ -654,6 +665,14 @@ mod tests {
             ("python3.12-urllib3", "2.2.3")
         );
         assert_eq!(split_drv_name(&path('a', "my-script")), ("my-script", ""));
+        assert_eq!(
+            split_drv_name(&path('a', "glibc-2.40-66-bin")),
+            ("glibc", "2.40-66")
+        );
+        assert_eq!(
+            split_drv_name(&path('a', "fzf-0-unstable-2026-01-02")),
+            ("fzf", "0-unstable-2026-01-02")
+        );
         assert_eq!(compare_nix_versions("3.3.2", "3.3.10"), Ordering::Less);
         assert_eq!(compare_nix_versions("1.0pre1", "1.0"), Ordering::Less);
         assert_eq!(compare_nix_versions("3.4.0", "3.3.1"), Ordering::Greater);
@@ -671,7 +690,8 @@ mod tests {
             path: path('a', "app-1.0"),
             closure: vec![
                 entry(path('a', "app-1.0"), 1_000),
-                entry(path('b', "openssl-3.3.1"), 4_000),
+                entry(path('b', "openssl-3.3.1"), 3_000),
+                entry(path('f', "openssl-3.3.1-bin"), 1_000),
                 entry(path('c', "zlib-1.3.1"), 500),
                 entry(path('d', "legacy-0.9"), 300),
             ],
@@ -682,7 +702,8 @@ mod tests {
             path: path('z', "app-1.0"),
             closure: vec![
                 entry(path('z', "app-1.0"), 1_200),
-                entry(path('1', "openssl-3.4.0"), 4_500),
+                entry(path('1', "openssl-3.4.0"), 3_500),
+                entry(path('4', "openssl-3.4.0-bin"), 1_000),
                 entry(path('2', "zlib-1.3.0"), 450),
                 entry(path('3', "zstd-1.5.7"), 800),
             ],
@@ -700,7 +721,9 @@ mod tests {
         assert_eq!(diff.total_changed, 3);
         let by_name: HashMap<&str, &ClosurePackageDiff> =
             diff.changed.iter().map(|c| (c.name.as_str(), c)).collect();
+        // Each of its outputs is one path, but they have one version.
         assert_eq!(by_name["openssl"].kind, ClosureChangeKind::Upgraded);
+        assert_eq!(by_name["openssl"].to_versions, ["3.4.0"]);
         assert_eq!(by_name["zlib"].kind, ClosureChangeKind::Downgraded);
         assert_eq!(by_name["app"].kind, ClosureChangeKind::Rebuilt);
     }

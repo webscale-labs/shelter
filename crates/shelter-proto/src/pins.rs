@@ -479,7 +479,15 @@ fn collect_flake_lock(
         let Some(kind) = locked.kind.as_deref() else {
             bail!("flake.lock input {key:?} has a locked reference without a type");
         };
-        collect_pin(&key, kind, &locked, shelter_origin, extra_hosts, "flake.lock", pins)?;
+        collect_pin(
+            &key,
+            kind,
+            &locked,
+            shelter_origin,
+            extra_hosts,
+            "flake.lock",
+            pins,
+        )?;
     }
     Ok(())
 }
@@ -598,10 +606,8 @@ fn parse_reachable_flake_nodes(
                         }
                     }
                     JsonValue::Array(arr) => {
-                        let path: Option<Vec<String>> = arr
-                            .iter()
-                            .map(|v| v.as_str().map(str::to_owned))
-                            .collect();
+                        let path: Option<Vec<String>> =
+                            arr.iter().map(|v| v.as_str().map(str::to_owned)).collect();
                         match path {
                             Some(path) if followers.len() < MAX_FOLLOWS => {
                                 followers.push((key, name.as_str(), follows.path(&path)));
@@ -764,11 +770,17 @@ fn collect_tack_lock(
         Some(toml_text) => crate::toml_text::parse(&toml_text).ok(),
         None => None,
     };
-    let (omitted, declared_groups) =
-        config.as_ref().map(tack_groups_and_omits).unwrap_or_default();
+    let (omitted, declared_groups) = config
+        .as_ref()
+        .map(tack_groups_and_omits)
+        .unwrap_or_default();
 
-    let json: JsonValue = serde_json::from_str(&text)
-        .map_err(|err| anyhow::anyhow!("{} is not a supported tack lock file: {err}", path.display()))?;
+    let json: JsonValue = serde_json::from_str(&text).map_err(|err| {
+        anyhow::anyhow!(
+            "{} is not a supported tack lock file: {err}",
+            path.display()
+        )
+    })?;
     let object = json.as_object().ok_or_else(|| {
         anyhow::anyhow!(
             "{} is not a supported tack lock file: is not a JSON object",
@@ -831,7 +843,11 @@ fn tack_groups_and_omits(root: &toml::Table) -> TackOmitAndGroups<'_> {
         .and_then(TomlValue::as_table)
         .and_then(|omit| omit.get("names"))
         .and_then(TomlValue::as_array);
-    let omitted = omitted.into_iter().flatten().filter_map(TomlValue::as_str).collect();
+    let omitted = omitted
+        .into_iter()
+        .flatten()
+        .filter_map(TomlValue::as_str)
+        .collect();
     let mut declared: BTreeMap<&str, Option<&str>> = BTreeMap::new();
     if let Some(inputs) = root.get("inputs").and_then(TomlValue::as_table) {
         for (name, entry) in inputs {
@@ -1223,9 +1239,7 @@ fn extract_shelter_pin(
         .as_deref()
         .filter(|rev| valid_rev(rev))
         .with_context(|| {
-            format!(
-                "{origin} Shelter input {node:?} is not locked to an exact 40-character commit"
-            )
+            format!("{origin} Shelter input {node:?} is not locked to an exact 40-character commit")
         })?;
     let nar_hash = locked
         .nar_hash
@@ -1265,9 +1279,9 @@ fn extract_shelter_pin(
                     "{origin} Shelter input {node:?} uses unsupported attribute {attr_name:?}"
                 );
             }
-            other => bail!(
-                "{origin} Shelter input {node:?} has an unsupported attribute {other:?}"
-            ),
+            other => {
+                bail!("{origin} Shelter input {node:?} has an unsupported attribute {other:?}")
+            }
         }
     }
     Ok(ShelterPin {
@@ -1498,7 +1512,8 @@ pub fn flake_lock_shelter_inputs(text: &str, origin: &str) -> Result<LockedShelt
         };
         let locked = node.get("locked").and_then(JsonValue::as_object);
         if at != 0
-            && let Some((project_path, rev)) = locked.and_then(|locked| shelter_rev(locked, &origin))
+            && let Some((project_path, rev)) =
+                locked.and_then(|locked| shelter_rev(locked, &origin))
         {
             if found.inputs.len() == MAX_LISTED_INPUTS {
                 found.more = true;
@@ -1740,9 +1755,9 @@ pub fn valid_git_ref(value: &str) -> bool {
         && !value.starts_with('/')
         && !value.ends_with('/')
         && !value.contains("..")
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'@' | b'+' | b'-'))
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'@' | b'+' | b'-')
+        })
 }
 
 fn parse_https_url_host_port(url: &str, allow_query: bool) -> Option<(String, u16)> {
@@ -2142,8 +2157,9 @@ mod tests {
             assert_eq!(read(toml, "{}".to_owned()).unwrap(), SourcePins::default());
         }
         let name = "n".repeat(100_000);
-        let entries: Vec<String> =
-            (0..19).map(|at| format!(r#""{name}{at}":{{"type":"other"}}"#)).collect();
+        let entries: Vec<String> = (0..19)
+            .map(|at| format!(r#""{name}{at}":{{"type":"other"}}"#))
+            .collect();
         let pins = read(String::new(), format!("{{{}}}", entries.join(",")));
         let named: usize = pins.unwrap().unsupported.iter().map(String::len).sum();
         assert!(named < 10_000, "{named}");
@@ -2152,7 +2168,9 @@ mod tests {
     #[test]
     fn long_paths_and_names_are_refused_before_they_are_walked() {
         let list = |names: &[&str], len: usize| {
-            let names: Vec<String> = (0..len).map(|at| format!("{:?}", names[at % names.len()])).collect();
+            let names: Vec<String> = (0..len)
+                .map(|at| format!("{:?}", names[at % names.len()]))
+                .collect();
             names.join(",")
         };
         let lock = |a: usize, b: usize| {
@@ -2206,7 +2224,11 @@ mod tests {
         );
         assert!(lock.len() <= MAX_LOCK_FILE_BYTES);
         assert_eq!(read(lock).0, None);
-        assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
@@ -2331,10 +2353,7 @@ mod tests {
                 format!(r#""n{at}":{{"inputs":{{"i":"n{next}"}},"locked":{{"type":"x"}}}}"#)
             })
             .collect();
-        let lock = format!(
-            r#"{{"root":"n0","nodes":{{{}}}}}"#,
-            chain.join(",")
-        );
+        let lock = format!(r#"{{"root":"n0","nodes":{{{}}}}}"#, chain.join(","));
         let found =
             on_small_stack(move || flake_lock_shelter_inputs(&lock, "https://x.example").unwrap());
         assert!(found.inputs.is_empty() && found.more);

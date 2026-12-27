@@ -292,7 +292,7 @@ pub(crate) async fn plan_builds(
         others.sort_unstable();
         others.dedup();
         // The flake says what its index is, and the job of that system makes it, if there is one.
-        match ci_runners::eligible_systems(&state.db, project, state.ci.is_some()).await {
+        match ci_runners::check_systems(&state.db, project, state.ci.is_some()).await {
             Ok(built) if !others.iter().any(|other| built.iter().any(|s| s == other)) => {
                 let message = format!(
                     "The flake has scip outputs for {} only, and no runner builds for that",

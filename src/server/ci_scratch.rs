@@ -772,7 +772,15 @@ async fn run_checks(
         run: CheckRun::running("Preparing locked dependencies…".into()),
         graph: None,
     }));
-    let vm = guest::start(state, runner, &checkout, Some(job.id), CacheAccess::Read).await?;
+    let vm = guest::start(
+        state,
+        runner,
+        &checkout,
+        Some(job.id),
+        None,
+        CacheAccess::Read,
+    )
+    .await?;
     let (mut status, mut log, _, build_graph) =
         guest::check_with_options(&vm, &[], true, Some(updates)).await;
     if matches!(status, CheckStatus::Failed | CheckStatus::TimedOut) {
@@ -1499,8 +1507,8 @@ mod tests {
         f.state
             .db
             .execute_raw(statement(
-                "INSERT INTO ci_runners (id, name, token_hash, systems, created_by, created_at)
-                 VALUES (?1, ?1, ?1, json_array(?1), 'test', 0)",
+                "INSERT INTO ci_runners (id, name, token_hash, systems, created_by, created_at, owner_id)
+                 VALUES (?1, ?1, ?1, json_array(?1), 'test', 0, 'server')",
                 [system.into()],
             ))
             .await
@@ -1949,7 +1957,7 @@ mod tests {
             .await;
         let systems = ["aarch64-linux".to_owned()];
         let db = &f.state.db;
-        let user = f.alice.user.id.as_str();
+        let user = f.dave.user.id.as_str();
         let shared = ci_runners::create_runner(db, None, "shared", &systems, &[], 1, user)
             .await
             .unwrap();

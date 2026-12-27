@@ -7,6 +7,7 @@ import { HiddenFields } from "@/components/hidden-fields";
 import { cloneCommand, useProjectAddress } from "@/components/shell/clone";
 import { Button } from "@/components/ui/button";
 import { Snippet } from "@/components/ui/snippet";
+import { shellPath, shellWord } from "@/lib/commands";
 
 /**
  * The button that sets up the wiki of the project at `path`, or adds the first page to one without
@@ -37,10 +38,10 @@ export function FirstPageCommands({ path, bookmark }: { path: string; bookmark: 
       className="w-full text-start"
       lines={[
         cloneCommand(address),
-        `cd ${folder}`,
+        `cd ${shellPath(folder)}`,
         "echo '# Home' > README.md",
         "shl commit -m 'Add the first page'",
-        `shl push --named ${bookmark}=@-`,
+        `shl push --named ${shellWord(`${bookmark}=@-`)}`,
       ]}
     />
   );

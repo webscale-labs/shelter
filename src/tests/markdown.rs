@@ -11,8 +11,12 @@ use serde_json::{Value, json};
 /// Runs `program` in the root of the repository, in Bun as the server does, and gives the JSON that
 /// it prints. `input` is its standard input.
 pub(super) fn run_bun(program: &str, input: &Value) -> Value {
-    serde_json::from_slice(&run("bun", &["--eval", program], &serde_json::to_vec(input).unwrap()))
-        .unwrap()
+    serde_json::from_slice(&run(
+        "bun",
+        &["--eval", program],
+        &serde_json::to_vec(input).unwrap(),
+    ))
+    .unwrap()
 }
 
 /// The programs take seconds. Without the limits that these tests are about, some take minutes.
@@ -80,20 +84,41 @@ fn hostile(size: usize) -> Vec<(&'static str, String)> {
         ("brackets", "[".repeat(half) + &"]".repeat(half)),
         ("brackets after code", fill("`a`]", size)),
         ("brackets after addresses", fill("]a@b.cb", size)),
-        ("nested images", "![".repeat(size / 6) + &"](b)".repeat(size / 6)),
+        (
+            "nested images",
+            "![".repeat(size / 6) + &"](b)".repeat(size / 6),
+        ),
         ("comments", fill("a<!--", size)),
         ("a long host", format!("www.{}.b.c!", "a".repeat(size))),
         ("hosts that are none", fill("www._-", size)),
-        ("parentheses after a URL", format!("http://a.b/{}", ")".repeat(size))),
-        ("entities after a URL", format!("http://a.b/{}", fill("&a;", size))),
+        (
+            "parentheses after a URL",
+            format!("http://a.b/{}", ")".repeat(size)),
+        ),
+        (
+            "entities after a URL",
+            format!("http://a.b/{}", fill("&a;", size)),
+        ),
         ("ordered lists", fill("1. ", size)),
         ("bullet lists", fill("- ", size) + "a"),
         ("quotes", ">".repeat(size)),
-        ("a deep list with empty lines", fill("- ", 90) + "a" + &"\n".repeat(size)),
+        (
+            "a deep list with empty lines",
+            fill("- ", 90) + "a" + &"\n".repeat(size),
+        ),
         ("a link definition", "[".to_owned() + &fill("\na", size)),
-        ("a title of a link definition", "[a]: b \"".to_owned() + &fill("\na", size)),
-        ("space before a table", format!("x\ny|\n{}x", " ".repeat(size))),
-        ("emphasis over a quote", format!(">*{}a*", fill("a\n>", size))),
+        (
+            "a title of a link definition",
+            "[a]: b \"".to_owned() + &fill("\na", size),
+        ),
+        (
+            "space before a table",
+            format!("x\ny|\n{}x", " ".repeat(size)),
+        ),
+        (
+            "emphasis over a quote",
+            format!(">*{}a*", fill("a\n>", size)),
+        ),
     ]
 }
 
@@ -119,6 +144,16 @@ fn long_document(size: usize) -> String {
     text
 }
 
+/// Names that every JavaScript object has are no entities.
+#[test]
+fn an_unknown_entity_shows_as_it_is() {
+    let names = ["__proto__", "constructor", "toString", "nope"];
+    let texts = names.map(|name| format!("&{name}; &copy;"));
+    for (name, html) in names.iter().zip(render(&texts)) {
+        assert!(html.contains(&format!("&amp;{name}; ©")), "{html}");
+    }
+}
+
 #[test]
 fn a_text_that_takes_too_long_shows_as_it_is() {
     let (names, texts): (Vec<_>, Vec<_>) = hostile(300_000).into_iter().unzip();
@@ -133,7 +168,12 @@ fn an_odd_text_shows_with_its_formatting_while_it_is_short() {
     let (names, texts): (Vec<_>, Vec<_>) = hostile(400)
         .into_iter()
         // Their nesting has a limit whatever their length is.
-        .filter(|(name, _)| !matches!(*name, "ordered lists" | "bullet lists" | "quotes" | "a long run"))
+        .filter(|(name, _)| {
+            !matches!(
+                *name,
+                "ordered lists" | "bullet lists" | "quotes" | "a long run"
+            )
+        })
         .unzip();
     let pages = render(&texts);
     for (name, html) in names.iter().zip(&pages) {
@@ -213,7 +253,11 @@ fn the_browser_and_the_server_show_the_same() {
     let plain = server.iter().filter(|html| html.contains(REASON)).count();
     assert!((texts.len() / 4..texts.len()).contains(&plain), "{plain}");
     for ((server, browser), text) in server.iter().zip(&browser).zip(&texts) {
-        assert!(server == browser, "{}…", text.chars().take(80).collect::<String>());
+        assert!(
+            server == browser,
+            "{}…",
+            text.chars().take(80).collect::<String>()
+        );
     }
 }
 
@@ -338,6 +382,11 @@ fn the_inputs_of_a_flake_are_each_read_a_few_times() {
     );
     assert_eq!(
         result,
-        json!([true, 4_002, [[1, "n"], [1, "n"]], ["locked1999", null, null, "n"]])
+        json!([
+            true,
+            4_002,
+            [[1, "n"], [1, "n"]],
+            ["locked1999", null, null, "n"]
+        ])
     );
 }

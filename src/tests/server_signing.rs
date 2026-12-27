@@ -10,8 +10,8 @@ use bytes::Bytes;
 use prost::Message as _;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
-    ActiveModelTrait as _, ColumnTrait as _, ConnectionTrait as _, EntityTrait as _, ExprTrait as _,
-    IntoActiveModel as _, PaginatorTrait as _, QueryFilter as _,
+    ActiveModelTrait as _, ColumnTrait as _, ConnectionTrait as _, EntityTrait as _,
+    ExprTrait as _, IntoActiveModel as _, PaginatorTrait as _, QueryFilter as _,
 };
 use serde_json::{Value, json};
 use shelter_proto::ObjectKind;
@@ -27,6 +27,7 @@ use super::{
 };
 use crate::AppState;
 use crate::server::entities::{server_signature, server_signing_key, signing_key, user};
+use crate::server::project::Limits;
 use crate::server::proposals::merge::hooks;
 use crate::server::proposals::rows;
 use crate::server::server_signing::{self, ServerSigner, Signed};
@@ -34,7 +35,6 @@ use crate::server::signing::{CommitSignature, KeyRing};
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::ProjectId;
 use crate::server::{compare, db, key_file, signing_keys};
-use crate::server::project::Limits;
 
 /// A project of alice that merges without approvals, where alice and bob have signing keys.
 struct Fixture {
@@ -76,7 +76,12 @@ impl Fixture {
     async fn propose(&self, signers: &[Option<&PrivateKey>], cuts: &[u8]) -> Bytes {
         let mut objects = Objects::new();
         let t1 = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
-        let t2 = objects.commit_files(2, &[&t1], "more trunk", &[("a.txt", "a\n"), ("t.txt", "t\n")]);
+        let t2 = objects.commit_files(
+            2,
+            &[&t1],
+            "more trunk",
+            &[("a.txt", "a\n"), ("t.txt", "t\n")],
+        );
         let mut files = vec![("a.txt".to_owned(), "a\n".to_owned())];
         let mut head = t1;
         for (n, signer) in (10u8..).zip(signers) {
@@ -87,7 +92,13 @@ impl Fixture {
                 .collect();
             let tree = objects.tree(&tree);
             let headers = format!("change-id {}\n", change(n));
-            let body = commit_body(&tree, &[&head], COMMIT_TIME, &headers, &format!("change {n}\n"));
+            let body = commit_body(
+                &tree,
+                &[&head],
+                COMMIT_TIME,
+                &headers,
+                &format!("change {n}\n"),
+            );
             let body = match signer {
                 Some(key) => sign(&body, key, "git"),
                 None => body,
@@ -97,7 +108,10 @@ impl Fixture {
         self.f
             .push(
                 objects,
-                vec![update("main", None, Some(&t2)), update("feature", None, Some(&head))],
+                vec![
+                    update("main", None, Some(&t2)),
+                    update("feature", None, Some(&head)),
+                ],
             )
             .await;
         let cuts: Vec<String> = cuts.iter().map(|seed| change(*seed)).collect();
@@ -231,9 +245,14 @@ pub(super) async fn signature(state: &AppState, path: &str, commit_id: &str) -> 
     let keys = KeyRing::load(&state.db).await.unwrap();
     let mut signature = keys.verify_payload(&payload(state, path, commit_id).await);
     let project = project_id(state, path).await;
-    server_signing::settle(&state.db, &keys, &project, [(commit_id.to_owned(), &mut signature)])
-        .await
-        .unwrap();
+    server_signing::settle(
+        &state.db,
+        &keys,
+        &project,
+        [(commit_id.to_owned(), &mut signature)],
+    )
+    .await
+    .unwrap();
     signature
 }
 
@@ -266,11 +285,16 @@ pub(super) fn git_verifies(payload: &[u8], commit_id: &str, allowed_signers: &st
         .output()
         .unwrap();
     assert_eq!(String::from_utf8(written.stdout).unwrap().trim(), commit_id);
-    git(&["-c", "gpg.ssh.allowedSignersFile=allowed", "verify-commit", commit_id])
-        .stderr(Stdio::null())
-        .status()
-        .unwrap()
-        .success()
+    git(&[
+        "-c",
+        "gpg.ssh.allowedSignersFile=allowed",
+        "verify-commit",
+        commit_id,
+    ])
+    .stderr(Stdio::null())
+    .status()
+    .unwrap()
+    .success()
 }
 
 #[tokio::test]
@@ -294,7 +318,9 @@ async fn a_rebase_signs_changes_that_were_signed() {
 
     // Git accepts it with the published key, and without it doesn't.
     let payload = t.payload(landed).await;
-    let allowed = server_signing::allowed_signers(&t.f.state.db).await.unwrap();
+    let allowed = server_signing::allowed_signers(&t.f.state.db)
+        .await
+        .unwrap();
     assert!(git_verifies(&payload, landed, &allowed));
     let stranger = format!("shelter {}\n", public_line(&t.bob_key));
     assert!(!git_verifies(&payload, landed, &stranger));
@@ -303,21 +329,29 @@ async fn a_rebase_signs_changes_that_were_signed() {
 #[tokio::test]
 async fn a_merge_does_not_sign_unsigned_work() {
     let t = Fixture::new("alice/mixed").await;
-    t.propose(&[Some(&t.alice_key), None, Some(&t.bob_key)], &[]).await;
+    t.propose(&[Some(&t.alice_key), None, Some(&t.bob_key)], &[])
+        .await;
     let (status, result) = t.merge("rebase").await;
     assert_eq!(status, StatusCode::OK, "{result}");
     let commits = result["proposal"]["commits"].as_array().unwrap();
     assert_eq!(commits.len(), 3);
-    assert_eq!(commits[0]["server_signature"]["original_signers"], json!(["alice"]));
+    assert_eq!(
+        commits[0]["server_signature"]["original_signers"],
+        json!(["alice"])
+    );
     assert_eq!(commits[1]["signed"], false);
     assert_eq!(commits[1]["server_signature"], Value::Null);
-    assert_eq!(commits[2]["server_signature"]["original_signers"], json!(["bob"]));
+    assert_eq!(
+        commits[2]["server_signature"]["original_signers"],
+        json!(["bob"])
+    );
 }
 
 #[tokio::test]
 async fn a_squash_needs_every_change_signed() {
     let t = Fixture::new("alice/squash").await;
-    t.propose(&[Some(&t.bob_key), Some(&t.alice_key)], &[]).await;
+    t.propose(&[Some(&t.bob_key), Some(&t.alice_key)], &[])
+        .await;
     t.rules(true, true).await;
     let (status, result) = t.merge("squash").await;
     assert_eq!(status, StatusCode::OK, "{result}");
@@ -345,7 +379,8 @@ fn reworded() -> Value {
 #[tokio::test]
 async fn a_partial_merge_leaves_the_rest_mergeable() {
     let t = Fixture::new("alice/partial").await;
-    t.propose(&[Some(&t.alice_key), Some(&t.bob_key)], &[10]).await;
+    t.propose(&[Some(&t.alice_key), Some(&t.bob_key)], &[10])
+        .await;
     t.rules(true, true).await;
     let (status, result) = t.merge("rebase").await;
     assert_eq!(status, StatusCode::OK, "{result}");
@@ -360,16 +395,24 @@ async fn a_partial_merge_leaves_the_rest_mergeable() {
     assert!(t.counts(landed).await);
     let commits = result["proposal"]["commits"].as_array().unwrap();
     assert_eq!(commits[1]["commit_id"], landed);
-    assert_eq!(commits[1]["server_signature"]["original_signers"], json!(["bob"]));
+    assert_eq!(
+        commits[1]["server_signature"]["original_signers"],
+        json!(["bob"])
+    );
 }
 
 #[tokio::test]
 async fn user_keys_only_refuses_the_servers_signature() {
     let t = Fixture::new("alice/users").await;
-    t.propose(&[Some(&t.alice_key), Some(&t.alice_key)], &[10]).await;
+    t.propose(&[Some(&t.alice_key), Some(&t.alice_key)], &[10])
+        .await;
     t.rules(true, false).await;
     let (status, body) = t.merge("rebase").await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "signature_required"), "{body}");
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "signature_required"),
+        "{body}"
+    );
 
     // Rewritten while the project accepted it, the rest no longer counts as signed.
     t.rules(true, true).await;
@@ -379,7 +422,11 @@ async fn user_keys_only_refuses_the_servers_signature() {
     let trunk = result["new_target"].as_str().unwrap();
     t.rules(true, false).await;
     let (status, body) = t.merge("rebase").await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "not_mergeable"), "{body}");
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "not_mergeable"),
+        "{body}"
+    );
     assert_eq!(
         body["details"]["groups"][0]["signatures"]["unverified_change_ids"],
         json!([change(11)])
@@ -445,7 +492,10 @@ async fn a_signature_follows_the_one_it_replaced() {
         let refused = async || {
             let commit = &t.detail().await["commits"][0];
             assert_eq!(commit["commit_id"], rest, "{how:?}");
-            assert_eq!((&commit["signed"], &commit["verified"]), (&json!(true), &json!(false)));
+            assert_eq!(
+                (&commit["signed"], &commit["verified"]),
+                (&json!(true), &json!(false))
+            );
             assert_eq!(commit["server_signature"], Value::Null, "{how:?}");
             for options in [json!({ "strategy": "rebase" }), reworded()] {
                 for dry_run in [true, false] {
@@ -477,7 +527,10 @@ async fn a_signature_follows_the_one_it_replaced() {
                 let (status, result) = t.merge_as(&t.f.dave, reworded(), false).await;
                 assert_eq!(status, StatusCode::OK, "{result}");
                 let landed = &result["proposal"]["commits"][1];
-                assert_eq!(landed["server_signature"]["original_signers"], json!(["bob"]));
+                assert_eq!(
+                    landed["server_signature"]["original_signers"],
+                    json!(["bob"])
+                );
             }
             Withdrawn::Key => {
                 t.add_key(&t.f.carol, &t.bob_key).await;
@@ -495,7 +548,8 @@ async fn a_signature_follows_the_one_it_replaced() {
 #[tokio::test]
 async fn commits_on_trunk_stay_when_their_signer_goes() {
     let t = Fixture::new("alice/landed").await;
-    t.propose(&[Some(&t.bob_key), Some(&t.alice_key)], &[10]).await;
+    t.propose(&[Some(&t.bob_key), Some(&t.alice_key)], &[10])
+        .await;
     t.rules(true, true).await;
     let (status, result) = t.merge("rebase").await;
     assert_eq!(status, StatusCode::OK, "{result}");
@@ -510,8 +564,11 @@ async fn commits_on_trunk_stay_when_their_signer_goes() {
 #[tokio::test]
 async fn re_signing_carries_the_original_signer_along() {
     let t = Fixture::new("alice/chain").await;
-    t.propose(&[Some(&t.alice_key), Some(&t.alice_key), Some(&t.bob_key)], &[10, 11])
-        .await;
+    t.propose(
+        &[Some(&t.alice_key), Some(&t.alice_key), Some(&t.bob_key)],
+        &[10, 11],
+    )
+    .await;
     t.rules(true, true).await;
     let (status, result) = t.merge("rebase").await;
     assert_eq!(status, StatusCode::OK, "{result}");
@@ -519,12 +576,19 @@ async fn re_signing_carries_the_original_signer_along() {
 
     // Trunk moves on, so the next merge rewrites the rest again.
     let mut objects = Objects::new();
-    let tree = objects.tree(&[("a.txt", b"a\n"), ("f10.txt", b"10\n"), ("t.txt", b"t\n"), ("z.txt", b"z\n")]);
+    let tree = objects.tree(&[
+        ("a.txt", b"a\n"),
+        ("f10.txt", b"10\n"),
+        ("t.txt", b"t\n"),
+        ("z.txt", b"z\n"),
+    ]);
     let parent = Bytes::from(hex::decode(trunk).unwrap());
     let headers = format!("change-id {}\n", change(3));
     let body = commit_body(&tree, &[&parent], COMMIT_TIME, &headers, "trunk moves on\n");
     let moved = objects.raw(ObjectKind::Commit, &sign(&body, &t.alice_key, "git"));
-    let push = t.push_trunk(objects.finish(), trunk, &hex::encode(&moved)).await;
+    let push = t
+        .push_trunk(objects.finish(), trunk, &hex::encode(&moved))
+        .await;
     assert_eq!(push.status, StatusCode::OK, "{:?}", push.body);
     let (status, result) = t.merge_as(&t.f.alice, json!({}), false).await;
     assert_eq!(status, StatusCode::OK, "{result}");
@@ -534,7 +598,9 @@ async fn re_signing_carries_the_original_signer_along() {
     let mut bob = t.f.bob.user.clone().into_active_model();
     bob.username = Set("robert".to_owned());
     bob.update(&t.f.state.db).await.unwrap();
-    let mut other = super::insert_user(&t.f.state, "other", false).await.into_active_model();
+    let mut other = super::insert_user(&t.f.state, "other", false)
+        .await
+        .into_active_model();
     other.username = Set("bob".to_owned());
     other.update(&t.f.state.db).await.unwrap();
     let commits = t.detail().await["commits"].clone();
@@ -573,7 +639,11 @@ async fn what_the_server_wrote_follows_who_it_was_for() {
 
     t.ban(&t.f.carol).await;
     let (status, body) = t.merge("squash").await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "not_mergeable"), "{body}");
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "not_mergeable"),
+        "{body}"
+    );
     t.unban(&t.f.carol).await;
     let (status, result) = t.merge("squash").await;
     assert_eq!(status, StatusCode::OK, "{result}");
@@ -645,15 +715,25 @@ async fn a_signature_counts_only_with_records_that_hold() {
             .unwrap();
     };
     forget(&own).await;
-    assert_eq!(names().await, json!({ "user": null, "original_signers": [] }));
+    assert_eq!(
+        names().await,
+        json!({ "user": null, "original_signers": [] })
+    );
 
     // Without any record, nobody knows whose work it is.
     forget(&other).await;
     let commit = t.detail().await["commits"][0].clone();
-    assert_eq!((&commit["signed"], &commit["verified"]), (&json!(true), &json!(false)));
+    assert_eq!(
+        (&commit["signed"], &commit["verified"]),
+        (&json!(true), &json!(false))
+    );
     assert_eq!(commit["server_signature"], Value::Null);
     let (status, body) = t.merge("rebase").await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "not_mergeable"), "{body}");
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "not_mergeable"),
+        "{body}"
+    );
     let push = t.push_trunk(Bytes::new(), &trunk, &rest).await;
     assert_eq!(
         (push.status, error_code(&push.headers)),
@@ -675,21 +755,45 @@ async fn propose_elsewhere(t: &Fixture, trunk: &str, rest: &str) {
 
     let mut objects = Objects::new();
     let t1 = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
-    objects.commit_files(2, &[&t1], "more trunk", &[("a.txt", "a\n"), ("t.txt", "t\n")]);
-    let landed = [("a.txt", &b"a\n"[..]), ("f10.txt", b"10\n"), ("t.txt", b"t\n")];
+    objects.commit_files(
+        2,
+        &[&t1],
+        "more trunk",
+        &[("a.txt", "a\n"), ("t.txt", "t\n")],
+    );
+    let landed = [
+        ("a.txt", &b"a\n"[..]),
+        ("f10.txt", b"10\n"),
+        ("t.txt", b"t\n"),
+    ];
     objects.tree(&landed);
     objects.tree(&[&landed[..], &[("f11.txt", b"11\n")]].concat());
     let [landed, rest] = [trunk, rest].map(async |id| t.payload(id).await);
     let landed = objects.raw(ObjectKind::Commit, &landed.await);
     let rest = objects.raw(ObjectKind::Commit, &rest.await);
-    let files = [("a.txt", "a\n"), ("f10.txt", "10\n"), ("t.txt", "t\n"), ("z.txt", "z\n")];
+    let files = [
+        ("a.txt", "a\n"),
+        ("f10.txt", "10\n"),
+        ("t.txt", "t\n"),
+        ("z.txt", "z\n"),
+    ];
     let moved = objects.commit_files(3, &[&landed], "trunk moves on", &files);
     let request = push_request(
         objects.finish(),
-        vec![update("main", None, Some(&moved)), update("feature", None, Some(&rest))],
+        vec![
+            update("main", None, Some(&moved)),
+            update("feature", None, Some(&rest)),
+        ],
     );
     let uri = format!("{}/push", project_uri(ELSEWHERE));
-    let push = send_as(app, "POST", &uri, Some(&t.f.carol.bearer()), request.encode_to_vec()).await;
+    let push = send_as(
+        app,
+        "POST",
+        &uri,
+        Some(&t.f.carol.bearer()),
+        request.encode_to_vec(),
+    )
+    .await;
     assert_eq!(push.status, StatusCode::OK, "{:?}", push.body);
     let rules = super::TrunkRules {
         admin_push: true,
@@ -728,7 +832,11 @@ async fn a_signature_follows_its_signer_to_other_projects() {
     assert_eq!(commit["server_signature"], nobody(Value::Null));
     t.ban(&t.f.bob).await;
     let (status, body) = merge().await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "not_mergeable"), "{body}");
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "not_mergeable"),
+        "{body}"
+    );
     t.unban(&t.f.bob).await;
     let (status, result) = merge().await;
     assert_eq!(status, StatusCode::OK, "{result}");
@@ -796,20 +904,32 @@ async fn a_preview_signs_and_records_nothing() {
     let (status, plan) = t.merge_as(&t.f.dave, json!({}), true).await;
     let ended = chrono::Utc::now().timestamp();
     assert_eq!(status, StatusCode::OK, "{plan}");
-    assert_eq!(server_signature::Entity::find().count(&t.f.state.db).await.unwrap(), 0);
+    assert_eq!(
+        server_signature::Entity::find()
+            .count(&t.f.state.db)
+            .await
+            .unwrap(),
+        0
+    );
 
     // The merge writes the same commit at its own time, signed. Without that signature, and at
     // the preview's time, it is the commit of the preview.
     let (status, result) = t.merge("rebase").await;
     assert_eq!(status, StatusCode::OK, "{result}");
     let landed = t.payload(result["new_target"].as_str().unwrap()).await;
-    let (unsigned, _) = shelter_proto::git::commit_signature(&landed).unwrap().unwrap();
+    let (unsigned, _) = shelter_proto::git::commit_signature(&landed)
+        .unwrap()
+        .unwrap();
     let unsigned = String::from_utf8(unsigned.to_vec()).unwrap();
     let committer = unsigned
         .lines()
         .find(|line| line.starts_with("committer "))
         .unwrap();
-    let [zone, _, name] = committer.rsplitn(3, ' ').collect::<Vec<_>>().try_into().unwrap();
+    let [zone, _, name] = committer
+        .rsplitn(3, ' ')
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
     let planned = plan["new_target"].as_str().unwrap();
     assert!((started..=ended).any(|time| {
         let payload = unsigned.replace(committer, &format!("{name} {time} {zone}"));
@@ -846,9 +966,19 @@ async fn the_public_keys_have_an_endpoint() {
     let uri = "/api/v1/server-signing-keys";
     let anonymous = send_as(&t.f.app, "GET", uri, None, Bytes::new()).await;
     assert!(anonymous.status.is_redirection(), "{}", anonymous.status);
-    let reply = send_as(&t.f.app, "GET", uri, Some(&t.f.carol.bearer()), Bytes::new()).await;
+    let reply = send_as(
+        &t.f.app,
+        "GET",
+        uri,
+        Some(&t.f.carol.bearer()),
+        Bytes::new(),
+    )
+    .await;
     assert_eq!(reply.status, StatusCode::OK);
-    let line = format!("shelter namespaces=\"git\" {}\n", public_line(&server_key()).trim());
+    let line = format!(
+        "shelter namespaces=\"git\" {}\n",
+        public_line(&server_key()).trim()
+    );
     assert_eq!(reply.body, line);
 }
 
@@ -871,8 +1001,14 @@ async fn replaced_keys_verify_until_they_are_revoked() {
     assert_eq!(verify().await, CommitSignature::ServerKey);
 
     // The current key can't be revoked by itself.
-    assert!(server_signing::revoke_key(&state.db, &old.fingerprint()).await.is_err());
-    let rotated = server_signing::rotate(dir.path(), &state.db, false).await.unwrap();
+    assert!(
+        server_signing::revoke_key(&state.db, &old.fingerprint())
+            .await
+            .is_err()
+    );
+    let rotated = server_signing::rotate(dir.path(), &state.db, false)
+        .await
+        .unwrap();
     assert_eq!(rotated.replaced, [old.fingerprint()]);
     let new = rotated.signer;
     assert_ne!(new.fingerprint(), old.fingerprint());
@@ -880,7 +1016,9 @@ async fn replaced_keys_verify_until_they_are_revoked() {
     let reopened = ServerSigner::open(dir.path(), &state.db).await.unwrap();
     assert_eq!(reopened.fingerprint(), new.fingerprint());
 
-    server_signing::revoke_key(&state.db, &old.fingerprint()).await.unwrap();
+    server_signing::revoke_key(&state.db, &old.fingerprint())
+        .await
+        .unwrap();
     assert_eq!(verify().await, CommitSignature::Unverified);
     let allowed = server_signing::allowed_signers(&state.db).await.unwrap();
     assert!(!allowed.contains(&public_line_of(&old_key)));
@@ -916,9 +1054,15 @@ async fn a_lost_key_can_be_revoked_by_itself() {
     let store = TestStore::new().await;
     let state = store.state(Limits::default()).await;
     let dir = tempfile::tempdir().unwrap();
-    let lost = ServerSigner::open(dir.path(), &state.db).await.unwrap().fingerprint();
+    let lost = ServerSigner::open(dir.path(), &state.db)
+        .await
+        .unwrap()
+        .fingerprint();
     std::fs::remove_file(dir.path().join("commit-signing.key")).unwrap();
-    let new = ServerSigner::open(dir.path(), &state.db).await.unwrap().fingerprint();
+    let new = ServerSigner::open(dir.path(), &state.db)
+        .await
+        .unwrap()
+        .fingerprint();
     assert_eq!(current_keys(&state).await, [new.clone()]);
     server_signing::revoke_key(&state.db, &lost).await.unwrap();
     assert_eq!(current_keys(&state).await, [new]);
@@ -939,8 +1083,16 @@ async fn an_interrupted_rotate_does_not_leave_the_old_key_current() {
             )
             .await
             .unwrap();
-        assert!(server_signing::rotate(dir.path(), &state.db, true).await.is_err());
-        state.db.execute_unprepared("DROP TRIGGER fail").await.unwrap();
+        assert!(
+            server_signing::rotate(dir.path(), &state.db, true)
+                .await
+                .is_err()
+        );
+        state
+            .db
+            .execute_unprepared("DROP TRIGGER fail")
+            .await
+            .unwrap();
     };
     let trusted = async |fingerprint: &str| {
         let key = server_signing_key::Entity::find_by_id(fingerprint.to_owned())
@@ -951,20 +1103,30 @@ async fn an_interrupted_rotate_does_not_leave_the_old_key_current() {
     };
 
     // Running it again finishes the revocation.
-    let first = ServerSigner::open(dir.path(), &state.db).await.unwrap().fingerprint();
+    let first = ServerSigner::open(dir.path(), &state.db)
+        .await
+        .unwrap()
+        .fingerprint();
     interrupt().await;
     assert_eq!(current_keys(&state).await, [first.clone()]);
-    let rotated = server_signing::rotate(dir.path(), &state.db, true).await.unwrap();
+    let rotated = server_signing::rotate(dir.path(), &state.db, true)
+        .await
+        .unwrap();
     assert_eq!(rotated.replaced, [first.clone()]);
     assert!(!trusted(&first).await);
 
     // A server started in between retires the old key, which is then revoked by itself.
     let second = rotated.signer.fingerprint();
     interrupt().await;
-    let third = ServerSigner::open(dir.path(), &state.db).await.unwrap().fingerprint();
+    let third = ServerSigner::open(dir.path(), &state.db)
+        .await
+        .unwrap()
+        .fingerprint();
     assert_eq!(current_keys(&state).await, [third.clone()]);
     assert!(trusted(&second).await);
-    server_signing::revoke_key(&state.db, &second).await.unwrap();
+    server_signing::revoke_key(&state.db, &second)
+        .await
+        .unwrap();
     assert!(!trusted(&second).await);
     assert!(trusted(&third).await);
 }
@@ -973,11 +1135,20 @@ async fn an_interrupted_rotate_does_not_leave_the_old_key_current() {
 async fn revoking_needs_a_key_to_revoke() {
     let store = TestStore::new().await;
     let state = store.state(Limits::default()).await;
-    server_signing_key::Entity::delete_many().exec(&state.db).await.unwrap();
+    server_signing_key::Entity::delete_many()
+        .exec(&state.db)
+        .await
+        .unwrap();
     let dir = tempfile::tempdir().unwrap();
-    assert!(server_signing::rotate(dir.path(), &state.db, true).await.is_err());
+    assert!(
+        server_signing::rotate(dir.path(), &state.db, true)
+            .await
+            .is_err()
+    );
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-    let rotated = server_signing::rotate(dir.path(), &state.db, false).await.unwrap();
+    let rotated = server_signing::rotate(dir.path(), &state.db, false)
+        .await
+        .unwrap();
     assert!(rotated.replaced.is_empty());
 }
 
@@ -988,7 +1159,9 @@ async fn a_rotate_never_takes_a_key_that_lay_around() {
     let dir = tempfile::tempdir().unwrap();
     let leftover = dir.path().join("commit-signing.key.new");
     std::fs::write(&leftover, hex::encode([5; 32])).unwrap();
-    let rotated = server_signing::rotate(dir.path(), &state.db, false).await.unwrap();
+    let rotated = server_signing::rotate(dir.path(), &state.db, false)
+        .await
+        .unwrap();
     assert_ne!(
         rotated.signer.fingerprint(),
         ServerSigner::from_seed([5; 32]).fingerprint()
@@ -1009,7 +1182,9 @@ async fn the_server_refuses_the_key_of_a_user() {
     write_key(dir.path(), &[5; 32]);
     assert!(ServerSigner::open(dir.path(), &state.db).await.is_err());
     assert_eq!(current_keys(&state).await, before);
-    server_signing::rotate(dir.path(), &state.db, false).await.unwrap();
+    server_signing::rotate(dir.path(), &state.db, false)
+        .await
+        .unwrap();
     ServerSigner::open(dir.path(), &state.db).await.unwrap();
 }
 
@@ -1019,12 +1194,17 @@ async fn a_server_that_runs_with_a_replaced_key_does_not_merge() {
         let t = Fixture::new("alice/replaced").await;
         t.propose(&[Some(&t.alice_key)], &[]).await;
         let dir = tempfile::tempdir().unwrap();
-        server_signing::rotate(dir.path(), &t.f.state.db, revoke).await.unwrap();
+        server_signing::rotate(dir.path(), &t.f.state.db, revoke)
+            .await
+            .unwrap();
         for dry_run in [true, false] {
             let (status, body) = t.merge_as(&t.f.dave, json!({}), dry_run).await;
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
         }
-        let recorded = server_signature::Entity::find().count(&t.f.state.db).await.unwrap();
+        let recorded = server_signature::Entity::find()
+            .count(&t.f.state.db)
+            .await
+            .unwrap();
         assert_eq!(recorded, 0);
     }
 }

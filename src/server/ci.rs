@@ -53,6 +53,8 @@ const MAX_SOURCE_ENTRIES: usize = 20_000;
 pub(super) const MAX_LOG_BYTES: usize = 64 << 10;
 /// The log of a job for a commit without a flake or Tack entrypoint.
 pub(super) const NO_FLAKE: &str = "No flake.nix or Tack entrypoint (.tack/pins.toml with ci.nix or default.nix) at this revision; no packages or checks to run.";
+/// Why neither this server nor a remote runner builds a commit with submodules.
+pub(super) const NO_SUBMODULES: &str = "Sandbox CI does not fetch submodules";
 /// The line that starts a log whose beginning was dropped.
 pub(super) const TRUNCATED: &str = "[Earlier output truncated]\n";
 
@@ -411,6 +413,16 @@ pub struct CheckStreamEvent {
 }
 
 impl CheckRun {
+    /// Tells the run apart from another one of the same commit.
+    fn identity(&self) -> (CheckStatus, Option<i64>, Option<String>, Option<String>) {
+        (
+            self.status,
+            self.job_id,
+            self.runner_name.clone(),
+            self.target_system.clone(),
+        )
+    }
+
     /// Names the job of `stored`, the row of this run, whose live output doesn't tell it.
     fn with_job_of(mut self, stored: Self) -> Self {
         self.target_system = self.target_system.or(stored.target_system);
@@ -511,6 +523,8 @@ pub struct ProposalCheck {
     /// The project is a wiki, which has no checks, also on a server that runs them.
     pub wiki: bool,
     pub enabled: bool,
+    /// Why no check runs, or not on every system, if a runner is missing for that.
+    pub notice: Option<String>,
     pub can_run: bool,
     pub run: Option<CheckRun>,
     pub system_runs: Vec<ProposalSystemRun>,
@@ -545,9 +559,15 @@ pub async fn proposal_check(
 ) -> ApiResult<ProposalCheck> {
     let project = access::readable(&state.db, &viewer.user().id, &path).await?;
     let wiki = is_wiki(&path);
-    let enabled = !wiki
-        && (state.ci.is_some()
-            || super::ci_runners::has_enabled_runner(&state.db, Some(&project.id)).await?);
+    let local = state.ci.is_some();
+    // A check may wait for a paused runner.
+    let systems = super::ci_runners::check_systems(&state.db, &project.id, local).await?;
+    let enabled = !wiki && !systems.is_empty();
+    let notice = if wiki {
+        None
+    } else {
+        super::ci_runners::missing_runner(&state.db, &project.id, local).await?
+    };
     let can_run = enabled && can_maintain(state, &viewer.0, &path).await?;
     let private_inputs = if can_run {
         let withheld = withheld_inputs(state, &project.id, &commit).await?.names;
@@ -577,6 +597,7 @@ pub async fn proposal_check(
     Ok(ProposalCheck {
         wiki,
         enabled,
+        notice,
         can_run,
         run,
         system_runs,
@@ -739,11 +760,13 @@ async fn read_run_with_graph(
         row = StoredRun::find_by_statement(statement(
             "SELECT p.status, p.log, p.elapsed_ms, p.report, p.build_graph,
                     COALESCE(p.target_system, 'x86_64-linux') AS target_system,
-                    COALESCE(r.name, CASE WHEN p.runner_id IS NULL THEN 'local' ELSE NULL END) AS runner_name,
-                    (SELECT MAX(j2.id) FROM sandbox_jobs j2 WHERE j2.proposal_id = p.proposal_id AND j2.commit_id = p.commit_id
-                         AND j2.target_system = COALESCE(p.target_system, 'x86_64-linux')) AS job_id
+                    COALESCE(r.name, CASE WHEN p.runner_id IS NULL AND coalesce(j.attempt, 1) > 0 THEN 'local' END) AS runner_name,
+                    j.id AS job_id
              FROM proposal_ci_runs p
              LEFT JOIN ci_runners r ON r.id = p.runner_id
+             LEFT JOIN sandbox_jobs j ON j.id = (
+                 SELECT MAX(j2.id) FROM sandbox_jobs j2 WHERE j2.proposal_id = p.proposal_id AND j2.commit_id = p.commit_id
+                     AND j2.target_system = COALESCE(p.target_system, 'x86_64-linux'))
              WHERE p.proposal_id = ? AND p.commit_id = ?",
             [proposal.as_str().into(), commit.into()],
         ))
@@ -964,8 +987,11 @@ pub(crate) async fn follow_run(
         .await
         .map_err(treat::IntoError::into_error)?;
     let initial_live = run.subscribe(state, commit);
+    // As its source tells it, which may be less than the page gets.
+    let mut identity = initial.identity();
     if let Some(rx) = &initial_live {
         let current = rx.borrow().clone();
+        identity = current.run.identity();
         initial = current.run.clone().with_job_of(initial);
         initial_graph = current.graph.clone();
     }
@@ -975,7 +1001,6 @@ pub(crate) async fn follow_run(
         initial_graph = None;
     }
     let pending = initial.pending();
-    let prev_status = initial.status;
     let prev_log = initial.log.clone();
     let prev_graph = initial_graph.clone();
     let first = CheckStreamEvent {
@@ -994,9 +1019,9 @@ pub(crate) async fn follow_run(
         audience,
     );
     let rest = futures::stream::unfold(
-        pending.then_some((target, initial_live, prev_status, prev_log, prev_graph)),
+        pending.then_some((target, initial_live, identity, prev_log, prev_graph)),
         |next| async move {
-            let (target, mut live, prev_status, mut prev_log, mut prev_graph) = next?;
+            let (target, mut live, before, mut prev_log, mut prev_graph) = next?;
             let (state, user, project, followed, commit, audience) = &target;
             // Once the sender is gone, the row says how the run ended.
             if let Some(rx) = live.as_mut()
@@ -1016,7 +1041,8 @@ pub(crate) async fn follow_run(
                     }
                     let (current, current_graph) =
                         followed.read(state, project, commit).await.ok()??;
-                    if !current.pending() {
+                    // A runner that is lost gives its job back to the queue.
+                    if !current.pending() || current.status != before.0 {
                         break (current, current_graph);
                     }
                     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1025,8 +1051,11 @@ pub(crate) async fn follow_run(
             if !access::may_read(&state.db, user, project).await.ok()? {
                 return None;
             }
+            // The page shows the status, the system and the runner of its last snapshot.
+            let identity = run.identity();
+            let changed = identity != before;
             if run.pending()
-                && run.status != prev_status
+                && changed
                 && let Some((job, _)) = followed.read(state, project, commit).await.ok()?
             {
                 run = run.with_job_of(job);
@@ -1035,8 +1064,7 @@ pub(crate) async fn follow_run(
                 run.hide_output(refusal);
                 graph = None;
             }
-            let status = run.status;
-            let event = if !run.pending() || status != prev_status {
+            let event = if !run.pending() || changed {
                 prev_log = run.log.clone();
                 prev_graph = graph.clone();
                 CheckStreamEvent {
@@ -1070,7 +1098,7 @@ pub(crate) async fn follow_run(
             };
             let next = run
                 .pending()
-                .then_some((target, live, status, prev_log, prev_graph));
+                .then_some((target, live, identity, prev_log, prev_graph));
             Some((event, next))
         },
     );
@@ -1107,11 +1135,14 @@ pub async fn run_proposal_check(
     let project_row = access::readable(&state.db, &viewer.user().id, &form.path).await?;
     let project_id = project_row.id;
     let detail = crate::server::proposals::service::detail(state, user, &path, form.number).await?;
-    let has_remote = super::ci_runners::has_enabled_runner(&state.db, Some(&project_id))
+    let local = state.ci.is_some();
+    let systems = super::ci_runners::check_systems(&state.db, &project_id, local)
         .await
         .map_err(ApiError::from)?;
-    if state.ci.is_none() && !has_remote {
-        return Err(ApiError::bad_request("ci_disabled", "Sandbox CI is not enabled").into());
+    if systems.is_empty() {
+        return Err(
+            ApiError::bad_request("ci_disabled", "No CI runner takes this project's jobs").into(),
+        );
     }
     let is_current = detail.groups.iter().any(|group| {
         group.id == form.group
@@ -1143,7 +1174,6 @@ pub async fn run_proposal_check(
         )
     })?;
     let proposal = &detail.proposal.id;
-    let local = state.ci.is_some();
     // Two at once must not both find that nothing runs.
     let txn = state
         .db
@@ -1380,7 +1410,7 @@ async fn run_isolated(
         run: CheckRun::running("Preparing locked dependencies…".into()),
         graph: None,
     }));
-    let guest = guest::start(state, runner, &checkout, job_id, CacheAccess::Read).await?;
+    let guest = guest::start(state, runner, &checkout, job_id, None, CacheAccess::Read).await?;
     let result = check_proposal(state, &guest, &checkout, job_id, updates).await;
     guest.close().await;
     result
@@ -1396,10 +1426,9 @@ async fn check_proposal(
     updates: &RunUpdates,
 ) -> anyhow::Result<(CheckStatus, String, Option<String>, Option<String>)> {
     let project_id = checkout.project_id();
-    // An output that fails to evaluate fails the checks too, which then say so.
-    let manifest = match automation::evaluate(guest).await {
-        Ok((manifest, _)) => Some(manifest),
-        Err(_) => None,
+    let (manifest, failure) = match automation::evaluate(guest).await {
+        Ok((manifest, _)) => (Some(manifest), None),
+        Err(failure) => (None, Some(failure)),
     };
     let plan = match &manifest {
         Some(manifest) => {
@@ -1407,6 +1436,7 @@ async fn check_proposal(
                 state,
                 &checkout.project,
                 &project_id,
+                &checkout.commit,
                 manifest,
                 local_system(),
             )
@@ -1456,6 +1486,17 @@ async fn check_proposal(
             result.3.as_deref(),
         )
         .await;
+    }
+    match (&manifest, failure) {
+        (Some(manifest), _) => {
+            automation::fail_on_eval_errors(manifest, local_system(), &mut result.0, &mut result.1);
+        }
+        // Nobody knows then whether trunk could be built.
+        (None, Some((status, message))) if result.0 == CheckStatus::Passed => {
+            result.0 = status;
+            let _ = write!(result.1, "\n\nThe checks passed, but: {message}");
+        }
+        _ => {}
     }
     Ok(result)
 }
@@ -1643,7 +1684,7 @@ async fn export(
                             symlink(target, destination)?;
                         }
                         Some(Some(TreeValue::GitSubmodule(_))) => {
-                            bail!("Sandbox CI does not fetch submodules")
+                            bail!(NO_SUBMODULES)
                         }
                         _ => bail!("The selected commit has an unsupported tree entry"),
                     }

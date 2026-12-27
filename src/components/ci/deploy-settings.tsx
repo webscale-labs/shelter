@@ -180,10 +180,7 @@ export function DeploySettingsSection({ path }: { path: string }) {
       id="deploy"
       title="Deploy & effects"
       description={
-        <p className="text-caption text-muted-foreground">
-          Configure the per-project SSH certificate authority, Hercules CI effect targets, and
-          schedules. Short-lived SSH certificates stay in a host-side agent and never enter the VM.
-        </p>
+        <p className="text-caption text-muted-foreground">SSH certificates of deployments never enter the VM.</p>
       }
     >
       {error && (
@@ -204,7 +201,7 @@ export function DeploySettingsSection({ path }: { path: string }) {
             <div className="min-w-0">
               <h3 className="text-label font-semibold">Project SSH certificate authority</h3>
               <p className="text-caption text-muted-foreground">
-                Add this to the NixOS configuration of the hosts that effects deploy to. Active fingerprint: <code className="break-all">{ca.activeFingerprint}</code>
+                For the NixOS configuration of the deploy hosts. Fingerprint: <code className="break-all">{ca.activeFingerprint}</code>
               </p>
             </div>
             <div className="flex gap-2">
@@ -258,7 +255,7 @@ export function DeploySettingsSection({ path }: { path: string }) {
               placeholder="main, staging"
             />
             <p className="text-xs text-muted-foreground">
-              Only who may push the default bookmark can move these. A move deploys once its build passes.
+              Whoever may push the default bookmark can deploy by moving one of these.
             </p>
           </div>
           <div className="space-y-1">
@@ -270,7 +267,6 @@ export function DeploySettingsSection({ path }: { path: string }) {
               placeholder="deploy"
             />
             <p className="text-xs text-muted-foreground">
-              What the certificates of deployments are for. Hosts choose the users that may log in with them.
               Without any, deployments get no certificate.
             </p>
           </div>
@@ -291,7 +287,7 @@ export function DeploySettingsSection({ path }: { path: string }) {
         <div className="space-y-1.5">
           <Label htmlFor="deploy-host">Allowed deploy hosts</Label>
           <p className="text-xs text-muted-foreground">
-            Effects reach no other hosts, except those of the project&apos;s secrets. Without a port: 22, 80 and 443.
+            Effects reach only these hosts and those of the project&apos;s secrets. Default ports: 22, 80, 443.
           </p>
           <div className="flex flex-wrap items-center gap-2">
             <Input

@@ -116,7 +116,7 @@ export const CHECKS: Record<ChecksStatus, { label: string; caption: string }> = 
   not_required: { label: "Checks not required", caption: "This project does not require checks to merge." },
   not_configured: { label: "Checks required · no CI on this server", caption: "Checks are required, but this server runs no sandbox CI." },
   passed: { label: "Checks passed for this candidate", caption: "The current candidate has a passing check." },
-  pending: { label: "Checks running", caption: "A check of this candidate is running." },
+  pending: { label: "Checks pending", caption: "A check of this candidate is running, or waits for a runner." },
   missing: { label: "Checks needed for this candidate", caption: "A passing check of this exact base and tip is needed before merging." },
   failed: { label: "Checks failed", caption: "The check of this candidate failed; rerun it after a fix." },
 };

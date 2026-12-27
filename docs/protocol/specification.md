@@ -956,7 +956,7 @@ operation log (§5.12), since it never sends proposal updates.
 | --- | --- | --- |
 | `shelter-error-code` | response | The error code on every error response |
 | `ETag`, `If-None-Match` | both | View polling, objects, clone snapshots (§4.8) |
-| `Cache-Control` | response | `no-cache` on views, `private, max-age=31536000, immutable` on objects and clone snapshots (a project can stop being public, so no shared cache may keep them) |
+| `Cache-Control` | response | `private, no-cache` on views; `private, max-age=31536000, immutable` on objects and clone snapshots, or `public, max-age=31536000, s-maxage=60, immutable` for a request without credentials, so of a public project (which can stop being public, so a shared cache keeps them for a minute); `private, no-store` on everything else |
 | `Location` | response | Relative clone redirect target |
 | `Accept-Encoding`, `Content-Encoding`, `Vary` | both | zstd object bodies (§5.9) |
 | `Authorization` | request | `Bearer {token}`, or HTTP `Basic` whose password is the token. Only `info` and reads of a public project work without it (§7.2) |
@@ -974,6 +974,7 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | 400 | `bad_message` | The body isn't the expected protobuf message, can't be read, or a query parameter is invalid (`invalid limit "x"`). Also the fallback code for other 4xx responses produced outside the handlers. |
 | 400 | `bad_project_path` | The path fails §2.9, or so does `UpdateProjectRequest.path`. Also a create at a subproject path, a move to one, and a move of a subproject. |
 | 400 | `bad_project_id` | `UpdateProjectRequest.project_id` is neither empty nor 16 bytes, or the `project_id` query parameter of `DELETE` is not 32 lower-case hex characters. |
+| 400 | `bad_description` | The description of a new or updated project has more than 2,048 bytes. |
 | 400 | `bad_object_format` | `CreateProjectRequest.object_format` is missing or fails §5.4.1. |
 | 400 | `bad_ref_name` | The default bookmark of a new or updated project is invalid, or reserved for proposal refs (§2.10). |
 | 400 | `bad_ref_target` | A push's `expected` or `new_target` fails §2.11. |
@@ -1008,6 +1009,7 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | 409 | `trunk_rule` | A push moves a protected bookmark to conflicted commits, all of them signed if the project requires it (§5.11.6b). The message names the bookmark and the commits. |
 | 413 | `too_large` | A body exceeds its limit (§4.6), or a `has` request lists more than 50,000 IDs. |
 | 429 | `rate_limited` | Too many authentication attempts; retry after the `Retry-After` header. |
+| 408 | `request_timeout` | The body took too long to arrive (§4.6). |
 | 503 | `visitors_busy` | Too many requests without credentials at once; retry after the `Retry-After` header, or send credentials. |
 | 500 | `internal` | Storage failure or another server-side fault. |
 
@@ -1020,11 +1022,16 @@ the header. A rejected push is **not** an error. It answers `200` with
 | Request | Limit |
 | --- | --- |
 | `POST …/packs` | `max_pack_size` |
-| Every other POST body, and PATCH bodies | `max(64 MiB, max_inline_pack_size + 1 MiB)` |
+| `POST …/push` | `max(64 MiB, max_inline_pack_size + 1 MiB)` |
+| `POST …/fetch`, `POST …/has` | 8 MiB, and 200,000 entries in all |
+| Creating a project, and PATCH bodies | 1 MiB |
 | `PushRequest.pack` | `max_inline_pack_size` (checked after decoding the request) |
 
-Exceeding a limit answers `413 too_large`. The server MAY change its limits
-at any time. Clients learn them from `ServerInfo`.
+Exceeding a limit answers `413 too_large`, before the body is read if its
+`Content-Length` tells. A body that brings nothing for 60 seconds answers
+`408 request_timeout`, and so does one without credentials that isn't complete
+after 60 seconds. The server MAY change its limits
+at any time. Clients learn those of packs from `ServerInfo`.
 
 ### 4.7 Routing *(reference behavior, observable)*
 
@@ -1057,8 +1064,9 @@ Project endpoints:
 * The path is checked before the project is loaded, and the project
   before endpoint-specific parameters. A missing project answers
   `404 project_not_found` on every endpoint except creation.
-* The POST and PATCH endpoint name is checked before the body is read, and
-  the body is decoded before the project is loaded.
+* The POST and PATCH endpoint name is checked before the body is read. So is
+  the access to the project for `fetch`, `has`, `packs` and `push`, and again
+  once the body has arrived.
 * Other methods answer `405 method_not_allowed`.
 * Unknown paths under `/api/shelter/` answer `404 not_found`. Other unknown
   paths answer `404` without an `Error` body.
@@ -1175,6 +1183,7 @@ reference server records the caller as the project's owner.
 | `root_change_id` is `change_id_length` bytes | `bad_object_format` |
 | `empty_tree_id` is the hash of the empty tree | `bad_object_format` |
 | `default_bookmark` (`""` → `main`) is a valid ref name | `400 bad_ref_name` |
+| `description` has at most 2,048 bytes | `400 bad_description` |
 | the project doesn't exist | `409 project_exists` |
 
 Creation picks 16 random bytes as `project_id` and writes operation 0 with
@@ -1188,7 +1197,7 @@ Response: `View` of the latest operation, with refs sorted by name. Unlike a
 fetch, it includes every proposal ref, so a client can check its leases on
 them before a push.
 
-* Response headers are `ETag: "op-{op_seq}"` and `Cache-Control: no-cache`.
+* Response headers are `ETag: "op-{op_seq}"` and `Cache-Control: private, no-cache`.
 * A matching `If-None-Match` (§4.8) gets `304 Not Modified`.
 
 ### 5.6 `POST …/fetch`
@@ -1204,7 +1213,7 @@ Request: `FetchRequest`. Response: `200`,
 | `bookmarks` | Exact names. Empty means all. Names the server lacks are silently absent from the response. |
 | `skip_tags` | Omit tags from the view and from `wants`. |
 | `proposals` | Exact proposal ref names (§2.10). Empty means none: proposal refs are only sent when asked for by name. |
-| `wants` | Extra commits to send even if no ref points at them. Each MUST exist, else `404 unknown_commit`. The commit of a scratch CI run exists only for the run's owner and the project's maintainers. |
+| `wants` | Extra commits to send even if no ref points at them. Each MUST exist, else `404 unknown_commit`. The commit of a scratch CI run exists only for the run's owner and the project's maintainers, and without credentials only public commits exist (§7.2). |
 | `capabilities` | §4.9. |
 
 #### 5.6.2 Server algorithm
@@ -1286,8 +1295,7 @@ streaming one aborts the connection.
 
 * `hash` MUST be 64 lower-case hex characters, else `400 bad_clone_id`.
 * `200` with the stored body, `Content-Type: application/x-shelter-fetch`,
-  `Cache-Control: private, max-age=31536000, immutable` and
-  `ETag: "{hash}"`.
+  `ETag: "{hash}"`, and the `Cache-Control` of what never changes (§4.4).
 * A matching `If-None-Match` (§4.8) gets `304 Not Modified` while the
   snapshot exists.
 * `404 clone_expired` once the snapshot is deleted, conditional or not.
@@ -1306,7 +1314,8 @@ Request: `HasRequest`. Response: `HasResponse`.
 * Bit `i % 8` (LSB first) of byte `i / 8` is set iff the server has
   `commit_ids[i]` **published**. Unpublished uploads don't count. By §2.8
   the bit stands for the whole closure.
-* IDs of the wrong length are simply absent.
+* IDs of the wrong length are simply absent. Without credentials, so are
+  commits that no bookmark, tag, or proposal ref reaches.
 * A request MUST list at most 50,000 IDs. More answer `413 too_large`, so
   clients split larger sets into several requests.
 * Clients SHOULD check that the bitmap length is `ceil(n / 8)`.
@@ -1320,10 +1329,11 @@ future lazy fetching.
 1. `kind` ∈ `commit|tree|file|symlink`, else `400 bad_kind`.
 2. `id` is hex (either case accepted) decoding to `object_id_length` bytes,
    else `400 bad_object_id`.
-3. Unknown object: `404 object_not_found`.
+3. Unknown object: `404 object_not_found`. Without credentials, so is a commit
+   that isn't public (§7.2), and every other kind is `401 unauthorized`.
 4. Every success and `304` carries
-   `Cache-Control: private, max-age=31536000, immutable`,
-   `ETag: "{lower-case hex id}"` and `Vary: Accept-Encoding`.
+   `ETag: "{lower-case hex id}"`, `Vary: Accept-Encoding`, and the
+   `Cache-Control` of what never changes (§4.4).
 5. A matching `If-None-Match` (§4.8) answers `304`.
 6. If the request accepts `zstd` and the server stores the object as a zstd
    frame, the body is that zstd frame with `Content-Encoding: zstd`.
@@ -1418,8 +1428,8 @@ were evaluated, or an error.
 | `pack` | Optional inline pack, ingested like §5.10 with `packs` as its `?base=` list. |
 | `bookmarks`, `tags` | Compare-and-swap updates. |
 | `proposals` | Compare-and-swap moves of existing proposal refs (§2.10). A push never creates or deletes one. |
-| `description` | Stored in the operation log. Empty means a generated description. |
-| `client` | Free-form, unauthenticated, stored as given. The reference client sends `shelter-cli/0.1.0 jj/0.44.0`. |
+| `description` | Stored in the operation log. Empty means a generated description. The log keeps at most 4,096 bytes: of a longer text, the start up to a character boundary, ending in `…`. |
+| `client` | Free-form, unauthenticated, stored as given, a long one shortened like `description`. The reference client sends `shelter-cli/0.1.0 jj/0.44.0`. |
 | `capabilities` | Response features the client handles (§4.9). None are defined for push in version 1. |
 
 In a `RefUpdate`, unset `expected` means "the ref must not exist", unset
@@ -1453,8 +1463,8 @@ In a `RefUpdate`, unset `expected` means "the ref must not exist", unset
                                                       409 bookmark_pinned /
                                                       unsigned_commits / trunk_rule
    h. Write operation seq+1 only if absent, and only if the bookmarks that
-      releases pin are still those of (g'): exactly one writer creates a
-      given sequence number. Otherwise continue at (a).
+      releases pin and those that deploy are still those of (g'): exactly one
+      writer creates a given sequence number. Otherwise continue at (a).
    i. Publish the overlay packs and return accepted.
 4. → 409 concurrent_push
 ```
@@ -1593,9 +1603,10 @@ the commits (see `docs/storage.md`).
 
 #### 5.11.6b Protected bookmarks *(reference behavior)*
 
-The protected bookmarks of a project are its default bookmark ("trunk") and,
-in a project's wiki (§2.9), every bookmark that a published release of the
-project **pins** as its version of the wiki. Direct pushes to them follow the
+The protected bookmarks of a project are its default bookmark ("trunk"), the
+**deploy bookmarks** of its deploy settings, whose pushes run the project's
+effects with its secrets, and, in a project's wiki (§2.9), every bookmark that a
+published release of the project **pins** as its version of the wiki. Direct pushes to them follow the
 project's settings; a wiki has those of its parent. Pushes to any other
 bookmark are open to every user who can read the project.
 
@@ -1606,7 +1617,8 @@ a project admin: a server administrator, the project's owner, or a
 collaborator with the accepted role `admin`. Otherwise the whole push fails
 with `403 trunk_push_forbidden`, message
 `pushing {bookmark} needs a project admin, with direct admin pushes allowed in the project settings; open a proposal instead`,
-where `{bookmark}` is `the default bookmark {name}` or
+where `{bookmark}` is `the default bookmark {name}`,
+`the deploy bookmark {name}`, or
 `the bookmark {name}, pinned by the release {tag},`.
 
 Nobody can delete a pinned bookmark, whether or not it is the default one:
@@ -1637,7 +1649,7 @@ on either error, so a client can fix the commits and push again.
 
 Proposal merges are not pushes: the server moves the target bookmark itself,
 after the proposal's own merge gates, also when it is protected. A merge
-never deletes a pinned bookmark, and never moves one that is its source.
+never deletes or moves a protected bookmark that is its source.
 
 Which bookmark is the default, and these rules, are themselves changed only by
 a project admin: a `PATCH` that changes `default_bookmark` needs one
@@ -1689,6 +1701,7 @@ Request: `UpdateProjectRequest`. Response: `200` with the updated
 | `path`, if set, is valid (§2.9) | `400 bad_project_path` |
 | If `path` is set and not `{path}`, neither of them is a subproject path | `400 bad_project_path` |
 | `default_bookmark`, if set (`""` → `main`), is a valid ref name | `400 bad_ref_name` |
+| `description`, if set and changed, has at most 2,048 bytes | `400 bad_description` |
 | `path`, if set and not `{path}`, has no project | `409 project_exists` |
 
 #### 5.13.2 Semantics
@@ -2121,11 +2134,16 @@ wins.
   routes of the reference server. Such a request without credentials, and any
   request with another scheme, or with a wrong, expired or revoked token answers
   `401 unauthorized` (the Git routes answer plain-text `401` with
-  `WWW-Authenticate: Basic realm="Shelter"`), and so does an `Authorization`
+  `WWW-Authenticate: Basic realm="Shelter"`, also in place of
+  `503 visitors_busy`, as `git` sends its credentials only then), and so does an `Authorization`
   header that isn't visible ASCII. API tokens come from the web UI, from the
   device authorization grant (RFC 8628, `POST {root}/api/device/code` and
   `…/api/device/token`) that the CLI runs to sign in, or from
   `shelter-server token create`.
+* Without credentials, only the public commits of a public project can be read:
+  those that its bookmarks, tags, proposals, and published releases have in their
+  history now. A commit that was moved away from answers like one that doesn't
+  exist, however it is named.
 * Authorization: a project that isn't public is read (`GET`, fetch, `has`,
   Git) by the authenticated users who may see it, and uploads need one of
   them too. Without credentials, such a project and a missing one both answer
@@ -2547,7 +2565,8 @@ uploaded-at = 1767225600      # Unix seconds
 | zstd level (reference) | 3 |
 | `max_pack_size` default | 1 GiB |
 | `max_inline_pack_size` default | 8 MiB |
-| Other POST body limit | max(64 MiB, inline + 1 MiB) |
+| Push body limit | max(64 MiB, inline + 1 MiB) |
+| Fetch and `has` body limit | 8 MiB, 200,000 entries |
 | Server object size limit | 512 MiB |
 | Client object size limit | 1 GiB |
 | Nested folders that a push may add | ≤ 512 |

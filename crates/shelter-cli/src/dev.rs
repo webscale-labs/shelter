@@ -29,8 +29,8 @@ use shelter_proto::rest::one_line;
 use crate::RemoteArg;
 use crate::client::{Client, split_project_url};
 use crate::credentials::Credential;
-use crate::remotes::RemotesFile;
 use crate::display::{for_stderr, for_stdout};
+use crate::remotes::RemotesFile;
 use crate::runtime::{net, set_exit_code};
 use crate::servers;
 
@@ -120,7 +120,12 @@ fn is_local_target(base: &str) -> bool {
     Path::new(base).exists()
 }
 
-fn remote_flake_ref(server: &str, project_path: &str, rev: Option<&str>, attr: Option<&str>) -> String {
+fn remote_flake_ref(
+    server: &str,
+    project_path: &str,
+    rev: Option<&str>,
+    attr: Option<&str>,
+) -> String {
     let mut reference = format!(
         "git+{}/{}.git",
         server.trim_end_matches('/'),
@@ -157,15 +162,15 @@ fn format_netrc_entry(host: &str, credential: &Credential) -> anyhow::Result<Str
             if token.chars().any(char::is_whitespace) {
                 bail!("credential token contains whitespace and cannot be written to a netrc file");
             }
-            Ok(format!("machine {host}\n  login token\n  password {token}\n"))
+            Ok(format!(
+                "machine {host}\n  login token\n  password {token}\n"
+            ))
         }
         Credential::Basic { username, password } => {
             if username.chars().any(char::is_whitespace)
                 || password.chars().any(char::is_whitespace)
             {
-                bail!(
-                    "basic credentials contain whitespace and cannot be written to a netrc file"
-                );
+                bail!("basic credentials contain whitespace and cannot be written to a netrc file");
             }
             Ok(format!(
                 "machine {host}\n  login {username}\n  password {password}\n"
@@ -183,7 +188,10 @@ fn format_git_config(server: &str, credential: &Credential) -> anyhow::Result<St
             BASE64_STD.encode(format!("{username}:{password}"))
         ),
     };
-    if [server, &header].iter().any(|text| text.chars().any(char::is_control)) {
+    if [server, &header]
+        .iter()
+        .any(|text| text.chars().any(char::is_control))
+    {
         bail!("the credentials for {server} contain control characters");
     }
     let quoted = |text: &str| text.replace('\\', r"\\").replace('"', r#"\""#);
@@ -264,7 +272,10 @@ impl LoginFiles {
             use std::os::unix::fs::PermissionsExt as _;
             builder.permissions(fs::Permissions::from_mode(0o700));
         }
-        let dir = builder.tempdir().context("failed to create a private folder")?.keep();
+        let dir = builder
+            .tempdir()
+            .context("failed to create a private folder")?
+            .keep();
         let guard = {
             let dir = dir.clone();
             CleanupGuard::new(move || {
@@ -298,9 +309,15 @@ impl LoginFiles {
         let count = std::env::var("GIT_CONFIG_COUNT").ok();
         let count: u32 = count.and_then(|count| count.parse().ok()).unwrap_or(0);
         [
-            ("GIT_CONFIG_COUNT".to_owned(), (count + 1).to_string().into()),
+            (
+                "GIT_CONFIG_COUNT".to_owned(),
+                (count + 1).to_string().into(),
+            ),
             (format!("GIT_CONFIG_KEY_{count}"), "include.path".into()),
-            (format!("GIT_CONFIG_VALUE_{count}"), self.git_config.clone().into()),
+            (
+                format!("GIT_CONFIG_VALUE_{count}"),
+                self.git_config.clone().into(),
+            ),
         ]
     }
 }
@@ -388,8 +405,10 @@ async fn resolve_invocation(
     let rev = rev.map(str::trim).filter(|rev| !rev.is_empty());
     let (flake_ref, client) = if is_local_target(base) {
         if rev.is_some() {
-            return Err(user_error("`--rev` needs a Shelter project, not a local flake")
-                .hinted("Run `jj new <revision>` to work on another revision here."));
+            return Err(
+                user_error("`--rev` needs a Shelter project, not a local flake")
+                    .hinted("Run `jj new <revision>` to work on another revision here."),
+            );
         }
         let client = workspace_shelter_client(ui, command, remote.name()).await?;
         (local_flake_ref(base, attr), client)
@@ -637,7 +656,10 @@ mod tests {
     fn splits_targets_and_detects_local_vs_remote() {
         assert_eq!(split_target_and_attr("."), (".", None));
         assert_eq!(split_target_and_attr(".#backend"), (".", Some("backend")));
-        assert_eq!(split_target_and_attr("alice/app#cli"), ("alice/app", Some("cli")));
+        assert_eq!(
+            split_target_and_attr("alice/app#cli"),
+            ("alice/app", Some("cli"))
+        );
         assert_eq!(split_target_and_attr("#nightly"), ("", Some("nightly")));
 
         assert!(is_local_target(""));

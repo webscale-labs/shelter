@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use std::ops::Deref;
 
 use bytes::Bytes;
-use sea_orm::{ActiveModelTrait as _, ActiveValue::Set, ActiveValue::Unchanged, ConnectionTrait as _};
+use sea_orm::{
+    ActiveModelTrait as _, ActiveValue::Set, ActiveValue::Unchanged, ConnectionTrait as _,
+};
 use serde_json::{Value, json};
 use shelter_proto::{ObjectKind, pb};
 use treat::axum::http::StatusCode;
@@ -63,11 +65,14 @@ impl Fixture {
         let f = ProjectFixture::with_limits(PARENT, limits).await;
         let maintainer = user_with_token(&f.state, "maintainer", false).await;
         let contributor = user_with_token(&f.state, "contributor", false).await;
-        f.collaborate(&maintainer, ProjectRole::Maintainer, false).await;
-        f.collaborate(&contributor, ProjectRole::Contributor, false).await;
+        f.collaborate(&maintainer, ProjectRole::Maintainer, false)
+            .await;
+        f.collaborate(&contributor, ProjectRole::Contributor, false)
+            .await;
         let mut objects = Objects::new();
         let code = objects.commit_files(100, &[], "code", &[("main.rs", "fn main() {}\n")]);
-        f.push(objects, vec![update("main", None, Some(&code))]).await;
+        f.push(objects, vec![update("main", None, Some(&code))])
+            .await;
         Self {
             f,
             maintainer,
@@ -112,7 +117,11 @@ impl Fixture {
 
     /// What bob, who has no role, sees of the wiki.
     pub(super) async fn show(&self, version: &str, page: &str) -> ShownWiki {
-        self.view_as(&self.bob, version, page).await.unwrap().wiki.unwrap()
+        self.view_as(&self.bob, version, page)
+            .await
+            .unwrap()
+            .wiki
+            .unwrap()
     }
 
     async fn version(&self, version: &str) -> ShownVersion {
@@ -135,15 +144,19 @@ impl Fixture {
         let project = self.state.registry.get(&path).await.unwrap();
         project.refresh().await.unwrap();
         let view = super::view(&self.app, WIKI).await;
-        let trunk = view.bookmarks.iter().find(|bookmark| bookmark.name == "main");
+        let trunk = view
+            .bookmarks
+            .iter()
+            .find(|bookmark| bookmark.name == "main");
         let trunk = trunk.and_then(|bookmark| bookmark.target.as_ref()?.as_normal().cloned());
         Some((project.current_op().seq, trunk))
     }
 
     pub async fn publish(&self, tag: &str, wiki: Value) {
         let body = json!({ "tag": tag, "title": tag, "wiki": wiki, "publish": true });
-        let (status, release) =
-            self.rest(&self.alice, "POST", "releases", &[], Some(body)).await;
+        let (status, release) = self
+            .rest(&self.alice, "POST", "releases", &[], Some(body))
+            .await;
         assert_eq!(status, StatusCode::CREATED, "{release}");
     }
 
@@ -160,15 +173,26 @@ pub(super) fn nested(objects: &mut Objects, files: &[(&str, &str)]) -> Bytes {
         if let Some((folder, rest)) = path.split_once('/') {
             folders.entry(folder).or_default().push((rest, content));
         } else if let Some(target) = content.strip_prefix("-> ") {
-            entries.push(("120000", path, objects.raw(ObjectKind::Symlink, target.as_bytes())));
+            entries.push((
+                "120000",
+                path,
+                objects.raw(ObjectKind::Symlink, target.as_bytes()),
+            ));
         } else {
-            entries.push(("100644", path, objects.raw(ObjectKind::File, content.as_bytes())));
+            entries.push((
+                "100644",
+                path,
+                objects.raw(ObjectKind::File, content.as_bytes()),
+            ));
         }
     }
     for (folder, files) in folders {
         entries.push(("40000", folder, nested(objects, &files)));
     }
-    let entries: Vec<_> = entries.iter().map(|(mode, name, id)| (*mode, *name, &id[..])).collect();
+    let entries: Vec<_> = entries
+        .iter()
+        .map(|(mode, name, id)| (*mode, *name, &id[..]))
+        .collect();
     objects.tree_entries(&entries)
 }
 
@@ -184,7 +208,10 @@ pub(super) fn commit_nested(
 
 /// Asserts that `version` shows `commit`, and gives its kind, name, bookmark, and release.
 #[track_caller]
-fn shows(version: &ShownVersion, commit: &Bytes) -> (ShownKind, String, Option<String>, Option<String>) {
+fn shows(
+    version: &ShownVersion,
+    commit: &Bytes,
+) -> (ShownKind, String, Option<String>, Option<String>) {
     assert_eq!(version.problem, None, "{version:?}");
     let found = version.commit.as_ref().unwrap();
     assert_eq!(found.commit_id, hex::encode(commit), "{version:?}");
@@ -198,19 +225,29 @@ fn shows(version: &ShownVersion, commit: &Bytes) -> (ShownKind, String, Option<S
 
 #[track_caller]
 fn fails(version: &ShownVersion, problem: VersionProblem) {
-    assert_eq!((version.problem, &version.commit), (Some(problem), &None), "{version:?}");
+    assert_eq!(
+        (version.problem, &version.commit),
+        (Some(problem), &None),
+        "{version:?}"
+    );
 }
 
 #[tokio::test]
 async fn a_maintainer_sets_up_a_wiki_with_its_first_page() {
     let f = Fixture::new().await;
     let header = async |viewer: &user::Model| {
-        read_project_header(&f.state.db, viewer, PARENT).await.unwrap().unwrap()
+        read_project_header(&f.state.db, viewer, PARENT)
+            .await
+            .unwrap()
+            .unwrap()
     };
     assert!(!header(&f.bob).await.has_wiki);
     for (viewer, can_maintain) in [(&f.maintainer, true), (&f.contributor, false)] {
         let view = f.view_as(viewer, "", "").await.unwrap();
-        assert_eq!((view.can_maintain, view.wiki.is_none()), (can_maintain, true));
+        assert_eq!(
+            (view.can_maintain, view.wiki.is_none()),
+            (can_maintain, true)
+        );
     }
     for refused in [&f.contributor, &f.bob] {
         assert_eq!(f.set_up(refused).await, Err("forbidden"));
@@ -220,7 +257,10 @@ async fn a_maintainer_sets_up_a_wiki_with_its_first_page() {
     f.set_up(&f.maintainer).await.unwrap();
     assert!(header(&f.bob).await.has_wiki);
     let shown = f.show("", "").await;
-    assert_eq!((shown.path.as_str(), shown.version.kind), (WIKI, ShownKind::Trunk));
+    assert_eq!(
+        (shown.path.as_str(), shown.version.kind),
+        (WIKI, ShownKind::Trunk)
+    );
     let page = shown.page.unwrap();
     assert_eq!(page.file.as_deref(), Some("README.md"));
     let text = page.content.unwrap().text.unwrap();
@@ -255,7 +295,11 @@ async fn a_failed_set_up_is_finished_by_the_next_one() {
         ("the signature", "INSERT ON server_signatures", true),
         ("the pack", "INSERT ON shelter_packs", true),
         // The first operation of a project comes with its creation.
-        ("the bookmark", "INSERT ON shelter_operations WHEN NEW.seq > 0", true),
+        (
+            "the bookmark",
+            "INSERT ON shelter_operations WHEN NEW.seq > 0",
+            true,
+        ),
     ] {
         let f = Fixture::new().await;
         f.sql(&format!(
@@ -303,7 +347,13 @@ async fn a_set_up_keeps_what_was_pushed() {
     create_wiki(&f.state, PARENT).await;
     let mut objects = Objects::new();
     let draft = commit_nested(&mut objects, 1, &[], &[("draft.md", "draft\n")]);
-    push_pack(&f.app, WIKI, objects.finish(), vec![update("draft", None, Some(&draft))]).await;
+    push_pack(
+        &f.app,
+        WIKI,
+        objects.finish(),
+        vec![update("draft", None, Some(&draft))],
+    )
+    .await;
     fails(&f.version("").await, VersionProblem::NoPages);
     f.set_up(&f.maintainer).await.unwrap();
     assert_eq!(f.finds("").await.as_deref(), Ok("README.md"));
@@ -319,7 +369,10 @@ async fn a_set_up_keeps_what_was_pushed() {
 #[tokio::test]
 async fn a_set_up_is_refused_with_a_replaced_signing_key() {
     let f = Fixture::new().await;
-    ServerSigner::from_seed([5; 32]).make_current(&f.state.db, false).await.unwrap();
+    ServerSigner::from_seed([5; 32])
+        .make_current(&f.state.db, false)
+        .await
+        .unwrap();
     assert_eq!(f.set_up(&f.alice).await, Err("internal"));
     // Before anything was written.
     assert_eq!(f.wiki_state().await, None);
@@ -338,7 +391,8 @@ async fn a_project_that_wants_the_signatures_of_users_gets_a_wiki_without_pages(
     assert!(!view.web_commits);
     fails(&view.wiki.unwrap().version, VersionProblem::NoPages);
 
-    f.configure(|row| row.trunk_merge_server_signed = Set(true)).await;
+    f.configure(|row| row.trunk_merge_server_signed = Set(true))
+        .await;
     f.set_up(&f.alice).await.unwrap();
     let view = f.view_as(&f.alice, "", "").await.unwrap();
     assert!(view.web_commits);
@@ -348,12 +402,15 @@ async fn a_project_that_wants_the_signatures_of_users_gets_a_wiki_without_pages(
 #[tokio::test]
 async fn a_private_project_tells_an_outsider_nothing_of_its_wiki() {
     let f = Fixture::new().await;
-    f.configure(|row| row.visibility = Set(ProjectVisibility::Private)).await;
+    f.configure(|row| row.visibility = Set(ProjectVisibility::Private))
+        .await;
     let missing = async || {
         let view = f.view_as(&f.bob, "", "").await.unwrap_err();
         let set_up = f.set_up(&f.bob).await.unwrap_err();
         let own = wiki::project_of(&f.state, &f.bob, WIKI).await.unwrap_err();
-        let absent = wiki::project_of(&f.state, &f.bob, "nea/absent+wiki").await.unwrap_err();
+        let absent = wiki::project_of(&f.state, &f.bob, "nea/absent+wiki")
+            .await
+            .unwrap_err();
         assert_eq!(own.message.replace(PARENT, "nea/absent"), absent.message);
         assert_eq!([view.code, set_up, own.code], ["project_not_found"; 3]);
         view.message
@@ -400,7 +457,9 @@ pub(super) fn pin(name: &str) -> Value {
 
 #[tokio::test]
 async fn latest_follows_the_newest_release_and_says_when_it_cannot() {
-    let History { f, first, second, .. } = History::new().await;
+    let History {
+        f, first, second, ..
+    } = History::new().await;
     // Without a release.
     for version in ["", "latest"] {
         let latest = f.version(version).await;
@@ -411,7 +470,12 @@ async fn latest_follows_the_newest_release_and_says_when_it_cannot() {
     // What the newest one pins, which need not be the bookmark with its name.
     f.publish("v1", pin("old")).await;
     let latest = f.version("latest").await;
-    let expected = (ShownKind::Release, "v1".into(), Some("old".into()), Some("v1".into()));
+    let expected = (
+        ShownKind::Release,
+        "v1".into(),
+        Some("old".into()),
+        Some("v1".into()),
+    );
     assert_eq!(shows(&latest, &first), expected);
     // Trunk instead of a newest release without a version, and not the version of an older one.
     f.publish("v2", json!({ "kind": "none" })).await;
@@ -424,19 +488,34 @@ async fn latest_follows_the_newest_release_and_says_when_it_cannot() {
     fails(&v2, VersionProblem::NoVersion);
     assert_eq!((v2.kind, v2.name.as_str()), (ShownKind::Release, "v2"));
     let releases = f.show("latest", "").await.releases;
-    let listed: Vec<_> = releases.iter().map(|r| (r.tag.as_str(), r.has_version)).collect();
+    let listed: Vec<_> = releases
+        .iter()
+        .map(|r| (r.tag.as_str(), r.has_version))
+        .collect();
     assert_eq!(listed, [("v2", false), ("v1", true)]);
 }
 
 #[tokio::test]
 async fn trunk_and_latest_are_never_releases() {
-    let History { f, first, second, side } = History::new().await;
+    let History {
+        f,
+        first,
+        second,
+        side,
+    } = History::new().await;
     f.publish("trunk", pin("old")).await;
     f.publish("latest", pin("side")).await;
     f.publish("v1", pin("old")).await;
-    assert_eq!(shows(&f.version("trunk").await, &second).0, ShownKind::Trunk);
+    assert_eq!(
+        shows(&f.version("trunk").await, &second).0,
+        ShownKind::Trunk
+    );
     assert_eq!(shows(&f.version("latest").await, &first).1, "v1");
-    for (version, commit) in [("tag:trunk", &first), ("tag:latest", &side), ("tag:v1", &first)] {
+    for (version, commit) in [
+        ("tag:trunk", &first),
+        ("tag:latest", &side),
+        ("tag:v1", &first),
+    ] {
         let shown = f.version(version).await;
         assert_eq!(shows(&shown, commit).1, &version[4..], "{version}");
         assert_eq!(shown.requested, version);
@@ -446,22 +525,36 @@ async fn trunk_and_latest_are_never_releases() {
 
 #[tokio::test]
 async fn a_release_shows_its_pin_and_a_tag_comes_before_an_id() {
-    let History { f, first, second, side } = History::new().await;
+    let History {
+        f,
+        first,
+        second,
+        side,
+    } = History::new().await;
     // A tag with a `/`, and one that is the start of the change ID of `side`.
     let prefix = &change(3)[..4];
     f.publish("docs/v1", json!({ "kind": "tag" })).await;
-    f.publish("fixed", json!({ "kind": "change", "name": change(1) })).await;
+    f.publish("fixed", json!({ "kind": "change", "name": change(1) }))
+        .await;
     f.publish(prefix, pin("side")).await;
 
     let release = |tag: &str, bookmark: Option<&str>| {
         let bookmark = bookmark.map(str::to_owned);
-        (ShownKind::Release, tag.to_owned(), bookmark, Some(tag.to_owned()))
+        (
+            ShownKind::Release,
+            tag.to_owned(),
+            bookmark,
+            Some(tag.to_owned()),
+        )
     };
     let own = f.version("docs/v1").await;
     assert_eq!(shows(&own, &second), release("docs/v1", Some("docs/v1")));
     assert!(!own.unreviewed);
     // A fixed change has no bookmark, so nobody can edit it.
-    assert_eq!(shows(&f.version("fixed").await, &first), release("fixed", None));
+    assert_eq!(
+        shows(&f.version("fixed").await, &first),
+        release("fixed", None)
+    );
     let beside = f.version(prefix).await;
     assert_eq!(shows(&beside, &side), release(prefix, Some("side")));
     assert!(beside.unreviewed);
@@ -482,9 +575,18 @@ async fn an_id_shows_its_commit_and_nothing_else_is_a_version() {
     let History { f, first, side, .. } = History::new().await;
     let id = change(1);
     let commit = hex::encode(&side);
-    for version in [id.clone(), id[..6].to_owned(), id.to_uppercase(), format!(" {id} ")] {
+    for version in [
+        id.clone(),
+        id[..6].to_owned(),
+        id.to_uppercase(),
+        format!(" {id} "),
+    ] {
         let shown = f.version(&version).await;
-        assert_eq!(shows(&shown, &first), (ShownKind::Commit, id.clone(), None, None), "{version}");
+        assert_eq!(
+            shows(&shown, &first),
+            (ShownKind::Commit, id.clone(), None, None),
+            "{version}"
+        );
         assert!(!shown.unreviewed);
     }
     for version in [&commit[..], &commit[..12]] {
@@ -495,7 +597,17 @@ async fn an_id_shows_its_commit_and_nothing_else_is_a_version() {
     // Bookmarks, revsets, and the root commit aren't.
     let root = "z".repeat(32);
     let long = "k".repeat(5000);
-    for version in ["side", "main", "trunk()", "all()", "v3", "zz\"|x", root.as_str(), &long, "tag:"] {
+    for version in [
+        "side",
+        "main",
+        "trunk()",
+        "all()",
+        "v3",
+        "zz\"|x",
+        root.as_str(),
+        &long,
+        "tag:",
+    ] {
         let shown = f.version(version).await;
         fails(&shown, VersionProblem::Unknown);
         assert_eq!(shown.requested, version);
@@ -504,28 +616,43 @@ async fn an_id_shows_its_commit_and_nothing_else_is_a_version() {
     // Two commits of one change.
     let mut objects = Objects::new();
     let again = commit_nested(&mut objects, 1, &[], &[("README.md", "again\n")]);
-    push_pack(&f.app, WIKI, objects.finish(), vec![update("again", None, Some(&again))]).await;
+    push_pack(
+        &f.app,
+        WIKI,
+        objects.finish(),
+        vec![update("again", None, Some(&again))],
+    )
+    .await;
     fails(&f.version(&id).await, VersionProblem::Ambiguous);
     shows(&f.version(&hex::encode(&again)).await, &again);
 }
 
 #[tokio::test]
 async fn a_version_that_cannot_be_read_is_not_replaced() {
-    let History { f, first, second, side } = History::new().await;
+    let History {
+        f,
+        first,
+        second,
+        side,
+    } = History::new().await;
     f.publish("v1", pin("old")).await;
-    f.publish("v2", json!({ "kind": "change", "name": change(3) })).await;
+    f.publish("v2", json!({ "kind": "change", "name": change(3) }))
+        .await;
 
     // What an operator who unpins and prunes a commit leaves behind.
     let gone = "ab".repeat(20);
-    f.sql(&format!("UPDATE release_subproject_pins SET commit_id = '{gone}' WHERE commit_id IS NOT NULL"))
-        .await;
+    f.sql(&format!(
+        "UPDATE release_subproject_pins SET commit_id = '{gone}' WHERE commit_id IS NOT NULL"
+    ))
+    .await;
     for version in ["v2", "latest"] {
         let shown = f.version(version).await;
         fails(&shown, VersionProblem::Unreadable);
         assert_eq!((shown.name.as_str(), shown.bookmark), ("v2", None));
     }
     // A bookmark that is gone, or points to several commits. No push leaves that behind a pin.
-    f.sql("UPDATE release_subproject_pins SET bookmark = 'gone' WHERE bookmark = 'old'").await;
+    f.sql("UPDATE release_subproject_pins SET bookmark = 'gone' WHERE bookmark = 'old'")
+        .await;
     let shown = f.version("v1").await;
     fails(&shown, VersionProblem::Unreadable);
     assert_eq!(shown.bookmark.as_deref(), Some("gone"));
@@ -535,14 +662,20 @@ async fn a_version_that_cannot_be_read_is_not_replaced() {
     };
     let path = ProjectPath::parse(WIKI).unwrap();
     let project = f.state.registry.get(&path).await.unwrap();
-    let latest = project.storage.latest_op(project.id).await.unwrap().unwrap();
+    let latest = project
+        .storage
+        .latest_op(project.id)
+        .await
+        .unwrap()
+        .unwrap();
     let mut op = next_op(&latest, "conflict".into(), "test".into());
     let view = op.view.get_or_insert_default();
     for bookmark in &mut view.bookmarks {
         bookmark.target = Some(conflict.clone());
     }
     assert!(project.storage.publish_op(project.id, &op).await.unwrap());
-    f.sql("UPDATE release_subproject_pins SET bookmark = 'old' WHERE bookmark = 'gone'").await;
+    f.sql("UPDATE release_subproject_pins SET bookmark = 'old' WHERE bookmark = 'gone'")
+        .await;
     fails(&f.version("v1").await, VersionProblem::Conflicted);
     fails(&f.version("trunk").await, VersionProblem::Conflicted);
 }
@@ -616,7 +749,10 @@ async fn an_address_finds_one_page_and_each_page_has_one() {
 
     // The tree has every page once, at an address that finds it.
     let pages = f.show("trunk", "").await.pages;
-    let listed: Vec<_> = pages.iter().map(|page| (page.path.as_str(), page.file.as_str())).collect();
+    let listed: Vec<_> = pages
+        .iter()
+        .map(|page| (page.path.as_str(), page.file.as_str()))
+        .collect();
     assert_eq!(
         listed,
         [
@@ -638,13 +774,18 @@ async fn an_address_finds_one_page_and_each_page_has_one() {
     );
     for (address, file) in listed {
         let page = f.show("trunk", address).await.page.unwrap();
-        assert_eq!((page.path.as_str(), page.file.as_deref()), (address, Some(file)));
+        assert_eq!(
+            (page.path.as_str(), page.file.as_deref()),
+            (address, Some(file))
+        );
     }
 }
 
 #[tokio::test]
 async fn a_page_beyond_the_listed_ones_still_opens() {
-    let names: Vec<_> = (0..=MAX_PAGES).map(|page| format!("page-{page:04}.md")).collect();
+    let names: Vec<_> = (0..=MAX_PAGES)
+        .map(|page| format!("page-{page:04}.md"))
+        .collect();
     let files: Vec<_> = names.iter().map(|name| (name.as_str(), "same\n")).collect();
     let (f, _) = Fixture::with_files(&files).await;
     let last = &files[MAX_PAGES].0;
@@ -669,12 +810,20 @@ async fn links_follow_the_rule_of_addresses_and_stay_in_the_repository() {
     .await;
     let project = wiki::project_of(&f.state, &f.bob, PARENT).await.unwrap();
     let opened = Wiki::open(&f.state, &project).await.unwrap().unwrap();
-    let commit = opened.snapshot.resolve(&hex::encode(&commit)).await.unwrap();
+    let commit = opened
+        .snapshot
+        .resolve(&hex::encode(&commit))
+        .await
+        .unwrap();
     use LinkKind::{File, Missing, Page};
     for (target, kind, path) in [
         ("first%20steps.md", Page, Some("guide/first steps")),
         ("first steps", Page, Some("guide/first steps")),
-        ("./first%20steps.md?raw#top", Page, Some("guide/first steps")),
+        (
+            "./first%20steps.md?raw#top",
+            Page,
+            Some("guide/first steps"),
+        ),
         ("README.md", Page, Some("guide")),
         (".", Page, Some("guide")),
         ("..", Page, Some("")),
@@ -709,9 +858,43 @@ async fn links_follow_the_rule_of_addresses_and_stay_in_the_repository() {
     }
     // In one call, each target keeps its place, also after one outside.
     let targets = ["../../x", "README.md", "../images/logo.png"].map(str::to_owned);
-    let links = opened.links(&f.state, &commit, "guide/README.md", &targets).await.unwrap();
+    let links = opened
+        .links(&f.state, &commit, "guide/README.md", &targets)
+        .await
+        .unwrap();
     let kinds: Vec<_> = links.iter().map(|link| link.kind).collect();
     assert_eq!(kinds, [Missing, Page, File]);
+}
+
+/// The list of all pages is read once for a call, not for each link to a folder.
+#[tokio::test]
+async fn many_links_to_folders_read_the_pages_once() {
+    let names: Vec<_> = (0..2000).map(|page| format!("page-{page:04}.md")).collect();
+    let mut files: Vec<_> = names.iter().map(|name| (name.as_str(), "page\n")).collect();
+    files.push(("images/logo.png", "png\n"));
+    let (f, commit) = Fixture::with_files(&files).await;
+    let project = wiki::project_of(&f.state, &f.bob, PARENT).await.unwrap();
+    let wiki = Wiki::open(&f.state, &project).await.unwrap().unwrap();
+    let commit = wiki.snapshot.resolve(&hex::encode(&commit)).await.unwrap();
+    let targets: Vec<_> = (0..1000).map(|n| format!("images?{n}")).collect();
+    // Each call reads the list, so it is the measure for how often one with many links does.
+    let start = std::time::Instant::now();
+    for target in &targets[..100] {
+        let target = std::slice::from_ref(target);
+        wiki.links(&f.state, &commit, "README.md", target)
+            .await
+            .unwrap();
+    }
+    let hundred_lists = start.elapsed();
+    let start = std::time::Instant::now();
+    let links = wiki
+        .links(&f.state, &commit, "README.md", &targets)
+        .await
+        .unwrap();
+    let time = start.elapsed();
+    assert_eq!(links.len(), targets.len());
+    assert!(links.iter().all(|link| link.kind == LinkKind::File));
+    assert!(time < hundred_lists, "{time:?}, {hundred_lists:?}");
 }
 
 #[tokio::test]
@@ -720,16 +903,23 @@ async fn a_missing_page_says_which_versions_have_it() {
     f.publish("v1", pin("old")).await;
     f.publish("v2", json!({ "kind": "none" })).await;
     f.publish("v3", pin("side")).await;
-    f.publish("v4", json!({ "kind": "change", "name": change(1) })).await;
+    f.publish("v4", json!({ "kind": "change", "name": change(1) }))
+        .await;
     let elsewhere = async |version: &str, page: &str| {
         let page = f.show(version, page).await.page.unwrap();
         assert_eq!((page.state, page.file), (PageState::Missing, None));
         (page.elsewhere.trunk, page.elsewhere.releases)
     };
-    assert_eq!(elsewhere("trunk", "old").await, (false, vec!["v4".into(), "v1".into()]));
+    assert_eq!(
+        elsewhere("trunk", "old").await,
+        (false, vec!["v4".into(), "v1".into()])
+    );
     assert_eq!(elsewhere("v1", "new").await, (true, vec![]));
     assert_eq!(elsewhere("v1", "side").await, (false, vec!["v3".into()]));
-    assert_eq!(elsewhere(&hex::encode(&first), "nowhere").await, (false, vec![]));
+    assert_eq!(
+        elsewhere(&hex::encode(&first), "nowhere").await,
+        (false, vec![])
+    );
 }
 
 /// A wiki whose pages have up to 64 bytes. Its first commit, which has the change ID `[1; 16]`, has
@@ -740,11 +930,17 @@ pub(super) async fn unreadable_pages() -> Fixture {
         ..Limits::default()
     };
     let f = Fixture::with_limits(limits).await;
-    f.configure(|row| row.trunk_merge_no_conflicts = Set(false)).await;
+    f.configure(|row| row.trunk_merge_no_conflicts = Set(false))
+        .await;
     create_wiki(&f.state, PARENT).await;
     let mut objects = Objects::new();
     let large = "x".repeat(65);
-    let first = commit_nested(&mut objects, 1, &[], &[("binary.md", "a\0b"), ("large.md", &large)]);
+    let first = commit_nested(
+        &mut objects,
+        1,
+        &[],
+        &[("binary.md", "a\0b"), ("large.md", &large)],
+    );
     let [base, left, right] = ["base\n", "left\n", "right\n"].map(|text| {
         let files = [("fine.md", "fine\n"), ("page.md", text)];
         nested(&mut objects, &files)
@@ -756,8 +952,7 @@ pub(super) async fn unreadable_pages() -> Fixture {
     ]);
     let trees = [&left, &base, &right].map(hex::encode).join(" ");
     let header = format!("jj:trees {trees}\n");
-    let conflicted =
-        objects.commit_with(2, &[&first], &tree, COMMIT_TIME, &header, "conflicted");
+    let conflicted = objects.commit_with(2, &[&first], &tree, COMMIT_TIME, &header, "conflicted");
     let bookmarks = vec![update("main", None, Some(&conflicted))];
     push_pack(&f.app, WIKI, objects.finish(), bookmarks).await;
     f
@@ -777,9 +972,15 @@ async fn a_page_says_when_it_is_no_text() {
     let conflict = content("trunk", "page").await;
     assert_eq!(conflict.kind, EntryKind::Conflict);
     // Another page of the conflicted commit is fine, and the tree marks the one that isn't.
-    assert_eq!(content("trunk", "fine").await.text.as_deref(), Some("fine\n"));
+    assert_eq!(
+        content("trunk", "fine").await.text.as_deref(),
+        Some("fine\n")
+    );
     let pages = f.show("trunk", "").await.pages;
-    let marked: Vec<_> = pages.iter().map(|page| (page.path.as_str(), page.conflicted)).collect();
+    let marked: Vec<_> = pages
+        .iter()
+        .map(|page| (page.path.as_str(), page.conflicted))
+        .collect();
     assert_eq!(marked, [("fine", false), ("page", true)]);
 }
 
@@ -797,13 +998,18 @@ async fn an_open_page_refreshes_when_its_version_moves() {
     let trunk = trunk.unwrap();
     let mut objects = Objects::new();
     let next = commit_nested(&mut objects, 2, &[&trunk], &[("README.md", "next\n")]);
-    let bookmarks = vec![update("main", Some(&trunk), Some(&next)), update("old", None, Some(&trunk))];
+    let bookmarks = vec![
+        update("main", Some(&trunk), Some(&next)),
+        update("old", None, Some(&trunk)),
+    ];
     push_pack(&f.app, WIKI, objects.finish(), bookmarks).await;
     refreshed("pushed");
     f.publish("v1", pin("main")).await;
     refreshed("published");
     let body = json!({ "wiki": pin("old") });
-    let (status, _) = f.rest(&f.alice, "PATCH", "releases/v1", &[], Some(body)).await;
+    let (status, _) = f
+        .rest(&f.alice, "PATCH", "releases/v1", &[], Some(body))
+        .await;
     assert_eq!(status, StatusCode::OK);
     refreshed("another version of the release");
     let request = pb::UpdateProjectRequest {
@@ -811,7 +1017,9 @@ async fn an_open_page_refreshes_when_its_version_moves() {
         ..Default::default()
     };
     let path = ProjectPath::parse(WIKI).unwrap();
-    projects::update(&f.state, &path, Ok(None), request).await.unwrap();
+    projects::update(&f.state, &path, Ok(None), request)
+        .await
+        .unwrap();
     refreshed("another trunk");
     shows(&f.version("trunk").await, &trunk);
 }
@@ -828,10 +1036,17 @@ async fn the_settings_of_a_wiki_follow_the_roles_of_its_project() {
     let page = commit_nested(&mut objects, 1, &[], &[("README.md", "home\n")]);
     let bookmarks = ["main", "next"].map(|name| update(name, None, Some(&page)));
     push_pack(&app, WIKI, objects.finish(), bookmarks.to_vec()).await;
-    let viewer =
-        async || Extract::for_test(SignedIn::from_treat_request(&context, &state).await.unwrap());
+    let viewer = async || {
+        Extract::for_test(
+            SignedIn::from_treat_request(&context, &state)
+                .await
+                .unwrap(),
+        )
+    };
     let shown = async || {
-        settings_wiki::wiki_settings(&state, viewer().await, PARENT.into()).await.unwrap()
+        settings_wiki::wiki_settings(&state, viewer().await, PARENT.into())
+            .await
+            .unwrap()
     };
     let id = project_id(&wiki).into_string();
     let save = async |id: &str, description: &str, bookmark: &str| {
@@ -841,7 +1056,9 @@ async fn the_settings_of_a_wiki_follow_the_roles_of_its_project() {
             description: description.into(),
             default_bookmark: bookmark.into(),
         };
-        let form = ValidatedForm::validate(form, &state, &context).await.unwrap();
+        let form = ValidatedForm::validate(form, &state, &context)
+            .await
+            .unwrap();
         match settings_wiki::save_wiki_settings(&state, viewer().await, form).await {
             Ok(()) => Ok(()),
             Err(ActionError::Error(err)) => Err(err.status().as_u16()),
@@ -855,8 +1072,17 @@ async fn the_settings_of_a_wiki_follow_the_roles_of_its_project() {
     // leah is a server admin, then has no role, then maintains the project.
     save(&id, " The docs ", "next").await.unwrap();
     let settings = shown().await.unwrap();
-    assert_eq!((settings.path.as_str(), settings.project_id.as_str()), (WIKI, id.as_str()));
-    assert_eq!((settings.description.as_str(), settings.default_bookmark.as_str()), ("The docs", "next"));
+    assert_eq!(
+        (settings.path.as_str(), settings.project_id.as_str()),
+        (WIKI, id.as_str())
+    );
+    assert_eq!(
+        (
+            settings.description.as_str(),
+            settings.default_bookmark.as_str()
+        ),
+        ("The docs", "next")
+    );
     assert_eq!(settings.bookmarks, ["main", "next"]);
     assert!(settings.can_edit_trunk);
     assert_eq!(save(&id, "", "absent").await, Err(422));
@@ -899,7 +1125,9 @@ async fn the_settings_of_a_wiki_follow_the_roles_of_its_project() {
         confirmation: WIKI.into(),
         cancel: false,
     };
-    let form = ValidatedForm::validate(form, &state, &context).await.unwrap();
+    let form = ValidatedForm::validate(form, &state, &context)
+        .await
+        .unwrap();
     let done = settings::change_project_deletion(&state, viewer().await, form).await;
     let Err(ActionError::Error(redirect)) = done else {
         panic!("{done:?}");
@@ -915,9 +1143,15 @@ async fn the_form_sets_up_a_wiki_and_opens_it() {
     let app = super::router(state.clone());
     create_project(&app, PARENT).await;
     set_owner(&state, PARENT, &leah).await;
-    let form = SetUpWikiForm { path: PARENT.into() };
-    let form = ValidatedForm::validate(form, &state, &context).await.unwrap();
-    let viewer = SignedIn::from_treat_request(&context, &state).await.unwrap();
+    let form = SetUpWikiForm {
+        path: PARENT.into(),
+    };
+    let form = ValidatedForm::validate(form, &state, &context)
+        .await
+        .unwrap();
+    let viewer = SignedIn::from_treat_request(&context, &state)
+        .await
+        .unwrap();
     let done = wiki::set_up_wiki(&state, Extract::for_test(viewer), form).await;
     let Err(ActionError::Error(redirect)) = done else {
         panic!("{done:?}");

@@ -3,17 +3,18 @@ use std::path::PathBuf;
 
 use anyhow::bail;
 use bytes::Bytes;
+use itertools::Itertools as _;
 use jj_cli::cli_util::CommandHelper;
 use jj_cli::cli_util::find_workspace_dir;
 use jj_cli::command_error::CommandError;
 use jj_cli::command_error::user_error;
 use jj_cli::command_error::user_error_with_message;
 use jj_cli::ui::Ui;
-use itertools::Itertools as _;
 use jj_lib::repo::Repo as _;
 use shelter_proto::http::error_code;
 use shelter_proto::http::is_valid_project_path;
 use shelter_proto::http::is_valid_ref_name;
+use shelter_proto::http::split_subproject_path;
 use shelter_proto::ids::short_hex;
 use shelter_proto::pb;
 use shelter_proto::rest::one_line;
@@ -141,6 +142,16 @@ pub(crate) struct Target {
     repo_path: Option<PathBuf>,
 }
 
+impl Target {
+    /// The ID of the project that the remote was set up with, if TARGET named one.
+    pub(crate) fn recorded_id(&self) -> Result<Option<Bytes>, CommandError> {
+        let remote = self.remote.as_ref();
+        remote
+            .map(|(name, entry)| remote_project_id(name, entry))
+            .transpose()
+    }
+}
+
 /// Resolves TARGET: a bare word names a Shelter remote, anything else is a
 /// project reference; no TARGET means the workspace's default remote.
 pub(crate) async fn resolve_target(
@@ -196,7 +207,11 @@ async fn fetch_info(client: &Client) -> Result<pb::ProjectInfo, CommandError> {
 /// What deleting the project of `info` deletes: its subprojects go with it.
 fn deletion_scope(info: &pb::ProjectInfo) -> String {
     let path = one_line(&info.path);
-    let subprojects = info.subprojects.iter().map(|path| one_line(path)).join(", ");
+    let subprojects = info
+        .subprojects
+        .iter()
+        .map(|path| one_line(path))
+        .join(", ");
     match info.subprojects.len() {
         0 => format!("project {path} and all its history"),
         1 => format!("project {path}, its subproject {subprojects}, and all their history"),
@@ -234,7 +249,11 @@ fn mismatch_error(target: &Target) -> CommandError {
 }
 
 /// Explains the server errors of a guarded change to TARGET.
-pub(crate) fn change_error(err: anyhow::Error, target: &Target, new_path: Option<&str>) -> CommandError {
+pub(crate) fn change_error(
+    err: anyhow::Error,
+    target: &Target,
+    new_path: Option<&str>,
+) -> CommandError {
     let client = &target.client;
     if is_server_error(&err, error_code::PROJECT_ID_MISMATCH) {
         mismatch_error(target)
@@ -317,7 +336,9 @@ async fn resolve_list_scope(
         Some(scope) => match servers.list_scope(scope).map_err(user_error)? {
             ListScope::Server { server, owner } => (server, owner),
             ListScope::Url(url) => {
-                let (client, _) = net(Client::discover_server(&url)).await.map_err(user_error)?;
+                let (client, _) = net(Client::discover_server(&url))
+                    .await
+                    .map_err(user_error)?;
                 let url = normalize_server_url(&url).map_err(user_error)?;
                 let owner = url
                     .strip_prefix(client.server())
@@ -439,8 +460,7 @@ pub async fn cmd_project(
             if let Some(workspace_command) = &mut workspace_command {
                 let repo_path = workspace_command.repo_path().to_owned();
                 let mut remotes_file = RemotesFile::load(&repo_path).map_err(user_error)?;
-                let entry =
-                    RemoteEntry::new(&client, &server_info, &info).map_err(user_error)?;
+                let entry = RemoteEntry::new(&client, &server_info, &info).map_err(user_error)?;
                 remotes::register_in_view(ui, workspace_command, &remote).await?;
                 remotes_file.remotes.insert(remote.clone(), entry);
                 remotes_file.save(&repo_path).map_err(user_error)?;
@@ -471,7 +491,11 @@ pub async fn cmd_project(
                 one_line(&format.name),
                 format.object_id_length
             )?;
-            writeln!(out, "Default bookmark: {}", one_line(&info.default_bookmark))?;
+            writeln!(
+                out,
+                "Default bookmark: {}",
+                one_line(&info.default_bookmark)
+            )?;
             writeln!(
                 out,
                 "Created:          {}",
@@ -479,9 +503,8 @@ pub async fn cmd_project(
             )?;
             writeln!(out, "Operation:        {}", info.op_seq)?;
             writeln!(out, "Bookmarks:")?;
-            let show = |r: &pb::Ref| {
-                format!("  {} {}", one_line(&r.name), show_target(r.target.as_ref()))
-            };
+            let show =
+                |r: &pb::Ref| format!("  {} {}", one_line(&r.name), show_target(r.target.as_ref()));
             for r in &view.bookmarks {
                 writeln!(out, "{}", show(r))?;
             }
@@ -532,7 +555,11 @@ pub async fn cmd_project(
                     one_line(&op.description)
                 )?;
                 if !op.client.is_empty() {
-                    writeln!(out, "       client (unauthenticated): {}", one_line(&op.client))?;
+                    writeln!(
+                        out,
+                        "       client (unauthenticated): {}",
+                        one_line(&op.client)
+                    )?;
                 }
                 for change in &op.changes {
                     let kind = change.kind().noun();
@@ -569,8 +596,8 @@ pub async fn cmd_project(
             }
             let target = resolve_target(ui, command, target.as_deref()).await?;
             let client = &target.client;
-            let project_id = match &target.remote {
-                Some((name, entry)) => remote_project_id(name, entry)?,
+            let project_id = match target.recorded_id()? {
+                Some(id) => id,
                 None => fetch_info(client).await?.project_id,
             };
             let (description_changed, default_bookmark_changed) =
@@ -648,8 +675,9 @@ pub async fn cmd_project(
                 ));
             }
             let info = fetch_info(client).await?;
-            if let Some((name, entry)) = &target.remote
-                && remote_project_id(name, entry)? != info.project_id
+            if target
+                .recorded_id()?
+                .is_some_and(|id| id != info.project_id)
             {
                 return Err(mismatch_error(&target));
             }
@@ -658,10 +686,19 @@ pub async fn cmd_project(
                 net(client.cancel_deletion(&info.project_id))
                     .await
                     .map_err(|err| change_error(err, &target, None))?;
-                writeln!(
-                    ui.status(),
-                    "Project {path} stays; no deletion is scheduled any more"
-                )?;
+                match split_subproject_path(&info.path) {
+                    // The server doesn't say whether the parent's own deletion is scheduled.
+                    Some((parent, _)) => writeln!(
+                        ui.status(),
+                        "{path} is not deleted by itself any more. If {parent} is scheduled for \
+                         deletion, {path} still goes with it.",
+                        parent = one_line(parent)
+                    )?,
+                    None => writeln!(
+                        ui.status(),
+                        "Project {path} stays; no deletion is scheduled any more"
+                    )?,
+                }
                 return Ok(());
             }
             if !yes {

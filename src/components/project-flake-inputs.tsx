@@ -16,6 +16,7 @@ import {
   flakeInputTree,
   flakeInputs,
   followsFix,
+  otherHost,
   refLabel,
   upstreamRefUrls,
 } from "@/lib/flake";
@@ -108,6 +109,7 @@ function FlakeInputRow({ input }: { input: FlakeInput }) {
   const { repoUrl, revUrl } = upstreamRefUrls(resolved?.locked);
   const rev = resolved?.locked?.rev ?? null;
   const sourceText = sourceLabel(declared, resolved);
+  const host = otherHost(resolved?.locked?.kind ?? null, resolved?.locked?.attrs.find((attr) => attr.name === "host")?.value);
 
   return (
     <div className="flex min-w-0 items-center gap-1.5">
@@ -123,6 +125,11 @@ function FlakeInputRow({ input }: { input: FlakeInput }) {
           {(declared?.flake?.boolean === false || resolved?.flake === false) && (
             <Badge tone="outline" size="sm" title="flake = false: its source is used as it is">
               not a flake
+            </Badge>
+          )}
+          {host !== null && (
+            <Badge tone="warning" size="sm" title={`flake.lock fetches this input from ${host}`}>
+              {host}
             </Badge>
           )}
           {input.locked?.follows && (

@@ -275,6 +275,23 @@ impl CommitGraph {
         result
     }
 
+    /// Whether each node is one of `heads` or an ancestor of one, by its index.
+    pub fn ancestors(&self, heads: impl IntoIterator<Item = NodeIndex>) -> Vec<bool> {
+        let mut reached = vec![false; self.nodes.len()];
+        for head in heads {
+            reached[head as usize] = true;
+        }
+        // Parents have lower indexes, so each node is settled before its turn.
+        for node in (0..self.nodes.len()).rev() {
+            if reached[node] {
+                for &parent in &self.nodes[node].parents {
+                    reached[parent as usize] = true;
+                }
+            }
+        }
+        reached
+    }
+
     /// The parents of `node`, which all have a lower index.
     pub fn parent_nodes(&self, node: NodeIndex) -> &[NodeIndex] {
         &self.nodes[node as usize].parents
@@ -422,6 +439,16 @@ mod tests {
         assert_eq!(ids(&g, g.missing(&[n(5)], &[n(3), n(4)])), vec![5]);
         assert_eq!(ids(&g, g.missing(&[n(3)], &[n(5)])), Vec::<u8>::new());
         assert_eq!(ids(&g, g.missing(&[n(3), n(4)], &[n(1)])), vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn ancestors_leave_out_other_branches() {
+        let g = graph();
+        let n = |x: u8| g.lookup(&id(x)).unwrap();
+        let reached = g.ancestors([n(3)]);
+        let reached: Vec<u8> = (0..=5).filter(|&x| reached[n(x) as usize]).collect();
+        assert_eq!(reached, [0, 1, 2, 3]);
+        assert!(!g.ancestors([]).contains(&true));
     }
 
     #[test]

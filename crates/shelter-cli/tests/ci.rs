@@ -84,11 +84,15 @@ impl Server {
                     return ("400 Bad Request", error);
                 }
                 self.runs.push(body);
-                ("201 Created", json!({ "id": 7, "status": "queued", "url": "u", "log": null }))
+                (
+                    "201 Created",
+                    json!({ "id": 7, "status": "queued", "url": "u", "log": null }),
+                )
             }
-            ("GET", "revisions/feature/x") => {
-                ("200 OK", json!({ "commit": { "commitId": "ab".repeat(20) } }))
-            }
+            ("GET", "revisions/feature/x") => (
+                "200 OK",
+                json!({ "commit": { "commitId": "ab".repeat(20) } }),
+            ),
             ("GET", "scratch-runs/7") => {
                 let run = self.run();
                 self.polled += 1;
@@ -116,7 +120,10 @@ impl Server {
                     None => ("404 Not Found", json!({ "code": "gone", "message": path })),
                 }
             }
-            _ => ("404 Not Found", json!({ "code": "not_found", "message": resource })),
+            _ => (
+                "404 Not Found",
+                json!({ "code": "not_found", "message": resource }),
+            ),
         }
     }
 
@@ -134,7 +141,11 @@ impl Server {
                 return ("200 OK", "text/plain", b"cache:key".to_vec());
             }
             let (status, body) = self.rest(method, resource, &request.body);
-            return (status, "application/json", serde_json::to_vec(&body).unwrap());
+            return (
+                status,
+                "application/json",
+                serde_json::to_vec(&body).unwrap(),
+            );
         }
         if target == "/api/shelter/v1/info" {
             return ok(common::server_info(&["abort-record"]).encode_to_vec());
@@ -157,13 +168,20 @@ impl Server {
                         bitmap[i / 8] |= 1 << (i % 8);
                     }
                 }
-                ok(pb::HasResponse { bitmap: bitmap.into() }.encode_to_vec())
+                ok(pb::HasResponse {
+                    bitmap: bitmap.into(),
+                }
+                .encode_to_vec())
             }
             ("POST", Some("/packs")) => {
                 self.ingest(&request.body);
                 let pack_id = format!("pack-{}", self.objects.len() + self.runs.len());
                 self.packs.push(pack_id.clone());
-                ok(pb::PackUploadResponse { pack_id, ..Default::default() }.encode_to_vec())
+                ok(pb::PackUploadResponse {
+                    pack_id,
+                    ..Default::default()
+                }
+                .encode_to_vec())
             }
             ("POST", Some("/fetch")) => {
                 let request = pb::FetchRequest::decode(&request.body[..]).unwrap();
@@ -209,11 +227,22 @@ impl Fixture {
         let url = format!("{}/{PROJECT}", http.url);
         shl.ok(&repo, &["remote", "add", "origin", &url]);
         std::fs::write(repo.join("a.txt"), "a\n").unwrap();
-        Self { tmp, shl, http, server, repo }
+        Self {
+            tmp,
+            shl,
+            http,
+            server,
+            repo,
+        }
     }
 
     fn commit_id(&self) -> String {
-        self.shl.ok(&self.repo, &["log", "--no-graph", "-r", "@", "-T", "commit_id"]).0
+        self.shl
+            .ok(
+                &self.repo,
+                &["log", "--no-graph", "-r", "@", "-T", "commit_id"],
+            )
+            .0
     }
 }
 
@@ -243,7 +272,10 @@ fn a_scratch_run_is_followed_until_it_passes() {
     let server = f.server.lock().unwrap();
     assert_eq!(server.runs.len(), 1);
     let id = server.runs[0]["commit_id"].as_str().unwrap();
-    assert!(server.has(&hex::decode(id).unwrap()), "the commit was not uploaded");
+    assert!(
+        server.has(&hex::decode(id).unwrap()),
+        "the commit was not uploaded"
+    );
     assert_eq!(server.runs[0]["change_id"].as_str().unwrap().len(), 32);
     assert_eq!(server.polled, 4);
 }
@@ -257,13 +289,23 @@ fn a_failed_scratch_run_fails_the_command() {
     let out = f.shl.run(&f.repo, &["ci", "run"]);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(text(&out.stdout), "error: boom\n");
-    assert!(text(&out.stderr).contains("ended with status 'failed'"), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("ended with status 'failed'"),
+        "{}",
+        text(&out.stderr)
+    );
 }
 
 #[test]
 fn private_commits_are_not_uploaded_for_a_run() {
-    let f = Fixture::new(Server { polls: &[("passed", "")], ..Server::default() });
-    let shl = f.shl.with_config("private.toml", "[git]\nprivate-commits = \"description(substring:'secret')\"\n");
+    let f = Fixture::new(Server {
+        polls: &[("passed", "")],
+        ..Server::default()
+    });
+    let shl = f.shl.with_config(
+        "private.toml",
+        "[git]\nprivate-commits = \"description(substring:'secret')\"\n",
+    );
     shl.ok(&f.repo, &["describe", "-m", "secret"]);
     shl.ok(&f.repo, &["new"]);
     let stderr = shl.fails(&f.repo, &["ci", "run"]);
@@ -275,7 +317,10 @@ fn private_commits_are_not_uploaded_for_a_run() {
 /// What the "bring back" command of a scratch run does.
 #[test]
 fn a_hidden_commit_is_fetched_by_its_id() {
-    let f = Fixture::new(Server { polls: &[("passed", "")], ..Server::default() });
+    let f = Fixture::new(Server {
+        polls: &[("passed", "")],
+        ..Server::default()
+    });
     f.shl.ok(&f.repo, &["ci", "run"]);
     let id = f.commit_id();
     f.shl.ok(f.tmp.path(), &["init", "other"]);
@@ -309,7 +354,10 @@ fn debug_exec_keeps_the_exit_code() {
         assert!(text(&out.stdout).contains("out"));
     }
     f.server.lock().unwrap().exec = json!({ "stdout": "", "exit_code": null, "timed_out": true });
-    let out = f.shl.run(&f.repo, &["ci", "debug", "exec", "s1", "--job", "3", "--", "sleep"]);
+    let out = f.shl.run(
+        &f.repo,
+        &["ci", "debug", "exec", "s1", "--job", "3", "--", "sleep"],
+    );
     assert_eq!(out.status.code(), Some(124));
 }
 
@@ -321,15 +369,22 @@ fn help_does_not_show_the_debug_token() {
         let (stdout, _) = shl.ok(&f.repo, args);
         assert!(stdout.contains("SHELTER_DEBUG_TOKEN") && !stdout.contains("shld_secret"));
     }
-    let args = ["ci", "debug", "apply", "s1", "--job", "3", "--token", "shld_secret"];
+    let args = [
+        "ci",
+        "debug",
+        "apply",
+        "s1",
+        "--job",
+        "3",
+        "--token",
+        "shld_secret",
+    ];
     assert!(shl.fails(&f.repo, &args).contains("operation log"));
 }
 
 #[test]
 fn debug_edits_are_applied_as_a_whole_or_not_at_all() {
-    let change = |path: &str, kind: &str| {
-        json!({ "path": path, "kind": kind, "type": "file", "executable": false })
-    };
+    let change = |path: &str, kind: &str| json!({ "path": path, "kind": kind, "type": "file", "executable": false });
     let f = Fixture::new(Server {
         files: vec![
             ("/source/a.txt", "a\n"),
@@ -343,12 +398,21 @@ fn debug_edits_are_applied_as_a_whole_or_not_at_all() {
     let args = ["ci", "debug", "apply", "s1", "--job", "3"];
     std::fs::write(f.repo.join("a.txt"), "mine\n").unwrap();
     let stderr = f.shl.fails(&f.repo, &args);
-    assert!(stderr.contains("a.txt") && !f.repo.join("new.txt").exists(), "{stderr}");
+    assert!(
+        stderr.contains("a.txt") && !f.repo.join("new.txt").exists(),
+        "{stderr}"
+    );
 
     std::fs::write(f.repo.join("a.txt"), "a\n").unwrap();
     f.shl.ok(&f.repo, &args);
-    assert_eq!(std::fs::read_to_string(f.repo.join("a.txt")).unwrap(), "fixed\n");
-    assert_eq!(std::fs::read_to_string(f.repo.join("new.txt")).unwrap(), "new\n");
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("a.txt")).unwrap(),
+        "fixed\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("new.txt")).unwrap(),
+        "new\n"
+    );
 
     f.server.lock().unwrap().diff = json!({ "changes": [change(".git/config", "added")] });
     assert!(f.shl.fails(&f.repo, &args).contains("refusing"));
@@ -365,7 +429,11 @@ fn fake_nix(dir: &Path, then: &str) -> (Shl, impl Fn(&Shl) -> Shl, PathBuf) {
     let (bin, seen) = (dir.join("bin"), dir.join("seen"));
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::create_dir_all(&seen).unwrap();
-    std::fs::write(dir.join("user-netrc"), "machine cache.example login me password mine\n").unwrap();
+    std::fs::write(
+        dir.join("user-netrc"),
+        "machine cache.example login me password mine\n",
+    )
+    .unwrap();
     let script = format!(
         "#!/bin/sh\n\
          case \"$*\" in *'config show netrc-file'*) echo {netrc}; exit;; esac\n\
@@ -409,22 +477,45 @@ fn dev_signs_git_in_and_keeps_the_netrc_and_exit_code() {
     assert_eq!(read("header"), format!("Authorization: Bearer {TOKEN}\n"));
     assert_eq!(read("other"), "");
     let netrc = read("netrc");
-    assert!(netrc.starts_with("machine 127.0.0.1\n") && netrc.contains(TOKEN), "{netrc}");
-    assert!(netrc.contains("machine cache.example login me password mine"), "{netrc}");
+    assert!(
+        netrc.starts_with("machine 127.0.0.1\n") && netrc.contains(TOKEN),
+        "{netrc}"
+    );
+    assert!(
+        netrc.contains("machine cache.example login me password mine"),
+        "{netrc}"
+    );
     // Only what the test itself sets.
     let env = read("env");
     let leaks: HashSet<&str> = env.lines().filter(|line| line.contains(TOKEN)).collect();
-    assert_eq!(leaks, HashSet::from([format!("SHELTER_TOKEN={TOKEN}").as_str()]));
+    assert_eq!(
+        leaks,
+        HashSet::from([format!("SHELTER_TOKEN={TOKEN}").as_str()])
+    );
     assert_eq!(left_behind(f.tmp.path()), 0);
 
     shl.run(&f.repo, &["dev", &target, "--rev", "feature/x"]);
-    assert!(read("args").contains(&format!("?rev={}#tools", "ab".repeat(20))), "{}", read("args"));
+    assert!(
+        read("args").contains(&format!("?rev={}#tools", "ab".repeat(20))),
+        "{}",
+        read("args")
+    );
 
     std::fs::create_dir(f.repo.join("backend")).unwrap();
     shl.run(&f.repo, &["dev", "backend"]);
-    assert!(read("args").trim_end().ends_with(" ./backend"), "{}", read("args"));
-    assert!(shl.fails(&f.repo, &["dev", ".", "--rev", "main"]).contains("--rev"));
-    assert!(shl.fails(&f.repo, &["dev", ".", "--remote", "typo"]).contains("typo"));
+    assert!(
+        read("args").trim_end().ends_with(" ./backend"),
+        "{}",
+        read("args")
+    );
+    assert!(
+        shl.fails(&f.repo, &["dev", ".", "--rev", "main"])
+            .contains("--rev")
+    );
+    assert!(
+        shl.fails(&f.repo, &["dev", ".", "--remote", "typo"])
+            .contains("typo")
+    );
 }
 
 #[cfg(unix)]
@@ -432,21 +523,34 @@ fn dev_signs_git_in_and_keeps_the_netrc_and_exit_code() {
 fn ctrl_c_is_for_the_child_and_a_kill_leaves_no_token() {
     let f = Fixture::new(Server::default());
     let started = f.tmp.path().join("started");
-    let wait = format!("trap 'exit 3' INT\n: > {}\nwhile :; do sleep 0.1; done", started.display());
+    let wait = format!(
+        "trap 'exit 3' INT\n: > {}\nwhile :; do sleep 0.1; done",
+        started.display()
+    );
     let (_, with, _) = fake_nix(f.tmp.path(), &wait);
     let shl = with(&f.shl).with_env("SERVER", &f.http.url);
     // To the whole process group, as a terminal does, or to `shl` alone.
     for (signal, group, code) in [("-INT", true, 3), ("-TERM", false, 1)] {
         use std::os::unix::process::CommandExt as _;
         let _ = std::fs::remove_file(&started);
-        let mut child = shl.command(&f.repo, &["dev", "."]).process_group(0).spawn().unwrap();
+        let mut child = shl
+            .command(&f.repo, &["dev", "."])
+            .process_group(0)
+            .spawn()
+            .unwrap();
         while !started.exists() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(left_behind(f.tmp.path()), 1);
         let kill = |signal: &str, target: String| {
             let args = [signal, "--", &target];
-            assert!(std::process::Command::new("kill").args(args).status().unwrap().success());
+            assert!(
+                std::process::Command::new("kill")
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
         };
         let prefix = if group { "-" } else { "" };
         kill(signal, format!("{prefix}{}", child.id()));

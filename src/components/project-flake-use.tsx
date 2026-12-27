@@ -11,18 +11,25 @@ import {
 import type { BinaryCacheSummary } from "$/reads";
 import { useOrigin } from "@/components/shell/clone";
 import { errorMessage } from "@/components/problem";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Snippet } from "@/components/ui/snippet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { nixAttrPath, nixString, shellWord, tomlKey, tomlString } from "@/lib/commands";
 import { formatSize, plural, shortId } from "@/lib/format";
-import { changeHref, projectCacheHref, projectHref } from "@/lib/project-route";
-
-/** The flake URL of the project at `path`, pinned to `commit`: `git+https://host/owner/name.git?rev=…`. */
-function flakeUrl(origin: string, path: string, commit: string): string {
-  return `git+${origin}${projectHref(path)}.git?rev=${commit}`;
-}
+import { changeHref, flakeUrl, projectCacheHref } from "@/lib/project-route";
 
 /**
  * How to run, develop with, or depend on this project. Nix reads it over the project's Git Smart
@@ -47,15 +54,15 @@ export function UseFlake({
   const substituter = origin === null ? null : `${origin}${projectCacheHref(path)}`;
   const cacheFlags =
     substituter !== null && cachePublicKey
-      ? ` --extra-substituters "${substituter}" --extra-trusted-public-keys "${cachePublicKey}"`
+      ? ` --extra-substituters ${shellWord(substituter)} --extra-trusted-public-keys ${shellWord(cachePublicKey)}`
       : "";
   const repoName = path.split("/").at(-1) || "shelter";
   const tackLines =
     url === null
       ? [""]
       : hasFlake
-        ? [`[inputs.${repoName}]`, `url = "${url}"`]
-        : [`[inputs.${repoName}]`, `url = "${url}"`, `type = "fetch"`];
+        ? [`[inputs.${tomlKey(repoName)}]`, `url = ${tomlString(url)}`]
+        : [`[inputs.${tomlKey(repoName)}]`, `url = ${tomlString(url)}`, `type = "fetch"`];
   return (
     <Card className="min-w-0 gap-2.5">
       <Tabs defaultValue={hasFlake ? "develop" : "tack"} className="min-w-0 gap-2.5">
@@ -74,13 +81,13 @@ export function UseFlake({
         {hasFlake && (
           <TabsContent value="develop">
             <div className="flex min-w-0 flex-col gap-2">
-              <Snippet prompt>{`shl dev ${path}`}</Snippet>
+              <Snippet prompt>{`shl dev ${shellWord(path)}`}</Snippet>
               <details className="text-caption">
                 <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
                   Or run directly with Nix (pre-configured with this project&apos;s binary cache)
                 </summary>
                 <div className="mt-1.5">
-                  <Snippet prompt>{url === null ? "" : `nix develop${cacheFlags} "${url}"`}</Snippet>
+                  <Snippet prompt>{url === null ? "" : `nix develop${cacheFlags} ${shellWord(url)}`}</Snippet>
                 </div>
               </details>
             </div>
@@ -89,13 +96,13 @@ export function UseFlake({
         {hasFlake && (
           <TabsContent value="run">
             <div className="flex min-w-0 flex-col gap-2">
-              <Snippet prompt>{`shl nix run ${path}`}</Snippet>
+              <Snippet prompt>{`shl nix run ${shellWord(path)}`}</Snippet>
               <details className="text-caption">
                 <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
                   Or run directly with Nix (pre-configured with this project&apos;s binary cache)
                 </summary>
                 <div className="mt-1.5">
-                  <Snippet prompt>{url === null ? "" : `nix run${cacheFlags} "${url}"`}</Snippet>
+                  <Snippet prompt>{url === null ? "" : `nix run${cacheFlags} ${shellWord(url)}`}</Snippet>
                 </div>
               </details>
             </div>
@@ -103,7 +110,7 @@ export function UseFlake({
         )}
         {hasFlake && (
           <TabsContent value="input">
-            <Snippet lines={url === null ? [""] : [`inputs.${repoName}.url = "${url}";`]} />
+            <Snippet lines={url === null ? [""] : [`${nixAttrPath(["inputs", repoName, "url"])} = ${nixString(url)};`]} />
           </TabsContent>
         )}
         <TabsContent value="tack">
@@ -120,8 +127,8 @@ export function UseFlake({
                       "[shorturls]",
                       `shelter = "git+${origin}/{path}.git"`,
                       "",
-                      `[inputs.${repoName}]`,
-                      `url = "shelter:${path}"`,
+                      `[inputs.${tomlKey(repoName)}]`,
+                      `url = ${tomlString(`shelter:${path}`)}`,
                       ...(hasFlake ? [] : ['type = "fetch"']),
                     ]}
                   />
@@ -132,9 +139,7 @@ export function UseFlake({
         </TabsContent>
       </Tabs>
       <p className="text-caption text-muted-foreground">
-        <span className="font-mono">shl dev</span> and <span className="font-mono">shl nix run</span>{" "}
-        automatically wire this project&apos;s binary cache and a temporary scoped netrc file. The
-        raw Nix URL pins commit <span className="font-mono">{shortId(commit)}</span>.
+        The raw Nix URL pins commit <span className="font-mono">{shortId(commit)}</span>.
         {host !== null && (
           <>
             {" "}
@@ -199,6 +204,10 @@ export function FlakeBinaryCache({
           {publicKey}
         </span>
       </div>
+      <p className="text-caption text-muted-foreground">
+        Remove the old key <span className="font-mono">shelter-cache</span> if you have it: the server no longer signs
+        with it.
+      </p>
       <Tabs defaultValue="nixos" className="mt-0.5 min-w-0 gap-2">
         <TabsList variant="segmented" size="default" className="w-full">
           <TabsTrigger value="nixos" className="flex-auto px-1.5">NixOS</TabsTrigger>
@@ -250,7 +259,7 @@ export function FlakeBinaryCache({
           </summary>
           <ul className="mt-1.5 divide-y divide-border rounded-md border bg-card-muted">
             {summary.recentBuilds.map((build) => {
-              const cmd = substituter ? `nix copy --from ${substituter} ${build.storePath}` : null;
+              const cmd = substituter ? `nix copy --from ${shellWord(substituter)} ${shellWord(build.storePath)}` : null;
               return (
                 <li
                   key={`${build.commitId}:${build.system}:${build.attr}`}
@@ -290,9 +299,6 @@ export function FlakeBinaryCache({
       )}
       {summary.narCount > 0 && <BinaryCacheRetention path={path} />}
       <DevShellCacheToggle path={path} />
-      <p className="text-caption text-muted-foreground">
-        Built by CI in sandboxed microVMs from trunk; proposal builds are never pushed here.
-      </p>
     </Card>
   );
 }
@@ -365,41 +371,46 @@ function BinaryCacheRetention({ path }: { path: string }) {
   const [status, setStatus] = React.useState<BinaryCacheGcStatus | null>(null);
   const [message, setMessage] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
+  const [confirming, setConfirming] = React.useState(false);
+  // Counts the previews asked for, because an earlier one can answer last.
+  const latest = React.useRef(0);
 
-  const loadPreview = React.useCallback(
-    (keep: number, preserveMessage = false) => {
-      setBusy(true);
-      if (!preserveMessage) setMessage(null);
-      binaryCacheGcPreview(path, keep).then(
-        (res) => {
-          setStatus(res);
-          setBusy(false);
-        },
-        (err: unknown) => {
-          setMessage(errorMessage(err));
-          setBusy(false);
-        },
-      );
-    },
-    [path],
-  );
+  // The button says what the preview counted, so there is none without the preview of the selection.
+  const loadPreview = (keep: number) => {
+    const asked = ++latest.current;
+    setStatus(null);
+    binaryCacheGcPreview(path, keep).then(
+      (res) => {
+        if (asked === latest.current) setStatus(res);
+      },
+      (err: unknown) => {
+        if (asked === latest.current) setMessage(errorMessage(err));
+      },
+    );
+  };
 
   const runGc = () => {
+    if (status === null) return;
+    setConfirming(false);
     setBusy(true);
     setMessage(null);
-    runBinaryCacheGc(path, keepBuilds).then(
+    runBinaryCacheGc(path, status.keepTrunkBuilds, status.reclaimableNars).then(
       (res) => {
         setMessage(
-          `Reclaimed ${res.removedNars} ${plural(res.removedNars, "NAR")}; ${res.keptNars} protected.`,
+          `Deleted ${res.removedNars} ${plural(res.removedNars, "NAR")}; ${res.keptNars} protected.`,
         );
-        loadPreview(keepBuilds, true);
+        setBusy(false);
+        loadPreview(keepBuilds);
       },
       (err: unknown) => {
         setMessage(errorMessage(err));
         setBusy(false);
+        loadPreview(keepBuilds);
       },
     );
   };
+
+  const reclaimable = status ? `${status.reclaimableNars} ${plural(status.reclaimableNars, "NAR")}` : "";
 
   return (
     <details
@@ -420,9 +431,11 @@ function BinaryCacheRetention({ path }: { path: string }) {
             <span>Keep releases + last</span>
             <select
               value={keepBuilds}
+              disabled={busy}
               onChange={(event) => {
                 const next = Number(event.target.value);
                 setKeepBuilds(next);
+                setMessage(null);
                 loadPreview(next);
               }}
               className="h-6 rounded border border-input bg-background px-1.5 font-mono text-caption text-foreground"
@@ -445,17 +458,28 @@ function BinaryCacheRetention({ path }: { path: string }) {
           </p>
         )}
         {status?.canMaintain && status.reclaimableNars > 0 && (
-          <Button
-            type="button"
-            size="sm"
-            variant="secondary"
-            disabled={busy}
-            onClick={runGc}
-            className="self-start"
-          >
-            {busy ? "Reclaiming…" : `Reclaim ${status.reclaimableNars} ${plural(status.reclaimableNars, "NAR")}`}
-          </Button>
+          <AlertDialog open={confirming} onOpenChange={setConfirming}>
+            <AlertDialogTrigger
+              render={<Button type="button" size="sm" variant="secondary" className="self-start" disabled={busy} />}
+            >
+              {busy ? "Deleting…" : `Delete ${reclaimable}…`}
+            </AlertDialogTrigger>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>Delete {reclaimable} from the binary cache?</AlertDialogTitle>
+                <AlertDialogDescription>
+                  Releases, trunk, and the last {keepBuilds} trunk builds keep what they need. Nix rebuilds the rest
+                  when someone needs it.
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>Keep</AlertDialogCancel>
+                <AlertDialogAction onClick={runGc}>Delete {reclaimable}</AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
         )}
+        {!status && !message && <p className="text-muted-foreground">Counting…</p>}
         {message && <p className="text-foreground">{message}</p>}
       </div>
     </details>

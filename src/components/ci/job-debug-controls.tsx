@@ -35,6 +35,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { copyWithToast } from "@/lib/clipboard";
+import { shellWord } from "@/lib/commands";
 import { scratchHref } from "@/lib/project-route";
 
 const LazyDebugTerminalPane = React.lazy(() => import("@/components/ci/debug-terminal-pane"));
@@ -224,13 +225,14 @@ function FailedJobControls({ projectPath, jobId }: { projectPath: string; jobId:
 
   const origin = info.serverOrigin;
   const displayToken = minted?.token ?? "<mint-a-token-above>";
+  const projectArg = shellWord(`${origin}/${projectPath}`);
   const promptSnippet = [
     `Debug failed Shelter CI job #${jobId} in project ${projectPath}.`,
     `Server: ${origin}`,
     `Job-scoped debug token (2h, airgapped VM, no secrets): ${displayToken}`,
     ``,
-    `1. Inspect failure context: SHELTER_DEBUG_TOKEN=${displayToken} shl ci inspect ${jobId} --project ${origin}/${projectPath} --json`,
-    `2. Start debug VM: SHELTER_DEBUG_TOKEN=${displayToken} shl ci debug start ${jobId} --project ${origin}/${projectPath} --json`,
+    `1. Inspect failure context: SHELTER_DEBUG_TOKEN=${displayToken} shl ci inspect ${jobId} --project ${projectArg} --json`,
+    `2. Start debug VM: SHELTER_DEBUG_TOKEN=${displayToken} shl ci debug start ${jobId} --project ${projectArg} --json`,
     info.effectDryRun
       ? `3. Edit files under /workspace, run the effect there with \`shl ci debug exec <sid> -- <effect_command>\` (the answer of step 2 has it; there is no network), then promote via \`shl ci debug promote <sid>\`, which runs it as a dry run.`
       : `3. Edit files under /workspace, verify offline with \`shl ci debug rebuild <sid>\`, then promote via \`shl ci debug promote <sid>\`.`,
@@ -239,8 +241,8 @@ function FailedJobControls({ projectPath, jobId }: { projectPath: string; jobId:
 
   const cliSnippet = [
     `export SHELTER_DEBUG_TOKEN="${displayToken}"`,
-    `shl ci inspect ${jobId} --project ${origin}/${projectPath}`,
-    `shl ci debug start ${jobId} --project ${origin}/${projectPath}`,
+    `shl ci inspect ${jobId} --project ${projectArg}`,
+    `shl ci debug start ${jobId} --project ${projectArg}`,
   ].join("\n");
 
   const mcpSnippet = JSON.stringify(

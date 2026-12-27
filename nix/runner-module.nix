@@ -1,19 +1,21 @@
 # NixOS module for running a remote Shelter CI agent (`services.shelter-runner`).
 #
-# Example configuration:
+# Example configuration, with the module of the flake, which sets `package`, `vmm` and `image`:
+#   imports = [ inputs.shelter.nixosModules.shelter-runner ];
 #   services.shelter-runner = {
 #     enable = true;
 #     serverUrl = "https://shelter.example";
 #     tokenFile = "/run/secrets/shelter-runner-token";
-#     vmm = inputs.shelter.ci-guest.${pkgs.stdenv.hostPlatform.system}.vmm + "/bin/playpen-vmm";
-#     image = inputs.shelter.ci-guest.${pkgs.stdenv.hostPlatform.system}.image;
 #     labels = [ "big-ram" "nvme" ];
 #     concurrency = 2;
 #   };
-{ config, lib, pkgs, ... }:
+{ config, lib, ... }:
 
 let
   cfg = config.services.shelter-runner;
+  # `toString` keeps a path literal such as ./token from being copied to the store.
+  tokenFile = toString cfg.tokenFile;
+  stateDir = toString cfg.stateDir;
 in
 {
   options.services.shelter-runner = {
@@ -33,7 +35,10 @@ in
     tokenFile = lib.mkOption {
       type = lib.types.path;
       example = "/run/secrets/shelter-runner-token";
-      description = "Path to a file containing the `shlr_...` runner enrollment token.";
+      description = ''
+        Path to a file containing the `shlr_...` runner enrollment token. systemd reads it as root. It
+        can't be in the Nix store, which every user of the machine can read.
+      '';
     };
 
     vmm = lib.mkOption {
@@ -56,7 +61,10 @@ in
       type = lib.types.listOf lib.types.str;
       default = [ ];
       example = [ "big-ram" "nvme" ];
-      description = "Custom capability labels advertised by this runner.";
+      description = ''
+        Labels of this runner, for its log. Which jobs it gets depends on the labels that it was
+        registered with on the server.
+      '';
     };
 
     concurrency = lib.mkOption {
@@ -106,11 +114,28 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = !(lib.hasPrefix "${builtins.storeDir}/" tokenFile);
+        message = ''
+          services.shelter-runner.tokenFile is ${tokenFile}, in the Nix store, where every user can read
+          the token. Name a file outside of it as a string, such as "/run/secrets/shelter-runner-token".
+        '';
+      }
+    ];
+
+    # Also of one that is not below /var/lib. It has the sources and builds of private projects.
+    systemd.tmpfiles.settings.shelter-runner.${stateDir}.d = {
+      user = "shelter-runner";
+      group = "shelter-runner";
+      mode = "0700";
+    };
+
     users.users.shelter-runner = {
       isSystemUser = true;
       group = "shelter-runner";
       extraGroups = [ "kvm" ];
-      home = cfg.stateDir;
+      home = stateDir;
     };
     users.groups.shelter-runner = { };
 
@@ -125,8 +150,8 @@ in
         User = "shelter-runner";
         Group = "shelter-runner";
         SupplementaryGroups = [ "kvm" ];
-        StateDirectory = "shelter-runner";
-        LoadCredential = "token:${cfg.tokenFile}";
+        UMask = "0077";
+        LoadCredential = "token:${tokenFile}";
         Delegate = true;
         Restart = "always";
         RestartSec = 5;
@@ -140,7 +165,7 @@ in
           "--token-file" "%d/token"
           "--vmm" (toString cfg.vmm)
           "--image" (toString cfg.image)
-          "--state-dir" (toString cfg.stateDir)
+          "--state-dir" stateDir
           "--cgroup" "self"
           "--concurrency" (toString cfg.concurrency)
           "--cpus" (toString cfg.cpus)
@@ -155,7 +180,7 @@ in
         PrivateTmp = true;
         ProtectSystem = "strict";
         ProtectHome = true;
-        ReadWritePaths = [ cfg.stateDir ];
+        ReadWritePaths = [ stateDir ];
       };
     };
   };

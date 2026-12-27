@@ -59,7 +59,10 @@ fn init_honors_git_colocate_setting_and_flags() {
     );
 
     // `--colocate` and `--no-colocate` conflict.
-    shl.fails(dir, &["init", "--colocate", "--no-colocate", "conflict-repo"]);
+    shl.fails(
+        dir,
+        &["init", "--colocate", "--no-colocate", "conflict-repo"],
+    );
 }
 
 #[test]
@@ -88,7 +91,10 @@ fn init_with_existing_git_repo() {
 
     // `--no-colocate` refuses when `.git` already exists.
     let stderr = shl.fails(&existing, &["init", "--no-colocate"]);
-    assert!(stderr.contains("existing Git repo"), "unexpected stderr: {stderr}");
+    assert!(
+        stderr.contains("existing Git repo"),
+        "unexpected stderr: {stderr}"
+    );
     assert!(!existing.join(".jj").exists());
 
     // Colocated `shl init` adopts the existing `.git` repo and imports its refs.
@@ -148,33 +154,31 @@ fn start_mock_shelter_server() -> MockServer {
         if !request.authorized {
             return Some(common::unauthorized());
         }
-        Some(
-            match (request.method.as_str(), request.target.as_str()) {
-                ("GET", "/api/shelter/v1/info") => ("200 OK", PROTOBUF, server_info.clone()),
-                ("GET", "/api/shelter/v1/projects/alice/demo") => {
-                    ("200 OK", PROTOBUF, demo_info.clone())
-                }
-                ("GET", "/api/shelter/v1/projects/alice/broken") => {
-                    ("200 OK", PROTOBUF, broken_info.clone())
-                }
-                ("GET", "/api/shelter/v1/projects/alice/docs") => {
-                    ("200 OK", PROTOBUF, docs_info.clone())
-                }
-                ("GET", "/api/shelter/v1/projects/alice/docs+wiki") => {
-                    ("200 OK", PROTOBUF, wiki_info.clone())
-                }
-                (
-                    "POST",
-                    "/api/shelter/v1/projects/alice/demo/fetch"
-                    | "/api/shelter/v1/projects/alice/docs/fetch"
-                    | "/api/shelter/v1/projects/alice/docs+wiki/fetch",
-                ) => ("200 OK", "application/x-shelter-fetch", empty_fetch.clone()),
-                ("POST", "/api/shelter/v1/projects/alice/broken/fetch") => {
-                    ("500 Internal Server Error", "text/plain", b"boom".to_vec())
-                }
-                _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
-            },
-        )
+        Some(match (request.method.as_str(), request.target.as_str()) {
+            ("GET", "/api/shelter/v1/info") => ("200 OK", PROTOBUF, server_info.clone()),
+            ("GET", "/api/shelter/v1/projects/alice/demo") => {
+                ("200 OK", PROTOBUF, demo_info.clone())
+            }
+            ("GET", "/api/shelter/v1/projects/alice/broken") => {
+                ("200 OK", PROTOBUF, broken_info.clone())
+            }
+            ("GET", "/api/shelter/v1/projects/alice/docs") => {
+                ("200 OK", PROTOBUF, docs_info.clone())
+            }
+            ("GET", "/api/shelter/v1/projects/alice/docs+wiki") => {
+                ("200 OK", PROTOBUF, wiki_info.clone())
+            }
+            (
+                "POST",
+                "/api/shelter/v1/projects/alice/demo/fetch"
+                | "/api/shelter/v1/projects/alice/docs/fetch"
+                | "/api/shelter/v1/projects/alice/docs+wiki/fetch",
+            ) => ("200 OK", "application/x-shelter-fetch", empty_fetch.clone()),
+            ("POST", "/api/shelter/v1/projects/alice/broken/fetch") => {
+                ("500 Internal Server Error", "text/plain", b"boom".to_vec())
+            }
+            _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+        })
     })
 }
 
@@ -186,14 +190,15 @@ fn clone_names_the_wiki_and_puts_it_beside_the_project() {
     let dir = tmp.path();
     let shl = Shl::new(dir, Some(TOKEN));
     let hint = |stderr: &str| {
-        let line = stderr.lines().find(|line| line.starts_with("Hint: This project has a wiki"));
+        let line = stderr
+            .lines()
+            .find(|line| line.starts_with("Hint: This project has a wiki"));
         line.map(str::to_owned)
     };
 
     let docs = format!("{}/alice/docs", server.url);
     let (_, stderr) = shl.ok(dir, &["clone", &docs]);
-    let expected =
-        format!("Hint: This project has a wiki. Clone it with `shl clone {docs}+wiki`");
+    let expected = format!("Hint: This project has a wiki. Clone it with `shl clone {docs}+wiki`");
     assert_eq!(hint(&stderr), Some(expected), "{stderr}");
     assert!(dir.join("docs/.jj").is_dir());
 

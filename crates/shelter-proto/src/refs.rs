@@ -142,7 +142,10 @@ mod tests {
         assert_eq!(validate(&[b"aa", b"", b"bb"]), Ok(()));
         assert_eq!(validate(&[]), Err(RefTargetError::NoTerms));
         assert_eq!(validate(&[b""]), Err(RefTargetError::AllTermsEmpty));
-        assert_eq!(validate(&[b"", b"", b""]), Err(RefTargetError::AllTermsEmpty));
+        assert_eq!(
+            validate(&[b"", b"", b""]),
+            Err(RefTargetError::AllTermsEmpty)
+        );
         assert_eq!(
             validate(&[b"aa", b"bb"]),
             Err(RefTargetError::EvenTermCount(2))

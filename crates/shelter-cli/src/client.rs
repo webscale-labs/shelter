@@ -38,8 +38,8 @@ use shelter_proto::rest::ProjectInvite;
 use shelter_proto::rest::ProjectRole;
 use shelter_proto::rest::ProposalDetail;
 use shelter_proto::rest::ProposalLinks;
-use shelter_proto::rest::ProposalPinsView;
 use shelter_proto::rest::ProposalPatch;
+use shelter_proto::rest::ProposalPinsView;
 use shelter_proto::rest::ProposalState;
 use shelter_proto::rest::ProposalSummary;
 use shelter_proto::rest::RestError;
@@ -130,7 +130,10 @@ fn redirect_target(response: &reqwest::Response) -> anyhow::Result<Option<Url>> 
         .join(location)
         .with_context(|| format!("invalid redirect location {location:?}"))?;
     if !matches!(target.scheme(), "http" | "https") {
-        bail!("{} redirected to an unsupported URL {target}", response.url());
+        bail!(
+            "{} redirected to an unsupported URL {target}",
+            response.url()
+        );
     }
     Ok(Some(target))
 }
@@ -518,8 +521,8 @@ impl Client {
             let Some(target) = redirect_target(&response)? else {
                 return Ok(response);
             };
-            let mut next = again
-                .with_context(|| format!("cannot repeat the request to {url} at {target}"))?;
+            let mut next =
+                again.with_context(|| format!("cannot repeat the request to {url} at {target}"))?;
             redirect_request(&mut next, response.status(), target, &self.server);
             request = next;
         }
@@ -877,10 +880,7 @@ impl Client {
     }
 
     /// Fetches status and log of scratch run `id` (`GET …/scratch-runs/{id}`).
-    pub async fn get_scratch_run(
-        &self,
-        id: i64,
-    ) -> anyhow::Result<crate::ci::ScratchRunResponse> {
+    pub async fn get_scratch_run(&self, id: i64) -> anyhow::Result<crate::ci::ScratchRunResponse> {
         let url = self.rest_url(&format!("scratch-runs/{id}"));
         self.rest(self.request(Method::GET, &url), &url).await
     }
@@ -921,26 +921,33 @@ impl Client {
         Ok(url.into())
     }
 
-    /// `…/projects/{owner}/{name}/collaborators/{username}`.
-    fn collaborator_url(&self, username: &str) -> anyhow::Result<String> {
+    /// `…/projects/{owner}/{name}/collaborators[/{username}]`. With `project_id`, the server
+    /// answers only if that is the project at the path (`409 project_id_mismatch`).
+    fn collaborators_url(
+        &self,
+        username: Option<&str>,
+        project_id: Option<&[u8]>,
+    ) -> anyhow::Result<String> {
         let mut url = Url::parse(&self.rest_url("collaborators"))?;
         url.path_segments_mut()
             .map_err(|()| anyhow::anyhow!("invalid server URL {}", self.server))?
-            .push(username);
-        Ok(url.into())
+            .extend(username);
+        let guard = project_id.map(|id| ("project_id", hex::encode(id)));
+        with_query(url.as_str(), guard.as_slice())
     }
 
-    pub async fn collaborators(&self) -> anyhow::Result<Collaborators> {
-        let url = self.rest_url("collaborators");
+    pub async fn collaborators(&self, project_id: Option<&[u8]>) -> anyhow::Result<Collaborators> {
+        let url = self.collaborators_url(None, project_id)?;
         self.rest(self.request(Method::GET, &url), &url).await
     }
 
     pub async fn invite_collaborator(
         &self,
+        project_id: Option<&[u8]>,
         username: &str,
         role: ProjectRole,
     ) -> anyhow::Result<Collaborator> {
-        let url = self.rest_url("collaborators");
+        let url = self.collaborators_url(None, project_id)?;
         let body = InviteCollaborator {
             username: username.to_owned(),
             role,
@@ -951,25 +958,31 @@ impl Client {
 
     pub async fn change_collaborator(
         &self,
+        project_id: Option<&[u8]>,
         username: &str,
         role: ProjectRole,
     ) -> anyhow::Result<Collaborator> {
-        let url = self.collaborator_url(username)?;
+        let url = self.collaborators_url(Some(username), project_id)?;
         let body = ChangeCollaborator { role };
         self.rest(self.json_request(Method::PATCH, &url, &body)?, &url)
             .await
     }
 
     /// Removes a collaborator or cancels an open invite; returns whom.
-    pub async fn remove_collaborator(&self, username: &str) -> anyhow::Result<Collaborator> {
-        let url = self.collaborator_url(username)?;
+    pub async fn remove_collaborator(
+        &self,
+        project_id: Option<&[u8]>,
+        username: &str,
+    ) -> anyhow::Result<Collaborator> {
+        let url = self.collaborators_url(Some(username), project_id)?;
         self.rest(self.request(Method::DELETE, &url), &url).await
     }
 
     /// Takes the caller off the project's collaborators.
-    pub async fn leave_project(&self) -> anyhow::Result<()> {
-        let url = self.collaborator_url(rest::COLLABORATOR_CALLER)?;
-        self.send_rest(self.request(Method::DELETE, &url), &url).await
+    pub async fn leave_project(&self, project_id: Option<&[u8]>) -> anyhow::Result<()> {
+        let url = self.collaborators_url(Some(rest::COLLABORATOR_CALLER), project_id)?;
+        self.send_rest(self.request(Method::DELETE, &url), &url)
+            .await
     }
 
     /// The caller's open invites, newest first.
@@ -991,7 +1004,11 @@ impl Client {
 
     /// Registers an OpenSSH public key (`ssh-ed25519 AAAA… comment`) as a
     /// signing key of the caller.
-    pub async fn add_signing_key(&self, title: &str, public_key: &str) -> anyhow::Result<SigningKey> {
+    pub async fn add_signing_key(
+        &self,
+        title: &str,
+        public_key: &str,
+    ) -> anyhow::Result<SigningKey> {
         let url = self.user_url(&["signing-keys"])?;
         let body = AddSigningKey {
             title: title.to_owned(),
@@ -1003,7 +1020,8 @@ impl Client {
 
     pub async fn remove_signing_key(&self, id: &str) -> anyhow::Result<()> {
         let url = self.user_url(&["signing-keys", id])?;
-        self.send_rest(self.request(Method::DELETE, &url), &url).await
+        self.send_rest(self.request(Method::DELETE, &url), &url)
+            .await
     }
 
     fn ci_job_url(&self, job_id: i64, suffix: &[&str]) -> anyhow::Result<String> {
@@ -1033,7 +1051,8 @@ impl Client {
         url.path_segments_mut()
             .map_err(|()| anyhow::anyhow!("invalid server URL {}", self.server))?
             .extend(rev.split('/'));
-        self.rest(self.request(Method::GET, url.as_str()), url.as_str()).await
+        self.rest(self.request(Method::GET, url.as_str()), url.as_str())
+            .await
     }
 
     pub async fn post_project_json(
@@ -1144,11 +1163,7 @@ impl Client {
         self.rest(req, &url).await
     }
 
-    pub async fn ci_debug_diff(
-        &self,
-        job_id: i64,
-        sid: &str,
-    ) -> anyhow::Result<serde_json::Value> {
+    pub async fn ci_debug_diff(&self, job_id: i64, sid: &str) -> anyhow::Result<serde_json::Value> {
         let url = self.ci_job_url(job_id, &["debug-sessions", sid, "diff"])?;
         let req = self.slow_request(Method::GET, &url, VM_TIMEOUT)?;
         self.rest(req, &url).await
@@ -1201,7 +1216,8 @@ impl Client {
             return Err(self.auth_hint(server_error(response).await.into()));
         }
         let accept = response.headers().get(header::SEC_WEBSOCKET_ACCEPT);
-        if accept.is_none_or(|accept| accept.as_bytes() != derive_accept_key(key.as_bytes()).as_bytes())
+        if accept
+            .is_none_or(|accept| accept.as_bytes() != derive_accept_key(key.as_bytes()).as_bytes())
         {
             bail!("{url} did not accept the WebSocket");
         }
@@ -1212,7 +1228,8 @@ impl Client {
     /// Deletes scratch run `id`, which stops its check (`DELETE …/scratch-runs/{id}`).
     pub async fn delete_scratch_run(&self, id: i64) -> anyhow::Result<()> {
         let url = self.rest_url(&format!("scratch-runs/{id}"));
-        self.send_rest(self.request(Method::DELETE, &url), &url).await
+        self.send_rest(self.request(Method::DELETE, &url), &url)
+            .await
     }
 
     /// Sends a single JSON-RPC 2.0 MCP request to `{server}/api/v1/mcp`.
@@ -1367,10 +1384,19 @@ mod tests {
     #[test]
     fn credentials_stay_under_the_server_root() {
         let url = |url: &str| Url::parse(url).unwrap();
-        assert!(covers("https://host", &url("https://host/api/shelter/v1/info")));
-        assert!(covers("https://host/shelter", &url("https://host/shelter/x?y=1")));
+        assert!(covers(
+            "https://host",
+            &url("https://host/api/shelter/v1/info")
+        ));
+        assert!(covers(
+            "https://host/shelter",
+            &url("https://host/shelter/x?y=1")
+        ));
         assert!(covers("https://host/shelter", &url("https://host/shelter")));
-        assert!(!covers("https://host/shelter", &url("https://host/shelterx/y")));
+        assert!(!covers(
+            "https://host/shelter",
+            &url("https://host/shelterx/y")
+        ));
         assert!(!covers("https://host/shelter", &url("https://host/other")));
         assert!(!covers("https://host", &url("https://host.evil/x")));
         assert!(!covers("https://host", &url("https://host:8443/x")));

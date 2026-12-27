@@ -585,8 +585,8 @@ pub fn decode_commit(
     let conflict_labels = match find(JJ_CONFLICT_LABELS_HEADER) {
         None => Vec::new(),
         Some(value) => {
-            let value = std::str::from_utf8(value)
-                .map_err(|_| DecodeCommitError::ConflictLabelsNotUtf8)?;
+            let value =
+                std::str::from_utf8(value).map_err(|_| DecodeCommitError::ConflictLabelsNotUtf8)?;
             let labels: Vec<String> = value.split_terminator('\n').map(str::to_owned).collect();
             if !is_valid_term_count(labels.len()) {
                 return Err(DecodeCommitError::ConflictLabelsEvenCount(labels.len()));
@@ -991,9 +991,7 @@ pub fn encode_reverse_hex(bytes: &[u8]) -> String {
 /// Like jj (through gitoxide's `CommitRefIter::signature`), only a `gpgsig`
 /// header counts: a commit signed only with `gpgsig-sha256` yields `None`,
 /// even though [`decode_commit`] reports it as signed.
-pub fn commit_signature(
-    payload: &[u8],
-) -> Result<Option<(Vec<u8>, Vec<u8>)>, DecodeCommitError> {
+pub fn commit_signature(payload: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>, DecodeCommitError> {
     let (headers, _) = split_commit(payload)?;
     let Some(header) = headers.iter().find(|header| header.name == b"gpgsig") else {
         return Ok(None);

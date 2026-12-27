@@ -12,9 +12,7 @@ use treat::form::ValidatedForm;
 use super::fixture::ProjectFixture;
 use super::subprojects::create_wiki;
 use super::visibility::{can_view, insert_issue, set_visibility, signed_in_member};
-use super::{
-    TestStore, TestUser, body_bytes, code, create_project, set_owner, user_with_token,
-};
+use super::{TestStore, TestUser, body_bytes, code, create_project, set_owner, user_with_token};
 use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::collaborators::{
@@ -54,8 +52,12 @@ async fn add(
 /// Calls a form RPC as the signed-in user. Success redirects, which is an error value too.
 macro_rules! submit {
     ($state:expr, $context:expr, $rpc:ident, $form:expr) => {{
-        let viewer = SignedIn::from_treat_request(&$context, &$state).await.unwrap();
-        let form = ValidatedForm::validate($form, &$state, &$context).await.unwrap();
+        let viewer = SignedIn::from_treat_request(&$context, &$state)
+            .await
+            .unwrap();
+        let form = ValidatedForm::validate($form, &$state, &$context)
+            .await
+            .unwrap();
         let result = collaborators::$rpc(&$state, Extract::for_test(viewer), form).await;
         format!("{:?}", result.unwrap_err())
     }};
@@ -73,11 +75,19 @@ async fn project_admins_manage_the_people_of_a_project() {
     let wiki = format!("{PATH}+wiki");
     create_wiki(&state, PATH).await;
     set_visibility(&state, PATH, ProjectVisibility::Private).await;
-    let id = projects::find_by_path(&state.db, PATH).await.unwrap().unwrap().id;
+    let id = projects::find_by_path(&state.db, PATH)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
     let own = add(&state, &id, &leah, ProjectRole::Maintainer, false).await;
 
     let invite = async |path: &str, username: &str| {
-        let id = projects::find_by_path(&state.db, path).await.unwrap().unwrap().id;
+        let id = projects::find_by_path(&state.db, path)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
         let form = InviteCollaboratorForm {
             path: path.into(),
             project_id: id.to_string(),
@@ -104,7 +114,9 @@ async fn project_admins_manage_the_people_of_a_project() {
         submit!(state, context, remove_collaborator, form)
     };
     let list = async |path: &str| {
-        let viewer = SignedIn::from_treat_request(&context, &state).await.unwrap();
+        let viewer = SignedIn::from_treat_request(&context, &state)
+            .await
+            .unwrap();
         collaborators::collaborator_settings(&state, Extract::for_test(viewer), path.into())
             .await
             .unwrap()
@@ -130,31 +142,49 @@ async fn project_admins_manage_the_people_of_a_project() {
     .exec(&state.db)
     .await
     .unwrap();
-    for (username, code) in
-        [("nobody", "unknown_user"), ("Alice", "is_owner"), ("leahadmin", "already_listed")]
-    {
+    for (username, code) in [
+        ("nobody", "unknown_user"),
+        ("Alice", "is_owner"),
+        ("leahadmin", "already_listed"),
+    ] {
         let refused = invite(PATH, username).await;
         assert!(refused.contains(code), "{username}: {refused}");
     }
     assert!(list(&wiki).await.is_none());
     let refused = invite(&wiki, "bob").await;
-    assert!(refused.contains("has the collaborators of its project"), "{refused}");
+    assert!(
+        refused.contains("has the collaborators of its project"),
+        "{refused}"
+    );
 
     // An invite gives no access before it is accepted, and can't be sent twice.
     let sent = invite(PATH, " @BOB ").await;
-    assert!(sent.contains("/alice/secret/settings#collaborators"), "{sent}");
+    assert!(
+        sent.contains("/alice/secret/settings#collaborators"),
+        "{sent}"
+    );
     let refused = invite(PATH, "bob").await;
     assert!(refused.contains("already_listed"), "{refused}");
     let people = list(PATH).await.unwrap().people;
-    let invited = people.iter().find(|person| person.username == "bob").unwrap();
+    let invited = people
+        .iter()
+        .find(|person| person.username == "bob")
+        .unwrap();
     assert!(invited.pending_invite);
     let invited = invited.id.clone();
     assert!(!can_view(&app, &bob, PATH).await);
 
     // A new role keeps the invite open.
     change(&invited, ProjectRole::Maintainer).await;
-    let row = Collaborators::find_by_id(invited.clone()).one(&state.db).await.unwrap().unwrap();
-    assert_eq!((row.role, row.pending_invite), (ProjectRole::Maintainer, true));
+    let row = Collaborators::find_by_id(invited.clone())
+        .one(&state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (row.role, row.pending_invite),
+        (ProjectRole::Maintainer, true)
+    );
     let mut row: project_collaborator::ActiveModel = row.into();
     row.pending_invite = Set(false);
     row.update(&state.db).await.unwrap();
@@ -171,9 +201,16 @@ async fn project_admins_manage_the_people_of_a_project() {
 
     // A person listed on another project can't be changed through this one.
     create_project(&app, "alice/other").await;
-    let other = projects::find_by_path(&state.db, "alice/other").await.unwrap().unwrap().id;
+    let other = projects::find_by_path(&state.db, "alice/other")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
     let foreign = add(&state, &other, &bob, ProjectRole::Contributor, false).await;
-    for refused in [change(&foreign, ProjectRole::Admin).await, remove(&foreign).await] {
+    for refused in [
+        change(&foreign, ProjectRole::Admin).await,
+        remove(&foreign).await,
+    ] {
         assert!(refused.contains("no longer on the list"), "{refused}");
     }
 
@@ -190,7 +227,11 @@ async fn an_invitee_accepts_or_declines_only_their_own_open_invite() {
     let bob = user_with_token(&state, "bob", false).await;
     create_project(&app, PATH).await;
     set_visibility(&state, PATH, ProjectVisibility::Private).await;
-    let id = projects::find_by_path(&state.db, PATH).await.unwrap().unwrap().id;
+    let id = projects::find_by_path(&state.db, PATH)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
     let answer = async |invite_id: &ProjectCollaboratorId, accept| {
         let form = AnswerInviteForm {
             invite_id: invite_id.clone(),
@@ -199,8 +240,12 @@ async fn an_invitee_accepts_or_declines_only_their_own_open_invite() {
         submit!(state, context, answer_project_invite, form)
     };
     let invites = async || {
-        let viewer = SignedIn::from_treat_request(&context, &state).await.unwrap();
-        collaborators::project_invites(&state, Extract::for_test(viewer)).await.unwrap()
+        let viewer = SignedIn::from_treat_request(&context, &state)
+            .await
+            .unwrap();
+        collaborators::project_invites(&state, Extract::for_test(viewer))
+            .await
+            .unwrap()
     };
     let role = async || projects::role_of(&state.db, &id, &leah).await.unwrap();
 
@@ -246,7 +291,11 @@ async fn collaborators_leave_and_the_owner_stays() {
     set_owner(&state, PATH, &alice).await;
     create_wiki(&state, PATH).await;
     let wiki = format!("{PATH}+wiki");
-    let id = projects::find_by_path(&state.db, PATH).await.unwrap().unwrap().id;
+    let id = projects::find_by_path(&state.db, PATH)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
     let leave_as = async |path: &str, project_id: String| {
         let form = LeaveProjectForm {
             path: path.into(),
@@ -256,7 +305,9 @@ async fn collaborators_leave_and_the_owner_stays() {
     };
     let leave = async || leave_as(PATH, id.to_string()).await;
     let leavable = async || {
-        let header = projects::read_project_header(&state.db, &leah, PATH).await.unwrap();
+        let header = projects::read_project_header(&state.db, &leah, PATH)
+            .await
+            .unwrap();
         header.and_then(|header| header.leavable_id)
     };
 
@@ -268,7 +319,10 @@ async fn collaborators_leave_and_the_owner_stays() {
     assert_eq!(leavable().await, None);
     let refused = leave().await;
     assert!(refused.contains("not a collaborator"), "{refused}");
-    Collaborators::delete_by_id(invite).exec(&state.db).await.unwrap();
+    Collaborators::delete_by_id(invite)
+        .exec(&state.db)
+        .await
+        .unwrap();
 
     // Any role leaves, to the project while they can read it.
     for (visibility, role) in [
@@ -280,20 +334,37 @@ async fn collaborators_leave_and_the_owner_stays() {
         set_visibility(&state, PATH, visibility).await;
         add(&state, &id, &leah, role, false).await;
         assert_eq!(leavable().await, Some(id.to_string()));
-        let other = projects::find_by_path(&state.db, &wiki).await.unwrap().unwrap().id;
+        let other = projects::find_by_path(&state.db, &wiki)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
         let refused = leave_as(PATH, other.to_string()).await;
         assert!(refused.contains("has changed"), "{refused}");
         let refused = leave_as(&wiki, other.to_string()).await;
-        assert!(refused.contains("has the collaborators of its project"), "{refused}");
+        assert!(
+            refused.contains("has the collaborators of its project"),
+            "{refused}"
+        );
 
         let before = state.live.stamp(PATH);
         let left = leave().await;
         let stays = visibility == ProjectVisibility::Members;
-        assert_eq!(left.contains("/alice/secret"), stays, "{visibility:?} {role:?}: {left}");
+        assert_eq!(
+            left.contains("/alice/secret"),
+            stays,
+            "{visibility:?} {role:?}: {left}"
+        );
         assert!(state.live.stamp(PATH) > before);
-        assert_eq!(projects::role_of(&state.db, &id, &leah).await.unwrap(), None);
+        assert_eq!(
+            projects::role_of(&state.db, &id, &leah).await.unwrap(),
+            None
+        );
         for path in [PATH, &wiki] {
-            let seen = access::find(&state.db, &leah.id, path).await.unwrap().is_some();
+            let seen = access::find(&state.db, &leah.id, path)
+                .await
+                .unwrap()
+                .is_some();
             assert_eq!(seen, stays, "{visibility:?} {path}");
         }
     }
@@ -325,7 +396,11 @@ async fn whoever_goes_is_unassigned_from_the_open_issues_they_no_longer_qualify_
     create_project(&app, "alice/other").await;
     let wiki = format!("{PATH}+wiki");
     let project_id = async |path: &str| {
-        projects::find_by_path(&state.db, path).await.unwrap().unwrap().id
+        projects::find_by_path(&state.db, path)
+            .await
+            .unwrap()
+            .unwrap()
+            .id
     };
     let id = project_id(PATH).await;
     let own = add(&state, &id, &leah, ProjectRole::Admin, false).await;
@@ -370,7 +445,9 @@ async fn whoever_goes_is_unassigned_from_the_open_issues_they_no_longer_qualify_
             .all(&state.db)
             .await
             .unwrap();
-        let names = issues.iter().filter(|(_, id)| rows.iter().any(|row| row.issue_id == *id));
+        let names = issues
+            .iter()
+            .filter(|(_, id)| rows.iter().any(|row| row.issue_id == *id));
         names.map(|(name, _)| *name).collect::<Vec<_>>()
     };
     let all = ["open", "closed", "wiki", "other"];
@@ -401,7 +478,10 @@ async fn whoever_goes_is_unassigned_from_the_open_issues_they_no_longer_qualify_
     remove(&daves).await;
     assert_eq!(assigned(&dave).await, all);
     let updated = async |at: usize| {
-        let row = issue::Entity::find_by_id(issues[at].1.clone()).one(&state.db).await.unwrap();
+        let row = issue::Entity::find_by_id(issues[at].1.clone())
+            .one(&state.db)
+            .await
+            .unwrap();
         row.unwrap().updated_at
     };
     assert_eq!(updated(0).await, long_ago);
@@ -420,10 +500,79 @@ async fn whoever_goes_is_unassigned_from_the_open_issues_they_no_longer_qualify_
     };
     let left = submit!(state, context, leave_project, form);
     assert!(left.contains("/alice/secret"), "{left}");
-    assert!(Collaborators::find_by_id(own).one(&state.db).await.unwrap().is_none());
+    assert!(
+        Collaborators::find_by_id(own)
+            .one(&state.db)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(assigned(&leah).await, ["closed", "other"]);
     for person in [&*alice, &*carol, &*dave] {
         assert_eq!(assigned(person).await, all, "{}", person.username);
+    }
+}
+
+/// `project_id` in the query names the project that the caller means, whatever is at the path now.
+#[tokio::test]
+async fn the_rest_api_refuses_another_project_than_the_caller_means() {
+    let f = ProjectFixture::new(PATH).await;
+    f.collaborate(&f.bob, ProjectRole::Contributor, false).await;
+    let own = hex::encode(f.project().await.id.as_bytes());
+    let other = "0".repeat(32);
+    let send = async |caller: &TestUser, method: &str, resource: &str, body: &Value, id: &str| {
+        let body = (!body.is_null()).then(|| body.clone());
+        let query = [("project_id", id)];
+        let (status, body) = f.rest(caller, method, resource, &query, body).await;
+        (
+            status.as_u16(),
+            body["code"].as_str().unwrap_or_default().to_owned(),
+        )
+    };
+    let requests = [
+        (&f.alice, "GET", "collaborators", Value::Null, 200),
+        (
+            &f.alice,
+            "POST",
+            "collaborators",
+            json!({ "username": "carol", "role": "admin" }),
+            201,
+        ),
+        (
+            &f.alice,
+            "PATCH",
+            "collaborators/bob",
+            json!({ "role": "admin" }),
+            200,
+        ),
+        (&f.alice, "DELETE", "collaborators/carol", Value::Null, 200),
+        (&f.bob, "DELETE", "collaborators/@me", Value::Null, 204),
+    ];
+    for (caller, method, resource, body, _) in &requests {
+        let refused = send(caller, method, resource, body, &other).await;
+        assert_eq!(
+            refused,
+            (409, "project_id_mismatch".to_owned()),
+            "{method} {resource}"
+        );
+        for bad in ["", "xyz", &own[..30], &own.to_uppercase()] {
+            let refused = send(caller, method, resource, body, bad).await;
+            // An ID of digits only has no upper case.
+            if bad != own {
+                assert_eq!(
+                    refused,
+                    (400, "bad_project_id".to_owned()),
+                    "{method} {resource}"
+                );
+            }
+        }
+    }
+    let (_, people) = f.rest(&f.alice, "GET", "collaborators", &[], None).await;
+    assert_eq!(people["people"].as_array().unwrap().len(), 1);
+    assert_eq!(people["people"][0]["role"], "contributor");
+    for (caller, method, resource, body, expected) in &requests {
+        let (status, code) = send(caller, method, resource, body, &own).await;
+        assert_eq!(status, *expected, "{method} {resource}: {code}");
     }
 }
 
@@ -458,10 +607,21 @@ async fn the_rest_api_follows_the_rules_of_the_settings_page() {
         let (status, body) = send(caller, "GET", "", Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let people = body["people"].as_array().unwrap().iter().map(|person| {
-            let pending = if person["pendingInvite"] == true { " invited" } else { "" };
-            format!("{} {}{pending}", person["username"].as_str().unwrap(), person["role"].as_str().unwrap())
+            let pending = if person["pendingInvite"] == true {
+                " invited"
+            } else {
+                ""
+            };
+            format!(
+                "{} {}{pending}",
+                person["username"].as_str().unwrap(),
+                person["role"].as_str().unwrap()
+            )
         });
-        (body["owner"]["username"].as_str().unwrap().to_owned(), people.collect::<Vec<_>>())
+        (
+            body["owner"]["username"].as_str().unwrap().to_owned(),
+            people.collect::<Vec<_>>(),
+        )
     };
     let invite = |username: &str| json!({ "username": username, "role": "maintainer" });
     let admin = json!({ "role": "admin" });
@@ -477,7 +637,11 @@ async fn the_rest_api_follows_the_rules_of_the_settings_page() {
     for caller in [&mona, &erin] {
         for (method, resource, body) in &writes {
             let (status, body) = send(caller, method, resource, body.clone()).await;
-            assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, "forbidden"), "{method}");
+            assert_eq!(
+                (status, code(&body)),
+                (StatusCode::FORBIDDEN, "forbidden"),
+                "{method}"
+            );
         }
     }
     let (status, body) = send(&erin, "GET", "", Value::Null).await;
@@ -485,7 +649,11 @@ async fn the_rest_api_follows_the_rules_of_the_settings_page() {
     // Nobody changes the people of a wiki.
     for (method, resource, body) in writes.iter().chain([&("GET", "", Value::Null)]) {
         let (status, body) = at(&wiki, &f.alice, method, resource, body.clone()).await;
-        assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, "follows_parent"), "{method}");
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::BAD_REQUEST, "follows_parent"),
+            "{method}"
+        );
     }
 
     for (username, status, expected) in [
@@ -494,7 +662,11 @@ async fn the_rest_api_follows_the_rules_of_the_settings_page() {
         ("erin", StatusCode::CONFLICT, "already_listed"),
     ] {
         let refused = send(&f.alice, "POST", "", invite(username)).await;
-        assert_eq!((refused.0, code(&refused.1)), (status, expected), "{username}");
+        assert_eq!(
+            (refused.0, code(&refused.1)),
+            (status, expected),
+            "{username}"
+        );
     }
     let bad = json!({ "username": "bob", "role": "owner" });
     let (status, body) = send(&f.alice, "POST", "", bad).await;
@@ -503,12 +675,22 @@ async fn the_rest_api_follows_the_rules_of_the_settings_page() {
     // An invite waits for its answer.
     let (status, body) = send(&f.alice, "POST", "", invite("Bob")).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    assert_eq!((&body["username"], &body["pendingInvite"]), (&json!("bob"), &json!(true)));
+    assert_eq!(
+        (&body["username"], &body["pendingInvite"]),
+        (&json!("bob"), &json!(true))
+    );
     let (status, body) = send(&f.alice, "PATCH", "/@BOB", admin.clone()).await;
-    assert_eq!((status, &body["role"]), (StatusCode::OK, &json!("admin")), "{body}");
+    assert_eq!(
+        (status, &body["role"]),
+        (StatusCode::OK, &json!("admin")),
+        "{body}"
+    );
     assert!(!can_view(app, &f.bob, PATH).await);
     let (status, body) = send(&f.bob, "DELETE", "/@me", Value::Null).await;
-    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "project_not_found"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::NOT_FOUND, "project_not_found")
+    );
     let invites = async |user: &TestUser| {
         let (status, body) = json_reply(collaborators::rest_invites(state, user).await).await;
         assert_eq!(status, StatusCode::OK);
@@ -520,7 +702,10 @@ async fn the_rest_api_follows_the_rules_of_the_settings_page() {
     };
     let (accept, decline) = (json!({ "accept": true }), json!({ "accept": false }));
     let open = invites(&f.bob).await;
-    assert_eq!((open.len(), &open[0]["path"], &open[0]["role"]), (1, &json!(PATH), &json!("admin")));
+    assert_eq!(
+        (open.len(), &open[0]["path"], &open[0]["role"]),
+        (1, &json!(PATH), &json!("admin"))
+    );
     let id = open[0]["id"].as_str().unwrap();
     assert!(invites(&f.carol).await.is_empty());
     for (user, id, body, expected) in [
@@ -530,24 +715,43 @@ async fn the_rest_api_follows_the_rules_of_the_settings_page() {
     ] {
         assert_eq!(code(&answer(user, id, body.clone()).await.1), expected);
     }
-    assert_eq!(answer(&f.bob, id, accept.clone()).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        answer(&f.bob, id, accept.clone()).await.0,
+        StatusCode::NO_CONTENT
+    );
     assert!(can_view(app, &f.bob, PATH).await);
-    assert_eq!(code(&answer(&f.bob, id, decline.clone()).await.1), "invite_not_found");
+    assert_eq!(
+        code(&answer(&f.bob, id, decline.clone()).await.1),
+        "invite_not_found"
+    );
 
     let (status, _) = send(&f.alice, "POST", "", invite("carol")).await;
     assert_eq!(status, StatusCode::CREATED);
     let open = invites(&f.carol).await;
     let id = open[0]["id"].as_str().unwrap();
-    assert_eq!(answer(&f.carol, id, decline).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        answer(&f.carol, id, decline).await.0,
+        StatusCode::NO_CONTENT
+    );
     assert!(invites(&f.carol).await.is_empty());
 
     // Bob is an admin now, removes others, and leaves.
     let (status, body) = send(&f.bob, "DELETE", "/erin", Value::Null).await;
-    assert_eq!((status, &body["username"]), (StatusCode::OK, &json!("erin")), "{body}");
+    assert_eq!(
+        (status, &body["username"]),
+        (StatusCode::OK, &json!("erin")),
+        "{body}"
+    );
     assert!(!can_view(app, &erin, PATH).await);
     let (status, body) = send(&f.bob, "DELETE", "/erin", Value::Null).await;
-    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "collaborator_not_found"));
-    assert_eq!(send(&f.bob, "DELETE", "/@me", Value::Null).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::NOT_FOUND, "collaborator_not_found")
+    );
+    assert_eq!(
+        send(&f.bob, "DELETE", "/@me", Value::Null).await.0,
+        StatusCode::NO_CONTENT
+    );
     assert!(!can_view(app, &f.bob, PATH).await);
     let (status, body) = send(&f.alice, "DELETE", "/@me", Value::Null).await;
     assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "is_owner"));

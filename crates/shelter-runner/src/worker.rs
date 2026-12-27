@@ -7,14 +7,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::Context as _;
+use anyhow::{Context as _, ensure};
 use shelter_proto::pins::ExtraFetchHost;
 use shelter_proto::runner::{
-    BuildPlan, ClaimedJob, CompleteRequest, HeartbeatRequest, PollRequest, ProgressRequest,
-    ReproOutput, RunnerFileKind, RunnerJobKind, RunnerJobStatus, ScipBuild, derivation_file_name,
+    BuildPlan, CacheAttempt, CacheClear, ClaimedJob, CompleteRequest, HeartbeatRequest, PollAnswer,
+    PollRequest, ProgressRequest, RUNNER_PROTOCOL, ReproOutput, RunnerFileKind, RunnerJobKind,
+    RunnerJobStatus, ScipBuild, derivation_file_name,
 };
 use tokio::io::AsyncWriteExt as _;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Mutex, Semaphore, watch};
 
 use crate::archive::{extract_source_tar_gz, has_nix_entrypoint};
 use crate::backend::{
@@ -32,6 +33,10 @@ const STOP_LIMIT: Duration = Duration::from_secs(10);
 /// Between heartbeats while the server does not answer.
 const HEARTBEAT_RETRY: Duration = Duration::from_secs(2);
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(400);
+/// The shortest time between two polls that got nothing, for a server that doesn't hold them open.
+const POLL_PAUSE: Duration = Duration::from_secs(5);
+/// Before another try to delete caches.
+const CLEAR_RETRY: Duration = Duration::from_secs(60);
 /// How much of a log goes to the server, which keeps less.
 const MAX_LOG_BYTES: usize = 256 << 10;
 const MAX_REBUILD_LOG_BYTES: usize = 16 << 10;
@@ -54,14 +59,45 @@ pub struct WorkerPool<B: SandboxBackend + 'static> {
     active_jobs: Arc<AtomicU32>,
     slots: Arc<Semaphore>,
     /// Held while the caches are brought below their limits.
-    collecting: Arc<tokio::sync::Mutex<()>>,
+    collecting: Arc<Mutex<()>>,
+    clears: Arc<Mutex<Clears>>,
+}
+
+/// The caches that the server asked to delete.
+#[derive(Default)]
+struct Clears {
+    /// Deleted, which the server doesn't know yet.
+    done: Vec<CacheClear>,
+    running: Vec<CacheClear>,
+}
+
+/// Deletes the caches that `clear` covers. A job that uses one holds it up, but not other jobs.
+async fn clear_caches<B: SandboxBackend + 'static>(
+    backend: Arc<B>,
+    clears: Arc<Mutex<Clears>>,
+    clear: CacheClear,
+) {
+    let cleared = tokio::task::spawn_blocking({
+        let clear = clear.clone();
+        move || backend.clear_caches(&clear)
+    });
+    let cleared = cleared.await.map_err(anyhow::Error::from).flatten();
+    if let Err(error) = &cleared {
+        tracing::warn!(project = %clear.project, "could not delete a cleared build cache: {error:#}");
+        // Until then the server doesn't ask again.
+        tokio::time::sleep(CLEAR_RETRY).await;
+    } else {
+        tracing::info!(project = %clear.project, "deleted a cleared build cache");
+    }
+    let mut clears = clears.lock().await;
+    clears.running.retain(|running| *running != clear);
+    if cleared.is_ok() {
+        clears.done.push(clear);
+    }
 }
 
 /// Brings the caches below their limits. Other jobs may run: what they use stays, or is fetched again.
-async fn collect_caches<B: SandboxBackend + 'static>(
-    backend: &Arc<B>,
-    collecting: &tokio::sync::Mutex<()>,
-) {
+async fn collect_caches<B: SandboxBackend + 'static>(backend: &Arc<B>, collecting: &Mutex<()>) {
     let _alone = collecting.lock().await;
     let backend = backend.clone();
     let collected = tokio::task::spawn_blocking(move || backend.collect_caches()).await;
@@ -83,6 +119,7 @@ impl<B: SandboxBackend + 'static> WorkerPool<B> {
             active_jobs: Arc::new(AtomicU32::new(0)),
             slots: Arc::new(Semaphore::new(concurrency as usize)),
             collecting: Arc::default(),
+            clears: Arc::default(),
         }
     }
 
@@ -106,7 +143,12 @@ impl<B: SandboxBackend + 'static> WorkerPool<B> {
                 }
             };
 
+            let (cleared, clearing) = {
+                let clears = self.clears.lock().await;
+                (clears.done.clone(), clears.running.clone())
+            };
             let req = PollRequest {
+                protocol: RUNNER_PROTOCOL,
                 systems: vec![self.backend.system().to_owned()],
                 labels: self.config.labels.clone(),
                 image_id: Some(self.backend.image_id().to_owned()),
@@ -114,8 +156,11 @@ impl<B: SandboxBackend + 'static> WorkerPool<B> {
                 active_jobs: self.active_jobs.load(Ordering::Relaxed),
                 max_jobs: self.config.concurrency,
                 wait_secs: Some(self.config.poll_wait_secs),
+                cleared,
+                clearing,
             };
 
+            let polled = Instant::now();
             let poll_res = tokio::select! {
                 _ = shutdown.changed() => {
                     drop(permit);
@@ -123,10 +168,22 @@ impl<B: SandboxBackend + 'static> WorkerPool<B> {
                 }
                 res = self.client.poll(&req) => res,
             };
+            if poll_res.is_ok() {
+                backoff = Duration::from_secs(1);
+                let mut clears = self.clears.lock().await;
+                clears.done.retain(|clear| !req.cleared.contains(clear));
+            }
 
             match poll_res {
-                Ok(Some(job)) => {
-                    backoff = Duration::from_secs(1);
+                Ok(Some(PollAnswer::ClearCaches { clears })) => {
+                    drop(permit);
+                    self.clears.lock().await.running.extend_from_slice(&clears);
+                    for clear in clears {
+                        let (backend, clears) = (self.backend.clone(), self.clears.clone());
+                        tokio::spawn(clear_caches(backend, clears, clear));
+                    }
+                }
+                Ok(Some(PollAnswer::Job(job))) => {
                     tracing::info!(
                         job_id = %job.job_id,
                         kind = ?job.kind,
@@ -142,19 +199,27 @@ impl<B: SandboxBackend + 'static> WorkerPool<B> {
                     active.fetch_add(1, Ordering::Relaxed);
                     handles.push(tokio::spawn(async move {
                         let _permit = permit;
-                        execute_job(&client, &backend, &active, job).await;
+                        execute_job(&client, &backend, &active, *job).await;
                         active.fetch_sub(1, Ordering::Relaxed);
                         collect_caches(&backend, &collecting).await;
                     }));
                     handles.retain(|h: &tokio::task::JoinHandle<()>| !h.is_finished());
                 }
                 Ok(None) => {
-                    backoff = Duration::from_secs(1);
                     drop(permit);
+                    let window = Duration::from_secs(self.config.poll_wait_secs).min(POLL_PAUSE);
+                    tokio::select! {
+                        _ = shutdown.changed() => break,
+                        _ = tokio::time::sleep(window.saturating_sub(polled.elapsed())) => {}
+                    }
                 }
                 Err(err) => {
                     drop(permit);
-                    tracing::warn!(%err, retry_secs = backoff.as_secs(), "poll failed; backing off");
+                    // The whole error: it has the server's reason to refuse the runner.
+                    tracing::warn!(
+                        retry_secs = backoff.as_secs(),
+                        "poll failed; backing off: {err:#}"
+                    );
                     tokio::select! {
                         _ = shutdown.changed() => break,
                         _ = tokio::time::sleep(backoff) => {}
@@ -539,6 +604,7 @@ impl Run<'_> {
             RunnerJobKind::ProposalCheck => self.proposal().await,
             RunnerJobKind::Scratch => self.scratch().await,
             RunnerJobKind::Reproducibility => self.reproducibility().await,
+            RunnerJobKind::Cache => self.fill_cache().await,
             RunnerJobKind::Effect => {
                 run_effect_job(
                     self.client,
@@ -595,15 +661,15 @@ impl Run<'_> {
     }
 
     async fn proposal(&self) -> anyhow::Result<CompleteRequest> {
-        // An output that fails to evaluate fails the checks too, which then say so.
-        let evaluated = self.evaluate().await?.ok();
-        let (plan, request) = match evaluated {
-            Some(Evaluated { manifest, request }) => {
-                (self.client.plan(self.job, &manifest).await?, request)
+        // The server fails the check for an output in the manifest that doesn't evaluate.
+        let (plan, request, failure) = match self.evaluate().await? {
+            Ok(Evaluated { manifest, request }) => {
+                (self.client.plan(self.job, &manifest).await?, request, None)
             }
-            None => (
+            Err(failure) => (
                 BuildPlan::default(),
                 CompleteRequest::new(RunnerJobStatus::Error, String::new()),
+                Some(failure),
             ),
         };
         let limit = Duration::from_secs(self.job.limits.proposal_build_secs);
@@ -630,8 +696,16 @@ impl Run<'_> {
                 }
             }
         }
+        let mut status = check.status;
+        if let Some(failure) = failure
+            && status == RunnerJobStatus::Passed
+        {
+            // Nobody knows then whether trunk could be built.
+            status = failure.status;
+            let _ = write!(log, "\n\nThe checks passed, but: {}", failure.message);
+        }
         Ok(CompleteRequest {
-            status: check.status,
+            status,
             log_tail: log,
             report_json: check.report_json,
             graph_json: check.graph_json,
@@ -708,14 +782,16 @@ impl Run<'_> {
 
         if self.job.allow_cache_publish && !plan.packages.is_empty() {
             let packages: Vec<&str> = plan.packages.iter().map(String::as_str).collect();
-            self.publish(&packages, log).await;
+            let _ = self.publish(&packages, log).await;
             self.show(log);
         }
         let limit = Duration::from_secs(self.job.limits.optional_build_secs);
         for shell in &plan.dev_shells {
             // One export each: a shell whose closure is too large must not cost the packages theirs.
             match self.session.build(shell, limit).await {
-                Ok(()) => self.publish(&[shell], log).await,
+                Ok(()) => {
+                    let _ = self.publish(&[shell], log).await;
+                }
                 Err(error) => {
                     let _ = writeln!(log, "\nThe default dev shell is not cached:\n{error:#}");
                 }
@@ -746,8 +822,8 @@ impl Run<'_> {
     }
 
     /// Sends `packages` and their closures to the project's binary cache. The build passed, so a failure
-    /// is only logged.
-    async fn publish(&self, packages: &[&str], log: &mut String) {
+    /// is logged; the error is for who needs it.
+    async fn publish(&self, packages: &[&str], log: &mut String) -> anyhow::Result<()> {
         let file = self.files.join("export.tar");
         let sent = async {
             let mut writer = tokio::fs::File::create(&file).await?;
@@ -755,12 +831,17 @@ impl Run<'_> {
             writer.flush().await?;
             let answer = self.client.upload_artifacts(self.job, &file).await?;
             tokio::fs::remove_file(&file).await?;
-            anyhow::Ok(answer.log)
+            anyhow::Ok(answer)
         };
         match sent.await {
-            Ok(lines) => log.push_str(&lines),
+            Ok(answer) => {
+                log.push_str(&answer.log);
+                ensure!(answer.published > 0, "{}", answer.log.trim());
+                Ok(())
+            }
             Err(error) => {
                 let _ = writeln!(log, "\nNix binary cache: artifact upload failed: {error:#}");
+                Err(error.context("It could not be exported"))
             }
         }
     }
@@ -774,6 +855,74 @@ impl Run<'_> {
             .await?;
         tokio::fs::remove_file(&file).await?;
         Ok(())
+    }
+
+    /// Shows `log` and `line`, what the job does next. Gives whether jobs that people wait for have no
+    /// other place than this one's.
+    async fn others_wait(&self, log: &str, line: &str) -> bool {
+        let shown = ProgressRequest {
+            log_reset: Some(format!("{log}{line}\n")),
+            ..ProgressRequest::default()
+        };
+        let (id, token) = (&self.job.job_id, &self.job.lease_token);
+        // Without an answer, the heartbeat decides whether the job goes on.
+        let answer = self.client.progress(id, token, &shown).await;
+        answer.is_ok_and(|answer| answer.urgent_waiting)
+    }
+
+    /// Adds the packages of the plan to the project's binary cache, one at a time.
+    async fn fill_cache(&self) -> anyhow::Result<CompleteRequest> {
+        let Evaluated {
+            manifest,
+            mut request,
+        } = match self.evaluate().await? {
+            Ok(evaluated) => evaluated,
+            Err(failure) => return Ok(CompleteRequest::new(failure.status, failure.message)),
+        };
+        let plan = self.client.plan(self.job, &manifest).await?;
+        let log = &mut request.log_tail;
+        log.push_str(&plan.note);
+        let limits = &self.job.limits;
+        let started = Instant::now();
+        for (index, derivation) in plan.packages.iter().enumerate() {
+            let line = format!(
+                "Adding derivation {} of {}: {derivation}",
+                index + 1,
+                plan.packages.len()
+            );
+            let stop = if started.elapsed() >= Duration::from_secs(limits.cache_total_secs) {
+                Some("The time is up")
+            } else {
+                (self.others_wait(log, &line).await && index > 0).then_some("Other work goes first")
+            };
+            if let Some(reason) = stop {
+                let left = plan.packages.len() - index;
+                let _ = writeln!(
+                    log,
+                    "{reason}; {left} derivation(s) are left for the next run."
+                );
+                break;
+            }
+            let limit = Duration::from_secs(limits.optional_build_secs);
+            let added = match self.session.build(derivation, limit).await {
+                Ok(()) => self.publish(&[derivation], log).await,
+                Err(error) => Err(error.context("It does not build")),
+            };
+            let error = added.err().map(|error| format!("{error:#}"));
+            if let Some(error) = &error {
+                let _ = writeln!(log, "{derivation}: {error}");
+                if index > 0 {
+                    // Perhaps the VM is at fault.
+                    log.push_str("The next run tries it in a new VM.\n");
+                    break;
+                }
+            }
+            request.attempted.push(CacheAttempt {
+                derivation: derivation.clone(),
+                error,
+            });
+        }
+        Ok(request)
     }
 
     /// Rebuilds the packages of the plan, one at a time.
@@ -800,18 +949,12 @@ impl Run<'_> {
                 );
                 break;
             }
-            let shown = ProgressRequest {
-                log_reset: Some(format!(
-                    "{log}Rebuilding derivation {} of {}: {derivation}\n",
-                    index + 1,
-                    plan.packages.len()
-                )),
-                ..ProgressRequest::default()
-            };
-            let (id, token) = (&self.job.job_id, &self.job.lease_token);
-            // Without an answer, the heartbeat decides whether the job goes on.
-            let answer = self.client.progress(id, token, &shown).await;
-            if index > 0 && answer.is_ok_and(|answer| answer.urgent_waiting) {
+            let line = format!(
+                "Rebuilding derivation {} of {}: {derivation}",
+                index + 1,
+                plan.packages.len()
+            );
+            if self.others_wait(log, &line).await && index > 0 {
                 let left = plan.packages.len() - index;
                 let _ = writeln!(
                     log,

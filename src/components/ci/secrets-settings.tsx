@@ -223,10 +223,7 @@ export function SecretsSettingsSection({
       id="secrets"
       title="Secrets & Nix inputs"
       description={
-        <p className="text-caption text-muted-foreground">
-          Write-only secrets encrypted at rest (HTTP tokens stay on the host proxy and never enter VMs), extra fetch
-          hosts for self-hosted Git servers, private-project input grants, and pinned dependency updates.
-        </p>
+        <p className="text-caption text-muted-foreground">A saved secret can’t be shown again. HTTP tokens never enter a VM.</p>
       }
     >
       {error && (
@@ -324,9 +321,8 @@ export function SecretsSettingsSection({
           </div>
           {availability === "source_fetch" && (
             <p className="text-caption text-muted-foreground">
-              Only people with a role in this project see the logs of builds that use such an input. But trunk builds go
-              into the project&apos;s binary cache, where <strong>everyone who can read this project</strong> can download
-              them, and a build can contain the source of its inputs.
+              <strong>Everyone who can read this project</strong> can download its trunk builds, which can contain the
+              source of these inputs.
             </p>
           )}
           {kind === "http_header" && (
@@ -409,10 +405,6 @@ export function SecretsSettingsSection({
 
       <div className="flex flex-col gap-2.5 border-t pt-4">
         <h3 className="text-label font-semibold">Extra source fetch hosts</h3>
-        <p className="text-caption text-muted-foreground">
-          Allow self-hosted Git, GitLab, SourceHut, or tarball servers in this project&apos;s Nix fetch VMs. Enabling private
-          IP access requires an instance admin.
-        </p>
         {hosts.length > 0 && (
           <ul className="divide-y rounded-md border text-caption">
             {hosts.map((h) => (
@@ -441,9 +433,8 @@ export function SecretsSettingsSection({
       <div className="flex flex-col gap-2.5 border-t pt-4">
         <h3 className="text-label font-semibold">Private-project input grants</h3>
         <p className="text-caption text-muted-foreground">
-          Allow another project on this server to export commits of this private project as pinned Nix flake inputs. Its
-          trunk builds go into its binary cache, where <strong>everyone who can read that project</strong> can download
-          them, and a build can contain the source of its inputs.
+          <strong>Everyone who can read the other project</strong> can download its trunk builds, which can contain the
+          source of this one.
         </p>
         {grants.length > 0 && (
           <ul className="divide-y rounded-md border text-caption">
@@ -472,10 +463,7 @@ export function SecretsSettingsSection({
             disabled={busy}
             onChange={(e) => void handleToggleManualPins(e.target.checked)}
           />
-          <span>
-            <strong>Pin updates: manual only</strong> — show an <em>Update pin</em> button instead of committing automatic
-            lock bumps when a pinned dependency merges.
-          </span>
+          <span>Pin updates: manual only</span>
         </label>
       </div>
     </SettingsSection>

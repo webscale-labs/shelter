@@ -35,15 +35,15 @@ use treat::axum::http::StatusCode;
 
 use super::objects::{Objects, ROOT, change, git_format};
 
-use super::{TestStore, call, create_project, noise};
+use super::{TestStore, body_bytes, call, create_project, noise};
 use crate::AppState;
 use crate::server::error::ApiError;
 use crate::server::project::Limits;
 use crate::server::project::Project;
 use crate::server::repo::backend::ShelterBackend;
 use crate::server::repo::jj_repo;
-use crate::server::repo::merges::TooComplex;
 use crate::server::repo::job;
+use crate::server::repo::merges::TooComplex;
 use crate::server::repo::snapshot::ResolveError;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectPath;
@@ -51,7 +51,6 @@ use crate::server::storage::now_millis;
 
 const PATH: &str = "alice/reads";
 const PROJECT: &str = "/api/shelter/v1/projects/alice/reads";
-
 
 struct Fixture {
     store: TestStore,
@@ -549,7 +548,8 @@ async fn older_operations_keep_their_view() {
 
     let missing = fixture
         .state
-        .registry.snapshot_at(&Fixture::path(), second + 10)
+        .registry
+        .snapshot_at(&Fixture::path(), second + 10)
         .await;
     assert_eq!(missing.err().unwrap().code, "operation_not_found");
 }
@@ -951,7 +951,8 @@ async fn unknown_commits_and_pruned_operations_are_not_found() {
         .unwrap();
     let err = fixture
         .state
-        .registry.snapshot_at(&Fixture::path(), first)
+        .registry
+        .snapshot_at(&Fixture::path(), first)
         .await
         .err()
         .unwrap();
@@ -1149,13 +1150,6 @@ async fn rest_get(
     )
 }
 
-async fn body_bytes(response: treat::axum::response::Response) -> Bytes {
-    http_body_util::BodyExt::collect(response.into_body())
-        .await
-        .unwrap()
-        .to_bytes()
-}
-
 #[tokio::test]
 async fn reads_serve_refs_revisions_logs_and_commits() {
     use crate::server::reads;
@@ -1258,13 +1252,16 @@ async fn file_logs_follow_one_path_and_logs_count_their_revsets() {
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
     let lib_a: &[u8] = b"pub fn old() {}\n";
-    let lib_c: &[u8] = b"//! Lib.\n\npub struct Store;\n\nimpl Store {\n    pub fn put(&self) {}\n}\n";
+    let lib_c: &[u8] =
+        b"//! Lib.\n\npub struct Store;\n\nimpl Store {\n    pub fn put(&self) {}\n}\n";
     let tree_a = objects.tree(&[("a.txt", b"1\n"), ("lib.rs", lib_a)]);
     let tree_b = objects.tree(&[("a.txt", b"2\n"), ("lib.rs", lib_a)]);
     let tree_c = objects.tree(&[("a.txt", b"2\n"), ("lib.rs", lib_c)]);
-    let tree_d = objects.tree(
-        &[("a.txt", b"3\n"), ("bin.rs", b"\0\x01fn x() {}"), ("lib.rs", lib_c)],
-    );
+    let tree_d = objects.tree(&[
+        ("a.txt", b"3\n"),
+        ("bin.rs", b"\0\x01fn x() {}"),
+        ("lib.rs", lib_c),
+    ]);
     let a = objects.commit(1, &[], &tree_a, "add a.txt and lib.rs");
     let b = objects.commit(2, &[&a], &tree_b, "change a.txt");
     let c = objects.commit(3, &[&b], &tree_c, "change lib.rs");
@@ -1278,36 +1275,60 @@ async fn file_logs_follow_one_path_and_logs_count_their_revsets() {
     let hex = |id: &Bytes| hex::encode(id);
 
     // A file in three revisions, children first; the count covers pages before and after.
-    let page = reads::path_log(state, &path, None, "a.txt", 0, None).await.unwrap();
+    let page = reads::path_log(state, &path, None, "a.txt", 0, None)
+        .await
+        .unwrap();
     assert_eq!(page.revset, reads::DEFAULT_LOG_REVSET);
     assert_eq!(ids(&page), [hex(&d), hex(&b), hex(&a)]);
     assert_eq!((page.more, page.count), (false, Some(3)));
-    let page = reads::path_log(state, &path, None, "a.txt", 1, Some(1)).await.unwrap();
+    let page = reads::path_log(state, &path, None, "a.txt", 1, Some(1))
+        .await
+        .unwrap();
     assert_eq!(ids(&page), [hex(&b)]);
     assert_eq!((page.more, page.count), (true, Some(3)));
     let ancestors = format!("::{}", hex(&c));
-    let page = reads::path_log(state, &path, Some(&ancestors), "/lib.rs", 0, None).await.unwrap();
+    let page = reads::path_log(state, &path, Some(&ancestors), "/lib.rs", 0, None)
+        .await
+        .unwrap();
     assert_eq!(ids(&page), [hex(&c), hex(&a)]);
     // The root path narrows nothing but the root commit, which changes no path.
-    let page = reads::path_log(state, &path, None, "", 0, None).await.unwrap();
+    let page = reads::path_log(state, &path, None, "", 0, None)
+        .await
+        .unwrap();
     assert_eq!(page.count, Some(4));
-    let page = reads::path_log(state, &path, None, "missing.txt", 0, None).await.unwrap();
+    let page = reads::path_log(state, &path, None, "missing.txt", 0, None)
+        .await
+        .unwrap();
     assert!(page.commits.is_empty());
     assert_eq!(page.count, Some(0));
-    let err = reads::path_log(state, &path, None, "../a.txt", 0, None).await.unwrap_err();
-    assert_eq!((err.status, err.code), (StatusCode::BAD_REQUEST, "bad_path"));
-    let err = reads::path_log(state, &path, Some("::("), "a.txt", 0, None).await.unwrap_err();
+    let err = reads::path_log(state, &path, None, "../a.txt", 0, None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.status, err.code),
+        (StatusCode::BAD_REQUEST, "bad_path")
+    );
+    let err = reads::path_log(state, &path, Some("::("), "a.txt", 0, None)
+        .await
+        .unwrap_err();
     assert_eq!(err.code, "bad_revset");
     // `files()` in revset text still needs a workspace the server does not have.
-    let err = reads::log(state, &path, Some("files(a.txt)"), 0, None).await.unwrap_err();
+    let err = reads::log(state, &path, Some("files(a.txt)"), 0, None)
+        .await
+        .unwrap_err();
     assert_eq!(err.code, "bad_revset");
 
     // A plain log counts every commit of its revset, the root included.
     let page = reads::log(state, &path, None, 0, Some(2)).await.unwrap();
-    assert_eq!((page.commits.len(), page.more, page.count), (2, true, Some(5)));
+    assert_eq!(
+        (page.commits.len(), page.more, page.count),
+        (2, true, Some(5))
+    );
 
     // Symbols carry the line numbers of the file's text.
-    let outline = reads::file_symbols_at(state, &path, "main", "lib.rs").await.unwrap();
+    let outline = reads::file_symbols_at(state, &path, "main", "lib.rs", None)
+        .await
+        .unwrap();
     assert_eq!(outline.language.as_deref(), Some("Rust"));
     assert_eq!(outline.unavailable, None);
     let found: Vec<(SymbolKind, &str, i64)> = outline
@@ -1323,24 +1344,158 @@ async fn file_logs_follow_one_path_and_logs_count_their_revsets() {
             (SymbolKind::Fn, "put", 6),
         ]
     );
-    let view = reads::browse(state, &path, Some("main"), "lib.rs").await.unwrap();
+    let view = reads::browse(state, &path, Some("main"), "lib.rs")
+        .await
+        .unwrap();
     let text = view.file.unwrap().text.unwrap();
     let lines: Vec<&str> = text.split('\n').collect();
     for symbol in &outline.symbols {
         let line = lines[usize::try_from(symbol.line - 1).unwrap()];
-        assert!(line.contains(&symbol.name), "{line:?} has no {}", symbol.name);
+        assert!(
+            line.contains(&symbol.name),
+            "{line:?} has no {}",
+            symbol.name
+        );
     }
-    let old = reads::file_symbols_at(state, &path, &hex(&a), "lib.rs").await.unwrap();
+    let old = reads::file_symbols_at(state, &path, &hex(&a), "lib.rs", None)
+        .await
+        .unwrap();
     assert_eq!(old.symbols.len(), 1);
-    let text = reads::file_symbols_at(state, &path, "main", "a.txt").await.unwrap();
-    assert_eq!((text.language, text.unavailable), (None, Some(NoOutline::Language)));
-    let binary = reads::file_symbols_at(state, &path, "main", "bin.rs").await.unwrap();
+    let text = reads::file_symbols_at(state, &path, "main", "a.txt", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        (text.language, text.unavailable),
+        (None, Some(NoOutline::Language))
+    );
+    let binary = reads::file_symbols_at(state, &path, "main", "bin.rs", None)
+        .await
+        .unwrap();
     assert_eq!(binary.unavailable, Some(NoOutline::Binary));
     assert!(binary.symbols.is_empty());
-    let err = reads::file_symbols_at(state, &path, "main", "").await.unwrap_err();
+    let err = reads::file_symbols_at(state, &path, "main", "", None)
+        .await
+        .unwrap_err();
     assert_eq!(err.code, "is_directory");
-    let err = reads::file_symbols_at(state, &path, "main", "nope.rs").await.unwrap_err();
-    assert_eq!((err.status, err.code), (StatusCode::NOT_FOUND, "path_not_found"));
+    let err = reads::file_symbols_at(state, &path, "main", "nope.rs", None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.status, err.code),
+        (StatusCode::NOT_FOUND, "path_not_found")
+    );
+}
+
+/// Files that crash a parser, fill its memory, stall it, or walk slowly.
+#[tokio::test]
+async fn a_hostile_source_file_costs_its_own_symbols_only() {
+    use std::time::{Duration, Instant};
+
+    use crate::server::reads::{self, NoOutline};
+
+    let heredoc = format!("x = <<{0}\n{0}\n", "A".repeat(300));
+    let memory = "a%w(%".repeat(1800);
+    let attrsets = "a={".repeat(20_000);
+    let deep = format!("{{{attrsets}{}}}", "};".repeat(20_000));
+    // A search from the root for the parent of each declaration takes quadratic time.
+    let wide = "const {}=a;\n".repeat(40_000) + "const b = 1;\n";
+    let headings = "# a\n".repeat(120_000);
+    let fence = format!("{}```\n{}", "- ".repeat(100_000), "\n".repeat(200_000));
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let tree = objects.tree(&[
+        ("deep.nix", deep.as_bytes()),
+        ("fence.md", fence.as_bytes()),
+        ("headings.md", headings.as_bytes()),
+        ("heredoc.rb", heredoc.as_bytes()),
+        ("memory.rs", memory.as_bytes()),
+        ("ordinary.rs", b"fn a() {}\n"),
+        ("wide.js", wide.as_bytes()),
+    ]);
+    let commit = objects.commit(1, &[], &tree, "hostile");
+    fixture.push(objects, &[("main", &commit)], &[]).await;
+    let path = Fixture::path();
+    let read = async |file: &str| {
+        let start = Instant::now();
+        let outline = reads::file_symbols_at(&fixture.state, &path, "main", file, None).await;
+        // Two seconds to parse, and the start of the child.
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{file}: {:?}",
+            start.elapsed()
+        );
+        outline
+    };
+    let crashed = read("heredoc.rb").await.unwrap();
+    assert_eq!(crashed.unavailable, Some(NoOutline::Unparsable));
+    for file in ["memory.rs", "deep.nix", "fence.md"] {
+        match read(file).await {
+            Ok(outline) => assert!(outline.symbols.len() <= reads::MAX_SYMBOLS, "{file}"),
+            Err(err) => assert_eq!(err.code, "timeout", "{file}"),
+        }
+    }
+    let wide = read("wide.js").await.unwrap();
+    assert_eq!((wide.symbols.len(), wide.unavailable), (1, None));
+    let headings = read("headings.md").await.unwrap();
+    assert_eq!(
+        (headings.symbols.len(), headings.truncated),
+        (reads::MAX_SYMBOLS, true)
+    );
+    assert_eq!(read("ordinary.rs").await.unwrap().symbols.len(), 1);
+}
+
+/// One long option path over a long list, which took gigabytes, beside an ordinary module.
+#[tokio::test]
+async fn module_options_are_found_beside_hostile_files() {
+    use std::time::{Duration, Instant};
+
+    use crate::server::nix_options::scan_commit_options;
+
+    let path = "a.".repeat(60_000);
+    let hostile = format!(
+        "{{ {path}b = [ {} ]; c = mkOption {{ }}; }}",
+        "1 ".repeat(60_000)
+    );
+    let nested = format!(
+        "{{ {}{} }} # mkOption",
+        "a = { ".repeat(20_000),
+        "}; ".repeat(20_000)
+    );
+    let large = format!("{{ }} # mkOption {}", "x".repeat(256 << 10));
+    let mut objects = Objects::new();
+    let tree = objects.tree(&[
+        ("a.nix", hostile.as_bytes()),
+        ("b.nix", nested.as_bytes()),
+        ("c.nix", large.as_bytes()),
+        (
+            "d.nix",
+            b"{ options.services.demo.enable = lib.mkEnableOption \"the demo\"; }\n",
+        ),
+    ]);
+    let commit = objects.commit(1, &[], &tree, "options");
+    let fixture = Fixture::new().await;
+    fixture.push(objects, &[("main", &commit)], &[]).await;
+    let snapshot = fixture
+        .state
+        .registry
+        .snapshot(&Fixture::path())
+        .await
+        .unwrap();
+    let id = snapshot.resolve("main").await.unwrap();
+    let start = Instant::now();
+    let found = scan_commit_options(&snapshot, id, None).await.unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        start.elapsed()
+    );
+    let paths: Vec<_> = found
+        .options
+        .iter()
+        .map(|option| option.path.as_str())
+        .collect();
+    assert_eq!(paths, ["c", "services.demo.enable"]);
+    assert!(found.unread.contains(&"c.nix".to_owned()));
 }
 
 #[tokio::test]
@@ -1636,36 +1791,28 @@ async fn diffs_show_commits_against_merged_parents_and_compare_trees() {
 
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
-    let tree_a = objects.tree(
-        &[
-            ("a.txt", b"one\ntwo\n"),
-            ("bin", b"\0\x01"),
-            ("gone.txt", b"bye\n"),
-        ],
-    );
-    let tree_b = objects.tree(
-        &[
-            ("a.txt", b"one\nTWO\n"),
-            ("bin", b"\0\x02"),
-            ("new.txt", b"new"),
-        ],
-    );
-    let tree_c = objects.tree(
-        &[
-            ("a.txt", b"one\ntwo\n"),
-            ("bin", b"\0\x01"),
-            ("c.txt", b"c\n"),
-            ("gone.txt", b"bye\n"),
-        ],
-    );
-    let tree_m = objects.tree(
-        &[
-            ("a.txt", b"one\nTWO\n"),
-            ("bin", b"\0\x02"),
-            ("c.txt", b"c\n"),
-            ("new.txt", b"new"),
-        ],
-    );
+    let tree_a = objects.tree(&[
+        ("a.txt", b"one\ntwo\n"),
+        ("bin", b"\0\x01"),
+        ("gone.txt", b"bye\n"),
+    ]);
+    let tree_b = objects.tree(&[
+        ("a.txt", b"one\nTWO\n"),
+        ("bin", b"\0\x02"),
+        ("new.txt", b"new"),
+    ]);
+    let tree_c = objects.tree(&[
+        ("a.txt", b"one\ntwo\n"),
+        ("bin", b"\0\x01"),
+        ("c.txt", b"c\n"),
+        ("gone.txt", b"bye\n"),
+    ]);
+    let tree_m = objects.tree(&[
+        ("a.txt", b"one\nTWO\n"),
+        ("bin", b"\0\x02"),
+        ("c.txt", b"c\n"),
+        ("new.txt", b"new"),
+    ]);
     let a = objects.commit(1, &[], &tree_a, "a");
     let b = objects.commit(2, &[&a], &tree_b, "b");
     let c = objects.commit(3, &[&a], &tree_c, "c");
@@ -2222,9 +2369,7 @@ async fn flakes_read_from_the_root_of_a_revision() {
     );
 
     let mut objects = Objects::new();
-    let tree = objects.tree(
-        &[("flake.lock", FLAKE_LOCK), ("flake.nix", FLAKE_NIX)],
-    );
+    let tree = objects.tree(&[("flake.lock", FLAKE_LOCK), ("flake.nix", FLAKE_NIX)]);
     let with_flake = objects.commit(1, &[], &tree, "flake");
     let plain = objects.tree(&[("README.md", b"# No flake\n")]);
     let without = objects.commit(2, &[], &plain, "no flake");
@@ -2323,15 +2468,13 @@ async fn conflicted_and_unreadable_flake_files_are_problems() {
     let right = tree(&mut objects, b"{\"version\": 7, \"root\": \"right\"}\n");
     let parent = objects.commit(1, &[], &base.0, "base");
     let conflicted = merge_commit(&mut objects, 5, &parent, &[&left, &base, &right], &[]);
-    let broken = objects.tree(
-        &[
-            (
-                "flake.lock",
-                b"{\"version\": 4, \"root\": \"root\", \"nodes\": {}}",
-            ),
-            ("flake.nix", b"\x7fELF\0\0"),
-        ],
-    );
+    let broken = objects.tree(&[
+        (
+            "flake.lock",
+            b"{\"version\": 4, \"root\": \"root\", \"nodes\": {}}",
+        ),
+        ("flake.nix", b"\x7fELF\0\0"),
+    ]);
     let broken = objects.commit(2, &[], &broken, "broken");
     let lock_only = objects.tree(&[("flake.lock", FLAKE_LOCK)]);
     let lock_only = objects.commit(3, &[], &lock_only, "lock only");
@@ -2515,20 +2658,16 @@ async fn diffs_stop_at_their_limits_and_quote_paths_as_git_does() {
     let mut big_new = big_old.clone();
     big_new[5] = b'!';
     let odd = "we\"ird\nname.txt";
-    let tree_a = objects.tree(
-        &[
-            ("big.txt", &big_old),
-            ("p.txt", old.as_bytes()),
-            (odd, b"x\n"),
-        ],
-    );
-    let tree_b = objects.tree(
-        &[
-            ("big.txt", &big_new),
-            ("p.txt", new.as_bytes()),
-            (odd, b"y\n"),
-        ],
-    );
+    let tree_a = objects.tree(&[
+        ("big.txt", &big_old),
+        ("p.txt", old.as_bytes()),
+        (odd, b"x\n"),
+    ]);
+    let tree_b = objects.tree(&[
+        ("big.txt", &big_new),
+        ("p.txt", new.as_bytes()),
+        (odd, b"y\n"),
+    ]);
     let a = objects.commit(1, &[], &tree_a, "a");
     let b = objects.commit(2, &[&a], &tree_b, "b");
     fixture.push(objects, &[("main", &b)], &[]).await;
@@ -2566,8 +2705,8 @@ async fn diffs_stop_at_their_limits_and_quote_paths_as_git_does() {
 #[tokio::test]
 async fn conflicts_listings_and_kind_conflicts_stay_within_their_limits() {
     use crate::server::reads;
-    use crate::server::repo::files::EntryKind;
     use crate::server::reads::RegionKind;
+    use crate::server::repo::files::EntryKind;
 
     let limits = Limits {
         max_conflict_lines: 5,
@@ -2778,12 +2917,10 @@ async fn crafted_flakes_are_problems_not_crashes() {
         inputs.join(",")
     );
     let mut objects = Objects::new();
-    let tree = objects.tree(
-        &[
-            ("flake.lock", lock.as_bytes()),
-            ("flake.nix", nix.as_bytes()),
-        ],
-    );
+    let tree = objects.tree(&[
+        ("flake.lock", lock.as_bytes()),
+        ("flake.nix", nix.as_bytes()),
+    ]);
     let commit = objects.commit(1, &[], &tree, "crafted flake");
     fixture.push(objects, &[("main", &commit)], &[]).await;
 
@@ -2906,4 +3043,147 @@ url = "shelter:alice/api"
         .unwrap()
         .unwrap();
     assert_eq!(ci_view.entrypoint.as_deref(), Some("ci.nix"));
+}
+
+/// The numbers of the binary cache are those of now: a build publishes no operation.
+#[tokio::test]
+async fn a_flake_shows_the_binary_cache_as_it_is_now() {
+    use crate::server::reads;
+    use crate::server::storage::{BuildArtifact, NewNar};
+
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let tree = objects.tree(&[("flake.nix", FLAKE_NIX)]);
+    let commit = objects.commit(1, &[], &tree, "flake");
+    fixture.push(objects, &[("main", &commit)], &[]).await;
+    let path = Fixture::path();
+    let summary = async || reads::flake(&fixture.state, &path, None).await;
+    assert_eq!(
+        summary().await.unwrap().unwrap().cache_summary,
+        Default::default()
+    );
+
+    let project = fixture.project().await;
+    let hash = "0".repeat(52);
+    let nar = NewNar {
+        path_hash: &hash[..32],
+        nar_hash: &hash,
+        narinfo: "",
+        deriver: None,
+        body: b"nar",
+    };
+    project
+        .storage
+        .put_nar(project.id, nar, now_millis())
+        .await
+        .unwrap();
+    let build = BuildArtifact {
+        kind: "packages".into(),
+        attr: "demo".into(),
+        system: "x86_64-linux".into(),
+        store_path: format!("/nix/store/{}-demo", &hash[..32]),
+        nar_hash: hash.clone(),
+        nar_sha256: "00".repeat(32),
+        nar_size: 3,
+    };
+    let id = hex::encode(&commit);
+    project
+        .storage
+        .record_builds(project.id, &id, &[build], now_millis())
+        .await
+        .unwrap();
+    let after = summary().await.unwrap().unwrap().cache_summary;
+    assert_eq!((after.nar_count, after.build_count), (1, 1));
+    assert_eq!(after.recent_builds[0].attr, "demo");
+
+    // A failed read is no empty cache.
+    let drop_table = "ALTER TABLE shelter_builds RENAME TO shelter_builds_gone";
+    sea_orm::ConnectionTrait::execute_unprepared(&fixture.state.db, drop_table)
+        .await
+        .unwrap();
+    assert_eq!(
+        summary().await.err().unwrap().status,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+}
+
+/// A card compares the lock file with the one before, and says so where one can't be read.
+#[tokio::test]
+async fn lock_cards_never_call_every_input_new() {
+    use crate::server::reads;
+
+    let fixture = Fixture::new().await;
+    let changed = String::from_utf8(FLAKE_LOCK.to_vec())
+        .unwrap()
+        .replace("b1d9ab70", "c2e0bc81");
+    let mut objects = Objects::new();
+    let lock = |objects: &mut Objects, text: &[u8]| objects.tree(&[("flake.lock", text)]);
+    let without = objects.tree(&[("a.txt", b"a\n")]);
+    let old = lock(&mut objects, FLAKE_LOCK);
+    let new = lock(&mut objects, changed.as_bytes());
+    let huge = lock(&mut objects, &vec![b' '; reads::MAX_FLAKE_FILE + 1]);
+    let root = objects.commit(1, &[], &without, "root");
+    let added = objects.commit(2, &[&root], &old, "added");
+    let bumped = objects.commit(3, &[&added], &new, "bumped");
+    let side = objects.commit(4, &[&added], &old, "side");
+    let merge = objects.commit(5, &[&bumped, &side], &old, "merge that undoes it");
+    let unreadable = objects.commit(6, &[&added], &huge, "huge");
+    let fixed = objects.commit(7, &[&unreadable], &old, "fixed");
+    let heads = [("main", &merge), ("fixed", &fixed)];
+    fixture.push(objects, &heads, &[]).await;
+
+    let path = Fixture::path();
+    let cards = async |commit: &Bytes| {
+        let view = reads::diff(&fixture.state, &path, &hex::encode(commit))
+            .await
+            .unwrap();
+        assert!(view.files.iter().any(|file| file.path == "flake.lock"));
+        (view.lock_diffs.iter())
+            .map(|card| {
+                let changed = (card.added, card.updated, card.removed);
+                (changed, card.unreadable.is_some())
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(cards(&added).await, [((2, 0, 0), false)]);
+    assert_eq!(cards(&bumped).await, [((0, 1, 0), false)]);
+    // Against the merge of its parents.
+    assert_eq!(cards(&merge).await, [((0, 1, 0), false)]);
+    for commit in [&unreadable, &fixed] {
+        assert_eq!(cards(commit).await, [((0, 0, 0), true)]);
+    }
+}
+
+/// Large files are sent piece by piece, whether they are stored compressed or not.
+#[tokio::test]
+async fn large_raw_files_arrive_whole() {
+    let fixture = Fixture::new().await;
+    let noisy = noise(5 << 20, 3);
+    let text = "a line that repeats\n".repeat(400_000).into_bytes();
+    let mut binary = text.clone();
+    binary[10] = 0;
+    let mut objects = Objects::new();
+    let files: [(&str, &[u8]); 3] = [("binary", &binary), ("noise.png", &noisy), ("text", &text)];
+    let tree = objects.tree(&files);
+    let commit = objects.commit(1, &[], &tree, "large");
+    fixture.push(objects, &[("main", &commit)], &[]).await;
+    let project = fixture.project().await;
+    let alice = super::user_with_token(&fixture.state, "alice", false).await;
+    let types = [
+        "application/octet-stream",
+        "image/png",
+        "text/plain; charset=utf-8",
+    ];
+    for ((name, content), kind) in files.into_iter().zip(types) {
+        let before = project.decoded_bytes();
+        let uri = format!("/api/v1/projects/{PATH}/raw/main/{name}");
+        let reply =
+            super::send_as(&fixture.app, "GET", &uri, Some(&alice.bearer()), Vec::new()).await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.headers["content-length"], content.len().to_string());
+        assert_eq!(reply.headers["content-type"], kind);
+        assert!(reply.body == content, "{name}");
+        // Only its start was decoded at once.
+        assert!(project.decoded_bytes() - before <= 2 << 20, "{name}");
+    }
 }

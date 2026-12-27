@@ -16,7 +16,6 @@ use shelter_proto::pb;
 use treat::axum::Router;
 use treat::axum::http::StatusCode;
 
-
 use super::objects::Objects;
 use super::{Reply, TestStore, TestUser};
 use crate::AppState;

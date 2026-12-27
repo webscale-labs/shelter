@@ -1,4 +1,4 @@
-//! The files that CI keeps for a project beside the database, under the data directory.
+//! The files that a project has beside the database, under the data directory.
 //!
 //! Every kind has one directory with a subdirectory per project, named by the project's ID, so
 //! that deleting a project can delete them all ([`remove`]) and the server can find those of
@@ -33,16 +33,19 @@ pub(crate) enum ProjectFiles {
     ScipIndices,
     /// What remote runners uploaded for jobs that still run, by job.
     RunnerUploads,
+    /// The key that signs the project's Nix binary cache.
+    CacheKey,
 }
 
 impl ProjectFiles {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::DebugSnapshots,
         Self::ReproNars,
         Self::EffectState,
         Self::EffectClosures,
         Self::ScipIndices,
         Self::RunnerUploads,
+        Self::CacheKey,
     ];
 
     pub(crate) fn root(self, data_dir: &Path) -> PathBuf {
@@ -53,6 +56,7 @@ impl ProjectFiles {
             Self::EffectClosures => "effect-closures",
             Self::ScipIndices => "scip-indices",
             Self::RunnerUploads => "runner-uploads",
+            Self::CacheKey => "nix-cache-keys",
         })
     }
 

@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
 use clap::Parser;
-use shelter_proto::runner::{
-    DEFAULT_POLL_TIMEOUT_SECS, RUNNER_TOKEN_PREFIX, normalize_labels,
+use shelter_proto::runner::{DEFAULT_POLL_TIMEOUT_SECS, RUNNER_TOKEN_PREFIX, normalize_labels};
+use shelter_runner::backend::{
+    CgroupSelection, PlaypenBackend, PlaypenBackendConfig, SandboxBackend as _,
 };
-use shelter_runner::backend::{CgroupSelection, PlaypenBackend, PlaypenBackendConfig, SandboxBackend as _};
 use shelter_runner::client::RunnerClient;
 use shelter_runner::worker::{WorkerConfig, WorkerPool};
 use tokio::signal::unix::{SignalKind, signal};
@@ -43,7 +43,11 @@ struct Cli {
     image: PathBuf,
 
     /// Persistent working directory for Playpen caches and temporary NAR exports.
-    #[arg(long, env = "SHELTER_RUNNER_STATE_DIR", default_value = "/var/lib/shelter-runner")]
+    #[arg(
+        long,
+        env = "SHELTER_RUNNER_STATE_DIR",
+        default_value = "/var/lib/shelter-runner"
+    )]
     state_dir: PathBuf,
 
     /// Cgroup mode for Playpen VMs: `off`, `self`, or an absolute cgroup path.
@@ -75,7 +79,11 @@ struct Cli {
     build_cache_mib: u64,
 
     /// Maximum size of shared public dependency caches on disk, in MiB.
-    #[arg(long, env = "SHELTER_RUNNER_PUBLIC_CACHE_MIB", default_value_t = 20_480)]
+    #[arg(
+        long,
+        env = "SHELTER_RUNNER_PUBLIC_CACHE_MIB",
+        default_value_t = 20_480
+    )]
     public_cache_mib: u64,
 }
 

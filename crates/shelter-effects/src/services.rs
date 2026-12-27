@@ -54,7 +54,9 @@ pub fn valid_state_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && !name.starts_with('.')
-        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 /// An HTTP server on a Unix socket that only this user can open. Stops when dropped.
@@ -83,11 +85,15 @@ impl Service {
         &self.socket
     }
 
-    fn start<F>(handle: impl Fn(Request<Incoming>) -> F + Clone + Send + 'static) -> anyhow::Result<Self>
+    fn start<F>(
+        handle: impl Fn(Request<Incoming>) -> F + Clone + Send + 'static,
+    ) -> anyhow::Result<Self>
     where
         F: Future<Output = Answer> + Send + 'static,
     {
-        let dir = tempfile::Builder::new().prefix("shelter-effect-").tempdir()?;
+        let dir = tempfile::Builder::new()
+            .prefix("shelter-effect-")
+            .tempdir()?;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
         let socket = dir.path().join("http.sock");
         let listener = UnixListener::bind(&socket).context("bind a socket for the effect")?;
@@ -110,7 +116,11 @@ impl Service {
             }
         })
         .abort_handle();
-        Ok(Self { socket, _dir: dir, task })
+        Ok(Self {
+            socket,
+            _dir: dir,
+            task,
+        })
     }
 
     /// The state API for requests that carry `token`.
@@ -128,7 +138,10 @@ impl Service {
         Self::start(move |request| {
             let recorder = recorder.clone();
             async move {
-                let host = request.headers().get(header::HOST).and_then(|host| host.to_str().ok());
+                let host = request
+                    .headers()
+                    .get(header::HOST)
+                    .and_then(|host| host.to_str().ok());
                 let host = host.unwrap_or_default().to_owned();
                 let (method, path) = (request.method().to_string(), request.uri().to_string());
                 let mut size = 0;
@@ -138,9 +151,10 @@ impl Service {
                 }
                 recorder.add(method, path, host, size);
                 let mut response = answer(StatusCode::OK, r#"{"dry_run":true}"#);
-                response
-                    .headers_mut()
-                    .insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json"));
+                response.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    header::HeaderValue::from_static("application/json"),
+                );
                 response
             }
         })
@@ -183,20 +197,33 @@ impl MemoryStore {
     }
 
     fn share(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
-        self.left.clone().try_acquire_many_owned(u32::try_from(bytes).ok()?).ok()
+        self.left
+            .clone()
+            .try_acquire_many_owned(u32::try_from(bytes).ok()?)
+            .ok()
     }
 
     async fn put(&self, name: String, mut body: Incoming) -> Answer {
-        let full = || answer(StatusCode::PAYLOAD_TOO_LARGE, "state too large for a dry run");
+        let full = || {
+            answer(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "state too large for a dry run",
+            )
+        };
         let Some(share) = self.share(STATE_FILE_COST) else {
             return full();
         };
-        let mut held = Held { data: Vec::new(), share };
+        let mut held = Held {
+            data: Vec::new(),
+            share,
+        };
         while let Some(frame) = body.frame().await {
             let Ok(frame) = frame else {
                 return answer(StatusCode::BAD_REQUEST, "the upload was cut off");
             };
-            let Some(data) = frame.data_ref() else { continue };
+            let Some(data) = frame.data_ref() else {
+                continue;
+            };
             if held.data.len() + data.len() > MAX_STATE_BYTES {
                 return answer(StatusCode::PAYLOAD_TOO_LARGE, "state too large");
             }
@@ -207,7 +234,12 @@ impl MemoryStore {
             held.data.extend_from_slice(data);
         }
         held.data.shrink_to_fit();
-        self.recorder.add("PUT".into(), format!("state/{name}"), STATE_HOST.into(), held.data.len());
+        self.recorder.add(
+            "PUT".into(),
+            format!("state/{name}"),
+            STATE_HOST.into(),
+            held.data.len(),
+        );
         self.files.lock().insert(name, Bytes::from_owner(held));
         answer(StatusCode::OK, "{}")
     }
@@ -219,8 +251,13 @@ async fn state_request(request: Request<Incoming>, expected: &str, store: &Store
         return answer(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let path = request.uri().path();
-    let name = path.strip_prefix("/api/v1/current-task/state/").and_then(|rest| rest.strip_suffix("/data"));
-    let Some(name) = name.filter(|name| valid_state_name(name)).map(str::to_owned) else {
+    let name = path
+        .strip_prefix("/api/v1/current-task/state/")
+        .and_then(|rest| rest.strip_suffix("/data"));
+    let Some(name) = name
+        .filter(|name| valid_state_name(name))
+        .map(str::to_owned)
+    else {
         return answer(StatusCode::BAD_REQUEST, "invalid state name");
     };
     match *request.method() {
@@ -244,7 +281,10 @@ async fn state_request(request: Request<Incoming>, expected: &str, store: &Store
                 Store::Memory(store) => return store.put(name, request.into_body()).await,
             };
             // The length may only show while reading (`curl --upload-file -` does not send it).
-            let data = match Limited::new(request.into_body(), MAX_STATE_BYTES).collect().await {
+            let data = match Limited::new(request.into_body(), MAX_STATE_BYTES)
+                .collect()
+                .await
+            {
                 Ok(body) => body.to_bytes(),
                 Err(error) if error.is::<http_body_util::LengthLimitError>() => {
                     return answer(StatusCode::PAYLOAD_TOO_LARGE, "state too large");
@@ -261,9 +301,16 @@ async fn state_request(request: Request<Incoming>, expected: &str, store: &Store
 }
 
 fn failed(name: &str, error: &anyhow::Error) -> Answer {
-    tracing::warn!(state = name, error = format_args!("{error:#}"), "an effect's state file failed");
+    tracing::warn!(
+        state = name,
+        error = format_args!("{error:#}"),
+        "an effect's state file failed"
+    );
     // Not a 5xx: hercules-ci-effects would try those again for as long as the effect may run.
-    answer(StatusCode::FAILED_DEPENDENCY, "the state file could not be stored or read")
+    answer(
+        StatusCode::FAILED_DEPENDENCY,
+        "the state file could not be stored or read",
+    )
 }
 
 /// Compares without telling where the difference is.
@@ -304,7 +351,8 @@ mod tests {
     async fn send(service: &Service, request: &str) -> String {
         let mut stream = UnixStream::connect(service.socket()).await.unwrap();
         let (line, rest) = request.split_once("\r\n").unwrap();
-        let request = format!("{line} HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\n{rest}");
+        let request =
+            format!("{line} HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\n{rest}");
         stream.write_all(request.as_bytes()).await.unwrap();
         let mut answer = String::new();
         stream.read_to_string(&mut answer).await.unwrap();
@@ -314,23 +362,43 @@ mod tests {
     #[tokio::test]
     async fn state_needs_the_token_and_takes_an_upload_without_a_length() {
         let recorder = Recorder::default();
-        let service = Service::state("tok", Store::Memory(MemoryStore::new(recorder.clone()))).unwrap();
+        let service =
+            Service::state("tok", Store::Memory(MemoryStore::new(recorder.clone()))).unwrap();
         let state = "/api/v1/current-task/state";
         let auth = "Authorization: Bearer tok\r\n";
         let put = format!(
             "PUT {state}/tf.state/data\r\n{auth}Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n-state\r\n0\r\n\r\n"
         );
         assert!(send(&service, &put).await.starts_with("HTTP/1.1 200"));
-        let read = send(&service, &format!("GET {state}/tf.state/data\r\n{auth}\r\n")).await;
-        assert!(read.starts_with("HTTP/1.1 200") && read.ends_with("\r\nhello-state"), "{read}");
+        let read = send(
+            &service,
+            &format!("GET {state}/tf.state/data\r\n{auth}\r\n"),
+        )
+        .await;
+        assert!(
+            read.starts_with("HTTP/1.1 200") && read.ends_with("\r\nhello-state"),
+            "{read}"
+        );
         for (request, status) in [
-            (format!("GET {state}/tf.state/data\r\nAuthorization: Bearer no\r\n\r\n"), "401"),
+            (
+                format!("GET {state}/tf.state/data\r\nAuthorization: Bearer no\r\n\r\n"),
+                "401",
+            ),
             (format!("GET {state}/../data\r\n{auth}\r\n"), "400"),
             (format!("GET {state}/none/data\r\n{auth}\r\n"), "404"),
-            (format!("PUT {state}/big/data\r\n{auth}Content-Length: {}\r\n\r\n", MAX_STATE_BYTES + 1), "413"),
+            (
+                format!(
+                    "PUT {state}/big/data\r\n{auth}Content-Length: {}\r\n\r\n",
+                    MAX_STATE_BYTES + 1
+                ),
+                "413",
+            ),
         ] {
             let answer = send(&service, &request).await;
-            assert!(answer.starts_with(&format!("HTTP/1.1 {status}")), "{request}: {answer}");
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {status}")),
+                "{request}: {answer}"
+            );
         }
         assert_eq!(recorder.take().len(), 1);
     }
@@ -351,7 +419,10 @@ mod tests {
         .unwrap();
         let big = "x".repeat(MAX_STATE_BYTES - STATE_FILE_COST);
         let put = async |name: &str, body: &str| {
-            let request = format!("PUT /{name}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            let request = format!(
+                "PUT /{name}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
             send(&service, &request).await[9..12].to_owned()
         };
         for name in ["a", "b", "c", "d"] {
@@ -370,14 +441,27 @@ mod tests {
     async fn a_recorder_answers_and_keeps_a_bounded_list() {
         let recorder = Recorder::default();
         let service = Service::recorder(recorder.clone()).unwrap();
-        let answer = send(&service, "POST /v1/deploys\r\nContent-Length: 4\r\n\r\ntest").await;
+        let answer = send(
+            &service,
+            "POST /v1/deploys\r\nContent-Length: 4\r\n\r\ntest",
+        )
+        .await;
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         for _ in 0..MAX_RECORDED {
             recorder.add("GET".into(), "/".into(), "x".into(), 0);
         }
         let requests = recorder.take();
         assert_eq!(requests.len(), MAX_RECORDED);
-        let RecordedRequest { method, path, host, content_length, .. } = &requests[0];
-        assert_eq!((&**method, &**path, &**host, *content_length), ("POST", "/v1/deploys", "api.example", 4));
+        let RecordedRequest {
+            method,
+            path,
+            host,
+            content_length,
+            ..
+        } = &requests[0];
+        assert_eq!(
+            (&**method, &**path, &**host, *content_length),
+            ("POST", "/v1/deploys", "api.example", 4)
+        );
     }
 }

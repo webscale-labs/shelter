@@ -167,7 +167,7 @@ The search covers the version being read, at the commit that the version has whe
 
 **Pages found by name only.** A page that has a conflict, isn't text, or is over 1 MiB is found by its address and the title that comes from it. The results say how many there are.
 
-**Limits.** A search covers the 2,000 pages that the page tree lists, reads at most 16 MiB of them, starting near the root, and reads for at most 5 seconds. When a limit cut it short, the results say how many pages were searched. The pages beyond the size or the time are found by name. After the time ran out, "Search more pages" goes on from there. A search has at most 128 characters and shows the best 30 pages.
+**Limits.** A search covers the 2,000 pages that the page tree lists, reads at most 16 MiB of them, starting near the root, and starts to read no page after 5 seconds. A page that takes longer than 3 seconds to parse is found by name only. When a limit cut it short, the results say how many pages were searched. The pages beyond the size or the time are found by name. After the time ran out, "Search more pages" goes on from there. A search has at most 128 characters and shows the best 30 pages.
 
 **Kept texts.** There is no index. The first search at a commit reads its pages, and the server keeps their text in memory, for each project and commit, up to 128 MiB for all projects. Searches of one commit at the same time wait for one reading. At a new commit, only the files that changed are read. A wiki of 500 pages is fast enough this way: the first search reads it in well under a second.
 
@@ -211,8 +211,8 @@ A project that needs the signature of a user on each change shows the CLI steps 
 - An edit whose page changed since is compared like any other (see above). Two tabs on one page have a draft each.
 - The text is in `sessionStorage`, so it goes with the tab, which asks before it closes. `localStorage` would survive that, but it would leave the text of private projects on a shared computer after a session that ran out.
 - A draft is only shown to the user who wrote it. When someone else signs in, it is deleted.
-- Signing out asks if any tab of the browser has unsaved text, and then deletes it in all of them.
-- If the storage is full, the editor says that the text isn't kept.
+- Signing out asks if any tab of the browser has unsaved text, and then deletes it in all of them. An editor that is still open in another tab then says that its text isn't kept. It keeps it again when signing out failed, or when the same user signs in again.
+- If the storage is full or blocked, the editor says that the text isn't kept.
 
 The code that saves is `proposals/file_edit.rs`, with `server_commit.rs` and `repo/edit.rs`. It knows nothing of wikis, so other edits of one file can use it.
 

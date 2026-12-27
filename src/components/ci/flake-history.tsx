@@ -17,7 +17,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { formatSize, shortId } from "@/lib/format";
+import { formatSize, plural, shortId } from "@/lib/format";
 import { commitRev, compareHref, projectHref } from "@/lib/project-route";
 import { SANDBOX_STATUS } from "@/lib/sandbox-status";
 
@@ -26,12 +26,16 @@ function formatDeltaBytes(delta: number): string {
   return `${sign}${formatSize(Math.abs(delta))}`;
 }
 
+/** Rows of the matrix before "Show more". */
+const OUTPUTS_SHOWN = 24;
+
 /**
  * Hydra/Garnix-style cross-commit trunk history matrix and runtime closure size trendline for
  * the `/flake` page. Hidden automatically until at least 2 trunk runs exist.
  */
 export function FlakeHistory({ path }: { path: string }) {
   const [entries, setEntries] = React.useState<FlakeHistoryEntry[]>([]);
+  const [allOutputs, setAllOutputs] = React.useState(false);
 
   React.useEffect(() => {
     let active = true;
@@ -60,7 +64,7 @@ export function FlakeHistory({ path }: { path: string }) {
         list.push({ key, label: `${output.kind}.${output.name}` });
       }
     }
-    return list.sort((a, b) => a.label.localeCompare(b.label)).slice(0, 24);
+    return list.sort((a, b) => a.label.localeCompare(b.label));
   }, [entries]);
 
   const closureSeries = React.useMemo(() => {
@@ -126,7 +130,7 @@ export function FlakeHistory({ path }: { path: string }) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
-                {outputKeys.map(({ key, label }) => (
+                {(allOutputs ? outputKeys : outputKeys.slice(0, OUTPUTS_SHOWN)).map(({ key, label }) => (
                   <tr key={key} className="hover:bg-secondary/40">
                     <td className="px-2.5 py-1 font-mono text-foreground">{label}</td>
                     {chronological.map((entry) => {
@@ -156,6 +160,18 @@ export function FlakeHistory({ path }: { path: string }) {
               </tbody>
             </table>
           </div>
+          {outputKeys.length > OUTPUTS_SHOWN && (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="mt-1.5"
+              aria-expanded={allOutputs}
+              onClick={() => setAllOutputs((all) => !all)}
+            >
+              {allOutputs ? `Show the first ${OUTPUTS_SHOWN} outputs` : `Show ${outputKeys.length - OUTPUTS_SHOWN} more ${plural(outputKeys.length - OUTPUTS_SHOWN, "output")}`}
+            </Button>
+          )}
           <p className="mt-1.5 text-caption text-muted-foreground">
             ✓ means that the output evaluates. The dot of a commit says how its build and checks ended.
           </p>
@@ -511,6 +527,7 @@ function CulpritChanges({ path, runId }: { path: string; runId: number }) {
               </span>
               {change.closureDiff && <ClosureDiffView diff={change.closureDiff} />}
               {change.drvDiff && <DrvDiffView diff={change.drvDiff} />}
+              {change.drvDiffNote && <p className="text-muted-foreground">{change.drvDiffNote}</p>}
             </div>
           ))
         )}

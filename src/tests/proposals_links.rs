@@ -132,7 +132,11 @@ impl Fixture {
     /// Like [`Self::link`] as dave (a server admin); the link must be accepted.
     pub(super) async fn linked(&self, path: &str, number: u8, to: &str, kind: &str) {
         let (status, body) = self.link(path, &self.dave, number, to, kind).await;
-        assert_eq!(status, StatusCode::CREATED, "{path}#{number} -> {to}: {body}");
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "{path}#{number} -> {to}: {body}"
+        );
     }
 
     /// Removes the link from proposal `#number` of the project at `path` to `to`
@@ -275,7 +279,11 @@ fn names(links: &Value) -> Vec<String> {
 
 /// Asserts that a request failed with `status` and `code`.
 #[track_caller]
-pub(super) fn assert_refused((status, body): (StatusCode, Value), expected: StatusCode, expected_code: &str) {
+pub(super) fn assert_refused(
+    (status, body): (StatusCode, Value),
+    expected: StatusCode,
+    expected_code: &str,
+) {
     assert_eq!((status, code(&body)), (expected, expected_code), "{body}");
 }
 
@@ -308,7 +316,10 @@ async fn links_show_at_both_ends_until_the_linking_side_removes_them() {
     );
     assert_eq!(links["incoming"], json!([]));
     let added = f.stamps();
-    assert!(added[0] > before[0] && added[1] > before[1], "{before:?} {added:?}");
+    assert!(
+        added[0] > before[0] && added[1] > before[1],
+        "{before:?} {added:?}"
+    );
 
     assert_eq!(
         f.links(API, 1).await,
@@ -327,7 +338,10 @@ async fn links_show_at_both_ends_until_the_linking_side_removes_them() {
     assert_eq!(status, StatusCode::OK, "{links}");
     assert_eq!(names(&links["outgoing"]), ["related alice/web#2"]);
     let removed = f.stamps();
-    assert!(removed[0] > added[0] && removed[1] > added[1], "{added:?} {removed:?}");
+    assert!(
+        removed[0] > added[0] && removed[1] > added[1],
+        "{added:?} {removed:?}"
+    );
     assert_eq!(f.links(API, 1).await, (vec![], vec![]));
     let refused = f.unlink(WEB, &f.alice, 1, "bob/api/1").await;
     assert_refused(refused, StatusCode::NOT_FOUND, "link_not_found");
@@ -378,9 +392,14 @@ async fn links_into_a_private_project_reveal_nothing_of_it() {
             ("GET", "proposals/1/timeline", &[], None),
             ("POST", "proposals/1/merge", dry_run, Some(merge.clone())),
             ("POST", "proposals/1/merge-set", dry_run, None),
-            ("POST", "proposals/1/merge-set", &[], Some(json!({ "proposals": [
+            (
+                "POST",
+                "proposals/1/merge-set",
+                &[],
+                Some(json!({ "proposals": [
                 { "path": WEB, "number": 1, "head_commit_id": head },
-            ] }))),
+            ] })),
+            ),
         ] {
             let reply = super::rest(&f.app, caller, method, WEB, resource, query, body).await;
             answers.push((resource, reply.json()));
@@ -389,12 +408,18 @@ async fn links_into_a_private_project_reveal_nothing_of_it() {
     };
     for (resource, answer) in answers(&f.alice).await {
         let text = answer.to_string();
-        assert!(!text.contains("bob/api") && !text.contains(" of bob"), "{resource}: {text}");
+        assert!(
+            !text.contains("bob/api") && !text.contains(" of bob"),
+            "{resource}: {text}"
+        );
     }
     let seen = answers(&f.dave).await;
     for index in [1, 2, 3, 4, 5, 6] {
         let (resource, answer) = &seen[index];
-        assert!(answer.to_string().contains("bob/api"), "{resource}: {answer}");
+        assert!(
+            answer.to_string().contains("bob/api"),
+            "{resource}: {answer}"
+        );
     }
 
     let links = async |caller: &TestUser| {
@@ -402,33 +427,70 @@ async fn links_into_a_private_project_reveal_nothing_of_it() {
         assert_eq!(status, StatusCode::OK, "{links}");
         links
     };
-    let hidden = json!({ "outgoing": [], "incoming": [], "hidden": { "depends_on": 1, "related": 1 } });
+    let hidden =
+        json!({ "outgoing": [], "incoming": [], "hidden": { "depends_on": 1, "related": 1 } });
     assert_eq!(links(&f.alice).await, hidden);
-    assert_eq!(links(&f.dave).await["hidden"], json!({ "depends_on": 0, "related": 0 }));
+    assert_eq!(
+        links(&f.dave).await["hidden"],
+        json!({ "depends_on": 0, "related": 0 })
+    );
 
     // The dependency still blocks, and the plan ends at it, without what only it needs.
-    let (status, refused) =
-        f.at(WEB, &f.alice, "POST", "proposals/1/merge", Some(merge.clone())).await;
-    assert_eq!((status, code(&refused)), (StatusCode::CONFLICT, "not_mergeable"));
+    let (status, refused) = f
+        .at(
+            WEB,
+            &f.alice,
+            "POST",
+            "proposals/1/merge",
+            Some(merge.clone()),
+        )
+        .await;
+    assert_eq!(
+        (status, code(&refused)),
+        (StatusCode::CONFLICT, "not_mergeable")
+    );
     let message = refused["message"].as_str().unwrap();
-    assert!(message.ends_with("not merged: one in a private project"), "{message}");
+    assert!(
+        message.ends_with("not merged: one in a private project"),
+        "{message}"
+    );
     let gate = &refused["details"]["groups"][0]["dependencies"];
-    assert_eq!(*gate, json!({ "unmerged": [], "hidden": 1, "satisfied": false }));
-    let plan = super::rest(&f.app, &f.alice, "POST", WEB, "proposals/1/merge-set", dry_run, None);
+    assert_eq!(
+        *gate,
+        json!({ "unmerged": [], "hidden": 1, "satisfied": false })
+    );
+    let plan = super::rest(
+        &f.app,
+        &f.alice,
+        "POST",
+        WEB,
+        "proposals/1/merge-set",
+        dry_run,
+        None,
+    );
     let plan = plan.await.json();
     assert_eq!(plan["ready"], false, "{plan}");
     let planned: Vec<_> = (plan["proposals"].as_array().unwrap().iter())
-        .map(|proposal| (proposal["path"].as_str().unwrap(), proposal["number"].as_u64().unwrap()))
+        .map(|proposal| {
+            (
+                proposal["path"].as_str().unwrap(),
+                proposal["number"].as_u64().unwrap(),
+            )
+        })
         .collect();
     assert_eq!(planned, [(WEB, 1)]);
 
     // Existing links, a cycle, and existing or missing proposals all answer like no project.
     for number in ["1", "2", "99"] {
         for kind in ["depends_on", "related"] {
-            let refused = f.link(WEB, &f.alice, 2, &format!("bob/api#{number}"), kind).await;
+            let refused = f
+                .link(WEB, &f.alice, 2, &format!("bob/api#{number}"), kind)
+                .await;
             assert_refused(refused, StatusCode::NOT_FOUND, "project_not_found");
         }
-        let refused = f.unlink(WEB, &f.alice, 1, &format!("bob/api/{number}")).await;
+        let refused = f
+            .unlink(WEB, &f.alice, 1, &format!("bob/api/{number}"))
+            .await;
         assert_refused(refused, StatusCode::NOT_FOUND, "project_not_found");
     }
 
@@ -437,28 +499,54 @@ async fn links_into_a_private_project_reveal_nothing_of_it() {
         let resource = format!("proposals/1/links/hidden/{kind}");
         f.at(WEB, caller, "DELETE", &resource, None).await
     };
-    assert_refused(remove(&f.carol, "depends_on").await, StatusCode::FORBIDDEN, "not_allowed");
-    assert_refused(remove(&f.alice, "other").await, StatusCode::BAD_REQUEST, "bad_link_kind");
+    assert_refused(
+        remove(&f.carol, "depends_on").await,
+        StatusCode::FORBIDDEN,
+        "not_allowed",
+    );
+    assert_refused(
+        remove(&f.alice, "other").await,
+        StatusCode::BAD_REQUEST,
+        "bad_link_kind",
+    );
     // An admin sees the links, so none is hidden from them.
-    assert_refused(remove(&f.dave, "depends_on").await, StatusCode::NOT_FOUND, "link_not_found");
+    assert_refused(
+        remove(&f.dave, "depends_on").await,
+        StatusCode::NOT_FOUND,
+        "link_not_found",
+    );
     let (status, left) = remove(&f.alice, "depends_on").await;
     assert_eq!(status, StatusCode::OK, "{left}");
     assert_eq!(left["hidden"], json!({ "depends_on": 0, "related": 1 }));
-    assert_refused(remove(&f.alice, "depends_on").await, StatusCode::NOT_FOUND, "link_not_found");
-    assert_eq!(links(&f.dave).await["outgoing"].as_array().unwrap().len(), 1);
+    assert_refused(
+        remove(&f.alice, "depends_on").await,
+        StatusCode::NOT_FOUND,
+        "link_not_found",
+    );
+    assert_eq!(
+        links(&f.dave).await["outgoing"].as_array().unwrap().len(),
+        1
+    );
     let events = f.link_events(WEB, 1).await;
     let (event, payload, actor) = events.last().unwrap();
     assert_eq!((event.as_str(), actor.as_str()), ("link_removed", "alice"));
     // `link_events` reads as carol, an outsider like alice.
     assert_eq!(*payload, json!({ "kind": "depends_on" }));
-    let (_, timeline) = f.at(WEB, &f.dave, "GET", "proposals/1/timeline", None).await;
+    let (_, timeline) = f
+        .at(WEB, &f.dave, "GET", "proposals/1/timeline", None)
+        .await;
     let removed = (timeline.as_array().unwrap().iter())
         .find(|item| item["event"]["kind"] == "link_removed")
         .unwrap();
     let payload: Value =
         serde_json::from_str(removed["event"]["payload"].as_str().unwrap()).unwrap();
-    assert_eq!(payload, json!({ "kind": "depends_on", "path": API, "number": 1 }));
-    let (status, merged) = f.at(WEB, &f.alice, "POST", "proposals/1/merge", Some(merge)).await;
+    assert_eq!(
+        payload,
+        json!({ "kind": "depends_on", "path": API, "number": 1 })
+    );
+    let (status, merged) = f
+        .at(WEB, &f.alice, "POST", "proposals/1/merge", Some(merge))
+        .await;
     assert_eq!(status, StatusCode::OK, "{merged}");
 }
 
@@ -473,11 +561,12 @@ async fn links_show_the_check_of_the_latest_head() {
     f.linked(API, 1, "alice/web#1", "related").await;
     // Both ends show checks, each its own.
     let checks = async || {
-        let (status, links) = f
-            .at(WEB, &f.carol, "GET", "proposals/1/links", None)
-            .await;
+        let (status, links) = f.at(WEB, &f.carol, "GET", "proposals/1/links", None).await;
         assert_eq!(status, StatusCode::OK, "{links}");
-        assert_eq!(links["incoming"][0]["checks"], links["outgoing"][0]["checks"]);
+        assert_eq!(
+            links["incoming"][0]["checks"],
+            links["outgoing"][0]["checks"]
+        );
         [0, 1].map(|index| links["outgoing"][index]["checks"].clone())
     };
     let run = async |number: u8, status: &str| {
@@ -493,7 +582,12 @@ async fn links_show_the_check_of_the_latest_head() {
             status.into(),
             i32::from(number).into(),
         ];
-        let done = f.state.db.execute_raw(statement(sql, values)).await.unwrap();
+        let done = f
+            .state
+            .db
+            .execute_raw(statement(sql, values))
+            .await
+            .unwrap();
         assert_eq!(done.rows_affected(), 1);
     };
     run(1, "running").await;
@@ -527,7 +621,11 @@ async fn references_must_name_an_existing_proposal() {
         ("bob/api#", StatusCode::BAD_REQUEST, "bad_reference"),
         ("bob/api#0", StatusCode::BAD_REQUEST, "bad_reference"),
         ("bob/api#+1", StatusCode::BAD_REQUEST, "bad_reference"),
-        ("bob/api#99999999999", StatusCode::BAD_REQUEST, "bad_reference"),
+        (
+            "bob/api#99999999999",
+            StatusCode::BAD_REQUEST,
+            "bad_reference",
+        ),
         ("api#1", StatusCode::BAD_REQUEST, "bad_project_path"),
         ("bob/../api#1", StatusCode::BAD_REQUEST, "bad_project_path"),
         ("bob/none#1", StatusCode::NOT_FOUND, "project_not_found"),
@@ -535,7 +633,11 @@ async fn references_must_name_an_existing_proposal() {
         ("#2", StatusCode::NOT_FOUND, "proposal_not_found"),
     ] {
         let (found, body) = f.link(WEB, &f.alice, 1, to, "depends_on").await;
-        assert_eq!((found, super::code(&body)), (status, code), "{to:?}: {body}");
+        assert_eq!(
+            (found, super::code(&body)),
+            (status, code),
+            "{to:?}: {body}"
+        );
     }
     let refused = f.link(WEB, &f.alice, 1, "bob/api#1", "blocks").await;
     assert_refused(refused, StatusCode::BAD_REQUEST, "bad_json");
@@ -909,7 +1011,14 @@ async fn ready_to_merge_leaves_out_blocked_proposals_and_pages_the_rest() {
         (ready, page.more)
     };
     // Without the filter, each proposal of the page still has its own gate.
-    let all = [(1, true), (2, false), (3, true), (4, true), (5, false), (6, true)];
+    let all = [
+        (1, true),
+        (2, false),
+        (3, true),
+        (4, true),
+        (5, false),
+        (6, true),
+    ];
     assert_eq!(list(false, 0, 10).await, (all.to_vec(), false));
     assert_eq!(list(false, 4, 2).await, (all[4..].to_vec(), false));
 
@@ -925,7 +1034,8 @@ async fn linked_projects_refresh_when_a_proposal_lands_or_closes() {
     f.open(WEB, &f.alice, 1).await;
     for n in 1..=3 {
         f.open(API, &f.bob, n).await;
-        f.linked(WEB, 1, &format!("bob/api#{n}"), "depends_on").await;
+        f.linked(WEB, 1, &format!("bob/api#{n}"), "depends_on")
+            .await;
     }
     let stamp = || f.state.live.stamp(WEB);
     // Reads touch nothing, so each change below shows by itself.
@@ -1003,7 +1113,10 @@ async fn linked_projects_refresh_when_a_title_changes_or_a_project_moves_or_goes
 
     super::delete_project(&f.state, "bob/service").await;
     assert!(stamp() > moved);
-    assert_eq!(f.detail(WEB, 1).await["proposal"]["next_group_mergeable"], true);
+    assert_eq!(
+        f.detail(WEB, 1).await["proposal"]["next_group_mergeable"],
+        true
+    );
 }
 
 #[tokio::test]
@@ -1029,8 +1142,16 @@ async fn a_list_page_reads_all_dependencies_in_one_query() {
             ..ProposalFilter::default()
         };
         let page = service::list(&state, &f.dave, &path, filter).await.unwrap();
-        let shown = if ready_only { 0 } else { usize::from(BOOKMARKS) };
+        let shown = if ready_only {
+            0
+        } else {
+            usize::from(BOOKMARKS)
+        };
         assert_eq!(page.proposals.len(), shown);
-        assert_eq!(queries.swap(0, Ordering::Relaxed), 1, "ready_only: {ready_only}");
+        assert_eq!(
+            queries.swap(0, Ordering::Relaxed),
+            1,
+            "ready_only: {ready_only}"
+        );
     }
 }

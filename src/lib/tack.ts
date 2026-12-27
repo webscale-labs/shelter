@@ -1,4 +1,5 @@
 import type { TackInput, TackLock, TackLockEntry, TackView } from "$/tack";
+import { hostSuffix } from "@/lib/flake";
 
 /** A Tack input, combining its declaration in `.tack/pins.toml` with its entry in `.tack/pins.lock.json`. */
 export type TackPin = {
@@ -28,9 +29,9 @@ export function tackRefLabel(entry: TackLockEntry): string {
   const attr = (key: string) => entry.attrs.find((item) => item.key === key)?.value ?? "";
   switch (entry.kind) {
     case "github":
-      return `github:${entry.owner ?? ""}/${entry.repo ?? ""}`;
     case "gitlab":
-      return `gitlab:${entry.owner ?? ""}/${entry.repo ?? ""}`;
+    case "sourcehut":
+      return `${entry.kind}:${entry.owner ?? ""}/${entry.repo ?? ""}${hostSuffix(entry.kind, entry.host)}`;
     case "indirect":
       return attr("id") || "indirect";
     case "path":

@@ -97,7 +97,12 @@ impl Objects {
 
     /// The object `payload` of `kind`, packed as a delta against the object `base` (ID and
     /// payload).
-    pub(crate) fn delta(&mut self, kind: ObjectKind, payload: &[u8], base: (&[u8], &[u8])) -> Bytes {
+    pub(crate) fn delta(
+        &mut self,
+        kind: ObjectKind,
+        payload: &[u8],
+        base: (&[u8], &[u8]),
+    ) -> Bytes {
         self.write(kind, payload, Some(base))
     }
 
@@ -166,8 +171,17 @@ impl Objects {
         headers: &str,
         description: &str,
     ) -> Bytes {
-        let headers = format!("change-id {}\n{headers}", git::encode_reverse_hex(&[seed; 16]));
-        let body = commit_body(tree, parents, committed, &headers, &format!("{description}\n"));
+        let headers = format!(
+            "change-id {}\n{headers}",
+            git::encode_reverse_hex(&[seed; 16])
+        );
+        let body = commit_body(
+            tree,
+            parents,
+            committed,
+            &headers,
+            &format!("{description}\n"),
+        );
         self.raw(ObjectKind::Commit, &body)
     }
 

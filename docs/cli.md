@@ -223,12 +223,16 @@ shl project delete old --cancel             # keep it after all
 * The project's subprojects, such as its wiki, move with it. Clones of a
   subproject need `shl remote set-url` too.
 * An edit of the default bookmark is recorded in the matching remotes too.
+* A description has at most 2,048 bytes.
 * `project delete` schedules the permanent deletion of the project in 7 days
   and prints the date, like the Danger zone of the project's settings on the
   web. It needs a project maintainer. Until then the project works as before,
   and `project delete --cancel` or the web settings cancel the deletion, also
   one that the other scheduled. Running `project delete` again prints the date
   and doesn't change it. Nothing deletes a project at once.
+* `project delete PROJECT+wiki --cancel` keeps the wiki only as long as its
+  project stays: a wiki is deleted with its project, whose own deletion
+  `project delete PROJECT --cancel` cancels.
 * `project delete` asks you to type the project path, and names the
   subprojects that go too, such as its wiki. Without a terminal it
   requires `--yes`. Once the deletion is due, the history is gone from the
@@ -268,13 +272,15 @@ shl project collaborators leave alice/demo
   project and its wiki.
 * A wiki has the people of its project; name the project instead
   (`follows_parent`).
+* Through a remote, they act only on the project that the remote recorded, as
+  `project edit` does. A server that doesn't check this yet ignores it.
 * These commands use the REST API under `<server>/api/v1`.
 
 ## Credentials
 
-Every request to a Shelter server needs a signed-in user: the protocol's
-reads and writes, clone and fetch, and the REST API. `shl` sends the
-credential of the server on each of them.
+Cloning, fetching, and reading a public project work without an account.
+Every other request to a Shelter server needs a signed-in user. `shl` sends
+the credential of the server on each request, if it has one.
 
 ```sh
 shl auth login work                                         # a server alias; signs in through the browser

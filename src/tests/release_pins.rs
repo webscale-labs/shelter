@@ -83,8 +83,10 @@ impl Fixture {
         let f = ProjectFixture::new(path).await;
         let maintainer = user_with_token(&f.state, "maintainer", false).await;
         let contributor = user_with_token(&f.state, "contributor", false).await;
-        f.collaborate(&maintainer, ProjectRole::Maintainer, false).await;
-        f.collaborate(&contributor, ProjectRole::Contributor, false).await;
+        f.collaborate(&maintainer, ProjectRole::Maintainer, false)
+            .await;
+        f.collaborate(&contributor, ProjectRole::Contributor, false)
+            .await;
         f.configure(|row| {
             row.trunk_merge_role = Set(ProjectRole::Maintainer);
             row.trunk_merge_approvals_required = Set(0);
@@ -92,7 +94,8 @@ impl Fixture {
         .await;
         let mut objects = Objects::new();
         let code = objects.commit_files(100, &[], "code", &[("main.rs", "fn main() {}\n")]);
-        f.push(objects, vec![update("main", None, Some(&code))]).await;
+        f.push(objects, vec![update("main", None, Some(&code))])
+            .await;
 
         let (pages, _) = pages();
         Self {
@@ -122,7 +125,8 @@ impl Fixture {
         let mut f = Self::without_wiki(path).await;
         f.create_wiki().await;
         let first = f.pages.first.clone();
-        f.pushes(&f.alice, vec![update("main", None, Some(&first))]).await;
+        f.pushes(&f.alice, vec![update("main", None, Some(&first))])
+            .await;
         f
     }
 
@@ -145,9 +149,13 @@ impl Fixture {
     /// The commit of the wiki's bookmark `name`, if there are both.
     async fn at(&self, name: &str) -> Option<Bytes> {
         find_by_path(&self.state.db, &self.wiki).await.unwrap()?;
-        rows::view_target(&view(&self.app, &self.wiki).await, pb::RefKind::Bookmark, name)
-            .and_then(pb::RefTarget::as_normal)
-            .cloned()
+        rows::view_target(
+            &view(&self.app, &self.wiki).await,
+            pb::RefKind::Bookmark,
+            name,
+        )
+        .and_then(pb::RefTarget::as_normal)
+        .cloned()
     }
 
     fn push_request(&self, bookmarks: Vec<pb::RefUpdate>) -> pb::PushRequest {
@@ -184,11 +192,7 @@ impl Fixture {
     }
 
     #[track_caller]
-    fn pushes(
-        &self,
-        caller: &TestUser,
-        bookmarks: Vec<pb::RefUpdate>,
-    ) -> impl Future<Output = ()> {
+    fn pushes(&self, caller: &TestUser, bookmarks: Vec<pb::RefUpdate>) -> impl Future<Output = ()> {
         async move {
             let name = &caller.username;
             let pushed = self.try_push(caller, bookmarks).await;
@@ -197,12 +201,7 @@ impl Fixture {
     }
 
     /// Asserts that the push fails with `code`; gives the message.
-    async fn refuses(
-        &self,
-        caller: &TestUser,
-        bookmark: pb::RefUpdate,
-        code: &str,
-    ) -> String {
+    async fn refuses(&self, caller: &TestUser, bookmark: pb::RefUpdate, code: &str) -> String {
         let name = bookmark.name.clone();
         let before = self.at(&name).await;
         let refused = self.try_push(caller, vec![bookmark]).await;
@@ -230,7 +229,8 @@ impl Fixture {
         if !wiki.is_null() {
             body["wiki"] = wiki;
         }
-        self.releases(&self.maintainer, "POST", "releases", body).await
+        self.releases(&self.maintainer, "POST", "releases", body)
+            .await
     }
 
     async fn publish(&self, tag: &str, wiki: Value) -> Value {
@@ -252,13 +252,15 @@ impl Fixture {
     }
 
     async fn release(&self, caller: &TestUser, tag: &str) -> (StatusCode, Value) {
-        self.releases(caller, "GET", &format!("releases/{tag}"), Value::Null).await
+        self.releases(caller, "GET", &format!("releases/{tag}"), Value::Null)
+            .await
     }
 
     /// Sets the wiki version of the published release `tag`.
     async fn try_set(&self, caller: &TestUser, tag: &str, wiki: Value) -> (StatusCode, Value) {
         let body = json!({ "wiki": wiki });
-        self.releases(caller, "PATCH", &format!("releases/{tag}"), body).await
+        self.releases(caller, "PATCH", &format!("releases/{tag}"), body)
+            .await
     }
 
     async fn set(&self, tag: &str, wiki: Value) -> Value {
@@ -268,13 +270,25 @@ impl Fixture {
     }
 
     async fn pins(&self) -> Vec<release_subproject_pin::Model> {
-        release_subproject_pin::Entity::find().all(&self.state.db).await.unwrap()
+        release_subproject_pin::Entity::find()
+            .all(&self.state.db)
+            .await
+            .unwrap()
     }
 
     /// Opens a proposal in the wiki from its bookmark `from` to `to`; gives its number.
     async fn propose(&self, caller: &TestUser, from: &str, to: &str) -> i64 {
         let body = json!({ "title": "Docs", "source": { "bookmark": from }, "to_bookmark": to });
-        let reply = rest(&self.app, caller, "POST", &self.wiki, "proposals", &[], Some(body)).await;
+        let reply = rest(
+            &self.app,
+            caller,
+            "POST",
+            &self.wiki,
+            "proposals",
+            &[],
+            Some(body),
+        )
+        .await;
         let detail = reply.json();
         assert_eq!(reply.status, StatusCode::CREATED, "{detail}");
         detail["proposal"]["number"].as_i64().unwrap()
@@ -283,17 +297,40 @@ impl Fixture {
     /// Merges proposal `#number` of the wiki with the options `body`.
     async fn merge(&self, caller: &TestUser, number: i64, mut body: Value) -> (StatusCode, Value) {
         let resource = format!("proposals/{number}");
-        let detail = rest(&self.app, caller, "GET", &self.wiki, &resource, &[], None).await.json();
+        let detail = rest(&self.app, caller, "GET", &self.wiki, &resource, &[], None)
+            .await
+            .json();
         body["head_commit_id"] = detail["proposal"]["head_commit_id"].clone();
         let resource = format!("{resource}/merge");
-        let reply = rest(&self.app, caller, "POST", &self.wiki, &resource, &[], Some(body)).await;
+        let reply = rest(
+            &self.app,
+            caller,
+            "POST",
+            &self.wiki,
+            &resource,
+            &[],
+            Some(body),
+        )
+        .await;
         (reply.status, reply.json())
     }
 
     async fn proposal_state(&self, number: i64) -> String {
         let resource = format!("proposals/{number}");
-        let reply = rest(&self.app, &self.alice, "GET", &self.wiki, &resource, &[], None).await;
-        reply.json()["proposal"]["state"].as_str().unwrap().to_owned()
+        let reply = rest(
+            &self.app,
+            &self.alice,
+            "GET",
+            &self.wiki,
+            &resource,
+            &[],
+            None,
+        )
+        .await;
+        reply.json()["proposal"]["state"]
+            .as_str()
+            .unwrap()
+            .to_owned()
     }
 }
 
@@ -316,8 +353,7 @@ fn pages() -> (Pages, Objects) {
     ]);
     let trees = [left, base, right].map(hex::encode).join(" ");
     let header = format!("jj:trees {trees}\n");
-    let conflicted =
-        objects.commit_with(4, &[&first], &tree, COMMIT_TIME, &header, "conflicted");
+    let conflicted = objects.commit_with(4, &[&first], &tree, COMMIT_TIME, &header, "conflicted");
     let pages = Pages {
         first,
         second,
@@ -347,12 +383,19 @@ fn none() -> Value {
 #[track_caller]
 fn assert_shows(release: &Value, wiki: Value, commit: &Bytes) {
     assert_eq!(release["wiki"], wiki, "{release}");
-    assert_eq!(release["wikiCommit"]["commitId"], hex::encode(commit), "{release}");
+    assert_eq!(
+        release["wikiCommit"]["commitId"],
+        hex::encode(commit),
+        "{release}"
+    );
 }
 
 #[track_caller]
 fn assert_shows_none(release: &Value) {
-    assert_eq!((&release["wiki"], &release["wikiCommit"]), (&Value::Null, &Value::Null));
+    assert_eq!(
+        (&release["wiki"], &release["wikiCommit"]),
+        (&Value::Null, &Value::Null)
+    );
 }
 
 #[tokio::test]
@@ -364,13 +407,17 @@ async fn publishing_pins_a_bookmark_that_starts_at_the_wikis_trunk() {
     assert_eq!(f.at("v1").await.as_ref(), Some(first));
 
     // The next release starts where trunk is by then, and the first one stays.
-    f.pushes(&f.alice, vec![update("main", Some(first), Some(second))]).await;
+    f.pushes(&f.alice, vec![update("main", Some(first), Some(second))])
+        .await;
     assert_shows(&f.publish("v2", Value::Null).await, bookmark("v2"), second);
 
     // Publishing again changes nothing.
     let pins = f.pins().await;
     let (status, body) = f.try_publish("v1", bookmark("main")).await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "release_exists"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "release_exists")
+    );
     assert_eq!(f.pins().await, pins);
     assert_eq!(f.at("v1").await.as_ref(), Some(first));
 
@@ -380,15 +427,28 @@ async fn publishing_pins_a_bookmark_that_starts_at_the_wikis_trunk() {
     assert_shows(&list["releases"][1], bookmark("v1"), first);
 
     // A correction of the docs shows in the release at once.
-    f.pushes(&f.alice, vec![update("v1", Some(first), Some(&f.pages.side))]).await;
-    assert_shows(&f.release(&f.bob, "v1").await.1, bookmark("v1"), &f.pages.side);
+    f.pushes(
+        &f.alice,
+        vec![update("v1", Some(first), Some(&f.pages.side))],
+    )
+    .await;
+    assert_shows(
+        &f.release(&f.bob, "v1").await.1,
+        bookmark("v1"),
+        &f.pages.side,
+    );
 }
 
 #[tokio::test]
 async fn an_existing_bookmark_is_pinned_where_it_is() {
     let f = Fixture::new().await;
-    f.pushes(&f.bob, vec![update("v1", None, Some(&f.pages.side))]).await;
-    assert_shows(&f.publish("v1", Value::Null).await, bookmark("v1"), &f.pages.side);
+    f.pushes(&f.bob, vec![update("v1", None, Some(&f.pages.side))])
+        .await;
+    assert_shows(
+        &f.publish("v1", Value::Null).await,
+        bookmark("v1"),
+        &f.pages.side,
+    );
     assert_eq!(f.at("v1").await.as_ref(), Some(&f.pages.side));
     assert_eq!(f.at("main").await.as_ref(), Some(&f.pages.first));
 }
@@ -409,8 +469,12 @@ async fn a_draft_keeps_its_choice_until_it_is_published() {
     let (_, draft) = patch(json!({ "title": "First" })).await;
     assert_eq!(draft["wiki"], bookmark("docs"));
     let (status, body) = patch(json!({ "publish": true })).await;
-    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "wiki_version_not_found"));
-    f.pushes(&f.bob, vec![update("docs", None, Some(first))]).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::NOT_FOUND, "wiki_version_not_found")
+    );
+    f.pushes(&f.bob, vec![update("docs", None, Some(first))])
+        .await;
     let (status, release) = patch(json!({ "publish": true })).await;
     assert_eq!(status, StatusCode::OK, "{release}");
     assert_shows(&release, bookmark("docs"), first);
@@ -455,7 +519,11 @@ async fn publishing_succeeds_after_a_failure_at_any_step() {
                 // Neither the release nor its pin exists without the other.
                 let rows = release::Entity::find().all(&f.state.db).await.unwrap();
                 let left = rows.iter().find(|row| row.tag == case);
-                assert_eq!(left.map(|row| row.published_at), draft.then_some(None), "{case}");
+                assert_eq!(
+                    left.map(|row| row.published_at),
+                    draft.then_some(None),
+                    "{case}"
+                );
                 assert_eq!(f.pins().await.len(), published, "{case}");
 
                 let (status, release) = publish().await;
@@ -477,7 +545,11 @@ async fn publishing_succeeds_after_a_failure_at_any_step() {
     let (status, _) = f.try_publish("v1", own()).await;
     hooks::AFTER.lock().remove(f.path);
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    f.pushes(&f.alice, vec![update("main", Some(first), Some(&f.pages.second))]).await;
+    f.pushes(
+        &f.alice,
+        vec![update("main", Some(first), Some(&f.pages.second))],
+    )
+    .await;
     assert_shows(&f.publish("v1", own()).await, bookmark("v1"), first);
 }
 
@@ -505,14 +577,19 @@ async fn a_bookmark_that_changes_during_publishing_is_never_pinned_unseen() {
         hooks::AFTER.lock().insert(f.path.to_owned(), hook);
         let (status, body) = f.try_publish(tag, Value::Null).await;
         hooks::AFTER.lock().remove(f.path);
-        assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "stale_state"), "{tag}: {body}");
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::CONFLICT, "stale_state"),
+            "{tag}: {body}"
+        );
         assert_eq!(f.release(&f.alice, tag).await.0, StatusCode::NOT_FOUND);
         assert_eq!(f.at(tag).await, moved);
 
         // The second try creates or adopts it, and then it is protected.
         let expected = moved.as_ref().unwrap_or(first);
         assert_shows(&f.publish(tag, Value::Null).await, bookmark(tag), expected);
-        f.refuses(&f.bob, update(tag, Some(expected), None), "bookmark_pinned").await;
+        f.refuses(&f.bob, update(tag, Some(expected), None), "bookmark_pinned")
+            .await;
         let to = force(tag, &f.pages.second);
         f.refuses(&f.bob, to, "trunk_push_forbidden").await;
     }
@@ -524,10 +601,13 @@ async fn a_bookmark_that_changes_during_publishing_is_never_pinned_unseen() {
 async fn a_push_checks_the_pins_there_are_when_it_is_published() {
     let f = Fixture::new().await;
     let (first, side) = (&f.pages.first, &f.pages.side);
-    f.pushes(&f.bob, vec![update("v1", None, Some(first))]).await;
+    f.pushes(&f.bob, vec![update("v1", None, Some(first))])
+        .await;
     let wiki = f.wiki_project().await;
     let project_id = rows::project_id(&wiki);
-    let context = push_context(&f.state.db, &project_id, &f.bob).await.unwrap();
+    let context = push_context(&f.state.db, &project_id, &f.bob)
+        .await
+        .unwrap();
     let storage = &wiki.storage;
     let unpinned = storage.pinned_bookmarks(wiki.id).await.unwrap();
     assert!(unpinned.is_empty());
@@ -542,7 +622,10 @@ async fn a_push_checks_the_pins_there_are_when_it_is_published() {
     let publish = async |pinned| {
         let latest = storage.latest_op(wiki.id).await.unwrap().unwrap();
         let op = next_op(&latest, "raced".into(), "test".into());
-        let published = storage.publish_op_under(wiki.id, &op, Some(pinned), None).await.unwrap();
+        let published = storage
+            .publish_op_under(wiki.id, &op, Some(pinned), None)
+            .await
+            .unwrap();
         let seq = storage.latest_seq(wiki.id).await.unwrap().unwrap();
         assert_eq!(seq, if published { op.seq } else { latest.seq });
         published
@@ -560,14 +643,25 @@ async fn a_push_checks_the_pins_there_are_when_it_is_published() {
 async fn a_tag_that_cannot_be_a_bookmark_needs_a_choice() {
     let f = Fixture::new().await;
     let first = &f.pages.first;
-    f.pushes(&f.bob, vec![update("v1", None, Some(first))]).await;
+    f.pushes(&f.bob, vec![update("v1", None, Some(first))])
+        .await;
     // `pr-N` names proposals, and `v1` can't be a bookmark and a directory of bookmarks.
     for tag in ["pr-7", "pr-7/a", "v1/a"] {
-        f.refuses_release(tag, Value::Null, "wiki_version_required").await;
-        f.refuses_release(tag, bookmark(tag), "wiki_version_required").await;
+        f.refuses_release(tag, Value::Null, "wiki_version_required")
+            .await;
+        f.refuses_release(tag, bookmark(tag), "wiki_version_required")
+            .await;
     }
-    assert_shows(&f.publish("pr-7", bookmark("main")).await, bookmark("main"), first);
-    assert_shows(&f.publish("pr-8", fixed("main")).await, fixed(&change(1)), first);
+    assert_shows(
+        &f.publish("pr-7", bookmark("main")).await,
+        bookmark("main"),
+        first,
+    );
+    assert_shows(
+        &f.publish("pr-8", fixed("main")).await,
+        fixed(&change(1)),
+        first,
+    );
     assert_shows_none(&f.publish("pr-9", none()).await);
 
     for (wiki, code) in [
@@ -578,7 +672,10 @@ async fn a_tag_that_cannot_be_a_bookmark_needs_a_choice() {
         (fixed("all()"), "bad_wiki_version"),
         (json!({ "kind": "bookmark" }), "bad_wiki_version"),
         (json!({ "kind": "change", "name": " " }), "bad_wiki_version"),
-        (json!({ "kind": "none", "name": "main" }), "bad_wiki_version"),
+        (
+            json!({ "kind": "none", "name": "main" }),
+            "bad_wiki_version",
+        ),
         (json!({ "kind": "page" }), "bad_json"),
     ] {
         f.refuses_release("v3", wiki, code).await;
@@ -589,84 +686,137 @@ async fn a_tag_that_cannot_be_a_bookmark_needs_a_choice() {
 async fn a_project_without_docs_publishes_without_a_version() {
     let mut f = Fixture::without_wiki(PARENT).await;
     assert_shows_none(&f.publish("v1", Value::Null).await);
-    f.refuses_release("v2", bookmark("main"), "wiki_not_found").await;
+    f.refuses_release("v2", bookmark("main"), "wiki_not_found")
+        .await;
     let (status, body) = f.try_set(&f.maintainer, "v1", own()).await;
-    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "wiki_not_found"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::NOT_FOUND, "wiki_not_found")
+    );
     assert_shows_none(&f.set("v1", none()).await);
 
     // An empty wiki has nothing to show either, but it can't give what a maintainer asks for.
     f.create_wiki().await;
     assert_shows_none(&f.publish("v2", Value::Null).await);
     assert_shows_none(&f.publish("pr-3", Value::Null).await);
-    f.refuses_release("v4", bookmark("main"), "wiki_version_not_found").await;
-    f.refuses_release("v4", bookmark("v4"), "wiki_version_required").await;
+    f.refuses_release("v4", bookmark("main"), "wiki_version_not_found")
+        .await;
+    f.refuses_release("v4", bookmark("v4"), "wiki_version_required")
+        .await;
     let (status, body) = f.try_set(&f.maintainer, "v1", own()).await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "wiki_version_required"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "wiki_version_required")
+    );
     assert!(view(&f.app, WIKI).await.bookmarks.is_empty());
 
     // A release never leaves docs out silently: here they are not on trunk.
-    f.pushes(&f.bob, vec![update("docs", None, Some(&f.pages.side))]).await;
-    f.refuses_release("v4", Value::Null, "wiki_version_required").await;
-    assert_shows(&f.publish("v4", bookmark("docs")).await, bookmark("docs"), &f.pages.side);
+    f.pushes(&f.bob, vec![update("docs", None, Some(&f.pages.side))])
+        .await;
+    f.refuses_release("v4", Value::Null, "wiki_version_required")
+        .await;
+    assert_shows(
+        &f.publish("v4", bookmark("docs")).await,
+        bookmark("docs"),
+        &f.pages.side,
+    );
 }
 
 #[tokio::test]
 async fn a_release_never_starts_with_conflicted_docs() {
     let f = Fixture::empty().await;
-    f.configure(|row| row.trunk_merge_no_conflicts = Set(false)).await;
-    let Pages { first, side, conflicted, .. } = &f.pages;
+    f.configure(|row| row.trunk_merge_no_conflicts = Set(false))
+        .await;
+    let Pages {
+        first,
+        side,
+        conflicted,
+        ..
+    } = &f.pages;
     let updates = [("main", conflicted), ("docs", first), ("v3", conflicted)];
     let updates = updates.map(|(name, commit)| update(name, None, Some(commit)));
     f.pushes(&f.alice, updates.to_vec()).await;
-    f.refuses_release("v1", Value::Null, "wiki_conflicted").await;
-    f.refuses_release("v1", fixed(&change(4)), "wiki_conflicted").await;
+    f.refuses_release("v1", Value::Null, "wiki_conflicted")
+        .await;
+    f.refuses_release("v1", fixed(&change(4)), "wiki_conflicted")
+        .await;
     // An existing bookmark isn't adopted then.
     let (status, body) = f.try_publish("v3", Value::Null).await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "wiki_conflicted"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "wiki_conflicted")
+    );
 
     // A bookmark that itself has several targets.
     let wiki = f.wiki_project().await;
     let latest = wiki.current_op();
     let mut op = next_op(&latest, "conflicted main".into(), "test".into());
     let bookmarks = &mut op.view.as_mut().unwrap().bookmarks;
-    let main = bookmarks.iter_mut().find(|found| found.name == "main").unwrap();
+    let main = bookmarks
+        .iter_mut()
+        .find(|found| found.name == "main")
+        .unwrap();
     main.target = Some(pb::RefTarget {
         terms: vec![first.clone(), Bytes::new(), side.clone()],
     });
     assert!(wiki.storage.publish_op(wiki.id, &op).await.unwrap());
-    f.refuses_release("v1", Value::Null, "wiki_conflicted").await;
-    f.refuses_release("v1", bookmark("main"), "wiki_conflicted").await;
-    assert_shows(&f.publish("v1", bookmark("docs")).await, bookmark("docs"), first);
+    f.refuses_release("v1", Value::Null, "wiki_conflicted")
+        .await;
+    f.refuses_release("v1", bookmark("main"), "wiki_conflicted")
+        .await;
+    assert_shows(
+        &f.publish("v1", bookmark("docs")).await,
+        bookmark("docs"),
+        first,
+    );
 }
 
 #[tokio::test]
 async fn a_pinned_bookmark_follows_the_rules_of_trunk() {
     let f = Fixture::new().await;
-    let Pages { first, second, side, conflicted } = &f.pages;
+    let Pages {
+        first,
+        second,
+        side,
+        conflicted,
+    } = &f.pages;
     f.publish("v1", Value::Null).await;
 
     // Only a project admin pushes to it, and only when the project lets admins push to trunk.
     for user in [&f.bob, &f.contributor, &f.maintainer] {
         let to = update("v1", Some(first), Some(second));
         let message = f.refuses(user, to, "trunk_push_forbidden").await;
-        assert!(message.contains("the bookmark v1, pinned by the release v1,"), "{message}");
+        assert!(
+            message.contains("the bookmark v1, pinned by the release v1,"),
+            "{message}"
+        );
         // Any other bookmark takes everyone's push, and so does one that another tag has.
         let other = format!("docs-{}", user.username);
-        f.pushes(user, vec![update(&other, None, Some(second))]).await;
+        f.pushes(user, vec![update(&other, None, Some(second))])
+            .await;
         f.pushes(user, vec![force(&other, side)]).await;
         f.pushes(user, vec![update(&other, Some(side), None)]).await;
     }
-    f.pushes(&f.alice, vec![update("v1", Some(first), Some(second))]).await;
+    f.pushes(&f.alice, vec![update("v1", Some(first), Some(second))])
+        .await;
     f.pushes(&f.dave, vec![force("v1", first)]).await;
-    f.configure(|row| row.trunk_moved_by_admin_push = Set(false)).await;
-    f.refuses(&f.alice, update("v1", Some(first), Some(second)), "trunk_push_forbidden").await;
-    f.configure(|row| row.trunk_moved_by_admin_push = Set(true)).await;
+    f.configure(|row| row.trunk_moved_by_admin_push = Set(false))
+        .await;
+    f.refuses(
+        &f.alice,
+        update("v1", Some(first), Some(second)),
+        "trunk_push_forbidden",
+    )
+    .await;
+    f.configure(|row| row.trunk_moved_by_admin_push = Set(true))
+        .await;
 
     // Conflicts.
     let to = update("v1", Some(first), Some(conflicted));
     let message = f.refuses(&f.alice, to.clone(), "trunk_rule").await;
     assert!(message.contains(&hex::encode(conflicted)), "{message}");
-    f.configure(|row| row.trunk_merge_no_conflicts = Set(false)).await;
+    f.configure(|row| row.trunk_merge_no_conflicts = Set(false))
+        .await;
     f.pushes(&f.alice, vec![to]).await;
     f.pushes(&f.alice, vec![force("v1", first)]).await;
 
@@ -675,11 +825,17 @@ async fn a_pinned_bookmark_follows_the_rules_of_trunk() {
         let delete = update("v1", Some(first), None);
         let message = f.refuses(user, delete.clone(), "bookmark_pinned").await;
         assert!(message.contains("the release v1"), "{message}");
-        let forced = pb::RefUpdate { force: true, ..delete.clone() };
+        let forced = pb::RefUpdate {
+            force: true,
+            ..delete.clone()
+        };
         f.refuses(user, forced, "bookmark_pinned").await;
         let renamed = vec![delete, update("v1.0", None, Some(first))];
         let (_, code, _) = f.try_push(user, renamed).await.unwrap_err();
-        assert_eq!((code.as_str(), f.at("v1.0").await), ("bookmark_pinned", None));
+        assert_eq!(
+            (code.as_str(), f.at("v1.0").await),
+            ("bookmark_pinned", None)
+        );
     }
 }
 
@@ -687,7 +843,9 @@ async fn a_pinned_bookmark_follows_the_rules_of_trunk() {
 async fn a_pinned_bookmark_takes_only_signed_commits_when_trunk_does() {
     let f = Fixture::empty().await;
     let alice_key = key(1, "");
-    signing_keys::add(&f.state.db, &f.alice, "", &public_line(&alice_key)).await.unwrap();
+    signing_keys::add(&f.state.db, &f.alice, "", &public_line(&alice_key))
+        .await
+        .unwrap();
     let mut objects = Objects::new();
     let mut signed = |seed: u8, parents: &[&Bytes], files: &[(&str, &[u8])]| {
         let tree = objects.tree(files);
@@ -699,16 +857,25 @@ async fn a_pinned_bookmark_takes_only_signed_commits_when_trunk_does() {
     let t2 = signed(21, &[&t1], &[("a.md", b"a\n"), ("b.md", b"b\n")]);
     let page = signed(22, &[&t1], &[("a.md", b"a\n"), ("c.md", b"c\n")]);
     let unsigned = objects.commit_files(23, &[&t1], "unsigned", &[("a.md", "b\n")]);
-    let updates = [("main", &t1), ("page", &page), ("unsigned", &unsigned), ("next", &t2)];
+    let updates = [
+        ("main", &t1),
+        ("page", &page),
+        ("unsigned", &unsigned),
+        ("next", &t2),
+    ];
     let updates = updates.map(|(name, commit)| update(name, None, Some(commit)));
     push_pack(&f.app, WIKI, objects.finish(), updates.to_vec()).await;
     f.publish("v1", Value::Null).await;
-    f.configure(|row| row.trunk_merge_changes_signed = Set(true)).await;
+    f.configure(|row| row.trunk_merge_changes_signed = Set(true))
+        .await;
 
     let to = |old: &Bytes, new: &Bytes| update("v1", Some(old), Some(new));
-    let message = f.refuses(&f.alice, to(&t1, &unsigned), "unsigned_commits").await;
+    let message = f
+        .refuses(&f.alice, to(&t1, &unsigned), "unsigned_commits")
+        .await;
     assert!(message.contains(&hex::encode(&unsigned)), "{message}");
-    f.pushes(&f.alice, vec![update("main", Some(&t1), Some(&t2))]).await;
+    f.pushes(&f.alice, vec![update("main", Some(&t1), Some(&t2))])
+        .await;
 
     // The merge rebases a signed change, and the server signs the result.
     let number = f.propose(&f.bob, "page", "main").await;
@@ -716,14 +883,19 @@ async fn a_pinned_bookmark_takes_only_signed_commits_when_trunk_does() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let main = f.at("main").await.unwrap();
     assert_ne!(main, page);
-    f.configure(|row| row.trunk_merge_server_signed = Set(false)).await;
-    let message = f.refuses(&f.alice, to(&t1, &main), "unsigned_commits").await;
+    f.configure(|row| row.trunk_merge_server_signed = Set(false))
+        .await;
+    let message = f
+        .refuses(&f.alice, to(&t1, &main), "unsigned_commits")
+        .await;
     assert!(message.contains(&hex::encode(&main)) && !message.contains(&hex::encode(&t2)));
-    f.configure(|row| row.trunk_merge_server_signed = Set(true)).await;
+    f.configure(|row| row.trunk_merge_server_signed = Set(true))
+        .await;
     f.pushes(&f.alice, vec![to(&t1, &main)]).await;
 
     // Without the rule, unsigned commits land.
-    f.configure(|row| row.trunk_merge_changes_signed = Set(false)).await;
+    f.configure(|row| row.trunk_merge_changes_signed = Set(false))
+        .await;
     f.pushes(&f.alice, vec![force("v1", &unsigned)]).await;
 }
 
@@ -731,17 +903,26 @@ async fn a_pinned_bookmark_takes_only_signed_commits_when_trunk_does() {
 async fn a_proposal_changes_a_pinned_bookmark_through_the_usual_gates() {
     let f = Fixture::new().await;
     f.publish("v1", Value::Null).await;
-    f.configure(|row| row.trunk_merge_approvals_required = Set(1)).await;
-    f.pushes(&f.bob, vec![update("fix", None, Some(&f.pages.side))]).await;
+    f.configure(|row| row.trunk_merge_approvals_required = Set(1))
+        .await;
+    f.pushes(&f.bob, vec![update("fix", None, Some(&f.pages.side))])
+        .await;
     let number = f.propose(&f.bob, "fix", "v1").await;
 
     let blocked = async |user: &TestUser| {
         let (status, body) = f.merge(user, number, json!({})).await;
-        assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "not_mergeable"), "{body}");
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::CONFLICT, "not_mergeable"),
+            "{body}"
+        );
         body["details"]["groups"][0].clone()
     };
     assert_eq!(blocked(&f.bob).await["role"]["satisfied"], false);
-    assert_eq!(blocked(&f.maintainer).await["approvals"]["satisfied"], false);
+    assert_eq!(
+        blocked(&f.maintainer).await["approvals"]["satisfied"],
+        false
+    );
     let resource = format!("proposals/{number}/reviews");
     let approve = Some(json!({ "state": "approved" }));
     let reply = rest(&f.app, &f.maintainer, "POST", WIKI, &resource, &[], approve).await;
@@ -749,7 +930,11 @@ async fn a_proposal_changes_a_pinned_bookmark_through_the_usual_gates() {
     assert_eq!(blocked(&f.contributor).await["role"]["satisfied"], false);
     let (status, body) = f.merge(&f.maintainer, number, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_shows(&f.release(&f.bob, "v1").await.1, bookmark("v1"), &f.pages.side);
+    assert_shows(
+        &f.release(&f.bob, "v1").await.1,
+        bookmark("v1"),
+        &f.pages.side,
+    );
     assert_eq!(f.at("main").await.as_ref(), Some(&f.pages.first));
 }
 
@@ -757,28 +942,50 @@ async fn a_proposal_changes_a_pinned_bookmark_through_the_usual_gates() {
 #[tokio::test]
 async fn a_merge_neither_deletes_nor_moves_the_pinned_bookmark_it_lands() {
     let f = Fixture::new().await;
-    let Pages { first, second, side, .. } = &f.pages;
+    let Pages {
+        first,
+        second,
+        side,
+        ..
+    } = &f.pages;
     let mut objects = Objects::new();
-    let files = [("README.md", "# Wiki\n"), ("side.md", "side\n"), ("last.md", "last\n")];
-    let last = objects.commit_files(5, &[side], "last", &files);
+    let files = [
+        ("README.md", "# Wiki\n"),
+        ("side.md", "side\n"),
+        ("last.md", "last\n"),
+    ];
+    let more = objects.commit_files(40, &[side], "more", &files[..2]);
+    let last = objects.commit_files(5, &[&more], "last", &files);
     let updates = [("v1", &last), ("v2", side)];
     let updates = updates.map(|(name, commit)| update(name, None, Some(commit)));
-    push_pack(&f.app, WIKI, {
-        // `last` builds on commits of the other pack.
-        let request = f.push_request(vec![update("side", None, Some(side))]);
-        assert!(super::push(&f.app, WIKI, request).await.accepted);
-        objects.finish()
-    }, updates.to_vec())
+    push_pack(
+        &f.app,
+        WIKI,
+        {
+            // `last` builds on commits of the other pack.
+            let request = f.push_request(vec![update("side", None, Some(side))]);
+            assert!(super::push(&f.app, WIKI, request).await.accepted);
+            objects.finish()
+        },
+        updates.to_vec(),
+    )
     .await;
     for tag in ["v1", "v2"] {
         f.publish(tag, Value::Null).await;
     }
-    f.pushes(&f.alice, vec![update("main", Some(first), Some(second))]).await;
+    f.pushes(&f.alice, vec![update("main", Some(first), Some(second))])
+        .await;
 
     // `v2` lands with a rebase, which would move an ordinary source to the rebased commit.
     let v2 = f.propose(&f.bob, "v2", "main").await;
-    let (status, body) = f.merge(&f.alice, v2, json!({ "delete_bookmark": true })).await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "bookmark_pinned"), "{body}");
+    let (status, body) = f
+        .merge(&f.alice, v2, json!({ "delete_bookmark": true }))
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "bookmark_pinned"),
+        "{body}"
+    );
     assert_eq!(f.proposal_state(v2).await, "open");
     assert_eq!(f.at("main").await.as_ref(), Some(second));
     let (status, body) = f.merge(&f.alice, v2, json!({})).await;
@@ -789,12 +996,16 @@ async fn a_merge_neither_deletes_nor_moves_the_pinned_bookmark_it_lands() {
 
     // A part of `v1` can't land, because the rest would be rebased in place.
     let v1 = f.propose(&f.bob, "v1", "main").await;
-    let cut = format!("proposals/{v1}/cuts/{}", change(3));
+    let cut = format!("proposals/{v1}/cuts/{}", change(40));
     let reply = rest(&f.app, &f.bob, "PUT", WIKI, &cut, &[], Some(json!({}))).await;
     assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
     let squash = json!({ "groups": 1, "strategy": "squash" });
     let (status, body) = f.merge(&f.alice, v1, squash).await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "bookmark_pinned"), "{body}");
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "bookmark_pinned"),
+        "{body}"
+    );
     assert_eq!(f.at("v1").await.as_ref(), Some(&last));
 
     // A merge of a set lands all of it, and leaves the bookmark too.
@@ -811,10 +1022,17 @@ async fn a_merge_neither_deletes_nor_moves_the_pinned_bookmark_it_lands() {
 #[tokio::test]
 async fn a_bookmark_pinned_during_a_merge_is_neither_deleted_nor_moved() {
     let f = Fixture::at_path("nea/merged").await;
-    let Pages { first, second, side, .. } = &f.pages;
+    let Pages {
+        first,
+        second,
+        side,
+        ..
+    } = &f.pages;
     f.publish("v1", none()).await;
-    f.pushes(&f.alice, vec![update("main", Some(first), Some(second))]).await;
-    f.pushes(&f.bob, vec![update("docs", None, Some(side))]).await;
+    f.pushes(&f.alice, vec![update("main", Some(first), Some(second))])
+        .await;
+    f.pushes(&f.bob, vec![update("docs", None, Some(side))])
+        .await;
     let number = f.propose(&f.bob, "docs", "main").await;
     for delete in [true, false] {
         f.set("v1", none()).await;
@@ -829,11 +1047,17 @@ async fn a_bookmark_pinned_during_a_merge_is_neither_deleted_nor_moved() {
                 assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
             })
         });
-        merge::hooks::BEFORE_PUBLISH.lock().insert(f.wiki.clone(), hook);
+        merge::hooks::BEFORE_PUBLISH
+            .lock()
+            .insert(f.wiki.clone(), hook);
         let options = json!({ "delete_bookmark": delete });
         let (status, body) = f.merge(&f.alice, number, options).await;
         merge::hooks::BEFORE_PUBLISH.lock().remove(&f.wiki);
-        assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "bookmark_pinned"), "{body}");
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::CONFLICT, "bookmark_pinned"),
+            "{body}"
+        );
         assert_eq!(f.at("docs").await.as_ref(), Some(side), "{delete}");
         assert_eq!(f.at("main").await.as_ref(), Some(second), "{delete}");
         assert_eq!(f.proposal_state(number).await, "open");
@@ -848,7 +1072,8 @@ async fn a_bookmark_pinned_during_a_merge_is_neither_deleted_nor_moved() {
 async fn a_bookmark_stays_protected_until_its_last_pin_goes() {
     let f = Fixture::new().await;
     let (first, side) = (&f.pages.first, &f.pages.side);
-    f.pushes(&f.bob, vec![update("docs", None, Some(first))]).await;
+    f.pushes(&f.bob, vec![update("docs", None, Some(first))])
+        .await;
     f.publish("v1", bookmark("docs")).await;
     f.publish("v2", bookmark("docs")).await;
     let to = update("docs", Some(first), Some(side));
@@ -856,12 +1081,22 @@ async fn a_bookmark_stays_protected_until_its_last_pin_goes() {
     assert!(message.contains("the releases v1, v2"), "{message}");
 
     // One release moves on, then the other one drops its version.
-    assert_shows(&f.set("v1", bookmark("main")).await, bookmark("main"), first);
+    assert_shows(
+        &f.set("v1", bookmark("main")).await,
+        bookmark("main"),
+        first,
+    );
     f.refuses(&f.bob, to.clone(), "trunk_push_forbidden").await;
-    f.refuses(&f.alice, update("docs", Some(first), None), "bookmark_pinned").await;
+    f.refuses(
+        &f.alice,
+        update("docs", Some(first), None),
+        "bookmark_pinned",
+    )
+    .await;
     assert_shows_none(&f.set("v2", none()).await);
     f.pushes(&f.bob, vec![to]).await;
-    f.pushes(&f.bob, vec![update("docs", Some(side), None)]).await;
+    f.pushes(&f.bob, vec![update("docs", Some(side), None)])
+        .await;
 
     // The wiki's trunk can be deleted by an admin, unless a release pins it.
     let delete = update("main", Some(first), None);
@@ -876,7 +1111,8 @@ async fn a_maintainer_sets_the_version_of_a_release_older_than_the_wiki() {
     let old = f.publish("v0.1", Value::Null).await;
     f.create_wiki().await;
     let (first, side) = (f.pages.first.clone(), f.pages.side.clone());
-    f.pushes(&f.alice, vec![update("main", None, Some(&first))]).await;
+    f.pushes(&f.alice, vec![update("main", None, Some(&first))])
+        .await;
     assert_shows_none(&f.release(&f.bob, "v0.1").await.1);
 
     for user in [&f.bob, &f.contributor] {
@@ -887,7 +1123,8 @@ async fn a_maintainer_sets_the_version_of_a_release_older_than_the_wiki() {
 
     let release = f.set("v0.1", own()).await;
     assert_shows(&release, bookmark("v0.1"), &first);
-    f.refuses(&f.bob, force("v0.1", &side), "trunk_push_forbidden").await;
+    f.refuses(&f.bob, force("v0.1", &side), "trunk_push_forbidden")
+        .await;
     // Nothing else of it changed.
     let without = |release: &Value| {
         let mut release = release.clone();
@@ -909,20 +1146,33 @@ async fn a_maintainer_sets_the_version_of_a_release_older_than_the_wiki() {
         json!({ "title": "Renamed", "wiki": none() }),
         json!({ "wiki": none(), "publish": true }),
     ] {
-        let (status, refused) =
-            f.releases(&f.maintainer, "PATCH", "releases/v0.1", body.clone()).await;
-        assert_eq!((status, code(&refused)), (StatusCode::CONFLICT, "release_published"), "{body}");
+        let (status, refused) = f
+            .releases(&f.maintainer, "PATCH", "releases/v0.1", body.clone())
+            .await;
+        assert_eq!(
+            (status, code(&refused)),
+            (StatusCode::CONFLICT, "release_published"),
+            "{body}"
+        );
     }
     // A refused version leaves the one there is.
     let (status, body) = f.try_set(&f.maintainer, "v0.1", bookmark("absent")).await;
-    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "wiki_version_not_found"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::NOT_FOUND, "wiki_version_not_found")
+    );
     assert_shows(&f.release(&f.bob, "v0.1").await.1, bookmark("v0.1"), &first);
 }
 
 #[tokio::test]
 async fn a_fixed_change_keeps_its_commit_through_rewrites_and_prune() {
     let f = Fixture::new().await;
-    let Pages { first, second, side, .. } = &f.pages;
+    let Pages {
+        first,
+        second,
+        side,
+        ..
+    } = &f.pages;
     let updates = [("page", side), ("other", second)];
     let updates = updates.map(|(name, commit)| update(name, None, Some(commit)));
     f.pushes(&f.bob, updates.to_vec()).await;
@@ -936,12 +1186,17 @@ async fn a_fixed_change_keeps_its_commit_through_rewrites_and_prune() {
     let mut objects = Objects::new();
     let files = [("README.md", "# Wiki\n"), ("side.md", "rewritten\n")];
     let rewritten = objects.commit_files(3, &[first], "side", &files);
-    let updates = vec![force("page", &rewritten), update("other", Some(second), None)];
+    let updates = vec![
+        force("page", &rewritten),
+        update("other", Some(second), None),
+    ];
     push_pack(&f.app, WIKI, objects.finish(), updates).await;
     assert_shows(&f.release(&f.bob, "v1").await.1, fixed(&change(3)), side);
 
     let path = ProjectPath::parse(WIKI).unwrap();
-    let report = prune::prune(f.store.storage.clone(), &path, false).await.unwrap();
+    let report = prune::prune(f.store.storage.clone(), &path, false)
+        .await
+        .unwrap();
     assert!(report.op_seq.is_some());
     let wiki = f.wiki_project().await;
     let known = |id: &Bytes| wiki.has_object(ObjectKind::Commit, id);
@@ -963,10 +1218,18 @@ async fn a_fixed_change_keeps_its_commit_through_rewrites_and_prune() {
         assert_shows(&f.set("v1", fixed(&name)).await, fixed(&change(3)), commit);
     }
     // A change that has no commit any more is still the one that the release shows.
-    f.pushes(&f.bob, vec![update("page", Some(&rewritten), None)]).await;
-    assert_shows(&f.set("v1", fixed(&change(3))).await, fixed(&change(3)), &rewritten);
+    f.pushes(&f.bob, vec![update("page", Some(&rewritten), None)])
+        .await;
+    assert_shows(
+        &f.set("v1", fixed(&change(3))).await,
+        fixed(&change(3)),
+        &rewritten,
+    );
     let (status, body) = f.try_set(&f.maintainer, "v1", fixed(&change(3)[..8])).await;
-    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "wiki_version_not_found"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::NOT_FOUND, "wiki_version_not_found")
+    );
     // Another change is another version.
     assert_shows(&f.set("v1", fixed("main")).await, fixed(&change(1)), first);
 }
@@ -976,11 +1239,18 @@ async fn a_fixed_change_keeps_its_commit_through_rewrites_and_prune() {
 async fn an_unchanged_save_never_undoes_an_update() {
     let f = Fixture::at_path("nea/updated").await;
     let Pages { first, side, .. } = &f.pages;
-    f.pushes(&f.bob, vec![update("page", None, Some(side))]).await;
+    f.pushes(&f.bob, vec![update("page", None, Some(side))])
+        .await;
     f.publish("v1", fixed("page")).await;
     let mut objects = Objects::new();
     let rewritten = objects.commit_files(3, &[first], "side", &[("side.md", "rewritten\n")]);
-    push_pack(&f.app, &f.wiki, objects.finish(), vec![force("page", &rewritten)]).await;
+    push_pack(
+        &f.app,
+        &f.wiki,
+        objects.finish(),
+        vec![force("page", &rewritten)],
+    )
+    .await;
 
     let (app, token) = (f.app.clone(), f.maintainer.bearer());
     let uri = format!("/api/v1/projects/{}/releases/v1", f.path);
@@ -1001,8 +1271,16 @@ async fn an_unchanged_save_never_undoes_an_update() {
     hooks::AFTER.lock().insert(f.path.to_owned(), hook);
     let (status, body) = f.try_set(&f.maintainer, "v1", fixed(&change(3))).await;
     hooks::AFTER.lock().remove(f.path);
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "stale_state"), "{body}");
-    assert_shows(&f.release(&f.bob, "v1").await.1, fixed(&change(3)), &rewritten);
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "stale_state"),
+        "{body}"
+    );
+    assert_shows(
+        &f.release(&f.bob, "v1").await.1,
+        fixed(&change(3)),
+        &rewritten,
+    );
 }
 
 /// Anyone can push a bookmark with the name of a tag, and the release takes it. The answers say
@@ -1010,8 +1288,14 @@ async fn an_unchanged_save_never_undoes_an_update() {
 #[tokio::test]
 async fn releases_say_when_their_docs_are_not_in_trunk() {
     let f = Fixture::new().await;
-    let Pages { first, second, side, .. } = &f.pages;
-    f.pushes(&f.alice, vec![update("main", Some(first), Some(second))]).await;
+    let Pages {
+        first,
+        second,
+        side,
+        ..
+    } = &f.pages;
+    f.pushes(&f.alice, vec![update("main", Some(first), Some(second))])
+        .await;
     let updates = [("v1", side), ("v2", first), ("v3", second)];
     let updates = updates.map(|(name, commit)| update(name, None, Some(commit)));
     f.pushes(&f.bob, updates.to_vec()).await;
@@ -1029,11 +1313,17 @@ async fn releases_say_when_their_docs_are_not_in_trunk() {
         assert_eq!(outside(&f.release(&f.bob, tag).await.1), expected, "{tag}");
     }
     let (_, list) = f.releases(&f.bob, "GET", "releases", Value::Null).await;
-    let listed: Vec<bool> = list["releases"].as_array().unwrap().iter().map(outside).collect();
+    let listed: Vec<bool> = list["releases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(outside)
+        .collect();
     assert_eq!(listed, [false, false, true, false, false, false, true]);
 
     // A review that lands the change in trunk ends it, as far as the commit stays the same.
-    f.pushes(&f.alice, vec![update("v2", Some(first), Some(side))]).await;
+    f.pushes(&f.alice, vec![update("v2", Some(first), Some(side))])
+        .await;
     assert!(outside(&f.release(&f.bob, "v2").await.1));
     f.pushes(&f.alice, vec![force("main", side)]).await;
     for (tag, expected) in [("v1", false), ("v2", false), ("v3", true)] {
@@ -1066,7 +1356,8 @@ async fn docs_that_a_proposal_merged_are_reviewed() {
     assert_eq!(f.at("main").await.as_ref(), Some(first));
     assert_eq!(unreviewed().await, false);
 
-    f.pushes(&f.alice, vec![update("v1", Some(side), Some(&direct))]).await;
+    f.pushes(&f.alice, vec![update("v1", Some(side), Some(&direct))])
+        .await;
     assert_eq!(unreviewed().await, true);
     merge("above").await;
     assert_eq!(f.at("v1").await.as_ref(), Some(&above));
@@ -1080,8 +1371,10 @@ async fn a_release_through_a_stale_project_starts_at_todays_trunks() {
     let f = Fixture::new().await;
     let Pages { first, side, .. } = &f.pages;
     let code = f.target(pb::RefKind::Bookmark, "main").await.unwrap();
-    f.push(Objects::new(), vec![update("stable", None, Some(&code))]).await;
-    f.pushes(&f.alice, vec![update("docs", None, Some(first))]).await;
+    f.push(Objects::new(), vec![update("stable", None, Some(&code))])
+        .await;
+    f.pushes(&f.alice, vec![update("docs", None, Some(first))])
+        .await;
     let other = f.store.state(Limits::default()).await;
     let wiki = ProjectPath::parse(WIKI).unwrap();
     for path in [&f.project_path(), &wiki] {
@@ -1093,19 +1386,35 @@ async fn a_release_through_a_stale_project_starts_at_todays_trunks() {
         default_bookmark: Some("docs".into()),
         ..Default::default()
     };
-    projects::update(&f.state, &wiki, Ok(None), request).await.unwrap();
+    projects::update(&f.state, &wiki, Ok(None), request)
+        .await
+        .unwrap();
     let mut objects = Objects::new();
     let evil = objects.commit_files(101, &[&code], "evil", &[("main.rs", "evil\n")]);
     let moved = vec![update("main", Some(&code), Some(&evil))];
-    let pushed = f.push_as(&f.bob, push_request(objects.finish(), moved)).await;
+    let pushed = f
+        .push_as(&f.bob, push_request(objects.finish(), moved))
+        .await;
     assert!(pushed.accepted, "{pushed:?}");
-    let moved = [update("main", Some(first), Some(side)), update("v2", None, Some(side))];
+    let moved = [
+        update("main", Some(first), Some(side)),
+        update("v2", None, Some(side)),
+    ];
     f.pushes(&f.bob, moved.to_vec()).await;
 
     let app = router(other);
     for (tag, docs, outside) in [("v1", first, false), ("v2", side, true)] {
         let body = json!({ "tag": tag, "title": tag, "publish": true });
-        let reply = rest(&app, &f.maintainer, "POST", PARENT, "releases", &[], Some(body)).await;
+        let reply = rest(
+            &app,
+            &f.maintainer,
+            "POST",
+            PARENT,
+            "releases",
+            &[],
+            Some(body),
+        )
+        .await;
         let release = reply.json();
         assert_eq!(reply.status, StatusCode::CREATED, "{release}");
         assert_eq!(release["commit"]["commitId"], hex::encode(&code), "{tag}");
@@ -1124,8 +1433,13 @@ async fn a_preview_shows_a_rewritten_change_and_unreviewed_docs() {
     f.pushes(&f.bob, updates.to_vec()).await;
     f.publish("v1", fixed("page")).await;
     let (state, _, context) = signed_in_leah(&f.store).await;
-    let viewer =
-        async || Extract::for_test(SignedIn::from_treat_request(&context, &state).await.unwrap());
+    let viewer = async || {
+        Extract::for_test(
+            SignedIn::from_treat_request(&context, &state)
+                .await
+                .unwrap(),
+        )
+    };
     let version = |kind, name: &str| WikiVersion {
         kind,
         name: Some(name.to_owned()).filter(|name| !name.is_empty()),
@@ -1138,14 +1452,24 @@ async fn a_preview_shows_a_rewritten_change_and_unreviewed_docs() {
 
     for (tag, outside) in [("v2", true), ("v3", false), ("v4", false)] {
         let shown = preview(tag, WikiVersionKind::Tag, "").await;
-        assert_eq!((shown.creates, shown.unreviewed), (tag == "v4", outside), "{tag}");
+        assert_eq!(
+            (shown.creates, shown.unreviewed),
+            (tag == "v4", outside),
+            "{tag}"
+        );
     }
 
     let same = preview("v1", WikiVersionKind::Change, &change(3)).await;
     assert!(same.unreviewed && same.rewritten.is_none());
     let mut objects = Objects::new();
     let rewritten = objects.commit_files(3, &[first], "side", &[("side.md", "rewritten\n")]);
-    push_pack(&f.app, WIKI, objects.finish(), vec![force("page", &rewritten)]).await;
+    push_pack(
+        &f.app,
+        WIKI,
+        objects.finish(),
+        vec![force("page", &rewritten)],
+    )
+    .await;
     let (old, new) = (hex::encode(side), hex::encode(&rewritten));
     let current = format!("commit_id({new})");
     // At first `v2` still has the old commit, so the change has two.
@@ -1155,7 +1479,10 @@ async fn a_preview_shows_a_rewritten_change_and_unreviewed_docs() {
             let shown = preview("v1", WikiVersionKind::Change, &name).await;
             assert_eq!(&shown.commit.commit_id, commit, "{name}");
             let both = shown.rewritten.unwrap();
-            assert_eq!((&both.pinned.commit_id, &both.current.commit_id), (&old, &new));
+            assert_eq!(
+                (&both.pinned.commit_id, &both.current.commit_id),
+                (&old, &new)
+            );
         }
     }
     // A new release has nothing to keep.
@@ -1168,8 +1495,12 @@ async fn a_preview_shows_a_rewritten_change_and_unreviewed_docs() {
             tag: "v1".into(),
             wiki: version(WikiVersionKind::Change, &name),
         };
-        let form = ValidatedForm::validate(form, &state, &context).await.unwrap();
-        releases::save_release_wiki(&state, viewer().await, form).await.unwrap();
+        let form = ValidatedForm::validate(form, &state, &context)
+            .await
+            .unwrap();
+        releases::save_release_wiki(&state, viewer().await, form)
+            .await
+            .unwrap();
         assert_shows(&f.release(&f.bob, "v1").await.1, fixed(&change(3)), commit);
     }
 }
@@ -1178,12 +1509,19 @@ async fn a_preview_shows_a_rewritten_change_and_unreviewed_docs() {
 async fn a_wiki_has_no_releases_of_its_own() {
     let f = Fixture::new().await;
     let (state, _, context) = signed_in_leah(&f.store).await;
-    let viewer =
-        async || Extract::for_test(SignedIn::from_treat_request(&context, &state).await.unwrap());
+    let viewer = async || {
+        Extract::for_test(
+            SignedIn::from_treat_request(&context, &state)
+                .await
+                .unwrap(),
+        )
+    };
     // The parent has a draft of the same tag.
     let tag = "v0";
     let draft = json!({ "tag": tag, "title": "Zero" });
-    let (status, _) = f.releases(&f.maintainer, "POST", "releases", draft.clone()).await;
+    let (status, _) = f
+        .releases(&f.maintainer, "POST", "releases", draft.clone())
+        .await;
     assert_eq!(status, StatusCode::CREATED);
     let wiki = find_by_path(&f.state.db, WIKI).await.unwrap().unwrap().id;
 
@@ -1200,8 +1538,17 @@ async fn a_wiki_has_no_releases_of_its_own() {
             let reply = rest(&f.app, caller, method, WIKI, resource, &[], body).await;
             let answer = reply.json();
             let refused = (StatusCode::BAD_REQUEST, "no_releases");
-            assert_eq!((reply.status, code(&answer)), refused, "{method} {resource}");
-            assert!(answer["message"].as_str().unwrap().contains("Write one in nea/shelter."));
+            assert_eq!(
+                (reply.status, code(&answer)),
+                refused,
+                "{method} {resource}"
+            );
+            assert!(
+                answer["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Write one in nea/shelter.")
+            );
         }
     }
     #[track_caller]
@@ -1209,7 +1556,10 @@ async fn a_wiki_has_no_releases_of_its_own() {
         let Err(ActionError::Error(error)) = refused else {
             panic!("not refused: {refused:?}");
         };
-        assert!(error.to_string().contains("no releases of its own"), "{error}");
+        assert!(
+            error.to_string().contains("no releases of its own"),
+            "{error}"
+        );
     }
     let form = ReleaseForm {
         path: WIKI.into(),
@@ -1222,14 +1572,18 @@ async fn a_wiki_has_no_releases_of_its_own() {
         wiki: WikiVersion::default(),
         publish: false,
     };
-    let form = ValidatedForm::validate(form, &state, &context).await.unwrap();
+    let form = ValidatedForm::validate(form, &state, &context)
+        .await
+        .unwrap();
     assert_refused(releases::save_release(&state, viewer().await, form).await);
     let form = ReleaseWikiForm {
         path: WIKI.into(),
         tag: tag.into(),
         wiki: WikiVersion::default(),
     };
-    let form = ValidatedForm::validate(form, &state, &context).await.unwrap();
+    let form = ValidatedForm::validate(form, &state, &context)
+        .await
+        .unwrap();
     assert_refused(releases::save_release_wiki(&state, viewer().await, form).await);
     let deleted = releases::delete_release_draft(&state, viewer().await, WIKI.into(), tag.into());
     assert_eq!(deleted.await.unwrap_err().code, "no_releases");
@@ -1261,9 +1615,13 @@ async fn pins_go_with_the_wiki_and_with_the_project() {
     }
     // The draft asks for docs that are gone.
     let publish = json!({ "publish": true });
-    let (status, body) =
-        f.releases(&f.maintainer, "PATCH", "releases/v3", publish.clone()).await;
-    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "wiki_not_found"));
+    let (status, body) = f
+        .releases(&f.maintainer, "PATCH", "releases/v3", publish.clone())
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::NOT_FOUND, "wiki_not_found")
+    );
 
     // A new wiki starts without pins, although it has the same bookmarks.
     f.create_wiki().await;
@@ -1271,9 +1629,12 @@ async fn pins_go_with_the_wiki_and_with_the_project() {
     let updates = ["main", "v1"].map(|name| update(name, None, Some(&first)));
     f.pushes(&f.alice, updates.to_vec()).await;
     assert_shows_none(&f.release(&f.bob, "v1").await.1);
-    f.pushes(&f.bob, vec![update("v1", Some(&first), None)]).await;
+    f.pushes(&f.bob, vec![update("v1", Some(&first), None)])
+        .await;
     assert_shows(&f.set("v1", own()).await, bookmark("v1"), &first);
-    let (_, release) = f.releases(&f.maintainer, "PATCH", "releases/v3", publish).await;
+    let (_, release) = f
+        .releases(&f.maintainer, "PATCH", "releases/v3", publish)
+        .await;
     assert_shows(&release, bookmark("main"), &first);
 
     // A move of the project keeps them.
@@ -1290,7 +1651,13 @@ async fn pins_go_with_the_wiki_and_with_the_project() {
 
     delete(&f, "nea/moved").await;
     assert!(f.pins().await.is_empty());
-    assert!(project::Entity::find().all(&f.state.db).await.unwrap().is_empty());
+    assert!(
+        project::Entity::find()
+            .all(&f.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -1308,11 +1675,16 @@ async fn a_database_from_before_pins_gets_them() {
     assert_eq!(draft["wiki"]["kind"], "tag");
     assert_shows(&f.set("v1", own()).await, bookmark("v1"), &f.pages.first);
     let publish = json!({ "publish": true });
-    let (_, release) = f.releases(&f.maintainer, "PATCH", "releases/v2", publish).await;
+    let (_, release) = f
+        .releases(&f.maintainer, "PATCH", "releases/v2", publish)
+        .await;
     assert_shows(&release, bookmark("v2"), &f.pages.first);
     // The table has the foreign keys that delete a pin with its wiki.
     let wiki = project_row(&f.state, WIKI).await.id.unwrap();
-    project::Entity::delete_by_id(wiki).exec(&f.state.db).await.unwrap();
+    project::Entity::delete_by_id(wiki)
+        .exec(&f.state.db)
+        .await
+        .unwrap();
     assert!(f.pins().await.is_empty());
 }
 
@@ -1328,10 +1700,21 @@ async fn the_forms_put_a_refused_version_at_its_field() {
     let pack = objects.finish();
     let main = || vec![update("main", None, Some(&commit))];
     push_pack(&app, PARENT, pack.clone(), main()).await;
-    let viewer =
-        async || Extract::for_test(SignedIn::from_treat_request(&context, &state).await.unwrap());
-    let bookmarks =
-        async || releases::release_wiki_bookmarks(&state, super::guard(&context, &state).await, PARENT.into()).await;
+    let viewer = async || {
+        Extract::for_test(
+            SignedIn::from_treat_request(&context, &state)
+                .await
+                .unwrap(),
+        )
+    };
+    let bookmarks = async || {
+        releases::release_wiki_bookmarks(
+            &state,
+            super::guard(&context, &state).await,
+            PARENT.into(),
+        )
+        .await
+    };
     assert_eq!(bookmarks().await.unwrap(), None);
     create_wiki(&state, PARENT).await;
     push_pack(&app, WIKI, pack, main()).await;
@@ -1345,8 +1728,14 @@ async fn the_forms_put_a_refused_version_at_its_field() {
         let viewer = viewer().await;
         releases::preview_release_wiki(&state, viewer, PARENT.into(), tag.into(), wiki).await
     };
-    let shown = preview("v1", WikiVersion::default()).await.unwrap().unwrap();
-    assert_eq!((shown.bookmark.as_deref(), shown.creates), (Some("v1"), true));
+    let shown = preview("v1", WikiVersion::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (shown.bookmark.as_deref(), shown.creates),
+        (Some("v1"), true)
+    );
     assert_eq!(shown.commit.commit_id, hex::encode(&commit));
     let refused = preview("pr-1", WikiVersion::default()).await.err().unwrap();
     assert_eq!(refused.code, "wiki_version_required");
@@ -1356,7 +1745,10 @@ async fn the_forms_put_a_refused_version_at_its_field() {
         name: Some("main".into()),
     };
     let shown = preview("", chosen).await.unwrap().unwrap();
-    assert_eq!((shown.bookmark.as_deref(), shown.creates), (Some("main"), false));
+    assert_eq!(
+        (shown.bookmark.as_deref(), shown.creates),
+        (Some("main"), false)
+    );
     // A preview writes nothing.
     assert_eq!(view(&app, WIKI).await.bookmarks.len(), 1);
 
@@ -1372,7 +1764,9 @@ async fn the_forms_put_a_refused_version_at_its_field() {
             wiki,
             publish: true,
         };
-        let form = ValidatedForm::validate(form, &state, &context).await.unwrap();
+        let form = ValidatedForm::validate(form, &state, &context)
+            .await
+            .unwrap();
         releases::save_release(&state, viewer().await, form).await
     };
     let set = async |wiki| {
@@ -1381,7 +1775,9 @@ async fn the_forms_put_a_refused_version_at_its_field() {
             tag: "pr-1".into(),
             wiki,
         };
-        let form = ValidatedForm::validate(form, &state, &context).await.unwrap();
+        let form = ValidatedForm::validate(form, &state, &context)
+            .await
+            .unwrap();
         releases::save_release_wiki(&state, viewer().await, form).await
     };
     #[track_caller]
@@ -1393,9 +1789,15 @@ async fn the_forms_put_a_refused_version_at_its_field() {
             panic!("{issues:?}");
         };
         assert_eq!(issue.code(), code);
-        assert_eq!(issue.path(), treat::field!(ReleaseForm.wiki.name).segments());
+        assert_eq!(
+            issue.path(),
+            treat::field!(ReleaseForm.wiki.name).segments()
+        );
     }
-    assert_issue(save("pr-1", WikiVersion::default()).await, "wiki_version_required");
+    assert_issue(
+        save("pr-1", WikiVersion::default()).await,
+        "wiki_version_required",
+    );
     let unnamed = version(WikiVersionKind::Bookmark, None);
     assert_issue(save("pr-1", unnamed).await, "bad_wiki_version");
     let Err(ActionError::Error(redirect)) =
@@ -1405,7 +1807,12 @@ async fn the_forms_put_a_refused_version_at_its_field() {
     };
     assert_eq!(redirect.location(), Some("/nea/shelter/releases/pr-1"));
     assert_issue(set(WikiVersion::default()).await, "wiki_version_required");
-    set(version(WikiVersionKind::Bookmark, Some("main"))).await.unwrap();
-    let pins = release_subproject_pin::Entity::find().all(&state.db).await.unwrap();
+    set(version(WikiVersionKind::Bookmark, Some("main")))
+        .await
+        .unwrap();
+    let pins = release_subproject_pin::Entity::find()
+        .all(&state.db)
+        .await
+        .unwrap();
     assert_eq!(pins[0].bookmark.as_deref(), Some("main"));
 }

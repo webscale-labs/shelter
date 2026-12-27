@@ -14,6 +14,10 @@
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
+      runnerSystems = [ "x86_64-linux" "aarch64-linux" ];
+      runnerFor = runnerSystem: nixpkgs.legacyPackages.${runnerSystem}.callPackage ./nix/runner-package.nix {
+        playpen = playpen.outPath;
+      };
     in {
       # The setup-linked environment, with the package root of the linked checkout on
       # the path of its script. Enter it once, then use the commands of the README:
@@ -41,7 +45,24 @@
         };
       };
 
-      nixosModules.shelter-runner = import ./nix/runner-module.nix;
+      # The program of a remote CI runner: nix build .#shelter-runner
+      packages = nixpkgs.lib.genAttrs runnerSystems (runnerSystem: {
+        shelter-runner = runnerFor runnerSystem;
+      });
+
+      # With the runner, the VMM and the guest image that belong together.
+      nixosModules.shelter-runner = { lib, pkgs, ... }:
+        let
+          host = pkgs.stdenv.hostPlatform.system;
+          guest = playpen.packages.${host};
+        in {
+          imports = [ ./nix/runner-module.nix ];
+          services.shelter-runner = {
+            package = lib.mkDefault (runnerFor host);
+            vmm = lib.mkDefault "${guest.vmm}/bin/playpen-vmm";
+            image = lib.mkDefault guest.image-nix;
+          };
+        };
       nixosModules.shelter-ssh-ca = import ./nix/ssh-ca-module.nix;
 
       # `pkgs` is that of the system that runs the effect.

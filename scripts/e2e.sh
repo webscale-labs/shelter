@@ -377,6 +377,84 @@ if git -C git-clone-v2 push origin main 2>/dev/null; then
   fail "git push over read-only Git HTTP succeeded"
 fi
 
+step "a public project without an account"
+cd "$TMP"
+"$SH" init open
+cd open
+mkdir src && seq 1 5000 > src/numbers.txt && jj describe -m "Numbers"
+jj new -m "Open" && echo "the password" > notes.txt && jj bookmark create main -r @
+"$SH" project create "$BASE/alice/open"
+"$SH" push -b main
+removed="$(commit_id main)"
+jj edit --ignore-immutable main
+echo "nothing to see" > notes.txt
+jj describe --ignore-immutable -m "Open, cleaned up"
+"$SH" push -b main
+[[ "$(commit_id main)" != "$removed" ]] || fail "main was not rewritten"
+jj new main -m "Released" && echo 1 > VERSION && jj bookmark create next -r @
+"$SH" push -b next
+tagged="$(commit_id next)"
+rest() { curl -sfS -H "Authorization: Bearer $SHELTER_TOKEN" -H 'Content-Type: application/json' "$@"; }
+API="$BASE/api/v1/projects/alice/open"
+rest "$API/releases" -d '{"tag":"v1","revision":"next","title":"One","publish":true}' >/dev/null
+# From here on, only the tag and the release have the commit.
+jj bookmark delete next && "$SH" push --deleted
+jj new main -m "Proposed" && echo proposed > proposed.txt
+"$SH" pr
+proposed="$(commit_id @)"
+number="$(rest "$API/proposals?state=open" | node -pe 'JSON.parse(require("fs").readFileSync(0)).proposals[0].number')"
+node --disable-warning=ExperimentalWarning - "$TMP/server-data/shelter.db" <<'JS'
+const { DatabaseSync } = require("node:sqlite");
+new DatabaseSync(process.argv[2], { timeout: 10_000 })
+  .exec("UPDATE projects SET visibility = 'public' WHERE path = 'alice/open'");
+JS
+anyone() {
+  env -u SHELTER_TOKEN SHELTER_CREDENTIALS="$TMP/no-credentials.toml" GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_TERMINAL_PROMPT=0 "$@"
+}
+cd "$TMP"
+if anyone "$SH" clone "$URL" closed 2>/dev/null; then fail "a clone of a members project needed no account"; fi
+anyone "$SH" clone "$BASE/alice/open" open-shl
+anyone git clone -q "$BASE/alice/open.git" open-git
+anyone git -c protocol.version=1 clone -q "$BASE/alice/open" open-git-v1
+anyone git clone -q --depth 1 "$BASE/alice/open.git" open-shallow
+cd open-shl
+[[ "$(commit_id main@origin)" == "$(cd ../open && commit_id main)" ]] || fail "shl cloned another main"
+[[ "$(commit_id v1)" == "$tagged" ]] || fail "shl cloned no tag"
+cmp src/numbers.txt ../open/src/numbers.txt || fail "shl cloned other files"
+anyone "$SH" pr fetch "$number"
+[[ "$(commit_id "pr-$number@origin")" == "$proposed" ]] || fail "shl fetched no proposal"
+cd ..
+for clone in open-git open-git-v1; do
+  [[ "$(git -C "$clone" rev-parse v1)" == "$tagged" ]] || fail "$clone has no tag"
+  cmp "$clone/src/numbers.txt" open/src/numbers.txt || fail "$clone has other files"
+  git -C "$clone" fsck --full --strict --no-progress
+done
+# A fetch brings what is new, also past a rewrite.
+cd open
+jj new main -m "More" && echo more > more.txt && jj bookmark move main --to @
+"$SH" push -b main
+jj describe --ignore-immutable main -m "More, reworded"
+"$SH" push -b main
+cd ../open-shl
+anyone "$SH" fetch
+[[ "$(commit_id main@origin)" == "$(cd ../open && commit_id main)" ]] || fail "shl fetched another main"
+cd ..
+for clone in open-git open-git-v1 open-shallow; do
+  anyone git -C "$clone" pull -q --ff-only
+  [[ "$(git -C "$clone" rev-parse HEAD)" == "$(cd open && commit_id main)" ]] || fail "$clone pulled another main"
+done
+anyone git -C open-shallow fetch -q --unshallow
+git -C open-shallow fsck --full --strict --no-progress
+# Files, by their path at the bookmark, the tag, and the proposal; and the download of the release.
+for rev in main v1 "$proposed"; do
+  curl -sfS "$API/raw/$rev/notes.txt" | contains "nothing to see" || fail "notes.txt at $rev"
+done
+curl -sfS "$API/releases/v1/open-1.tar.gz" | tar tz | contains "src/numbers.txt" || fail "the release has no archive"
+# Not what was moved away from.
+[[ "$(curl -s -o /dev/null -w '%{http_code}' "$API/raw/$removed/notes.txt")" == 404 ]] || fail "a removed file is public"
+if anyone git -C open-git fetch -q origin "$removed" 2>/dev/null; then fail "a removed commit is public"; fi
+
 step "collaborators"
 cd "$TMP/alice"
 node --disable-warning=ExperimentalWarning - "$TMP/server-data/shelter.db" <<'JS'

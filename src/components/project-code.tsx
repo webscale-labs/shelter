@@ -799,6 +799,7 @@ const NO_OUTLINE: Record<NoOutline, string> = {
   too_large: "This file is too large to list its symbols.",
   conflict: "This file is conflicted at this revision, so its symbols are not listed.",
   not_file: "Symbolic links and submodules have no symbols.",
+  unparsable: "This file is too much for the parser, so its symbols are not listed.",
 };
 
 function SymbolList({ outline }: { outline: FileSymbols | Failed }) {

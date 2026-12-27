@@ -16,11 +16,11 @@ use super::fixture::ProjectFixture;
 use super::git_http::spawn_server;
 use super::objects::Objects;
 use super::update;
-use crate::server::{ci_effects, ci_runners};
 use crate::server::enums::{ProjectSecretKind, SecretAvailability};
 use crate::server::proposals::rows;
 use crate::server::query::statement;
 use crate::server::secrets::{self, UpsertProjectSecret};
+use crate::server::{ci_effects, ci_runners};
 
 /// `deploy` keeps a counter in a state file and reads its secrets; `notify` sends a request.
 const FLAKE: &str = r#"{
@@ -67,14 +67,22 @@ struct Ended {
 
 async fn effect(f: &ProjectFixture, name: &str) -> Ended {
     for _ in 0..600 {
-        let query = "SELECT status, coalesce(log, ''), coalesce(result_json, 'null') FROM sandbox_jobs
+        let query =
+            "SELECT status, coalesce(log, ''), coalesce(result_json, 'null') FROM sandbox_jobs
              WHERE kind = 'effect' AND effect_name = ? ORDER BY id DESC LIMIT 1";
         let row = f.state.db.query_one_raw(statement(query, [name.into()]));
-        let row = row.await.unwrap().unwrap_or_else(|| panic!("{name} was not queued"));
+        let row = row
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("{name} was not queued"));
         let column = |index| row.try_get_by_index::<String>(index).unwrap();
         if !matches!(column(0).as_str(), "queued" | "running") {
             let result = serde_json::from_str(&column(2)).unwrap();
-            return Ended { status: column(0), log: column(1), result };
+            return Ended {
+                status: column(0),
+                log: column(1),
+                result,
+            };
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -83,9 +91,19 @@ async fn effect(f: &ProjectFixture, name: &str) -> Ended {
 
 async fn with_secrets(f: &ProjectFixture) {
     for (name, kind, host, value) in [
-        ("KUBECONFIG", ProjectSecretKind::File, None, "hunter2-in-a-file"),
+        (
+            "KUBECONFIG",
+            ProjectSecretKind::File,
+            None,
+            "hunter2-in-a-file",
+        ),
         // Without a dry-run value.
-        ("PROD", ProjectSecretKind::HttpHeader, Some("prod.example:80"), "Bearer real"),
+        (
+            "PROD",
+            ProjectSecretKind::HttpHeader,
+            Some("prod.example:80"),
+            "Bearer real",
+        ),
     ] {
         let input = UpsertProjectSecret {
             name: name.into(),
@@ -96,7 +114,9 @@ async fn with_secrets(f: &ProjectFixture) {
             value: value.into(),
             dry_run_value: None,
         };
-        secrets::upsert(&f.state, &f.alice.user, &f.project_path(), input).await.unwrap();
+        secrets::upsert(&f.state, &f.alice.user, &f.project_path(), input)
+            .await
+            .unwrap();
     }
 }
 
@@ -116,7 +136,13 @@ async fn check_deploy(f: &ProjectFixture, commit: &str) {
     assert!(!log.contains("hunter2"), "{log}");
     assert_eq!(ended.result["exitCode"], 0, "{}", ended.result);
     let project = rows::project_id(&*f.project().await);
-    assert_eq!(ci_effects::read_effect_state(&f.state.data_dir, &project, "count").await.unwrap().unwrap(), b"saved");
+    assert_eq!(
+        ci_effects::read_effect_state(&f.state.data_dir, &project, "count")
+            .await
+            .unwrap()
+            .unwrap(),
+        b"saved"
+    );
     // The secret that entered the VM has its row in the audit log.
     let row = f.state.db.query_one_raw(statement(
         "SELECT secret_name FROM secret_audit_events WHERE secret_name = 'KUBECONFIG'",
@@ -128,7 +154,9 @@ async fn check_deploy(f: &ProjectFixture, commit: &str) {
 /// Starts a scratch run of all effects at `commit`. Gives its resource.
 async fn dry_run(f: &ProjectFixture, commit: &str) -> String {
     let input = json!({ "commit_id": commit, "change_id": "01".repeat(16), "run_effects": true });
-    let (status, scratch) = f.rest(&f.alice, "POST", "scratch-runs", &[], Some(input)).await;
+    let (status, scratch) = f
+        .rest(&f.alice, "POST", "scratch-runs", &[], Some(input))
+        .await;
     assert_eq!(status, StatusCode::CREATED, "{scratch}");
     format!("scratch-runs/{}", scratch["id"])
 }
@@ -137,10 +165,22 @@ async fn check_dry_run(f: &ProjectFixture, resource: &str) {
     let (_, scratch) = f.rest(&f.alice, "GET", resource, &[], None).await;
     let log = scratch["log"].as_str().unwrap();
     assert_eq!(scratch["status"], "passed", "{log}");
-    assert!(log.contains("dry run 1") && !log.contains("hunter2"), "{log}");
+    assert!(
+        log.contains("dry run 1") && !log.contains("hunter2"),
+        "{log}"
+    );
     let recorded = scratch["recordedRequests"].as_array().unwrap();
-    let recorded: Vec<_> = recorded.iter().map(|r| [&r["method"], &r["host"], &r["path"]]).collect();
-    assert_eq!(recorded, [["PUT", "shelter.internal", "state/count"], ["POST", "prod.example", "/v1/deploys"]]);
+    let recorded: Vec<_> = recorded
+        .iter()
+        .map(|r| [&r["method"], &r["host"], &r["path"]])
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            ["PUT", "shelter.internal", "state/count"],
+            ["POST", "prod.example", "/v1/deploys"]
+        ]
+    );
 }
 
 async fn queue_trunk(f: &ProjectFixture, commit: &str) {
@@ -156,11 +196,24 @@ async fn queue_trunk(f: &ProjectFixture, commit: &str) {
 /// Waits until no job of `kind` waits or runs.
 async fn ended(f: &ProjectFixture, kind: &str) {
     for _ in 0..600 {
-        let query = "SELECT count(*) FROM sandbox_jobs WHERE kind = ? AND status IN ('queued', 'running')";
-        let row = f.state.db.query_one_raw(statement(query, [kind.into()])).await.unwrap().unwrap();
+        let query =
+            "SELECT count(*) FROM sandbox_jobs WHERE kind = ? AND status IN ('queued', 'running')";
+        let row = f
+            .state
+            .db
+            .query_one_raw(statement(query, [kind.into()]))
+            .await
+            .unwrap()
+            .unwrap();
         if row.try_get_by_index::<i64>(0).unwrap() == 0 {
             let query = "SELECT status, coalesce(log, '') FROM sandbox_jobs WHERE kind = ?";
-            for row in f.state.db.query_all_raw(statement(query, [kind.into()])).await.unwrap() {
+            for row in f
+                .state
+                .db
+                .query_all_raw(statement(query, [kind.into()]))
+                .await
+                .unwrap()
+            {
                 let column = |index| row.try_get_by_index::<String>(index).unwrap();
                 assert_eq!(column(0), "passed", "{kind}: {}", column(1));
             }
@@ -182,7 +235,8 @@ async fn a_push_runs_its_effects_and_a_scratch_run_only_records_them() {
     with_secrets(&f).await;
     let mut objects = Objects::new();
     let commit = objects.commit_files(1, &[], "init", &[("flake.nix", FLAKE)]);
-    f.push(objects, vec![update("main", None, Some(&commit))]).await;
+    f.push(objects, vec![update("main", None, Some(&commit))])
+        .await;
     let commit = hex::encode(&commit);
 
     // First the dry run, whose state must not reach the project's.
@@ -207,8 +261,15 @@ async fn a_remote_runner_does_what_the_server_does() {
     // It has the project's own runner, which needs no trust from an admin.
     let project = rows::project_id(&*f.project().await);
     let systems = ["x86_64-linux".to_owned()];
-    let created =
-        ci_runners::create_runner(&f.state.db, Some(&project), "own", &systems, &[], 1, f.alice.user.id.as_str());
+    let created = ci_runners::create_runner(
+        &f.state.db,
+        Some(&project),
+        "own",
+        &systems,
+        &[],
+        1,
+        f.alice.user.id.as_str(),
+    );
     let token = created.await.unwrap().token;
     let state_dir = tempfile::tempdir().unwrap();
     let backend = PlaypenBackend::open(PlaypenBackendConfig {
@@ -222,14 +283,23 @@ async fn a_remote_runner_does_what_the_server_does() {
         build_cache_mib: 1024,
         public_cache_mib: 1024,
     });
-    let config = WorkerConfig { labels: Vec::new(), concurrency: 1, poll_wait_secs: 1 };
-    let pool = WorkerPool::new(RunnerClient::new(&url, token).unwrap(), Arc::new(backend.unwrap()), config);
+    let config = WorkerConfig {
+        labels: Vec::new(),
+        concurrency: 1,
+        poll_wait_secs: 1,
+    };
+    let pool = WorkerPool::new(
+        RunnerClient::new(&url, token).unwrap(),
+        Arc::new(backend.unwrap()),
+        config,
+    );
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let worker = tokio::spawn(async move { pool.run(stopped).await });
 
     let mut objects = Objects::new();
     let commit = objects.commit_files(1, &[], "init", &[("flake.nix", FLAKE)]);
-    f.push(objects, vec![update("main", None, Some(&commit))]).await;
+    f.push(objects, vec![update("main", None, Some(&commit))])
+        .await;
     let commit = hex::encode(&commit);
     // The fixture has no CI of its own, so its indexer queues nothing.
     queue_trunk(&f, &commit).await;

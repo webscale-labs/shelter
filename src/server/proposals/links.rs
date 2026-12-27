@@ -11,7 +11,8 @@
 //!   proposal in the one that has it ([`subprojects::locate`]).
 //! - [`add`] refuses a link of a proposal to itself (`400 self_link`), a second link between the
 //!   same two proposals in the same direction, whatever its kind (`409 link_exists`), and a
-//!   `depends_on` link that closes a cycle (`409 link_cycle`). [`remove`] of a link that does not
+//!   `depends_on` link that closes a cycle (`409 link_cycle`). A proposal has at most [`MAX_LINKS`]
+//!   links of its own (`409 too_many_links`). [`remove`] of a link that does not
 //!   exist is `404 link_not_found`.
 //! - A write holds the [`indexer::lock`](super::indexer::lock) of the `from` project only
 //!   ([`service::lock_writable`]), so no link appears in the middle of a merge. The locks of two
@@ -47,7 +48,8 @@
 //! through others. [`plan`] puts it in merge order, and [`merge_set`] merges it.
 //!
 //! - The order has dependencies first, and otherwise goes by project and number, so the same
-//!   set always gets the same order. Each proposal is in it once.
+//!   set always gets the same order. Each proposal is in it once. More than [`MAX_SET`] are
+//!   `422 set_too_large`.
 //! - Each proposal is planned as a dry run ([`merge::check`]) of all its unmerged groups with the
 //!   `rebase` strategy. Its dependencies that come earlier in the plan count as merged. All other
 //!   gates are those of now, so a proposal can pass the plan and still conflict once an earlier one
@@ -56,15 +58,16 @@
 //! - A proposal isn't ready either when an earlier one is certain to spoil it by moving the target
 //!   they share ([`spoiled_by`]): its check no longer counts, or its commits would be rewritten in
 //!   a project that accepts only the signatures of users.
-//! - [`merge_set`] plans again. If the proposals, their order, or a head differ from what the
-//!   caller confirmed, it is `409 stale_state`; if one isn't ready, `409 not_mergeable` with the
-//!   plan's proposals as `details.proposals`. Both come before anything merges.
+//! - [`merge_set`] plans again. If the proposals or their order differ from what the caller
+//!   confirmed, it is `409 stale_state` before any of them is evaluated, and so it is for another
+//!   head after that; if one isn't ready, `409 not_mergeable` with the plan's proposals as
+//!   `details.proposals`. All of it comes before anything merges.
 //! - It then merges one proposal after the other ([`merge::land`]), each at its confirmed head,
 //!   so a push in between stops the set (`stale_state`), also a push by the set itself when a
 //!   proposal's source is the target of an earlier one. A proposal that someone else merged
 //!   meanwhile counts as merged if it landed at that head, and stops the set if not.
-//! - The whole set runs in one task ([`merge::uninterrupted`]), so a dropped request doesn't stop
-//!   it. The caller's rights are read again for each merge ([`merge::land`]).
+//! - The merges run in one task ([`merge::uninterrupted`]), so a dropped request doesn't stop
+//!   them. It does stop the planning. The caller's rights are read again for each merge ([`merge::land`]).
 //! - It also stops before a proposal whose `flake.lock` pins an earlier one at another commit than the
 //!   one that landed ([`pins::pins_unmerged`]). Its failure is `pin_update_needed`, which the plan
 //!   tells in advance ([`PlannedMerge::pin_update_after`]): the updated pin has to be checked first.
@@ -81,10 +84,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ConnectionTrait, DbErr, EntityTrait, FromQueryResult,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
+    FromQueryResult, PaginatorTrait, QueryFilter,
 };
 use serde::Deserialize;
 use serde_json::json;
+use treat::axum::http::StatusCode;
 
 use super::indexer;
 use super::merge;
@@ -109,6 +114,12 @@ use crate::server::reads;
 use crate::server::storage::ProjectPath;
 use crate::server::subprojects;
 use crate::server::typeid::{ProjectId, ProposalId, UserId};
+
+/// Most links of one proposal to others.
+pub const MAX_LINKS: u64 = 50;
+
+/// Most proposals that merge together.
+pub const MAX_SET: usize = 50;
 
 /// The body of `POST …/proposals/{n}/links`.
 #[derive(Clone, Debug, Deserialize)]
@@ -309,6 +320,18 @@ pub async fn add(
             return Err(ApiError::conflict(
                 "link_exists",
                 format!("proposal #{number} already {verb} {to}"),
+            ));
+        }
+        let links = proposal_link::Entity::find()
+            .filter(proposal_link::Column::FromProposalId.eq(from_id.clone()))
+            .count(&txn)
+            .await?;
+        if links >= MAX_LINKS {
+            return Err(ApiError::conflict(
+                "too_many_links",
+                format!(
+                    "proposal #{number} has {links} links already, and {MAX_LINKS} are allowed"
+                ),
             ));
         }
         if input.kind == ProposalLinkKind::DependsOn && depends_on(&txn, &to_id, &from_id).await? {
@@ -697,13 +720,10 @@ pub struct ConfirmedMerge {
 }
 
 impl ConfirmedMerge {
+    /// Whether `planned`, the same proposal, still has the head that the caller saw.
     fn confirms(&self, planned: &PlannedMerge) -> bool {
-        self.path == planned.path
-            && self.number == planned.number
-            && planned
-                .head_commit_id
-                .as_ref()
-                .is_some_and(|head| head.eq_ignore_ascii_case(&self.head_commit_id))
+        (planned.head_commit_id.as_ref())
+            .is_some_and(|head| head.eq_ignore_ascii_case(&self.head_commit_id))
     }
 }
 
@@ -754,15 +774,25 @@ pub async fn plan(
     path: &ProjectPath,
     number: i32,
 ) -> ApiResult<MergeSetPlan> {
-    Ok(plan_with_ids(state, caller, path, number).await?.0)
+    Ok(plan_with_ids(state, caller, path, number, None).await?.0)
 }
 
-/// [`plan`] with the IDs of its proposals.
+/// The refusal of a merge whose set isn't the one that the caller confirmed.
+fn changed() -> ApiError {
+    ApiError::conflict(
+        "stale_state",
+        "the proposals to merge changed, so nothing merged; review them again",
+    )
+}
+
+/// [`plan`] with the IDs of its proposals. With `confirmed`, it fails if the plan is another one
+/// ([`changed`]), as soon as that shows.
 async fn plan_with_ids(
     state: &AppState,
     caller: &user::Model,
     path: &ProjectPath,
     number: i32,
+    confirmed: Option<&[ConfirmedMerge]>,
 ) -> ApiResult<(MergeSetPlan, Vec<ProposalId>)> {
     let root = service::find_row(state, path, number).await?.proposal.id;
     // A merge that was interrupted may have landed while its proposal still counts as open.
@@ -775,11 +805,19 @@ async fn plan_with_ids(
         indexer::index_locked(state, &target.project, &target.row.id, None).await?;
     }
     service::ensure_mutable(&service::find_row(state, path, number).await?, true)?;
+    let members = in_merge_order(set_of(&state.db, &caller.id, &root).await?)?;
+    if let Some(confirmed) = confirmed {
+        let expected = (confirmed.iter()).map(|merge| (merge.path.as_str(), merge.number));
+        let found = (members.iter()).map(|member| (member.path.as_str(), i64::from(member.number)));
+        if !found.eq(expected) {
+            return Err(changed());
+        }
+    }
 
     let mut projects: HashMap<String, (service::Target, service::Inputs)> = HashMap::new();
     let mut proposals: Vec<PlannedMerge> = Vec::new();
     let mut earlier: Vec<Earlier> = Vec::new();
-    for member in in_merge_order(set_of(&state.db, &caller.id, &root).await?)? {
+    for member in members {
         let path = reads::project_path(&member.path)?;
         let (target, inputs) = match projects.entry(member.path) {
             Entry::Occupied(found) => found.into_mut(),
@@ -836,6 +874,11 @@ async fn plan_with_ids(
         ready: proposals.iter().all(|proposal| proposal.error.is_none()),
         proposals,
     };
+    if let Some(confirmed) = confirmed
+        && !(plan.proposals.iter().zip(confirmed)).all(|(planned, merge)| merge.confirms(planned))
+    {
+        return Err(changed());
+    }
     Ok((
         plan,
         earlier.into_iter().map(|earlier| earlier.id).collect(),
@@ -942,31 +985,7 @@ pub async fn merge_set(
     number: i32,
     confirmed: Vec<ConfirmedMerge>,
 ) -> ApiResult<MergeSetResult> {
-    let (state, caller, path) = (state.clone(), caller.clone(), path.clone());
-    merge::uninterrupted(
-        async move { merge_confirmed(&state, &caller, &path, number, confirmed).await },
-    )
-    .await
-}
-
-/// [`merge_set`], not in a task of its own.
-async fn merge_confirmed(
-    state: &AppState,
-    caller: &user::Model,
-    path: &ProjectPath,
-    number: i32,
-    confirmed: Vec<ConfirmedMerge>,
-) -> ApiResult<MergeSetResult> {
-    let (plan, ids) = plan_with_ids(state, caller, path, number).await?;
-    if plan.proposals.len() != confirmed.len()
-        || !(plan.proposals.iter().zip(&confirmed))
-            .all(|(planned, confirmed)| confirmed.confirms(planned))
-    {
-        return Err(ApiError::conflict(
-            "stale_state",
-            "the proposals to merge changed, so nothing merged; review them again",
-        ));
-    }
+    let (plan, ids) = plan_with_ids(state, caller, path, number, Some(&confirmed)).await?;
     if !plan.ready {
         let reasons: Vec<String> = (plan.proposals.iter())
             .filter_map(|planned| {
@@ -991,6 +1010,19 @@ async fn merge_confirmed(
             Ok((id, to, request, SetProposal::from(planned)))
         })
         .collect::<ApiResult<Vec<_>>>()?;
+    let (state, caller) = (state.clone(), caller.clone());
+    merge::uninterrupted(async move { merge_steps(&state, &caller, steps).await }).await
+}
+
+/// A merge of a set: the proposal by ID and by name, what to land, and how a result shows it.
+type Step = (ProposalId, Reference, MergeRequest, SetProposal);
+
+/// Merges one proposal of a set after the other.
+async fn merge_steps(
+    state: &AppState,
+    caller: &user::Model,
+    steps: Vec<Step>,
+) -> ApiResult<MergeSetResult> {
     let mut steps = steps.into_iter();
     let mut merged = Vec::with_capacity(steps.len());
     let mut landed_ones: Vec<Earlier> = Vec::new();
@@ -1093,11 +1125,12 @@ struct Member {
 
 /// The proposal `root` and every unmerged proposal it depends on, directly or through others, by
 /// project and number. It leaves out those that `caller` may not read, and what only they need.
+/// More than [`MAX_SET`] are `422 set_too_large`.
 async fn set_of<C: ConnectionTrait>(
     db: &C,
     caller: &UserId,
     root: &ProposalId,
-) -> Result<Vec<Member>, DbErr> {
+) -> ApiResult<Vec<Member>> {
     #[derive(FromQueryResult)]
     struct Found {
         id: ProposalId,
@@ -1115,12 +1148,14 @@ async fn set_of<C: ConnectionTrait>(
              ), needed (id) AS (
                  SELECT ?1 UNION
                  SELECT u.to_id FROM needed JOIN unmerged u ON u.from_id = needed.id
+                 LIMIT {}
              )
              SELECT q.id, p.path, w.scoped_id AS number, u.to_id AS needs
              FROM needed JOIN proposals q ON q.id = needed.id
              JOIN work_items w ON w.id = q.work_item_id JOIN projects p ON p.id = w.project_id
              LEFT JOIN unmerged u ON u.from_id = q.id ORDER BY p.path, w.scoped_id",
-            access::readable_sql("p", "?2")
+            access::readable_sql("p", "?2"),
+            MAX_SET + 1
         ),
         [root.as_str().into(), caller.as_str().into()],
     ))
@@ -1143,6 +1178,16 @@ async fn set_of<C: ConnectionTrait>(
                 needs: needs.into_iter().collect(),
             }),
         }
+    }
+    if members.len() > MAX_SET {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "set_too_large",
+            format!(
+                "the proposal and what it depends on are more than the {MAX_SET} proposals that can \
+                 merge together; merge some of them first"
+            ),
+        ));
     }
     Ok(members)
 }

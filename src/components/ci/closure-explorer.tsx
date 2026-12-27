@@ -7,6 +7,8 @@ import { useOrigin } from "@/components/shell/clone";
 import { errorMessage } from "@/components/problem";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { shellWord } from "@/lib/commands";
+import { closureAttr } from "@/lib/flake";
 import { formatSize, plural } from "@/lib/format";
 import { projectCacheHref } from "@/lib/project-route";
 
@@ -21,11 +23,13 @@ function shortStoreLabel(storePath: string): string {
 /**
  * Interactive runtime closure breakdown for a cached Nix package output: proportional size bars,
  * live dependency search ("why is X in my closure?"), clickable `nix why-depends` reference
- * chains, and a one-click `nix copy` command.
+ * chains, and a one-click `nix copy` command. It loads the closure of one output, which needs an
+ * account, when it mounts: give it another `key` for another output.
  */
 export function ClosureExplorer({
   path,
   commit,
+  kind = "packages",
   attr,
   system,
   storePath,
@@ -33,6 +37,8 @@ export function ClosureExplorer({
 }: {
   path: string;
   commit: string;
+  /** The flake output kind of `attr`. */
+  kind?: string;
   attr: string;
   system: string;
   storePath?: string | null;
@@ -50,7 +56,7 @@ export function ClosureExplorer({
     let active = true;
     setLoading(true);
     setError(null);
-    closureSnapshot(path, commit, attr, system).then(
+    closureSnapshot(path, commit, closureAttr(kind, attr), system).then(
       (result) => {
         if (!active) return;
         setSnapshot(result);
@@ -70,7 +76,7 @@ export function ClosureExplorer({
   const effectiveStorePath = snapshot?.root ?? storePath ?? null;
   const copyCmd =
     origin && effectiveStorePath
-      ? `nix copy --from ${origin}${projectCacheHref(path)} ${effectiveStorePath}`
+      ? `nix copy --from ${shellWord(`${origin}${projectCacheHref(path)}`)} ${shellWord(effectiveStorePath)}`
       : null;
 
   const filtered = React.useMemo(() => {
@@ -91,7 +97,7 @@ export function ClosureExplorer({
     <div className="flex min-w-0 flex-col gap-2 rounded-md border bg-card-muted p-3 text-caption">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <span className="font-mono font-bold text-foreground">
-          packages.{system}.{attr}
+          {kind}.{system}.{attr}
         </span>
         {snapshot && (
           <Badge tone="outline" size="sm">
@@ -153,7 +159,7 @@ export function ClosureExplorer({
                 const barWidth = Math.max(2, Math.round((entry.narSize / Math.max(maxSize, 1)) * 100));
                 const expanded = selectedPath === entry.path;
                 const hasWhy = entry.whyPath.length > 1;
-                const whyCmd = `nix why-depends ${snapshot.root} ${entry.path}`;
+                const whyCmd = `nix why-depends ${shellWord(snapshot.root)} ${shellWord(entry.path)}`;
                 return (
                   <li key={entry.path} className="flex flex-col gap-1 px-2.5 py-1.5" title={entry.path}>
                     <button

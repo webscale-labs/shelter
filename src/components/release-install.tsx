@@ -3,6 +3,7 @@
 import { useOrigin } from "@/components/shell/clone";
 import { WithAccount } from "@/components/shell/visiting";
 import { Snippet } from "@/components/ui/snippet";
+import { shellWord } from "@/lib/commands";
 import type { ReleaseDownload } from "$/releases";
 
 /**
@@ -22,9 +23,10 @@ export function NixInstall({
 }) {
   const origin = useOrigin();
   const host = origin === null ? "…" : new URL(origin).hostname;
+  const storePaths = packages.flatMap((file) => (file.storePath === null ? [] : [shellWord(file.storePath)]));
   return (
     <div className="flex min-w-0 flex-col gap-3">
-      {packages.length > 0 && (
+      {storePaths.length > 0 && (
         <div className="flex min-w-0 flex-col gap-1.5">
           <span className="text-caption text-muted-foreground">
             Packages, as the NAR of each output at the release's commit:
@@ -32,12 +34,11 @@ export function NixInstall({
           <Snippet prompt copyButton="text">
             {origin === null
               ? ""
-              : `nix copy --from ${origin}${cacheHref} ${packages.map((file) => file.storePath).join(" ")}\n`}
+              : `nix copy --from ${shellWord(`${origin}${cacheHref}`)} ${storePaths.join(" ")}\n`}
           </Snippet>
           <p className="text-caption text-muted-foreground">
-            Then install the store path, e.g.{" "}
-            <span className="font-mono wrap-anywhere">nix profile install {packages[0].storePath}</span>. Some
-            outputs are not installable; unpack them instead.
+            Then install it:{" "}
+            <span className="font-mono wrap-anywhere">nix profile install {storePaths[0]}</span>
           </p>
         </div>
       )}
@@ -45,7 +46,7 @@ export function NixInstall({
         <div className="flex min-w-0 flex-col gap-1.5">
           <span className="text-caption text-muted-foreground">Or install the source archive as a flake:</span>
           <Snippet prompt copyButton="text">
-            {origin === null ? "" : `nix profile install ${origin}${href}`}
+            {origin === null ? "" : `nix profile install ${shellWord(`${origin}${href}`)}`}
           </Snippet>
           <WithAccount>
             <p className="text-caption text-muted-foreground">

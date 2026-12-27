@@ -22,7 +22,7 @@ import { CheckResults } from "./check-results";
 const caption = "text-caption text-muted-foreground";
 
 /** The sandbox check of one merge group tip: its status, test results, log, and the controls to run it. */
-export function CiRunControls({ path, number, commit, group, scope, wiki, enabled, canRun, eligible, run: recordedRun, systemRuns = [], privateInputs }: {
+export function CiRunControls({ path, number, commit, group, scope, wiki, enabled, notice, canRun, eligible, run: recordedRun, systemRuns = [], privateInputs }: {
   path: string;
   number: number;
   commit: string;
@@ -32,6 +32,8 @@ export function CiRunControls({ path, number, commit, group, scope, wiki, enable
   /** The project is a wiki, which has no checks. */
   wiki: boolean;
   enabled: boolean;
+  /** What keeps checks from running, if a runner is missing. */
+  notice: string | null;
   canRun: boolean;
   /** The commit is the tip of an unmerged group whose stack is readable. */
   eligible: boolean;
@@ -124,7 +126,11 @@ export function CiRunControls({ path, number, commit, group, scope, wiki, enable
           ))}
         </div>
       )}
-      {!enabled && <p className={caption}>{wiki ? "A wiki has no sandbox checks. Its proposals merge without them." : "Sandbox CI is not enabled on this server."}</p>}
+      {notice !== null ? (
+        <p role="status" className={caption}>{notice}</p>
+      ) : !enabled && (
+        <p className={caption}>{wiki ? "A wiki has no sandbox checks. Its proposals merge without them." : "Sandbox CI is not enabled on this server."}</p>
+      )}
       {run?.report && <>
         <CheckResults key={run.report.id} path={path} number={number} commit={commit} head={run.report} />
         <h3 className="font-semibold">Log</h3>
@@ -179,7 +185,6 @@ export function CiRunControls({ path, number, commit, group, scope, wiki, enable
       {enabled && !eligible && <p className={caption}>Checks run only on the current tip of an unmerged merge group with a readable stack.</p>}
       {enabled && eligible && !canRun && <p className={caption}>Only project maintainers can manually run sandbox checks.</p>}
       {disconnected && pending && <p role="status" className={caption}>Live output disconnected. Refresh to reconnect.</p>}
-      {!wiki && <p className={caption}>Advisory unless the project requires checks to merge; a passing run of this exact candidate then satisfies the gate.</p>}
     </Card>
   );
 }

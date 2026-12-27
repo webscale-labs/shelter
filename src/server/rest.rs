@@ -35,7 +35,7 @@
 //! | `releases` | [`ReleaseList`](crate::server::releases::ReleaseList): published releases newest first, and drafts for a maintainer |
 //! | `releases/{tag}` | [`ReleaseView`](crate::server::releases::ReleaseView) (`release_not_found`, 404) |
 //! | `releases/{tag}/{file}` | the bytes of a published release's file: its source archive, or the NAR of a pinned package |
-//! | `collaborators` | [`CollaboratorSettings`](crate::server::collaborators::CollaboratorSettings): the owner, the collaborators, and the open invites, for a maintainer |
+//! | `collaborators` | [`CollaboratorSettings`](crate::server::collaborators::CollaboratorSettings): the owner, the collaborators, and the open invites, for a maintainer. Like the writes below it, it takes the guard `?project_id=HEX` (`project_id_mismatch`, 409) |
 //! | `nix-cache`, `nix-cache/nix-cache-info` | the `nix-cache-info` of the project's Nix binary cache ([`nix_cache`](crate::server::nix_cache)) |
 //! | `nix-cache/{hash}.narinfo` | the `.narinfo` of a NAR the cache holds (`narinfo_not_found`, 404) |
 //! | `nix-cache/nar/{hash}.nar` | the NAR's bytes (`nar_not_found`, 404) |
@@ -415,7 +415,7 @@ pub async fn project_delete_with_debug(
     }
     match caller {
         crate::server::ci_debug::DebugCaller::User(user) => {
-            project_delete(state, user, segments).await
+            project_delete(state, user, segments, query).await
         }
         crate::server::ci_debug::DebugCaller::DebugToken(_) => error_response(ApiError::new(
             StatusCode::UNAUTHORIZED,
@@ -449,18 +449,34 @@ async fn debug_write(
 }
 
 /// `GET /api/v1/projects/{segments…}` by `caller`, with the decoded path segments after
-/// `/api/v1/projects/`.
+/// `/api/v1/projects/`. A visitor (`None`) reads public projects, within [`visitors`]' limits.
 pub async fn project_get(
     state: &AppState,
     caller: Option<&user::Model>,
     segments: &[String],
     query: &QueryPairs,
 ) -> Response {
-    let limit = &state.registry.caches().visitor_transfers;
+    let user = caller.map(|caller| &caller.id);
     let answer = async {
-        let permit = visitors::admit(limit, caller.map(|caller| &caller.id)).await?;
-        let response = resource(state, caller, segments, query).await?;
-        Ok(visitors::hold(response, permit))
+        let (path, resource) = split_resource(segments);
+        let path = access::project_path(state, user, &path.join("/")).await?;
+        let parts: Vec<&str> = resource.iter().map(String::as_str).collect();
+        if caller.is_none() {
+            check_visitor(&parts)?;
+        }
+        // A stored file needs no work of the project's repository.
+        let read = match parts.as_slice() {
+            ["nix-cache", ..] | ["releases", _, _] => None,
+            _ => visitors::admit_read(state, user, &path).await?,
+        };
+        if caller.is_none() {
+            check_public(state, &path, &parts).await?;
+        }
+        let limit = &state.registry.caches().visitor_transfers;
+        let permit = visitors::admit(limit, user).await?;
+        let response = self::resource(state, caller, path, resource, &parts, query).await?;
+        drop(read);
+        Ok(visitors::hold(state, response, permit))
     };
     answer.await.unwrap_or_else(error_response)
 }
@@ -468,18 +484,13 @@ pub async fn project_get(
 async fn resource(
     state: &AppState,
     caller: Option<&user::Model>,
-    segments: &[String],
+    path: ProjectPath,
+    resource: &[String],
+    parts: &[&str],
     query: &QueryPairs,
 ) -> ApiResult<Response> {
-    let (path, resource) = split_resource(segments);
-    let path =
-        access::project_path(state, caller.map(|caller| &caller.id), &path.join("/")).await?;
-    let parts: Vec<&str> = resource.iter().map(String::as_str).collect();
-    if caller.is_none() {
-        check_visitor(&parts)?;
-    }
     let user = || caller.ok_or_else(access::sign_in_required);
-    match parts.as_slice() {
+    match parts {
         ["proposals"] => {
             let filter = ProposalFilter {
                 repo: Some(ProposalRepo::of(path.as_str())),
@@ -559,7 +570,8 @@ async fn resource(
             Ok(json(&interdiff))
         }
         ["collaborators"] => {
-            let list = Box::pin(collaborators::list(state, user()?, path.as_str()));
+            let guard = api::query_guard(query)?;
+            let list = Box::pin(collaborators::list(state, user()?, path.as_str(), guard));
             Ok(json(&list.await?))
         }
         ["secrets"] => Ok(json(&secrets::list(state, user()?, &path).await?)),
@@ -587,20 +599,15 @@ async fn resource(
         | ["reproducibility", _, "nars", _, _]
         | ["scip", _] => {
             let caller = user()?;
-            Box::pin(project_get_nix_forge(
-                state,
-                caller,
-                &path,
-                parts.as_slice(),
-                query,
-            ))
-            .await
+            Box::pin(project_get_nix_forge(state, caller, &path, parts, query)).await
         }
         ["releases"] => Ok(json(&boxed(|| releases::list(state, caller, &path)).await?)),
         ["nix-cache"] | ["nix-cache", "nix-cache-info"] => {
             Ok(plain(nix_cache::info(state, path.as_str()).await?))
         }
-        ["nix-cache", "public-key"] => Ok(plain(state.nix_cache.public_key())),
+        ["nix-cache", "public-key"] => {
+            Ok(plain(nix_cache::public_key(state, path.as_str()).await?))
+        }
         ["nix-cache", file] => {
             let hash = file.strip_suffix(".narinfo").ok_or_else(|| {
                 ApiError::not_found("narinfo_not_found", "no such NAR in this cache")
@@ -708,6 +715,17 @@ fn check_visitor(parts: &[&str]) -> ApiResult<()> {
     }
 }
 
+/// Refuses a visitor a resource of a commit that isn't public, as if there were none.
+async fn check_public(state: &AppState, path: &ProjectPath, parts: &[&str]) -> ApiResult<()> {
+    let rev = match parts {
+        ["commits", id] => return visitors::check_commit(state, None, path, id).await,
+        ["revisions" | "diff", rev @ ..] => rev.join("/"),
+        ["files" | "raw" | "flake", rev, ..] => (*rev).to_owned(),
+        _ => return Ok(()),
+    };
+    visitors::check_reads(state, None, path, Some(&rev)).await
+}
+
 /// `diff`, or `422 too_complex` if the server doesn't compute it.
 fn comparison(diff: DiffView) -> ApiResult<DiffView> {
     if diff.too_complex {
@@ -721,7 +739,7 @@ fn comparison(diff: DiffView) -> ApiResult<DiffView> {
 }
 
 /// The REST writes (`POST`, `PATCH`, `PUT`, `DELETE`) by `caller`, which the method files of
-/// `src/routes/api/v1/projects/[...rest]` call; only a `POST` takes query parameters.
+/// `src/routes/api/v1/projects/[...rest]` call; a `PUT` takes no query parameters.
 pub async fn project_post(
     state: &AppState,
     caller: &user::Model,
@@ -738,18 +756,12 @@ pub async fn project_patch(
     state: &AppState,
     caller: &user::Model,
     segments: &[String],
+    query: &QueryPairs,
     body: Body,
 ) -> Response {
-    write(
-        state,
-        caller,
-        Method::PATCH,
-        segments,
-        &QueryPairs::new(),
-        Some(body),
-    )
-    .await
-    .unwrap_or_else(error_response)
+    write(state, caller, Method::PATCH, segments, query, Some(body))
+        .await
+        .unwrap_or_else(error_response)
 }
 
 pub async fn project_put(
@@ -774,17 +786,11 @@ pub async fn project_delete(
     state: &AppState,
     caller: &user::Model,
     segments: &[String],
+    query: &QueryPairs,
 ) -> Response {
-    write(
-        state,
-        caller,
-        Method::DELETE,
-        segments,
-        &QueryPairs::new(),
-        None,
-    )
-    .await
-    .unwrap_or_else(error_response)
+    write(state, caller, Method::DELETE, segments, query, None)
+        .await
+        .unwrap_or_else(error_response)
 }
 
 /// A write by `caller` to the project resource that `segments` name. It checks the project path,
@@ -867,7 +873,7 @@ async fn apply(
             Ok(StatusCode::NO_CONTENT.into_response())
         }
         (_, ["collaborators", person @ ..]) => {
-            collaborators::rest_write(state, caller, path, method, person, body)
+            collaborators::rest_write(state, caller, path, method, person, body, query)
                 .await?
                 .ok_or_else(|| unknown_resource(method, resource))
         }
@@ -1122,18 +1128,25 @@ fn unknown_resource(method: &Method, resource: &[String]) -> ApiError {
 
 /// The response of a raw file. Content that a browser would run (HTML, script) is never sent
 /// with its own type: only images and plain text are, and everything else is a download. The
-/// sandbox CSP keeps an SVG's scripts from running. The bytes are sent as read, without a copy.
+/// sandbox CSP keeps an SVG's scripts from running. A large file is sent as it is read.
 ///
 /// Only a revision that can name nothing but the commit it resolved to (its full ID, or
 /// `commit_id(<full ID>)`) is cached as immutable: a bookmark may have a name like a commit ID.
 /// A shared cache may keep only an immutable one of a visitor ([`visitors::hold`]).
 fn raw_response(rev: &str, file_path: &str, raw: reads::RawFile) -> Response {
     let name = file_path.rsplit('/').next().unwrap_or(file_path);
-    let content_type = raw_content_type(name, &raw.bytes);
+    let size = raw.large.as_ref().map(|(size, _)| *size);
+    let content_type = raw_content_type(name, &raw.bytes, size);
     let hex = raw.commit_id.hex();
     let immutable = rev == hex || rev == format!("commit_id({hex})");
-    let mut response = raw.bytes.into_response();
+    let mut response = match raw.large {
+        Some((_, content)) => Body::from_stream(content).into_response(),
+        None => raw.bytes.into_response(),
+    };
     let headers = response.headers_mut();
+    if let Some(size) = size {
+        headers.insert(header::CONTENT_LENGTH, size.into());
+    }
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -1159,8 +1172,9 @@ fn raw_response(rev: &str, file_path: &str, raw: reads::RawFile) -> Response {
     response
 }
 
-/// The content type a raw file is served with.
-fn raw_content_type(name: &str, bytes: &[u8]) -> &'static str {
+/// The content type of a raw file, whose first bytes are `head` if it has another `size`.
+fn raw_content_type(name: &str, head: &[u8], size: Option<u64>) -> &'static str {
+    let size = size.unwrap_or(head.len() as u64);
     let extension = name
         .rsplit_once('.')
         .map(|(_, extension)| extension.to_ascii_lowercase());
@@ -1172,7 +1186,7 @@ fn raw_content_type(name: &str, bytes: &[u8]) -> &'static str {
         Some("avif") => "image/avif",
         Some("ico") => "image/x-icon",
         Some("svg") => "image/svg+xml",
-        _ if files::text(bytes).is_some() => "text/plain; charset=utf-8",
+        _ if !files::is_binary_head(head, size) => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
 }

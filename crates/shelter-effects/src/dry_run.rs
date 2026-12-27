@@ -24,7 +24,12 @@ pub trait EffectSource: Send + Sync {
 }
 
 /// Writes the closure of the effect `name` for `system` to `target`. Gives the effect's derivation.
-pub async fn export(source: &dyn EffectSource, system: &str, name: &str, target: &Path) -> anyhow::Result<String> {
+pub async fn export(
+    source: &dyn EffectSource,
+    system: &str,
+    name: &str,
+    target: &Path,
+) -> anyhow::Result<String> {
     let effects = meta::effects(&source.manifest().await?, system)?;
     let effect = effects
         .into_iter()
@@ -78,9 +83,20 @@ pub async fn dry_run(
     if effects.is_empty() {
         report.log = format!("This commit has no effects that run on a push for {system}.\n");
     }
-    for EvaluatedEffect { name, derivation, meta } in effects {
-        report.log.push_str(&format!("\nDry run of the effect {name}:\n"));
-        let closure = tempfile::Builder::new().prefix("dry-run-").suffix(".tar").tempfile_in(scratch)?.into_temp_path();
+    for EvaluatedEffect {
+        name,
+        derivation,
+        meta,
+    } in effects
+    {
+        report
+            .log
+            .push_str(&format!("\nDry run of the effect {name}:\n"));
+        let closure = tempfile::Builder::new()
+            .prefix("dry-run-")
+            .suffix(".tar")
+            .tempfile_in(scratch)?
+            .into_temp_path();
         match timeout_at(deadline, source.export(&derivation, &closure)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
@@ -94,13 +110,17 @@ pub async fn dry_run(
             }
         }
         let config = EffectJobConfig {
-            timeout_secs: meta.timeout().map_or(template.timeout_secs, |secs| secs.unsigned_abs().into()),
+            timeout_secs: meta
+                .timeout()
+                .map_or(template.timeout_secs, |secs| secs.unsigned_abs().into()),
             effect_name: name,
             derivation,
             ..template.clone()
         };
         let stop = tokio::time::sleep_until(deadline);
-        let run = executor.run_until(&config, &closure, host.clone(), stop).await;
+        let run = executor
+            .run_until(&config, &closure, host.clone(), stop)
+            .await;
         report.output(&run.log, share);
         report.record(run.recorded);
         if run.status == RunnerJobStatus::Cancelled {
@@ -119,7 +139,10 @@ fn chosen(manifest: &[u8], only: &str, system: &str) -> anyhow::Result<Vec<Evalu
         effects.retain(|effect| effect.meta.trigger == Trigger::Push);
     } else {
         effects.retain(|effect| effect.name == only);
-        anyhow::ensure!(!effects.is_empty(), "This commit has no effect {only} for {system}");
+        anyhow::ensure!(
+            !effects.is_empty(),
+            "This commit has no effect {only} for {system}"
+        );
     }
     anyhow::ensure!(
         effects.len() <= MAX_EFFECTS,
@@ -149,7 +172,10 @@ impl DryRunReport {
     }
 
     fn time_out(&mut self, limit: Duration) {
-        self.log.push_str(&format!("The dry run did not finish in {} seconds. Its other effects did not run.\n", limit.as_secs()));
+        self.log.push_str(&format!(
+            "The dry run did not finish in {} seconds. Its other effects did not run.\n",
+            limit.as_secs()
+        ));
         self.worsen(RunnerJobStatus::TimedOut);
     }
 
@@ -173,9 +199,13 @@ mod tests {
                     "derivation": format!("/nix/store/{i}.drv"), "fingerprint": r#"{"trigger":"push"}"#,
                 })
             });
-            serde_json::json!({ "outputs": outputs.collect::<Vec<_>>() }).to_string().into_bytes()
+            serde_json::json!({ "outputs": outputs.collect::<Vec<_>>() })
+                .to_string()
+                .into_bytes()
         };
-        let chosen = |count, only| chosen(&manifest(count), only, "x86_64-linux").map(|effects| effects.len());
+        let chosen = |count, only| {
+            chosen(&manifest(count), only, "x86_64-linux").map(|effects| effects.len())
+        };
         assert_eq!(chosen(MAX_EFFECTS, "").unwrap(), MAX_EFFECTS);
         let error = chosen(MAX_EFFECTS + 1, "").unwrap_err().to_string();
         assert!(error.contains("has 33 effects"), "{error}");
@@ -184,7 +214,11 @@ mod tests {
 
     #[test]
     fn effects_share_the_log_and_the_requests_of_a_dry_run() {
-        let mut report = DryRunReport { status: RunnerJobStatus::Passed, log: String::new(), recorded: Vec::new() };
+        let mut report = DryRunReport {
+            status: RunnerJobStatus::Passed,
+            log: String::new(),
+            recorded: Vec::new(),
+        };
         let share = LOG_BYTES / MAX_EFFECTS;
         for effect in 0..MAX_EFFECTS {
             let request = RecordedRequest {
@@ -194,12 +228,22 @@ mod tests {
                 content_length: 0,
                 timestamp: chrono::Utc::now(),
             };
-            report.output(&format!("{}end of {effect}", "x".repeat(MAX_LOG_BYTES)), share);
+            report.output(
+                &format!("{}end of {effect}", "x".repeat(MAX_LOG_BYTES)),
+                share,
+            );
             report.record(vec![request; MAX_RECORDED - 10]);
         }
-        assert!(report.log.len() <= LOG_BYTES + MAX_EFFECTS * (TRUNCATED.len() + 1), "{}", report.log.len());
+        assert!(
+            report.log.len() <= LOG_BYTES + MAX_EFFECTS * (TRUNCATED.len() + 1),
+            "{}",
+            report.log.len()
+        );
         for effect in 0..MAX_EFFECTS {
-            assert!(report.log.contains(&format!("end of {effect}\n")), "{effect}");
+            assert!(
+                report.log.contains(&format!("end of {effect}\n")),
+                "{effect}"
+            );
         }
         assert_eq!(report.recorded.len(), MAX_RECORDED);
         assert_eq!(report.recorded.last().unwrap().host, "1.example");

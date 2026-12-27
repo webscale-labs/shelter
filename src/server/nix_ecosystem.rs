@@ -43,6 +43,7 @@ use crate::server::error::{ApiError, ApiResult};
 use crate::server::flake_edit::{self, Follow};
 use crate::server::flake_lock::{self, LockTree, Reference, TreeInput};
 use crate::server::lock_update::{self, ShelterCommit};
+use crate::server::parse_worker::Worker;
 use crate::server::projects;
 use crate::server::proposals::file_edit::{self, FileEdit, SaveTo};
 use crate::server::proposals::rows;
@@ -395,7 +396,8 @@ fn input_identity(input: &TreeInput<'_>) -> Option<String> {
 }
 
 /// `flake.nix` and `flake.lock` with fewer copies of the same input.
-struct FollowsCleanup {
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct FollowsCleanup {
     nix: String,
     lock: String,
     follows: Vec<Follow>,
@@ -404,8 +406,9 @@ struct FollowsCleanup {
 
 /// Lets each nested input that is one of the flake's own inputs, too, follow that; `None` if there
 /// is none. It leaves out those that `flake.nix` gives another URL on purpose, and those that would
-/// make two inputs need each other.
-fn clean_follows(nix: &str, lock: &str) -> anyhow::Result<Option<FollowsCleanup>> {
+/// make two inputs need each other. A hostile `flake.nix` can crash the parser, so the server calls
+/// this through [`Worker::clean_follows`].
+pub(crate) fn clean_follows(nix: &str, lock: &str) -> anyhow::Result<Option<FollowsCleanup>> {
     let mut tree = LockTree::parse(lock)?;
     let declared = flake_lock::declarations(nix)
         .map_err(|err| err.context("the inputs in flake.nix can't be read"))?;
@@ -520,10 +523,12 @@ async fn open_follows_cleanup(
         })
     };
     let (nix, lock) = (read("flake.nix").await?, read("flake.lock").await?);
-    let cleanup = tokio::task::spawn_blocking(move || clean_follows(&nix, &lock))
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(|err| ApiError::bad_request("dedup_failed", format!("{err:#}")))?;
+    let mut worker = Worker::new(snapshot.project().id, Some(user));
+    let cleanup = worker
+        .clean_follows(&nix, &lock)
+        .await?
+        .map_err(|err| ApiError::bad_request("dedup_failed", err))?;
+    drop(worker);
     let Some(cleanup) = cleanup else {
         return Err(ApiError::conflict(
             "no_duplicates",
@@ -606,7 +611,7 @@ fn repin_tack(
             .as_deref()
             == Some(dependency)
         {
-            lock_update::set_tack_pin(pin, &commit.meta);
+            lock_update::set_tack_pin(pin, &commit.meta)?;
             found = true;
         }
     }

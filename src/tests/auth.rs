@@ -6,6 +6,8 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use chrono::Utc;
 use http_body_util::BodyExt as _;
@@ -21,29 +23,29 @@ use tokio::net::TcpListener;
 use tower::ServiceExt as _;
 use treat::RequestContext;
 use treat::axum::body::Body;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use treat::axum::extract::{Path, State};
+use treat::axum::extract::{Path, Query, State};
 use treat::axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
+use treat::axum::middleware::from_fn_with_state;
 use treat::axum::routing::{get, post};
 use treat::axum::{Form, Json, Router};
 use treat::extract::{Extract, FromTreatRequest};
 use treat::form::{ActionError, ValidatedForm};
 use treat_auth::{Callback, NativeResponse, SqlStore};
 
-
 use super::{TestStore, create_project, router, temp_project};
 use crate::AppState;
 use crate::server::auth::{
-    Admin, AuthConfig, GITHUB_PROVIDER, GitHubEndpoints, ReadCaller, RestOrDebugReader, SignedIn,
-    parse_github_logins, sync_github_profile,
+    Admin, AuthConfig, GITHUB_CALLBACK, GITHUB_PROVIDER, GitHubEndpoints, ReadCaller,
+    RestOrDebugReader, SignedIn, github_callback, parse_github_logins, sync_github_profile,
 };
 use crate::server::entities::{project, project_collaborator, server_invite, user};
 use crate::server::enums::ProjectRole;
 use crate::server::new_project::{self, NewProjectForm};
+use crate::server::page_cache;
 use crate::server::project::Limits;
 use crate::server::projects::{can_maintain, read_project_header};
 use crate::server::rest::MAX_JSON_BODY;
+use crate::server::server_commit;
 use crate::server::storage::Listing;
 use crate::server::tokens::{
     CreateApiTokenForm, RevokeApiTokenForm, api_tokens, create_api_token, find_user, issue,
@@ -92,6 +94,9 @@ async fn spawn_mock_github(users: Vec<(&str, MockGitHubUser)>) -> String {
                 |State(state): State<Arc<MockGitHubState>>,
                  Form(form): Form<HashMap<String, String>>| async move {
                     let code = form.get("code").cloned().unwrap_or_default();
+                    if code == "code_stuck" {
+                        std::future::pending::<()>().await;
+                    }
                     if state.by_code.contains_key(&code) {
                         (
                             StatusCode::OK,
@@ -192,7 +197,11 @@ fn context_with_cookies(state: &AppState, cookies: &[String]) -> Arc<RequestCont
     context_with(state, cookies, HeaderMap::new())
 }
 
-fn context_with(state: &AppState, cookies: &[String], mut headers: HeaderMap) -> Arc<RequestContext> {
+fn context_with(
+    state: &AppState,
+    cookies: &[String],
+    mut headers: HeaderMap,
+) -> Arc<RequestContext> {
     if !cookies.is_empty() {
         let joined = cookies.join("; ");
         headers.insert(header::COOKIE, HeaderValue::from_str(&joined).unwrap());
@@ -370,7 +379,9 @@ async fn github_oauth_admin_invites_email_fallback_and_guards() {
     for (origin, may_upgrade) in origins {
         let origin = origin.map(|origin| (header::ORIGIN, HeaderValue::from_static(origin)));
         let context = context_with(&state, &admin_cookies, origin.into_iter().collect());
-        let reader = RestOrDebugReader::from_treat_request(&context, &state).await.unwrap();
+        let reader = RestOrDebugReader::from_treat_request(&context, &state)
+            .await
+            .unwrap();
         assert!(reader.caller.is_some());
         assert_eq!(reader.may_upgrade, may_upgrade);
     }
@@ -398,6 +409,17 @@ async fn github_oauth_admin_invites_email_fallback_and_guards() {
         "3003+octocontrib@users.noreply.github.com"
     );
     assert!(!contrib_user.is_admin);
+    // Everyone who may read a project sees who wrote a commit, but not the account's address.
+    for (user, email) in [
+        (&admin_user, "1001+leahadmin@users.noreply.github.com"),
+        (&contrib_user, "3003+octocontrib@users.noreply.github.com"),
+    ] {
+        let signature = server_commit::signature(&state, user).await.unwrap();
+        assert_eq!(
+            (signature.name, signature.email),
+            (user.display_name.clone(), email.into())
+        );
+    }
 
     let invite = server_invite::Entity::find()
         .filter(server_invite::Column::GithubLogin.eq("octocontrib"))
@@ -569,7 +591,9 @@ async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
     let name = CreateApiTokenForm {
         name: " laptop ".to_owned(),
     };
-    let form = ValidatedForm::validate(name, &state, &context).await.unwrap();
+    let form = ValidatedForm::validate(name, &state, &context)
+        .await
+        .unwrap();
     let created = create_api_token(&state, &context, signed_in().await, form)
         .await
         .unwrap();
@@ -812,15 +836,22 @@ async fn the_new_project_form_refuses_a_subproject_path() {
         flake: false,
         readme: false,
     };
-    let form = ValidatedForm::validate(form, &state, &context).await.unwrap();
-    let signed_in = SignedIn::from_treat_request(&context, &state).await.unwrap();
+    let form = ValidatedForm::validate(form, &state, &context)
+        .await
+        .unwrap();
+    let signed_in = SignedIn::from_treat_request(&context, &state)
+        .await
+        .unwrap();
     let refused = new_project::create_project(&state, Extract::for_test(signed_in), form).await;
     let Err(ActionError::Issues(issues)) = refused else {
         panic!("the form was accepted");
     };
     assert_eq!(issues.len(), 1);
     assert_eq!(issues[0].code(), "bad_name");
-    let stored = store.storage.list_projects(Listing::WithSubprojects, "", "", 10).await;
+    let stored = store
+        .storage
+        .list_projects(Listing::WithSubprojects, "", "", 10)
+        .await;
     assert!(stored.unwrap().is_empty());
 }
 
@@ -843,10 +874,63 @@ async fn a_server_with_a_replaced_signing_key_creates_no_project() {
         flake: false,
         readme: true,
     };
-    let form = ValidatedForm::validate(form, &state, &context).await.unwrap();
-    let signed_in = SignedIn::from_treat_request(&context, &state).await.unwrap();
+    let form = ValidatedForm::validate(form, &state, &context)
+        .await
+        .unwrap();
+    let signed_in = SignedIn::from_treat_request(&context, &state)
+        .await
+        .unwrap();
     let refused = new_project::create_project(&state, Extract::for_test(signed_in), form).await;
     assert!(matches!(refused, Err(ActionError::Error(_))), "{refused:?}");
-    let stored = store.storage.list_projects(Listing::WithSubprojects, "", "", 10).await;
+    let stored = store
+        .storage
+        .list_projects(Listing::WithSubprojects, "", "", 10)
+        .await;
     assert!(stored.unwrap().is_empty());
+}
+
+/// People who sign in wait for GitHub, but nobody waits for them, and not forever.
+#[tokio::test]
+async fn a_slow_github_keeps_no_one_from_signing_in() {
+    let store = TestStore::new().await;
+    let state = state_with_leah(&store).await;
+    let context = context_with_cookies(&state, &[]);
+    let started = NativeResponse::new();
+    let provider = state.auth.provider(GITHUB_PROVIDER).unwrap();
+    let url = provider.start(&context, &started, "/", None, &[]).await;
+    let url = url.unwrap();
+    let callback = |code: &str| {
+        let state = extract_query_param(&url, "state");
+        format!("{GITHUB_CALLBACK}?code={code}&state={state}")
+    };
+    let cookies = extract_cookies(&started.into_response(treat::redirect(url.clone())));
+    let ended = async |State((state, cookies)): State<(AppState, Vec<String>)>,
+                       Query(query): Query<Callback>| {
+        let context = context_with_cookies(&state, &cookies);
+        github_callback(&state, &context, &query).await
+    };
+    let app = Router::new()
+        .route(GITHUB_CALLBACK, get(ended))
+        .fallback(async || "a page")
+        .with_state((state.clone(), cookies))
+        .layer(from_fn_with_state(state.clone(), page_cache::serve));
+    let open = async |uri: String| {
+        let request = Request::get(uri).body(Body::empty()).unwrap();
+        app.clone().oneshot(request).await.unwrap()
+    };
+    let limits = state.registry.limits();
+    let count = limits.visitor_sign_ins.max(limits.visitor_renders) + 1;
+    let stuck = futures::future::join_all((0..count).map(|_| open(callback("code_stuck"))));
+    let others = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(open("/sign-in".to_owned()).await.status(), StatusCode::OK);
+        let signed_in = open(callback("code_leah")).await;
+        assert!(signed_in.status().is_redirection());
+        assert!(!extract_cookies(&signed_in).is_empty());
+    };
+    let all = async { tokio::join!(stuck, others) };
+    let (stuck, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), all)
+        .await
+        .expect("GitHub has a time limit");
+    assert!(stuck.iter().all(|reply| !reply.status().is_success()));
 }

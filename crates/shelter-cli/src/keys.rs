@@ -12,11 +12,11 @@ use std::path::PathBuf;
 
 use anyhow::Context as _;
 use anyhow::bail;
+use itertools::Itertools as _;
 use jj_cli::cli_util::CommandHelper;
 use jj_cli::command_error::CommandError;
 use jj_cli::command_error::user_error;
 use jj_cli::ui::Ui;
-use itertools::Itertools as _;
 use jj_lib::config::ConfigGetResultExt as _;
 use shelter_proto::http::error_code;
 use shelter_proto::rest::SigningKey;
@@ -101,7 +101,9 @@ fn configured_key(backend: Option<&str>, key: Option<&str>) -> anyhow::Result<Ke
         (Some("ssh"), Some(key)) if !key.trim().is_empty() => Ok(jj_key_spec(key)),
         (Some("ssh"), _) => bail!("jj's `signing.key` is not set; {HINT}"),
         (Some(backend), _) => {
-            bail!("jj's `signing.backend` is {backend:?}, but Shelter verifies SSH signatures only; {HINT}")
+            bail!(
+                "jj's `signing.backend` is {backend:?}, but Shelter verifies SSH signatures only; {HINT}"
+            )
         }
         (None, _) => bail!("jj's `signing.backend` is not set; {HINT}"),
     }
@@ -276,11 +278,10 @@ pub async fn cmd_key(
                 .iter()
                 .find(|candidate| *candidate.id == *key || *candidate.fingerprint == *key)
             else {
-                return Err(user_error(format!(
-                    "No signing key {key:?} on {}",
-                    client.server()
-                ))
-                .hinted("List your keys with `shl key list`."));
+                return Err(
+                    user_error(format!("No signing key {key:?} on {}", client.server()))
+                        .hinted("List your keys with `shl key list`."),
+                );
             };
             net(client.remove_signing_key(&found.id))
                 .await
@@ -304,10 +305,8 @@ mod tests {
 
     /// A fresh directory under the system temporary directory.
     fn temp_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "shl-keys-test-{}-{label}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("shl-keys-test-{}-{label}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir

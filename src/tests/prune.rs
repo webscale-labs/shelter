@@ -116,13 +116,7 @@ async fn prune_and_release_remove_unreachable_objects() {
 
     // An upload that is never pushed.
     let (orphan, _) = git_commit("orphan", &[], &[("orphan.txt", b"never published\n", None)]);
-    let (status, body) = call(
-        &a,
-        "POST",
-        &format!("{PROJECT}/packs"),
-        orphan,
-    )
-    .await;
+    let (status, body) = call(&a, "POST", &format!("{PROJECT}/packs"), orphan).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
     let orphan_id = pb::PackUploadResponse::decode(body).unwrap().pack_id;
 
@@ -164,7 +158,10 @@ async fn prune_and_release_remove_unreachable_objects() {
     assert_eq!(op.seq, 4);
     assert_eq!(op.packs, vec![new_pack.clone()]);
     assert_eq!(op.description, "prune");
-    assert_eq!(op.view.as_ref().unwrap().bookmarks[0].target, Some(pb::RefTarget::normal(c3.clone())));
+    assert_eq!(
+        op.view.as_ref().unwrap().bookmarks[0].target,
+        Some(pb::RefTarget::normal(c3.clone()))
+    );
 
     // Pushed and pruned pack files are both named by the SHA-256 of their
     // bytes.
@@ -348,7 +345,7 @@ async fn pins_keep_proposal_history_through_pushes_compaction_and_prune() {
         writable_proposals: ["pr-1".to_owned()].into(),
         source_bookmarks: ["feature".to_owned()].into(),
         target_bookmarks: ["main".to_owned()].into(),
-        trunk: None,
+        ..Default::default()
     };
     let (bookmark, proposal) = (pb::RefKind::Bookmark, pb::RefKind::Proposal);
     let pinned = || -> Vec<Bytes> { project.pinned_commits().iter().cloned().collect() };
@@ -499,7 +496,10 @@ async fn pins_keep_proposal_history_through_pushes_compaction_and_prune() {
     assert!(op.added_pins.is_empty() && op.removed_pins.is_empty());
     assert_eq!(stored_pins.into_iter().collect::<Vec<_>>(), pins);
     let view = op.view.unwrap();
-    assert_eq!(view.proposals[0].target, Some(pb::RefTarget::normal(p2.clone())));
+    assert_eq!(
+        view.proposals[0].target,
+        Some(pb::RefTarget::normal(p2.clone()))
+    );
     let fresh = store.app(Limits::default()).await;
     for (id, status) in [
         (&t1, StatusCode::OK),

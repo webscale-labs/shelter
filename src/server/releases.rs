@@ -53,8 +53,8 @@ use chrono::{DateTime, Utc};
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use sea_orm::{
-    ActiveModelTrait as _, ColumnTrait as _, EntityTrait as _, PaginatorTrait as _,
-    QueryFilter as _, QueryOrder as _, QuerySelect as _, Select, Set, SqlErr,
+    ActiveModelTrait as _, ColumnTrait as _, ConnectionTrait, EntityTrait as _,
+    PaginatorTrait as _, QueryFilter as _, QueryOrder as _, QuerySelect as _, Select, Set, SqlErr,
 };
 use serde::{Deserialize, Serialize};
 use shelter_proto::http::is_valid_ref_name;
@@ -75,11 +75,13 @@ use crate::server::entities::{project, release, user};
 use crate::server::enums::ReleaseState;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::nix_diff::{ClosureDiff, ClosureSnapshot};
+use crate::server::nix_store;
 use crate::server::num::saturating_i64;
 use crate::server::project::Project;
 use crate::server::projects::{self, can_maintain, maintains};
 use crate::server::proposals::rows;
 use crate::server::proposals::service::{publish_server, usernames};
+use crate::server::query::statement;
 use crate::server::reads::CommitSummary;
 use crate::server::release_pins::{self, WikiVersion, WikiVersionKind};
 use crate::server::release_sbom::{
@@ -89,7 +91,7 @@ use crate::server::release_sbom::{
 use crate::server::repo::snapshot::{CommitInfo, Snapshot};
 use crate::server::storage::{ProjectId as StorageProjectId, ProjectPath};
 use crate::server::subprojects;
-use crate::server::typeid::{ReleaseId, UserId};
+use crate::server::typeid::{ProjectId, ReleaseId, UserId};
 use crate::server::visitors;
 
 pub const MAX_RELEASES: u64 = 100;
@@ -953,6 +955,171 @@ async fn pin_artifacts(
     Ok(pinned)
 }
 
+/// Fails if the cache doesn't hold the NAR of each of `artifacts` any more, such as when it was
+/// cleaned since they were pinned.
+async fn require_cached(
+    txn: &impl ConnectionTrait,
+    project: &ProjectId,
+    artifacts: &[PinnedArtifact],
+) -> ApiResult<()> {
+    for artifact in artifacts {
+        let path_hash = nix_store::parse(&artifact.store_path).map_or("", |(hash, _)| hash);
+        let held = txn
+            .query_one_raw(statement(
+                "SELECT 1 FROM shelter_nars
+                 WHERE project_id = ? AND path_hash = ? AND nar_hash = ?",
+                [
+                    project.uuid().as_bytes().to_vec().into(),
+                    path_hash.into(),
+                    artifact.nar_hash.as_str().into(),
+                ],
+            ))
+            .await?;
+        if held.is_none() {
+            return Err(ApiError::conflict(
+                "build_not_ready",
+                format!(
+                    "the binary cache no longer has {}.{}; run CI on the release's commit again, or \
+                     remove it from the selection",
+                    artifact.system, artifact.attr
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Corrects the packages of published releases that older servers pinned with the hash of a build that
+/// the cache didn't take, as it had another build of the same store path: they get the one it has.
+///
+/// A release whose SBOMs name the pinned hash, or whose attestation may have, stays as it is: people
+/// may have these files. The download then says why it fails ([`gone`]).
+pub async fn correct_pins(state: &AppState) -> ApiResult<()> {
+    let txn = projects::write_txn(state).await?;
+    let rows = release::Entity::find()
+        .filter(release::Column::State.eq(ReleaseState::Published))
+        .filter(release::Column::Artifacts.is_not_null())
+        .all(&txn)
+        .await?;
+    for row in rows {
+        if matches!(sboms_of(&row), Some(ReleaseSboms::Files(_))) {
+            continue;
+        }
+        let mut artifacts = artifacts_of(&row);
+        let mut changed = false;
+        for artifact in &mut artifacts {
+            let Some(held) = held_instead(&txn, &row.project_id, artifact).await? else {
+                continue;
+            };
+            let commit = row.commit_id.as_deref().unwrap_or_default();
+            let rebuilds = release_sbom::repro_rows(&txn, &row.project_id, commit).await?;
+            let attested = rebuilds.iter().any(|rebuild| {
+                rebuild.outputs.iter().any(|output| {
+                    output.store_path == artifact.store_path
+                        && output.original_hash == artifact.nar_hash
+                        && output.rebuilt_hash == artifact.nar_hash
+                })
+            });
+            if attested {
+                continue;
+            }
+            tracing::info!(
+                release = row.tag,
+                package = artifact.attr,
+                system = artifact.system,
+                "corrected the hash of a release's package, which named a build that was never stored"
+            );
+            artifact.nar_hash = held.nar_hash;
+            artifact.nar_sha256 = held.nar_sha256;
+            artifact.size = held.size;
+            changed = true;
+        }
+        if changed {
+            release::ActiveModel {
+                id: sea_orm::ActiveValue::Unchanged(row.id),
+                artifacts: Set(Some(json_list(&artifacts))),
+                ..Default::default()
+            }
+            .update(&txn)
+            .await?;
+        }
+    }
+    txn.commit().await?;
+    Ok(())
+}
+
+/// A NAR of the cache.
+struct Held {
+    nar_hash: String,
+    nar_sha256: String,
+    size: i64,
+}
+
+/// The NAR that the cache holds for the store path of `artifact`, if it is another one than the release
+/// pinned and the cache has none with the pinned hash.
+async fn held_instead(
+    db: &impl ConnectionTrait,
+    project: &ProjectId,
+    artifact: &PinnedArtifact,
+) -> ApiResult<Option<Held>> {
+    let path_hash = nix_store::parse(&artifact.store_path).map_or("", |(hash, _)| hash);
+    let row = db
+        .query_one_raw(statement(
+            "SELECT nar_hash, nar_id,
+                    CAST(substr(narinfo, instr(narinfo, char(10) || 'NarSize: ') + 10) AS INTEGER)
+             FROM shelter_nars WHERE project_id = ?1 AND path_hash = ?2 AND NOT EXISTS (
+                 SELECT 1 FROM shelter_nars WHERE project_id = ?1 AND nar_hash = ?3)",
+            [
+                project.uuid().as_bytes().to_vec().into(),
+                path_hash.into(),
+                artifact.nar_hash.as_str().into(),
+            ],
+        ))
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some(Held {
+        nar_hash: row.try_get_by_index(0)?,
+        nar_sha256: row.try_get_by_index(1)?,
+        size: row.try_get_by_index(2)?,
+    }))
+}
+
+/// Why the file of the pinned `artifact`, which the cache doesn't hold, can't be downloaded.
+async fn gone(
+    state: &AppState,
+    project: &ProjectId,
+    artifact: &PinnedArtifact,
+) -> ApiResult<ApiError> {
+    let PinnedArtifact {
+        attr,
+        system,
+        store_path,
+        ..
+    } = artifact;
+    Ok(match held_instead(&state.db, project, artifact).await? {
+        Some(_) => ApiError::not_found(
+            "package_never_stored",
+            format!(
+                "The release names a build of {attr} for {system} that was never stored: an earlier build \
+                 of the same store path had other content, and the project's Nix cache kept that one. The \
+                 release's SBOM or attestation describes the build that is missing, so the release can't \
+                 name the other one instead. `nix copy` gets the one that is there, {store_path}, from the \
+                 cache, and a new release can offer it as a download."
+            ),
+        ),
+        None => ApiError::not_found(
+            "package_removed",
+            format!(
+                "The project's Nix cache no longer has {store_path}, the build of {attr} for {system} that \
+                 the release names: a cleanup by an older version of this server removed it. A new release \
+                 can offer a new build."
+            ),
+        ),
+    })
+}
+
 /// Writes and stores the SBOMs of `artifacts`, or records why one can't be made. Either way the
 /// release can be published: its packages are what they are.
 async fn store_sboms(
@@ -1200,6 +1367,7 @@ async fn save(
     model.author_id = Set(Some(caller.id.clone()));
     model.updated_at = Set(now);
     let mut planned = None;
+    let mut artifacts = Vec::new();
     if publish {
         planned = release_pins::plan(state, row, &fields.tag, &fields.wiki, None).await?;
         let published = publish_tag(state, path, &fields, now).await?;
@@ -1219,10 +1387,13 @@ async fn save(
         model.sboms = Set(published.sboms.map(|sboms| serde_json::json!(sboms)));
         model.has_flake = Set(published.has_flake);
         model.published_at = Set(Some(now));
+        artifacts = published.artifacts;
     } else {
         model.wiki = Set(Some(serde_json::json!(fields.wiki)));
     }
     let txn = projects::write_txn(state).await?;
+    // From this row on, a cleanup of the cache keeps them.
+    require_cached(&txn, &row.id, &artifacts).await?;
     let written = match draft {
         Some(draft) => {
             // Another request may have published or deleted the draft since this one read it.
@@ -1475,11 +1646,12 @@ pub async fn download(
             .into_iter()
             .find(|artifact| artifact.download(None).name == file)
             .ok_or_else(missing)?;
-        let bytes = project
+        let read = project
             .storage
-            .read_nar(project.id, &artifact.nar_hash, None)
-            .await?
-            .ok_or_else(missing)?;
+            .read_nar(project.id, &artifact.nar_hash, None);
+        let Some(bytes) = read.await? else {
+            return Err(gone(state, &row.id, &artifact).await?);
+        };
         (
             bytes.into_body().into_response(),
             "application/x-nix-nar",

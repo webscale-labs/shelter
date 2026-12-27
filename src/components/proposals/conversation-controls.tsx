@@ -33,6 +33,7 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Snippet } from "@/components/ui/snippet";
 import { Textarea } from "@/components/ui/textarea";
+import { shellWord } from "@/lib/commands";
 import { firstLine, plural, shortId } from "@/lib/format";
 import { commitRev, subprojectSlug } from "@/lib/project-route";
 
@@ -48,7 +49,7 @@ export function ProposalCheckout({ path, detail }: { path: string; detail: Propo
   const { proposal: item } = detail;
   if (!item.head_commit_id) return null;
   const anonymous = isActiveState(item.state) && item.source_kind === "anonymous";
-  const command = anonymous ? `shl pr checkout ${item.number}` : `jj new '${commitRev(item.head_commit_id)}'`;
+  const command = anonymous ? `shl pr checkout ${item.number}` : `jj new ${shellWord(commitRev(item.head_commit_id))}`;
   return (
     <Popover>
       <PopoverTrigger render={<Button variant="secondary" size="sm" />}>Check out ▾</PopoverTrigger>
@@ -340,12 +341,14 @@ export function MergeProposalControls({ path, detail }: { path: string; detail: 
   const head = item.head_commit_id;
   const final = count === unmerged.length;
   const deleteSource = final && item.source_kind === "bookmark" && deleteBookmark;
-  const closeLinked = final && closeIssues;
-  const key = `${head}:${count}:${strategy}:${deleteSource}:${closeLinked}`;
+  const key = `${head}:${count}:${strategy}:${deleteSource}:${closeIssues}`;
+  // A partial merge finishes the proposal too if the target already has the rest, as any preview of
+  // these groups says. The server closes issues only then.
+  const finishes = final || (plan !== null && "result" in plan && plan.key.startsWith(`${head}:${count}:`) && plan.result.remaining.length === 0);
   const current = plan?.key === key ? plan : null;
   const options = React.useMemo<MergeOptions | null>(
-    () => head ? { head_commit_id: head, groups: count, strategy, delete_bookmark: deleteSource, close_issues: closeLinked } : null,
-    [head, count, strategy, deleteSource, closeLinked],
+    () => head ? { head_commit_id: head, groups: count, strategy, delete_bookmark: deleteSource, close_issues: closeIssues } : null,
+    [head, count, strategy, deleteSource, closeIssues],
   );
   React.useEffect(() => {
     if (!open || !options) return;
@@ -422,7 +425,7 @@ export function MergeProposalControls({ path, detail }: { path: string; detail: 
           </div>
           {final && item.source_kind === "bookmark" && <label className="flex items-center gap-2"><Checkbox checked={deleteBookmark} onCheckedChange={setDeleteBookmark} />Delete {item.source_ref} after merging</label>}
           {item.source_kind === "anonymous" && <p className="text-caption text-muted-foreground">{item.source_ref} auto-deletes when the final group merges.</p>}
-          {detail.issues.length > 0 && (final ? <label className="flex items-center gap-2"><Checkbox checked={closeIssues} onCheckedChange={setCloseIssues} />Close linked issues</label> : <p className="text-caption text-muted-foreground">Linked issues stay open until the final group lands.</p>)}
+          {detail.issues.length > 0 && (finishes ? <label className="flex items-center gap-2"><Checkbox checked={closeIssues} onCheckedChange={setCloseIssues} />Close linked issues</label> : <p className="text-caption text-muted-foreground">Linked issues stay open until the final group lands.</p>)}
           <ActionError error={action.error} />
           <DialogFooter>
             <DialogClose render={<Button variant="secondary" disabled={action.pending} />}>Cancel</DialogClose>

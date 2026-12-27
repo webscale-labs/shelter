@@ -254,9 +254,7 @@ export function ReleaseForm({
           </div>
           {choices.length > 0 && (
             <fieldset className="flex min-w-0 flex-col gap-1.5">
-              <legend className="text-caption text-muted-foreground">
-                Packages built at this revision · each pins its NAR at publish
-              </legend>
+              <legend className="text-caption text-muted-foreground">Packages built at this revision</legend>
               {choices.map((build) => {
                 const key = `${build.system}/${build.attr}`;
                 return (
@@ -281,7 +279,7 @@ export function ReleaseForm({
           )}
           {choices.length === 0 && (
             <p className="text-caption text-muted-foreground">
-              No package build of this revision yet; the source archive is the only download.
+              No package build of this revision yet.
             </p>
           )}
         </div>
@@ -293,11 +291,7 @@ export function ReleaseForm({
             {deleteError}
           </p>
         )}
-        <div className="flex flex-wrap items-center gap-2 pt-1">
-          <p className="me-auto min-w-0 text-caption text-muted-foreground">
-            Publishing tags the change and builds its source archive; the release is live at
-            once.
-          </p>
+        <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
           {draft && (
             <Button
               type="button"

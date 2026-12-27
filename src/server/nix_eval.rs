@@ -256,7 +256,7 @@ pub(crate) async fn inspect_flake_attr_inner(
                 "This revision has no flake.nix at its root",
             ));
         }
-        let guest = guest::start(state, runner, &checkout, None, CacheAccess::Read)
+        let guest = guest::start(state, runner, &checkout, None, None, CacheAccess::Read)
             .await
             .map_err(|err| {
                 ApiError::bad_request(

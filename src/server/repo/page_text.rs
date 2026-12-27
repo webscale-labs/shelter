@@ -21,21 +21,20 @@ use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPath;
 use pulldown_cmark::{CowStr, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use unicode_normalization::char::decompose_compatible;
 
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::parse_worker::{Failure, Worker};
 use crate::server::repo::backend::ShelterBackend;
 use crate::server::repo::files;
 use crate::server::repo::jj_repo::backend_err;
-use crate::server::repo::job::{self, Cancelled};
 use crate::server::repo::pages::Page;
 use crate::server::repo::snapshot::Snapshot;
-
-/// Markdown events between two looks at the deadline of the job.
-const CHECK_EVENTS: usize = 4096;
+use crate::server::typeid::UserId;
 
 /// The text of a Markdown file.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Document {
     shown: Box<str>,
     folded: Box<str>,
@@ -45,7 +44,7 @@ pub struct Document {
 }
 
 /// Where a section starts in the texts of its document. It ends where the next one starts.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Section {
     shown: Start,
     folded: Start,
@@ -53,7 +52,7 @@ struct Section {
 }
 
 /// The offset of the heading, and the one of the text below it. A line break ends each.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Start {
     heading: u32,
     text: u32,
@@ -68,7 +67,10 @@ pub struct Text<'a> {
 
 impl Document {
     /// The text of the Markdown `source`; `None` if it would take more than `max` bytes of memory.
-    pub fn parse(source: &str, max: usize) -> Result<Option<Self>, Cancelled> {
+    ///
+    /// The parser takes quadratic time on some texts and can't be stopped, so the server calls this
+    /// through [`Worker::page`].
+    pub fn parse(source: &str, max: usize) -> Option<Self> {
         let options =
             Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
         // The page shows `[label][name]` as a link also when nothing defines the name.
@@ -80,12 +82,9 @@ impl Document {
         let mut lead = Some(0);
         let mut titled = false;
         let mut depth = 0usize;
-        for (count, (event, range)) in parser.into_offset_iter().enumerate() {
-            if count % CHECK_EVENTS == 0 {
-                job::check()?;
-            }
+        for (event, range) in parser.into_offset_iter() {
             if builder.size() > max {
-                return Ok(None);
+                return None;
             }
             if depth == 0
                 && let Some(end) = lead
@@ -111,7 +110,7 @@ impl Document {
             }
             builder.event(event, &source[range]);
         }
-        Ok(builder.finish(titled, max))
+        builder.finish(titled, max)
     }
 
     pub fn sections(&self) -> usize {
@@ -484,7 +483,7 @@ pub enum ReadLimit {
 #[derive(Clone, Debug)]
 pub struct FileText {
     size: u64,
-    /// `None` for a file that isn't text, or whose text takes too much memory.
+    /// `None` for a file that isn't text, or whose text takes too much memory or time.
     pub document: Option<Arc<Document>>,
 }
 
@@ -507,6 +506,7 @@ impl Snapshot {
         pages: &[Page],
         known: HashMap<FileId, FileText>,
         limits: TextLimits,
+        caller: Option<&UserId>,
     ) -> ApiResult<(Vec<PageText>, Option<ReadLimit>)> {
         let commit = commit.clone();
         let files: Vec<_> = pages
@@ -515,6 +515,7 @@ impl Snapshot {
             .collect();
         // The limit of the time comes first, unless one read hangs.
         let timeout = self.project().limits().revset_timeout.max(limits.time * 2);
+        let mut worker = Worker::new(self.project().id, caller);
         self.job(timeout, move |repo| async move {
             let deadline = Instant::now() + limits.time;
             let store = repo.store();
@@ -557,7 +558,15 @@ impl Snapshot {
                         let bytes = backend.read_file_bytes(id).await.map_err(backend_err)?;
                         let max = TextLimits::memory(limits.file);
                         let document = match files::text(&bytes) {
-                            Some(source) => Document::parse(source, max)?.map(Arc::new),
+                            Some(source) => match worker.page(source, max).await {
+                                Ok(document) => document.map(Arc::new),
+                                Err(Failure::Time | Failure::Crashed) => None,
+                                Err(Failure::Busy) => {
+                                    *text = PageText::Unread;
+                                    return Ok((texts, Some(ReadLimit::Time)));
+                                }
+                                Err(failure) => return Err(failure.into()),
+                            },
                             None => None,
                         };
                         FileText {

@@ -11,10 +11,13 @@ use treat::axum::http::StatusCode;
 use super::fixture::ProjectFixture;
 use super::objects::Objects;
 use super::{TestUser, update};
-use crate::server::ci_automation::{ProposalNixImpact, proposal_nix_impact_inner};
+use crate::server::ci_automation::{
+    ProposalNixImpact, flake_evaluation_inner, proposal_nix_impact_inner,
+};
 use crate::server::ci_bisect;
 use crate::server::ci_cve::{CveComparison, CveScanState, trunk_cves};
 use crate::server::enums::{ProjectRole, ProjectVisibility};
+use crate::server::lock_diff::LockChangeKind;
 use crate::server::nix_diff::{ClosureEntry, ClosureSnapshot};
 use crate::server::proposals::rows;
 use crate::server::query::statement;
@@ -162,8 +165,8 @@ impl History {
             .state
             .db
             .execute_unprepared(
-                "INSERT INTO ci_runners (id, name, token_hash, systems, created_by, created_at)
-                 VALUES ('r', 'r', 'r', '[\"x86_64-linux\"]', 'x', 0)",
+                "INSERT INTO ci_runners (id, name, token_hash, systems, created_by, created_at, owner_id)
+                 VALUES ('r', 'r', 'r', '[\"x86_64-linux\"]', 'x', 0, 'server')",
             )
             .await
             .unwrap();
@@ -223,6 +226,67 @@ fn steps(history: &History, run: &Value) -> Vec<(usize, String)> {
             (at.unwrap(), step["outcome"].as_str().unwrap().to_owned())
         })
         .collect()
+}
+
+#[tokio::test]
+async fn what_landed_on_trunk_since_is_no_change_of_the_proposal() {
+    let h = History::new(1, &[]).await;
+    let base = hex::decode(&h.commits[0]).unwrap().into();
+    let mut objects = Objects::new();
+    // Trunk's next commit has a lock file, and the proposal only another version.
+    let lock = r#"{"version":7,"root":"root","nodes":{"root":{"inputs":{"a":"a"}},"a":{"locked":{"type":"path","path":"/a"}}}}"#;
+    let trunk = objects.commit_files(2, &[&base], "t", &[("v", "1"), ("flake.lock", lock)]);
+    let head = objects.commit_files(3, &[&base], "p", &[("v", "2")]);
+    let moves = vec![
+        update("main", Some(&base), Some(&trunk)),
+        update("feature", None, Some(&head)),
+    ];
+    h.f.push(objects, moves).await;
+    let commits = vec![h.commits[0].clone(), hex::encode(trunk), hex::encode(head)];
+    let h = History { f: h.f, commits };
+    let both = |tool: &str, other: &str| [package("tool", tool), package("other", other)];
+    h.job(0, "trunk", "passed", X86, &both("tool-1", "other-1"))
+        .await;
+    h.job(1, "trunk", "passed", X86, &both("tool-2", "other-1"))
+        .await;
+    h.job(2, "eval", "passed", X86, &both("tool-1", "other-2"))
+        .await;
+    let impact = h.impact(2).await;
+    assert_eq!(impact.base_commit.as_ref(), Some(&h.commits[0]));
+    assert_eq!(impact.lock_diffs, []);
+    let changes = impact.output_changes.unwrap();
+    let names: Vec<_> = changes.iter().map(|change| &*change.name).collect();
+    assert_eq!(names, ["other"]);
+}
+
+#[tokio::test]
+async fn a_merge_adds_no_inputs_that_its_parents_have() {
+    let f = ProjectFixture::new("alice/merge-lock").await;
+    let mut objects = Objects::new();
+    let lock = |revs: [&str; 2]| {
+        let node = |rev: &str| json!({ "locked": { "type": "github", "owner": "o", "repo": "r", "rev": rev.repeat(40) } });
+        let inputs = json!({ "inputs": { "a": "a", "b": "b" } });
+        let nodes = json!({ "root": inputs, "a": node(revs[0]), "b": node(revs[1]) });
+        json!({ "version": 7, "root": "root", "nodes": nodes }).to_string()
+    };
+    let [old, new, other] = [lock(["1", "1"]), lock(["2", "1"]), lock(["2", "3"])];
+    let base = objects.commit_files(1, &[], "base", &[("flake.lock", &old)]);
+    let left = objects.commit_files(2, &[&base], "left", &[("flake.lock", &new)]);
+    let right = objects.commit_files(3, &[&base], "right", &[("flake.lock", &old), ("x", "")]);
+    let files = [("flake.lock", &*other), ("x", "")];
+    let merge = objects.commit_files(4, &[&left, &right], "merge", &files);
+    f.push(objects, vec![update("main", None, Some(&merge))])
+        .await;
+    let diff = async |commit: &[u8]| {
+        let (path, commit) = (f.project_path(), hex::encode(commit));
+        let diff = crate::server::reads::diff(&f.state, &path, &commit).await;
+        let entries = diff.unwrap().lock_diffs.remove(0).entries;
+        let entries = entries.into_iter().map(|entry| (entry.name, entry.kind));
+        entries.collect::<Vec<_>>()
+    };
+    assert_eq!(diff(&merge).await, [("b".into(), LockChangeKind::Updated)]);
+    // The first commit does add them.
+    assert_eq!(diff(&base).await.len(), 2);
 }
 
 #[tokio::test]
@@ -297,6 +361,69 @@ async fn a_proposal_is_compared_with_the_commit_that_built_trunks_package() {
             .unwrap()
             .contains("no vulnerability database")
     );
+}
+
+#[tokio::test]
+async fn the_flake_page_compares_a_package_with_the_commit_that_built_it() {
+    let h = History::new(3, &[]).await;
+    h.job(
+        0,
+        "trunk",
+        "passed",
+        X86,
+        &[package("app", "app-1"), package("lib", "lib")],
+    )
+    .await;
+    h.built(0, "app", closure("app-1", &[], 1)).await;
+    h.built(0, "lib", closure("lib", &[], 1)).await;
+    // Nothing changed, so CI built nothing.
+    h.job(
+        1,
+        "trunk",
+        "passed",
+        X86,
+        &[package("app", "app-1"), package("lib", "lib")],
+    )
+    .await;
+    h.job(
+        2,
+        "trunk",
+        "passed",
+        X86,
+        &[package("app", "app-2"), package("lib", "lib")],
+    )
+    .await;
+    h.built(2, "app", closure("app-2", &[], 3)).await;
+    let changes = json!([
+        { "kind": "packages", "system": X86, "name": "app", "change": "modified" }
+    ]);
+    h.f.state
+        .db
+        .execute_raw(statement(
+            "UPDATE sandbox_jobs SET before_commit = ?, changes = ? WHERE commit_id = ?",
+            [
+                h.commits[1].as_str().into(),
+                changes.to_string().into(),
+                h.commits[2].as_str().into(),
+            ],
+        ))
+        .await
+        .unwrap();
+    let user = &h.f.alice.user.id;
+    let evaluation = flake_evaluation_inner(&h.f.state, user, PATH, &h.commits[2])
+        .await
+        .unwrap()
+        .unwrap();
+    let changes = evaluation.changes.unwrap();
+    let diff = changes[0].closure_diff.as_ref().unwrap();
+    assert_eq!(diff.size_delta, 2 << 20);
+
+    let compare = format!("compare/{}/{}/closures", h.commits[1], h.commits[2]);
+    let (status, diffs) = h.f.rest(&h.f.alice, "GET", &compare, &[], None).await;
+    assert_eq!(status, StatusCode::OK, "{diffs}");
+    let diffs = diffs.as_array().unwrap();
+    assert_eq!(diffs.len(), 1, "an unchanged package: {diffs:?}");
+    assert_eq!(diffs[0]["attr"], "app");
 }
 
 #[tokio::test]

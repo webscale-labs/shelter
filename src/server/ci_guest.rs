@@ -24,6 +24,7 @@ use shelter_proto::runner::{ReproOutcome, ReproOutput, ReproStatus, ScipBuild};
 use tokio::io::AsyncWriteExt as _;
 
 use super::ci::{CacheAccess, CheckRun, CheckStatus, Checkout, LiveRunState, RunUpdates, Runner};
+use super::ci_effects::repository_info;
 use super::ci_graph::BuildGraph;
 use super::ci_lock_pins::fetch_pins;
 use super::ci_options::{CgroupChoice, CiOptions};
@@ -220,14 +221,19 @@ impl GuestInputs {
 
 /// Boots a VM for `checkout`, whose project's build cache it may use as `access` says. The job
 /// `job_id` is who used the project's credentials, if the locks need any ([`job_inputs`]).
+///
+/// What the VM evaluates gets the repository that the commit is in as the head of `bookmark`, or without
+/// one of the default bookmark ([`repository_info`]): an effect may need it to evaluate at all.
 pub(super) async fn start(
     state: &AppState,
     runner: &Runner,
     checkout: &Checkout,
     job_id: Option<i64>,
+    bookmark: Option<&str>,
     access: CacheAccess,
 ) -> anyhow::Result<PreparedGuest> {
     let project = checkout.project_id();
+    let repository = repository_info(state, &project, &checkout.commit, bookmark).await?;
     let inputs = job_inputs(state, &project, &checkout.commit).await?;
     let guest = GuestInputs::new(state, &inputs).await?;
     let mut credentials = None;
@@ -303,6 +309,10 @@ pub(super) async fn start(
         };
         inputs.explain(error)
     })?;
+    if let Err(error) = session.set_repository(&repository).await {
+        session.close().await;
+        return Err(error.into());
+    }
     Ok(PreparedGuest {
         session,
         _pinned_trees: guest.exported,
@@ -439,14 +449,6 @@ pub(crate) async fn evaluate(
             guest.unsupported.clone() + &failure.message,
         )),
     }
-}
-
-/// Sets what `herculesCI` gets as arguments in later evaluations: see `ci_effects::repository_info`.
-pub(crate) async fn set_repository(
-    guest: &PreparedGuest,
-    repository: &serde_json::Value,
-) -> anyhow::Result<()> {
-    Ok(guest.session.set_repository(repository).await?)
 }
 
 /// Builds what the effect `derivation` needs, but not the effect, and writes that closure to `target`.

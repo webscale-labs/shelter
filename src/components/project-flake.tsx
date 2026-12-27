@@ -63,7 +63,8 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
   const description = nix?.description?.string ?? null;
   const lockedAt = latestInputDate(view.lock, tack);
   return (
-    <div className="flex min-w-0 flex-col gap-3">
+    // The cards keep what they loaded, which is not that of another project.
+    <div key={path} className="flex min-w-0 flex-col gap-3">
       <header className="flex min-w-0 flex-wrap items-start gap-3">
         <div className="flex min-w-0 flex-1 basis-72 flex-col gap-1.5">
           <h1 className="font-display text-lead text-foreground">
@@ -115,6 +116,7 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
         </div>
         <div className="w-full">
           <FlakeRevisionBar
+            key={view.rev}
             path={path}
             currentRev={view.rev}
             currentCommit={view.commit.commitId}

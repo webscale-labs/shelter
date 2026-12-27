@@ -3,7 +3,8 @@
 //!
 //! Such a diff shows what the proposal changes, so it starts where the commits left the target's
 //! history ([`combined_base_tree`](crate::server::repo::diffs::combined_base_tree)). The target
-//! moving on, or a merge of it into the proposal, adds no files. The file count and the `Viewed`
+//! moving on, or a merge of it into the proposal, adds no files, and neither does what an earlier
+//! merge landed under other commit IDs ([`Stack::start`](super::stack::Stack::start)). The file count and the `Viewed`
 //! marks ([`super::reviews`]) are of the same diff.
 //!
 //! The merged groups of a proposal land one by one, and other work can land between them. A diff
@@ -11,7 +12,8 @@
 
 use jj_lib::backend::CommitId;
 
-use super::{rows, service};
+use super::threads::timed_out;
+use super::{rows, service, stack};
 use crate::AppState;
 use crate::server::entities::proposal_merge_group;
 use crate::server::error::{ApiError, ApiResult};
@@ -43,7 +45,15 @@ pub(super) async fn of(
     let last = landed.iter().rposition(|(_, head)| *head == range.1);
     Ok(match (first, last) {
         (Some(first), Some(last)) if first < last => landed[first..=last].to_vec(),
-        _ => vec![range],
+        _ => {
+            let snapshot = state.registry.snapshot(path).await?;
+            let start = match stack::load(&snapshot, &range.0, &range.1).await {
+                Ok(stack) => stack.start().clone(),
+                Err(err) if stack::unreadable(&err) || timed_out(&err) => range.0,
+                Err(err) => return Err(err),
+            };
+            vec![(start, range.1)]
+        }
     })
 }
 

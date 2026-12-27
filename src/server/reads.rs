@@ -18,6 +18,7 @@
 
 use chrono::DateTime;
 use chrono::Utc;
+use futures::stream::BoxStream;
 use jj_lib::backend;
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
@@ -40,8 +41,11 @@ use crate::server::flake::FlakeLock;
 use crate::server::flake::FlakeNix;
 use crate::server::lock_diff::{self, LockFileDiff};
 use crate::server::num::saturating_i64;
+use crate::server::parse_worker::{Failure, Worker};
 use crate::server::project::Caches;
 use crate::server::project::Project;
+use crate::server::proposals::rows::project_id;
+use crate::server::repo::backend::ShelterBackend;
 use crate::server::repo::conflicts;
 use crate::server::repo::conflicts::ConflictFileData;
 use crate::server::repo::conflicts::ConflictKind;
@@ -62,6 +66,7 @@ use crate::server::storage::ProjectPath;
 use crate::server::symbols;
 use crate::server::tack;
 use crate::server::tack::TackView;
+use crate::server::typeid::UserId;
 use crate::server::visitors;
 
 /// The revset of a log that names none: every visible commit, in jj's order.
@@ -215,8 +220,8 @@ pub fn project_path(path: &str) -> ApiResult<ProjectPath> {
 /// Reads answer their DTO; a failed read answers its error to all who wait for it, and nothing is
 /// stored, so the next caller runs it again (an error, such as a timeout, is not deterministic). A
 /// diff that is too complex always is, so that is an answer ([`DiffView::too_complex`]). A read
-/// whose result depends on more than its arguments and the operation — none below — must not
-/// run through this.
+/// whose result depends on more than its arguments and the operation must not run through this:
+/// [`flake`] adds the state of the binary cache afterwards.
 pub(crate) struct Memoized {
     project: Arc<Project>,
     op_seq: u64,
@@ -412,10 +417,15 @@ pub(crate) fn published_commit_id(text: &str, snapshot: &Snapshot) -> ApiResult<
     let project = snapshot.project();
     let id = full_commit_id(text, project.id_len())?;
     if !project.has_object(ObjectKind::Commit, id.as_bytes()) {
-        let message = format!("commit {} not found", id.hex());
-        return Err(ApiError::not_found("object_not_found", message));
+        return Err(commit_not_found(&id));
     }
     Ok(id)
+}
+
+/// The error of a commit that doesn't exist, or that the caller may not see.
+pub(crate) fn commit_not_found(id: &CommitId) -> ApiError {
+    let message = format!("commit {} not found", id.hex());
+    ApiError::not_found("object_not_found", message)
 }
 
 /// Parses a full commit ID of `len` bytes from lower-case or upper-case hex.
@@ -513,10 +523,17 @@ pub struct ReadmeView {
     pub truncated: bool,
 }
 
+/// Largest file that the raw endpoint reads at once. It sends a larger one as it reads it, so that
+/// slow clients don't keep the files in memory.
+const MAX_RAW_BYTES: usize = 1 << 20;
+
 /// A file's whole content, for the raw endpoint.
 pub struct RawFile {
     pub commit_id: CommitId,
+    /// The content, or only its start if there is `large`.
     pub bytes: bytes::Bytes,
+    /// The size and the content of a file larger than [`MAX_RAW_BYTES`].
+    pub large: Option<(u64, BoxStream<'static, ApiResult<bytes::Bytes>>)>,
 }
 
 /// A repository path from a client: `/`-separated, `""` for the root. `.` and `..` components
@@ -700,7 +717,28 @@ pub async fn raw(
     let repo_path = repo_path(file_path)?;
     let snapshot = state.registry.snapshot(path).await?;
     let commit_id = snapshot.resolve(rev).await?;
-    match snapshot.read_path(&commit_id, &repo_path, None).await? {
+    let mut read = snapshot
+        .read_path(&commit_id, &repo_path, Some(MAX_RAW_BYTES))
+        .await?;
+    let mut large = None;
+    if matches!(&read, PathRead::File(data) if data.truncated) {
+        let project = snapshot.project();
+        let stored = snapshot
+            .file_id(&commit_id, &repo_path)
+            .await?
+            .and_then(|id| {
+                Some((
+                    ShelterBackend::stored_blob_kind(project, id.as_bytes())?,
+                    id,
+                ))
+            });
+        match stored {
+            Some((kind, id)) => large = Some(project.stream_payload(kind, id.as_bytes()).await?),
+            // The text of a conflict, whose size is limited.
+            None => read = snapshot.read_path(&commit_id, &repo_path, None).await?,
+        }
+    }
+    match read {
         PathRead::File(data) if data.too_large => Err(ApiError::conflict(
             "conflict_too_large",
             format!("the conflict at {file_path:?} is too large to materialize"),
@@ -708,6 +746,7 @@ pub async fn raw(
         PathRead::File(data) => Ok(RawFile {
             commit_id,
             bytes: data.bytes,
+            large,
         }),
         PathRead::Directory { .. } => Err(is_directory(&repo_path)),
         PathRead::Missing => Err(path_not_found(rev, &repo_path)),
@@ -734,7 +773,7 @@ pub struct Symbol {
 #[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoOutline {
-    /// No matcher for the file's language (see [`crate::server::symbols`]).
+    /// No parser for the file's language (see [`crate::server::symbols`]).
     Language,
     /// Its content is not text.
     Binary,
@@ -744,6 +783,8 @@ pub enum NoOutline {
     Conflict,
     /// It is a symlink or a submodule.
     NotFile,
+    /// It crashes the parser, or needs too much memory there.
+    Unparsable,
 }
 
 /// The declarations of a file, in file order, extracted from its syntax tree
@@ -756,7 +797,7 @@ pub struct FileSymbols {
     pub rev: String,
     pub commit_id: String,
     pub path: String,
-    /// The language whose matcher read the file.
+    /// The language whose parser read the file.
     pub language: Option<String>,
     /// At most [`MAX_SYMBOLS`].
     pub symbols: Vec<Symbol>,
@@ -767,12 +808,13 @@ pub struct FileSymbols {
 }
 
 /// The declarations of the file `file_path` of the one commit `rev` names. A directory is
-/// `is_directory`, an absent path `path_not_found`.
+/// `is_directory`, an absent path `path_not_found`. `caller` is `None` for a visitor.
 pub async fn file_symbols_at(
     state: &AppState,
     path: &ProjectPath,
     rev: &str,
     file_path: &str,
+    caller: Option<&UserId>,
 ) -> ApiResult<FileSymbols> {
     let repo_path = repo_path(file_path)?;
     let memoized = Memoized::of(state, path).await?;
@@ -795,13 +837,15 @@ pub async fn file_symbols_at(
                 let language = symbols::Language::of(file_path);
                 let (found, truncated, unavailable) = match outline_input(&data, language) {
                     Ok((language, text)) => {
-                        let timeout = snapshot.project().limits().revset_timeout;
-                        let (found, truncated) =
-                            job::run(snapshot.project(), Some(timeout), move || {
-                                Ok::<_, ApiError>(symbols::outline(language, &text, MAX_SYMBOLS))
-                            })
-                            .await?;
-                        (found, truncated, None)
+                        let mut worker = Worker::new(snapshot.project().id, caller);
+                        match worker.outline(language, &text, MAX_SYMBOLS).await {
+                            Ok((found, truncated)) => (found, truncated, None),
+                            Err(Failure::Crashed) => {
+                                (Vec::new(), false, Some(NoOutline::Unparsable))
+                            }
+                            // Another time there may be an answer, so none is kept.
+                            Err(failure) => return Err(failure.into()),
+                        }
                     }
                     Err(reason) => (Vec::new(), false, Some(reason)),
                 };
@@ -942,54 +986,57 @@ pub(crate) fn diff_view(
     })
 }
 
-async fn read_lock_text(snapshot: &Snapshot, id: &CommitId, name: &str) -> Option<String> {
-    match flake_file(snapshot, id, name).await.ok()? {
-        FlakeFile::Text(text) => Some(text),
-        _ => None,
-    }
+/// What the changes of a diff start from.
+enum DiffBase<'a> {
+    Commit(&'a CommitId),
+    /// The merge of the parents of the commit.
+    Parents,
+    /// The merge of several commits, whose files aren't read here.
+    Merge,
 }
 
+/// Adds what the inputs of the changed lock files of `view` changed. A lock file that can't be read
+/// says so in its card, but a read that fails is no answer.
 async fn attach_lock_diffs(
     snapshot: &Snapshot,
-    from: Option<&CommitId>,
+    from: DiffBase<'_>,
     to: &CommitId,
     origin: &str,
     view: &mut DiffView,
-) {
-    if view.too_complex {
-        return;
+) -> ApiResult<()> {
+    if matches!(from, DiffBase::Merge) {
+        return Ok(());
     }
-    let has_flake_lock = view.files.iter().any(|file| file.path == "flake.lock");
-    let has_tack_lock = view
-        .files
-        .iter()
-        .any(|file| file.path == ".tack/pins.lock.json");
-    if !has_flake_lock && !has_tack_lock {
-        return;
-    }
-    if has_flake_lock {
-        let old = match from {
-            Some(id) => read_lock_text(snapshot, id, "flake.lock").await,
-            None => None,
-        };
-        let new = read_lock_text(snapshot, to, "flake.lock").await;
-        if let Some(diff) = lock_diff::diff_flake_lock(old.as_deref(), new.as_deref(), origin) {
-            view.lock_diffs.push(diff);
+    let both = async |name: &str| {
+        if !view.files.iter().any(|file| file.path == name) {
+            return Ok(None);
         }
-    }
-    if has_tack_lock {
         let old = match from {
-            Some(id) => read_lock_text(snapshot, id, ".tack/pins.lock.json").await,
-            None => None,
+            DiffBase::Commit(id) => flake_file(snapshot, id, name).await?,
+            DiffBase::Parents | DiffBase::Merge => parents_file(snapshot, to, name).await?,
         };
-        let new = read_lock_text(snapshot, to, ".tack/pins.lock.json").await;
-        let toml = read_lock_text(snapshot, to, ".tack/pins.toml").await;
-        if let Some(diff) =
-            lock_diff::diff_tack_lock(old.as_deref(), new.as_deref(), toml.as_deref(), origin)
-        {
-            view.lock_diffs.push(diff);
-        }
+        Ok::<_, ApiError>(Some((old, flake_file(snapshot, to, name).await?)))
+    };
+    let flake = both("flake.lock").await?;
+    let tack = both(".tack/pins.lock.json").await?;
+    if flake.is_none() && tack.is_none() {
+        return Ok(());
     }
+    let toml = match &tack {
+        Some(_) => flake_file(snapshot, to, ".tack/pins.toml").await?,
+        None => FlakeFile::Missing,
+    };
+    let origin = origin.to_owned();
+    let project = snapshot.project();
+    let timeout = project.limits().revset_timeout;
+    view.lock_diffs = job::run(project, Some(timeout), move || {
+        let flake = flake.and_then(|(old, new)| lock_diff::diff_flake_lock(&old, &new, &origin));
+        let tack =
+            tack.and_then(|(old, new)| lock_diff::diff_tack_lock(&old, &new, toml.text(), &origin));
+        Ok::<_, ApiError>(flake.into_iter().chain(tack).collect())
+    })
+    .await?;
+    Ok(())
 }
 
 /// The changes of the one commit `rev` names, against the merge of its parents.
@@ -1003,25 +1050,16 @@ pub async fn diff(state: &AppState, path: &ProjectPath, rev: &str) -> ApiResult<
         .read("diff", &(commit_id.as_str(),), async {
             let snapshot = state.registry.snapshot(path).await?;
             let id = full_commit_id(&commit_id, snapshot.repo().store().commit_id_length())?;
-            let parent_id = if commit.parents.len() == 1 {
-                full_commit_id(
-                    &commit.parents[0],
-                    snapshot.repo().store().commit_id_length(),
-                )
-                .ok()
-            } else {
-                None
-            };
             let diff = snapshot.commit_diff(&id).await;
             let mut view = diff_view(snapshot.op_seq(), None, commit, diff)?;
             attach_lock_diffs(
                 &snapshot,
-                parent_id.as_ref(),
+                DiffBase::Parents,
                 &id,
                 &state.auth_runtime.origin,
                 &mut view,
             )
-            .await;
+            .await?;
             Ok::<_, ApiError>(view)
         })
         .await
@@ -1047,12 +1085,12 @@ pub async fn compare(
             let mut view = diff_view(snapshot.op_seq(), Some(from), to, diff)?;
             attach_lock_diffs(
                 &snapshot,
-                Some(&from_id),
+                DiffBase::Commit(&from_id),
                 &to_id,
                 &state.auth_runtime.origin,
                 &mut view,
             )
-            .await;
+            .await?;
             Ok::<_, ApiError>(view)
         })
         .await
@@ -1094,12 +1132,12 @@ pub(crate) async fn combined(
             )?;
             attach_lock_diffs(
                 &snapshot,
-                base.as_ref(),
+                base.as_ref().map_or(DiffBase::Merge, DiffBase::Commit),
                 head,
                 &state.auth_runtime.origin,
                 &mut view,
             )
-            .await;
+            .await?;
             Ok::<_, ApiError>(view)
         })
         .await
@@ -1315,19 +1353,43 @@ pub struct FlakeView {
 
 /// A file of a flake: absent, present but unreadable (the problem, naming the file), or its
 /// text.
-enum FlakeFile {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlakeFile {
     Missing,
     Unreadable(String),
     Text(String),
 }
 
+impl FlakeFile {
+    pub(crate) fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Missing | Self::Unreadable(_) => None,
+        }
+    }
+}
+
 /// The text of `name` in the root directory of `id`, or its problem.
-async fn flake_file(snapshot: &Snapshot, id: &CommitId, name: &str) -> ApiResult<FlakeFile> {
-    let problem = match snapshot
-        .read_path(id, &repo_path(name)?, Some(MAX_FLAKE_FILE))
-        .await?
-    {
-        PathRead::Missing => return Ok(FlakeFile::Missing),
+pub(crate) async fn flake_file(
+    snapshot: &Snapshot,
+    id: &CommitId,
+    name: &str,
+) -> ApiResult<FlakeFile> {
+    let path = repo_path(name)?;
+    let file = snapshot.read_path(id, &path, Some(MAX_FLAKE_FILE));
+    Ok(read_flake_file(file.await?, name))
+}
+
+/// Like [`flake_file`], but in the merge of the parents of `id`.
+async fn parents_file(snapshot: &Snapshot, id: &CommitId, name: &str) -> ApiResult<FlakeFile> {
+    let path = repo_path(name)?;
+    let file = snapshot.read_parents_path(id, &path, Some(MAX_FLAKE_FILE));
+    Ok(read_flake_file(file.await?, name))
+}
+
+fn read_flake_file(read: PathRead, name: &str) -> FlakeFile {
+    let problem = match read {
+        PathRead::Missing => return FlakeFile::Missing,
         PathRead::Directory { .. } => "is a directory".to_owned(),
         PathRead::File(data) => match data.kind {
             files::EntryKind::Conflict => "is conflicted, so it is not read".to_owned(),
@@ -1337,12 +1399,12 @@ async fn flake_file(snapshot: &Snapshot, id: &CommitId, name: &str) -> ApiResult
                 format!("is larger than {MAX_FLAKE_FILE} bytes, so it is not read")
             }
             files::EntryKind::File => match files::text(&data.bytes) {
-                Some(text) => return Ok(FlakeFile::Text(text.to_owned())),
+                Some(text) => return FlakeFile::Text(text.to_owned()),
                 None => "is binary, not UTF-8 text".to_owned(),
             },
         },
     };
-    Ok(FlakeFile::Unreadable(format!("{name} {problem}")))
+    FlakeFile::Unreadable(format!("{name} {problem}"))
 }
 
 /// The flake or Tack pinset of the one commit `rev` (default [`DEFAULT_FILES_REV`]) names;
@@ -1358,7 +1420,7 @@ pub async fn flake(
         .filter(|rev| !rev.trim().is_empty())
         .unwrap_or(DEFAULT_FILES_REV);
     let memoized = Memoized::of(state, path).await?;
-    memoized
+    let view: Option<FlakeView> = memoized
         .read("flake", &(rev,), async {
             let snapshot = state.registry.snapshot(path).await?;
             let id = snapshot.resolve(rev).await?;
@@ -1483,29 +1545,6 @@ pub async fn flake(
             })
             .await?;
             problems.extend(found);
-            let cache_summary = match project.storage.read_cache_summary(project.id, 8).await {
-                Ok((nar_count, build_count, builds_bytes, recent)) => BinaryCacheSummary {
-                    nar_count,
-                    build_count,
-                    builds_bytes,
-                    recent_builds: recent
-                        .into_iter()
-                        .map(
-                            |(commit_id, attr, system, store_path, nar_size, created_at)| {
-                                CachedBuildSummary {
-                                    commit_id,
-                                    attr,
-                                    system,
-                                    store_path,
-                                    nar_size,
-                                    created_at,
-                                }
-                            },
-                        )
-                        .collect(),
-                },
-                Err(_) => BinaryCacheSummary::default(),
-            };
             let info = snapshot.commit(&id).await?;
             Ok::<_, ApiError>(Some(FlakeView {
                 op_seq: saturating_i64(snapshot.op_seq()),
@@ -1515,12 +1554,46 @@ pub async fn flake(
                 lock,
                 tack,
                 entrypoint,
-                cache_public_key: state.nix_cache.public_key(),
-                cache_summary,
+                cache_public_key: String::new(),
+                cache_summary: BinaryCacheSummary::default(),
                 problems,
             }))
         })
-        .await
+        .await?;
+    let Some(mut view) = view else {
+        return Ok(None);
+    };
+    // A build changes these without an operation, so they are no part of the memoized read.
+    let project = state.registry.get(path).await?;
+    let key = state.nix_cache.key(&project_id(&project)).await?;
+    view.cache_public_key = key.public_key();
+    view.cache_summary = cache_summary(&project).await?;
+    Ok(Some(view))
+}
+
+/// The binary cache of `project` now.
+async fn cache_summary(project: &Project) -> ApiResult<BinaryCacheSummary> {
+    let (nar_count, build_count, builds_bytes, recent) =
+        project.storage.read_cache_summary(project.id, 8).await?;
+    let recent_builds = recent
+        .into_iter()
+        .map(
+            |(commit_id, attr, system, store_path, nar_size, created_at)| CachedBuildSummary {
+                commit_id,
+                attr,
+                system,
+                store_path,
+                nar_size,
+                created_at,
+            },
+        )
+        .collect();
+    Ok(BinaryCacheSummary {
+        nar_count,
+        build_count,
+        builds_bytes,
+        recent_builds,
+    })
 }
 
 /// Development only: `SHELTER_DEV_READ_DELAY_MS` holds back the reads of the Overview, Code, and
@@ -1555,8 +1628,7 @@ pub async fn resolve_revision(
     path: String,
     rev: String,
 ) -> ApiResult<CommitView> {
-    visitors::page_rev(&visitor, Some(&rev))?;
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
+    let (path, _permit) = visitors::page_read_at(state, &visitor, &path, Some(&rev)).await?;
     resolve(state, &path, &rev).await
 }
 
@@ -1613,9 +1685,9 @@ pub async fn file_log(
 }
 
 /// The declarations (functions, types, modules, constants…) of the file `file` of the one commit
-/// `rev` names in the project at `path`, in file order with 1-based line numbers. A line matcher
-/// for Rust, TypeScript, JavaScript, Python and Go reads them, not a parser; other files, and
-/// binary, conflicted or large ones, have none (`unavailable` says why).
+/// `rev` names in the project at `path`, in file order with 1-based line numbers, from its
+/// syntax tree ([`symbols`]). Files of other languages, and binary, conflicted or large ones, have
+/// none (`unavailable` says why).
 #[treat::rpc]
 pub async fn file_symbols(
     state: &AppState,
@@ -1629,6 +1701,7 @@ pub async fn file_symbols(
         &access::project_path(state, &signed_in.user().id, &path).await?,
         &rev,
         &file,
+        Some(&signed_in.user().id),
     )
     .await
 }
@@ -1642,6 +1715,9 @@ pub async fn commit_detail(
     commit_id: String,
 ) -> ApiResult<CommitView> {
     let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
+    visitors::check_commit(state, visitor.id(), &path, &commit_id)
+        .await
+        .inspect_err(|_| visitor.fail_page())?;
     commit(state, &path, &commit_id).await
 }
 
@@ -1656,8 +1732,7 @@ pub async fn browse_files(
     rev: Option<String>,
     file: String,
 ) -> ApiResult<PathView> {
-    visitors::page_rev(&visitor, rev.as_deref())?;
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
+    let (path, _permit) = visitors::page_read_at(state, &visitor, &path, rev.as_deref()).await?;
     dev_read_delay().await;
     browse(state, &path, rev.as_deref(), &file).await
 }
@@ -1683,8 +1758,7 @@ pub async fn revision_diff(
     path: String,
     rev: String,
 ) -> ApiResult<DiffView> {
-    visitors::page_rev(&visitor, Some(&rev))?;
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
+    let (path, _permit) = visitors::page_read_at(state, &visitor, &path, Some(&rev)).await?;
     diff(state, &path, &rev).await
 }
 
@@ -1734,8 +1808,7 @@ pub async fn conflict_file(
     rev: String,
     file: String,
 ) -> ApiResult<ConflictDetail> {
-    visitors::page_rev(&visitor, Some(&rev))?;
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
+    let (path, _permit) = visitors::page_read_at(state, &visitor, &path, Some(&rev)).await?;
     conflict(state, &path, &rev, &file).await
 }
 
@@ -1749,8 +1822,7 @@ pub async fn flake_info(
     path: String,
     rev: Option<String>,
 ) -> ApiResult<Option<FlakeView>> {
-    visitors::page_rev(&visitor, rev.as_deref())?;
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
+    let (path, _permit) = visitors::page_read_at(state, &visitor, &path, rev.as_deref()).await?;
     dev_read_delay().await;
     flake(state, &path, rev.as_deref()).await
 }

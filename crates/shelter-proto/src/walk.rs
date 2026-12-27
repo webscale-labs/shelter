@@ -784,7 +784,8 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
     ) -> Result<Option<Child>, WalkError> {
         let tree = frame.tree.clone();
         while let Some(entry) = tree.entries.get(frame.next) {
-            let in_bases = (frame.in_bases.as_mut()).map(|all| std::mem::take(&mut all[frame.next]));
+            let in_bases =
+                (frame.in_bases.as_mut()).map(|all| std::mem::take(&mut all[frame.next]));
             frame.next += 1;
             let name = &entry.name;
             let Some(value) = &entry.value else {
@@ -1355,7 +1356,10 @@ mod tests {
         items: &[PlanItem],
     ) -> Vec<(ObjectKind, String)> {
         let body = &store.objects[commit].1;
-        let root = git::decode_commit(commit, body, &format()).unwrap().root_tree[0].clone();
+        let root = git::decode_commit(commit, body, &format())
+            .unwrap()
+            .root_tree[0]
+            .clone();
         let mut paths = HashMap::from([(commit.clone(), String::new())]);
         let mut pending = vec![(root, String::new())];
         while let Some((id, path)) = pending.pop() {
@@ -1639,7 +1643,10 @@ mod tests {
 
         let error = check(&store, &commit).await.unwrap_err();
         let start = format!("the folder {}…", "d/".repeat(60));
-        assert!(error.starts_with(&start) && error.ends_with(TOO_DEEP), "{error}");
+        assert!(
+            error.starts_with(&start) && error.ends_with(TOO_DEEP),
+            "{error}"
+        );
 
         // Moved into a folder, the whole tree is measured.
         let moved = store.nest(root, "e", 1);
@@ -1692,13 +1699,23 @@ mod tests {
         assert_eq!(check(&store, &fits).await, Ok(limit - 1));
         let too_deep = store.nest(small, "d", limit - 1);
         let too_deep = store.put_commit(Some(&parent), &too_deep);
-        assert!(check(&store, &too_deep).await.unwrap_err().ends_with(TOO_DEEP));
+        assert!(
+            check(&store, &too_deep)
+                .await
+                .unwrap_err()
+                .ends_with(TOO_DEEP)
+        );
 
         // An empty folder counts too, and so does a tree that the same push has at another place.
         let empty = Bytes::from(hex::decode("4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap());
         let folder = store.nest(empty, "d", limit + 1);
         let commit = store.put_commit(None, &folder);
-        assert!(check(&store, &commit).await.unwrap_err().ends_with(TOO_DEEP));
+        assert!(
+            check(&store, &commit)
+                .await
+                .unwrap_err()
+                .ends_with(TOO_DEEP)
+        );
         let twice = store.deep(limit - 1, "twice");
         let again = store.nest(twice.clone(), "z", 1);
         let root = store.put_tree(vec![("a", Entry::Tree(twice)), ("b", Entry::Tree(again))]);
@@ -1722,7 +1739,12 @@ mod tests {
         assert_eq!(check(&store, &base).await, Ok(18));
         let longer = tree(&mut store, 257);
         let longer = store.put_commit(None, &longer);
-        assert!(check(&store, &longer).await.unwrap_err().ends_with(TOO_LONG));
+        assert!(
+            check(&store, &longer)
+                .await
+                .unwrap_err()
+                .ends_with(TOO_LONG)
+        );
 
         // Only the name of the folder at the top changes.
         let renamed = |store: &mut MemStore, name: &str| {
@@ -1736,7 +1758,12 @@ mod tests {
         let same = renamed(&mut store, &"m".repeat(255));
         assert_eq!(check(&store, &same).await, Ok(2));
         let longer = renamed(&mut store, &"m".repeat(256));
-        assert!(check(&store, &longer).await.unwrap_err().ends_with(TOO_LONG));
+        assert!(
+            check(&store, &longer)
+                .await
+                .unwrap_err()
+                .ends_with(TOO_LONG)
+        );
     }
 
     #[tokio::test]
@@ -1762,10 +1789,18 @@ mod tests {
         let mut planner = new_planner(&store).with_push_limits();
         planner.add_commit(&commit).await.unwrap();
         let error = planner.add_commit(&next).await.unwrap_err().to_string();
-        assert!(error.starts_with("the folder .jjconflict-base-0/d/d/"), "{error}");
+        assert!(
+            error.starts_with("the folder .jjconflict-base-0/d/d/"),
+            "{error}"
+        );
         assert!(error.ends_with(TOO_DEEP), "{error}");
 
         let commit = conflict(&mut store, "side-1");
-        assert!(check(&store, &commit).await.unwrap_err().ends_with(TOO_DEEP));
+        assert!(
+            check(&store, &commit)
+                .await
+                .unwrap_err()
+                .ends_with(TOO_DEEP)
+        );
     }
 }

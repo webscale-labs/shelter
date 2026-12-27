@@ -27,7 +27,7 @@ import { Kbd } from "@/components/ui/kbd";
 import { useWikiSearch } from "@/components/wiki/use-wiki-search";
 import { versionLabel } from "@/components/wiki/version-label";
 import { leavePage } from "@/lib/leave-guard";
-import { codeHref, commitRev, LATEST_WIKI, projectHref, proposalHref, wikiHref } from "@/lib/project-route";
+import { codeHref, commitRev, hasUrl, LATEST_WIKI, projectHref, proposalHref, wikiHref } from "@/lib/project-route";
 import { cn, isEditableTarget } from "@/lib/utils";
 
 import { PaletteContext } from "./palette-context";
@@ -197,7 +197,7 @@ function PaletteResults({ input, active, onRun }: { input: string; active: boole
       </CommandEmpty>
       {projectPath !== undefined && scip.matches.length > 0 && (
         <CommandGroup heading="Code symbols (SCIP)">
-          {scip.matches.map((hit) => {
+          {scip.matches.filter((hit) => hasUrl(hit.relativePath)).map((hit) => {
             const id = `${SCIP_PREFIX}${hit.symbol}:${hit.relativePath}:${hit.line}`;
             const href = `${codeHref(projectPath, commitRev(hit.commitId), hit.relativePath)}#L${hit.line}`;
             return (
