@@ -29,6 +29,7 @@ use crate::server::nix_diff::{
     ClosureDiff, ClosureSnapshot, ClosureSnapshotView, OutputClosureDiff,
 };
 use crate::server::nix_drv_diff::{DrvDiff, DrvSnapshot};
+use crate::server::nix_nixos_diff::{NixosHostDiff, NixosSummary};
 use crate::server::nix_store;
 use crate::server::project::Project;
 use crate::server::query::statement;
@@ -41,6 +42,8 @@ use crate::server::typeid::{ProjectId, ProposalId};
 
 /// The flake output kind CI builds.
 const PACKAGES: &str = "packages";
+/// Default devShell kind cached automatically on trunk when `projects.cache_dev_shells` is enabled.
+const DEV_SHELLS: &str = "devShells";
 /// Default system key (used for backwards-compatible `job_key` formatting).
 const BUILD_SYSTEM: &str = "x86_64-linux";
 const MAX_OUTPUTS: usize = 1024;
@@ -441,18 +444,26 @@ pub struct FlakeChange {
 }
 
 /// Whether CI builds the output `kind` for `target_system`.
-fn is_built(kind: &str, system: Option<&str>, target_system: &str) -> bool {
-    kind == PACKAGES && system == Some(target_system)
+fn is_built(
+    kind: &str,
+    name: &str,
+    system: Option<&str>,
+    target_system: &str,
+    cache_dev_shells: bool,
+) -> bool {
+    system == Some(target_system)
+        && (kind == PACKAGES || (cache_dev_shells && kind == DEV_SHELLS && name == "default"))
 }
 
-/// What Nix did to evaluate a revision. Unlike its time, this depends only on the code and on Nix,
-/// so evaluations by the same guest image can be compared.
+/// What Nix did to evaluate a revision.
 #[treat::schema]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EvalStats {
     pub allocated_bytes: i64,
     pub thunks: i64,
     pub function_calls: i64,
+    pub duration_ms: Option<i64>,
+    pub peak_rss_bytes: Option<i64>,
 }
 
 impl EvalStats {
@@ -468,6 +479,8 @@ impl EvalStats {
             allocated_bytes: count("allocated_bytes")?,
             thunks: count("thunks")?,
             function_calls: count("function_calls")?,
+            duration_ms: count("duration_ms"),
+            peak_rss_bytes: count("peak_rss_bytes"),
         })
     }
 }
@@ -479,6 +492,9 @@ pub(super) struct Manifest {
     pub(super) outputs: Vec<FlakeOutput>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) drvs: BTreeMap<String, DrvSnapshot>,
+    /// Bounded semantic NixOS summaries keyed by `nixosConfigurations.<host>` name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) nixos_summaries: BTreeMap<String, NixosSummary>,
     /// Stored in `sandbox_jobs.eval_stats`, not in the manifest. `None` for a partial evaluation: it
     /// did less work, which would look like an improvement.
     #[serde(skip)]
@@ -494,7 +510,7 @@ impl Manifest {
 }
 
 /// Deserialization wire struct that stays backward-compatible with manifests written before
-/// `eval_status`, per-output `error`, and `drvs` snapshot fields existed.
+/// `eval_status`, per-output `error`, `drvs`, and `nixosSummary` snapshot fields existed.
 #[derive(Default, serde::Deserialize)]
 struct RawManifest {
     #[serde(default)]
@@ -505,6 +521,8 @@ struct RawManifest {
     outputs: Vec<RawFlakeOutput>,
     #[serde(default)]
     drvs: BTreeMap<String, DrvSnapshot>,
+    #[serde(default)]
+    nixos_summaries: BTreeMap<String, NixosSummary>,
     #[serde(default)]
     stats: Option<serde_json::Value>,
 }
@@ -521,24 +539,34 @@ struct RawFlakeOutput {
     fingerprint: Option<String>,
     #[serde(default)]
     error: Option<String>,
+    #[serde(default, rename = "nixosSummary")]
+    nixos_summary: Option<NixosSummary>,
 }
 
 impl From<RawManifest> for Manifest {
     fn from(raw: RawManifest) -> Self {
+        let mut nixos_summaries = raw.nixos_summaries;
         let outputs: Vec<FlakeOutput> = raw
             .outputs
             .into_iter()
-            .map(|o| FlakeOutput {
-                kind: o.kind,
-                system: o.system,
-                name: o.name,
-                derivation: o.derivation,
-                fingerprint: o.fingerprint,
-                error: o.error,
-                cached_store_path: None,
-                cached_nar_size: None,
-                closure_size: None,
-                closure_paths: None,
+            .map(|o| {
+                if o.kind == "nixosConfigurations"
+                    && let Some(summary) = o.nixos_summary
+                {
+                    nixos_summaries.insert(o.name.clone(), summary);
+                }
+                FlakeOutput {
+                    kind: o.kind,
+                    system: o.system,
+                    name: o.name,
+                    derivation: o.derivation,
+                    fingerprint: o.fingerprint,
+                    error: o.error,
+                    cached_store_path: None,
+                    cached_nar_size: None,
+                    closure_size: None,
+                    closure_paths: None,
+                }
             })
             .collect();
         let eval_status = if outputs.iter().any(|o| o.error.is_some()) {
@@ -555,6 +583,7 @@ impl From<RawManifest> for Manifest {
             eval_status,
             outputs,
             drvs: raw.drvs,
+            nixos_summaries,
             stats,
         }
     }
@@ -734,7 +763,7 @@ impl Revision {
                 .await
                 .unwrap_or_default();
             for output in &mut manifest.outputs {
-                if output.kind != PACKAGES {
+                if output.kind != PACKAGES && output.kind != DEV_SHELLS {
                     continue;
                 }
                 let Some(system) = output.system.as_deref() else {
@@ -742,12 +771,19 @@ impl Revision {
                 };
                 if let Some(build) = builds
                     .iter()
-                    .find(|b| b.attr == output.name && b.system == system)
+                    .find(|b| b.kind == output.kind && b.attr == output.name && b.system == system)
                 {
                     output.cached_store_path = Some(build.store_path.clone());
                     output.cached_nar_size = Some(build.nar_size);
                 }
-                if let Some(snap_json) = new_snaps.get(&(system.to_owned(), output.name.clone()))
+                let snap_key = if output.kind == DEV_SHELLS {
+                    (system.to_owned(), format!("devShells.{}", output.name))
+                } else {
+                    (system.to_owned(), output.name.clone())
+                };
+                if let Some(snap_json) = new_snaps
+                    .get(&snap_key)
+                    .or_else(|| new_snaps.get(&(system.to_owned(), output.name.clone())))
                     && let Ok(snap) = ClosureSnapshot::parse(snap_json)
                 {
                     let view = snap.to_view();
@@ -1002,6 +1038,8 @@ pub struct ProposalNixImpact {
     pub eval_cost: Option<EvalCost>,
     /// Newly added/removed CVEs per changed output (head minus base, with repo TOML whitelist).
     pub cve_diffs: Vec<crate::server::ci_cve::OutputCveDiff>,
+    /// Semantic NixOS system diffs (systemd units, firewall ports, `/etc`, packages, kernel).
+    pub nixos_diffs: Vec<NixosHostDiff>,
     /// Whether an evaluation of the commit is queued or running, so asking again will show more.
     pub evaluating: bool,
 }
@@ -1104,12 +1142,40 @@ pub(crate) async fn proposal_nix_impact_inner(
         .map(|m| m.outputs.iter().filter(|o| o.error.is_some()).count() as i64)
         .unwrap_or(0);
 
-    let mut output_changes = match (&base_hex, &head_manifest) {
-        (Some(base), Some(after)) => load_manifest(base)
-            .await
-            .map(|before| compare(&before, after)),
+    let base_manifest = match &base_hex {
+        Some(base) => load_manifest(base).await,
+        None => None,
+    };
+    let mut output_changes = match (&base_manifest, &head_manifest) {
+        (Some(before), Some(after)) => Some(compare(before, after)),
         _ => None,
     };
+    let nixos_diffs = match (&base_manifest, &head_manifest) {
+        (Some(before), Some(after)) => compute_nixos_diffs(before, after),
+        _ => Vec::new(),
+    };
+
+    // Enrich each modified derivation's causal chain with changed repo files & bumped lock inputs.
+    if let Some(changes) = output_changes.as_mut()
+        && changes.iter().any(|c| c.drv_diff.is_some())
+    {
+        let bumped_inputs: Vec<String> = lock_diffs
+            .iter()
+            .flat_map(|ld| ld.entries.iter().map(|e| e.name.clone()))
+            .collect();
+        let changed_files: Vec<String> = match base_hex.as_deref() {
+            Some(base) => crate::server::reads::compare(state, &path, base, &head_hex)
+                .await
+                .map(|diff| diff.files.into_iter().map(|f| f.path).take(64).collect())
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        for change in changes.iter_mut() {
+            if let Some(drv_diff) = change.drv_diff.as_mut() {
+                drv_diff.enrich_causal_chain(&changed_files, &bumped_inputs);
+            }
+        }
+    }
 
     let mut cve_diffs = Vec::new();
     if let Some(base) = base_hex.as_deref() {
@@ -1178,6 +1244,7 @@ pub(crate) async fn proposal_nix_impact_inner(
         has_nix,
         lock_diffs,
         output_changes,
+        nixos_diffs,
         head_eval_errors,
         eval_cost,
         cve_diffs,
@@ -1875,7 +1942,13 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
                     .is_none_or(|system| system == target_system)
         });
         let (status, build_graph) = if trunk {
-            let packages = packages_to_build(&manifest, changes.as_deref(), target_system);
+            let cache_dev_shells = project_caches_dev_shells(&state.db, &job.project_id).await;
+            let packages = packages_to_build(
+                &manifest,
+                changes.as_deref(),
+                target_system,
+                cache_dev_shells,
+            );
             let _ = writeln!(
                 log,
                 "Building {} changed {} derivation(s) and running flake checks.",
@@ -2072,7 +2145,9 @@ pub(super) async fn record_published(
     let builds: Vec<BuildArtifact> = manifest
         .outputs
         .iter()
-        .filter(|output| output.kind == PACKAGES)
+        .filter(|output| {
+            output.kind == PACKAGES || (output.kind == DEV_SHELLS && output.name == "default")
+        })
         .filter_map(|output| {
             let system = output.system.as_deref()?;
             let derivation = output.derivation.as_deref()?;
@@ -2114,7 +2189,12 @@ pub(super) async fn record_published(
         .filter_map(|build| {
             let snap = ClosureSnapshot::from_closure_graph(&build.store_path, &graph)?;
             let json = snap.to_json()?;
-            Some((build.attr.clone(), build.system.clone(), json))
+            let key_attr = if build.kind == DEV_SHELLS {
+                format!("devShells.{}", build.attr)
+            } else {
+                build.attr.clone()
+            };
+            Some((key_attr, build.system.clone(), json))
         })
         .collect();
     if !snapshots.is_empty() {
@@ -2159,7 +2239,7 @@ pub(super) async fn proposal_changed_packages(
         .as_ref()
         .map(|before| compare(before, &head_manifest));
     let mut drvs: Vec<String> =
-        packages_to_build(&head_manifest, changes.as_deref(), target_system)
+        packages_to_build(&head_manifest, changes.as_deref(), target_system, false)
             .into_iter()
             .take(max_packages)
             .map(str::to_owned)
@@ -2320,14 +2400,127 @@ async fn evaluate_baseline(
 }
 
 async fn evaluate(vm: &PreparedGuest) -> Result<(Manifest, String), (CheckStatus, String)> {
-    let (bytes, diagnostic) = guest::evaluate(vm).await?;
+    let (bytes, diagnostic, duration_ms, peak_rss_bytes) = guest::evaluate(vm).await?;
     match parse_manifest(&bytes) {
-        Ok(manifest) => Ok((manifest, diagnostic)),
+        Ok(mut manifest) => {
+            if let Some(stats) = manifest.stats.as_mut() {
+                stats.duration_ms = i64::try_from(duration_ms).ok();
+                stats.peak_rss_bytes = peak_rss_bytes.and_then(|b| i64::try_from(b).ok());
+            }
+            Ok((manifest, diagnostic))
+        }
         Err(error) => Err((
             CheckStatus::Error,
             ci::with_detail(format!("{error:#}"), &diagnostic),
         )),
     }
+}
+
+/// Returns the latest trunk commit ID and its decoded manifest for `project_id`, if any.
+pub(super) async fn latest_trunk_commit_and_manifest(
+    db: &DatabaseConnection,
+    project_id: &ProjectId,
+) -> Result<Option<(String, Manifest)>, DbErr> {
+    #[derive(FromQueryResult)]
+    struct Row {
+        commit_id: String,
+        manifest: String,
+    }
+    let row = Row::find_by_statement(statement(
+        "SELECT commit_id, manifest FROM sandbox_jobs
+         WHERE project_id = ? AND kind IN ('trunk', 'eval') AND manifest IS NOT NULL
+         ORDER BY CASE kind WHEN 'trunk' THEN 0 ELSE 1 END, id DESC LIMIT 1",
+        [project_id.as_str().into()],
+    ))
+    .one(db)
+    .await?;
+    Ok(row.and_then(|r| {
+        decode_stored_manifest(&r.manifest)
+            .ok()
+            .map(|m| (r.commit_id, m))
+    }))
+}
+
+fn compute_nixos_diffs(before: &Manifest, after: &Manifest) -> Vec<NixosHostDiff> {
+    let mut diffs = Vec::new();
+    for (host, after_summary) in &after.nixos_summaries {
+        let Some(before_summary) = before.nixos_summaries.get(host) else {
+            continue;
+        };
+        let system = after
+            .outputs
+            .iter()
+            .find(|o| o.kind == "nixosConfigurations" && o.name == *host)
+            .and_then(|o| o.system.as_deref());
+        if let Some(diff) = NixosHostDiff::between(host, system, before_summary, after_summary) {
+            diffs.push(diff);
+        }
+    }
+    diffs
+}
+
+async fn project_caches_dev_shells(db: &DatabaseConnection, project_id: &ProjectId) -> bool {
+    db.query_one_raw(statement(
+        "SELECT cache_dev_shells FROM projects WHERE id = ?",
+        [project_id.as_str().into()],
+    ))
+    .await
+    .ok()
+    .flatten()
+    .and_then(|row| row.try_get_by_index::<bool>(0).ok())
+    .unwrap_or(true)
+}
+
+#[treat::schema]
+pub struct DevShellCacheSetting {
+    pub cache_dev_shells: bool,
+    pub can_maintain: bool,
+}
+
+/// Returns whether a project automatically caches `devShells.<system>.default` on trunk builds.
+#[treat::rpc(browser)]
+pub async fn project_dev_shell_cache_setting(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+) -> ApiResult<DevShellCacheSetting> {
+    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
+    let project = access::readable(&state.db, &viewer.user().id, project_path.as_str()).await?;
+    let cache_dev_shells = project_caches_dev_shells(&state.db, &project.id).await;
+    let can_maintain =
+        crate::server::projects::can_maintain(&state.db, &project.id, viewer.user()).await?;
+    Ok(DevShellCacheSetting {
+        cache_dev_shells,
+        can_maintain,
+    })
+}
+
+/// Toggles automatic `devShells.<system>.default` binary caching on trunk builds (maintainers).
+#[treat::rpc(browser)]
+pub async fn set_project_dev_shell_cache(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    enabled: bool,
+) -> ApiResult<DevShellCacheSetting> {
+    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
+    let project = access::readable(&state.db, &viewer.user().id, project_path.as_str()).await?;
+    if !crate::server::projects::can_maintain(&state.db, &project.id, viewer.user()).await? {
+        return Err(ApiError::forbidden(
+            "Only project maintainers can update binary cache settings",
+        ));
+    }
+    state
+        .db
+        .execute_raw(statement(
+            "UPDATE projects SET cache_dev_shells = ? WHERE id = ?",
+            [enabled.into(), project.id.as_str().into()],
+        ))
+        .await?;
+    Ok(DevShellCacheSetting {
+        cache_dev_shells: enabled,
+        can_maintain: true,
+    })
 }
 
 fn output_key(output: &FlakeOutput) -> (&str, Option<&str>, &str) {
@@ -2494,25 +2687,36 @@ fn packages_to_build<'a>(
     manifest: &'a Manifest,
     changes: Option<&[FlakeChange]>,
     target_system: &str,
+    cache_dev_shells: bool,
 ) -> Vec<&'a str> {
-    let changed: Option<HashSet<_>> = changes.map(|changes| {
+    let changed: Option<HashSet<(&str, &str)>> = changes.map(|changes| {
         changes
             .iter()
             .filter(|change| {
-                is_built(&change.kind, change.system.as_deref(), target_system)
-                    && change.change != Change::Removed
+                is_built(
+                    &change.kind,
+                    &change.name,
+                    change.system.as_deref(),
+                    target_system,
+                    cache_dev_shells,
+                ) && change.change != Change::Removed
             })
-            .map(|change| change.name.as_str())
+            .map(|change| (change.kind.as_str(), change.name.as_str()))
             .collect()
     });
     let mut packages: Vec<_> = manifest
         .outputs
         .iter()
         .filter(|output| {
-            is_built(&output.kind, output.system.as_deref(), target_system)
-                && changed
-                    .as_ref()
-                    .is_none_or(|names| names.contains(output.name.as_str()))
+            is_built(
+                &output.kind,
+                &output.name,
+                output.system.as_deref(),
+                target_system,
+                cache_dev_shells,
+            ) && changed
+                .as_ref()
+                .is_none_or(|names| names.contains(&(output.kind.as_str(), output.name.as_str())))
         })
         .filter_map(|output| output.derivation.as_deref())
         .collect();
@@ -2534,6 +2738,7 @@ mod tests {
             description: None,
             eval_status: EvalStatus::Complete,
             drvs: BTreeMap::new(),
+            nixos_summaries: BTreeMap::new(),
             outputs: packages
                 .iter()
                 .map(|(system, name, derivation)| FlakeOutput {
@@ -2580,17 +2785,44 @@ mod tests {
             ]
         );
         assert_eq!(
-            packages_to_build(&new, Some(&changes), BUILD_SYSTEM),
+            packages_to_build(&new, Some(&changes), BUILD_SYSTEM, false),
             ["new"]
         );
         assert_eq!(
-            packages_to_build(&new, Some(&compare(&new, &new)), BUILD_SYSTEM),
+            packages_to_build(&new, Some(&compare(&new, &new)), BUILD_SYSTEM, false),
             Vec::<&str>::new()
         );
-        assert_eq!(packages_to_build(&new, None, BUILD_SYSTEM), ["new", "same"]);
         assert_eq!(
-            packages_to_build(&new, Some(&changes), "aarch64-linux"),
+            packages_to_build(&new, None, BUILD_SYSTEM, false),
+            ["new", "same"]
+        );
+        assert_eq!(
+            packages_to_build(&new, Some(&changes), "aarch64-linux", false),
             ["cross"]
+        );
+    }
+
+    #[test]
+    fn caches_default_dev_shell_only_when_enabled() {
+        let data = br#"{"description":null,"outputs":[
+            {"kind":"packages","system":"x86_64-linux","name":"default",
+             "derivation":"/nix/store/00000000000000000000000000000000-pkg.drv","fingerprint":null},
+            {"kind":"devShells","system":"x86_64-linux","name":"default",
+             "derivation":"/nix/store/11111111111111111111111111111111-shell.drv","fingerprint":null},
+            {"kind":"devShells","system":"x86_64-linux","name":"extra",
+             "derivation":"/nix/store/22222222222222222222222222222222-extra.drv","fingerprint":null}
+        ]}"#;
+        let manifest = parse_manifest(data).unwrap();
+        assert_eq!(
+            packages_to_build(&manifest, None, BUILD_SYSTEM, true),
+            [
+                "/nix/store/00000000000000000000000000000000-pkg.drv",
+                "/nix/store/11111111111111111111111111111111-shell.drv",
+            ]
+        );
+        assert_eq!(
+            packages_to_build(&manifest, None, BUILD_SYSTEM, false),
+            ["/nix/store/00000000000000000000000000000000-pkg.drv"]
         );
     }
 
@@ -2604,7 +2836,7 @@ mod tests {
         ]}"#;
         let manifest = parse_manifest(data).unwrap();
         assert_eq!(
-            packages_to_build(&manifest, None, BUILD_SYSTEM),
+            packages_to_build(&manifest, None, BUILD_SYSTEM, false),
             ["/nix/store/00000000000000000000000000000000-demo.drv"]
         );
         assert_eq!(
@@ -2628,7 +2860,7 @@ mod tests {
         assert_eq!(parsed.eval_status, EvalStatus::Partial);
         assert_eq!(parsed.outputs.len(), 3);
         assert_eq!(
-            packages_to_build(&parsed, None, BUILD_SYSTEM),
+            packages_to_build(&parsed, None, BUILD_SYSTEM, false),
             ["/nix/store/00000000000000000000000000000000-good.drv"]
         );
         let broken = parsed.outputs.iter().find(|o| o.name == "broken").unwrap();
@@ -2715,7 +2947,9 @@ mod tests {
             EvalStats {
                 allocated_bytes: 3,
                 thunks: 0,
-                function_calls: 1 << 40
+                function_calls: 1 << 40,
+                duration_ms: None,
+                peak_rss_bytes: None,
             }
         );
         assert_eq!(stats(good, Some("boom")), None);
@@ -2740,6 +2974,8 @@ mod tests {
             allocated_bytes: count,
             thunks: count,
             function_calls: count,
+            duration_ms: None,
+            peak_rss_bytes: None,
         };
         let insert = async |kind: &str,
                             commit: &str,

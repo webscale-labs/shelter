@@ -98,6 +98,7 @@ fn active_project(
         trunk_merge_no_conflicts: Set(true),
         trunk_moved_by_admin_push: Set(true),
         pin_updates_manual_only: Set(false),
+        cache_dev_shells: Set(true),
         op_seq: Set(0),
         proposals_op_seq: Set(0),
         created_at: Set(now),

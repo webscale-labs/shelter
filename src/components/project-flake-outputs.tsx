@@ -129,7 +129,7 @@ function Status({
               : `Cached in binary cache (${formatSize(cachedSize)})`
           }
         >
-          {formatSize(cachedSize)}
+          {output.kind === "devShells" ? `cached · ${formatSize(cachedSize)}` : formatSize(cachedSize)}
         </button>
       )}
     </span>
@@ -433,6 +433,14 @@ export function FlakeOutputs({
                             default
                           </Badge>
                         )}
+                        {(row.kind === "devShells" || row.kind === "packages") &&
+                          [...row.bySystem.values()].some((list) =>
+                            list.some((item) => item.cachedStorePath !== null),
+                          ) && (
+                            <Badge tone="success" size="sm" className="font-sans">
+                              cached
+                            </Badge>
+                          )}
                       </span>
                       {/* A phone has no system columns; each cell names its system instead. */}
                       <span className="mt-0.5 flex flex-wrap gap-x-2 gap-y-0.5 font-mono text-caption text-muted-foreground sm:hidden">

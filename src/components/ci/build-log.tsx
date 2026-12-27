@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import type { BuildGraph, BuildNode } from "$/ci_graph";
+import type { BuildGraph, BuildNode, BuildPhase } from "$/ci_graph";
 import { LiningFigures } from "@/components/lining-figures";
 import { Badge, BadgeDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -20,9 +20,10 @@ const LOG_TOKEN_RE =
   /(\/nix\/store\/[0-9a-z]{32}-[A-Za-z0-9+._?=-]{1,180}\.drv)|((?<![A-Za-z0-9_./:-])(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.(?:rs|ts|tsx|js|jsx|mjs|cjs|nix|py|go|c|cc|cpp|h|hpp|zig|sh|toml|json|md|java|cs|rb|lua|ex|exs):([1-9][0-9]{0,6})(?::[0-9]{1,5})?)/g;
 
 /**
- * Interactive Nix build log viewer backed by structured `@nix` internal-JSON events, with cache
- * hit-rate summary, clickable `file:line` & `.drv` links, plain-text raw log tab, and download
- * button. Falls back directly to linked `<pre>` for legacy runs without a build graph.
+ * Interactive Nix build log viewer backed by structured `@nix` internal-JSON events:
+ * - **Steps**: per-derivation rows with collapsible stdenv phases (auto-expanding only the failing phase)
+ * - **Timeline**: horizontal critical-path waterfall highlighting cache hits vs. slow local builds
+ * - **Raw log**: linked plain-text stream with clickable `file:line` & `.drv` links
  */
 export function BuildLog({
   graph,
@@ -112,7 +113,11 @@ export function BuildLog({
             </Badge>
           )}
           {cacheHitPct !== null && (
-            <Badge size="sm" tone="outline" title={`${summary.substituted} of ${totalFinished} derivations came from cache`}>
+            <Badge
+              size="sm"
+              tone="outline"
+              title={`${summary.substituted} of ${totalFinished} derivations came from cache`}
+            >
               <LiningFigures>{`${cacheHitPct}% cache hit`}</LiningFigures>
             </Badge>
           )}
@@ -136,6 +141,7 @@ export function BuildLog({
           )}
           <TabsList variant="segmented">
             <TabsTrigger value="steps">Steps</TabsTrigger>
+            <TabsTrigger value="timeline">Timeline</TabsTrigger>
             <TabsTrigger value="raw">Raw log</TabsTrigger>
           </TabsList>
         </div>
@@ -187,6 +193,10 @@ export function BuildLog({
         )}
       </TabsContent>
 
+      <TabsContent value="timeline" className="grid min-w-0 gap-2">
+        <BuildWaterfall nodes={visibleNodes} onSelectDrv={jumpToDrv} />
+      </TabsContent>
+
       <TabsContent value="raw">
         {log.length > 0 ? (
           <pre className={rawLogClass}>
@@ -203,6 +213,110 @@ export function BuildLog({
         )}
       </TabsContent>
     </Tabs>
+  );
+}
+
+/**
+ * Horizontal critical-path waterfall of derivations, highlighting cache hits vs. slow local builds.
+ */
+function BuildWaterfall({
+  nodes,
+  onSelectDrv,
+}: {
+  nodes: BuildNode[];
+  onSelectDrv: (drvPath: string) => void;
+}) {
+  if (nodes.length === 0) {
+    return <p className={caption}>No build timeline entries to display.</p>;
+  }
+  const minStart = Math.min(...nodes.map((n) => n.startedMs));
+  const maxEnd = Math.max(
+    minStart + 1,
+    ...nodes.map((n) => n.startedMs + Math.max(1, n.elapsedMs ?? 0)),
+  );
+  const totalSpan = Math.max(1, maxEnd - minStart);
+  const longestLocalMs = Math.max(
+    0,
+    ...nodes.filter((n) => n.kind === "build").map((n) => n.elapsedMs ?? 0),
+  );
+
+  return (
+    <div className="flex min-w-0 flex-col gap-2 rounded-md border p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-caption text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="inline-block size-2.5 rounded-xs bg-success" />
+            Local build
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="inline-block size-2.5 rounded-xs bg-destructive" />
+            Failed
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="inline-block size-2.5 rounded-xs bg-muted-foreground/40" />
+            Cached / copy
+          </span>
+        </div>
+        <span className="font-mono">
+          Total span: <LiningFigures>{formatSeconds(totalSpan)}</LiningFigures>
+        </span>
+      </div>
+
+      <ul className="flex min-w-0 flex-col gap-1.5">
+        {nodes.map((node) => {
+          const duration = Math.max(1, node.elapsedMs ?? 0);
+          const leftPct = Math.min(99, Math.max(0, ((node.startedMs - minStart) / totalSpan) * 100));
+          const widthPct = Math.max(1.2, Math.min(100 - leftPct, (duration / totalSpan) * 100));
+          const isCached = node.kind === "substitute" || node.kind === "copy_path";
+          const isBottleneck =
+            node.kind === "build" && longestLocalMs > 1000 && duration >= longestLocalMs * 0.75;
+          const barClass =
+            node.status === "failed"
+              ? "bg-destructive"
+              : node.status === "running"
+                ? "bg-warning"
+                : isCached
+                  ? "bg-muted-foreground/35"
+                  : isBottleneck
+                    ? "bg-warning/90"
+                    : "bg-success/85";
+
+          return (
+            <li key={node.id} className="grid min-w-0 grid-cols-12 items-center gap-2 text-caption">
+              <button
+                type="button"
+                disabled={!node.drvPath}
+                onClick={() => node.drvPath && onSelectDrv(node.drvPath)}
+                className={cn(
+                  "col-span-4 truncate text-start font-mono",
+                  node.drvPath ? "hover:text-accent hover:underline" : "cursor-default",
+                  node.status === "failed"
+                    ? "font-semibold text-destructive"
+                    : isCached
+                      ? "text-muted-foreground"
+                      : "text-foreground",
+                )}
+                title={node.drvPath ?? node.label}
+              >
+                {node.label}
+              </button>
+              <div className="relative col-span-6 h-4 overflow-hidden rounded-xs bg-card-muted">
+                <div
+                  className={cn("absolute top-0.5 bottom-0.5 rounded-xs", barClass)}
+                  style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                  title={`${node.label}: ${formatSeconds(duration)} (${node.kind})`}
+                />
+              </div>
+              <span className="col-span-2 text-end font-mono text-[11px] text-muted-foreground">
+                <LiningFigures>
+                  {node.elapsedMs !== null ? formatSeconds(node.elapsedMs) : "…"}
+                </LiningFigures>
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
   );
 }
 
@@ -291,7 +405,8 @@ function BuildStepRow({
     }
   }, [focused]);
 
-  const hasLogs = node.logLines.length > 0 || node.logTruncated;
+  const hasPhases = node.phases.length > 0;
+  const hasLogs = hasPhases || node.logLines.length > 0 || node.logTruncated;
   const duration = node.elapsedMs !== null ? formatSeconds(node.elapsedMs) : null;
   const statusIcon =
     node.status === "failed" ? (
@@ -362,12 +477,112 @@ function BuildStepRow({
         </CollapsibleTrigger>
         <CollapsibleContent>
           <div className="border-t border-border bg-card-muted px-3 py-2">
-            {node.logTruncated && (
-              <p className="mb-1 text-caption text-muted-foreground">Earlier lines truncated.</p>
+            {hasPhases ? (
+              <ul className="flex flex-col gap-1.5">
+                {node.phases.map((phase, idx) => {
+                  const isLast = idx === node.phases.length - 1;
+                  const failedPhase = node.status === "failed" && isLast;
+                  const runningPhase = node.status === "running" && isLast;
+                  return (
+                    <BuildPhaseRow
+                      key={`${idx}:${phase.name}`}
+                      phase={phase}
+                      failed={failedPhase}
+                      running={runningPhase}
+                      defaultOpen={failedPhase || runningPhase}
+                      projectPath={projectPath}
+                      commit={commit}
+                      drvIds={drvIds}
+                      onJumpDrv={onJumpDrv}
+                    />
+                  );
+                })}
+              </ul>
+            ) : (
+              <>
+                {node.logTruncated && (
+                  <p className="mb-1 text-caption text-muted-foreground">Earlier lines truncated.</p>
+                )}
+                <pre className="max-h-72 overflow-auto font-mono text-[12px]/[18px] whitespace-pre-wrap break-words text-foreground">
+                  <LinkedLogText
+                    text={node.logLines.join("\n")}
+                    projectPath={projectPath}
+                    commit={commit}
+                    drvIds={drvIds}
+                    onJumpDrv={onJumpDrv}
+                  />
+                </pre>
+              </>
             )}
-            <pre className="max-h-72 overflow-auto font-mono text-[12px]/[18px] whitespace-pre-wrap break-words text-foreground">
+          </div>
+        </CollapsibleContent>
+      </Collapsible>
+    </li>
+  );
+}
+
+function BuildPhaseRow({
+  phase,
+  failed,
+  running,
+  defaultOpen,
+  projectPath,
+  commit,
+  drvIds,
+  onJumpDrv,
+}: {
+  phase: BuildPhase;
+  failed: boolean;
+  running: boolean;
+  defaultOpen: boolean;
+  projectPath?: string;
+  commit?: string;
+  drvIds: Set<string>;
+  onJumpDrv: (drvPath: string) => void;
+}) {
+  const hasLines = phase.logLines.length > 0 || phase.logTruncated;
+  const duration = phase.elapsedMs !== null ? formatSeconds(phase.elapsedMs) : null;
+  const header = (
+    <>
+      {hasLines ? <CollapsibleChevron /> : <span className="inline-block size-4 shrink-0" />}
+      <span
+        className={cn(
+          "font-mono text-[12px] font-semibold",
+          failed ? "text-destructive" : running ? "text-warning" : "text-foreground",
+        )}
+      >
+        {phase.name}
+      </span>
+      <Badge size="sm" tone={failed ? "danger" : running ? "warning" : "success"}>
+        {failed ? "failed" : running ? "running" : "ok"}
+      </Badge>
+      <span className="flex-1" />
+      {duration && (
+        <span className="font-mono text-[11px] text-muted-foreground">
+          <LiningFigures>{duration}</LiningFigures>
+        </span>
+      )}
+    </>
+  );
+
+  if (!hasLines) {
+    return <li className="flex items-center gap-2 rounded border bg-background/60 px-2.5 py-1">{header}</li>;
+  }
+
+  return (
+    <li className={cn("rounded border bg-background/60", failed && "border-destructive/40")}>
+      <Collapsible defaultOpen={defaultOpen}>
+        <CollapsibleTrigger className="focus-ring flex w-full items-center gap-2 px-2.5 py-1 text-start outline-transparent hover:bg-secondary/40 focus-visible:outline-ring">
+          {header}
+        </CollapsibleTrigger>
+        <CollapsibleContent>
+          <div className="border-t border-border px-2.5 py-1.5">
+            {phase.logTruncated && (
+              <p className="mb-1 text-[11px] text-muted-foreground">Earlier phase lines truncated.</p>
+            )}
+            <pre className="max-h-64 overflow-auto font-mono text-[12px]/[18px] whitespace-pre-wrap break-words text-foreground">
               <LinkedLogText
-                text={node.logLines.join("\n")}
+                text={phase.logLines.join("\n")}
                 projectPath={projectPath}
                 commit={commit}
                 drvIds={drvIds}

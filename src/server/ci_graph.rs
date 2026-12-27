@@ -26,6 +26,17 @@ pub enum BuildNodeStatus {
     Failed,
 }
 
+/// One stdenv phase inside a [`BuildNode`] (e.g. `unpackPhase`, `buildPhase`, `checkPhase`).
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildPhase {
+    pub name: String,
+    pub started_ms: i64,
+    pub elapsed_ms: Option<i64>,
+    pub log_lines: Vec<String>,
+    pub log_truncated: bool,
+}
+
 /// One Nix build/substitute/copy/fetch activity in a sandbox run.
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +52,7 @@ pub struct BuildNode {
     pub elapsed_ms: Option<i64>,
     pub log_lines: Vec<String>,
     pub log_truncated: bool,
+    pub phases: Vec<BuildPhase>,
 }
 
 /// Aggregate counts for a [`BuildGraph`].
@@ -105,11 +117,65 @@ impl BuildGraphHead {
 
 impl BuildGraph {
     pub(crate) fn parse(json: &str) -> anyhow::Result<Self> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct StoredNode {
+            id: i64,
+            parent_id: Option<i64>,
+            kind: BuildNodeKind,
+            label: String,
+            drv_path: Option<String>,
+            phase: Option<String>,
+            status: BuildNodeStatus,
+            started_ms: i64,
+            elapsed_ms: Option<i64>,
+            log_lines: Vec<String>,
+            log_truncated: bool,
+            #[serde(default)]
+            phases: Vec<BuildPhase>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct StoredGraph {
+            summary: BuildGraphSummary,
+            nodes: Vec<StoredNode>,
+            #[serde(default)]
+            diagnostics: Vec<String>,
+        }
+
         ensure!(
             json.len() <= MAX_GRAPH_BYTES,
             "build graph is larger than {MAX_GRAPH_BYTES} bytes"
         );
-        let graph: Self = serde_json::from_str(json).context("invalid build graph")?;
+        let graph: Self = match serde_json::from_str(json) {
+            Ok(graph) => graph,
+            Err(_) => {
+                let stored: StoredGraph =
+                    serde_json::from_str(json).context("invalid build graph")?;
+                Self {
+                    summary: stored.summary,
+                    nodes: stored
+                        .nodes
+                        .into_iter()
+                        .map(|n| BuildNode {
+                            id: n.id,
+                            parent_id: n.parent_id,
+                            kind: n.kind,
+                            label: n.label,
+                            drv_path: n.drv_path,
+                            phase: n.phase,
+                            status: n.status,
+                            started_ms: n.started_ms,
+                            elapsed_ms: n.elapsed_ms,
+                            log_lines: n.log_lines,
+                            log_truncated: n.log_truncated,
+                            phases: n.phases,
+                        })
+                        .collect(),
+                    diagnostics: stored.diagnostics,
+                }
+            }
+        };
         ensure!(
             graph.nodes.len() <= MAX_GRAPH_NODES,
             "build graph has more than {MAX_GRAPH_NODES} nodes"
@@ -199,6 +265,19 @@ impl From<&playpen_nix::BuildGraph> for BuildGraph {
                         .map(|ms| i64::try_from(ms).unwrap_or(i64::MAX)),
                     log_lines: node.log_lines.clone(),
                     log_truncated: node.log_truncated,
+                    phases: node
+                        .phases
+                        .iter()
+                        .map(|phase| BuildPhase {
+                            name: phase.name.clone(),
+                            started_ms: i64::try_from(phase.started_ms).unwrap_or(i64::MAX),
+                            elapsed_ms: phase
+                                .elapsed_ms
+                                .map(|ms| i64::try_from(ms).unwrap_or(i64::MAX)),
+                            log_lines: phase.log_lines.clone(),
+                            log_truncated: phase.log_truncated,
+                        })
+                        .collect(),
                 })
                 .collect(),
             diagnostics: graph.diagnostics.clone(),
@@ -223,6 +302,7 @@ mod tests {
             elapsed_ms: (status != BuildNodeStatus::Running).then_some(50),
             log_lines: lines.iter().map(|s| (*s).to_owned()).collect(),
             log_truncated: false,
+            phases: Vec::new(),
         }
     }
 

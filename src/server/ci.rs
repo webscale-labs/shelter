@@ -164,7 +164,7 @@ pub(super) mod guest {
 
     pub(crate) async fn evaluate(
         guest: &PreparedGuest,
-    ) -> Result<(Vec<u8>, String), (CheckStatus, String)> {
+    ) -> Result<(Vec<u8>, String, u64, Option<u64>), (CheckStatus, String)> {
         match *guest {}
     }
 
@@ -1138,7 +1138,7 @@ async fn run_isolated(
     let eval_manifest = guest::evaluate(&guest)
         .await
         .ok()
-        .and_then(|(bytes, _)| String::from_utf8(bytes).ok());
+        .and_then(|(bytes, _, _, _)| String::from_utf8(bytes).ok());
     let (changed_drvs, drv_to_output) = match eval_manifest.as_deref() {
         Some(manifest_json) => {
             super::ci_automation::proposal_changed_packages(

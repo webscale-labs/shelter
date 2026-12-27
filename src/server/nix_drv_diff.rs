@@ -178,6 +178,8 @@ pub struct DrvDiff {
     pub input_drv_changes: Vec<DrvInputChange>,
     pub added_srcs: Vec<String>,
     pub removed_srcs: Vec<String>,
+    /// Concise 2–4 hop causal explanation from root trigger to rebuilt derivation.
+    pub causal_chain: Vec<String>,
 }
 
 impl DrvDiff {
@@ -272,7 +274,7 @@ impl DrvDiff {
             .map(|s| (*s).to_owned())
             .collect();
 
-        Self {
+        let mut diff = Self {
             old_drv: before.drv_path.clone(),
             new_drv: after.drv_path.clone(),
             builder_changed,
@@ -283,8 +285,161 @@ impl DrvDiff {
             input_drv_changes,
             added_srcs,
             removed_srcs,
+            causal_chain: Vec::new(),
+        };
+        diff.causal_chain = diff.build_causal_chain(&[], &[]);
+        diff
+    }
+
+    /// Recomputes [`Self::causal_chain`] incorporating changed repo files and bumped lock inputs
+    /// so reviewers immediately see the shortest 2–4 hop root cause instead of transitive hash noise.
+    pub fn enrich_causal_chain(&mut self, changed_files: &[String], bumped_inputs: &[String]) {
+        self.causal_chain = self.build_causal_chain(changed_files, bumped_inputs);
+    }
+
+    fn build_causal_chain(
+        &self,
+        changed_files: &[String],
+        bumped_inputs: &[String],
+    ) -> Vec<String> {
+        let mut hops: Vec<String> = Vec::with_capacity(4);
+        let target_label = format!("{}.drv", drv_short_name(&self.new_drv));
+
+        // 1. Identify the highest-signal root trigger (lock bump or notable repo file change).
+        let src_changed = !self.added_srcs.is_empty()
+            || !self.removed_srcs.is_empty()
+            || self.env_changes.iter().any(|e| e.key == "src");
+
+        if let Some(lock_input) = pick_root_lock_input(bumped_inputs, &self.input_drv_changes) {
+            hops.push(format!("{lock_input} input updated"));
+        } else if let Some(file) =
+            pick_root_changed_file(changed_files, src_changed, &self.input_drv_changes)
+        {
+            hops.push(format!("{file} changed"));
+        } else if src_changed {
+            hops.push("source tree changed".to_owned());
+        }
+
+        // 2. Pick the most direct derivation attribute or build-input hop.
+        if self.builder_changed {
+            hops.push("builder changed".to_owned());
+        } else if self.args_changed {
+            hops.push("builder args changed".to_owned());
+        } else if let Some(env) = self
+            .env_changes
+            .iter()
+            .find(|e| e.key != "src")
+            .or_else(|| self.env_changes.first())
+        {
+            if env.key == "src" && !hops.is_empty() {
+                // Already explained by source file change.
+            } else {
+                hops.push(format!("env.{} changed", env.key));
+            }
+        }
+
+        if let Some(input) = pick_primary_input_change(&self.input_drv_changes) {
+            let label = match (&input.old_version, &input.new_version) {
+                (Some(old), Some(new)) if old != new => format!("{} {old} → {new}", input.name),
+                (None, Some(new)) => format!("+{} {new}", input.name),
+                (Some(old), None) => format!("-{} {old}", input.name),
+                _ => format!("{}.drv", input.name),
+            };
+            if hops.last().map(String::as_str) != Some(label.as_str()) {
+                hops.push(label);
+            }
+        }
+
+        if hops.is_empty() {
+            hops.push("derivation inputs changed".to_owned());
+        }
+        if hops.last().map(String::as_str) != Some(target_label.as_str()) {
+            hops.push(target_label);
+        }
+        hops.truncate(4);
+        hops
+    }
+}
+
+fn pick_root_lock_input<'a>(
+    bumped_inputs: &'a [String],
+    input_drvs: &[DrvInputChange],
+) -> Option<&'a str> {
+    if bumped_inputs.is_empty() {
+        return None;
+    }
+    // Prefer an input whose name matches a changed input drv; otherwise take the first bump if
+    // any input derivation changed (classic nixpkgs / toolchain bump).
+    for input in bumped_inputs {
+        let lower = input.to_ascii_lowercase();
+        if input_drvs
+            .iter()
+            .any(|d| d.name.to_ascii_lowercase().contains(&lower))
+        {
+            return Some(input.as_str());
         }
     }
+    (!input_drvs.is_empty()).then(|| bumped_inputs[0].as_str())
+}
+
+fn pick_root_changed_file<'a>(
+    changed_files: &'a [String],
+    src_changed: bool,
+    input_drvs: &[DrvInputChange],
+) -> Option<&'a str> {
+    if changed_files.is_empty() {
+        return None;
+    }
+    // Prefer dependency lockfiles when vendor/deps derivations changed.
+    let has_vendor = input_drvs.iter().any(|d| {
+        let n = d.name.to_ascii_lowercase();
+        n.contains("vendor") || n.contains("cargo") || n.contains("npm") || n.contains("deps")
+    });
+    if has_vendor {
+        for lockfile in [
+            "Cargo.lock",
+            "bun.lock",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "go.sum",
+            "flake.lock",
+        ] {
+            if let Some(found) = changed_files
+                .iter()
+                .find(|p| p.ends_with(lockfile) || p.as_str() == lockfile)
+            {
+                return Some(found.as_str());
+            }
+        }
+    }
+    if let Some(nix) = changed_files.iter().find(|p| p.ends_with(".nix"))
+        && !src_changed
+    {
+        return Some(nix.as_str());
+    }
+    if changed_files.len() == 1 {
+        return Some(changed_files[0].as_str());
+    }
+    if src_changed {
+        return changed_files.first().map(String::as_str);
+    }
+    changed_files.first().map(String::as_str)
+}
+
+fn pick_primary_input_change(changes: &[DrvInputChange]) -> Option<&DrvInputChange> {
+    // Prefer version-bumped or vendor/source input drvs over generic stdenv noise.
+    changes
+        .iter()
+        .find(|c| {
+            c.old_version.is_some() && c.new_version.is_some() && c.old_version != c.new_version
+        })
+        .or_else(|| {
+            changes.iter().find(|c| {
+                let n = c.name.to_ascii_lowercase();
+                n.contains("vendor") || n.contains("deps") || n.contains("source")
+            })
+        })
+        .or_else(|| changes.first())
 }
 
 fn group_input_drvs(

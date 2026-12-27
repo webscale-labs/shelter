@@ -1870,7 +1870,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             eval_stats.as_deref(),
-            Some(r#"{"allocatedBytes":1,"thunks":2,"functionCalls":3}"#)
+            Some(
+                r#"{"allocatedBytes":1,"thunks":2,"functionCalls":3,"durationMs":null,"peakRssBytes":null}"#
+            )
         );
 
         // Verify shelter_builds recorded the aarch64-linux package

@@ -391,13 +391,18 @@ pub(super) async fn open_debug_vm_cold(
     Ok((vm, exported_trees))
 }
 
-/// Evaluates the checkout's flake: the manifest's JSON and the evaluator's diagnostics, or the
-/// failed status and its message.
+/// Evaluates the checkout's flake: the manifest's JSON, diagnostics, wall-clock duration in ms,
+/// and optional guest cgroup peak RSS in bytes.
 pub(crate) async fn evaluate(
     guest: &PreparedGuest,
-) -> Result<(Vec<u8>, String), (CheckStatus, String)> {
+) -> Result<(Vec<u8>, String, u64, Option<u64>), (CheckStatus, String)> {
     match guest.session.evaluate().await {
-        Ok(evaluation) => Ok((evaluation.manifest, evaluation.diagnostics)),
+        Ok(evaluation) => Ok((
+            evaluation.manifest,
+            evaluation.diagnostics,
+            evaluation.eval_duration_ms,
+            evaluation.eval_peak_rss_bytes,
+        )),
         Err(failure) => Err((failure.status.into(), failure.message)),
     }
 }

@@ -12,7 +12,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { ACCENT_LINK } from "@/components/text-links";
-import { formatSize, plural } from "@/lib/format";
+import { formatSeconds, formatSize, plural } from "@/lib/format";
 import { commitRev, projectHref, proposalHref } from "@/lib/project-route";
 
 const changeTones = { added: "success", modified: "warning", removed: "danger" } as const;
@@ -27,10 +27,16 @@ const counts = new Intl.NumberFormat("en-US");
 /** How much more or less evaluating the tip costs than evaluating trunk. */
 function EvalCostView({ cost }: { cost: EvalCost }) {
   const { before, after } = cost;
-  const rows = [
+  const rows: Array<{ label: string; before: number; after: number; format: (n: number) => string }> = [
+    ...(before.durationMs !== null && after.durationMs !== null
+      ? [{ label: "Eval time", before: before.durationMs, after: after.durationMs, format: formatSeconds }]
+      : []),
     { label: "Allocated", before: before.allocatedBytes, after: after.allocatedBytes, format: formatSize },
     { label: "Thunks", before: before.thunks, after: after.thunks, format: counts.format },
     { label: "Function calls", before: before.functionCalls, after: after.functionCalls, format: counts.format },
+    ...(before.peakRssBytes !== null && after.peakRssBytes !== null
+      ? [{ label: "Peak RSS", before: before.peakRssBytes, after: after.peakRssBytes, format: formatSize }]
+      : []),
   ];
   return (
     <div className="flex min-w-0 flex-col gap-1.5 text-caption">
@@ -246,6 +252,46 @@ export function ProposalNixImpact({
       )}
 
       {hasLockDiffs && impact && <LockDiffCards diffs={impact.lockDiffs} />}
+
+      {impact && impact.nixosDiffs.length > 0 && (
+        <div className="flex min-w-0 flex-col gap-1.5 text-caption">
+          <h3 className="font-semibold text-muted-foreground">NixOS system diff vs. trunk</h3>
+          <ul className="flex flex-col gap-2">
+            {impact.nixosDiffs.map((host) => (
+              <li key={host.host} className="rounded-md border bg-card-muted px-3 py-2">
+                <p className="font-medium text-foreground">{host.summaryLine}</p>
+                <div className="mt-1.5 flex flex-wrap gap-1.5 font-mono text-[11px]">
+                  {host.restartedUnits.map((u) => (
+                    <Badge key={`r:${u}`} size="sm" tone="warning">
+                      restarts {u}
+                    </Badge>
+                  ))}
+                  {host.openedTcpPorts.map((p) => (
+                    <Badge key={`tcp+:${p}`} size="sm" tone="danger">
+                      +TCP {p}
+                    </Badge>
+                  ))}
+                  {host.closedTcpPorts.map((p) => (
+                    <Badge key={`tcp-:${p}`} size="sm" tone="success">
+                      -TCP {p}
+                    </Badge>
+                  ))}
+                  {host.modifiedEtcFiles.map((f) => (
+                    <Badge key={`etc:${f}`} size="sm" tone="outline">
+                      {f}
+                    </Badge>
+                  ))}
+                  {host.kernelChange && (
+                    <Badge size="sm" tone="accent">
+                      kernel {host.kernelChange}
+                    </Badge>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {hasOutputChanges && changes && (
         <div className="flex min-w-0 flex-col gap-1.5 text-caption">

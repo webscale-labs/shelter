@@ -3,6 +3,7 @@ import { flakeInfo, projectRefs, resolveRevision } from "$/reads";
 import type { TackConfig, TackView } from "$/tack";
 import { FlakeCveCard } from "@/components/ci/flake-cves";
 import { FlakeEffectsCard } from "@/components/ci/flake-effects";
+import { FlakeFleetCard } from "@/components/ci/flake-fleet";
 import { FlakeHistory } from "@/components/ci/flake-history";
 import { FlakeReproducibilityCard } from "@/components/ci/flake-repro";
 import { FlakeScratchCard } from "@/components/ci/flake-scratch";
@@ -152,6 +153,7 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
             commit={view.commit.commitId}
             hasFlake={nix !== null}
             hasTack={tack !== null}
+            cachePublicKey={view.cachePublicKey}
           />
           <FlakeOutputs
             key={view.commit.commitId}
@@ -161,6 +163,7 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
             hasFlake={nix !== null}
             staticDescription={description}
           />
+          <FlakeFleetCard path={path} />
           <FlakeEffectsCard path={path} />
           <FlakeReproducibilityCard path={path} />
           <FlakeCveCard path={path} />

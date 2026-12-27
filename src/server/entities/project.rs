@@ -45,6 +45,9 @@ pub struct Model {
     /// pinned dependency merges; maintainers and authors click "Update pin" instead.
     #[sea_orm(default_value = false)]
     pub pin_updates_manual_only: bool,
+    /// Cache `devShells.<system>.default` inputs on trunk builds for instant `nix develop` / `shl dev`.
+    #[sea_orm(default_value = true)]
+    pub cache_dev_shells: bool,
     #[sea_orm(default_value = 0)]
     pub op_seq: i64,
     /// Last operation the proposal operation-log indexer has processed.

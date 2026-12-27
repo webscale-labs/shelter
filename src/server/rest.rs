@@ -583,6 +583,7 @@ async fn resource(
         ["nix-cache"] | ["nix-cache", "nix-cache-info"] => {
             Ok(plain(nix_cache::info(state, path.as_str()).await?))
         }
+        ["nix-cache", "public-key"] => Ok(plain(state.nix_cache.public_key())),
         ["nix-cache", file] => {
             let hash = file.strip_suffix(".narinfo").ok_or_else(|| {
                 ApiError::not_found("narinfo_not_found", "no such NAR in this cache")

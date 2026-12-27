@@ -355,6 +355,11 @@ impl Client {
         self
     }
 
+    /// Returns the configured credential, if any.
+    pub fn credential(&self) -> Option<&Credential> {
+        self.credential.as_ref()
+    }
+
     /// Returns the configured bearer token, if any (used for WebSocket auth headers).
     pub fn bearer_token(&self) -> Option<&str> {
         match &self.credential {
@@ -796,6 +801,30 @@ impl Client {
     pub async fn proposal_pins(&self, number: u64) -> anyhow::Result<ProposalPinsView> {
         let url = self.rest_url(&format!("proposals/{number}/pins"));
         self.rest(self.request(Method::GET, &url), &url).await
+    }
+
+    /// The project's Nix binary cache substituter URL.
+    pub fn nix_cache_url(&self) -> String {
+        self.rest_url("nix-cache")
+    }
+
+    /// Fetches the project's Nix binary cache signing public key (`GET …/nix-cache/public-key`).
+    pub async fn nix_cache_public_key(&self) -> anyhow::Result<String> {
+        let url = self.rest_url("nix-cache/public-key");
+        let response = self.execute(self.request(Method::GET, &url), &url).await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(self.auth_hint(server_error(response).await.into()));
+        }
+        let body = response
+            .text()
+            .await
+            .context("failed to read nix-cache public key")?;
+        let key = body.trim().to_owned();
+        if key.is_empty() {
+            bail!("server returned an empty nix-cache public key");
+        }
+        Ok(key)
     }
 
     /// Starts a scratch CI run (`POST …/scratch-runs`).

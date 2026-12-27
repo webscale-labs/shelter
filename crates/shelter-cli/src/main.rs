@@ -14,6 +14,7 @@ mod clone;
 mod collaborators;
 mod convert;
 mod credentials;
+mod dev;
 mod display;
 mod fetch;
 mod fsutil;
@@ -87,6 +88,11 @@ enum ShelterCommand {
     /// Run ephemeral scratch CI checks, inspect failures, and debug in isolated VMs
     #[command(subcommand)]
     Ci(ci::CiCommand),
+    /// Enter a project's Nix devShell with Shelter's binary cache and scoped netrc wired in
+    Dev(dev::DevArgs),
+    /// Run Nix commands (`develop`, `run`) with Shelter's binary cache and scoped netrc wired in
+    #[command(subcommand)]
+    Nix(dev::NixCommand),
     /// Run a local stdio MCP server connected to Shelter (for coding agents)
     Mcp(mcp::McpArgs),
     /// Manage Shelter remotes
@@ -229,6 +235,8 @@ async fn run_shelter_command(
         ShelterCommand::Push(args) => push::cmd_push(ui, command, &args).await,
         ShelterCommand::Proposal(args) => proposal::cmd_proposal(ui, command, &args).await,
         ShelterCommand::Ci(subcommand) => ci::cmd_ci(ui, command, subcommand).await,
+        ShelterCommand::Dev(args) => dev::cmd_dev(ui, command, &args).await,
+        ShelterCommand::Nix(subcommand) => dev::cmd_nix(ui, command, subcommand).await,
         ShelterCommand::Mcp(args) => mcp::cmd_mcp(ui, command, &args).await,
         ShelterCommand::Remote(subcommand) => remotes::cmd_remote(ui, command, subcommand).await,
         ShelterCommand::Project(subcommand) => project::cmd_project(ui, command, subcommand).await,

@@ -411,6 +411,7 @@ pub fn from_info(info: &pb::ProjectInfo, updated_at_millis: i64) -> Option<proje
         trunk_merge_no_conflicts: true,
         trunk_moved_by_admin_push: true,
         pin_updates_manual_only: false,
+        cache_dev_shells: true,
         op_seq: i64::try_from(info.op_seq).ok()?,
         proposals_op_seq: 0,
         created_at: DateTime::from_timestamp_millis(info.created_at_millis)?,

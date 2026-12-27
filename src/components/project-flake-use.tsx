@@ -4,7 +4,9 @@ import * as React from "react";
 import {
   type BinaryCacheGcStatus,
   binaryCacheGcPreview,
+  projectDevShellCacheSetting,
   runBinaryCacheGc,
+  setProjectDevShellCache,
 } from "$/ci_automation";
 import type { BinaryCacheSummary } from "$/reads";
 import { useOrigin } from "@/components/shell/clone";
@@ -31,15 +33,22 @@ export function UseFlake({
   commit,
   hasFlake = true,
   hasTack = false,
+  cachePublicKey,
 }: {
   path: string;
   commit: string;
   hasFlake?: boolean;
   hasTack?: boolean;
+  cachePublicKey?: string;
 }) {
   const origin = useOrigin();
   const url = origin === null ? null : flakeUrl(origin, path, commit);
   const host = origin === null ? null : new URL(origin).hostname;
+  const substituter = origin === null ? null : `${origin}${projectCacheHref(path)}`;
+  const cacheFlags =
+    substituter !== null && cachePublicKey
+      ? ` --extra-substituters "${substituter}" --extra-trusted-public-keys "${cachePublicKey}"`
+      : "";
   const repoName = path.split("/").at(-1) || "shelter";
   const tackLines =
     url === null
@@ -49,27 +58,47 @@ export function UseFlake({
         : [`[inputs.${repoName}]`, `url = "${url}"`, `type = "fetch"`];
   return (
     <Card className="min-w-0 gap-2.5">
-      <Tabs defaultValue={hasFlake ? "run" : "tack"} className="min-w-0 gap-2.5">
+      <Tabs defaultValue={hasFlake ? "develop" : "tack"} className="min-w-0 gap-2.5">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <h2 className="text-label font-bold text-foreground">
             {hasFlake ? "Use this flake" : "Use this pinset"}
           </h2>
           <div className="flex-1" />
           <TabsList variant="segmented" size="lg">
-            {hasFlake && <TabsTrigger value="run">Run</TabsTrigger>}
             {hasFlake && <TabsTrigger value="develop">Develop</TabsTrigger>}
+            {hasFlake && <TabsTrigger value="run">Run</TabsTrigger>}
             {hasFlake && <TabsTrigger value="input">As an input</TabsTrigger>}
             {(hasTack || hasFlake) && <TabsTrigger value="tack">Tack</TabsTrigger>}
           </TabsList>
         </div>
         {hasFlake && (
-          <TabsContent value="run">
-            <Snippet prompt>{url === null ? "" : `nix run "${url}"`}</Snippet>
+          <TabsContent value="develop">
+            <div className="flex min-w-0 flex-col gap-2">
+              <Snippet prompt>{`shl dev ${path}`}</Snippet>
+              <details className="text-caption">
+                <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
+                  Or run directly with Nix (pre-configured with this project&apos;s binary cache)
+                </summary>
+                <div className="mt-1.5">
+                  <Snippet prompt>{url === null ? "" : `nix develop${cacheFlags} "${url}"`}</Snippet>
+                </div>
+              </details>
+            </div>
           </TabsContent>
         )}
         {hasFlake && (
-          <TabsContent value="develop">
-            <Snippet prompt>{url === null ? "" : `nix develop "${url}"`}</Snippet>
+          <TabsContent value="run">
+            <div className="flex min-w-0 flex-col gap-2">
+              <Snippet prompt>{`shl nix run ${path}`}</Snippet>
+              <details className="text-caption">
+                <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
+                  Or run directly with Nix (pre-configured with this project&apos;s binary cache)
+                </summary>
+                <div className="mt-1.5">
+                  <Snippet prompt>{url === null ? "" : `nix run${cacheFlags} "${url}"`}</Snippet>
+                </div>
+              </details>
+            </div>
           </TabsContent>
         )}
         {hasFlake && (
@@ -103,14 +132,15 @@ export function UseFlake({
         </TabsContent>
       </Tabs>
       <p className="text-caption text-muted-foreground">
-        The URL pins commit <span className="font-mono">{shortId(commit)}</span>, so the lock file
-        records the exact revision.
+        <span className="font-mono">shl dev</span> and <span className="font-mono">shl nix run</span>{" "}
+        automatically wire this project&apos;s binary cache and a temporary scoped netrc file. The
+        raw Nix URL pins commit <span className="font-mono">{shortId(commit)}</span>.
         {host !== null && (
           <>
             {" "}
-            Nix signs in with an API token: add{" "}
-            <span className="font-mono">machine {host} password &lt;token&gt;</span> to the netrc
-            file that <span className="font-mono">netrc-file</span> in nix.conf names.
+            Without <span className="font-mono">shl</span>, add{" "}
+            <span className="font-mono">machine {host} password &lt;token&gt;</span> to your{" "}
+            <span className="font-mono">netrc-file</span>.
           </>
         )}
       </p>
@@ -259,10 +289,73 @@ export function FlakeBinaryCache({
         </details>
       )}
       {summary.narCount > 0 && <BinaryCacheRetention path={path} />}
+      <DevShellCacheToggle path={path} />
       <p className="text-caption text-muted-foreground">
         Built by CI in sandboxed microVMs from trunk; proposal builds are never pushed here.
       </p>
     </Card>
+  );
+}
+
+function DevShellCacheToggle({ path }: { path: string }) {
+  const [enabled, setEnabled] = React.useState<boolean | null>(null);
+  const [canMaintain, setCanMaintain] = React.useState(false);
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    projectDevShellCacheSetting(path).then(
+      (res) => {
+        if (cancelled) return;
+        setEnabled(res.cacheDevShells);
+        setCanMaintain(res.canMaintain);
+      },
+      () => {
+        // Non-fatal; hide toggle when unauthenticated or unreachable.
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [path]);
+
+  if (enabled === null) return null;
+
+  const toggle = () => {
+    const next = !enabled;
+    setBusy(true);
+    setError(null);
+    setProjectDevShellCache(path, next).then(
+      (res) => {
+        setEnabled(res.cacheDevShells);
+        setBusy(false);
+      },
+      (err: unknown) => {
+        setError(errorMessage(err));
+        setBusy(false);
+      },
+    );
+  };
+
+  return (
+    <div className="flex min-w-0 flex-col gap-1 border-t border-border/60 pt-2 text-caption">
+      <div className="flex min-w-0 items-center justify-between gap-2">
+        <span className="text-muted-foreground">
+          Pre-warm <span className="font-mono text-foreground">devShells.default</span>
+        </span>
+        {canMaintain ? (
+          <Button type="button" size="sm" variant="secondary" disabled={busy} onClick={toggle}>
+            {busy ? "Saving…" : enabled ? "On" : "Off"}
+          </Button>
+        ) : (
+          <Badge tone={enabled ? "success" : "neutral"} size="sm">
+            {enabled ? "cached" : "off"}
+          </Badge>
+        )}
+      </div>
+      {error && <p className="text-destructive">{error}</p>}
+    </div>
   );
 }
 

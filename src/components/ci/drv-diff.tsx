@@ -9,8 +9,9 @@ const toneFor = {
 } as const;
 
 /**
- * Compact structural `.drv` diff viewer (`nix-diff` in the browser), explaining *why* a
- * derivation hash changed: env vars, input derivations, builder/args, or source paths.
+ * Compact structural `.drv` diff viewer (`nix-diff` in the browser), leading with a concise 2–4
+ * hop causal explanation ("Rebuilt because Cargo.lock changed → vendor-cargo-deps.drv → app.drv")
+ * and collapsing noisy full derivation details underneath.
  */
 export function DrvDiffView({ diff }: { diff: DrvDiff }) {
   const total =
@@ -20,12 +21,33 @@ export function DrvDiffView({ diff }: { diff: DrvDiff }) {
     diff.removedSrcs.length +
     (diff.builderChanged ? 1 : 0) +
     (diff.argsChanged ? 1 : 0);
-  if (total === 0) return null;
+  if (total === 0 && diff.causalChain.length === 0) return null;
 
   return (
     <details className="rounded-md border bg-card-muted px-2.5 py-1.5 text-caption">
       <summary className="cursor-pointer font-sans text-muted-foreground hover:text-foreground">
-        Why rebuilt ({total} derivation {plural(total, "change")})
+        {diff.causalChain.length > 0 ? (
+          <span className="inline-flex flex-wrap items-center gap-1 align-middle">
+            <span>Rebuilt because</span>
+            {diff.causalChain.map((hop, idx) => (
+              <span key={`${idx}:${hop}`} className="inline-flex items-center gap-1">
+                {idx > 0 && <span className="text-muted-foreground">→</span>}
+                <code className="rounded bg-background/80 px-1 py-0.5 font-mono text-[11px] text-foreground">
+                  {hop}
+                </code>
+              </span>
+            ))}
+            {total > 0 && (
+              <span className="text-muted-foreground">
+                ({total} {plural(total, "change")})
+              </span>
+            )}
+          </span>
+        ) : (
+          <span>
+            Why rebuilt ({total} derivation {plural(total, "change")})
+          </span>
+        )}
       </summary>
       <div className="mt-2 flex flex-col gap-2 font-mono text-[12px]/[18px]">
         {(diff.builderChanged || diff.argsChanged) && (
