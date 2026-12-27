@@ -1015,9 +1015,18 @@ pub async fn proposal_nix_impact(
     path: String,
     commit: String,
 ) -> ApiResult<ProposalNixImpact> {
-    let path = access::project_path(state, &viewer.user().id, &path).await?;
+    proposal_nix_impact_inner(state, &viewer.user().id, &path, &commit).await
+}
+
+pub(crate) async fn proposal_nix_impact_inner(
+    state: &AppState,
+    user_id: &crate::server::typeid::UserId,
+    path: &str,
+    commit: &str,
+) -> ApiResult<ProposalNixImpact> {
+    let path = access::project_path(state, user_id, path).await?;
     let snapshot = state.registry.snapshot(&path).await?;
-    let head_id = snapshot.resolve(&commit).await?;
+    let head_id = snapshot.resolve(commit).await?;
     let head_hex = head_id.hex();
     let base_id = snapshot.resolve("trunk()").await.ok();
     let base_hex = base_id.as_ref().map(|id| id.hex());
@@ -1401,8 +1410,17 @@ pub async fn flake_evaluation(
     path: String,
     commit: String,
 ) -> ApiResult<Option<FlakeEvaluation>> {
-    access::project_path(state, &viewer.user().id, &path).await?;
-    Revision::resolve(state, &path, commit)
+    flake_evaluation_inner(state, &viewer.user().id, &path, &commit).await
+}
+
+pub(crate) async fn flake_evaluation_inner(
+    state: &AppState,
+    user_id: &crate::server::typeid::UserId,
+    path: &str,
+    commit: &str,
+) -> ApiResult<Option<FlakeEvaluation>> {
+    access::project_path(state, user_id, path).await?;
+    Revision::resolve(state, path, commit.to_owned())
         .await?
         .recorded(state)
         .await
@@ -1626,6 +1644,7 @@ async fn execute(state: &AppState, runner: &Arc<Runner>, job: &Job) -> anyhow::R
             runner,
             proposal.clone(),
             job.commit_id.clone(),
+            Some(job.id),
             updates,
         )
         .await;
@@ -1655,8 +1674,21 @@ async fn run_scratch(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Re
     .await?;
     let mut log = String::new();
     let res = async {
-        let (status, checks, _, build_graph) = guest::check(&vm, &[], None).await;
+        let (status, checks, _, build_graph) =
+            guest::check_with_options(&vm, &[], true, None).await;
         log.push_str(&checks);
+        if matches!(status, CheckStatus::Failed | CheckStatus::TimedOut) {
+            super::ci_debug::capture_failure_snapshot(
+                state,
+                job.id,
+                &job.project_id,
+                &job.commit_id,
+                &job.target_system,
+                &vm,
+                build_graph.as_deref(),
+            )
+            .await;
+        }
         Ok(Outcome {
             status,
             manifest: None,

@@ -8,6 +8,7 @@ import { href } from "$routes";
 import { type CheckRun, CheckStreamEvent, type ProposalSystemRun, proposalCheckGraph, runProposalCheck } from "$/ci";
 import type { BuildGraph } from "$/ci_graph";
 import { BuildLog } from "@/components/ci/build-log";
+import { JobDebugControls } from "@/components/ci/job-debug-controls";
 import { Badge, BadgeDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -98,7 +99,12 @@ export function CiRunControls({ path, number, commit, group, scope, wiki, enable
         )}
         {scope && <span className={caption}>{scope}</span>}
         {run && duration && !running && <span className={caption}>· {duration}</span>}
-        {enabled && <Button type="button" size="sm" variant="ghost" className="ms-auto" onClick={() => { refresh().catch(() => window.location.reload()); }}>Refresh</Button>}
+        <div className="ms-auto flex flex-wrap items-center gap-1.5">
+          {run && (
+            <JobDebugControls projectPath={path} jobId={run.jobId} status={run.status} />
+          )}
+          {enabled && <Button type="button" size="sm" variant="ghost" onClick={() => { refresh().catch(() => window.location.reload()); }}>Refresh</Button>}
+        </div>
       </div>
       {systemRuns.length > 1 && (
         <div className="flex flex-wrap items-center gap-1.5 pt-1">

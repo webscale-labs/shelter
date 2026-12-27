@@ -205,6 +205,8 @@ use crate::server::storage::ProjectPath;
 use crate::server::visitors;
 
 pub const MAX_JSON_BODY: u64 = 1 << 20;
+/// Larger body limit for CI debug file uploads (4 MiB file base64-encoded + JSON wrapper).
+pub const MAX_DEBUG_JSON_BODY: u64 = 6 << 20;
 
 /// The JSON body of every REST error; `details` only when the error has them.
 #[derive(Serialize)]
@@ -244,6 +246,199 @@ fn plain(text: impl Into<String>) -> Response {
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
     response
+}
+
+/// `GET /api/v1/projects/{segments…}` supporting job-scoped `shld_` debug tokens and WebSocket
+/// TTY upgrades strictly on `ci/jobs/{job_id}/...`.
+pub async fn project_get_with_debug(
+    state: &AppState,
+    caller: Option<&crate::server::ci_debug::DebugCaller>,
+    segments: &[String],
+    query: &QueryPairs,
+    headers: &treat::axum::http::HeaderMap,
+    ws: Option<treat::axum::extract::ws::WebSocketUpgrade>,
+) -> Response {
+    let (path_segs, resource_segs) = split_resource(segments);
+    let parts: Vec<&str> = resource_segs.iter().map(String::as_str).collect();
+    if let ["ci", "jobs", job_id, tail @ ..] = parts.as_slice() {
+        let answer = async {
+            let resolved_caller: crate::server::ci_debug::DebugCaller = match caller {
+                Some(c) => c.clone(),
+                None => {
+                    // Allow `?token=shld_...` only on WebSocket TTY upgrade requests where
+                    // browsers cannot pass a custom Authorization header.
+                    if ws.is_some()
+                        && let Some(raw) = param(query, "token")
+                    {
+                        let ident = crate::server::ci_debug::verify_debug_token(state, raw).await?;
+                        crate::server::ci_debug::DebugCaller::DebugToken(ident)
+                    } else {
+                        return Err(access::sign_in_required());
+                    }
+                }
+            };
+            let path = reads::project_path(&path_segs.join("/"))?;
+            Box::pin(crate::server::ci_debug::handle_rest(
+                state,
+                &resolved_caller,
+                &path,
+                &Method::GET,
+                job_id,
+                tail,
+                query,
+                headers,
+                ws,
+                &[],
+            ))
+            .await
+        };
+        return answer.await.unwrap_or_else(error_response);
+    }
+
+    match caller {
+        Some(crate::server::ci_debug::DebugCaller::DebugToken(_)) => error_response(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "debug_token_scope",
+            "Job-scoped debug tokens are only accepted on their assigned CI job debug endpoints",
+        )),
+        Some(crate::server::ci_debug::DebugCaller::User(user)) => {
+            project_get(state, Some(user), segments, query).await
+        }
+        None => project_get(state, None, segments, query).await,
+    }
+}
+
+/// `POST /api/v1/projects/{segments…}` supporting `shld_` debug tokens strictly on `ci/jobs/{job_id}/...`.
+pub async fn project_post_with_debug(
+    state: &AppState,
+    caller: &crate::server::ci_debug::DebugCaller,
+    segments: &[String],
+    query: &QueryPairs,
+    headers: &treat::axum::http::HeaderMap,
+    body: Body,
+) -> Response {
+    let (path_segs, resource_segs) = split_resource(segments);
+    let parts: Vec<&str> = resource_segs.iter().map(String::as_str).collect();
+    if let ["ci", "jobs", job_id, tail @ ..] = parts.as_slice() {
+        return debug_write(
+            state,
+            caller,
+            path_segs,
+            Method::POST,
+            job_id,
+            tail,
+            query,
+            headers,
+            body,
+        )
+        .await;
+    }
+    match caller {
+        crate::server::ci_debug::DebugCaller::User(user) => {
+            project_post(state, user, segments, query, body).await
+        }
+        crate::server::ci_debug::DebugCaller::DebugToken(_) => error_response(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "debug_token_scope",
+            "Job-scoped debug tokens are only accepted on their assigned CI job debug endpoints",
+        )),
+    }
+}
+
+/// `PUT /api/v1/projects/{segments…}` supporting `shld_` debug tokens strictly on `ci/jobs/{job_id}/...`.
+pub async fn project_put_with_debug(
+    state: &AppState,
+    caller: &crate::server::ci_debug::DebugCaller,
+    segments: &[String],
+    query: &QueryPairs,
+    headers: &treat::axum::http::HeaderMap,
+    body: Body,
+) -> Response {
+    let (path_segs, resource_segs) = split_resource(segments);
+    let parts: Vec<&str> = resource_segs.iter().map(String::as_str).collect();
+    if let ["ci", "jobs", job_id, tail @ ..] = parts.as_slice() {
+        return debug_write(
+            state,
+            caller,
+            path_segs,
+            Method::PUT,
+            job_id,
+            tail,
+            query,
+            headers,
+            body,
+        )
+        .await;
+    }
+    match caller {
+        crate::server::ci_debug::DebugCaller::User(user) => {
+            project_put(state, user, segments, body).await
+        }
+        crate::server::ci_debug::DebugCaller::DebugToken(_) => error_response(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "debug_token_scope",
+            "Job-scoped debug tokens are only accepted on their assigned CI job debug endpoints",
+        )),
+    }
+}
+
+/// `DELETE /api/v1/projects/{segments…}` supporting `shld_` debug tokens strictly on `ci/jobs/{job_id}/...`.
+pub async fn project_delete_with_debug(
+    state: &AppState,
+    caller: &crate::server::ci_debug::DebugCaller,
+    segments: &[String],
+    query: &QueryPairs,
+    headers: &treat::axum::http::HeaderMap,
+) -> Response {
+    let (path_segs, resource_segs) = split_resource(segments);
+    let parts: Vec<&str> = resource_segs.iter().map(String::as_str).collect();
+    if let ["ci", "jobs", job_id, tail @ ..] = parts.as_slice() {
+        return debug_write(
+            state,
+            caller,
+            path_segs,
+            Method::DELETE,
+            job_id,
+            tail,
+            query,
+            headers,
+            Body::empty(),
+        )
+        .await;
+    }
+    match caller {
+        crate::server::ci_debug::DebugCaller::User(user) => {
+            project_delete(state, user, segments).await
+        }
+        crate::server::ci_debug::DebugCaller::DebugToken(_) => error_response(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "debug_token_scope",
+            "Job-scoped debug tokens are only accepted on their assigned CI job debug endpoints",
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn debug_write(
+    state: &AppState,
+    caller: &crate::server::ci_debug::DebugCaller,
+    path_segs: &[String],
+    method: Method,
+    job_id: &str,
+    tail: &[&str],
+    query: &QueryPairs,
+    headers: &treat::axum::http::HeaderMap,
+    body: Body,
+) -> Response {
+    let answer = async {
+        let bytes = api::read_body(body, MAX_DEBUG_JSON_BODY).await?;
+        let path = reads::project_path(&path_segs.join("/"))?;
+        Box::pin(crate::server::ci_debug::handle_rest(
+            state, caller, &path, &method, job_id, tail, query, headers, None, &bytes,
+        ))
+        .await
+    };
+    answer.await.unwrap_or_else(error_response)
 }
 
 /// `GET /api/v1/projects/{segments…}` by `caller`, with the decoded path segments after

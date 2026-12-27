@@ -94,6 +94,7 @@ pub struct EditScratchFileRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScratchRunView {
     pub id: i64,
+    pub job_id: Option<i64>,
     pub project_path: String,
     pub change_id: String,
     pub commit_id: String,
@@ -357,6 +358,7 @@ pub(crate) async fn get_scratch_run_inner(
     #[derive(FromQueryResult)]
     struct Row {
         id: i64,
+        job_id: Option<i64>,
         change_id: String,
         commit_id: String,
         ref_name: String,
@@ -368,7 +370,7 @@ pub(crate) async fn get_scratch_run_inner(
         log: Option<String>,
     }
     let row = Row::find_by_statement(statement(
-        "SELECT s.id, s.change_id, s.commit_id, s.ref_name, s.run_effects,
+        "SELECT s.id, s.job_id, s.change_id, s.commit_id, s.ref_name, s.run_effects,
                 s.recorded_requests_json, s.created_at, s.expires_at,
                 j.status, j.log
          FROM shelter_scratch_runs s
@@ -396,6 +398,7 @@ pub(crate) async fn get_scratch_run_inner(
     let jj_bring_back_command = bring_back_command(&row.commit_id, None);
     Ok(ScratchRunView {
         id: row.id,
+        job_id: row.job_id,
         project_path: project_path.to_owned(),
         change_id: row.change_id,
         commit_id: row.commit_id,

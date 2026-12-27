@@ -15,9 +15,11 @@ path = "src/main.rs"
 shelter-proto.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
+base64 = "0.22"
 bytes.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap.workspace = true
+crossterm = "0.29"
 dirs.workspace = true
 dunce.workspace = true
 futures.workspace = true
@@ -36,6 +38,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 toml.workspace = true
 # The device authorization grant of `shl auth login` (`treat_auth::device::Login`), without the
 # server parts of treat-auth.

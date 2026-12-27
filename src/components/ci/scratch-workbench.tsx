@@ -10,6 +10,7 @@ import {
   scratchRunWorkbench,
 } from "$/ci_scratch";
 import { BuildLog } from "@/components/ci/build-log";
+import { JobDebugControls } from "@/components/ci/job-debug-controls";
 import { errorMessage } from "@/components/problem";
 import { Time } from "@/components/time";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -208,6 +209,7 @@ export function ScratchWorkbench({ path, scratchId }: { path: string; scratchId:
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <JobDebugControls projectPath={path} jobId={run.jobId} status={run.status} />
           <Button
             type="button"
             variant="secondary"

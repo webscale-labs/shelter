@@ -349,6 +349,20 @@ impl Client {
         Self::with_parts(server, "")
     }
 
+    /// Overrides the client's credential with an explicit bearer token (e.g. `shld_...`).
+    pub fn with_bearer_token(mut self, token: String) -> Self {
+        self.credential = Some(Credential::Bearer { token });
+        self
+    }
+
+    /// Returns the configured bearer token, if any (used for WebSocket auth headers).
+    pub fn bearer_token(&self) -> Option<&str> {
+        match &self.credential {
+            Some(Credential::Bearer { token }) => Some(token.as_str()),
+            _ => None,
+        }
+    }
+
     pub fn server(&self) -> &str {
         &self.server
     }
@@ -922,6 +936,182 @@ impl Client {
     pub async fn remove_signing_key(&self, id: &str) -> anyhow::Result<()> {
         let url = self.user_url(&["signing-keys", id])?;
         self.send_rest(self.request(Method::DELETE, &url), &url).await
+    }
+
+    fn ci_job_url(&self, job_id: i64, suffix: &[&str]) -> anyhow::Result<String> {
+        let mut url = Url::parse(&self.rest_url("ci"))?;
+        let job_str = job_id.to_string();
+        url.path_segments_mut()
+            .map_err(|()| anyhow::anyhow!("invalid server URL {}", self.server))?
+            .push("jobs")
+            .push(&job_str)
+            .extend(suffix);
+        Ok(url.into())
+    }
+
+    pub async fn ci_failure_context(&self, job_id: i64) -> anyhow::Result<serde_json::Value> {
+        let url = self.ci_job_url(job_id, &["failure-context"])?;
+        self.rest(self.request(Method::GET, &url), &url).await
+    }
+
+    pub async fn ci_debug_start(&self, job_id: i64) -> anyhow::Result<serde_json::Value> {
+        let url = self.ci_job_url(job_id, &["debug-sessions"])?;
+        let req = self.json_request(Method::POST, &url, &serde_json::json!({}))?;
+        self.rest(req, &url).await
+    }
+
+    pub async fn ci_debug_exec(
+        &self,
+        job_id: i64,
+        sid: &str,
+        body: &serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        let url = self.ci_job_url(job_id, &["debug-sessions", sid, "exec"])?;
+        let req = self.json_request(Method::POST, &url, body)?;
+        self.rest(req, &url).await
+    }
+
+    pub async fn ci_debug_read(
+        &self,
+        job_id: i64,
+        sid: &str,
+        path: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let base = self.ci_job_url(job_id, &["debug-sessions", sid, "files"])?;
+        let url = with_query(&base, &[("path", path.to_owned())])?;
+        self.rest(self.request(Method::GET, &url), &url).await
+    }
+
+    pub async fn ci_debug_write(
+        &self,
+        job_id: i64,
+        sid: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        let base = self.ci_job_url(job_id, &["debug-sessions", sid, "files"])?;
+        let url = with_query(&base, &[("path", path.to_owned())])?;
+        let req = self.json_request(Method::PUT, &url, body)?;
+        self.rest(req, &url).await
+    }
+
+    pub async fn ci_debug_list(
+        &self,
+        job_id: i64,
+        sid: &str,
+        path: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let base = self.ci_job_url(job_id, &["debug-sessions", sid, "list"])?;
+        let url = with_query(&base, &[("path", path.to_owned())])?;
+        self.rest(self.request(Method::GET, &url), &url).await
+    }
+
+    pub async fn ci_debug_rebuild(
+        &self,
+        job_id: i64,
+        sid: &str,
+        body: &serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        let url = self.ci_job_url(job_id, &["debug-sessions", sid, "rebuild"])?;
+        let req = self.json_request(Method::POST, &url, body)?;
+        self.rest(req, &url).await
+    }
+
+    pub async fn ci_debug_checkpoint(
+        &self,
+        job_id: i64,
+        sid: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let url = self.ci_job_url(job_id, &["debug-sessions", sid, "checkpoint"])?;
+        let req = self.json_request(Method::POST, &url, &serde_json::json!({}))?;
+        self.rest(req, &url).await
+    }
+
+    pub async fn ci_debug_reset(
+        &self,
+        job_id: i64,
+        sid: &str,
+        checkpoint_id: Option<&str>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let url = self.ci_job_url(job_id, &["debug-sessions", sid, "reset"])?;
+        let body = serde_json::json!({ "checkpoint_id": checkpoint_id });
+        let req = self.json_request(Method::POST, &url, &body)?;
+        self.rest(req, &url).await
+    }
+
+    pub async fn ci_debug_diff(
+        &self,
+        job_id: i64,
+        sid: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let url = self.ci_job_url(job_id, &["debug-sessions", sid, "diff"])?;
+        self.rest(self.request(Method::GET, &url), &url).await
+    }
+
+    pub async fn ci_debug_promote(
+        &self,
+        job_id: i64,
+        sid: &str,
+        body: &serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        let url = self.ci_job_url(job_id, &["debug-sessions", sid, "promote"])?;
+        let req = self.json_request(Method::POST, &url, body)?;
+        self.rest(req, &url).await
+    }
+
+    pub async fn ci_debug_stop(&self, job_id: i64, sid: &str) -> anyhow::Result<()> {
+        let url = self.ci_job_url(job_id, &["debug-sessions", sid])?;
+        self.send_rest(self.request(Method::DELETE, &url), &url).await
+    }
+
+    pub fn ci_debug_tty_ws_url(
+        &self,
+        job_id: i64,
+        sid: &str,
+        cols: u16,
+        rows: u16,
+        drv_env: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let base = self.ci_job_url(job_id, &["debug-sessions", sid, "tty"])?;
+        let mut query = vec![("cols", cols.to_string()), ("rows", rows.to_string())];
+        if let Some(drv) = drv_env {
+            query.push(("drv_env", drv.to_owned()));
+        }
+        let http_url = with_query(&base, &query)?;
+        let ws_url = if let Some(rest) = http_url.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = http_url.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            bail!("unsupported server scheme in {http_url}");
+        };
+        Ok(ws_url)
+    }
+
+    /// Sends a single JSON-RPC 2.0 MCP request to `{server}/api/v1/mcp`.
+    pub async fn mcp_post(
+        &self,
+        body: &serde_json::Value,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        let url = rest::rest_url(&self.server, "mcp");
+        let response = self
+            .execute(self.json_request(Method::POST, &url, body)?, &url)
+            .await?;
+        let response = check(response).await.map_err(|err| self.auth_hint(err))?;
+        if response.status() == StatusCode::ACCEPTED || response.status() == StatusCode::NO_CONTENT
+        {
+            return Ok(None);
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .with_context(|| format!("failed to read MCP response from {url}"))?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let value = serde_json::from_slice(&bytes)
+            .with_context(|| format!("malformed MCP JSON from {url}"))?;
+        Ok(Some(value))
     }
 }
 

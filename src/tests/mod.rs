@@ -102,7 +102,7 @@ use crate::server::auth::ApiCaller;
 use crate::server::auth::AuthConfig;
 use crate::server::auth::GitHubEndpoints;
 
-use crate::server::auth::{ReadCaller, RestReader};
+use crate::server::auth::ReadCaller;
 use crate::server::auth::ShelterUsers;
 use crate::server::auth::build_auth;
 use crate::server::db;
@@ -176,6 +176,7 @@ impl TestStore {
             work_item_search,
             ci: None,
             runner_hub: crate::server::ci_runner_api::CiRunnerHub::new(),
+            debug_hub: crate::server::ci_debug::DebugHub::new(),
             nix_cache: Arc::new(Cache::from_seed([9u8; 32])),
             signer: Arc::new(signer),
             secrets: Arc::new(crate::server::secrets::SecretVault::from_seed([7u8; 32])),
@@ -585,12 +586,20 @@ fn router(state: AppState) -> Router {
                  query: Query<QueryPairs>,
                  request: Request| async move {
                     let (parts, _) = request.into_parts();
-                    let caller = caller::<RestReader>(&state, &parts).await?;
+                    let caller = caller::<crate::server::auth::RestOrDebugReader>(&state, &parts).await?;
                     let params = rest_project::Params {
                         rest: catch_all(&parts, REST_PROJECTS),
                     };
                     Ok::<_, Response>(
-                        rest_project::get::handler(State(state), caller, params, query).await,
+                        crate::server::rest::project_get_with_debug(
+                            &state,
+                            caller.0.0.as_ref(),
+                            &params.rest,
+                            &query.0,
+                            &parts.headers,
+                            None,
+                        )
+                        .await,
                     )
                 },
             )
@@ -599,25 +608,42 @@ fn router(state: AppState) -> Router {
                  query: Query<QueryPairs>,
                  request: Request| async move {
                     let (parts, body) = request.into_parts();
-                    let caller = caller::<ApiCaller>(&state, &parts).await?;
+                    let caller = caller::<crate::server::auth::RestOrDebugCaller>(&state, &parts).await?;
                     let params = rest_project::Params {
                         rest: catch_all(&parts, REST_PROJECTS),
                     };
                     Ok::<_, Response>(
-                        rest_project::post::handler(State(state), caller, params, query, body)
-                            .await,
+                        rest_project::post::handler(
+                            State(state),
+                            caller,
+                            params,
+                            query,
+                            parts.headers,
+                            body,
+                        )
+                        .await,
                     )
                 },
             )
             .put(
-                |State(state): State<Arc<AppState>>, request: Request| async move {
+                |State(state): State<Arc<AppState>>,
+                 query: Query<QueryPairs>,
+                 request: Request| async move {
                     let (parts, body) = request.into_parts();
-                    let caller = caller::<ApiCaller>(&state, &parts).await?;
+                    let caller = caller::<crate::server::auth::RestOrDebugCaller>(&state, &parts).await?;
                     let params = rest_project::Params {
                         rest: catch_all(&parts, REST_PROJECTS),
                     };
                     Ok::<_, Response>(
-                        rest_project::put::handler(State(state), caller, params, body).await,
+                        rest_project::put::handler(
+                            State(state),
+                            caller,
+                            params,
+                            query,
+                            parts.headers,
+                            body,
+                        )
+                        .await,
                     )
                 },
             )
@@ -634,14 +660,23 @@ fn router(state: AppState) -> Router {
                 },
             )
             .delete(
-                |State(state): State<Arc<AppState>>, request: Request| async move {
+                |State(state): State<Arc<AppState>>,
+                 query: Query<QueryPairs>,
+                 request: Request| async move {
                     let (parts, _) = request.into_parts();
-                    let caller = caller::<ApiCaller>(&state, &parts).await?;
+                    let caller = caller::<crate::server::auth::RestOrDebugCaller>(&state, &parts).await?;
                     let params = rest_project::Params {
                         rest: catch_all(&parts, REST_PROJECTS),
                     };
                     Ok::<_, Response>(
-                        rest_project::delete::handler(State(state), caller, params).await,
+                        rest_project::delete::handler(
+                            State(state),
+                            caller,
+                            params,
+                            query,
+                            parts.headers,
+                        )
+                        .await,
                     )
                 },
             ),

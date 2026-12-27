@@ -18,6 +18,7 @@ mod display;
 mod fetch;
 mod fsutil;
 mod keys;
+mod mcp;
 mod objects;
 mod pending;
 mod project;
@@ -83,9 +84,11 @@ enum ShelterCommand {
     /// Work with proposals (Shelter's pull requests)
     #[command(visible_alias = "pr")]
     Proposal(proposal::ProposalArgs),
-    /// Run ephemeral scratch CI checks and dry-run effects
+    /// Run ephemeral scratch CI checks, inspect failures, and debug in isolated VMs
     #[command(subcommand)]
     Ci(ci::CiCommand),
+    /// Run a local stdio MCP server connected to Shelter (for coding agents)
+    Mcp(mcp::McpArgs),
     /// Manage Shelter remotes
     #[command(subcommand)]
     Remote(remotes::RemoteCommand),
@@ -226,6 +229,7 @@ async fn run_shelter_command(
         ShelterCommand::Push(args) => push::cmd_push(ui, command, &args).await,
         ShelterCommand::Proposal(args) => proposal::cmd_proposal(ui, command, &args).await,
         ShelterCommand::Ci(subcommand) => ci::cmd_ci(ui, command, subcommand).await,
+        ShelterCommand::Mcp(args) => mcp::cmd_mcp(ui, command, &args).await,
         ShelterCommand::Remote(subcommand) => remotes::cmd_remote(ui, command, subcommand).await,
         ShelterCommand::Project(subcommand) => project::cmd_project(ui, command, subcommand).await,
         ShelterCommand::Server(subcommand) => servers::cmd_server(ui, subcommand),

@@ -38,6 +38,7 @@ pub struct AppState {
     pub(crate) work_item_search: server::work_item_search::WorkItemSearch,
     pub(crate) ci: Option<Arc<server::ci::Runner>>,
     pub(crate) runner_hub: server::ci_runner_api::CiRunnerHub,
+    pub(crate) debug_hub: server::ci_debug::DebugHub,
     /// The project binary caches' signing key and metadata.
     pub(crate) nix_cache: Arc<server::nix_cache::Cache>,
     /// Signs the commits the server writes for users.
@@ -387,6 +388,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         work_item_search,
         ci,
         runner_hub: server::ci_runner_api::CiRunnerHub::new(),
+        debug_hub: server::ci_debug::DebugHub::new(),
         nix_cache,
         signer,
         secrets,
@@ -401,6 +403,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     server::ci_effects::spawn_local_pool(state.clone());
     server::ci_schedules::spawn_scheduler(state.clone());
     server::ci_scratch::spawn_expiry_janitor(state.db.clone());
+    server::ci_debug::spawn_janitor(state.clone());
     server::ci_runner_api::spawn_lease_reaper(state.clone());
     server::settings_deletion::spawn_due_janitor(state.clone());
     server::lock_update::spawn_scheduler(state.clone());

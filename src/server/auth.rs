@@ -14,6 +14,7 @@ use sea_orm::{
     RelationTrait, TransactionTrait,
 };
 use serde::Deserialize;
+use treat::IntoError as _;
 use treat::axum::http::{HeaderMap, header};
 use treat::axum::response::Response;
 use treat::extract::{Extract, FromRequestContext, FromTreatRequest, Guard, Run};
@@ -486,6 +487,71 @@ impl FromTreatRequest<AppState> for RestReader {
         }
         let visitor = Visitor::from_treat_request(context, state).await?;
         Ok(Self(visitor.user().cloned()))
+    }
+}
+
+/// Extracts a `shld_` job-scoped debug bearer token from `Authorization: Bearer shld_...`.
+fn debug_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    match protocol_credential(headers) {
+        Some(ProtocolCredential::Bearer(tok)) if tok.starts_with("shld_") => Some(tok),
+        _ => None,
+    }
+}
+
+/// REST write / MCP caller: accepts either a normal [`ApiCaller`] (browser session or API token)
+/// or a job-scoped `shld_` debug token. Handlers MUST verify that a `DebugToken` is only used on
+/// its authorized CI job's debug routes or scoped MCP tools.
+#[derive(Clone)]
+pub struct RestOrDebugCaller(pub crate::server::ci_debug::DebugCaller);
+
+impl Guard for RestOrDebugCaller {}
+
+impl FromTreatRequest<AppState> for RestOrDebugCaller {
+    type Rejection = treat::Error;
+
+    const RUN: Run<Self> = Run::per_request();
+
+    async fn from_treat_request(context: &RequestContext, state: &AppState) -> treat::Result<Self> {
+        if let Some(raw) = debug_bearer_token(context.headers()) {
+            let identity = crate::server::ci_debug::verify_debug_token(state, raw)
+                .await
+                .map_err(ApiError::into_error)?;
+            return Ok(Self(crate::server::ci_debug::DebugCaller::DebugToken(
+                identity,
+            )));
+        }
+        let caller = ApiCaller::from_treat_request(context, state).await?;
+        Ok(Self(crate::server::ci_debug::DebugCaller::User(
+            caller.0.into_user(),
+        )))
+    }
+}
+
+/// REST read caller: like [`RestReader`], also accepting a `shld_` debug token for CI debug
+/// reads and TTY WebSocket upgrades.
+#[derive(Clone)]
+pub struct RestOrDebugReader(pub Option<crate::server::ci_debug::DebugCaller>);
+
+impl Guard for RestOrDebugReader {}
+
+impl FromTreatRequest<AppState> for RestOrDebugReader {
+    type Rejection = treat::Error;
+
+    const RUN: Run<Self> = Run::per_request();
+
+    async fn from_treat_request(context: &RequestContext, state: &AppState) -> treat::Result<Self> {
+        if let Some(raw) = debug_bearer_token(context.headers()) {
+            let identity = crate::server::ci_debug::verify_debug_token(state, raw)
+                .await
+                .map_err(ApiError::into_error)?;
+            return Ok(Self(Some(
+                crate::server::ci_debug::DebugCaller::DebugToken(identity),
+            )));
+        }
+        let reader = RestReader::from_treat_request(context, state).await?;
+        Ok(Self(
+            reader.0.map(crate::server::ci_debug::DebugCaller::User),
+        ))
     }
 }
 

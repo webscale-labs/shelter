@@ -140,6 +140,28 @@ pub(super) mod guest {
         match *guest {}
     }
 
+    pub(crate) async fn check_with_options(
+        guest: &PreparedGuest,
+        _: &[&str],
+        _: bool,
+        _: Option<&RunUpdates>,
+    ) -> (CheckStatus, String, Option<String>, Option<String>) {
+        match *guest {}
+    }
+
+    pub(crate) struct DebugSnapshotMeta {
+        pub build_dirs: Vec<String>,
+        pub size_bytes: u64,
+        pub image_id: String,
+    }
+
+    pub(crate) async fn capture_debug_snapshot(
+        guest: &PreparedGuest,
+        _: &Path,
+    ) -> anyhow::Result<Option<DebugSnapshotMeta>> {
+        match *guest {}
+    }
+
     pub(crate) async fn evaluate(
         guest: &PreparedGuest,
     ) -> Result<(Vec<u8>, String), (CheckStatus, String)> {
@@ -290,6 +312,8 @@ pub struct CheckRun {
     pub graph: Option<BuildGraphHead>,
     pub target_system: Option<String>,
     pub runner_name: Option<String>,
+    /// Backing `sandbox_jobs.id` when available, used for failed-build debug sessions.
+    pub job_id: Option<i64>,
 }
 
 /// Incremental SSE event streamed by `/api/ci/events`.
@@ -318,6 +342,7 @@ impl CheckRun {
             graph: None,
             target_system: None,
             runner_name: None,
+            job_id: None,
         }
     }
 
@@ -336,6 +361,7 @@ struct StoredRun {
     build_graph: Option<String>,
     target_system: Option<String>,
     runner_name: Option<String>,
+    job_id: Option<i64>,
 }
 
 impl From<StoredRun> for CheckRun {
@@ -348,6 +374,7 @@ impl From<StoredRun> for CheckRun {
             graph: run.build_graph.as_deref().and_then(BuildGraphHead::of),
             target_system: run.target_system,
             runner_name: run.runner_name,
+            job_id: run.job_id,
         }
     }
 }
@@ -572,22 +599,24 @@ async fn read_run_with_graph(
     let row = StoredRun::find_by_statement(statement(
         "SELECT p.status, p.log, p.elapsed_ms, p.report, p.build_graph,
                 COALESCE(p.target_system, 'x86_64-linux') AS target_system,
-                COALESCE(r.name, CASE WHEN p.runner_id IS NULL THEN 'local' ELSE NULL END) AS runner_name
+                COALESCE(r.name, CASE WHEN p.runner_id IS NULL THEN 'local' ELSE NULL END) AS runner_name,
+                (SELECT MAX(j2.id) FROM sandbox_jobs j2 WHERE j2.proposal_id = p.proposal_id AND j2.commit_id = p.commit_id) AS job_id
          FROM proposal_ci_runs p
          LEFT JOIN ci_runners r ON r.id = p.runner_id
          WHERE p.proposal_id = ?1 AND p.commit_id = ?2 AND p.status = 'running'
          UNION ALL
-         SELECT 'queued', '', NULL, NULL, NULL, j.target_system, NULL FROM sandbox_jobs j
+         SELECT 'queued', '', NULL, NULL, NULL, j.target_system, NULL, j.id FROM sandbox_jobs j
          WHERE j.proposal_id = ?1 AND j.commit_id = ?2 AND j.status IN ('queued', 'running') AND ?3
          UNION ALL
          SELECT p.status, p.log, p.elapsed_ms, p.report, p.build_graph,
                 COALESCE(p.target_system, 'x86_64-linux') AS target_system,
-                COALESCE(r.name, CASE WHEN p.runner_id IS NULL THEN 'local' ELSE NULL END) AS runner_name
+                COALESCE(r.name, CASE WHEN p.runner_id IS NULL THEN 'local' ELSE NULL END) AS runner_name,
+                (SELECT MAX(j2.id) FROM sandbox_jobs j2 WHERE j2.proposal_id = p.proposal_id AND j2.commit_id = p.commit_id) AS job_id
          FROM proposal_ci_runs p
          LEFT JOIN ci_runners r ON r.id = p.runner_id
          WHERE p.proposal_id = ?1 AND p.commit_id = ?2
          UNION ALL
-         SELECT j.status, coalesce(j.log, ''), NULL, NULL, j.build_graph, j.target_system, r.name
+         SELECT j.status, coalesce(j.log, ''), NULL, NULL, j.build_graph, j.target_system, r.name, j.id
          FROM sandbox_jobs j
          LEFT JOIN ci_runners r ON r.id = j.runner_id
          WHERE j.proposal_id = ?1 AND j.commit_id = ?2 AND j.status = 'error'
@@ -846,7 +875,28 @@ pub async fn run_proposal_check(
         let updates = live_updates(&runner, detail.proposal.id.clone(), &form.commit);
         tokio::spawn(async move {
             let _permit = permit;
-            run(&state, &runner, detail.proposal.id, form.commit, updates).await;
+            let job_id: Option<i64> = state
+                .db
+                .query_one_raw(statement(
+                    "SELECT MAX(id) FROM sandbox_jobs WHERE proposal_id = ? AND commit_id = ?",
+                    [
+                        detail.proposal.id.as_str().into(),
+                        form.commit.as_str().into(),
+                    ],
+                ))
+                .await
+                .ok()
+                .flatten()
+                .and_then(|row| row.try_get_by_index(0).ok());
+            run(
+                &state,
+                &runner,
+                detail.proposal.id,
+                form.commit,
+                job_id,
+                updates,
+            )
+            .await;
             collect_caches(&state, &runner).await;
         });
         return Ok(());
@@ -957,11 +1007,12 @@ pub(super) async fn run(
     runner: &Runner,
     proposal: String,
     commit: String,
+    job_id: Option<i64>,
     updates: RunUpdates,
 ) -> CheckStatus {
     let start = Instant::now();
     let (status, log, report, build_graph) = match run_isolated(
-        state, runner, &proposal, &commit, &updates,
+        state, runner, &proposal, &commit, job_id, &updates,
     )
     .await
     {
@@ -983,6 +1034,7 @@ pub(super) async fn run(
         build_graph,
         target_system: Some("x86_64-linux".to_owned()),
         runner_name: Some("local".to_owned()),
+        job_id,
     };
     if let Err(error) = store(&state.db, &proposal, &commit, &finished).await {
         tracing::error!(%error, "failed to persist sandbox check result");
@@ -1059,6 +1111,7 @@ async fn run_isolated(
     runner: &Runner,
     proposal: &str,
     commit: &str,
+    job_id: Option<i64>,
     updates: &RunUpdates,
 ) -> anyhow::Result<(CheckStatus, String, Option<String>, Option<String>)> {
     let checkout = export_proposal(state, proposal, commit).await?;
@@ -1100,7 +1153,8 @@ async fn run_isolated(
         None => (Vec::new(), Vec::new()),
     };
     let drv_refs: Vec<&str> = changed_drvs.iter().map(String::as_str).collect();
-    let result = guest::check(&guest, &drv_refs, Some(updates)).await;
+    let keep_failed = job_id.is_some();
+    let result = guest::check_with_options(&guest, &drv_refs, keep_failed, Some(updates)).await;
 
     if result.0 == CheckStatus::Passed && !drv_refs.is_empty() {
         if let Ok(snap_bytes) = guest::snapshots(&guest, &drv_refs).await {
@@ -1114,6 +1168,19 @@ async fn run_isolated(
             )
             .await;
         }
+    } else if matches!(result.0, CheckStatus::Failed | CheckStatus::TimedOut)
+        && let Some(job_id) = job_id
+    {
+        super::ci_debug::capture_failure_snapshot(
+            state,
+            job_id,
+            &consumer_project,
+            commit,
+            "x86_64-linux",
+            &guest,
+            result.3.as_deref(),
+        )
+        .await;
     }
     guest.close().await;
     Ok(result)
@@ -1620,6 +1687,7 @@ mod tests {
                 build_graph: None,
                 target_system: None,
                 runner_name: None,
+                job_id: None,
             };
             store(&db, "proposal", "tip", &run).await.unwrap();
             let read = stored_report(&db, "proposal", "tip", &id).await.unwrap();

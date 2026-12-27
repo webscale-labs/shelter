@@ -75,6 +75,7 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
     crate::server::ci_runners::sync_schema(db).await?;
     crate::server::ci_schedules::sync_schema(db).await?;
     crate::server::ci_scratch::sync_schema(db).await?;
+    crate::server::ci_debug::sync_schema(db).await?;
     crate::server::ci_repro::sync_schema(db).await?;
     crate::server::scip_index::sync_schema(db).await?;
     crate::server::lock_update::sync_schema(db).await?;

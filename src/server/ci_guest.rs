@@ -16,8 +16,8 @@ use anyhow::Context as _;
 use playpen::CgroupMode;
 use playpen::egress::{CredentialRule, HostPattern};
 use playpen_nix::{
-    CacheLimits, CacheScope, ExtraFetchHost, FetchCredentials, Limits, NixRunner, NixSession,
-    PinnedTree, RunnerConfig, SessionSpec,
+    CacheLimits, CacheScope, CheckOptions, DebugSnapshotMeta, DebugVm, ExtraFetchHost,
+    FetchCredentials, Limits, NixRunner, NixSession, PinnedTree, RunnerConfig, SessionSpec,
 };
 use tokio::io::AsyncWriteExt as _;
 
@@ -78,6 +78,10 @@ impl Machine {
 
     pub(crate) fn effects_paths(&self) -> (&Path, &Path) {
         (&self.vmm, &self.image_dir)
+    }
+
+    pub(crate) fn nix(&self) -> &NixRunner {
+        &self.nix
     }
 
     /// The identity of the guest image: a manifest one image evaluated may differ in another.
@@ -271,9 +275,20 @@ pub(crate) async fn check(
     packages: &[&str],
     updates: Option<&RunUpdates>,
 ) -> (CheckStatus, String, Option<String>, Option<String>) {
+    check_with_options(guest, packages, false, updates).await
+}
+
+/// Like [`check`], optionally passing `--keep-failed` so failed derivation build directories stay
+/// in `/tmp/nix-build-*` for [`capture_debug_snapshot`].
+pub(crate) async fn check_with_options(
+    guest: &PreparedGuest,
+    packages: &[&str],
+    keep_failed: bool,
+    updates: Option<&RunUpdates>,
+) -> (CheckStatus, String, Option<String>, Option<String>) {
     let outcome = guest
         .session
-        .check_streaming(packages, |log, graph| {
+        .check_streaming_with_options(packages, CheckOptions { keep_failed }, |log, graph| {
             if let Some(updates) = updates {
                 let graph = graph.map(BuildGraph::from);
                 updates.send_replace(Arc::new(LiveRunState {
@@ -293,6 +308,87 @@ pub(crate) async fn check(
         .map(BuildGraph::from)
         .and_then(|graph| graph.to_json());
     (outcome.status.into(), log, report, graph)
+}
+
+/// Captures a VM snapshot into `dest` before closing `guest` (x86_64 only; returns `Ok(None)` on
+/// architectures that do not support snapshots).
+pub(crate) async fn capture_debug_snapshot(
+    guest: &PreparedGuest,
+    dest: &Path,
+) -> anyhow::Result<Option<DebugSnapshotMeta>> {
+    match guest.session.capture_debug_snapshot(dest).await {
+        Ok(meta) => Ok(Some(meta)),
+        Err(playpen_nix::Error::UnsupportedArch(_)) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Opens a [`DebugVm`] from a previously captured failure snapshot.
+pub(crate) async fn open_debug_vm_from_snapshot(
+    runner: &Runner,
+    snapshot_dir: &Path,
+    source: &Path,
+) -> anyhow::Result<DebugVm> {
+    Ok(runner
+        .machine
+        .nix()
+        .open_debug_vm_from_snapshot(snapshot_dir, source)
+        .await?)
+}
+
+/// Opens a cold-booted [`DebugVm`] with locked inputs imported and no network access.
+pub(super) async fn open_debug_vm_cold(
+    state: &AppState,
+    runner: &Runner,
+    consumer_project: &ProjectId,
+    source: &Path,
+    cache_project: &str,
+) -> anyhow::Result<(DebugVm, Vec<ExportedShelterTree>)> {
+    let checkout = source.to_owned();
+    let origin = state.auth_runtime.origin.clone();
+    let extra_hosts = fetch_hosts::list_for_project(&state.db, consumer_project).await?;
+    let extra_hosts_for_pins = extra_hosts.clone();
+    let pins = tokio::task::spawn_blocking(move || {
+        source_pins_for_origin(&checkout, Some(&origin), &extra_hosts_for_pins)
+    })
+    .await??;
+    let exported_trees =
+        ci_shelter_pins::export_shelter_trees(state, consumer_project, &pins.shelter).await?;
+    let pinned_trees: Vec<PinnedTree> = exported_trees
+        .iter()
+        .map(|tree| PinnedTree {
+            path: tree.path(),
+            nar_hash: tree.nar_hash.clone(),
+        })
+        .collect();
+    let playpen_extra_hosts: Vec<ExtraFetchHost> = extra_hosts
+        .iter()
+        .map(|h| ExtraFetchHost {
+            host: h.host.clone(),
+            allow_private: h.allow_private,
+        })
+        .collect();
+    let cache = CacheScope::Read {
+        project: cache_project.to_owned(),
+    };
+    // Debug VMs never inherit host fetch credentials (`fetch_credentials: None`).
+    let vm = runner
+        .machine
+        .nix()
+        .open_debug_vm_cold(SessionSpec {
+            source,
+            pins: &pins.github,
+            tarballs: &pins.tarballs,
+            git_pins: &pins.git,
+            gitlab_pins: &pins.gitlab,
+            sourcehut_pins: &pins.sourcehut,
+            pinned_trees: &pinned_trees,
+            extra_fetch_hosts: &playpen_extra_hosts,
+            fetch_credentials: None,
+            cache: &cache,
+        })
+        .await?;
+    Ok((vm, exported_trees))
 }
 
 /// Evaluates the checkout's flake: the manifest's JSON and the evaluator's diagnostics, or the

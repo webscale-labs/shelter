@@ -944,6 +944,7 @@ pub async fn handle_progress(
                         graph: next_head,
                         target_system: Some(job.target_system.clone()),
                         runner_name: prev.run.runner_name.clone(),
+                        job_id: Some(job.id),
                     },
                     graph: next_graph,
                 }
@@ -1255,6 +1256,7 @@ pub async fn handle_complete(
             graph: valid_graph_json.as_deref().and_then(BuildGraphHead::of),
             target_system: Some(job.target_system.clone()),
             runner_name: None,
+            job_id: Some(job.id),
         };
         state
             .runner_hub
@@ -1449,6 +1451,7 @@ pub(crate) async fn reap_expired_leases(state: &AppState, now_ms: i64) -> Result
                             graph: None,
                             target_system: Some(job.target_system.clone()),
                             runner_name: None,
+                            job_id: Some(job.id),
                         },
                         None,
                     );
@@ -1494,6 +1497,7 @@ pub(crate) async fn reap_expired_leases(state: &AppState, now_ms: i64) -> Result
                             graph: None,
                             target_system: Some(job.target_system.clone()),
                             runner_name: None,
+                            job_id: Some(job.id),
                         },
                         None,
                     );

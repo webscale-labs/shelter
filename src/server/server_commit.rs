@@ -52,6 +52,17 @@ pub(crate) async fn write(
     author: &user::Model,
     commit: NewCommit,
 ) -> ApiResult<Written> {
+    write_with_removals(state, snapshot, author, commit, Vec::new()).await
+}
+
+/// Like [`write`], also removing each path in `removals` from the tree.
+pub(crate) async fn write_with_removals(
+    state: &AppState,
+    snapshot: &Snapshot,
+    author: &user::Model,
+    commit: NewCommit,
+    removals: Vec<RepoPathBuf>,
+) -> ApiResult<Written> {
     state.signer.ensure_current(&state.db).await?;
     let project = snapshot.project().clone();
     let repo = snapshot.repo().clone();
@@ -64,6 +75,9 @@ pub(crate) async fn write(
             let parent = store.get_commit_async(&commit.parent).await;
             let base = parent.map_err(backend_err)?.tree();
             let mut tree = MergedTreeBuilder::new(base.clone());
+            for path in removals {
+                tree.set_or_remove(path, Merge::absent());
+            }
             for (path, contents) in commit.files {
                 let old = base.path_value(&path).await.map_err(backend_err)?;
                 let executable = matches!(

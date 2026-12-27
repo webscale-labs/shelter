@@ -181,7 +181,7 @@ On any failed proposal check, trunk check, or scratch run in `src/components/ci/
   2. **CLI command** (`SHELTER_DEBUG_TOKEN=shld_... shl ci debug start <job-id>`).
   3. **MCP config** (URL + Bearer `shld_` header).
   - Shows active tokens for this job with one-click **Revoke**.
-- **"Open Debug VM" (Browser Workbench):** Opens a split view with an xterm.js terminal connected to `WS .../tty` on the left (with a dropdown to jump straight into a failed derivation's `drv_env`) and live **Changed Files / Diff / Run Offline Rebuild / Promote to Scratch Run** controls on the right.
+- **"Open Debug VM" (Browser Workbench):** Opens a split view with a lazy-loaded Ghostty (`ghostty-web` / `libghostty-vt` WASM) terminal connected to `WS .../tty` on the left (with a dropdown to jump straight into a failed derivation's `drv_env`) and live **Changed Files / Diff / Run Offline Rebuild / Promote to Scratch Run** controls on the right.
 
 ---
 
@@ -294,6 +294,6 @@ Features that turn a Shelter instance into a cohesive multi-repo Nix ecosystem.
 | 1 | Default failure snapshot policy | **Capture on failed `proposal` and `scratch` runs by default (x86_64)** with 2 h TTL and 4 GiB server disk cap; trunk failures optional/on-demand to avoid disk churn on noisy branches. |
 | 2 | `shld_` token write scope | Allow **debug VM `/workspace` edits + creating a Scratch Run** (`can_promote_scratch = true` by default), never direct proposal pushes or merges—humans review/apply via `shl ci debug apply` or "Promote to Proposal". |
 | 3 | MCP transport | Ship **both** `shl mcp` (local stdio for CLI agents) and `/api/v1/mcp` (Streamable HTTP for remote/cloud agents with `shld_` tokens), backed by the same tool definitions. |
-| 4 | Browser terminal library | Use `@xterm/xterm` + `@xterm/addon-fit` lazy-loaded only on the debug terminal drawer/workbench so normal Shelter pages pay zero bundle cost. |
+| 4 | Browser terminal library | Use `ghostty-web` (`libghostty-vt` WASM) lazy-loaded only on the debug terminal drawer/workbench so normal Shelter pages pay zero bundle cost. |
 | 5 | `devShells` caching default | Cache `devShells.<system>.default` inputs on trunk **on by default** when a project's binary cache is enabled, with a project toggle to opt out for oversized shells. |
 | 6 | Auto-merge lock updates | **Off by default** per project; when enabled, requires all checks green + zero new CVEs + no unresolved evaluation errors. |
