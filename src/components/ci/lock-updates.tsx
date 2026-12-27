@@ -31,6 +31,13 @@ const TARGETS: { value: LockUpdateTarget; label: string }[] = [
   { value: "flake", label: "Flake (flake.lock)" },
 ];
 
+/** What `merge_refusal` in `lock_update.rs` asks for. */
+const AUTO_MERGE =
+  "Merge update proposals without a person if all checks passed, the flake evaluates without errors, "
+  + "a CVE scan of the packages that this project's CI builds found no new ones, and nobody else added a commit. "
+  + "CI builds no NixOS or Home Manager hosts, dev shells, apps, or packages for systems without a runner: they are not "
+  + "scanned and don't stop a merge, except when an update changes only them. The rules of trunk still apply.";
+
 function cadenceLabel(cadence: LockUpdateCadence): string {
   return CADENCES.find((c) => c.value === cadence)?.label ?? cadence;
 }
@@ -67,14 +74,24 @@ export function LockUpdatesCard({ path }: { path: string }) {
       (res) => {
         if (active) applyStatus(res);
       },
-      () => {},
+      (err: unknown) => {
+        if (active) setError(errorMessage(err));
+      },
     );
     return () => {
       active = false;
     };
   }, [path, applyStatus]);
 
-  if (!status || (!status.hasFlakeLock && !status.hasTackLock)) return null;
+  if (!status) {
+    return error && (
+      <Card className="flex flex-col gap-2.5 p-3">
+        <h2 className="text-label font-bold text-foreground">Lockfile updates</h2>
+        <p role="alert" className="text-caption text-destructive">The updates could not be loaded: {error}</p>
+      </Card>
+    );
+  }
+  if (!status.hasFlakeLock && !status.hasTackLock) return null;
 
   const handleRunNow = () => {
     setRunning(true);
@@ -84,7 +101,7 @@ export function LockUpdatesCard({ path }: { path: string }) {
       (res) => {
         setRunResult(res);
         setRunning(false);
-        void lockUpdateStatus(path).then(applyStatus, () => {});
+        void lockUpdateStatus(path).then(applyStatus, (err: unknown) => setError(errorMessage(err)));
       },
       (err: unknown) => {
         setError(errorMessage(err));
@@ -190,7 +207,7 @@ export function LockUpdatesCard({ path }: { path: string }) {
         </div>
       )}
 
-      {error && <p className="text-caption text-danger">{error}</p>}
+      {error && <p className="text-caption text-destructive">{error}</p>}
 
       {status.canMaintain && (
         <details className="text-caption">
@@ -254,7 +271,7 @@ export function LockUpdatesCard({ path }: { path: string }) {
                 onChange={(e) => setAutoMerge(e.target.checked)}
                 className="mt-0.5 rounded border-input"
               />
-              <span>Auto-merge when checks pass &amp; zero new CVEs</span>
+              <span>{AUTO_MERGE}</span>
             </label>
             <Button type="submit" size="sm" disabled={saving} className="self-start">
               {saving ? "Saving…" : "Save schedule"}
@@ -297,7 +314,9 @@ export function LockUpdatesSettingsSection({ path }: { path: string }) {
       (res) => {
         if (active) applyStatus(res);
       },
-      () => {},
+      (err: unknown) => {
+        if (active) setError(errorMessage(err));
+      },
     );
     return () => {
       active = false;
@@ -343,7 +362,7 @@ export function LockUpdatesSettingsSection({ path }: { path: string }) {
         setRunning(false);
         setNotice(res.message);
         setRunProposal(res.proposalNumber);
-        void lockUpdateStatus(path).then(applyStatus, () => {});
+        void lockUpdateStatus(path).then(applyStatus, (err: unknown) => setError(errorMessage(err)));
       },
       (err: unknown) => {
         setRunning(false);
@@ -447,10 +466,7 @@ export function LockUpdatesSettingsSection({ path }: { path: string }) {
               onChange={(e) => setAutoMerge(e.target.checked)}
               className="mt-1 rounded border-input"
             />
-            <span>
-              Auto-merge lockfile update proposals when all checks pass, zero evaluation errors occur,
-              and zero new CVEs are introduced (still respects trunk merge gates)
-            </span>
+            <span>{AUTO_MERGE}</span>
           </label>
           {status && (status.openProposalNumber !== null || status.lastRunAt !== null) && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-muted-foreground">
@@ -484,7 +500,7 @@ export function LockUpdatesSettingsSection({ path }: { path: string }) {
                 Open #{runProposal} →
               </a>
             )}
-            {error && <span className="text-caption text-danger">{error}</span>}
+            {error && <span className="text-caption text-destructive">{error}</span>}
           </div>
         </form>
       )}

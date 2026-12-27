@@ -1,0 +1,200 @@
+{
+  "nodes": {
+    "api": {
+      "inputs": {
+        "core": "core",
+        "data": "data",
+        "lib": [
+          "lib"
+        ],
+        "new": [
+          "utils"
+        ],
+        "part": "part"
+      },
+      "locked": {
+        "lastModified": 1769904000,
+        "narHash": "sha256-Qq8+y1ToqafKECaIUKBidtGbPX2fuSWJALeqL6ModH0=",
+        "ref": "refs/heads/main",
+        "rev": "83010987b85aeb67b058e366793fd2eb654a2f0c",
+        "revCount": 2,
+        "type": "git",
+        "url": "file:///tmp/lk/api"
+      },
+      "original": {
+        "type": "git",
+        "url": "file:///tmp/lk/api"
+      }
+    },
+    "core": {
+      "inputs": {
+        "lib": [
+          "api",
+          "lib"
+        ],
+        "same": [
+          "api",
+          "core",
+          "utils"
+        ],
+        "utils": [
+          "utils"
+        ]
+      },
+      "locked": {
+        "lastModified": 1769904000,
+        "narHash": "sha256-od40Sa3hH4HyOV7RS1BRXg3cvM8vUWxfxXVaI+H9uhA=",
+        "ref": "refs/heads/main",
+        "rev": "11342c3190dc64e606290accbcc2b1fa0004b914",
+        "revCount": 2,
+        "type": "git",
+        "url": "file:///tmp/lk/core"
+      },
+      "original": {
+        "type": "git",
+        "url": "file:///tmp/lk/core"
+      }
+    },
+    "core_2": {
+      "inputs": {
+        "lib": [
+          "lib"
+        ],
+        "same": [
+          "other",
+          "core",
+          "utils"
+        ],
+        "utils": [
+          "utils"
+        ]
+      },
+      "locked": {
+        "lastModified": 1767225600,
+        "narHash": "sha256-nUcnXka663EeElpV5EHN/5mgueb2JELiLPViWROTlc8=",
+        "ref": "refs/heads/main",
+        "rev": "9759b5d871e15b90741e1d5d0a14a858b0e4d16a",
+        "revCount": 1,
+        "type": "git",
+        "url": "file:///tmp/lk/core"
+      },
+      "original": {
+        "type": "git",
+        "url": "file:///tmp/lk/core"
+      }
+    },
+    "data": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1769904000,
+        "narHash": "sha256-tEh26/FyexE0i02c+dcCpvo+LL8VMRQ1RgZQLNSJbPY=",
+        "ref": "refs/heads/main",
+        "rev": "3281798832d0854707174b481f118e441b243224",
+        "revCount": 2,
+        "type": "git",
+        "url": "file:///tmp/lk/data"
+      },
+      "original": {
+        "type": "git",
+        "url": "file:///tmp/lk/data"
+      }
+    },
+    "data_2": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1769904000,
+        "narHash": "sha256-tEh26/FyexE0i02c+dcCpvo+LL8VMRQ1RgZQLNSJbPY=",
+        "ref": "refs/heads/main",
+        "rev": "3281798832d0854707174b481f118e441b243224",
+        "revCount": 2,
+        "type": "git",
+        "url": "file:///tmp/lk/data"
+      },
+      "original": {
+        "type": "git",
+        "url": "file:///tmp/lk/data"
+      }
+    },
+    "lib": {
+      "locked": {
+        "lastModified": 1772323200,
+        "narHash": "sha256-BGspb7z6O8qcXxWzpIRYXaoCJKRdWQ2/8lQzP+XoJ3c=",
+        "ref": "refs/heads/main",
+        "rev": "897c2a5b34c627430e7f079fdbb537f85458fb2d",
+        "revCount": 3,
+        "type": "git",
+        "url": "file:///tmp/lk/lib"
+      },
+      "original": {
+        "type": "git",
+        "url": "file:///tmp/lk/lib"
+      }
+    },
+    "other": {
+      "inputs": {
+        "core": "core_2",
+        "lib": [
+          "lib"
+        ]
+      },
+      "locked": {
+        "lastModified": 1767225600,
+        "narHash": "sha256-7lnDsrGkEx7IdJQ6BliIaAA1EfmVoJSGXIgpsAEax5E=",
+        "ref": "refs/heads/main",
+        "rev": "84fbdf4f68e9c227396d6747cfc4530dc8e8bad3",
+        "revCount": 1,
+        "type": "git",
+        "url": "file:///tmp/lk/other"
+      },
+      "original": {
+        "type": "git",
+        "url": "file:///tmp/lk/other"
+      }
+    },
+    "part": {
+      "inputs": {
+        "data": "data_2",
+        "lib": [
+          "api",
+          "lib"
+        ]
+      },
+      "locked": {
+        "path": "./part",
+        "type": "path"
+      },
+      "original": {
+        "path": "./part",
+        "type": "path"
+      },
+      "parent": [
+        "api"
+      ]
+    },
+    "root": {
+      "inputs": {
+        "api": "api",
+        "lib": "lib",
+        "other": "other",
+        "utils": "utils"
+      }
+    },
+    "utils": {
+      "locked": {
+        "lastModified": 1772323200,
+        "narHash": "sha256-b177rejpeVo8BVp7emxN4Gea6LPIytdPlgFta5A6k/A=",
+        "ref": "refs/heads/main",
+        "rev": "feca194cff035fd91d7baac562170cd795995e2a",
+        "revCount": 3,
+        "type": "git",
+        "url": "file:///tmp/lk/utils"
+      },
+      "original": {
+        "type": "git",
+        "url": "file:///tmp/lk/utils"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

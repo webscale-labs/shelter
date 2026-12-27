@@ -5,6 +5,8 @@
 //! shelter_operations   (project_id, seq) → StoredOperation, inserted once
 //! shelter_pins         the pinned commits of a project (the deltas of its operations, applied)
 //! shelter_packs        the pack files of a project and when each may be released
+//! shelter_hidden_refs  commits kept for a while that no view shows ([`HiddenRef`])
+//! shelter_hidden_packs the packs of each hidden ref
 //! shelter_clones       cached full-clone responses and the view each one answers
 //! shelter_archives     the release archives of a project
 //! shelter_nars         the NAR bytes and signed metadata of a project's Nix binary cache
@@ -15,7 +17,8 @@
 //! [`PACKS`] from its upload until [`Storage::release_expired`] releases it: an upload that no
 //! operation published after [`UPLOAD_GRACE`] (or at once, if a push finds that no push can ever
 //! publish it: [`Storage::release_uploads`]), or a pack that the latest operation stopped
-//! listing (compaction, prune) after [`SUPERSEDED_GRACE`]. Clone snapshots work the same way with
+//! listing (compaction, prune) after [`SUPERSEDED_GRACE`]. A pack of a hidden ref is kept for as
+//! long as that ref, too. Clone snapshots work the same way with
 //! the referrer [`CLONES`]; each snapshot has a `kind`, the protocol it answers ([`CloneKind`]). A
 //! release archive is referenced by [`ARCHIVES`], and the NAR bytes of the binary cache by
 //! [`NARS`], for as long as the project lives. The collection of the asset service then removes
@@ -141,6 +144,23 @@ CREATE TABLE IF NOT EXISTS shelter_packs (
     retired_at INTEGER,
     PRIMARY KEY (project_id, pack_id)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS shelter_hidden_refs (
+    project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
+    name TEXT NOT NULL,
+    commit_id BLOB NOT NULL,
+    -- When the ref goes away, in milliseconds since the epoch.
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (project_id, name)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS shelter_hidden_refs_by_commit ON shelter_hidden_refs (project_id, commit_id);
+CREATE TABLE IF NOT EXISTS shelter_hidden_packs (
+    project_id BLOB NOT NULL,
+    pack_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (project_id, pack_id, name),
+    FOREIGN KEY (project_id, name) REFERENCES shelter_hidden_refs (project_id, name) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS shelter_hidden_packs_by_ref ON shelter_hidden_packs (project_id, name);
 CREATE TABLE IF NOT EXISTS shelter_clones (
     project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
     clone_id TEXT NOT NULL,
@@ -206,6 +226,7 @@ CREATE TABLE IF NOT EXISTS shelter_closure_snapshots (
     PRIMARY KEY (project_id, commit_id, system, attr)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS shelter_closure_snapshots_by_commit ON shelter_closure_snapshots (project_id, commit_id);
+CREATE INDEX IF NOT EXISTS shelter_closure_snapshots_by_output ON shelter_closure_snapshots (project_id, system, attr, created_at);
 CREATE TABLE IF NOT EXISTS shelter_deletions (
     project_id BLOB NOT NULL PRIMARY KEY REFERENCES shelter_projects (project_id) ON DELETE CASCADE,
     -- When the project is permanently deleted, in milliseconds since the epoch.
@@ -377,6 +398,22 @@ pub struct Updated {
 /// The bookmarks of a subproject that releases of its parent pin
 /// ([`release_pins`](crate::server::release_pins)), each with the tags of those releases.
 pub type PinnedBookmarks = BTreeMap<String, Vec<String>>;
+
+/// The bookmarks whose pushes run a project's effects.
+pub type DeployBookmarks = BTreeSet<String>;
+
+/// A commit that the server keeps until `expires_at` and that no view, clone or revset shows.
+///
+/// The objects that the published packs lack are in `packs`, so the ref needs nothing but those and
+/// what is published.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HiddenRef {
+    pub name: String,
+    pub commit: Bytes,
+    pub packs: Vec<String>,
+    /// In milliseconds since the epoch.
+    pub expires_at: i64,
+}
 
 /// What [`Storage::release_expired`] released.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -787,6 +824,8 @@ impl Storage {
             }
         }
         for delete in [
+            "DELETE FROM shelter_hidden_packs WHERE project_id = ?",
+            "DELETE FROM shelter_hidden_refs WHERE project_id = ?",
             "DELETE FROM shelter_operations WHERE project_id = ?",
             "DELETE FROM shelter_pins WHERE project_id = ?",
             "DELETE FROM shelter_builds WHERE project_id = ?",
@@ -894,7 +933,7 @@ impl Storage {
         project: ProjectId,
         op: &pb::StoredOperation,
     ) -> ApiResult<bool> {
-        self.publish_op_under(project, op, None).await
+        self.publish_op_under(project, op, None, None).await
     }
 
     /// The path of `project` now.
@@ -925,21 +964,61 @@ impl Storage {
         read_pinned_bookmarks(&mut *self.pool.acquire().await?, project).await
     }
 
+    /// The bookmarks of `project` whose pushes deploy, as its deploy settings list them.
+    pub async fn deploy_bookmarks(&self, project: ProjectId) -> ApiResult<DeployBookmarks> {
+        read_deploy_bookmarks(&mut *self.pool.acquire().await?, project).await
+    }
+
     /// [`Storage::publish_op`] of an operation that was checked against the release pins
-    /// `pinned`: when a release has set or dropped one since, it also returns `false` and
-    /// publishes nothing, so that the caller checks again.
+    /// `pinned` and the deploy bookmarks `deploy`: when either has changed since, it also returns
+    /// `false` and publishes nothing, so that the caller checks again.
     pub async fn publish_op_under(
         &self,
         project: ProjectId,
         op: &pb::StoredOperation,
         pinned: Option<&PinnedBookmarks>,
+        deploy: Option<&DeployBookmarks>,
+    ) -> ApiResult<bool> {
+        self.publish_checked(project, op, pinned, deploy, None)
+            .await
+    }
+
+    /// [`Storage::publish_op`] of a prune that kept what the hidden refs `hidden` need: when they
+    /// have changed since, it returns `false` and publishes nothing.
+    pub async fn publish_prune(
+        &self,
+        project: ProjectId,
+        op: &pb::StoredOperation,
+        hidden: &[HiddenRef],
+    ) -> ApiResult<bool> {
+        self.publish_checked(project, op, None, None, Some(hidden))
+            .await
+    }
+
+    async fn publish_checked(
+        &self,
+        project: ProjectId,
+        op: &pb::StoredOperation,
+        pinned: Option<&PinnedBookmarks>,
+        deploy: Option<&DeployBookmarks>,
+        hidden: Option<&[HiddenRef]>,
     ) -> ApiResult<bool> {
         let mut tx = self.queue.begin().await?;
         if !insert_op(&mut *tx, project, op).await? {
             return Ok(false);
         }
+        if let Some(hidden) = hidden
+            && read_hidden_refs(&mut tx, project).await? != hidden
+        {
+            return Ok(false);
+        }
         if let Some(pinned) = pinned
             && read_pinned_bookmarks(&mut *tx, project).await? != *pinned
+        {
+            return Ok(false);
+        }
+        if let Some(deploy) = deploy
+            && read_deploy_bookmarks(&mut *tx, project).await? != *deploy
         {
             return Ok(false);
         }
@@ -976,6 +1055,107 @@ impl Storage {
         }
         tx.commit().await?;
         Ok(true)
+    }
+
+    /// Every hidden ref of `project`, by name.
+    pub async fn hidden_refs(&self, project: ProjectId) -> ApiResult<Vec<HiddenRef>> {
+        read_hidden_refs(&mut *self.pool.acquire().await?, project).await
+    }
+
+    /// The packs of a hidden ref of `project` to `commit`. `None` without such a ref.
+    pub async fn hidden_packs(
+        &self,
+        project: ProjectId,
+        commit: &[u8],
+    ) -> ApiResult<Option<Vec<String>>> {
+        let mut conn = self.pool.acquire().await?;
+        let name: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM shelter_hidden_refs WHERE project_id = ? AND commit_id = ? LIMIT 1",
+        )
+        .bind(project.as_bytes())
+        .bind(commit)
+        .fetch_optional(&mut *conn)
+        .await?;
+        match name {
+            Some(name) => Ok(Some(read_hidden_packs(&mut conn, project, &name).await?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The IDs of the packs that the hidden refs of `project` hold.
+    pub async fn held_packs(&self, project: ProjectId) -> ApiResult<BTreeSet<String>> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT pack_id FROM shelter_hidden_packs WHERE project_id = ?",
+        )
+        .bind(project.as_bytes())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids.into_iter().collect())
+    }
+
+    /// Stores a hidden ref that was checked against operation `seq`. Returns `false`, and stores
+    /// nothing, once another operation is the latest: a prune may have removed what the ref needs.
+    /// A pack that was never uploaded, or already released, is `unknown_pack`.
+    pub async fn put_hidden_ref(
+        &self,
+        project: ProjectId,
+        seq: u64,
+        hidden: &HiddenRef,
+    ) -> ApiResult<bool> {
+        let mut tx = self.queue.begin().await?;
+        let latest: Option<i64> =
+            sqlx::query_scalar("SELECT MAX(seq) FROM shelter_operations WHERE project_id = ?")
+                .bind(project.as_bytes())
+                .fetch_one(&mut *tx)
+                .await?;
+        let Some(latest) = latest else {
+            return Err(gone(project));
+        };
+        if latest as u64 != seq {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO shelter_hidden_refs (project_id, name, commit_id, expires_at) \
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(project.as_bytes())
+        .bind(&hidden.name)
+        .bind(&hidden.commit[..])
+        .bind(hidden.expires_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| written(err, project))?;
+        for pack in &hidden.packs {
+            let inserted = sqlx::query(
+                "INSERT INTO shelter_hidden_packs (project_id, pack_id, name) \
+                 SELECT project_id, pack_id, ? FROM shelter_packs \
+                 WHERE project_id = ? AND pack_id = ?",
+            )
+            .bind(&hidden.name)
+            .bind(project.as_bytes())
+            .bind(pack)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if inserted == 0 {
+                return Err(unknown_pack(pack));
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Drops the hidden ref `name`, if it is there. [`Storage::release_expired`] then releases its
+    /// packs, unless something else needs them.
+    pub async fn drop_hidden_ref(&self, project: ProjectId, name: &str) -> ApiResult<()> {
+        let mut tx = self.queue.begin().await?;
+        sqlx::query("DELETE FROM shelter_hidden_refs WHERE project_id = ? AND name = ?")
+            .bind(project.as_bytes())
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Stores a pack file and keeps it readable for [`UPLOAD_GRACE`], or until an operation
@@ -1251,10 +1431,10 @@ impl Storage {
             .await?)
     }
 
-    /// Records the flake outputs a trunk build of `commit` produced, replacing any earlier
-    /// record of the same commit. Each entry is a `packages` output of `x86_64-linux` whose NAR
-    /// the cache holds; a release pins them by commit and attribute, so a later build of another
-    /// commit never becomes this one's artifact.
+    /// Records the flake outputs a trunk build of `commit` produced, replacing earlier records of
+    /// the same outputs. The others of the commit stay: each system has a job of its own. The cache
+    /// holds the NAR of each entry; a release pins them by commit, system and attribute, so a later
+    /// build of another commit never becomes this one's artifact.
     pub async fn record_builds(
         &self,
         project: ProjectId,
@@ -1263,16 +1443,14 @@ impl Storage {
         now: i64,
     ) -> ApiResult<()> {
         let mut tx = self.queue.begin().await?;
-        sqlx::query("DELETE FROM shelter_builds WHERE project_id = ? AND commit_id = ?")
-            .bind(project.as_bytes())
-            .bind(commit)
-            .execute(&mut *tx)
-            .await?;
         for build in builds {
             sqlx::query(
                 "INSERT INTO shelter_builds (project_id, commit_id, kind, attr, system, store_path, \
                  nar_hash, nar_sha256, nar_size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-                 ON CONFLICT DO NOTHING",
+                 ON CONFLICT (project_id, commit_id, kind, system, attr) DO UPDATE SET \
+                 store_path = excluded.store_path, nar_hash = excluded.nar_hash, \
+                 nar_sha256 = excluded.nar_sha256, nar_size = excluded.nar_size, \
+                 created_at = excluded.created_at",
             )
             .bind(project.as_bytes())
             .bind(commit)
@@ -1298,10 +1476,20 @@ impl Storage {
         project: ProjectId,
         commit: &str,
     ) -> ApiResult<Vec<BuildArtifact>> {
+        let mut builds = self.read_all_builds(project, commit).await?;
+        builds.retain(|build| build.kind == "packages");
+        Ok(builds)
+    }
+
+    /// Like [`Self::read_builds`], with the default dev shells.
+    pub async fn read_all_builds(
+        &self,
+        project: ProjectId,
+        commit: &str,
+    ) -> ApiResult<Vec<BuildArtifact>> {
         let rows: Vec<(String, String, String, String, String, String, i64)> = sqlx::query_as(
             "SELECT kind, attr, system, store_path, nar_hash, nar_sha256, nar_size FROM \
-             shelter_builds WHERE project_id = ? AND commit_id = ? AND kind = 'packages' \
-             ORDER BY attr",
+             shelter_builds WHERE project_id = ? AND commit_id = ? ORDER BY attr, system",
         )
         .bind(project.as_bytes())
         .bind(commit)
@@ -1581,6 +1769,26 @@ impl Storage {
         Ok(row)
     }
 
+    /// The commits that recorded a closure snapshot for `(system, attr)`, newest first.
+    pub async fn closure_commits(
+        &self,
+        project: ProjectId,
+        system: &str,
+        attr: &str,
+        limit: i64,
+    ) -> ApiResult<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT commit_id FROM shelter_closure_snapshots \
+             WHERE project_id = ? AND system = ? AND attr = ? ORDER BY created_at DESC LIMIT ?",
+        )
+        .bind(project.as_bytes())
+        .bind(system)
+        .bind(attr)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// Releases every clone snapshot of a project at once (prune: they may hold pruned
     /// objects). Returns how many there were.
     pub async fn drop_clones(&self, project: ProjectId) -> ApiResult<u64> {
@@ -1602,8 +1810,8 @@ impl Storage {
         Ok(clones.len() as u64)
     }
 
-    /// Releases those of the packs `ids` of `project` that no operation has published, before
-    /// their grace period ends.
+    /// Releases those of the packs `ids` of `project` that no operation has published and no hidden
+    /// ref holds, before their grace period ends.
     pub async fn release_uploads(
         &self,
         project: ProjectId,
@@ -1612,7 +1820,10 @@ impl Storage {
         let mut tx = self.queue.begin().await?;
         for pack_id in ids {
             let released = sqlx::query(
-                "DELETE FROM shelter_packs WHERE project_id = ? AND pack_id = ? AND published = 0",
+                "DELETE FROM shelter_packs AS p \
+                 WHERE project_id = ? AND pack_id = ? AND published = 0 \
+                   AND NOT EXISTS (SELECT 1 FROM shelter_hidden_packs h \
+                                   WHERE h.project_id = p.project_id AND h.pack_id = p.pack_id)",
             )
             .bind(project.as_bytes())
             .bind(pack_id)
@@ -1630,17 +1841,23 @@ impl Storage {
         Ok(())
     }
 
-    /// Releases the packs and clone snapshots whose grace period ended by `now` (milliseconds
-    /// since the epoch): uploads that no operation published within [`UPLOAD_GRACE`], and packs
+    /// Drops the hidden refs that expired by `now` (milliseconds since the epoch), then releases the
+    /// packs and clone snapshots whose grace period ended and that no hidden ref holds: uploads that no operation published within [`UPLOAD_GRACE`], and packs
     /// and snapshots superseded more than [`SUPERSEDED_GRACE`] ago. The asset collection then
     /// removes their bytes.
     pub async fn release_expired(&self, now: i64) -> ApiResult<Released> {
         let upload_cutoff = now - saturating_i64(UPLOAD_GRACE.as_millis());
         let superseded_cutoff = now - saturating_i64(SUPERSEDED_GRACE.as_millis());
         let mut tx = self.queue.begin().await?;
+        sqlx::query("DELETE FROM shelter_hidden_refs WHERE expires_at <= ?")
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
         let packs: Vec<(Vec<u8>, String)> = sqlx::query_as(
-            "DELETE FROM shelter_packs \
-             WHERE (published = 0 AND uploaded_at < ?) OR retired_at < ? \
+            "DELETE FROM shelter_packs AS p \
+             WHERE ((published = 0 AND uploaded_at < ?) OR retired_at < ?) \
+               AND NOT EXISTS (SELECT 1 FROM shelter_hidden_packs h \
+                               WHERE h.project_id = p.project_id AND h.pack_id = p.pack_id) \
              RETURNING project_id, pack_id",
         )
         .bind(upload_cutoff)
@@ -1739,6 +1956,64 @@ async fn read_latest_op(
     .fetch_optional(conn)
     .await?;
     bytes.map(|bytes| decode_op(&bytes)).transpose()
+}
+
+async fn read_hidden_refs(
+    conn: &mut sqlx::SqliteConnection,
+    project: ProjectId,
+) -> ApiResult<Vec<HiddenRef>> {
+    let rows: Vec<(String, Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT name, commit_id, expires_at FROM shelter_hidden_refs \
+         WHERE project_id = ? ORDER BY name",
+    )
+    .bind(project.as_bytes())
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut refs = Vec::with_capacity(rows.len());
+    for (name, commit, expires_at) in rows {
+        let packs = read_hidden_packs(&mut *conn, project, &name).await?;
+        refs.push(HiddenRef {
+            name,
+            commit: commit.into(),
+            packs,
+            expires_at,
+        });
+    }
+    Ok(refs)
+}
+
+async fn read_hidden_packs(
+    conn: &mut sqlx::SqliteConnection,
+    project: ProjectId,
+    name: &str,
+) -> ApiResult<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT pack_id FROM shelter_hidden_packs WHERE project_id = ? AND name = ? \
+         ORDER BY pack_id",
+    )
+    .bind(project.as_bytes())
+    .bind(name)
+    .fetch_all(conn)
+    .await?)
+}
+
+async fn read_deploy_bookmarks(
+    conn: &mut sqlx::SqliteConnection,
+    project: ProjectId,
+) -> ApiResult<DeployBookmarks> {
+    let json: Option<String> = sqlx::query_scalar(
+        "SELECT deploy_bookmarks FROM project_deploy_settings WHERE project_id = ?",
+    )
+    .bind(typeid::ProjectId::from_uuid(project.uuid()).into_string())
+    .fetch_optional(conn)
+    .await?;
+    json.map_or_else(
+        || Ok(DeployBookmarks::new()),
+        |json| {
+            serde_json::from_str(&json)
+                .map_err(|err| ApiError::internal(format!("bad stored deploy bookmarks: {err}")))
+        },
+    )
 }
 
 async fn read_pinned_bookmarks(

@@ -65,6 +65,9 @@
 //!   meanwhile counts as merged if it landed at that head, and stops the set if not.
 //! - The whole set runs in one task ([`merge::uninterrupted`]), so a dropped request doesn't stop
 //!   it. The caller's rights are read again for each merge ([`merge::land`]).
+//! - It also stops before a proposal whose `flake.lock` pins an earlier one at another commit than the
+//!   one that landed ([`pins::pins_unmerged`]). Its failure is `pin_update_needed`, which the plan
+//!   tells in advance ([`PlannedMerge::pin_update_after`]): the updated pin has to be checked first.
 //! - It stops at the first failure. When nothing merged yet, that failure is the error of the
 //!   call, as for a single merge, so a `409` always means that nothing merged. Once a proposal
 //!   merged, the call succeeds with a [`MergeSetResult`] that names what merged, what failed, and
@@ -86,6 +89,7 @@ use serde_json::json;
 use super::indexer;
 use super::merge;
 use super::merge::MergeRequest;
+use super::pins::{self, Earlier};
 use super::rows;
 use super::service;
 use super::stack;
@@ -93,7 +97,7 @@ use super::stack::{DependencyGate, MergeGates, UnmergedDependency};
 use crate::AppState;
 use crate::server::access;
 use crate::server::ci::{self, CheckStatus};
-use crate::server::entities::{proposal, proposal_link, user};
+use crate::server::entities::{project, proposal, proposal_link, user};
 use crate::server::enums::{
     ProposalEventKind, ProposalGroupState, ProposalLinkKind, ProposalState,
 };
@@ -750,6 +754,16 @@ pub async fn plan(
     path: &ProjectPath,
     number: i32,
 ) -> ApiResult<MergeSetPlan> {
+    Ok(plan_with_ids(state, caller, path, number).await?.0)
+}
+
+/// [`plan`] with the IDs of its proposals.
+async fn plan_with_ids(
+    state: &AppState,
+    caller: &user::Model,
+    path: &ProjectPath,
+    number: i32,
+) -> ApiResult<(MergeSetPlan, Vec<ProposalId>)> {
     let root = service::find_row(state, path, number).await?.proposal.id;
     // A merge that was interrupted may have landed while its proposal still counts as open.
     let paths: BTreeSet<String> = (set_of(&state.db, &caller.id, &root).await?.into_iter())
@@ -764,9 +778,9 @@ pub async fn plan(
 
     let mut projects: HashMap<String, (service::Target, service::Inputs)> = HashMap::new();
     let mut proposals: Vec<PlannedMerge> = Vec::new();
-    let mut earlier_ids: Vec<(ProposalId, String, i32)> = Vec::new();
+    let mut earlier: Vec<Earlier> = Vec::new();
     for member in in_merge_order(set_of(&state.db, &caller.id, &root).await?)? {
-        let member_path_str = member.path.clone();
+        let path = reads::project_path(&member.path)?;
         let (target, inputs) = match projects.entry(member.path) {
             Entry::Occupied(found) => found.into_mut(),
             Entry::Vacant(free) => {
@@ -788,32 +802,49 @@ pub async fn plan(
         });
         let gate = DependencyGate::of(gate.unmerged, gate.hidden);
         let loaded = service::load_with(state, target, inputs, row, gate).await?;
+        // An earlier one of the same bookmark moves it, so that this one is rewritten.
+        let keeps_commits = (loaded.evaluation.stack.as_ref()).is_some_and(merge::keeps_commits)
+            && !(proposals.iter()).any(|earlier| {
+                earlier.path == path.as_str()
+                    && earlier.to_bookmark == loaded.row.proposal.to_bookmark
+            });
         let mut planned = planned(state, caller, target, inputs, loaded).await?;
-        if let Ok(member_pp) = reads::project_path(&member_path_str)
-            && let Some((dep_path, dep_num)) =
-                super::pins::pinned_earlier_proposal(state, &member_pp, member.number, &earlier_ids)
-                    .await
+        if let Some((dependency, number)) =
+            pins::pins_unmerged(state, &path, member.number, &earlier).await?
         {
-            let next_step = if target.row.pin_updates_manual_only {
-                "Then update the pin"
+            let next = if updates_pins(&target.row, inputs) {
+                "Then the pin is updated."
             } else {
-                "Then the pin is updated"
+                "Then update the pin."
             };
-            planned.pin_update_after =
-                Some(format!("Merges after {dep_path}#{dep_num}. {next_step}"));
+            planned.pin_update_after = Some(format!("Merges after {dependency}#{number}. {next}"));
         }
         if planned.error.is_none() {
             planned.error = spoiled_by(inputs, &proposals, &planned)
                 .await?
                 .map(Into::into);
         }
-        earlier_ids.push((member.id, member_path_str, member.number));
+        earlier.push(Earlier {
+            id: member.id,
+            path: path.as_str().to_owned(),
+            number: member.number,
+            keeps_commits,
+        });
         proposals.push(planned);
     }
-    Ok(MergeSetPlan {
+    let plan = MergeSetPlan {
         ready: proposals.iter().all(|proposal| proposal.error.is_none()),
         proposals,
-    })
+    };
+    Ok((
+        plan,
+        earlier.into_iter().map(|earlier| earlier.id).collect(),
+    ))
+}
+
+/// Whether the server updates the pins of proposals of `project` by itself.
+fn updates_pins(project: &project::Model, inputs: &service::Inputs) -> bool {
+    !project.pin_updates_manual_only && inputs.rules.web_commits()
 }
 
 /// What a plan tells of the proposal `loaded` of the project `target`. Everything a set shows of
@@ -926,7 +957,7 @@ async fn merge_confirmed(
     number: i32,
     confirmed: Vec<ConfirmedMerge>,
 ) -> ApiResult<MergeSetResult> {
-    let plan = plan(state, caller, path, number).await?;
+    let (plan, ids) = plan_with_ids(state, caller, path, number).await?;
     if plan.proposals.len() != confirmed.len()
         || !(plan.proposals.iter().zip(&confirmed))
             .all(|(planned, confirmed)| confirmed.confirms(planned))
@@ -950,58 +981,39 @@ async fn merge_confirmed(
             .with_details(json!({ "proposals": plan.proposals })));
     }
 
-    let steps = (plan.proposals.into_iter().zip(confirmed))
-        .map(|(planned, confirmed)| {
+    let steps = (ids.into_iter().zip(plan.proposals).zip(confirmed))
+        .map(|((id, planned), confirmed)| {
             let to = Reference {
                 path: reads::project_path(&planned.path)?,
                 number: i32::try_from(planned.number).map_err(ApiError::internal)?,
             };
             let request = MergeRequest::whole(confirmed.head_commit_id);
-            Ok((to, request, SetProposal::from(planned)))
+            Ok((id, to, request, SetProposal::from(planned)))
         })
         .collect::<ApiResult<Vec<_>>>()?;
     let mut steps = steps.into_iter();
     let mut merged = Vec::with_capacity(steps.len());
-    let mut merged_ids: Vec<(ProposalId, String, i32)> = Vec::new();
-    while let Some((to, request, proposal)) = steps.next() {
-        // P3 of combined-checks: stop before merging a proposal whose flake.lock pins an earlier
-        // member that just merged in this set.
-        if !merged_ids.is_empty()
-            && let Some((dep_path, dep_num)) =
-                super::pins::pinned_earlier_proposal(state, &to.path, to.number, &merged_ids).await
-        {
-            return Ok(MergeSetResult {
-                merged,
-                failed: Some(FailedMerge {
-                    proposal,
-                    error: MergeFailure {
-                        code: "pin_update_needed".to_owned(),
-                        message: format!(
-                            "{}#{} pins {dep_path}#{dep_num}, which just merged; wait for the pin update and its check before merging the rest",
-                            to.path, to.number
-                        ),
-                    },
-                }),
-                not_tried: steps.map(|(_, _, proposal)| proposal).collect(),
-            });
-        }
-
-        let current_proposal_id = service::find_row(state, &to.path, to.number)
-            .await
-            .ok()
-            .map(|r| r.proposal.id);
-        let landed = match merge::land(state, caller, &to.path, to.number, &request).await {
-            Ok(_) => Ok(()),
-            Err(err) if err.code == "proposal_merged" => {
-                merged_meanwhile(state, &to, &request.head_commit_id).await
-            }
+    let mut landed_ones: Vec<Earlier> = Vec::new();
+    while let Some((id, to, request, proposal)) = steps.next() {
+        let landed = match pin_to_update(state, &to, &landed_ones).await {
+            Ok(None) => match merge::land(state, caller, &to.path, to.number, &request).await {
+                Ok(_) => Ok(()),
+                Err(err) if err.code == "proposal_merged" => {
+                    merged_meanwhile(state, &to, &request.head_commit_id).await
+                }
+                Err(err) => Err(err),
+            },
+            Ok(Some(stop)) => Err(stop),
             Err(err) => Err(err),
         };
         match landed {
             Ok(()) => {
-                if let Some(pid) = current_proposal_id {
-                    merged_ids.push((pid, to.path.as_str().to_owned(), to.number));
-                }
+                landed_ones.push(Earlier {
+                    id,
+                    path: to.path.as_str().to_owned(),
+                    number: to.number,
+                    keeps_commits: false,
+                });
                 merged.push(proposal);
             }
             Err(mut err) if merged.is_empty() => {
@@ -1015,7 +1027,7 @@ async fn merge_confirmed(
                         proposal,
                         error: err.into(),
                     }),
-                    not_tried: steps.map(|(_, _, proposal)| proposal).collect(),
+                    not_tried: steps.map(|(_, _, _, proposal)| proposal).collect(),
                 });
             }
         }
@@ -1025,6 +1037,30 @@ async fn merge_confirmed(
         failed: None,
         not_tried: Vec::new(),
     })
+}
+
+/// The stop before the proposal `to`, if it pins one of those that `landed` at a commit that isn't
+/// the one on the target now.
+async fn pin_to_update(
+    state: &AppState,
+    to: &Reference,
+    landed: &[Earlier],
+) -> ApiResult<Option<ApiError>> {
+    let pinned = pins::pins_unmerged(state, &to.path, to.number, landed).await?;
+    let Some((dependency, number)) = pinned else {
+        return Ok(None);
+    };
+    let target = service::target(state, &to.path).await?;
+    let rules = projects::merge_rules(&state.db, &target.row).await?;
+    let next = if target.row.pin_updates_manual_only || !rules.web_commits() {
+        "update the pin, then merge the rest once its check passed"
+    } else {
+        "Shelter is updating the pin; merge the rest once the check of that passed"
+    };
+    Ok(Some(ApiError::conflict(
+        "pin_update_needed",
+        format!("{to} pins {dependency}#{number}, which just merged: {next}"),
+    )))
 }
 
 /// Whether the proposal `to`, which someone else merged while its set ran, landed at the head that

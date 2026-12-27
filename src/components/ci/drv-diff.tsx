@@ -9,9 +9,9 @@ const toneFor = {
 } as const;
 
 /**
- * Compact structural `.drv` diff viewer (`nix-diff` in the browser), leading with a concise 2–4
- * hop causal explanation ("Rebuilt because Cargo.lock changed → vendor-cargo-deps.drv → app.drv")
- * and collapsing noisy full derivation details underneath.
+ * Compact structural `.drv` diff viewer (`nix-diff` in the browser), leading with the change that
+ * caused the rebuild when one is known ("Rebuilt because Cargo.lock changed →
+ * vendor-cargo-deps.drv → app.drv") and collapsing the full derivation details underneath.
  */
 export function DrvDiffView({ diff }: { diff: DrvDiff }) {
   const total =

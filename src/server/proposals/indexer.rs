@@ -48,7 +48,7 @@
 //! The default bookmark is the one that the operation names, which its push was checked against,
 //! never today's: another one may have become trunk since, and a job of a commit that didn't have
 //! to follow the rules of trunk would be saved, signed, and published. An operation from before
-//! operations named it queues no `trunk` job.
+//! operations named it queues no `trunk` job. The same goes for the deploy bookmarks and `deploy` jobs.
 //!
 //! [`reconcile`] runs at startup: it deletes the `pr-N` refs no proposal owns, and the anonymous
 //! proposals whose create crashed between the database rows and the `pr-N` publish (no
@@ -82,11 +82,14 @@ use super::stack;
 use super::stack::Stack;
 use crate::AppState;
 use crate::server::ci;
+use crate::server::ci_effects;
+use crate::server::ci_runners;
 use crate::server::entities::{project, proposal, proposal_merge_group, proposal_revision};
 use crate::server::enums::{
     ProposalEventKind, ProposalRevisionTrigger, ProposalSourceKind, ProposalState,
 };
 use crate::server::error::ApiResult;
+use crate::server::nix_ecosystem;
 use crate::server::num::saturating_i64;
 use crate::server::project::Project;
 use crate::server::repo::snapshot::Snapshot;
@@ -120,20 +123,25 @@ pub async fn index_project(
     project: &Arc<Project>,
     actor: Option<Actor>,
 ) -> ApiResult<()> {
-    index_project_with_automation(state, project, actor, state.ci.is_some()).await
+    let project_id = rows::project_id(project);
+    let _guard = lock(&project_id).await;
+    index_locked(state, project, &project_id, actor.as_ref()).await?;
+    state.live.touch(project.key.as_str()).await;
+    Ok(())
 }
 
-/// [`index_project`] with sandbox-CI job enqueueing forced on or off, so a test can cover the
-/// enqueueing without a Playpen runner. Production calls pass [`AppState::ci`]'s presence.
+/// [`index_project`] as if this server ran jobs itself (`local`), so that a test can cover what is
+/// queued without a Playpen runner.
+#[cfg(test)]
 pub(crate) async fn index_project_with_automation(
     state: &AppState,
     project: &Arc<Project>,
     actor: Option<Actor>,
-    automation: bool,
+    local: bool,
 ) -> ApiResult<()> {
     let project_id = rows::project_id(project);
     let _guard = lock(&project_id).await;
-    index_locked_with(state, project, &project_id, actor.as_ref(), automation).await?;
+    index_locked_with(state, project, &project_id, actor.as_ref(), local).await?;
     state.live.touch(project.key.as_str()).await;
     Ok(())
 }
@@ -145,9 +153,7 @@ pub(super) async fn index_locked(
     project_id: &ProjectId,
     actor: Option<&Actor>,
 ) -> ApiResult<()> {
-    let automation = state.ci.is_some()
-        || crate::server::ci_runners::has_enabled_runner(&state.db, Some(project_id)).await?;
-    index_locked_with(state, project, project_id, actor, automation).await
+    index_locked_with(state, project, project_id, actor, state.ci.is_some()).await
 }
 
 async fn index_locked_with(
@@ -155,9 +161,10 @@ async fn index_locked_with(
     project: &Project,
     project_id: &ProjectId,
     actor: Option<&Actor>,
-    automation: bool,
+    local: bool,
 ) -> ApiResult<()> {
-    let automation = automation && !is_wiki(project.key.as_str());
+    let automation = !is_wiki(project.key.as_str())
+        && (local || ci_runners::has_enabled_runner(&state.db, Some(project_id)).await?);
     project.refresh().await?;
     merge::recover(state, project, project_id).await?;
     let current = project.current_op();
@@ -176,6 +183,7 @@ async fn index_locked_with(
         project,
         actor,
         automation,
+        local,
         active,
         latest: HashMap::new(),
         snapshot: None,
@@ -236,8 +244,15 @@ async fn index_locked_with(
         }
         // A trunk move of an accepted operation queues one job with its exact commit IDs.
         let trunk = run.automation.then(|| trunk_move(&op)).flatten();
-        if !steps.is_empty() || trunk.is_some() {
-            run.write(project_id, seq, steps, trunk).await?;
+        // So may the move of another deploy bookmark, which `write` looks for.
+        let moves = (run.automation
+            && op
+                .changes
+                .iter()
+                .any(|change| change.kind() == pb::RefKind::Bookmark))
+        .then_some(&*op);
+        if !steps.is_empty() || trunk.is_some() || moves.is_some() {
+            run.write(project_id, seq, steps, trunk, moves).await?;
         }
     }
     let view = current.view.clone().unwrap_or_default();
@@ -250,7 +265,14 @@ async fn index_locked_with(
     }
     run.active = active;
     if !steps.is_empty() || cursor < current.seq {
-        run.write(project_id, current.seq, steps, None).await?;
+        run.write(project_id, current.seq, steps, None, None)
+            .await?;
+    }
+    // The rows only tell others which projects use theirs, so a failure doesn't fail the push.
+    if let Err(err) =
+        nix_ecosystem::follow_trunk(state, project_id, &view, &row.default_bookmark).await
+    {
+        tracing::warn!(project = %project.key, "cannot index flake dependents: {err:#}");
     }
     Ok(())
 }
@@ -351,9 +373,11 @@ struct Run<'a> {
     state: &'a AppState,
     project: &'a Project,
     actor: Option<&'a Actor>,
-    /// Whether the run queues sandbox-CI jobs for the operations it walks (in production:
-    /// sandbox CI is configured, and the project is no wiki).
+    /// Whether the run queues sandbox-CI jobs for the operations it walks: this server or a remote
+    /// runner takes them, and the project is no wiki.
     automation: bool,
+    /// Whether this server runs jobs itself.
+    local: bool,
     /// The draft and open proposals, updated as the run closes them.
     active: Vec<Row>,
     /// Latest revisions, loaded on first use and updated as the run records them.
@@ -723,6 +747,7 @@ impl Run<'_> {
         seq: u64,
         steps: Vec<Step>,
         trunk: Option<TrunkMove>,
+        moves: Option<&pb::StoredOperation>,
     ) -> ApiResult<()> {
         let now = Utc::now();
         let txn = self.state.db.begin().await?;
@@ -755,7 +780,7 @@ impl Run<'_> {
                             &latest.head,
                             &latest.base,
                             latest.version,
-                            self.state.ci.is_some(),
+                            self.local,
                         )
                         .await?;
                         queued_any = true;
@@ -831,21 +856,23 @@ impl Run<'_> {
             }
         }
         if let Some(trunk) = &trunk {
-            ci::queue_trunk(&txn, project_id, seq, trunk.before.as_deref(), &trunk.after).await?;
+            ci::queue_trunk(
+                &txn,
+                project_id,
+                seq,
+                trunk.before.as_deref(),
+                &trunk.after,
+                self.local,
+            )
+            .await?;
             queued_any = true;
+        }
+        if let Some(op) = moves {
+            queued_any |=
+                ci_effects::queue_deploy_builds(&txn, project_id, seq, op, self.local).await?;
         }
         advance_cursor(&txn, project_id, seq).await?;
         txn.commit().await?;
-        if let Some(trunk) = &trunk
-            && let Err(err) = crate::server::nix_ecosystem::index_project_dependents(
-                self.state,
-                project_id,
-                &trunk.after,
-            )
-            .await
-        {
-            tracing::warn!(project = %self.project.key, "cannot index flake dependents: {err}");
-        }
         if queued_any {
             self.state.runner_hub.notify_jobs();
         }

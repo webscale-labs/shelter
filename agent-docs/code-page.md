@@ -41,6 +41,18 @@ The rail lists one **line**: the history of a revision, newest first. By default
 
 The Compare page's From and To fields are the same `RevsetField`, without `line`: a picked ref is written as it is, and nothing submits until Compare.
 
+## Code intelligence
+
+A project with a [SCIP](https://github.com/sourcegraph/scip) index has go to definition, references, and documentation in its files (`src/components/code-scip.tsx`, over `FileView`), and the `#symbol` search of the palette. Without one, and for visitors, who get no index and make no call for one, the page is as above.
+
+**The index.** A trunk job makes it after its checks passed; a failure is a line in the job's log and in Settings, and never fails the job. `scip_index::plan_builds` picks the flake's outputs `scip.<system>.<name>`, derivations whose output is an `index.scip` or a directory with one. A flake without any, on any system, gets the indexers that its `devShells.<system>.default` has, run offline on a copy of the checkout: `rust-analyzer` with a `Cargo.toml` at the root, `scip-typescript` with a `package.json`. What they need, such as vendored crates, must be in the shell. `scip_index::ingest` merges those of a job into the files that `src/server/scip_store.rs` describes, under `scip-indices/<project>/` in the data directory. It reads one document at a time and a lookup reads one small file, so neither depends on the size of the index. Each system that builds a commit has its own index, and lookups use them together. A project keeps the 64 newest indexed commits, in at most 2 GiB. The directory goes with the project (`project_data.rs`).
+
+**Which index a commit uses**: its own, else that of its nearest indexed ancestor, which the page says. Positions are then those of the open commit: they move with the lines, and a line that changed since has none. A definition whose line changed links to the indexed commit instead.
+
+**Definitions in other projects.** A symbol that the project does not define is looked up in the Shelter projects that the commit's lock files pin, at the pinned commits, whatever the version in its name. An override in Settings names one project instead. If none of them is pinned, the project that owns the package name (the first one whose index defines it) answers with its trunk, marked as not pinned. The RPCs, REST, and MCP all take the reader: projects that they can't read, and commits whose CI output they may not see, give nothing.
+
+**In the page.** Pierre's token events give the line and the column, since the code is in a shadow root. A click opens a panel with the documentation and the definitions, over a bar that sticks to the bottom of the window, so nothing above moves; resting the pointer on a symbol shows its documentation; F12 opens the definition and Shift+F12 lists the references. A `local` symbol means something in its file only, so lookups take the file.
+
 ## States
 
 Each renders in place, the rest of the page still there:

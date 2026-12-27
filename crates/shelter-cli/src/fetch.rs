@@ -24,6 +24,9 @@
 //! tracked proposal the server omits was merged or closed: it is untracked.
 //! A plain `shl fetch` only asks for tracked proposals when the server
 //! advertises the `proposals` capability; otherwise they stay as they are.
+//! `shl fetch --commit ID` gets commits that no ref shows, such as the one of a scratch run. They
+//! are indexed but stay hidden, so their IDs work in every command and the log doesn't change.
+//!
 //! Server bookmarks with names reserved for proposal refs (`pr-N`,
 //! `pr-N/...`) are skipped with a warning: they would clash with
 //! `pr-N@<remote>` and its Git ref.
@@ -41,8 +44,10 @@ use anyhow::bail;
 use futures::TryStreamExt as _;
 use jj_cli::cli_util::CommandHelper;
 use jj_cli::cli_util::WorkspaceCommandHelper;
+use jj_cli::cli_util::start_repo_transaction;
 use jj_cli::command_error::CommandError;
 use jj_cli::command_error::user_error;
+use jj_cli::command_error::user_error_with_message;
 use jj_cli::git_util::load_git_import_options;
 use jj_cli::git_util::print_git_import_stats;
 use jj_cli::ui::Ui;
@@ -100,6 +105,12 @@ pub struct FetchArgs {
     /// Don't fetch tags
     #[arg(long)]
     no_tags: bool,
+    /// Fetch only this commit, by its full ID (can be repeated)
+    ///
+    /// Gets commits that no bookmark has, such as the commit of a scratch CI run. The log doesn't
+    /// show them, but their IDs work, e.g. in `jj restore --from`.
+    #[arg(long = "commit", value_name = "COMMIT_ID", conflicts_with_all = ["bookmarks", "no_tags"])]
+    commits: Vec<String>,
 }
 
 /// Which bookmarks a fetch asks for.
@@ -130,6 +141,9 @@ pub async fn cmd_fetch(
 ) -> Result<(), CommandError> {
     let mut workspace_command = command.workspace_helper(ui).await?;
     let (name, entry) = load_remote(&workspace_command, args.remote.name())?;
+    if !args.commits.is_empty() {
+        return fetch_commits(ui, command, &workspace_command, &entry, &args.commits).await;
+    }
     let options = import_options(ui, &workspace_command)?;
     let repo_path = workspace_command.repo_path().to_owned();
     let tracked = ProposalsFile::load(&repo_path).map_err(user_error)?;
@@ -178,6 +192,63 @@ pub async fn cmd_fetch(
         .await?;
     record_tracked_proposals(ui, &repo_path, &name, &fetched.proposals)?;
     drop(fetched.lock);
+    Ok(())
+}
+
+/// Fetches the commits `ids` (hex) with their history, and indexes them without making them
+/// visible.
+async fn fetch_commits(
+    ui: &Ui,
+    command: &CommandHelper,
+    workspace_command: &WorkspaceCommandHelper,
+    entry: &RemoteEntry,
+    ids: &[String],
+) -> Result<(), CommandError> {
+    let repo = workspace_command.repo();
+    let id_len = repo.store().commit_id_length();
+    let mut missing = Vec::new();
+    for hex in ids {
+        let id = CommitId::try_from_hex(hex)
+            .filter(|id| id.as_bytes().len() == id_len)
+            .ok_or_else(|| user_error(format!("{hex:?} is not a full commit ID")))?;
+        if repo.index().has_id(&id)? {
+            writeln!(ui.status(), "Commit {hex} is already here.")?;
+        } else {
+            missing.push(id);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let request = pb::FetchRequest {
+        haves: haves(repo.as_ref())?,
+        bookmarks: vec![proposal_ref_name(1)],
+        skip_tags: true,
+        wants: missing.iter().map(convert::id_bytes).collect(),
+        capabilities: vec![CAPABILITY_ABORT_RECORD.to_owned()],
+        ..Default::default()
+    };
+    let client = entry.client().map_err(user_error)?;
+    let objects = GitObjects::new(repo.store()).map_err(user_error)?;
+    let outcome = net(fetch_and_import(&client, &objects, request))
+        .await
+        .map_err(user_error)?;
+    let mut commits = Vec::with_capacity(missing.len());
+    for id in &missing {
+        let commit = repo.store().get_commit_async(id).await.map_err(|err| {
+            user_error_with_message(format!("The server did not send commit {}", id.hex()), err)
+        })?;
+        commits.push(commit);
+    }
+    let mut tx = start_repo_transaction(
+        repo,
+        workspace_command.workspace_name(),
+        command.string_args(),
+    );
+    tx.repo_mut().index_commits(&commits).await.map_err(user_error)?;
+    tx.commit(format!("fetch {} commits from {}", commits.len(), entry.url))
+        .await?;
+    print_transfer(ui, &outcome)?;
     Ok(())
 }
 

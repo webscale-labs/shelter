@@ -1,1129 +1,596 @@
-//! Offline CVE scanning over Nix runtime closures, `vulnix`-compatible TOML whitelists,
-//! daily vulnerability-feed refresh (OSV / NVD API v2 JSON), and head-minus-base proposal CVE
-//! diffing (`agent-docs/nix-forge-plan.md` §9).
+//! Known vulnerabilities in the runtime closures that CI built: all of trunk's, and what a proposal
+//! adds to or removes from them (`agent-docs/flake-page.md`).
+//!
+//! Every report scans the recorded closures with the current database ([`super::vuln_db`]), so an
+//! advisory from today also shows in what was built last month. A report that couldn't be made says
+//! so: an output without a closure is not scanned, which is not the same as having no CVEs.
 
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use anyhow::{Context as _, ensure};
-use chrono::{NaiveDate, Utc};
+use anyhow::{Context as _, bail, ensure};
+use chrono::{DateTime, NaiveDate, Utc};
+use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::RepoPathBuf;
-use sea_orm::{ConnectionTrait as _, DatabaseConnection, DbErr, FromQueryResult};
-use serde::{Deserialize, Serialize};
-use serde_json::Value as JsonValue;
+use sea_orm::ConnectionTrait as _;
 use treat::extract::Extract;
 
 use crate::AppState;
 use crate::server::access;
 use crate::server::auth::Visitor;
+use crate::server::built_closures::{self, BuiltClosure, Closures, OutputKey};
+use crate::server::ci_automation::{Change, FlakeChange};
+use crate::server::ci_shelter_pins;
+use crate::server::error::{ApiError, ApiResult};
 use crate::server::nix_diff::{ClosureSnapshot, split_drv_name};
-use crate::server::projects;
+use crate::server::project::Project;
+use crate::server::proposals::rows::project_id;
 use crate::server::query::statement;
-use crate::server::repo::files::{EntryKind, PathRead};
-use crate::server::storage::{ProjectPath, now_millis};
-use crate::server::typeid::ProjectId;
+use crate::server::repo::files::{EntryKind, PathRead, text};
+use crate::server::repo::snapshot::Snapshot;
+use crate::server::storage::ProjectPath;
+use crate::server::typeid::UserId;
+use crate::server::visitors;
+use crate::server::vuln_db::{DbState, VulnDb, package_key, without_output};
 
-const MAX_VULN_FEED_BYTES: usize = 64 << 20;
 const MAX_WHITELIST_BYTES: usize = 256 << 10;
-const VULN_DB_DIR: &str = "vuln-db";
-const VULN_DB_FILE: &str = "advisories.json";
+/// The kinds of outputs that users run, whose CVEs are unknown without a closure.
+const UNKNOWN_UNLESS_BUILT: [&str; 6] = [
+    "packages",
+    "nixosConfigurations",
+    "homeConfigurations",
+    "devShells",
+    "apps",
+    "effects",
+];
+/// Outputs that a note names before it only counts.
+const MAX_NAMED: usize = 3;
+const WHITELIST_FILES: [&str; 2] = [".vulnix.toml", "vulnix-whitelist.toml"];
 
-/// Creates the `shelter_cve_reports` table beside `shelter_closure_snapshots`.
-pub(crate) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    db.execute_raw(statement(
-        "CREATE TABLE IF NOT EXISTS shelter_cve_reports (
-             project_id TEXT NOT NULL,
-             commit_id TEXT NOT NULL,
-             system TEXT NOT NULL,
-             attr TEXT NOT NULL,
-             findings_json TEXT NOT NULL,
-             scanned_at INTEGER NOT NULL,
-             PRIMARY KEY (project_id, commit_id, system, attr)
-         ) WITHOUT ROWID",
-        [],
-    ))
-    .await?;
-    Ok(())
-}
-
-/// One normalized vulnerability advisory record in Shelter's shared local vulnerability DB.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Advisory {
-    pub id: String,
-    /// Normalized lowercase package name (hyphens normalized to underscores on lookup).
-    pub package: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub introduced: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fixed: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_affected: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub exact_versions: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub severity: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
-}
-
-/// One CVE finding matched against a store path in an output's runtime closure.
+/// A known vulnerability of a package in an output's runtime closure.
 #[treat::schema]
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CveFinding {
     pub cve_id: String,
     pub package: String,
     pub version: String,
     pub severity: Option<String>,
     pub summary: Option<String>,
+    /// One store path of the package; its other outputs aren't listed.
     pub store_path: String,
 }
 
-/// Head-minus-base CVE diff for one changed output on a proposal (`ProposalNixImpact`).
+/// What the CVEs of a changed package were compared with.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CveComparison {
+    /// The closure of the same package on trunk.
+    Compared,
+    /// Trunk doesn't have the package, so all of its CVEs are new.
+    NewPackage,
+    /// Trunk has the package, but no closure of it was recorded: which CVEs are new is unknown.
+    NoBaseline,
+    /// No closure of the proposed package was recorded.
+    NotScanned,
+}
+
+/// The CVEs that a proposal adds to and removes from one changed package.
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputCveDiff {
     pub system: String,
     pub attr: String,
+    pub comparison: CveComparison,
+    /// The commit whose build of trunk's package was compared.
+    pub baseline_commit: Option<String>,
+    /// Empty unless the comparison says which are new.
     pub added: Vec<CveFinding>,
     pub removed: Vec<CveFinding>,
+    /// All CVEs of the proposed package; `null` if it wasn't scanned.
+    pub total: Option<i64>,
     pub whitelisted_count: i64,
 }
 
-/// Full CVE findings for one trunk output.
+/// The CVE changes of a proposal, and whether they are complete.
+#[derive(Debug, Default)]
+pub(crate) struct ProposalCves {
+    pub diffs: Vec<OutputCveDiff>,
+    /// Every output that the proposal changes was compared.
+    pub scanned: bool,
+    /// Every changed package that CI builds was compared. If the proposal also changes outputs that
+    /// CI never builds, at least one package was.
+    pub built_scanned: bool,
+    /// Why not, or what is wrong with the whitelist.
+    pub note: Option<String>,
+}
+
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputCveReport {
     pub system: String,
     pub attr: String,
+    /// The commit that built this output; `null` if no closure of it was recorded, and then the
+    /// output wasn't scanned.
+    pub built_commit: Option<String>,
     pub findings: Vec<CveFinding>,
     pub whitelisted_count: i64,
 }
 
-/// Full trunk CVE report across all built outputs of `trunk()`.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CveScanState {
+    /// At least one output was scanned.
+    Scanned,
+    /// The server has no vulnerability database.
+    NoDatabase,
+    /// The database can't be read.
+    DatabaseUnreadable,
+    /// CI recorded no closure of trunk's outputs.
+    NothingBuilt,
+}
+
+/// The known CVEs of what trunk builds.
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrunkCveReport {
+    pub state: CveScanState,
+    /// The newest evaluated trunk commit, which the report is about.
     pub commit_id: Option<String>,
+    /// Trunk has a newer commit that isn't evaluated yet.
+    pub behind: bool,
     pub outputs: Vec<OutputCveReport>,
-    pub total_cves: i64,
+    /// Different CVEs in all scanned outputs; `null` if none was scanned.
+    pub total_cves: Option<i64>,
+    /// When the database was downloaded.
+    pub database_updated_at: Option<DateTime<Utc>>,
+    /// Why parts of the repository's whitelist are ignored.
+    pub whitelist_problems: Vec<String>,
 }
 
-/// In-memory index of vulnerability advisories keyed by normalized package name.
+/// A `vulnix` whitelist: a TOML table for each package (`["openssl"]`, `["openssl-3.4.1"]`, or
+/// `["*"]`) with the accepted `cve` IDs, or none for the whole package, and an optional `until`
+/// date. A table that says anything else is ignored: a typo must not hide vulnerabilities.
 #[derive(Clone, Debug, Default)]
-pub struct VulnDb {
-    by_package: HashMap<String, Vec<Advisory>>,
-}
-
-impl VulnDb {
-    pub fn from_advisories(advisories: Vec<Advisory>) -> Self {
-        let mut by_package: HashMap<String, Vec<Advisory>> = HashMap::new();
-        for adv in advisories {
-            let key = normalize_pkg_name(&adv.package);
-            if !key.is_empty() && !adv.id.is_empty() {
-                by_package.entry(key).or_default().push(adv);
-            }
-        }
-        Self { by_package }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.by_package.is_empty()
-    }
-
-    pub fn db_path(data_dir: &Path) -> PathBuf {
-        data_dir.join(VULN_DB_DIR).join(VULN_DB_FILE)
-    }
-
-    /// Loads `<data_dir>/vuln-db/advisories.json` if present; returns an empty DB if absent.
-    pub fn load_from_data_dir(data_dir: &Path) -> Self {
-        let path = Self::db_path(data_dir);
-        let Ok(bytes) = std::fs::read(&path) else {
-            return Self::default();
-        };
-        if bytes.len() > MAX_VULN_FEED_BYTES {
-            tracing::warn!(path = %path.display(), "vuln DB exceeds max size; ignoring");
-            return Self::default();
-        }
-        parse_vuln_feed_bytes(&bytes).unwrap_or_else(|err| {
-            tracing::warn!(path = %path.display(), %err, "failed parsing local vuln DB");
-            Self::default()
-        })
-    }
-
-    /// Parses advisories from either Shelter's compact JSON array, OSV JSON records, or NVD API v2
-    /// response payloads and persists them atomically to `<data_dir>/vuln-db/advisories.json`.
-    pub fn save_to_data_dir(data_dir: &Path, advisories: &[Advisory]) -> anyhow::Result<()> {
-        let dir = data_dir.join(VULN_DB_DIR);
-        std::fs::create_dir_all(&dir)?;
-        let tmp = dir.join(format!("advisories.tmp.{}", now_millis()));
-        let bytes = serde_json::to_vec(advisories)?;
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, dir.join(VULN_DB_FILE))?;
-        Ok(())
-    }
-
-    /// Matches a `(package_name, version)` pair against all advisories in the database.
-    pub fn matching_advisories(&self, package: &str, version: &str) -> Vec<&Advisory> {
-        let mut keys = vec![normalize_pkg_name(package)];
-        for suffix in ["_bin", "_lib", "_dev", "_out", "_man", "_doc"] {
-            if let Some(stripped) = keys[0].strip_suffix(suffix)
-                && !stripped.is_empty()
-            {
-                keys.push(stripped.to_owned());
-            }
-        }
-        let mut matched = Vec::new();
-        let mut seen_ids = BTreeSet::new();
-        for key in keys {
-            if let Some(list) = self.by_package.get(&key) {
-                for adv in list {
-                    if advisory_matches_version(adv, version) && seen_ids.insert(adv.id.as_str()) {
-                        matched.push(adv);
-                    }
-                }
-            }
-        }
-        matched
-    }
-}
-
-/// Parses Shelter's compact `Vec<Advisory>`, an OSV JSON record/array, or an NVD API v2 document.
-pub fn parse_vuln_feed_bytes(bytes: &[u8]) -> anyhow::Result<VulnDb> {
-    let json: JsonValue = serde_json::from_slice(bytes).context("invalid vulnerability JSON")?;
-    // 1. NVD API v2 format (`{ "vulnerabilities": [ { "cve": { ... } } ] }`)
-    if let Some(vulns) = json.get("vulnerabilities").and_then(JsonValue::as_array) {
-        return Ok(VulnDb::from_advisories(ingest_nvd_v2_array(vulns)));
-    }
-    // 2. Compact Advisory array (`[ { "id": ..., "package": ... } ]`)
-    if let Ok(list) = serde_json::from_value::<Vec<Advisory>>(json.clone()) {
-        return Ok(VulnDb::from_advisories(list));
-    }
-    // 3. OSV JSON object or array of OSV records (`{ "id": ..., "affected": [...] }`)
-    let mut advisories = Vec::new();
-    match &json {
-        JsonValue::Array(items) => {
-            for item in items {
-                advisories.extend(ingest_osv_record(item));
-            }
-        }
-        JsonValue::Object(_) => {
-            advisories.extend(ingest_osv_record(&json));
-        }
-        _ => {}
-    }
-    Ok(VulnDb::from_advisories(advisories))
-}
-
-fn ingest_osv_record(rec: &JsonValue) -> Vec<Advisory> {
-    let mut out = Vec::new();
-    let Some(id) = rec.get("id").and_then(JsonValue::as_str) else {
-        return out;
-    };
-    let cve_id = rec
-        .get("aliases")
-        .and_then(JsonValue::as_array)
-        .and_then(|arr| {
-            arr.iter()
-                .filter_map(JsonValue::as_str)
-                .find(|a| a.starts_with("CVE-"))
-        })
-        .unwrap_or(id)
-        .to_owned();
-    let summary = rec
-        .get("summary")
-        .and_then(JsonValue::as_str)
-        .map(str::to_owned);
-    let severity = rec
-        .get("database_specific")
-        .and_then(|d| d.get("severity"))
-        .and_then(JsonValue::as_str)
-        .map(|s| s.to_ascii_lowercase());
-    let Some(affected) = rec.get("affected").and_then(JsonValue::as_array) else {
-        return out;
-    };
-    for aff in affected {
-        let Some(pkg_name) = aff
-            .get("package")
-            .and_then(|p| p.get("name"))
-            .and_then(JsonValue::as_str)
-        else {
-            continue;
-        };
-        let exact_versions: Vec<String> = aff
-            .get("versions")
-            .and_then(JsonValue::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(JsonValue::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(ranges) = aff.get("ranges").and_then(JsonValue::as_array) {
-            for range in ranges {
-                let mut introduced = None;
-                let mut fixed = None;
-                let mut last_affected = None;
-                if let Some(events) = range.get("events").and_then(JsonValue::as_array) {
-                    for ev in events {
-                        if let Some(v) = ev.get("introduced").and_then(JsonValue::as_str) {
-                            introduced = (v != "0").then(|| v.to_owned());
-                        }
-                        if let Some(v) = ev.get("fixed").and_then(JsonValue::as_str) {
-                            fixed = Some(v.to_owned());
-                        }
-                        if let Some(v) = ev.get("last_affected").and_then(JsonValue::as_str) {
-                            last_affected = Some(v.to_owned());
-                        }
-                    }
-                }
-                out.push(Advisory {
-                    id: cve_id.clone(),
-                    package: pkg_name.to_owned(),
-                    introduced,
-                    fixed,
-                    last_affected,
-                    exact_versions: exact_versions.clone(),
-                    severity: severity.clone(),
-                    summary: summary.clone(),
-                });
-            }
-        } else if !exact_versions.is_empty() {
-            out.push(Advisory {
-                id: cve_id.clone(),
-                package: pkg_name.to_owned(),
-                introduced: None,
-                fixed: None,
-                last_affected: None,
-                exact_versions,
-                severity: severity.clone(),
-                summary: summary.clone(),
-            });
-        }
-    }
-    out
-}
-
-fn ingest_nvd_v2_array(vulns: &[JsonValue]) -> Vec<Advisory> {
-    let mut out = Vec::new();
-    for entry in vulns {
-        let Some(cve) = entry.get("cve") else {
-            continue;
-        };
-        let Some(id) = cve.get("id").and_then(JsonValue::as_str) else {
-            continue;
-        };
-        let summary = cve
-            .get("descriptions")
-            .and_then(JsonValue::as_array)
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|d| d.get("lang").and_then(JsonValue::as_str) == Some("en"))
-                    .and_then(|d| d.get("value").and_then(JsonValue::as_str))
-            })
-            .map(str::to_owned);
-        let severity = cve
-            .pointer("/metrics/cvssMetricV31/0/cvssData/baseSeverity")
-            .or_else(|| cve.pointer("/metrics/cvssMetricV30/0/cvssData/baseSeverity"))
-            .and_then(JsonValue::as_str)
-            .map(|s| s.to_ascii_lowercase());
-        let Some(configs) = cve.get("configurations").and_then(JsonValue::as_array) else {
-            continue;
-        };
-        for cfg in configs {
-            let Some(nodes) = cfg.get("nodes").and_then(JsonValue::as_array) else {
-                continue;
-            };
-            for node in nodes {
-                let Some(matches) = node.get("cpeMatch").and_then(JsonValue::as_array) else {
-                    continue;
-                };
-                for m in matches {
-                    if m.get("vulnerable").and_then(JsonValue::as_bool) != Some(true) {
-                        continue;
-                    }
-                    let Some(criteria) = m.get("criteria").and_then(JsonValue::as_str) else {
-                        continue;
-                    };
-                    // cpe:2.3:a:vendor:product:version:...
-                    let parts: Vec<&str> = criteria.split(':').collect();
-                    let Some(&product) = parts.get(4) else {
-                        continue;
-                    };
-                    if product.is_empty() || product == "*" {
-                        continue;
-                    }
-                    let cpe_ver = parts
-                        .get(5)
-                        .copied()
-                        .filter(|v| !v.is_empty() && *v != "*" && *v != "-");
-                    let introduced = m
-                        .get("versionStartIncluding")
-                        .and_then(JsonValue::as_str)
-                        .map(str::to_owned);
-                    let fixed = m
-                        .get("versionEndExcluding")
-                        .and_then(JsonValue::as_str)
-                        .map(str::to_owned);
-                    let last_affected = m
-                        .get("versionEndIncluding")
-                        .and_then(JsonValue::as_str)
-                        .map(str::to_owned);
-                    let exact_versions = cpe_ver.map(|v| vec![v.to_owned()]).unwrap_or_default();
-                    out.push(Advisory {
-                        id: id.to_owned(),
-                        package: product.to_owned(),
-                        introduced,
-                        fixed,
-                        last_affected,
-                        exact_versions,
-                        severity: severity.clone(),
-                        summary: summary.clone(),
-                    });
-                }
-            }
-        }
-    }
-    out
-}
-
-/// `vulnix`-compatible TOML whitelist (`.vulnix.toml` or `vulnix-whitelist.toml`).
-#[derive(Clone, Debug, Default)]
-pub struct CveWhitelist {
+pub(crate) struct CveWhitelist {
     rules: Vec<WhitelistRule>,
+    pub problems: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
 struct WhitelistRule {
-    package: String,
+    /// `None` for `*`.
+    package: Option<String>,
     version: Option<String>,
-    cves: BTreeSet<String>,
+    /// `None` accepts every CVE of the package.
+    cves: Option<BTreeSet<String>>,
+    /// The last day it holds.
     until: Option<NaiveDate>,
 }
 
 impl CveWhitelist {
-    /// Parses a `vulnix`-compatible TOML whitelist file.
-    ///
-    /// Table headers are either `"<pname>"` (any version) or `"<pname>-<version>"` (exact version).
-    /// Each table may specify `cve = ["CVE-..."]`, `comment = "..."`, and `until = "YYYY-MM-DD"`.
-    pub fn parse_toml(text: &str) -> anyhow::Result<Self> {
-        ensure!(
-            text.len() <= MAX_WHITELIST_BYTES,
-            "CVE whitelist exceeds {MAX_WHITELIST_BYTES} bytes"
-        );
-        let root: toml::Value = toml::from_str(text).context("invalid vulnix TOML whitelist")?;
-        let Some(table) = root.as_table() else {
-            return Ok(Self::default());
+    fn broken(problem: String) -> Self {
+        Self {
+            rules: Vec::new(),
+            problems: vec![problem],
+        }
+    }
+
+    pub(crate) fn parse(toml: &str) -> Self {
+        let table = match shelter_proto::toml_text::parse(toml) {
+            Ok(table) => table,
+            Err(problem) => return Self::broken(problem),
         };
-        let mut rules = Vec::new();
-        for (header, val) in table {
-            let Some(entry) = val.as_table() else {
-                continue;
+        let mut whitelist = Self::default();
+        for (header, entry) in &table {
+            match WhitelistRule::parse(header, entry) {
+                Ok(rule) => whitelist.rules.push(rule),
+                Err(error) => whitelist.problems.push(format!("[{header:?}] {error}")),
+            }
+        }
+        whitelist
+    }
+
+    /// The whitelist in the root of `commit`; empty without one.
+    pub(crate) async fn of_commit(snapshot: &Snapshot, commit: &str) -> ApiResult<Self> {
+        let id = CommitId::try_from_hex(commit)
+            .ok_or_else(|| ApiError::internal(format!("bad commit ID {commit}")))?;
+        for name in WHITELIST_FILES {
+            let path = RepoPathBuf::from_internal_string(name).map_err(ApiError::internal)?;
+            let read = snapshot
+                .read_path(&id, &path, Some(MAX_WHITELIST_BYTES))
+                .await?;
+            let mut whitelist = match read {
+                PathRead::Missing => continue,
+                PathRead::File(file) if file.kind == EntryKind::File && !file.truncated => {
+                    match text(&file.bytes) {
+                        Some(toml) => Self::parse(toml),
+                        None => Self::broken("not a text file".to_owned()),
+                    }
+                }
+                _ => Self::broken(format!(
+                    "not a regular file of at most {MAX_WHITELIST_BYTES} bytes"
+                )),
             };
-            let cves: BTreeSet<String> = entry
-                .get("cve")
-                .and_then(toml::Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(toml::Value::as_str)
-                        .map(|s| s.trim().to_ascii_uppercase())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let until = entry
-                .get("until")
-                .and_then(toml::Value::as_str)
-                .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok());
-            let (pkg, ver) = split_whitelist_header(header);
-            rules.push(WhitelistRule {
-                package: normalize_pkg_name(&pkg),
-                version: ver,
+            for problem in &mut whitelist.problems {
+                *problem = format!("{name}: {problem}");
+            }
+            return Ok(whitelist);
+        }
+        Ok(Self::default())
+    }
+
+    fn accepts(&self, package: &str, version: &str, cve: &str, today: NaiveDate) -> bool {
+        let package = package_key(package);
+        self.rules.iter().any(|rule| {
+            rule.package.as_ref().is_none_or(|name| *name == package)
+                && rule
+                    .version
+                    .as_deref()
+                    .is_none_or(|wanted| wanted == version)
+                && rule.until.is_none_or(|until| today <= until)
+                && rule
+                    .cves
+                    .as_ref()
+                    .is_none_or(|cves| cves.contains(&cve.to_ascii_uppercase()))
+        })
+    }
+}
+
+impl WhitelistRule {
+    fn parse(header: &str, entry: &toml::Value) -> anyhow::Result<Self> {
+        let entry = entry.as_table().context("is not a table")?;
+        if let Some(key) = entry
+            .keys()
+            .find(|key| !matches!(key.as_str(), "cve" | "until" | "comment" | "issue_url"))
+        {
+            bail!("has the unknown key `{key}`");
+        }
+        let cves = match entry.get("cve") {
+            None => None,
+            Some(toml::Value::Array(ids)) if !ids.is_empty() => Some(
+                ids.iter()
+                    .map(|id| {
+                        let id = id.as_str().map(str::trim).filter(|id| !id.is_empty());
+                        Ok(id
+                            .context("`cve` has an entry that is no ID")?
+                            .to_ascii_uppercase())
+                    })
+                    .collect::<anyhow::Result<BTreeSet<_>>>()?,
+            ),
+            Some(_) => bail!("`cve` is not a list of IDs, such as [\"CVE-2024-0001\"]"),
+        };
+        let until = match entry.get("until") {
+            None => None,
+            Some(toml::Value::String(date)) => Some(
+                NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d")
+                    .ok()
+                    .context("`until` is not a date such as 2027-01-31")?,
+            ),
+            Some(toml::Value::Datetime(toml::value::Datetime {
+                date: Some(date),
+                time: None,
+                offset: None,
+            })) => Some(
+                NaiveDate::from_ymd_opt(date.year.into(), date.month.into(), date.day.into())
+                    .context("`until` is not a date")?,
+            ),
+            Some(_) => bail!("`until` is not a date such as 2027-01-31"),
+        };
+        if header == "*" {
+            ensure!(cves.is_some(), "needs a list of `cve` IDs");
+            return Ok(Self {
+                package: None,
+                version: None,
                 cves,
                 until,
             });
         }
-        Ok(Self { rules })
-    }
-
-    pub fn is_whitelisted(
-        &self,
-        package: &str,
-        version: &str,
-        cve_id: &str,
-        today: NaiveDate,
-    ) -> bool {
-        let norm_pkg = normalize_pkg_name(package);
-        let upper_cve = cve_id.to_ascii_uppercase();
-        self.rules.iter().any(|rule| {
-            if rule.package != norm_pkg {
-                return false;
-            }
-            if let Some(until) = rule.until
-                && today > until
-            {
-                return false;
-            }
-            if let Some(ref want_ver) = rule.version
-                && want_ver != version
-            {
-                return false;
-            }
-            rule.cves.is_empty() || rule.cves.contains(&upper_cve)
+        let (package, version) = split_drv_name(header);
+        ensure!(!package.is_empty(), "names no package");
+        Ok(Self {
+            package: Some(package_key(package)),
+            version: (!version.is_empty()).then(|| version.to_owned()),
+            cves,
+            until,
         })
     }
 }
 
-fn split_whitelist_header(header: &str) -> (String, Option<String>) {
-    // Same convention as vulnix: split at the first `-<digit>` boundary.
-    let bytes = header.as_bytes();
-    for i in 0..bytes.len().saturating_sub(1) {
-        if bytes[i] == b'-' && bytes[i + 1].is_ascii_digit() {
-            return (header[..i].to_owned(), Some(header[i + 1..].to_owned()));
-        }
-    }
-    (header.to_owned(), None)
+/// The CVEs of one closure.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Scan {
+    pub findings: Vec<CveFinding>,
+    pub whitelisted: i64,
 }
 
-fn normalize_pkg_name(raw: &str) -> String {
-    raw.trim().to_ascii_lowercase().replace('-', "_")
-}
-
-fn advisory_matches_version(adv: &Advisory, version: &str) -> bool {
-    if version.is_empty() {
-        return false;
-    }
-    if !adv.exact_versions.is_empty() {
-        if adv.exact_versions.iter().any(|v| v == version) {
-            return true;
-        }
-        if adv.introduced.is_none() && adv.fixed.is_none() && adv.last_affected.is_none() {
-            return false;
-        }
-    }
-    if let Some(intro) = adv.introduced.as_deref()
-        && compare_nix_versions(version, intro) == Ordering::Less
-    {
-        return false;
-    }
-    if let Some(fixed) = adv.fixed.as_deref()
-        && compare_nix_versions(version, fixed) != Ordering::Less
-    {
-        return false;
-    }
-    if let Some(last) = adv.last_affected.as_deref()
-        && compare_nix_versions(version, last) == Ordering::Greater
-    {
-        return false;
-    }
-    adv.introduced.is_some() || adv.fixed.is_some() || adv.last_affected.is_some()
-}
-
-/// Compares two Nix package version strings following `builtins.compareVersions` semantics.
-pub fn compare_nix_versions(a: &str, b: &str) -> Ordering {
-    let mut it_a = version_components(a);
-    let mut it_b = version_components(b);
-    loop {
-        match (it_a.next(), it_b.next()) {
-            (None, None) => return Ordering::Equal,
-            (Some(ca), None) => {
-                return if ca == "pre" {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                };
-            }
-            (None, Some(cb)) => {
-                return if cb == "pre" {
-                    Ordering::Greater
-                } else {
-                    Ordering::Less
-                };
-            }
-            (Some(ca), Some(cb)) => {
-                if ca == cb {
-                    continue;
-                }
-                if ca == "pre" {
-                    return Ordering::Less;
-                }
-                if cb == "pre" {
-                    return Ordering::Greater;
-                }
-                let ord = match (ca.parse::<u128>(), cb.parse::<u128>()) {
-                    (Ok(na), Ok(nb)) => na.cmp(&nb),
-                    _ => ca.cmp(cb),
-                };
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
-        }
-    }
-}
-
-fn version_components(s: &str) -> impl Iterator<Item = &str> {
-    let mut parts = Vec::new();
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && matches!(bytes[i], b'.' | b'-' | b'_' | b'+') {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let start = i;
-        let is_digit = bytes[i].is_ascii_digit();
-        while i < bytes.len()
-            && !matches!(bytes[i], b'.' | b'-' | b'_' | b'+')
-            && bytes[i].is_ascii_digit() == is_digit
-        {
-            i += 1;
-        }
-        parts.push(&s[start..i]);
-    }
-    parts.into_iter()
-}
-
-/// Scans every store path in `snapshot` against `db`, filtering out entries whitelisted by
-/// `whitelist` (returning `(findings, whitelisted_count)`).
-pub fn scan_closure_snapshot(
+/// Finds the vulnerable packages of `closure`, each version once however many outputs it has.
+pub(crate) fn scan_closure(
     db: &VulnDb,
-    snapshot: &ClosureSnapshot,
-    whitelist: Option<&CveWhitelist>,
+    closure: &ClosureSnapshot,
+    whitelist: &CveWhitelist,
     today: NaiveDate,
-) -> (Vec<CveFinding>, i64) {
-    if db.is_empty() {
-        return (Vec::new(), 0);
-    }
-    let mut findings = BTreeSet::new();
-    let mut whitelisted = 0i64;
-    for entry in &snapshot.closure {
-        let (pkg, raw_ver) = split_drv_name(&entry.path);
-        let ver = strip_output_suffix(raw_ver);
-        if pkg.is_empty() || ver.is_empty() {
+) -> Scan {
+    let mut scan = Scan::default();
+    let mut seen = HashSet::new();
+    for entry in &closure.closure {
+        let (package, version) = split_drv_name(&entry.path);
+        let version = without_output(version);
+        if version.is_empty() || !seen.insert((package, version)) {
             continue;
         }
-        for adv in db.matching_advisories(pkg, ver) {
-            if whitelist.is_some_and(|wl| wl.is_whitelisted(pkg, ver, &adv.id, today)) {
-                whitelisted += 1;
+        for advisory in db.matching(package, version) {
+            if whitelist.accepts(package, version, &advisory.id, today) {
+                scan.whitelisted += 1;
                 continue;
             }
-            findings.insert(CveFinding {
-                cve_id: adv.id.clone(),
-                package: pkg.to_owned(),
-                version: ver.to_owned(),
-                severity: adv.severity.clone(),
-                summary: adv.summary.clone(),
+            scan.findings.push(CveFinding {
+                cve_id: advisory.id.clone(),
+                package: package.to_owned(),
+                version: version.to_owned(),
+                severity: advisory.severity.clone(),
+                summary: advisory.summary.clone(),
                 store_path: entry.path.clone(),
             });
         }
     }
-    (findings.into_iter().collect(), whitelisted)
+    scan.findings.sort_by(|a, b| {
+        (&a.cve_id, &a.package, &a.version).cmp(&(&b.cve_id, &b.package, &b.version))
+    });
+    scan
 }
 
-fn strip_output_suffix(ver: &str) -> &str {
-    for suffix in ["-bin", "-lib", "-dev", "-out", "-man", "-doc", "-debug"] {
-        if let Some(stripped) = ver.strip_suffix(suffix)
-            && !stripped.is_empty()
-        {
-            return stripped;
-        }
-    }
-    ver
-}
-
-/// Computes head-minus-base CVE diff (`(added, removed)`) by `(cve_id, package, version)`.
-pub fn diff_findings(
+/// The findings of `head` that `base` lacks, and those of `base` that `head` lacks. A CVE that
+/// stays in a package whose version changed is neither.
+pub(crate) fn diff_findings(
     base: &[CveFinding],
     head: &[CveFinding],
 ) -> (Vec<CveFinding>, Vec<CveFinding>) {
-    let base_keys: BTreeSet<(&str, &str, &str)> = base
-        .iter()
-        .map(|f| (f.cve_id.as_str(), f.package.as_str(), f.version.as_str()))
-        .collect();
-    let head_keys: BTreeSet<(&str, &str, &str)> = head
-        .iter()
-        .map(|f| (f.cve_id.as_str(), f.package.as_str(), f.version.as_str()))
-        .collect();
-    let added = head
-        .iter()
-        .filter(|f| {
-            !base_keys.contains(&(f.cve_id.as_str(), f.package.as_str(), f.version.as_str()))
-        })
-        .cloned()
-        .collect();
-    let removed = base
-        .iter()
-        .filter(|f| {
-            !head_keys.contains(&(f.cve_id.as_str(), f.package.as_str(), f.version.as_str()))
-        })
-        .cloned()
-        .collect();
-    (added, removed)
+    fn without(of: &[CveFinding], other: &[CveFinding]) -> Vec<CveFinding> {
+        let known: HashSet<(&str, &str)> = other
+            .iter()
+            .map(|f| (f.cve_id.as_str(), f.package.as_str()))
+            .collect();
+        of.iter()
+            .filter(|f| !known.contains(&(f.cve_id.as_str(), f.package.as_str())))
+            .cloned()
+            .collect()
+    }
+    (without(head, base), without(base, head))
 }
 
-/// Persists scanned CVE findings for `(project_id, commit_id, system, attr)`.
-pub(crate) async fn store_cve_findings(
-    db: &DatabaseConnection,
-    project_id: &ProjectId,
-    commit_id: &str,
-    system: &str,
-    attr: &str,
-    findings: &[CveFinding],
-) -> Result<(), DbErr> {
-    let json = serde_json::to_string(findings).unwrap_or_else(|_| "[]".to_owned());
-    db.execute_raw(statement(
-        "INSERT INTO shelter_cve_reports (project_id, commit_id, system, attr, findings_json, scanned_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT (project_id, commit_id, system, attr) DO UPDATE SET
-             findings_json = excluded.findings_json,
-             scanned_at = excluded.scanned_at",
-        [
-            project_id.as_str().into(),
-            commit_id.into(),
-            system.into(),
-            attr.into(),
-            json.into(),
-            now_millis().into(),
-        ],
-    ))
-    .await?;
-    Ok(())
-}
-
-/// Reads stored CVE findings for `(project_id, commit_id)` keyed by `(system, attr)`.
-pub(crate) async fn read_cve_findings(
-    db: &DatabaseConnection,
-    project_id: &ProjectId,
-    commit_id: &str,
-) -> Result<BTreeMap<(String, String), Vec<CveFinding>>, DbErr> {
-    #[derive(FromQueryResult)]
-    struct Row {
-        system: String,
-        attr: String,
-        findings_json: String,
-    }
-    let rows = Row::find_by_statement(statement(
-        "SELECT system, attr, findings_json FROM shelter_cve_reports
-         WHERE project_id = ? AND commit_id = ?
-         ORDER BY system, attr",
-        [project_id.as_str().into(), commit_id.into()],
-    ))
-    .all(db)
-    .await?;
-    let mut out = BTreeMap::new();
-    for row in rows {
-        if let Ok(findings) = serde_json::from_str::<Vec<CveFinding>>(&row.findings_json) {
-            out.insert((row.system, row.attr), findings);
-        }
-    }
-    Ok(out)
-}
-
-/// Reads `.vulnix.toml` or `vulnix-whitelist.toml` from a repository commit, if present.
-pub(crate) async fn load_repo_whitelist(
-    state: &AppState,
-    path: &ProjectPath,
-    commit_hex: &str,
-) -> Option<CveWhitelist> {
-    let snap = state.registry.snapshot(path).await.ok()?;
-    let cid = jj_lib::backend::CommitId::try_from_hex(commit_hex)?;
-    for candidate in [".vulnix.toml", "vulnix-whitelist.toml"] {
-        let Ok(rp) = RepoPathBuf::from_internal_string(candidate) else {
-            continue;
-        };
-        if let Ok(PathRead::File(file)) = snap.read_path(&cid, &rp, Some(MAX_WHITELIST_BYTES)).await
-            && file.kind == EntryKind::File
-            && !file.truncated
-            && let Some(text) = crate::server::repo::files::text(&file.bytes)
-            && let Ok(wl) = CveWhitelist::parse_toml(text)
-        {
-            return Some(wl);
-        }
-    }
-    None
-}
-
-/// Scans a set of closure snapshots `(attr, system, snapshot_json)` against the local vulnerability
-/// database and persists the results into `shelter_cve_reports`.
-pub(crate) async fn scan_and_store_snapshots(
-    state: &AppState,
-    project_id: &ProjectId,
-    commit_id: &str,
-    snapshots: &[(String, String, String)],
-) {
-    let db = VulnDb::load_from_data_dir(&state.data_dir);
-    if db.is_empty() {
-        return;
-    }
+/// Scans `closures` with one database and whitelist. An output whose closure can't be read is
+/// missing from the result.
+pub(crate) async fn scan_all(
+    db: std::sync::Arc<VulnDb>,
+    closures: Closures,
+    whitelist: CveWhitelist,
+) -> ApiResult<BTreeMap<OutputKey, Scan>> {
     let today = Utc::now().date_naive();
-    for (attr, system, snap_json) in snapshots {
-        if let Ok(snap) = ClosureSnapshot::parse(snap_json) {
-            let (findings, _) = scan_closure_snapshot(&db, &snap, None, today);
-            let _ =
-                store_cve_findings(&state.db, project_id, commit_id, system, attr, &findings).await;
-        }
-    }
-}
-
-/// Computes head-minus-base CVE diffs for every output that has both base and head closure
-/// snapshots, applying the repository's `.vulnix.toml` / `vulnix-whitelist.toml` at `head_commit`.
-pub(crate) async fn compute_proposal_cve_diffs(
-    state: &AppState,
-    path: &ProjectPath,
-    project_id: &ProjectId,
-    base_commit: &str,
-    head_commit: &str,
-    old_snaps: &BTreeMap<(String, String), String>,
-    new_snaps: &BTreeMap<(String, String), String>,
-) -> Vec<OutputCveDiff> {
-    let db = VulnDb::load_from_data_dir(&state.data_dir);
-    let stored_base = read_cve_findings(&state.db, project_id, base_commit)
-        .await
-        .unwrap_or_default();
-    let stored_head = read_cve_findings(&state.db, project_id, head_commit)
-        .await
-        .unwrap_or_default();
-    if db.is_empty() && stored_head.is_empty() && stored_base.is_empty() {
-        return Vec::new();
-    }
-    let whitelist = load_repo_whitelist(state, path, head_commit).await;
-    let today = Utc::now().date_naive();
-
-    let mut keys: BTreeSet<(String, String)> = BTreeSet::new();
-    keys.extend(new_snaps.keys().cloned());
-    keys.extend(stored_head.keys().cloned());
-
-    let mut diffs = Vec::new();
-    for (system, attr) in keys {
-        let key = (system.clone(), attr.clone());
-        let (head_findings, wl_count) = if let Some(new_json) = new_snaps.get(&key)
-            && !db.is_empty()
-            && let Ok(snap) = ClosureSnapshot::parse(new_json)
-        {
-            scan_closure_snapshot(&db, &snap, whitelist.as_ref(), today)
-        } else if let Some(stored) = stored_head.get(&key) {
-            let mut wl_hits = 0i64;
-            let filtered = stored
-                .iter()
-                .filter(|f| {
-                    if whitelist.as_ref().is_some_and(|wl| {
-                        wl.is_whitelisted(&f.package, &f.version, &f.cve_id, today)
-                    }) {
-                        wl_hits += 1;
-                        false
-                    } else {
-                        true
+    tokio::task::spawn_blocking(move || {
+        closures
+            .into_iter()
+            .filter_map(|(key, BuiltClosure { commit, json })| {
+                match ClosureSnapshot::parse(&json) {
+                    Ok(closure) => Some((key, scan_closure(&db, &closure, &whitelist, today))),
+                    Err(error) => {
+                        tracing::warn!(%commit, output = ?key, error = format_args!("{error:#}"), "unreadable closure");
+                        None
                     }
-                })
-                .cloned()
-                .collect();
-            (filtered, wl_hits)
-        } else {
-            continue;
-        };
+                }
+            })
+            .collect()
+    })
+    .await
+    .map_err(ApiError::internal)
+}
 
-        let base_findings = if let Some(old_json) = old_snaps.get(&key)
-            && !db.is_empty()
-            && let Ok(snap) = ClosureSnapshot::parse(old_json)
-        {
-            scan_closure_snapshot(&db, &snap, whitelist.as_ref(), today).0
-        } else {
-            stored_base.get(&key).cloned().unwrap_or_default()
-        };
-
-        let (added, removed) = diff_findings(&base_findings, &head_findings);
-        if !added.is_empty() || !removed.is_empty() || wl_count > 0 {
-            diffs.push(OutputCveDiff {
-                system,
-                attr,
-                added,
-                removed,
-                whitelisted_count: wl_count,
+/// Compares the CVEs of the packages in `changes` between the closures of trunk (`base`) and of
+/// `head_commit`. `systems` are those that CI builds for the project. It builds no hosts, dev shells,
+/// apps or effects, nor packages for other systems: what they bring is unknown, and the note says so.
+pub(crate) async fn proposal_cves(
+    state: &AppState,
+    snapshot: &Snapshot,
+    head_commit: &str,
+    changes: &[FlakeChange],
+    systems: &[String],
+    base: Closures,
+    head: Closures,
+) -> ApiResult<ProposalCves> {
+    let db = match state.vuln_db.get().await.ready() {
+        Ok(db) => db,
+        Err(note) => {
+            return Ok(ProposalCves {
+                note: Some(note),
+                ..ProposalCves::default()
             });
         }
-    }
-    diffs
-}
-
-/// Computes the full CVE report for `trunk()` of `path`.
-pub(crate) async fn trunk_cves_inner(
-    state: &AppState,
-    path: &ProjectPath,
-) -> crate::server::error::ApiResult<TrunkCveReport> {
-    let snapshot = state.registry.snapshot(path).await?;
-    let Ok(trunk_id) = snapshot.resolve("trunk()").await else {
-        return Ok(TrunkCveReport {
-            commit_id: None,
-            outputs: Vec::new(),
-            total_cves: 0,
-        });
     };
-    let trunk_hex = trunk_id.hex();
-    let project = snapshot.project();
-    let project_id = crate::server::proposals::rows::project_id(project);
-    let snaps = project
-        .storage
-        .read_closure_snapshots(project.id, &trunk_hex)
-        .await
-        .unwrap_or_default();
-    let stored = read_cve_findings(&state.db, &project_id, &trunk_hex)
-        .await
-        .unwrap_or_default();
-    let db = VulnDb::load_from_data_dir(&state.data_dir);
-    let whitelist = load_repo_whitelist(state, path, &trunk_hex).await;
-    let today = Utc::now().date_naive();
+    let whitelist = CveWhitelist::of_commit(snapshot, head_commit).await?;
+    let mut notes = whitelist.problems.clone();
+    let baselines: BTreeMap<OutputKey, String> = base
+        .iter()
+        .map(|(key, closure)| (key.clone(), closure.commit.clone()))
+        .collect();
+    let mut base = scan_all(db.clone(), base, whitelist.clone()).await?;
+    let mut head = scan_all(db, head, whitelist).await?;
 
-    let mut keys: BTreeSet<(String, String)> = BTreeSet::new();
-    keys.extend(snaps.keys().cloned());
-    keys.extend(stored.keys().cloned());
-
-    let mut outputs = Vec::new();
-    let mut total_cves = 0i64;
-    for (system, attr) in keys {
-        let key = (system.clone(), attr.clone());
-        let (findings, wl_count) = if let Some(snap_json) = snaps.get(&key)
-            && !db.is_empty()
-            && let Ok(snap) = ClosureSnapshot::parse(snap_json)
-        {
-            scan_closure_snapshot(&db, &snap, whitelist.as_ref(), today)
-        } else {
-            let list = stored.get(&key).cloned().unwrap_or_default();
-            (list, 0)
+    let mut complete = true;
+    let mut unbuilt = Vec::new();
+    let mut diffs = Vec::new();
+    for change in changes {
+        if change.change == Change::Removed || !UNKNOWN_UNLESS_BUILT.contains(&&*change.kind) {
+            continue;
+        }
+        let system = change
+            .system
+            .as_ref()
+            .filter(|system| change.kind == "packages" && systems.contains(system));
+        let Some(system) = system else {
+            unbuilt.push(match &change.system {
+                Some(system) => format!("{}.{} ({system})", change.kind, change.name),
+                None => format!("{}.{}", change.kind, change.name),
+            });
+            continue;
         };
-        total_cves += findings.len() as i64;
-        outputs.push(OutputCveReport {
-            system,
-            attr,
-            findings,
-            whitelisted_count: wl_count,
-        });
+        let key = (system.clone(), change.name.clone());
+        let mut diff = OutputCveDiff {
+            system: system.clone(),
+            attr: change.name.clone(),
+            comparison: CveComparison::NotScanned,
+            baseline_commit: None,
+            added: Vec::new(),
+            removed: Vec::new(),
+            total: None,
+            whitelisted_count: 0,
+        };
+        if let Some(scan) = head.remove(&key) {
+            diff.total = Some(scan.findings.len() as i64);
+            diff.whitelisted_count = scan.whitelisted;
+            if change.change == Change::Added {
+                diff.comparison = CveComparison::NewPackage;
+                diff.added = scan.findings;
+            } else if let Some(before) = base.remove(&key) {
+                diff.comparison = CveComparison::Compared;
+                diff.baseline_commit = baselines.get(&key).cloned();
+                (diff.added, diff.removed) = diff_findings(&before.findings, &scan.findings);
+            } else {
+                diff.comparison = CveComparison::NoBaseline;
+            }
+        }
+        complete &= matches!(
+            diff.comparison,
+            CveComparison::Compared | CveComparison::NewPackage
+        );
+        diffs.push(diff);
     }
-
-    Ok(TrunkCveReport {
-        commit_id: Some(trunk_hex),
-        outputs,
-        total_cves,
+    if !unbuilt.is_empty() {
+        let shown = unbuilt[..unbuilt.len().min(MAX_NAMED)].join(", ");
+        let more = match unbuilt.len().saturating_sub(MAX_NAMED) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        notes.insert(
+            0,
+            format!("this project's CI doesn't build {shown}{more}, so their CVEs are unknown"),
+        );
+    }
+    if !complete {
+        notes.insert(
+            0,
+            "some changed packages have no recorded closure to compare".to_owned(),
+        );
+    }
+    Ok(ProposalCves {
+        scanned: complete && unbuilt.is_empty(),
+        built_scanned: complete && (unbuilt.is_empty() || !diffs.is_empty()),
+        diffs,
+        note: (!notes.is_empty()).then(|| notes.join("; ")),
     })
 }
 
-/// Refreshes the shared local vulnerability DB from `feed_url` (OSV / NVD API v2 / compact JSON).
-pub async fn refresh_vuln_db_from_url(data_dir: &Path, feed_url: &str) -> anyhow::Result<usize> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()?;
-    let resp = client.get(feed_url).send().await?.error_for_status()?;
-    let bytes = resp.bytes().await?;
-    ensure!(
-        bytes.len() <= MAX_VULN_FEED_BYTES,
-        "vulnerability feed exceeds {MAX_VULN_FEED_BYTES} bytes"
-    );
-    let db = parse_vuln_feed_bytes(&bytes)?;
-    let all: Vec<Advisory> = db.by_package.values().flatten().cloned().collect();
-    let count = all.len();
-    VulnDb::save_to_data_dir(data_dir, &all)?;
-    Ok(count)
+/// The commit whose evaluation stands for trunk: its tip, or the newest that has one.
+async fn evaluated_trunk(
+    state: &AppState,
+    project: &Project,
+    tip: &str,
+) -> ApiResult<Option<(String, built_closures::Derivations)>> {
+    let id = project_id(project);
+    if let Some(at) = built_closures::derivations(&state.db, id.as_str(), tip).await? {
+        return Ok(Some((tip.to_owned(), at)));
+    }
+    let row = state
+        .db
+        .query_one_raw(statement(
+            "SELECT commit_id FROM sandbox_jobs
+             WHERE project_id = ? AND kind = 'trunk' AND manifest IS NOT NULL
+             ORDER BY id DESC LIMIT 1",
+            [id.as_str().into()],
+        ))
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let commit: String = row.try_get_by_index(0)?;
+    let at = built_closures::derivations(&state.db, id.as_str(), &commit).await?;
+    Ok(at.map(|at| (commit, at)))
 }
 
-/// Spawns a daily background refresh task for `<data_dir>/vuln-db/advisories.json` when
-/// `SHELTER_VULN_FEED_URL` is configured.
-pub fn spawn_daily_refresh(data_dir: PathBuf) {
-    let Ok(feed_url) = std::env::var("SHELTER_VULN_FEED_URL") else {
-        return;
+/// The CVEs of what the trunk of the project at `path` builds, for `viewer`, who may read it.
+pub(crate) async fn trunk_cves(
+    state: &AppState,
+    viewer: Option<&UserId>,
+    path: &ProjectPath,
+) -> ApiResult<TrunkCveReport> {
+    let row = access::readable(&state.db, viewer, path.as_str()).await?;
+    let mut report = TrunkCveReport {
+        state: CveScanState::NothingBuilt,
+        commit_id: None,
+        behind: false,
+        outputs: Vec::new(),
+        total_cves: None,
+        database_updated_at: None,
+        whitelist_problems: Vec::new(),
     };
-    let feed_url = feed_url.trim().to_owned();
-    if feed_url.is_empty() {
-        return;
-    }
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(24 * 3600));
-        loop {
-            interval.tick().await;
-            match refresh_vuln_db_from_url(&data_dir, &feed_url).await {
-                Ok(count) => tracing::info!(count, "refreshed local vulnerability DB"),
-                Err(err) => tracing::warn!(%err, "daily vulnerability DB refresh failed"),
-            }
+    let snapshot = state.registry.snapshot(path).await?;
+    let project = snapshot.project();
+    let tip = snapshot.resolve("trunk()").await?.hex();
+    let Some((commit, derivations)) = evaluated_trunk(state, project, &tip).await? else {
+        return Ok(report);
+    };
+    ci_shelter_pins::require_ci_output(state, viewer, &row.id, &commit).await?;
+    report.behind = commit != tip;
+    report.commit_id = Some(commit.clone());
+    let db = match state.vuln_db.get().await {
+        DbState::Ready(db) => db,
+        DbState::Missing => {
+            report.state = CveScanState::NoDatabase;
+            return Ok(report);
         }
-    });
+        DbState::Unreadable(_) => {
+            report.state = CveScanState::DatabaseUnreadable;
+            return Ok(report);
+        }
+    };
+    report.database_updated_at = db.updated_at;
+    let closures =
+        built_closures::closures(&state.db, project, &commit, Some(&derivations)).await?;
+    let built: BTreeMap<OutputKey, String> = closures
+        .iter()
+        .map(|(key, closure)| (key.clone(), closure.commit.clone()))
+        .collect();
+    let whitelist = CveWhitelist::of_commit(&snapshot, &commit).await?;
+    report.whitelist_problems.clone_from(&whitelist.problems);
+    let mut scans = scan_all(db, closures, whitelist).await?;
+    let mut cves = BTreeSet::new();
+    for (key, _) in derivations {
+        let scan = scans.remove(&key);
+        if let Some(scan) = &scan {
+            report.state = CveScanState::Scanned;
+            cves.extend(scan.findings.iter().map(|finding| finding.cve_id.clone()));
+        }
+        let built_commit = scan.is_some().then(|| built.get(&key).cloned()).flatten();
+        let scan = scan.unwrap_or_default();
+        let (system, attr) = key;
+        report.outputs.push(OutputCveReport {
+            system,
+            attr,
+            built_commit,
+            findings: scan.findings,
+            whitelisted_count: scan.whitelisted,
+        });
+    }
+    if report.state == CveScanState::Scanned {
+        report.total_cves = Some(cves.len() as i64);
+    }
+    Ok(report)
 }
 
 #[treat::rpc(browser)]
 pub async fn trunk_cve_report(
     state: &AppState,
-    viewer: Extract<Visitor>,
+    visitor: Extract<Visitor>,
     path: String,
-) -> crate::server::error::ApiResult<TrunkCveReport> {
-    let pp = match viewer.user() {
-        Some(u) => access::project_path(state, &u.id, &path).await?,
-        None => {
-            let pp = ProjectPath::parse(&path).ok_or_else(|| {
-                crate::server::error::ApiError::bad_request("bad_path", "Invalid project path")
-            })?;
-            let proj = projects::find_by_path(&state.db, pp.as_str())
-                .await?
-                .ok_or_else(|| {
-                    crate::server::error::ApiError::not_found(
-                        "project_not_found",
-                        "project not found",
-                    )
-                })?;
-            if proj.visibility != crate::server::enums::ProjectVisibility::Public {
-                return Err(crate::server::error::ApiError::not_found(
-                    "project_not_found",
-                    "project not found",
-                ));
-            }
-            pp
-        }
-    };
-    trunk_cves_inner(state, &pp).await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::server::nix_diff::ClosureEntry;
-
-    #[test]
-    fn nix_version_comparison_handles_numeric_and_pre() {
-        assert_eq!(compare_nix_versions("3.4.1", "3.4.2"), Ordering::Less);
-        assert_eq!(compare_nix_versions("3.4.10", "3.4.2"), Ordering::Greater);
-        assert_eq!(compare_nix_versions("1.0-pre1", "1.0"), Ordering::Less);
-        assert_eq!(compare_nix_versions("1.0", "1.0"), Ordering::Equal);
-    }
-
-    #[test]
-    fn scans_closures_diffs_head_minus_base_and_respects_vulnix_whitelist() {
-        let osv = serde_json::json!([
-            {
-                "id": "OSV-2026-1",
-                "aliases": ["CVE-2026-1234"],
-                "summary": "OpenSSL buffer issue",
-                "database_specific": { "severity": "HIGH" },
-                "affected": [{
-                    "package": { "name": "openssl" },
-                    "ranges": [{
-                        "events": [
-                            { "introduced": "3.4.0" },
-                            { "fixed": "3.4.2" }
-                        ]
-                    }]
-                }]
-            },
-            {
-                "id": "CVE-2025-9999",
-                "summary": "Pre-existing zlib issue",
-                "affected": [{
-                    "package": { "name": "zlib" },
-                    "versions": ["1.3.1"]
-                }]
-            }
-        ]);
-        let db = parse_vuln_feed_bytes(osv.to_string().as_bytes()).unwrap();
-        let today = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
-
-        let base_snap = ClosureSnapshot {
-            version: 1,
-            path: "/nix/store/00000000000000000000000000000000-app-1.0".into(),
-            closure: vec![
-                ClosureEntry {
-                    path: "/nix/store/11111111111111111111111111111111-zlib-1.3.1".into(),
-                    nar_size: 100,
-                    references: vec![],
-                },
-                ClosureEntry {
-                    path: "/nix/store/22222222222222222222222222222222-openssl-3.4.2".into(),
-                    nar_size: 200,
-                    references: vec![],
-                },
-            ],
-            selected: vec![],
-        };
-        let head_snap = ClosureSnapshot {
-            version: 1,
-            path: "/nix/store/33333333333333333333333333333333-app-1.1".into(),
-            closure: vec![
-                ClosureEntry {
-                    path: "/nix/store/11111111111111111111111111111111-zlib-1.3.1".into(),
-                    nar_size: 100,
-                    references: vec![],
-                },
-                ClosureEntry {
-                    path: "/nix/store/44444444444444444444444444444444-openssl-3.4.1".into(),
-                    nar_size: 200,
-                    references: vec![],
-                },
-            ],
-            selected: vec![],
-        };
-
-        let (base_cves, _) = scan_closure_snapshot(&db, &base_snap, None, today);
-        let (head_cves, _) = scan_closure_snapshot(&db, &head_snap, None, today);
-        let (added, removed) = diff_findings(&base_cves, &head_cves);
-        // Only the newly introduced openssl CVE appears; pre-existing zlib CVE is omitted!
-        assert_eq!(added.len(), 1);
-        assert_eq!(added[0].cve_id, "CVE-2026-1234");
-        assert_eq!(added[0].package, "openssl");
-        assert_eq!(added[0].version, "3.4.1");
-        assert!(removed.is_empty());
-
-        // Vulnix-compatible TOML whitelist suppresses active entries and ignores expired ones.
-        let wl_active = CveWhitelist::parse_toml(
-            r#"
-["openssl-3.4.1"]
-cve = ["CVE-2026-1234"]
-comment = "Not reachable"
-until = "2027-01-01"
-"#,
-        )
-        .unwrap();
-        let (filtered, wl_count) = scan_closure_snapshot(&db, &head_snap, Some(&wl_active), today);
-        assert_eq!(wl_count, 1);
-        assert!(filtered.iter().all(|f| f.cve_id != "CVE-2026-1234"));
-
-        let wl_expired = CveWhitelist::parse_toml(
-            r#"
-["openssl-3.4.1"]
-cve = ["CVE-2026-1234"]
-until = "2026-01-01"
-"#,
-        )
-        .unwrap();
-        let (unfiltered, wl_count2) =
-            scan_closure_snapshot(&db, &head_snap, Some(&wl_expired), today);
-        assert_eq!(wl_count2, 0);
-        assert!(unfiltered.iter().any(|f| f.cve_id == "CVE-2026-1234"));
-    }
-
-    #[test]
-    fn parses_nvd_api_v2_feed_payloads() {
-        let nvd = serde_json::json!({
-            "vulnerabilities": [{
-                "cve": {
-                    "id": "CVE-2026-5555",
-                    "descriptions": [{ "lang": "en", "value": "curl issue" }],
-                    "metrics": {
-                        "cvssMetricV31": [{ "cvssData": { "baseSeverity": "CRITICAL" } }]
-                    },
-                    "configurations": [{
-                        "nodes": [{
-                            "cpeMatch": [{
-                                "vulnerable": true,
-                                "criteria": "cpe:2.3:a:haxx:curl:*:*:*:*:*:*:*:*",
-                                "versionStartIncluding": "8.0.0",
-                                "versionEndExcluding": "8.11.0"
-                            }]
-                        }]
-                    }]
-                }
-            }]
-        });
-        let db = parse_vuln_feed_bytes(nvd.to_string().as_bytes()).unwrap();
-        assert_eq!(db.matching_advisories("curl", "8.10.1").len(), 1);
-        assert_eq!(db.matching_advisories("curl", "8.11.0").len(), 0);
-    }
+) -> ApiResult<TrunkCveReport> {
+    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
+    trunk_cves(state, visitor.id(), &path).await
 }

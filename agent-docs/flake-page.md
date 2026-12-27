@@ -53,6 +53,98 @@ available offline. Only `x86_64-linux` outputs are built.
 
 The table is a client component, so a poll re-renders only it; the static sections and their text never refresh.
 
+## Inputs and dependents
+
+- **Lockfile updates** (`src/server/lock_update.rs`): a run opens or updates one proposal. In `flake.lock`, an updated input brings the inputs that its new commit locks, as `nix flake update` does (`src/server/flake_lock.rs`, whose tests compare with files that Nix 2.34 wrote). An input whose commit `flake.nix` names, one with a `follows`, and one from the registry are skipped with the reason. The proposal text gets an impact section after the checks, with details only if everyone who can read the project may see the output of its checks. Auto-merge wants every check and the evaluation to pass, a CVE scan without new ones, and a stack that only the updater wrote.
+- **Duplicated inputs**: two lock nodes count as the same input if they have the same host, repository, `dir`, and `flake = false`. The cleanup proposal adds `follows` lines to `flake.nix` (`src/server/flake_edit.rs`) and makes the same change in `flake.lock`. It leaves inputs alone that `flake.nix` gives another URL. Tack locks have no nested inputs, so there is nothing to clean up in them.
+- **Used by** (`src/server/nix_ecosystem.rs`): the projects whose trunk pins this one in `flake.lock` or the Tack lock, as far as the viewer can read them, at most 100. The index follows every change of trunk, with or without CI, and a new server version fills it in the background. A dry run is a scratch run of the dependent's trunk with the pin moved to a commit of this project, from the Flake page or the Checks tab of a proposal.
+
+**Why an output was rebuilt** (`nix_drv_diff.rs`): the manifest has the derivations of its outputs (`drvs`) and, for up to 640 of them, what they are built from (`graph`). The Nix impact card follows a changed output through the inputs that changed with it to the nearest source that did: a file of the project, by its name in the store, or an input of the lock file, by the store path of its `narHash`. That is the start of "Rebuilt because". Without such a way a file or an input is only named if it is all that the two commits differ in; otherwise the line shows the change of the derivation itself, or none.
+
+**NixOS hosts** (`nix_nixos_diff.rs`): the manifest has a summary of each host's units, `/etc` files, packages, and open ports. All hosts share 2,048 entries per list, at most 512 for one, and a summary names the lists that leave some out (`truncated`). A name missing from such a list is not reported as removed, or as added when the earlier list was cut, and the card says that there may be more.
+
+## CVE reports
+
+`ci_cve.rs` scans recorded closures with the server's vulnerability database when a page asks; findings are not
+stored, so a new advisory also shows for old builds. `docs/operations.md` has how an operator sets the feed.
+
+- **Database.** `vuln_feed.rs` downloads the feeds (NVD pages, OSV zips, single documents) and replaces the file only if
+  all were read to the end. `vuln_db.rs` parses it once (`AppState::vuln_db`, read again when the file changes) and
+  matches: one range per introduced/fixed pair, an open range without a fix, no `GIT` ranges, versions in Nix's order
+  (`nix_diff::compare_nix_versions`), and ecosystems only where a store path names the language (`Scope`).
+- **Which closure.** CI builds only what a commit changed. `built_closures::closures` finds the closure of an unchanged
+  package at the newest commit that built the same derivation. An older build of another derivation is never used.
+- **Trunk** (`trunkCveReport`, `GET trunk/cves`): `state` is `scanned`, `no_database`, `database_unreadable`, or
+  `nothing_built`. An output with `builtCommit: null` was not scanned. `totalCves` counts different CVEs, and is `null`
+  when nothing was scanned.
+- **Proposals** (`ProposalNixImpact.cveDiffs`): each changed package with its `comparison`: `compared` (with
+  `baselineCommit`), `new_package`, `no_baseline`, or `not_scanned`. A CVE is the same if its ID and package are, so a
+  version bump that keeps it adds nothing. `cveScanned` is true only if every changed output that users run was
+  compared. CI never builds hosts, dev shells, apps, effects, or packages for systems without a runner, so changing one
+  makes it false, and `cveNote` names it. `cveBuiltScanned` is about the packages that CI builds: all of the changed ones
+  were compared, and at least one was if the change also has outputs that CI doesn't build. The automatic merge of lock
+  updates asks for that, as its setting says, so an update of hosts alone always waits for a person.
+- **Whitelist:** `.vulnix.toml` or `vulnix-whitelist.toml` in the root, in `vulnix`'s format: a table for each package
+  (`["openssl"]`, `["openssl-3.4.1"]`, `["*"]`) with `cve` (a list), `until` (a date, the last day it holds), `comment`,
+  `issue_url`. A table with anything else, such as a misspelled key, is ignored and reported.
+
+## Reproducibility
+
+`ci_repro.rs` stores one row per rebuilt output in `shelter_reproducibility_results`; the page shows the newest of each
+`(system, output_kind, output_name)`.
+
+- **Rebuilding.** Playpen's `NixSession::rebuild` imports the first build from the project's cache or makes it, stages
+  the inputs to build it again, and compares all outputs. `outputs_json` has both NAR hashes of each. They alone decide
+  `status`; what a runner claims doesn't.
+- **NARs** of outputs that differ lie in `repro-nars/<project>/<result>/<index>.{original,rebuilt}` and are served by
+  `GET reproducibility/{id}/nars/{index}/{original|rebuilt}`. An hourly task deletes them after 7 days, or above 2 GiB
+  per project.
+- **The file list** comes from a parser that reads both NARs as streams. A guest wrote them, so it checks lengths,
+  padding, names and order, and limits depth and entries. At most 500 files are kept (`diff_truncated`).
+- Viewers who can't read a private input of the commit see only the status, as for other CI output.
+
+## Effects and fleet
+
+`docs/operations.md` ("Effects and deployments") says how effects behave. In the code:
+
+- **`crates/shelter-effects`** runs an effect in a VM, for the server and for `shelter-runner` alike: egress policy,
+  secrets file, SSH agent (`agent.rs`), state API and request recorder (`services.rs`), masked log (`mask.rs`). Its
+  `Executor` takes the `EffectJobConfig` that a remote runner also gets, and an `EffectHost` for what only the server
+  can do (certificates, state files, the live log). `dry_run.rs` exports and runs the effects of an open Nix session.
+- **`ci_effects.rs`** builds that config (`remote_effect_config`), queues effects after a push
+  (`enqueue_effects_for_push`), stages their closures under `effect-closures/`, and has the RPCs. A commit can evaluate to other effects for another
+  bookmark, so a job has its `effect_derivation`, which also names the closure. `release_waiting_pushes` queues the
+  effects of pushes that wait for a system whose last runner is gone. Playpen's
+  `hercules.nix` evaluates `herculesCI`; what it says about an effect is JSON in the output's `fingerprint` (`EffectMeta`).
+- **`ci_schedules.rs`** keeps the scheduled effects in step with the last passed trunk build. It resolves `trunk()` and
+  never the bookmark's name, which a tag can have too. `enabled` belongs to the maintainers and is never overwritten.
+- **Deploy bookmarks** other than trunk get `deploy` jobs, which build and queue effects but publish nothing.
+  `push.rs` protects them like trunk, checks them again in the transaction that publishes, and writes them into the
+  operation: a move from before a bookmark was in the settings never deploys, however late it is indexed.
+- **Badges** (`commitEffects`, `effect-badge.tsx`) beside commits and trunk give one status for the last run of each of
+  a commit's effects. A page asks once, for all commits it shows, and every reader may know the status.
+- **Fleet** (`projectNixosFleet` in `nix_nixos_diff.rs`): a deployment is an `effect` job that passed with the host in
+  `effect_hosts`, from `shelterHosts`. Names of effects say nothing. Hosts are outputs of the kind
+  `nixosConfigurations` or `deploy.nodes`, which has only the nodes that are no NixOS configuration. `commitsBehind` is `null` when the commit is not here.
+
+## Bisect
+
+`ci_bisect.rs` (`startBisect`, `POST ci/bisect`, `shl ci bisect`) finds the first commit, along first parents, where a
+check or package fails, a package's closure grew by more than some MiB, or a CVE came in.
+
+- **Ends first.** It tests the good and then the bad revision, and ends as `failed` if either isn't what was claimed.
+- **Evidence.** For checks: only passed or failed `trunk` and `proposal` jobs of the run's `system`. A named check is
+  judged by its own result, not by that of the job. For closures and CVEs: each package against the same package at the
+  good revision, scanned with the current database. Without a CVE ID, the condition is any CVE that the good revision
+  lacks. The repository's whitelist doesn't count here.
+- **Otherwise a VM** of the server's own CI builds what is missing. It starts only when no other job is queued. Commits
+  that time out, hit an infrastructure error, or lack the check are `skip`, and the search goes on beside them.
+- **Ends:** `found`; `not_found` if skipped commits hide the answer (`lastGood`, `firstBad` are what is left, and
+  `culpritCommit` is `null`); `failed`; `cancelled`. `culpritChanges` of a found run has the derivation and closure diffs
+  against the parent, for up to 32 outputs.
+- **Limits.** Two active runs per user, 256 commits, 12 tested between the ends. The one who started a run or a
+  maintainer cancels it. Runs don't survive a restart: `mark_interrupted` ends them as `failed`.
+
 ## What the page can't show yet
 
 - **The evaluated value of each `dynamic` attribute** outside the manifest (description, inputs, nixConfig). The
@@ -86,7 +178,7 @@ Two projects on the local dev server (`nealol/…`) cover every state. They live
 To recreate `flake-states`: in a new directory, `shl init`, then commit each state as its own change on top of `main` with `jj` and give it the bookmark above. For `conflict`, make two children of `main` that set `flake.lock` differently and merge them with `jj new A B`. Then run `shl project create OWNER/flake-states` and `shl push --all --allow-conflicts`.
 
 ## Checks
-`node scripts/treat.mjs fmt`, `npm run check` (regenerates `$/flake`, `$/reads` and `$/ci/automation` after Rust type changes), `cargo test -p shelter-server flake` and `cargo test -p shelter-server tests::reads`. The Outputs table is a client component: to check it by hand, open `/{owner}/{name}/flake` on a flake project and watch the status go from queued to evaluated.
+`node scripts/treat.mjs fmt`, `npm run check` (regenerates `$/flake`, `$/reads` and `$/ci/automation` after Rust type changes), `cargo test -p shelter-server flake`, `cargo test -p shelter-server tests::reads`, and for CVE reports and bisects `cargo test -p shelter-server -- vuln_ ci_history`. The Outputs table is a client component: to check it by hand, open `/{owner}/{name}/flake` on a flake project and watch the status go from queued to evaluated.
 
 ## Before changing the parser
 

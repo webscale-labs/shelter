@@ -1,33 +1,44 @@
-//! `shl dev` and `shl run`: zero-config Nix onboarding (`agent-docs/nix-forge-ux-plan.md` §7.4).
+//! `shl dev` and `shl nix`: zero-config Nix onboarding (`agent-docs/nix-forge-ux-plan.md` §7.4).
 //!
 //! Resolves a local workspace or remote Shelter project, wires the project's signed binary cache
-//! (`--extra-substituters` and `--extra-trusted-public-keys`) plus a temporary `0600` `netrc-file`
-//! (deleted on exit) from the user's `shl` credentials, and launches `nix develop` or `nix run`.
+//! (`--extra-substituters` and `--extra-trusted-public-keys`) and the user's `shl` credentials, and
+//! launches `nix develop` or `nix run`.
+//!
+//! Nix needs the credentials twice. `git`, which fetches flakes, gets them as a header for the
+//! server's URLs from a Git config file. Downloads (the cache, and inputs pinned by URL) read a
+//! `netrc-file`, which starts with the server's entry and goes on with the user's own. Both files
+//! are in a private folder that is removed when Nix ends, or when a signal ends `shl`. The
+//! environment that Nix passes on to a shell only has their paths.
 
-use std::fs::{self, OpenOptions};
+use std::ffi::OsString;
+use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Command, ExitStatus, Stdio};
 
 use anyhow::{Context as _, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use jj_cli::cleanup_guard::CleanupGuard;
 use jj_cli::cli_util::CommandHelper;
 use jj_cli::command_error::{CommandError, user_error, user_error_with_message};
 use jj_cli::ui::Ui;
 use reqwest::Url;
+use shelter_proto::rest::one_line;
 
 use crate::RemoteArg;
 use crate::client::{Client, split_project_url};
 use crate::credentials::Credential;
 use crate::remotes::RemotesFile;
-use crate::runtime::net;
+use crate::display::{for_stderr, for_stdout};
+use crate::runtime::{net, set_exit_code};
 use crate::servers;
 
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct DevArgs {
     /// Local flake path (`.`, `.#attr`) or Shelter project (`owner/name[#attr]`, `ALIAS:owner/name`, URL)
     target: Option<String>,
-    /// Pin a remote Shelter flake to a specific commit or rev
+    /// Pin a Shelter project to a revision: a commit or change ID, a bookmark, or a tag
     #[arg(long)]
     rev: Option<String>,
     /// Skip injecting Shelter's project binary cache
@@ -44,7 +55,7 @@ pub(crate) struct DevArgs {
 pub(crate) struct RunArgs {
     /// Local flake path (`.`, `.#attr`) or Shelter project (`owner/name[#attr]`, `ALIAS:owner/name`, URL)
     target: Option<String>,
-    /// Pin a remote Shelter flake to a specific commit or rev
+    /// Pin a Shelter project to a revision: a commit or change ID, a bookmark, or a tag
     #[arg(long)]
     rev: Option<String>,
     /// Skip injecting Shelter's project binary cache
@@ -77,8 +88,8 @@ struct ResolvedInvocation {
     flake_ref: String,
     cache_url: Option<String>,
     cache_public_key: Option<String>,
-    netrc_host: Option<String>,
-    credential: Option<Credential>,
+    /// The Shelter server and the user's credentials for it.
+    login: Option<(String, Credential)>,
 }
 
 /// Splits `target` into `(base, optional_fragment_without_hash)`.
@@ -128,9 +139,12 @@ fn remote_flake_ref(server: &str, project_path: &str, rev: Option<&str>, attr: O
 
 fn local_flake_ref(base: &str, attr: Option<&str>) -> String {
     let base = if base.is_empty() { "." } else { base };
+    // Nix looks a bare name up in its registry.
+    let is_path = base.starts_with(['.', '/']) || base.contains(':');
+    let prefix = if is_path { "" } else { "./" };
     match attr {
-        Some(attr) => format!("{base}#{attr}"),
-        None => base.to_owned(),
+        Some(attr) => format!("{prefix}{base}#{attr}"),
+        None => format!("{prefix}{base}"),
     }
 }
 
@@ -160,60 +174,134 @@ fn format_netrc_entry(host: &str, credential: &Credential) -> anyhow::Result<Str
     }
 }
 
-/// Temporary `0600` netrc file removed automatically when dropped.
-struct TempNetrc {
-    path: PathBuf,
+/// The Git config that sends `credential` with each request to `server`, and to nothing else.
+fn format_git_config(server: &str, credential: &Credential) -> anyhow::Result<String> {
+    let header = match credential {
+        Credential::Bearer { token } => format!("Authorization: Bearer {token}"),
+        Credential::Basic { username, password } => format!(
+            "Authorization: Basic {}",
+            BASE64_STD.encode(format!("{username}:{password}"))
+        ),
+    };
+    if [server, &header].iter().any(|text| text.chars().any(char::is_control)) {
+        bail!("the credentials for {server} contain control characters");
+    }
+    let quoted = |text: &str| text.replace('\\', r"\\").replace('"', r#"\""#);
+    Ok(format!(
+        "[http \"{}/\"]\n\textraHeader = \"{}\"\n",
+        quoted(server.trim_end_matches('/')),
+        quoted(&header)
+    ))
 }
 
-impl TempNetrc {
-    fn create(host: &str, credential: &Credential) -> anyhow::Result<Self> {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let content = format_netrc_entry(host, credential)?;
-        let dir = std::env::temp_dir();
-        let pid = std::process::id();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+/// The host whose netrc entry stands for `server`. `None` for a server below a path: an entry
+/// covers every path of its host, so others there would get the credentials.
+fn netrc_host(server: &str) -> Option<String> {
+    let url = Url::parse(server).ok()?;
+    (url.path() == "/").then(|| url.host_str().map(str::to_owned))?
+}
 
-        for _ in 0..32 {
-            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let candidate = dir.join(format!("shl-netrc-{pid}-{nanos:x}-{seq}.netrc"));
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
+/// The `netrc-file` that Nix is configured with.
+fn configured_netrc() -> PathBuf {
+    let shown = Command::new("nix")
+        .args(["--extra-experimental-features", "nix-command"])
+        .args(["config", "show", "netrc-file"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let shown = shown.ok().filter(|output| output.status.success());
+    let shown = shown.and_then(|output| String::from_utf8(output.stdout).ok());
+    match shown.as_deref().map(str::trim) {
+        Some(path) if path.starts_with('/') => PathBuf::from(path),
+        _ => {
+            let dir = std::env::var_os("NIX_CONF_DIR").unwrap_or_else(|| "/etc/nix".into());
+            Path::new(&dir).join("netrc")
+        }
+    }
+}
+
+/// The files that give Nix the user's credentials, removed with the guard.
+struct LoginFiles {
+    git_config: PathBuf,
+    netrc: Option<PathBuf>,
+    _guard: CleanupGuard,
+}
+
+impl LoginFiles {
+    fn create(ui: &Ui, server: &str, credential: &Credential) -> anyhow::Result<Self> {
+        let git_config = format_git_config(server, credential)?;
+        let netrc = match netrc_host(server) {
+            Some(host) => {
+                let entry = format_netrc_entry(&host, credential)?;
+                let configured = configured_netrc();
+                match fs::read_to_string(&configured) {
+                    Ok(rest) => Some(entry + &rest),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(entry),
+                    Err(err) => {
+                        writeln!(
+                            ui.warning_default(),
+                            "Downloads from {server} are not signed in, since {} can't be read to \
+                             keep its logins: {err}",
+                            configured.display()
+                        )?;
+                        None
+                    }
+                }
+            }
+            None => {
+                writeln!(
+                    ui.warning_default(),
+                    "Downloads from {server} are not signed in: a netrc file would give your \
+                     credentials to everything on that host."
+                )?;
+                None
+            }
+        };
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("shl-nix-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.tempdir().context("failed to create a private folder")?.keep();
+        let guard = {
+            let dir = dir.clone();
+            CleanupGuard::new(move || {
+                let _ = fs::remove_dir_all(dir);
+            })
+        };
+        let write = |name: &str, text: &str| -> anyhow::Result<PathBuf> {
+            let path = dir.join(name);
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt as _;
-                opts.mode(0o600);
+                options.mode(0o600);
             }
-            match opts.open(&candidate) {
-                Ok(mut file) => {
-                    if let Err(err) = file
-                        .write_all(content.as_bytes())
-                        .and_then(|()| file.flush())
-                    {
-                        let _ = fs::remove_file(&candidate);
-                        return Err(err).context("failed to write temporary netrc file");
-                    }
-                    return Ok(Self { path: candidate });
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => {
-                    return Err(err).context("failed to create temporary netrc file");
-                }
-            }
-        }
-        bail!("could not allocate a unique temporary netrc file path");
+            let written = options
+                .open(&path)
+                .and_then(|mut file| file.write_all(text.as_bytes()));
+            written.with_context(|| format!("failed to write {}", path.display()))?;
+            Ok(path)
+        };
+        Ok(Self {
+            git_config: write("gitconfig", &git_config)?,
+            netrc: netrc.map(|netrc| write("netrc", &netrc)).transpose()?,
+            _guard: guard,
+        })
     }
 
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempNetrc {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+    /// The environment that adds the Git config to whatever configuration `git` already gets.
+    fn git_env(&self) -> [(String, OsString); 3] {
+        let count = std::env::var("GIT_CONFIG_COUNT").ok();
+        let count: u32 = count.and_then(|count| count.parse().ok()).unwrap_or(0);
+        [
+            ("GIT_CONFIG_COUNT".to_owned(), (count + 1).to_string().into()),
+            (format!("GIT_CONFIG_KEY_{count}"), "include.path".into()),
+            (format!("GIT_CONFIG_VALUE_{count}"), self.git_config.clone().into()),
+        ]
     }
 }
 
@@ -254,15 +342,38 @@ fn build_nix_args(
     args
 }
 
+/// The project of the workspace's Shelter remote. `None` outside a workspace or without a remote,
+/// unless the user named one.
 async fn workspace_shelter_client(
     ui: &mut Ui,
     command: &CommandHelper,
     remote_name: Option<&str>,
-) -> Option<Client> {
-    let workspace = command.workspace_helper_no_snapshot(ui).await.ok()?;
-    let remotes = RemotesFile::for_workspace(&workspace).ok()?;
-    let (_name, entry) = remotes.resolve(remote_name).ok()?;
-    Client::new(&entry.server, &entry.path).ok()
+) -> Result<Option<Client>, CommandError> {
+    let workspace = match command.workspace_helper_no_snapshot(ui).await {
+        Ok(workspace) => workspace,
+        Err(_) if remote_name.is_none() => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    match RemotesFile::for_workspace(&workspace)?.resolve(remote_name) {
+        Ok((_, entry)) => Ok(Some(entry.client().map_err(user_error)?)),
+        Err(_) if remote_name.is_none() => Ok(None),
+        Err(err) => Err(user_error(err)),
+    }
+}
+
+/// The full commit ID of the revision `rev` of the client's project, as Nix wants it.
+async fn resolve_rev(client: &Client, rev: &str) -> Result<String, CommandError> {
+    let is_commit = |id: &str| id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_commit(rev) {
+        return Ok(rev.to_ascii_lowercase());
+    }
+    let commit = net(client.resolve(rev))
+        .await
+        .map_err(|err| user_error_with_message(format!("Failed to resolve {rev:?}"), err))?;
+    match commit["commit"]["commitId"].as_str() {
+        Some(id) if is_commit(id) => Ok(id.to_owned()),
+        _ => Err(user_error(format!("The server gave no commit for {rev:?}"))),
+    }
 }
 
 async fn resolve_invocation(
@@ -273,65 +384,83 @@ async fn resolve_invocation(
     no_cache: bool,
     remote: &RemoteArg,
 ) -> Result<ResolvedInvocation, CommandError> {
-    let (flake_ref, client) = match target {
-        None => {
-            let client = workspace_shelter_client(ui, command, remote.name()).await;
-            (".".to_owned(), client)
+    let (base, attr) = split_target_and_attr(target.unwrap_or("."));
+    let rev = rev.map(str::trim).filter(|rev| !rev.is_empty());
+    let (flake_ref, client) = if is_local_target(base) {
+        if rev.is_some() {
+            return Err(user_error("`--rev` needs a Shelter project, not a local flake")
+                .hinted("Run `jj new <revision>` to work on another revision here."));
         }
-        Some(raw) => {
-            let (base, attr) = split_target_and_attr(raw);
-            if is_local_target(base) {
-                let client = workspace_shelter_client(ui, command, remote.name()).await;
-                (local_flake_ref(base, attr), client)
-            } else {
-                let url = servers::project_url(base).map_err(user_error)?;
-                let (server, path) = split_project_url(&url).map_err(user_error)?;
-                let client = Client::new(&server, &path).map_err(user_error)?;
-                let reference = remote_flake_ref(&server, &path, rev, attr);
-                (reference, Some(client))
-            }
-        }
-    };
-
-    let Some(client) = client else {
-        return Ok(ResolvedInvocation {
-            flake_ref,
-            cache_url: None,
-            cache_public_key: None,
-            netrc_host: None,
-            credential: None,
-        });
-    };
-
-    let netrc_host = Url::parse(client.server())
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_owned));
-    let credential = client.credential().cloned();
-
-    let (cache_url, cache_public_key) = if no_cache {
-        (None, None)
+        let client = workspace_shelter_client(ui, command, remote.name()).await?;
+        (local_flake_ref(base, attr), client)
     } else {
-        match net(client.nix_cache_public_key()).await {
-            Ok(pubkey) => (Some(client.nix_cache_url()), Some(pubkey)),
-            Err(err) => {
-                writeln!(
-                    ui.warning_default(),
-                    "Could not fetch Shelter binary cache key (continuing without project cache): {err:#}"
-                )?;
-                (None, None)
-            }
-        }
+        let url = servers::project_url(base).map_err(user_error)?;
+        let (server, path) = split_project_url(&url).map_err(user_error)?;
+        let client = Client::new(&server, &path).map_err(user_error)?;
+        let rev = match rev {
+            Some(rev) => Some(resolve_rev(&client, rev).await?),
+            None => None,
+        };
+        let reference = remote_flake_ref(&server, &path, rev.as_deref(), attr);
+        (reference, Some(client))
     };
-
-    Ok(ResolvedInvocation {
+    let mut invocation = ResolvedInvocation {
         flake_ref,
-        cache_url,
-        cache_public_key,
-        netrc_host,
-        credential,
-    })
+        cache_url: None,
+        cache_public_key: None,
+        login: None,
+    };
+    let Some(client) = client else {
+        return Ok(invocation);
+    };
+    let credential = client.credential().cloned();
+    invocation.login = credential.map(|credential| (client.server().to_owned(), credential));
+    if !no_cache {
+        match net(client.nix_cache_public_key()).await {
+            Ok(key) => {
+                invocation.cache_url = Some(client.nix_cache_url());
+                invocation.cache_public_key = Some(key);
+            }
+            Err(err) => writeln!(
+                ui.warning_default(),
+                "Could not fetch Shelter binary cache key (continuing without project cache): {err:#}"
+            )?,
+        }
+    }
+    Ok(invocation)
 }
 
+/// Runs `child`, which shares the terminal, to its end. Ctrl-C and Ctrl-\\ are for the child:
+/// `shl` ignores them meanwhile, since a REPL or a shell goes on after one.
+fn wait_for(mut command: Command) -> std::io::Result<ExitStatus> {
+    let mut child = command.spawn()?;
+    #[cfg(unix)]
+    let restore = {
+        // After the spawn, since a child inherits what its parent ignores.
+        // SAFETY: `signal` with `SIG_IGN` installs no handler.
+        let ignore = |signal| (signal, unsafe { libc::signal(signal, libc::SIG_IGN) });
+        [ignore(libc::SIGINT), ignore(libc::SIGQUIT)]
+    };
+    let status = child.wait();
+    #[cfg(unix)]
+    for (signal, handler) in restore {
+        // SAFETY: `handler` is what `signal` gave for the same signal.
+        unsafe { libc::signal(signal, handler) };
+    }
+    status
+}
+
+/// The exit code of `status` as a shell gives it.
+fn shell_code(status: ExitStatus) -> u8 {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return u8::try_from(128 + signal).unwrap_or(1);
+    }
+    let code = status.code().and_then(|code| u8::try_from(code).ok());
+    code.unwrap_or(1)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_nix(
     ui: &mut Ui,
     command: &CommandHelper,
@@ -343,50 +472,37 @@ async fn run_nix(
     passthrough: &[String],
 ) -> Result<(), CommandError> {
     let invocation = resolve_invocation(ui, command, target, rev, no_cache, remote).await?;
-    let temp_netrc = match (
-        invocation.netrc_host.as_deref(),
-        invocation.credential.as_ref(),
-    ) {
-        (Some(host), Some(cred)) => Some(
-            TempNetrc::create(host, cred)
-                .map_err(|err| user_error_with_message("Failed to prepare scoped netrc file", err))?,
-        ),
-        _ => None,
+    let login = match &invocation.login {
+        Some((server, credential)) => {
+            let files = LoginFiles::create(ui, server, credential);
+            Some(files.map_err(|err| {
+                user_error_with_message("Failed to hand your credentials to Nix", err)
+            })?)
+        }
+        None => None,
     };
-
     if let Some(cache_url) = invocation.cache_url.as_deref() {
-        writeln!(ui.status(), "Using Shelter binary cache: {cache_url}")?;
+        writeln!(
+            ui.status(),
+            "Offering Nix the project's binary cache: {cache_url}"
+        )?;
     }
 
-    let args = build_nix_args(
-        subcommand,
-        &invocation,
-        temp_netrc.as_ref().map(TempNetrc::path),
-        passthrough,
-    );
-    let status = Command::new("nix")
-        .args(&args)
-        .status()
-        .map_err(|err| {
-            user_error_with_message(
-                "Failed to execute `nix` (is Nix installed and on PATH?)",
-                err,
-            )
-        })?;
-    drop(temp_netrc);
-
-    if status.success() {
-        Ok(())
-    } else {
-        let code = status
-            .code()
-            .map(|c| format!("exit code {c}"))
-            .unwrap_or_else(|| "terminated by signal".to_owned());
-        Err(user_error(format!(
-            "`nix {}` failed ({code})",
-            subcommand.as_str()
-        )))
+    let netrc = login.as_ref().and_then(|login| login.netrc.as_deref());
+    let mut nix = Command::new("nix");
+    nix.args(build_nix_args(subcommand, &invocation, netrc, passthrough));
+    if let Some(login) = &login {
+        nix.envs(login.git_env());
     }
+    let status = wait_for(nix).map_err(|err| {
+        user_error_with_message(
+            "Failed to execute `nix` (is Nix installed and on PATH?)",
+            err,
+        )
+    })?;
+    // Nix, or the command that it ran, has said what is wrong.
+    set_exit_code(shell_code(status));
+    Ok(())
 }
 
 #[derive(clap::Args, Clone, Debug)]
@@ -449,25 +565,29 @@ async fn cmd_eval(
         "attrPath": args.attr_path,
         "rev": args.rev,
     });
-    let res = net(client.post_project_json("flake/eval", &payload))
+    let res = net(client.flake_eval(&payload))
         .await
         .map_err(|err| user_error_with_message("Failed to evaluate flake attribute", err))?;
 
     if args.json {
-        writeln!(
-            ui.stdout(),
-            "{}",
-            serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_owned())
-        )?;
+        let text = serde_json::to_string_pretty(&res).map_err(user_error)?;
+        writeln!(ui.stdout(), "{}", for_stdout(&text))?;
         return Ok(());
     }
-    if let Some(val) = res.get("valueJson").and_then(serde_json::Value::as_str) {
-        writeln!(ui.stdout(), "{val}")?;
-    } else {
+    if let Some(diagnostics) = res["diagnostics"].as_str()
+        && !diagnostics.trim().is_empty()
+    {
+        writeln!(ui.stderr(), "{}", for_stderr(diagnostics.trim_end()))?;
+    }
+    let value = res["valueJson"]
+        .as_str()
+        .ok_or_else(|| user_error("The server sent no value"))?;
+    writeln!(ui.stdout(), "{}", for_stdout(value))?;
+    if res["truncated"].as_bool().unwrap_or(false) {
         writeln!(
-            ui.stdout(),
-            "{}",
-            serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_owned())
+            ui.warning_default(),
+            "The server cut the value of {}, which is too long.",
+            one_line(&args.attr_path)
         )?;
     }
     Ok(())
@@ -545,29 +665,15 @@ mod tests {
         );
         assert_eq!(local_flake_ref("", Some("backend")), ".#backend");
         assert_eq!(local_flake_ref("./pkg", None), "./pkg");
+        assert_eq!(local_flake_ref("backend", Some("x")), "./backend#x");
+        assert_eq!(local_flake_ref("path:/tmp/x", None), "path:/tmp/x");
     }
 
     #[test]
-    fn temp_netrc_has_0600_permissions_and_cleans_up_on_drop() {
-        let cred = Credential::Bearer {
-            token: "shl_secret_token".to_owned(),
-        };
-        let path = {
-            let netrc = TempNetrc::create("shelter.example", &cred).unwrap();
-            let path = netrc.path().to_path_buf();
-            let body = fs::read_to_string(&path).unwrap();
-            assert!(body.contains("machine shelter.example"));
-            assert!(body.contains("login token"));
-            assert!(body.contains("password shl_secret_token"));
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o600);
-            }
-            path
-        };
-        assert!(!path.exists(), "temp netrc should be removed on drop");
+    fn a_netrc_entry_stands_only_for_a_whole_host() {
+        assert_eq!(netrc_host("https://host").as_deref(), Some("host"));
+        assert_eq!(netrc_host("http://host:8080").as_deref(), Some("host"));
+        assert_eq!(netrc_host("https://host/shelter"), None);
     }
 
     #[test]
@@ -578,8 +684,7 @@ mod tests {
                 "https://shelter.example/api/v1/projects/alice/app/nix-cache".to_owned(),
             ),
             cache_public_key: Some("shelter-cache:AAAA==".to_owned()),
-            netrc_host: Some("shelter.example".to_owned()),
-            credential: None,
+            login: None,
         };
         let dev_args = build_nix_args(
             NixSubcommand::Develop,

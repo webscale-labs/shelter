@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -44,13 +45,23 @@ use shelter_proto::rest::ProposalSummary;
 use shelter_proto::rest::RestError;
 use shelter_proto::rest::SigningKey;
 use shelter_proto::rest::one_line;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::handshake::client::generate_key;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::Role;
 
 use crate::credentials;
 use crate::credentials::Credential;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// Longest time a request may go without receiving any data.
+/// Longest time a request may go without receiving any data, unless it has a deadline of its own.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// The deadline of a request that boots, saves or restores a VM, or waits for the only CI slot.
+const VM_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// How much longer than a command the request that runs it may take.
+const COMMAND_MARGIN: Duration = Duration::from_secs(60);
+/// The longest that the server lets a command run in a debug VM.
+const MAX_COMMAND: Duration = Duration::from_secs(600);
 /// Most redirects one request follows.
 const MAX_REDIRECTS: usize = 10;
 
@@ -66,6 +77,8 @@ pub struct ServerError {
 /// A connection to a Shelter server, optionally bound to one project.
 pub struct Client {
     http: reqwest::Client,
+    /// For requests that the server answers only when it is done ([`Client::slow_request`]).
+    patient: OnceLock<reqwest::Client>,
     server: String,
     project_path: String,
     credential: Option<Credential>,
@@ -74,12 +87,14 @@ pub struct Client {
 /// The HTTP client of the CLI. It follows no redirect itself: [`Client`]
 /// follows them, so it decides where the credentials go.
 pub fn http_client() -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    Ok(client_builder().read_timeout(READ_TIMEOUT).build()?)
+}
+
+fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
         .user_agent(concat!("shelter-cli/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
-        .build()?)
 }
 
 /// Whether a request to `url` may carry the credentials of the server
@@ -330,6 +345,7 @@ impl Client {
         let credential = credentials::lookup(&format!("{server}{API_PREFIX}"))?;
         Ok(Self {
             http: http_client()?,
+            patient: OnceLock::new(),
             server,
             project_path: project_path.to_owned(),
             credential,
@@ -358,14 +374,6 @@ impl Client {
     /// Returns the configured credential, if any.
     pub fn credential(&self) -> Option<&Credential> {
         self.credential.as_ref()
-    }
-
-    /// Returns the configured bearer token, if any (used for WebSocket auth headers).
-    pub fn bearer_token(&self) -> Option<&str> {
-        match &self.credential {
-            Some(Credential::Bearer { token }) => Some(token.as_str()),
-            _ => None,
-        }
     }
 
     pub fn server(&self) -> &str {
@@ -433,7 +441,40 @@ impl Client {
     }
 
     fn request(&self, method: Method, url: &str) -> RequestBuilder {
-        let request = self.http.request(method, url);
+        self.authorize(self.http.request(method, url))
+    }
+
+    /// A request that the server answers only when it is done, within `deadline`.
+    fn slow_request(
+        &self,
+        method: Method,
+        url: &str,
+        deadline: Duration,
+    ) -> anyhow::Result<RequestBuilder> {
+        let http = match self.patient.get() {
+            Some(http) => http,
+            None => {
+                let http = client_builder().build()?;
+                self.patient.get_or_init(|| http)
+            }
+        };
+        Ok(self.authorize(http.request(method, url)).timeout(deadline))
+    }
+
+    fn slow_json(
+        &self,
+        method: Method,
+        url: &str,
+        body: &impl Serialize,
+        deadline: Duration,
+    ) -> anyhow::Result<RequestBuilder> {
+        Ok(self
+            .slow_request(method, url, deadline)?
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(body)?))
+    }
+
+    fn authorize(&self, request: RequestBuilder) -> RequestBuilder {
         match &self.credential {
             None => request,
             Some(Credential::Bearer { token }) => request.bearer_auth(token),
@@ -466,13 +507,11 @@ impl Client {
         request: RequestBuilder,
         url: &str,
     ) -> anyhow::Result<reqwest::Response> {
-        let mut request = request
-            .build()
-            .with_context(|| format!("invalid request to {url}"))?;
+        let (http, request) = request.build_split();
+        let mut request = request.with_context(|| format!("invalid request to {url}"))?;
         for _ in 0..=MAX_REDIRECTS {
             let again = request.try_clone();
-            let response = self
-                .http
+            let response = http
                 .execute(request)
                 .await
                 .with_context(|| format!("failed to reach {url}"))?;
@@ -988,6 +1027,15 @@ impl Client {
         self.rest(self.request(Method::GET, &url), &url).await
     }
 
+    /// The commit that the revision `rev` names (`GET …/revisions/{rev}`).
+    pub async fn resolve(&self, rev: &str) -> anyhow::Result<serde_json::Value> {
+        let mut url = Url::parse(&self.rest_url("revisions"))?;
+        url.path_segments_mut()
+            .map_err(|()| anyhow::anyhow!("invalid server URL {}", self.server))?
+            .extend(rev.split('/'));
+        self.rest(self.request(Method::GET, url.as_str()), url.as_str()).await
+    }
+
     pub async fn post_project_json(
         &self,
         relative_path: &str,
@@ -998,10 +1046,23 @@ impl Client {
         self.rest(req, &url).await
     }
 
+    /// Evaluates a flake attribute in a VM on the server (`POST …/flake/eval`).
+    pub async fn flake_eval(&self, body: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        let url = self.rest_url("flake/eval");
+        let req = self.slow_json(Method::POST, &url, body, VM_TIMEOUT)?;
+        self.rest(req, &url).await
+    }
+
     pub async fn ci_debug_start(&self, job_id: i64) -> anyhow::Result<serde_json::Value> {
         let url = self.ci_job_url(job_id, &["debug-sessions"])?;
-        let req = self.json_request(Method::POST, &url, &serde_json::json!({}))?;
+        let req = self.slow_json(Method::POST, &url, &serde_json::json!({}), VM_TIMEOUT)?;
         self.rest(req, &url).await
+    }
+
+    /// The live debug sessions of the caller.
+    pub async fn ci_debug_sessions(&self, job_id: i64) -> anyhow::Result<serde_json::Value> {
+        let url = self.ci_job_url(job_id, &["debug-sessions"])?;
+        self.rest(self.request(Method::GET, &url), &url).await
     }
 
     pub async fn ci_debug_exec(
@@ -1011,7 +1072,7 @@ impl Client {
         body: &serde_json::Value,
     ) -> anyhow::Result<serde_json::Value> {
         let url = self.ci_job_url(job_id, &["debug-sessions", sid, "exec"])?;
-        let req = self.json_request(Method::POST, &url, body)?;
+        let req = self.slow_json(Method::POST, &url, body, command_deadline(body))?;
         self.rest(req, &url).await
     }
 
@@ -1057,7 +1118,7 @@ impl Client {
         body: &serde_json::Value,
     ) -> anyhow::Result<serde_json::Value> {
         let url = self.ci_job_url(job_id, &["debug-sessions", sid, "rebuild"])?;
-        let req = self.json_request(Method::POST, &url, body)?;
+        let req = self.slow_json(Method::POST, &url, body, command_deadline(body))?;
         self.rest(req, &url).await
     }
 
@@ -1067,7 +1128,7 @@ impl Client {
         sid: &str,
     ) -> anyhow::Result<serde_json::Value> {
         let url = self.ci_job_url(job_id, &["debug-sessions", sid, "checkpoint"])?;
-        let req = self.json_request(Method::POST, &url, &serde_json::json!({}))?;
+        let req = self.slow_json(Method::POST, &url, &serde_json::json!({}), VM_TIMEOUT)?;
         self.rest(req, &url).await
     }
 
@@ -1079,7 +1140,7 @@ impl Client {
     ) -> anyhow::Result<serde_json::Value> {
         let url = self.ci_job_url(job_id, &["debug-sessions", sid, "reset"])?;
         let body = serde_json::json!({ "checkpoint_id": checkpoint_id });
-        let req = self.json_request(Method::POST, &url, &body)?;
+        let req = self.slow_json(Method::POST, &url, &body, VM_TIMEOUT)?;
         self.rest(req, &url).await
     }
 
@@ -1089,7 +1150,8 @@ impl Client {
         sid: &str,
     ) -> anyhow::Result<serde_json::Value> {
         let url = self.ci_job_url(job_id, &["debug-sessions", sid, "diff"])?;
-        self.rest(self.request(Method::GET, &url), &url).await
+        let req = self.slow_request(Method::GET, &url, VM_TIMEOUT)?;
+        self.rest(req, &url).await
     }
 
     pub async fn ci_debug_promote(
@@ -1099,37 +1161,58 @@ impl Client {
         body: &serde_json::Value,
     ) -> anyhow::Result<serde_json::Value> {
         let url = self.ci_job_url(job_id, &["debug-sessions", sid, "promote"])?;
-        let req = self.json_request(Method::POST, &url, body)?;
+        let req = self.slow_json(Method::POST, &url, body, VM_TIMEOUT)?;
         self.rest(req, &url).await
     }
 
     pub async fn ci_debug_stop(&self, job_id: i64, sid: &str) -> anyhow::Result<()> {
         let url = self.ci_job_url(job_id, &["debug-sessions", sid])?;
-        self.send_rest(self.request(Method::DELETE, &url), &url).await
+        let req = self.slow_request(Method::DELETE, &url, VM_TIMEOUT)?;
+        self.send_rest(req, &url).await
     }
 
-    pub fn ci_debug_tty_ws_url(
+    /// Opens the terminal of a debug VM. The WebSocket goes over an upgraded HTTP request, so it has
+    /// the same roots of trust, proxy and credentials as every other one.
+    pub async fn ci_debug_tty(
         &self,
         job_id: i64,
         sid: &str,
         cols: u16,
         rows: u16,
         drv_env: Option<&str>,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<WebSocketStream<reqwest::Upgraded>> {
         let base = self.ci_job_url(job_id, &["debug-sessions", sid, "tty"])?;
         let mut query = vec![("cols", cols.to_string()), ("rows", rows.to_string())];
         if let Some(drv) = drv_env {
             query.push(("drv_env", drv.to_owned()));
         }
-        let http_url = with_query(&base, &query)?;
-        let ws_url = if let Some(rest) = http_url.strip_prefix("https://") {
-            format!("wss://{rest}")
-        } else if let Some(rest) = http_url.strip_prefix("http://") {
-            format!("ws://{rest}")
-        } else {
-            bail!("unsupported server scheme in {http_url}");
-        };
-        Ok(ws_url)
+        let url = with_query(&base, &query)?;
+        let key = generate_key();
+        // HTTP/2 has no upgrades.
+        let http = client_builder().http1_only().build()?;
+        let request = self
+            .authorize(http.get(&url))
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .header(header::SEC_WEBSOCKET_KEY, &key);
+        let response = self.execute(request, &url).await?;
+        if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+            return Err(self.auth_hint(server_error(response).await.into()));
+        }
+        let accept = response.headers().get(header::SEC_WEBSOCKET_ACCEPT);
+        if accept.is_none_or(|accept| accept.as_bytes() != derive_accept_key(key.as_bytes()).as_bytes())
+        {
+            bail!("{url} did not accept the WebSocket");
+        }
+        let stream = response.upgrade().await?;
+        Ok(WebSocketStream::from_raw_socket(stream, Role::Client, None).await)
+    }
+
+    /// Deletes scratch run `id`, which stops its check (`DELETE …/scratch-runs/{id}`).
+    pub async fn delete_scratch_run(&self, id: i64) -> anyhow::Result<()> {
+        let url = self.rest_url(&format!("scratch-runs/{id}"));
+        self.send_rest(self.request(Method::DELETE, &url), &url).await
     }
 
     /// Sends a single JSON-RPC 2.0 MCP request to `{server}/api/v1/mcp`.
@@ -1138,9 +1221,9 @@ impl Client {
         body: &serde_json::Value,
     ) -> anyhow::Result<Option<serde_json::Value>> {
         let url = rest::rest_url(&self.server, "mcp");
-        let response = self
-            .execute(self.json_request(Method::POST, &url, body)?, &url)
-            .await?;
+        // A tool may boot a VM, or run a command in one.
+        let request = self.slow_json(Method::POST, &url, body, VM_TIMEOUT)?;
+        let response = self.execute(request, &url).await?;
         let response = check(response).await.map_err(|err| self.auth_hint(err))?;
         if response.status() == StatusCode::ACCEPTED || response.status() == StatusCode::NO_CONTENT
         {
@@ -1157,6 +1240,12 @@ impl Client {
             .with_context(|| format!("malformed MCP JSON from {url}"))?;
         Ok(Some(value))
     }
+}
+
+/// The deadline of a request that runs a command, whose `body` may limit how long.
+fn command_deadline(body: &serde_json::Value) -> Duration {
+    let limit = body["timeout_secs"].as_u64().map(Duration::from_secs);
+    limit.unwrap_or(MAX_COMMAND) + COMMAND_MARGIN
 }
 
 async fn decode<T: Message + Default>(response: reqwest::Response, url: &str) -> anyhow::Result<T> {

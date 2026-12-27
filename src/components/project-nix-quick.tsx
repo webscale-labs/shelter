@@ -4,8 +4,8 @@ import * as React from "react";
 import type { FlakeView, ProjectRefs } from "$/reads";
 import { useOrigin } from "@/components/shell/clone";
 import { Badge } from "@/components/ui/badge";
-import { formatSize, plural } from "@/lib/format";
-import { compareHref, projectHref } from "@/lib/project-route";
+import { formatSize, plural, shortId } from "@/lib/format";
+import { commitRev, compareHref, projectHref } from "@/lib/project-route";
 
 /**
  * Compact Quick-Use bar and cached-build badge rendered inside the Project Overview's Flake/Tack
@@ -109,7 +109,7 @@ export function FlakeRevisionBar({
           className="h-7 rounded-md border border-input bg-background px-2 font-mono text-caption text-foreground focus-visible:outline-2 focus-visible:outline-ring"
         >
           {!isKnownChoice && (
-            <option value="__custom__">{currentRev.slice(0, 12)}</option>
+            <option value="__custom__">{currentRev === commitRev(currentCommit) ? shortId(currentCommit) : currentRev.slice(0, 12)}</option>
           )}
           <option value="trunk()">trunk</option>
           {bookmarks.length > 0 && (

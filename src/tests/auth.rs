@@ -35,7 +35,7 @@ use treat_auth::{Callback, NativeResponse, SqlStore};
 use super::{TestStore, create_project, router, temp_project};
 use crate::AppState;
 use crate::server::auth::{
-    Admin, AuthConfig, GITHUB_PROVIDER, GitHubEndpoints, ReadCaller, SignedIn,
+    Admin, AuthConfig, GITHUB_PROVIDER, GitHubEndpoints, ReadCaller, RestOrDebugReader, SignedIn,
     parse_github_logins, sync_github_profile,
 };
 use crate::server::entities::{project, project_collaborator, server_invite, user};
@@ -189,7 +189,10 @@ async fn spawn_mock_github(users: Vec<(&str, MockGitHubUser)>) -> String {
 }
 
 fn context_with_cookies(state: &AppState, cookies: &[String]) -> Arc<RequestContext> {
-    let mut headers = HeaderMap::new();
+    context_with(state, cookies, HeaderMap::new())
+}
+
+fn context_with(state: &AppState, cookies: &[String], mut headers: HeaderMap) -> Arc<RequestContext> {
     if !cookies.is_empty() {
         let joined = cookies.join("; ");
         headers.insert(header::COOKIE, HeaderValue::from_str(&joined).unwrap());
@@ -356,6 +359,21 @@ async fn github_oauth_admin_invites_email_fallback_and_guards() {
     assert_eq!(signed.0.user().id, admin_user.id);
     let admin_guard = Admin::from_treat_request(&admin_ctx, &state).await.unwrap();
     assert_eq!(admin_guard.0.user().id, admin_user.id);
+
+    // A browser sends the cookie with the WebSocket of any site's page, which must get no terminal.
+    let origins = [
+        (Some("http://localhost:7070"), true),
+        (Some("http://preview.localhost:7070"), false),
+        (Some("null"), false),
+        (None, false),
+    ];
+    for (origin, may_upgrade) in origins {
+        let origin = origin.map(|origin| (header::ORIGIN, HeaderValue::from_static(origin)));
+        let context = context_with(&state, &admin_cookies, origin.into_iter().collect());
+        let reader = RestOrDebugReader::from_treat_request(&context, &state).await.unwrap();
+        assert!(reader.caller.is_some());
+        assert_eq!(reader.may_upgrade, may_upgrade);
+    }
 
     // 4. Admin invites OctoContrib (case-insensitive); OctoContrib signs up with noreply email
     //    fallback, invite is marked accepted, SignedIn passes, Admin rejects.

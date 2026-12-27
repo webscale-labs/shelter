@@ -135,7 +135,8 @@ export function FileContent({
         )}
       </div>
       </div>
-      <div className="min-w-0 overflow-hidden rounded-b-md">
+      {/* `clip`, not `hidden`: the panel of a clicked symbol sticks to the bottom of the window. */}
+      <div className="min-w-0 overflow-clip rounded-b-md">
         <FileBody path={path} view={view} file={file} raw={raw} />
       </div>
     </Card>

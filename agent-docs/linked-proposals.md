@@ -1,6 +1,6 @@
 # Linked Proposals
 
-Status: Links, the merge gate, the card on the proposal page, the CLI flags, and merging a set are implemented. Checking a set together, by pinning proposed commits, is designed in [combined-checks.md](combined-checks.md), but not implemented. The other steps are in [wiki-and-links-plan.md](wiki-and-links-plan.md). Linked proposals connect work that spans repositories, such as an API change and the clients that need it. They work between any two projects on one Shelter instance. A wiki edit that goes with a code change ([embedded-subprojects.md](embedded-subprojects.md)) is one use of them.
+Status: Links, the merge gate, the card on the proposal page, the CLI flags, and merging a set are implemented, and so is checking a set together, by pinning proposed commits ([combined-checks.md](combined-checks.md)). The other steps are in [wiki-and-links-plan.md](wiki-and-links-plan.md). Linked proposals connect work that spans repositories, such as an API change and the clients that need it. They work between any two projects on one Shelter instance. A wiki edit that goes with a code change ([embedded-subprojects.md](embedded-subprojects.md)) is one use of them.
 
 ## Links
 
@@ -91,7 +91,7 @@ The REST calls are relative to `/api/v1/projects/{owner}/{name}`. The RPCs `plan
 | `POST proposals/{n}/merge-set?dry_run=true` | Answers the plan: `proposals` in merge order, and `ready` |
 | `POST proposals/{n}/merge-set` with `{ "proposals": [{ "path": "nea/api", "number": 41, "head_commit_id": "…" }, …] }` | Merges the set, which must be the whole plan in its order |
 
-Each proposal of a plan has its `path`, `number`, `title`, `state`, `to_bookmark`, `head_commit_id`, `merged_groups`, the `gates` of its unmerged groups, and an `error` with the `code` and `message` of why it can't merge, or `null`.
+Each proposal of a plan has its `path`, `number`, `title`, `state`, `to_bookmark`, `head_commit_id`, `merged_groups`, the `gates` of its unmerged groups, `pin_update_after` (why the set will stop before it, or `null`), and an `error` with the `code` and `message` of why it can't merge, or `null`.
 
 The merge answers `200` with `merged`, `failed` (the proposal and its `error`, or `null`), and `not_tried` once at least one proposal has merged. A `409` means that nothing merged: `stale_state`, `not_mergeable` with the plan's proposals in `details.proposals`, or the error of the first merge, such as `merge_conflict`. For a proposal that an earlier one spoils, `error` is `not_mergeable` (its check) or `signature_required`, and its `gates` still show it as mergeable, since by itself it is.
 
@@ -99,10 +99,10 @@ The merge answers `200` with `merged`, `failed` (the proposal and its `error`, o
 
 This is what makes linked proposals more than cross-references. When `nea/web` takes `nea/api` as a flake input, `web#12` pins the proposed commit of `nea/api#41` in its own `flake.lock`, and its ordinary check tests that.
 
-[combined-checks.md](combined-checks.md) has the design, the steps to build it, and the experiment behind it. The main points:
+[combined-checks.md](combined-checks.md) has the design and the experiment behind it. The main points:
 
 - **Input mapping:** a flake input names a Shelter project by its Git URL, `git+https://…/nea/api.git`.
-- **Fetching:** the server exports locked Shelter inputs from its storage and gives them to the sandbox as pinned trees. The sandbox still has no access to Shelter. This doesn't work in checks yet (step C2).
+- **Fetching:** the server exports locked Shelter inputs from its storage and gives them to the sandbox as pinned trees. The sandbox still has no access to Shelter.
 - **One result:** the required check of the commit as it is. An earlier design with a separate combined check was dropped, because a combined pass let a broken trunk through in the experiment.
 - **Pins to unmerged work:** Shelter shows which proposal a pin names, and warns while the commit is in no bookmark or tag.
 - **After the merge:** Shelter finds the merged commit by its jj change ID and updates the pin, unless the project wants that manual. **Merge with dependencies** stops there, once per level of a chain.

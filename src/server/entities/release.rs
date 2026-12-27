@@ -37,6 +37,9 @@ pub struct Model {
     /// The artifact manifest pinned at publish: the selected builds at the release's exact
     /// commit. It never changes, so a moving tag or revision can't attach a different build.
     pub artifacts: Option<Json>,
+    /// The SBOMs written at publish, or why there are none
+    /// ([`ReleaseSboms`](crate::server::release_sbom::ReleaseSboms)); `None` without artifacts.
+    pub sboms: Option<Json>,
     /// The wiki version a draft chose
     /// ([`WikiVersion`](crate::server::release_pins::WikiVersion)); `None` is the bookmark with
     /// the tag's name. A published release has a pin instead.

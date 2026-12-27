@@ -39,6 +39,7 @@ pub struct Shl {
     token: Option<String>,
     /// Answers prompts from its input, as in a terminal.
     interactive: bool,
+    env: Vec<(String, std::ffi::OsString)>,
 }
 
 impl Shl {
@@ -51,7 +52,15 @@ impl Shl {
             credentials: dir.join("credentials.toml"),
             token: token.map(str::to_owned),
             interactive: false,
+            env: Vec::new(),
         }
+    }
+
+    /// This runner with the environment variable `name` set to `value`.
+    pub fn with_env(&self, name: &str, value: impl Into<std::ffi::OsString>) -> Self {
+        let mut shl = self.clone();
+        shl.env.push((name.to_owned(), value.into()));
+        shl
     }
 
     /// This runner with prompts, which its input answers.
@@ -73,7 +82,8 @@ impl Shl {
         }
     }
 
-    pub fn run_with_stdin(&self, cwd: &Path, args: &[&str], stdin: &str) -> Output {
+    /// `shl` with `args`, not started, with its output piped.
+    pub fn command(&self, cwd: &Path, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_shl"));
         command
             .current_dir(cwd)
@@ -93,7 +103,12 @@ impl Shl {
         if let Some(token) = &self.token {
             command.env("SHELTER_TOKEN", token);
         }
-        let mut child = command.spawn().expect("failed to execute shl");
+        command.envs(self.env.iter().cloned());
+        command
+    }
+
+    pub fn run_with_stdin(&self, cwd: &Path, args: &[&str], stdin: &str) -> Output {
+        let mut child = self.command(cwd, args).spawn().expect("failed to execute shl");
         child
             .stdin
             .take()

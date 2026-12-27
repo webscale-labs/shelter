@@ -254,7 +254,7 @@ The work is split between two repositories:
 | Which GitHub inputs of `flake.lock` may be fetched | `src/server/ci_lock_pins.rs` |
 | The call into `playpen-nix`, and its results as Shelter's statuses, reports and log text | `src/server/ci_guest.rs` |
 | The test results of checks and their limits | `src/server/ci_report.rs` |
-| Proposal checks: the one slot, stored runs, live logs, the checkout a VM gets | `src/server/ci.rs` |
+| Proposal checks: the rule for all systems, stored runs, live logs, the checkout a VM gets | `src/server/ci.rs` |
 | The job queue, manifests and their diff, publishing | `src/server/ci_automation.rs` |
 | Signing and serving the published packages | `src/server/nix_cache.rs` ([nix-cache.md](nix-cache.md)) |
 
@@ -272,6 +272,10 @@ image directory, not an ext4 file. Leave both new settings unset to disable runs
 Opening or pushing a new revision of an open or draft proposal automatically queues `nix flake
 check` for its exact tip. The **Checks** tab opens on that tip; maintainers can also manually
 rerun checks or select a different merge-group boundary. Results do not transfer to a new commit.
+With runners for several systems, each system gets a check, and a rerun repeats all of them. The
+commit is pending until every one is over and passes only if each does; a queued check of a system whose
+last runner is gone doesn't count. The page, the merge gate and the automatic merge of lock updates share that
+rule (`ci::run_status_sql`). After a failure, the tab shows the output of a system where it failed.
 A commit without a `flake.nix` at its root has nothing to run, so its check passes and the log says so.
 
 The same push queues an evaluation of the tip (`kind = 'eval'` with `proposal_number`, unless a job
@@ -301,8 +305,10 @@ requests do not grant egress.
 
 Jobs of the default bookmark save what they build in the build cache of their project, whether or
 not the checks pass, so the next job does not rebuild its dependencies. Proposal checks and Flake
-page evaluations only read it, and no project sees the cache of another. What fetch VMs download is
-kept for all projects, and each VM checks its signatures or content addresses again. Between jobs the
+page evaluations only read it, and no project sees the cache of another. A commit with private inputs
+uses another cache, for each set of them (`build_cache` in `ci_shelter_pins.rs`): any job can take a
+path out of its cache if it knows the hash, which `flake.lock` tells. What fetch VMs download is kept
+for all projects, and each VM checks its signatures or content addresses again. Between jobs the
 server shrinks both to their size limits and deletes the build caches of deleted projects and of
 other guest images.
 
@@ -410,7 +416,7 @@ Scope: everything except Section 5's React UI. The Treat RPCs and REST endpoints
   - `dto.rs`: `ProposalSummary` (`number`, `source_ref`, `source_kind`, `state`, `head_commit_id`, `base_commit_id`, `revision`, counts, `next_group_mergeable`, `gate_error`, `closes`), `ProposalPage { proposals, more }`, `ProposalDetail { proposal: ProposalSummary, body, issues, latest_revision, commits, groups, cut_issues, can_edit }`, snake_case on the wire (as are the stack engine's gate types).
   - REST (`src/server/rest.rs` module doc): `GET proposals?state=&author=&source_ref=&offset=&limit=` → `ProposalPage`; `GET proposals/{n}`, `POST proposals` (`201`), `PATCH proposals/{n}`, `PUT proposals/{n}/cuts/{change_id}` (`{ "replaces"? }`), `DELETE proposals/{n}/cuts/{change_id}` → `ProposalDetail`. Error codes: `proposal_not_found`, `proposal_exists`, `proposal_merged`, `proposal_closed`, `not_allowed` (403), `bad_cut`, `cut_not_found`, `bad_title`, `bad_source`, `bad_state`, `bad_commit_id`, `unknown_commit`, `empty_proposal`, `issue_not_found`, `bookmark_not_found`, `bookmark_conflicted`, `target_missing`, `source_missing`, `stack_too_large`, `stale_state`.
   - Links (`links.rs`, [linked-proposals.md](linked-proposals.md)): `GET proposals/{n}/links` → `ProposalLinks { outgoing, incoming }`, each `{ kind, path, number, title, state, checks }`; `POST proposals/{n}/links` with `{ "to": "owner/name#N", "kind": "depends_on"|"related" }` (`201`; `#N` names a proposal of the same project) and `DELETE proposals/{n}/links/{owner}/{name}/{m}` → the updated `ProposalLinks`. `checks` is the status of the check of the latest revision's head (`queued`, `running`, `passed`, `failed`, `timed_out`, `error`), or `null` without one. Error codes: `bad_reference`, `bad_project_path`, `project_not_found`, `proposal_not_found`, `self_link`, `link_exists`, `link_cycle`, `link_not_found`, `not_allowed`, `proposal_merged`, `proposal_closed`. RPCs: `proposal_links`, `add_proposal_link`, `remove_proposal_link`.
-  - Merging a set (`links.rs`, [linked-proposals.md](linked-proposals.md#merging-a-set)): `POST proposals/{n}/merge-set?dry_run=true` → `MergeSetPlan { proposals: [PlannedMerge { path, number, title, state, to_bookmark, head_commit_id, merged_groups, gates, error }], ready }`, dependencies first; `POST proposals/{n}/merge-set` with `{ "proposals": [{ path, number, head_commit_id }] }` → `MergeSetResult { merged, failed: { proposal, error }, not_tried }` once one has merged. Before that it fails with `409` `stale_state`, `not_mergeable` (`details.proposals`), or the error of the first merge. RPCs `plan_merge_set` and `merge_set`. Tests: `src/tests/proposals_merge_set.rs`. An earlier proposal that moves the target of a later one can make it not ready (`links::spoiled_by`). A proposal that someone else merged at the confirmed head counts as merged. The whole set runs in one `merge::uninterrupted` task.
+  - Merging a set (`links.rs`, [linked-proposals.md](linked-proposals.md#merging-a-set)): `POST proposals/{n}/merge-set?dry_run=true` → `MergeSetPlan { proposals: [PlannedMerge { path, number, title, state, to_bookmark, head_commit_id, merged_groups, gates, pin_update_after, error }], ready }`, dependencies first; `POST proposals/{n}/merge-set` with `{ "proposals": [{ path, number, head_commit_id }] }` → `MergeSetResult { merged, failed: { proposal, error }, not_tried }` once one has merged. Before that it fails with `409` `stale_state`, `not_mergeable` (`details.proposals`), or the error of the first merge. RPCs `plan_merge_set` and `merge_set`. Tests: `src/tests/proposals_merge_set.rs`. An earlier proposal that moves the target of a later one can make it not ready (`links::spoiled_by`). A proposal that someone else merged at the confirmed head counts as merged. The whole set runs in one `merge::uninterrupted` task.
   - RPCs (`rpc.rs`, the one home of the web's proposal RPCs, `SignedIn`): `project_proposals`, `proposal_detail`, `create_proposal` (form action `NewProposalForm`, bookmark source only), `edit_proposal` (form action `EditProposalForm`), `set_proposal_state`, `add_proposal_cut`, `move_proposal_cut`, `remove_proposal_cut`; `merge_proposal` and `preview_merge` take `MergeOptions` (no squash message); `create_proposal_thread` takes a `ThreadDraft`.
   - Tests: `src/tests/proposals.rs`.
   - Review fixes (supersede the notes above where they differ):

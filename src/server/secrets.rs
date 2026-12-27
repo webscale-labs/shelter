@@ -1,6 +1,7 @@
 //! Per-project write-only secrets encrypted at rest with `secrets.key` (AES-256-GCM with
 //! `project_id` as associated data) and secret-use audit logging (`agent-docs/nix-forge-plan.md` §1).
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
@@ -9,15 +10,17 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{Context as _, ensure};
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait as _, ColumnTrait as _, EntityTrait as _, IntoActiveModel as _,
-    QueryFilter as _, QueryOrder as _, QuerySelect as _, Set,
+    ActiveModelTrait as _, ColumnTrait as _, DatabaseConnection, DbErr, EntityTrait as _,
+    IntoActiveModel as _, QueryFilter as _, QueryOrder as _, QuerySelect as _, Set,
 };
 use treat::extract::Extract;
 
 use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
-use crate::server::entities::{project_secret, secret_audit_event, user};
+use crate::server::ci::guest;
+use crate::server::ci_options;
+use crate::server::entities::{project_secret, project_ssh_ca_key, secret_audit_event, user};
 use crate::server::enums::{ProjectSecretKind, SecretAvailability};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::key_file;
@@ -59,15 +62,56 @@ impl fmt::Debug for SecretVault {
 }
 
 impl SecretVault {
-    pub fn open(data_dir: &Path) -> anyhow::Result<Self> {
+    /// The vault with the key in `data_dir`. Creates the key only while `db` holds nothing that a
+    /// key encrypted: a new one can't read what is there, and would hide that the old one is lost.
+    pub async fn open(data_dir: &Path, db: &DatabaseConnection) -> anyhow::Result<Self> {
         let path = data_dir.join(KEY_FILE);
+        let secrets = project_secret::Entity::find()
+            .select_only()
+            .columns([
+                project_secret::Column::ProjectId,
+                project_secret::Column::Ciphertext,
+            ])
+            .into_tuple::<(ProjectId, Vec<u8>)>()
+            .all(db)
+            .await?;
+        let ca_keys = project_ssh_ca_key::Entity::find()
+            .select_only()
+            .columns([
+                project_ssh_ca_key::Column::ProjectId,
+                project_ssh_ca_key::Column::Ciphertext,
+            ])
+            .into_tuple::<(ProjectId, Vec<u8>)>()
+            .all(db)
+            .await?;
+        let remedy = "restore the file from the backup that belongs to this database, or see \
+                      \"Project secrets key\" in docs/operations.md if there is none";
+        let encrypted = secrets.len() + ca_keys.len();
+        ensure!(
+            encrypted == 0 || path.try_exists()?,
+            "{} is missing, but the database has {encrypted} project secrets and SSH CA keys that \
+             only it can decrypt; {remedy}",
+            path.display()
+        );
         let file = key_file::load_or_create(&path)?;
         if file.created {
-            tracing::info!(path = %path.display(), "created persistent project secrets key");
+            tracing::info!(path = %path.display(), "created persistent project secrets key; back it up");
         }
-        Ok(Self { key: file.key })
+        let vault = Self { key: file.key };
+        ensure!(
+            encrypted == 0
+                || secrets
+                    .iter()
+                    .chain(&ca_keys)
+                    .any(|(project, row)| vault.decrypt(project, row).is_ok()),
+            "{} can't decrypt any of the {encrypted} project secrets and SSH CA keys in the \
+             database; {remedy}",
+            path.display()
+        );
+        Ok(vault)
     }
 
+    #[cfg(test)]
     pub(crate) fn from_seed(key: [u8; 32]) -> Self {
         Self { key }
     }
@@ -347,6 +391,41 @@ fn valid_host_pattern(pattern: &str) -> bool {
         })
 }
 
+/// The host and the port of the validated `pattern`; `None` for one that names none, which stands
+/// for 80 and 443.
+fn split_pattern(pattern: &str) -> (&str, Option<u16>) {
+    if let Some((address, rest)) = pattern
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+    {
+        let port = rest.strip_prefix(':').and_then(|port| port.parse().ok());
+        return (address, port);
+    }
+    match pattern.split_once(':') {
+        Some((host, port)) => (host, port.parse().ok()),
+        None => (pattern, None),
+    }
+}
+
+/// The host and port to record for a use of a rule for `pattern`. Fetches use HTTPS, so the port is
+/// 443 unless the pattern names another.
+pub(crate) fn audit_host(pattern: &str) -> (&str, u16) {
+    let (host, port) = split_pattern(pattern);
+    (host, port.unwrap_or(443))
+}
+
+/// Whether Playpen's proxy uses a credential for `pattern` in a request to `host:port`.
+pub(crate) fn pattern_covers(pattern: &str, host: &str, port: u16) -> bool {
+    let (name, wanted) = split_pattern(pattern);
+    wanted.map_or(matches!(port, 80 | 443), |wanted| wanted == port)
+        && match name.strip_prefix("*.") {
+            Some(domain) => host
+                .strip_suffix(domain)
+                .is_some_and(|rest| rest.len() > 1 && rest.ends_with('.')),
+            None => name == host,
+        }
+}
+
 async fn require_maintainer(
     state: &AppState,
     caller: &user::Model,
@@ -382,6 +461,7 @@ pub(crate) async fn upsert(
     input: UpsertProjectSecret,
 ) -> ApiResult<ProjectSecretSummary> {
     let project_id = require_maintainer(state, caller, path.as_str()).await?;
+    let project = project_id.clone();
     let name = validate_secret_name(&input.name)?;
     if input.value.is_empty() || input.value.len() > MAX_SECRET_VALUE_BYTES {
         return Err(ApiError::bad_request(
@@ -396,6 +476,11 @@ pub(crate) async fn upsert(
             "bad_secret_value",
             "HTTP secret value cannot contain CR, LF, or NUL bytes",
         ));
+    }
+    // Here, where the maintainer sees it, and not when the next effect cannot start.
+    if input.kind == ProjectSecretKind::SshKey {
+        shelter_effects::agent::parse_private_key(&input.value)
+            .map_err(|err| ApiError::bad_request("bad_ssh_key", err.to_string()))?;
     }
     let header_name = if input.kind == ProjectSecretKind::HttpHeader {
         validate_header_name(input.header_name.as_deref())?
@@ -416,8 +501,15 @@ pub(crate) async fn upsert(
     }
     let dry_run_value = input
         .dry_run_value
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+        // A file keeps its last line break.
+        .map(|value| {
+            if input.kind == ProjectSecretKind::File {
+                value
+            } else {
+                value.trim().to_owned()
+            }
+        })
+        .filter(|value| !value.trim().is_empty());
     let ciphertext = state
         .secrets
         .encrypt(&project_id, input.value.as_bytes())
@@ -430,6 +522,9 @@ pub(crate) async fn upsert(
         .one(&state.db)
         .await?;
 
+    let had_sources = existing
+        .as_ref()
+        .is_some_and(|row| row.availability == SecretAvailability::SourceFetch);
     let saved = if let Some(row) = existing {
         let next_version = row.version.saturating_add(1);
         let mut active = row.into_active_model();
@@ -473,6 +568,9 @@ pub(crate) async fn upsert(
         .insert(&state.db)
         .await?
     };
+    if had_sources {
+        evict_source_bundles(state, &project).await?;
+    }
     Ok(model_to_summary(saved))
 }
 
@@ -484,11 +582,25 @@ pub(crate) async fn delete(
 ) -> ApiResult<bool> {
     let project_id = require_maintainer(state, caller, path.as_str()).await?;
     let res = project_secret::Entity::delete_many()
-        .filter(project_secret::Column::ProjectId.eq(project_id))
+        .filter(project_secret::Column::ProjectId.eq(project_id.clone()))
         .filter(project_secret::Column::Name.eq(name))
         .exec(&state.db)
         .await?;
+    evict_source_bundles(state, &project_id).await?;
     Ok(res.rows_affected > 0)
+}
+
+/// Deletes the sources that this server fetched with credentials of `project`, whose secrets changed.
+pub(crate) async fn evict_source_bundles(state: &AppState, project: &ProjectId) -> ApiResult<()> {
+    let dir = ci_options::state_dir(&state.data_dir);
+    let project = project.as_str().to_owned();
+    let evict = move || guest::evict_source_bundles(&dir, &project);
+    let evicted = tokio::task::spawn_blocking(evict).await;
+    evicted.map_err(ApiError::internal)?.map_err(|error| {
+        ApiError::internal(format!(
+            "the secret was changed, but sources fetched with the old one are still cached: {error:#}"
+        ))
+    })
 }
 
 pub(crate) async fn list_audit(
@@ -534,10 +646,19 @@ pub(crate) async fn record_audit_event(
     hit_count: u64,
 ) -> anyhow::Result<()> {
     let now = Utc::now();
+    // The job may have outlived the secret.
+    let secret = match secret_id {
+        Some(id) => {
+            project_secret::Entity::find_by_id(id.clone())
+                .one(&state.db)
+                .await?
+        }
+        None => None,
+    };
     secret_audit_event::ActiveModel {
         id: Set(SecretAuditId::new()),
         project_id: Set(project_id.clone()),
-        secret_id: Set(secret_id.cloned()),
+        secret_id: Set(secret.as_ref().map(|secret| secret.id.clone())),
         secret_name: Set(secret_name.to_owned()),
         job_id: Set(job_id),
         host: Set(host.to_owned()),
@@ -548,12 +669,8 @@ pub(crate) async fn record_audit_event(
     }
     .insert(&state.db)
     .await?;
-    if let Some(id) = secret_id
-        && let Some(row) = project_secret::Entity::find_by_id(id.clone())
-            .one(&state.db)
-            .await?
-    {
-        let mut active = row.into_active_model();
+    if let Some(secret) = secret {
+        let mut active = secret.into_active_model();
         active.last_used_at = Set(Some(now));
         active.update(&state.db).await?;
     }
@@ -563,6 +680,8 @@ pub(crate) async fn record_audit_event(
 /// One decrypted HTTP header credential rule for a source fetch VM.
 #[derive(Clone)]
 pub(crate) struct ProjectFetchRule {
+    /// Names the rule in the hits that the proxy counts.
+    pub id: String,
     pub secret_id: ProjectSecretId,
     pub secret_name: String,
     pub host: String,
@@ -589,6 +708,37 @@ pub(crate) struct ProjectFetchCredentials {
     pub rules: Vec<ProjectFetchRule>,
 }
 
+/// The host patterns of the secrets that [`fetch_credentials_for_project`] gives.
+pub(crate) async fn source_fetch_hosts(
+    db: &DatabaseConnection,
+    project_id: &ProjectId,
+) -> ApiResult<Vec<String>> {
+    let rows = source_fetch_rows(db, project_id).await?;
+    let hosts = rows.into_iter().map(|row| allowed_hosts(row.allowed_hosts));
+    Ok(hosts
+        .collect::<anyhow::Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
+fn allowed_hosts(json: serde_json::Value) -> anyhow::Result<Vec<String>> {
+    serde_json::from_value(json).context("the stored hosts of a secret are invalid")
+}
+
+async fn source_fetch_rows(
+    db: &DatabaseConnection,
+    project_id: &ProjectId,
+) -> Result<Vec<project_secret::Model>, DbErr> {
+    project_secret::Entity::find()
+        .filter(project_secret::Column::ProjectId.eq(project_id.clone()))
+        .filter(project_secret::Column::Kind.eq(ProjectSecretKind::HttpHeader))
+        .filter(project_secret::Column::Availability.eq(SecretAvailability::SourceFetch))
+        .order_by_asc(project_secret::Column::Name)
+        .all(db)
+        .await
+}
+
 /// Loads `HttpHeader` secrets marked [`SecretAvailability::SourceFetch`] for `project_id`,
 /// producing host-side proxy rules and a deterministic version-bound `cache_scope` so credentialed
 /// source bundles are strictly isolated per project and invalidated on secret rotation/deletion.
@@ -596,39 +746,21 @@ pub(crate) async fn fetch_credentials_for_project(
     state: &AppState,
     project_id: &ProjectId,
 ) -> anyhow::Result<Option<ProjectFetchCredentials>> {
-    use sha2::Digest as _;
-    let rows = project_secret::Entity::find()
-        .filter(project_secret::Column::ProjectId.eq(project_id.clone()))
-        .filter(project_secret::Column::Kind.eq(ProjectSecretKind::HttpHeader))
-        .filter(project_secret::Column::Availability.eq(SecretAvailability::SourceFetch))
-        .order_by_asc(project_secret::Column::Name)
-        .all(&state.db)
-        .await?;
+    let rows = source_fetch_rows(&state.db, project_id).await?;
     if rows.is_empty() {
         return Ok(None);
     }
-    let mut version_hash = sha2::Sha256::new();
-    version_hash.update(project_id.as_str().as_bytes());
-    version_hash.update(b"\0");
+    let cache_scope = scope_of(project_id, &rows);
     let mut rules = Vec::new();
     for row in rows {
         let plain_bytes = state.secrets.decrypt(project_id, &row.ciphertext)?;
         let value = String::from_utf8(plain_bytes).context("decrypted secret is not UTF-8")?;
-        let allowed_hosts: Vec<String> =
-            serde_json::from_value(row.allowed_hosts).unwrap_or_default();
         let header = row
             .header_name
             .unwrap_or_else(|| "authorization".to_owned());
-        version_hash.update(row.id.as_str().as_bytes());
-        version_hash.update(b":");
-        version_hash.update(row.version.to_be_bytes());
-        version_hash.update(b":");
-        version_hash.update(header.as_bytes());
-        version_hash.update(b"\0");
-        for host in allowed_hosts {
-            version_hash.update(host.as_bytes());
-            version_hash.update(b"\0");
+        for host in allowed_hosts(row.allowed_hosts)? {
             rules.push(ProjectFetchRule {
+                id: format!("{}:{}", row.id.as_str(), rules.len()),
                 secret_id: row.id.clone(),
                 secret_name: row.name.clone(),
                 host,
@@ -640,12 +772,62 @@ pub(crate) async fn fetch_credentials_for_project(
     if rules.is_empty() {
         return Ok(None);
     }
-    let digest = version_hash.finalize();
-    let hex_digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(Some(ProjectFetchCredentials {
-        cache_scope: format!("{}:{hex_digest}", project_id.as_str()),
-        rules,
-    }))
+    Ok(Some(ProjectFetchCredentials { cache_scope, rules }))
+}
+
+/// Names the sources fetched with the secrets `rows` of the project: its ID, and a hash that differs
+/// after each change of one.
+fn scope_of(project_id: &ProjectId, rows: &[project_secret::Model]) -> String {
+    use sha2::Digest as _;
+    let mut hash = sha2::Sha256::new();
+    for row in rows {
+        hash.update(row.id.as_str());
+        hash.update(b":");
+        hash.update(row.version.to_be_bytes());
+    }
+    let digest = hex::encode(hash.finalize());
+    format!("{}:{digest}", project_id.as_str())
+}
+
+/// The [`ProjectFetchCredentials::cache_scope`] of the project now.
+pub(crate) async fn source_fetch_scope(
+    db: &DatabaseConnection,
+    project_id: &ProjectId,
+) -> Result<Option<String>, DbErr> {
+    let rows = source_fetch_rows(db, project_id).await?;
+    Ok((!rows.is_empty()).then(|| scope_of(project_id, &rows)))
+}
+
+/// Records what the proxy counted for a fetch of `job_id` with `credentials`, by the ID of the rule.
+pub(crate) async fn record_source_fetches(
+    state: &AppState,
+    project_id: &ProjectId,
+    job_id: Option<i64>,
+    credentials: &ProjectFetchCredentials,
+    hits: &BTreeMap<String, u64>,
+) -> anyhow::Result<()> {
+    for (id, &hits) in hits {
+        let Some(rule) = credentials.rules.iter().find(|rule| rule.id == *id) else {
+            continue;
+        };
+        if hits == 0 {
+            continue;
+        }
+        let (host, port) = audit_host(&rule.host);
+        record_audit_event(
+            state,
+            project_id,
+            Some(&rule.secret_id),
+            &rule.secret_name,
+            job_id,
+            host,
+            port,
+            "source_fetch",
+            hits,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Decrypts secrets of `project_id` available for a scheduled or trunk job.
@@ -673,8 +855,7 @@ pub(crate) async fn decrypt_for_job(
     for row in rows {
         let plain_bytes = state.secrets.decrypt(project_id, &row.ciphertext)?;
         let value = String::from_utf8(plain_bytes).context("decrypted secret is not UTF-8")?;
-        let allowed_hosts: Vec<String> =
-            serde_json::from_value(row.allowed_hosts).unwrap_or_default();
+        let allowed_hosts = allowed_hosts(row.allowed_hosts)?;
         out.push(DecryptedSecret {
             id: row.id,
             name: row.name,
@@ -758,6 +939,114 @@ mod tests {
         assert!(vault.decrypt(&p1, &bad).is_err());
     }
 
+    #[test]
+    fn patterns_cover_what_the_proxy_matches() {
+        for (pattern, host, port, covers) in [
+            ("gitlab.com", "gitlab.com", 443, true),
+            ("gitlab.com", "gitlab.com", 8443, false),
+            ("git.corp:8443", "git.corp", 8443, true),
+            ("git.corp:8443", "git.corp", 443, false),
+            ("*.corp", "git.corp", 443, true),
+            ("*.corp", "corp", 443, false),
+            ("*.corp", "evilcorp", 443, false),
+            ("[::1]:8080", "::1", 8080, true),
+        ] {
+            assert_eq!(
+                pattern_covers(pattern, host, port),
+                covers,
+                "{pattern} {host}:{port}"
+            );
+        }
+        assert_eq!(audit_host("git.corp:8443"), ("git.corp", 8443));
+        assert_eq!(audit_host("gitlab.com"), ("gitlab.com", 443));
+    }
+
+    #[tokio::test]
+    async fn a_missing_key_with_encrypted_rows_is_not_replaced() {
+        let f = ProjectFixture::new("alice/deploy").await;
+        let dir = tempfile::tempdir().unwrap();
+        // Nothing is encrypted yet.
+        let vault = SecretVault::open(dir.path(), &f.state.db).await.unwrap();
+        let project = rows::project_id(&*f.project().await);
+        let ciphertext = vault.encrypt(&project, b"value").unwrap();
+        project_secret::ActiveModel {
+            id: Set(ProjectSecretId::new()),
+            project_id: Set(project),
+            name: Set("TOKEN".into()),
+            kind: Set(ProjectSecretKind::File),
+            header_name: Set(None),
+            allowed_hosts: Set(serde_json::json!([])),
+            availability: Set(SecretAvailability::TrunkEffects),
+            ciphertext: Set(ciphertext),
+            dry_run_value: Set(None),
+            version: Set(1),
+            created_by_id: Set(None),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            last_used_at: Set(None),
+        }
+        .insert(&f.state.db)
+        .await
+        .unwrap();
+        SecretVault::open(dir.path(), &f.state.db).await.unwrap();
+
+        let key = dir.path().join(KEY_FILE);
+        let kept = std::fs::read(&key).unwrap();
+        std::fs::remove_file(&key).unwrap();
+        let error = SecretVault::open(dir.path(), &f.state.db)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("is missing"), "{error}");
+        assert!(!key.exists());
+        std::fs::write(&key, format!("{}\n", "00".repeat(32))).unwrap();
+        let error = SecretVault::open(dir.path(), &f.state.db)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("can't decrypt"), "{error}");
+        std::fs::write(&key, kept).unwrap();
+        SecretVault::open(dir.path(), &f.state.db).await.unwrap();
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[tokio::test]
+    async fn a_changed_or_deleted_fetch_secret_drops_the_sources_it_fetched() {
+        let f = ProjectFixture::new("alice/deploy").await;
+        let path = f.project_path();
+        let project = rows::project_id(&*f.project().await);
+        let bundles = ci_options::state_dir(&f.state.data_dir).join("dependency-bundles");
+        std::fs::create_dir_all(&bundles).unwrap();
+        let mine = bundles.join(format!("private-v2-{project}-aa-bb.tar"));
+        let other = bundles.join(format!("private-v2-{}-aa-bb.tar", ProjectId::new()));
+        std::fs::write(&other, "x").unwrap();
+        let save = async |value: &str| {
+            let secret = UpsertProjectSecret {
+                name: "GIT".into(),
+                kind: ProjectSecretKind::HttpHeader,
+                header_name: None,
+                allowed_hosts: vec!["git.example.org".into()],
+                availability: Some(SecretAvailability::SourceFetch),
+                value: value.into(),
+                dry_run_value: None,
+            };
+            upsert(&f.state, &f.alice.user, &path, secret)
+                .await
+                .unwrap();
+        };
+        save("one-token").await;
+        std::fs::write(&mine, "x").unwrap();
+        save("two-token").await;
+        assert!(!mine.exists());
+        std::fs::write(&mine, "x").unwrap();
+        assert!(delete(&f.state, &f.alice.user, &path, "GIT").await.unwrap());
+        assert!(!mine.exists());
+        assert!(other.exists());
+    }
+
     #[tokio::test]
     async fn write_only_secret_crud_auth_and_audit() {
         let f = ProjectFixture::new("alice/deploy").await;
@@ -786,6 +1075,24 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(bad.code, "bad_host_pattern");
+        // So is a key that no effect could use, as a single-line field would leave it.
+        let bad = upsert(
+            &f.state,
+            &f.alice.user,
+            &path,
+            UpsertProjectSecret {
+                name: "DEPLOY_KEY".into(),
+                kind: ProjectSecretKind::SshKey,
+                header_name: None,
+                allowed_hosts: vec!["web1.example.com".into()],
+                availability: Some(SecretAvailability::TrunkEffects),
+                value: "-----BEGIN OPENSSH PRIVATE KEY----- b3BlbnNzaC1r -----END OPENSSH PRIVATE KEY-----".into(),
+                dry_run_value: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad.code, "bad_ssh_key");
 
         // Maintainer creates an HTTP secret + a File secret.
         let http_sec = upsert(

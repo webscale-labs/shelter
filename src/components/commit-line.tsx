@@ -1,4 +1,6 @@
+import type { CommitEffects } from "$/ci_effects";
 import type { CommitSummary } from "$/reads";
+import { EffectBadge } from "@/components/ci/effect-badge";
 import { Time } from "@/components/time";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -10,9 +12,10 @@ import { cn } from "@/lib/utils";
 /**
  * The change a page shows: its author, change ID, commit ID, the first line of its description,
  * and when it was authored. With `href`, the whole row links there (its description is the link,
- * stretched over the row; the change ID still copies) and ends with "View change →".
+ * stretched over the row; the change ID still copies) and ends with "View change →". `effects` is
+ * how the effects of the commit went.
  */
-export function CommitLine({ commit, href }: { commit: CommitSummary; href?: string }) {
+export function CommitLine({ commit, href, effects }: { commit: CommitSummary; href?: string; effects?: CommitEffects }) {
   const title = firstLine(commit);
   const author = commitAuthor(commit);
   return (
@@ -48,6 +51,11 @@ export function CommitLine({ commit, href }: { commit: CommitSummary; href?: str
         <Badge tone="warning" size="sm">
           Conflicted
         </Badge>
+      )}
+      {effects && (
+        <span className={cn("shrink-0", href && "max-sm:hidden")}>
+          <EffectBadge effects={effects} />
+        </span>
       )}
       <Time value={commit.author.timestamp} format="narrow" className="shrink-0 text-muted-foreground" />
       {href && (

@@ -25,7 +25,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
 import { shortId } from "@/lib/format";
-import { codeHref } from "@/lib/project-route";
+import { codeHref, commitRev } from "@/lib/project-route";
 import { latestTackTimestamp } from "@/lib/tack";
 
 /**
@@ -65,14 +65,14 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
   return (
     <div className="flex min-w-0 flex-col gap-3">
       <header className="flex min-w-0 flex-wrap items-start gap-3">
-        <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+        <div className="flex min-w-0 flex-1 basis-72 flex-col gap-1.5">
           <h1 className="font-display text-lead text-foreground">
             {hasFlake ? "flake.nix" : ".tack/pins.toml"}
           </h1>
           {description !== null && <p className="text-label text-foreground">{description}</p>}
           <p className="flex flex-wrap items-center gap-x-1.5 text-caption text-muted-foreground">
             <span>evaluated at</span>
-            <span className="font-mono">{trunkLabel(view.rev)}</span>
+            {view.rev !== commitRev(view.commit.commitId) && <span className="font-mono wrap-anywhere">{trunkLabel(view.rev)}</span>}
             <span className="font-mono">{view.commit.changeId.slice(0, Math.max(7, view.commit.changePrefixLen))}</span>
             <span>·</span>
             <span className="font-mono">{shortId(view.commit.commitId)}</span>
@@ -86,7 +86,7 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
             )}
           </p>
         </div>
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           {tack?.lock !== null && tack !== null && (
             <Button variant="secondary" render={<a href={codeHref(path, view.rev, ".tack/pins.lock.json")} />}>
               pins.lock.json
@@ -165,9 +165,11 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
             hasFlake={nix !== null}
             staticDescription={description}
           />
-          {nix !== null && <FlakeAttrInspectorCard path={path} rev={view.rev} />}
+          {nix !== null && (
+            <FlakeAttrInspectorCard key={view.commit.commitId} path={path} rev={view.commit.commitId} />
+          )}
           <FlakeFleetCard path={path} />
-          <FlakeDependentsCard path={path} rev={rev} />
+          <FlakeDependentsCard key={`${path} ${rev ?? ""}`} path={path} rev={rev} />
           <FlakeEffectsCard path={path} />
           <FlakeReproducibilityCard path={path} />
           <FlakeCveCard path={path} />

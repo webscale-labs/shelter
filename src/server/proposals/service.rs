@@ -74,6 +74,8 @@ use super::stack::{
 };
 use super::threads::timed_out;
 use crate::AppState;
+use crate::server::ci;
+use crate::server::ci_runners;
 use crate::server::db::next_work_item_scoped_id;
 use crate::server::entities::{
     issue, project, proposal, proposal_issue, proposal_merge_group, proposal_review,
@@ -1414,7 +1416,9 @@ impl Inputs {
         let rules = projects::merge_rules(&state.db, &target.row).await?;
         let (snapshot, view) = snapshot_view(state, &target.project).await?;
         let keys = KeyRing::load(&state.db).await?;
-        let runner = state.ci.is_some();
+        let runner = rules.checks_pass
+            && (state.ci.is_some()
+                || ci_runners::has_enabled_runner(&state.db, Some(&target.row.id)).await?);
         #[cfg(test)]
         let runner = runner || merge::hooks::CHECKS.lock().contains(&target.row.path);
         Ok(Self {
@@ -1674,9 +1678,9 @@ async fn checks_gates(
             continue;
         };
         let commit = tip.commit_id.hex();
-        let status = match crate::server::ci::recorded_run(&state.db, proposal_id.as_str(), &commit)
-            .await?
-        {
+        let local = state.ci.is_some();
+        let run = ci::recorded_run(&state.db, proposal_id.as_str(), &commit, local);
+        let status = match run.await? {
             // A run without its recorded base (or on another base) does not cover this
             // candidate: the trunk moved or the run predates identity.
             Some(run) if run.base_commit_id.as_deref() == Some(stack.base().hex().as_str()) => {

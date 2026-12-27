@@ -15,6 +15,7 @@ import {
   duplicateFlakeInputs,
   flakeInputTree,
   flakeInputs,
+  followsFix,
   refLabel,
   upstreamRefUrls,
 } from "@/lib/flake";
@@ -24,8 +25,8 @@ import { cn } from "@/lib/utils";
 
 /**
  * Interactive Flake Inputs sidebar card: flat list or transitive Input Tree view, clickable
- * upstream repo & commit links, and static duplicate-input bloat detection with copyable `follows`
- * / Tack `[all_follow]` suggestions and one-click `follows` cleanup proposals.
+ * upstream repo & commit links, and the inputs that flake.lock has more than once, with `follows`
+ * lines to copy and a proposal that adds them to flake.nix and flake.lock.
  */
 export function FlakeInputsCard({
   path,
@@ -267,24 +268,12 @@ function DuplicatesNotice({ path, duplicates }: { path?: string; duplicates: Dup
               </a>
             </p>
           )}
-          {proposalErr && <p className="text-[11px] text-danger">{proposalErr}</p>}
+          {proposalErr && <p className="text-[11px] text-destructive">{proposalErr}</p>}
         </div>
       )}
       <ul className="mt-2 flex flex-col gap-2">
         {duplicates.map((dup) => {
-          const target = dup.rootName ?? dup.canonical.split("/").at(-1) ?? "nixpkgs";
-          const nonRootReferrers = dup.copies
-            .flatMap((c) => c.referrers)
-            .filter((r) => r.includes("."));
-          const followsSnippet =
-            nonRootReferrers.length > 0
-              ? nonRootReferrers
-                  .map((r) => {
-                    const [parent, child] = r.split(".");
-                    return `inputs.${parent}.inputs.${child}.follows = "${target}";`;
-                  })
-                  .join("\n")
-              : `[all_follow]\n${target} = ["${target}"]`;
+          const followsSnippet = followsFix(dup);
           return (
             <li key={dup.canonical} className="flex flex-col gap-1 border-t border-border pt-1.5 first:border-t-0 first:pt-0">
               <div className="flex items-center justify-between gap-2">
@@ -303,7 +292,7 @@ function DuplicatesNotice({ path, duplicates }: { path?: string; duplicates: Dup
                   </span>
                 ))}
               </div>
-              <button
+              {followsSnippet && <button
                 type="button"
                 onClick={() => {
                   void navigator.clipboard.writeText(followsSnippet).then(() => {
@@ -314,7 +303,7 @@ function DuplicatesNotice({ path, duplicates }: { path?: string; duplicates: Dup
                 className="self-start font-mono text-[11px] text-accent hover:underline"
               >
                 {copiedKey === dup.canonical ? "Copied follows suggestion ✓" : "Copy follows fix"}
-              </button>
+              </button>}
             </li>
           );
         })}

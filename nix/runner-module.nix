@@ -83,6 +83,15 @@ in
       description = "Maximum build/check duration in seconds per job.";
     };
 
+    stopTimeoutSecs = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 7200;
+      description = ''
+        How long the service may take to stop. It takes no new jobs and lets the running ones end, so
+        that an effect is not cut off halfway through a deployment. What still runs then is killed.
+      '';
+    };
+
     buildCacheMib = lib.mkOption {
       type = lib.types.ints.unsigned;
       default = 20480;
@@ -121,6 +130,9 @@ in
         Delegate = true;
         Restart = "always";
         RestartSec = 5;
+        # Only the runner gets SIGTERM, and not the VMs of the jobs that it waits for.
+        KillMode = "mixed";
+        TimeoutStopSec = cfg.stopTimeoutSecs;
 
         ExecStart = lib.escapeShellArgs ([
           "${cfg.package}/bin/shelter-runner"

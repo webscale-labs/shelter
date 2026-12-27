@@ -6,9 +6,8 @@
 //! is strictly bound to that token's `(project_id, job_id)` and read-only Nix/SCIP context tools
 //! are restricted to `token.project_id`.
 
-use std::collections::HashMap;
-
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use treat::axum::Json;
 use treat::axum::http::StatusCode;
@@ -18,104 +17,112 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::ci_automation;
 use crate::server::ci_debug::{
-    self, DebugCaller, ExecRequestBody, PromoteBody, RebuildBody, ResetBody, WriteFileBody,
+    self, DebugCaller, ExecRequestBody, PromoteBody, RebuildBody, ResetBody, SessionRequest,
+    WriteFileBody, sessions,
 };
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::reads;
 use crate::server::scip_index;
 
-const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+/// The protocol versions that the endpoint speaks, the newest first.
+const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", UNNAMED_VERSION, "2024-11-05"];
+/// What a request without the version header speaks: later versions require the header.
+const UNNAMED_VERSION: &str = "2025-03-26";
+/// The first version without JSON-RPC batches.
+const NO_BATCHES_SINCE: &str = "2025-06-18";
+const MAX_BATCH: usize = 32;
 
-#[derive(Debug, Deserialize)]
-struct JsonRpcRequest {
-    #[allow(dead_code)]
-    jsonrpc: Option<String>,
-    id: Option<Value>,
-    method: String,
-    #[serde(default)]
-    params: Value,
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+
+fn result_of(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
-#[derive(Debug, Serialize)]
-struct JsonRpcResponse {
-    jsonrpc: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    id: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    result: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<JsonRpcError>,
+fn error_of(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message.into() } })
 }
 
-#[derive(Debug, Serialize)]
-struct JsonRpcError {
-    code: i64,
-    message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    data: Option<Value>,
-}
-
-fn ok_rpc(id: Option<Value>, result: Value) -> Response {
-    Json(JsonRpcResponse {
-        jsonrpc: "2.0",
-        id,
-        result: Some(result),
-        error: None,
-    })
-    .into_response()
-}
-
-fn err_rpc(
-    id: Option<Value>,
-    code: i64,
-    message: impl Into<String>,
-    data: Option<Value>,
+/// Answers the body of a Streamable HTTP MCP POST request, a JSON-RPC 2.0 message or, in the versions
+/// that have them, a batch. `version` is its `MCP-Protocol-Version` header.
+pub async fn handle_post(
+    state: &AppState,
+    caller: &DebugCaller,
+    version: Option<&str>,
+    body: &[u8],
 ) -> Response {
-    Json(JsonRpcResponse {
-        jsonrpc: "2.0",
-        id,
-        result: None,
-        error: Some(JsonRpcError {
-            code,
-            message: message.into(),
-            data,
-        }),
-    })
-    .into_response()
+    let refuse = |code: i64, message: String| {
+        let error = error_of(Value::Null, code, message);
+        (StatusCode::BAD_REQUEST, Json(error)).into_response()
+    };
+    let version = version.unwrap_or(UNNAMED_VERSION);
+    if !PROTOCOL_VERSIONS.contains(&version) {
+        let supported = PROTOCOL_VERSIONS.join(", ");
+        let message = format!("Unsupported MCP version {version:?}; supported: {supported}");
+        return refuse(INVALID_REQUEST, message);
+    }
+    let answer = match serde_json::from_slice(body) {
+        Err(err) => return refuse(PARSE_ERROR, format!("Parse error: {err}")),
+        Ok(Value::Array(_)) if version >= NO_BATCHES_SINCE => {
+            let message = format!("MCP {version} has no JSON-RPC batches");
+            return refuse(INVALID_REQUEST, message);
+        }
+        Ok(Value::Array(batch)) => {
+            if batch.is_empty() || batch.len() > MAX_BATCH {
+                let message = format!("A batch must have 1 to {MAX_BATCH} messages");
+                return refuse(INVALID_REQUEST, message);
+            }
+            let mut answers = Vec::new();
+            for message in batch {
+                answers.extend(answer(state, caller, message, true).await);
+            }
+            Some(Value::Array(answers)).filter(|answers| answers != &json!([]))
+        }
+        Ok(message) => answer(state, caller, message, false).await,
+    };
+    match answer {
+        Some(answer) => Json(answer).into_response(),
+        // Only notifications and responses.
+        None => StatusCode::ACCEPTED.into_response(),
+    }
 }
 
-/// Handles a single JSON-RPC 2.0 Streamable HTTP MCP POST request.
-pub async fn handle_post(state: &AppState, caller: &DebugCaller, body: &[u8]) -> Response {
-    let req: JsonRpcRequest = match serde_json::from_slice(body) {
-        Ok(req) => req,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(JsonRpcResponse {
-                    jsonrpc: "2.0",
-                    id: None,
-                    result: None,
-                    error: Some(JsonRpcError {
-                        code: -32700,
-                        message: format!("Parse error: {err}"),
-                        data: None,
-                    }),
-                }),
-            )
-                .into_response();
+/// The answer to one JSON-RPC message, if it is a request.
+async fn answer(
+    state: &AppState,
+    caller: &DebugCaller,
+    message: Value,
+    in_batch: bool,
+) -> Option<Value> {
+    let Some(method) = message.get("method").and_then(Value::as_str) else {
+        // A client answers only what this server never asks.
+        let is_response = message.get("result").or(message.get("error")).is_some();
+        let error = || error_of(Value::Null, INVALID_REQUEST, "The message has no `method`");
+        return (!is_response).then(error);
+    };
+    let id = match message.get("id") {
+        None => return None,
+        Some(id @ (Value::String(_) | Value::Number(_))) => id.clone(),
+        Some(_) => {
+            let message = "The `id` of a request must be a string or a number";
+            return Some(error_of(Value::Null, INVALID_REQUEST, message));
         }
     };
-
-    // Notifications (no `id`) receive 202 Accepted.
-    if req.id.is_none() && req.method.starts_with("notifications/") {
-        return StatusCode::ACCEPTED.into_response();
-    }
-
-    match req.method.as_str() {
-        "initialize" => ok_rpc(
-            req.id,
+    let params = message.get("params").unwrap_or(&Value::Null);
+    let result = match method {
+        "initialize" if in_batch => {
+            let message = "`initialize` must not be part of a batch";
+            return Some(error_of(id, INVALID_REQUEST, message));
+        }
+        "initialize" => {
+            let wanted = params.get("protocolVersion").and_then(Value::as_str);
+            let known = PROTOCOL_VERSIONS
+                .into_iter()
+                .find(|version| Some(*version) == wanted);
             json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "protocolVersion": known.unwrap_or(PROTOCOL_VERSIONS[0]),
                 "capabilities": {
                     "tools": { "listChanged": false }
                 },
@@ -123,73 +130,137 @@ pub async fn handle_post(state: &AppState, caller: &DebugCaller, body: &[u8]) ->
                     "name": "shelter-mcp",
                     "version": env!("CARGO_PKG_VERSION")
                 }
-            }),
-        ),
-        "ping" => ok_rpc(req.id, json!({})),
-        "tools/list" => ok_rpc(req.id, json!({ "tools": tool_definitions() })),
+            })
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({ "tools": tool_definitions() }),
         "tools/call" => {
-            let name = req
-                .params
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let args = req
-                .params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            match call_tool(state, caller, name, &args).await {
-                Ok(value) => {
-                    let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into());
-                    ok_rpc(
-                        req.id,
-                        json!({
-                            "content": [{ "type": "text", "text": text }],
-                            "structuredContent": value,
-                            "isError": false
-                        }),
-                    )
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                return Some(error_of(id, INVALID_PARAMS, "`params.name` names no tool"));
+            };
+            let no_arguments = json!({});
+            let arguments = params.get("arguments").unwrap_or(&no_arguments);
+            // Boxed: the tools' futures are large.
+            match Box::pin(call_tool(state, caller, name, arguments)).await {
+                Ok(value) => tool_result(value),
+                Err(err) if err.code == UNKNOWN_TOOL => {
+                    return Some(error_of(id, INVALID_PARAMS, err.message));
                 }
-                Err(err) => ok_rpc(
-                    req.id,
-                    json!({
-                        "content": [{ "type": "text", "text": format!("{}: {}", err.code, err.message) }],
+                Err(err) => {
+                    if err.status.is_server_error() {
+                        tracing::error!(tool = name, code = err.code, "{}", err.message);
+                    }
+                    let text = format!("{}: {}", err.code, err.message);
+                    let mut result = json!({
+                        "content": [{ "type": "text", "text": text }],
                         "isError": true
-                    }),
-                ),
+                    });
+                    if let Some(details) = err.details {
+                        result["structuredContent"] = structured(details);
+                    }
+                    result
+                }
             }
         }
-        other => err_rpc(req.id, -32601, format!("Method not found: {other}"), None),
-    }
+        other => {
+            let message = format!("Method not found: {other}");
+            return Some(error_of(id, METHOD_NOT_FOUND, message));
+        }
+    };
+    Some(result_of(id, result))
 }
 
-fn req_str<'a>(args: &'a Value, key: &str) -> ApiResult<&'a str> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            ApiError::bad_request(
-                "missing_argument",
-                format!("Missing required argument `{key}`"),
-            )
-        })
-}
-
-fn req_i64(args: &Value, key: &str) -> ApiResult<i64> {
-    args.get(key).and_then(Value::as_i64).ok_or_else(|| {
-        ApiError::bad_request(
-            "missing_argument",
-            format!("Missing required integer `{key}`"),
-        )
+fn tool_result(value: Value) -> Value {
+    let value = structured(value);
+    json!({
+        "content": [{ "type": "text", "text": format!("{value:#}") }],
+        "structuredContent": value,
+        "isError": false
     })
 }
 
-fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+/// `structuredContent` must be an object: anything else goes into one, as `result`.
+fn structured(value: Value) -> Value {
+    if value.is_object() {
+        value
+    } else {
+        json!({ "result": value })
+    }
+}
+
+const UNKNOWN_TOOL: &str = "unknown_tool";
+
+/// The arguments of a tool as `T`. One of another type is refused, not left out.
+fn arguments<T: DeserializeOwned>(args: &Value) -> ApiResult<T> {
+    T::deserialize(args)
+        .map_err(|err| ApiError::bad_request("bad_arguments", format!("Invalid arguments: {err}")))
+}
+
+#[derive(Deserialize)]
+struct JobArgs {
+    project: String,
+    job_id: i64,
+}
+
+#[derive(Deserialize)]
+struct SessionArgs {
+    project: String,
+    job_id: i64,
+    session_id: String,
+}
+
+#[derive(Deserialize)]
+struct PathArgs {
+    path: Option<String>,
+}
+
+impl PathArgs {
+    fn required(self) -> ApiResult<String> {
+        self.path.ok_or_else(|| {
+            ApiError::bad_request("bad_arguments", "Invalid arguments: missing field `path`")
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct CommitArgs {
+    project: String,
+    commit: String,
+}
+
+#[derive(Deserialize)]
+struct SymbolArgs {
+    project: String,
+    commit: String,
+    symbol: String,
+    file: Option<String>,
+}
+
+fn to_json(value: impl serde::Serialize) -> ApiResult<Value> {
+    serde_json::to_value(value).map_err(ApiError::internal)
+}
+
+/// The request of a tool that works in a debug session, if `name` is one.
+fn session_request(name: &str, args: &Value) -> ApiResult<Option<SessionRequest>> {
+    Ok(Some(match name {
+        "debug_exec" => SessionRequest::Exec(arguments::<ExecRequestBody>(args)?),
+        "debug_read_file" => SessionRequest::ReadFile(arguments::<PathArgs>(args)?.required()?),
+        "debug_write_file" => {
+            let path = arguments::<PathArgs>(args)?.required()?;
+            SessionRequest::WriteFile(path, arguments::<WriteFileBody>(args)?)
+        }
+        "debug_list_dir" => {
+            let path = arguments::<PathArgs>(args)?.path;
+            SessionRequest::ListDir(path.unwrap_or_else(|| "/workspace".to_owned()))
+        }
+        "debug_checkpoint" => SessionRequest::Checkpoint,
+        "debug_reset" => SessionRequest::Reset(arguments::<ResetBody>(args)?),
+        "debug_rebuild" => SessionRequest::Rebuild(arguments::<RebuildBody>(args)?),
+        "debug_diff" => SessionRequest::Diff,
+        "debug_promote_scratch" => SessionRequest::Promote(arguments::<PromoteBody>(args)?),
+        "close_debug_vm" => SessionRequest::Close,
+        _ => return Ok(None),
+    }))
 }
 
 async fn resolve_scoped_project(
@@ -218,235 +289,95 @@ async fn call_tool(
     name: &str,
     args: &Value,
 ) -> ApiResult<Value> {
+    if let Some(request) = session_request(name, args)? {
+        let SessionArgs {
+            project,
+            job_id,
+            session_id,
+        } = arguments(args)?;
+        let path = reads::project_path(&project)?;
+        return sessions::call(state, caller, &path, job_id, &session_id, request).await;
+    }
     match name {
         "get_failed_ci_context" => {
-            let path = reads::project_path(req_str(args, "project")?)?;
-            let job_id = req_i64(args, "job_id")?;
-            let ctx = ci_debug::get_failure_context(state, caller, &path, job_id).await?;
-            Ok(serde_json::to_value(ctx).unwrap_or(Value::Null))
+            let JobArgs { project, job_id } = arguments(args)?;
+            let path = reads::project_path(&project)?;
+            to_json(ci_debug::get_failure_context(state, caller, &path, job_id).await?)
         }
         "open_debug_vm" => {
-            let path = reads::project_path(req_str(args, "project")?)?;
-            let job_id = req_i64(args, "job_id")?;
-            let session = ci_debug::open_debug_session(state, caller, &path, job_id).await?;
-            Ok(serde_json::to_value(session).unwrap_or(Value::Null))
+            let JobArgs { project, job_id } = arguments(args)?;
+            let path = reads::project_path(&project)?;
+            to_json(sessions::open(state, caller, &path, job_id).await?)
         }
-        "debug_exec" => {
-            let path = reads::project_path(req_str(args, "project")?)?;
-            let job_id = req_i64(args, "job_id")?;
-            let sid = req_str(args, "session_id")?;
-            let argv: Vec<String> = args
-                .get("argv")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let env: HashMap<String, String> = args
-                .get("env")
-                .and_then(Value::as_object)
-                .map(|obj| {
-                    obj.iter()
-                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let req = ExecRequestBody {
-                argv,
-                cwd: opt_str(args, "cwd").map(str::to_owned),
-                env,
-                drv_env: opt_str(args, "drv_env").map(str::to_owned),
-                stdin: args.get("stdin").and_then(Value::as_str).map(str::to_owned),
-                timeout_secs: args.get("timeout_secs").and_then(Value::as_u64),
-            };
-            let res = ci_debug::exec_in_session(state, caller, &path, job_id, sid, req).await?;
-            Ok(serde_json::to_value(res).unwrap_or(Value::Null))
-        }
-        "debug_read_file" => {
-            let path = reads::project_path(req_str(args, "project")?)?;
-            let job_id = req_i64(args, "job_id")?;
-            let sid = req_str(args, "session_id")?;
-            let file_path = req_str(args, "path")?;
-            let res =
-                ci_debug::read_session_file(state, caller, &path, job_id, sid, file_path).await?;
-            Ok(serde_json::to_value(res).unwrap_or(Value::Null))
-        }
-        "debug_write_file" => {
-            let path = reads::project_path(req_str(args, "project")?)?;
-            let job_id = req_i64(args, "job_id")?;
-            let sid = req_str(args, "session_id")?;
-            let file_path = req_str(args, "path")?;
-            let content = args
-                .get("content")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    ApiError::bad_request("missing_argument", "Missing required `content`")
-                })?
-                .to_owned();
-            let encoding = opt_str(args, "encoding").map(str::to_owned);
-            let mode = args.get("mode").and_then(Value::as_u64).map(|m| m as u32);
-            let res = ci_debug::write_session_file(
-                state,
-                caller,
-                &path,
-                job_id,
-                sid,
-                file_path,
-                WriteFileBody {
-                    content,
-                    encoding,
-                    mode,
-                },
-            )
-            .await?;
-            Ok(serde_json::to_value(res).unwrap_or(Value::Null))
-        }
-        "debug_list_dir" => {
-            let path = reads::project_path(req_str(args, "project")?)?;
-            let job_id = req_i64(args, "job_id")?;
-            let sid = req_str(args, "session_id")?;
-            let dir_path = opt_str(args, "path").unwrap_or("/workspace");
-            let res =
-                ci_debug::list_session_dir(state, caller, &path, job_id, sid, dir_path).await?;
-            Ok(serde_json::to_value(res).unwrap_or(Value::Null))
-        }
-        "debug_checkpoint" => {
-            let path = reads::project_path(req_str(args, "project")?)?;
-            let job_id = req_i64(args, "job_id")?;
-            let sid = req_str(args, "session_id")?;
-            let res = ci_debug::checkpoint_session(state, caller, &path, job_id, sid).await?;
-            Ok(serde_json::to_value(res).unwrap_or(Value::Null))
-        }
-        "debug_reset" => {
-            let path = reads::project_path(req_str(args, "project")?)?;
-            let job_id = req_i64(args, "job_id")?;
-            let sid = req_str(args, "session_id")?;
-            let checkpoint_id = opt_str(args, "checkpoint_id").map(str::to_owned);
-            let res = ci_debug::reset_session(
-                state,
-                caller,
-                &path,
-                job_id,
-                sid,
-                ResetBody { checkpoint_id },
-            )
-            .await?;
-            Ok(serde_json::to_value(res).unwrap_or(Value::Null))
-        }
-        "debug_rebuild" => {
-            let path = reads::project_path(req_str(args, "project")?)?;
-            let job_id = req_i64(args, "job_id")?;
-            let sid = req_str(args, "session_id")?;
-            let targets: Vec<String> = args
-                .get("targets")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let timeout_secs = args.get("timeout_secs").and_then(Value::as_u64);
-            let res = ci_debug::rebuild_session(
-                state,
-                caller,
-                &path,
-                job_id,
-                sid,
-                RebuildBody {
-                    targets,
-                    timeout_secs,
-                },
-            )
-            .await?;
-            Ok(serde_json::to_value(res).unwrap_or(Value::Null))
-        }
-        "debug_diff" => {
-            let path = reads::project_path(req_str(args, "project")?)?;
-            let job_id = req_i64(args, "job_id")?;
-            let sid = req_str(args, "session_id")?;
-            let res = ci_debug::diff_session(state, caller, &path, job_id, sid).await?;
-            Ok(serde_json::to_value(res).unwrap_or(Value::Null))
-        }
-        "debug_promote_scratch" => {
-            let path = reads::project_path(req_str(args, "project")?)?;
-            let job_id = req_i64(args, "job_id")?;
-            let sid = req_str(args, "session_id")?;
-            let description = opt_str(args, "description").map(str::to_owned);
-            let run_effects = args
-                .get("run_effects")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let res = ci_debug::promote_session_to_scratch(
-                state,
-                caller,
-                &path,
-                job_id,
-                sid,
-                PromoteBody {
-                    description,
-                    run_effects,
-                },
-            )
-            .await?;
-            Ok(serde_json::to_value(res).unwrap_or(Value::Null))
-        }
-        "close_debug_vm" => {
-            let path = reads::project_path(req_str(args, "project")?)?;
-            let job_id = req_i64(args, "job_id")?;
-            let sid = req_str(args, "session_id")?;
-            ci_debug::close_debug_session(state, caller, &path, job_id, sid).await?;
-            Ok(json!({ "closed": true, "session_id": sid }))
+        "list_debug_vms" => {
+            let JobArgs { project, job_id } = arguments(args)?;
+            let path = reads::project_path(&project)?;
+            let live = sessions::list(state, caller, &path, job_id).await?;
+            Ok(json!({ "sessions": live }))
         }
         // ---- Read-only Nix & SCIP context tools ----
         "get_proposal_nix_impact" => {
-            let (path, _proj) =
-                resolve_scoped_project(state, caller, req_str(args, "project")?).await?;
-            let commit = req_str(args, "commit")?;
+            let CommitArgs { project, commit } = arguments(args)?;
+            let (path, _proj) = resolve_scoped_project(state, caller, &project).await?;
             let impact = ci_automation::proposal_nix_impact_inner(
                 state,
                 &caller.user().id,
                 path.as_str(),
-                commit,
+                &commit,
             )
             .await?;
-            Ok(serde_json::to_value(impact).unwrap_or(Value::Null))
+            to_json(impact)
         }
         "get_flake_outputs" => {
-            let (path, _proj) =
-                resolve_scoped_project(state, caller, req_str(args, "project")?).await?;
-            let commit = req_str(args, "commit")?;
+            let CommitArgs { project, commit } = arguments(args)?;
+            let (path, _proj) = resolve_scoped_project(state, caller, &project).await?;
             let eval = ci_automation::flake_evaluation_inner(
                 state,
                 &caller.user().id,
                 path.as_str(),
-                commit,
+                &commit,
             )
             .await?;
-            Ok(serde_json::to_value(eval).unwrap_or(Value::Null))
+            to_json(eval)
         }
         "scip_definition" => {
-            let (path, proj) =
-                resolve_scoped_project(state, caller, req_str(args, "project")?).await?;
-            let commit = req_str(args, "commit")?;
-            let symbol = req_str(args, "symbol")?;
-            let defs =
-                scip_index::resolve_definitions(state, &proj.id, &path, commit, symbol).await?;
-            Ok(serde_json::to_value(defs).unwrap_or(Value::Null))
+            let SymbolArgs {
+                project,
+                commit,
+                symbol,
+                file,
+            } = arguments(args)?;
+            let (_path, proj) = resolve_scoped_project(state, caller, &project).await?;
+            let found = scip_index::resolve_symbol(
+                state,
+                &caller.user().id,
+                &proj,
+                &commit,
+                &symbol,
+                file.as_deref(),
+            );
+            to_json(found.await?)
         }
         "scip_references" => {
-            let (path, proj) =
-                resolve_scoped_project(state, caller, req_str(args, "project")?).await?;
-            let commit = req_str(args, "commit")?;
-            let symbol = req_str(args, "symbol")?;
-            let refs =
-                scip_index::resolve_references(state, &proj.id, &path, commit, symbol).await?;
-            Ok(serde_json::to_value(refs).unwrap_or(Value::Null))
+            let SymbolArgs {
+                project,
+                commit,
+                symbol,
+                file,
+            } = arguments(args)?;
+            let (_path, proj) = resolve_scoped_project(state, caller, &project).await?;
+            let found = scip_index::resolve_references(
+                state,
+                &caller.user().id,
+                &proj,
+                &commit,
+                &symbol,
+                file.as_deref(),
+            );
+            to_json(found.await?)
         }
         other => Err(ApiError::not_found(
-            "unknown_tool",
+            UNKNOWN_TOOL,
             format!("Unknown MCP tool {other:?}"),
         )),
     }
@@ -469,7 +400,19 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "open_debug_vm",
-            "description": "Restore a failed CI job's VM snapshot (or cold-boot fallback) into an airgapped debug VM with read-only /source and writable /workspace.",
+            "description": "Restore a failed CI job's VM snapshot (or cold-boot fallback) into an airgapped debug VM with read-only /source and writable /workspace. If the job ran an effect, the answer's effect_command is the argv that runs it in the VM.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "job_id": { "type": "integer" }
+                },
+                "required": ["project", "job_id"]
+            }
+        }),
+        json!({
+            "name": "list_debug_vms",
+            "description": "List your live debug VMs, to go on with one or to close it when open_debug_vm says that you have too many. Each entry names the project and job_id that its other calls need.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -481,7 +424,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "debug_exec",
-            "description": "Execute a command inside a live debug VM with structured stdout/stderr/exit_code. Optionally pass drv_env (/tmp/nix-build-*) to run inside the failed derivation's exact environment.",
+            "description": "Execute a command inside a live debug VM with structured stdout/stderr/exit_code. A command that runs out of time is killed: the answer then has timed_out, and what it printed until then. Optionally pass drv_env (/tmp/nix-build-*) to run inside the failed derivation's exact environment.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -489,7 +432,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "job_id": { "type": "integer" },
                     "session_id": { "type": "string" },
                     "argv": { "type": "array", "items": { "type": "string" } },
-                    "cwd": { "type": "string" },
+                    "cwd": { "type": "string", "description": "Absolute, or relative to /workspace" },
                     "env": { "type": "object", "additionalProperties": { "type": "string" } },
                     "drv_env": { "type": "string", "description": "Preserved /tmp/nix-build-* directory" },
                     "stdin": { "type": "string" },
@@ -572,7 +515,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "debug_rebuild",
-            "description": "Run offline Nix flake check or Nix build of specific attrs/drvs against /workspace using the VM's warm /nix/store.",
+            "description": "Run offline Nix flake check or Nix build of specific attrs/drvs against /workspace using the VM's warm /nix/store. The answer lists the build directories of failed builds for drv_env, the newest first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -587,7 +530,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "debug_diff",
-            "description": "Get the unified diff and changed-file list between /source and /workspace.",
+            "description": "Get the unified diff and changed-file list between /source and /workspace. New files that a .gitignore ignores are left out.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -652,26 +595,28 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "scip_definition",
-            "description": "Resolve SCIP symbol definitions (including cross-project pinned flake.lock dependencies).",
+            "description": "Look up the documentation and definitions of a SCIP symbol, also in projects that the commit pins and you can read.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project": { "type": "string" },
                     "commit": { "type": "string" },
-                    "symbol": { "type": "string" }
+                    "symbol": { "type": "string" },
+                    "file": { "type": "string", "description": "The file the symbol is in; needed for a `local` one" }
                 },
                 "required": ["project", "commit", "symbol"]
             }
         }),
         json!({
             "name": "scip_references",
-            "description": "Find SCIP references to a symbol across a project revision.",
+            "description": "Find where a project revision uses a SCIP symbol.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project": { "type": "string" },
                     "commit": { "type": "string" },
-                    "symbol": { "type": "string" }
+                    "symbol": { "type": "string" },
+                    "file": { "type": "string", "description": "The file the symbol is in; needed for a `local` one" }
                 },
                 "required": ["project", "commit", "symbol"]
             }
@@ -683,117 +628,131 @@ pub fn tool_definitions() -> Vec<Value> {
 mod tests {
     use super::*;
     use crate::server::ci_debug::{MintDebugTokenRequest, mint_debug_token, verify_debug_token};
-    use crate::server::entities::project as project_entity;
-    use crate::server::enums::{ProjectRole, ProjectVisibility};
-    use crate::server::project::Limits;
+    use crate::server::proposals::rows;
     use crate::server::query::statement;
-    use crate::server::storage::ProjectPath;
-    use crate::server::typeid::ProjectId;
-    use crate::tests::{TestStore, insert_user};
-    use chrono::Utc;
-    use http_body_util::BodyExt as _;
-    use sea_orm::{ActiveModelTrait as _, ActiveValue::Set, ConnectionTrait as _};
+    use crate::tests::fixture::ProjectFixture;
+    use crate::tests::objects::Objects;
+    use crate::tests::{body_bytes, update};
+    use sea_orm::ConnectionTrait as _;
 
-    async fn decode_json(resp: Response) -> Value {
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        serde_json::from_slice(&bytes).unwrap()
+    async fn post(
+        f: &ProjectFixture,
+        caller: &DebugCaller,
+        version: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let body = body.to_string();
+        let response = handle_post(&f.state, caller, version, body.as_bytes()).await;
+        let status = response.status();
+        let body = body_bytes(response).await;
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    fn call(name: &str, arguments: Value) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        })
     }
 
     #[tokio::test]
-    async fn mcp_initialize_list_and_scoped_failure_context() {
-        let store = TestStore::new().await;
-        let state = store.state(Limits::default()).await;
-        let alice = insert_user(&state, "alice", false).await;
-        let path = ProjectPath::parse("alice/mcpdemo").unwrap();
-        let pid = ProjectId::new();
-        project_entity::ActiveModel {
-            id: Set(pid.clone()),
-            path: Set(path.as_str().to_owned()),
-            name: Set("mcpdemo".to_owned()),
-            description: Set(String::new()),
-            visibility: Set(ProjectVisibility::Private),
-            trunk_merge_role: Set(ProjectRole::Maintainer),
-            owner_id: Set(Some(alice.id.clone())),
-            default_bookmark: Set("main".to_owned()),
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
-            ..Default::default()
+    async fn the_tools_answer_with_objects_and_take_no_wrong_arguments() {
+        let f = ProjectFixture::new("alice/demo").await;
+        let mut objects = Objects::new();
+        let commit = objects.commit_files(1, &[], "init", &[("README", "hi")]);
+        f.push(objects, vec![update("main", None, Some(&commit))])
+            .await;
+        let commit = hex::encode(&commit);
+        let project = rows::project_id(&*f.project().await);
+        let mut jobs = Vec::new();
+        for key in ["own", "other"] {
+            let insert = "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, status, log, target_system)
+                 VALUES (?, 'eval', ?, ?, 'failed', 'boom', 'x86_64-linux') RETURNING id";
+            let values = [project.as_str().into(), key.into(), commit.as_str().into()];
+            let row = f.state.db.query_one_raw(statement(insert, values)).await;
+            jobs.push(row.unwrap().unwrap().try_get_by_index::<i64>(0).unwrap());
         }
-        .insert(&state.db)
-        .await
-        .unwrap();
+        let alice = DebugCaller::User(f.alice.user.clone());
+        let request = MintDebugTokenRequest::default();
+        let minted = mint_debug_token(&f.state, &alice, &f.project_path(), jobs[0], request).await;
+        let token = verify_debug_token(&f.state, &minted.unwrap().token).await;
+        let token = DebugCaller::DebugToken(token.unwrap());
 
-        state
-            .db
-            .execute_raw(statement(
-                "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, status, log, target_system)
-                 VALUES (?, 'scratch', 'scratch:mcp', '0123456789abcdef0123456789abcdef01234567', 'failed', 'boom\n', 'x86_64-linux')",
-                [pid.as_str().into()],
-            ))
-            .await
-            .unwrap();
-        let job_id: i64 = state
-            .db
-            .query_one_raw(statement("SELECT MAX(id) FROM sandbox_jobs", []))
-            .await
-            .unwrap()
-            .unwrap()
-            .try_get_by_index(0)
-            .unwrap();
+        let context = |job: i64| {
+            let arguments = json!({ "project": "alice/demo", "job_id": job });
+            call("get_failed_ci_context", arguments)
+        };
+        let (_, own) = post(&f, &token, None, context(jobs[0])).await;
+        assert_eq!(own["result"]["isError"], false, "{own}");
+        assert_eq!(own["result"]["structuredContent"]["log_tail"], "boom");
+        // It exists, and alice may debug it, but not with this token.
+        let (_, other) = post(&f, &token, None, context(jobs[1])).await;
+        assert_eq!(other["result"]["isError"], true, "{other}");
+        let (_, other) = post(&f, &alice, None, context(jobs[1])).await;
+        assert_eq!(other["result"]["isError"], false, "{other}");
 
-        let user_caller = DebugCaller::User(alice.clone());
-        let created = mint_debug_token(
-            &state,
-            &user_caller,
-            &path,
-            job_id,
-            MintDebugTokenRequest::default(),
-        )
-        .await
-        .unwrap();
-        let tok_caller =
-            DebugCaller::DebugToken(verify_debug_token(&state, &created.token).await.unwrap());
+        // Nothing is recorded, which is no object.
+        let arguments = json!({ "project": "alice/demo", "commit": commit });
+        let outputs = call("get_flake_outputs", arguments);
+        let (_, outputs) = post(&f, &token, None, outputs).await;
+        let expected = json!({ "result": null });
+        assert_eq!(
+            outputs["result"]["structuredContent"], expected,
+            "{outputs}"
+        );
 
-        // initialize
-        let init_body =
-            serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}))
-                .unwrap();
-        let init_resp = decode_json(handle_post(&state, &tok_caller, &init_body).await).await;
-        assert_eq!(init_resp["result"]["serverInfo"]["name"], "shelter-mcp");
+        for argv in [json!(["sleep", 5]), json!("ls"), json!(null)] {
+            let arguments = json!({ "project": "alice/demo", "job_id": jobs[0], "session_id": "dbg", "argv": argv });
+            let (_, refused) = post(&f, &token, None, call("debug_exec", arguments)).await;
+            let text = refused["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.starts_with("bad_arguments"), "{text}");
+        }
+        let (_, unknown) = post(&f, &token, None, call("debug_nothing", json!({}))).await;
+        assert_eq!(unknown["error"]["code"], INVALID_PARAMS);
+    }
 
-        // tools/list
-        let list_body =
-            serde_json::to_vec(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        let list_resp = decode_json(handle_post(&state, &tok_caller, &list_body).await).await;
-        assert!(list_resp["result"]["tools"].as_array().unwrap().len() >= 16);
+    #[tokio::test]
+    async fn a_batch_needs_a_version_that_has_them() {
+        let f = ProjectFixture::new("alice/demo").await;
+        let alice = DebugCaller::User(f.alice.user.clone());
+        let ping = |id: Value| json!({ "jsonrpc": "2.0", "id": id, "method": "ping" });
+        let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        let batch = json!([ping(json!(1)), initialized, ping(json!("b")), { "id": 3 }]);
+        for version in [None, Some("2025-03-26")] {
+            let (status, answers) = post(&f, &alice, version, batch.clone()).await;
+            assert_eq!(status, StatusCode::OK);
+            let ids: Vec<_> = answers
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| &a["id"])
+                .collect();
+            assert_eq!(ids, [&json!(1), &json!("b"), &Value::Null]);
+        }
+        for (version, body) in [
+            ("2025-06-18", batch),
+            ("1999-01-01", ping(json!(1))),
+            ("2025-03-26", json!([])),
+        ] {
+            let (status, body) = post(&f, &alice, Some(version), body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{version}");
+            assert_eq!(body["error"]["code"], INVALID_REQUEST);
+        }
+        let (status, _) = post(&f, &alice, None, json!([initialized])).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
 
-        // tools/call get_failed_ci_context with matching job_id succeeds
-        let call_body = serde_json::to_vec(&json!({
-            "jsonrpc":"2.0",
-            "id":3,
-            "method":"tools/call",
-            "params":{
-                "name":"get_failed_ci_context",
-                "arguments":{"project":"alice/mcpdemo","job_id":job_id}
-            }
-        }))
-        .unwrap();
-        let call_resp = decode_json(handle_post(&state, &tok_caller, &call_body).await).await;
-        assert_eq!(call_resp["result"]["isError"], false);
-        assert_eq!(call_resp["result"]["structuredContent"]["job_id"], job_id);
-
-        // tools/call get_failed_ci_context with wrong job_id is rejected
-        let wrong_body = serde_json::to_vec(&json!({
-            "jsonrpc":"2.0",
-            "id":4,
-            "method":"tools/call",
-            "params":{
-                "name":"get_failed_ci_context",
-                "arguments":{"project":"alice/mcpdemo","job_id":job_id + 99}
-            }
-        }))
-        .unwrap();
-        let wrong_resp = decode_json(handle_post(&state, &tok_caller, &wrong_body).await).await;
-        assert_eq!(wrong_resp["result"]["isError"], true);
+        for (wanted, agreed) in [
+            ("2025-03-26", "2025-03-26"),
+            ("2025-06-18", "2025-06-18"),
+            ("2099-01-01", "2025-06-18"),
+        ] {
+            let params = json!({ "protocolVersion": wanted });
+            let body =
+                json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": params });
+            let (_, body) = post(&f, &alice, None, body).await;
+            assert_eq!(body["result"]["protocolVersion"], agreed);
+        }
     }
 }

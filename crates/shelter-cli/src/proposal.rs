@@ -1480,11 +1480,18 @@ async fn cmd_view(
     ))
     .await
     .map_err(user_error)?;
-    let pins = net(client.proposal_pins(number)).await.unwrap_or_default();
+    let pins = net(client.proposal_pins(number)).await;
     let mut out = ui.stdout();
     write_detail(&mut out, &detail, &url)?;
     write_links(&mut out, links, &entry.path)?;
-    write_pins(&mut out, &pins)?;
+    match pins {
+        Ok(pins) => write_pins(&mut out, &pins)?,
+        // The rest of the proposal doesn't need them, and older servers don't have them.
+        Err(error) => writeln!(
+            ui.warning_default(),
+            "Could not load the pinned inputs: {error}"
+        )?,
+    }
     Ok(())
 }
 
@@ -1590,16 +1597,22 @@ fn write_pins(
     out: &mut dyn std::io::Write,
     pins: &shelter_proto::rest::ProposalPinsView,
 ) -> std::io::Result<()> {
-    if pins.pins.is_empty() {
+    if pins.pins.is_empty() && pins.warnings.is_empty() {
         return Ok(());
     }
     writeln!(out)?;
     writeln!(out, "Pinned inputs:")?;
+    for warning in &pins.warnings {
+        writeln!(out, "  warning: {warning}")?;
+    }
     for pin in &pins.pins {
         let action = if pin.can_update { " [update available]" } else { "" };
         writeln!(out, "  {}  {}{action}", pin.input, pin.summary)?;
         if let Some(warning) = &pin.warning {
             writeln!(out, "    warning: {warning}")?;
+        }
+        if let Some(command) = &pin.update_command {
+            writeln!(out, "    to update it: {command}")?;
         }
     }
     Ok(())

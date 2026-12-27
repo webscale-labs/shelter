@@ -1,5 +1,7 @@
 //! Per-project extra source fetch hosts (§3.3) and private-project input grants (§3.2 C2).
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait as _, ColumnTrait as _, DatabaseConnection, EntityTrait as _,
@@ -40,7 +42,8 @@ pub struct UpsertProjectFetchHost {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectInputGrantSummary {
     pub consumer_project_id: String,
-    pub consumer_path: String,
+    /// Null for a project that the viewer can't read.
+    pub consumer_path: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -75,6 +78,11 @@ async fn resolve_maintainer_project(
         ));
     }
     Ok(project)
+}
+
+/// The project whose grants count for `target`: a subproject follows its parent.
+fn grant_target(target: project::Model) -> ProjectId {
+    target.parent_id.unwrap_or(target.id)
 }
 
 /// Returns all configured extra fetch hosts for `project_id`.
@@ -209,26 +217,28 @@ pub(crate) async fn list_input_grants_inner(
 ) -> ApiResult<Vec<ProjectInputGrantSummary>> {
     let target = resolve_maintainer_project(state, viewer, path).await?;
     let grants = project_input_grant::Entity::find()
-        .filter(project_input_grant::Column::TargetProjectId.eq(target.id))
+        .filter(project_input_grant::Column::TargetProjectId.eq(grant_target(target)))
         .order_by_asc(project_input_grant::Column::CreatedAt)
         .all(&state.db)
         .await
         .map_err(ApiError::internal)?;
-    let mut out = Vec::with_capacity(grants.len());
-    for grant in grants {
-        if let Some(consumer) = project::Entity::find_by_id(grant.consumer_project_id.clone())
-            .one(&state.db)
-            .await
-            .map_err(ApiError::internal)?
-        {
-            out.push(ProjectInputGrantSummary {
-                consumer_project_id: consumer.id.into_string(),
-                consumer_path: consumer.path,
-                created_at: grant.created_at,
-            });
-        }
-    }
-    Ok(out)
+    let consumers = grants.iter().map(|grant| grant.consumer_project_id.clone());
+    let mut paths: HashMap<ProjectId, String> = project::Entity::find()
+        .filter(project::Column::Id.is_in(consumers))
+        .filter(access::readable_by(&viewer.id))
+        .all(&state.db)
+        .await?
+        .into_iter()
+        .map(|consumer| (consumer.id, consumer.path))
+        .collect();
+    Ok(grants
+        .into_iter()
+        .map(|grant| ProjectInputGrantSummary {
+            consumer_path: paths.remove(&grant.consumer_project_id),
+            consumer_project_id: grant.consumer_project_id.into_string(),
+            created_at: grant.created_at,
+        })
+        .collect())
 }
 
 pub(crate) async fn add_input_grant_inner(
@@ -253,27 +263,28 @@ pub(crate) async fn add_input_grant_inner(
             "Consumer project not found",
         ));
     }
-    if consumer.id == target.id {
+    let target = grant_target(target);
+    if consumer.id == target {
         return Err(ApiError::bad_request(
             "self_grant",
             "A project can already read its own commits without an input grant",
         ));
     }
     if let Some(existing) =
-        project_input_grant::Entity::find_by_id((target.id.clone(), consumer.id.clone()))
+        project_input_grant::Entity::find_by_id((target.clone(), consumer.id.clone()))
             .one(&state.db)
             .await
             .map_err(ApiError::internal)?
     {
         return Ok(ProjectInputGrantSummary {
             consumer_project_id: consumer.id.into_string(),
-            consumer_path: consumer.path,
+            consumer_path: Some(consumer.path),
             created_at: existing.created_at,
         });
     }
     let now = Utc::now();
     project_input_grant::ActiveModel {
-        target_project_id: Set(target.id),
+        target_project_id: Set(target),
         consumer_project_id: Set(consumer.id.clone()),
         granted_by_id: Set(Some(viewer.id.clone())),
         created_at: Set(now),
@@ -283,27 +294,33 @@ pub(crate) async fn add_input_grant_inner(
     .map_err(ApiError::internal)?;
     Ok(ProjectInputGrantSummary {
         consumer_project_id: consumer.id.into_string(),
-        consumer_path: consumer.path,
+        consumer_path: Some(consumer.path),
         created_at: now,
     })
 }
 
+/// Revokes the grant to `consumer`: a project's path, or its ID, as the viewer may not be able to read
+/// a project that another maintainer granted access.
 pub(crate) async fn revoke_input_grant_inner(
     state: &AppState,
     viewer: &user::Model,
     target_path: &str,
-    consumer_path: &str,
+    consumer: &str,
 ) -> ApiResult<bool> {
     let target = resolve_maintainer_project(state, viewer, target_path).await?;
-    let parsed_consumer = ProjectPath::parse(consumer_path.trim())
-        .ok_or_else(|| ApiError::bad_request("bad_path", "Invalid consumer project path"))?;
-    let Some(consumer) = projects::find_by_path(&state.db, parsed_consumer.as_str())
-        .await
-        .map_err(ApiError::internal)?
-    else {
-        return Ok(false);
+    let consumer = match ProjectId::parse(consumer) {
+        Ok(id) => id,
+        Err(_) => {
+            let path = ProjectPath::parse(consumer.trim()).ok_or_else(|| {
+                ApiError::bad_request("bad_path", "Invalid consumer project path")
+            })?;
+            match access::find(&state.db, &viewer.id, path.as_str()).await? {
+                Some(consumer) => consumer.id,
+                None => return Ok(false),
+            }
+        }
     };
-    let res = project_input_grant::Entity::delete_by_id((target.id, consumer.id))
+    let res = project_input_grant::Entity::delete_by_id((grant_target(target), consumer))
         .exec(&state.db)
         .await
         .map_err(ApiError::internal)?;
@@ -363,9 +380,9 @@ pub async fn revoke_project_input(
     state: &AppState,
     viewer: Extract<SignedIn>,
     path: String,
-    consumer_path: String,
+    consumer: String,
 ) -> ApiResult<bool> {
-    revoke_input_grant_inner(state, viewer.user(), &path, &consumer_path).await
+    revoke_input_grant_inner(state, viewer.user(), &path, &consumer).await
 }
 
 #[cfg(test)]

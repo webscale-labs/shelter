@@ -1,12 +1,5 @@
 //! `shelter-runner`: remote sandboxed Nix CI agent for Shelter.
 
-mod archive;
-mod backend;
-mod client;
-mod pins;
-mod ssh_agent;
-mod worker;
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -15,12 +8,12 @@ use clap::Parser;
 use shelter_proto::runner::{
     DEFAULT_POLL_TIMEOUT_SECS, RUNNER_TOKEN_PREFIX, normalize_labels,
 };
+use shelter_runner::backend::{CgroupSelection, PlaypenBackend, PlaypenBackendConfig, SandboxBackend as _};
+use shelter_runner::client::RunnerClient;
+use shelter_runner::worker::{WorkerConfig, WorkerPool};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
-
-use crate::backend::{CgroupSelection, PlaypenBackend, PlaypenBackendConfig, SandboxBackend as _};
-use crate::client::RunnerClient;
-use crate::worker::{WorkerConfig, WorkerPool};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -144,9 +137,15 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    // systemd stops a service with SIGTERM.
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("received interrupt signal, draining runner");
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        tracing::info!("asked to stop; draining runner");
         let _ = shutdown_tx.send(true);
     });
 

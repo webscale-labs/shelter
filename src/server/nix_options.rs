@@ -16,7 +16,7 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::reads::full_commit_id;
+use crate::server::reads::published_commit_id;
 use crate::server::repo::backend::ShelterBackend;
 use crate::server::repo::files;
 use crate::server::repo::job;
@@ -53,7 +53,7 @@ pub async fn nix_module_options(
 ) -> ApiResult<Vec<NixModuleOption>> {
     let project_path = access::project_path(state, &viewer.user().id, &path).await?;
     let snapshot = state.registry.snapshot(&project_path).await?;
-    let id = full_commit_id(&commit, snapshot.repo().store().commit_id_length())?;
+    let id = published_commit_id(&commit, &snapshot)?;
     scan_commit_options(&snapshot, id).await
 }
 

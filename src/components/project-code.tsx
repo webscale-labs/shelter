@@ -1,5 +1,6 @@
 import { Fragment, type ReactNode } from "react";
 import { visitorUser } from "$/auth";
+import { type CommitEffects, commitEffects } from "$/ci_effects";
 import {
   browseFiles,
   type CommitSummary,
@@ -20,6 +21,7 @@ import { CodeFileTree, type TreeDir } from "@/components/code-file-tree";
 import { FileIcon, treeItem } from "@/components/file-icon";
 import type { FileIconName } from "@/components/file-icons.generated";
 import { FileName } from "@/components/file-name";
+import { EffectBadge, type EffectsByCommit, effectsByCommit } from "@/components/ci/effect-badge";
 import { CommitLine } from "@/components/commit-line";
 import { Entries, FileContent } from "@/components/project-files";
 import { Time } from "@/components/time";
@@ -103,6 +105,8 @@ type Rail = {
   refs: RevsetRefs | null;
   /** The selected change is not on the line, so no row of it is tinted. */
   offLine: boolean;
+  /** How the effects of the changes and of the selected one went. */
+  effects: EffectsByCommit;
 };
 
 /**
@@ -131,7 +135,9 @@ async function loadRail(
         )
       : Promise.resolve(false),
   ]);
-  return { log, refs, offLine };
+  const commits = new Set("failed" in log ? [] : log.commits.map((commit) => commit.commitId));
+  if (selected) commits.add(selected.commitId);
+  return { log, refs, offLine, effects: effectsByCommit(await commitEffects(path, [...commits])) };
 }
 
 /**
@@ -179,7 +185,13 @@ export async function ProjectCode({
   }
 
   const { view } = read;
-  const top = <CommitLine commit={view.commit} href={changeHref(path, view.commit.commitId)} />;
+  const top = (rail: Rail) => (
+    <CommitLine
+      commit={view.commit}
+      href={changeHref(path, view.commit.commitId)}
+      effects={rail.effects.get(view.commit.commitId)}
+    />
+  );
   const breadcrumb = <CodeBreadcrumb path={path} rev={view.rev} file={view.path} search={pathSearch} />;
 
   if (view.entries) {
@@ -189,7 +201,7 @@ export async function ProjectCode({
         breadcrumb={breadcrumb}
         aside={<ChangesRail path={path} here={here} file={view.path} state={state} rail={rail} selected={view.commit} />}
       >
-        {top}
+        {top(rail)}
         <Entries path={path} view={view} search={pathSearch} />
       </CodeLayout>
     );
@@ -206,7 +218,7 @@ export async function ProjectCode({
       tree={<FileTree key={view.commit.commitId} path={path} view={view} tree={tree} search={pathSearch} />}
       aside={<FileSidebar path={path} here={here} view={view} state={state} symbols={symbols} history={history} />}
     >
-      {top}
+      {top(history)}
       <FileOrConflict path={path} read={read} search={pathSearch} />
     </CodeLayout>
   );
@@ -597,6 +609,7 @@ function LogPanel({
             path={path}
             commit={selected}
             href={codeHref(path, commitRev(selected.commitId), file, railSearch(state))}
+            effects={rail.effects.get(selected.commitId)}
             current
             note={
               <>
@@ -637,6 +650,7 @@ function LogPanel({
               path={path}
               commit={commit}
               href={codeHref(path, commitRev(commit.commitId), file, railSearch(state))}
+              effects={rail.effects.get(commit.commitId)}
               current={commit.commitId === selected?.commitId}
             />
           ))}
@@ -708,12 +722,14 @@ function ChangeRow({
   path,
   commit,
   href,
+  effects,
   current,
   note,
 }: {
   path: string;
   commit: CommitSummary;
   href: string;
+  effects: CommitEffects | undefined;
   current: boolean;
   note?: ReactNode;
 }) {
@@ -737,6 +753,7 @@ function ChangeRow({
             Divergent
           </Badge>
         )}
+        <EffectBadge effects={effects} />
         <span className="ms-auto min-w-0 truncate text-muted-foreground">
           {author && `${author} · `}
           <Time value={commit.author.timestamp} format="narrow" />

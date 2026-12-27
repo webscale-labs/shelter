@@ -58,7 +58,7 @@ Before wiring secrets into VMs, upgrade `crates/playpen/src/egress/` so secrets 
 
 The File kind exists because some tools sign requests with the secret itself (AWS SigV4, GPG), so no proxy substitution can stand in for it.
 
-**Availability:** default is trunk effects only. A secret can also be offered to scheduled jobs. Proposal checks never get secrets, because the author can already run any code there. Scratch runs get the secret's dry-run value (§7).
+**Availability:** default is trunk effects only. A secret can also be offered to scheduled jobs. Proposal checks never get secrets, because the author can already run any code there. A source-fetch credential stays on the host, and serves a commit off trunk only for pins that trunk's lock has identically, that are other commits of a repository of trunk's lock in a commit of the lock updater, or that a maintainer allowed for that one commit by starting its check (`ci_shelter_pins::job_inputs`, `approve_inputs`). Scratch runs get the secret's dry-run value (§7).
 
 **How it fits the code:**
 
@@ -73,7 +73,7 @@ The File kind exists because some tools sign requests with the secret itself (AW
 
 Shelter signs a per-job SSH user certificate that lives for the job, held in an agent on the host, so no deploy key enters the VM or Shelter's database. Nothing like this exists today: runners authenticate with `shlr_` and `shlj_` bearer tokens (`ci_runners.rs`, `ci_runner_api.rs`).
 
-**What users get:** a project's deploy targets add one line to `sshd_config`, `TrustedUserCAKeys` with the project's CA public key, shown on the Secrets page. A NixOS module option in Shelter's flake can write it. No private key is ever pasted into Shelter.
+**What users get:** a project's deploy targets trust the project's CA public key (`TrustedUserCAKeys`) and list the principals of each user (`AuthorizedPrincipalsFile`). The NixOS module `shelter-ssh-ca` of Shelter's flake writes both, and the deploy settings show the configuration for it. No private key is ever pasted into Shelter.
 
 **How a job gets a cert:**
 
@@ -130,6 +130,8 @@ Playpen builds for `aarch64-linux` but only checks `x86_64-linux`. A small, inde
 
 Flakes that already use `hercules-ci-effects` run their effects on Shelter unchanged, after trunk builds pass, one at a time per bookmark. Needs §1 and §2.
 
+**Implemented** in `crates/shelter-effects`, `ci_effects.rs` and `ci_schedules.rs`; [flake-page.md](flake-page.md#effects-and-fleet) has the parts, and [operations.md](../docs/operations.md#effects-and-deployments) the behavior.
+
 **The format to match** (from the Hercules docs and `effects/effect/effects-setup-hook.sh`):
 
 - `herculesCI` is a flake output, a function or an attribute set. Its arguments include `ref`, `branch`, `tag`, `rev`, `shortRev`, and `primaryRepo` (`outPath`, `owner`, `name`, `webUrl`, `remoteHttpUrl`, `forgeType`, ...).
@@ -146,18 +148,18 @@ Flakes that already use `hercules-ci-effects` run their effects on Shelter uncha
 3. **Queue.** An `effect` kind in `sandbox_jobs`, keyed by op seq and bookmark, eligible only for the server's own effects pool, project-scoped runners, and instance runners with server-controlled `trusted_for_effects = true` (§1). A job starts only when the previous effect on that bookmark has ended. When a newer push lands, older queued effects on that bookmark are marked `superseded`, unless the effect opts out (e.g. a release publisher). **Never auto-retry effects on lease timeout:** set `max_attempts = 1` so the lease reaper marks lost leases as `error` (manual retry) instead of double-deploying. Effects run only for deploy bookmarks (trunk by default; maintainers may add others with audit logging).
 4. **Run.** A Playpen `Sandbox` in a separate pool (using a thin effects image or a host-staged read-only `/nix/store` mount populated from the effect's closure — not a `NixSession`). `Network::Proxy` with: the project's deploy hosts in `allow` (with per-entry `allow_private` where approved), its HTTP-header/token secrets as placeholder-substituting `CredentialRule`s, a `Route` for `shelter.internal` to the state API, configurable `IDLE_TIMEOUT`, and Playpen's dedicated SSH-agent vsock port. The builder runs with the derivation's environment, wrapped in a timeout from the effect or the project.
 5. **Secrets file.** Shelter writes `HERCULES_CI_SECRETS_JSON`. HTTP secrets (including `hercules-ci`) appear as per-job placeholders that Playpen's proxy substitutes only on requests to their allowed hosts (`shelter.internal` for `hercules-ci`). File-kind secrets are written as real values, with warnings on the Secrets page and result page.
-6. **State files** are stored per project and name in S3, served by the state endpoint.
+6. **State files** are stored per project and name in the data directory (`effect-state/`), served by the state endpoint.
 7. **Results** show on the commit and the bookmark: log, exit, duration, and which secrets and hosts it used (from Playpen's credential-use audit events and the host SSH agent's sign log).
 
 **Not at first:** `GitToken` secrets (Shelter refuses `git-receive-pack` anyway), `__hci_effect_mounts`, `extraInputs`.
 
-**The `deploy-rs` effect.** Shelter's flake exports `lib.effects.deployRs { node, profile ? "system" }`, built with `mkEffect`. It reads the node's data from the flake's `deploy` output at evaluation time, so the profile path is in the effect's closure and nothing is evaluated during the deploy. At run time:
+**The `deploy-rs` effect.** Shelter's flake exports `lib.effects.deployRs { deploy, node, profile ? "system" }` (`nix/deploy-rs-effect.nix`), where `node` is the name in `deploy.nodes`. The profile path is in the effect's closure and nothing is evaluated during the deploy. At run time:
 
 - SSH goes through the proxy tunnel to the node's `host:22`, with the vsock-forwarded SSH agent and the job's CA cert.
 - The effect writes an SSH config with `ProxyCommand`, `UserKnownHostsFile`, `StrictHostKeyChecking=yes`, `ServerAliveInterval 30`, and `ServerAliveCountMax 3` (preventing proxy idle timeouts during activation/rollback waits), and passes `-F <ssh_config>` via both `~/.ssh/config` and `NIX_SSHOPTS` so `nix-copy-closure` / `nix copy` uses the same tunnel.
 - The target substitutes from the project's Nix cache if it can reach it, otherwise the effect copies the closure over SSH.
 - `deploy-rs`'s magic rollback needs the effect's timeout to exceed activation plus confirm time (defaults 240 s and 30 s; verify during implementation). The effect sets its timeout from the node's settings.
-- Whether to drive the `deploy` binary with `--skip-checks` or call its activation step directly needs a short spike.
+- The effect does not use the `deploy` binary, which evaluates the flake. It calls the `activate-rs` of the profile, and confirms by deleting its canary file, as `deploy` does.
 
 ## 7. Testing CI and effects without throwaway commits
 
@@ -207,9 +209,8 @@ The Nix impact card lists CVEs that a proposal adds to an output's runtime closu
 **How it runs:**
 
 - **Vulnerability database spike first:** NVD retired legacy JSON 1.1 feeds in Dec 2023, so upstream `vulnix` needs either NVD API v2 (with key/rate-limiting), a maintained community mirror/fork, or an alternative feed (e.g. OSV / `nix-vulns`). Verify the exact scanner + feed refresh mechanism before baking the scanner into `image-nix`.
-- Run the scanner inside the check VM, offline, right after the build: the derivations and outputs are already in the guest's store.
-- The vulnerability database comes in read-only through `/dependencies`. The server refreshes it daily in a fetch VM allowed to reach the chosen feed, and keeps one shared copy for all projects.
-- Output: CVE IDs per output, stored beside the closure snapshot.
+- As built, the server scans the recorded closure snapshots itself, when a report is read ([flake-page.md](flake-page.md#cve-reports)). A scan in the check VM would only know the advisories of the day of the build, and would trust the project's VM for the result.
+- The server downloads the feeds itself, daily, into one shared database. They are operator-chosen URLs whose JSON is parsed in memory-safe code with size limits, and a fetch VM would leave that parsing on the host anyway, and need CI to be set up.
 - **The report** is head minus base, per output: "Adds CVE-2026-1234 (openssl 3.4.1)". Whitelists use a TOML file in the repo (compatible with `vulnix`'s format), so the same file works locally.
 
 ## 10. Reproducibility checks
@@ -221,9 +222,9 @@ A project can opt in to rebuilding trunk outputs on a schedule it sets, and Shel
 **How it fits the code:**
 
 - **Scheduler.** CI has none today. Reuse the pattern of `lock_update_schedules` (`lock_update.rs:192-213`) as a general CI schedule table. `onSchedule` jobs from §6 use the same table, so build it once, with cron-like fields that match Hercules' `when`.
-- **Playpen.** Add a `rebuild(paths)` method on `NixSession` (`playpen-nix`). Because `nix build --rebuild` needs the original output valid in `/nix/store` *and* the `.drv` plus all build-time `inputDrvs` offline, it runs inside a full `NixSession`: evaluate the commit with its locked inputs, stage build inputs, substitute the existing output from the project cache, run `nix build --rebuild --keep-failed` offline, and on a mismatch export `<storePath>.check` as a NAR before closing the VM.
+- **Playpen.** `NixSession::rebuild(drv, limit, max_nar_bytes)` rebuilds one derivation offline: it imports the original from the project's cache, or builds it first, stages everything needed to build the derivation again (a supplied output would hide that its inputs are missing), builds it a second time, and compares the NAR hash of every output. NARs of outputs that differ are read out with `rebuild_nar`.
 - **Jobs.** A `reproducibility` kind in `sandbox_jobs`, lowest priority, one per project at a time. It rebuilds each checked derivation from scratch, so it costs about as much as a cold trunk build of those outputs.
-- **On a difference,** keep both NARs (original and `.check`) for a week, and show which files differ. Running `diffoscope` is a later step: it is heavy and needs its own image.
+- **On a difference,** keep both NARs (original and rebuilt) for a week, and show which files differ. Running `diffoscope` is a later step: it is heavy and needs its own image.
 
 Proposals are left out, as decided on 2026-12-26.
 

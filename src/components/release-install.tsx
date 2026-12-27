@@ -36,7 +36,7 @@ export function NixInstall({
           </Snippet>
           <p className="text-caption text-muted-foreground">
             Then install the store path, e.g.{" "}
-            <span className="font-mono">nix profile install {packages[0].storePath}</span>. Some
+            <span className="font-mono wrap-anywhere">nix profile install {packages[0].storePath}</span>. Some
             outputs are not installable; unpack them instead.
           </p>
         </div>

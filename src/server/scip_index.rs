@@ -1,116 +1,108 @@
-//! SCIP code intelligence indices with cross-project pinned links (`agent-docs/nix-forge-plan.md` §8).
+//! Code intelligence of a project's files, from SCIP indices (`agent-docs/nix-forge-plan.md` §8).
 //!
-//! Parses standard SCIP protobuf (`index.scip`) using `prost`, stores compact per-commit/per-file
-//! lookup blobs on disk under `<data_dir>/scip-indices/<project_id>/<commit_id>/` (avoiding
-//! hundreds of thousands of occurrence rows in SQLite), keeps only commit-level metadata and
-//! cross-project package-to-project mappings in SQLite, supports nearest-indexed-ancestor lookup,
-//! and resolves cross-project symbol definitions to the exact pinned Shelter commit in `flake.lock`.
+//! A trunk job makes the indices of its commit ([`plan_builds`]): the outputs `scip.<system>.<name>`
+//! of the flake, or else what an indexer in the default dev shell makes. [`ingest`] merges them into
+//! the files of [`scip_store`] under [`ProjectFiles::ScipIndices`]; SQLite only knows which commits
+//! have an index and which project owns the name of a package.
+//!
+//! A commit without an index uses the one of its nearest indexed ancestor, and its positions follow
+//! the lines that did not change since; the others are left out ([`Moved`]). A symbol that the
+//! project does not define is looked up in the Shelter projects that the commit pins, at the pinned
+//! commits. Whatever leaves this module is of projects that the viewer may read, and only of commits
+//! whose CI output they may see ([`ci_shelter_pins::may_see_ci_output`]).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
+use std::path::PathBuf;
 
 use anyhow::Context as _;
+use bstr::ByteSlice as _;
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use prost::Message as _;
-use sea_orm::{ConnectionTrait as _, DatabaseConnection, DbErr, FromQueryResult};
-use serde::{Deserialize, Serialize};
-use sha2::Digest as _;
+use jj_lib::backend::CommitId;
+use jj_lib::diff::{ContentDiff, DiffHunkKind};
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::repo_path::RepoPathBuf;
+use sea_orm::{
+    ColumnTrait as _, ConnectionTrait as _, DatabaseConnection, DbErr, EntityTrait as _,
+    FromQueryResult, QueryFilter as _,
+};
+use shelter_proto::runner::ScipBuild;
 use treat::extract::Extract;
 
 use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
+use crate::server::ci_automation::FlakeOutput;
+use crate::server::ci_runners;
+use crate::server::ci_shelter_pins;
+use crate::server::entities::project;
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::projects::can_maintain;
+use crate::server::project_data::ProjectFiles;
+use crate::server::projects::{can_maintain, write_txn};
 use crate::server::query::statement;
-use crate::server::storage::{ProjectPath, now_millis};
-use crate::server::typeid::ProjectId;
+use crate::server::repo::files::{EntryKind, PathRead};
+use crate::server::repo::lines::Work;
+use crate::server::repo::snapshot::Snapshot;
+use crate::server::scip_store::{self, FileIndex, Location, Span, Symbol, Written};
+use crate::server::storage::{ProjectId as StorageProjectId, now_millis};
+use crate::server::typeid::{ProjectId, UserId};
 
-/// SCIP `SymbolRole::Definition` bitflag (from `scip.proto`).
-pub const ROLE_DEFINITION: i32 = 0x1;
+/// The outputs that one job builds as indices.
+const MAX_BUILDS: usize = 16;
+/// The commits of a project that keep an index, and the bytes they may take together.
+const MAX_INDEXED_COMMITS: usize = 64;
+const MAX_PROJECT_BYTES: i64 = 2 << 30;
+/// The largest file whose positions are carried to another commit.
+const MAX_TEXT_BYTES: usize = 2 << 20;
+/// The files of one answer whose positions are carried to another commit.
+const MAX_MOVED_FILES: usize = 32;
+/// The pinned projects that a lookup considers.
+const MAX_PINS: usize = 64;
 
-// ---------------------------------------------------------------------------
-// Standard SCIP protobuf wire schema (subset required for go-to-def / refs)
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct ScipIndexProto {
-    #[prost(message, optional, tag = "1")]
-    pub metadata: Option<ScipMetadataProto>,
-    #[prost(message, repeated, tag = "2")]
-    pub documents: Vec<ScipDocumentProto>,
-    #[prost(message, repeated, tag = "3")]
-    pub external_symbols: Vec<ScipSymbolInfoProto>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct ScipMetadataProto {
-    #[prost(string, tag = "3")]
-    pub project_root: String,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct ScipDocumentProto {
-    #[prost(string, tag = "4")]
-    pub language: String,
-    #[prost(string, tag = "1")]
-    pub relative_path: String,
-    #[prost(message, repeated, tag = "2")]
-    pub occurrences: Vec<ScipOccurrenceProto>,
-    #[prost(message, repeated, tag = "3")]
-    pub symbols: Vec<ScipSymbolInfoProto>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct ScipOccurrenceProto {
-    /// Either `[start_line, start_char, end_char]` (3 elems) or
-    /// `[start_line, start_char, end_line, end_char]` (4 elems).
-    #[prost(int32, repeated, tag = "1")]
-    pub range: Vec<i32>,
-    #[prost(string, tag = "2")]
-    pub symbol: String,
-    #[prost(int32, tag = "3")]
-    pub symbol_roles: i32,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct ScipSymbolInfoProto {
-    #[prost(string, tag = "1")]
-    pub symbol: String,
-    #[prost(string, repeated, tag = "3")]
-    pub documentation: Vec<String>,
-}
-
-// ---------------------------------------------------------------------------
-// Compact on-disk lookup blobs + public DTOs
-// ---------------------------------------------------------------------------
+/// One merge of indices at a time: it writes hundreds of megabytes, and what lies in the directory
+/// of its project without a row is left over from one that failed.
+static INGESTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ScipOccurrenceView {
+pub struct ScipFileSymbol {
     pub symbol: String,
+    pub display_name: String,
+}
+
+/// An occurrence of a symbol. Lines and columns count from 0, columns in UTF-16 units.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScipOccurrenceView {
+    /// The index in [`ScipFileView::symbols`].
+    pub symbol: u32,
     pub start_line: i32,
     pub start_col: i32,
     pub end_line: i32,
     pub end_col: i32,
     pub is_definition: bool,
-    pub documentation: Option<String>,
 }
 
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScipFileView {
     pub commit_id: String,
-    /// When the requested commit was not indexed directly, names the nearest indexed ancestor.
+    /// The nearest indexed ancestor, when the commit has no index of its own. Its positions are
+    /// those of this commit; lines that changed since then have none.
     pub inherited_from_commit: Option<String>,
     pub relative_path: String,
+    pub symbols: Vec<ScipFileSymbol>,
     pub occurrences: Vec<ScipOccurrenceView>,
+    /// Whether the file has more occurrences than are listed.
+    pub truncated: bool,
 }
 
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScipLocationLink {
     pub project_path: String,
+    /// The commit whose file has the position.
     pub commit_id: String,
     pub relative_path: String,
     pub start_line: i32,
@@ -118,6 +110,26 @@ pub struct ScipLocationLink {
     pub end_line: i32,
     pub end_col: i32,
     pub cross_project: bool,
+    /// Whether the lock file of the asking commit pins that project.
+    pub pinned: bool,
+}
+
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScipSymbolView {
+    pub symbol: String,
+    pub display_name: String,
+    /// Markdown.
+    pub documentation: Option<String>,
+    pub definitions: Vec<ScipLocationLink>,
+}
+
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScipReferences {
+    pub references: Vec<ScipLocationLink>,
+    /// Whether there are more than are listed.
+    pub truncated: bool,
 }
 
 #[treat::schema]
@@ -138,6 +150,7 @@ pub struct ScipProjectStatusView {
     pub symbol_count: i64,
     pub source: Option<String>,
     pub status: Option<String>,
+    /// Why the newest trunk commit has no index, or not all of them.
     pub message: Option<String>,
     pub package_mappings: Vec<ScipPackageMappingView>,
 }
@@ -148,534 +161,1042 @@ pub struct ScipSymbolSearchMatch {
     pub symbol: String,
     pub display_name: String,
     pub relative_path: String,
-    /// 1-based line number suitable for `#L{line}` code links.
+    /// From 1, as in the `#L{line}` of code links.
     pub line: i32,
     pub commit_id: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct StoredFileOccurrences {
-    relative_path: String,
-    occurrences: Vec<StoredOccurrence>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct StoredOccurrence {
-    symbol: String,
-    start_line: i32,
-    start_col: i32,
-    end_line: i32,
-    end_col: i32,
-    is_definition: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    documentation: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct StoredSymbolDef {
-    relative_path: String,
-    start_line: i32,
-    start_col: i32,
-    end_line: i32,
-    end_col: i32,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-struct StoredCommitSymbolMap {
-    definitions: BTreeMap<String, Vec<StoredSymbolDef>>,
-    references: BTreeMap<String, Vec<StoredSymbolDef>>,
-}
-
-/// Parsed SCIP global symbol coordinates (`<scheme> <manager> <pkg> <version> <descriptor>`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ParsedScipSymbol {
-    pub scheme: String,
-    pub manager: String,
-    pub package_name: String,
-    pub version: String,
-    pub descriptor: String,
-}
-
-/// Parses a global SCIP symbol string (e.g. `rust-analyzer cargo my-crate 0.1.0 foo/Bar#`).
-/// Returns `None` for local symbols (`local ...`).
-pub fn parse_scip_symbol(symbol: &str) -> Option<ParsedScipSymbol> {
-    if symbol.starts_with("local ") {
-        return None;
-    }
-    let mut parts = symbol.splitn(5, ' ');
-    let scheme = parts.next()?.to_owned();
-    let manager = parts.next()?.to_owned();
-    let package_name = parts.next()?.to_owned();
-    let version = parts.next()?.to_owned();
-    let descriptor = parts.next()?.to_owned();
-    if manager == "." || package_name == "." {
-        return None;
-    }
-    Some(ParsedScipSymbol {
-        scheme,
-        manager,
-        package_name,
-        version,
-        descriptor,
-    })
-}
-
-/// Creates `shelter_scip_commits` and `shelter_scip_packages` metadata tables in SQLite.
+/// Creates the tables of the indices. Older servers could not make an index, so of their rows only
+/// the overrides count.
 pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    db.execute_raw(statement(
+    let known = async |table: &str, column: &str| {
+        db.query_one_raw(statement(
+            "SELECT 1 FROM pragma_table_info(?) WHERE name = ?",
+            [table.into(), column.into()],
+        ))
+        .await
+        .map(|row| row.is_some())
+    };
+    // The systems of a commit used to share a row. The next trunk build makes its index again.
+    if !known("shelter_scip_commits", "system").await? {
+        db.execute_unprepared("DROP TABLE IF EXISTS shelter_scip_commits")
+            .await?;
+    }
+    for sql in [
+        // Each system that builds a commit has an index of its own, as its code can differ.
         "CREATE TABLE IF NOT EXISTS shelter_scip_commits (
              project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
              commit_id TEXT NOT NULL,
+             system TEXT NOT NULL,
              indexed_at INTEGER NOT NULL,
              file_count INTEGER NOT NULL DEFAULT 0,
              symbol_count INTEGER NOT NULL DEFAULT 0,
              source TEXT NOT NULL DEFAULT 'flake_output',
              status TEXT NOT NULL DEFAULT 'indexed',
              message TEXT,
-             PRIMARY KEY (project_id, commit_id)
+             dir TEXT,
+             size_bytes INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (project_id, commit_id, system)
          ) WITHOUT ROWID",
-        [],
-    ))
-    .await?;
-    db.execute_raw(statement(
         "CREATE TABLE IF NOT EXISTS shelter_scip_packages (
              project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
              manager TEXT NOT NULL,
              package_name TEXT NOT NULL,
              target_project_path TEXT NOT NULL,
              is_override INTEGER NOT NULL DEFAULT 0,
+             target_project_id TEXT REFERENCES projects (id) ON DELETE CASCADE,
              PRIMARY KEY (project_id, manager, package_name)
          ) WITHOUT ROWID",
-        [],
-    ))
-    .await?;
-    db.execute_raw(statement(
-        "CREATE INDEX IF NOT EXISTS shelter_scip_pkg_lookup
-         ON shelter_scip_packages (manager, package_name, is_override)",
-        [],
-    ))
-    .await?;
+        // The project that the name of a package stands for, where no pin or override decides:
+        // the first one with an index that defines it.
+        "CREATE TABLE IF NOT EXISTS shelter_scip_owners (
+             manager TEXT NOT NULL,
+             package_name TEXT NOT NULL,
+             project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+             PRIMARY KEY (manager, package_name)
+         ) WITHOUT ROWID",
+        "CREATE INDEX IF NOT EXISTS shelter_scip_owners_project
+         ON shelter_scip_owners (project_id)",
+    ] {
+        db.execute_raw(statement(sql, [])).await?;
+    }
+    if !known("shelter_scip_packages", "target_project_id").await? {
+        db.execute_unprepared(
+            "ALTER TABLE shelter_scip_packages
+             ADD COLUMN target_project_id TEXT REFERENCES projects (id) ON DELETE CASCADE",
+        )
+        .await?;
+    }
+    for sql in [
+        "DELETE FROM shelter_scip_packages WHERE is_override = 0",
+        "UPDATE shelter_scip_packages SET target_project_id =
+             (SELECT id FROM projects WHERE path = target_project_path)
+         WHERE target_project_id IS NULL",
+        "DROP INDEX IF EXISTS shelter_scip_pkg_lookup",
+    ] {
+        db.execute_raw(statement(sql, [])).await?;
+    }
     Ok(())
 }
 
-fn commit_index_dir(data_dir: &Path, project_id: &ProjectId, commit_id: &str) -> PathBuf {
-    data_dir
-        .join("scip-indices")
-        .join(project_id.as_str())
-        .join(commit_id)
+// ---------------------------------------------------------------------------------------------
+// Making an index
+// ---------------------------------------------------------------------------------------------
+
+/// How a job tried to make one index: the file, or why there is none.
+pub(crate) struct ScipResult {
+    pub build: ScipBuild,
+    pub index: Result<PathBuf, String>,
 }
 
-fn file_blob_name(relative_path: &str) -> String {
-    let digest = hex::encode(sha2::Sha256::digest(relative_path.as_bytes()));
-    format!("file-{digest}.json")
-}
-
-fn decode_range(range: &[i32]) -> Option<(i32, i32, i32, i32)> {
-    match range {
-        [sl, sc, ec] => Some((*sl, *sc, *sl, *ec)),
-        [sl, sc, el, ec] => Some((*sl, *sc, *el, *ec)),
-        _ => None,
-    }
-}
-
-/// Ingests raw `index.scip` protobuf bytes for `(project_id, project_path, commit_id)`, writing
-/// compact per-file and per-commit JSON lookup blobs to disk and recording commit & package
-/// metadata in SQLite.
-pub(crate) async fn ingest_scip_bytes(
-    db: &DatabaseConnection,
-    data_dir: &Path,
-    project_id: &ProjectId,
-    project_path: &str,
-    commit_id: &str,
-    source: &str,
-    raw_scip: &[u8],
-) -> anyhow::Result<(i64, i64)> {
-    let index = ScipIndexProto::decode(raw_scip).context("decode index.scip protobuf")?;
-    let dir = commit_index_dir(data_dir, project_id, commit_id);
-    std::fs::create_dir_all(&dir)?;
-
-    let mut symbol_docs: BTreeMap<String, String> = BTreeMap::new();
-    for ext in &index.external_symbols {
-        if !ext.documentation.is_empty() {
-            symbol_docs.insert(ext.symbol.clone(), ext.documentation.join("\n"));
+/// The indices to make of the trunk commit `commit` on `system`: all of its flake's `scip` outputs,
+/// or, for a flake without any on any system, what the indexers of its languages make.
+pub(crate) async fn plan_builds(
+    state: &AppState,
+    project: &ProjectId,
+    commit: &str,
+    system: &str,
+    outputs: &[FlakeOutput],
+) -> Vec<ScipBuild> {
+    let of_system = |kind: &'static str| {
+        outputs
+            .iter()
+            .filter(move |output| output.kind == kind && output.system.as_deref() == Some(system))
+    };
+    if of_system("scip").next().is_some() {
+        let mut names = HashSet::new();
+        let builds: Vec<ScipBuild> = of_system("scip")
+            .filter_map(|output| {
+                Some(ScipBuild {
+                    name: build_name(&output.name, &mut names),
+                    derivation: output.derivation.clone()?,
+                    indexer: None,
+                })
+            })
+            .take(MAX_BUILDS)
+            .collect();
+        if builds.is_empty() {
+            let errors: Vec<_> = of_system("scip")
+                .filter_map(|output| output.error.as_deref())
+                .collect();
+            record_failure(state, project, commit, system, "scip", &errors.join("\n")).await;
         }
+        return builds;
     }
-    for doc in &index.documents {
-        for sym in &doc.symbols {
-            if !sym.documentation.is_empty() {
-                symbol_docs.insert(sym.symbol.clone(), sym.documentation.join("\n"));
+    let mut others: Vec<&str> = outputs
+        .iter()
+        .filter(|output| output.kind == "scip")
+        .filter_map(|output| output.system.as_deref())
+        .collect();
+    if !others.is_empty() {
+        others.sort_unstable();
+        others.dedup();
+        // The flake says what its index is, and the job of that system makes it, if there is one.
+        match ci_runners::eligible_systems(&state.db, project, state.ci.is_some()).await {
+            Ok(built) if !others.iter().any(|other| built.iter().any(|s| s == other)) => {
+                let message = format!(
+                    "The flake has scip outputs for {} only, and no runner builds for that",
+                    others.join(", ")
+                );
+                record_failure(state, project, commit, system, "scip", &message).await;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(project = project.as_str(), %error, "could not list the systems of the runners");
             }
         }
+        return Vec::new();
     }
-
-    let mut symbol_map = StoredCommitSymbolMap::default();
-    let mut defined_packages: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut file_count = 0i64;
-
-    for doc in &index.documents {
-        if doc.relative_path.is_empty() || doc.relative_path.contains("..") {
-            continue;
+    let shell = of_system("devShells")
+        .find(|output| output.name == "default")
+        .and_then(|output| output.derivation.clone());
+    let Some(shell) = shell else {
+        return Vec::new();
+    };
+    let snapshot = match state.registry.snapshot_by_id(storage_id(project)).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            tracing::warn!(project = project.as_str(), %error, "could not look for languages to index");
+            return Vec::new();
         }
-        let mut stored_occs = Vec::with_capacity(doc.occurrences.len());
-        for occ in &doc.occurrences {
-            let Some((sl, sc, el, ec)) = decode_range(&occ.range) else {
-                continue;
-            };
-            if occ.symbol.is_empty() {
-                continue;
-            }
-            let is_def = (occ.symbol_roles & ROLE_DEFINITION) != 0;
-            let loc = StoredSymbolDef {
-                relative_path: doc.relative_path.clone(),
-                start_line: sl,
-                start_col: sc,
-                end_line: el,
-                end_col: ec,
-            };
-            if is_def {
-                symbol_map
-                    .definitions
-                    .entry(occ.symbol.clone())
-                    .or_default()
-                    .push(loc);
-                if let Some(parsed) = parse_scip_symbol(&occ.symbol) {
-                    defined_packages.insert((parsed.manager, parsed.package_name));
-                }
-            } else {
-                symbol_map
-                    .references
-                    .entry(occ.symbol.clone())
-                    .or_default()
-                    .push(loc);
-            }
-            stored_occs.push(StoredOccurrence {
-                symbol: occ.symbol.clone(),
-                start_line: sl,
-                start_col: sc,
-                end_line: el,
-                end_col: ec,
-                is_definition: is_def,
-                documentation: symbol_docs.get(&occ.symbol).cloned(),
+    };
+    let mut builds = Vec::new();
+    for (file, indexer) in [
+        ("Cargo.toml", "rust-analyzer"),
+        ("package.json", "scip-typescript"),
+    ] {
+        if let Ok(Some(_)) = read_text(&snapshot, commit, file).await {
+            builds.push(ScipBuild {
+                name: indexer.to_owned(),
+                derivation: shell.clone(),
+                indexer: Some(indexer.to_owned()),
             });
         }
-        let blob = StoredFileOccurrences {
-            relative_path: doc.relative_path.clone(),
-            occurrences: stored_occs,
-        };
-        let blob_path = dir.join(file_blob_name(&doc.relative_path));
-        std::fs::write(&blob_path, serde_json::to_vec(&blob)?)?;
-        file_count += 1;
     }
+    builds
+}
 
-    let symbol_count = symbol_map.definitions.len() as i64;
-    std::fs::write(dir.join("symbols.json"), serde_json::to_vec(&symbol_map)?)?;
+/// The name of a flake output as a file name that none of `names` is.
+fn build_name(name: &str, names: &mut HashSet<String>) -> String {
+    let plain: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "_-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(56)
+        .collect();
+    let mut unique = plain.clone();
+    let mut n = 1;
+    while !names.insert(unique.clone()) {
+        n += 1;
+        unique = format!("{plain}-{n}");
+    }
+    unique
+}
 
-    let now = now_millis();
-    db.execute_raw(statement(
+/// Makes the index of `commit` on `system` from what a job built, in place of an earlier one. Gives
+/// lines for the log of the job, which an index that could not be made does not fail.
+pub(crate) async fn ingest(
+    state: &AppState,
+    project: &ProjectId,
+    commit: &str,
+    system: &str,
+    results: Vec<ScipResult>,
+) -> String {
+    let (mut files, mut names, mut problems) = (Vec::new(), Vec::new(), Vec::new());
+    for ScipResult { build, index } in results {
+        let name = match &build.indexer {
+            Some(indexer) => format!("{indexer} ({system})"),
+            None => format!("scip.{system}.{}", build.name),
+        };
+        match index {
+            Ok(file) => files.push(file),
+            Err(problem) => problems.push(format!("{name}: {}", problem.trim())),
+        }
+        names.push(name);
+    }
+    let source = names.join(", ");
+    let made = if files.is_empty() {
+        None
+    } else {
+        match store(state, project, commit, system, &source, files, &problems).await {
+            Ok(written) => Some(written),
+            Err(error) => {
+                problems.push(format!("{error:#}"));
+                None
+            }
+        }
+    };
+    let mut log = String::new();
+    match &made {
+        Some(written) => {
+            log.push_str(&format!(
+                "\nCode intelligence: indexed {} files with {} definitions.\n",
+                written.files, written.definitions
+            ));
+        }
+        None => {
+            record_failure(
+                state,
+                project,
+                commit,
+                system,
+                &source,
+                &problems.join("\n"),
+            )
+            .await;
+        }
+    }
+    for problem in problems {
+        log.push_str(&format!("\nCode intelligence: no index from {problem}\n"));
+    }
+    log
+}
+
+/// Writes and records the index that `files` are for `commit` on `system`.
+async fn store(
+    state: &AppState,
+    project: &ProjectId,
+    commit: &str,
+    system: &str,
+    source: &str,
+    files: Vec<PathBuf>,
+    problems: &[String],
+) -> anyhow::Result<Written> {
+    let _ingesting = INGESTING.lock().await;
+    let root = ProjectFiles::ScipIndices.dir(&state.data_dir, project);
+    let known: HashSet<String> = indexed_commits(&state.db, project)
+        .await?
+        .into_iter()
+        .map(|row| row.dir)
+        .collect();
+    let name = format!("{commit}-{:08x}", rand_suffix()?);
+    let dir = root.join(&name);
+    let write = {
+        let (root, dir) = (root.clone(), dir.clone());
+        tokio::task::spawn_blocking(move || {
+            remove_unknown(&root, &known)?;
+            scip_store::write(&dir, &files).inspect_err(|_| {
+                let _ = std::fs::remove_dir_all(&dir);
+            })
+        })
+    };
+    let written = write.await??;
+    let row = record(
+        state, project, commit, system, source, &name, &written, problems,
+    )
+    .await;
+    // What the change of the rows left without one: this index if it failed, or replaced ones.
+    let known: HashSet<String> = indexed_commits(&state.db, project)
+        .await?
+        .into_iter()
+        .map(|row| row.dir)
+        .collect();
+    tokio::task::spawn_blocking(move || remove_unknown(&root, &known)).await??;
+    row.context("could not record the index")?;
+    Ok(written)
+}
+
+fn rand_suffix() -> anyhow::Result<u32> {
+    let mut bytes = [0; 4];
+    getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("no random number: {error}"))?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+/// Deletes the indices in `root` that `known` does not name.
+fn remove_unknown(root: &std::path::Path, known: &HashSet<String>) -> anyhow::Result<()> {
+    let entries = match std::fs::read_dir(root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !known.contains(entry.file_name().to_string_lossy().as_ref()) {
+            std::fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Records the index `dir` of `commit` on `system`, lets go of the oldest ones over the project's limits, and
+/// gives the project the packages it defines that no other one has.
+#[allow(clippy::too_many_arguments)]
+async fn record(
+    state: &AppState,
+    project: &ProjectId,
+    commit: &str,
+    system: &str,
+    source: &str,
+    dir: &str,
+    written: &Written,
+    problems: &[String],
+) -> Result<(), DbErr> {
+    let id = project.as_str();
+    let txn = write_txn(state).await?;
+    let message = (!problems.is_empty()).then(|| problems.join("\n"));
+    txn.execute_raw(statement(
         "INSERT INTO shelter_scip_commits
-             (project_id, commit_id, indexed_at, file_count, symbol_count, source, status, message)
-         VALUES (?, ?, ?, ?, ?, ?, 'indexed', NULL)
-         ON CONFLICT (project_id, commit_id) DO UPDATE SET
+             (project_id, commit_id, system, indexed_at, file_count, symbol_count, source, status,
+              message, dir, size_bytes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'indexed', ?, ?, ?)
+         ON CONFLICT (project_id, commit_id, system) DO UPDATE SET
              indexed_at = excluded.indexed_at,
              file_count = excluded.file_count,
              symbol_count = excluded.symbol_count,
              source = excluded.source,
-             status = 'indexed',
-             message = NULL",
+             status = excluded.status,
+             message = excluded.message,
+             dir = excluded.dir,
+             size_bytes = excluded.size_bytes",
         [
-            project_id.as_str().into(),
-            commit_id.into(),
-            now.into(),
-            file_count.into(),
-            symbol_count.into(),
+            id.into(),
+            commit.into(),
+            system.into(),
+            now_millis().into(),
+            (written.files as i64).into(),
+            (written.definitions as i64).into(),
             source.into(),
+            message.into(),
+            dir.into(),
+            (written.bytes as i64).into(),
         ],
     ))
     .await?;
-
-    // Record discovered packages exported by this project (never overwriting manual overrides).
-    for (manager, pkg) in defined_packages {
-        let _ = db
-            .execute_raw(statement(
-                "INSERT INTO shelter_scip_packages
-                     (project_id, manager, package_name, target_project_path, is_override)
-                 VALUES (?, ?, ?, ?, 0)
-                 ON CONFLICT (project_id, manager, package_name) DO UPDATE SET
-                     target_project_path = CASE
-                         WHEN shelter_scip_packages.is_override = 1 THEN shelter_scip_packages.target_project_path
-                         ELSE excluded.target_project_path
-                     END",
-                [
-                    project_id.as_str().into(),
-                    manager.into(),
-                    pkg.into(),
-                    project_path.into(),
-                ],
-            ))
-            .await;
+    // Each commit with its size, the last indexed first.
+    let mut commits: Vec<(String, i64)> = Vec::new();
+    for row in indexed_commits(&txn, project).await? {
+        match commits.iter_mut().find(|(id, _)| *id == row.commit_id) {
+            Some((_, size)) => *size += row.size_bytes,
+            None => commits.push((row.commit_id, row.size_bytes)),
+        }
     }
-
-    Ok((file_count, symbol_count))
-}
-
-/// Resolves the exact commit to read SCIP blobs from: prefers `commit_id` itself, otherwise falls
-/// back to the latest indexed commit of the project (`inherited_from_commit = Some(...)`).
-async fn resolve_indexed_commit(
-    db: &DatabaseConnection,
-    project_id: &ProjectId,
-    commit_id: &str,
-) -> Result<Option<(String, Option<String>)>, DbErr> {
-    let exact = db
-        .query_one_raw(statement(
-            "SELECT commit_id FROM shelter_scip_commits
-             WHERE project_id = ? AND commit_id = ? AND status = 'indexed'",
-            [project_id.as_str().into(), commit_id.into()],
+    let mut total = 0;
+    for (n, (old, size)) in commits.into_iter().enumerate() {
+        total += size;
+        if n > 0 && (n >= MAX_INDEXED_COMMITS || total > MAX_PROJECT_BYTES) {
+            txn.execute_raw(statement(
+                "DELETE FROM shelter_scip_commits WHERE project_id = ? AND commit_id = ?",
+                [id.into(), old.into()],
+            ))
+            .await?;
+        }
+    }
+    // The packages of a commit are those of all its systems.
+    txn.execute_raw(statement(
+        "DELETE FROM shelter_scip_owners WHERE project_id = ?1 AND NOT EXISTS (
+             SELECT 1 FROM shelter_scip_commits
+             WHERE project_id = ?1 AND commit_id = ?2 AND system <> ?3 AND status = 'indexed')",
+        [id.into(), commit.into(), system.into()],
+    ))
+    .await?;
+    for (manager, package) in &written.packages {
+        txn.execute_raw(statement(
+            "INSERT INTO shelter_scip_owners (manager, package_name, project_id)
+             VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+            [manager.as_str().into(), package.as_str().into(), id.into()],
         ))
         .await?;
-    if exact.is_some() {
-        return Ok(Some((commit_id.to_owned(), None)));
     }
-    let fallback: Option<String> = db
-        .query_one_raw(statement(
-            "SELECT commit_id FROM shelter_scip_commits
-             WHERE project_id = ? AND status = 'indexed'
-             ORDER BY indexed_at DESC LIMIT 1",
-            [project_id.as_str().into()],
-        ))
-        .await?
-        .and_then(|r| r.try_get_by_index(0).ok());
-    Ok(fallback.map(|c| (c.clone(), Some(c))))
+    txn.commit().await
 }
 
-pub(crate) async fn read_file_occurrences(
+/// Records why `commit` has no index of `system`, unless another job made one.
+async fn record_failure(
     state: &AppState,
-    project_id: &ProjectId,
-    commit_id: &str,
-    relative_path: &str,
-) -> ApiResult<Option<ScipFileView>> {
-    let Some((idx_commit, inherited)) =
-        resolve_indexed_commit(&state.db, project_id, commit_id).await?
-    else {
+    project: &ProjectId,
+    commit: &str,
+    system: &str,
+    source: &str,
+    message: &str,
+) {
+    let recorded = state
+        .db
+        .execute_raw(statement(
+            "INSERT INTO shelter_scip_commits
+                 (project_id, commit_id, system, indexed_at, source, status, message)
+             VALUES (?, ?, ?, ?, ?, 'failed', ?)
+             ON CONFLICT (project_id, commit_id, system) DO UPDATE SET
+                 indexed_at = excluded.indexed_at,
+                 source = excluded.source,
+                 message = excluded.message
+             WHERE shelter_scip_commits.status = 'failed'",
+            [
+                project.as_str().into(),
+                commit.into(),
+                system.into(),
+                now_millis().into(),
+                source.into(),
+                message.into(),
+            ],
+        ))
+        .await;
+    if let Err(error) = recorded {
+        tracing::warn!(project = project.as_str(), commit, %error, "could not record a failed index");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Finding an index
+// ---------------------------------------------------------------------------------------------
+
+#[derive(FromQueryResult)]
+struct IndexedCommit {
+    commit_id: String,
+    system: String,
+    /// Whether the job could make all of its indices.
+    complete: bool,
+    file_count: i64,
+    dir: String,
+    size_bytes: i64,
+}
+
+/// The indices of `project`, the last made first.
+async fn indexed_commits(
+    db: &impl sea_orm::ConnectionTrait,
+    project: &ProjectId,
+) -> Result<Vec<IndexedCommit>, DbErr> {
+    IndexedCommit::find_by_statement(statement(
+        "SELECT commit_id, system, message IS NULL AS complete, file_count, dir, size_bytes
+         FROM shelter_scip_commits
+         WHERE project_id = ? AND status = 'indexed'
+         ORDER BY indexed_at DESC, commit_id, system",
+        [project.as_str().into()],
+    ))
+    .all(db)
+    .await
+}
+
+/// The indices of a commit that the viewer may read, which answer together.
+struct Index {
+    snapshot: Snapshot,
+    /// The commit that the index was asked for.
+    commit: String,
+    /// The commit that it is of: this one, or its nearest indexed ancestor.
+    source: String,
+    /// One of each system: complete ones first, then those of more files.
+    dirs: Vec<PathBuf>,
+}
+
+impl Index {
+    fn inherited(&self) -> bool {
+        self.commit != self.source
+    }
+}
+
+fn storage_id(project: &ProjectId) -> StorageProjectId {
+    StorageProjectId::new(*project.uuid().as_bytes())
+}
+
+/// The index for the commit `rev` of `project`, if there is one and `viewer` may see it.
+async fn index_at(
+    state: &AppState,
+    viewer: &UserId,
+    project: &project::Model,
+    rev: &str,
+) -> ApiResult<Option<Index>> {
+    let indexed = indexed_commits(&state.db, &project.id).await?;
+    if indexed.is_empty() {
+        return Ok(None);
+    }
+    let snapshot = state
+        .registry
+        .snapshot_by_id(storage_id(&project.id))
+        .await?;
+    let commit = snapshot.resolve(&symbol_or_id(rev)).await?.hex();
+    let mut source = indexed.iter().find(|row| row.commit_id == commit);
+    if source.is_none() {
+        let any = indexed
+            .iter()
+            .map(|row| format!("commit_id({})", row.commit_id))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let nearest = format!("heads(::commit_id({commit}) & ({any}))");
+        let nearest = snapshot.evaluate(&nearest, 0, 1).await?.items.pop();
+        source = nearest.and_then(|found| {
+            let id = found.id.hex();
+            indexed.iter().find(|row| row.commit_id == id)
+        });
+    }
+    let Some(source) = source.map(|row| row.commit_id.clone()) else {
         return Ok(None);
     };
-    let blob_path = commit_index_dir(&state.data_dir, project_id, &idx_commit)
-        .join(file_blob_name(relative_path));
-    let Ok(bytes) = tokio::fs::read(&blob_path).await else {
-        return Ok(Some(ScipFileView {
-            commit_id: commit_id.to_owned(),
-            inherited_from_commit: inherited,
-            relative_path: relative_path.to_owned(),
-            occurrences: Vec::new(),
-        }));
-    };
-    let stored: StoredFileOccurrences = serde_json::from_slice(&bytes)
-        .map_err(|err| ApiError::internal(format!("corrupt SCIP file blob: {err}")))?;
-    Ok(Some(ScipFileView {
-        commit_id: commit_id.to_owned(),
-        inherited_from_commit: inherited,
-        relative_path: stored.relative_path,
-        occurrences: stored
-            .occurrences
-            .into_iter()
-            .map(|o| ScipOccurrenceView {
-                symbol: o.symbol,
-                start_line: o.start_line,
-                start_col: o.start_col,
-                end_line: o.end_line,
-                end_col: o.end_col,
-                is_definition: o.is_definition,
-                documentation: o.documentation,
-            })
-            .collect(),
+    if !ci_shelter_pins::may_see_ci_output(state, Some(viewer), project, &source).await? {
+        return Ok(None);
+    }
+    let mut systems: Vec<_> = indexed
+        .into_iter()
+        .filter(|row| row.commit_id == source)
+        .collect();
+    systems.sort_by(|a, b| {
+        let rank = |row: &IndexedCommit| (!row.complete, -row.file_count);
+        rank(a).cmp(&rank(b)).then_with(|| a.system.cmp(&b.system))
+    });
+    let root = ProjectFiles::ScipIndices.dir(&state.data_dir, &project.id);
+    Ok(Some(Index {
+        snapshot,
+        commit,
+        source,
+        dirs: systems.into_iter().map(|row| root.join(row.dir)).collect(),
     }))
 }
 
-fn load_symbol_map(
-    data_dir: &Path,
-    project_id: &ProjectId,
-    commit_id: &str,
-) -> Option<StoredCommitSymbolMap> {
-    let path = commit_index_dir(data_dir, project_id, commit_id).join("symbols.json");
-    let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+/// `rev` as a revset: a full commit ID also names a commit that no ref has.
+fn symbol_or_id(rev: &str) -> String {
+    if rev.len() == 40 && rev.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        format!("commit_id({rev})")
+    } else {
+        rev.to_owned()
+    }
 }
 
-/// Resolves definition location(s) for `symbol` inside `project_path` at `commit_id`, falling back
-/// to cross-project pinned Shelter dependencies via `flake.lock` + `shelter_scip_packages`!
-pub(crate) async fn resolve_definitions(
-    state: &AppState,
-    project_id: &ProjectId,
-    project_path: &ProjectPath,
-    commit_id: &str,
-    symbol: &str,
-) -> ApiResult<Vec<ScipLocationLink>> {
-    let Some((idx_commit, _)) = resolve_indexed_commit(&state.db, project_id, commit_id).await?
-    else {
-        return Ok(Vec::new());
-    };
-    if let Some(map) = load_symbol_map(&state.data_dir, project_id, &idx_commit)
-        && let Some(defs) = map.definitions.get(symbol)
-        && !defs.is_empty()
-    {
-        return Ok(defs
-            .iter()
-            .map(|d| ScipLocationLink {
-                project_path: project_path.as_str().to_owned(),
-                commit_id: idx_commit.clone(),
-                relative_path: d.relative_path.clone(),
-                start_line: d.start_line,
-                start_col: d.start_col,
-                end_line: d.end_line,
-                end_col: d.end_col,
-                cross_project: false,
-            })
-            .collect());
-    }
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> ApiResult<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(|error| ApiError::internal(format!("{error:#}")))
+}
 
-    // Cross-project lookup: parse SCIP symbol's `(manager, package_name)`, find matching Shelter
-    // target project (override on current project first, then global auto-discovered mapping),
-    // and match its exact pinned commit from `flake.lock` if present!
-    let Some(parsed) = parse_scip_symbol(symbol) else {
-        return Ok(Vec::new());
+/// The regular file `path` of `commit`, unless it is too large.
+async fn read_text(snapshot: &Snapshot, commit: &str, path: &str) -> ApiResult<Option<Bytes>> {
+    let (Some(commit), Ok(path)) = (
+        CommitId::try_from_hex(commit),
+        RepoPathBuf::from_internal_string(path),
+    ) else {
+        return Ok(None);
     };
-    let target_path: Option<String> = state
-        .db
-        .query_one_raw(statement(
-            "SELECT target_project_path FROM shelter_scip_packages
-             WHERE manager = ? AND package_name = ?
-               AND (project_id = ? OR is_override = 0)
-             ORDER BY (project_id = ? AND is_override = 1) DESC, is_override DESC LIMIT 1",
-            [
-                parsed.manager.as_str().into(),
-                parsed.package_name.as_str().into(),
-                project_id.as_str().into(),
-                project_id.as_str().into(),
-            ],
-        ))
-        .await?
-        .and_then(|r| r.try_get_by_index(0).ok());
-
-    let Some(target_path_str) = target_path else {
-        return Ok(Vec::new());
-    };
-    let target_proj_id_str: Option<String> = state
-        .db
-        .query_one_raw(statement(
-            "SELECT id FROM projects WHERE path = ?",
-            [target_path_str.as_str().into()],
-        ))
-        .await?
-        .and_then(|r| r.try_get_by_index(0).ok());
-    let Some(target_proj_id) = target_proj_id_str.and_then(|s| ProjectId::parse(&s).ok()) else {
-        return Ok(Vec::new());
-    };
-
-    // Determine pinned commit of `target_path_str` from this project's `flake.lock` if available.
-    let mut pinned_commit: Option<String> = None;
-    if let Ok(pins) = crate::server::ci_shelter_pins::extract_shelter_pins_from_commit(
-        state, project_id, commit_id,
-    )
-    .await
-    {
-        for sp in &pins {
-            if sp.project_path == target_path_str {
-                pinned_commit = Some(sp.rev.clone());
-                break;
+    Ok(
+        match snapshot
+            .read_path(&commit, &path, Some(MAX_TEXT_BYTES))
+            .await?
+        {
+            PathRead::File(file)
+                if file.kind == EntryKind::File && !file.truncated && !file.too_large =>
+            {
+                Some(file.bytes)
             }
-        }
-    }
-
-    let lookup_commit = match pinned_commit {
-        Some(c) => resolve_indexed_commit(&state.db, &target_proj_id, &c).await?,
-        None => {
-            let latest: Option<String> = state
-                .db
-                .query_one_raw(statement(
-                    "SELECT commit_id FROM shelter_scip_commits
-                     WHERE project_id = ? AND status = 'indexed'
-                     ORDER BY indexed_at DESC LIMIT 1",
-                    [target_proj_id.as_str().into()],
-                ))
-                .await?
-                .and_then(|r| r.try_get_by_index(0).ok());
-            latest.map(|c| (c, None))
-        }
-    };
-    let Some((target_commit, _)) = lookup_commit else {
-        return Ok(Vec::new());
-    };
-    let Some(target_map) = load_symbol_map(&state.data_dir, &target_proj_id, &target_commit) else {
-        return Ok(Vec::new());
-    };
-
-    // Match exact symbol first, then fall back to matching by descriptor (ignoring version bump).
-    let matched = target_map.definitions.get(symbol).cloned().or_else(|| {
-        target_map
-            .definitions
-            .iter()
-            .find(|(k, _)| {
-                parse_scip_symbol(k).is_some_and(|p| {
-                    p.manager == parsed.manager
-                        && p.package_name == parsed.package_name
-                        && p.descriptor == parsed.descriptor
-                })
-            })
-            .map(|(_, v)| v.clone())
-    });
-
-    Ok(matched
-        .unwrap_or_default()
-        .into_iter()
-        .map(|d| ScipLocationLink {
-            project_path: target_path_str.clone(),
-            commit_id: target_commit.clone(),
-            relative_path: d.relative_path,
-            start_line: d.start_line,
-            start_col: d.start_col,
-            end_line: d.end_line,
-            end_col: d.end_col,
-            cross_project: true,
-        })
-        .collect())
+            _ => None,
+        },
+    )
 }
 
-/// Finds all references to `symbol` within the project at `commit_id`.
+/// Where the lines of a file are at another commit.
+enum Moved {
+    /// The file is the same.
+    Same,
+    /// The unchanged lines, and where each run of them starts at the other commit.
+    Runs(Vec<(Range<i32>, i32)>),
+}
+
+impl Moved {
+    fn between(limits: &crate::server::project::Limits, from: &[u8], to: &[u8]) -> Self {
+        if from == to {
+            return Self::Same;
+        }
+        // Like the diffs of pages, nothing that takes jj too long.
+        if Work::default().compare(limits, from, to).is_err() {
+            return Self::Runs(Vec::new());
+        }
+        let count = |text: &[u8]| text.lines_with_terminator().count() as i32;
+        let (mut from_line, mut to_line, mut runs) = (0, 0, Vec::new());
+        for hunk in ContentDiff::by_line([from, to]).hunks() {
+            let lines = count(hunk.contents[0]);
+            if hunk.kind == DiffHunkKind::Matching {
+                runs.push((from_line..from_line + lines, to_line));
+            }
+            from_line += lines;
+            to_line += count(hunk.contents[1]);
+        }
+        Self::Runs(runs)
+    }
+
+    /// `span` at the other commit; `None` when a line of it changed.
+    fn span(&self, span: Span) -> Option<Span> {
+        let Self::Runs(runs) = self else {
+            return Some(span);
+        };
+        let run = runs.partition_point(|(from, _)| from.end <= span.0);
+        let (from, to) = runs.get(run)?;
+        (from.contains(&span.0) && from.contains(&span.2)).then(|| {
+            let by = to - from.start;
+            Span(span.0 + by, span.1, span.2 + by, span.3)
+        })
+    }
+}
+
+impl Index {
+    /// How the lines of `path` moved from the indexed commit to the asked one, and the file there;
+    /// `None` when it is gone or too large.
+    async fn moved(&self, path: &str) -> ApiResult<Option<(Moved, Bytes)>> {
+        let Some(to) = read_text(&self.snapshot, &self.commit, path).await? else {
+            return Ok(None);
+        };
+        if !self.inherited() {
+            return Ok(Some((Moved::Same, to)));
+        }
+        let Some(from) = read_text(&self.snapshot, &self.source, path).await? else {
+            return Ok(None);
+        };
+        let limits = self.snapshot.project().limits().clone();
+        blocking(move || Ok(Some((Moved::between(&limits, &from, &to), to)))).await
+    }
+
+    /// The first index of the file `path`, with positions of the asked commit in UTF-16 columns.
+    async fn file(&self, path: &str) -> ApiResult<Option<FileIndex>> {
+        let (dirs, name) = (self.dirs.clone(), path.to_owned());
+        let read = move || {
+            for dir in dirs {
+                if let Some(index) = scip_store::read_file(&dir, &name)? {
+                    return Ok(Some(index));
+                }
+            }
+            Ok(None)
+        };
+        let Some(mut index) = blocking(read).await? else {
+            return Ok(None);
+        };
+        let Some((moved, text)) = self.moved(path).await? else {
+            return Ok(None);
+        };
+        blocking(move || {
+            let text = String::from_utf8_lossy(&text);
+            let lines: Vec<&str> = text.split('\n').collect();
+            let columns = index.columns;
+            index.occurrences.retain_mut(|occurrence| {
+                let Some(mut span) = moved.span(occurrence.span) else {
+                    return false;
+                };
+                let line = |n: i32| usize::try_from(n).ok().and_then(|n| lines.get(n));
+                let (Some(first), Some(last)) = (line(span.0), line(span.2)) else {
+                    return false;
+                };
+                span.1 = scip_store::utf16_column(first, span.1, columns);
+                span.3 = scip_store::utf16_column(last, span.3, columns);
+                occurrence.span = span;
+                true
+            });
+            Ok(Some(index))
+        })
+        .await
+    }
+
+    /// `locations` of the index as links to the asked commit, or to the indexed one for a position
+    /// that changed since.
+    async fn links(
+        &self,
+        project_path: &str,
+        locations: Vec<Location>,
+        origin: Origin,
+    ) -> ApiResult<Vec<ScipLocationLink>> {
+        let mut files: HashMap<String, Option<Moved>> = HashMap::new();
+        let mut links = Vec::with_capacity(locations.len());
+        for Location { path, span } in locations {
+            if self.inherited() && !files.contains_key(&path) && files.len() < MAX_MOVED_FILES {
+                let moved = self.moved(&path).await?.map(|(moved, _)| moved);
+                files.insert(path.clone(), moved);
+            }
+            let moved = files
+                .get(&path)
+                .and_then(Option::as_ref)
+                .and_then(|moved| moved.span(span));
+            let (commit, Span(line, column, end_line, end_column)) = match moved {
+                Some(span) => (&self.commit, span),
+                None => (&self.source, span),
+            };
+            links.push(ScipLocationLink {
+                project_path: project_path.to_owned(),
+                commit_id: commit.clone(),
+                relative_path: path,
+                start_line: line,
+                start_col: column,
+                end_line,
+                end_col: end_column,
+                cross_project: origin != Origin::Own,
+                pinned: origin == Origin::Pinned,
+            });
+        }
+        Ok(links)
+    }
+
+    async fn find(&self, symbol: &str, any_version: bool) -> ApiResult<scip_store::Found> {
+        let (dirs, symbol) = (self.dirs.clone(), symbol.to_owned());
+        blocking(move || {
+            let mut all = scip_store::Found::default();
+            for dir in dirs {
+                all.merge(scip_store::find(&dir, &symbol, any_version)?);
+            }
+            Ok(all)
+        })
+        .await
+    }
+}
+
+/// How a location's project relates to the one that asks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Own,
+    Pinned,
+    Latest,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lookups
+// ---------------------------------------------------------------------------------------------
+
+/// The symbols in the file `path` at `commit`; `None` without an index that `viewer` may see.
+pub(crate) async fn read_file_occurrences(
+    state: &AppState,
+    viewer: &UserId,
+    project: &project::Model,
+    commit: &str,
+    path: &str,
+) -> ApiResult<Option<ScipFileView>> {
+    let Some(index) = index_at(state, viewer, project, commit).await? else {
+        return Ok(None);
+    };
+    let file = index.file(path).await?.unwrap_or_default();
+    Ok(Some(ScipFileView {
+        inherited_from_commit: index.inherited().then_some(index.source),
+        commit_id: index.commit,
+        relative_path: path.to_owned(),
+        symbols: file
+            .symbols
+            .into_iter()
+            .map(|symbol| ScipFileSymbol {
+                display_name: symbol
+                    .name
+                    .unwrap_or_else(|| scip_store::display_name(&symbol.symbol)),
+                symbol: symbol.symbol,
+            })
+            .collect(),
+        occurrences: file
+            .occurrences
+            .into_iter()
+            .map(|occurrence| {
+                let Span(start_line, start_col, end_line, end_col) = occurrence.span;
+                ScipOccurrenceView {
+                    symbol: occurrence.symbol,
+                    start_line,
+                    start_col,
+                    end_line,
+                    end_col,
+                    is_definition: occurrence.definition,
+                }
+            })
+            .collect(),
+        truncated: file.truncated,
+    }))
+}
+
+/// What the index knows about the `local` symbol `symbol` of the file `path`, whose positions are
+/// those of the asked commit.
+async fn local(index: &Index, path: Option<&str>, symbol: &str) -> ApiResult<scip_store::Found> {
+    let path = path.ok_or_else(|| {
+        ApiError::bad_request(
+            "missing_file",
+            "a local symbol needs the path of the file that it is in",
+        )
+    })?;
+    let mut found = scip_store::Found::default();
+    let Some(file) = index.file(path).await? else {
+        return Ok(found);
+    };
+    let Some(id) = file.symbols.iter().position(|entry| entry.symbol == symbol) else {
+        return Ok(found);
+    };
+    found.documentation = file.symbols[id].documentation.clone();
+    for occurrence in &file.occurrences {
+        if occurrence.symbol as usize != id {
+            continue;
+        }
+        let list = if occurrence.definition {
+            &mut found.definitions
+        } else {
+            &mut found.references
+        };
+        if list.len() == scip_store::MAX_LOCATIONS {
+            found.truncated = true;
+            continue;
+        }
+        list.push(Location {
+            path: path.to_owned(),
+            span: occurrence.span,
+        });
+    }
+    Ok(found)
+}
+
+/// Links to `locations`, which are positions of `index`'s asked commit already.
+fn local_links(index: &Index, project: &str, locations: Vec<Location>) -> Vec<ScipLocationLink> {
+    locations
+        .into_iter()
+        .map(|Location { path, span }| ScipLocationLink {
+            project_path: project.to_owned(),
+            commit_id: index.commit.clone(),
+            relative_path: path,
+            start_line: span.0,
+            start_col: span.1,
+            end_line: span.2,
+            end_col: span.3,
+            cross_project: false,
+            pinned: false,
+        })
+        .collect()
+}
+
+/// The documentation and the definitions of `symbol`, as `commit` of `project` uses it: in the
+/// project itself, or else in a project that it depends on and `viewer` may read. `file` is the file
+/// that the symbol is in; a `local` one needs it.
+pub(crate) async fn resolve_symbol(
+    state: &AppState,
+    viewer: &UserId,
+    project: &project::Model,
+    commit: &str,
+    symbol: &str,
+    file: Option<&str>,
+) -> ApiResult<ScipSymbolView> {
+    let mut view = ScipSymbolView {
+        symbol: symbol.to_owned(),
+        display_name: scip_store::display_name(symbol),
+        documentation: None,
+        definitions: Vec::new(),
+    };
+    let index = index_at(state, viewer, project, commit).await?;
+    if scip_store::is_local(symbol) {
+        if let Some(index) = index {
+            let found = local(&index, file, symbol).await?;
+            view.documentation = found.documentation;
+            view.definitions = local_links(&index, &project.path, found.definitions);
+        }
+        return Ok(view);
+    }
+    if let Some(index) = &index {
+        let found = index.find(symbol, false).await?;
+        view.documentation = found.documentation;
+        view.definitions = index
+            .links(&project.path, found.definitions, Origin::Own)
+            .await?;
+    }
+    if view.definitions.is_empty()
+        && let Some(parsed) = Symbol::parse(symbol)
+    {
+        // Without an index, the commit may still say what it pins.
+        let commit = match index {
+            Some(index) => index.commit,
+            None => state
+                .registry
+                .snapshot_by_id(storage_id(&project.id))
+                .await?
+                .resolve(&symbol_or_id(commit))
+                .await?
+                .hex(),
+        };
+        for (target, rev) in providers(state, viewer, project, &commit, &parsed).await? {
+            let origin = if rev.is_some() {
+                Origin::Pinned
+            } else {
+                Origin::Latest
+            };
+            let rev = rev.as_deref().unwrap_or("trunk()");
+            let index = match index_at(state, viewer, &target, rev).await {
+                Ok(Some(index)) => index,
+                Ok(None) => continue,
+                // A pin can name a commit that the project no longer has, or never had.
+                Err(error) if error.status.is_client_error() => continue,
+                Err(error) => return Err(error),
+            };
+            let found = index.find(symbol, true).await?;
+            if found.definitions.is_empty() {
+                continue;
+            }
+            view.documentation = found.documentation.or(view.documentation);
+            view.definitions = index.links(&target.path, found.definitions, origin).await?;
+            break;
+        }
+    }
+    Ok(view)
+}
+
+/// The projects that may define the package of `symbol` for `commit` of `project`, and that
+/// `viewer` may read, each at its pinned commit: the project that an override names, or the ones
+/// that the commit pins, and then, if it is not pinned, the one that owns the package's name.
+async fn providers(
+    state: &AppState,
+    viewer: &UserId,
+    project: &project::Model,
+    commit: &str,
+    symbol: &Symbol,
+) -> ApiResult<Vec<(project::Model, Option<String>)>> {
+    let named =
+        async |sql: &str, values: Vec<sea_orm::Value>| -> Result<Option<ProjectId>, DbErr> {
+            let row = state.db.query_one_raw(statement(sql, values)).await?;
+            row.map(|row| row.try_get_by_index(0)).transpose()
+        };
+    let (manager, package) = (symbol.manager.as_str(), symbol.package.as_str());
+    let chosen = named(
+        "SELECT target_project_id FROM shelter_scip_packages
+         WHERE project_id = ? AND manager = ? AND package_name = ? AND is_override = 1
+           AND target_project_id IS NOT NULL",
+        vec![project.id.as_str().into(), manager.into(), package.into()],
+    )
+    .await?;
+    let pins = ci_shelter_pins::extract_shelter_pins_from_commit(state, &project.id, commit)
+        .await
+        .map_err(|error| {
+            ApiError::bad_request(
+                "bad_lock_file",
+                format!("could not read its pins: {error:#}"),
+            )
+        })?;
+    let mut revs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for pin in pins.iter().take(MAX_PINS) {
+        let revs = revs.entry(&pin.project_path).or_default();
+        if !revs.contains(&pin.rev.as_str()) {
+            revs.push(&pin.rev);
+        }
+    }
+    let pinned = project::Entity::find()
+        .filter(project::Column::Path.is_in(revs.keys().copied()))
+        .filter(project::Column::Id.ne(project.id.clone()))
+        .filter(access::readable_by(viewer))
+        .all(&state.db)
+        .await?;
+    let owner =
+        match &chosen {
+            Some(chosen) => Some(chosen.clone()),
+            None => named(
+                "SELECT project_id FROM shelter_scip_owners WHERE manager = ? AND package_name = ?",
+                vec![manager.into(), package.into()],
+            )
+            .await?,
+        };
+    let mut found = Vec::new();
+    // The owner first: two pinned projects can both have the package, such as a fork.
+    let (owned, others): (Vec<_>, Vec<_>) = pinned
+        .into_iter()
+        .partition(|target| Some(&target.id) == owner.as_ref());
+    let is_pinned = !owned.is_empty();
+    for target in owned
+        .into_iter()
+        .chain(others.into_iter().filter(|_| chosen.is_none()))
+    {
+        for rev in &revs[target.path.as_str()] {
+            found.push((target.clone(), Some((*rev).to_owned())));
+        }
+    }
+    if let Some(owner) = owner
+        && !is_pinned
+        && owner != project.id
+        && let Some(target) = project::Entity::find_by_id(owner)
+            .filter(access::readable_by(viewer))
+            .one(&state.db)
+            .await?
+    {
+        found.push((target, None));
+    }
+    Ok(found)
+}
+
+/// Where `commit` of `project` uses `symbol`, other than to define it. `file` as in
+/// [`resolve_symbol`].
 pub(crate) async fn resolve_references(
     state: &AppState,
-    project_id: &ProjectId,
-    project_path: &ProjectPath,
-    commit_id: &str,
+    viewer: &UserId,
+    project: &project::Model,
+    commit: &str,
     symbol: &str,
-) -> ApiResult<Vec<ScipLocationLink>> {
-    let Some((idx_commit, _)) = resolve_indexed_commit(&state.db, project_id, commit_id).await?
-    else {
-        return Ok(Vec::new());
+    file: Option<&str>,
+) -> ApiResult<ScipReferences> {
+    let mut answer = ScipReferences {
+        references: Vec::new(),
+        truncated: false,
     };
-    let Some(map) = load_symbol_map(&state.data_dir, project_id, &idx_commit) else {
-        return Ok(Vec::new());
+    let Some(index) = index_at(state, viewer, project, commit).await? else {
+        return Ok(answer);
     };
-    Ok(map
-        .references
-        .get(symbol)
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|d| ScipLocationLink {
-            project_path: project_path.as_str().to_owned(),
-            commit_id: idx_commit.clone(),
-            relative_path: d.relative_path,
-            start_line: d.start_line,
-            start_col: d.start_col,
-            end_line: d.end_line,
-            end_col: d.end_col,
-            cross_project: false,
-        })
-        .collect())
+    if scip_store::is_local(symbol) {
+        let found = local(&index, file, symbol).await?;
+        answer.references = local_links(&index, &project.path, found.references);
+        answer.truncated = found.truncated;
+    } else {
+        let found = index.find(symbol, false).await?;
+        answer.references = index
+            .links(&project.path, found.references, Origin::Own)
+            .await?;
+        answer.truncated = found.truncated;
+    }
+    Ok(answer)
 }
 
-pub(crate) async fn project_status_inner(
-    db: &DatabaseConnection,
-    project_id: &ProjectId,
+pub(crate) async fn project_status(
+    state: &AppState,
+    viewer: &UserId,
+    project: &project::Model,
 ) -> ApiResult<ScipProjectStatusView> {
     #[derive(FromQueryResult)]
     struct CommitRow {
@@ -687,161 +1208,138 @@ pub(crate) async fn project_status_inner(
         status: String,
         message: Option<String>,
     }
-    let latest = CommitRow::find_by_statement(statement(
-        "SELECT commit_id, indexed_at, file_count, symbol_count, source, status, message
-         FROM shelter_scip_commits WHERE project_id = ? ORDER BY indexed_at DESC LIMIT 1",
-        [project_id.as_str().into()],
-    ))
-    .one(db)
-    .await?;
+    // One row for each system of the newest commit.
+    let newest = async |condition: &str| {
+        CommitRow::find_by_statement(statement(
+            format!(
+                "SELECT commit_id, indexed_at, file_count, symbol_count, source, status, message
+                 FROM shelter_scip_commits WHERE project_id = ?1 {condition} AND commit_id =
+                     (SELECT commit_id FROM shelter_scip_commits WHERE project_id = ?1 {condition}
+                      ORDER BY indexed_at DESC LIMIT 1)
+                 ORDER BY file_count DESC, system"
+            ),
+            [project.id.as_str().into()],
+        ))
+        .all(&state.db)
+        .await
+    };
+    // Why an index failed is output of a job, like its log.
+    let rows = newest("").await?;
+    let message = match rows.first() {
+        None => Some("No trunk build has made an index yet.".to_owned()),
+        Some(row) => {
+            let messages: Vec<&str> = rows.iter().filter_map(|r| r.message.as_deref()).collect();
+            let commit = &row.commit_id;
+            let may_see = !messages.is_empty()
+                && ci_shelter_pins::may_see_ci_output(state, Some(viewer), project, commit).await?;
+            may_see.then(|| messages.join("\n"))
+        }
+    };
 
     #[derive(FromQueryResult)]
-    struct PkgRow {
+    struct PackageRow {
         manager: String,
         package_name: String,
-        target_project_path: String,
-        is_override: i64,
+        path: String,
+        is_override: bool,
     }
-    let pkgs = PkgRow::find_by_statement(statement(
-        "SELECT manager, package_name, target_project_path, is_override
-         FROM shelter_scip_packages WHERE project_id = ? ORDER BY manager, package_name",
-        [project_id.as_str().into()],
+    let packages = PackageRow::find_by_statement(statement(
+        format!(
+            "SELECT o.manager, o.package_name, p.path, 1 AS is_override
+             FROM shelter_scip_packages o JOIN projects p ON p.id = o.target_project_id
+             WHERE o.project_id = ? AND o.is_override = 1 AND {}
+             UNION ALL
+             SELECT o.manager, o.package_name, p.path, 0
+             FROM shelter_scip_owners o JOIN projects p ON p.id = o.project_id
+             WHERE o.project_id = ?
+             ORDER BY 1, 2, 4 DESC",
+            access::readable_sql("p", "?")
+        ),
+        [
+            project.id.as_str().into(),
+            viewer.as_str().into(),
+            project.id.as_str().into(),
+        ],
     ))
-    .all(db)
+    .all(&state.db)
     .await?;
 
-    let package_mappings = pkgs
-        .into_iter()
-        .map(|p| ScipPackageMappingView {
-            manager: p.manager,
-            package_name: p.package_name,
-            target_project_path: p.target_project_path,
-            is_override: p.is_override != 0,
-        })
-        .collect();
-
-    if let Some(c) = latest {
-        Ok(ScipProjectStatusView {
-            latest_commit_id: Some(c.commit_id),
-            indexed_at: DateTime::from_timestamp_millis(c.indexed_at),
-            file_count: c.file_count,
-            symbol_count: c.symbol_count,
-            source: Some(c.source),
-            status: Some(c.status),
-            message: c.message,
-            package_mappings,
-        })
-    } else {
-        Ok(ScipProjectStatusView {
-            latest_commit_id: None,
-            indexed_at: None,
-            file_count: 0,
-            symbol_count: 0,
-            source: None,
-            status: None,
-            message: Some("No SCIP index has been produced for this project yet.".to_owned()),
-            package_mappings,
-        })
+    let mut view = ScipProjectStatusView {
+        latest_commit_id: None,
+        indexed_at: None,
+        file_count: 0,
+        symbol_count: 0,
+        source: None,
+        status: None,
+        message,
+        package_mappings: packages
+            .into_iter()
+            .map(|row| ScipPackageMappingView {
+                manager: row.manager,
+                package_name: row.package_name,
+                target_project_path: row.path,
+                is_override: row.is_override,
+            })
+            .collect(),
+    };
+    let rows = newest("AND status = 'indexed'").await?;
+    if let Some(row) = rows.first() {
+        // The systems mostly index the same files, so the counts are those of the largest index.
+        view.latest_commit_id = Some(row.commit_id.clone());
+        let indexed_at = rows.iter().map(|row| row.indexed_at).max();
+        view.indexed_at = indexed_at.and_then(DateTime::from_timestamp_millis);
+        view.file_count = row.file_count;
+        view.symbol_count = row.symbol_count;
+        let sources: Vec<&str> = rows.iter().map(|row| row.source.as_str()).collect();
+        view.source = Some(sources.join(", "));
+        view.status = Some(row.status.clone());
     }
+    Ok(view)
 }
 
-/// Extracts a concise human-readable display name from a SCIP symbol string.
-pub fn scip_symbol_display_name(symbol: &str) -> String {
-    let descriptor = parse_scip_symbol(symbol)
-        .map(|p| p.descriptor)
-        .unwrap_or_else(|| symbol.to_owned());
-    let cleaned = descriptor
-        .trim_end_matches('.')
-        .trim_end_matches('#')
-        .trim_end_matches("()")
-        .replace("().", ".")
-        .replace('#', "::")
-        .replace('/', "::");
-    let trimmed = cleaned.trim_matches(':');
-    if trimmed.is_empty() {
-        symbol.to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-pub(crate) async fn search_symbols_in_project(
+/// The definitions on trunk whose names match `query`, best first.
+pub(crate) async fn search_symbols(
     state: &AppState,
-    project_id: &ProjectId,
-    raw_query: &str,
+    viewer: &UserId,
+    project: &project::Model,
+    query: &str,
     limit: usize,
 ) -> ApiResult<Vec<ScipSymbolSearchMatch>> {
-    let query = raw_query
-        .trim()
-        .trim_start_matches('#')
-        .to_ascii_lowercase();
-    if query.len() < 2 {
+    let query = query.trim().trim_start_matches('#').to_owned();
+    if query.chars().count() < 2 || query.len() > 256 {
         return Ok(Vec::new());
     }
-    let max_results = limit.clamp(1, 25);
-    let latest_commit: Option<String> = state
-        .db
-        .query_one_raw(statement(
-            "SELECT commit_id FROM shelter_scip_commits
-             WHERE project_id = ? AND status = 'indexed'
-             ORDER BY indexed_at DESC LIMIT 1",
-            [project_id.as_str().into()],
-        ))
-        .await?
-        .and_then(|r| r.try_get_by_index(0).ok());
-
-    let Some(commit_id) = latest_commit else {
-        return Ok(Vec::new());
+    let index = match index_at(state, viewer, project, "trunk()").await {
+        Ok(Some(index)) => index,
+        Ok(None) => return Ok(Vec::new()),
+        // An empty project has no trunk.
+        Err(error) if error.status.is_client_error() => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
-    let Some(map) = load_symbol_map(&state.data_dir, project_id, &commit_id) else {
-        return Ok(Vec::new());
-    };
-
-    // Rank: exact leaf match (0), prefix of leaf name (1), prefix of display name (2), substring (3).
-    let mut ranked: Vec<(u8, String, ScipSymbolSearchMatch)> = Vec::new();
-    for (symbol, defs) in &map.definitions {
-        let Some(first) = defs.first() else {
-            continue;
-        };
-        let display_name = scip_symbol_display_name(symbol);
-        let lower_full = display_name.to_ascii_lowercase();
-        let leaf = lower_full
-            .rsplit([':', '.', '/'])
-            .next()
-            .unwrap_or(lower_full.as_str());
-        let rank = if leaf == query {
-            0
-        } else if leaf.starts_with(&query) {
-            1
-        } else if lower_full.starts_with(&query) {
-            2
-        } else if lower_full.contains(&query) {
-            3
-        } else {
-            continue;
-        };
-        ranked.push((
-            rank,
-            lower_full,
-            ScipSymbolSearchMatch {
-                symbol: symbol.clone(),
-                display_name,
-                relative_path: first.relative_path.clone(),
-                line: first.start_line.saturating_add(1),
-                commit_id: commit_id.clone(),
-            },
-        ));
-    }
-    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    Ok(ranked
+    let dirs = index.dirs.clone();
+    let found = blocking(move || scip_store::search(&dirs, &query, limit.clamp(1, 25))).await?;
+    Ok(found
         .into_iter()
-        .take(max_results)
-        .map(|(_, _, m)| m)
+        .map(|found| ScipSymbolSearchMatch {
+            symbol: found.symbol,
+            display_name: found.name,
+            relative_path: found.path,
+            line: found.line.saturating_add(1),
+            commit_id: index.source.clone(),
+        })
         .collect())
 }
 
-/// Browser RPC: searches indexed SCIP symbol definitions in the project's latest index
-/// (backing `#symbol` search in the command palette).
+// ---------------------------------------------------------------------------------------------
+// Calls of the browser
+// ---------------------------------------------------------------------------------------------
+
+async fn readable(state: &AppState, viewer: &SignedIn, path: &str) -> ApiResult<project::Model> {
+    let path = access::project_path(state, &viewer.user().id, path).await?;
+    access::readable(&state.db, &viewer.user().id, path.as_str()).await
+}
+
+/// Definitions on trunk whose names match `query`, for the `#symbol` search.
 #[treat::rpc(browser)]
 pub async fn scip_search_symbols(
     state: &AppState,
@@ -850,12 +1348,12 @@ pub async fn scip_search_symbols(
     query: String,
     limit: Option<u64>,
 ) -> ApiResult<Vec<ScipSymbolSearchMatch>> {
-    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
-    let project_row = access::readable(&state.db, &viewer.user().id, project_path.as_str()).await?;
-    search_symbols_in_project(state, &project_row.id, &query, limit.unwrap_or(12) as usize).await
+    let project = readable(state, &viewer, &path).await?;
+    let limit = limit.unwrap_or(12) as usize;
+    search_symbols(state, &viewer.user().id, &project, &query, limit).await
 }
 
-/// Browser RPC: returns SCIP occurrences for a file at `commit_id` (or nearest indexed ancestor).
+/// The symbols of a file at `commit_id`.
 #[treat::rpc(browser)]
 pub async fn scip_file_occurrences(
     state: &AppState,
@@ -864,53 +1362,75 @@ pub async fn scip_file_occurrences(
     commit_id: String,
     relative_path: String,
 ) -> ApiResult<Option<ScipFileView>> {
-    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
-    let project_row = access::readable(&state.db, &viewer.user().id, project_path.as_str()).await?;
-    read_file_occurrences(state, &project_row.id, &commit_id, &relative_path).await
+    let project = readable(state, &viewer, &path).await?;
+    read_file_occurrences(
+        state,
+        &viewer.user().id,
+        &project,
+        &commit_id,
+        &relative_path,
+    )
+    .await
 }
 
-/// Browser RPC: resolves go-to-definition for a SCIP symbol (including cross-project pinned links).
+/// The documentation and the definitions of a symbol in the file `relative_path`.
 #[treat::rpc(browser)]
-pub async fn scip_definition(
+pub async fn scip_symbol(
     state: &AppState,
     viewer: Extract<SignedIn>,
     path: String,
     commit_id: String,
+    relative_path: String,
     symbol: String,
-) -> ApiResult<Vec<ScipLocationLink>> {
-    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
-    let project_row = access::readable(&state.db, &viewer.user().id, project_path.as_str()).await?;
-    resolve_definitions(state, &project_row.id, &project_path, &commit_id, &symbol).await
+) -> ApiResult<ScipSymbolView> {
+    let project = readable(state, &viewer, &path).await?;
+    let file = Some(relative_path.as_str());
+    resolve_symbol(
+        state,
+        &viewer.user().id,
+        &project,
+        &commit_id,
+        &symbol,
+        file,
+    )
+    .await
 }
 
-/// Browser RPC: finds references to a SCIP symbol within the project.
+/// The uses of a symbol in the file `relative_path`, in the whole project.
 #[treat::rpc(browser)]
 pub async fn scip_references(
     state: &AppState,
     viewer: Extract<SignedIn>,
     path: String,
     commit_id: String,
+    relative_path: String,
     symbol: String,
-) -> ApiResult<Vec<ScipLocationLink>> {
-    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
-    let project_row = access::readable(&state.db, &viewer.user().id, project_path.as_str()).await?;
-    resolve_references(state, &project_row.id, &project_path, &commit_id, &symbol).await
+) -> ApiResult<ScipReferences> {
+    let project = readable(state, &viewer, &path).await?;
+    let file = Some(relative_path.as_str());
+    resolve_references(
+        state,
+        &viewer.user().id,
+        &project,
+        &commit_id,
+        &symbol,
+        file,
+    )
+    .await
 }
 
-/// Browser RPC: reads SCIP indexing status and cross-project package overrides.
+/// Whether trunk has an index, and which projects packages stand for.
 #[treat::rpc(browser)]
 pub async fn scip_project_status(
     state: &AppState,
     viewer: Extract<SignedIn>,
     path: String,
 ) -> ApiResult<ScipProjectStatusView> {
-    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
-    let project_row = access::readable(&state.db, &viewer.user().id, project_path.as_str()).await?;
-    project_status_inner(&state.db, &project_row.id).await
+    let project = readable(state, &viewer, &path).await?;
+    project_status(state, &viewer.user().id, &project).await
 }
 
-/// Browser RPC: sets a maintainer override mapping a SCIP `(manager, package_name)` to a Shelter
-/// project path for cross-project go-to-definition links.
+/// Makes a package stand for a project in the definitions of this project's files.
 #[treat::rpc(browser)]
 pub async fn upsert_scip_package_override(
     state: &AppState,
@@ -920,206 +1440,39 @@ pub async fn upsert_scip_package_override(
     package_name: String,
     target_project_path: String,
 ) -> ApiResult<ScipProjectStatusView> {
-    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
-    let project_row = access::readable(&state.db, &viewer.user().id, project_path.as_str()).await?;
-    if !can_maintain(&state.db, &project_row.id, viewer.user()).await? {
+    let project = readable(state, &viewer, &path).await?;
+    if !can_maintain(&state.db, &project.id, viewer.user()).await? {
         return Err(ApiError::forbidden(
             "Only project maintainers can configure SCIP package overrides",
         ));
     }
-    let mgr = manager.trim();
-    let pkg = package_name.trim();
-    let target = ProjectPath::parse(target_project_path.trim()).ok_or_else(|| {
-        ApiError::bad_request("bad_target_project", "Invalid target Shelter project path")
-    })?;
-    if mgr.is_empty() || pkg.is_empty() || mgr.len() > 64 || pkg.len() > 128 {
+    let (manager, package) = (manager.trim(), package_name.trim());
+    if manager.is_empty() || package.is_empty() || manager.len() > 64 || package.len() > 256 {
         return Err(ApiError::bad_request(
             "bad_package",
-            "Package manager and name must be non-empty",
+            "A package needs a manager of at most 64 bytes and a name of at most 256",
         ));
     }
+    let target = readable(state, &viewer, target_project_path.trim()).await?;
     state
         .db
         .execute_raw(statement(
             "INSERT INTO shelter_scip_packages
-                 (project_id, manager, package_name, target_project_path, is_override)
-             VALUES (?, ?, ?, ?, 1)
+                 (project_id, manager, package_name, target_project_path, target_project_id,
+                  is_override)
+             VALUES (?, ?, ?, ?, ?, 1)
              ON CONFLICT (project_id, manager, package_name) DO UPDATE SET
                  target_project_path = excluded.target_project_path,
+                 target_project_id = excluded.target_project_id,
                  is_override = 1",
             [
-                project_row.id.as_str().into(),
-                mgr.into(),
-                pkg.into(),
-                target.as_str().into(),
+                project.id.as_str().into(),
+                manager.into(),
+                package.into(),
+                target.path.as_str().into(),
+                target.id.as_str().into(),
             ],
         ))
         .await?;
-    project_status_inner(&state.db, &project_row.id).await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::server::proposals::rows;
-    use crate::tests::fixture::ProjectFixture;
-    use crate::tests::objects::Objects;
-    use crate::tests::update;
-
-    #[test]
-    fn parses_global_and_ignores_local_scip_symbols() {
-        assert!(parse_scip_symbol("local 0").is_none());
-        let p = parse_scip_symbol("rust-analyzer cargo shelter-api 0.1.0 auth/verify().").unwrap();
-        assert_eq!(p.manager, "cargo");
-        assert_eq!(p.package_name, "shelter-api");
-        assert_eq!(p.version, "0.1.0");
-        assert_eq!(p.descriptor, "auth/verify().");
-    }
-
-    #[tokio::test]
-    async fn ingests_scip_and_resolves_cross_project_pinned_definition() {
-        let f_dep = ProjectFixture::new("alice/api").await;
-        let dep_proj = f_dep.project().await;
-        let dep_id = rows::project_id(&dep_proj);
-        let mut dep_objs = Objects::new();
-        let dep_commit = dep_objs.commit_files(1, &[], "init", &[("lib.rs", "pub fn verify() {}")]);
-        f_dep
-            .push(dep_objs, vec![update("main", None, Some(&dep_commit))])
-            .await;
-        let dep_hex = hex::encode(dep_commit);
-
-        // Index `alice/api` with definition of `rust-analyzer cargo alice-api 0.1.0 verify().`
-        let dep_scip = ScipIndexProto {
-            metadata: Some(ScipMetadataProto {
-                project_root: "file:///source".into(),
-            }),
-            documents: vec![ScipDocumentProto {
-                language: "rust".into(),
-                relative_path: "lib.rs".into(),
-                occurrences: vec![ScipOccurrenceProto {
-                    range: vec![0, 7, 13],
-                    symbol: "rust-analyzer cargo alice-api 0.1.0 verify().".into(),
-                    symbol_roles: ROLE_DEFINITION,
-                }],
-                symbols: vec![ScipSymbolInfoProto {
-                    symbol: "rust-analyzer cargo alice-api 0.1.0 verify().".into(),
-                    documentation: vec!["Verifies auth tokens.".into()],
-                }],
-            }],
-            external_symbols: vec![],
-        };
-        let (fc, sc) = ingest_scip_bytes(
-            &f_dep.state.db,
-            &f_dep.state.data_dir,
-            &dep_id,
-            "alice/api",
-            &dep_hex,
-            "flake_output",
-            &dep_scip.encode_to_vec(),
-        )
-        .await
-        .unwrap();
-        assert_eq!((fc, sc), (1, 1));
-
-        // Create dependent project `alice/web` on the SAME server pinning `alice/api` at `dep_hex`.
-        crate::tests::create_project(&f_dep.app, "alice/web").await;
-        let web_path = ProjectPath::parse("alice/web").unwrap();
-        let web_proj = f_dep.state.registry.get(&web_path).await.unwrap();
-        let web_id = rows::project_id(&web_proj);
-        let origin = f_dep.state.auth_runtime.origin.trim_end_matches('/');
-        let lock = serde_json::json!({
-            "version": 7,
-            "root": "root",
-            "nodes": {
-                "root": { "inputs": { "api": "api" } },
-                "api": {
-                    "locked": {
-                        "type": "git",
-                        "url": format!("{origin}/alice/api.git"),
-                        "rev": dep_hex,
-                        "narHash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-                    }
-                }
-            }
-        })
-        .to_string();
-        let mut web_objs = Objects::new();
-        let web_commit = web_objs.commit_files(
-            1,
-            &[],
-            "web",
-            &[
-                ("flake.lock", &lock),
-                ("main.rs", "fn main() { alice_api::verify(); }"),
-            ],
-        );
-        crate::tests::set_owner(&f_dep.state, "alice/web", &f_dep.alice.user).await;
-        let req = crate::tests::push_request(
-            web_objs.finish(),
-            vec![update("main", None, Some(&web_commit))],
-        );
-        let reply = crate::tests::send_as(
-            &f_dep.app,
-            "POST",
-            &format!("{}/push", crate::tests::project_uri("alice/web")),
-            Some(&f_dep.alice.bearer()),
-            req.encode_to_vec(),
-        )
-        .await;
-        assert_eq!(reply.status, treat::axum::http::StatusCode::OK);
-        let web_hex = hex::encode(web_commit);
-
-        let web_scip = ScipIndexProto {
-            metadata: None,
-            documents: vec![ScipDocumentProto {
-                language: "rust".into(),
-                relative_path: "main.rs".into(),
-                occurrences: vec![ScipOccurrenceProto {
-                    range: vec![0, 23, 29],
-                    symbol: "rust-analyzer cargo alice-api 0.1.0 verify().".into(),
-                    symbol_roles: 0,
-                }],
-                symbols: vec![],
-            }],
-            external_symbols: vec![],
-        };
-        ingest_scip_bytes(
-            &f_dep.state.db,
-            &f_dep.state.data_dir,
-            &web_id,
-            "alice/web",
-            &web_hex,
-            "flake_output",
-            &web_scip.encode_to_vec(),
-        )
-        .await
-        .unwrap();
-
-        // Resolving definition of `alice-api`'s symbol from `alice/web` jumps directly to
-        // `alice/api` at the exact pinned commit `dep_hex`!
-        let defs = resolve_definitions(
-            &f_dep.state,
-            &web_id,
-            &web_path,
-            &web_hex,
-            "rust-analyzer cargo alice-api 0.1.0 verify().",
-        )
-        .await
-        .unwrap();
-        assert_eq!(defs.len(), 1);
-        assert!(defs[0].cross_project);
-        assert_eq!(defs[0].project_path, "alice/api");
-        assert_eq!(defs[0].commit_id, dep_hex);
-        assert_eq!(defs[0].relative_path, "lib.rs");
-        assert_eq!(defs[0].start_line, 0);
-
-        // Symbol search ranks leaf matches accurately and returns 1-based line numbers.
-        let hits = search_symbols_in_project(&f_dep.state, &dep_id, "#ver", 10)
-            .await
-            .unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].display_name, "verify");
-        assert_eq!(hits[0].relative_path, "lib.rs");
-        assert_eq!(hits[0].line, 1);
-    }
+    project_status(state, &viewer.user().id, &project).await
 }

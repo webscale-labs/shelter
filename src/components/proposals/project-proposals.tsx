@@ -8,6 +8,7 @@ import type { DependencyGate, MergeGates, UnmergedDependency } from "$/proposals
 import { locateProposal, proposalDetail, proposalLinks, proposalReviewProgress, proposalThreads, proposalTimeline } from "$/proposals/rpc";
 import { userAvatars } from "$/profiles";
 import { projectLiveStamp } from "$/live";
+import { FlakeDependentsCard } from "@/components/ci/flake-dependents";
 import { LiveRefresh } from "@/components/live-refresh";
 import { LiningFigures } from "@/components/lining-figures";
 import { Markdown } from "@/components/markdown";
@@ -436,13 +437,14 @@ async function Checks({ path, number, detail, hrefs, groupId }: {
       <div className={sideLayout}>
         <div className="flex min-w-0 flex-col gap-4">
           {tip && check ? <CiRunControls key={tip} path={path} number={number} commit={tip} group={group?.id ?? ""} scope={scopeNumber ? <LiningFigures>{`Group ${scopeNumber}`}</LiningFigures> : "Proposal tip"}
-            wiki={check.wiki} enabled={check.enabled} canRun={check.canRun} eligible={eligible} run={check.run} systemRuns={check.systemRuns} />
+            wiki={check.wiki} enabled={check.enabled} canRun={check.canRun} eligible={eligible} run={check.run} systemRuns={check.systemRuns} privateInputs={check.privateInputs} />
             : <Card className="p-4">
               <h2 className="font-semibold">Sandbox check</h2>
               <p className={caption}>No check target: this group has no boundary commit.</p>
               <p className={caption}>{checksCaption}</p>
             </Card>}
           {tip && !check?.wiki && <ProposalNixImpact key={`nix-${tip}`} path={path} commit={tip} proposalNumber={number} />}
+          {tip && !check?.wiki && <FlakeDependentsCard key={`dependents-${tip}`} path={path} rev={tip} />}
         </div>
         <Card className={sidebar}>
           <h2 className="font-semibold">Check target</h2>

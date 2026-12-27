@@ -1,15 +1,14 @@
 # Pinned Dependencies Across Projects
 
-Status: Design. Only [C1](#c1-checks-that-need-nixpkgs) is implemented. It is step X1 of [wiki-and-links-plan.md](wiki-and-links-plan.md) and part of [nix-forge-plan.md](nix-forge-plan.md). The findings come from an experiment at commit `666aec3`. An earlier version of this page designed a separate **combined check**; the pin design below replaces it (decided 2026-12-26), and the experiment is kept because it shows why.
+Status: Implemented, all [steps](#steps). It is step X1 of [wiki-and-links-plan.md](wiki-and-links-plan.md) and part of [nix-forge-plan.md](nix-forge-plan.md). The findings come from an experiment at commit `666aec3`. An earlier version of this page designed a separate **combined check**; the pin design below replaces it (decided 2026-12-26), and the experiment is kept because it shows why.
 
-A proposal of `nea/web` that depends on `nea/api#41` pins the proposed commit of `nea/api` in its own `flake.lock`. Its author has to do that anyway to build `web` locally, because Shelter's Git endpoint serves a commit that no bookmark names. Once locked Shelter inputs work in checks ([C2](#c2-shelter-inputs-in-flakelock)), the proposal's ordinary required check tests exactly what it pins.
+A proposal of `nea/web` that depends on `nea/api#41` pins the proposed commit of `nea/api` in its own `flake.lock`. Its author has to do that anyway to build `web` locally, because Shelter's Git endpoint serves a commit that no bookmark names. Locked Shelter inputs work in checks ([C2](#c2-shelter-inputs-in-flakelock)), so the proposal's ordinary required check tests exactly what it pins.
 
 In short:
 
 - There is one kind of result: the required check of the commit as it is. No second table, and nothing that could open the merge gate by mistake.
 - Shelter recognises a pin to an unmerged proposal, warns while the pinned commit is in no bookmark or tag, and notices when the pin is older than the proposal's head.
 - After the dependency merges, often rebased or squashed under a new commit ID, Shelter finds the merged commit by its jj change ID and updates the pin by itself. A project can turn that into a button instead.
-- Two things must work first: a check that builds with a current nixpkgs (done), and a locked input that is hosted on the same Shelter (C2).
 
 ## Answers
 
@@ -45,6 +44,17 @@ Today nobody does. The author can with the CLI, and the proposal's normal check 
 
 ## Design
 
+The code, with its rules in the module comments:
+
+| What | Where |
+| --- | --- |
+| Reads lock files, with bounds on `follows` chains and depth, for the server and the runners | `crates/shelter-proto/src/pins.rs`, `follows.rs` |
+| Recognises and updates the pins of a proposal, and the queue of updates after a merge (`pin_bumps`, with `proposal_lock_pins` to find the dependents) | `src/server/proposals/pins.rs` |
+| Replaces an input of `flake.lock` with everything below it, as Nix does | `src/server/flake_lock.rs` |
+| Scheduled updates, and the hashes and counts of Shelter commits | `src/server/lock_update.rs` |
+| Exports pinned trees into checks, and who may see their output | `src/server/ci_shelter_pins.rs` |
+| Stops a set | `src/server/proposals/links.rs` |
+
 ### Why pins and not a combined check
 
 The combined check ran the dependent's checks with the proposed dependency swapped in. The experiment showed that it answers a question no merge creates:
@@ -62,13 +72,15 @@ When Shelter reads a commit's `flake.lock`, an input names a Shelter project if 
 | The pinned commit is | The page says |
 | --- | --- |
 | In a bookmark or tag of the project | Nothing new. It is an ordinary input. |
-| The head of an open proposal | "Pins nea/api#41 (unmerged)", with a warning (below). |
+| In the stack of an open proposal, at its head or below | "Pins nea/api#41 (unmerged)", with a warning (below). |
 | An older revision of an open proposal | "Pins an older version of nea/api#41", with the bump offer. |
 | A revision of a proposal that merged | "nea/api#41 merged as `<commit>`", and the pin is updated (below). |
 | A revision of a closed proposal | A warning: the pin names work that will not merge. |
 | In no bookmark, tag, or proposal | A warning: the commit can disappear. |
 
-Because `proposal_review_commits` only holds commits that have been reviewed, and `proposal_revisions` records only `(head_commit_id, base_commit_id)` without `change_id`, the lookup resolves `rev` across `proposal_revisions` (and an index of proposal stack commits / jj storage for non-head commits and `change_id`) together with `proposal_merge_groups.merged_change_ids` and `merged_head_commit_id`. A pin found this way is shown on the proposal's Nix impact card and on the Linked proposals card. If the proposal has no `depends_on` link to the pinned proposal, the page offers to add one.
+The heads of revisions and merged groups are found by their commit ID, and every other commit by its change ID, also below a head and after a squash. When several proposals have the commit, an open one goes before a merged one, and that before a closed one. A bookmark that is only the source of a proposal counts as that proposal. The list is on the proposal's Nix impact card and on the Linked proposals card. If the proposal has no `depends_on` link to the pinned proposal, the page offers to add one.
+
+A viewer who can't read the project sees "Pins nea/api, which doesn't exist or which you can't see", so a private project looks like one that isn't there.
 
 ### Warnings, not a gate
 
@@ -79,10 +91,19 @@ A pinned commit that is in no bookmark or tag gets a warning on the proposal and
 jj keeps the change ID when a commit is rebased or amended, and `proposal_merge_groups.merged_change_ids` records the original change IDs of every landed group (including squash merges, whose landed commit is `merged_head_commit_id`). That is what lets Shelter follow a pin:
 
 1. **A push to the dependency.** `web#12` pins an older revision of `api#41`. Shelter shows "Pins an older version of nea/api#41" and offers **Update pin**. This one is never automatic, because the new revision may not be what `web#12` wants.
-2. **The dependency merges.** The merge often rebases or squashes it, so its commit ID and `narHash` change (observed). Shelter matches the pinned commit's `change_id` against `proposal_merge_groups.merged_change_ids` to find the landed commit (`merged_head_commit_id`) and writes a commit onto `web#12` that updates the input to it. The commit is server-signed (K1) through `proposals/file_edit.rs`, like other commits Shelter writes for users, and the lock entry is computed by `lock_update.rs` (keeping `revCount` computation off the hot request path or bounded/cached on long histories).
+2. **The dependency merges.** The merge often rebases or squashes it, so its commit ID and `narHash` change (observed). Shelter matches the pinned commit's `change_id` against `proposal_merge_groups.merged_change_ids` to find the landed commit (`merged_head_commit_id`) and writes a commit onto `web#12` that updates the input to it, with all the inputs that the new commit locks below it. The commit is server-signed (K1) through `proposals/file_edit.rs`, like other commits Shelter writes for users. Its message names the proposal only if `nea/api` is as visible as `nea/web`.
 3. **The check runs** for that commit as for any push. The merge group needs a new approval if the project requires approvals. That is right: `flake.lock` decides which code runs.
 
-By default step 2 happens by itself. A project setting, **Pin updates: manual only**, turns it into an **Update pin** button for the author and the maintainers. A project that accepts only users' own signatures gets the button and the commands (`nix flake update api`, then `shl pr`), because Shelter can't sign for them.
+By default step 2 happens by itself, but not in the merge: that holds the lock of `nea/api`, and the update needs the one of `nea/web`. With both, two projects that pin each other could wait for each other forever. The merge records in its transaction that an update is due, and a task does it. If it fails, or the server stops, it is tried again for about an hour. The automatic update leaves alone:
+
+- a pin of a part of a proposal that hasn't merged yet
+- a pin that would move backwards
+- a pin that the proposal has from its target bookmark, which gets the update there
+- a nested pin such as `api/core`, which comes with the update of `api`
+- a proposal whose source is a protected bookmark or the target of other proposals
+- an input whose commit `flake.nix` itself names
+
+ A project setting, **Pin updates: manual only**, turns it into an **Update pin** button for the author and the maintainers. A project that accepts only users' own signatures gets the button and the commands (`nix flake update api`, then `shl pr`), because Shelter can't sign for them.
 
 A chain needs one update per level (observed). In `web` → `api` → `core`, updating `api#3`'s pin to the merged `core` makes a new revision of `api#3`. When `api#3` merges, `web`'s pin moves to the merged `api`, whose lock file now names the merged `core`. Shelter updates the levels in order, lowest first.
 
@@ -90,18 +111,18 @@ A chain needs one update per level (observed). In `web` → `api` → `core`, up
 
 The merge gate stays as it is: the dependency must merge first, and the required check must pass for the exact commit.
 
-**Merge with dependencies** merges up to the first proposal whose pin names a member that just merged, and stops there with the reason `pin_update_needed`. With automatic updates on, the update commit is already on its way and the user merges the rest after its check. A chain of three projects stops twice. Members that aren't inputs don't stop the set.
+**Merge with dependencies** merges up to the first proposal whose pin names a member that just merged, and stops there with the reason `pin_update_needed`. With automatic updates on, the update commit is already on its way and the user merges the rest after its check. A chain of three projects stops twice. Members that aren't inputs don't stop the set, nor does a pin of the commit that landed as it is. The plan says before the merge where the set will stop (`pin_update_after`).
 
 ### What the runner must offer
 
-The runner code is in Playpen's `playpen-nix` and in `crates/shelter-runner`, so these are requirements and not changes to their files:
+The runner code is in Playpen's `playpen-nix` and in `crates/shelter-runner`:
 
 | Need | Detail |
 | --- | --- |
-| **Pinned trees from the host** | A list of directory and `narHash`. The guest adds each to its store under the name `source` and refuses a hash that doesn't match. Needed for every check, evaluation, trunk build, and baseline. Remote runners fetch the trees on their lease token. |
-| **Clear refusals** | An input that is neither a supported pin nor covered by a pinned tree should be named before the VM starts. Today `ci_lock_pins.rs` skips it and the check fails inside Nix. |
+| **Pinned trees from the host** | A list of directory and `narHash`. The guest adds each to its store under the name `source` and refuses a hash that doesn't match. Every check, evaluation, trunk build, and baseline gets them. Remote runners fetch the trees on their lease token. |
+| **Clear refusals** | An input that is neither a supported pin nor covered by a pinned tree is named in the first lines of the log, with the reason. The check still runs, since not every output needs every input. |
 | **Limits** | On the number, files, and bytes of all trees together, beside the ones per tree. |
-| **One pin module** | `src/server/ci_lock_pins.rs` and `crates/shelter-runner/src/pins.rs` hold drifted copies of the same rules (the runner copy skips reachability checks and has looser URL validation). C2 should land in one module in `shelter-proto` that both use. |
+| **One pin module** | `shelter_proto::pins`, which `src/server/ci_lock_pins.rs` and `crates/shelter-runner/src/pins.rs` use. |
 
 The combined check also needed a lock step, extra read-only trees, and input overrides. Pins need none of them.
 
@@ -115,15 +136,16 @@ The code of `nea/api#41` runs in a check of `nea/web` only because `web#12`'s au
 - **Shared caches:** the cache of source bundles is keyed by the GitHub pins, and Nix verifies their hashes. Exported Shelter trees must not go into it. They live in the job's directory and are deleted with it.
 - **Private projects:** these are implemented (`public`, `members`, `private`, see [project-visibility.md](project-visibility.md)). A log, a store path, or an error message of `nea/web` can show code of a private `nea/api`. So the rule is about the project and not about who looks at it:
   - A private project's tree is only exported into checks of a project that it allows as a user. Its maintainers grant that. Without the grant there is no export, and the check fails with "Pins a commit of a private project that hasn't allowed this one", without its name.
+  - The visible output follows the inputs: `ci_shelter_pins::OutputAudience` (`may_see_ci_output`, `require_ci_output`) decides for a commit who sees logs, reports, build graphs, manifests, evaluated values, and closures, and who may start a VM on it. That takes read access to every project on this server that the locks pin, and a role in the project if its source-fetch credentials cover an input. `job_inputs` also records in `ci_restricted_inputs` what each job got, so a project that moves or a secret that is deleted opens nothing. Locks that can't be parsed hide the output from everyone but server admins, and the notice says what is wrong with them. **Every new way to show a job's output has to ask it.**
   - With the grant, a viewer who can't read `nea/api` sees the check status, but not the CI log or Shelter's proposal details for `nea/api` (proposal title, number, or state) on the pin card. Note that `flake.lock` itself lives in `nea/web`'s tree and remains readable to anyone who can read `nea/web`.
   - An automatic pin update writes `nea/api`'s merged commit ID and lock metadata into `nea/web`'s `flake.lock`. With the grant that is allowed. Without it, no update is written.
 
 ### What the user sees
 
 - **Nix impact card and Linked proposals card:** one line per pinned proposal, from the table in [Recognising a pin](#recognising-a-pin), with **Update pin** where it applies.
-- **Merge status:** the dependency entry says what happens next: "Merges after nea/api#41. Then the pin is updated" (or "Then update the pin" for manual projects).
+- **Merge status:** the dependency entry says what happens next: "Merges after nea/api#41. Then the pin is updated." (or "Then update the pin." for manual projects and those that take only users' signatures).
 - **Settings:** **Pin updates: manual only**, off by default.
-- **REST:** `GET proposals/{n}/pins` lists them, and `POST proposals/{n}/pins/update` with `{ "input": "api" }` (supporting nested paths like `"api/core"` without URL path ambiguity) updates one, relative to `/api/v1/projects/{owner}/{name}`, beside the routes in `src/server/rest.rs`. `shl pr view` shows them.
+- **REST:** `GET proposals/{n}/pins` lists them, and `POST proposals/{n}/pins/update` with `{ "input": "api" }` (supporting nested paths like `"api/core"` without URL path ambiguity) updates one, relative to `/api/v1/projects/{owner}/{name}`, beside the routes in `src/server/rest.rs`. `shl pr view` shows them. A pin that the viewer can only update with their own signature has an `update_command` instead of `can_update`.
 
 ## Decisions
 
@@ -149,6 +171,8 @@ Implemented: the first two with the move of the runner to Playpen's `playpen-nix
 
 ### C2: Shelter inputs in `flake.lock`
 
+Implemented.
+
 - Find the Shelter pins of the lock file, export them, and give them to the runner as pinned trees. This applies to proposal checks, trunk builds, their baseline, and evaluations, on the in-process runner and on remote runners.
 - Do it in one pin module in `shelter-proto` shared with `shelter-runner`.
 - Refuse `submodules`, `lfs`, `exportIgnore`, unknown attributes, missing hashes, and more trees than the limit.
@@ -156,6 +180,8 @@ Implemented: the first two with the move of the runner to Playpen's `playpen-nix
 **Done when** a flake with an input from the same server passes its check and its trunk build in the sandbox, locally and on a remote runner. Tests cover a nested input, a wrong `narHash`, a commit that doesn't exist, a deleted project, another server's URL, a private project with and without the grant, and the limits.
 
 ### P1: Recognise pins
+
+Implemented, with tests in `src/tests/proposals_pins.rs`.
 
 - The table in [Recognising a pin](#recognising-a-pin), on the Nix impact card, the Linked proposals card, REST, and `shl pr view`.
 - Commit lookup covering unreviewed open proposals (`proposal_revisions` + commit/change ID lookup) as well as merged groups (`merged_change_ids` / `merged_head_commit_id`).
@@ -165,13 +191,17 @@ Implemented: the first two with the move of the runner to Playpen's `playpen-nix
 
 ### P2: Update pins
 
-- Shelter inputs in `lock_update.rs`, which today updates only `github` inputs of `flake.lock` and Shelter projects only in the Tack lock.
+Implemented, with tests in `src/tests/proposals_pins.rs`. `nix_flake_update_writes_the_same_file` there compares an update with the one of the real Nix; it is ignored by default, since it needs `nix` (or `SHELTER_TEST_NIX`).
+
+- Shelter inputs in `lock_update.rs`, for `flake.lock` and the Tack lock.
 - **Update pin** for an older revision (`POST proposals/{n}/pins/update` with `{ "input": "…" }`), and the automatic update after a merge, with the **Pin updates: manual only** setting.
 - Updates in order for a chain.
 
 **Done when** the commit's lock file is identical to the one that `nix flake update` writes for the same commit (the experiment showed that it can be). Tests cover a dependency rebased by its merge, a dependency squashed by its merge, a chain of three, a nested input path like `api/core`, a moved source bookmark (`409 stale_state`), a project that accepts only users' signatures, an anonymous proposal, and a private dependency without the grant.
 
 ### P3: Merging a set with pins
+
+Implemented, with tests in `src/tests/proposals_pins.rs`.
 
 - The planned stop, `pin_update_needed`, and the merge status text.
 

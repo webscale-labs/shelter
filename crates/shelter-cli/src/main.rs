@@ -2,11 +2,12 @@
 //!
 //! The binary is a complete jj CLI (jj-cli's `CliRunner`) with extra
 //! top-level commands: `init`, `clone`, `fetch`, `push`, `proposal` (`pr`),
-//! `remote`, `project`, `server`, `auth` and `key`. Repositories use jj's Git
+//! `ci`, `dev`, `nix`, `mcp`, `remote`, `project`, `server`, `auth` and `key`. Repositories use jj's Git
 //! backend, colocated or not. Shelter remotes' remote-tracking bookmarks and
 //! tracked proposal refs (`pr-N@<remote>`) are mirrored as Git refs
 //! `refs/remotes/<remote>/*`; nothing is ever sent over the Git protocol.
 
+mod apply;
 mod auth;
 mod ci;
 mod client;
@@ -341,17 +342,47 @@ const DEFAULT_CONFIG: &str = r#"
 'builtin_immutable_heads()' = 'trunk() | tags() | untracked_remote_bookmarks(~regex:"^pr-[1-9][0-9]*$")'
 "#;
 
+/// jj's default aliases without `ci`, which jj has for `commit`: jj warns on every command about an
+/// alias with the name of a command. A layer can't remove a key of a lower one, so the first layer
+/// hides jj's aliases, and the second one has the others again.
+fn default_aliases() -> [ConfigLayer; 2] {
+    let mut hidden = ConfigLayer::empty(ConfigSource::Default);
+    hidden
+        .set_value("aliases", false)
+        .expect("the layer is empty");
+    let mut aliases = ConfigLayer::empty(ConfigSource::Default);
+    for layer in jj_cli::config::default_config_layers() {
+        let Ok(Some(table)) = layer.look_up_table("aliases") else {
+            continue;
+        };
+        for (name, value) in table.iter().filter(|(name, _)| *name != "ci") {
+            if let Some(value) = value.as_value() {
+                aliases
+                    .set_value(["aliases", name], value.clone())
+                    .expect("the layer only has aliases");
+            }
+        }
+    }
+    [hidden, aliases]
+}
+
 fn main() -> std::process::ExitCode {
     let defaults = ConfigLayer::parse(ConfigSource::Default, DEFAULT_CONFIG)
         .expect("the built-in default config is valid");
-    CliRunner::init()
+    let [no_aliases, aliases] = default_aliases();
+    let code = CliRunner::init()
         .name("shl")
         .about("jj with commands for hosting projects on Shelter")
         .version(&format!("{} (jj {JJ_VERSION})", env!("CARGO_PKG_VERSION")))
         .add_extra_config(defaults)
+        .add_extra_config(no_aliases)
+        .add_extra_config(aliases)
         .add_subcommand(run_shelter_command)
-        .run()
-        .into()
+        .run();
+    match code {
+        0 => runtime::exit_code().into(),
+        code => code.into(),
+    }
 }
 
 #[cfg(test)]

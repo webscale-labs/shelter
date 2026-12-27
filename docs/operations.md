@@ -165,6 +165,63 @@ curl -H "Authorization: Bearer $SHELTER_TOKEN" \
 git -c gpg.ssh.allowedSignersFile=shelter-signers verify-commit <commit>
 ```
 
+### Project secrets key
+
+Project secrets and the SSH CA keys of projects are encrypted in the database with
+the key in `secrets.key` in the data directory, created on the first start. **Back
+the file up with the database**, but apart from it: whoever has both can read every
+secret. Restore both together, as one is of no use without the other.
+
+If the database has encrypted rows and the file is missing, or has another key, the
+server doesn't start. It never creates a new key then, which could not read what is
+there. If the key is lost for good, the secrets are too. With the server stopped,
+delete the rows, then start it again and let each project enter its secrets anew:
+
+```sh
+sqlite3 /path/to/data/shelter.db \
+  'DELETE FROM project_secrets; DELETE FROM project_ssh_ca_keys;'
+```
+
+Projects then get a new SSH CA key, which their deploy targets have to trust.
+
+### Credentials for private flake inputs
+
+A secret with "Private flake input fetch" lets CI fetch locked inputs from its hosts.
+It never enters a virtual machine: the server's proxy adds it to the requests. Who
+writes a `flake.lock` chooses what is fetched, so the credential serves only
+
+* the inputs of a commit that is, or was, the head of the default bookmark, and
+* for any other commit, those inputs that the head of the default bookmark locks
+  identically, down to the hash.
+
+Scheduled lock updates of Shelter itself also get the credential for new commits of
+repositories that the default bookmark locks already, as long as the proposal has no
+commit of anyone else. A repository that is new there, such as one that an updated
+input started to use, waits for a maintainer like in any other proposal. So does a
+tarball whose URL changed.
+
+The check of a proposal that asks for any other such input fails, and names the inputs. A
+maintainer can then choose **Allow private inputs and run check** on the proposal's Checks
+page, which lists them. This lets the code of that commit read them, so look at the lock
+file and the changes first. It counts for that one commit: the next push needs another
+approval. The database keeps who allowed what (`ci_input_approvals`).
+
+The sources are cached on the server per project, and deleted when one of its fetch
+secrets changes or is deleted. Remote runners don't cache them.
+
+People without a role in the project see only the status of jobs whose commit has an
+input on a host of such a secret, also after the secret is deleted. "Recent secret
+uses" in the settings lists each fetch, also one that failed, with its job.
+
+Jobs of commits with private inputs, from such a host or from a private project on this
+server, share a build cache only with jobs that have the same ones. When a commit adds
+or drops the first input from a host or project, its job builds everything again.
+
+**The binary cache is not restricted that way.** Trunk builds are published in it for
+everyone who can read the project, and a build can contain the source of its inputs.
+The same holds for a private project on this server that allows another one to use it
+as an input: readers of the other project can download what its trunk builds from it.
+
 ## Limits of a push
 
 A push is refused, with `400` and a message that names the commit and what is
@@ -320,12 +377,62 @@ describes the formats and limits in full.
 | --- | --- | --- |
 | `--ci-cpus` | 2 (1 to 16) | Virtual CPUs of a virtual machine |
 | `--ci-memory-mib` | 4096 (at least 512) | Its memory |
-| `--ci-check-timeout-secs` | 300 | The builds and checks of one job. Fetching, evaluating and publishing have limits of their own |
+| `--ci-check-timeout-secs` | 300 | The builds and checks of one job. Fetching, evaluating and publishing have limits of their own, and so do the builds below |
 | `--ci-cgroup` | `off` | Where each virtual machine gets a cgroup: `off`, `self`, or a path |
 
 A job runs one large virtual machine, and while that one waits for downloads,
 a second one of the same size that fetches them. Leave room for both next to
 the server.
+
+A proposal's check also builds the packages that the proposal changes, at most 16, to compare their closures and
+known vulnerabilities with trunk's. They get 10 minutes on top. A package that takes longer is
+left out of the comparison, but doesn't fail the check. A trunk job gets the same time for each thing
+that only helps others: the default dev shell, if the project caches it, and code indices. If one of these
+doesn't build, the log says so and the job still passes.
+
+### Remote runners
+
+`shelter-runner` runs CI jobs on another machine, such as an aarch64 one. It needs what the server needs for
+sandbox CI, but no open port: it asks the server for jobs over HTTPS. An admin adds a runner for all projects in
+the server's settings or with `shelter-server runner create`, and a project's maintainers add one for their
+project alone. Either way the token is shown once. `nix/runner-module.nix` is a NixOS module for it.
+
+A push or a proposal gets one job for each system that a runner builds for, or the server itself. The checks of
+a proposal are pending until those of every system are over, and pass only if all of them do. A system whose
+last runner is gone doesn't count, for the effects of a push and for schedules either. One whose runner is only
+offline or paused does. A job goes to a
+runner of its system that has all the labels it asks for. Whoever runs a job, its result is the same: the server
+decides what to build, publishes and signs the packages, and queues the effects.
+
+* A job that takes secrets only goes to a runner that may have them: one of the project's own, or one that an
+  admin allows to run effects. This is also true for every job of a project with a secret for private flake inputs.
+  Without such a runner, these projects get no jobs for that system.
+* When the last runner for a waiting job is removed, or may no longer have it:
+  * Builds of a push stay queued until there is a runner for that system again. The push deploys without them.
+  * Evaluations go to another system. Without one, a visit to the Flake page starts them again later.
+  * Other jobs, such as proposal checks and effects, end with an error that says so. Start them again by hand.
+* A paused runner takes no jobs. What it was running stops and waits again, except for effects, and what waits for
+  it stays until you resume or delete it. A push whose build waits doesn't deploy until then. While all runners for a
+  system are paused, new pushes and proposals get no jobs for it.
+* A runner that gets no answer from the server for a minute stops its job, and so does one that is disabled or
+  deleted. The job then goes to another runner once. Effects are the exception, as they may have changed something:
+  they end with an error and don't run again by themselves.
+* A runner that gets SIGTERM or Ctrl-C takes no new jobs and stops once its running ones have ended, so that a
+  restart doesn't cut a deployment off. The NixOS module gives it `stopTimeoutSecs` for that, 2 hours by default.
+  A unit of your own needs `KillMode=mixed` and a long `TimeoutStopSec=`.
+* After each job, a runner brings its caches below `--build-cache-mib` and `--public-cache-mib`.
+* Restarting the server doesn't interrupt jobs on remote runners, if it is back within that minute.
+* The server signs what a runner sends for trunk with the project's cache key, after checking that every file has
+  the hash it claims. It can't check that the runner built it from the source, so add only machines you trust to
+  build.
+
+### Reproducibility checks
+
+A project can have the outputs of trunk built again on a schedule. A result says whether every output was the same,
+byte for byte, as in the first build. The job takes one derivation at a time, the one that waited longest first, each
+for at most 30 minutes and an hour in total; the rest waits for the next run. It also ends early, between
+two derivations, when builds or checks wait for the runner that it is on. If outputs differ, the Flake page lists the files, and both builds can be
+downloaded for 7 days.
 
 ### Cgroups
 
@@ -376,11 +483,32 @@ with S3 storage:
 
 | Directory | Holds | Limit |
 | --- | --- | --- |
-| `build-cache/<project ID>/` | What a project's trunk jobs built, with what it needs at run time | `--ci-build-cache-mib` (20480), for all projects together |
+| `build-caches/<project ID>/` | What a project's trunk jobs built, with what it needs at run time. Jobs with private inputs use a directory of their own, whose name goes on with `-` and a hash of these inputs | `--ci-build-cache-mib` (20480), for all projects together |
 | `public-cache/` | Public dependencies that jobs of any project downloaded | `--ci-public-cache-mib` (20480) |
 | `dependency-bundles/` | Sources of flake inputs | 8 GiB |
 
-The server brings the first two below their limits between jobs, removing the
+Files of the running job are in `scratch/` there. A server that starts empties it.
+
+The rest lies next to it, in the data directory itself. Each directory has one
+per project ID:
+
+| Directory | Holds | Limit |
+| --- | --- | --- |
+| `debug-snapshots/` | Virtual machines of failed builds, for debugging | 2 hours, 4 GiB for all projects together |
+| `repro-nars/` | Both builds of outputs that did not rebuild bit for bit | 7 days and 2 GiB of each project |
+| `effect-closures/` | What effects run | 8 commits and 8 GiB of each project, not counting those that a waiting or running effect or trunk's newest builds need |
+| `effect-state/` | The state files that effects keep | None |
+| `scip-indices/` | Indices for go to definition | The 64 newest indexed commits and 2 GiB of each project |
+| `runner-uploads/` | What remote runners sent for jobs that still run | Until the job ends |
+
+They go when their project is deleted. A server that starts removes those of
+projects that no longer exist, such as when a job of a deleted project wrote
+them last.
+
+A `build-cache/` there is from an older version. A server that starts deletes it, so
+the first jobs after the update take longer.
+
+The server brings the first two of `playpen/` below their limits between jobs, removing the
 least recently used entries first, so a job can exceed a limit until it ends.
 When the build caches need more than theirs, the projects with the largest ones
 give way. A limit of 0 turns that cache off. Each cache also holds at most
@@ -402,9 +530,132 @@ The project's [Nix binary cache](../agent-docs/nix-cache.md) is separate. It
 holds the packages that passing trunk jobs publish for users, it is stored with
 the pack files, and nothing removes its entries while the project exists.
 
+### Effects and deployments
+
+An effect is a derivation that Shelter runs with network access instead of
+building it, such as a deployment. Shelter takes the format of
+[Hercules CI](https://docs.hercules-ci.com/hercules-ci-agent/evaluation), so
+flakes that use `hercules-ci-effects` work: `herculesCI.onPush.<job>.outputs.effects`
+run once a push passed its builds on all systems, and
+`onSchedule.<job>.outputs.effects` at their `when`, in UTC, at the newest
+commit of the default bookmark that passed. A schedule without an hour or a minute
+gets ones that stay the same.
+
+Each effect runs in a virtual machine of its own, as its own builder, with the
+environment of its derivation. One effect of a bookmark runs at a time. A newer
+push replaces those that still wait, except effects with `noSupersede = true`.
+An effect never runs again by itself after an error, since it may have done part
+of its work. Maintainers can retry it, or roll back to a commit whose effect passed.
+
+The project's settings have what effects may use:
+
+* **Deploy bookmarks.** The default bookmark, and any others whose moves deploy too.
+  Who may push the default bookmark may push these, and nobody else, so a
+  reader's push never deploys.
+* **Hosts.** An effect reaches the deploy hosts of the settings, the hosts of the
+  project's secrets, and nothing else. Only server admins may allow hosts with
+  private addresses.
+* **Secrets.** An effect with a `secretsMap` gets the secrets that it names, and
+  any other effect gets all. `HERCULES_CI_SECRETS_JSON` has a placeholder for each HTTP secret.
+  The host puts the value in its place on requests to the secret's hosts. SSH
+  keys are in an agent on the host. Only `file` secrets enter the virtual machine.
+  The log shows `***` for the values of all of them.
+* **Time.** 60 to 3,600 seconds. An effect can set its own with `effectTimeout`.
+
+The log and the names of secrets and hosts are for people who may see the commit's
+CI output, and the names only for maintainers. Each use of a secret, and each SSH
+signature, is a row in the project's audit log. State files (`getStateFile` and
+`putStateFile`, up to 16 MiB each) lie in `effect-state/` of the project in the data
+directory, also with S3 storage: back them up with the rest of it.
+
+#### SSH and deploy-rs
+
+Shelter has an SSH certificate authority for each project, and signs a
+certificate for each effect that lasts as long as the effect may run. The deploy
+settings show the NixOS configuration that makes a host accept them:
+
+```nix
+imports = [ inputs.shelter.nixosModules.shelter-ssh-ca ];
+services.shelter.sshCa = {
+  enable = true;
+  caPublicKeys = [ "ssh-ed25519 AAAA..." ];
+  authorizedPrincipals.root = [ "deploy" ];
+};
+```
+
+`authorizedPrincipals` names, for each user of the host, the principals of the
+deploy settings that may log in as it. Other users of the host accept no certificate.
+
+Shelter's flake has an effect that deploys a [deploy-rs](https://github.com/serokell/deploy-rs)
+node with its rollbacks:
+
+```nix
+herculesCI.onPush.default.outputs.effects.web1 =
+  inputs.shelter.lib.effects.deployRs { deploy = self.deploy; node = "web1"; };
+```
+
+The profile is built before the effect starts, which evaluates nothing. The host
+has to be in the deploy settings, with its key in `known_hosts`.
+
+The **Fleet** of the Flake page lists the flake's `nixosConfigurations` and the nodes
+of `deploy.nodes` that are none. For a host that an effect names in
+`passthru.shelterHosts`, as this one does, it shows which commit the host runs and how far
+that is behind, with buttons to deploy it. A host that no effect of Shelter deployed
+shows as unknown. A badge beside a commit says how its effects went.
+
+#### Dry runs
+
+A scratch run can run the effects of a commit that is not on any bookmark, for
+example with `shl ci run --effects`. `SHELTER_DRY_RUN=1` is then in their
+environment. The HTTP secrets have their dry-run values, and requests to the hosts of
+a secret without one get an empty answer and appear in the result instead of
+being sent. The state API keeps what is written until the run ends. SSH works only if the
+settings allow it, with principals of its own. Only maintainers get dry-run values
+and SSH in their dry runs. In those of others, every request is recorded, `known_hosts`
+is empty, and an effect only sees the names of secrets that its `secretsMap` asks for.
+A dry run takes up to 32 effects and ends after 30 minutes. Its state files may take 64 MiB in all.
+Without a runner that may run effects, a dry run is refused.
+
+#### Effects on runners
+
+Runners of one project may run its effects. A runner for the whole server runs
+effects only after an admin allows it in the server's settings, because it then
+gets the secrets of every project that deploys.
+
+### Debugging failed builds
+
+When a check or a trunk build fails, the server keeps the memory and the disk of
+its virtual machine (x86_64 only). Whoever may debug the job can then start a
+debug virtual machine that goes on right where the build ended, from the job's
+page, with `shl ci debug`, or over MCP. Without one, the debug virtual machine
+boots from the commit, which takes as long as preparing a job. Debug virtual
+machines have no network and get no secrets. They run beside the CI job, each of
+the size that `--ci-cpus` and `--ci-memory-mib` set, so leave memory for them.
+
+| Option | Default | Limits |
+| --- | --- | --- |
+| `--ci-debug-sessions` | 4 | Debug virtual machines at the same time. 0 turns them off |
+| `--ci-debug-sessions-per-user` | 2 | Those of one user |
+| `--ci-debug-idle-secs` | 900 | How long one runs that nobody uses |
+| `--ci-debug-session-secs` | 7200 | How long one runs in any case |
+| `--ci-debug-snapshot-mib` | 16384 | Disk space for failed builds and for the checkpoints of debug sessions. 0 keeps none |
+| `--ci-debug-snapshot-secs` | 7200 | How long a failed build is kept |
+
+A failed build takes up to the memory of its virtual machine plus what the job
+wrote to disk. One that is larger than the whole budget is not kept, which the
+server logs. Beyond the budget the least recently used go first, except those
+that a debug virtual machine uses. They lie in `debug-snapshots/` in the data
+directory, and hold the sources of the project and of its inputs. Checkpoints
+lie in `playpen/snapshots/` and end with their session.
+
+Contributors of a project may debug its jobs, and the owner of a scratch run and
+the maintainers a scratch run, as long as they may read all sources that the job
+used. Someone who loses that access loses their virtual machines and terminals
+within a minute.
+
 ### After a bad trunk commit
 
-Proposal jobs read their project's build cache but never write to it. A trunk
+Proposal jobs read their project's build caches but never write to them. A trunk
 job saves what it built, also when its checks fail, and later jobs of the
 project use it without building it again. So a malicious or broken trunk commit
 can leave a bad build that affects the project's later jobs, though never
@@ -435,6 +686,39 @@ build cache doesn't take them back, and a new commit doesn't replace them: a
 store path keeps its first entry until the project is deleted. Tell the users
 of that cache which packages not to use, and make sure that the fix gives them
 new store paths, for example with a new version.
+
+### Known vulnerabilities
+
+Shelter compares the runtime closures that CI built with a vulnerability
+database: a project's Flake page lists the known CVEs of what trunk builds, and
+a proposal shows those it adds. Without a database, both say "not scanned", and
+automatic merges of lock updates that ask for "no new CVEs" don't happen.
+
+Set `--vuln-feed-url` (`SHELTER_VULN_FEED_URL`) to one or more URLs, separated
+by spaces:
+
+| Feed | URL |
+| --- | --- |
+| NVD API 2.0: programs and C libraries | `https://services.nvd.nist.gov/rest/json/cves/2.0` |
+| OSV: packages of one language | `https://osv-vulnerabilities.storage.googleapis.com/PyPI/all.zip`, also `RubyGems`, `CRAN` |
+| A mirror | Any URL that answers with an NVD 2.0 response, an OSV record, an array of them, or a zip of OSV records |
+
+The server reads them when it starts and then once a day. The NVD sends its
+data in pages with a rate limit, so a full read takes about 20 minutes, or a few
+with an API key (`SHELTER_NVD_API_KEY`). The new database replaces the old one
+only after every feed was read completely. If one fails, is empty, or is too
+large, the server logs a warning and keeps the old one. The database is
+`vuln-db/advisories.json` in the data directory, at most 256 MiB, and is held in
+memory once a report needs it. A server without internet access can get the file
+by hand: put an NVD or OSV JSON document there.
+
+A Nix store path only has a package's name and version. Shelter therefore
+matches advisories for Python, Ruby, Perl, R and OCaml packages only with store
+paths that name the language (`python3.12-urllib3-2.2.1`), and leaves out OSV
+ecosystems that it can't tell apart by name (npm, crates.io, Go, Maven) or whose
+versions are a distribution's own (Debian, Alpine). It doesn't know which patches
+nixpkgs applied to a version. Accept such findings in the project's
+[whitelist](../agent-docs/flake-page.md#cve-reports).
 
 ## Crawlers, CI and heavy read traffic
 

@@ -113,6 +113,7 @@ The first visit to each URL misses the cache, so caching protects only as far as
 
 - The Code page of a visitor shows the file or directory without the Changes rail and the file's sidebar. The file at a commit never changes, but what stands beside it does.
 - A visitor who knows its ID can open any commit of a public project: its diff, its directories, and its files. That includes a commit that only a draft proposal has (user decision). Draft releases stay hidden.
+- Reading a project isn't enough for what its CI shows: a log can quote a private input. `ci_shelter_pins::may_see_ci_output` decides that per commit ([Trust](combined-checks.md#trust)); everyone who reads the project sees the status.
 - `visitors::check_rev` decides which revisions a visitor may name: the trunk, or one bookmark, tag, change, or commit by its name, and no other revset. `rest::check_visitor` lists the REST resources open to them. The project layout sends a visitor to sign in, and back, for the pages that aren't in its `OPEN_ROUTES`.
 - Reads for visitors run under limits of their own (`visitor_reads` for pages, `visitor_transfers` for the protocol, Git, and REST), so a crawler slows down only other visitors. When it is full, the answer is `503` with `Retry-After`, and the page offers to sign in.
 - Files at any commit are every file times every commit, the one endless set that stays open. If crawlers get through the limit, this read is the first to need an account.

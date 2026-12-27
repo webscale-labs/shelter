@@ -215,6 +215,9 @@ For private caches, authenticate with a Shelter API token through Nix's `netrc-f
 | `--ci-check-timeout-secs` | `SHELTER_CI_CHECK_TIMEOUT_SECS` | `300` | Time limit for the builds and checks of a CI job |
 | `--ci-cgroup` | `SHELTER_CI_CGROUP` | `off` | `off`, `self` or the path of a delegated cgroup that limits CI virtual machines ([setup](docs/operations.md#cgroups)) |
 | `--ci-build-cache-mib`, `--ci-public-cache-mib` | `SHELTER_CI_BUILD_CACHE_MIB`, `SHELTER_CI_PUBLIC_CACHE_MIB` | `20480`, `20480` | Disk budgets for what trunk jobs built and for downloaded dependencies, in MiB; `0` turns a cache off |
+| `--ci-debug-sessions`, `--ci-debug-sessions-per-user` | `SHELTER_CI_DEBUG_SESSIONS`, `SHELTER_CI_DEBUG_SESSIONS_PER_USER` | `4`, `2` | [Debug virtual machines](docs/operations.md#debugging-failed-builds) at the same time, in all and per user; `0` turns them off |
+| `--ci-debug-idle-secs`, `--ci-debug-session-secs` | `SHELTER_CI_DEBUG_IDLE_SECS`, `SHELTER_CI_DEBUG_SESSION_SECS` | `900`, `7200` | When a debug virtual machine stops: unused for this long, and in any case |
+| `--ci-debug-snapshot-mib`, `--ci-debug-snapshot-secs` | `SHELTER_CI_DEBUG_SNAPSHOT_MIB`, `SHELTER_CI_DEBUG_SNAPSHOT_SECS` | `16384`, `7200` | Disk budget in MiB for the state of failed builds, and how long it is kept; `0` MiB keeps none |
 | `--max-pack-mib`, `--max-inline-pack-mib` | `SHELTER_MAX_PACK_MIB`, `SHELTER_MAX_INLINE_PACK_MIB` | `1024`, `8` | Pack size limits in MiB |
 | `--clone-cache-mib`, `--cache-mib` | `SHELTER_CLONE_CACHE_MIB`, `SHELTER_CACHE_MIB` | `256`, `512` | Full-clone cache and shared object cache budgets in MiB |
 | `--project-idle-secs`, `--compact-min-packs` | `SHELTER_PROJECT_IDLE_SECS`, `SHELTER_COMPACT_MIN_PACKS` | `600`, `32` | Idle unload timeout and automatic pack compaction threshold |

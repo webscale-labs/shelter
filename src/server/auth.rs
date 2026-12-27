@@ -530,7 +530,12 @@ impl FromTreatRequest<AppState> for RestOrDebugCaller {
 /// REST read caller: like [`RestReader`], also accepting a `shld_` debug token for CI debug
 /// reads and TTY WebSocket upgrades.
 #[derive(Clone)]
-pub struct RestOrDebugReader(pub Option<crate::server::ci_debug::DebugCaller>);
+pub struct RestOrDebugReader {
+    pub caller: Option<crate::server::ci_debug::DebugCaller>,
+    /// Whether the request may become a WebSocket. A browser lets any site open one with the user's
+    /// session cookie, so without credentials of its own it must come from a page of this server.
+    pub may_upgrade: bool,
+}
 
 impl Guard for RestOrDebugReader {}
 
@@ -544,14 +549,18 @@ impl FromTreatRequest<AppState> for RestOrDebugReader {
             let identity = crate::server::ci_debug::verify_debug_token(state, raw)
                 .await
                 .map_err(ApiError::into_error)?;
-            return Ok(Self(Some(
-                crate::server::ci_debug::DebugCaller::DebugToken(identity),
-            )));
+            return Ok(Self {
+                caller: Some(crate::server::ci_debug::DebugCaller::DebugToken(identity)),
+                may_upgrade: true,
+            });
         }
         let reader = RestReader::from_treat_request(context, state).await?;
-        Ok(Self(
-            reader.0.map(crate::server::ci_debug::DebugCaller::User),
-        ))
+        Ok(Self {
+            may_upgrade: context.headers().contains_key(header::AUTHORIZATION)
+                || reader.0.is_none()
+                || context.same_origin(),
+            caller: reader.0.map(crate::server::ci_debug::DebugCaller::User),
+        })
     }
 }
 

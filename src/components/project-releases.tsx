@@ -227,10 +227,11 @@ export function ReleaseCard({
           <>
             <span aria-hidden>·</span>
             <span
-              className="text-success"
-              title={`Verified reproducible (${release.reproducibility.verifiedCount}/${release.reproducibility.totalCount} outputs) · signed by ${release.reproducibility.keyFingerprint}`}
+              className={release.reproducibility.allReproducible ? "text-success" : undefined}
+              title={`Packages of this release that were rebuilt with the same result · signed by ${release.reproducibility.keyFingerprint}`}
             >
-              ✓ reproducible ({release.reproducibility.verifiedCount}/{release.reproducibility.totalCount})
+              {release.reproducibility.allReproducible ? "✓ reproducible" : "partly reproducible"} (
+              {release.reproducibility.verifiedCount}/{release.reproducibility.totalCount})
             </span>
           </>
         )}
@@ -241,10 +242,10 @@ export function ReleaseCard({
         </div>
       )}
       {release.previous && commit && (
-        <p className="flex min-w-0 flex-wrap items-center gap-1.5 text-caption">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-caption">
           {release.previous.changes !== null && (
             <span className="text-muted-foreground">
-              · {release.previous.changes}
+              {release.previous.changes}
               {release.previous.more ? "+" : ""} {plural(release.previous.changes, "change")} since{" "}
               {release.previous.tag}
             </span>
@@ -262,12 +263,13 @@ export function ReleaseCard({
               Compare with {release.previous.tag} →
             </a>
           </WithAccount>
-        </p>
+        </div>
       )}
       <ReleaseWiki path={path} release={release} bookmarks={wikiBookmarks} />
       {release.downloads.length > 0 && <Downloads path={path} release={release} />}
       {(release.sbomSpdxName !== null ||
         release.sbomCyclonedxName !== null ||
+        release.sbomMissing !== null ||
         release.reproducibility !== null) && (
         <div className="flex flex-wrap items-center gap-2 rounded-md border bg-card-muted px-3 py-2 text-caption">
           <span className="font-semibold text-foreground">Supply chain</span>
@@ -288,6 +290,9 @@ export function ReleaseCard({
             >
               CycloneDX 1.5 SBOM
             </a>
+          )}
+          {release.sbomMissing !== null && (
+            <span className="text-muted-foreground">No SBOM: {release.sbomMissing}</span>
           )}
           {release.reproducibility && (
             <a

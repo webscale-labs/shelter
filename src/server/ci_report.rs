@@ -1,5 +1,7 @@
 //! The test results of the checks of a run: their types and the limits of what a guest may report.
 
+use std::fmt::Write as _;
+
 use anyhow::{Context as _, ensure};
 
 /// The limits of a report, the same as in the guest's `playpen-nix-report`.
@@ -152,7 +154,7 @@ pub struct CheckReportHead {
 
 impl CheckReportHead {
     /// The head of a report as stored, or `None` for one from before reports had a summary.
-    pub(super) fn of(json: &str) -> Option<Self> {
+    pub(crate) fn of(json: &str) -> Option<Self> {
         #[derive(serde::Deserialize)]
         struct Report {
             summary: CheckSummary,
@@ -163,6 +165,38 @@ impl CheckReportHead {
             summary,
         })
     }
+}
+
+/// How much of the reason why a report was refused goes to the log. It can quote the report.
+const MAX_REFUSAL_CHARS: usize = 300;
+
+/// The JSON of a report as Shelter stores it, or `None` for one without a test: most checks write
+/// no results. What is wrong with a refused one goes to `log`.
+pub(super) fn read_report(bytes: Vec<u8>, log: &mut String) -> Option<String> {
+    let read = || {
+        let json = String::from_utf8(bytes).context("invalid check report")?;
+        let summary = CheckReport::parse(&json)?.summary;
+        let counts = [
+            summary.passed,
+            summary.failed,
+            summary.skipped,
+            summary.error,
+        ];
+        anyhow::Ok((counts != [0; 4]).then_some(json))
+    };
+    read().unwrap_or_else(|error| {
+        let error = format!("{error:#}");
+        let end = error
+            .char_indices()
+            .nth(MAX_REFUSAL_CHARS)
+            .map_or(error.len(), |(index, _)| index);
+        let _ = writeln!(
+            log,
+            "\nShelter CI: ignoring check report: {}",
+            &error[..end]
+        );
+        None
+    })
 }
 
 #[cfg(test)]
@@ -291,5 +325,29 @@ mod tests {
         ] {
             assert!(CheckReport::parse(report).is_err(), "{report}");
         }
+    }
+
+    #[test]
+    fn keeps_a_report_as_printed_and_logs_little_of_a_refused_one() {
+        let read = |json: &str| {
+            let mut log = String::new();
+            (read_report(json.as_bytes().to_vec(), &mut log), log)
+        };
+        let report = |passed: u32, status: &str| {
+            format!(
+                r#"{{"failed":[],"summary":{{"passed":{passed},"failed":0,"skipped":0,"error":0,"flaky":0}},"results":[{{"check":"unit","name":"a","status":"{status}"}}]}}"#
+            )
+        };
+        let good = report(1, "passed");
+        assert_eq!(read(&good), (Some(good.clone()), String::new()));
+        let empty = good.replace("\"passed\":1", "\"passed\":0");
+        assert_eq!(read(&empty), (None, String::new()));
+
+        let prefix = "\nShelter CI: ignoring check report: ";
+        let (stored, log) = read(&report(1, &"é".repeat(100_000)));
+        assert_eq!(stored, None);
+        let reason = log.strip_prefix(prefix).unwrap().trim_end();
+        assert_eq!(reason.chars().count(), MAX_REFUSAL_CHARS);
+        assert!(reason.starts_with("invalid check report: "), "{reason}");
     }
 }

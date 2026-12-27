@@ -23,7 +23,7 @@ pub(crate) struct McpArgs {
     #[arg(long = "server", env = "SHELTER_SERVER")]
     server: Option<String>,
     /// Optional job-scoped `shld_` debug token or API bearer token
-    #[arg(long = "token", env = "SHELTER_DEBUG_TOKEN")]
+    #[arg(long = "token", env = "SHELTER_DEBUG_TOKEN", hide_env_values = true)]
     token: Option<String>,
 }
 

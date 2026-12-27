@@ -93,7 +93,7 @@ export type DuplicateCopy = {
   nodeKey: string;
   rev: string | null;
   lastModified: number | null;
-  /** Parent input paths pointing at this lock node (e.g. `fenix.nixpkgs`). */
+  /** The paths of the inputs that lock this node, e.g. `fenix/nixpkgs`, without those that follow one. */
   referrers: string[];
 };
 
@@ -105,15 +105,59 @@ export type DuplicateFlakeInput = {
   distinctRevs: number;
 };
 
-function canonicalRepoKey(ref: LockRef | null | undefined): string | null {
+/**
+ * What two lock nodes have in common if one can stand in for the other: the repository, the
+ * directory in it, and whether it is used as a flake. The server's cleanup (`input_identity` in
+ * `nix_ecosystem.rs`) goes by the same.
+ */
+function canonicalRepoKey(node: LockNode): string | null {
+  const ref = node.locked;
   if (!ref) return null;
-  if ((ref.kind === "github" || ref.kind === "gitlab" || ref.kind === "sourcehut") && ref.owner && ref.repo) {
-    return `${ref.kind}:${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}`;
+  const attr = (name: string) => ref.attrs.find((item) => item.name === name)?.value;
+  let source: string;
+  if (ref.kind === "github" || ref.kind === "gitlab" || ref.kind === "sourcehut") {
+    if (!ref.owner || !ref.repo) return null;
+    const host = attr("host");
+    source = `${ref.kind}:${host ? `${host}/` : ""}${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}`;
+  } else {
+    if (!ref.url) return null;
+    source = ref.url.split("?")[0] ?? ref.url;
   }
-  if (ref.url) {
-    return ref.url.split("?")[0] ?? ref.url;
+  const dir = attr("dir");
+  return `${source}${dir ? `?dir=${dir}` : ""}${node.flake === false ? " (not a flake)" : ""}`;
+}
+
+/** How deep inputs may nest: a long chain would have the names of all before it in each path. */
+const MAX_INPUT_DEPTH = 64;
+
+/** The most inputs that the tree shows: one that others share is there for each of them. */
+const MAX_TREE_EDGES = 2_000;
+
+/** The shortest input path to each lock node that the root needs. */
+function inputPaths(lock: FlakeLock): Map<string, string[]> {
+  const nodes = new Map(lock.nodes.map((node) => [node.key, node]));
+  const paths = new Map<string, string[]>([[lock.root, []]]);
+  // A map iterates over what is added meanwhile, so this goes breadth first.
+  for (const [key, path] of paths) {
+    for (const input of nodes.get(key)?.inputs ?? []) {
+      if (input.node && path.length < MAX_INPUT_DEPTH && !paths.has(input.node)) paths.set(input.node, [...path, input.name]);
+    }
   }
-  return null;
+  return paths;
+}
+
+/**
+ * The lines of flake.nix that make the copies of `duplicate` one: the flake's own input, or else the
+ * one with the shortest path.
+ */
+export function followsFix({ rootName, copies }: DuplicateFlakeInput): string {
+  const paths = copies.flatMap((copy) => copy.referrers).sort((a, b) => a.split("/").length - b.split("/").length);
+  const target = rootName ?? paths[0];
+  if (target === undefined) return "";
+  return paths
+    .filter((path) => path !== target && path.includes("/"))
+    .map((path) => `inputs.${path.split("/").join(".inputs.")}.follows = "${target}";`)
+    .join("\n");
 }
 
 /**
@@ -128,23 +172,23 @@ export function duplicateFlakeInputs(lock: FlakeLock | null): DuplicateFlakeInpu
     if (input.target) rootTargetToName.set(input.target, input.name);
   }
 
-  // Map each lock node key -> direct parent references ("parent.inputName").
+  const paths = inputPaths(lock);
   const referrersByNode = new Map<string, string[]>();
   for (const node of lock.nodes) {
-    const parentLabel = node.key === lock.root ? "root" : node.key;
+    const parent = paths.get(node.key);
+    if (parent === undefined) continue;
     for (const input of node.inputs) {
-      if (input.node) {
-        const list = referrersByNode.get(input.node) ?? [];
-        list.push(parentLabel === "root" ? input.name : `${parentLabel}.${input.name}`);
-        referrersByNode.set(input.node, list);
-      }
+      if (!input.node) continue;
+      const list = referrersByNode.get(input.node) ?? [];
+      list.push([...parent, input.name].join("/"));
+      referrersByNode.set(input.node, list);
     }
   }
 
   const byCanonical = new Map<string, DuplicateCopy[]>();
   for (const node of lock.nodes) {
     if (node.key === lock.root) continue;
-    const key = canonicalRepoKey(node.locked);
+    const key = canonicalRepoKey(node);
     if (!key) continue;
     const copies = byCanonical.get(key) ?? [];
     copies.push({
@@ -186,8 +230,11 @@ export function flakeInputTree(lock: FlakeLock | null, maxDepth = 4): InputTreeE
   const root = byKey.get(lock.root);
   if (!root) return [];
 
+  let left = MAX_TREE_EDGES;
   const expand = (node: LockNode, depth: number, trail: Set<string>): InputTreeEdge[] => {
-    return node.inputs.map((input) => {
+    const inputs = node.inputs.slice(0, left);
+    left -= inputs.length;
+    return inputs.map((input) => {
       const targetKey = input.target ?? input.node ?? null;
       const targetNode = targetKey ? (byKey.get(targetKey) ?? null) : null;
       const followsPath = input.follows ?? null;

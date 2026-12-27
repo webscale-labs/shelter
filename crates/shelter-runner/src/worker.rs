@@ -1,31 +1,41 @@
 //! Concurrent long-poll worker pool driving any [`SandboxBackend`].
 
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::path::Path;
+use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use serde::Deserialize;
+use shelter_proto::pins::ExtraFetchHost;
 use shelter_proto::runner::{
-    ClaimedJob, CompleteRequest, HeartbeatRequest, PollRequest, ProgressRequest, RunnerJobKind,
-    RunnerJobStatus, SshCertRequest,
+    BuildPlan, ClaimedJob, CompleteRequest, HeartbeatRequest, PollRequest, ProgressRequest,
+    ReproOutput, RunnerFileKind, RunnerJobKind, RunnerJobStatus, ScipBuild, derivation_file_name,
 };
-use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::io::AsyncWriteExt as _;
+use tokio::sync::{Semaphore, watch};
 
 use crate::archive::{extract_source_tar_gz, has_nix_entrypoint};
 use crate::backend::{
-    BackendSessionSpec, CacheMode, EffectRunSpec, PinnedTreeInput, SandboxBackend,
+    BackendSessionSpec, CacheMode, CheckOutcome, EvalFailure, PinnedTreeInput, SandboxBackend,
+    SandboxSession, failed_fetch_hits,
 };
-use crate::client::RunnerClient;
-use crate::pins::extract_pins_with_options;
-use crate::ssh_agent::{EphemeralKeypair, RunnerSshAgent};
-use shelter_proto::pins::ExtraFetchHost;
+use crate::client::{RunnerClient, refused_status};
+use crate::effect::{run_dry_effects, run_effect_job};
+use crate::pins::extract_pins;
 
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+/// How long before the end of its lease a job stops, for clocks that run apart.
+const LEASE_MARGIN: Duration = Duration::from_secs(5);
+/// How long a cancelled effect may take to say which secrets it used.
+const STOP_LIMIT: Duration = Duration::from_secs(10);
+/// Between heartbeats while the server does not answer.
+const HEARTBEAT_RETRY: Duration = Duration::from_secs(2);
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(400);
+/// How much of a log goes to the server, which keeps less.
+const MAX_LOG_BYTES: usize = 256 << 10;
+const MAX_REBUILD_LOG_BYTES: usize = 16 << 10;
+const MAX_SCIP_ERROR_BYTES: usize = 1 << 10;
 const NO_FLAKE_LOG: &str = "No flake.nix or Tack entrypoint (.tack/pins.toml with ci.nix or default.nix) at this revision; no packages or checks to run.";
 
 /// Configuration for [`WorkerPool`].
@@ -43,6 +53,21 @@ pub struct WorkerPool<B: SandboxBackend + 'static> {
     config: WorkerConfig,
     active_jobs: Arc<AtomicU32>,
     slots: Arc<Semaphore>,
+    /// Held while the caches are brought below their limits.
+    collecting: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Brings the caches below their limits. Other jobs may run: what they use stays, or is fetched again.
+async fn collect_caches<B: SandboxBackend + 'static>(
+    backend: &Arc<B>,
+    collecting: &tokio::sync::Mutex<()>,
+) {
+    let _alone = collecting.lock().await;
+    let backend = backend.clone();
+    let collected = tokio::task::spawn_blocking(move || backend.collect_caches()).await;
+    if let Err(error) = collected.map_err(anyhow::Error::from).flatten() {
+        tracing::warn!("could not bring the caches below their limits: {error:#}");
+    }
 }
 
 impl<B: SandboxBackend + 'static> WorkerPool<B> {
@@ -57,6 +82,7 @@ impl<B: SandboxBackend + 'static> WorkerPool<B> {
             },
             active_jobs: Arc::new(AtomicU32::new(0)),
             slots: Arc::new(Semaphore::new(concurrency as usize)),
+            collecting: Arc::default(),
         }
     }
 
@@ -64,6 +90,8 @@ impl<B: SandboxBackend + 'static> WorkerPool<B> {
     pub async fn run(&self, mut shutdown: watch::Receiver<bool>) {
         let mut backoff = Duration::from_secs(1);
         let mut handles = Vec::new();
+        // Another image or lower limits may have left something to remove.
+        collect_caches(&self.backend, &self.collecting).await;
 
         loop {
             if *shutdown.borrow() {
@@ -110,11 +138,13 @@ impl<B: SandboxBackend + 'static> WorkerPool<B> {
                     let client = self.client.clone();
                     let backend = self.backend.clone();
                     let active = self.active_jobs.clone();
+                    let collecting = self.collecting.clone();
                     active.fetch_add(1, Ordering::Relaxed);
                     handles.push(tokio::spawn(async move {
                         let _permit = permit;
                         execute_job(&client, &backend, &active, job).await;
                         active.fetch_sub(1, Ordering::Relaxed);
+                        collect_caches(&backend, &collecting).await;
                     }));
                     handles.retain(|h: &tokio::task::JoinHandle<()>| !h.is_finished());
                 }
@@ -144,7 +174,24 @@ impl<B: SandboxBackend + 'static> WorkerPool<B> {
     }
 }
 
-/// Runs one claimed job end-to-end and submits `/complete`.
+/// Why a job must stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lost {
+    /// The server says so, and wants to know when it has.
+    Cancelled,
+    /// The server gave the job up, or does not answer, so it will.
+    Gone,
+}
+
+/// The output of a job so far.
+#[derive(Clone, Default)]
+struct Progress {
+    log: String,
+    graph_json: Option<String>,
+}
+
+/// Runs one claimed job end-to-end and submits `/complete`. A job whose lease is lost stops at once: the
+/// server may have given it to another runner.
 pub async fn execute_job<B: SandboxBackend + 'static>(
     client: &RunnerClient,
     backend: &Arc<B>,
@@ -152,195 +199,255 @@ pub async fn execute_job<B: SandboxBackend + 'static>(
     job: ClaimedJob,
 ) {
     let started = Instant::now();
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let (hb_stop_tx, mut hb_stop_rx) = watch::channel(false);
-
-    // Spawn periodic lease heartbeat task.
-    let hb_task = {
-        let client = client.clone();
-        let job_id = job.job_id.clone();
-        let lease_token = job.lease_token.clone();
-        let image_id = backend.image_id().to_owned();
-        let active_jobs = active_jobs.clone();
-        let cancelled = cancelled.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    _ = hb_stop_rx.changed() => break,
-                    _ = ticker.tick() => {
-                        let req = HeartbeatRequest {
-                            active_jobs: active_jobs.load(Ordering::Relaxed),
-                            image_id: Some(image_id.clone()),
-                        };
-                        match client.heartbeat(&job_id, &lease_token, &req).await {
-                            Ok(resp) if resp.cancelled => {
-                                tracing::info!(job_id = %job_id, "server signalled job cancellation");
-                                cancelled.store(true, Ordering::Relaxed);
-                                break;
-                            }
-                            Ok(_) => {}
-                            Err(err) => {
-                                tracing::warn!(job_id = %job_id, %err, "heartbeat failed");
-                            }
-                        }
-                    }
-                }
-            }
-        })
+    let job = &job;
+    let (progress, updates) = watch::channel(Progress::default());
+    let mut lost = pin!(keep_lease(
+        client,
+        backend.image_id(),
+        active_jobs,
+        job,
+        started
+    ));
+    let (stop, stopped) = watch::channel(false);
+    let mut run = Box::pin(run_job(client, backend.as_ref(), job, &progress, &stopped));
+    // The progress ends with the job, so that none of it arrives after the result.
+    let ended = tokio::select! {
+        lost = &mut lost => Err(lost),
+        lost = send_progress(client, job, updates) => Err(lost),
+        ended = &mut run => Ok(ended),
     };
-
-    let complete_req = match run_job_inner(client, backend, &job, &cancelled).await {
-        Ok(mut req) => {
-            req.elapsed_ms = Some(i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX));
-            req.image_id = Some(backend.image_id().to_owned());
-            req
-        }
-        Err(err) => {
-            tracing::warn!(job_id = %job.job_id, error = format_args!("{err:#}"), "job execution error");
-            CompleteRequest {
-                status: RunnerJobStatus::Error,
-                manifest_json: None,
-                report_json: None,
-                graph_json: None,
-                result_json: None,
-                log_tail: format!("{err:#}"),
-                elapsed_ms: Some(i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)),
-                image_id: Some(backend.image_id().to_owned()),
+    let mut used = None;
+    if matches!(ended, Err(Lost::Cancelled)) && job.kind == RunnerJobKind::Effect {
+        stop.send_replace(true);
+        used = tokio::time::timeout(STOP_LIMIT, &mut run).await.ok();
+    }
+    // Stops the VM, if it still runs.
+    drop(run);
+    let request = match ended {
+        Ok(request) => request,
+        Err(Lost::Cancelled) => {
+            tracing::info!(job_id = %job.job_id, "the server cancelled the job");
+            let log = "The server cancelled the job.".to_owned();
+            let request = CompleteRequest::new(RunnerJobStatus::Cancelled, log);
+            match used {
+                Some(used) => CompleteRequest {
+                    credential_hits: used.credential_hits,
+                    ssh_signs: used.ssh_signs,
+                    ..request
+                },
+                None => request,
             }
         }
+        Err(Lost::Gone) => {
+            tracing::warn!(job_id = %job.job_id, "lost the job's lease; stopped it");
+            return;
+        }
     };
+    let cancelled = request.status == RunnerJobStatus::Cancelled;
+    let request = CompleteRequest {
+        elapsed_ms: Some(i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)),
+        image_id: Some(backend.image_id().to_owned()),
+        ..request
+    };
+    if cancelled {
+        // The lease ends by itself if this does not arrive.
+        submit(client, job, &request).await;
+        return;
+    }
+    tokio::select! {
+        () = submit(client, job, &request) => {}
+        _ = &mut lost => {
+            // Also after the server took the result, but before its answer was here.
+            tracing::info!(job_id = %job.job_id, "the job's lease ended");
+        }
+    }
+}
 
-    let _ = hb_stop_tx.send(true);
-    let _ = hb_task.await;
-
-    // Submit completion (with short retries on transient network failure; endpoint is idempotent).
-    for attempt in 1..=3 {
-        match client
-            .complete(&job.job_id, &job.lease_token, &complete_req)
-            .await
-        {
+/// Reports the end of a job. The endpoint is idempotent, so failures are retried.
+async fn submit(client: &RunnerClient, job: &ClaimedJob, request: &CompleteRequest) {
+    for attempt in 1..=5 {
+        match client.complete(job, request).await {
             Ok(_) => {
                 tracing::info!(
                     job_id = %job.job_id,
-                    status = ?complete_req.status,
-                    elapsed_ms = ?complete_req.elapsed_ms,
+                    status = ?request.status,
+                    elapsed_ms = ?request.elapsed_ms,
                     "job completed"
                 );
                 return;
             }
-            Err(err) => {
+            Err(error) => {
                 tracing::warn!(
                     job_id = %job.job_id,
                     attempt,
-                    %err,
-                    "failed to submit job completion"
+                    "failed to submit job completion: {error:#}"
                 );
+                if is_gone(&error) {
+                    return;
+                }
                 tokio::time::sleep(Duration::from_secs(attempt * 2)).await;
             }
         }
     }
 }
 
-async fn run_job_inner<B: SandboxBackend>(
+/// Whether `error` is the server saying that the job is no longer this runner's.
+fn is_gone(error: &anyhow::Error) -> bool {
+    matches!(
+        refused_status(error).map(|status| status.as_u16()),
+        Some(401 | 404 | 409)
+    )
+}
+
+/// Renews the lease until it is lost. The server counts from when a heartbeat arrives, so counting from
+/// when it was sent gives the job up in time, before another runner can have it.
+async fn keep_lease(
     client: &RunnerClient,
-    backend: &Arc<B>,
+    image_id: &str,
+    active_jobs: &AtomicU32,
     job: &ClaimedJob,
-    cancelled: &Arc<AtomicBool>,
+    claimed: Instant,
+) -> Lost {
+    let ttl = Duration::from_secs(job.lease_ttl_secs).max(LEASE_MARGIN * 2) - LEASE_MARGIN;
+    let interval = ttl / 4;
+    let mut renewed = claimed;
+    let mut wait = interval;
+    loop {
+        tokio::time::sleep(wait).await;
+        let sent = Instant::now();
+        let request = HeartbeatRequest {
+            active_jobs: active_jobs.load(Ordering::Relaxed),
+            image_id: Some(image_id.to_owned()),
+        };
+        let heartbeat = client.heartbeat(&job.job_id, &job.lease_token, &request);
+        match tokio::time::timeout_at((renewed + ttl).into(), heartbeat).await {
+            Ok(Ok(answer)) if answer.cancelled => return Lost::Cancelled,
+            Ok(Ok(_)) => {
+                renewed = sent;
+                wait = interval;
+            }
+            Ok(Err(error)) if is_gone(&error) => return Lost::Gone,
+            Ok(Err(error)) => {
+                tracing::warn!(job_id = %job.job_id, "heartbeat failed: {error:#}");
+                wait = HEARTBEAT_RETRY;
+            }
+            Err(_) => return Lost::Gone,
+        }
+    }
+}
+
+/// Sends the output as it changes, until the server cancels the job.
+async fn send_progress(
+    client: &RunnerClient,
+    job: &ClaimedJob,
+    mut updates: watch::Receiver<Progress>,
+) -> Lost {
+    while updates.changed().await.is_ok() {
+        let Progress { log, graph_json } = updates.borrow_and_update().clone();
+        let request = ProgressRequest {
+            log_reset: Some(log),
+            graph_json,
+            ..ProgressRequest::default()
+        };
+        let sent = client.progress(&job.job_id, &job.lease_token, &request);
+        match sent.await {
+            Ok(answer) if answer.cancelled => return Lost::Cancelled,
+            Err(error) if is_gone(&error) => return Lost::Gone,
+            // The result has the whole output.
+            _ => {}
+        }
+        tokio::time::sleep(PROGRESS_THROTTLE).await;
+    }
+    std::future::pending().await
+}
+
+/// A job that could not run.
+fn failed(error: &anyhow::Error) -> CompleteRequest {
+    tracing::warn!("job execution error: {error:#}");
+    CompleteRequest::new(RunnerJobStatus::Error, format!("{error:#}"))
+}
+
+/// Runs `job` to its end and gives what to report.
+async fn run_job(
+    client: &RunnerClient,
+    backend: &dyn SandboxBackend,
+    job: &ClaimedJob,
+    progress: &watch::Sender<Progress>,
+    stop: &watch::Receiver<bool>,
+) -> CompleteRequest {
+    let run = async {
+        if job
+            .effect
+            .as_ref()
+            .is_some_and(|effect| effect.closure_staged)
+            && job.kind == RunnerJobKind::Effect
+        {
+            return run_effect_job(client, backend, job, None, stop).await;
+        }
+        run_in_session(client, backend, job, progress, stop).await
+    };
+    let mut request = run.await.unwrap_or_else(|error| failed(&error));
+    if request.log_tail.len() > MAX_LOG_BYTES {
+        let start = request.log_tail.len() - MAX_LOG_BYTES;
+        request.log_tail =
+            request.log_tail[request.log_tail.ceil_char_boundary(start)..].to_owned();
+    }
+    request
+}
+
+/// Runs a job that needs a VM with its commit.
+async fn run_in_session(
+    client: &RunnerClient,
+    backend: &dyn SandboxBackend,
+    job: &ClaimedJob,
+    progress: &watch::Sender<Progress>,
+    stop: &watch::Receiver<bool>,
 ) -> anyhow::Result<CompleteRequest> {
-    // 1. Download and safely extract commit source checkout.
-    let tar_gz = client.download_source(job).await?;
     let temp = tempfile::Builder::new()
-        .prefix("shelter-runner-src-")
-        .tempdir()
-        .context("create source tempdir")?;
+        .prefix("job-")
+        .tempdir_in(backend.scratch_dir())
+        .context("create the job's directory")?;
     let source_dir = temp.path().join("source");
-    let source_dir_clone = source_dir.clone();
-    tokio::task::spawn_blocking(move || extract_source_tar_gz(&tar_gz, &source_dir_clone))
-        .await??;
-
-    if job.kind == RunnerJobKind::Effect {
-        return run_effect_job(client, backend.as_ref(), job, &source_dir, cancelled).await;
-    }
-
+    let archive = client.download_source(job).await?;
+    extract(archive, &source_dir).await?;
     if !has_nix_entrypoint(&source_dir)? {
-        let empty_manifest = serde_json::json!({
-            "description": null,
-            "eval_status": "complete",
-            "outputs": []
-        })
-        .to_string();
-        return Ok(CompleteRequest {
-            status: RunnerJobStatus::Passed,
-            manifest_json: (job.kind != RunnerJobKind::ProposalCheck).then_some(empty_manifest),
-            report_json: None,
-            graph_json: None,
-            result_json: None,
-            log_tail: NO_FLAKE_LOG.to_owned(),
-            elapsed_ms: None,
-            image_id: None,
-        });
+        // The server knows what a commit without a manifest means.
+        return Ok(CompleteRequest::new(
+            RunnerJobStatus::Passed,
+            NO_FLAKE_LOG.to_owned(),
+        ));
     }
+    progress.send_replace(Progress {
+        log: "Preparing locked dependencies…".to_owned(),
+        graph_json: None,
+    });
 
-    if cancelled.load(Ordering::Relaxed) {
-        return Ok(cancelled_complete());
-    }
-
-    // 2. Extract locked GitHub, tarball, Git, GitLab, and SourceHut pins.
-    let extra_fetch_hosts: Vec<ExtraFetchHost> = job
-        .extra_fetch_hosts
-        .iter()
-        .map(|h| ExtraFetchHost {
-            host: h.host.clone(),
-            allow_private: h.allow_private,
-        })
-        .collect();
-    let source_for_pins = source_dir.clone();
-    let hosts_for_pins = extra_fetch_hosts.clone();
-    let pins = tokio::task::spawn_blocking(move || {
-        extract_pins_with_options(&source_for_pins, None, &hosts_for_pins)
+    let hosts = job.extra_fetch_hosts.iter().map(|host| ExtraFetchHost {
+        host: host.host.clone(),
+        allow_private: host.allow_private,
+    });
+    let extra_fetch_hosts: Vec<ExtraFetchHost> = hosts.collect();
+    let pins = tokio::task::spawn_blocking({
+        let (source, hosts) = (source_dir.clone(), extra_fetch_hosts.clone());
+        let origin = job.shelter_origin.clone();
+        move || extract_pins(&source, origin.as_deref(), &hosts)
     })
     .await??;
-
-    let cache = if job.read_write_build_cache {
-        CacheMode::ReadWrite {
-            project: job.project_cache_key.clone(),
-        }
-    } else {
-        CacheMode::Read {
-            project: job.project_cache_key.clone(),
-        }
-    };
-
-    if job.kind == RunnerJobKind::ProposalCheck {
-        let _ = client
-            .progress(
-                &job.job_id,
-                &job.lease_token,
-                &ProgressRequest {
-                    log_reset: Some("Preparing locked dependencies…".into()),
-                    ..Default::default()
-                },
-            )
-            .await;
-    }
-
-    // 2b. Download and safely extract Shelter-hosted pinned trees (C2).
     let mut pinned_trees = Vec::with_capacity(job.pinned_trees.len());
-    for (idx, tree_ref) in job.pinned_trees.iter().enumerate() {
-        let tree_tar_gz = client.download_pinned_tree(job, tree_ref).await?;
-        let tree_dir = temp.path().join(format!("pinned-tree-{idx}"));
-        let tree_dir_clone = tree_dir.clone();
-        tokio::task::spawn_blocking(move || extract_source_tar_gz(&tree_tar_gz, &tree_dir_clone))
-            .await??;
+    for (index, tree) in job.pinned_trees.iter().enumerate() {
+        let path = temp.path().join(format!("pinned-tree-{index}"));
+        extract(client.download_pinned_tree(job, tree).await?, &path).await?;
         pinned_trees.push(PinnedTreeInput {
-            path: tree_dir,
-            nar_hash: tree_ref.nar_hash.clone(),
+            path,
+            nar_hash: tree.nar_hash.clone(),
         });
     }
-
-    // 3. Boot sandbox session.
+    let project = job.project_cache_key.clone();
+    let cache = if job.read_write_build_cache {
+        CacheMode::ReadWrite { project }
+    } else {
+        CacheMode::Read { project }
+    };
     let session = backend
         .start(BackendSessionSpec {
             source: &source_dir,
@@ -354,840 +461,400 @@ async fn run_job_inner<B: SandboxBackend>(
             fetch_credentials: job.fetch_credentials.as_ref(),
             cache: &cache,
         })
-        .await?;
-
-    let outcome = match job.kind {
-        RunnerJobKind::Eval => run_eval(session.as_ref()).await,
-        RunnerJobKind::ProposalCheck => {
-            run_proposal_check(client, session.as_ref(), job, cancelled).await
+        .await;
+    // Nix doesn't say why such an input is missing.
+    let unsupported = pins.unsupported.iter();
+    let unsupported: String = unsupported
+        .map(|input| format!("Shelter CI: {input}\n"))
+        .collect();
+    let session = match session {
+        Ok(session) => session,
+        Err(error) => {
+            let mut request = failed(&error);
+            // A failed fetch used the project's credentials too.
+            request.credential_hits = failed_fetch_hits(&error);
+            if let Some(credentials) = &job.fetch_credentials
+                && request.credential_hits.iter().any(|hit| hit.hits > 0)
+            {
+                // A host may answer with the credential that it refused.
+                let values = credentials.rules.iter().map(|rule| rule.value.as_str());
+                request.log_tail = shelter_effects::mask_fetch_error(&request.log_tail, values);
+            }
+            request.log_tail.insert_str(0, &unsupported);
+            return Ok(request);
         }
-        RunnerJobKind::Trunk => run_trunk(client, backend.as_ref(), session.as_ref(), job).await,
-        RunnerJobKind::Effect => unreachable!("effect jobs return before NixSession boot"),
     };
-
+    let run = Run {
+        client,
+        backend,
+        session: session.as_ref(),
+        job,
+        files: temp.path(),
+        progress,
+        stop,
+    };
+    let mut request = run.run().await.unwrap_or_else(|error| failed(&error));
+    request
+        .credential_hits
+        .extend(session.fetch_credential_hits());
     session.close().await;
-    outcome
+    request.log_tail.insert_str(0, &unsupported);
+    Ok(request)
 }
 
-async fn run_effect_job(
-    client: &RunnerClient,
-    backend: &dyn SandboxBackend,
-    job: &ClaimedJob,
-    source_dir: &std::path::Path,
-    cancelled: &Arc<AtomicBool>,
-) -> anyhow::Result<CompleteRequest> {
-    let Some(effect) = job.effect.as_ref() else {
-        return Ok(CompleteRequest {
-            status: RunnerJobStatus::Error,
-            manifest_json: None,
-            report_json: None,
+async fn extract(archive: Vec<u8>, target: &Path) -> anyhow::Result<()> {
+    let target = target.to_owned();
+    tokio::task::spawn_blocking(move || extract_source_tar_gz(&archive, &target)).await?
+}
+
+/// A job in the VM of its commit.
+struct Run<'a> {
+    client: &'a RunnerClient,
+    backend: &'a dyn SandboxBackend,
+    session: &'a dyn SandboxSession,
+    job: &'a ClaimedJob,
+    /// For files on their way to the server.
+    files: &'a Path,
+    progress: &'a watch::Sender<Progress>,
+    stop: &'a watch::Receiver<bool>,
+}
+
+/// The manifest of the commit, and the request that reports it.
+struct Evaluated {
+    manifest: String,
+    request: CompleteRequest,
+}
+
+impl Run<'_> {
+    async fn run(&self) -> anyhow::Result<CompleteRequest> {
+        if let Some(repository) = &self.job.repository {
+            self.session.set_repository(repository).await?;
+        }
+        match self.job.kind {
+            RunnerJobKind::Eval => match self.evaluate().await? {
+                Ok(evaluated) => Ok(evaluated.request),
+                Err(failure) => Ok(CompleteRequest::new(failure.status, failure.message)),
+            },
+            RunnerJobKind::Trunk => self.trunk().await,
+            RunnerJobKind::ProposalCheck => self.proposal().await,
+            RunnerJobKind::Scratch => self.scratch().await,
+            RunnerJobKind::Reproducibility => self.reproducibility().await,
+            RunnerJobKind::Effect => {
+                run_effect_job(
+                    self.client,
+                    self.backend,
+                    self.job,
+                    Some(self.session),
+                    self.stop,
+                )
+                .await
+            }
+        }
+    }
+
+    fn show(&self, log: &str) {
+        self.progress.send_replace(Progress {
+            log: log.to_owned(),
             graph_json: None,
-            result_json: None,
-            log_tail: "Server did not deliver effect configuration for this job.".to_owned(),
-            elapsed_ms: None,
-            image_id: None,
         });
-    };
-    if cancelled.load(Ordering::Relaxed) {
-        return Ok(cancelled_complete());
     }
 
-    let started = Instant::now();
-    let (agent, ca_key_id) = if effect.ssh_enabled {
-        let keypair = EphemeralKeypair::generate()?;
-        let cert_resp = client
-            .request_ssh_cert(
-                &job.job_id,
-                &job.lease_token,
-                &SshCertRequest {
-                    public_key: keypair.public_key_openssh().to_owned(),
-                    remaining_timeout_secs: Some(effect.timeout_secs),
-                },
-            )
+    async fn evaluate(&self) -> anyhow::Result<Result<Evaluated, EvalFailure>> {
+        let output = match self.session.evaluate().await {
+            Ok(output) => output,
+            Err(failure) => return Ok(Err(failure)),
+        };
+        let manifest =
+            String::from_utf8(output.manifest).context("the manifest is not valid UTF-8")?;
+        let request = CompleteRequest {
+            manifest_json: Some(manifest.clone()),
+            eval_duration_ms: output.duration_ms,
+            eval_peak_rss_bytes: output.peak_rss_bytes,
+            ..CompleteRequest::new(RunnerJobStatus::Passed, output.diagnostics)
+        };
+        Ok(Ok(Evaluated { manifest, request }))
+    }
+
+    /// Builds `packages` and runs the checks, showing their output after `before`.
+    async fn check(
+        &self,
+        packages: &[String],
+        package_limit: Option<Duration>,
+        before: &str,
+    ) -> CheckOutcome {
+        let packages: Vec<&str> = packages.iter().map(String::as_str).collect();
+        let mut show = |log: &str, graph: Option<&str>| {
+            self.progress.send_replace(Progress {
+                log: format!("{before}{log}"),
+                graph_json: graph.map(str::to_owned),
+            });
+        };
+        self.session
+            .check_streaming(&packages, package_limit, &mut show)
             .await
-            .context("request ephemeral SSH CA certificate")?;
-        let agent = RunnerSshAgent::start(keypair, &cert_resp.certificate, &cert_resp.key_id)?;
-        (agent, Some(cert_resp.key_id))
-    } else {
-        (RunnerSshAgent::start_empty()?, None)
-    };
+    }
 
-    let outcome = backend
-        .run_effect(EffectRunSpec {
-            source: source_dir,
-            project_path: &job.project_path,
-            commit_id: &job.commit_id,
-            config: effect,
-            ssh_agent_socket: agent.socket_path(),
-        })
-        .await?;
-
-    let mut secrets_used = BTreeSet::new();
-    let mut hosts_used = BTreeSet::new();
-    for (rule_id, count) in &outcome.credential_hits {
-        if *count == 0 {
-            continue;
+    async fn proposal(&self) -> anyhow::Result<CompleteRequest> {
+        // An output that fails to evaluate fails the checks too, which then say so.
+        let evaluated = self.evaluate().await?.ok();
+        let (plan, request) = match evaluated {
+            Some(Evaluated { manifest, request }) => {
+                (self.client.plan(self.job, &manifest).await?, request)
+            }
+            None => (
+                BuildPlan::default(),
+                CompleteRequest::new(RunnerJobStatus::Error, String::new()),
+            ),
+        };
+        let limit = Duration::from_secs(self.job.limits.proposal_build_secs);
+        let check = self.check(&plan.packages, Some(limit), "").await;
+        let mut log = check.log;
+        if !plan.note.is_empty() {
+            let _ = write!(log, "\n\n{}", plan.note);
         }
-        if let Some(rule) = effect.http_rules.iter().find(|r| &r.rule_id == rule_id) {
-            secrets_used.insert(rule.secret_name.clone());
-            hosts_used.insert(rule.host.clone());
-        }
-    }
-    for host in &effect.allowed_deploy_hosts {
-        hosts_used.insert(host.host.clone());
-    }
-    let summary = serde_json::json!({
-        "exit_code": outcome.exit_code,
-        "duration_ms": i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
-        "secrets_used": secrets_used.into_iter().collect::<Vec<_>>(),
-        "hosts_used": hosts_used.into_iter().collect::<Vec<_>>(),
-        "enters_vm_secrets": effect.enters_vm_secrets,
-        "ssh_sign_count": agent.sign_count() as i64,
-        "ca_key_id": ca_key_id,
-    });
-
-    Ok(CompleteRequest {
-        status: outcome.status,
-        manifest_json: None,
-        report_json: None,
-        graph_json: None,
-        result_json: Some(summary.to_string()),
-        log_tail: outcome.log,
-        elapsed_ms: None,
-        image_id: None,
-    })
-}
-
-fn cancelled_complete() -> CompleteRequest {
-    CompleteRequest {
-        status: RunnerJobStatus::Error,
-        manifest_json: None,
-        report_json: None,
-        graph_json: None,
-        result_json: None,
-        log_tail: "Job cancelled by server.".to_owned(),
-        elapsed_ms: None,
-        image_id: None,
-    }
-}
-
-async fn run_eval(session: &dyn crate::backend::SandboxSession) -> anyhow::Result<CompleteRequest> {
-    match session.evaluate().await {
-        Ok(eval) => {
-            let manifest_json =
-                String::from_utf8(eval.manifest).context("manifest is not valid UTF-8")?;
-            let has_error = manifest_has_system_error(&manifest_json, None);
-            Ok(CompleteRequest {
-                status: if has_error {
-                    RunnerJobStatus::Failed
-                } else {
-                    RunnerJobStatus::Passed
-                },
-                manifest_json: Some(manifest_json),
-                report_json: None,
-                graph_json: None,
-                result_json: None,
-                log_tail: eval.diagnostics,
-                elapsed_ms: None,
-                image_id: None,
-            })
-        }
-        Err(fail) => Ok(CompleteRequest {
-            status: fail.status,
-            manifest_json: None,
-            report_json: None,
-            graph_json: None,
-            result_json: None,
-            log_tail: fail.message,
-            elapsed_ms: None,
-            image_id: None,
-        }),
-    }
-}
-
-async fn run_proposal_check(
-    client: &RunnerClient,
-    session: &dyn crate::backend::SandboxSession,
-    job: &ClaimedJob,
-    cancelled: &Arc<AtomicBool>,
-) -> anyhow::Result<CompleteRequest> {
-    // Channel bridges synchronous `check_streaming` callback to throttled async `/progress` POSTs.
-    let (tx, mut rx) = mpsc::channel::<(String, Option<String>)>(16);
-    let pusher = {
-        let client = client.clone();
-        let job_id = job.job_id.clone();
-        let lease_token = job.lease_token.clone();
-        let cancelled = cancelled.clone();
-        tokio::spawn(async move {
-            let mut last_sent = Instant::now() - PROGRESS_THROTTLE;
-            let mut pending: Option<(String, Option<String>)> = None;
-            loop {
-                tokio::select! {
-                    msg = rx.recv() => {
-                        match msg {
-                            Some(item) => {
-                                pending = Some(item);
-                                if last_sent.elapsed() >= PROGRESS_THROTTLE
-                                    && let Some((log, graph)) = pending.take()
-                                {
-                                    last_sent = Instant::now();
-                                    if let Ok(resp) = client
-                                        .progress(
-                                            &job_id,
-                                            &lease_token,
-                                            &ProgressRequest {
-                                                log_reset: Some(log),
-                                                graph_json: graph,
-                                                ..Default::default()
-                                            },
-                                        )
-                                        .await
-                                        && resp.cancelled
-                                    {
-                                        cancelled.store(true, Ordering::Relaxed);
-                                    }
-                                }
-                            }
-                            None => {
-                                if let Some((log, graph)) = pending.take() {
-                                    let _ = client
-                                        .progress(
-                                            &job_id,
-                                            &job_token_ref(&lease_token),
-                                            &ProgressRequest {
-                                                log_reset: Some(log),
-                                                graph_json: graph,
-                                                ..Default::default()
-                                            },
-                                        )
-                                        .await;
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    _ = tokio::time::sleep(PROGRESS_THROTTLE), if pending.is_some() => {
-                        if let Some((log, graph)) = pending.take() {
-                            last_sent = Instant::now();
-                            if let Ok(resp) = client
-                                .progress(
-                                    &job_id,
-                                    &lease_token,
-                                    &ProgressRequest {
-                                        log_reset: Some(log),
-                                        graph_json: graph,
-                                        ..Default::default()
-                                    },
-                                )
-                                .await
-                                && resp.cancelled
-                            {
-                                cancelled.store(true, Ordering::Relaxed);
-                            }
-                        }
-                    }
+        let mut snapshots_json = None;
+        if !plan.packages.is_empty()
+            && matches!(
+                check.status,
+                RunnerJobStatus::Passed | RunnerJobStatus::Failed
+            )
+        {
+            let packages: Vec<&str> = plan.packages.iter().map(String::as_str).collect();
+            match self.session.snapshots(&packages).await {
+                Ok(json) => snapshots_json = Some(json),
+                Err(error) => {
+                    let _ = write!(
+                        log,
+                        "\n\nThe packages' closures are not compared: {error:#}"
+                    );
                 }
             }
+        }
+        Ok(CompleteRequest {
+            status: check.status,
+            log_tail: log,
+            report_json: check.report_json,
+            graph_json: check.graph_json,
+            snapshots_json,
+            ..request
         })
-    };
+    }
 
-    let mut on_update = |log: &str, graph: Option<&str>| {
-        let _ = tx.try_send((log.to_owned(), graph.map(str::to_owned)));
-    };
-    let outcome = session.check_streaming(&[], &mut on_update).await;
-    drop(tx);
-    let _ = pusher.await;
-
-    Ok(CompleteRequest {
-        status: outcome.status,
-        manifest_json: None,
-        report_json: outcome.report_json,
-        graph_json: outcome.graph_json,
-        result_json: None,
-        log_tail: outcome.log,
-        elapsed_ms: None,
-        image_id: None,
-    })
-}
-
-fn job_token_ref(token: &str) -> &str {
-    token
-}
-
-async fn run_trunk(
-    client: &RunnerClient,
-    backend: &dyn SandboxBackend,
-    session: &dyn crate::backend::SandboxSession,
-    job: &ClaimedJob,
-) -> anyhow::Result<CompleteRequest> {
-    let mut log = String::new();
-    let manifest_json = match session.evaluate().await {
-        Ok(eval) => {
-            log.push_str(&eval.diagnostics);
-            String::from_utf8(eval.manifest).context("manifest is not valid UTF-8")?
+    async fn scratch(&self) -> anyhow::Result<CompleteRequest> {
+        let check = self.check(&[], None, "").await;
+        let mut request = CompleteRequest {
+            report_json: check.report_json,
+            graph_json: check.graph_json,
+            ..CompleteRequest::new(check.status, check.log)
+        };
+        let Some(template) = &self.job.effect else {
+            return Ok(request);
+        };
+        if request.status != RunnerJobStatus::Passed {
+            return Ok(request);
         }
-        Err(fail) => {
-            log.push_str(&fail.message);
-            let mut graph_json = None;
-            if fail.status != RunnerJobStatus::TimedOut {
-                let mut noop = |_: &str, _: Option<&str>| {};
-                let check = session.check_streaming(&[], &mut noop).await;
-                log.push_str("\n\nChecks:\n");
-                log.push_str(&check.log);
-                graph_json = check.graph_json;
+        if !request.log_tail.is_empty() && !request.log_tail.ends_with('\n') {
+            request.log_tail.push('\n');
+        }
+        let ran = run_dry_effects(self.client, self.backend, self.job, self.session, template);
+        match ran.await {
+            Ok(report) => {
+                request.status = report.status;
+                request.log_tail.push_str(&report.log);
+                request.recorded_requests_json = Some(serde_json::to_string(&report.recorded)?);
             }
-            return Ok(CompleteRequest {
-                status: fail.status,
-                manifest_json: None,
-                report_json: None,
-                graph_json,
-                result_json: None,
-                log_tail: log,
-                elapsed_ms: None,
-                image_id: None,
-            });
-        }
-    };
-
-    let package_drvs: Vec<String> = if !job.packages_to_build.is_empty() {
-        job.packages_to_build.clone()
-    } else {
-        packages_for_system(&manifest_json, &job.target_system)
-    };
-    let pkg_refs: Vec<&str> = package_drvs.iter().map(String::as_str).collect();
-    let _ = writeln!(
-        log,
-        "Building {} {} package derivation(s) and running checks.",
-        pkg_refs.len(),
-        job.target_system
-    );
-
-    let mut noop = |_: &str, _: Option<&str>| {};
-    let check = session.check_streaming(&pkg_refs, &mut noop).await;
-    log.push_str(&check.log);
-
-    let mut status = check.status;
-    if status == RunnerJobStatus::Passed && job.allow_cache_publish && !pkg_refs.is_empty() {
-        match upload_trunk_nars(client, backend, session, job, &pkg_refs).await {
-            Ok(upload_log) => log.push_str(&upload_log),
-            Err(err) => {
-                let _ = writeln!(log, "\nNix binary cache: artifact upload failed: {err:#}");
+            Err(error) => {
+                request.status = RunnerJobStatus::Error;
+                let _ = write!(request.log_tail, "The dry run did not start: {error:#}");
             }
         }
+        Ok(request)
     }
 
-    if status == RunnerJobStatus::Passed
-        && manifest_has_system_error(&manifest_json, Some(&job.target_system))
-    {
-        status = RunnerJobStatus::Failed;
-    }
-
-    Ok(CompleteRequest {
-        status,
-        manifest_json: Some(manifest_json),
-        report_json: check.report_json,
-        graph_json: check.graph_json,
-        result_json: None,
-        log_tail: log,
-        elapsed_ms: None,
-        image_id: None,
-    })
-}
-
-async fn upload_trunk_nars(
-    client: &RunnerClient,
-    backend: &dyn SandboxBackend,
-    session: &dyn crate::backend::SandboxSession,
-    job: &ClaimedJob,
-    packages: &[&str],
-) -> anyhow::Result<String> {
-    std::fs::create_dir_all(backend.scratch_dir())?;
-    let std_file = tempfile::tempfile_in(backend.scratch_dir())?;
-    let mut file = tokio::fs::File::from_std(std_file);
-    session.export_nars(packages, &mut file).await?;
-    file.flush().await?;
-    file.seek(std::io::SeekFrom::Start(0)).await?;
-    let resp = client
-        .upload_artifacts(&job.job_id, &job.lease_token, file)
-        .await?;
-    Ok(resp.log)
-}
-
-#[derive(Deserialize)]
-struct ManifestPeek {
-    #[serde(default)]
-    outputs: Vec<ManifestOutputPeek>,
-}
-
-#[derive(Deserialize)]
-struct ManifestOutputPeek {
-    kind: String,
-    #[serde(default)]
-    system: Option<String>,
-    #[serde(default)]
-    derivation: Option<String>,
-    #[serde(default)]
-    error: Option<String>,
-}
-
-fn packages_for_system(manifest_json: &str, system: &str) -> Vec<String> {
-    let Ok(parsed) = serde_json::from_str::<ManifestPeek>(manifest_json) else {
-        return Vec::new();
-    };
-    let mut drvs = Vec::new();
-    for out in parsed.outputs {
-        if out.kind == "packages"
-            && out.system.as_deref() == Some(system)
-            && out.error.is_none()
-            && let Some(drv) = out.derivation
-            && !drvs.contains(&drv)
-        {
-            drvs.push(drv);
-        }
-    }
-    drvs
-}
-
-fn manifest_has_system_error(manifest_json: &str, system: Option<&str>) -> bool {
-    let Ok(parsed) = serde_json::from_str::<ManifestPeek>(manifest_json) else {
-        return false;
-    };
-    parsed.outputs.iter().any(|out| {
-        out.error.is_some()
-            && match system {
-                Some(sys) => out.system.as_deref().is_none_or(|s| s == sys),
-                None => true,
+    async fn trunk(&self) -> anyhow::Result<CompleteRequest> {
+        let Evaluated {
+            manifest,
+            mut request,
+        } = match self.evaluate().await? {
+            Ok(evaluated) => evaluated,
+            Err(failure) => {
+                let mut request = CompleteRequest::new(failure.status, failure.message);
+                if failure.status != RunnerJobStatus::TimedOut {
+                    request.log_tail.push_str("\n\nChecks:\n");
+                    let check = self.check(&[], None, &request.log_tail).await;
+                    request.log_tail.push_str(&check.log);
+                    request.graph_json = check.graph_json;
+                }
+                return Ok(request);
             }
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-    use std::sync::Mutex;
-
-    use async_trait::async_trait;
-    use tokio::io::{AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-    use tokio::net::TcpListener;
-
-    use super::*;
-    use crate::backend::{
-        CheckOutcome, EffectRunOutcome, EvalFailure, EvalOutput, ProgressCallback, SandboxSession,
-    };
-
-    struct MockBackend {
-        scratch: tempfile::TempDir,
-        manifest: String,
-    }
-
-    #[async_trait]
-    impl SandboxBackend for MockBackend {
-        fn system(&self) -> &str {
-            "aarch64-linux"
+        };
+        let plan = self.client.plan(self.job, &manifest).await?;
+        let log = &mut request.log_tail;
+        log.push_str(&plan.note);
+        let _ = writeln!(
+            log,
+            "Building {} changed {} derivation(s) and running flake checks.",
+            plan.packages.len(),
+            self.job.target_system
+        );
+        let check = self.check(&plan.packages, None, log).await;
+        log.push_str(&check.log);
+        request.status = check.status;
+        request.report_json = check.report_json;
+        request.graph_json = check.graph_json;
+        if request.status != RunnerJobStatus::Passed {
+            return Ok(request);
         }
-        fn image_id(&self) -> &str {
-            "mock-img-1"
-        }
-        fn scratch_dir(&self) -> &Path {
-            self.scratch.path()
-        }
-        async fn start(
-            &self,
-            _spec: BackendSessionSpec<'_>,
-        ) -> anyhow::Result<Box<dyn SandboxSession>> {
-            Ok(Box::new(MockSession {
-                manifest: self.manifest.clone(),
-            }))
-        }
-        async fn run_effect(&self, spec: EffectRunSpec<'_>) -> anyhow::Result<EffectRunOutcome> {
-            assert!(
-                spec.ssh_agent_socket.exists(),
-                "runner SSH agent socket should exist while effect runs"
-            );
-            Ok(EffectRunOutcome {
-                status: RunnerJobStatus::Passed,
-                exit_code: Some(0),
-                log: format!("deployed {}\n", spec.config.effect_name),
-                credential_hits: vec![("rule:api".into(), 2)],
-            })
-        }
-    }
 
-    struct MockSession {
-        manifest: String,
-    }
-
-    #[async_trait]
-    impl SandboxSession for MockSession {
-        async fn evaluate(&self) -> Result<EvalOutput, EvalFailure> {
-            Ok(EvalOutput {
-                manifest: self.manifest.as_bytes().to_vec(),
-                diagnostics: "eval ok\n".into(),
-            })
+        if self.job.allow_cache_publish && !plan.packages.is_empty() {
+            let packages: Vec<&str> = plan.packages.iter().map(String::as_str).collect();
+            self.publish(&packages, log).await;
+            self.show(log);
         }
-        async fn check_streaming(
-            &self,
-            _packages: &[&str],
-            on_update: ProgressCallback<'_>,
-        ) -> CheckOutcome {
-            on_update("building demo...\n", None);
-            CheckOutcome {
-                status: RunnerJobStatus::Passed,
-                log: "building demo...\nall checks passed\n".into(),
-                report_json: None,
-                graph_json: None,
+        let limit = Duration::from_secs(self.job.limits.optional_build_secs);
+        for shell in &plan.dev_shells {
+            // One export each: a shell whose closure is too large must not cost the packages theirs.
+            match self.session.build(shell, limit).await {
+                Ok(()) => self.publish(&[shell], log).await,
+                Err(error) => {
+                    let _ = writeln!(log, "\nThe default dev shell is not cached:\n{error:#}");
+                }
+            }
+            self.show(log);
+        }
+        for build in &plan.scip {
+            if let Err(error) = self.index(build).await {
+                let mut error = format!("{error:#}");
+                error.truncate(error.floor_char_boundary(MAX_SCIP_ERROR_BYTES));
+                request.scip_errors.insert(build.name.clone(), error);
             }
         }
-        async fn export_nars(
-            &self,
-            _packages: &[&str],
-            out: &mut (dyn AsyncWrite + Unpin + Send),
-        ) -> anyhow::Result<u64> {
-            let payload = b"mock-nar-tar-stream";
-            out.write_all(payload).await?;
-            Ok(payload.len() as u64)
-        }
-        async fn close(self: Box<Self>) {}
-    }
-
-    fn make_source_tar_gz() -> Vec<u8> {
-        let mut tar = tar::Builder::new(Vec::new());
-        let data = b"{ outputs = _: {}; }";
-        let mut hdr = tar::Header::new_gnu();
-        hdr.set_size(data.len() as u64);
-        hdr.set_mode(0o644);
-        hdr.set_mtime(1_700_000_000);
-        hdr.set_cksum();
-        tar.append_data(&mut hdr, "source/flake.nix", &data[..])
-            .unwrap();
-        let raw = tar.into_inner().unwrap();
-
-        let mut def = zlib_rs::Deflate::new(6, true, 16 + 15);
-        let mut out = Vec::new();
-        let mut buf = vec![0u8; 4096];
-        let mut pos = 0;
-        loop {
-            let bi = def.total_in();
-            let bo = def.total_out();
-            let flush = if pos >= raw.len() {
-                zlib_rs::DeflateFlush::Finish
-            } else {
-                zlib_rs::DeflateFlush::NoFlush
-            };
-            let st = def.compress(&raw[pos..], &mut buf, flush).unwrap();
-            pos += (def.total_in() - bi) as usize;
-            out.extend_from_slice(&buf[..(def.total_out() - bo) as usize]);
-            if st == zlib_rs::Status::StreamEnd {
+        for effect in &plan.effects {
+            let name = derivation_file_name(effect).context("an effect has a bad derivation")?;
+            let file = self.files.join("effect.tar");
+            if let Err(error) = self.session.export_effect(effect, &file).await {
+                // Its push would deploy nothing, which nobody may take for a passed build.
+                let _ = writeln!(log, "\nThe inputs of an effect do not build:\n{error:#}");
+                request.status = RunnerJobStatus::Failed;
                 break;
             }
+            let kind = RunnerFileKind::EffectClosure;
+            self.client.upload_file(self.job, kind, name, &file).await?;
+            tokio::fs::remove_file(&file).await?;
         }
-        out
+        Ok(request)
     }
 
-    #[tokio::test]
-    async fn executes_trunk_job_end_to_end_against_http_server() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let tar_gz = make_source_tar_gz();
-        let seen_artifacts = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let seen_complete = Arc::new(Mutex::new(None::<CompleteRequest>));
-        let sa = seen_artifacts.clone();
-        let sc = seen_complete.clone();
-
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let tar_gz = tar_gz.clone();
-                let sa = sa.clone();
-                let sc = sc.clone();
-                tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let mut tmp = [0u8; 4096];
-                    let header_end;
-                    loop {
-                        let n = sock.read(&mut tmp).await.unwrap();
-                        if n == 0 {
-                            return;
-                        }
-                        buf.extend_from_slice(&tmp[..n]);
-                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            header_end = pos + 4;
-                            break;
-                        }
-                    }
-                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
-                    let content_len: usize = headers
-                        .lines()
-                        .find_map(|l| {
-                            let (k, v) = l.split_once(':')?;
-                            k.eq_ignore_ascii_case("content-length")
-                                .then(|| v.trim().parse().ok())
-                                .flatten()
-                        })
-                        .unwrap_or(0);
-                    while buf.len() < header_end + content_len {
-                        let n = sock.read(&mut tmp).await.unwrap();
-                        if n == 0 {
-                            break;
-                        }
-                        buf.extend_from_slice(&tmp[..n]);
-                    }
-                    let body = &buf[header_end..header_end + content_len];
-                    let first_line = headers.lines().next().unwrap_or("");
-                    let (status, ctype, resp_body): (&str, &str, Vec<u8>) =
-                        if first_line.starts_with("GET /api/v1/runner/jobs/7/source") {
-                            ("200 OK", "application/gzip", tar_gz)
-                        } else if first_line.starts_with("POST /api/v1/runner/jobs/7/artifacts") {
-                            *sa.lock().unwrap() = body.to_vec();
-                            (
-                                "200 OK",
-                                "application/json",
-                                serde_json::to_vec(&shelter_proto::runner::ArtifactUploadResponse {
-                                    published: 1,
-                                    total: 1,
-                                    log: "\nNix binary cache: published 1 of 1 store path(s).\n"
-                                        .into(),
-                                })
-                                .unwrap(),
-                            )
-                        } else if first_line.starts_with("POST /api/v1/runner/jobs/7/complete") {
-                            let req: CompleteRequest = serde_json::from_slice(body).unwrap();
-                            *sc.lock().unwrap() = Some(req);
-                            (
-                                "200 OK",
-                                "application/json",
-                                br#"{"accepted":true}"#.to_vec(),
-                            )
-                        } else {
-                            ("404 Not Found", "text/plain", b"not found".to_vec())
-                        };
-                    let head = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        resp_body.len()
-                    );
-                    let _ = sock.write_all(head.as_bytes()).await;
-                    let _ = sock.write_all(&resp_body).await;
-                });
+    /// Sends `packages` and their closures to the project's binary cache. The build passed, so a failure
+    /// is only logged.
+    async fn publish(&self, packages: &[&str], log: &mut String) {
+        let file = self.files.join("export.tar");
+        let sent = async {
+            let mut writer = tokio::fs::File::create(&file).await?;
+            self.session.export_nars(packages, &mut writer).await?;
+            writer.flush().await?;
+            let answer = self.client.upload_artifacts(self.job, &file).await?;
+            tokio::fs::remove_file(&file).await?;
+            anyhow::Ok(answer.log)
+        };
+        match sent.await {
+            Ok(lines) => log.push_str(&lines),
+            Err(error) => {
+                let _ = writeln!(log, "\nNix binary cache: artifact upload failed: {error:#}");
             }
-        });
+        }
+    }
 
-        let drv = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo.drv";
-        let manifest = serde_json::json!({
-            "description": "demo",
-            "outputs": [{
-                "kind": "packages",
-                "system": "aarch64-linux",
-                "name": "default",
-                "derivation": drv,
-                "fingerprint": null
-            }]
-        })
-        .to_string();
-        let backend = Arc::new(MockBackend {
-            scratch: tempfile::tempdir().unwrap(),
+    async fn index(&self, build: &ScipBuild) -> anyhow::Result<()> {
+        let file = self.files.join("index.scip");
+        self.session.build_scip(build, &file).await?;
+        let kind = RunnerFileKind::Scip;
+        self.client
+            .upload_file(self.job, kind, &build.name, &file)
+            .await?;
+        tokio::fs::remove_file(&file).await?;
+        Ok(())
+    }
+
+    /// Rebuilds the packages of the plan, one at a time.
+    async fn reproducibility(&self) -> anyhow::Result<CompleteRequest> {
+        let Evaluated {
             manifest,
-        });
-        let client = RunnerClient::new(&format!("http://{addr}"), "shlr_test".into()).unwrap();
-        let active = Arc::new(AtomicU32::new(1));
-        let job = ClaimedJob {
-            job_id: "7".into(),
-            kind: RunnerJobKind::Trunk,
-            project_path: "alice/demo".into(),
-            project_cache_key: "project_01".into(),
-            commit_id: "deadbeef".into(),
-            before_commit: None,
-            proposal_number: None,
-            target_system: "aarch64-linux".into(),
-            lease_token: "shlj_test".into(),
-            lease_ttl_secs: 60,
-            source_url: "/api/v1/runner/jobs/7/source".into(),
-            pinned_trees: vec![],
-            extra_fetch_hosts: vec![],
-            fetch_credentials: None,
-            effect: None,
-            packages_to_build: vec![],
-            allow_cache_publish: true,
-            read_write_build_cache: true,
-            limits: Default::default(),
+            mut request,
+        } = match self.evaluate().await? {
+            Ok(evaluated) => evaluated,
+            Err(failure) => return Ok(CompleteRequest::new(failure.status, failure.message)),
         };
-
-        execute_job(&client, &backend, &active, job).await;
-
-        assert_eq!(*seen_artifacts.lock().unwrap(), b"mock-nar-tar-stream");
-        let completed = seen_complete.lock().unwrap().clone().unwrap();
-        assert_eq!(completed.status, RunnerJobStatus::Passed);
-        assert!(completed.manifest_json.is_some());
-        assert!(completed.log_tail.contains("published 1 of 1"));
-    }
-
-    #[tokio::test]
-    async fn executes_effect_job_with_ssh_cert_and_reports_result_json() {
-        use shelter_proto::runner::{
-            EffectCredentialRuleRef, EffectHostEntryRef, EffectJobConfig, SshCertResponse,
-        };
-        use ssh_key::certificate::{Builder as CertBuilder, CertType};
-        use ssh_key::{HashAlg, PrivateKey, PublicKey};
-
-        let mut ca_seed = [0u8; 32];
-        getrandom::fill(&mut ca_seed).unwrap();
-        let ca_priv = PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&ca_seed));
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let tar_gz = make_source_tar_gz();
-        let seen_complete = Arc::new(Mutex::new(None::<CompleteRequest>));
-        let seen_cert_req = Arc::new(Mutex::new(false));
-        let sc = seen_complete.clone();
-        let scr = seen_cert_req.clone();
-
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let tar_gz = tar_gz.clone();
-                let sc = sc.clone();
-                let scr = scr.clone();
-                let ca_priv = ca_priv.clone();
-                tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let mut tmp = [0u8; 4096];
-                    let header_end;
-                    loop {
-                        let n = sock.read(&mut tmp).await.unwrap();
-                        if n == 0 {
-                            return;
-                        }
-                        buf.extend_from_slice(&tmp[..n]);
-                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            header_end = pos + 4;
-                            break;
-                        }
-                    }
-                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
-                    let content_len: usize = headers
-                        .lines()
-                        .find_map(|l| {
-                            let (k, v) = l.split_once(':')?;
-                            k.eq_ignore_ascii_case("content-length")
-                                .then(|| v.trim().parse().ok())
-                                .flatten()
-                        })
-                        .unwrap_or(0);
-                    while buf.len() < header_end + content_len {
-                        let n = sock.read(&mut tmp).await.unwrap();
-                        if n == 0 {
-                            break;
-                        }
-                        buf.extend_from_slice(&tmp[..n]);
-                    }
-                    let body = &buf[header_end..header_end + content_len];
-                    let first_line = headers.lines().next().unwrap_or("");
-                    let (status, ctype, resp_body): (&str, &str, Vec<u8>) =
-                        if first_line.starts_with("GET /api/v1/runner/jobs/9/source") {
-                            ("200 OK", "application/gzip", tar_gz)
-                        } else if first_line.starts_with("POST /api/v1/runner/jobs/9/ssh-cert") {
-                            *scr.lock().unwrap() = true;
-                            let req: SshCertRequest = serde_json::from_slice(body).unwrap();
-                            let pubkey = PublicKey::from_openssh(&req.public_key).unwrap();
-                            let mut builder = CertBuilder::new_with_random_nonce(
-                                &mut ssh_key::rand_core::OsRng,
-                                pubkey.key_data().clone(),
-                                1_700_000_000,
-                                1_800_000_000,
-                            )
-                            .unwrap();
-                            builder.cert_type(CertType::User).unwrap();
-                            builder.key_id("alice/demo:job-9").unwrap();
-                            builder.valid_principal("deploy").unwrap();
-                            let cert = builder.sign(&ca_priv).unwrap();
-                            let resp = SshCertResponse {
-                                certificate: cert.to_openssh().unwrap(),
-                                key_id: "alice/demo:job-9".into(),
-                                ca_fingerprint: ca_priv.public_key().fingerprint(HashAlg::Sha256).to_string(),
-                                valid_after: 1_700_000_000,
-                                valid_before: 1_800_000_000,
-                            };
-                            ("200 OK", "application/json", serde_json::to_vec(&resp).unwrap())
-                        } else if first_line.starts_with("POST /api/v1/runner/jobs/9/complete") {
-                            let req: CompleteRequest = serde_json::from_slice(body).unwrap();
-                            *sc.lock().unwrap() = Some(req);
-                            ("200 OK", "application/json", br#"{"accepted":true}"#.to_vec())
-                        } else {
-                            ("404 Not Found", "text/plain", b"not found".to_vec())
-                        };
-                    let head = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        resp_body.len()
-                    );
-                    let _ = sock.write_all(head.as_bytes()).await;
-                    let _ = sock.write_all(&resp_body).await;
-                });
+        let plan = self.client.plan(self.job, &manifest).await?;
+        let log = &mut request.log_tail;
+        log.push_str(&plan.note);
+        let limits = &self.job.limits;
+        let started = Instant::now();
+        let mut nar_bytes = limits.rebuild_nar_bytes;
+        for (index, derivation) in plan.packages.iter().enumerate() {
+            if started.elapsed() >= Duration::from_secs(limits.rebuild_total_secs) {
+                let left = plan.packages.len() - index;
+                let _ = writeln!(
+                    log,
+                    "The time is up; {left} derivation(s) are left for the next run."
+                );
+                break;
             }
-        });
-
-        let backend = Arc::new(MockBackend {
-            scratch: tempfile::tempdir().unwrap(),
-            manifest: "{}".into(),
-        });
-        let client = RunnerClient::new(&format!("http://{addr}"), "shlr_test".into()).unwrap();
-        let active = Arc::new(AtomicU32::new(1));
-        let job = ClaimedJob {
-            job_id: "9".into(),
-            kind: RunnerJobKind::Effect,
-            project_path: "alice/demo".into(),
-            project_cache_key: "project_01".into(),
-            commit_id: "deadbeef".into(),
-            before_commit: None,
-            proposal_number: None,
-            target_system: "aarch64-linux".into(),
-            lease_token: "shlj_effect".into(),
-            lease_ttl_secs: 60,
-            source_url: "/api/v1/runner/jobs/9/source".into(),
-            pinned_trees: vec![],
-            extra_fetch_hosts: vec![],
-            fetch_credentials: None,
-            effect: Some(EffectJobConfig {
-                effect_name: "deploy-prod".into(),
-                bookmark: Some("main".into()),
-                timeout_secs: 300,
-                allowed_deploy_hosts: vec![EffectHostEntryRef {
-                    host: "prod.example.com:22".into(),
-                    allow_private: false,
-                }],
-                known_hosts: String::new(),
-                secrets_json: "{}".into(),
-                enters_vm_secrets: vec!["aws-creds".into()],
-                http_rules: vec![EffectCredentialRuleRef {
-                    rule_id: "rule:api".into(),
-                    secret_name: "api-token".into(),
-                    host: "api.example.com:443".into(),
-                    header: Some("authorization".into()),
-                    placeholder: "shlsec_test".into(),
-                    real_value: "secret-val".into(),
-                    allow_plain_http: false,
-                }],
-                ssh_enabled: true,
-            }),
-            packages_to_build: vec![],
-            allow_cache_publish: false,
-            read_write_build_cache: false,
-            limits: Default::default(),
-        };
-
-        execute_job(&client, &backend, &active, job).await;
-
-        assert!(*seen_cert_req.lock().unwrap(), "runner should request /ssh-cert");
-        let completed = seen_complete.lock().unwrap().clone().unwrap();
-        assert_eq!(completed.status, RunnerJobStatus::Passed);
-        assert!(completed.log_tail.contains("deployed deploy-prod"));
-        let res: serde_json::Value =
-            serde_json::from_str(completed.result_json.as_deref().unwrap()).unwrap();
-        assert_eq!(res["exit_code"], 0);
-        assert_eq!(res["ca_key_id"], "alice/demo:job-9");
-        assert_eq!(res["secrets_used"], serde_json::json!(["api-token"]));
-        assert_eq!(res["enters_vm_secrets"], serde_json::json!(["aws-creds"]));
+            let shown = ProgressRequest {
+                log_reset: Some(format!(
+                    "{log}Rebuilding derivation {} of {}: {derivation}\n",
+                    index + 1,
+                    plan.packages.len()
+                )),
+                ..ProgressRequest::default()
+            };
+            let (id, token) = (&self.job.job_id, &self.job.lease_token);
+            // Without an answer, the heartbeat decides whether the job goes on.
+            let answer = self.client.progress(id, token, &shown).await;
+            if index > 0 && answer.is_ok_and(|answer| answer.urgent_waiting) {
+                let left = plan.packages.len() - index;
+                let _ = writeln!(
+                    log,
+                    "Other jobs wait; {left} derivation(s) are left for the next run."
+                );
+                break;
+            }
+            let nars = tempfile::Builder::new()
+                .prefix("rebuild-")
+                .tempdir_in(self.files)?;
+            let kind = RunnerFileKind::ReproNar;
+            let max = nar_bytes.min(kind.max_bytes());
+            let limit = Duration::from_secs(limits.rebuild_secs);
+            let mut outcome = self
+                .session
+                .rebuild(derivation, limit, max, nars.path())
+                .await?;
+            for (index, output) in outcome.outputs.iter_mut().enumerate() {
+                if !output.has_nars {
+                    continue;
+                }
+                for rebuilt in [false, true] {
+                    let name = ReproOutput::nar_name(derivation, index, rebuilt)
+                        .context("a rebuilt derivation has a bad name")?;
+                    let file = nars.path().join(&name);
+                    let size = file.metadata()?.len();
+                    // The hashes say that it differs, also without the files.
+                    if size > nar_bytes {
+                        output.has_nars = false;
+                        break;
+                    }
+                    self.client
+                        .upload_file(self.job, kind, &name, &file)
+                        .await?;
+                    nar_bytes -= size;
+                }
+            }
+            if outcome.log.len() > MAX_REBUILD_LOG_BYTES {
+                let start = outcome.log.len() - MAX_REBUILD_LOG_BYTES;
+                outcome.log = outcome.log[outcome.log.ceil_char_boundary(start)..].to_owned();
+            }
+            request.repro.push(outcome);
+        }
+        Ok(request)
     }
 }

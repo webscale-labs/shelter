@@ -1,0 +1,459 @@
+//! End-to-end tests of `shl ci`, `shl fetch --commit`, and `shl dev` against an in-process mock of
+//! the Shelter protocol and its REST API, and a stand-in for `nix`.
+
+mod common;
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use common::{Request, Response, Shl, TOKEN};
+use prost::Message as _;
+use serde_json::{Value, json};
+use shelter_proto::ObjectKind;
+use shelter_proto::pack::{PackReader, PackWriter};
+use shelter_proto::pb;
+use tempfile::TempDir;
+
+const PROJECT: &str = "alice/demo";
+
+/// The answers to the polls of a scratch run, the last one again and again: its status and log.
+type Polls = &'static [(&'static str, &'static str)];
+
+#[derive(Default)]
+struct Server {
+    /// Every object received, in order: its kind, ID and payload.
+    objects: Vec<(ObjectKind, Vec<u8>, Vec<u8>)>,
+    packs: Vec<String>,
+    /// Forgets the packs named by the next scratch run.
+    lose_packs: bool,
+    /// The bodies of the scratch runs that were asked for.
+    runs: Vec<Value>,
+    polls: Polls,
+    polled: usize,
+    /// The files of a debug VM's `/source` and `/workspace`, and its answer to `diff`.
+    files: Vec<(&'static str, &'static str)>,
+    diff: Value,
+    exec: Value,
+}
+
+impl Server {
+    fn has(&self, id: &[u8]) -> bool {
+        self.objects.iter().any(|(_, known, _)| known == id)
+    }
+
+    fn ingest(&mut self, pack: &[u8]) {
+        let mut reader = PackReader::new(pack).unwrap();
+        while let Some(located) = reader.next_frame().unwrap() {
+            let frame = located.frame;
+            let base = frame.base.map(|base| {
+                let known = self.objects.iter().find(|(_, id, _)| id == base);
+                known.unwrap().2.clone()
+            });
+            let payload = frame.decode(base.as_deref(), 1 << 30).unwrap();
+            if !self.has(frame.id) {
+                self.objects.push((frame.kind, frame.id.to_vec(), payload));
+            }
+        }
+    }
+
+    fn run(&self) -> Value {
+        let (status, log) = self.polls[self.polled.min(self.polls.len() - 1)];
+        json!({
+            "id": 7,
+            "status": status,
+            "log": (!log.is_empty()).then_some(log),
+            "url": "https://shelter.example/alice/demo/scratch/7",
+            "recordedRequests": [],
+        })
+    }
+
+    fn rest(&mut self, method: &str, resource: &str, body: &[u8]) -> (&'static str, Value) {
+        let (resource, query) = resource.split_once('?').unwrap_or((resource, ""));
+        match (method, resource) {
+            ("POST", "scratch-runs") => {
+                let body: Value = serde_json::from_slice(body).unwrap();
+                let named = body["packs"].as_array().unwrap();
+                if std::mem::take(&mut self.lose_packs) {
+                    self.packs.clear();
+                }
+                let known = |pack: &Value| self.packs.iter().any(|known| pack == known.as_str());
+                if !named.iter().all(known) {
+                    let error = json!({ "code": "unknown_pack", "message": "no such pack" });
+                    return ("400 Bad Request", error);
+                }
+                self.runs.push(body);
+                ("201 Created", json!({ "id": 7, "status": "queued", "url": "u", "log": null }))
+            }
+            ("GET", "revisions/feature/x") => {
+                ("200 OK", json!({ "commit": { "commitId": "ab".repeat(20) } }))
+            }
+            ("GET", "scratch-runs/7") => {
+                let run = self.run();
+                self.polled += 1;
+                ("200 OK", run)
+            }
+            ("GET", "ci/jobs/3/debug-sessions/s1/diff") => ("200 OK", self.diff.clone()),
+            ("POST", "ci/jobs/3/debug-sessions/s1/exec") => ("200 OK", self.exec.clone()),
+            ("GET", "ci/jobs/3/debug-sessions/s1/list") => {
+                let dir = query.strip_prefix("path=").unwrap().replace("%2F", "/");
+                let entries: Vec<Value> = self
+                    .files
+                    .iter()
+                    .filter_map(|(path, _)| path.strip_prefix(&dir)?.strip_prefix('/'))
+                    .filter(|name| !name.contains('/'))
+                    .map(|name| json!({ "name": name, "kind": "file", "mode": 0o644 }))
+                    .collect();
+                ("200 OK", json!({ "entries": entries }))
+            }
+            ("GET", "ci/jobs/3/debug-sessions/s1/files") => {
+                let path = query.strip_prefix("path=").unwrap().replace("%2F", "/");
+                match self.files.iter().find(|(known, _)| *known == path) {
+                    Some((_, content)) => {
+                        ("200 OK", json!({ "encoding": "utf8", "content": content }))
+                    }
+                    None => ("404 Not Found", json!({ "code": "gone", "message": path })),
+                }
+            }
+            _ => ("404 Not Found", json!({ "code": "not_found", "message": resource })),
+        }
+    }
+
+    fn answer(&mut self, request: &Request) -> Response {
+        const PROTOBUF: &str = "application/x-protobuf";
+        if !request.authorized {
+            return common::unauthorized();
+        }
+        let ok = |message: Vec<u8>| ("200 OK", PROTOBUF, message);
+        let project = format!("/api/shelter/v1/projects/{PROJECT}");
+        let rest = format!("/api/v1/projects/{PROJECT}/");
+        let (method, target) = (request.method.as_str(), request.target.as_str());
+        if let Some(resource) = target.strip_prefix(&rest) {
+            if resource == "nix-cache/public-key" {
+                return ("200 OK", "text/plain", b"cache:key".to_vec());
+            }
+            let (status, body) = self.rest(method, resource, &request.body);
+            return (status, "application/json", serde_json::to_vec(&body).unwrap());
+        }
+        if target == "/api/shelter/v1/info" {
+            return ok(common::server_info(&["abort-record"]).encode_to_vec());
+        }
+        let endpoint = target.split('?').next().unwrap().strip_prefix(&project);
+        match (method, endpoint) {
+            ("GET", Some("")) => ok(pb::ProjectInfo {
+                path: PROJECT.into(),
+                project_id: Bytes::from(vec![7; 16]),
+                object_format: Some(common::git_format()),
+                default_bookmark: "main".into(),
+                ..Default::default()
+            }
+            .encode_to_vec()),
+            ("POST", Some("/has")) => {
+                let request = pb::HasRequest::decode(&request.body[..]).unwrap();
+                let mut bitmap = vec![0u8; request.commit_ids.len().div_ceil(8)];
+                for (i, id) in request.commit_ids.iter().enumerate() {
+                    if self.has(id) && self.runs.len() > 100 {
+                        bitmap[i / 8] |= 1 << (i % 8);
+                    }
+                }
+                ok(pb::HasResponse { bitmap: bitmap.into() }.encode_to_vec())
+            }
+            ("POST", Some("/packs")) => {
+                self.ingest(&request.body);
+                let pack_id = format!("pack-{}", self.objects.len() + self.runs.len());
+                self.packs.push(pack_id.clone());
+                ok(pb::PackUploadResponse { pack_id, ..Default::default() }.encode_to_vec())
+            }
+            ("POST", Some("/fetch")) => {
+                let request = pb::FetchRequest::decode(&request.body[..]).unwrap();
+                assert!(request.skip_tags && request.wants.iter().all(|id| self.has(id)));
+                let header = pb::FetchResponseHeader {
+                    view: Some(pb::View::default()),
+                    partial: true,
+                };
+                let mut writer = PackWriter::new();
+                for (kind, id, payload) in &self.objects {
+                    writer.push_object(*kind, id, payload, None, 3).unwrap();
+                }
+                let mut body = header.encode_length_delimited_to_vec();
+                body.extend(writer.finish_to_vec().0);
+                ("200 OK", "application/x-shelter-fetch", body)
+            }
+            _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+        }
+    }
+}
+
+struct Fixture {
+    tmp: TempDir,
+    shl: Shl,
+    http: common::MockServer,
+    server: Arc<Mutex<Server>>,
+    repo: PathBuf,
+}
+
+impl Fixture {
+    /// A repo whose working copy adds `a.txt`, with the mock as its remote.
+    fn new(server: Server) -> Self {
+        let server = Arc::new(Mutex::new(server));
+        let http = common::MockServer::start({
+            let server = server.clone();
+            move |_, request| Some(server.lock().unwrap().answer(request))
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let shl = Shl::new(tmp.path(), Some(TOKEN))
+            .with_env("SHELTER_DEBUG_CACHE", tmp.path().join("sessions.json"));
+        shl.ok(tmp.path(), &["init", "repo"]);
+        let repo = tmp.path().join("repo");
+        let url = format!("{}/{PROJECT}", http.url);
+        shl.ok(&repo, &["remote", "add", "origin", &url]);
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        Self { tmp, shl, http, server, repo }
+    }
+
+    fn commit_id(&self) -> String {
+        self.shl.ok(&self.repo, &["log", "--no-graph", "-r", "@", "-T", "commit_id"]).0
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[test]
+fn a_scratch_run_is_followed_until_it_passes() {
+    let f = Fixture::new(Server {
+        lose_packs: true,
+        polls: &[
+            ("queued", ""),
+            ("running", "building a\n"),
+            ("running", "building a\nbuilding b\n"),
+            ("passed", "building a\nbuilding b\ndone\n"),
+        ],
+        ..Server::default()
+    });
+    let (stdout, stderr) = f.shl.ok(&f.repo, &["ci", "run"]);
+    // jj has an alias `ci`, but only its other default aliases are left.
+    assert!(!stderr.contains("alias"), "{stderr}");
+    f.shl.ok(&f.repo, &["st"]);
+    assert_eq!(stdout, "building a\nbuilding b\ndone\n");
+    assert!(stderr.contains("Started scratch run #7"), "{stderr}");
+    assert!(stderr.contains("Scratch run #7 passed."), "{stderr}");
+    let server = f.server.lock().unwrap();
+    assert_eq!(server.runs.len(), 1);
+    let id = server.runs[0]["commit_id"].as_str().unwrap();
+    assert!(server.has(&hex::decode(id).unwrap()), "the commit was not uploaded");
+    assert_eq!(server.runs[0]["change_id"].as_str().unwrap().len(), 32);
+    assert_eq!(server.polled, 4);
+}
+
+#[test]
+fn a_failed_scratch_run_fails_the_command() {
+    let f = Fixture::new(Server {
+        polls: &[("running", ""), ("failed", "error: boom\n")],
+        ..Server::default()
+    });
+    let out = f.shl.run(&f.repo, &["ci", "run"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(text(&out.stdout), "error: boom\n");
+    assert!(text(&out.stderr).contains("ended with status 'failed'"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn private_commits_are_not_uploaded_for_a_run() {
+    let f = Fixture::new(Server { polls: &[("passed", "")], ..Server::default() });
+    let shl = f.shl.with_config("private.toml", "[git]\nprivate-commits = \"description(substring:'secret')\"\n");
+    shl.ok(&f.repo, &["describe", "-m", "secret"]);
+    shl.ok(&f.repo, &["new"]);
+    let stderr = shl.fails(&f.repo, &["ci", "run"]);
+    assert!(stderr.contains("is private"), "{stderr}");
+    assert!(f.server.lock().unwrap().objects.is_empty());
+    shl.ok(&f.repo, &["ci", "run", "--allow-private"]);
+}
+
+/// What the "bring back" command of a scratch run does.
+#[test]
+fn a_hidden_commit_is_fetched_by_its_id() {
+    let f = Fixture::new(Server { polls: &[("passed", "")], ..Server::default() });
+    f.shl.ok(&f.repo, &["ci", "run"]);
+    let id = f.commit_id();
+    f.shl.ok(f.tmp.path(), &["init", "other"]);
+    let other = f.tmp.path().join("other");
+    let url = format!("{}/{PROJECT}", f.http.url);
+    f.shl.ok(&other, &["remote", "add", "origin", &url]);
+    let log = f.shl.ok(&other, &["log"]).0;
+
+    let short = f.shl.fails(&other, &["fetch", "--commit", &id[..12]]);
+    assert!(short.contains("not a full commit ID"), "{short}");
+    f.shl.ok(&other, &["fetch", "--commit", &id]);
+    assert_eq!(f.shl.ok(&other, &["log"]).0, log);
+    f.shl.ok(&other, &["restore", "--from", &id]);
+    assert_eq!(std::fs::read_to_string(other.join("a.txt")).unwrap(), "a\n");
+    let (_, again) = f.shl.ok(&other, &["fetch", "--commit", &id]);
+    assert!(again.contains("already here"), "{again}");
+}
+
+#[test]
+fn debug_exec_keeps_the_exit_code() {
+    let f = Fixture::new(Server {
+        exec: json!({ "stdout": "out\n", "stderr": "err\n", "exit_code": 42 }),
+        ..Server::default()
+    });
+    for json in [false, true] {
+        let mut args = vec!["ci", "debug", "exec", "s1", "--job", "3"];
+        args.extend(json.then_some("--json"));
+        args.extend(["--", "false"]);
+        let out = f.shl.run(&f.repo, &args);
+        assert_eq!(out.status.code(), Some(42), "{}", text(&out.stderr));
+        assert!(text(&out.stdout).contains("out"));
+    }
+    f.server.lock().unwrap().exec = json!({ "stdout": "", "exit_code": null, "timed_out": true });
+    let out = f.shl.run(&f.repo, &["ci", "debug", "exec", "s1", "--job", "3", "--", "sleep"]);
+    assert_eq!(out.status.code(), Some(124));
+}
+
+#[test]
+fn help_does_not_show_the_debug_token() {
+    let f = Fixture::new(Server::default());
+    let shl = f.shl.with_env("SHELTER_DEBUG_TOKEN", "shld_secret");
+    for args in [&["ci", "debug", "exec", "--help"][..], &["mcp", "--help"]] {
+        let (stdout, _) = shl.ok(&f.repo, args);
+        assert!(stdout.contains("SHELTER_DEBUG_TOKEN") && !stdout.contains("shld_secret"));
+    }
+    let args = ["ci", "debug", "apply", "s1", "--job", "3", "--token", "shld_secret"];
+    assert!(shl.fails(&f.repo, &args).contains("operation log"));
+}
+
+#[test]
+fn debug_edits_are_applied_as_a_whole_or_not_at_all() {
+    let change = |path: &str, kind: &str| {
+        json!({ "path": path, "kind": kind, "type": "file", "executable": false })
+    };
+    let f = Fixture::new(Server {
+        files: vec![
+            ("/source/a.txt", "a\n"),
+            ("/workspace/a.txt", "fixed\n"),
+            ("/workspace/new.txt", "new\n"),
+            ("/workspace/.git/config", "evil\n"),
+        ],
+        diff: json!({ "changes": [change("a.txt", "modified"), change("new.txt", "added")] }),
+        ..Server::default()
+    });
+    let args = ["ci", "debug", "apply", "s1", "--job", "3"];
+    std::fs::write(f.repo.join("a.txt"), "mine\n").unwrap();
+    let stderr = f.shl.fails(&f.repo, &args);
+    assert!(stderr.contains("a.txt") && !f.repo.join("new.txt").exists(), "{stderr}");
+
+    std::fs::write(f.repo.join("a.txt"), "a\n").unwrap();
+    f.shl.ok(&f.repo, &args);
+    assert_eq!(std::fs::read_to_string(f.repo.join("a.txt")).unwrap(), "fixed\n");
+    assert_eq!(std::fs::read_to_string(f.repo.join("new.txt")).unwrap(), "new\n");
+
+    f.server.lock().unwrap().diff = json!({ "changes": [change(".git/config", "added")] });
+    assert!(f.shl.fails(&f.repo, &args).contains("refusing"));
+    f.server.lock().unwrap().diff = json!({
+        "changes": [change("a.txt", "removed"), change("new.txt", "removed")]
+    });
+    assert!(f.shl.fails(&f.repo, &args).contains("is empty"));
+}
+
+/// A `nix` that writes what it gets to `seen`, then runs `then`.
+#[cfg(unix)]
+fn fake_nix(dir: &Path, then: &str) -> (Shl, impl Fn(&Shl) -> Shl, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (bin, seen) = (dir.join("bin"), dir.join("seen"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&seen).unwrap();
+    std::fs::write(dir.join("user-netrc"), "machine cache.example login me password mine\n").unwrap();
+    let script = format!(
+        "#!/bin/sh\n\
+         case \"$*\" in *'config show netrc-file'*) echo {netrc}; exit;; esac\n\
+         echo \"$@\" > {seen}/args\n\
+         env > {seen}/env\n\
+         git config --get-urlmatch http.extraHeader \"$SERVER/x\" > {seen}/header\n\
+         git config --get-urlmatch http.extraHeader http://other.example/x > {seen}/other\n\
+         while [ $# -gt 0 ]; do [ \"$1\" = netrc-file ] && cp \"$2\" {seen}/netrc; shift; done\n\
+         {then}\n",
+        netrc = dir.join("user-netrc").display(),
+        seen = seen.display(),
+    );
+    std::fs::write(bin.join("nix"), script).unwrap();
+    std::fs::set_permissions(bin.join("nix"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let tmp = dir.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let with = move |shl: &Shl| shl.with_env("PATH", path.clone()).with_env("TMPDIR", &tmp);
+    (Shl::new(dir, None), with, seen)
+}
+
+#[cfg(unix)]
+fn left_behind(dir: &Path) -> usize {
+    std::fs::read_dir(dir.join("tmp")).unwrap().count()
+}
+
+#[cfg(unix)]
+#[test]
+fn dev_signs_git_in_and_keeps_the_netrc_and_exit_code() {
+    let f = Fixture::new(Server::default());
+    let (_, with, seen) = fake_nix(f.tmp.path(), "exit 7");
+    let shl = with(&f.shl).with_env("SERVER", &f.http.url);
+    let target = format!("{}/{PROJECT}#tools", f.http.url);
+    let out = shl.run(&f.repo, &["dev", &target]);
+    assert_eq!(out.status.code(), Some(7), "{}", text(&out.stderr));
+    let read = |name: &str| std::fs::read_to_string(seen.join(name)).unwrap();
+    assert!(read("args").contains(&format!("git+{}/{PROJECT}.git#tools", f.http.url)));
+    assert_eq!(read("header"), format!("Authorization: Bearer {TOKEN}\n"));
+    assert_eq!(read("other"), "");
+    let netrc = read("netrc");
+    assert!(netrc.starts_with("machine 127.0.0.1\n") && netrc.contains(TOKEN), "{netrc}");
+    assert!(netrc.contains("machine cache.example login me password mine"), "{netrc}");
+    // Only what the test itself sets.
+    let env = read("env");
+    let leaks: HashSet<&str> = env.lines().filter(|line| line.contains(TOKEN)).collect();
+    assert_eq!(leaks, HashSet::from([format!("SHELTER_TOKEN={TOKEN}").as_str()]));
+    assert_eq!(left_behind(f.tmp.path()), 0);
+
+    shl.run(&f.repo, &["dev", &target, "--rev", "feature/x"]);
+    assert!(read("args").contains(&format!("?rev={}#tools", "ab".repeat(20))), "{}", read("args"));
+
+    std::fs::create_dir(f.repo.join("backend")).unwrap();
+    shl.run(&f.repo, &["dev", "backend"]);
+    assert!(read("args").trim_end().ends_with(" ./backend"), "{}", read("args"));
+    assert!(shl.fails(&f.repo, &["dev", ".", "--rev", "main"]).contains("--rev"));
+    assert!(shl.fails(&f.repo, &["dev", ".", "--remote", "typo"]).contains("typo"));
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_is_for_the_child_and_a_kill_leaves_no_token() {
+    let f = Fixture::new(Server::default());
+    let started = f.tmp.path().join("started");
+    let wait = format!("trap 'exit 3' INT\n: > {}\nwhile :; do sleep 0.1; done", started.display());
+    let (_, with, _) = fake_nix(f.tmp.path(), &wait);
+    let shl = with(&f.shl).with_env("SERVER", &f.http.url);
+    // To the whole process group, as a terminal does, or to `shl` alone.
+    for (signal, group, code) in [("-INT", true, 3), ("-TERM", false, 1)] {
+        use std::os::unix::process::CommandExt as _;
+        let _ = std::fs::remove_file(&started);
+        let mut child = shl.command(&f.repo, &["dev", "."]).process_group(0).spawn().unwrap();
+        while !started.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(left_behind(f.tmp.path()), 1);
+        let kill = |signal: &str, target: String| {
+            let args = [signal, "--", &target];
+            assert!(std::process::Command::new("kill").args(args).status().unwrap().success());
+        };
+        let prefix = if group { "-" } else { "" };
+        kill(signal, format!("{prefix}{}", child.id()));
+        assert_eq!(child.wait().unwrap().code(), Some(code), "{signal}");
+        assert_eq!(left_behind(f.tmp.path()), 0, "{signal}");
+        if !group {
+            kill("-KILL", format!("-{}", child.id()));
+        }
+    }
+}

@@ -152,6 +152,8 @@
 //! Every error is a JSON body `{"code": "...", "message": "..."}` with its status, plus
 //! `details` when the error has structured data (a merge's gate report or conflicted paths).
 
+use std::pin::Pin;
+
 use jj_lib::object_id::ObjectId as _;
 use serde::Deserialize;
 use serde::Serialize;
@@ -171,6 +173,10 @@ use crate::server::access;
 use crate::server::api;
 use crate::server::api::{IMMUTABLE_PRIVATE, QueryPairs, attachment, param};
 use crate::server::ci_automation;
+use crate::server::ci_bisect;
+use crate::server::ci_cve;
+use crate::server::ci_repro;
+use crate::server::ci_runner_api::file_body;
 use crate::server::collaborators;
 use crate::server::compare;
 use crate::server::entities::user;
@@ -200,6 +206,7 @@ use crate::server::releases::{ReleaseBody, ReleasePatch};
 use crate::server::repo::files;
 use crate::server::repo::job::MERGES_BUSY;
 use crate::server::repo::merges;
+use crate::server::scip_index;
 use crate::server::secrets::{self, UpsertProjectSecret};
 use crate::server::storage::ProjectPath;
 use crate::server::visitors;
@@ -489,11 +496,17 @@ async fn resource(
                 limit: number(query, "limit")?.map(|limit| limit as u64),
                 ..ProposalFilter::default()
             };
-            Ok(json(&service::list(state, user()?, &path, filter).await?))
+            let caller = user()?;
+            Ok(json(
+                &boxed(|| service::list(state, caller, &path, filter)).await?,
+            ))
         }
         ["proposals", n] => {
             let number = proposal_number(n)?;
-            Ok(json(&service::detail(state, user()?, &path, number).await?))
+            let caller = user()?;
+            Ok(json(
+                &boxed(|| service::detail(state, caller, &path, number)).await?,
+            ))
         }
         ["proposals", n, "links"] => {
             let number = proposal_number(n)?;
@@ -501,7 +514,9 @@ async fn resource(
         }
         ["proposals", n, "pins"] => {
             let number = proposal_number(n)?;
-            Ok(json(&pins::list_pins(state, caller, &path, number).await?))
+            Ok(json(
+                &boxed(|| pins::list_pins(state, caller, &path, number)).await?,
+            ))
         }
         ["proposals", n, "threads"] => {
             let revision = number(query, "revision")?.map(|version| version as i64);
@@ -527,9 +542,9 @@ async fn resource(
             ))
         }
         ["proposals", n, "evolution"] => {
-            let number = proposal_number(n)?;
+            let (caller, number) = (user()?, proposal_number(n)?);
             Ok(json(
-                &evolution::evolution(state, user()?, &path, number).await?,
+                &boxed(|| evolution::evolution(state, caller, &path, number)).await?,
             ))
         }
         ["proposals", n, "interdiff"] => {
@@ -539,7 +554,8 @@ async fn resource(
             };
             let hide = flag(query, "hide_rebase_only")?;
             let (from, to) = (version("from")?, version("to")?);
-            let interdiff = evolution::interdiff(state, &path, number, from, to, hide).await?;
+            let interdiff =
+                boxed(|| evolution::interdiff(state, &path, number, from, to, hide)).await?;
             Ok(json(&interdiff))
         }
         ["collaborators"] => {
@@ -560,7 +576,7 @@ async fn resource(
             &fetch_hosts::list_input_grants_inner(state, user()?, path.as_str()).await?,
         )),
         ["trunk", "cves"] => Ok(json(
-            &crate::server::ci_cve::trunk_cves_inner(state, &path).await?,
+            &boxed(|| ci_cve::trunk_cves(state, caller.map(|user| &user.id), &path)).await?,
         )),
         ["ssh-ca"]
         | ["effects"]
@@ -568,6 +584,7 @@ async fn resource(
         | ["scratch-runs"]
         | ["scratch-runs", _]
         | ["reproducibility"]
+        | ["reproducibility", _, "nars", _, _]
         | ["scip", _] => {
             let caller = user()?;
             Box::pin(project_get_nix_forge(
@@ -579,7 +596,7 @@ async fn resource(
             ))
             .await
         }
-        ["releases"] => Ok(json(&releases::list(state, caller, &path).await?)),
+        ["releases"] => Ok(json(&boxed(|| releases::list(state, caller, &path)).await?)),
         ["nix-cache"] | ["nix-cache", "nix-cache-info"] => {
             Ok(plain(nix_cache::info(state, path.as_str()).await?))
         }
@@ -588,16 +605,20 @@ async fn resource(
             let hash = file.strip_suffix(".narinfo").ok_or_else(|| {
                 ApiError::not_found("narinfo_not_found", "no such NAR in this cache")
             })?;
-            Ok(plain(nix_cache::narinfo(state, path.as_str(), hash).await?))
+            Ok(plain(
+                boxed(|| nix_cache::narinfo(state, path.as_str(), hash)).await?,
+            ))
         }
         ["nix-cache", "nar", file] => {
             let hash = file
                 .strip_suffix(".nar")
                 .ok_or_else(|| ApiError::not_found("nar_not_found", "no such NAR in this cache"))?;
-            Ok(nix_cache::nar_response(state, path.as_str(), hash).await?)
+            Ok(boxed(|| nix_cache::nar_response(state, path.as_str(), hash)).await?)
         }
-        ["releases", tag] => Ok(json(&releases::detail(state, caller, &path, tag).await?)),
-        ["releases", tag, file] => releases::download(state, &path, tag, file).await,
+        ["releases", tag] => Ok(json(
+            &boxed(|| releases::detail(state, caller, &path, tag)).await?,
+        )),
+        ["releases", tag, file] => boxed(|| releases::download(state, &path, tag, file)).await,
         ["refs"] => Ok(json(&reads::refs(state, &path).await?)),
         ["log"] => {
             let revset = param(query, "revset");
@@ -612,29 +633,30 @@ async fn resource(
         }
         ["commits", id] => Ok(json(&reads::commit(state, &path, id).await?)),
         ["diff", rev @ ..] if !rev.is_empty() => Ok(json(&comparison(
-            reads::diff(state, &path, &rev.join("/")).await?,
+            boxed(async || reads::diff(state, &path, &rev.join("/")).await).await?,
         )?)),
         ["conflicts", rev] => Ok(json(&reads::conflicts(state, &path, rev).await?)),
         ["conflicts", rev, file @ ..] => {
-            let detail = reads::conflict(state, &path, rev, &file.join("/")).await?;
+            let detail =
+                boxed(async || reads::conflict(state, &path, rev, &file.join("/")).await).await?;
             Ok(json(&detail))
         }
         ["compare", from, to] => Ok(json(&comparison(
-            reads::compare(state, &path, from, to).await?,
+            boxed(|| reads::compare(state, &path, from, to)).await?,
         )?)),
-        ["compare", from, to, "changes"] => {
-            Ok(json(&compare::changes(state, &path, from, to).await?))
-        }
+        ["compare", from, to, "changes"] => Ok(json(
+            &boxed(|| compare::changes(state, &path, from, to)).await?,
+        )),
         ["compare", from, to, "closures"] => Ok(json(
-            &ci_automation::compare_closures(state, &path, from, to).await?,
+            &ci_automation::compare_closures(state, &user()?.id, &path, from, to).await?,
         )),
         ["ci", "bisect"] => {
             let caller = user()?;
             let project_row = access::readable(&state.db, &caller.id, path.as_str()).await?;
-            let runs = Box::pin(crate::server::ci_bisect::list_bisect_runs_inner(
+            let runs = Box::pin(ci_bisect::list_bisect_runs_inner(
                 state,
-                &project_row.id,
-                &path,
+                caller,
+                &project_row,
                 20,
             ))
             .await?;
@@ -646,10 +668,10 @@ async fn resource(
                 ApiError::bad_request("bad_bisect_id", "bisect id must be an integer")
             })?;
             let project_row = access::readable(&state.db, &caller.id, path.as_str()).await?;
-            let run = Box::pin(crate::server::ci_bisect::get_bisect_run_inner(
+            let run = Box::pin(ci_bisect::get_bisect_run_inner(
                 state,
-                &project_row.id,
-                &path,
+                caller,
+                &project_row,
                 run_id,
             ))
             .await?;
@@ -811,6 +833,13 @@ async fn write(
     Ok(response)
 }
 
+/// Starts a large future on the heap. Built in place, a debug build keeps copies of it in the frame of
+/// [`resource`] or [`apply`], whose arms together would then take a quarter of a thread's stack.
+#[inline(never)]
+fn boxed<F: Future>(start: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(start())
+}
+
 /// The write `method` of the resource `resource` of the project at `path`, which `caller` may read.
 async fn apply(
     state: &AppState,
@@ -824,13 +853,13 @@ async fn apply(
     match (method, parts.as_slice()) {
         (&Method::POST, ["releases"]) => {
             let body: ReleaseBody = from_json(body)?;
-            let view = releases::create(state, caller, path, body).await?;
+            let view = boxed(|| releases::create(state, caller, path, body)).await?;
             Ok((StatusCode::CREATED, Json(view)).into_response())
         }
         (&Method::PATCH, ["releases", tag]) => {
             let patch: ReleasePatch = from_json(body)?;
             Ok(json(
-                &releases::update(state, caller, path, tag, patch).await?,
+                &boxed(|| releases::update(state, caller, path, tag, patch)).await?,
             ))
         }
         (&Method::DELETE, ["releases", tag]) => {
@@ -858,14 +887,14 @@ async fn apply(
         }
         (&Method::POST, ["proposals"]) => {
             let input: CreateProposal = from_json(body)?;
-            let detail = service::create(state, caller, path, input).await?;
+            let detail = boxed(|| service::create(state, caller, path, input)).await?;
             Ok((StatusCode::CREATED, Json(detail)).into_response())
         }
         (&Method::PATCH, ["proposals", n]) => {
             let patch: ProposalPatch = from_json(body)?;
             let number = proposal_number(n)?;
             Ok(json(
-                &service::update(state, caller, path, number, patch).await?,
+                &boxed(|| service::update(state, caller, path, number, patch)).await?,
             ))
         }
         (&Method::PUT, ["proposals", n, "cuts", change]) => {
@@ -917,20 +946,22 @@ async fn apply(
             let request: MergeRequest = from_json(body)?;
             let number = proposal_number(n)?;
             let result = if flag(query, "dry_run")? {
-                merge::preview(state, caller, path, number, request).await?
+                boxed(|| merge::preview(state, caller, path, number, request)).await?
             } else {
-                merge::merge(state, caller, path, number, request).await?
+                boxed(|| merge::merge(state, caller, path, number, request)).await?
             };
             Ok(json(&result))
         }
         (&Method::POST, ["proposals", n, "merge-set"]) => {
             let number = proposal_number(n)?;
             if flag(query, "dry_run")? {
-                return Ok(json(&links::plan(state, caller, path, number).await?));
+                return Ok(json(
+                    &boxed(|| links::plan(state, caller, path, number)).await?,
+                ));
             }
             let request: MergeSetRequest = from_json(body)?;
             Ok(json(
-                &links::merge_set(state, caller, path, number, request.proposals).await?,
+                &boxed(|| links::merge_set(state, caller, path, number, request.proposals)).await?,
             ))
         }
         (&Method::POST, ["proposals", n, "threads"]) => {
@@ -989,9 +1020,12 @@ async fn apply(
             Ok(json(&progress))
         }
         (&Method::POST, ["ci", "bisect"]) => {
-            let req: crate::server::ci_bisect::StartBisectRequest = from_json(body)?;
-            let run = Box::pin(crate::server::ci_bisect::start_bisect_inner(
-                state, caller, path, req,
+            let body: ci_bisect::StartBisectBody = from_json(body)?;
+            let run = Box::pin(ci_bisect::start_bisect_inner(
+                state,
+                caller,
+                path,
+                body.into(),
             ))
             .await?;
             Ok((StatusCode::CREATED, Json(run)).into_response())
@@ -1001,10 +1035,10 @@ async fn apply(
                 ApiError::bad_request("bad_bisect_id", "bisect id must be an integer")
             })?;
             let project_row = access::readable(&state.db, &caller.id, path.as_str()).await?;
-            let run = Box::pin(crate::server::ci_bisect::cancel_bisect_run_inner(
+            let run = Box::pin(ci_bisect::cancel_bisect_run_inner(
                 state,
-                &project_row.id,
-                path,
+                caller,
+                &project_row,
                 run_id,
             ))
             .await?;
@@ -1015,6 +1049,7 @@ async fn apply(
             let project_row = access::readable(&state.db, &caller.id, path.as_str()).await?;
             let res = Box::pin(crate::server::nix_eval::inspect_flake_attr_inner(
                 state,
+                &caller.id,
                 &project_row.id,
                 path,
                 req.rev.as_deref(),
@@ -1172,9 +1207,11 @@ async fn project_get_nix_forge(
             let bm = api::param(query, "bookmark");
             let commit = api::param(query, "commit");
             let limit = number(query, "limit")?.map_or(30, |n| n as u64);
+            let maintainer =
+                crate::server::projects::can_maintain(&state.db, &proj.id, caller).await?;
             Ok(json(
                 &crate::server::ci_effects::list_effects_for_project(
-                    &state.db, &proj.id, bm, commit, limit,
+                    &state.db, &proj.id, maintainer, bm, commit, limit,
                 )
                 .await?,
             ))
@@ -1192,9 +1229,7 @@ async fn project_get_nix_forge(
             ))
         }
         ["scratch-runs", id] => {
-            let scratch_id: i64 = id
-                .parse()
-                .map_err(|_| ApiError::bad_request("bad_id", "Invalid scratch run ID"))?;
+            let scratch_id = scratch_run_id(id)?;
             Ok(json(
                 &crate::server::ci_scratch::get_scratch_run_inner(
                     state, &caller.id, &proj.id, &proj.path, scratch_id,
@@ -1203,56 +1238,76 @@ async fn project_get_nix_forge(
             ))
         }
         ["reproducibility"] => Ok(json(
-            &crate::server::ci_repro::get_reproducibility_inner(&state.db, &proj.id).await?,
+            &ci_repro::get_reproducibility_inner(state, &caller.id, &proj.id, &proj.path).await?,
         )),
+        [
+            "reproducibility",
+            id,
+            "nars",
+            index,
+            build @ ("original" | "rebuilt"),
+        ] => {
+            let bad = |_| ApiError::bad_request("bad_id", "Invalid result or output number");
+            let (id, index) = (id.parse().map_err(bad)?, index.parse().map_err(bad)?);
+            let rebuilt = *build == "rebuilt";
+            let nar = ci_repro::open_nar(state, &caller.id, &proj.id, id, index, rebuilt).await?;
+            let mut response = file_body(nar).into_response();
+            let headers = response.headers_mut();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/x-nix-nar"),
+            );
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-cache"),
+            );
+            if let Some(value) = attachment(&format!("{id}-{index}-{build}.nar")) {
+                headers.insert(header::CONTENT_DISPOSITION, value);
+            }
+            Ok(response)
+        }
         ["scip", "status"] => Ok(json(
-            &crate::server::scip_index::project_status_inner(&state.db, &proj.id).await?,
+            &scip_index::project_status(state, &caller.id, &proj).await?,
         )),
-        ["scip", "occurrences"] => {
-            let commit = api::param(query, "commit").ok_or_else(|| {
-                ApiError::bad_request("missing_commit", "commit query param required")
-            })?;
-            let file = api::param(query, "path").ok_or_else(|| {
-                ApiError::bad_request("missing_path", "path query param required")
-            })?;
-            Ok(json(
-                &crate::server::scip_index::read_file_occurrences(state, &proj.id, commit, file)
-                    .await?,
-            ))
-        }
-        ["scip", "definition"] => {
-            let commit = api::param(query, "commit").ok_or_else(|| {
-                ApiError::bad_request("missing_commit", "commit query param required")
-            })?;
-            let symbol = api::param(query, "symbol").ok_or_else(|| {
-                ApiError::bad_request("missing_symbol", "symbol query param required")
-            })?;
-            Ok(json(
-                &crate::server::scip_index::resolve_definitions(
-                    state, &proj.id, path, commit, symbol,
-                )
-                .await?,
-            ))
-        }
-        ["scip", "references"] => {
-            let commit = api::param(query, "commit").ok_or_else(|| {
-                ApiError::bad_request("missing_commit", "commit query param required")
-            })?;
-            let symbol = api::param(query, "symbol").ok_or_else(|| {
-                ApiError::bad_request("missing_symbol", "symbol query param required")
-            })?;
-            Ok(json(
-                &crate::server::scip_index::resolve_references(
-                    state, &proj.id, path, commit, symbol,
-                )
-                .await?,
-            ))
+        [
+            "scip",
+            lookup @ ("occurrences" | "definition" | "references"),
+        ] => {
+            let required = |name: &str| {
+                api::param(query, name).ok_or_else(|| {
+                    ApiError::bad_request("missing_parameter", format!("{name} is required"))
+                })
+            };
+            let commit = required("commit")?;
+            if *lookup == "occurrences" {
+                let file = required("path")?;
+                let found =
+                    scip_index::read_file_occurrences(state, &caller.id, &proj, commit, file);
+                return Ok(json(&found.await?));
+            }
+            // The file that a `local` symbol is in.
+            let file = api::param(query, "path");
+            let symbol = required("symbol")?;
+            if *lookup == "definition" {
+                let found =
+                    scip_index::resolve_symbol(state, &caller.id, &proj, commit, symbol, file);
+                Ok(json(&found.await?))
+            } else {
+                let found =
+                    scip_index::resolve_references(state, &caller.id, &proj, commit, symbol, file);
+                Ok(json(&found.await?))
+            }
         }
         _ => Err(ApiError::not_found(
             "not_found",
             "unknown Nix forge REST resource",
         )),
     }
+}
+
+fn scratch_run_id(id: &str) -> ApiResult<i64> {
+    id.parse()
+        .map_err(|_| ApiError::bad_request("bad_id", "Invalid scratch run ID"))
 }
 
 async fn project_write_nix_forge(
@@ -1305,8 +1360,8 @@ async fn project_write_nix_forge(
                     .await?;
             Ok((StatusCode::CREATED, Json(summary)).into_response())
         }
-        (&Method::DELETE, ["input-grants", owner, name]) => {
-            let consumer = format!("{owner}/{name}");
+        (&Method::DELETE, ["input-grants", consumer @ ..]) if matches!(consumer.len(), 1 | 2) => {
+            let consumer = consumer.join("/");
             if !fetch_hosts::revoke_input_grant_inner(state, caller, path.as_str(), &consumer)
                 .await?
             {
@@ -1323,15 +1378,17 @@ async fn project_write_nix_forge(
                 crate::server::ci_scratch::create_scratch_run(state, caller, path, input).await?;
             Ok((StatusCode::CREATED, Json(view)).into_response())
         }
-        (&Method::POST, ["scratch-runs", id, "edit"]) => {
-            let scratch_id: i64 = id
-                .parse()
-                .map_err(|_| ApiError::bad_request("bad_id", "Invalid scratch run ID"))?;
-            let input: crate::server::ci_scratch::EditScratchFileRequest = from_json(body)?;
-            let view = crate::server::ci_scratch::edit_and_rerun_inner(
-                state, caller, path, scratch_id, input,
-            )
-            .await?;
+        (&Method::DELETE, ["scratch-runs", id]) => {
+            let scratch_id = scratch_run_id(id)?;
+            crate::server::ci_scratch::delete_run(state, caller, path, scratch_id).await?;
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        (&Method::POST, ["scratch-runs", id, "rerun"]) => {
+            let scratch_id = scratch_run_id(id)?;
+            let input: crate::server::ci_scratch::RerunScratchRequest = from_json(body)?;
+            let view =
+                crate::server::ci_scratch::rerun_inner(state, caller, path, scratch_id, input)
+                    .await?;
             Ok((StatusCode::CREATED, Json(view)).into_response())
         }
         _ => Err(unknown_resource(

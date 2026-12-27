@@ -12,6 +12,7 @@ import {
   deleteProjectCiRunner,
   instanceCiRunners,
   projectCiRunners,
+  setInstanceCiRunnerEffectsTrust,
   toggleInstanceCiRunner,
   toggleProjectCiRunner,
 } from "$/ci_runners";
@@ -160,6 +161,21 @@ export function CiRunnersSection(props: Props) {
         ? toggleInstanceCiRunner(runner.id, !runner.enabled)
         : toggleProjectCiRunner(projectPath ?? "", runner.id, !runner.enabled);
     req.then(
+      () => {
+        setBusyId(null);
+        reload();
+      },
+      (err: unknown) => {
+        setError(errorMessage(err));
+        setBusyId(null);
+      },
+    );
+  };
+
+  const handleTrust = (runner: CiRunnerSummary) => {
+    setBusyId(runner.id);
+    setError(null);
+    setInstanceCiRunnerEffectsTrust(runner.id, !runner.trustedForEffects).then(
       () => {
         setBusyId(null);
         reload();
@@ -390,6 +406,11 @@ export function CiRunnersSection(props: Props) {
                         <BadgeDot pulse={runner.enabled && runner.online} />
                         {statusLabel}
                       </Badge>
+                      {scope === "instance" && runner.trustedForEffects && (
+                        <Badge size="sm" tone="warning">
+                          runs effects
+                        </Badge>
+                      )}
                       <span className="font-mono text-caption text-muted-foreground">
                         {runner.activeJobs}/{runner.concurrency} slots
                       </span>
@@ -421,6 +442,17 @@ export function CiRunnersSection(props: Props) {
                     </p>
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5">
+                    {scope === "instance" && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={busy}
+                        title="A runner that runs effects gets the secrets of every project's deployments."
+                        onClick={() => handleTrust(runner)}
+                      >
+                        {runner.trustedForEffects ? "Stop effects" : "Allow effects"}
+                      </Button>
+                    )}
                     <Button
                       size="sm"
                       variant="secondary"

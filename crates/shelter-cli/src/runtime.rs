@@ -9,6 +9,8 @@
 
 use std::pin::pin;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
 
 static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
@@ -29,10 +31,26 @@ pub async fn net<F: Future>(future: F) -> F::Output {
     .await
 }
 
+/// Waits for `duration`. A timer made outside [`net`] would panic.
+pub async fn sleep(duration: Duration) {
+    net(async { tokio::time::sleep(duration).await }).await;
+}
+
+static EXIT_CODE: AtomicU8 = AtomicU8::new(0);
+
+/// Makes the process end with `code` when the command succeeds, such as the status of a command
+/// that it ran for the user. jj knows only its own exit codes.
+pub fn set_exit_code(code: u8) {
+    EXIT_CODE.store(code, Ordering::Relaxed);
+}
+
+/// The code of [`set_exit_code`], or 0.
+pub fn exit_code() -> u8 {
+    EXIT_CODE.load(Ordering::Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     #[test]
@@ -42,5 +60,6 @@ mod tests {
             tokio::spawn(async { 42 }).await.unwrap()
         }));
         assert_eq!(value, 42);
+        futures::executor::block_on(sleep(Duration::from_millis(1)));
     }
 }

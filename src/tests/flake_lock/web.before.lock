@@ -1,0 +1,143 @@
+{
+  "nodes": {
+    "api": {
+      "inputs": {
+        "core": "core",
+        "lib": [
+          "lib"
+        ]
+      },
+      "locked": {
+        "lastModified": 1767225600,
+        "narHash": "sha256-LJYAjo/v2yTLL968bMYh4+zfqgE6rEYDQ3P6VqkNFhQ=",
+        "ref": "refs/heads/main",
+        "rev": "61d020b67d6f82b8240c60a875923fd301a11a2b",
+        "revCount": 1,
+        "type": "git",
+        "url": "file:///tmp/lk/api"
+      },
+      "original": {
+        "type": "git",
+        "url": "file:///tmp/lk/api"
+      }
+    },
+    "core": {
+      "inputs": {
+        "lib": "lib",
+        "same": [
+          "api",
+          "core",
+          "utils"
+        ],
+        "utils": [
+          "utils"
+        ]
+      },
+      "locked": {
+        "lastModified": 1767225600,
+        "narHash": "sha256-nUcnXka663EeElpV5EHN/5mgueb2JELiLPViWROTlc8=",
+        "ref": "refs/heads/main",
+        "rev": "9759b5d871e15b90741e1d5d0a14a858b0e4d16a",
+        "revCount": 1,
+        "type": "git",
+        "url": "file:///tmp/lk/core"
+      },
+      "original": {
+        "type": "git",
+        "url": "file:///tmp/lk/core"
+      }
+    },
+    "lib": {
+      "locked": {
+        "lastModified": 1767225600,
+        "narHash": "sha256-ga1sOl9Mt7Ysg1qSUwMzUuHA0dvhGxv+EwB2bidQuYc=",
+        "ref": "refs/heads/main",
+        "rev": "0e28b51c15fe5774fcd9c3873fa23b88b1ee3961",
+        "revCount": 1,
+        "type": "git",
+        "url": "file:///tmp/lk/lib"
+      },
+      "original": {
+        "type": "git",
+        "url": "file:///tmp/lk/lib"
+      }
+    },
+    "lib_2": {
+      "locked": {
+        "lastModified": 1767225600,
+        "narHash": "sha256-ga1sOl9Mt7Ysg1qSUwMzUuHA0dvhGxv+EwB2bidQuYc=",
+        "ref": "refs/heads/main",
+        "rev": "0e28b51c15fe5774fcd9c3873fa23b88b1ee3961",
+        "revCount": 1,
+        "type": "git",
+        "url": "file:///tmp/lk/lib"
+      },
+      "original": {
+        "type": "git",
+        "url": "file:///tmp/lk/lib"
+      }
+    },
+    "lib_3": {
+      "locked": {
+        "lastModified": 1767225600,
+        "narHash": "sha256-ga1sOl9Mt7Ysg1qSUwMzUuHA0dvhGxv+EwB2bidQuYc=",
+        "ref": "refs/heads/main",
+        "rev": "0e28b51c15fe5774fcd9c3873fa23b88b1ee3961",
+        "revCount": 1,
+        "type": "git",
+        "url": "file:///tmp/lk/lib"
+      },
+      "original": {
+        "type": "git",
+        "url": "file:///tmp/lk/lib"
+      }
+    },
+    "other": {
+      "inputs": {
+        "core": [
+          "api",
+          "core"
+        ],
+        "lib": "lib_3"
+      },
+      "locked": {
+        "lastModified": 1767225600,
+        "narHash": "sha256-7lnDsrGkEx7IdJQ6BliIaAA1EfmVoJSGXIgpsAEax5E=",
+        "ref": "refs/heads/main",
+        "rev": "84fbdf4f68e9c227396d6747cfc4530dc8e8bad3",
+        "revCount": 1,
+        "type": "git",
+        "url": "file:///tmp/lk/other"
+      },
+      "original": {
+        "type": "git",
+        "url": "file:///tmp/lk/other"
+      }
+    },
+    "root": {
+      "inputs": {
+        "api": "api",
+        "lib": "lib_2",
+        "other": "other",
+        "utils": "utils"
+      }
+    },
+    "utils": {
+      "locked": {
+        "lastModified": 1767225600,
+        "narHash": "sha256-LEgeCHT3cx5GDN31uVWa4XVwwk3MzdahSm/+sypgiCY=",
+        "ref": "refs/heads/main",
+        "rev": "7e297108c9c69c750ca613e2baffc5a4c4b69fd8",
+        "revCount": 1,
+        "type": "git",
+        "url": "file:///tmp/lk/utils"
+      },
+      "original": {
+        "type": "git",
+        "url": "file:///tmp/lk/utils"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

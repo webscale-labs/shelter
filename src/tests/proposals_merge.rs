@@ -1218,6 +1218,68 @@ async fn a_merge_leaves_the_default_bookmark_where_it_is() {
     assert_ne!(at("release").await, Some(fix));
 }
 
+/// `production` deploys the project. Its hotfix goes back to `main`, which moved on, with a merge
+/// that rewrites it. That deploys nothing of `main`, since `production` stays, whenever it became a
+/// deploy bookmark.
+#[tokio::test]
+async fn a_merge_leaves_a_deploy_bookmark_where_it_is() {
+    let path = "alice/hotfix";
+    let f = Fixture::new(path).await;
+    f.configure(|row| row.trunk_merge_approvals_required = Set(0)).await;
+    let id = projects::find_by_path(&f.state.db, path).await.unwrap().unwrap().id;
+    let mut objects = Objects::new();
+    let base = objects.commit_files(1, &[], "base", BASE);
+    let main = objects.commit_files(2, &[&base], "main", &[("a.txt", "a\n"), ("1.txt", "1\n")]);
+    let one = objects.commit_files(3, &[&base], "one", &[("a.txt", "a\n"), ("f.txt", "f\n")]);
+    let files = [("a.txt", "a\n"), ("f.txt", "f\n"), ("g.txt", "g\n")];
+    let two = objects.commit_files(4, &[&one], "two", &files);
+    let updates = vec![update("main", None, Some(&main)), update("production", None, Some(&two))];
+    f.push(objects, updates).await;
+    let body = json!({
+        "title": "Hotfix",
+        "source": { "bookmark": "production" },
+        "to_bookmark": "main",
+        "cuts": [change(3)],
+    });
+    let (status, detail) = f.rest(&f.alice, "POST", "proposals", &[], Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{detail}");
+    let at = async |name: &str| f.target(pb::RefKind::Bookmark, name).await;
+    let refused = (StatusCode::CONFLICT, "bookmark_in_use");
+
+    // It becomes one while the merge is about to publish.
+    let state = f.state.clone();
+    let project = id.clone();
+    let hook: hooks::BeforePublish = Box::new(move || {
+        let (state, project) = (state.clone(), project.clone());
+        Box::pin(async move {
+            let sql = "INSERT INTO project_deploy_settings
+                           (project_id, deploy_bookmarks, ssh_principals, known_hosts,
+                            allowed_deploy_hosts, effect_timeout_secs, dry_run_ssh_enabled,
+                            dry_run_ssh_principals, updated_at)
+                       SELECT id, '[\"main\",\"production\"]', '[]', '', '[]', 600, 0, '[]',
+                              created_at
+                       FROM projects WHERE id = ?";
+            let row = crate::server::query::statement(sql, [project.as_str().into()]);
+            sea_orm::ConnectionTrait::execute_raw(&state.db, row).await.unwrap();
+        })
+    });
+    hooks::BEFORE_PUBLISH.lock().insert(path.to_owned(), hook);
+    let (status, body) = f.merge(1, false, json!({ "groups": 2 })).await;
+    hooks::BEFORE_PUBLISH.lock().remove(path);
+    assert_eq!((status, code(&body)), refused, "{body}");
+    assert_eq!((at("main").await, at("production").await), (Some(main.clone()), Some(two.clone())));
+
+    for options in [json!({ "groups": 1 }), json!({ "groups": 2, "delete_bookmark": true })] {
+        let (status, body) = f.merge(1, false, options).await;
+        assert_eq!((status, code(&body)), refused, "{body}");
+        assert!(body["message"].as_str().unwrap().contains("production deploys"), "{body}");
+    }
+    let (status, body) = f.merge(1, false, json!({ "groups": 2 })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ne!(at("main").await, Some(main));
+    assert_eq!(at("production").await, Some(two));
+}
+
 /// A project admin makes the source the default bookmark while its merge is about to publish.
 #[tokio::test]
 async fn a_source_that_becomes_the_default_bookmark_during_a_merge_stays() {

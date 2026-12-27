@@ -10,7 +10,7 @@ This plan (Phases 5–8) turns that engine into the best daily UX of any Nix sou
 
 - **Phases 3–4 backends are live, but several UX surfaces still live only in Settings or CLI/RPC:**
   - `src/server/scip_index.rs` already exposes `scip_file_occurrences`, `scip_definition`, and `scip_references` with cross-project `flake.lock` pin resolution, but `src/components/file-view.tsx` and `src/components/project-code.tsx` do not render SCIP ranges, hover docs, or cross-project jump links yet.
-  - `src/server/ci_scratch.rs` already exposes scratch runs, `RecordingSinkServer` dry-run capture, and `edit_and_rerun_scratch`, and `crates/shelter-cli/src/ci.rs` runs `shl ci run`, but there is no dedicated `/[owner]/[project]/scratch/[id]` workbench page yet.
+  - `src/server/ci_scratch.rs` already exposes scratch runs, `RecordingSinkServer` dry-run capture, and `rerun_scratch`, and `crates/shelter-cli/src/ci.rs` runs `shl ci run`, but there is no dedicated `/[owner]/[project]/scratch/[id]` workbench page yet.
   - `src/server/ci_effects.rs`, `src/server/ci_repro.rs`, and `src/server/ci_cve.rs` persist effect logs/secret audits, NAR diffs (`diff_nars`), and CVE findings, but the Flake page (`src/components/project-flake.tsx`) and Commit pages do not yet show Deployments/Effects, Reproducibility, or Trunk CVE views.
   - `crates/shelter-runner/src/worker.rs` does not yet claim and execute `RunnerJobKind::Effect` jobs (minting single-use certs via `POST /api/v1/runner/jobs/{id}/ssh-cert` and booting Playpen with `enable_ssh_agent = true`).
 - **Existing Nix UI components are strong foundations to extend, not duplicate:**
@@ -52,7 +52,7 @@ Make everything built in Phases 3–4 visible and delightful where developers al
 ### 5.2 Dedicated Scratch Run Workbench (`/{owner}/{project}/scratch/[id]`)
 
 **What users get:** Clicking the link printed by `shl ci run` (or launching a scratch run from the browser) opens a focused two-pane workbench:
-- **Left pane:** Editable file tree & editor (defaulting to `flake.nix`, switchable to any text file in the scratch commit) with a **Run again** button (calling `edit_and_rerun_scratch`) and a toggle for `--effects` (dry-run).
+- **Left pane:** Editable file tree & editor (defaulting to `flake.nix`, switchable to any text file in the scratch commit) with a **Run again** button (calling `rerun_scratch`) and a toggle for `--effects` (dry-run).
 - **Right pane:** Live-streaming `BuildLog`, dry-run **Recorded HTTP requests** table (from `RecordingSinkServer`), and the run's revision chain (scratch v1 → v2 → v3).
 - **Top bar actions:**
   - **Copy `jj` restore command** (`shl fetch && jj restore --from <commit>`).
@@ -113,11 +113,12 @@ When a CI check or scratch run fails, both **coding agents** and **humans** shou
 ### 6.2 Shelter Debug Session Manager & Job-Scoped Tokens (`src/server/ci_debug.rs`)
 
 - **Failure snapshot storage:**
-  - When a `proposal`, `trunk`, or `scratch` check fails (and the project or instance has debug snapshots enabled, on by default with a disk cap), capture the failure snapshot to `<data_dir>/debug-snapshots/<job_id>/` and record metadata in a new SQLite table `ci_debug_snapshots` (`job_id`, `project_id`, `commit_id`, `system`, `snapshot_dir`, `failed_drvs_json`, `build_dirs_json`, `size_bytes`, `created_at`, `expires_at`).
-  - Default retention: **2 hours** (configurable) and a global disk budget (default 4 GiB, LRU-evicted by hourly janitor + on-write).
+  - When a `proposal`, `trunk`, or `scratch` check fails (and the project or instance has debug snapshots enabled, on by default with a disk cap), capture the failure snapshot to `<data_dir>/debug-snapshots/<project_id>/<job_id>/` and record metadata in a new SQLite table `ci_debug_snapshots` (`job_id`, `project_id`, `commit_id`, `system`, `snapshot_dir`, `failed_drvs_json`, `build_dirs_json`, `size_bytes`, `created_at`, `expires_at`).
+  - Default retention: **2 hours** and a global disk budget of **16 GiB** that the checkpoints of live sessions share, both configurable ([operations](../docs/operations.md#debugging-failed-builds)). The least recently used snapshots go first, on each write and every 30 seconds; one that a session can rewind to stays. A single snapshot can take the VM's 4 GiB of memory and more, so a budget of 4 GiB would keep none.
 - **Job-scoped debug tokens (`ci_debug_tokens`):**
   - Token format: `shld_<32-byte-random-base64url>`, stored as SHA-256 hash in SQLite with `(token_hash, project_id, job_id, created_by_user_id, label, can_promote_scratch, expires_at, revoked_at, last_used_at)`.
   - Default TTL: **2 hours** (max 24 hours), revocable in one click from the job page.
+  - Every request, and every ten seconds each command and terminal that goes on, checks the caller again; a token may do what the user who minted it still may. Whoever can't read all inputs of the commit (`ci_shelter_pins::may_see_ci_output`) can't debug it.
   - Auth guard `DebugCaller`: accepts either a normal signed-in user/API token with write/collaborator access to the project (or the owner of a scratch run), **or** a valid `shld_` token strictly matching the route's `(project_id, job_id)`. A `shld_` token is rejected on every other Shelter route.
 - **Session lifecycle & quotas (`ci_debug_sessions` in memory + audit table):**
   - Per-user max concurrent live debug VMs: **2** (server-wide configurable cap, default **4**).
@@ -136,16 +137,17 @@ All routes live under `/api/v1/projects/{owner}/{project}/ci/jobs/{job_id}/...` 
 | --- | --- |
 | `GET .../failure-context` | **1-shot agent orientation** (no VM boot needed): returns failing `.drv`s, failing stdenv phases, diagnostic tail, `BuildGraph` failure nodes, preserved `/tmp/nix-build-*` paths, drv diff vs. base, and whether a fast snapshot is available. |
 | `POST .../debug-tokens` | Mint a job-scoped `shld_` token (requires project member / scratch owner; never mintable by another `shld_` token). |
-| `POST .../debug-sessions` | Restore failure snapshot (or cold-boot fallback) into a live `DebugVm`. Returns `{ session_id, mode: "snapshot" \| "cold_boot", failed_drvs, build_dirs, workspace: "/workspace", expires_at }`. |
-| `POST .../debug-sessions/{sid}/exec` | Run `{ argv, cwd?, env?, drv_env?, stdin?, timeout_secs? }`. Returns `{ exit_code, stdout, stderr, duration_ms, truncated }` (or `Accept: text/event-stream` for live chunks). |
+| `POST .../debug-sessions` | Restore failure snapshot (or cold-boot fallback) into a live `DebugVm`. Returns `{ session_id, mode: "snapshot" \| "cold_boot", failed_drvs, build_dirs, workspace: "/workspace", expires_at }`. A caller who asks again during a start gets the same session. |
+| `GET .../debug-sessions` | The caller's live sessions, of all jobs, since they share one quota (a `shld_` token sees those of its job). The `409 debug_quota_user` of a start has them too, in `details.sessions`. |
+| `POST .../debug-sessions/{sid}/exec` | Run `{ argv, cwd?, env?, drv_env?, stdin?, timeout_secs? }`. Returns `{ exit_code, stdout, stderr, duration_ms, truncated, timed_out }`; a command that ran out of time has no exit code but its output until then (or `Accept: text/event-stream` for live chunks). |
 | `GET .../debug-sessions/{sid}/files?path=...` | Read a file from `/workspace`, `/source`, `/tmp/nix-build-*`, or `/nix/store/*` (UTF-8 or base64, size-capped). |
 | `PUT .../debug-sessions/{sid}/files?path=...` | Write/create a file inside `/workspace` (rejects path traversal and writes outside `/workspace`). |
 | `DELETE .../debug-sessions/{sid}/files?path=...` | Delete a file inside `/workspace`. |
 | `GET .../debug-sessions/{sid}/list?path=...` | List directory entries (`name`, `kind`, `size`, `mode`). |
-| `POST .../debug-sessions/{sid}/rebuild` | Run offline `nix build` (for specified drv/attr) or `nix flake check` against `/workspace` using the VM's warm `/nix/store`. Returns `{ passed, status, log, graph, failed_drvs }`. |
+| `POST .../debug-sessions/{sid}/rebuild` | Run offline `nix build` (for specified drv/attr) or `nix flake check` against `/workspace` using the VM's warm `/nix/store`. Returns `{ passed, status, log, graph, failed_drvs, build_dirs }`; `build_dirs` has what failed builds left, the newest first. |
 | `POST .../debug-sessions/{sid}/checkpoint` | Save a fast rewind point inside the session; returns `{ checkpoint_id }`. |
 | `POST .../debug-sessions/{sid}/reset` | Rewind VM + `/workspace` to the initial failure state or a `checkpoint_id` (~30 ms). |
-| `GET .../debug-sessions/{sid}/diff` | Unified diff of `/workspace` vs. `/source` (plus changed file list). |
+| `GET .../debug-sessions/{sid}/diff` | Unified diff of `/workspace` vs. `/source`, plus the changed files with their type and mode. New files that a `.gitignore` ignores and the `result` links of `nix build` are left out, and `.git` and `.jj` never appear. |
 | `POST .../debug-sessions/{sid}/promote` | Commit `/workspace` changes via `server_commit::write` as a new **Scratch Run** (returns `{ scratch_run_id, commit_id, url, jj_bring_back_command }`). |
 | `WS .../debug-sessions/{sid}/tty` | Interactive PTY (`stdin`/`stdout`/resize JSON frames) on the exact same VM for human debugging. |
 | `DELETE .../debug-sessions/{sid}` | Terminate the debug VM immediately and release its slot. |
@@ -257,6 +259,7 @@ Features that turn a Shelter instance into a cohesive multi-repo Nix ecosystem.
 
 - Add an **"Inspect attribute"** bar on the Flake page (and `shl flake eval <attrpath> [-r REV]`) that evaluates a single flake attribute path (e.g., `nixosConfigurations.prod.config.services.nginx.virtualHosts`) inside a warm, strictly offline eval VM (`--eval-only`, bounded JSON output up to 256 KiB, 10 s timeout, no IFD/network).
 - Cache results per `(commit_id, attrpath)` briefly so exploring nested NixOS options feels instant.
+- It starts a VM, so it needs an account and `may_see_ci_output`, allows 30 evaluations per user in 10 minutes, and answers `503 eval_busy` instead of waiting for the CI slot. Without a local runner the recorded evaluation answers what it can (`nix_eval::lookup_in_manifest`).
 
 ### 8.5 Release SBOMs & Reproducibility Attestations
 
@@ -291,7 +294,7 @@ Features that turn a Shelter instance into a cohesive multi-repo Nix ecosystem.
 
 | # | Question | Recommendation |
 | --- | --- | --- |
-| 1 | Default failure snapshot policy | **Capture on failed `proposal` and `scratch` runs by default (x86_64)** with 2 h TTL and 4 GiB server disk cap; trunk failures optional/on-demand to avoid disk churn on noisy branches. |
+| 1 | Default failure snapshot policy | **Capture on failed `proposal`, `trunk` and `scratch` runs by default (x86_64)** with 2 h TTL and 16 GiB server disk cap, both configurable. |
 | 2 | `shld_` token write scope | Allow **debug VM `/workspace` edits + creating a Scratch Run** (`can_promote_scratch = true` by default), never direct proposal pushes or merges—humans review/apply via `shl ci debug apply` or "Promote to Proposal". |
 | 3 | MCP transport | Ship **both** `shl mcp` (local stdio for CLI agents) and `/api/v1/mcp` (Streamable HTTP for remote/cloud agents with `shld_` tokens), backed by the same tool definitions. |
 | 4 | Browser terminal library | Use `ghostty-web` (`libghostty-vt` WASM) lazy-loaded only on the debug terminal drawer/workbench so normal Shelter pages pay zero bundle cost. |

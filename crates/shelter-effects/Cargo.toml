@@ -1,0 +1,36 @@
+[package]
+name = "shelter-effects"
+description = "Runs Hercules CI effects in Playpen microVMs, for the Shelter server and its remote runners"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+shelter-proto.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+base64 = "0.22"
+bytes.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+getrandom = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ssh-key = { version = "0.6.7", default-features = false, features = ["std", "ed25519"] }
+tar = "0.4"
+tempfile = "3"
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+playpen = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "52719e8aa7cb0b28a7a4c16a00318689ff587704" }
+playpen-nix = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "52719e8aa7cb0b28a7a4c16a00318689ff587704" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

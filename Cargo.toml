@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 # The root package, the server, is a member too.
-members = ["crates/shelter-proto", "crates/shelter-cli", "crates/shelter-runner"]
+members = ["crates/shelter-proto", "crates/shelter-cli", "crates/shelter-effects", "crates/shelter-runner"]
 # Treat's crates belong to the workspace of its checkout, which setup links here.
 exclude = [".treat-local"]
 
@@ -14,6 +14,7 @@ publish = false
 
 [workspace.dependencies]
 shelter-proto = { path = "crates/shelter-proto" }
+shelter-effects = { path = "crates/shelter-effects" }
 
 anyhow = "1"
 async-trait = "0.1"
@@ -68,6 +69,7 @@ publish.workspace = true
 # rows in the SQLite database of the server. Shelter's SeaORM entities share that database.
 treat = { package = "treat-rs", path = ".treat-local/source/crates/treat-rs", version = "=0.1.0", features = ["assets-s3", "assets-sqlite", "chrono", "reactive", "search-sqlite", "stream"] }
 treat-auth = { path = ".treat-local/source/crates/treat-auth", version = "=0.1.0", features = ["device", "identity", "oidc", "sqlite", "token"] }
+shelter-effects.workspace = true
 shelter-proto.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
@@ -163,6 +165,8 @@ zlib-rs = "0.6"
 zstd.workspace = true
 tower-http = { version = "0.6", features = ["trace"] }
 uuid = { version = "1", default-features = false, features = ["v7"] }
+# Reads OSV's exports of advisories (`src/server/vuln_feed.rs`).
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 libc = "0.2"
@@ -173,6 +177,9 @@ playpen-nix = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "5
 # Tests compare `ShelterBackend` with jj's Git backend on the same objects.
 gix.workspace = true
 jj-lib = { workspace = true, features = ["git"] }
+# Tests run the real client and worker against the server's API.
+shelter-runner = { path = "crates/shelter-runner" }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
 tower = { version = "0.5", features = ["util"] }
 treat = { package = "treat-rs", path = ".treat-local/source/crates/treat-rs", version = "=0.1.0", features = ["test-util"] }
 

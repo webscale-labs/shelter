@@ -7,6 +7,7 @@ use sea_orm::{
 };
 use treat::assets::sqlx::SqlitePool;
 
+use crate::server::ci_effects::immediate;
 use crate::server::entities::{
     issue, issue_assignee, issue_type, issue_type_form_field, issue_type_label, issue_upvote,
     label, project, project_collaborator, project_deploy_setting, project_fetch_host,
@@ -24,6 +25,82 @@ use crate::server::typeid::{ProjectId, WorkItemId};
 /// SeaORM [`DatabaseConnection`].
 pub fn connect_sqlite(pool: SqlitePool) -> DatabaseConnection {
     SqlxSqliteConnector::from_sqlx_sqlite_pool(pool)
+}
+
+/// Rebuilds `table` in the form of `ddl`, a `CREATE TABLE IF NOT EXISTS` whose `id` is
+/// `AUTOINCREMENT`, with those of `columns` that it already has. SQLite can change neither a
+/// constraint nor how IDs are given out. No later row gets an ID that the table ever had, as far as
+/// that is known, or that one of the columns in `seen` (a table that may not exist, and its column)
+/// still names.
+pub(super) async fn rebuild_table(
+    db: &DatabaseConnection,
+    table: &str,
+    ddl: &str,
+    columns: &[&str],
+    seen: &[(&str, &str)],
+) -> Result<(), DbErr> {
+    let txn = db.begin_with_options(immediate()).await?;
+    let number = async |sql: &str, value: &str| -> Result<i64, DbErr> {
+        let row = txn.query_one_raw(statement(sql, [value.into()])).await?;
+        let number = row.map(|row| row.try_get_by_index::<Option<i64>>(0));
+        Ok(number.transpose()?.flatten().unwrap_or(0))
+    };
+    let mut kept = Vec::new();
+    for column in columns {
+        let sql = format!("SELECT count(*) FROM pragma_table_info('{table}') WHERE name = ?");
+        if number(&sql, column).await? > 0 {
+            kept.push(*column);
+        }
+    }
+    let kept = kept.join(", ");
+    let next = format!("{table}_v2");
+    let create = ddl.replacen(
+        &format!("CREATE TABLE IF NOT EXISTS {table} "),
+        &format!("CREATE TABLE {next} "),
+        1,
+    );
+    for sql in [&format!("DROP TABLE IF EXISTS {next}"), &create] {
+        txn.execute_raw(statement(sql, [])).await?;
+    }
+    // `sqlite_sequence` exists from the first table on that is `AUTOINCREMENT`.
+    let mut last = number("SELECT seq FROM sqlite_sequence WHERE name = ?", table).await?;
+    for (table, column) in [(table, "id")].iter().chain(seen) {
+        let exists = "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?";
+        if number(exists, table).await? > 0 {
+            let max = format!("SELECT max({column}) FROM {table} WHERE ? <> ''");
+            last = last.max(number(&max, table).await?);
+        }
+    }
+    for sql in [
+        &format!("INSERT INTO {next} ({kept}) SELECT {kept} FROM {table}"),
+        &format!("DROP TABLE {table}"),
+        &format!("ALTER TABLE {next} RENAME TO {table}"),
+    ] {
+        txn.execute_raw(statement(sql, [])).await?;
+    }
+    txn.execute_raw(statement(
+        "DELETE FROM sqlite_sequence WHERE name = ?",
+        [table.into()],
+    ))
+    .await?;
+    txn.execute_raw(statement(
+        "INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)",
+        [table.into(), last.into()],
+    ))
+    .await?;
+    txn.commit().await
+}
+
+/// The statement that made `table`, or nothing without it.
+pub(super) async fn table_sql(db: &DatabaseConnection, table: &str) -> Result<String, DbErr> {
+    let row = db
+        .query_one_raw(statement(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+            [table.into()],
+        ))
+        .await?;
+    let sql = row.map(|row| row.try_get_by_index(0)).transpose()?;
+    Ok(sql.unwrap_or_default())
 }
 
 /// Synchronizes Shelter's SeaORM entities against `db` in topological order without touching
@@ -71,7 +148,9 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         .sync(db)
         .await?;
     crate::server::ci::sync_schema(db).await?;
-    crate::server::ci_cve::sync_schema(db).await?;
+    // Findings that were stored per commit; reports scan the closures anew.
+    db.execute_unprepared("DROP TABLE IF EXISTS shelter_cve_reports")
+        .await?;
     crate::server::ci_runners::sync_schema(db).await?;
     crate::server::ci_schedules::sync_schema(db).await?;
     crate::server::ci_scratch::sync_schema(db).await?;
@@ -80,6 +159,7 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
     crate::server::scip_index::sync_schema(db).await?;
     crate::server::lock_update::sync_schema(db).await?;
     crate::server::nix_ecosystem::sync_schema(db).await?;
+    crate::server::proposals::pins::sync_schema(db).await?;
     crate::server::ci_bisect::sync_schema(db).await?;
     // `#[sea_orm::model]` only declares single-column indexes; sync leaves non-unique indexes it
     // does not know about in place.

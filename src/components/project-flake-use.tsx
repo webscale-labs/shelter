@@ -193,18 +193,18 @@ export function FlakeBinaryCache({
         </span>
       </div>
       <div className="flex min-w-0 items-baseline gap-2 text-caption">
-        <span className="text-muted-foreground">Public key</span>
+        <span className="shrink-0 text-muted-foreground">Public key</span>
         <div className="flex-1" />
         <span className="truncate font-mono font-bold text-foreground" title={publicKey}>
           {publicKey}
         </span>
       </div>
       <Tabs defaultValue="nixos" className="mt-0.5 min-w-0 gap-2">
-        <TabsList variant="segmented" size="default">
-          <TabsTrigger value="nixos">NixOS</TabsTrigger>
-          <TabsTrigger value="nixconf">nix.conf</TabsTrigger>
-          <TabsTrigger value="flake">flake.nix</TabsTrigger>
-          <TabsTrigger value="ncro">ncro</TabsTrigger>
+        <TabsList variant="segmented" size="default" className="w-full">
+          <TabsTrigger value="nixos" className="flex-auto px-1.5">NixOS</TabsTrigger>
+          <TabsTrigger value="nixconf" className="flex-auto px-1.5">nix.conf</TabsTrigger>
+          <TabsTrigger value="flake" className="flex-auto px-1.5">flake.nix</TabsTrigger>
+          <TabsTrigger value="ncro" className="flex-auto px-1.5">ncro</TabsTrigger>
         </TabsList>
         <TabsContent value="nixos">
           <Snippet

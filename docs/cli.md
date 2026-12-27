@@ -14,7 +14,7 @@ from `jj` through the aliases in the [README](../README.md#using-the-cli).
 * Shelter remotes also work in a workspace made by `jj git init` or
   `jj git clone`.
 * Shelter never runs Git, never speaks the Git protocol, and never writes
-  Git config: Shelter remotes live in `.jj/repo/shelter/remotes.toml`.
+  your Git config (`shl dev` runs Nix, which does fetch with Git): Shelter remotes live in `.jj/repo/shelter/remotes.toml`.
 * Remote-tracking bookmarks are regular jj remote bookmarks (`main@origin`),
   so `jj log`, `jj bookmark list --all`, `jj bookmark track`, and revsets
   like `trunk()`, `remote_bookmarks()` and `immutable_heads()` work.
@@ -33,6 +33,7 @@ repository format.
 shl init [DEST] [--colocate | --no-colocate]
 shl clone PROJECT [DEST] [--remote NAME] [--colocate | --no-colocate]
 shl fetch [--remote R] [-b NAME]… [--no-tags]
+shl fetch --commit COMMIT_ID… [--remote R]     get commits that no bookmark has
 shl push  [--remote R] [-b PATTERN]… [--all] [--tracked] [--deleted]
           [-c REVSET]… [-r REVSET]… [--named NAME=REVSET]…
           [--dry-run] [--allow-empty-description] [--allow-private] [--allow-conflicts]
@@ -47,6 +48,19 @@ shl proposal view [NUMBER] [--web] [--remote R]
 shl proposal fetch NUMBER [--remote R]         track and fetch pr-NUMBER
 shl proposal checkout NUMBER [--group N] [--remote R]
 shl proposal untrack NUMBER [--remote R]
+shl ci run [-r REVSET] [--effects [--effect NAME]] [--detach] [--allow-private] [--remote R]
+shl ci delete RUN [--remote R]
+shl ci inspect JOB [--json]
+shl ci bisect --good REV [--bad REV] [--check [NAME] | --max-closure-delta MIB | --no-cve CVE]
+              [--max-steps 12] [--detach] [--json]
+shl ci debug start JOB | list JOB
+shl ci debug exec SESSION [--drv NAME] [--cwd DIR] [--timeout SECS] -- COMMAND…
+shl ci debug read | write | ls | rebuild | checkpoint | reset | diff SESSION …
+shl ci debug apply | promote | shell | stop SESSION …
+shl dev [TARGET[#ATTR]] [--rev REV] [--no-cache] [--remote R] [-- COMMAND…]
+shl nix develop | run [TARGET[#ATTR]] [--rev REV] [--no-cache] [--remote R] [-- ARGS…]
+shl nix eval ATTR_PATH [-r REV] [--project PROJECT] [--json]          alias: shl flake
+shl mcp [--server S]                           MCP server on stdio, for coding agents
 shl remote add NAME PROJECT | remove NAME | set-url NAME PROJECT | list
 shl project create PROJECT [--remote NAME] [--default-bookmark main] [--description TEXT]
 shl project info   [TARGET]
@@ -353,6 +367,117 @@ names the commits) and these steps as a hint. Re-sign the commits
   workspace's default remote (the only one, or `origin`), else the default
   server.
 
+## CI
+
+`shl ci` is not jj's default alias `ci` for `commit`: use `shl commit`. An alias
+`ci` in your own config has no effect in `shl`, and jj warns about it.
+
+### Scratch runs
+
+`shl ci run` checks a commit, `@` by default, without a bookmark or a
+proposal:
+
+```sh
+shl ci run                         # the working copy
+shl ci run -r 'xyz' --effects      # and a dry run of its effects
+shl ci run --detach                # don't wait
+```
+
+* It uploads the commit and its unpublished ancestors, starts the run, prints
+  the link to its page, and then the build log as it grows. It ends with exit
+  code 0 only if the run passed. Ctrl-C stops watching; the run goes on.
+* Commits need no description. One in `git.private-commits` is refused, as on
+  a push, unless you pass `--allow-private`.
+* `--effects` runs the commit's push effects after its checks passed, as a dry
+  run: nothing outside changes, and the requests they would send are listed.
+  `--effect NAME` runs only that one.
+* The server refuses a run that no CI runner can take (`no_runner`).
+* A run is kept for 7 days. The next run of the same change replaces it. You
+  can have runs of 20 changes in a project, and 64 MiB in them; `shl ci delete
+  RUN` deletes one, and stops it if it is running.
+* Only you and the project's maintainers see the run and its commit. The page
+  of a run also edits its files and runs the result, and makes a proposal of a
+  run that passed.
+
+To bring the commit of a run back, for example after edits in the browser, use
+the command that its page copies:
+
+```sh
+shl fetch --commit <commit-id> && jj restore --from <commit-id>
+```
+
+`shl fetch --commit` takes full commit IDs. The commits stay hidden: the log
+doesn't change, but their IDs work in every command.
+
+### Failed jobs
+
+`shl ci inspect JOB` prints what failed, with the end of each log. `shl ci
+debug start JOB` opens a VM in the state of the failure and prints a session
+ID for the other commands:
+
+* `exec`, `read`, `write` and `ls` work in the VM, `rebuild` runs the flake's
+  checks, or the given outputs, offline, and `shell` attaches your terminal.
+  `list JOB` shows the sessions you have open, and `stop` ends one.
+* `checkpoint` saves the state of the VM, and `reset` goes back to one, or to
+  the failure.
+* `diff` shows the edits in the VM's `/workspace`. `apply` writes them to your
+  working copy: all of them, or none if a file differs from what the VM started
+  from. It never writes into `.git` or `.jj`, or through a symlink.
+* `promote` starts a scratch run of the edits.
+
+Outside the project's repository, name it with `--project PROJECT` or
+`$SHELTER_PROJECT`. A debug token (`shld_…`), which works for one job only, goes
+into `$SHELTER_DEBUG_TOKEN`. There is also `--token`, but `apply` refuses it,
+since the operation log would record it.
+
+`shl ci bisect --good REV` finds the commit that broke a check, or with
+`--max-closure-delta` or `--no-cve` the one that grew the closure or brought in a
+CVE. It ends with exit code 0 only if it found one.
+
+### Exit codes and output
+
+* `ci debug exec` and `ci debug shell` end with the exit code of the remote
+  command, and 124 if it ran out of time. `ci debug rebuild` ends with 1 if the
+  build failed. `--json` doesn't change the exit code.
+* On a terminal, output of a server or a VM is printed without control
+  characters and escape sequences, except in `ci debug shell`. Redirected output
+  is unchanged, so `shl ci debug diff SESSION > fix.patch` gives the exact diff.
+
+## Nix
+
+`shl dev` enters the development shell of a flake, and `shl nix run` runs a
+package or app of one:
+
+```sh
+shl dev                               # the flake in this directory
+shl dev alice/project                 # a project, without cloning it
+shl dev alice/project#ci --rev v1.2   # an output, at a bookmark, tag, or commit
+shl dev -- cargo test                 # a command in the shell
+```
+
+* A `TARGET` is a local path or a project reference. An existing local path
+  wins over a project of the same name. `--rev` needs a project.
+* `shl` gives Nix your stored credentials for the server, so projects that only
+  members can read work too. `git` gets them for the server's URLs only.
+  Downloads read a netrc file, which starts with an entry for the server's host
+  and goes on with the content of the `netrc-file` that Nix is configured with.
+  An entry covers every port and path of its host, so for a server below a path
+  (`https://host/shelter`) there is none, and downloads aren't signed in.
+* The files with the credentials are private, and are deleted when Nix ends or
+  `shl` is stopped. They don't appear in the environment of the shell.
+* The project's binary cache is offered to Nix (skip with `--no-cache`). The Nix
+  daemon uses it only if you are a trusted user, or the cache is in its
+  `trusted-substituters`. Otherwise Nix says that it ignores the setting, and
+  builds instead.
+* The command ends with the exit code of Nix, which for `-- COMMAND` is that of
+  the command. Ctrl-C goes to that command, and `shl` waits for it.
+
+`shl nix eval ATTR_PATH` evaluates an attribute of the project's flake on the
+server, offline, and prints it as JSON.
+
+`shl mcp` connects a coding agent to the server's MCP tools with your
+credentials, or with a debug token in `$SHELTER_DEBUG_TOKEN`.
+
 ## Behaviour
 
 ### Snapshotting
@@ -580,7 +705,9 @@ Updates, options and subcommands:
   `--mine` keeps yours (the server resolves `author=@me` to the caller).
   `view` shows a proposal's state, body, changes and merge groups; the
   unmerged groups are numbered from 1 (the next to merge), merged ones are
-  marked `-`.
+  marked `-`. It also lists the inputs that the proposal's `flake.lock` pins to
+  projects on the same server: the proposal that each pinned commit belongs to,
+  whether it merged, and the command that updates the pin if you have to.
 * `checkout N` starts a new change (`jj new`) on the proposal's head, or on
   the tip of unmerged merge group `--group N` (1 is the next to merge, as
   numbered by `view`). An open anonymous proposal that isn't tracked (or
@@ -679,7 +806,7 @@ Shelter commands:
 | `git.track-default-bookmark-on-clone` | Whether clone tracks the default bookmark |
 | `git.abandon-unreachable-commits` | Abandon commits a fetch made unreachable |
 | `git.record-synthetic-predecessors` | Record remote rewrites and their evolog links on fetch |
-| `git.private-commits` | Commits push refuses |
+| `git.private-commits` | Commits that `push`, `proposal` and `ci run` refuse |
 | `git.sign-on-push` | Sign commits before pushing |
 | `templates.git_push_bookmark` | Bookmark names for `push -c` |
 

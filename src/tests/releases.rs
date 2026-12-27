@@ -4,13 +4,19 @@ use bytes::Bytes;
 use serde_json::{Value, json};
 use sha2::Digest as _;
 use shelter_proto::pb;
+use shelter_proto::runner::{ReproOutcome, ReproOutput, ReproStatus};
 use treat::axum::http::StatusCode;
 
 use super::fixture::ProjectFixture as Fixture;
 use super::objects::Objects;
 use super::{TestUser, update};
+use crate::server::ci_repro;
 use crate::server::nix_cache;
+use crate::server::nix_diff::{ClosureEntry, ClosureSnapshot};
 use crate::server::nix_store;
+use crate::server::proposals::rows;
+use crate::server::release_sbom::ATTESTATION_NAMESPACE;
+use crate::server::server_signing::{ServerSigner, verify_namespace};
 use crate::server::storage::{BuildArtifact, now_millis};
 
 const PATH: &str = "alice/tool";
@@ -94,7 +100,10 @@ async fn project() -> (Fixture, Bytes, Bytes) {
         2,
         &[&first],
         "second",
-        &[("a.txt", "a\nb\n"), ("flake.nix", "{ outputs = _: { }; }\n")],
+        &[
+            ("a.txt", "a\nb\n"),
+            ("flake.nix", "{ outputs = _: { }; }\n"),
+        ],
     );
     f.push(objects, vec![update("main", None, Some(&second))])
         .await;
@@ -158,15 +167,30 @@ async fn publishing_tags_the_commit_and_stores_its_source_archive() {
     let download = &downloads[0];
     assert_eq!(download["name"], "tool-0.2.0.tar.gz");
     assert_eq!(download["system"], "any");
-    let (status, bytes) = call(&f, &f.carol, "GET", "releases/v0.2.0/tool-0.2.0.tar.gz", None).await;
+    let (status, bytes) = call(
+        &f,
+        &f.carol,
+        "GET",
+        "releases/v0.2.0/tool-0.2.0.tar.gz",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(download["size"], bytes.len());
-    assert_eq!(download["sha256"], hex::encode(sha2::Sha256::digest(&bytes)));
+    assert_eq!(
+        download["sha256"],
+        hex::encode(sha2::Sha256::digest(&bytes))
+    );
     let entries = untar(&gunzip(&bytes));
     assert_eq!(
         entries,
         [
-            ("tool-0.2.0/a.txt".to_owned(), b'0', 0o644, b"a\nb\n".to_vec()),
+            (
+                "tool-0.2.0/a.txt".to_owned(),
+                b'0',
+                0o644,
+                b"a\nb\n".to_vec()
+            ),
             (
                 "tool-0.2.0/flake.nix".to_owned(),
                 b'0',
@@ -280,7 +304,9 @@ async fn drafts_are_for_maintainers_and_tags_are_not_moved() {
 /// Seeds a build of `commit` for `attr`/`system` with the NAR `nar` published to the cache.
 async fn seed_build(f: &Fixture, commit: &Bytes, attr: &str, system: &str, nar: &[u8]) -> String {
     let project = f.project().await;
-    let path_hash = "0".repeat(nix_store::HASH_LEN);
+    // Every attribute and system has its own path.
+    let id = hex::encode(sha2::Sha256::digest(format!("{attr}.{system}")));
+    let path_hash = id[..nix_store::HASH_LEN].replace('e', "0");
     let store_path = format!("{}/{path_hash}-{attr}", nix_store::STORE_DIR);
     let nar_hash = nix_cache::nar_hash(nar);
     let narinfo = format!("StorePath: {store_path}\nNarSize: {}\n", nar.len());
@@ -344,7 +370,14 @@ async fn a_selected_package_needs_a_build_of_the_exact_commit_and_pins_it() {
     assert_eq!(package["size"], nar.len());
     assert_eq!(package["sha256"], hex::encode(sha2::Sha256::digest(nar)));
 
-    let (status, bytes) = call(&f, &f.carol, "GET", "releases/v1/tool-x86_64-linux.nar", None).await;
+    let (status, bytes) = call(
+        &f,
+        &f.carol,
+        "GET",
+        "releases/v1/tool-x86_64-linux.nar",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(bytes.as_ref(), nar);
 
@@ -360,7 +393,13 @@ async fn a_selected_package_needs_a_build_of_the_exact_commit_and_pins_it() {
 async fn a_draft_shows_which_selected_packages_have_a_build() {
     let (f, _first, second) = project().await;
     seed_build(&f, &second, "tool", "x86_64-linux", b"a NAR").await;
-    let body = release("v1", &second, "One", &["x86_64-linux", "aarch64-linux"], false);
+    let body = release(
+        "v1",
+        &second,
+        "One",
+        &["x86_64-linux", "aarch64-linux"],
+        false,
+    );
     let (status, draft) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
     assert_eq!(status, StatusCode::CREATED, "{draft}");
     let builds = draft["builds"].as_array().unwrap();
@@ -376,4 +415,252 @@ async fn a_draft_shows_which_selected_packages_have_a_build() {
         .find(|b| b["system"] == "aarch64-linux")
         .unwrap();
     assert_eq!(arm["ready"], false);
+}
+
+/// Records the runtime closure of the build at `store_path`: the package and `deps`, of which each
+/// refers to the next.
+async fn seed_closure(f: &Fixture, commit: &Bytes, attr: &str, store_path: &str, deps: &[&str]) {
+    let dep = |name: &&str| format!("/nix/store/{}-{name}", "1".repeat(nix_store::HASH_LEN));
+    let paths: Vec<String> = std::iter::once(store_path.to_owned())
+        .chain(deps.iter().map(dep))
+        .collect();
+    let closure = (0..paths.len()).map(|at| ClosureEntry {
+        path: paths[at].clone(),
+        nar_size: 100,
+        references: paths.get(at + 1).cloned().into_iter().collect(),
+    });
+    let snapshot = ClosureSnapshot {
+        version: 1,
+        path: store_path.to_owned(),
+        closure: closure.collect(),
+        selected: vec![],
+    };
+    let rows = [(
+        attr.to_owned(),
+        "x86_64-linux".to_owned(),
+        snapshot.to_json().unwrap(),
+    )];
+    let project = f.project().await;
+    project
+        .storage
+        .record_closure_snapshots(project.id, &hex::encode(commit), &rows, now_millis())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn sboms_describe_exactly_the_pinned_packages_and_never_change() {
+    let (f, first, second) = project().await;
+    let nar = b"tool";
+    let tool = seed_build(&f, &second, "tool", "x86_64-linux", nar).await;
+    seed_closure(&f, &second, "tool", &tool, &["glibc-2.40"]).await;
+    // Built and recorded for the same commit, but not part of the release.
+    seed_closure(
+        &f,
+        &second,
+        "devShells.default",
+        &format!("{tool}-shell"),
+        &["gdb-15"],
+    )
+    .await;
+    let body = release("v1", &second, "One", &["x86_64-linux"], true);
+    let (status, view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    assert_eq!(view["sbomMissing"], Value::Null);
+
+    let name = |field: &str| view[field].as_str().unwrap().to_owned();
+    let files = [name("sbomSpdxName"), name("sbomCyclonedxName")];
+    let read = async |file: &str| {
+        let (status, bytes) = call(&f, &f.carol, "GET", &format!("releases/v1/{file}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        bytes
+    };
+    let spdx = read(&files[0]).await;
+    let document: Value = serde_json::from_slice(&spdx).unwrap();
+    let packages: Vec<&str> = document["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|package| package["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(packages, ["glibc", "tool"]);
+    let created = document["creationInfo"]["created"].as_str().unwrap();
+    assert!(chrono::NaiveDateTime::parse_from_str(created, "%Y-%m-%dT%H:%M:%SZ").is_ok());
+    let cyclonedx: Value = serde_json::from_slice(&read(&files[1]).await).unwrap();
+    assert_eq!(cyclonedx["components"].as_array().unwrap().len(), 2);
+
+    // The commit is built again, with another closure.
+    seed_closure(&f, &second, "tool", &tool, &["musl-1.2"]).await;
+    assert_eq!(read(&files[0]).await, spdx);
+
+    // A release whose closure isn't recorded says so, and still publishes.
+    seed_build(&f, &first, "tool", "x86_64-linux", nar).await;
+    let body = release("v0", &first, "Zero", &["x86_64-linux"], true);
+    let (status, view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    assert_eq!(view["sbomSpdxName"], Value::Null);
+    let reason = view["sbomMissing"].as_str().unwrap();
+    assert!(
+        reason.starts_with("tool for x86_64-linux: CI recorded no closure"),
+        "{reason}"
+    );
+    let (status, _) = call(&f, &f.carol, "GET", "releases/v0/tool-0.spdx.json", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Each system has a trunk job of its own for the same commit.
+#[tokio::test]
+async fn a_release_has_the_packages_of_every_system_that_built_the_commit() {
+    let (f, _, second) = project().await;
+    let systems = ["x86_64-linux", "aarch64-linux"];
+    for system in systems {
+        seed_build(&f, &second, "tool", system, system.as_bytes()).await;
+    }
+    // A build that runs again replaces its own record only.
+    let again = seed_build(&f, &second, "tool", systems[1], b"again").await;
+    let project = f.project().await;
+    let builds = project
+        .storage
+        .read_builds(project.id, &hex::encode(&second))
+        .await
+        .unwrap();
+    let recorded: Vec<_> = (builds.iter())
+        .map(|build| (build.system.as_str(), build.nar_size))
+        .collect();
+    assert_eq!(recorded, [("aarch64-linux", 5), ("x86_64-linux", 12)]);
+    assert_eq!(builds[0].store_path, again);
+
+    let body = release("v1", &second, "One", &systems, true);
+    let (status, view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    // The GC keeps the builds of all systems.
+    let keep = [hex::encode(&second)].into();
+    let preview = project.storage.preview_binary_cache_gc(project.id, &keep);
+    assert_eq!(preview.await.unwrap(), (0, 2));
+}
+
+#[tokio::test]
+async fn an_attestation_names_only_the_packages_that_were_reproducible() {
+    let (f, _, second) = project().await;
+    let commit = hex::encode(&second);
+    let project = f.project().await;
+    let id = rows::project_id(&project);
+    for (attr, nar) in [("same", b"same"), ("diff", b"diff")] {
+        seed_build(&f, &second, attr, "x86_64-linux", nar).await;
+    }
+    let mut builds = project
+        .storage
+        .read_builds(project.id, &commit)
+        .await
+        .unwrap();
+    builds.reverse();
+    let packages: Vec<Value> = ["same", "diff"]
+        .map(|attr| json!({ "attr": attr, "system": "x86_64-linux" }))
+        .into();
+    let body = json!({
+        "tag": "v1", "revision": format!("commit_id({commit})"), "title": "One",
+        "packages": packages, "publish": true,
+    });
+    let (status, view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    assert_eq!(view["reproducibility"], Value::Null);
+
+    let rebuilt = async |kind: &str, attr: &str, drv: &str, store_path: &str, status: &str| {
+        let built = builds.iter().find(|build| build.store_path == store_path);
+        let hash = built.map_or("another", |build| &build.nar_hash);
+        let same = status == "reproducible";
+        let output = ReproOutput {
+            name: "out".into(),
+            store_path: store_path.into(),
+            original_hash: hash.into(),
+            rebuilt_hash: if same { hash } else { "different" }.into(),
+            has_nars: false,
+        };
+        let outcome = ReproOutcome {
+            derivation: drv.into(),
+            status: ReproStatus::Reproducible,
+            outputs: vec![output],
+            log: String::new(),
+        };
+        let rebuilt = ci_repro::Rebuilt {
+            project: &id,
+            commit: &commit,
+            system: "x86_64-linux",
+            kind,
+            names: &[attr.to_owned()],
+        };
+        ci_repro::record(&f.state, &rebuilt, &outcome, None)
+            .await
+            .unwrap();
+    };
+    rebuilt(
+        "packages",
+        "same",
+        "same.drv",
+        &builds[0].store_path,
+        "reproducible",
+    )
+    .await;
+    rebuilt(
+        "packages",
+        "diff",
+        "diff.drv",
+        &builds[1].store_path,
+        "differs",
+    )
+    .await;
+    // Checks of the same names, whose outputs the release doesn't ship.
+    rebuilt(
+        "checks",
+        "same",
+        "check.drv",
+        "/nix/store/x-check",
+        "differs",
+    )
+    .await;
+    rebuilt(
+        "checks",
+        "diff",
+        "check.drv",
+        "/nix/store/x-check",
+        "reproducible",
+    )
+    .await;
+
+    let (_, view) = json_call(&f, &f.carol, "GET", "releases/v1", None).await;
+    let badge = &view["reproducibility"];
+    assert_eq!(
+        (&badge["verifiedCount"], &badge["totalCount"]),
+        (&json!(1), &json!(2)),
+        "{view}"
+    );
+    assert_eq!(badge["allReproducible"], false);
+    let file = format!("releases/v1/{}", badge["attestationName"].as_str().unwrap());
+    let reply = f.rest_reply(&f.carol, "GET", &file, &[], None).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.headers["cache-control"], "private, no-cache");
+    let envelope = reply.json();
+    let field = |name: &str| envelope[name].as_str().unwrap();
+    assert!(verify_namespace(
+        field("publicKey"),
+        ATTESTATION_NAMESPACE,
+        field("statementJson").as_bytes(),
+        field("signature"),
+    ));
+    let statement: Value = serde_json::from_str(field("statementJson")).unwrap();
+    assert_eq!(
+        statement["subject"],
+        json!([{ "name": "same-x86_64-linux.nar", "digest": { "sha256": builds[0].nar_sha256 } }])
+    );
+    let verified = statement["predicate"]["verifiedOutputs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(verified.len(), 1);
+    assert_eq!(verified[0]["storePath"], builds[0].store_path);
+
+    // A server whose key was replaced signs nothing more with the old one.
+    let next = ServerSigner::from_seed([9u8; 32]);
+    next.make_current(&f.state.db, true).await.unwrap();
+    let reply = f.rest_reply(&f.carol, "GET", &file, &[], None).await;
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
 }

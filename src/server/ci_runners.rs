@@ -25,6 +25,8 @@ use treat::extract::Extract;
 use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
+use crate::server::ci_automation::local_system;
+use crate::server::ci_effects::NO_EFFECT_RUNS;
 use crate::server::db;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::projects::read_project_header;
@@ -96,24 +98,6 @@ pub(crate) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         [],
     ))
     .await?;
-    add_missing_typed_columns(
-        db,
-        "sandbox_jobs",
-        &[
-            ("target_system", "TEXT NOT NULL DEFAULT 'x86_64-linux'"),
-            ("required_labels", "TEXT NOT NULL DEFAULT '[]'"),
-            ("runner_id", "TEXT"),
-            ("lease_token_hash", "TEXT"),
-            ("lease_expires_at", "INTEGER"),
-            ("attempt", "INTEGER NOT NULL DEFAULT 0"),
-        ],
-    )
-    .await?;
-    db.execute_raw(statement(
-        "CREATE INDEX IF NOT EXISTS sandbox_jobs_lease ON sandbox_jobs (status, lease_expires_at) WHERE status = 'running'",
-        [],
-    ))
-    .await?;
     Ok(())
 }
 
@@ -166,7 +150,8 @@ pub struct CiRunnerSummary {
     pub image_id: Option<String>,
     pub version: Option<String>,
     pub enabled: bool,
-    /// Server-controlled flag allowing this runner to claim `effect` jobs carrying secrets.
+    /// Whether this runner may run effects and fetch private flake inputs, which takes secrets. A
+    /// project's own runner always may; for others an admin decides.
     pub trusted_for_effects: bool,
     pub online: bool,
     pub active_jobs: i64,
@@ -206,6 +191,7 @@ impl RunnerRow {
             .is_some_and(|seen| now_ms.saturating_sub(seen) <= ONLINE_WINDOW_MS);
         let systems = self.parsed_systems();
         let labels = self.parsed_labels();
+        let trusted_for_effects = self.trusted_for_effects != 0 || self.scope_project_id.is_some();
         CiRunnerSummary {
             id: self.id,
             name: self.name,
@@ -216,7 +202,7 @@ impl RunnerRow {
             image_id: self.image_id,
             version: self.version,
             enabled: self.enabled != 0,
-            trusted_for_effects: self.trusted_for_effects != 0,
+            trusted_for_effects,
             online,
             active_jobs: self.active_jobs,
             last_seen_at: self.last_seen_at,
@@ -256,7 +242,7 @@ pub(crate) async fn create_runner(
     let mut systems =
         normalize_systems(systems).map_err(|msg| ApiError::bad_request("bad_system", msg))?;
     if systems.is_empty() {
-        systems.push("x86_64-linux".to_owned());
+        systems.push(local_system().to_owned());
     }
     let labels = normalize_labels(labels).map_err(|msg| ApiError::bad_request("bad_label", msg))?;
     let concurrency = concurrency.clamp(1, 64);
@@ -299,7 +285,7 @@ pub(crate) async fn create_runner(
             image_id: None,
             version: None,
             enabled: true,
-            trusted_for_effects: false,
+            trusted_for_effects: scope_project_id.is_some(),
             online: false,
             active_jobs: 0,
             last_seen_at: None,
@@ -365,33 +351,19 @@ pub(crate) async fn set_runner_enabled(
     Ok(res.rows_affected() > 0)
 }
 
+/// Says whether an instance-wide runner may have secrets. A project's own runner always may.
 pub(crate) async fn set_runner_effects_trust(
     db: &DatabaseConnection,
     id: &str,
-    scope_project_id: Option<&ProjectId>,
     trusted: bool,
 ) -> Result<bool, DbErr> {
-    let res = match scope_project_id {
-        None => {
-            db.execute_raw(statement(
-                "UPDATE ci_runners SET trusted_for_effects = ? WHERE id = ? AND scope_project_id IS NULL",
-                [i64::from(trusted).into(), id.into()],
-            ))
-            .await?
-        }
-        Some(project) => {
-            db.execute_raw(statement(
-                "UPDATE ci_runners SET trusted_for_effects = ? WHERE id = ? AND scope_project_id = ?",
-                [
-                    i64::from(trusted).into(),
-                    id.into(),
-                    project.as_str().into(),
-                ],
-            ))
-            .await?
-        }
-    };
-    Ok(res.rows_affected() > 0)
+    let changed = db
+        .execute_raw(statement(
+            "UPDATE ci_runners SET trusted_for_effects = ? WHERE id = ? AND scope_project_id IS NULL",
+            [trusted.into(), id.into()],
+        ))
+        .await?;
+    Ok(changed.rows_affected() > 0)
 }
 
 pub(crate) async fn delete_runner(
@@ -418,21 +390,73 @@ pub(crate) async fn delete_runner(
     Ok(res.rows_affected() > 0)
 }
 
-/// Returns true if at least one enabled remote runner can serve `project_id` (instance-wide or
-/// scoped to `project_id`).
+/// Whether the runner `r` may have a project's secrets: an admin said so, or it is the project's own and
+/// takes no jobs of others.
+pub(crate) const TRUSTED: &str = "(r.trusted_for_effects = 1 OR r.scope_project_id IS NOT NULL)";
+
+/// The condition that the runner `r` takes jobs of the project that the SQL expression `project` names.
+fn serves(project: &str) -> String {
+    format!("r.enabled = 1 AND {}", may_serve(project))
+}
+
+/// Like [`serves`], also for a paused runner. Fetching the project's private flake inputs takes a
+/// secret, so all its jobs need a trusted runner.
+fn may_serve(project: &str) -> String {
+    format!(
+        "(r.scope_project_id IS NULL OR r.scope_project_id = {project})
+         AND ({TRUSTED} OR NOT EXISTS (
+             SELECT 1 FROM project_secrets s
+             WHERE s.project_id = {project} AND s.kind = 'http_header' AND s.availability = 'source_fetch'))"
+    )
+}
+
+/// The condition that the runner `r` may take the queued job `j`, at this moment.
+pub(crate) fn takes_job() -> String {
+    format!(
+        "j.status = 'queued' AND r.enabled = 1 AND {} AND (j.kind <> 'effect' OR {NO_EFFECT_RUNS})",
+        may_take_job()
+    )
+}
+
+/// The condition that the runner `r` may take the job `j` once its turn comes, and the runner is not paused.
+fn may_take_job() -> String {
+    format!(
+        "{}
+         AND EXISTS (SELECT 1 FROM json_each(r.systems) s WHERE s.value = j.target_system)
+         AND NOT EXISTS (
+             SELECT 1 FROM json_each(j.required_labels) l
+             WHERE l.value NOT IN (SELECT value FROM json_each(r.labels)))
+         AND ({TRUSTED} OR NOT (j.kind = 'effect' OR (j.kind = 'scratch' AND EXISTS (
+             SELECT 1 FROM shelter_scratch_runs t WHERE t.job_id = j.id AND t.run_effects = 1))))",
+        may_serve("j.project_id")
+    )
+}
+
+/// Whether the enabled runner `id` may have secrets of `project`.
+pub(crate) async fn is_trusted(
+    db: &DatabaseConnection,
+    id: &str,
+    project: &ProjectId,
+) -> Result<bool, DbErr> {
+    let sql = format!(
+        "SELECT 1 FROM ci_runners r
+         WHERE r.id = ?1 AND r.enabled = 1 AND {TRUSTED}
+           AND (r.scope_project_id IS NULL OR r.scope_project_id = ?2)"
+    );
+    let row = db.query_one_raw(statement(sql, [id.into(), project.as_str().into()]));
+    Ok(row.await?.is_some())
+}
+
+/// Whether an enabled remote runner takes jobs of `project_id`, or of any project.
 pub(crate) async fn has_enabled_runner(
     db: &DatabaseConnection,
     project_id: Option<&ProjectId>,
 ) -> Result<bool, DbErr> {
     let row = match project_id {
         Some(project) => {
-            db.query_one_raw(statement(
-                "SELECT 1 FROM ci_runners
-                 WHERE enabled = 1 AND (scope_project_id IS NULL OR scope_project_id = ?)
-                 LIMIT 1",
-                [project.as_str().into()],
-            ))
-            .await?
+            let sql = format!("SELECT 1 FROM ci_runners r WHERE {} LIMIT 1", serves("?1"));
+            db.query_one_raw(statement(sql, [project.as_str().into()]))
+                .await?
         }
         None => {
             db.query_one_raw(statement(
@@ -445,44 +469,68 @@ pub(crate) async fn has_enabled_runner(
     Ok(row.is_some())
 }
 
-/// Distinct Nix systems advertised by enabled runners eligible for `project_id` (always includes
-/// `x86_64-linux` when `include_local_default` is true).
+/// The Nix systems that jobs of `project_id` can run on: those of the runners that take them, and with
+/// `local` that of this server.
 pub(crate) async fn eligible_systems_conn<C: ConnectionTrait>(
     db: &C,
     project_id: &ProjectId,
-    include_local_default: bool,
+    local: bool,
 ) -> Result<Vec<String>, DbErr> {
-    #[derive(FromQueryResult)]
-    struct SysRow {
-        systems: String,
+    systems_of(db, project_id, local, &serves("?1")).await
+}
+
+/// The systems of the runners `r` that the SQL condition `runners` is true for, with `?1` the project.
+async fn systems_of(
+    db: &impl ConnectionTrait,
+    project_id: &ProjectId,
+    local: bool,
+    runners: &str,
+) -> Result<Vec<String>, DbErr> {
+    let sql = format!(
+        "SELECT DISTINCT s.value FROM ci_runners r, json_each(r.systems) s WHERE {runners}"
+    );
+    let mut systems = BTreeSet::new();
+    if local {
+        systems.insert(local_system().to_owned());
     }
-    let rows = SysRow::find_by_statement(statement(
-        "SELECT systems FROM ci_runners
-         WHERE enabled = 1 AND (scope_project_id IS NULL OR scope_project_id = ?)",
-        [project_id.as_str().into()],
-    ))
-    .all(db)
-    .await?;
-    let mut set = BTreeSet::new();
-    if include_local_default {
-        set.insert("x86_64-linux".to_owned());
+    for row in db
+        .query_all_raw(statement(sql, [project_id.as_str().into()]))
+        .await?
+    {
+        systems.insert(row.try_get_by_index(0)?);
     }
-    for row in rows {
-        if let Ok(systems) = serde_json::from_str::<Vec<String>>(&row.systems) {
-            for s in systems {
-                set.insert(s);
-            }
-        }
-    }
-    Ok(set.into_iter().collect())
+    Ok(systems.into_iter().collect())
+}
+
+/// Like [`eligible_systems_conn`], for jobs that take secrets, such as dry runs of effects.
+pub(crate) async fn trusted_systems(
+    db: &DatabaseConnection,
+    project_id: &ProjectId,
+    local: bool,
+) -> Result<Vec<String>, DbErr> {
+    let runners = format!("{} AND {TRUSTED}", serves("?1"));
+    systems_of(db, project_id, local, &runners).await
+}
+
+/// An SQL expression: the job `j` waits for a runner, and there is none that would take it. A paused
+/// one may come back, like one that is offline. `local` says whether this server runs jobs itself: a
+/// `bool`, or an SQL expression.
+pub(crate) fn abandoned(local: impl std::fmt::Display) -> String {
+    format!(
+        "(j.status = 'queued'
+          AND NOT ({local} AND j.target_system = '{}' AND j.required_labels = '[]')
+          AND NOT EXISTS (SELECT 1 FROM ci_runners r WHERE {}))",
+        local_system(),
+        may_take_job()
+    )
 }
 
 pub(crate) async fn eligible_systems(
     db: &DatabaseConnection,
     project_id: &ProjectId,
-    include_local_default: bool,
+    local: bool,
 ) -> Result<Vec<String>, DbErr> {
-    eligible_systems_conn(db, project_id, include_local_default).await
+    eligible_systems_conn(db, project_id, local).await
 }
 
 fn require_admin(viewer: &SignedIn) -> ApiResult<()> {
@@ -566,7 +614,7 @@ pub async fn set_instance_ci_runner_effects_trust(
     trusted: bool,
 ) -> ApiResult<bool> {
     require_admin(&viewer.0)?;
-    Ok(set_runner_effects_trust(&state.db, &id, None, trusted).await?)
+    Ok(set_runner_effects_trust(&state.db, &id, trusted).await?)
 }
 
 #[treat::rpc(browser)]
@@ -630,18 +678,6 @@ pub async fn toggle_project_ci_runner(
 }
 
 #[treat::rpc(browser)]
-pub async fn set_project_ci_runner_effects_trust(
-    state: &AppState,
-    viewer: Extract<SignedIn>,
-    path: String,
-    id: String,
-    trusted: bool,
-) -> ApiResult<bool> {
-    let project_id = require_project_maintainer(state, &viewer.0, &path).await?;
-    Ok(set_runner_effects_trust(&state.db, &id, Some(&project_id), trusted).await?)
-}
-
-#[treat::rpc(browser)]
 pub async fn delete_project_ci_runner(
     state: &AppState,
     viewer: Extract<SignedIn>,
@@ -669,7 +705,7 @@ pub enum RunnerCommand {
         /// Optional project path (`owner/repo`) to scope this runner to a single project.
         #[arg(long)]
         project: Option<String>,
-        /// Nix system(s) this runner builds (repeatable; defaults to `x86_64-linux`).
+        /// Nix system(s) this runner builds (repeatable; defaults to this server's).
         #[arg(long = "system")]
         systems: Vec<String>,
         /// Custom capability label(s) (repeatable, e.g. `--label big-ram`).
@@ -678,7 +714,8 @@ pub enum RunnerCommand {
         /// Max concurrent jobs advertised by this runner.
         #[arg(long, default_value_t = 1)]
         concurrency: i64,
-        /// Mark this runner as trusted to execute effect jobs carrying secrets.
+        /// Lets an instance-wide runner run effects and fetch private flake inputs, which takes
+        /// secrets of the projects. A runner of one project always may.
         #[arg(long, default_value_t = false)]
         trusted_for_effects: bool,
     },
@@ -735,8 +772,8 @@ pub async fn run_cli(storage: Arc<Storage>, args: RunnerArgs) -> anyhow::Result<
             )
             .await
             .map_err(|err| anyhow::anyhow!("{}", err.message))?;
-            if trusted_for_effects {
-                set_runner_effects_trust(&db, &created.runner.id, scope.as_ref(), true).await?;
+            if trusted_for_effects && scope.is_none() {
+                set_runner_effects_trust(&db, &created.runner.id, true).await?;
             }
             eprintln!(
                 "Created CI runner {} ({:?}, systems: {}, labels: {}). Token is shown only once:",

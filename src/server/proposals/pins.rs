@@ -1,29 +1,53 @@
-//! Pinned Shelter flake inputs on proposals (`agent-docs/combined-checks.md`, P1–P3):
+//! Pinned Shelter flake inputs on proposals (`agent-docs/combined-checks.md`, P1–P3).
 //!
-//! - **P1 (`list_pins`)**: reads `flake.lock` at a proposal's head, maps each Shelter `type = "git"`
-//!   input's `rev` across bookmarks/tags, open/draft proposals (`proposal_revisions` + jj stack
-//!   commits for unreviewed/non-head commits), and merged groups (`proposal_merge_groups`
-//!   `merged_change_ids` -> `merged_head_commit_id` for both rebase and squash merges). Emits
-//!   non-blocking warnings for commits in no bookmark/tag and for closed proposals, and redacts
-//!   proposal details when the viewer cannot read a private target project.
-//! - **P2 (`update_pin`, `auto_bump_dependents_after_merge`)**: updates a stale or merged Shelter
-//!   input in `flake.lock` by writing a server-signed commit onto the proposal through
-//!   [`super::file_edit::save`] using [`crate::server::lock_update`] metadata.
-//! - **P3 (`pins_any_proposal`, `planned_pin_stop_note`)**: detects when a proposal in a merge set
-//!   pins a dependency that merged earlier in the set so `merge_set` stops with `pin_update_needed`.
+//! - [`list_pins`] reads the `flake.lock` at a proposal's head and says of each input that this
+//!   server hosts where its commit is ([`locate`]): in trunk or a tag, in a proposal, in another
+//!   bookmark, or nowhere. A project that the viewer can't read looks like one that doesn't exist.
+//! - [`update_pin`] moves an input to the newest commit of the proposal that it pins, with a commit
+//!   that the server signs ([`file_edit::save`]). The input's whole subtree in the lock file moves
+//!   with it ([`lock_update::ShelterCommit::lock`]).
+//! - [`run_due`] does that by itself after a merge, for each open proposal that pins the merged one.
+//! - [`pins_unmerged`] tells whether a proposal of a merge set needs such an update before it can
+//!   merge ([`super::links`]).
+//!
+//! # Updates after a merge
+//!
+//! A merge holds the lock of its project, and an update takes that of the dependent's project. With
+//! both held, two merges in opposite directions would wait for each other forever. So a merge only
+//! records in its transaction that an update is due (`pin_bumps`), and [`spawn_updater`] does it
+//! with no lock held. A crash or a lost race leaves the row, and the update is tried again.
+//!
+//! An update moves a pin only forward, and only where the author would have:
+//!
+//! - The pinned change landed. After a part of a proposal merged, a pin of the rest stays.
+//! - The proposal itself pins the commit; one that has the pin from its target gets it from there.
+//! - The input is a direct one. A nested input comes with the lock file of the input above it, whose
+//!   own update brings it here. So a chain of projects moves one level per merge, and of the
+//!   proposals that one merge updates, the lower ones go first.
+//! - The proposal's source is no protected bookmark and no target of other proposals, which move
+//!   only with a review.
+//! - The project allows updates without a person (`pin_updates_manual_only`) and commits signed by
+//!   the server, and a private dependency allows the project as an input.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::LazyLock;
+use std::time::Duration;
 
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
+use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPathBuf;
-use sea_orm::{ColumnTrait as _, EntityTrait as _, FromQueryResult, QueryFilter as _};
+use sea_orm::{
+    ColumnTrait as _, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait as _,
+    FromQueryResult, QueryFilter as _,
+};
 use serde::Deserialize;
-use serde_json::Value as JsonValue;
-use shelter_proto::pins::match_shelter_git_url;
+use shelter_proto::pins::{LockedShelterInput, LockedShelterInputs, flake_lock_shelter_inputs};
+use tokio::sync::Notify;
 use treat::extract::Extract;
 
 use super::file_edit::{self, FileEdit, SaveTo};
+use super::merge;
 use super::rows;
 use super::service;
 use crate::AppState;
@@ -31,16 +55,32 @@ use crate::server::access;
 use crate::server::auth::{SignedIn, Visitor};
 use crate::server::ci_shelter_pins;
 use crate::server::entities::{project, proposal_link, proposal_merge_group, user};
-use crate::server::enums::{ProposalGroupState, ProposalLinkKind, ProposalState};
+use crate::server::enums::{
+    ProjectVisibility, ProposalGroupState, ProposalLinkKind, ProposalSourceKind, ProposalState,
+};
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::lock_update;
+use crate::server::flake_edit::valid_name;
+use crate::server::flake_lock::{self, LockTree};
+use crate::server::lock_update::{self, ShelterCommit};
 use crate::server::projects::{self, can_maintain};
 use crate::server::query::statement;
-use crate::server::repo::files::{EntryKind, PathRead};
-use crate::server::storage::ProjectPath;
+use crate::server::repo::jj_repo::jj_err;
+use crate::server::repo::snapshot::Snapshot;
+use crate::server::storage::{ProjectPath, now_millis};
 use crate::server::typeid::{ProjectId, ProposalId, UserId};
+use crate::server::visitors;
 
-const MAX_FLAKE_LOCK_BYTES: usize = 2 << 20;
+/// How often updates that failed or that a crash interrupted are looked for.
+const POLL: Duration = Duration::from_secs(30);
+
+/// How often an update after a merge is tried.
+const MAX_ATTEMPTS: i64 = 8;
+
+/// How long after a try the next one starts, doubled for each try.
+const RETRY_MILLIS: i64 = 15_000;
+
+/// Most inputs of one lock file that one commit updates.
+const MAX_UPDATES: usize = 16;
 
 /// Status of one Shelter-hosted Git input pinned in a proposal's `flake.lock`.
 #[treat::schema(rename_all = "snake_case")]
@@ -58,10 +98,8 @@ pub enum ProposalPinStatus {
     ClosedProposal,
     /// Pinned commit is in no bookmark, tag, or proposal and may disappear.
     Dangling,
-    /// Target project is private and not readable by the viewer (details redacted).
+    /// The viewer can't read the target project, or it doesn't exist.
     Hidden,
-    /// Target project does not exist on this server.
-    MissingProject,
 }
 
 /// One Shelter-hosted Git input recognised in a proposal's `flake.lock`.
@@ -78,12 +116,15 @@ pub struct ProposalPinEntry {
     pub proposal_number: Option<i64>,
     pub proposal_title: Option<String>,
     pub proposal_state: Option<ProposalState>,
-    /// Recommended commit ID to update this pin to (when `can_update` is true).
+    /// Recommended commit ID to update this pin to.
     pub target_commit_id: Option<String>,
     /// Optional `refs/heads/<bookmark>` recorded on update after merge.
     pub target_ref: Option<String>,
-    /// Whether this pin can be updated to `target_commit_id`.
+    /// Whether the viewer can have the server update this pin to `target_commit_id`.
     pub can_update: bool,
+    /// The command that updates it to `target_commit_id`, for a viewer who has to push the update,
+    /// since the project takes only changes that users sign.
+    pub update_command: Option<String>,
     /// Whether this proposal already has a `depends_on` link to the pinned proposal.
     pub has_depends_on_link: bool,
     /// Non-blocking warning text, if any.
@@ -97,6 +138,7 @@ pub struct ProposalPinEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProposalPinsView {
     pub pins: Vec<ProposalPinEntry>,
+    /// What is wrong with the list, e.g. that it is too long; each pin has its own.
     pub warnings: Vec<String>,
     pub manual_only: bool,
 }
@@ -120,343 +162,345 @@ pub struct UpdateProposalPinResult {
     pub new_rev: String,
 }
 
-/// One raw Shelter `type = "git"` input extracted from `flake.lock` with its slash-joined path.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RawShelterInput {
-    input_path: String,
-    project_path: String,
-    rev: String,
-}
-
-/// Walks reachable nodes of `flake.lock` from `root` and returns every Shelter `type = "git"`
-/// input with its canonical slash-joined input path (e.g. `"api"`, `"api/core"`).
-fn extract_shelter_inputs_with_paths(lock_text: &str, origin: &str) -> Vec<RawShelterInput> {
-    let Ok(json) = serde_json::from_str::<JsonValue>(lock_text) else {
-        return Vec::new();
-    };
-    let Some(root_key) = json.get("root").and_then(JsonValue::as_str) else {
-        return Vec::new();
-    };
-    let Some(nodes) = json.get("nodes").and_then(JsonValue::as_object) else {
-        return Vec::new();
-    };
-
-    let mut out = Vec::new();
-    let mut visited_nodes: HashSet<String> = HashSet::from([root_key.to_owned()]);
-    let mut queue: VecDeque<(String, Vec<String>)> =
-        VecDeque::from([(root_key.to_owned(), Vec::new())]);
-
-    while let Some((node_key, path)) = queue.pop_front() {
-        let Some(node) = nodes.get(&node_key).and_then(JsonValue::as_object) else {
-            continue;
-        };
-        if node_key != root_key
-            && let Some(locked) = node.get("locked").and_then(JsonValue::as_object)
-            && locked.get("type").and_then(JsonValue::as_str) == Some("git")
-            && let Some(url) = locked.get("url").and_then(JsonValue::as_str)
-            && let Some(rev) = locked.get("rev").and_then(JsonValue::as_str)
-            && let Some(project_path) = match_shelter_git_url(url, origin)
-        {
-            out.push(RawShelterInput {
-                input_path: path.join("/"),
-                project_path,
-                rev: rev.to_owned(),
-            });
-        }
-        if let Some(inputs) = node.get("inputs").and_then(JsonValue::as_object) {
-            for (name, val) in inputs {
-                if let Some(child_key) = val.as_str()
-                    && visited_nodes.insert(child_key.to_owned())
-                {
-                    let mut child_path = path.clone();
-                    child_path.push(name.clone());
-                    queue.push_back((child_key.to_owned(), child_path));
-                }
-            }
-        }
-    }
-    out.sort_by(|a, b| a.input_path.cmp(&b.input_path));
-    out
-}
-
-async fn read_flake_lock_at_commit(
-    state: &AppState,
-    project_path: &ProjectPath,
-    commit_hex: &str,
-) -> Option<String> {
-    let snap = state.registry.snapshot(project_path).await.ok()?;
-    let commit_id = CommitId::try_from_hex(commit_hex)?;
-    let rp = RepoPathBuf::from_internal_string("flake.lock").ok()?;
-    match snap
-        .read_path(&commit_id, &rp, Some(MAX_FLAKE_LOCK_BYTES))
-        .await
-        .ok()?
-    {
-        PathRead::File(file) if file.kind == EntryKind::File && !file.truncated => {
-            crate::server::repo::files::text(&file.bytes).map(str::to_owned)
-        }
-        _ => None,
-    }
-}
-
-async fn latest_proposal_head(state: &AppState, proposal_id: &ProposalId) -> Option<String> {
-    #[derive(FromQueryResult)]
-    struct Head {
-        head_commit_id: String,
-    }
-    Head::find_by_statement(statement(
-        "SELECT head_commit_id FROM proposal_revisions
-         WHERE proposal_id = ? ORDER BY version DESC LIMIT 1",
-        [proposal_id.as_str().into()],
+/// Creates the tables of the updates that are due, and of what the open proposals pin.
+pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
+    db.execute_raw(statement(
+        // `requested` counts the merges, so that a run settles only those that it saw.
+        "CREATE TABLE IF NOT EXISTS pin_bumps (
+             proposal_id TEXT PRIMARY KEY REFERENCES proposals (id) ON DELETE CASCADE,
+             requested INTEGER NOT NULL DEFAULT 1,
+             attempts INTEGER NOT NULL DEFAULT 0,
+             next_at INTEGER NOT NULL
+         ) WITHOUT ROWID",
+        [],
     ))
-    .one(&state.db)
-    .await
-    .ok()
-    .flatten()
-    .map(|h| h.head_commit_id)
+    .await?;
+    db.execute_raw(statement(
+        // `projects` is a JSON array of the paths that the `flake.lock` at `head_commit_id` pins.
+        "CREATE TABLE IF NOT EXISTS proposal_lock_pins (
+             proposal_id TEXT PRIMARY KEY REFERENCES proposals (id) ON DELETE CASCADE,
+             head_commit_id TEXT NOT NULL,
+             projects TEXT NOT NULL
+         ) WITHOUT ROWID",
+        [],
+    ))
+    .await?;
+    Ok(())
 }
 
+// ---------- Where a pinned commit is ----------
+
+/// The `flake.lock` of a commit; `None` if there is none.
+async fn read_lock(
+    state: &AppState,
+    path: &ProjectPath,
+    commit: &str,
+) -> ApiResult<Option<String>> {
+    let snapshot = state.registry.snapshot(path).await?;
+    let commit = rows::commit_id(commit)?;
+    let read = flake_lock::read_text(&snapshot, &commit, "flake.lock").await;
+    read.map_err(|err| ApiError::bad_request("unreadable_file", format!("{err:#}")))
+}
+
+/// The inputs that this server hosts, of the lock file `text`.
+async fn inputs_of(
+    state: &AppState,
+    text: String,
+) -> ApiResult<Result<LockedShelterInputs, String>> {
+    let origin = state.auth_runtime.origin.clone();
+    tokio::task::spawn_blocking(move || flake_lock_shelter_inputs(&text, &origin))
+        .await
+        .map_err(ApiError::internal)
+}
+
+async fn latest_proposal_head(
+    db: &DatabaseConnection,
+    proposal_id: &ProposalId,
+) -> ApiResult<Option<String>> {
+    let latest = rows::latest_revision(db, proposal_id).await?;
+    Ok(latest.map(|revision| revision.head_commit_id))
+}
+
+/// A project that a lock file names.
+struct Target {
+    row: project::Model,
+    snapshot: Snapshot,
+}
+
+impl Target {
+    /// The project of `row`; `None` if its path is broken.
+    async fn load(state: &AppState, row: project::Model) -> ApiResult<Option<Self>> {
+        let Some(path) = ProjectPath::parse(&row.path) else {
+            return Ok(None);
+        };
+        let snapshot = state.registry.snapshot(&path).await?;
+        Ok(Some(Self { row, snapshot }))
+    }
+}
+
+/// Where a commit of a project is.
+enum Location {
+    /// In trunk or a tag.
+    Trunk,
+    Proposal(Pinned),
+    /// In another bookmark, but in no proposal.
+    Bookmark,
+    /// Nowhere, so it may disappear.
+    Nowhere,
+}
+
+/// The proposal that a pinned commit belongs to.
 #[derive(Clone, Debug)]
-struct ResolvedTargetProposal {
+struct Pinned {
     proposal_id: ProposalId,
     number: i32,
     title: String,
     state: ProposalState,
     status: ProposalPinStatus,
-    target_commit_id: Option<String>,
-    target_ref: Option<String>,
-}
-
-#[derive(FromQueryResult)]
-struct RevRow {
-    proposal_id: ProposalId,
-    number: i32,
-    title: String,
-    state: ProposalState,
+    /// The commit that replaced the pinned one.
+    newer: Option<String>,
+    /// The bookmark that the proposal merges into.
     to_bookmark: String,
-    version: i32,
-    base_commit_id: String,
-    head_commit_id: String,
 }
 
-/// Resolves a pinned commit `rev` (and its optional jj `change_id`) in `target_project` against
-/// merged groups and proposal revisions (including non-head stack commits of unreviewed open
-/// proposals).
-async fn match_commit_to_proposal(
-    state: &AppState,
-    target_project: &project::Model,
-    target_path: &ProjectPath,
-    rev: &str,
-    change_id: Option<&str>,
-) -> Option<ResolvedTargetProposal> {
-    // 1. Check merged groups by `change_id` (handles BOTH rebase and squash merges!).
-    if let Some(cid) = change_id {
-        #[derive(FromQueryResult)]
-        struct MergedGroupRow {
-            proposal_id: ProposalId,
-            number: i32,
-            title: String,
-            state: ProposalState,
-            to_bookmark: String,
-            merged_head_commit_id: Option<String>,
-            merged_change_ids: Option<String>,
+async fn locate(db: &DatabaseConnection, target: &Target, rev: &str) -> ApiResult<Location> {
+    let snapshot = &target.snapshot;
+    let id = rows::commit_id(rev)?;
+    let change = match snapshot.commit(&id).await {
+        Ok(commit) => commit.change_id.reverse_hex(),
+        Err(err) if err.status.is_server_error() => return Err(err),
+        // The project doesn't have the commit, but a merged proposal may have had it.
+        Err(_) => {
+            let found = headed_by(db, &target.row.id, rev).await?;
+            return Ok(found.map_or(Location::Nowhere, Location::Proposal));
         }
-        let merged_groups = MergedGroupRow::find_by_statement(statement(
-            "SELECT g.proposal_id, w.scoped_id AS number, q.name AS title, q.state,
-                    q.to_bookmark, g.merged_head_commit_id, g.merged_change_ids
-             FROM proposal_merge_groups g
-             JOIN proposals q ON q.id = g.proposal_id
-             JOIN work_items w ON w.id = q.work_item_id
-             WHERE w.project_id = ? AND g.state = 'merged'
-             ORDER BY g.merged_at DESC, g.merge_order DESC",
-            [target_project.id.as_str().into()],
-        ))
-        .all(&state.db)
-        .await
-        .unwrap_or_default();
-
-        for group in merged_groups {
-            let Some(head) = group.merged_head_commit_id.as_deref() else {
-                continue;
-            };
-            let change_ids: Vec<String> = group
-                .merged_change_ids
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_default();
-            if change_ids.iter().any(|c| c == cid) {
-                if head.eq_ignore_ascii_case(rev) {
-                    // Already points to the landed commit itself.
-                    return Some(ResolvedTargetProposal {
-                        proposal_id: group.proposal_id,
-                        number: group.number,
-                        title: group.title,
-                        state: group.state,
-                        status: ProposalPinStatus::Branch,
-                        target_commit_id: None,
-                        target_ref: None,
-                    });
-                }
-                return Some(ResolvedTargetProposal {
-                    proposal_id: group.proposal_id,
-                    number: group.number,
-                    title: group.title,
-                    state: group.state,
-                    status: ProposalPinStatus::Merged,
-                    target_commit_id: Some(head.to_owned()),
-                    target_ref: Some(format!("refs/heads/{}", group.to_bookmark)),
-                });
-            }
-        }
+    };
+    if snapshot.is_in_trunk_or_tag(&id).await? {
+        return Ok(Location::Trunk);
     }
+    if let Some(found) = in_proposal(db, target, &id, &change).await? {
+        return Ok(Location::Proposal(found));
+    }
+    if snapshot.is_in_bookmark_or_tag(&id).await? {
+        return Ok(Location::Bookmark);
+    }
+    Ok(Location::Nowhere)
+}
 
-    // 2. Check proposal_revisions (covers open, draft, closed, and merged proposals directly).
-    let all_revs = RevRow::find_by_statement(statement(
-        "SELECT r.proposal_id, w.scoped_id AS number, q.name AS title, q.state,
-                q.to_bookmark, r.version, r.base_commit_id, r.head_commit_id
+/// The proposal that the commit `id` with the change ID `change` belongs to: one that landed the
+/// change, or that has or had the commit in its stack. An open proposal goes before a closed one.
+async fn in_proposal(
+    db: &DatabaseConnection,
+    target: &Target,
+    id: &CommitId,
+    change: &str,
+) -> ApiResult<Option<Pinned>> {
+    #[derive(FromQueryResult)]
+    struct Landed {
+        proposal_id: ProposalId,
+        number: i32,
+        title: String,
+        state: ProposalState,
+        to_bookmark: String,
+        landed: String,
+    }
+    let rev = id.hex();
+    let landed = Landed::find_by_statement(statement(
+        "SELECT q.id AS proposal_id, w.scoped_id AS number, q.name AS title, q.state,
+                q.to_bookmark, g.merged_head_commit_id AS landed
+         FROM proposal_merge_groups g
+         JOIN proposals q ON q.id = g.proposal_id
+         JOIN work_items w ON w.id = q.work_item_id
+         WHERE w.project_id = ?1 AND g.state = 'merged' AND g.merged_head_commit_id IS NOT NULL
+         AND EXISTS (SELECT 1 FROM json_each(g.merged_change_ids) WHERE value = ?2)
+         ORDER BY g.merged_at DESC, g.merge_order DESC LIMIT 1",
+        [target.row.id.as_str().into(), change.into()],
+    ))
+    .one(db)
+    .await?;
+    if let Some(found) = landed {
+        let newer = Some(found.landed).filter(|landed| !landed.eq_ignore_ascii_case(&rev));
+        return Ok(Some(Pinned {
+            proposal_id: found.proposal_id,
+            number: found.number,
+            title: found.title,
+            state: found.state,
+            status: match newer {
+                Some(_) => ProposalPinStatus::Merged,
+                None => ProposalPinStatus::Branch,
+            },
+            newer,
+            to_bookmark: found.to_bookmark,
+        }));
+    }
+    let head = headed_by(db, &target.row.id, &rev).await?;
+    if let Some(found) = &head
+        && rows::ACTIVE.contains(&found.state)
+    {
+        return Ok(head);
+    }
+    Ok(in_stack(db, target, id, change).await?.or(head))
+}
+
+/// The proposal of `project` with a revision whose head is `rev`: preferably an open one, then a
+/// merged one, then the newest.
+async fn headed_by(
+    db: &DatabaseConnection,
+    project: &ProjectId,
+    rev: &str,
+) -> ApiResult<Option<Pinned>> {
+    #[derive(FromQueryResult)]
+    struct Headed {
+        proposal_id: ProposalId,
+        number: i32,
+        title: String,
+        state: ProposalState,
+        to_bookmark: String,
+        head: String,
+        landed: Option<String>,
+    }
+    let found = Headed::find_by_statement(statement(
+        "SELECT q.id AS proposal_id, w.scoped_id AS number, q.name AS title, q.state,
+                q.to_bookmark, latest.head_commit_id AS head,
+                (SELECT g.merged_head_commit_id FROM proposal_merge_groups g
+                 WHERE g.proposal_id = q.id AND g.state = 'merged'
+                 ORDER BY g.merge_order DESC LIMIT 1) AS landed
          FROM proposal_revisions r
          JOIN proposals q ON q.id = r.proposal_id
          JOIN work_items w ON w.id = q.work_item_id
-         WHERE w.project_id = ?
-         ORDER BY r.proposal_id, r.version DESC",
-        [target_project.id.as_str().into()],
+         JOIN proposal_revisions latest ON latest.proposal_id = q.id AND latest.version =
+             (SELECT max(version) FROM proposal_revisions WHERE proposal_id = q.id)
+         WHERE w.project_id = ?1 AND r.head_commit_id = ?2
+         ORDER BY CASE q.state WHEN 'closed' THEN 2 WHEN 'merged' THEN 1 ELSE 0 END,
+             w.scoped_id DESC LIMIT 1",
+        [project.as_str().into(), rev.into()],
     ))
-    .all(&state.db)
-    .await
-    .unwrap_or_default();
-
-    let mut latest_by_proposal: BTreeMap<String, &RevRow> = BTreeMap::new();
-    for r in &all_revs {
-        latest_by_proposal
-            .entry(r.proposal_id.as_str().to_owned())
-            .or_insert(r);
-    }
-
-    // 2a. Exact head match on any revision.
-    for r in &all_revs {
-        if !r.head_commit_id.eq_ignore_ascii_case(rev) {
-            continue;
-        }
-        let latest = latest_by_proposal[r.proposal_id.as_str()];
-        return Some(resolve_from_matched_proposal(state, r, latest, rev).await);
-    }
-
-    // 2b. Non-head stack commits of active (open/draft) proposals, and change_id match in latest
-    //     stacks (handles multi-commit stacks & amended/rebased unreviewed proposals!).
-    if let Ok(target_snap) = state.registry.snapshot(target_path).await {
-        for latest in latest_by_proposal.values() {
-            if !rows::ACTIVE.contains(&latest.state) {
-                continue;
-            }
-            let revset = format!(
-                "commit_id({})..commit_id({})",
-                latest.base_commit_id, latest.head_commit_id
-            );
-            let Ok(page) = target_snap.evaluate(&revset, 0, 256).await else {
-                continue;
-            };
-            for commit in &page.items {
-                let c_hex = commit.id.hex();
-                if c_hex.eq_ignore_ascii_case(rev) {
-                    return Some(ResolvedTargetProposal {
-                        proposal_id: latest.proposal_id.clone(),
-                        number: latest.number,
-                        title: latest.title.clone(),
-                        state: latest.state,
-                        status: ProposalPinStatus::OpenHead,
-                        target_commit_id: None,
-                        target_ref: None,
-                    });
-                }
-                if let Some(cid) = change_id
-                    && commit.change_id.reverse_hex() == cid
-                {
-                    return Some(ResolvedTargetProposal {
-                        proposal_id: latest.proposal_id.clone(),
-                        number: latest.number,
-                        title: latest.title.clone(),
-                        state: latest.state,
-                        status: ProposalPinStatus::Stale,
-                        target_commit_id: Some(c_hex),
-                        target_ref: None,
-                    });
-                }
-            }
-        }
-    }
-
-    None
+    .one(db)
+    .await?;
+    let Some(found) = found else {
+        return Ok(None);
+    };
+    let other = |commit: Option<String>| commit.filter(|other| !other.eq_ignore_ascii_case(rev));
+    let (status, newer) = match found.state {
+        ProposalState::Draft | ProposalState::Open => match other(Some(found.head)) {
+            Some(head) => (ProposalPinStatus::Stale, Some(head)),
+            None => (ProposalPinStatus::OpenHead, None),
+        },
+        ProposalState::Merged => match other(found.landed) {
+            Some(landed) => (ProposalPinStatus::Merged, Some(landed)),
+            None => (ProposalPinStatus::Branch, None),
+        },
+        ProposalState::Closed => (ProposalPinStatus::ClosedProposal, None),
+    };
+    Ok(Some(Pinned {
+        proposal_id: found.proposal_id,
+        number: found.number,
+        title: found.title,
+        state: found.state,
+        status,
+        newer,
+        to_bookmark: found.to_bookmark,
+    }))
 }
 
-async fn resolve_from_matched_proposal(
-    state: &AppState,
-    matched_rev: &RevRow,
-    latest_rev: &RevRow,
-    pinned_rev: &str,
-) -> ResolvedTargetProposal {
-    match matched_rev.state {
-        ProposalState::Draft | ProposalState::Open => {
-            if matched_rev.version == latest_rev.version
-                || latest_rev.head_commit_id.eq_ignore_ascii_case(pinned_rev)
-            {
-                ResolvedTargetProposal {
-                    proposal_id: matched_rev.proposal_id.clone(),
-                    number: matched_rev.number,
-                    title: matched_rev.title.clone(),
-                    state: matched_rev.state,
-                    status: ProposalPinStatus::OpenHead,
-                    target_commit_id: None,
-                    target_ref: None,
-                }
-            } else {
-                ResolvedTargetProposal {
-                    proposal_id: matched_rev.proposal_id.clone(),
-                    number: matched_rev.number,
-                    title: matched_rev.title.clone(),
-                    state: matched_rev.state,
-                    status: ProposalPinStatus::Stale,
-                    target_commit_id: Some(latest_rev.head_commit_id.clone()),
-                    target_ref: None,
-                }
-            }
-        }
-        ProposalState::Merged => {
-            let landed_head = proposal_merge_group::Entity::find()
-                .filter(
-                    proposal_merge_group::Column::ProposalId.eq(matched_rev.proposal_id.clone()),
-                )
-                .filter(proposal_merge_group::Column::State.eq(ProposalGroupState::Merged))
-                .all(&state.db)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .max_by_key(|g| g.merge_order)
-                .and_then(|g| g.merged_head_commit_id);
-            let target = landed_head.filter(|h| !h.eq_ignore_ascii_case(pinned_rev));
-            ResolvedTargetProposal {
-                proposal_id: matched_rev.proposal_id.clone(),
-                number: matched_rev.number,
-                title: matched_rev.title.clone(),
-                state: matched_rev.state,
-                status: if target.is_some() {
-                    ProposalPinStatus::Merged
-                } else {
-                    ProposalPinStatus::Branch
-                },
-                target_commit_id: target.clone(),
-                target_ref: target.map(|_| format!("refs/heads/{}", matched_rev.to_bookmark)),
-            }
-        }
-        ProposalState::Closed => ResolvedTargetProposal {
-            proposal_id: matched_rev.proposal_id.clone(),
-            number: matched_rev.number,
-            title: matched_rev.title.clone(),
-            state: matched_rev.state,
-            status: ProposalPinStatus::ClosedProposal,
-            target_commit_id: None,
-            target_ref: None,
-        },
+/// The open proposal whose current stack has the commit `id`, or another version of it with the
+/// same change ID.
+async fn in_stack(
+    db: &DatabaseConnection,
+    target: &Target,
+    id: &CommitId,
+    change: &str,
+) -> ApiResult<Option<Pinned>> {
+    #[derive(FromQueryResult)]
+    struct Stack {
+        proposal_id: ProposalId,
+        number: i32,
+        title: String,
+        state: ProposalState,
+        to_bookmark: String,
+        base: String,
+        head: String,
     }
+    let mut stacks = Stack::find_by_statement(statement(
+        "SELECT q.id AS proposal_id, w.scoped_id AS number, q.name AS title, q.state,
+                q.to_bookmark, r.base_commit_id AS base, r.head_commit_id AS head
+         FROM proposals q
+         JOIN work_items w ON w.id = q.work_item_id
+         JOIN proposal_revisions r ON r.proposal_id = q.id AND r.version =
+             (SELECT max(version) FROM proposal_revisions WHERE proposal_id = q.id)
+         WHERE w.project_id = ? AND q.state IN ('draft', 'open')
+         ORDER BY w.scoped_id DESC",
+        [target.row.id.as_str().into()],
+    ))
+    .all(db)
+    .await?;
+    if stacks.is_empty() {
+        return Ok(None);
+    }
+    // The commit itself first, then the visible ones with its change ID.
+    let mut versions = vec![id.clone()];
+    let visible = format!("change_id({change})");
+    match target
+        .snapshot
+        .evaluate(&visible, 0, 8)
+        .await
+        .map_err(ApiError::from)
+    {
+        Ok(page) => versions.extend(page.items.into_iter().map(|commit| commit.id)),
+        Err(err) if err.status.is_server_error() => return Err(err),
+        // The change has no visible commit.
+        Err(_) => {}
+    }
+    let ends = (stacks.iter())
+        .map(|stack| Ok((rows::commit_id(&stack.base)?, rows::commit_id(&stack.head)?)))
+        .collect::<ApiResult<Vec<_>>>()?;
+    let found = target
+        .snapshot
+        .with_repo(move |repo| {
+            let index = repo.index();
+            let has = |id: &CommitId| index.has_id(id).map_err(jj_err);
+            let above = |a: &CommitId, b: &CommitId| {
+                futures::executor::block_on(index.is_ancestor(a, b)).map_err(jj_err)
+            };
+            for version in &versions {
+                if !has(version)? {
+                    continue;
+                }
+                for (at, (base, head)) in ends.iter().enumerate() {
+                    if has(base)? && has(head)? && above(version, head)? && !above(version, base)? {
+                        return Ok(Some((at, version.clone())));
+                    }
+                }
+            }
+            Ok::<_, ApiError>(None)
+        })
+        .await??;
+    Ok(found.map(|(at, version)| {
+        let stack = stacks.swap_remove(at);
+        let newer = Some(version).filter(|version| version != id);
+        Pinned {
+            proposal_id: stack.proposal_id,
+            number: stack.number,
+            title: stack.title,
+            state: stack.state,
+            status: match newer {
+                Some(_) => ProposalPinStatus::Stale,
+                None => ProposalPinStatus::OpenHead,
+            },
+            newer: newer.map(|version| version.hex()),
+            to_bookmark: stack.to_bookmark,
+        }
+    }))
+}
+
+// ---------- The pins of a proposal ----------
+
+/// What the viewer may do with the pins of a proposal.
+struct Rights {
+    /// They may write to the proposal, and it is open.
+    edits: bool,
+    /// The project takes commits that the server signs.
+    web_commits: bool,
 }
 
 /// Lists and classifies every Shelter-hosted Git input pinned in proposal `#number`'s `flake.lock`.
@@ -467,289 +511,202 @@ pub async fn list_pins(
     number: i32,
 ) -> ApiResult<ProposalPinsView> {
     let row = service::find_row(state, path, number).await?;
-    let consumer_proj = projects::find_by_path(&state.db, path.as_str())
+    let consumer = projects::find_by_path(&state.db, path.as_str())
         .await?
         .ok_or_else(|| ApiError::not_found("project_not_found", "project not found"))?;
-    let Some(head_hex) = latest_proposal_head(state, &row.proposal.id).await else {
-        return Ok(ProposalPinsView {
-            pins: Vec::new(),
-            warnings: Vec::new(),
-            manual_only: consumer_proj.pin_updates_manual_only,
-        });
+    let mut view = ProposalPinsView {
+        pins: Vec::new(),
+        warnings: Vec::new(),
+        manual_only: consumer.pin_updates_manual_only,
     };
-    let Some(lock_text) = read_flake_lock_at_commit(state, path, &head_hex).await else {
-        return Ok(ProposalPinsView {
-            pins: Vec::new(),
-            warnings: Vec::new(),
-            manual_only: consumer_proj.pin_updates_manual_only,
-        });
+    let Some(head) = latest_proposal_head(&state.db, &row.proposal.id).await? else {
+        return Ok(view);
     };
-
-    let raw_inputs = extract_shelter_inputs_with_paths(&lock_text, &state.auth_runtime.origin);
-    if raw_inputs.is_empty() {
-        return Ok(ProposalPinsView {
-            pins: Vec::new(),
-            warnings: Vec::new(),
-            manual_only: consumer_proj.pin_updates_manual_only,
-        });
+    let Some(lock) = read_lock(state, path, &head).await? else {
+        return Ok(view);
+    };
+    let found = match inputs_of(state, lock).await? {
+        Ok(found) => found,
+        Err(problem) => {
+            view.warnings.push(format!("flake.lock {problem}"));
+            return Ok(view);
+        }
+    };
+    if found.more {
+        let more = "flake.lock has more inputs of this server than are shown";
+        view.warnings.push(more.to_owned());
+    }
+    if found.inputs.is_empty() {
+        return Ok(view);
     }
 
-    // Existing outgoing depends_on links from this proposal.
-    let existing_deps: HashSet<ProposalId> = proposal_link::Entity::find()
+    let edits = match caller.filter(|_| row.is_active()) {
+        Some(user) => {
+            row.proposal.author_id == user.id || can_maintain(&state.db, &consumer.id, user).await?
+        }
+        None => false,
+    };
+    let rights = Rights {
+        edits,
+        web_commits: projects::merge_rules(&state.db, &consumer)
+            .await?
+            .web_commits(),
+    };
+    let dependencies: HashSet<ProposalId> = proposal_link::Entity::find()
         .filter(proposal_link::Column::FromProposalId.eq(row.proposal.id.clone()))
         .filter(proposal_link::Column::Kind.eq(ProposalLinkKind::DependsOn))
         .all(&state.db)
         .await?
         .into_iter()
-        .map(|l| l.to_proposal_id)
+        .map(|link| link.to_proposal_id)
         .collect();
-
-    let mut pins = Vec::with_capacity(raw_inputs.len());
-    let mut warnings = Vec::new();
-
-    for raw in raw_inputs {
-        let entry = classify_pin(state, caller, &raw, &existing_deps, row.is_active()).await;
-        if let Some(w) = &entry.warning {
-            warnings.push(format!("{}: {w}", entry.input));
+    let mut targets: HashMap<String, Option<(Target, bool)>> = HashMap::new();
+    for input in &found.inputs {
+        if !targets.contains_key(&input.project_path) {
+            let caller = caller.map(|user| &user.id);
+            let found = access::find(&state.db, caller, &input.project_path).await?;
+            let target = match found {
+                Some(row) => {
+                    let allowed =
+                        ci_shelter_pins::consumer_allowed_private_target(state, &consumer.id, &row);
+                    let allowed = allowed.await?;
+                    let target = Target::load(state, row).await?;
+                    target.map(|target| (target, allowed))
+                }
+                None => None,
+            };
+            targets.insert(input.project_path.clone(), target);
         }
-        pins.push(entry);
+        let entry = match targets.get(&input.project_path) {
+            Some(Some((target, allowed))) => {
+                classify(state, target, *allowed, input, &rights, &dependencies).await?
+            }
+            _ => hidden(input),
+        };
+        view.pins.push(entry);
     }
-
-    Ok(ProposalPinsView {
-        pins,
-        warnings,
-        manual_only: consumer_proj.pin_updates_manual_only,
-    })
+    Ok(view)
 }
 
-async fn classify_pin(
-    state: &AppState,
-    caller: Option<&user::Model>,
-    raw: &RawShelterInput,
-    existing_deps: &HashSet<ProposalId>,
-    proposal_is_active: bool,
+fn entry(
+    input: &LockedShelterInput,
+    status: ProposalPinStatus,
+    summary: String,
 ) -> ProposalPinEntry {
-    let Some(target_proj) = projects::find_by_path(&state.db, &raw.project_path)
-        .await
-        .ok()
-        .flatten()
-    else {
-        let warning = format!(
-            "Target project {} does not exist on this server",
-            raw.project_path
-        );
-        return ProposalPinEntry {
-            input: raw.input_path.clone(),
-            project_path: raw.project_path.clone(),
-            rev: raw.rev.clone(),
-            status: ProposalPinStatus::MissingProject,
-            proposal_number: None,
-            proposal_title: None,
-            proposal_state: None,
-            target_commit_id: None,
-            target_ref: None,
-            can_update: false,
-            has_depends_on_link: false,
-            summary: warning.clone(),
-            warning: Some(warning),
-        };
-    };
-
-    // Enforce visibility redaction: a viewer who cannot read the target project must never learn
-    // proposal titles, numbers, or states of a private project.
-    let viewer_can_read = match caller {
-        Some(u) => access::may_read(&state.db, &u.id, &target_proj.id)
-            .await
-            .unwrap_or(false),
-        None => target_proj.visibility == crate::server::enums::ProjectVisibility::Public,
-    };
-    if !viewer_can_read {
-        return ProposalPinEntry {
-            input: raw.input_path.clone(),
-            project_path: raw.project_path.clone(),
-            rev: raw.rev.clone(),
-            status: ProposalPinStatus::Hidden,
-            proposal_number: None,
-            proposal_title: None,
-            proposal_state: None,
-            target_commit_id: None,
-            target_ref: None,
-            can_update: false,
-            has_depends_on_link: false,
-            warning: None,
-            summary: format!("Pins {} (private)", raw.project_path),
-        };
-    }
-
-    let Some(target_path) = ProjectPath::parse(&target_proj.path) else {
-        return ProposalPinEntry {
-            input: raw.input_path.clone(),
-            project_path: raw.project_path.clone(),
-            rev: raw.rev.clone(),
-            status: ProposalPinStatus::MissingProject,
-            proposal_number: None,
-            proposal_title: None,
-            proposal_state: None,
-            target_commit_id: None,
-            target_ref: None,
-            can_update: false,
-            has_depends_on_link: false,
-            warning: Some("Invalid target project path".into()),
-            summary: "Invalid target project path".into(),
-        };
-    };
-
-    let mut in_trunk_or_tag = false;
-    let mut in_any_bookmark_or_tag = false;
-    let mut change_id: Option<String> = None;
-    if let Ok(target_snap) = state.registry.snapshot(&target_path).await
-        && let Some(cid) = CommitId::try_from_hex(&raw.rev)
-    {
-        in_trunk_or_tag = target_snap.is_in_trunk_or_tag(&cid).await.unwrap_or(false);
-        in_any_bookmark_or_tag = in_trunk_or_tag
-            || target_snap
-                .is_in_bookmark_or_tag(&cid)
-                .await
-                .unwrap_or(false);
-        change_id = target_snap
-            .commit(&cid)
-            .await
-            .ok()
-            .map(|c| c.change_id.reverse_hex());
-    }
-
-    if in_trunk_or_tag {
-        return ProposalPinEntry {
-            input: raw.input_path.clone(),
-            project_path: target_proj.path.clone(),
-            rev: raw.rev.clone(),
-            status: ProposalPinStatus::Branch,
-            proposal_number: None,
-            proposal_title: None,
-            proposal_state: None,
-            target_commit_id: None,
-            target_ref: None,
-            can_update: false,
-            has_depends_on_link: false,
-            warning: None,
-            summary: format!("Pins {} at {}", target_proj.path, short_sha(&raw.rev)),
-        };
-    }
-
-    if let Some(matched) = match_commit_to_proposal(
-        state,
-        &target_proj,
-        &target_path,
-        &raw.rev,
-        change_id.as_deref(),
-    )
-    .await
-    {
-        let has_link = existing_deps.contains(&matched.proposal_id);
-        let prop_ref = format!("{}#{}", target_proj.path, matched.number);
-        let (summary, warning, can_update) = match matched.status {
-            ProposalPinStatus::Branch => (
-                format!("Pins {} at {}", target_proj.path, short_sha(&raw.rev)),
-                None,
-                false,
-            ),
-            ProposalPinStatus::OpenHead => (
-                format!("Pins {prop_ref} (unmerged)"),
-                Some(format!(
-                    "Pinned commit of {prop_ref} is unmerged and may change if rebased"
-                )),
-                false,
-            ),
-            ProposalPinStatus::Stale => (
-                format!("Pins an older version of {prop_ref}"),
-                Some(format!(
-                    "Pins an older version of {prop_ref}; update the pin to test its latest revision"
-                )),
-                proposal_is_active && matched.target_commit_id.is_some(),
-            ),
-            ProposalPinStatus::Merged => {
-                let landed = matched
-                    .target_commit_id
-                    .as_deref()
-                    .map(short_sha)
-                    .unwrap_or("?");
-                (
-                    format!("{prop_ref} merged as {landed}"),
-                    Some(format!(
-                        "{prop_ref} merged as {landed}; update this pin to the merged commit"
-                    )),
-                    proposal_is_active && matched.target_commit_id.is_some(),
-                )
-            }
-            ProposalPinStatus::ClosedProposal => (
-                format!("Pins {prop_ref} (closed)"),
-                Some(format!(
-                    "Pins {prop_ref}, which was closed and will not merge"
-                )),
-                false,
-            ),
-            _ => (format!("Pins {prop_ref}"), None, false),
-        };
-        return ProposalPinEntry {
-            input: raw.input_path.clone(),
-            project_path: target_proj.path,
-            rev: raw.rev.clone(),
-            status: matched.status,
-            proposal_number: Some(i64::from(matched.number)),
-            proposal_title: Some(matched.title),
-            proposal_state: Some(matched.state),
-            target_commit_id: matched.target_commit_id,
-            target_ref: matched.target_ref,
-            can_update,
-            has_depends_on_link: has_link,
-            warning,
-            summary,
-        };
-    }
-
-    if in_any_bookmark_or_tag {
-        return ProposalPinEntry {
-            input: raw.input_path.clone(),
-            project_path: target_proj.path.clone(),
-            rev: raw.rev.clone(),
-            status: ProposalPinStatus::Branch,
-            proposal_number: None,
-            proposal_title: None,
-            proposal_state: None,
-            target_commit_id: None,
-            target_ref: None,
-            can_update: false,
-            has_depends_on_link: false,
-            warning: None,
-            summary: format!("Pins {} at {}", target_proj.path, short_sha(&raw.rev)),
-        };
-    }
-
-    let warning = format!(
-        "Pinned commit {} of {} is in no bookmark, tag, or proposal and may disappear",
-        short_sha(&raw.rev),
-        target_proj.path
-    );
     ProposalPinEntry {
-        input: raw.input_path.clone(),
-        project_path: target_proj.path,
-        rev: raw.rev.clone(),
-        status: ProposalPinStatus::Dangling,
+        input: input.path.join("/"),
+        project_path: input.project_path.clone(),
+        rev: input.rev.clone(),
+        status,
         proposal_number: None,
         proposal_title: None,
         proposal_state: None,
         target_commit_id: None,
         target_ref: None,
         can_update: false,
+        update_command: None,
         has_depends_on_link: false,
-        summary: warning.clone(),
-        warning: Some(warning),
+        warning: None,
+        summary,
     }
+}
+
+/// An input of a project that the viewer can't read, or that doesn't exist. Which one it is, they
+/// must not learn.
+fn hidden(input: &LockedShelterInput) -> ProposalPinEntry {
+    let summary = format!(
+        "Pins {}, which doesn't exist or which you can't see",
+        input.project_path
+    );
+    entry(input, ProposalPinStatus::Hidden, summary)
+}
+
+/// Describes `input` of a project that the viewer can read. `allowed` says whether the consumer may
+/// have its commits.
+async fn classify(
+    state: &AppState,
+    target: &Target,
+    allowed: bool,
+    input: &LockedShelterInput,
+    rights: &Rights,
+    dependencies: &HashSet<ProposalId>,
+) -> ApiResult<ProposalPinEntry> {
+    let path = &target.row.path;
+    let ordinary = |status| {
+        entry(
+            input,
+            status,
+            format!("Pins {path} at {}", short_sha(&input.rev)),
+        )
+    };
+    let pinned = match locate(&state.db, target, &input.rev).await? {
+        Location::Trunk | Location::Bookmark => return Ok(ordinary(ProposalPinStatus::Branch)),
+        Location::Nowhere => {
+            let summary = format!("Pins {path} at {}", short_sha(&input.rev));
+            let mut entry = entry(input, ProposalPinStatus::Dangling, summary);
+            entry.warning =
+                Some("This commit is in no bookmark, tag, or proposal and may disappear".into());
+            return Ok(entry);
+        }
+        Location::Proposal(pinned) => pinned,
+    };
+    let reference = format!("{path}#{}", pinned.number);
+    let mut entry = ordinary(pinned.status);
+    match pinned.status {
+        ProposalPinStatus::OpenHead => {
+            entry.summary = format!("Pins {reference} (unmerged)");
+            entry.warning = Some("The pinned commit may change if it is rebased".into());
+        }
+        ProposalPinStatus::Stale => {
+            entry.summary = format!("Pins an older version of {reference}");
+            entry.warning = Some("Update the pin to test the latest revision".into());
+        }
+        ProposalPinStatus::Merged => {
+            let landed = pinned.newer.as_deref().map_or("?", short_sha);
+            entry.summary = format!("{reference} merged as {landed}");
+            entry.warning = Some("Update the pin to the merged commit".into());
+            entry.target_ref = Some(format!("refs/heads/{}", pinned.to_bookmark));
+        }
+        ProposalPinStatus::ClosedProposal => {
+            entry.summary = format!("Pins {reference} (closed)");
+            entry.warning = Some("The proposal was closed and will not merge".into());
+        }
+        ProposalPinStatus::Branch | ProposalPinStatus::Dangling | ProposalPinStatus::Hidden => {}
+    }
+    if let Some(newer) = &pinned.newer {
+        if input.fixed {
+            entry.warning =
+                Some("flake.nix names the pinned commit itself, so change it there".into());
+        } else if rights.edits && allowed && rights.web_commits {
+            entry.can_update = true;
+        } else if rights.edits && allowed && !input.path.iter().all(|name| valid_name(name)) {
+            // The author of the proposal chose the name, and others paste the command into a shell.
+            entry.warning =
+                Some("Nix can't update an input with this name, so rename it in flake.nix".into());
+        } else if rights.edits && allowed {
+            let origin = state.auth_runtime.origin.trim_end_matches('/');
+            entry.update_command = Some(match pinned.status {
+                ProposalPinStatus::Merged => format!("nix flake update {}", entry.input),
+                _ => format!(
+                    "nix flake lock --override-input {} 'git+{origin}/{path}.git?rev={newer}'",
+                    entry.input
+                ),
+            });
+        }
+    }
+    entry.has_depends_on_link = dependencies.contains(&pinned.proposal_id);
+    entry.proposal_number = Some(i64::from(pinned.number));
+    entry.proposal_title = Some(pinned.title);
+    entry.proposal_state = Some(pinned.state);
+    entry.target_commit_id = pinned.newer;
+    Ok(entry)
 }
 
 fn short_sha(s: &str) -> &str {
     s.get(..8).unwrap_or(s)
 }
+
+// ---------- Updating pins ----------
 
 /// Updates one pinned Shelter input (`input`, e.g. `"api"` or `"api/core"`) in proposal `#number`'s
 /// `flake.lock` by writing a server-signed commit onto the proposal through [`file_edit::save`].
@@ -774,422 +731,725 @@ pub async fn update_pin(
             format!("proposal #{number} is no longer open"),
         ));
     }
-    let consumer_proj = projects::find_by_path(&state.db, path.as_str())
+    let consumer = projects::find_by_path(&state.db, path.as_str())
         .await?
         .ok_or_else(|| ApiError::not_found("project_not_found", "project not found"))?;
     let is_author = row.proposal.author_id == caller.id;
-    let is_maintainer = can_maintain(&state.db, &consumer_proj.id, caller).await?;
-    if !is_author && !is_maintainer {
+    if !is_author && !can_maintain(&state.db, &consumer.id, caller).await? {
         return Err(ApiError::forbidden(
             "Only the proposal author or a project maintainer can update its pins",
         ));
     }
 
-    let pins_view = list_pins(state, Some(caller), path, number).await?;
-    let Some(pin) = pins_view.pins.into_iter().find(|p| p.input == input) else {
+    let view = list_pins(state, Some(caller), path, number).await?;
+    let Some(pin) = view.pins.into_iter().find(|pin| pin.input == input) else {
         return Err(ApiError::not_found(
             "pin_not_found",
             format!("no Shelter flake.lock input named {input:?}"),
         ));
     };
-    let Some(target_commit_hex) = pin.target_commit_id.as_deref() else {
+    let Some(newer) = &pin.target_commit_id else {
         return Err(ApiError::conflict(
             "pin_up_to_date",
             format!("input {input:?} has no newer revision or merged commit to update to"),
         ));
     };
-
-    write_pin_update_commit(
-        state,
-        &caller.id,
+    if let Some(command) = &pin.update_command {
+        return Err(ApiError::conflict(
+            "signature_required",
+            format!(
+                "{path} takes only changes signed with a user's own key; run `{command}`, then \
+                 push the change"
+            ),
+        ));
+    }
+    let target = access::find(&state.db, &caller.id, &pin.project_path).await?;
+    let target = target.ok_or_else(|| ApiError::project_not_found(&pin.project_path))?;
+    let consumer = Consumer {
+        row: &consumer,
         path,
-        &consumer_proj,
-        &row,
-        input,
-        &pin.project_path,
-        target_commit_hex,
-        pin.target_ref.as_deref(),
-        pin.proposal_number,
-    )
-    .await
+        proposal: &row,
+    };
+    let update = PinUpdate {
+        path: input.split('/').map(str::to_owned).collect(),
+        commit: rows::commit_id(newer)?,
+        landed: pin
+            .target_ref
+            .as_deref()
+            .and_then(|name| name.strip_prefix("refs/heads/"))
+            .map(str::to_owned),
+    };
+    let number = pin.proposal_number;
+    let commit_id = consumer
+        .write(state, &caller.id, &target, &[update], number)
+        .await?;
+    Ok(UpdateProposalPinResult {
+        input: input.to_owned(),
+        commit_id,
+        new_rev: newer.clone(),
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn write_pin_update_commit(
-    state: &AppState,
-    actor: &UserId,
-    consumer_path: &ProjectPath,
-    consumer_proj: &project::Model,
-    proposal_row: &rows::Row,
-    input_path: &str,
-    target_project_path: &str,
-    target_commit_hex: &str,
-    target_ref: Option<&str>,
-    target_proposal_number: Option<i64>,
-) -> ApiResult<UpdateProposalPinResult> {
-    let target_proj = projects::find_by_path(&state.db, target_project_path)
-        .await?
-        .ok_or_else(|| ApiError::not_found("project_not_found", "target project not found"))?;
-    let allowed =
-        ci_shelter_pins::consumer_allowed_private_target(state, &consumer_proj.id, &target_proj)
-            .await
-            .map_err(ApiError::internal)?;
-    if !allowed {
-        return Err(ApiError::forbidden(ci_shelter_pins::PRIVATE_INPUT_DENIED));
-    }
+/// A proposal whose lock file is updated.
+struct Consumer<'a> {
+    row: &'a project::Model,
+    path: &'a ProjectPath,
+    proposal: &'a rows::Row,
+}
 
-    let head_hex = latest_proposal_head(state, &proposal_row.proposal.id)
-        .await
-        .ok_or_else(|| ApiError::conflict("proposal_missing_head", "proposal has no revision"))?;
-    let base_commit = CommitId::try_from_hex(&head_hex)
-        .ok_or_else(|| ApiError::internal("malformed proposal head commit ID"))?;
-    let lock_text = read_flake_lock_at_commit(state, consumer_path, &head_hex)
-        .await
-        .ok_or_else(|| ApiError::not_found("missing_flake_lock", "proposal has no flake.lock"))?;
+/// An input to move to another commit.
+struct PinUpdate {
+    path: Vec<String>,
+    commit: CommitId,
+    /// The bookmark that the commit landed on.
+    landed: Option<String>,
+}
 
-    let target_pp = ProjectPath::parse(&target_proj.path)
-        .ok_or_else(|| ApiError::internal("invalid target project path"))?;
-    let target_cid = CommitId::try_from_hex(target_commit_hex)
-        .ok_or_else(|| ApiError::bad_request("bad_commit", "invalid target commit ID"))?;
-    let meta = lock_update::compute_shelter_commit_lock_meta(state, &target_pp, &target_cid)
-        .await
-        .map_err(|e| ApiError::internal(format!("failed computing lock metadata: {e}")))?;
-    let new_lock =
-        lock_update::rewrite_flake_lock_shelter_input(&lock_text, input_path, &meta, target_ref)
-            .map_err(|e| ApiError::bad_request("lock_rewrite_failed", e.to_string()))?;
-
-    let message = match target_proposal_number {
-        Some(n) => format!(
-            "chore(nix): update {input_path} pin to {} ({target_project_path}#{n})",
-            short_sha(&meta.rev)
-        ),
-        None => format!(
-            "chore(nix): update {input_path} pin to {}",
-            short_sha(&meta.rev)
-        ),
+/// Whether everyone who can read `consumer` can read `target`, so that its history may name a
+/// proposal of it.
+async fn may_name(
+    db: &DatabaseConnection,
+    consumer: &project::Model,
+    target: &project::Model,
+) -> Result<bool, DbErr> {
+    let visibility = async |row: &project::Model| {
+        // A subproject follows its parent.
+        let parent = match &row.parent_id {
+            Some(parent) => project::Entity::find_by_id(parent.clone()).one(db).await?,
+            None => None,
+        };
+        Ok::<_, DbErr>(parent.map_or(row.visibility, |parent| parent.visibility))
     };
-    let key = format!(
-        "pin-update:{}:{}:{input_path}:{}",
-        proposal_row.proposal.id.as_str(),
-        head_hex,
-        meta.rev
-    );
-    let saved = file_edit::save(
-        state,
-        actor,
-        consumer_path,
-        FileEdit {
-            file: RepoPathBuf::from_internal_string("flake.lock")
-                .map_err(|e| ApiError::internal(e.to_string()))?,
-            base: base_commit,
-            contents: new_lock,
+    Ok(match visibility(target).await? {
+        ProjectVisibility::Public => true,
+        ProjectVisibility::Members => visibility(consumer).await? != ProjectVisibility::Public,
+        ProjectVisibility::Private => false,
+    })
+}
+
+impl Consumer<'_> {
+    /// Writes one commit with all of `updates`, which are inputs of the project `target`, onto the
+    /// proposal as `actor`. Gives its ID. `number` is the proposal of `target` that they pin.
+    async fn write(
+        &self,
+        state: &AppState,
+        actor: &UserId,
+        target: &project::Model,
+        updates: &[PinUpdate],
+        number: Option<i64>,
+    ) -> ApiResult<String> {
+        if !ci_shelter_pins::consumer_allowed_private_target(state, &self.row.id, target).await? {
+            return Err(ApiError::forbidden(ci_shelter_pins::PRIVATE_INPUT_DENIED));
+        }
+        let proposal = &self.proposal.proposal;
+        let head = latest_proposal_head(&state.db, &proposal.id)
+            .await?
+            .ok_or_else(|| {
+                ApiError::conflict("proposal_missing_head", "proposal has no revision")
+            })?;
+        let base = rows::commit_id(&head)?;
+        let snapshot = state.registry.snapshot(self.path).await?;
+        let read = async |name: &str| {
+            let text = flake_lock::read_text(&snapshot, &base, name).await;
+            text.map_err(|err| ApiError::bad_request("unreadable_file", format!("{err:#}")))
+        };
+        let lock = read("flake.lock").await?;
+        let lock = lock.ok_or_else(|| {
+            ApiError::not_found("missing_flake_lock", "proposal has no flake.lock")
+        })?;
+        let overrides = lock_update::overrides(read("flake.nix").await?.as_deref()).await;
+
+        let target = Target::load(state, target.clone())
+            .await?
+            .ok_or_else(|| ApiError::internal("invalid target project path"))?;
+        let mut commits: BTreeMap<CommitId, ShelterCommit<'_>> = BTreeMap::new();
+        for update in updates {
+            if !commits.contains_key(&update.commit) {
+                let commit = ShelterCommit::at(&target.snapshot, update.commit.clone());
+                let commit = commit.await.map_err(ApiError::internal)?;
+                commits.insert(update.commit.clone(), commit);
+            }
+        }
+        let failed =
+            |err: anyhow::Error| ApiError::bad_request("lock_rewrite_failed", format!("{err:#}"));
+        let tree = flake_lock::background(move || LockTree::parse(&lock)).await;
+        let mut tree = tree.map_err(failed)?;
+        for update in updates {
+            let commit = &commits[&update.commit];
+            let landed = update.landed.as_deref();
+            let locked = commit.lock(state, &mut tree, &update.path, overrides.as_ref(), landed);
+            locked.await.map_err(failed)?;
+        }
+        let contents = flake_lock::background(move || tree.text()).await;
+        let contents = contents.map_err(failed)?;
+
+        let named = may_name(&state.db, self.row, &target.row).await?;
+        let reference = match number.filter(|_| named) {
+            Some(number) => format!(" ({}#{number})", target.row.path),
+            None => String::new(),
+        };
+        let inputs: Vec<String> = updates.iter().map(|update| update.path.join("/")).collect();
+        let revs: Vec<String> = commits.keys().map(|commit| commit.hex()).collect();
+        let to: Vec<&str> = revs.iter().map(|rev| short_sha(rev)).collect();
+        let message = format!(
+            "chore(nix): update {} {} to {}{reference}",
+            inputs.join(", "),
+            if updates.len() == 1 { "pin" } else { "pins" },
+            to.join(", "),
+        );
+        let key = format!(
+            "pin-update:{}:{head}:{}:{}",
+            proposal.id.as_str(),
+            inputs.join(","),
+            revs.join(",")
+        );
+        let edit = FileEdit {
+            file: RepoPathBuf::from_internal_string("flake.lock").map_err(ApiError::internal)?,
+            base,
+            contents,
+            more: Vec::new(),
             message,
             key,
-        },
-        SaveTo::Proposal {
-            number: proposal_row.number,
-            to: proposal_row.proposal.to_bookmark.clone(),
-        },
-    )
-    .await?;
-
-    Ok(UpdateProposalPinResult {
-        input: input_path.to_owned(),
-        commit_id: saved.commit_id.hex(),
-        new_rev: meta.rev,
-    })
-}
-
-/// Automatically writes server-signed pin bump commits onto open dependent proposals whose
-/// `flake.lock` pinned a commit belonging to the just-merged proposal `merged_proposal_id`
-/// (matched by jj `change_id` against `proposal_merge_groups.merged_change_ids`, handling both
-/// rebase and squash merges). Respects `pin_updates_manual_only`, `web_commits()`, and private
-/// project input grants.
-pub(crate) fn auto_bump_dependents_after_merge(
-    state: AppState,
-    actor: UserId,
-    merged_proposal_id: ProposalId,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-    Box::pin(async move {
-        if let Err(err) = auto_bump_inner(&state, &actor, &merged_proposal_id).await {
-            tracing::warn!(
-                proposal = %merged_proposal_id,
-                error = %err,
-                "automatic pin bump after merge encountered an error"
-            );
-        }
-    })
-}
-
-async fn auto_bump_inner(
-    state: &AppState,
-    _actor: &UserId,
-    merged_proposal_id: &ProposalId,
-) -> anyhow::Result<()> {
-    #[derive(FromQueryResult)]
-    struct MergedInfo {
-        project_id: ProjectId,
-        project_path: String,
-        number: i32,
-        to_bookmark: String,
-    }
-    let Some(info) = MergedInfo::find_by_statement(statement(
-        "SELECT p.id AS project_id, p.path AS project_path, w.scoped_id AS number, q.to_bookmark
-         FROM proposals q
-         JOIN work_items w ON w.id = q.work_item_id
-         JOIN projects p ON p.id = w.project_id
-         WHERE q.id = ?",
-        [merged_proposal_id.as_str().into()],
-    ))
-    .one(&state.db)
-    .await?
-    else {
-        return Ok(());
-    };
-
-    let Some(merged_proj) = project::Entity::find_by_id(info.project_id.clone())
-        .one(&state.db)
-        .await?
-    else {
-        return Ok(());
-    };
-    let Some(merged_pp) = ProjectPath::parse(&merged_proj.path) else {
-        return Ok(());
-    };
-
-    // Collect merged groups' (change_ids -> landed_head) and revision heads of the merged proposal.
-    let groups = proposal_merge_group::Entity::find()
-        .filter(proposal_merge_group::Column::ProposalId.eq(merged_proposal_id.clone()))
-        .filter(proposal_merge_group::Column::State.eq(ProposalGroupState::Merged))
-        .all(&state.db)
-        .await?;
-    let mut change_to_landed: BTreeMap<String, String> = BTreeMap::new();
-    let mut latest_landed: Option<String> = None;
-    let mut latest_order: i32 = -1;
-    for g in &groups {
-        let Some(head) = g.merged_head_commit_id.as_deref() else {
-            continue;
+            updater: false,
         };
-        let order = g.merge_order.unwrap_or(0);
-        if order >= latest_order {
-            latest_order = order;
-            latest_landed = Some(head.to_owned());
-        }
-        if let Some(cids_val) = g.merged_change_ids.as_ref()
-            && let Ok(cids) = serde_json::from_value::<Vec<String>>(cids_val.clone())
-        {
-            for cid in cids {
-                change_to_landed.insert(cid, head.to_owned());
-            }
-        }
+        let to = SaveTo::Proposal {
+            number: self.proposal.number,
+            to: proposal.to_bookmark.clone(),
+        };
+        let saved = file_edit::save(state, actor, self.path, edit, to).await?;
+        Ok(saved.commit_id.hex())
     }
-    let Some(default_landed_head) = latest_landed else {
-        return Ok(());
-    };
+}
 
-    #[derive(FromQueryResult)]
-    struct RevHead {
-        head_commit_id: String,
-    }
-    let merged_rev_heads: HashSet<String> = RevHead::find_by_statement(statement(
-        "SELECT head_commit_id FROM proposal_revisions WHERE proposal_id = ?",
-        [merged_proposal_id.as_str().into()],
+// ---------- Updates after a merge ----------
+
+/// Wakes [`spawn_updater`].
+static DUE: LazyLock<Notify> = LazyLock::new(Notify::new);
+
+/// Records that proposals which pin commits of `merged`, of which some groups just merged, are due
+/// for an update. Call [`wake`] once `db` committed it.
+pub(super) async fn request<C: ConnectionTrait>(db: &C, merged: &ProposalId) -> Result<(), DbErr> {
+    db.execute_raw(statement(
+        "INSERT INTO pin_bumps (proposal_id, next_at) VALUES (?, ?)
+         ON CONFLICT (proposal_id) DO UPDATE
+         SET requested = requested + 1, attempts = 0, next_at = excluded.next_at",
+        [merged.as_str().into(), now_millis().into()],
     ))
-    .all(&state.db)
-    .await?
-    .into_iter()
-    .map(|r| r.head_commit_id.to_ascii_lowercase())
-    .collect();
+    .await?;
+    Ok(())
+}
 
-    let merged_snap = state.registry.snapshot(&merged_pp).await.ok();
+pub(super) fn wake() {
+    DUE.notify_one();
+}
 
-    // Scan all open/draft proposals across Shelter (excluding the merged proposal itself).
+/// Does the updates that are due, as they come.
+pub fn spawn_updater(state: AppState) {
+    tokio::spawn(async move {
+        loop {
+            if let Err(err) = run_due(&state, now_millis()).await {
+                tracing::warn!("updating pins after merges failed: {err}");
+            }
+            let _ = tokio::time::timeout(POLL, DUE.notified()).await;
+        }
+    });
+}
+
+/// Does the updates that are due at `now`. One that fails is due again later, up to
+/// [`MAX_ATTEMPTS`] times, also if the server stops in the middle of it.
+pub(crate) async fn run_due(state: &AppState, now: i64) -> ApiResult<()> {
     #[derive(FromQueryResult)]
-    struct OpenProp {
+    struct Due {
         proposal_id: ProposalId,
-        project_id: ProjectId,
-        project_path: String,
-        number: i32,
+        requested: i64,
+        attempts: i64,
     }
-    let open_props = OpenProp::find_by_statement(statement(
-        "SELECT q.id AS proposal_id, p.id AS project_id, p.path AS project_path,
-                w.scoped_id AS number
+    let db = &state.db;
+    loop {
+        let due = Due::find_by_statement(statement(
+            "SELECT proposal_id, requested, attempts FROM pin_bumps WHERE next_at <= ?
+             ORDER BY next_at LIMIT 1",
+            [now.into()],
+        ))
+        .one(db)
+        .await?;
+        let Some(Due {
+            proposal_id,
+            requested,
+            attempts,
+        }) = due
+        else {
+            return Ok(());
+        };
+        let of = [proposal_id.as_str().into(), requested.into()];
+        let settle = async || {
+            let sql = "DELETE FROM pin_bumps WHERE proposal_id = ? AND requested = ?";
+            db.execute_raw(statement(sql, of.clone())).await
+        };
+        if attempts >= MAX_ATTEMPTS {
+            tracing::error!(proposal = %proposal_id, "giving up on updating the pins of a merged proposal");
+            settle().await?;
+            continue;
+        }
+        // Counted before the try, so that one that brings the server down ends, too.
+        let next = now.max(now_millis()) + (RETRY_MILLIS << attempts);
+        db.execute_raw(statement(
+            "UPDATE pin_bumps SET attempts = attempts + 1, next_at = ?
+             WHERE proposal_id = ? AND requested = ?",
+            [next.into(), of[0].clone(), of[1].clone()],
+        ))
+        .await?;
+        match update_dependents(state, &proposal_id).await {
+            Ok(true) => {
+                settle().await?;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(proposal = %proposal_id, "updating the pins of a merged proposal failed: {err}");
+            }
+        }
+    }
+}
+
+/// An open proposal that pins a project.
+#[derive(FromQueryResult)]
+struct Dependent {
+    proposal_id: ProposalId,
+    project_id: ProjectId,
+    path: String,
+    /// The paths that its lock file pins, as a JSON array.
+    projects: String,
+}
+
+/// Brings `proposal_lock_pins` up to date, which only reads the lock files of proposals that changed
+/// since the last time.
+async fn index_open_proposals(state: &AppState) -> ApiResult<()> {
+    #[derive(FromQueryResult)]
+    struct Changed {
+        proposal_id: ProposalId,
+        path: String,
+        head: String,
+    }
+    let db = &state.db;
+    db.execute_raw(statement(
+        "DELETE FROM proposal_lock_pins WHERE proposal_id IN
+             (SELECT id FROM proposals WHERE state NOT IN ('draft', 'open'))",
+        [],
+    ))
+    .await?;
+    let changed = Changed::find_by_statement(statement(
+        "SELECT q.id AS proposal_id, p.path, r.head_commit_id AS head
          FROM proposals q
          JOIN work_items w ON w.id = q.work_item_id
          JOIN projects p ON p.id = w.project_id
-         WHERE q.state IN ('draft', 'open') AND q.id <> ? AND p.id <> ?
-         ORDER BY p.path, w.scoped_id",
-        [
-            merged_proposal_id.as_str().into(),
-            info.project_id.as_str().into(),
-        ],
+         JOIN proposal_revisions r ON r.proposal_id = q.id AND r.version =
+             (SELECT max(version) FROM proposal_revisions WHERE proposal_id = q.id)
+         LEFT JOIN proposal_lock_pins i ON i.proposal_id = q.id
+         WHERE q.state IN ('draft', 'open') AND i.head_commit_id IS NOT r.head_commit_id",
+        [],
     ))
-    .all(&state.db)
+    .all(db)
     .await?;
-
-    let target_ref = format!("refs/heads/{}", info.to_bookmark);
-    for dep in open_props {
-        let Some(dep_proj) = project::Entity::find_by_id(dep.project_id.clone())
-            .one(&state.db)
-            .await?
-        else {
+    for Changed {
+        proposal_id,
+        path,
+        head,
+    } in changed
+    {
+        let Some(path) = ProjectPath::parse(&path) else {
             continue;
         };
-        if dep_proj.pin_updates_manual_only {
-            continue;
-        }
-        if !projects::merge_rules(&state.db, &dep_proj)
-            .await
-            .map(|r| r.web_commits())
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        if !ci_shelter_pins::consumer_allowed_private_target(state, &dep_proj.id, &merged_proj)
-            .await
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let Some(dep_pp) = ProjectPath::parse(&dep.project_path) else {
-            continue;
-        };
-        let Some(head_hex) = latest_proposal_head(state, &dep.proposal_id).await else {
-            continue;
-        };
-        let Some(lock_text) = read_flake_lock_at_commit(state, &dep_pp, &head_hex).await else {
-            continue;
-        };
-        let inputs = extract_shelter_inputs_with_paths(&lock_text, &state.auth_runtime.origin);
-        let matching: Vec<(String, String)> = {
-            let mut m = Vec::new();
-            for inp in inputs {
-                if inp.project_path != info.project_path {
-                    continue;
-                }
-                let mut target_head: Option<String> = None;
-                if let Some(snap) = &merged_snap
-                    && let Some(cid) = CommitId::try_from_hex(&inp.rev)
-                    && let Ok(c) = snap.commit(&cid).await
-                    && let Some(landed) = change_to_landed.get(&c.change_id.reverse_hex())
-                {
-                    target_head = Some(landed.clone());
-                }
-                if target_head.is_none() && merged_rev_heads.contains(&inp.rev.to_ascii_lowercase())
-                {
-                    target_head = Some(default_landed_head.clone());
-                }
-                if let Some(landed) = target_head
-                    && !landed.eq_ignore_ascii_case(&inp.rev)
-                {
-                    m.push((inp.input_path, landed));
-                }
+        let lock = match read_lock(state, &path, &head).await {
+            Ok(lock) => lock,
+            Err(err) if err.status.is_server_error() => {
+                tracing::warn!(project = %path, "can't read the flake.lock of a proposal: {err}");
+                continue;
             }
-            m
+            // It is no lock file, so it pins nothing.
+            Err(_) => None,
         };
-        if matching.is_empty() {
-            continue;
-        }
-
-        // Choose an authorized actor (the merge actor if they can write/maintain the dependent,
-        // otherwise the dependent proposal's author).
-        let Some(dep_row) = rows::by_number(&state.db, &dep_proj.id, dep.number).await? else {
-            continue;
+        let inputs = match lock {
+            Some(lock) => inputs_of(state, lock).await?.unwrap_or_default().inputs,
+            None => Vec::new(),
         };
-        let bump_actor = dep_row.proposal.author_id.clone();
-
-        for (input_path, landed_head) in matching {
-            if let Err(err) = write_pin_update_commit(
-                state,
-                &bump_actor,
-                &dep_pp,
-                &dep_proj,
-                &dep_row,
-                &input_path,
-                &info.project_path,
-                &landed_head,
-                Some(&target_ref),
-                Some(i64::from(info.number)),
-            )
-            .await
-            {
-                tracing::warn!(
-                    dependent = %dep.project_path,
-                    proposal = dep.number,
-                    input = %input_path,
-                    error = %err,
-                    "failed to auto-bump pin after dependency merge"
-                );
-            }
-        }
+        let projects: HashSet<String> =
+            inputs.into_iter().map(|input| input.project_path).collect();
+        db.execute_raw(statement(
+            "INSERT INTO proposal_lock_pins (proposal_id, head_commit_id, projects)
+             SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM proposals WHERE id = ?1)
+             ON CONFLICT (proposal_id) DO UPDATE
+             SET head_commit_id = excluded.head_commit_id, projects = excluded.projects",
+            [
+                proposal_id.as_str().into(),
+                head.into(),
+                serde_json::json!(projects).to_string().into(),
+            ],
+        ))
+        .await?;
     }
     Ok(())
 }
 
-/// Returns the first earlier proposal `(path, number)` in `earlier` that `proposal` pins in its
-/// `flake.lock` (matching by target project path and proposal revisions / stack commits / merged
-/// change IDs). Used by P3 (`links::plan` and `links::merge_set`) to plan and enforce the
-/// `pin_update_needed` stop.
-pub(crate) async fn pinned_earlier_proposal(
-    state: &AppState,
-    proposal_path: &ProjectPath,
-    proposal_number: i32,
-    earlier: &[(ProposalId, String, i32)],
-) -> Option<(String, i32)> {
-    if earlier.is_empty() {
-        return None;
-    }
-    let row = service::find_row(state, proposal_path, proposal_number)
-        .await
-        .ok()?;
-    let head_hex = latest_proposal_head(state, &row.proposal.id).await?;
-    let lock_text = read_flake_lock_at_commit(state, proposal_path, &head_hex).await?;
-    let inputs = extract_shelter_inputs_with_paths(&lock_text, &state.auth_runtime.origin);
-    if inputs.is_empty() {
-        return None;
-    }
-
-    for (earlier_id, earlier_path, earlier_number) in earlier {
-        let matching_inputs: Vec<&RawShelterInput> = inputs
-            .iter()
-            .filter(|inp| inp.project_path == *earlier_path)
+/// `dependents` with each after those whose projects it pins, too.
+fn lowest_first(mut dependents: Vec<Dependent>) -> Vec<Dependent> {
+    let pins: HashMap<ProposalId, HashSet<String>> = (dependents.iter())
+        .map(|it| {
+            let projects = serde_json::from_str(&it.projects).unwrap_or_default();
+            (it.proposal_id.clone(), projects)
+        })
+        .collect();
+    let mut ordered = Vec::with_capacity(dependents.len());
+    while !dependents.is_empty() {
+        let left: HashSet<String> = dependents.iter().map(|it| it.path.clone()).collect();
+        let ready: Vec<bool> = (dependents.iter())
+            .map(|it| {
+                let mut pinned = pins[&it.proposal_id].iter();
+                pinned.all(|path| *path == it.path || !left.contains(path))
+            })
             .collect();
-        if matching_inputs.is_empty() {
-            continue;
-        }
-        let Some(target_proj) = projects::find_by_path(&state.db, earlier_path)
-            .await
-            .ok()
-            .flatten()
-        else {
-            continue;
-        };
-        let Some(target_pp) = ProjectPath::parse(&target_proj.path) else {
-            continue;
-        };
-        let snap = state.registry.snapshot(&target_pp).await.ok();
-        for inp in matching_inputs {
-            let change_id = match (&snap, CommitId::try_from_hex(&inp.rev)) {
-                (Some(s), Some(cid)) => {
-                    s.commit(&cid).await.ok().map(|c| c.change_id.reverse_hex())
-                }
-                _ => None,
-            };
-            if let Some(matched) = match_commit_to_proposal(
-                state,
-                &target_proj,
-                &target_pp,
-                &inp.rev,
-                change_id.as_deref(),
-            )
-            .await
-                && matched.proposal_id == *earlier_id
-            {
-                return Some((earlier_path.clone(), *earlier_number));
+        // Projects that pin each other have no order.
+        let any = ready.contains(&true);
+        let mut ready = ready.into_iter().map(|ready| ready || !any);
+        let (next, later): (Vec<_>, Vec<_>) =
+            (dependents.into_iter()).partition(|_| ready.next().unwrap_or(true));
+        ordered.extend(next);
+        dependents = later;
+    }
+    ordered
+}
+
+/// Updates the pins of the proposal `merged` in every open proposal that has some. Returns whether
+/// all of them are done, or can't be done at all; the others are worth another try.
+async fn update_dependents(state: &AppState, merged: &ProposalId) -> ApiResult<bool> {
+    let db = &state.db;
+    let Some(merged) = Merged::load(state, merged).await? else {
+        return Ok(true);
+    };
+    index_open_proposals(state).await?;
+    let dependents = Dependent::find_by_statement(statement(
+        "SELECT q.id AS proposal_id, p.id AS project_id, p.path, i.projects
+         FROM proposal_lock_pins i JOIN proposals q ON q.id = i.proposal_id
+         JOIN work_items w ON w.id = q.work_item_id JOIN projects p ON p.id = w.project_id
+         WHERE q.state IN ('draft', 'open') AND p.id <> ?1 AND NOT p.pin_updates_manual_only
+         AND EXISTS (SELECT 1 FROM json_each(i.projects) WHERE value = ?2)
+         ORDER BY p.path, w.scoped_id",
+        [
+            merged.target.row.id.as_str().into(),
+            merged.target.row.path.as_str().into(),
+        ],
+    ))
+    .all(db)
+    .await?;
+    let mut done = true;
+    for dependent in lowest_first(dependents) {
+        match merged.update(state, &dependent).await {
+            Ok(None) => {}
+            Ok(Some(commit)) => {
+                tracing::info!(
+                    project = dependent.path,
+                    commit,
+                    "updated the pin of a merged proposal"
+                );
+            }
+            // Someone pushed meanwhile, or the server has a problem.
+            Err(err) if err.status.is_server_error() || err.code == "stale_state" => {
+                tracing::warn!(
+                    project = dependent.path,
+                    "updating the pin of a merged proposal failed: {err}"
+                );
+                done = false;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    project = dependent.path,
+                    "can't update the pin of a merged proposal: {err}"
+                );
             }
         }
     }
-    None
+    Ok(done)
+}
+
+/// A proposal that merged, at least in part.
+struct Merged {
+    target: Target,
+    number: i32,
+    to_bookmark: String,
+    /// The commit with which each change landed.
+    landed: HashMap<String, String>,
+    /// Once all of it merged: the heads that it had, and where the last group landed.
+    whole: Option<(HashSet<String>, String)>,
+}
+
+impl Merged {
+    async fn load(state: &AppState, id: &ProposalId) -> ApiResult<Option<Self>> {
+        #[derive(FromQueryResult)]
+        struct Found {
+            project_id: ProjectId,
+            number: i32,
+            to_bookmark: String,
+            state: ProposalState,
+        }
+        let db = &state.db;
+        let found = Found::find_by_statement(statement(
+            "SELECT w.project_id, w.scoped_id AS number, q.to_bookmark, q.state
+             FROM proposals q JOIN work_items w ON w.id = q.work_item_id WHERE q.id = ?",
+            [id.as_str().into()],
+        ))
+        .one(db)
+        .await?;
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        let row = project::Entity::find_by_id(found.project_id)
+            .one(db)
+            .await?;
+        let target = match row {
+            Some(row) => Target::load(state, row).await?,
+            None => None,
+        };
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        let mut groups = proposal_merge_group::Entity::find()
+            .filter(proposal_merge_group::Column::ProposalId.eq(id.clone()))
+            .filter(proposal_merge_group::Column::State.eq(ProposalGroupState::Merged))
+            .all(db)
+            .await?;
+        groups.sort_by_key(|group| group.merge_order);
+        let mut landed = HashMap::new();
+        let mut last = None;
+        for group in groups {
+            let Some(head) = group.merged_head_commit_id else {
+                continue;
+            };
+            let changes = group.merged_change_ids.unwrap_or_default();
+            let changes: Vec<String> = serde_json::from_value(changes).unwrap_or_default();
+            landed.extend(changes.into_iter().map(|change| (change, head.clone())));
+            last = Some(head);
+        }
+        let whole = match last.filter(|_| found.state == ProposalState::Merged) {
+            Some(last) => {
+                let revisions = rows::revisions(db, id).await?;
+                let heads = revisions
+                    .into_iter()
+                    .map(|revision| revision.head_commit_id);
+                Some((heads.collect(), last))
+            }
+            None => None,
+        };
+        Ok(Some(Self {
+            target,
+            number: found.number,
+            to_bookmark: found.to_bookmark,
+            landed,
+            whole,
+        }))
+    }
+
+    /// The commit that a pin of `rev` moves to; `None` if it stays.
+    async fn newer(&self, rev: &str) -> ApiResult<Option<CommitId>> {
+        let id = rows::commit_id(rev)?;
+        let snapshot = &self.target.snapshot;
+        let change = match snapshot.commit(&id).await {
+            Ok(commit) => Some(commit.change_id.reverse_hex()),
+            Err(err) if err.status.is_server_error() => return Err(err),
+            Err(_) => None,
+        };
+        // An earlier revision may have had other changes than the ones that landed.
+        let landed = change
+            .as_ref()
+            .and_then(|change| self.landed.get(change))
+            .or_else(|| {
+                let (heads, last) = self.whole.as_ref()?;
+                heads.contains(rev).then_some(last)
+            });
+        let Some(landed) = landed.filter(|landed| !landed.eq_ignore_ascii_case(rev)) else {
+            return Ok(None);
+        };
+        let landed = rows::commit_id(landed)?;
+        // It is on trunk already, or newer than what landed.
+        if change.is_some()
+            && (snapshot.is_in_trunk_or_tag(&id).await?
+                || snapshot.is_ancestor(&landed, &id).await?)
+        {
+            return Ok(None);
+        }
+        Ok(Some(landed))
+    }
+
+    /// Updates the pins of one proposal, and gives the commit that does it.
+    async fn update(&self, state: &AppState, dependent: &Dependent) -> ApiResult<Option<String>> {
+        let db = &state.db;
+        let Some(path) = ProjectPath::parse(&dependent.path) else {
+            return Ok(None);
+        };
+        let consumer = project::Entity::find_by_id(dependent.project_id.clone())
+            .one(db)
+            .await?;
+        let Some(consumer) = consumer else {
+            return Ok(None);
+        };
+        let active = rows::active(db, &consumer.id).await?;
+        let row = active
+            .iter()
+            .find(|row| row.proposal.id == dependent.proposal_id);
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        if !projects::merge_rules(db, &consumer).await?.web_commits()
+            || !ci_shelter_pins::consumer_allowed_private_target(
+                state,
+                &consumer.id,
+                &self.target.row,
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+        let Some(revision) = rows::latest_revision(db, &row.proposal.id).await? else {
+            return Ok(None);
+        };
+        let pins = async |commit: &str| {
+            let Some(lock) = read_lock(state, &path, commit).await? else {
+                return Ok(Vec::new());
+            };
+            let found = inputs_of(state, lock).await?.unwrap_or_default().inputs;
+            Ok::<_, ApiError>(found)
+        };
+        let mut updates = Vec::new();
+        let mut inherited: Option<HashSet<(Vec<String>, String)>> = None;
+        for input in pins(&revision.head_commit_id).await? {
+            if input.project_path != self.target.row.path || input.fixed || input.inherited {
+                continue;
+            }
+            let Some(commit) = self.newer(&input.rev).await? else {
+                continue;
+            };
+            // What the target of the proposal pins moves there.
+            let inherited = match &mut inherited {
+                Some(inherited) => inherited,
+                none => none.insert(
+                    (pins(&revision.base_commit_id).await?.into_iter())
+                        .map(|input| (input.path, input.rev))
+                        .collect(),
+                ),
+            };
+            let pin = (input.path, input.rev);
+            if inherited.contains(&pin) || updates.len() == MAX_UPDATES {
+                continue;
+            }
+            updates.push(PinUpdate {
+                path: pin.0,
+                commit,
+                landed: Some(self.to_bookmark.clone()),
+            });
+        }
+        if updates.is_empty() || self.is_guarded(state, &path, &active, row).await? {
+            return Ok(None);
+        }
+        let consumer = Consumer {
+            row: &consumer,
+            path: &path,
+            proposal: row,
+        };
+        let number = Some(i64::from(self.number));
+        // The author would have made the update, and may push to the proposal.
+        let author = &row.proposal.author_id;
+        let written = consumer.write(state, author, &self.target.row, &updates, number);
+        match written.await {
+            Ok(commit) => Ok(Some(commit)),
+            Err(err) if err.code == "no_changes" => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Whether the source of `row` is a bookmark that moves only with a review: a protected one, or
+    /// the target of another of the `active` proposals of its project.
+    async fn is_guarded(
+        &self,
+        state: &AppState,
+        path: &ProjectPath,
+        active: &[rows::Row],
+        row: &rows::Row,
+    ) -> ApiResult<bool> {
+        let proposal = &row.proposal;
+        if proposal.source_kind != ProposalSourceKind::Bookmark {
+            return Ok(false);
+        }
+        if (active.iter()).any(|other| other.proposal.to_bookmark == proposal.source_ref) {
+            return Ok(true);
+        }
+        let target = service::target(state, path).await?;
+        Ok(merge::protected_source(&target, proposal).await?.is_some())
+    }
+}
+
+// ---------- Merging a set ----------
+
+/// A proposal that merges before another one of its set, or just did.
+pub(super) struct Earlier {
+    pub id: ProposalId,
+    pub path: String,
+    pub number: i32,
+    /// Merging it lands its commits as they are.
+    pub keeps_commits: bool,
+}
+
+/// The first of `earlier` that proposal `#number` of `path` pins at a commit which isn't the one
+/// that lands, so that it needs an update of the pin before it can merge.
+pub(super) async fn pins_unmerged(
+    state: &AppState,
+    path: &ProjectPath,
+    number: i32,
+    earlier: &[Earlier],
+) -> ApiResult<Option<(String, i32)>> {
+    if earlier.is_empty() {
+        return Ok(None);
+    }
+    let row = service::find_row(state, path, number).await?;
+    let Some(head) = latest_proposal_head(&state.db, &row.proposal.id).await? else {
+        return Ok(None);
+    };
+    let Some(lock) = read_lock(state, path, &head).await? else {
+        return Ok(None);
+    };
+    let inputs = inputs_of(state, lock).await?.unwrap_or_default().inputs;
+    let mut targets: HashMap<&str, Option<Target>> = HashMap::new();
+    for input in &inputs {
+        let pinned = &*input.project_path;
+        if input.inherited || !earlier.iter().any(|earlier| earlier.path == pinned) {
+            continue;
+        }
+        if !targets.contains_key(pinned) {
+            let target = match projects::find_by_path(&state.db, pinned).await? {
+                Some(row) => Target::load(state, row).await?,
+                None => None,
+            };
+            targets.insert(pinned, target);
+        }
+        let Some(Some(target)) = targets.get(pinned) else {
+            continue;
+        };
+        let Location::Proposal(found) = locate(&state.db, target, &input.rev).await? else {
+            continue;
+        };
+        let Some(earlier) = earlier
+            .iter()
+            .find(|earlier| earlier.id == found.proposal_id)
+        else {
+            continue;
+        };
+        let lands = match found.status {
+            ProposalPinStatus::Branch => true,
+            ProposalPinStatus::OpenHead => earlier.keeps_commits,
+            _ => false,
+        };
+        if !lands {
+            return Ok(Some((earlier.path.clone(), earlier.number)));
+        }
+    }
+    Ok(None)
 }
 
 #[treat::rpc(browser)]
@@ -1199,25 +1459,8 @@ pub async fn proposal_pins(
     path: String,
     number: i32,
 ) -> ApiResult<ProposalPinsView> {
-    let viewer_user = viewer.user();
-    let project_path = match viewer_user {
-        Some(u) => access::project_path(state, &u.id, &path).await?,
-        None => {
-            let pp = ProjectPath::parse(&path)
-                .ok_or_else(|| ApiError::bad_request("bad_path", "Invalid project path"))?;
-            let proj = projects::find_by_path(&state.db, pp.as_str())
-                .await?
-                .ok_or_else(|| ApiError::not_found("project_not_found", "project not found"))?;
-            if proj.visibility != crate::server::enums::ProjectVisibility::Public {
-                return Err(ApiError::not_found(
-                    "project_not_found",
-                    "project not found",
-                ));
-            }
-            pp
-        }
-    };
-    list_pins(state, viewer_user, &project_path, number).await
+    let (path, _permit) = visitors::page_read(state, &viewer, &path).await?;
+    list_pins(state, viewer.user(), &path, number).await
 }
 
 #[treat::rpc(browser)]
@@ -1230,440 +1473,4 @@ pub async fn update_proposal_pin(
 ) -> ApiResult<UpdateProposalPinResult> {
     let project_path = access::project_path(state, &viewer.user().id, &path).await?;
     update_pin(state, viewer.user(), &project_path, number, &input).await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::server::enums::ProposalMergeStrategy;
-    use crate::server::proposals::links::{self, AddProposalLink, ConfirmedMerge};
-    use crate::server::proposals::merge::{self, MergeRequest};
-    use crate::server::proposals::service::{CreateProposal, ProposalSource};
-    use crate::tests::fixture::ProjectFixture;
-    use crate::tests::objects::Objects;
-    use crate::tests::{create_project, push_request, send_as, set_owner, update};
-    use prost::Message as _;
-    use treat::axum::http::StatusCode;
-
-    async fn push_commits(
-        f: &ProjectFixture,
-        project: &str,
-        objs: Objects,
-        updates: Vec<shelter_proto::pb::RefUpdate>,
-    ) {
-        let req = push_request(objs.finish(), updates);
-        let reply = send_as(
-            &f.app,
-            "POST",
-            &format!("{}/push", crate::tests::project_uri(project)),
-            Some(&f.alice.bearer()),
-            req.encode_to_vec(),
-        )
-        .await;
-        assert_eq!(reply.status, StatusCode::OK, "push to {project} failed");
-    }
-
-    fn flake_lock_for(origin: &str, dep_project: &str, rev: &str) -> String {
-        format!(
-            r#"{{
-  "nodes": {{
-    "api": {{
-      "locked": {{
-        "lastModified": 1700000000,
-        "narHash": "sha256-5AIVFLRcx8YAwbFTVPTs7YhwJH7JyHfAQsvXmpovcXI=",
-        "rev": "{rev}",
-        "revCount": 1,
-        "type": "git",
-        "url": "{origin}/{dep_project}.git"
-      }},
-      "original": {{
-        "type": "git",
-        "url": "{origin}/{dep_project}.git"
-      }}
-    }},
-    "root": {{
-      "inputs": {{
-        "api": "api"
-      }}
-    }}
-  }},
-  "root": "root",
-  "version": 7
-}}
-"#
-        )
-    }
-
-    #[tokio::test]
-    async fn recognises_open_stale_squashed_merged_closed_dangling_and_stops_merge_set() {
-        let f = ProjectFixture::new("alice/web").await;
-        create_project(&f.app, "alice/api").await;
-        set_owner(&f.state, "alice/api", &f.alice).await;
-        // Disable required approvals & checks so merge-set and squash merges run without review setup.
-        for path in ["alice/api", "alice/web"] {
-            let proj = projects::find_by_path(&f.state.db, path)
-                .await
-                .unwrap()
-                .unwrap();
-            let mut active: project::ActiveModel = proj.into();
-            active.trunk_merge_approvals_required = sea_orm::Set(0);
-            active.trunk_merge_checks_pass = sea_orm::Set(false);
-            sea_orm::ActiveModelTrait::update(active, &f.state.db)
-                .await
-                .unwrap();
-        }
-
-        // 1. Seed alice/api main + open proposal feat-api (unreviewed!).
-        let mut api_objs = Objects::new();
-        let api_base = api_objs.commit_files(1, &[], "api init", &[("flake.nix", "{ v = 0; }\n")]);
-        let api_v1 =
-            api_objs.commit_files(2, &[&api_base], "api v1", &[("flake.nix", "{ v = 1; }\n")]);
-        let api_v2 =
-            api_objs.commit_files(3, &[&api_base], "api v2", &[("flake.nix", "{ v = 2; }\n")]);
-        let api_dangling = api_objs.commit_files(
-            4,
-            &[&api_base],
-            "dangling",
-            &[("flake.nix", "{ v = 99; }\n")],
-        );
-        push_commits(
-            &f,
-            "alice/api",
-            api_objs,
-            vec![
-                update("main", None, Some(&api_base)),
-                update("feat-api", None, Some(&api_v1)),
-            ],
-        )
-        .await;
-        let api_path = ProjectPath::parse("alice/api").unwrap();
-        let api_prop = service::create(
-            &f.state,
-            &f.alice.user,
-            &api_path,
-            CreateProposal {
-                title: "API v1".into(),
-                body: String::new(),
-                source: ProposalSource::Bookmark("feat-api".into()),
-                to_bookmark: Some("main".into()),
-                draft: false,
-                closes: vec![],
-                cuts: vec![],
-            },
-        )
-        .await
-        .unwrap();
-        let api_num = api_prop.proposal.number as i32;
-
-        // 2. Seed alice/web main + open proposal feat-web pinning api_v1.
-        let origin = f.state.auth_runtime.origin.trim_end_matches('/');
-        let mut web_objs = Objects::new();
-        let web_base = web_objs.commit_files(
-            10,
-            &[],
-            "web init",
-            &[(
-                "flake.lock",
-                &flake_lock_for(origin, "alice/api", &hex::encode(&api_base)),
-            )],
-        );
-        let web_feat = web_objs.commit_files(
-            11,
-            &[&web_base],
-            "web feat",
-            &[(
-                "flake.lock",
-                &flake_lock_for(origin, "alice/api", &hex::encode(&api_v1)),
-            )],
-        );
-        push_commits(
-            &f,
-            "alice/web",
-            web_objs,
-            vec![
-                update("main", None, Some(&web_base)),
-                update("feat-web", None, Some(&web_feat)),
-            ],
-        )
-        .await;
-        let web_path = f.project_path();
-        let web_prop = service::create(
-            &f.state,
-            &f.alice.user,
-            &web_path,
-            CreateProposal {
-                title: "Web uses API".into(),
-                body: String::new(),
-                source: ProposalSource::Bookmark("feat-web".into()),
-                to_bookmark: Some("main".into()),
-                draft: false,
-                closes: vec![],
-                cuts: vec![],
-            },
-        )
-        .await
-        .unwrap();
-        let web_num = web_prop.proposal.number as i32;
-
-        // P1: Recognises OpenHead on unreviewed proposal + warning.
-        let view = list_pins(&f.state, Some(&f.alice.user), &web_path, web_num)
-            .await
-            .unwrap();
-        assert_eq!(view.pins.len(), 1);
-        assert_eq!(view.pins[0].status, ProposalPinStatus::OpenHead);
-        assert_eq!(view.pins[0].proposal_number, Some(i64::from(api_num)));
-        assert!(view.pins[0].warning.is_some());
-        assert!(!view.pins[0].has_depends_on_link);
-
-        // Link web -> api so merge-set sees both.
-        links::add(
-            &f.state,
-            &f.alice.user,
-            &web_path,
-            web_num,
-            AddProposalLink {
-                to: format!("alice/api#{api_num}"),
-                kind: ProposalLinkKind::DependsOn,
-            },
-        )
-        .await
-        .unwrap();
-
-        // Push api_v2 to feat-api -> web's pin becomes Stale with update available!
-        let mut api_objs2 = Objects::new();
-        let _ = api_objs2.commit_files(1, &[], "api init", &[("flake.nix", "{ v = 0; }\n")]);
-        let _ = api_objs2.commit_files(3, &[&api_base], "api v2", &[("flake.nix", "{ v = 2; }\n")]);
-        push_commits(
-            &f,
-            "alice/api",
-            api_objs2,
-            vec![update("feat-api", Some(&api_v1), Some(&api_v2))],
-        )
-        .await;
-        // Trigger proposal indexing on alice/api.
-        let _ = service::detail(&f.state, &f.alice.user, &api_path, api_num)
-            .await
-            .unwrap();
-
-        let stale_view = list_pins(&f.state, Some(&f.alice.user), &web_path, web_num)
-            .await
-            .unwrap();
-        assert_eq!(stale_view.pins[0].status, ProposalPinStatus::Stale);
-        assert!(stale_view.pins[0].can_update);
-        assert_eq!(
-            stale_view.pins[0].target_commit_id.as_deref(),
-            Some(hex::encode(&api_v2).as_str())
-        );
-
-        // P2: Manual update_pin moves web's flake.lock to api_v2!
-        let updated = update_pin(&f.state, &f.alice.user, &web_path, web_num, "api")
-            .await
-            .unwrap();
-        assert_eq!(updated.new_rev, hex::encode(&api_v2));
-
-        let fresh_view = list_pins(&f.state, Some(&f.alice.user), &web_path, web_num)
-            .await
-            .unwrap();
-        assert_eq!(fresh_view.pins[0].status, ProposalPinStatus::OpenHead);
-
-        // P3: Merge-set plans a pin_update_after note and stops with `pin_update_needed` after
-        // merging api#1 (and auto-bumps web's pin on merge!).
-        // First advance alice/api main with an unrelated commit so merging api#1 rewrites its SHA.
-        let mut api_objs3 = Objects::new();
-        let api_main2 = api_objs3.commit_files(
-            20,
-            &[&api_base],
-            "unrelated main commit",
-            &[("flake.nix", "{ v = 0; }\n"), ("README.md", "hi\n")],
-        );
-        push_commits(
-            &f,
-            "alice/api",
-            api_objs3,
-            vec![update("main", Some(&api_base), Some(&api_main2))],
-        )
-        .await;
-
-        let plan = links::plan(&f.state, &f.alice.user, &web_path, web_num)
-            .await
-            .unwrap();
-        assert!(plan.ready, "plan not ready: {:?}", plan.proposals);
-        assert_eq!(plan.proposals.len(), 2);
-        assert!(plan.proposals[1].pin_update_after.is_some());
-
-        let confirmed: Vec<ConfirmedMerge> = plan
-            .proposals
-            .iter()
-            .map(|p| ConfirmedMerge {
-                path: p.path.clone(),
-                number: p.number,
-                head_commit_id: p.head_commit_id.clone().unwrap(),
-            })
-            .collect();
-        let set_res = links::merge_set(&f.state, &f.alice.user, &web_path, web_num, confirmed)
-            .await
-            .unwrap();
-        assert_eq!(set_res.merged.len(), 1);
-        assert_eq!(set_res.merged[0].path, "alice/api");
-        let failed = set_res.failed.expect("should stop with pin_update_needed");
-        assert_eq!(failed.error.code, "pin_update_needed");
-
-        // Auto-bump after merge should already have updated web's flake.lock to api's landed commit!
-        let after_bump = list_pins(&f.state, Some(&f.alice.user), &web_path, web_num)
-            .await
-            .unwrap();
-        assert_eq!(after_bump.pins[0].status, ProposalPinStatus::Branch);
-        assert_ne!(after_bump.pins[0].rev, hex::encode(&api_v2));
-
-        // Verify squash merge + manual_only also tracks via merged_change_ids:
-        let web_row = projects::find_by_path(&f.state.db, "alice/web")
-            .await
-            .unwrap()
-            .unwrap();
-        let mut active: project::ActiveModel = web_row.into();
-        active.pin_updates_manual_only = sea_orm::Set(true);
-        sea_orm::ActiveModelTrait::update(active, &f.state.db)
-            .await
-            .unwrap();
-
-        let api_snap = f.state.registry.snapshot(&api_path).await.unwrap();
-        let api_main_head = api_snap.resolve("main").await.unwrap();
-        let api_main_bytes = bytes::Bytes::copy_from_slice(api_main_head.as_bytes());
-        let mut api_objs4 = Objects::new();
-        let api_sq1 = api_objs4.commit_files(
-            30,
-            &[&api_main_bytes],
-            "sq commit 1",
-            &[("flake.nix", "{ v = 3; }\n")],
-        );
-        push_commits(
-            &f,
-            "alice/api",
-            api_objs4,
-            vec![update("feat-sq", None, Some(&api_sq1))],
-        )
-        .await;
-        let sq_prop = service::create(
-            &f.state,
-            &f.alice.user,
-            &api_path,
-            CreateProposal {
-                title: "Squash API".into(),
-                body: String::new(),
-                source: ProposalSource::Bookmark("feat-sq".into()),
-                to_bookmark: Some("main".into()),
-                draft: false,
-                closes: vec![],
-                cuts: vec![],
-            },
-        )
-        .await
-        .unwrap();
-        let sq_num = sq_prop.proposal.number as i32;
-
-        // Open a second web proposal pinning api_sq1 and a dangling commit.
-        let mut web_objs2 = Objects::new();
-        let web_sq = web_objs2.commit_files(
-            31,
-            &[&web_base],
-            "web pins sq",
-            &[(
-                "flake.lock",
-                &flake_lock_for(origin, "alice/api", &hex::encode(&api_sq1)),
-            )],
-        );
-        let web_dang = web_objs2.commit_files(
-            32,
-            &[&web_base],
-            "web pins dangling",
-            &[(
-                "flake.lock",
-                &flake_lock_for(origin, "alice/api", &hex::encode(&api_dangling)),
-            )],
-        );
-        push_commits(
-            &f,
-            "alice/web",
-            web_objs2,
-            vec![
-                update("feat-web-sq", None, Some(&web_sq)),
-                update("feat-web-dang", None, Some(&web_dang)),
-            ],
-        )
-        .await;
-        let web_sq_prop = service::create(
-            &f.state,
-            &f.alice.user,
-            &web_path,
-            CreateProposal {
-                title: "Web pins squash".into(),
-                body: String::new(),
-                source: ProposalSource::Bookmark("feat-web-sq".into()),
-                to_bookmark: Some("main".into()),
-                draft: false,
-                closes: vec![],
-                cuts: vec![],
-            },
-        )
-        .await
-        .unwrap();
-        let web_dang_prop = service::create(
-            &f.state,
-            &f.alice.user,
-            &web_path,
-            CreateProposal {
-                title: "Web pins dangling".into(),
-                body: String::new(),
-                source: ProposalSource::Bookmark("feat-web-dang".into()),
-                to_bookmark: Some("main".into()),
-                draft: false,
-                closes: vec![],
-                cuts: vec![],
-            },
-        )
-        .await
-        .unwrap();
-
-        // Squash-merge sq_prop on alice/api.
-        let mut sq_req = MergeRequest::default();
-        sq_req.head_commit_id = hex::encode(&api_sq1);
-        sq_req.groups = Some(1);
-        sq_req.strategy = Some(ProposalMergeStrategy::Squash);
-        sq_req.message = Some("squashed api".into());
-        sq_req.close_issues = Some(false);
-        let sq_merged = merge::land(&f.state, &f.alice.user, &api_path, sq_num, &sq_req)
-            .await
-            .unwrap();
-        let landed_sq = sq_merged.0.new_target;
-
-        // Because web has manual_only = true, web_sq_prop was NOT auto-bumped; instead list_pins
-        // recognises Merged (matched via merged_change_ids!) and offers Update pin to landed_sq!
-        let sq_view = list_pins(
-            &f.state,
-            Some(&f.alice.user),
-            &web_path,
-            web_sq_prop.proposal.number as i32,
-        )
-        .await
-        .unwrap();
-        assert_eq!(sq_view.pins[0].status, ProposalPinStatus::Merged);
-        assert!(sq_view.pins[0].can_update);
-        assert_eq!(
-            sq_view.pins[0].target_commit_id.as_deref(),
-            Some(landed_sq.as_str())
-        );
-        assert!(sq_view.manual_only);
-
-        // And dangling commit produces Dangling + warning!
-        let dang_view = list_pins(
-            &f.state,
-            Some(&f.alice.user),
-            &web_path,
-            web_dang_prop.proposal.number as i32,
-        )
-        .await
-        .unwrap();
-        assert_eq!(dang_view.pins[0].status, ProposalPinStatus::Dangling);
-        assert!(dang_view.pins[0].warning.is_some());
-    }
 }

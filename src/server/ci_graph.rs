@@ -183,6 +183,97 @@ impl BuildGraph {
         Ok(graph)
     }
 
+    /// Reads the graph that a remote runner sends, which is `playpen-nix`'s JSON.
+    pub(crate) fn parse_remote(json: &str) -> anyhow::Result<Self> {
+        #[derive(serde::Deserialize)]
+        struct Phase {
+            name: String,
+            started_ms: i64,
+            #[serde(default)]
+            elapsed_ms: Option<i64>,
+            log_lines: Vec<String>,
+            log_truncated: bool,
+        }
+        #[derive(serde::Deserialize)]
+        struct Node {
+            id: i64,
+            #[serde(default)]
+            parent_id: Option<i64>,
+            kind: BuildNodeKind,
+            label: String,
+            #[serde(default)]
+            drv_path: Option<String>,
+            #[serde(default)]
+            phase: Option<String>,
+            status: BuildNodeStatus,
+            started_ms: i64,
+            #[serde(default)]
+            elapsed_ms: Option<i64>,
+            log_lines: Vec<String>,
+            log_truncated: bool,
+            #[serde(default)]
+            phases: Vec<Phase>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Summary {
+            total: u32,
+            running: u32,
+            succeeded: u32,
+            failed: u32,
+            substituted: u32,
+            truncated_nodes: bool,
+        }
+        #[derive(serde::Deserialize)]
+        struct Graph {
+            summary: Summary,
+            nodes: Vec<Node>,
+            diagnostics: Vec<String>,
+        }
+
+        ensure!(
+            json.len() <= MAX_GRAPH_BYTES,
+            "build graph is larger than {MAX_GRAPH_BYTES} bytes"
+        );
+        let graph: Graph = serde_json::from_str(json).context("invalid build graph")?;
+        ensure!(
+            graph.nodes.len() <= MAX_GRAPH_NODES,
+            "build graph has more than {MAX_GRAPH_NODES} nodes"
+        );
+        let phase = |phase: Phase| BuildPhase {
+            name: phase.name,
+            started_ms: phase.started_ms,
+            elapsed_ms: phase.elapsed_ms,
+            log_lines: phase.log_lines,
+            log_truncated: phase.log_truncated,
+        };
+        let node = |node: Node| BuildNode {
+            id: node.id,
+            parent_id: node.parent_id,
+            kind: node.kind,
+            label: node.label,
+            drv_path: node.drv_path,
+            phase: node.phase,
+            status: node.status,
+            started_ms: node.started_ms,
+            elapsed_ms: node.elapsed_ms,
+            log_lines: node.log_lines,
+            log_truncated: node.log_truncated,
+            phases: node.phases.into_iter().map(phase).collect(),
+        };
+        Ok(Self {
+            summary: BuildGraphSummary {
+                total: graph.summary.total,
+                running: graph.summary.running,
+                succeeded: graph.summary.succeeded,
+                failed: graph.summary.failed,
+                substituted: graph.summary.substituted,
+                truncated_nodes: graph.summary.truncated_nodes,
+            },
+            nodes: graph.nodes.into_iter().map(node).collect(),
+            diagnostics: graph.diagnostics,
+        })
+    }
+
     pub(crate) fn to_json(&self) -> Option<String> {
         let json = serde_json::to_string(self).ok()?;
         (json.len() <= MAX_GRAPH_BYTES).then_some(json)

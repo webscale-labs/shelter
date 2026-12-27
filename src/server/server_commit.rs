@@ -6,6 +6,8 @@
 //! caller publishes its packs with a ref. A commit that is never published is unreachable, as after
 //! an upload that is never pushed.
 
+use std::collections::HashSet;
+
 use bytes::Bytes;
 use jj_lib::backend::{ChangeId, CommitId, CopyId, TreeValue};
 use jj_lib::merge::Merge;
@@ -14,6 +16,7 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::signing::SignBehavior;
+use shelter_proto::ObjectKind;
 use shelter_proto::pack::PackWriter;
 
 use crate::AppState;
@@ -40,7 +43,8 @@ pub(crate) struct NewCommit {
 /// A commit that no ref has yet.
 pub(crate) struct Written {
     pub id: CommitId,
-    /// The packs to publish with it.
+    /// The packs to publish with it. On top of a commit that only a hidden ref keeps
+    /// ([`HiddenRef`](crate::server::storage::HiddenRef)), those of that ref too.
     pub packs: Vec<String>,
 }
 
@@ -52,16 +56,23 @@ pub(crate) async fn write(
     author: &user::Model,
     commit: NewCommit,
 ) -> ApiResult<Written> {
-    write_with_removals(state, snapshot, author, commit, Vec::new()).await
+    write_entries(state, snapshot, author, commit, Vec::new()).await
 }
 
-/// Like [`write`], also removing each path in `removals` from the tree.
-pub(crate) async fn write_with_removals(
+/// What becomes of a path in [`write_entries`].
+pub(crate) enum Entry {
+    Removed,
+    File { contents: Bytes, executable: bool },
+    Symlink { target: String },
+}
+
+/// Like [`write`], also with `entries`, which say all about their paths.
+pub(crate) async fn write_entries(
     state: &AppState,
     snapshot: &Snapshot,
     author: &user::Model,
     commit: NewCommit,
-    removals: Vec<RepoPathBuf>,
+    entries: Vec<(RepoPathBuf, Entry)>,
 ) -> ApiResult<Written> {
     state.signer.ensure_current(&state.db).await?;
     let project = snapshot.project().clone();
@@ -69,14 +80,36 @@ pub(crate) async fn write_with_removals(
     let signature = signature(author);
     let signer = state.signer.clone();
     let timeout = project.limits().revset_timeout;
+    let parent = commit.parent.clone();
     let (id, objects) = job::run(&project, Some(timeout), move || {
         futures::executor::block_on(async move {
             let store = repo.store().clone();
             let parent = store.get_commit_async(&commit.parent).await;
             let base = parent.map_err(backend_err)?.tree();
             let mut tree = MergedTreeBuilder::new(base.clone());
-            for path in removals {
-                tree.set_or_remove(path, Merge::absent());
+            let mut symlinks = HashSet::new();
+            for (path, entry) in entries {
+                let value = match entry {
+                    Entry::Removed => Merge::absent(),
+                    Entry::File {
+                        contents,
+                        executable,
+                    } => {
+                        let id = store.write_file(&path, &mut &contents[..]).await;
+                        Merge::normal(TreeValue::File {
+                            id: id.map_err(backend_err)?,
+                            executable,
+                            copy_id: CopyId::placeholder(),
+                        })
+                    }
+                    Entry::Symlink { target } => {
+                        let id = store.write_symlink(&path, &target).await;
+                        let id = id.map_err(backend_err)?;
+                        symlinks.insert(id.to_bytes());
+                        Merge::normal(TreeValue::Symlink(id))
+                    }
+                };
+                tree.set_or_remove(path, value);
             }
             for (path, contents) in commit.files {
                 let old = base.path_value(&path).await.map_err(backend_err)?;
@@ -109,9 +142,16 @@ pub(crate) async fn write_with_removals(
                 builder = builder.set_change_id(change_id);
             }
             let written = builder.write().await.map_err(backend_err)?;
-            let objects = job::current()
+            let mut objects = job::current()
                 .map(|job| job.scratch().objects())
                 .unwrap_or_default();
+            // The job keeps every blob as a file, and the same blob may be both.
+            let links: Vec<_> = objects
+                .iter()
+                .filter(|(_, id, _)| symlinks.contains(&id[..]))
+                .map(|(_, id, target)| (ObjectKind::Symlink, id.clone(), target.clone()))
+                .collect();
+            objects.extend(links);
             Ok::<_, ApiError>((written.id().clone(), objects))
         })
     })
@@ -129,9 +169,15 @@ pub(crate) async fn write_with_removals(
     }
     let pack = Bytes::from(writer.finish_to_vec().0);
     let pack_id = ingest_pack(&project, pack, &[]).await?.response.pack_id;
-    let packs = Some(pack_id).filter(|id| !id.is_empty());
-    Ok(Written {
-        id,
-        packs: packs.into_iter().collect(),
-    })
+    let mut packs: Vec<String> = Some(pack_id)
+        .filter(|id| !id.is_empty())
+        .into_iter()
+        .collect();
+    if !project.has_object(ObjectKind::Commit, parent.as_bytes()) {
+        let hidden = project.storage.hidden_packs(project.id, parent.as_bytes());
+        packs.extend(hidden.await?.ok_or_else(|| {
+            ApiError::not_found("unknown_commit", format!("commit {parent} not found"))
+        })?);
+    }
+    Ok(Written { id, packs })
 }

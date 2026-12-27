@@ -43,8 +43,9 @@
 //!    fast-forward keeps the old target reachable), plus the publisher's
 //!    extra pins; only commits not pinned yet. Prune keeps pinned commits
 //!    ([`Project::pinned_commits`]), so proposal history stays readable.
-//! 5. The protected bookmarks are the project's default bookmark (trunk) and,
-//!    in a wiki, each bookmark that a release pins
+//! 5. The protected bookmarks are the project's default bookmark (trunk), the
+//!    deploy bookmarks of its deploy settings, whose pushes run effects with the
+//!    project's secrets, and in a wiki each bookmark that a release pins
 //!    ([`release_pins`](crate::server::release_pins)). [`check_protected`]
 //!    refuses a change of one that isn't allowed:
 //!    - Nobody deletes a pinned bookmark (`409 bookmark_pinned`), neither with
@@ -112,8 +113,8 @@ use crate::server::proposals::rows;
 use crate::server::server_signing;
 use crate::server::signing::KeyRing;
 use crate::server::storage::MAX_PUBLISH_ATTEMPTS;
-use crate::server::storage::PinnedBookmarks;
 use crate::server::storage::now_millis;
+use crate::server::storage::{DeployBookmarks, PinnedBookmarks};
 
 /// Facts from the database that a push needs, gathered before the write lock.
 #[derive(Default)]
@@ -391,7 +392,9 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
         }
         let pinned = pinned_bookmarks(project, &changes).await?;
         let mut default_bookmark = String::new();
+        let mut deploy = None;
         if changes_bookmark(&changes) {
+            let deploy = deploy.insert(project.storage.deploy_bookmarks(project.id).await?);
             // After the refresh: a later change makes the operation below lose its race.
             default_bookmark = project.storage.default_bookmark(project.id).await?;
             check_protected(
@@ -400,6 +403,7 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
                 &request,
                 &default_bookmark,
                 pinned.as_ref(),
+                deploy,
                 &changes,
             )
             .await?;
@@ -436,10 +440,11 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
             added_pins: added_pins.into_iter().collect(),
             removed_pins: Vec::new(),
             default_bookmark,
+            deploy_bookmarks: deploy.iter().flatten().cloned().collect(),
         };
         let published = project
             .storage
-            .publish_op_under(project.id, &op, pinned.as_ref())
+            .publish_op_under(project.id, &op, pinned.as_ref(), deploy.as_ref())
             .await?;
         if !published {
             tracing::info!(project = %project.key, seq, "lost race for operation; retrying push");
@@ -511,11 +516,29 @@ pub fn default_bookmark_in_use(name: &str, why: &str) -> ApiError {
     )
 }
 
+/// The refusal to delete or rewrite the deploy bookmark `name` with a merge: a
+/// move of it runs effects. `why` says what was refused.
+pub fn deploy_bookmark_in_use(name: &str, why: &str) -> ApiError {
+    ApiError::conflict(
+        "bookmark_in_use",
+        format!("the bookmark {name} deploys the project, {why}"),
+    )
+}
+
 /// The protected bookmark `name` for a message; `None` if it isn't one: neither
-/// the default bookmark `trunk` nor pinned by `releases`.
-fn protected(name: &str, trunk: &str, releases: Option<&Vec<String>>) -> Option<String> {
+/// the default bookmark `trunk`, nor one of the bookmarks `deploy`, nor pinned by
+/// `releases`.
+fn protected(
+    name: &str,
+    trunk: &str,
+    deploy: &DeployBookmarks,
+    releases: Option<&Vec<String>>,
+) -> Option<String> {
     if name == trunk {
         return Some(format!("the default bookmark {name}"));
+    }
+    if deploy.contains(name) {
+        return Some(format!("the deploy bookmark {name}"));
     }
     releases.map(|tags| format!("the bookmark {name}, pinned by {},", named_releases(tags)))
 }
@@ -533,7 +556,11 @@ pub async fn move_refusal(
     }
     let pinned = project.storage.pinned_bookmarks(project.id).await?;
     let trunk = project.storage.default_bookmark(project.id).await?;
-    Ok(protected(name, &trunk, pinned.get(name)).map(|bookmark| push_forbidden(&bookmark)))
+    let deploy = project.storage.deploy_bookmarks(project.id).await?;
+    Ok(
+        protected(name, &trunk, &deploy, pinned.get(name))
+            .map(|bookmark| push_forbidden(&bookmark)),
+    )
 }
 
 /// The refusal to push the protected bookmark that `bookmark` describes.
@@ -556,6 +583,7 @@ async fn check_protected(
     request: &Publish<'_>,
     trunk: &str,
     pinned: Option<&PinnedBookmarks>,
+    deploy: &DeployBookmarks,
     changes: &[pb::RefChange],
 ) -> ApiResult<()> {
     for change in changes
@@ -572,7 +600,7 @@ async fn check_protected(
         }
         match request.authority {
             Authority::Protocol => {
-                let Some(bookmark) = protected(name, trunk, releases) else {
+                let Some(bookmark) = protected(name, trunk, deploy, releases) else {
                     continue;
                 };
                 if let Some(rules) = &request.context.trunk {
@@ -589,9 +617,14 @@ async fn check_protected(
                     return Err(bookmark_pinned(name, tags, why));
                 }
                 // Only a merge has a source.
-                if context.source_bookmarks.contains(name) && name == trunk {
+                if context.source_bookmarks.contains(name) {
                     let why = "so a merge leaves it where it is; try again";
-                    return Err(default_bookmark_in_use(name, why));
+                    if name == trunk {
+                        return Err(default_bookmark_in_use(name, why));
+                    }
+                    if deploy.contains(name) {
+                        return Err(deploy_bookmark_in_use(name, why));
+                    }
                 }
             }
         }
@@ -934,13 +967,8 @@ pub async fn check_commits(project: &Project, overlay: &Overlay) -> ApiResult<()
 /// present and so is every object reachable from its trees. Refuses one that adds
 /// a folder nested deeper than [`MAX_TREE_DEPTH`](shelter_proto::walk::MAX_TREE_DEPTH)
 /// or a path longer than [`MAX_PATH_BYTES`](shelter_proto::walk::MAX_PATH_BYTES).
-async fn verify_closure(project: &Project, overlay: &Overlay) -> ApiResult<()> {
-    let new_commits: HashMap<&Bytes, &Arc<pb::Commit>> = overlay
-        .commits
-        .iter()
-        .filter(|(id, _)| !project.with_graph(|graph| graph.contains(id)))
-        .collect();
-    let order = topo_order(project, &new_commits)?;
+pub(crate) async fn verify_closure(project: &Project, overlay: &Overlay) -> ApiResult<()> {
+    let order = new_commits(project, overlay)?;
     let source = ProjectSource {
         project,
         overlay: Some(overlay),
@@ -969,6 +997,16 @@ async fn verify_closure(project: &Project, overlay: &Overlay) -> ApiResult<()> {
         })?;
     }
     Ok(())
+}
+
+/// The commits of `overlay` that are not published, parents first. Fails if a parent of one is
+/// neither published nor in `overlay`.
+pub(crate) fn new_commits(project: &Project, overlay: &Overlay) -> ApiResult<Vec<Bytes>> {
+    let new: HashMap<&Bytes, &Arc<pb::Commit>> = project.with_graph(|graph| {
+        let commits = overlay.commits.iter();
+        commits.filter(|(id, _)| !graph.contains(id)).collect()
+    });
+    topo_order(project, &new)
 }
 
 /// Orders new commits parents-first, checking that every parent exists.

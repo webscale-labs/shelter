@@ -23,6 +23,10 @@
 //! names that exist, and their commits join the wants. Full clones request
 //! none, so the clone cache key covers bookmarks and tags only.
 //!
+//! `FetchRequest.wants` names commits by ID. One that only a hidden ref keeps
+//! ([`hidden_refs`](crate::server::hidden_refs)) is sent to those who may read that ref, and is
+//! unknown to everyone else.
+//!
 //! `FetchRequest.capabilities` lists optional features the client handles;
 //! with `abort-record`, a failure after the response started ends the pack
 //! with an abort record carrying the error instead of cutting the
@@ -57,6 +61,7 @@ use treat::axum::response::Response;
 use crate::server::api::{IMMUTABLE_PRIVATE, if_none_match};
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
+use crate::server::project::Overlay;
 use crate::server::project::PackMeta;
 use crate::server::project::Project;
 use crate::server::project::ProjectSource;
@@ -90,9 +95,16 @@ struct Selection {
     header: pb::FetchResponseHeader,
     commits: Vec<Bytes>,
     hints: PredecessorHints,
+    /// The packs of the hidden refs that hold some of `commits`.
+    hidden: Overlay,
 }
 
-pub async fn fetch(project: Arc<Project>, request: pb::FetchRequest) -> ApiResult<Response> {
+/// Answers a fetch. `hidden` has the packs of the hidden refs whose commits the caller may fetch.
+pub async fn fetch(
+    project: Arc<Project>,
+    request: pb::FetchRequest,
+    hidden: Overlay,
+) -> ApiResult<Response> {
     project.refresh().await?;
     let full_clone = request.haves.is_empty()
         && request.wants.is_empty()
@@ -102,7 +114,7 @@ pub async fn fetch(project: Arc<Project>, request: pb::FetchRequest) -> ApiResul
     if full_clone && project.limits().clone_cache_max > 0 {
         return cached_clone(project, request).await;
     }
-    let selection = select(&project, project.current_view(), &request)?;
+    let selection = select(&project, project.current_view(), &request, hidden)?;
     let abort_record = request
         .capabilities
         .iter()
@@ -111,7 +123,13 @@ pub async fn fetch(project: Arc<Project>, request: pb::FetchRequest) -> ApiResul
 }
 
 /// Selects what a fetch of `view` (the project's current view) sends.
-fn select(project: &Project, view: pb::View, request: &pb::FetchRequest) -> ApiResult<Selection> {
+fn select(
+    project: &Project,
+    view: pb::View,
+    request: &pb::FetchRequest,
+    hidden: Overlay,
+) -> ApiResult<Selection> {
+    let unpublished = wanted_hidden(project, &hidden, &request.wants);
     let partial = !request.bookmarks.is_empty();
     let requested: HashSet<&str> = request.bookmarks.iter().map(String::as_str).collect();
     let bookmarks: Vec<pb::Ref> = view
@@ -150,7 +168,14 @@ fn select(project: &Project, view: pb::View, request: &pb::FetchRequest) -> ApiR
                     wants.push(node);
                 }
             }
-            for id in &request.wants {
+            // The parents of the hidden commits are published, or hidden commits themselves.
+            let new: HashSet<&Bytes> = unpublished.iter().collect();
+            let parents = unpublished
+                .iter()
+                .flat_map(|id| &hidden.commits[id].parents)
+                .chain(&request.wants)
+                .filter(|id| !new.contains(id));
+            for id in parents {
                 let node = graph.lookup(id).ok_or_else(|| {
                     ApiError::not_found(
                         "unknown_commit",
@@ -182,6 +207,7 @@ fn select(project: &Project, view: pb::View, request: &pb::FetchRequest) -> ApiR
             let ids = missing
                 .into_iter()
                 .map(|node| graph.id(node).clone())
+                .chain(unpublished.iter().cloned())
                 .collect();
             Ok((ids, hints))
         })?;
@@ -203,6 +229,28 @@ fn select(project: &Project, view: pb::View, request: &pb::FetchRequest) -> ApiR
         },
         commits,
         hints,
+        hidden,
+    })
+}
+
+/// The commits of `hidden` that `wants` reach and that are not published, parents first.
+fn wanted_hidden(project: &Project, hidden: &Overlay, wants: &[Bytes]) -> Vec<Bytes> {
+    project.with_graph(|graph| {
+        let new = |id: &Bytes| !graph.contains(id) && hidden.commits.contains_key(id);
+        let mut order = Vec::new();
+        let mut seen = HashSet::new();
+        let wanted = wants.iter().filter(|id| new(id));
+        let mut stack: Vec<(&Bytes, bool)> = wanted.map(|id| (id, false)).collect();
+        while let Some((id, expanded)) = stack.pop() {
+            if expanded {
+                order.push(id.clone());
+            } else if seen.insert(id) {
+                stack.push((id, true));
+                let parents = hidden.commits[id].parents.iter();
+                stack.extend(parents.filter(|id| new(id)).map(|id| (id, false)));
+            }
+        }
+        order
     })
 }
 
@@ -212,14 +260,17 @@ fn select(project: &Project, view: pb::View, request: &pb::FetchRequest) -> ApiR
 /// object sent earlier in this response.
 fn choose_frames(
     project: &Project,
+    hidden: &Overlay,
     items: &[PlanItem],
     sent: &mut HashSet<(ObjectKind, Bytes)>,
 ) -> ApiResult<Vec<FrameRef>> {
     let mut frames = Vec::with_capacity(items.len());
     for item in items {
-        let loc = project.locate(item.kind, &item.id).ok_or_else(|| {
-            ApiError::internal(format!("{} {} vanished", item.kind, hex::encode(&item.id)))
-        })?;
+        let loc = project
+            .locate_in(Some(hidden), item.kind, &item.id)
+            .ok_or_else(|| {
+                ApiError::internal(format!("{} {} vanished", item.kind, hex::encode(&item.id)))
+            })?;
         let frame = match &loc.delta {
             Some(delta)
                 if item.base.as_ref() == Some(&delta.base)
@@ -280,7 +331,7 @@ async fn copy_frames(
 async fn write_pack(project: &Project, selection: &Selection, tx: &Chunks) -> ApiResult<()> {
     let source = ProjectSource {
         project,
-        overlay: None,
+        overlay: Some(&selection.hidden),
     };
     let mut planner = Planner::new(&source, project.root_commit_id(), project.empty_tree_id());
     let mut writer = PackWriter::new();
@@ -300,7 +351,7 @@ async fn write_pack(project: &Project, selection: &Selection, tx: &Chunks) -> Ap
             .map(Vec::as_slice)
             .unwrap_or_default();
         planner.add_commit_with_hints(id, hints).await?;
-        let frames = choose_frames(project, &planner.take_items(), &mut sent)?;
+        let frames = choose_frames(project, &selection.hidden, &planner.take_items(), &mut sent)?;
         copy_frames(project, &frames, &mut writer).await?;
         if writer.buffered_len() >= CHUNK_SIZE
             && tx
@@ -379,7 +430,7 @@ async fn cached_clone(project: Arc<Project>, request: pb::FetchRequest) -> ApiRe
     let view = project.current_view();
     let view_key = view_key(&view);
     let snapshot = clone_snapshot(&project, CloneKind::Shelter, &view_key, async || {
-        let selection = select(&project, view, &request)?;
+        let selection = select(&project, view, &request, Overlay::default())?;
         // Snapshots are shared by every cloner, so they never carry an abort record.
         Ok(spawn_producer(project.clone(), selection, false))
     })

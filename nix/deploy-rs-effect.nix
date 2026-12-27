@@ -1,101 +1,128 @@
-# Hercules CI-compatible `deploy-rs` effect helper (`agent-docs/nix-forge-plan.md` §6).
+# A Hercules CI effect that deploys one profile of a deploy-rs node (`agent-docs/nix-forge-plan.md` §6).
 #
-# Evaluates the target node's profile path at eval time so its closure is staged in the effect's
-# `inputDrvs` (nothing is evaluated inside the deploy VM). At run time:
-# - Routes SSH over Playpen's HTTP CONNECT egress proxy (`ProxyCommand`) using the vsock-forwarded
-#   host SSH agent (`SSH_AUTH_SOCK`) holding Shelter's short-lived OpenSSH user certificate.
-# - Sets `ServerAliveInterval 30` and `ServerAliveCountMax 3` to avoid proxy idle timeouts during
-#   deploy-rs activation/rollback waits.
-# - Passes `-F <ssh_config>` via both `~/.ssh/config` and `NIX_SSHOPTS` so `nix copy` /
-#   `nix-copy-closure` use the same tunnel and strict `known_hosts` verification.
-# - Computes `effectTimeout` strictly greater than `activationTimeout + confirmTimeout`.
-{ pkgs
-, deployRs ? pkgs.deploy-rs
-}:
+#   herculesCI.onPush.default.outputs.effects.web1 =
+#     shelter.lib.effects.deployRs { deploy = self.deploy; node = "web1"; };
+#
+# `node` is the name in `deploy.nodes`. The profile is built with the effect's other inputs, so the
+# effect evaluates nothing: it copies the profile and runs the `activate-rs` in it, as `deploy` would,
+# with the same settings (of the profile, the node, or `deploy`) and the same rollbacks.
+#
+# SSH goes through the sandbox's egress proxy, so the deploy settings must allow the host and have its
+# key in `known_hosts`. The key is the job's certificate, in the agent at `SSH_AUTH_SOCK`.
+#
+# A dry run only says what it would deploy, or with SSH enabled for dry runs activates with
+# `--dry-activate`.
+{ pkgs, lib ? pkgs.lib }:
 
-{ node
+{ deploy
+, node
 , profile ? "system"
-, name ? "deploy-${node.hostname or "node"}-${profile}"
-, sshUser ? (node.sshUser or "root")
-, sshPort ? (node.sshPort or 22)
-, activationTimeout ? (node.activationTimeout or 240)
-, confirmTimeout ? (node.confirmTimeout or 30)
-, magicRollback ? (node.magicRollback or true)
-, autoRollback ? (node.autoRollback or true)
+, name ? "deploy-${node}" + lib.optionalString (profile != "system") "-${profile}"
+  # The `nixosConfigurations` this deploys, for Shelter's Fleet page.
+, nixosHosts ? [ node ]
 , noSupersede ? false
-, extraArgs ? [ ]
 }:
 
 let
-  profileCfg = node.profiles.${profile};
-  profilePath = profileCfg.path;
-  hostname = node.hostname;
-  # Timeout must exceed activation + confirm time plus closure copy/rollback headroom.
-  effectTimeout = activationTimeout + confirmTimeout + 90;
-  extraArgsStr = pkgs.lib.escapeShellArgs extraArgs;
-  script = pkgs.writeShellScript "shelter-deploy-rs-${name}" ''
+  nodeConfig = deploy.nodes.${node} or (throw "deploy.nodes has no node ${node}");
+  profileConfig = nodeConfig.profiles.${profile} or (throw "deploy.nodes.${node} has no profile ${profile}");
+  levels = [ profileConfig nodeConfig deploy ];
+  setting = option: default:
+    let set = lib.filter (level: (level.${option} or null) != null) levels; in
+    if set == [ ] then default else (lib.head set).${option};
+
+  hostname = nodeConfig.hostname;
+  sshUser = setting "sshUser" "root";
+  user = setting "user" sshUser;
+  sudo = lib.optionalString (user != sshUser) "${setting "sudo" "sudo -u"} ${user} ";
+  sshOpts = lib.concatMap (level: level.sshOpts or [ ]) (lib.reverseList levels);
+  tempPath = setting "tempPath" "/tmp";
+  activationTimeout = setting "activationTimeout" 240;
+  confirmTimeout = setting "confirmTimeout" 30;
+  magicRollback = setting "magicRollback" true;
+  autoRollback = setting "autoRollback" true;
+
+  path = profileConfig.path;
+  activateRs = command: "${sudo}${path}/activate-rs ${command} '${path}' --temp-path '${tempPath}'";
+  activate = lib.concatStringsSep " " ([
+    (activateRs "activate")
+    (if (profileConfig.profilePath or null) != null
+    then "--profile-path '${profileConfig.profilePath}'"
+    else "--profile-user ${user} --profile-name ${profile}")
+    "--confirm-timeout ${toString confirmTimeout}"
+  ] ++ lib.optional autoRollback "--auto-rollback");
+
+  script = pkgs.writeShellScript "shelter-deploy-rs" ''
     set -euo pipefail
+    export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.netcat pkgs.nix pkgs.openssh ]}
+    export HOME="$NIX_BUILD_TOP/home"
+    target=${lib.escapeShellArg "${sshUser}@${hostname}"}
+    profile=${path}
+    remote() { ssh "''${ssh_options[@]}" "$target" "$@"; }
 
-    mkdir -p "$HOME/.ssh"
-    chmod 700 "$HOME/.ssh"
-
-    KNOWN_HOSTS="''${SHELTER_KNOWN_HOSTS:-/tmp/shelter-known-hosts}"
-    if [ ! -s "$KNOWN_HOSTS" ]; then
-      echo "shelter-deploy-rs: missing or empty known_hosts at $KNOWN_HOSTS" >&2
+    if [ "''${SHELTER_DRY_RUN:-}" = 1 ] && [ "''${SHELTER_DRY_RUN_SSH:-}" != 1 ]; then
+      echo "Dry run: would deploy $profile to $target."
+      exit 0
+    fi
+    if [ ! -s "$SHELTER_KNOWN_HOSTS" ]; then
+      echo "The project's deploy settings have no known_hosts, so the key of ${hostname} cannot be checked." >&2
       exit 1
     fi
 
-    PROXY_URL="''${HTTPS_PROXY:-''${HTTP_PROXY:-}}"
-    PROXY_LINE=""
-    if [ -n "$PROXY_URL" ]; then
-      PROXY_HOSTPORT="''${PROXY_URL#http://}"
-      PROXY_HOSTPORT="''${PROXY_HOSTPORT#https://}"
-      PROXY_HOSTPORT="''${PROXY_HOSTPORT%/}"
-      PROXY_LINE="  ProxyCommand ${pkgs.netcat}/bin/nc -X connect -x $PROXY_HOSTPORT %h %p"
+    mkdir -p "$HOME/.ssh"
+    config="$HOME/.ssh/config"
+    proxy=''${HTTPS_PROXY#http://}
+    {
+      echo "Host *"
+      echo "  UserKnownHostsFile $SHELTER_KNOWN_HOSTS"
+      echo "  StrictHostKeyChecking yes"
+      echo "  BatchMode yes"
+      # The proxy closes quiet connections, and an activation can be quiet for minutes.
+      echo "  ServerAliveInterval 30"
+      echo "  ServerAliveCountMax 3"
+      echo "  ProxyCommand nc -X connect -x ''${proxy%/} %h %p"
+    } >"$config"
+    ssh_options=(-F "$config" ${lib.escapeShellArgs sshOpts})
+    export NIX_SSHOPTS="''${ssh_options[*]}"
+
+    echo "Copying $profile to $target."
+    nix --extra-experimental-features nix-command copy --no-check-sigs --substitute-on-destination \
+      --to "ssh://$target" "$profile"
+
+    if [ "''${SHELTER_DRY_RUN:-}" = 1 ]; then
+      remote ${lib.escapeShellArg "${activate} --dry-activate"}
+      exit 0
     fi
-
-    SSH_CONFIG="$HOME/.ssh/config"
-    cat > "$SSH_CONFIG" <<EOF
-Host *
-  User ${sshUser}
-  Port ${toString sshPort}
-  UserKnownHostsFile $KNOWN_HOSTS
-  StrictHostKeyChecking yes
-  BatchMode yes
-  ServerAliveInterval 30
-  ServerAliveCountMax 3
-$PROXY_LINE
-EOF
-    chmod 600 "$SSH_CONFIG"
-
-    export NIX_SSHOPTS="-F $SSH_CONFIG"
-    echo "[shelter-deploy-rs] deploying profile '${profile}' (${profilePath}) to ${sshUser}@${hostname}:${toString sshPort}"
-
-    exec ${deployRs}/bin/deploy \
-      --skip-checks \
-      --hostname "${hostname}" \
-      --ssh-user "${sshUser}" \
-      --ssh-opts "-F $SSH_CONFIG" \
-      --activation-timeout "${toString activationTimeout}" \
-      --confirm-timeout "${toString confirmTimeout}" \
-      ${pkgs.lib.optionalString (!magicRollback) "--magic-rollback false"} \
-      ${pkgs.lib.optionalString (!autoRollback) "--auto-rollback false"} \
-      ${extraArgsStr} \
-      ".#${hostname}.${profile}"
+    echo "Activating it."
+    ${if !magicRollback then "remote ${lib.escapeShellArg activate}" else ''
+      # The host rolls back unless this deletes the canary over a new connection.
+      remote ${lib.escapeShellArg "${activate} --magic-rollback"} &
+      activation=$!
+      remote ${lib.escapeShellArg "${activateRs "wait"} --activation-timeout ${toString activationTimeout}"} &
+      waiting=$!
+      status=0
+      wait -n -p ended "$activation" "$waiting" || status=$?
+      if [ "$ended" = "$activation" ] || [ "$status" != 0 ]; then
+        kill "$waiting" 2>/dev/null || true
+        # Its output says why. If it did activate, it now rolls back.
+        wait "$activation" || true
+        echo "The profile was not activated." >&2
+        exit 1
+      fi
+      canary=''${profile#/nix/store/}
+      remote "${sudo}rm ${tempPath}/deploy-rs-canary-''${canary%%-*}"
+      echo "Confirmed the activation."
+      wait "$activation"
+    ''}
+    echo "Deployed ${profile} of ${node}."
   '';
 in
 pkgs.stdenvNoCC.mkDerivation {
-  inherit name;
+  inherit name noSupersede;
   isEffect = true;
-  inherit noSupersede effectTimeout;
-  dontUnpack = true;
-  dontBuild = true;
-  installPhase = ''
-    mkdir -p "$out/bin"
-    ln -s ${script} "$out/bin/run-effect"
-    echo "${profilePath}" > "$out/profile-path"
-  '';
-  passthru = {
-    inherit profilePath hostname profile activationTimeout confirmTimeout effectTimeout;
-  };
+  phases = [ "effectPhase" ];
+  effectPhase = "exec ${script}";
+  # The activation is limited on its own. The rest is for copying the closure and rolling back.
+  effectTimeout = activationTimeout + confirmTimeout + 900;
+  passthru.shelterHosts = nixosHosts;
 }

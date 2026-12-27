@@ -24,6 +24,11 @@ rest of the REST API (a session, a bearer token, or an API token as the HTTP Bas
 
 Nix accepts any URL prefix as a substituter, so the cache lives under the project's REST path.
 
+**Private inputs:** everyone who reads the project can read its cache, also where the build log is hidden
+from them because of a private input ([Trust](combined-checks.md#trust)). What trunk builds may contain
+that input's source. This is intended: the maintainers who grant an input or add a source-fetch secret are
+told so in the settings.
+
 ## Signing and validation
 
 `src/server/nix_cache.rs` holds a process-wide ed25519 key (`shelter-cache`) and renders each
@@ -32,7 +37,9 @@ Nix accepts any URL prefix as a substituter, so the cache lives under the projec
 names), and `Sig:` over Nix's fingerprint
 (`1;<store path>;<nar hash>;<nar size>;<references>`).
 
-The guest never holds the key. A trunk CI job that passes exports its built outputs:
+The guest never holds the key, and neither does a remote runner, which sends the same tar to
+`POST /api/v1/runner/jobs/{id}/artifacts`. A trunk CI job that passes exports its built outputs, and the default dev
+shell on its own if the project caches it, so that a large shell can't cost the packages their export:
 
 - `NixSession::export` of Playpen's `playpen-nix` dumps each output's runtime closure as
   NARs and writes a tar of `manifest.json` plus `nar/<hash>.nar`.

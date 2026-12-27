@@ -30,6 +30,8 @@ export function FlakeAttrInspectorCard({
   const [loading, setLoading] = React.useState(false);
   const [result, setResult] = React.useState<FlakeAttrEvalResult | null>(null);
   const [error, setError] = React.useState<string | null>(null);
+  // Only the answer to the latest question shows.
+  const latest = React.useRef(0);
 
   const runEval = React.useCallback(
     (target: string) => {
@@ -38,12 +40,16 @@ export function FlakeAttrInspectorCard({
       setAttrPath(cleaned);
       setLoading(true);
       setError(null);
+      const request = ++latest.current;
       inspectFlakeAttr(path, rev, cleaned).then(
         (res) => {
+          if (request !== latest.current) return;
           setResult(res);
           setLoading(false);
         },
         (err: unknown) => {
+          if (request !== latest.current) return;
+          setResult(null);
           setError(errorMessage(err));
           setLoading(false);
         },
@@ -109,7 +115,7 @@ export function FlakeAttrInspectorCard({
       </div>
 
       {error && (
-        <p className="rounded-md border border-danger/40 bg-danger/10 px-2.5 py-1.5 font-mono text-caption text-danger">
+        <p className="rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 font-mono text-caption text-destructive">
           {error}
         </p>
       )}

@@ -2,13 +2,22 @@
 //!
 //! All runner HTTP endpoints live under [`RUNNER_API_PREFIX`] (`/api/v1/runner`):
 //! - `POST /api/v1/runner/poll` (runner bearer token `shlr_...`)
-//! - `GET  /api/v1/runner/jobs/{job_id}/source` (per-lease bearer token `shlj_...`)
-//! - `POST /api/v1/runner/jobs/{job_id}/heartbeat` (per-lease bearer token `shlj_...`)
-//! - `POST /api/v1/runner/jobs/{job_id}/progress` (per-lease bearer token `shlj_...`)
-//! - `POST /api/v1/runner/jobs/{job_id}/artifacts` (per-lease bearer token `shlj_...`)
-//! - `POST /api/v1/runner/jobs/{job_id}/complete` (per-lease bearer token `shlj_...`)
+//!
+//! The rest are below `/api/v1/runner/jobs/{job_id}` and take the bearer token of the lease
+//! (`shlj_...`):
+//! - `GET  /source` and `GET /trees/{index}`: the checkout and the pinned trees it needs
+//! - `POST /plan`: what to build, once the manifest is known
+//! - `POST /heartbeat` and `POST /progress`: extend the lease; either may answer `cancelled`
+//! - `POST /artifacts`: NARs of a trunk build for the project's binary cache
+//! - `PUT  /files/{kind}/{name}` and `GET /files/{kind}/{name}`: see [`RunnerFileKind`]
+//! - `POST /ssh-cert`: the deploy certificate of an effect
+//! - `POST /complete`
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+
+use crate::pins::SourcePins;
 
 /// Prefix of static enrollment bearer tokens held by a `shelter-runner` daemon.
 pub const RUNNER_TOKEN_PREFIX: &str = "shlr_";
@@ -42,6 +51,10 @@ pub enum RunnerJobKind {
     Trunk,
     ProposalCheck,
     Effect,
+    /// The checks of an unpublished commit, and maybe a dry run of its effects.
+    Scratch,
+    /// Rebuilds of trunk outputs, compared with the first build.
+    Reproducibility,
 }
 
 /// Terminal status reported by a runner when completing a job.
@@ -52,24 +65,107 @@ pub enum RunnerJobStatus {
     Failed,
     TimedOut,
     Error,
+    /// The runner stopped the job because the server cancelled it. Another runner may take it,
+    /// except for an effect, which never runs twice by itself.
+    Cancelled,
 }
 
-/// Resource limits the server instructs a runner to apply to a sandboxed job.
+/// Time and size limits that belong to a kind of job. The size of the VM and the time of the flake
+/// checks are the runner's own settings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobLimits {
-    pub cpus: u8,
-    pub memory_mib: u32,
-    pub check_timeout_secs: u64,
+    /// For the changed packages of a proposal, on top of the time of its checks.
+    pub proposal_build_secs: u64,
+    /// For output a trunk build only caches or indexes, such as a dev shell.
+    pub optional_build_secs: u64,
+    /// For all rebuilds of a reproducibility job together. A rebuild that has started may finish
+    /// within its own limit.
+    pub rebuild_total_secs: u64,
+    /// For the first build and the rebuild of one package.
+    pub rebuild_secs: u64,
+    /// The NARs of differing outputs that one reproducibility job may keep, in bytes.
+    pub rebuild_nar_bytes: u64,
 }
 
 impl Default for JobLimits {
     fn default() -> Self {
         Self {
-            cpus: 2,
-            memory_mib: 4096,
-            check_timeout_secs: 300,
+            proposal_build_secs: 600,
+            optional_build_secs: 600,
+            rebuild_total_secs: 3600,
+            rebuild_secs: 1800,
+            rebuild_nar_bytes: 512 << 20,
         }
     }
+}
+
+/// What a file sent through `/files/{kind}/{name}` is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunnerFileKind {
+    /// The closure an effect needs, as the sandbox exported it. A trunk job uploads it, named by
+    /// [`derivation_file_name`] of the effect, and the effect's job downloads it again.
+    EffectClosure,
+    /// An `index.scip` of a trunk job, named by [`ScipBuild::name`].
+    Scip,
+    /// A NAR of an output that did not rebuild to the same bytes, named by
+    /// [`ReproOutput::nar_name`].
+    ReproNar,
+    /// A Hercules CI state file of the project of an effect job, which may read and write it.
+    EffectState,
+}
+
+impl RunnerFileKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EffectClosure => "effect-closure",
+            Self::Scip => "scip",
+            Self::ReproNar => "repro-nar",
+            Self::EffectState => "effect-state",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        [
+            Self::EffectClosure,
+            Self::Scip,
+            Self::ReproNar,
+            Self::EffectState,
+        ]
+        .into_iter()
+        .find(|kind| kind.as_str() == raw)
+    }
+
+    /// The largest file of this kind.
+    pub const fn max_bytes(self) -> u64 {
+        match self {
+            Self::EffectClosure => 4 << 30,
+            Self::Scip => 256 << 20,
+            Self::ReproNar => 256 << 20,
+            Self::EffectState => 16 << 20,
+        }
+    }
+}
+
+/// Whether `name` may name a file of `/files/{kind}/{name}`: it is one plain path segment.
+pub fn is_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// The name of the file that belongs to a derivation: the hash of its store path.
+pub fn derivation_file_name(derivation: &str) -> Option<&str> {
+    let (hash, name) = derivation
+        .strip_prefix("/nix/store/")?
+        .split_at_checked(32)?;
+    let valid = hash
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase());
+    (valid && name.starts_with('-') && name.ends_with(".drv")).then_some(hash)
 }
 
 /// Request body of `POST /api/v1/runner/poll`.
@@ -151,6 +247,10 @@ pub struct FetchCredentialsRef {
     pub cache_scope: Option<String>,
     #[serde(default)]
     pub rules: Vec<FetchCredentialRuleRef>,
+    /// The only pins of the checkout to fetch with the credentials. The runner fetches the others in a
+    /// VM without them, whatever their host.
+    #[serde(default)]
+    pub pins: SourcePins,
 }
 
 /// Allowed target host for a Hercules CI effect job (with optional admin-approved private host).
@@ -189,10 +289,62 @@ impl std::fmt::Debug for EffectCredentialRuleRef {
     }
 }
 
-/// Effect execution plan delivered transiently to a trusted remote runner for `RunnerJobKind::Effect`.
+/// A private key for the host-side SSH agent of an effect. It never enters the VM.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectSshKeyRef {
+    pub secret_id: String,
+    pub name: String,
+    pub private_key: String,
+}
+
+impl std::fmt::Debug for EffectSshKeyRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EffectSshKeyRef")
+            .field("secret_id", &self.secret_id)
+            .field("name", &self.name)
+            .field("private_key", &"<redacted>")
+            .finish()
+    }
+}
+
+/// What one run of an effect did, as stored in `sandbox_jobs.result_json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EffectResultSummary {
+    pub exit_code: Option<i32>,
+    pub duration_ms: i64,
+    pub secrets_used: Vec<String>,
+    pub hosts_used: Vec<String>,
+    /// Names of `file` secrets whose real values entered the VM.
+    pub enters_vm_secrets: Vec<String>,
+    pub ssh_sign_count: i64,
+    pub ca_key_id: Option<String>,
+}
+
+/// Effect execution plan delivered transiently to a trusted remote runner for `RunnerJobKind::Effect`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectJobConfig {
     pub effect_name: String,
+    /// The effect's derivation, whose builder runs in the effects sandbox.
+    pub derivation: String,
+    /// Whether `GET /files/effect-closure/{name}` has the effect's closure. Without it the runner
+    /// evaluates the commit and builds the closure itself.
+    #[serde(default)]
+    pub closure_staged: bool,
+    /// Requests go to a recording sink instead of to their hosts.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Whether an effect that names no secrets in its `secretsMap` gets none, instead of all.
+    #[serde(default)]
+    pub only_mapped_secrets: bool,
+    /// The hosts whose requests a dry run records, because their secret has no value for dry runs.
+    #[serde(default)]
+    pub recorded_hosts: Vec<String>,
+    /// The Hercules CI variables of the sandbox. They hold no secrets.
+    #[serde(default)]
+    pub environment: BTreeMap<String, String>,
+    #[serde(default)]
+    pub ssh_keys: Vec<EffectSshKeyRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bookmark: Option<String>,
     pub timeout_secs: u64,
@@ -217,6 +369,13 @@ impl std::fmt::Debug for EffectJobConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EffectJobConfig")
             .field("effect_name", &self.effect_name)
+            .field("derivation", &self.derivation)
+            .field("closure_staged", &self.closure_staged)
+            .field("dry_run", &self.dry_run)
+            .field("only_mapped_secrets", &self.only_mapped_secrets)
+            .field("recorded_hosts", &self.recorded_hosts)
+            .field("environment", &self.environment)
+            .field("ssh_keys", &self.ssh_keys)
             .field("bookmark", &self.bookmark)
             .field("timeout_secs", &self.timeout_secs)
             .field("allowed_deploy_hosts", &self.allowed_deploy_hosts)
@@ -236,7 +395,7 @@ pub struct ClaimedJob {
     pub job_id: String,
     pub kind: RunnerJobKind,
     pub project_path: String,
-    /// Stable per-project cache namespace key used on the runner's local disk cache.
+    /// The build cache to use on the runner's disk: one for each project and set of private inputs.
     pub project_cache_key: String,
     pub commit_id: String,
     #[serde(default)]
@@ -250,6 +409,9 @@ pub struct ClaimedJob {
     pub lease_ttl_secs: u64,
     /// Relative path on the Shelter server from which to download the checkout tar archive.
     pub source_url: String,
+    /// The server's public origin. Locked Git inputs below it come as `pinned_trees`.
+    #[serde(default)]
+    pub shelter_origin: Option<String>,
     /// Optional Shelter-hosted pinned trees required by `flake.lock` / Tack locks (C2).
     #[serde(default)]
     pub pinned_trees: Vec<PinnedTreeRef>,
@@ -259,17 +421,54 @@ pub struct ClaimedJob {
     /// Optional host-side proxy credentials for private source inputs (trusted runners only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetch_credentials: Option<FetchCredentialsRef>,
-    /// Effect execution configuration (present only for `RunnerJobKind::Effect` on trusted runners).
+    /// What `herculesCI` is evaluated with: the branch, the commit and the repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<serde_json::Value>,
+    /// The effect to run, or for [`RunnerJobKind::Scratch`] the template of its dry runs. Only a
+    /// runner that may run effects gets one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect: Option<EffectJobConfig>,
-    /// Optional pre-computed package derivation paths to build (empty means runner derives from manifest).
-    #[serde(default)]
-    pub packages_to_build: Vec<String>,
     /// Whether this job is allowed to upload NAR exports to `/artifacts` for binary cache signing.
     pub allow_cache_publish: bool,
     /// Whether the runner may update its local persistent build cache for this project.
     pub read_write_build_cache: bool,
     pub limits: JobLimits,
+}
+
+/// Request body of `POST /api/v1/runner/jobs/{job_id}/plan`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanRequest {
+    /// The manifest this job's evaluation printed.
+    pub manifest_json: String,
+}
+
+/// One index of the project's code that a trunk job makes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScipBuild {
+    /// Unique in the plan. Names the uploaded file.
+    pub name: String,
+    /// A derivation whose output is an `index.scip`, or the dev shell to run `indexer` in.
+    pub derivation: String,
+    /// `rust-analyzer` or `scip-typescript`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexer: Option<String>,
+}
+
+/// What a job builds. The server picks the derivations from the manifest, for its own jobs too.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BuildPlan {
+    /// The derivations that decide the job's result, or for a reproducibility job those to rebuild,
+    /// in this order.
+    pub packages: Vec<String>,
+    /// Derivations to cache with the packages. A failure is only logged.
+    pub dev_shells: Vec<String>,
+    /// Indices to make and upload. A failure is reported in [`CompleteRequest::scip_errors`].
+    pub scip: Vec<ScipBuild>,
+    /// Effects whose closures a trunk job uploads.
+    pub effects: Vec<String>,
+    /// What was left out and why, for the log.
+    pub note: String,
 }
 
 /// Request body of `POST /api/v1/runner/jobs/{job_id}/heartbeat`.
@@ -307,6 +506,10 @@ pub struct ProgressRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgressResponse {
     pub cancelled: bool,
+    /// The runner has no room for a more urgent job that waits. A reproducibility job then ends
+    /// before its next package.
+    #[serde(default)]
+    pub urgent_waiting: bool,
 }
 
 /// Response body of `POST /api/v1/runner/jobs/{job_id}/artifacts`.
@@ -314,6 +517,72 @@ pub struct ProgressResponse {
 pub struct ArtifactUploadResponse {
     pub published: u64,
     pub total: u64,
+    pub log: String,
+}
+
+/// How often the egress proxy used a credential rule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialHit {
+    pub rule_id: String,
+    pub hits: u64,
+}
+
+/// One signature the SSH agent of an effect made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshSignRef {
+    pub key_id: String,
+    /// The secret that holds the key, or none for the deploy certificate.
+    #[serde(default)]
+    pub secret_id: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    pub at_ms: i64,
+}
+
+/// What a rebuild of a derivation gave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReproStatus {
+    Reproducible,
+    Differs,
+    /// It did not build, or ran out of time.
+    Failed,
+}
+
+/// One output of a rebuilt derivation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReproOutput {
+    /// The output's name, such as `out` or `dev`.
+    pub name: String,
+    pub store_path: String,
+    /// The hash of the first build's NAR in Nix's base32.
+    pub original_hash: String,
+    pub rebuilt_hash: String,
+    /// Whether both NARs were uploaded. Only differing outputs have any, while the job's budget lasts.
+    #[serde(default)]
+    pub has_nars: bool,
+}
+
+impl ReproOutput {
+    /// The file name of a NAR of output number `index` of `derivation`.
+    pub fn nar_name(derivation: &str, index: usize, rebuilt: bool) -> Option<String> {
+        let which = if rebuilt { "rebuilt" } else { "original" };
+        Some(format!(
+            "{}.{index}.{which}",
+            derivation_file_name(derivation)?
+        ))
+    }
+}
+
+/// The result of rebuilding one derivation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReproOutcome {
+    pub derivation: String,
+    pub status: ReproStatus,
+    /// Every output, once both builds passed.
+    #[serde(default)]
+    pub outputs: Vec<ReproOutput>,
+    #[serde(default)]
     pub log: String,
 }
 
@@ -330,9 +599,32 @@ pub struct CompleteRequest {
     /// Structured derivation build graph JSON, if collected.
     #[serde(default)]
     pub graph_json: Option<String>,
-    /// Structured effect result summary JSON (for `RunnerJobKind::Effect`).
+    /// What the effect did (for [`RunnerJobKind::Effect`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result_json: Option<String>,
+    pub effect_result: Option<EffectResultSummary>,
+    /// The requests a dry run recorded, as JSON (for [`RunnerJobKind::Scratch`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_requests_json: Option<String>,
+    /// Closure snapshots of the packages a proposal check built, as `playpen-nix` printed them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshots_json: Option<String>,
+    /// The rebuilds of a reproducibility job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repro: Vec<ReproOutcome>,
+    /// Why an index of the plan was not made, by its name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scip_errors: BTreeMap<String, String>,
+    /// Uses of the fetch credentials and of the effect's rules, also of a job that failed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_hits: Vec<CredentialHit>,
+    /// Signatures of the effect's SSH agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_signs: Vec<SshSignRef>,
+    /// Wall-clock time of the evaluation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_peak_rss_bytes: Option<u64>,
     /// Final log tail (clamped by server to `MAX_LOG_BYTES`).
     #[serde(default)]
     pub log_tail: String,
@@ -342,6 +634,30 @@ pub struct CompleteRequest {
     /// Guest image digest used for this execution.
     #[serde(default)]
     pub image_id: Option<String>,
+}
+
+impl CompleteRequest {
+    /// A result that only has a log.
+    pub fn new(status: RunnerJobStatus, log_tail: impl Into<String>) -> Self {
+        Self {
+            status,
+            manifest_json: None,
+            report_json: None,
+            graph_json: None,
+            effect_result: None,
+            recorded_requests_json: None,
+            snapshots_json: None,
+            repro: Vec::new(),
+            scip_errors: BTreeMap::new(),
+            credential_hits: Vec::new(),
+            ssh_signs: Vec::new(),
+            eval_duration_ms: None,
+            eval_peak_rss_bytes: None,
+            log_tail: log_tail.into(),
+            elapsed_ms: None,
+            image_id: None,
+        }
+    }
 }
 
 /// Response body of `POST /api/v1/runner/jobs/{job_id}/complete`.
@@ -498,11 +814,12 @@ mod tests {
             lease_token: format!("{LEASE_TOKEN_PREFIX}abc"),
             lease_ttl_secs: DEFAULT_LEASE_TTL_SECS,
             source_url: "/api/v1/runner/jobs/42/source".into(),
+            shelter_origin: None,
             pinned_trees: vec![],
             extra_fetch_hosts: vec![],
             fetch_credentials: None,
+            repository: None,
             effect: None,
-            packages_to_build: vec![],
             allow_cache_publish: true,
             read_write_build_cache: true,
             limits: JobLimits::default(),
@@ -510,5 +827,24 @@ mod tests {
         let encoded = serde_json::to_string(&claim).unwrap();
         let decoded: ClaimedJob = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, claim);
+    }
+
+    #[test]
+    fn file_names_are_one_path_segment() {
+        let hash = "0123456789abcdfghijklmnpqrsvwxyz";
+        let drv = format!("/nix/store/{hash}-app-1.0?x=y.drv");
+        assert_eq!(derivation_file_name(&drv), Some(hash));
+        let nar = ReproOutput::nar_name(&drv, 1, true).unwrap();
+        assert!(is_file_name(hash) && is_file_name(&nar), "{nar}");
+        for bad in ["", ".", "..", ".hidden", "a/b", "a\\b", "a%2fb", "a b"] {
+            assert!(!is_file_name(bad), "{bad}");
+        }
+        for bad in [
+            format!("/nix/store/{hash}-app"),
+            format!("/nix/store/../../etc/passwd-{hash}.drv"),
+            format!("/nix/store/{}.drv", &hash[..20]),
+        ] {
+            assert_eq!(derivation_file_name(&bad), None, "{bad}");
+        }
     }
 }

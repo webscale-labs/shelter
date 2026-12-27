@@ -542,7 +542,7 @@ async fn a_push_checks_the_pins_there_are_when_it_is_published() {
     let publish = async |pinned| {
         let latest = storage.latest_op(wiki.id).await.unwrap().unwrap();
         let op = next_op(&latest, "raced".into(), "test".into());
-        let published = storage.publish_op_under(wiki.id, &op, Some(pinned)).await.unwrap();
+        let published = storage.publish_op_under(wiki.id, &op, Some(pinned), None).await.unwrap();
         let seq = storage.latest_seq(wiki.id).await.unwrap().unwrap();
         assert_eq!(seq, if published { op.seq } else { latest.seq });
         published

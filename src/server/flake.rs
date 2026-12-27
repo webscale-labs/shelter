@@ -15,6 +15,7 @@ use std::rc::Rc;
 use rnix::ast::{self, AstToken as _, HasEntry as _};
 use rowan::ast::{AstChildren, AstNode as _};
 use serde_json::{Map, Value};
+use shelter_proto::follows::{self, Follows, Found};
 
 /// The lock file versions Nix reads (`nix/src/libflake/lockfile.cc`). Version 5 may keep
 /// `lastModified` and `narHash` in an `info` object beside `locked`; version 7 adds `parent` (the
@@ -116,6 +117,7 @@ pub fn parse_lock(text: &str) -> Result<(FlakeLock, Vec<String>), String> {
         .get("nodes")
         .and_then(Value::as_object)
         .ok_or("has no nodes")?;
+    follows::check_sizes(nodes)?;
     if !nodes.contains_key(root) {
         return Err(format!("has no node for its root {root:?}"));
     }
@@ -189,7 +191,7 @@ pub fn parse_lock(text: &str) -> Result<(FlakeLock, Vec<String>), String> {
     }
 
     follows.resolve();
-    let mut steps = FOLLOWS_CHECK_STEPS;
+    let mut steps = follows::CHECK_STEPS;
     let mut unchecked = false;
     for Follower {
         node,
@@ -210,7 +212,7 @@ pub fn parse_lock(text: &str) -> Result<(FlakeLock, Vec<String>), String> {
             }
             Found::At(None) => Some(format!(
                 "input {name:?} of {key:?} follows {:?}, which does not exist",
-                follows.paths[id].join("/")
+                follows.names(id).join("/")
             )),
             Found::Cycle(Some(cycle)) => Some(format!(
                 "input {name:?} of {key:?} follows a cycle: {cycle}"
@@ -258,271 +260,6 @@ fn follows_path(value: &Value) -> Option<Vec<String>> {
         .iter()
         .map(|name| name.as_str().map(str::to_owned))
         .collect()
-}
-
-/// Steps that checking `follows` paths as Nix walks them ([`Follows::find`]) takes, at most, in
-/// one lock file. Real lock files take a few hundred; the paths left over when they run out are
-/// resolved without the check, with a problem.
-const FOLLOWS_CHECK_STEPS: usize = 1 << 18;
-
-/// The `follows` paths of a lock file, each once, and the nodes they lead to.
-///
-/// Nix resolves a path with `LockFile::findInput`: it walks the path's input names from the
-/// root, resolving every follows path it meets the same way, and fails when one call walks any
-/// path twice (a cycle, or two follows paths of one walk that lead through the same path), naming
-/// the paths from the first walk of that path on. [`Follows::resolve`] walks each path once and
-/// remembers where it leads and which paths it meets, so a chain of follows paths is resolved
-/// in linear time. A path that meets no cycle and, anywhere below it, no path that two walks
-/// meet cannot be walked twice in one call, so Nix finds where it leads too; only the other
-/// paths are walked again as Nix walks them, within [`FOLLOWS_CHECK_STEPS`].
-struct Follows<'a> {
-    nodes: &'a Map<String, Value>,
-    root: &'a str,
-    ids: HashMap<Vec<String>, usize>,
-    paths: Vec<Vec<String>>,
-    leads: Vec<Leads<'a>>,
-    /// The follows paths each path's walk meets, in order.
-    meets: Vec<Vec<usize>>,
-    /// Whether the walk of a path or of a path below it meets a path that two walks meet.
-    shared: Vec<bool>,
-}
-
-/// Where a follows path leads.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Leads<'a> {
-    Unwalked,
-    Walking,
-    Node(&'a str),
-    /// An input on the way is missing.
-    Missing,
-    /// The walk meets a path that is being walked.
-    Cycle,
-}
-
-/// One input of a walk.
-enum Step<'a> {
-    Node(&'a str),
-    Follows(&'a [Value]),
-    Missing,
-}
-
-/// Where Nix finds a follows path to lead.
-enum Found<'a> {
-    /// The node, or `None` when an input on the way is missing.
-    At(Option<&'a str>),
-    /// A path walked twice: the paths from its first walk on, when they were checked.
-    Cycle(Option<String>),
-}
-
-impl<'a> Follows<'a> {
-    fn new(nodes: &'a Map<String, Value>, root: &'a str) -> Self {
-        Self {
-            nodes,
-            root,
-            ids: HashMap::new(),
-            paths: Vec::new(),
-            leads: Vec::new(),
-            meets: Vec::new(),
-            shared: Vec::new(),
-        }
-    }
-
-    fn path(&mut self, path: &[String]) -> usize {
-        if let Some(&id) = self.ids.get(path) {
-            return id;
-        }
-        let id = self.paths.len();
-        self.ids.insert(path.to_vec(), id);
-        self.paths.push(path.to_vec());
-        self.leads.push(Leads::Unwalked);
-        self.meets.push(Vec::new());
-        self.shared.push(false);
-        id
-    }
-
-    fn step(&self, at: &str, name: &str) -> Step<'a> {
-        let nodes: &'a Map<String, Value> = self.nodes;
-        let input = nodes
-            .get(at)
-            .and_then(Value::as_object)
-            .and_then(|node| node.get("inputs"))
-            .and_then(|inputs| inputs.get(name));
-        match input {
-            Some(Value::String(child)) if nodes.contains_key(child.as_str()) => {
-                Step::Node(child.as_str())
-            }
-            Some(Value::Array(names)) if names.iter().all(Value::is_string) => Step::Follows(names),
-            _ => Step::Missing,
-        }
-    }
-
-    /// Walks every path once, which settles `leads`, `meets`, and `shared`.
-    fn resolve(&mut self) {
-        // The paths in the order their walks end: a walk ends after the walks of the paths it
-        // meets, but at a cycle, where Nix's walk decides anyway.
-        let mut ended = Vec::new();
-        let mut start = 0;
-        while start < self.paths.len() {
-            self.walk(start, &mut ended);
-            start += 1;
-        }
-        let mut met = vec![0_usize; self.paths.len()];
-        for meets in &self.meets {
-            for &id in meets {
-                met[id] += 1;
-            }
-        }
-        for id in ended {
-            let shared = self.meets[id]
-                .iter()
-                .any(|&below| met[below] > 1 || self.shared[below]);
-            self.shared[id] = shared;
-        }
-    }
-
-    /// Walks `start` and the paths it meets that were not walked yet.
-    fn walk(&mut self, start: usize, ended: &mut Vec<usize>) {
-        if self.leads[start] != Leads::Unwalked {
-            return;
-        }
-        self.leads[start] = Leads::Walking;
-        // The paths being walked: each with the number of its names walked and the node reached.
-        let mut stack = vec![(start, 0, self.root)];
-        // Where the last path whose walk ended leads.
-        let mut returned = None;
-        while let Some(&(id, walked, at)) = stack.last() {
-            let next = match returned.take() {
-                Some(Leads::Node(node)) => Ok(node),
-                Some(other) => Err(other),
-                None => match self.paths[id].get(walked) {
-                    None => Err(Leads::Node(at)),
-                    Some(name) => match self.step(at, name) {
-                        Step::Node(node) => Ok(node),
-                        Step::Missing => Err(Leads::Missing),
-                        Step::Follows(names) => {
-                            let path: Vec<String> = names
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect();
-                            let met = self.path(&path);
-                            self.meets[id].push(met);
-                            match self.leads[met] {
-                                Leads::Node(node) => Ok(node),
-                                Leads::Missing => Err(Leads::Missing),
-                                Leads::Walking | Leads::Cycle => Err(Leads::Cycle),
-                                Leads::Unwalked => {
-                                    self.leads[met] = Leads::Walking;
-                                    stack.push((met, 0, self.root));
-                                    continue;
-                                }
-                            }
-                        }
-                    },
-                },
-            };
-            match next {
-                Ok(node) => {
-                    let top = stack.last_mut().expect("a path is being walked");
-                    top.1 += 1;
-                    top.2 = node;
-                }
-                Err(leads) => {
-                    stack.pop();
-                    self.leads[id] = leads;
-                    ended.push(id);
-                    returned = Some(leads);
-                }
-            }
-        }
-    }
-
-    /// Where Nix finds the path `id` to lead, and whether that was checked within `steps`.
-    fn find(&self, id: usize, steps: &mut usize) -> (Found<'a>, bool) {
-        let leads = match self.leads[id] {
-            Leads::Node(node) => Some(node),
-            _ => None,
-        };
-        if self.leads[id] != Leads::Cycle && !self.shared[id] {
-            return (Found::At(leads), true);
-        }
-        match self.walk_as_nix(id, steps) {
-            Some(found) => (found, true),
-            None if self.leads[id] == Leads::Cycle => (Found::Cycle(None), false),
-            None => (Found::At(leads), false),
-        }
-    }
-
-    /// `LockFile::findInput`, with one list of the paths walked for the whole call; `None` once
-    /// it has taken `steps`. It walks no further than [`Follows::walk`] did, so the paths it
-    /// meets are in `meets`.
-    fn walk_as_nix(&self, start: usize, steps: &mut usize) -> Option<Found<'a>> {
-        let mut walked = vec![start];
-        let mut first_walk = HashMap::from([(start, 0)]);
-        // The paths being walked: each with the numbers of its names walked and of the follows
-        // paths met, and the node reached.
-        let mut stack = vec![(start, 0, 0, self.root)];
-        let mut returned = None;
-        while let Some(&(id, names, met, at)) = stack.last() {
-            *steps = steps.checked_sub(1)?;
-            let node = match returned.take() {
-                Some(node) => node,
-                None => match self.paths[id].get(names) {
-                    None => {
-                        stack.pop();
-                        returned = Some(at);
-                        continue;
-                    }
-                    Some(name) => match self.step(at, name) {
-                        Step::Node(node) => node,
-                        Step::Missing => return Some(Found::At(None)),
-                        Step::Follows(_) => {
-                            let next = self.meets[id][met];
-                            if let Some(&first) = first_walk.get(&next) {
-                                return Some(Found::Cycle(Some(
-                                    self.cycle(&walked[first..], next),
-                                )));
-                            }
-                            first_walk.insert(next, walked.len());
-                            walked.push(next);
-                            stack.last_mut().expect("a path is being walked").2 += 1;
-                            stack.push((next, 0, 0, self.root));
-                            continue;
-                        }
-                    },
-                },
-            };
-            let top = stack.last_mut().expect("a path is being walked");
-            top.1 += 1;
-            top.3 = node;
-        }
-        Some(Found::At(returned))
-    }
-
-    /// The cycle of `walked` and `again`, as Nix names it: at most 16 paths, each cut to 200
-    /// characters.
-    fn cycle(&self, walked: &[usize], again: usize) -> String {
-        let ids: Vec<usize> = walked.iter().copied().chain([again]).collect();
-        let name = |id: usize| {
-            let name = self.paths[id].join("/");
-            match name.char_indices().nth(200) {
-                Some((cut, _)) => format!("{}…", &name[..cut]),
-                None => name,
-            }
-        };
-        let names: Vec<String> = if ids.len() > 16 {
-            let more = format!("… {} more", ids.len() - 16);
-            ids[..8]
-                .iter()
-                .map(|&id| name(id))
-                .chain([more])
-                .chain(ids[ids.len() - 8..].iter().map(|&id| name(id)))
-                .collect()
-        } else {
-            ids.into_iter().map(name).collect()
-        };
-        names.join(" -> ")
-    }
 }
 
 /// The flake reference `value`, with the attributes of `info` (version 5) merged in.
@@ -681,12 +418,48 @@ const MAX_TOKENIZER_WORK: usize = 1 << 24;
 /// [`MAX_NIX_DEPTH`], which [`scan`] finds before `rnix` parses the text, only the text before it
 /// is read.
 pub fn parse_nix(text: &str) -> (FlakeNix, Vec<String>) {
+    read_nix(text, Reader::new(text.len())).finish()
+}
+
+/// What `flake.nix` says about its inputs, all of it: [`FlakeNix`] is a summary for a page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InputBindings {
+    /// The attributes below `inputs`, by their names from there on, in the order of the file. An
+    /// empty attribute set is a value without any field.
+    pub values: Vec<(Vec<String>, NixValue)>,
+    /// The names in the pattern of `outputs`, which are inputs too.
+    pub args: Vec<String>,
+}
+
+/// Reads [`InputBindings`]. A file that Nix would refuse, or that isn't read to its end, is an
+/// error: an input that is left out would change what the caller writes.
+pub fn input_bindings(text: &str) -> Result<InputBindings, String> {
     let mut reader = Reader::new(text.len());
+    reader.bindings = Some(Vec::new());
+    let mut reader = read_nix(text, reader);
+    let values = reader.bindings.take().unwrap_or_default();
+    let (nix, problems) = reader.finish();
+    if let Some(problem) = problems.into_iter().next() {
+        return Err(problem);
+    }
+    if let Some(kind) = nix.not_attrset {
+        return Err(format!("is {kind}, not an attribute set"));
+    }
+    if nix.attrs.iter().any(|attr| attr.name == "inputs") {
+        return Err("computes its inputs".to_owned());
+    }
+    Ok(InputBindings {
+        values,
+        args: nix.outputs.map(|outputs| outputs.args).unwrap_or_default(),
+    })
+}
+
+fn read_nix(text: &str, mut reader: Reader) -> Reader {
     if tokenizer_work(text) > MAX_TOKENIZER_WORK {
         reader.problems.push(
             "has runs of characters without spaces too long to read, so it is not read".to_owned(),
         );
-        return reader.finish();
+        return reader;
     }
     let readable = match scan::scan(text) {
         Ok(()) | Err(scan::Stop::End) => text,
@@ -695,7 +468,7 @@ pub fn parse_nix(text: &str) -> (FlakeNix, Vec<String>) {
             let prefix = &text[..offset];
             // The prefix tokenizes as the text does up to `offset`, so it scans to its end.
             if !matches!(scan::scan(prefix), Ok(()) | Err(scan::Stop::End)) {
-                return reader.finish();
+                return reader;
             }
             prefix
         }
@@ -717,7 +490,7 @@ pub fn parse_nix(text: &str) -> (FlakeNix, Vec<String>) {
         None if !whole => {}
         other => reader.nix.not_attrset = Some(expression_kind(other.as_ref()).to_owned()),
     }
-    reader.finish()
+    reader
 }
 
 /// An upper bound of the characters `rnix`'s tokenizer looks at in `text`. At every token it
@@ -818,6 +591,8 @@ struct Reader {
     budget: usize,
     /// The budget ran out, and the rest is left out.
     full: bool,
+    /// Every attribute below `inputs`, for [`input_bindings`].
+    bindings: Option<Vec<(Vec<String>, NixValue)>>,
 }
 
 impl Reader {
@@ -829,6 +604,7 @@ impl Reader {
             inputs: HashMap::new(),
             budget: len.saturating_mul(4).saturating_add(64 << 10),
             full: false,
+            bindings: None,
         }
     }
 
@@ -950,13 +726,24 @@ impl Reader {
     }
 
     fn bind(&mut self, node: usize, bound: &Bound) {
-        let value = match bound {
+        let len = match bound {
             Bound::Expr(expr) => usize::from(expr.syntax().text_range().len()),
             Bound::Inherit(source) => source.len(),
             Bound::EmptySet => 0,
         };
-        if self.spend(self.names.sizes[node] + value) {
+        if self.spend(self.names.sizes[node] + len) {
             let path = self.names.path(node);
+            if let Some(bindings) = &mut self.bindings
+                && let ["inputs", below @ ..] = &path[..]
+                && !below.is_empty()
+            {
+                let names = below.iter().map(|name| (*name).to_owned()).collect();
+                let value = match bound {
+                    Bound::EmptySet => NixValue::default(),
+                    bound => value(bound),
+                };
+                bindings.push((names, value));
+            }
             interpret(&mut self.nix, &mut self.inputs, &path, bound);
         }
     }

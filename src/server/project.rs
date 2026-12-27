@@ -363,6 +363,10 @@ pub struct Project {
     caches: Arc<Caches>,
     /// Live packs by ID.
     packs: RwLock<HashMap<String, Arc<PackMeta>>>,
+    /// The packs of hidden refs, loaded when a read asks for one of their commits
+    /// ([`Project::load_hidden`]). Reads by ID find their objects, but nothing else does: they
+    /// count as unpublished for uploads, pushes, `has`, revsets and clones.
+    hidden: RwLock<Arc<Overlay>>,
     /// When this project was last used (ms since the epoch), for idle
     /// eviction by the registry.
     last_used: AtomicI64,
@@ -490,6 +494,7 @@ impl Project {
             cache_id: AtomicU64::new(next_cache_id()),
             caches,
             packs: RwLock::new(HashMap::new()),
+            hidden: RwLock::new(Arc::default()),
             last_used: AtomicI64::new(now_millis()),
             jj,
             decoded_bytes: AtomicU64::new(0),
@@ -992,7 +997,63 @@ impl Project {
             .cloned()
     }
 
-    fn locate_in(&self, overlay: Option<&Overlay>, kind: ObjectKind, id: &[u8]) -> Option<ObjLoc> {
+    /// The loaded packs of hidden refs.
+    pub(crate) fn hidden(&self) -> Arc<Overlay> {
+        self.hidden.read().clone()
+    }
+
+    /// Whether an object can be read by its ID: a published one, or one of a loaded hidden ref.
+    pub(crate) fn can_read(&self, kind: ObjectKind, id: &[u8]) -> bool {
+        self.has_object_in(Some(&self.hidden()), kind, id)
+    }
+
+    /// Loads the packs of a hidden ref to `commit`. `false` if there is none.
+    pub(crate) async fn load_hidden(&self, commit: &[u8]) -> ApiResult<bool> {
+        if self.hidden().commits.contains_key(commit) {
+            return Ok(true);
+        }
+        let Some(packs) = self.storage.hidden_packs(self.id, commit).await? else {
+            return Ok(false);
+        };
+        let mut loaded = Vec::with_capacity(packs.len());
+        for pack in &packs {
+            loaded.push(self.load_pack_index(pack).await?);
+        }
+        let mut hidden = self.hidden.write();
+        let mut next = Overlay::default();
+        for (meta, index) in hidden.packs.iter().cloned().chain(loaded) {
+            next.add(meta, index)?;
+        }
+        *hidden = Arc::new(next);
+        Ok(true)
+    }
+
+    /// Forgets the loaded packs that no hidden ref holds any more.
+    pub(crate) async fn forget_hidden(&self) -> ApiResult<()> {
+        let held = self.storage.held_packs(self.id).await?;
+        let mut hidden = self.hidden.write();
+        let mut next = Overlay::default();
+        for (meta, index) in &hidden.packs {
+            if held.contains(&meta.id) {
+                next.add(meta.clone(), index.clone())?;
+            }
+        }
+        *hidden = Arc::new(next);
+        Ok(())
+    }
+
+    /// The published object, or else that of a loaded hidden ref.
+    fn locate_any(&self, overlay: Option<&Overlay>, kind: ObjectKind, id: &[u8]) -> Option<ObjLoc> {
+        self.locate_in(overlay, kind, id)
+            .or_else(|| self.locate_in(Some(&self.hidden()), kind, id))
+    }
+
+    pub(crate) fn locate_in(
+        &self,
+        overlay: Option<&Overlay>,
+        kind: ObjectKind,
+        id: &[u8],
+    ) -> Option<ObjLoc> {
         self.locate(kind, id).or_else(|| {
             overlay.and_then(|overlay| {
                 overlay
@@ -1084,7 +1145,7 @@ impl Project {
             return Ok(payload);
         }
         let loc = self
-            .locate_in(overlay, kind, id)
+            .locate_any(overlay, kind, id)
             .ok_or_else(|| object_not_found(kind, id))?;
         let frame_bytes = self.read_frame_bytes(&loc).await?;
         let payload = self.decode_full_frame(&frame_bytes, &loc, kind, id)?;
@@ -1100,7 +1161,7 @@ impl Project {
             return Ok(payload.len() as u64);
         }
         let loc = self
-            .locate(kind, id)
+            .locate_any(None, kind, id)
             .ok_or_else(|| object_not_found(kind, id))?;
         Ok(self.frame_header(&loc, kind, id).await?.size)
     }
@@ -1124,7 +1185,7 @@ impl Project {
             return Ok((payload.slice(..payload.len().min(max)), size));
         }
         let loc = self
-            .locate(kind, id)
+            .locate_any(None, kind, id)
             .ok_or_else(|| object_not_found(kind, id))?;
         let header = self.frame_header(&loc, kind, id).await?;
         if header.size <= max as u64 {
@@ -1768,6 +1829,12 @@ impl Registry {
             .map(|(path, config, op_seq)| project_info(path, config, *op_seq))
             .collect();
         Ok((infos, next_after))
+    }
+
+    /// The project `id`, if it is loaded.
+    pub(crate) async fn loaded(&self, id: ProjectId) -> Option<Arc<Project>> {
+        let projects = self.projects.lock().await;
+        projects.values().find(|project| project.id == id).cloned()
     }
 
     pub async fn loaded_count(&self) -> usize {

@@ -1204,7 +1204,7 @@ Request: `FetchRequest`. Response: `200`,
 | `bookmarks` | Exact names. Empty means all. Names the server lacks are silently absent from the response. |
 | `skip_tags` | Omit tags from the view and from `wants`. |
 | `proposals` | Exact proposal ref names (§2.10). Empty means none: proposal refs are only sent when asked for by name. |
-| `wants` | Extra commits to send even if no ref points at them. Each MUST exist, else `404 unknown_commit`. |
+| `wants` | Extra commits to send even if no ref points at them. Each MUST exist, else `404 unknown_commit`. The commit of a scratch CI run exists only for the run's owner and the project's maintainers. |
 | `capabilities` | §4.9. |
 
 #### 5.6.2 Server algorithm

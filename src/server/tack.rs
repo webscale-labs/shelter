@@ -135,14 +135,29 @@ pub struct TackLockEntry {
     pub attrs: Vec<TackKeyValue>,
 }
 
+const MAX_SHORTURLS: usize = 64;
+
+/// About how much memory a copy of `value` takes: an empty string or table takes some, too.
+fn weight(value: &TomlValue) -> usize {
+    32 + match value {
+        TomlValue::String(text) => text.len(),
+        TomlValue::Array(items) => items.iter().map(weight).sum(),
+        TomlValue::Table(table) => weight_of(table),
+        _ => 0,
+    }
+}
+
+fn weight_of(table: &toml::Table) -> usize {
+    table
+        .iter()
+        .map(|(name, value)| name.len() + weight(value))
+        .sum()
+}
+
 /// Parses `.tack/pins.toml`. Syntactically invalid TOML is an error; per-field schema issues are
 /// returned in `problems` alongside the rest of the parsed configuration.
 pub fn parse_pins_toml(text: &str) -> Result<(TackConfig, Vec<String>), String> {
-    let value: TomlValue =
-        toml::from_str(text).map_err(|err| format!("is not valid TOML: {err}"))?;
-    let Some(root) = value.as_table() else {
-        return Err("is not a TOML table".to_owned());
-    };
+    let root = shelter_proto::toml_text::parse(text)?;
     let mut problems = Vec::new();
     let mut config = TackConfig {
         default_type: "flake".to_owned(),
@@ -185,6 +200,10 @@ pub fn parse_pins_toml(text: &str) -> Result<(TackConfig, Vec<String>), String> 
 
     if let Some(shorturls) = root.get("shorturls") {
         if let Some(table) = shorturls.as_table() {
+            // Each input looks for its own among them.
+            if table.len() > MAX_SHORTURLS {
+                return Err(format!("has more than {MAX_SHORTURLS} shorturls"));
+            }
             for (key, value) in table {
                 match value.as_str() {
                     Some(template) => config.shorturls.push(TackKeyValue {
@@ -274,6 +293,19 @@ pub fn parse_pins_toml(text: &str) -> Result<(TackConfig, Vec<String>), String> 
         }
     }
 
+    // Each input of a group gets its name and defaults, which can be as long as the file.
+    let sizes: BTreeMap<&str, usize> = (group_defaults.iter())
+        .map(|(name, defaults)| (name.as_str(), weight_of(defaults)))
+        .collect();
+    let mut left = text.len().saturating_mul(4).saturating_add(64 << 10);
+    let mut inherit = |group: Option<&str>| {
+        let Some(group) = group else { return Ok(()) };
+        let size = group.len() + sizes.get(group).copied().unwrap_or_default();
+        left =
+            (left.checked_sub(size)).ok_or("has too many inputs in groups with long defaults")?;
+        Ok::<_, String>(())
+    };
+
     let mut seen_inputs: HashSet<String> = HashSet::new();
     if let Some(inputs_item) = root.get("inputs") {
         if let Some(inputs_table) = inputs_item.as_table() {
@@ -285,6 +317,7 @@ pub fn parse_pins_toml(text: &str) -> Result<(TackConfig, Vec<String>), String> 
                 if is_nested_group(table) {
                     group_names.insert(name.clone());
                     for (pin_name, pin_value) in table {
+                        inherit(Some(name))?;
                         let Some(pin_table) = pin_value.as_table() else {
                             problems.push(format!(
                                 "input {pin_name:?} in group {name:?} must be a table"
@@ -313,6 +346,7 @@ pub fn parse_pins_toml(text: &str) -> Result<(TackConfig, Vec<String>), String> 
                         .get("group")
                         .and_then(TomlValue::as_str)
                         .map(str::to_owned);
+                    inherit(explicit_group.as_deref())?;
                     if let Some(group) = &explicit_group {
                         group_names.insert(group.clone());
                     }
@@ -609,18 +643,20 @@ fn parse_lock_entry(name: &str, object: &JsonMap<String, JsonValue>) -> TackLock
     entry
 }
 
+/// Longest URL that a short one may expand to, and most templates that it may use on the way: each
+/// can have the path several times, which doubles the URL again and again.
+const MAX_EXPANDED_URL: usize = 8192;
+const MAX_EXPANSIONS: usize = 16;
+
 /// Expands a Tack URL using `[shorturls]` templates (`scheme:rest` -> `template.replace("{path}", rest)`),
 /// detecting cycles and normalizing trailing Git ref segments (`git+https://host/o/r/ref` -> `?ref=ref`)
 /// to match Tack's own `ShortUrls::expand`.
 pub fn expand_shorturl(url: &str, shorturls: &[TackKeyValue]) -> Result<String, String> {
-    let templates: BTreeMap<&str, &str> = shorturls
-        .iter()
-        .map(|entry| (entry.key.as_str(), entry.value.as_str()))
-        .collect();
     let mut expanded = url.to_owned();
     let mut chain: Vec<&str> = Vec::new();
     while let Some((scheme, rest)) = expanded.split_once(':') {
-        let Some((&name, &template)) = templates.get_key_value(scheme) else {
+        let found = shorturls.iter().find(|entry| entry.key == scheme);
+        let Some((name, template)) = found.map(|it| (it.key.as_str(), it.value.as_str())) else {
             break;
         };
         if chain.contains(&name) {
@@ -631,6 +667,16 @@ pub fn expand_shorturl(url: &str, shorturls: &[TackKeyValue]) -> Result<String, 
             ));
         }
         chain.push(name);
+        if chain.len() > MAX_EXPANSIONS || template.len() > MAX_EXPANDED_URL {
+            return Err("shorturls expand to too long a URL".to_owned());
+        }
+        let paths = template.matches("{path}").count();
+        let len = paths
+            .saturating_mul(rest.len())
+            .saturating_add(template.len());
+        if len > MAX_EXPANDED_URL {
+            return Err("shorturls expand to too long a URL".to_owned());
+        }
         expanded = template.replace("{path}", rest);
     }
     if !chain.is_empty() {
@@ -1213,5 +1259,58 @@ url = "github:NixOS/nixpkgs/nixpkgs-unstable"
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn copies_of_defaults_and_short_urls_are_bounded() {
+        let started = std::time::Instant::now();
+        // Defaults of 500 kB for 10,000 inputs.
+        let long = "x".repeat(500_000);
+        let inputs: String = (0..10_000)
+            .map(|at| format!("[inputs.g.a{at}]\nurl = \"u\"\n"))
+            .collect();
+        let error =
+            parse_pins_toml(&format!("[groups.g]\ndir = \"{long}\"\n{inputs}")).unwrap_err();
+        assert!(error.contains("too many inputs"), "{error}");
+        let named = inputs.replace("inputs.g", &format!("inputs.{}", "g".repeat(100)));
+        assert_eq!(parse_pins_toml(&named).unwrap().0.inputs.len(), 10_000);
+
+        // Each one doubles the URL.
+        let doubling: Vec<TackKeyValue> = (0..60)
+            .map(|at| TackKeyValue {
+                key: format!("s{at}"),
+                value: format!("s{}:{{path}}{{path}}", at + 1),
+            })
+            .collect();
+        let error = expand_shorturl("s0:abcdef", &doubling).unwrap_err();
+        assert!(error.contains("too long"), "{error}");
+        // A template as long as the file, for many inputs.
+        let long = [TackKeyValue {
+            key: "s".into(),
+            value: "x".repeat(1_000_000),
+        }];
+        for _ in 0..100_000 {
+            assert!(expand_shorturl("s:a", &long).is_err());
+        }
+        // Tables that TOML writes with the names of all above them.
+        let empty: String = (0..75_000).map(|at| format!("a{at}={{}}\n")).collect();
+        let input = "[inputs.g.x]\nurl = \"u\"\n";
+        assert!(
+            parse_pins_toml(&format!(
+                "[groups.g.{}]\n{empty}{input}",
+                "k".repeat(500_000)
+            ))
+            .is_err()
+        );
+        let (config, _) =
+            parse_pins_toml(&format!("[groups.g.{}]\n{empty}{input}", "k".repeat(200))).unwrap();
+        assert_eq!(config.inputs.len(), 1);
+        // Many empty defaults for many inputs.
+        let empty = "\"\",".repeat(300_000);
+        let error = parse_pins_toml(&format!("[groups.g]\nsigners = [{empty}]\n{inputs}"));
+        assert!(error.unwrap_err().contains("too many inputs"));
+        let many: String = (0..1_000).map(|at| format!("s{at} = \"x\"\n")).collect();
+        assert!(parse_pins_toml(&format!("[shorturls]\n{many}")).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }

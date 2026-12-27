@@ -14,7 +14,8 @@
 //!    `version` the tag without a `v` before a digit);
 //! 5. pins each selected package to the CI build of that exact commit whose NAR is in the
 //!    project's Nix cache (`409 build_not_ready` naming those without one);
-//! 6. stores the archive for as long as the project lives
+//! 6. writes the SBOMs of those builds ([`release_sbom`]), and stores them and the archive for as
+//!    long as the project lives
 //!    ([`Storage::put_archive`](crate::server::storage::Storage::put_archive));
 //! 7. creates the tag at the commit and pins the commit, in one server operation, so neither a
 //!    later tag move nor `prune` takes the release's commit away;
@@ -44,6 +45,9 @@
 //! so `nix copy --from` fetches it with its dependencies); drafts are listed to maintainers only.
 //! The REST API ([`crate::server::rest`]) serves releases.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use jj_lib::backend::CommitId;
@@ -65,17 +69,23 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::api::{IMMUTABLE_PRIVATE, attachment};
 use crate::server::auth::{SignedIn, Visitor};
+use crate::server::ci_automation;
 use crate::server::compare;
 use crate::server::entities::{project, release, user};
 use crate::server::enums::ReleaseState;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::nix_diff::{ClosureDiff, ClosureSnapshot};
 use crate::server::num::saturating_i64;
+use crate::server::project::Project;
 use crate::server::projects::{self, can_maintain, maintains};
+use crate::server::proposals::rows;
 use crate::server::proposals::service::{publish_server, usernames};
 use crate::server::reads::CommitSummary;
 use crate::server::release_pins::{self, WikiVersion, WikiVersionKind};
-use crate::server::release_sbom::{self, ReleaseReproducibilitySummary, SbomArtifact};
+use crate::server::release_sbom::{
+    self, ProvenArtifact, ReleaseReproducibilitySummary, ReleaseSboms, ReproRow, SbomArtifact,
+    SbomFile, SbomFormat,
+};
 use crate::server::repo::snapshot::{CommitInfo, Snapshot};
 use crate::server::storage::{ProjectId as StorageProjectId, ProjectPath};
 use crate::server::subprojects;
@@ -144,11 +154,14 @@ pub struct ReleaseView {
     /// Nobody may have reviewed `wiki_commit`: neither the wiki's trunk nor merged proposals have
     /// all of its history.
     pub wiki_unreviewed: bool,
-    /// Filename of the generated SPDX 2.3 JSON SBOM download when closure snapshots exist.
+    /// The file name of the SPDX 2.3 SBOM of the pinned packages, written when the release was
+    /// published.
     pub sbom_spdx_name: Option<String>,
-    /// Filename of the generated CycloneDX 1.5 JSON SBOM download when closure snapshots exist.
+    /// The same as CycloneDX 1.5.
     pub sbom_cyclonedx_name: Option<String>,
-    /// Verified reproducibility summary & signed attestation metadata when passing checks exist.
+    /// Why a release with packages has no SBOM.
+    pub sbom_missing: Option<String>,
+    /// Which of the packages were rebuilt with the same result; `None` if none was.
     pub reproducibility: Option<ReleaseReproducibilitySummary>,
 }
 
@@ -598,6 +611,7 @@ async fn published_views(
     let names = usernames(state, rows.iter().filter_map(|row| row.author_id.clone())).await?;
     let mut wiki = release_pins::shown(state, project, &rows[..shown.min(rows.len())]).await?;
     let path = snapshot.project().key.clone();
+    let mut closures = Closures::default();
     let mut views = Vec::with_capacity(commits.len());
     for (at, (row, commit)) in rows.iter().zip(commits).enumerate() {
         let (info, signer) = commit.unzip();
@@ -629,66 +643,57 @@ async fn published_views(
             _ => Vec::new(),
         };
         let pinned = artifacts_of(row);
-        let storage = &snapshot.project().storage;
-        let pid = snapshot.project().id;
-        let cur_snaps = match row.commit_id.as_deref() {
-            Some(new_commit) if !new_commit.is_empty() => storage
-                .read_closure_snapshots(pid, new_commit)
-                .await
-                .unwrap_or_default(),
-            _ => Default::default(),
+        let sboms = sboms_of(row);
+        let sbom_name = |format: SbomFormat| {
+            sboms.as_ref()?.file(format)?;
+            Some(format.filename(&path, &row.tag))
         };
-        let prev_snaps = match (
-            !pinned.is_empty(),
-            previous.as_ref().map(|p| p.commit_id.as_str()),
-        ) {
-            (true, Some(old_commit)) if !old_commit.is_empty() => storage
-                .read_closure_snapshots(pid, old_commit)
-                .await
-                .unwrap_or_default(),
-            _ => Default::default(),
+        let sbom_missing = match &sboms {
+            Some(ReleaseSboms::Missing(reason)) => Some(reason.clone()),
+            None if !pinned.is_empty() => {
+                Some("the release is older than SBOMs on this server".to_owned())
+            }
+            _ => None,
         };
-        let has_sbom = !cur_snaps.is_empty();
-        let sbom_spdx_name = has_sbom.then(|| release_sbom::spdx_filename(&path, &row.tag));
-        let sbom_cyclonedx_name =
-            has_sbom.then(|| release_sbom::cyclonedx_filename(&path, &row.tag));
         let repro_rows = match row.commit_id.as_deref() {
-            Some(commit_hex) if !commit_hex.is_empty() => {
-                release_sbom::reproducibility_results_for_commit(state, &project.id, commit_hex)
-                    .await
+            Some(commit) if !pinned.is_empty() => {
+                release_sbom::repro_rows(&state.db, &project.id, commit).await?
             }
             _ => Vec::new(),
         };
+        let proofs: Vec<_> = pinned
+            .iter()
+            .filter_map(|artifact| artifact.proof(&repro_rows))
+            .collect();
         let reproducibility = release_sbom::summarize_reproducibility(
             &state.signer,
             &path,
             &row.tag,
-            &repro_rows,
+            &proofs,
             pinned.len(),
         );
-        downloads.extend(pinned.into_iter().map(|artifact| {
-            let key = (artifact.system.clone(), artifact.attr.clone());
-            let closure_diff = match (prev_snaps.get(&key), cur_snaps.get(&key)) {
-                (Some(old_json), Some(new_json)) => match (
-                    ClosureSnapshot::parse(old_json),
-                    ClosureSnapshot::parse(new_json),
-                ) {
-                    (Ok(old_snap), Ok(new_snap)) => {
-                        Some(ClosureDiff::between(&old_snap, &new_snap))
-                    }
-                    _ => None,
-                },
+        for artifact in pinned {
+            let closure_diff = match (previous.as_ref(), row.commit_id.as_deref()) {
+                (Some(previous), Some(commit)) => {
+                    let old = closures
+                        .get(snapshot, &previous.commit_id, &artifact)
+                        .await?;
+                    let new = closures.get(snapshot, commit, &artifact).await?;
+                    old.zip(new)
+                        .map(|(old, new)| ClosureDiff::between(&old, &new))
+                }
                 _ => None,
             };
-            artifact.download(closure_diff)
-        }));
+            downloads.push(artifact.download(closure_diff));
+        }
         let mut view = ReleaseView {
             commit: info.as_ref().map(CommitSummary::from),
             signer,
             previous,
             downloads,
-            sbom_spdx_name,
-            sbom_cyclonedx_name,
+            sbom_spdx_name: sbom_name(SbomFormat::Spdx),
+            sbom_cyclonedx_name: sbom_name(SbomFormat::Cyclonedx),
+            sbom_missing,
             reproducibility,
             ..base_view(row, &names)
         };
@@ -700,6 +705,36 @@ async fn published_views(
         views.push(view);
     }
     Ok(views)
+}
+
+/// The closures read for one list of releases, where each is needed for its release and the next.
+#[derive(Default)]
+struct Closures(HashMap<(String, String, String), Option<Arc<ClosureSnapshot>>>);
+
+impl Closures {
+    /// The closure recorded at `commit` for the package of `artifact`.
+    async fn get(
+        &mut self,
+        snapshot: &Snapshot,
+        commit: &str,
+        artifact: &PinnedArtifact,
+    ) -> ApiResult<Option<Arc<ClosureSnapshot>>> {
+        let (system, attr) = (&artifact.system, &artifact.attr);
+        let key = (commit.to_owned(), system.clone(), attr.clone());
+        if let Some(known) = self.0.get(&key) {
+            return Ok(known.clone());
+        }
+        let project = snapshot.project();
+        let json = project
+            .storage
+            .read_closure_snapshot(project.id, commit, system, attr)
+            .await?;
+        let closure = json
+            .and_then(|json| ClosureSnapshot::parse(&json).ok())
+            .map(Arc::new);
+        self.0.insert(key, closure.clone());
+        Ok(closure)
+    }
 }
 
 /// The views of drafts: their selection, each package with whether a build at the draft's
@@ -762,10 +797,7 @@ async fn draft_builds(
 }
 
 /// The view of `row` without anything from the repository.
-fn base_view(
-    row: &release::Model,
-    names: &std::collections::HashMap<UserId, String>,
-) -> ReleaseView {
+fn base_view(row: &release::Model, names: &HashMap<UserId, String>) -> ReleaseView {
     ReleaseView {
         id: row.id.clone().into_string(),
         tag: row.tag.clone(),
@@ -788,6 +820,7 @@ fn base_view(
         wiki_unreviewed: false,
         sbom_spdx_name: None,
         sbom_cyclonedx_name: None,
+        sbom_missing: None,
         reproducibility: None,
     }
 }
@@ -806,6 +839,17 @@ struct PinnedArtifact {
 }
 
 impl PinnedArtifact {
+    /// The rebuild among `rows` that proves this artifact reproducible.
+    fn proof<'a>(&self, rows: &'a [ReproRow]) -> Option<&'a ReproRow> {
+        let shipped = release_sbom::Shipped {
+            system: &self.system,
+            attr: &self.attr,
+            store_path: &self.store_path,
+            nar_hash: &self.nar_hash,
+        };
+        release_sbom::proof(rows, shipped)
+    }
+
     /// The download row of this artifact: bytes are the NAR of the output, named
     /// `<attr>-<system>.nar` (sanitized to a safe file name).
     fn download(&self, closure_diff: Option<ClosureDiff>) -> ReleaseDownload {
@@ -852,6 +896,12 @@ fn artifacts_of(row: &release::Model) -> Vec<PinnedArtifact> {
         .as_ref()
         .and_then(|json| serde_json::from_value::<Vec<PinnedArtifact>>(json.clone()).ok())
         .unwrap_or_default()
+}
+
+/// What publishing recorded about the SBOMs of a release; `None` for a draft, a release without
+/// packages, and one from before SBOMs were stored.
+fn sboms_of(row: &release::Model) -> Option<ReleaseSboms> {
+    serde_json::from_value(row.sboms.clone()?).ok()
 }
 
 /// The JSON column value of the `packages` or `artifacts` list `items`.
@@ -901,6 +951,67 @@ async fn pin_artifacts(
         ));
     }
     Ok(pinned)
+}
+
+/// Writes and stores the SBOMs of `artifacts`, or records why one can't be made. Either way the
+/// release can be published: its packages are what they are.
+async fn store_sboms(
+    state: &AppState,
+    project: &Project,
+    subject: release_sbom::Subject<'_>,
+    artifacts: &[PinnedArtifact],
+) -> ApiResult<ReleaseSboms> {
+    let project_id = rows::project_id(project);
+    let manifest =
+        ci_automation::saved_manifest_for_commit(&state.db, project_id.as_str(), subject.commit)
+            .await?
+            .map(|json| ci_automation::decode_stored_manifest(&json))
+            .transpose()
+            .map_err(ApiError::internal)?;
+    let storage = &project.storage;
+    let mut described = Vec::with_capacity(artifacts.len());
+    for artifact in artifacts {
+        let PinnedArtifact { attr, system, .. } = artifact;
+        let recorded = storage
+            .read_closure_snapshot(project.id, subject.commit, system, attr)
+            .await?;
+        let closure = recorded
+            .ok_or_else(|| "CI recorded no closure, or it was too large".to_owned())
+            .and_then(|json| release_sbom::complete_closure(&json, &artifact.store_path));
+        let closure = match closure {
+            Ok(closure) => closure,
+            Err(reason) => {
+                return Ok(ReleaseSboms::Missing(format!(
+                    "{attr} for {system}: {reason}"
+                )));
+            }
+        };
+        let derivation = manifest.as_ref().and_then(|manifest| {
+            let output = manifest.outputs.iter().find(|output| {
+                output.kind == "packages"
+                    && output.name == *attr
+                    && output.system.as_ref() == Some(system)
+            })?;
+            manifest.drvs.get(output.derivation.as_ref()?).cloned()
+        });
+        described.push(SbomArtifact {
+            attr: attr.clone(),
+            system: system.clone(),
+            sha256: artifact.nar_sha256.clone(),
+            closure,
+            derivation,
+        });
+    }
+    let mut files = Vec::new();
+    for format in SbomFormat::ALL {
+        let bytes = release_sbom::generate(format, subject, &described)?;
+        files.push(SbomFile {
+            format,
+            sha256: storage.put_archive(project.id, &bytes).await?,
+            size: saturating_i64(bytes.len()),
+        });
+    }
+    Ok(ReleaseSboms::Files(files))
 }
 
 /// Creates release `body.tag` as a draft, or publishes it with `body.publish`.
@@ -1073,6 +1184,7 @@ async fn save(
             archive_size: Set(None),
             packages: Set(None),
             artifacts: Set(None),
+            sboms: Set(None),
             wiki: Set(None),
             has_flake: Set(false),
             created_at: Set(now),
@@ -1090,7 +1202,7 @@ async fn save(
     let mut planned = None;
     if publish {
         planned = release_pins::plan(state, row, &fields.tag, &fields.wiki, None).await?;
-        let published = publish_tag(state, path, &fields).await?;
+        let published = publish_tag(state, path, &fields, now).await?;
         if let Some(planned) = &planned {
             release_pins::prepare(state, planned, &fields.tag).await?;
         }
@@ -1104,6 +1216,7 @@ async fn save(
         model.archive_sha256 = Set(Some(published.archive_sha256));
         model.archive_size = Set(Some(published.archive_size));
         model.artifacts = Set(Some(json_list(&published.artifacts)));
+        model.sboms = Set(published.sboms.map(|sboms| serde_json::json!(sboms)));
         model.has_flake = Set(published.has_flake);
         model.published_at = Set(Some(now));
     } else {
@@ -1183,14 +1296,16 @@ struct Published {
     archive_sha256: String,
     archive_size: i64,
     artifacts: Vec<PinnedArtifact>,
+    sboms: Option<ReleaseSboms>,
     has_flake: bool,
 }
 
-/// Steps 2 to 7 of publishing (see the module documentation).
+/// Steps 2 to 7 of publishing at `now` (see the module documentation).
 async fn publish_tag(
     state: &AppState,
     path: &ProjectPath,
     fields: &Fields,
+    now: DateTime<Utc>,
 ) -> ApiResult<Published> {
     let snapshot = state.registry.snapshot(path).await?;
     let commit = snapshot.resolve(&fields.revision).await?;
@@ -1232,6 +1347,18 @@ async fn publish_tag(
     // Only builds recorded for this exact commit may attach; a selection without one blocks
     // publishing rather than silently becoming a source-only release.
     let artifacts = pin_artifacts(&project.storage, project.id, &commit, &fields.packages).await?;
+    let sboms = if artifacts.is_empty() {
+        None
+    } else {
+        let subject = release_sbom::Subject {
+            origin: &state.auth_runtime.origin,
+            path,
+            tag: &fields.tag,
+            commit: &commit.hex(),
+            created: now,
+        };
+        Some(store_sboms(state, &project, subject, &artifacts).await?)
+    };
     let archive_sha256 = project
         .storage
         .put_archive(project.id, &archive.bytes)
@@ -1262,6 +1389,7 @@ async fn publish_tag(
         archive_sha256,
         archive_size: saturating_i64(archive.bytes.len()),
         artifacts,
+        sboms,
         has_flake: archive.has_flake,
     })
 }
@@ -1280,12 +1408,13 @@ pub async fn download(
         .ok_or_else(|| not_found(tag))?;
     let project = state.registry.get(path).await?;
     let source = archive_name(path, tag);
-    let spdx_name = release_sbom::spdx_filename(path, tag);
-    let cdx_name = release_sbom::cyclonedx_filename(path, tag);
     let attest_name = release_sbom::attestation_filename(path, tag);
+    let sbom = SbomFormat::ALL
+        .into_iter()
+        .find(|format| format.filename(path, tag) == file);
     let missing = || ApiError::not_found("not_found", format!("release {tag} has no file {file}"));
-    // The source archive, a generated SPDX/CycloneDX SBOM, a signed reproducibility attestation,
-    // or a pinned package artifact (its NAR bytes).
+    // Later rebuilds of the packages change the attestation; everything else is fixed.
+    let mut cache = IMMUTABLE_PRIVATE;
     let (mut response, content_type, etag, size) = if file == source {
         let sha256 = found.archive_sha256.as_deref().ok_or_else(missing)?;
         let bytes = project
@@ -1299,88 +1428,47 @@ pub async fn download(
             sha256.to_owned(),
             found.archive_size,
         )
-    } else if file == spdx_name || file == cdx_name {
-        let commit_hex = found.commit_id.as_deref().ok_or_else(missing)?;
-        let snaps = project
+    } else if let Some(format) = sbom {
+        let sboms = sboms_of(&found);
+        let stored = sboms
+            .as_ref()
+            .and_then(|sboms| sboms.file(format))
+            .ok_or_else(missing)?;
+        let bytes = project
             .storage
-            .read_closure_snapshots(project.id, commit_hex)
-            .await?;
-        if snaps.is_empty() {
-            return Err(missing());
-        }
-        let pinned_map: std::collections::HashMap<(String, String), PinnedArtifact> =
-            artifacts_of(&found)
-                .into_iter()
-                .map(|a| ((a.system.clone(), a.attr.clone()), a))
-                .collect();
-        let mut sbom_artifacts = Vec::new();
-        for ((system, attr), snap_json) in snaps {
-            let Ok(closure) = ClosureSnapshot::parse(&snap_json) else {
-                continue;
-            };
-            let pinned = pinned_map.get(&(system.clone(), attr.clone()));
-            sbom_artifacts.push(SbomArtifact {
-                attr,
-                system,
-                store_path: pinned
-                    .map(|p| p.store_path.clone())
-                    .unwrap_or_else(|| closure.path.clone()),
-                sha256: pinned.map(|p| p.nar_sha256.clone()),
-                closure,
-            });
-        }
-        if sbom_artifacts.is_empty() {
-            return Err(missing());
-        }
-        let created_at = found.published_at.unwrap_or(found.updated_at);
-        let doc = if file == spdx_name {
-            release_sbom::generate_spdx_json(path, tag, commit_hex, created_at, &sbom_artifacts)
-        } else {
-            release_sbom::generate_cyclonedx_json(
-                path,
-                tag,
-                commit_hex,
-                created_at,
-                &sbom_artifacts,
-            )
-        };
-        let bytes = serde_json::to_vec_pretty(&doc)
-            .map_err(|err| ApiError::internal(format!("failed serializing SBOM: {err}")))?;
-        let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
-        let len = saturating_i64(bytes.len());
-        let ctype = if file == spdx_name {
-            "application/spdx+json"
-        } else {
-            "application/vnd.cyclonedx+json"
-        };
-        (bytes.into_response(), ctype, digest, Some(len))
-    } else if file == attest_name {
-        let commit_hex = found.commit_id.as_deref().ok_or_else(missing)?;
-        let repro_rows =
-            release_sbom::reproducibility_results_for_commit(state, &row.id, commit_hex).await;
-        if !repro_rows.iter().any(|r| r.status == "reproducible") {
-            return Err(missing());
-        }
-        let mut subjects = Vec::new();
-        if let Some(sha) = &found.archive_sha256 {
-            subjects.push((source, sha.clone()));
-        }
-        for artifact in artifacts_of(&found) {
-            subjects.push((artifact.download(None).name, artifact.nar_sha256));
-        }
-        let envelope = release_sbom::build_signed_repro_attestation(
-            &state.signer,
-            path,
-            tag,
-            commit_hex,
-            &subjects,
-            &repro_rows,
+            .read_archive(project.id, &stored.sha256)
+            .await?
+            .ok_or_else(missing)?;
+        (
+            bytes.into_body().into_response(),
+            format.content_type(),
+            stored.sha256.clone(),
+            Some(stored.size),
         )
-        .map_err(|err| ApiError::internal(format!("failed building attestation: {err}")))?;
-        let bytes = serde_json::to_vec_pretty(&envelope)
-            .map_err(|err| ApiError::internal(format!("failed serializing attestation: {err}")))?;
+    } else if file == attest_name {
+        let commit = found.commit_id.as_deref().ok_or_else(missing)?;
+        let rows = release_sbom::repro_rows(&state.db, &row.id, commit).await?;
+        let proven: Vec<ProvenArtifact> = artifacts_of(&found)
+            .iter()
+            .filter_map(|artifact| {
+                Some(ProvenArtifact {
+                    proof: artifact.proof(&rows)?,
+                    file: artifact.download(None).name,
+                    sha256: artifact.nar_sha256.clone(),
+                    store_path: artifact.store_path.clone(),
+                })
+            })
+            .collect();
+        if proven.is_empty() {
+            return Err(missing());
+        }
+        state.signer.ensure_current(&state.db).await?;
+        let envelope = release_sbom::sign_attestation(&state.signer, path, tag, commit, &proven)
+            .map_err(ApiError::internal)?;
+        let bytes = serde_json::to_vec_pretty(&envelope).map_err(ApiError::internal)?;
         let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
         let len = saturating_i64(bytes.len());
+        cache = "private, no-cache";
         (bytes.into_response(), "application/json", digest, Some(len))
     } else {
         let artifact = artifacts_of(&found)
@@ -1405,10 +1493,7 @@ pub async fn download(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(IMMUTABLE_PRIVATE),
-    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
     if let Some(size) = size {
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
     }

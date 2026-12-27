@@ -48,6 +48,7 @@ use treat::axum::response::Response;
 
 use crate::AppState;
 use crate::server::access;
+use crate::server::ci_scratch;
 use crate::server::entities::{project, user};
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
@@ -495,13 +496,17 @@ pub async fn project_post(
     let inline_limit = MIN_BODY_LIMIT.max(limits.max_inline_pack_size + (1 << 20));
     let endpoint_kind = Endpoint::parse(endpoint);
     if let Some(read @ (Endpoint::Fetch | Endpoint::Has)) = endpoint_kind {
-        let caller = caller.map(|caller| &caller.id);
-        let permit = visitors::admit(&registry.caches().visitor_transfers, caller).await?;
+        let id = caller.map(|caller| &caller.id);
+        let permit = visitors::admit(&registry.caches().visitor_transfers, id).await?;
         // Before the body, which a caller without access needn't send.
-        let project = access::project(state, caller, &key).await?;
+        let project = access::project(state, id, &key).await?;
         let body = read_body(body, inline_limit).await?;
         let response = match read {
-            Endpoint::Fetch => fetch::fetch(project, decode(body)?).await?,
+            Endpoint::Fetch => {
+                let request: pb::FetchRequest = decode(body)?;
+                let hidden = ci_scratch::fetchable(state, caller, &project, &request.wants).await?;
+                fetch::fetch(project, request, hidden).await?
+            }
             _ => Proto(has(&project, decode(body)?).await?).into_response(),
         };
         return Ok(visitors::hold(response, permit));
@@ -530,26 +535,42 @@ pub async fn project_post(
         Some(Endpoint::Push) => {
             let project = access::project(state, &caller.id, &key).await?;
             let request: pb::PushRequest = decode(read_body(body, inline_limit).await?)?;
-            let response = push(state, project.clone(), request, caller).await?;
-            if response.accepted {
-                let updated_at = project.current_op().timestamp_millis;
-                mirror(state, &project.info(), updated_at, projects::advance).await;
-                // The caller wrote the operation only when a ref changed.
-                let wrote = response
-                    .results
-                    .iter()
-                    .any(|result| result.outcome() == pb::ref_update_result::Outcome::Updated);
-                let actor = wrote.then(|| proposals::indexer::Actor {
-                    op_seq: response.op_seq,
-                    user: caller.id.clone(),
-                });
-                if let Err(err) = proposals::indexer::index_project(state, &project, actor).await {
-                    tracing::warn!(project = %key, "proposal indexing failed: {err}");
+            // On a task of its own: a client that disconnects must not keep what it pushed from
+            // being indexed.
+            let (state, caller) = (state.clone(), caller.clone());
+            let pushed = tokio::spawn(async move {
+                let response = push(&state, project.clone(), request, &caller).await?;
+                if response.accepted {
+                    index_push(&state, &project, &response, &caller).await;
                 }
-            }
-            Ok(Proto(response).into_response())
+                ApiResult::Ok(response)
+            });
+            Ok(Proto(pushed.await.map_err(ApiError::internal)??).into_response())
         }
         _ => Err(no_endpoint(&Method::POST, endpoint)),
+    }
+}
+
+/// Brings the rows of `project` up to date with the push of `caller` that `response` answers.
+async fn index_push(
+    state: &AppState,
+    project: &Arc<Project>,
+    response: &pb::PushResponse,
+    caller: &user::Model,
+) {
+    let updated_at = project.current_op().timestamp_millis;
+    mirror(state, &project.info(), updated_at, projects::advance).await;
+    // The caller wrote the operation only when a ref changed.
+    let wrote = response
+        .results
+        .iter()
+        .any(|result| result.outcome() == pb::ref_update_result::Outcome::Updated);
+    let actor = wrote.then(|| proposals::indexer::Actor {
+        op_seq: response.op_seq,
+        user: caller.id.clone(),
+    });
+    if let Err(err) = proposals::indexer::index_project(state, project, actor).await {
+        tracing::warn!(project = %project.key, "proposal indexing failed: {err}");
     }
 }
 

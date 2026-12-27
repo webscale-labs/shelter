@@ -15,10 +15,10 @@
 //!    only maintainers, and every proposal this one depends on must have merged,
 //!    [`service::evaluate`]), else `409 not_mergeable` with the gate report of those groups as
 //!    `details.groups`. A merge neither deletes nor moves a source bookmark that is the project's
-//!    default one or that a release pins ([`Protected`]). A final merge leaves it where it is.
-//!    With `delete_bookmark`, or for a part of the stack that would rewrite the bookmark, the
-//!    merge is refused: `409 bookmark_in_use` for the default bookmark, `409 bookmark_pinned` for
-//!    a pinned one. `delete_bookmark` is also `409 bookmark_in_use` for a bookmark that another
+//!    default one, that deploys, or that a release pins ([`Protected`]). A final merge leaves it
+//!    where it is. With `delete_bookmark`, or for a part of the stack that would rewrite the
+//!    bookmark, the merge is refused: `409 bookmark_in_use` for the default and deploy bookmarks,
+//!    `409 bookmark_pinned` for a pinned one. `delete_bookmark` is also `409 bookmark_in_use` for a bookmark that another
 //!    draft or open proposal uses.
 //! 2. **Rewrite**, a job on the current snapshot under the revset timeout. Commits that already
 //!    sit where they belong are kept: a group whose base is the target is fast-forwarded, so its
@@ -116,6 +116,7 @@ use tracing::Instrument as _;
 use super::dto::{GateError, ProposalDetail};
 use super::indexer;
 use super::links;
+use super::pins;
 use super::rows;
 use super::service;
 use super::stack::{ChecksStatus, ComplexityGate, Group, MergeGates, Stack, StackCommit};
@@ -933,9 +934,11 @@ fn signed_commits(
 
 /// Why a merge leaves its source bookmark where it is. Only a merge into such a bookmark, and a
 /// push that its rules allow, may change it ([`push`]).
-enum Protected {
+pub(super) enum Protected {
     /// It is the project's default bookmark.
     Default,
+    /// Pushes to it run the project's effects.
+    Deploy,
     /// The releases with these tags pin it.
     Pinned(Vec<String>),
 }
@@ -945,6 +948,7 @@ impl Protected {
     fn refusal(&self, bookmark: &str, why: &str) -> ApiError {
         match self {
             Self::Default => push::default_bookmark_in_use(bookmark, why),
+            Self::Deploy => push::deploy_bookmark_in_use(bookmark, why),
             Self::Pinned(tags) => push::bookmark_pinned(bookmark, tags, why),
         }
     }
@@ -952,7 +956,7 @@ impl Protected {
 
 /// Whether the source bookmark of `proposal` is protected. [`push::publish`] checks it again when
 /// it writes the operation.
-async fn protected_source(
+pub(super) async fn protected_source(
     target: &service::Target,
     proposal: &proposal::Model,
 ) -> ApiResult<Option<Protected>> {
@@ -963,6 +967,10 @@ async fn protected_source(
         return Ok(Some(Protected::Default));
     }
     let project = &target.project;
+    let deploy = project.storage.deploy_bookmarks(project.id).await?;
+    if deploy.contains(&proposal.source_ref) {
+        return Ok(Some(Protected::Deploy));
+    }
     let mut pinned = project.storage.pinned_bookmarks(project.id).await?;
     Ok(pinned.remove(&proposal.source_ref).map(Protected::Pinned))
 }
@@ -1882,15 +1890,11 @@ pub(super) async fn finalize(
         }
     }
     edit.update(&txn).await?;
+    pins::request(&txn, proposal_id).await?;
     txn.commit().await?;
+    // The updates write to other projects, so they wait until this one's lock is released.
+    pins::wake();
     links::touch_linked(state, proposal_id).await;
-    // Automatically bump dependent proposals pinning this proposal's commits (P2 of combined-checks).
-    super::pins::auto_bump_dependents_after_merge(
-        state.clone(),
-        pending.actor.clone(),
-        proposal_id.clone(),
-    )
-    .await;
     Ok(())
 }
 

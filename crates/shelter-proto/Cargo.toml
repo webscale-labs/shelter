@@ -20,6 +20,7 @@ serde_json.workspace = true
 sha1.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+toml_parser = "1"
 zstd.workspace = true
 
 [target.'cfg(unix)'.dependencies]

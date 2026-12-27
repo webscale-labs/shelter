@@ -2,40 +2,80 @@
 //!
 //! Off by default, trunk only. Projects opt in via the shared `ci_schedules` table
 //! (`kind = 'reproducibility'`) specifying which outputs to rebuild (default `packages`) and a
-//! UTC schedule. On a bit-for-bit mismatch, Shelter keeps both the original and `.check` NARs for
-//! 7 days and computes a file-level diff directly from the NAR streams.
+//! UTC schedule. A derivation is built again and every output compared with the first build. Of
+//! outputs that differ, Shelter keeps both NARs for 7 days and lists the files that differ.
 
 use std::collections::BTreeMap;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context as _, bail, ensure};
 use chrono::{DateTime, Utc};
 use sea_orm::{ConnectionTrait as _, DatabaseConnection, DbErr, FromQueryResult};
 use sha2::Digest as _;
+use shelter_proto::runner::{ReproOutcome, ReproOutput, ReproStatus};
 use treat::extract::Extract;
 
 use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::ci_schedules::{self, ScheduleWhen};
+use crate::server::ci_shelter_pins::{OutputAudience, require_ci_output};
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::project_data::ProjectFiles;
 use crate::server::projects::can_maintain;
 use crate::server::query::statement;
 use crate::server::storage::now_millis;
-use crate::server::typeid::ProjectId;
+use crate::server::typeid::{ProjectId, UserId};
 
 /// Retained NAR lifetime on reproducibility mismatch (7 days).
 pub const REPRO_NAR_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
-/// One differing file path between the original output NAR and the `.check` rebuild NAR.
+/// The NARs a project may keep. The oldest go first.
+const MAX_PROJECT_NAR_BYTES: i64 = 2 << 30;
+
+/// How often expired NARs are deleted.
+const PURGE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// The differing files a result lists.
+const MAX_DIFF_FILES: usize = 500;
+
+/// How much of a rebuild's log is kept.
+const MAX_REBUILD_LOG_BYTES: usize = 16 << 10;
+
+/// The flake output kinds whose derivations can be rebuilt.
+const OUTPUT_KINDS: &[&str] = &[
+    "packages",
+    "checks",
+    "devShells",
+    "nixosConfigurations",
+    "homeConfigurations",
+];
+
+/// One differing file path between the original output NAR and the rebuilt NAR.
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReproDiffFile {
+    /// Within the output, after `NAME:` for an output other than `out`.
     pub path: String,
     /// `"added"`, `"removed"`, or `"modified"`.
     pub kind: String,
     pub original_size: Option<i64>,
     pub check_size: Option<i64>,
+}
+
+/// One output of a rebuilt derivation.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReproOutputView {
+    /// Such as `out` or `dev`.
+    pub name: String,
+    pub store_path: String,
+    pub reproducible: bool,
+    /// The NARs of both builds, while they are kept.
+    pub original_nar_url: Option<String>,
+    pub rebuilt_nar_url: Option<String>,
 }
 
 /// Latest reproducibility result for one flake output.
@@ -45,14 +85,22 @@ pub struct ReproResultView {
     pub id: i64,
     pub commit_id: String,
     pub system: String,
+    /// The flake output kind, such as `packages`.
+    pub output_kind: String,
     pub output_name: String,
     pub drv_path: String,
     pub store_path: Option<String>,
     /// `"reproducible"`, `"differs"`, or `"failed"`.
     pub status: String,
+    pub outputs: Vec<ReproOutputView>,
     pub diff_files: Vec<ReproDiffFile>,
+    /// Whether more files differ than `diff_files` has.
+    pub diff_truncated: bool,
+    /// The end of the build log of a rebuild that failed.
+    pub log: Option<String>,
     pub checked_at: DateTime<Utc>,
-    pub has_nars: bool,
+    /// Why the viewer sees only the status.
+    pub output_hidden: Option<String>,
 }
 
 /// Combined view for a project's Reproducibility settings & latest results.
@@ -100,6 +148,31 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         [],
     ))
     .await?;
+    let present: Vec<String> = db
+        .query_all_raw(statement(
+            "SELECT name FROM pragma_table_info('shelter_reproducibility_results')",
+            [],
+        ))
+        .await?
+        .into_iter()
+        .map(|row| row.try_get_by_index(0))
+        .collect::<Result<_, DbErr>>()?;
+    for (column, ddl) in [
+        ("output_kind", "TEXT NOT NULL DEFAULT 'packages'"),
+        // `ReproOutput`s of every output of the derivation.
+        ("outputs_json", "TEXT"),
+        ("diff_truncated", "INTEGER NOT NULL DEFAULT 0"),
+        // Of the files in the result's directory below `ProjectFiles::ReproNars`.
+        ("nar_bytes", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !present.iter().any(|name| name == column) {
+            db.execute_raw(statement(
+                &format!("ALTER TABLE shelter_reproducibility_results ADD COLUMN {column} {ddl}"),
+                [],
+            ))
+            .await?;
+        }
+    }
     db.execute_raw(statement(
         "CREATE INDEX IF NOT EXISTS shelter_repro_project_output
          ON shelter_reproducibility_results (project_id, system, output_name, id)",
@@ -109,126 +182,270 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
     Ok(())
 }
 
-/// Directory storing retained original and `.check` NAR files for `project_id`.
-pub(crate) fn repro_nar_dir(data_dir: &Path, project_id: &ProjectId) -> PathBuf {
-    data_dir.join("repro-nars").join(project_id.as_str())
+/// The directory with the NARs of the result `id`, named by [`nar_file`].
+fn result_dir(data_dir: &Path, project: &ProjectId, id: i64) -> PathBuf {
+    ProjectFiles::ReproNars
+        .dir(data_dir, project)
+        .join(id.to_string())
 }
 
-/// Records one reproducibility check result and (when `differs`) persists both NARs for 7 days.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn record_result(
-    db: &DatabaseConnection,
-    data_dir: &Path,
-    project_id: &ProjectId,
-    commit_id: &str,
-    system: &str,
-    output_name: &str,
-    drv_path: &str,
-    store_path: Option<&str>,
-    status: &str,
-    original_nar: Option<&[u8]>,
-    check_nar: Option<&[u8]>,
-    log: Option<&str>,
-) -> anyhow::Result<Vec<ReproDiffFile>> {
-    let now = now_millis();
-    let expires_at = now.saturating_add(REPRO_NAR_TTL_MS);
+fn nar_file(index: usize, rebuilt: bool) -> String {
+    format!("{index}.{}", if rebuilt { "rebuilt" } else { "original" })
+}
 
-    let mut diff_files = Vec::new();
-    let mut orig_path_str = None;
-    let mut check_path_str = None;
+/// The flake outputs that one rebuilt derivation is.
+pub(crate) struct Rebuilt<'a> {
+    pub project: &'a ProjectId,
+    pub commit: &'a str,
+    pub system: &'a str,
+    /// The flake output kind, such as `packages`.
+    pub kind: &'a str,
+    pub names: &'a [String],
+}
 
-    if status == "differs"
-        && let (Some(orig), Some(chk)) = (original_nar, check_nar)
-    {
-        diff_files = diff_nars(orig, chk).unwrap_or_default();
-        let dir = repro_nar_dir(data_dir, project_id);
-        std::fs::create_dir_all(&dir)?;
-        let safe_name: String = output_name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let p_orig = dir.join(format!("{now}-{safe_name}.orig.nar"));
-        let p_chk = dir.join(format!("{now}-{safe_name}.check.nar"));
-        std::fs::write(&p_orig, orig)?;
-        std::fs::write(&p_chk, chk)?;
-        orig_path_str = Some(p_orig.to_string_lossy().into_owned());
-        check_path_str = Some(p_chk.to_string_lossy().into_owned());
+/// Records what a rebuild gave, for each flake output the derivation is. `nars` is a directory with
+/// the NARs of differing outputs, named by [`ReproOutput::nar_name`]. They are moved out of it.
+pub(crate) async fn record(
+    state: &AppState,
+    rebuilt: &Rebuilt<'_>,
+    outcome: &ReproOutcome,
+    nars: Option<&Path>,
+) -> anyhow::Result<()> {
+    let differs = |output: &ReproOutput| output.original_hash != output.rebuilt_hash;
+    // The hashes decide, not what a runner makes of them.
+    let status = match outcome.status {
+        ReproStatus::Failed => "failed",
+        _ if outcome.outputs.is_empty() => "failed",
+        _ if outcome.outputs.iter().any(differs) => "differs",
+        _ => "reproducible",
+    };
+    let mut outputs = outcome.outputs.clone();
+    let mut files = Vec::new();
+    for (index, output) in outputs.iter_mut().enumerate() {
+        let both = [false, true].map(|rebuilt| {
+            let name = ReproOutput::nar_name(&outcome.derivation, index, rebuilt)?;
+            Some(nars?.join(name)).filter(|path| path.is_file())
+        });
+        let [Some(original), Some(rebuilt)] = both else {
+            output.has_nars = false;
+            continue;
+        };
+        output.has_nars = differs(output);
+        if output.has_nars {
+            files.push((index, output.name.clone(), original, rebuilt));
+        }
     }
 
-    let diff_json = serde_json::to_string(&diff_files).ok();
-    db.execute_raw(statement(
-        "INSERT INTO shelter_reproducibility_results
-             (project_id, commit_id, system, output_name, drv_path, store_path, status,
-              diff_files_json, orig_nar_path, check_nar_path, log, checked_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        [
-            project_id.as_str().into(),
-            commit_id.into(),
-            system.into(),
-            output_name.into(),
-            drv_path.into(),
-            store_path.into(),
-            status.into(),
-            diff_json.into(),
-            orig_path_str.into(),
-            check_path_str.into(),
-            log.into(),
-            now.into(),
-            expires_at.into(),
-        ],
-    ))
-    .await?;
-    Ok(diff_files)
+    let (files, diff, truncated, bytes) = tokio::task::spawn_blocking(move || {
+        let mut diff = Vec::new();
+        let mut bytes = 0;
+        for (_, name, original, rebuilt) in &files {
+            for path in [original, rebuilt] {
+                bytes += path.metadata()?.len();
+            }
+            let open = |path: &PathBuf| std::fs::File::open(path).map(BufReader::new);
+            // A guest wrote the NARs, so they may be anything.
+            match diff_nars(open(original)?, open(rebuilt)?) {
+                Ok(found) => diff.extend(found.into_iter().map(|mut file| {
+                    if name != "out" {
+                        file.path = format!("{name}:{}", file.path);
+                    }
+                    file
+                })),
+                Err(error) => {
+                    tracing::warn!("could not compare the NARs of a rebuild: {error:#}");
+                }
+            }
+        }
+        let truncated = diff.len() > MAX_DIFF_FILES;
+        diff.truncate(MAX_DIFF_FILES);
+        anyhow::Ok((files, diff, truncated, i64::try_from(bytes)?))
+    })
+    .await??;
+
+    let main = outputs.iter().find(|output| output.name == "out");
+    let store_path = main.or(outputs.first()).map(|output| &*output.store_path);
+    let mut log = outcome.log.as_str();
+    if log.len() > MAX_REBUILD_LOG_BYTES {
+        log = &log[log.ceil_char_boundary(log.len() - MAX_REBUILD_LOG_BYTES)..];
+    }
+    let now = now_millis();
+    for name in rebuilt.names {
+        let id: i64 = state
+            .db
+            .query_one_raw(statement(
+                "INSERT INTO shelter_reproducibility_results
+                     (project_id, commit_id, system, output_kind, output_name, drv_path, store_path,
+                      status, outputs_json, diff_files_json, diff_truncated, nar_bytes, log,
+                      checked_at, expires_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                [
+                    rebuilt.project.as_str().into(),
+                    rebuilt.commit.into(),
+                    rebuilt.system.into(),
+                    rebuilt.kind.into(),
+                    name.as_str().into(),
+                    outcome.derivation.as_str().into(),
+                    store_path.into(),
+                    status.into(),
+                    serde_json::to_string(&outputs)?.into(),
+                    serde_json::to_string(&diff)?.into(),
+                    truncated.into(),
+                    bytes.into(),
+                    log.into(),
+                    now.into(),
+                    now.saturating_add(REPRO_NAR_TTL_MS).into(),
+                ],
+            ))
+            .await?
+            .context("the result has no ID")?
+            .try_get_by_index(0)?;
+        if files.is_empty() {
+            continue;
+        }
+        let dir = result_dir(&state.data_dir, rebuilt.project, id);
+        tokio::fs::create_dir_all(&dir).await?;
+        for (index, _, original, rebuilt) in &files {
+            for (from, rebuilt) in [(original, false), (rebuilt, true)] {
+                keep(from, &dir.join(nar_file(*index, rebuilt))).await?;
+            }
+        }
+    }
+    for (_, _, original, rebuilt) in &files {
+        for path in [original, rebuilt] {
+            tokio::fs::remove_file(path).await?;
+        }
+    }
+    purge(state, now).await?;
+    Ok(())
 }
 
-/// Removes retained NAR files whose 7-day retention window has elapsed.
-pub(crate) async fn purge_expired_nars(
-    db: &DatabaseConnection,
-    now_ms: i64,
-) -> Result<usize, DbErr> {
+/// Makes `to` a second name of the file `from`, or a copy on another file system.
+async fn keep(from: &Path, to: &Path) -> std::io::Result<()> {
+    match tokio::fs::hard_link(from, to).await {
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+            tokio::fs::copy(from, to).await.map(drop)
+        }
+        linked => linked,
+    }
+}
+
+/// Deletes the NARs of results that expired by `now`, and the oldest ones of projects that keep more
+/// than [`MAX_PROJECT_NAR_BYTES`]. Gives of how many results.
+pub(crate) async fn purge(state: &AppState, now: i64) -> anyhow::Result<usize> {
     #[derive(FromQueryResult)]
     struct Row {
         id: i64,
+        project_id: ProjectId,
+        // Where older servers kept each NAR.
         orig_nar_path: Option<String>,
         check_nar_path: Option<String>,
     }
     let rows = Row::find_by_statement(statement(
-        "SELECT id, orig_nar_path, check_nar_path FROM shelter_reproducibility_results
-         WHERE expires_at <= ? AND (orig_nar_path IS NOT NULL OR check_nar_path IS NOT NULL)",
-        [now_ms.into()],
+        "SELECT id, project_id, orig_nar_path, check_nar_path FROM (
+             SELECT id, project_id, orig_nar_path, check_nar_path, expires_at,
+                    sum(nar_bytes) OVER (PARTITION BY project_id ORDER BY id DESC) AS total
+             FROM shelter_reproducibility_results
+             WHERE nar_bytes > 0 OR orig_nar_path IS NOT NULL OR check_nar_path IS NOT NULL
+         ) WHERE expires_at <= ? OR total > ?",
+        [now.into(), MAX_PROJECT_NAR_BYTES.into()],
     ))
-    .all(db)
+    .all(&state.db)
     .await?;
-    let mut cleaned = 0usize;
-    for row in rows {
-        if let Some(p) = row.orig_nar_path {
-            let _ = std::fs::remove_file(p);
+    for row in &rows {
+        let gone = |result: std::io::Result<()>| match result {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        };
+        let dir = result_dir(&state.data_dir, &row.project_id, row.id);
+        gone(tokio::fs::remove_dir_all(&dir).await)
+            .with_context(|| format!("could not delete {}", dir.display()))?;
+        for path in [&row.orig_nar_path, &row.check_nar_path]
+            .into_iter()
+            .flatten()
+        {
+            gone(tokio::fs::remove_file(path).await)
+                .with_context(|| format!("could not delete {path}"))?;
         }
-        if let Some(p) = row.check_nar_path {
-            let _ = std::fs::remove_file(p);
-        }
-        let _ = db
+        state
+            .db
             .execute_raw(statement(
                 "UPDATE shelter_reproducibility_results
-                 SET orig_nar_path = NULL, check_nar_path = NULL WHERE id = ?",
+                 SET nar_bytes = 0, orig_nar_path = NULL, check_nar_path = NULL WHERE id = ?",
                 [row.id.into()],
             ))
-            .await;
-        cleaned += 1;
+            .await?;
     }
-    Ok(cleaned)
+    Ok(rows.len())
+}
+
+/// Deletes expired NARs every hour.
+pub(crate) fn spawn_janitor(state: AppState) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(PURGE_INTERVAL);
+        loop {
+            interval.tick().await;
+            if let Err(error) = purge(&state, now_millis()).await {
+                tracing::warn!("could not delete expired reproducibility NARs: {error:#}");
+            }
+        }
+    });
+}
+
+/// When each output of `kind` for `system` was last rebuilt, by its name.
+pub(crate) async fn last_checks(
+    db: &DatabaseConnection,
+    project: &ProjectId,
+    system: &str,
+    kind: &str,
+) -> Result<BTreeMap<String, i64>, DbErr> {
+    db.query_all_raw(statement(
+        "SELECT output_name, max(checked_at) FROM shelter_reproducibility_results
+         WHERE project_id = ? AND system = ? AND output_kind = ? GROUP BY output_name",
+        [project.as_str().into(), system.into(), kind.into()],
+    ))
+    .await?
+    .into_iter()
+    .map(|row| Ok((row.try_get_by_index(0)?, row.try_get_by_index(1)?)))
+    .collect()
+}
+
+/// A kept NAR of the result `id`: that of output number `index` of the first build, or the `rebuilt` one.
+pub(crate) async fn open_nar(
+    state: &AppState,
+    viewer: &UserId,
+    project: &ProjectId,
+    id: i64,
+    index: usize,
+    rebuilt: bool,
+) -> ApiResult<tokio::fs::File> {
+    let missing = || ApiError::not_found("nar_not_found", "This NAR is not kept any more");
+    let commit: String = state
+        .db
+        .query_one_raw(statement(
+            "SELECT commit_id FROM shelter_reproducibility_results
+             WHERE id = ? AND project_id = ? AND nar_bytes > 0",
+            [id.into(), project.as_str().into()],
+        ))
+        .await?
+        .ok_or_else(missing)?
+        .try_get_by_index(0)?;
+    require_ci_output(state, Some(viewer), project, &commit).await?;
+    let path = result_dir(&state.data_dir, project, id).join(nar_file(index, rebuilt));
+    match tokio::fs::File::open(path).await {
+        Ok(file) => Ok(file),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(missing()),
+        Err(error) => Err(ApiError::internal(error)),
+    }
 }
 
 pub(crate) async fn get_reproducibility_inner(
-    db: &DatabaseConnection,
+    state: &AppState,
+    viewer: &UserId,
     project_id: &ProjectId,
+    project_path: &str,
 ) -> ApiResult<ProjectReproducibilityView> {
+    let db = &state.db;
     #[derive(FromQueryResult)]
     struct SchedRow {
         target_name: String,
@@ -278,50 +495,89 @@ pub(crate) async fn get_reproducibility_inner(
         id: i64,
         commit_id: String,
         system: String,
+        output_kind: String,
         output_name: String,
         drv_path: String,
         store_path: Option<String>,
         status: String,
+        outputs_json: Option<String>,
         diff_files_json: Option<String>,
-        orig_nar_path: Option<String>,
-        check_nar_path: Option<String>,
+        diff_truncated: bool,
+        nar_bytes: i64,
+        log: Option<String>,
         checked_at: i64,
     }
-    // Latest result per `(system, output_name)`
+    // Latest result per `(system, output_kind, output_name)`
     let rows = ResRow::find_by_statement(statement(
-        "SELECT r.id, r.commit_id, r.system, r.output_name, r.drv_path, r.store_path, r.status,
-                r.diff_files_json, r.orig_nar_path, r.check_nar_path, r.checked_at
-         FROM shelter_reproducibility_results r
-         WHERE r.project_id = ?
-           AND r.id = (
-               SELECT MAX(r2.id) FROM shelter_reproducibility_results r2
-               WHERE r2.project_id = r.project_id AND r2.system = r.system AND r2.output_name = r.output_name
-           )
-         ORDER BY r.system, r.output_name",
+        "SELECT id, commit_id, system, output_kind, output_name, drv_path, store_path, status,
+                outputs_json, diff_files_json, diff_truncated, nar_bytes,
+                CASE status WHEN 'failed' THEN log END AS log, checked_at
+         FROM shelter_reproducibility_results
+         WHERE id IN (SELECT max(id) FROM shelter_reproducibility_results
+                      WHERE project_id = ? GROUP BY system, output_kind, output_name)
+         ORDER BY system, output_kind, output_name",
         [project_id.as_str().into()],
     ))
     .all(db)
     .await?;
 
-    let results = rows
-        .into_iter()
-        .map(|r| ReproResultView {
-            id: r.id,
-            commit_id: r.commit_id,
-            system: r.system,
-            output_name: r.output_name,
-            drv_path: r.drv_path,
-            store_path: r.store_path,
-            status: r.status,
-            diff_files: r
-                .diff_files_json
-                .as_deref()
-                .and_then(|j| serde_json::from_str(j).ok())
-                .unwrap_or_default(),
-            checked_at: DateTime::from_timestamp_millis(r.checked_at).unwrap_or_else(Utc::now),
-            has_nars: r.orig_nar_path.is_some() && r.check_nar_path.is_some(),
-        })
-        .collect();
+    let mut refusals: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut results = Vec::with_capacity(rows.len());
+    for row in rows {
+        let output_hidden = match refusals.get(&row.commit_id) {
+            Some(refusal) => refusal.clone(),
+            None => {
+                let audience = OutputAudience::of(state, project_id, &row.commit_id).await?;
+                let refusal = audience.refusal(db, Some(viewer)).await?;
+                refusals.insert(row.commit_id.clone(), refusal.clone());
+                refusal
+            }
+        };
+        let visible = output_hidden.is_none();
+        let outputs: Vec<ReproOutput> = match row.outputs_json.as_deref().filter(|_| visible) {
+            Some(json) => serde_json::from_str(json).map_err(ApiError::internal)?,
+            None => Vec::new(),
+        };
+        let diff_files = match row.diff_files_json.as_deref().filter(|_| visible) {
+            Some(json) => serde_json::from_str(json).map_err(ApiError::internal)?,
+            None => Vec::new(),
+        };
+        let nar_url = |index: usize, output: &ReproOutput, build: &str| {
+            (output.has_nars && row.nar_bytes > 0).then(|| {
+                format!(
+                    "/api/v1/projects/{project_path}/reproducibility/{}/nars/{index}/{build}",
+                    row.id
+                )
+            })
+        };
+        results.push(ReproResultView {
+            outputs: outputs
+                .iter()
+                .enumerate()
+                .map(|(index, output)| ReproOutputView {
+                    name: output.name.clone(),
+                    store_path: output.store_path.clone(),
+                    reproducible: output.original_hash == output.rebuilt_hash,
+                    original_nar_url: nar_url(index, output, "original"),
+                    rebuilt_nar_url: nar_url(index, output, "rebuilt"),
+                })
+                .collect(),
+            id: row.id,
+            commit_id: row.commit_id,
+            system: row.system,
+            output_kind: row.output_kind,
+            output_name: row.output_name,
+            drv_path: row.drv_path,
+            store_path: row.store_path,
+            status: row.status,
+            diff_files,
+            diff_truncated: row.diff_truncated,
+            log: row.log.filter(|_| visible),
+            checked_at: DateTime::from_timestamp_millis(row.checked_at)
+                .ok_or_else(|| ApiError::internal("a reproducibility result has a bad time"))?,
+            output_hidden,
+        });
+    }
 
     Ok(ProjectReproducibilityView {
         enabled,
@@ -344,7 +600,7 @@ pub async fn project_reproducibility(
 ) -> ApiResult<ProjectReproducibilityView> {
     let project_path = access::project_path(state, &viewer.user().id, &path).await?;
     let project_row = access::readable(&state.db, &viewer.user().id, project_path.as_str()).await?;
-    get_reproducibility_inner(&state.db, &project_row.id).await
+    get_reproducibility_inner(state, &viewer.user().id, &project_row.id, &project_row.path).await
 }
 
 /// Updates a project's opt-in trunk reproducibility schedule (maintainers only).
@@ -363,10 +619,13 @@ pub async fn update_reproducibility_schedule(
         ));
     }
     let selector = input.outputs_selector.trim();
-    if selector.is_empty() || selector.len() > 128 {
+    if !OUTPUT_KINDS.contains(&selector) {
         return Err(ApiError::bad_request(
             "bad_selector",
-            "Outputs selector must be 1..=128 characters (e.g. `packages`)",
+            format!(
+                "Choose one of these flake outputs: {}",
+                OUTPUT_KINDS.join(", ")
+            ),
         ));
     }
     let hour = u8::try_from(input.hour_utc.clamp(0, 23)).unwrap_or(3);
@@ -399,12 +658,20 @@ pub async fn update_reproducibility_schedule(
     )
     .await?;
 
-    get_reproducibility_inner(&state.db, &project_row.id).await
+    get_reproducibility_inner(state, &viewer.user().id, &project_row.id, &project_row.path).await
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Rust Nix Archive (NAR) parser & file-level comparator
+// Comparing Nix archives (NARs) file by file
 // ---------------------------------------------------------------------------
+
+/// Limits on what a guest may make this process hold. Real packages stay far below them.
+const MAX_NAR_ENTRIES: usize = 500_000;
+const MAX_NAR_DEPTH: usize = 256;
+const MAX_NAR_PATH_BYTES: usize = 64 << 20;
+/// Nix allows no longer names either. Tokens of the format are shorter.
+const MAX_NAR_NAME: u64 = 255;
+const MAX_NAR_TARGET: u64 = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct NarEntryMeta {
@@ -414,166 +681,198 @@ struct NarEntryMeta {
     digest: [u8; 32],
 }
 
-struct NarReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
+/// Reads a NAR front to back, holding one entry at a time.
+struct NarReader<R> {
+    input: R,
 }
 
-impl<'a> NarReader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+impl<R: Read> NarReader<R> {
+    fn length(&mut self) -> anyhow::Result<u64> {
+        let mut bytes = [0; 8];
+        self.input.read_exact(&mut bytes).context("truncated NAR")?;
+        Ok(u64::from_le_bytes(bytes))
     }
 
-    fn read_u64(&mut self) -> anyhow::Result<u64> {
-        ensure!(self.pos + 8 <= self.buf.len(), "truncated NAR u64");
-        let n = u64::from_le_bytes(self.buf[self.pos..self.pos + 8].try_into().unwrap());
-        self.pos += 8;
-        Ok(n)
+    /// The zero bytes after `len` bytes, up to a multiple of 8.
+    fn padding(&mut self, len: u64) -> anyhow::Result<()> {
+        let mut bytes = [0; 8];
+        let padding = &mut bytes[..len.wrapping_neg() as usize % 8];
+        self.input.read_exact(padding).context("truncated NAR")?;
+        ensure!(padding.iter().all(|byte| *byte == 0), "bad NAR padding");
+        Ok(())
     }
 
-    fn read_bytes(&mut self) -> anyhow::Result<&'a [u8]> {
-        let len = usize::try_from(self.read_u64()?).context("NAR length overflow")?;
-        let padded = (len + 7) & !7;
-        ensure!(self.pos + padded <= self.buf.len(), "truncated NAR payload");
-        let data = &self.buf[self.pos..self.pos + len];
-        // Padding bytes must be zero in valid NARs.
-        self.pos += padded;
-        Ok(data)
+    fn bytes(&mut self, max: u64) -> anyhow::Result<Vec<u8>> {
+        let len = self.length()?;
+        ensure!(len <= max, "a NAR string has {len} bytes");
+        let mut bytes = vec![0; usize::try_from(len)?];
+        self.input.read_exact(&mut bytes).context("truncated NAR")?;
+        self.padding(len)?;
+        Ok(bytes)
     }
 
-    fn read_str(&mut self) -> anyhow::Result<&'a str> {
-        std::str::from_utf8(self.read_bytes()?).context("non-UTF8 NAR string")
+    fn token(&mut self) -> anyhow::Result<Vec<u8>> {
+        self.bytes(MAX_NAR_NAME)
     }
 
     fn expect(&mut self, expected: &str) -> anyhow::Result<()> {
-        let got = self.read_str()?;
+        let token = self.token()?;
         ensure!(
-            got == expected,
-            "expected NAR token {expected:?}, got {got:?}"
+            token == expected.as_bytes(),
+            "expected {expected:?} in a NAR"
         );
         Ok(())
     }
 
-    fn parse_node(
-        &mut self,
-        prefix: &str,
-        out: &mut BTreeMap<String, NarEntryMeta>,
-    ) -> anyhow::Result<()> {
-        self.expect("(")?;
-        self.expect("type")?;
-        let kind = self.read_str()?;
-        match kind {
-            "regular" => {
-                let mut executable = false;
-                let mut next = self.read_str()?;
-                if next == "executable" {
-                    self.expect("")?;
-                    executable = true;
-                    next = self.read_str()?;
-                }
-                ensure!(next == "contents", "expected 'contents', got {next:?}");
-                let data = self.read_bytes()?;
-                self.expect(")")?;
-                let digest: [u8; 32] = sha2::Sha256::digest(data).into();
-                out.insert(
-                    if prefix.is_empty() {
-                        ".".to_owned()
-                    } else {
-                        prefix.to_owned()
-                    },
-                    NarEntryMeta {
+    /// The size and the hash of a file's contents.
+    fn contents(&mut self) -> anyhow::Result<(u64, [u8; 32])> {
+        let len = self.length()?;
+        let mut hash = sha2::Sha256::new();
+        let mut buffer = vec![0; 64 << 10];
+        let mut left = len;
+        while left > 0 {
+            let part = usize::try_from(left).map_or(buffer.len(), |left| left.min(buffer.len()));
+            let part = &mut buffer[..part];
+            self.input.read_exact(part).context("truncated NAR")?;
+            hash.update(&*part);
+            left -= part.len() as u64;
+        }
+        self.padding(len)?;
+        Ok((len, hash.finalize().into()))
+    }
+
+    /// Every file and symlink by its path; the archive itself is `.` when it is one.
+    fn entries(mut self) -> anyhow::Result<BTreeMap<String, NarEntryMeta>> {
+        self.expect("nix-archive-1")?;
+        let mut found = BTreeMap::new();
+        let mut path_bytes = 0;
+        let mut directories = 0usize;
+        // The open directories: each with its path and the last name in it.
+        let mut open: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut path = String::new();
+        loop {
+            self.expect("(")?;
+            self.expect("type")?;
+            let kind = self.token()?;
+            let meta = match &*kind {
+                b"regular" => {
+                    let mut token = self.token()?;
+                    let executable = token == b"executable";
+                    if executable {
+                        self.expect("")?;
+                        token = self.token()?;
+                    }
+                    ensure!(token == b"contents", "a NAR file has no contents");
+                    let (size, digest) = self.contents()?;
+                    Some(NarEntryMeta {
                         kind: "regular",
                         executable,
-                        size: data.len() as u64,
+                        size,
                         digest,
-                    },
-                );
-            }
-            "symlink" => {
-                self.expect("target")?;
-                let target = self.read_bytes()?;
-                self.expect(")")?;
-                let digest: [u8; 32] = sha2::Sha256::digest(target).into();
-                out.insert(
-                    if prefix.is_empty() {
-                        ".".to_owned()
-                    } else {
-                        prefix.to_owned()
-                    },
-                    NarEntryMeta {
+                    })
+                }
+                b"symlink" => {
+                    self.expect("target")?;
+                    let target = self.bytes(MAX_NAR_TARGET)?;
+                    Some(NarEntryMeta {
                         kind: "symlink",
                         executable: false,
                         size: target.len() as u64,
-                        digest,
-                    },
-                );
-            }
-            "directory" => loop {
-                let tok = self.read_str()?;
-                if tok == ")" {
-                    break;
+                        digest: sha2::Sha256::digest(&target).into(),
+                    })
                 }
-                ensure!(tok == "entry", "expected 'entry' or ')', got {tok:?}");
-                self.expect("(")?;
-                self.expect("name")?;
-                let name = self.read_str()?;
-                self.expect("node")?;
-                let child = if prefix.is_empty() {
-                    name.to_owned()
-                } else {
-                    format!("{prefix}/{name}")
-                };
-                self.parse_node(&child, out)?;
+                b"directory" => {
+                    directories += 1;
+                    open.push((std::mem::take(&mut path), Vec::new()));
+                    ensure!(open.len() <= MAX_NAR_DEPTH, "a NAR is nested too deeply");
+                    None
+                }
+                _ => bail!("unknown kind of NAR entry"),
+            };
+            if let Some(meta) = meta {
                 self.expect(")")?;
-            },
-            other => bail!("unknown NAR node type {other:?}"),
+                if open.is_empty() {
+                    path = ".".into();
+                } else {
+                    self.expect(")")?;
+                }
+                path_bytes += path.len();
+                found.insert(std::mem::take(&mut path), meta);
+            }
+            ensure!(
+                found.len() + directories <= MAX_NAR_ENTRIES && path_bytes <= MAX_NAR_PATH_BYTES,
+                "a NAR has too many entries"
+            );
+            // The next entry of the innermost directory that has one.
+            loop {
+                let Some((directory, last)) = open.last_mut() else {
+                    let end = self.input.read(&mut [0])?;
+                    ensure!(end == 0, "a NAR has more after its end");
+                    return Ok(found);
+                };
+                match &*self.token()? {
+                    b"entry" => {
+                        self.expect("(")?;
+                        self.expect("name")?;
+                        let name = self.token()?;
+                        ensure!(
+                            !name.is_empty()
+                                && name != b"."
+                                && name != b".."
+                                && !name.contains(&b'/')
+                                && !name.contains(&0),
+                            "bad name in a NAR"
+                        );
+                        // As Nix writes them, so no two are equal.
+                        ensure!(*last < name, "the names in a NAR are not sorted");
+                        self.expect("node")?;
+                        let text = String::from_utf8_lossy(&name);
+                        path = if directory.is_empty() {
+                            text.into_owned()
+                        } else {
+                            format!("{directory}/{text}")
+                        };
+                        *last = name;
+                        break;
+                    }
+                    b")" => {
+                        open.pop();
+                        if !open.is_empty() {
+                            self.expect(")")?;
+                        }
+                    }
+                    _ => bail!("expected an entry in a NAR"),
+                }
+            }
         }
-        Ok(())
     }
 }
 
-fn parse_nar_tree(bytes: &[u8]) -> anyhow::Result<BTreeMap<String, NarEntryMeta>> {
-    let mut reader = NarReader::new(bytes);
-    reader.expect("nix-archive-1")?;
-    let mut entries = BTreeMap::new();
-    reader.parse_node("", &mut entries)?;
-    Ok(entries)
-}
-
-/// Compares two Nix Archive (NAR) byte streams and returns every file path that differs.
-pub fn diff_nars(orig: &[u8], check: &[u8]) -> anyhow::Result<Vec<ReproDiffFile>> {
-    let a = parse_nar_tree(orig).context("parse original NAR")?;
-    let b = parse_nar_tree(check).context("parse .check NAR")?;
-    let mut diffs = Vec::new();
-    for (path, ma) in &a {
-        match b.get(path) {
-            None => diffs.push(ReproDiffFile {
-                path: path.clone(),
-                kind: "removed".to_owned(),
-                original_size: Some(ma.size as i64),
-                check_size: None,
-            }),
-            Some(mb) if ma != mb => diffs.push(ReproDiffFile {
-                path: path.clone(),
-                kind: "modified".to_owned(),
-                original_size: Some(ma.size as i64),
-                check_size: Some(mb.size as i64),
-            }),
-            Some(_) => {}
-        }
-    }
-    for (path, mb) in &b {
-        if !a.contains_key(path) {
-            diffs.push(ReproDiffFile {
-                path: path.clone(),
-                kind: "added".to_owned(),
-                original_size: None,
-                check_size: Some(mb.size as i64),
-            });
-        }
-    }
-    diffs.sort_by(|x, y| x.path.cmp(&y.path));
-    Ok(diffs)
+/// Every file path that differs between two NARs.
+fn diff_nars(original: impl Read, rebuilt: impl Read) -> anyhow::Result<Vec<ReproDiffFile>> {
+    let read = |input| NarReader { input }.entries();
+    let before = read(Box::new(original) as Box<dyn Read>).context("read the original NAR")?;
+    let after = read(Box::new(rebuilt) as Box<dyn Read>).context("read the rebuilt NAR")?;
+    let size = |meta: Option<&NarEntryMeta>| meta.and_then(|meta| i64::try_from(meta.size).ok());
+    let mut paths: Vec<&String> = before.keys().chain(after.keys()).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    let differing = paths.into_iter().filter_map(|path| {
+        let (old, new) = (before.get(path), after.get(path));
+        let kind = match (old, new) {
+            (Some(old), Some(new)) if old == new => return None,
+            (Some(_), Some(_)) => "modified",
+            (Some(_), None) => "removed",
+            (None, _) => "added",
+        };
+        Some(ReproDiffFile {
+            path: path.clone(),
+            kind: kind.to_owned(),
+            original_size: size(old),
+            check_size: size(new),
+        })
+    });
+    Ok(differing.collect())
 }
 
 #[cfg(test)]
@@ -581,97 +880,229 @@ mod tests {
     use super::*;
     use crate::server::proposals::rows;
     use crate::tests::fixture::ProjectFixture;
+    use crate::tests::objects::Objects;
+    use crate::tests::update;
 
-    fn write_nar_str(out: &mut Vec<u8>, s: &[u8]) {
-        out.extend_from_slice(&(s.len() as u64).to_le_bytes());
-        out.extend_from_slice(s);
-        let pad = (8 - (s.len() % 8)) % 8;
-        out.extend(std::iter::repeat_n(0u8, pad));
+    fn text(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(bytes);
+        out.resize(out.len().next_multiple_of(8), 0);
     }
 
-    fn build_test_dir_nar(files: &[(&str, &[u8])]) -> Vec<u8> {
+    fn texts(items: &[&[u8]]) -> Vec<u8> {
         let mut out = Vec::new();
-        write_nar_str(&mut out, b"nix-archive-1");
-        write_nar_str(&mut out, b"(");
-        write_nar_str(&mut out, b"type");
-        write_nar_str(&mut out, b"directory");
-        for &(name, body) in files {
-            write_nar_str(&mut out, b"entry");
-            write_nar_str(&mut out, b"(");
-            write_nar_str(&mut out, b"name");
-            write_nar_str(&mut out, name.as_bytes());
-            write_nar_str(&mut out, b"node");
-            write_nar_str(&mut out, b"(");
-            write_nar_str(&mut out, b"type");
-            write_nar_str(&mut out, b"regular");
-            write_nar_str(&mut out, b"contents");
-            write_nar_str(&mut out, body);
-            write_nar_str(&mut out, b")");
-            write_nar_str(&mut out, b")");
+        items.iter().for_each(|item| text(&mut out, item));
+        out
+    }
+
+    /// The tokens of a directory with `files`, whose names are sorted.
+    fn directory(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut out = texts(&[b"(", b"type", b"directory"]);
+        for (name, node) in files {
+            out.extend(texts(&[b"entry", b"(", b"name", name.as_bytes(), b"node"]));
+            out.extend(node);
+            text(&mut out, b")");
         }
-        write_nar_str(&mut out, b")");
+        text(&mut out, b")");
+        out
+    }
+
+    fn file(body: &[u8]) -> Vec<u8> {
+        texts(&[b"(", b"type", b"regular", b"contents", body, b")"])
+    }
+
+    fn nar(node: Vec<u8>) -> Vec<u8> {
+        let mut out = texts(&[b"nix-archive-1"]);
+        out.extend(node);
         out
     }
 
     #[test]
-    fn nar_differ_reports_added_removed_and_modified_files() {
-        let orig = build_test_dir_nar(&[
-            ("a.txt", b"same"),
-            ("b.txt", b"old-build-timestamp"),
-            ("only-orig.txt", b"123"),
+    fn differing_files_are_found_in_nested_directories() {
+        let link = |target: &[u8]| texts(&[b"(", b"type", b"symlink", b"target", target, b")"]);
+        let script = texts(&[
+            b"(",
+            b"type",
+            b"regular",
+            b"executable",
+            b"",
+            b"contents",
+            b"same",
+            b")",
         ]);
-        let chk = build_test_dir_nar(&[
-            ("a.txt", b"same"),
-            ("b.txt", b"new-build-timestamp-longer"),
-            ("only-check.txt", b"4567"),
-        ]);
-        let diffs = diff_nars(&orig, &chk).unwrap();
-        assert_eq!(diffs.len(), 3);
-        assert_eq!(diffs[0].path, "b.txt");
-        assert_eq!(diffs[0].kind, "modified");
-        assert_eq!(diffs[1].path, "only-check.txt");
-        assert_eq!(diffs[1].kind, "added");
-        assert_eq!(diffs[2].path, "only-orig.txt");
-        assert_eq!(diffs[2].kind, "removed");
+        let original = nar(directory(&[
+            (
+                "bin",
+                directory(&[("app", file(b"old")), ("tool", file(b"same"))]),
+            ),
+            ("empty", directory(&[])),
+            ("gone", file(b"123")),
+            ("link", link(b"bin/app")),
+        ]));
+        let rebuilt = nar(directory(&[
+            (
+                "bin",
+                directory(&[("app", file(b"newer")), ("tool", script)]),
+            ),
+            ("empty", directory(&[])),
+            ("link", link(b"bin/app")),
+            ("new", file(b"4567")),
+        ]));
+        let diff = diff_nars(&*original, &*rebuilt).unwrap();
+        let found: Vec<_> = diff
+            .iter()
+            .map(|file| {
+                (
+                    &*file.path,
+                    &*file.kind,
+                    file.original_size,
+                    file.check_size,
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("bin/app", "modified", Some(3), Some(5)),
+                ("bin/tool", "modified", Some(4), Some(4)),
+                ("gone", "removed", Some(3), None),
+                ("new", "added", None, Some(4)),
+            ]
+        );
+        assert_eq!(diff_nars(&*original, &*original).unwrap(), []);
+        let single = diff_nars(&*nar(file(b"a")), &*nar(file(b"b"))).unwrap();
+        assert_eq!(single[0].path, ".");
+    }
+
+    #[test]
+    fn a_forged_nar_is_an_error_and_not_a_crash() {
+        let good = nar(directory(&[("a", file(b"x"))]));
+        let read = |nar: &[u8]| NarReader { input: nar }.entries();
+        assert_eq!(read(&good).unwrap().len(), 1);
+        for end in 0..good.len() {
+            assert!(read(&good[..end]).is_err(), "cut at {end}");
+        }
+        let huge = {
+            let mut nar = nar(texts(&[b"(", b"type", b"regular", b"contents"]));
+            nar.extend(u64::MAX.to_le_bytes());
+            nar
+        };
+        let long_token = [texts(&[b"nix-archive-1"]), u64::MAX.to_le_bytes().to_vec()].concat();
+        let mut deep = texts(&[b"nix-archive-1"]);
+        for _ in 0..100_000 {
+            let open: &[&[u8]] = &[
+                b"(",
+                b"type",
+                b"directory",
+                b"entry",
+                b"(",
+                b"name",
+                b"d",
+                b"node",
+            ];
+            deep.extend(texts(open));
+        }
+        let mut padded = good.clone();
+        let x = padded.iter().rposition(|byte| *byte == b'x').unwrap();
+        padded[x + 1] = 1;
+        let named = |name: &str| nar(directory(&[(name, file(b""))]));
+        let twice = nar(directory(&[("a", file(b"")), ("a", file(b""))]));
+        for (what, bad) in [
+            ("huge", huge),
+            ("long token", long_token),
+            ("deep", deep),
+            ("padding", padded),
+            ("slash", named("a/b")),
+            ("parent", named("..")),
+            ("twice", twice),
+            ("trailing", [good.clone(), vec![0; 8]].concat()),
+        ] {
+            assert!(read(&bad).is_err(), "{what}");
+        }
+    }
+
+    fn output(name: &str, original: &str, rebuilt: &str) -> ReproOutput {
+        ReproOutput {
+            name: name.into(),
+            store_path: format!("/nix/store/{}-app-{name}", "a".repeat(32)),
+            original_hash: original.into(),
+            rebuilt_hash: rebuilt.into(),
+            has_nars: original != rebuilt,
+        }
     }
 
     #[tokio::test]
-    async fn records_diff_result_retains_nars_and_purges_after_ttl() {
+    async fn a_result_keeps_the_nars_of_differing_outputs_until_they_expire() {
         let f = ProjectFixture::new("alice/repro").await;
-        let project = f.project().await;
-        let pid = rows::project_id(&project);
-        let orig = build_test_dir_nar(&[("bin", b"v1")]);
-        let chk = build_test_dir_nar(&[("bin", b"v2")]);
-
-        let diffs = record_result(
-            &f.state.db,
-            &f.state.data_dir,
-            &pid,
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "x86_64-linux",
-            "default",
-            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-default.drv",
-            Some("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-default"),
-            "differs",
-            Some(&orig),
-            Some(&chk),
-            Some("output differs"),
-        )
-        .await
-        .unwrap();
-        assert_eq!(diffs.len(), 1);
-        assert_eq!(diffs[0].path, "bin");
-
-        let view = get_reproducibility_inner(&f.state.db, &pid).await.unwrap();
-        assert_eq!(view.results.len(), 1);
-        assert_eq!(view.results[0].status, "differs");
-        assert!(view.results[0].has_nars);
-
-        let cleaned = purge_expired_nars(&f.state.db, now_millis() + REPRO_NAR_TTL_MS + 1000)
+        let mut objects = Objects::new();
+        let commit = objects.commit_files(1, &[], "1", &[("flake.nix", "{ }")]);
+        f.push(objects, vec![update("main", None, Some(&commit))])
+            .await;
+        let commit = hex::encode(commit);
+        let project = rows::project_id(&*f.project().await);
+        let alice = &f.alice.user.id;
+        let derivation = format!("/nix/store/{}-app.drv", "0".repeat(32));
+        let nars = tempfile::tempdir().unwrap();
+        for (rebuilt, body) in [(false, b"v1"), (true, b"v2")] {
+            let name = ReproOutput::nar_name(&derivation, 1, rebuilt).unwrap();
+            let nar = nar(directory(&[("bin", file(body))]));
+            std::fs::write(nars.path().join(name), nar).unwrap();
+        }
+        let outcome = ReproOutcome {
+            derivation,
+            // What a runner says does not matter: the hashes do.
+            status: ReproStatus::Reproducible,
+            outputs: vec![output("dev", "same", "same"), output("out", "one", "two")],
+            log: "built\n".into(),
+        };
+        let names = ["app".to_owned(), "default".to_owned()];
+        let rebuilt = Rebuilt {
+            project: &project,
+            commit: &commit,
+            system: "x86_64-linux",
+            kind: "packages",
+            names: &names,
+        };
+        record(&f.state, &rebuilt, &outcome, Some(nars.path()))
             .await
             .unwrap();
-        assert_eq!(cleaned, 1);
-        let view2 = get_reproducibility_inner(&f.state.db, &pid).await.unwrap();
-        assert!(!view2.results[0].has_nars);
+        assert_eq!(std::fs::read_dir(nars.path()).unwrap().count(), 0);
+
+        let view = async || {
+            get_reproducibility_inner(&f.state, alice, &project, f.path)
+                .await
+                .unwrap()
+        };
+        let results = view().await.results;
+        assert_eq!(results.len(), 2);
+        for result in &results {
+            assert_eq!(result.status, "differs");
+            assert!(result.store_path.as_deref().unwrap().ends_with("-app-out"));
+            assert_eq!(result.diff_files.len(), 1);
+            assert_eq!(result.diff_files[0].path, "bin");
+            assert!(result.outputs[0].reproducible && result.outputs[0].original_nar_url.is_none());
+            assert!(!result.outputs[1].reproducible);
+            let url = result.outputs[1].rebuilt_nar_url.as_deref().unwrap();
+            let rest = url.strip_prefix("/api/v1/projects/alice/repro/").unwrap();
+            let reply = f.rest_reply(&f.alice, "GET", rest, &[], None).await;
+            assert_eq!(reply.status, 200, "{url}");
+            assert_eq!(*reply.body, *nar(directory(&[("bin", file(b"v2"))])));
+        }
+
+        purge(&f.state, now_millis()).await.unwrap();
+        assert!(
+            view().await.results[0].outputs[1]
+                .original_nar_url
+                .is_some()
+        );
+        let later = now_millis() + REPRO_NAR_TTL_MS + 1000;
+        assert_eq!(purge(&f.state, later).await.unwrap(), 2);
+        assert!(
+            view().await.results[0].outputs[1]
+                .original_nar_url
+                .is_none()
+        );
+        let left = std::fs::read_dir(ProjectFiles::ReproNars.dir(&f.state.data_dir, &project));
+        assert_eq!(left.unwrap().count(), 0);
     }
 }

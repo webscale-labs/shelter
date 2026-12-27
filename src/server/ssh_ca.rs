@@ -1,37 +1,27 @@
-//! Per-project SSH certificate authority, deploy settings, and host-side ephemeral SSH agent
-//! (`agent-docs/nix-forge-plan.md` §2).
+//! Per-project SSH certificate authority and deploy settings (`agent-docs/nix-forge-plan.md` §2).
 //!
-//! Each project has its own ed25519 CA key stored encrypted in `project_ssh_ca_keys` (AES-256-GCM
-//! via [`crate::server::secrets::SecretVault`] with `project_id` as AAD). Effect jobs never
-//! receive private deploy keys inside the VM: the host (server or trusted remote runner) generates
-//! an ephemeral ed25519 keypair in memory, requests one short-lived OpenSSH user certificate bound
-//! to the job's timeout, and exposes it over a read-only host-side SSH agent bridged into the
-//! guest via Playpen's dedicated 4th vsock port (`SSH_AGENT_PORT`).
+//! Each project has its own ed25519 CA key, stored encrypted in `project_ssh_ca_keys` (AES-256-GCM via
+//! [`crate::server::secrets::SecretVault`] with `project_id` as AAD). The host that runs an effect makes
+//! a key in memory and gets one short-lived OpenSSH user certificate for it; `shelter-effects` offers
+//! that to the VM through an SSH agent on the host.
 
-use std::fmt;
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, ensure};
 use chrono::{DateTime, Utc};
-use ed25519_dalek::{Signer as _, SigningKey};
-use parking_lot::Mutex;
 use sea_orm::{
-    ActiveModelTrait as _, ColumnTrait as _, DatabaseConnection, EntityTrait as _,
-    IntoActiveModel as _, QueryFilter as _, QueryOrder as _, Set, SqliteTransactionMode,
-    TransactionOptions, TransactionTrait as _,
+    ActiveModelTrait as _, ColumnTrait as _, ConnectionTrait, DatabaseConnection, DbErr,
+    EntityTrait as _, IntoActiveModel as _, QueryFilter as _, QueryOrder as _, Set,
+    SqliteTransactionMode, TransactionOptions, TransactionTrait as _,
 };
 use serde::{Deserialize, Serialize};
-use sha2::Digest as _;
+use shelter_effects::meta::{MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS};
 use ssh_key::certificate::{Builder as CertBuilder, CertType};
 use ssh_key::private::Ed25519Keypair;
 use ssh_key::{HashAlg, PrivateKey, PublicKey};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{UnixListener, UnixStream};
-use tokio::task::AbortHandle;
 use treat::extract::Extract;
+
+use shelter_proto::refs::is_reserved_bookmark_name;
 
 use crate::AppState;
 use crate::server::access;
@@ -40,25 +30,13 @@ use crate::server::entities::{project, project_deploy_setting, project_ssh_ca_ke
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::projects::can_maintain;
 use crate::server::storage::ProjectPath;
-use crate::server::typeid::{ProjectId, ProjectSecretId};
+use crate::server::typeid::ProjectId;
 
 const DEFAULT_EFFECT_TIMEOUT_SECS: i32 = 600;
-const MIN_EFFECT_TIMEOUT_SECS: i32 = 60;
-const MAX_EFFECT_TIMEOUT_SECS: i32 = 3600;
 const MAX_DEPLOY_BOOKMARKS: usize = 16;
 const MAX_SSH_PRINCIPALS: usize = 16;
 const MAX_DEPLOY_HOSTS: usize = 32;
 const MAX_KNOWN_HOSTS_BYTES: usize = 64 << 10;
-
-/// Maximum SSH agent wire message payload (256 KiB).
-const MAX_AGENT_MSG_LEN: usize = 256 << 10;
-
-// OpenSSH agent protocol message types (`PROTOCOL.agent`).
-const SSH_AGENT_FAILURE: u8 = 5;
-const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
-const SSH_AGENT_IDENTITIES_ANSWER: u8 = 12;
-const SSH_AGENTC_SIGN_REQUEST: u8 = 13;
-const SSH_AGENT_SIGN_RESPONSE: u8 = 14;
 
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,20 +95,10 @@ pub struct UpdateProjectDeploySettings {
 #[derive(Clone, Debug)]
 pub struct SignedEffectCert {
     pub certificate_openssh: String,
-    pub certificate_blob: Vec<u8>,
     pub key_id: String,
     pub ca_fingerprint: String,
     pub valid_after: u64,
     pub valid_before: u64,
-}
-
-/// Audit record emitted by [`EphemeralSshAgent`] for each `SSH_AGENTC_SIGN_REQUEST`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SshSignEvent {
-    pub timestamp: DateTime<Utc>,
-    pub key_id: String,
-    pub secret_id: Option<ProjectSecretId>,
-    pub data_sha256: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,17 +130,56 @@ fn private_key_from_seed(seed: [u8; 32]) -> PrivateKey {
     PrivateKey::from(Ed25519Keypair::from_seed(&seed))
 }
 
-fn nixos_ca_snippet(project_path: &str, public_key: &str) -> String {
+/// What a host that trusts `public_key` adds to its flake's NixOS configuration, with the module of
+/// `nix/ssh-ca-module.nix`.
+pub(crate) fn nixos_ca_snippet(public_key: &str, principals: &[String]) -> String {
+    let principals = if principals.is_empty() {
+        "\"deploy\"".to_owned()
+    } else {
+        // Principals have no characters that a Nix string would need escaped.
+        principals
+            .iter()
+            .map(|name| format!("\"{name}\""))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     format!(
-        "# Add to your target host's NixOS configuration (or use shelter.nixosModules.shelter-ssh-ca)\n\
-         services.openssh.extraConfig = ''\n\
-           TrustedUserCAKeys /etc/ssh/shelter-{slug}-ca.pub\n\
-         '';\n\
-         environment.etc.\"ssh/shelter-{slug}-ca.pub\".text = ''\n\
-           {public_key}\n\
-         '';",
-        slug = project_path.replace('/', "-"),
+        "imports = [ inputs.shelter.nixosModules.shelter-ssh-ca ];
+services.shelter.sshCa = {{
+  enable = true;
+  caPublicKeys = [ \"{public_key}\" ];
+  # The users that Shelter's deployments may log in as.
+  authorizedPrincipals.root = [ {principals} ];
+}};"
     )
+}
+
+/// [`nixos_ca_snippet`] of the project's active CA key, or `None` when it has no CA yet.
+pub(crate) async fn project_ca_snippet(
+    db: &DatabaseConnection,
+    project: &project::Model,
+) -> ApiResult<Option<String>> {
+    let Some(key) = active_ca_key(db, &project.id).await? else {
+        return Ok(None);
+    };
+    let settings = effective_deploy_settings(db, project).await?;
+    Ok(Some(nixos_ca_snippet(
+        &key.public_key,
+        &settings.ssh_principals,
+    )))
+}
+
+async fn active_ca_key(
+    db: &DatabaseConnection,
+    project: &ProjectId,
+) -> Result<Option<project_ssh_ca_key::Model>, DbErr> {
+    project_ssh_ca_key::Entity::find()
+        .filter(project_ssh_ca_key::Column::ProjectId.eq(project.clone()))
+        .filter(project_ssh_ca_key::Column::RetiredAt.is_null())
+        .filter(project_ssh_ca_key::Column::RevokedAt.is_null())
+        .order_by_desc(project_ssh_ca_key::Column::CreatedAt)
+        .one(db)
+        .await
 }
 
 /// Returns the active CA key row and decrypted 32-byte seed for `project_id`, generating one
@@ -181,14 +188,7 @@ pub(crate) async fn ensure_active_ca_key(
     state: &AppState,
     project_id: &ProjectId,
 ) -> anyhow::Result<(project_ssh_ca_key::Model, [u8; 32])> {
-    if let Some(existing) = project_ssh_ca_key::Entity::find()
-        .filter(project_ssh_ca_key::Column::ProjectId.eq(project_id.clone()))
-        .filter(project_ssh_ca_key::Column::RetiredAt.is_null())
-        .filter(project_ssh_ca_key::Column::RevokedAt.is_null())
-        .order_by_desc(project_ssh_ca_key::Column::CreatedAt)
-        .one(&state.db)
-        .await?
-    {
+    if let Some(existing) = active_ca_key(&state.db, project_id).await? {
         let raw = state
             .secrets
             .decrypt(project_id, &existing.ciphertext)
@@ -380,13 +380,9 @@ pub(crate) async fn sign_effect_user_cert(
     let certificate_openssh = cert
         .to_openssh()
         .context("encode OpenSSH user certificate")?;
-    let certificate_blob = cert
-        .to_bytes()
-        .context("encode OpenSSH user certificate wire blob")?;
 
     Ok(SignedEffectCert {
         certificate_openssh,
-        certificate_blob,
         key_id,
         ca_fingerprint: ca_row.fingerprint,
         valid_after,
@@ -413,15 +409,17 @@ pub(crate) async fn effective_deploy_settings(
             dry_run_ssh_principals: Vec::new(),
         });
     };
-    let mut deploy_bookmarks: Vec<String> =
-        serde_json::from_value(row.deploy_bookmarks).unwrap_or_default();
+    // Never as an empty list: an effect would run with other settings than the maintainers chose.
+    fn read<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> ApiResult<T> {
+        serde_json::from_value(value)
+            .map_err(|error| ApiError::internal(format!("bad stored deploy settings: {error}")))
+    }
+    let mut deploy_bookmarks: Vec<String> = read(row.deploy_bookmarks)?;
     if deploy_bookmarks.is_empty() {
         deploy_bookmarks.push(default_bookmark);
     }
-    let ssh_principals: Vec<String> =
-        serde_json::from_value(row.ssh_principals).unwrap_or_default();
-    let stored_hosts: Vec<StoredDeployHost> =
-        serde_json::from_value(row.allowed_deploy_hosts).unwrap_or_default();
+    let ssh_principals: Vec<String> = read(row.ssh_principals)?;
+    let stored_hosts: Vec<StoredDeployHost> = read(row.allowed_deploy_hosts)?;
     let allowed_deploy_hosts = stored_hosts
         .into_iter()
         .map(|h| DeployHostEntry {
@@ -429,8 +427,7 @@ pub(crate) async fn effective_deploy_settings(
             allow_private: h.allow_private,
         })
         .collect();
-    let dry_run_ssh_principals: Vec<String> =
-        serde_json::from_value(row.dry_run_ssh_principals).unwrap_or_default();
+    let dry_run_ssh_principals: Vec<String> = read(row.dry_run_ssh_principals)?;
     Ok(EffectiveDeploySettings {
         deploy_bookmarks,
         ssh_principals,
@@ -438,10 +435,29 @@ pub(crate) async fn effective_deploy_settings(
         allowed_deploy_hosts,
         effect_timeout_secs: row
             .effect_timeout_secs
-            .clamp(MIN_EFFECT_TIMEOUT_SECS, MAX_EFFECT_TIMEOUT_SECS),
+            .clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS),
         dry_run_ssh_enabled: row.dry_run_ssh_enabled,
         dry_run_ssh_principals,
     })
+}
+
+/// The deploy bookmarks of `project` other than its default one, `trunk`. Only who may push trunk may
+/// move them (`push.rs`): their effects get the project's secrets.
+pub(crate) async fn extra_deploy_bookmarks(
+    db: &impl ConnectionTrait,
+    project: &ProjectId,
+    trunk: &str,
+) -> Result<Vec<String>, DbErr> {
+    let row = project_deploy_setting::Entity::find_by_id(project.clone())
+        .one(db)
+        .await?;
+    let Some(row) = row else {
+        return Ok(Vec::new());
+    };
+    let mut bookmarks: Vec<String> = serde_json::from_value(row.deploy_bookmarks)
+        .map_err(|error| DbErr::Json(format!("deploy bookmarks of {project}: {error}")))?;
+    bookmarks.retain(|name| name != trunk);
+    Ok(bookmarks)
 }
 
 fn valid_principal(p: &str) -> bool {
@@ -550,7 +566,8 @@ async fn build_ca_view(state: &AppState, project: &project::Model) -> ApiResult<
             revoked_at: r.revoked_at,
         })
         .collect();
-    let nixos_snippet = nixos_ca_snippet(&project.path, &active.public_key);
+    let settings = effective_deploy_settings(&state.db, project).await?;
+    let nixos_snippet = nixos_ca_snippet(&active.public_key, &settings.ssh_principals);
     Ok(ProjectSshCaView {
         trusted_user_ca_keys_line: active.public_key.clone(),
         active_public_key: active.public_key,
@@ -658,6 +675,12 @@ pub async fn update_project_deploy_settings(
                 format!("Invalid deploy bookmark name {raw:?}"),
             ));
         }
+        if is_reserved_bookmark_name(b) {
+            return Err(ApiError::bad_request(
+                "bad_bookmark",
+                format!("{b} is the bookmark of a proposal, so it cannot deploy"),
+            ));
+        }
         if !deploy_bookmarks.iter().any(|x| x == b) {
             deploy_bookmarks.push(b.to_owned());
         }
@@ -749,7 +772,7 @@ pub async fn update_project_deploy_settings(
     let timeout = input
         .effect_timeout_secs
         .unwrap_or(prev.effect_timeout_secs)
-        .clamp(MIN_EFFECT_TIMEOUT_SECS, MAX_EFFECT_TIMEOUT_SECS);
+        .clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS);
     let dry_run_ssh_enabled = input
         .dry_run_ssh_enabled
         .unwrap_or(prev.dry_run_ssh_enabled);
@@ -835,284 +858,15 @@ pub(crate) async fn rest_project_ssh_ca(
     build_ca_view(state, project).await
 }
 
-// ---------------------------------------------------------------------------
-// Host-side ephemeral SSH agent (OpenSSH `PROTOCOL.agent`)
-// ---------------------------------------------------------------------------
-
-struct AgentIdentity {
-    /// Wire-encoded public key or OpenSSH certificate blob returned in `IDENTITIES_ANSWER`.
-    blob: Vec<u8>,
-    comment: String,
-    secret_id: Option<ProjectSecretId>,
-    signing_key: SigningKey,
-}
-
-/// Read-only in-memory OpenSSH agent listening on a host Unix socket (`0600`) for one effect run.
-///
-/// Never writes private keys to disk and refuses all mutation commands (`ADD_IDENTITY`, etc.).
-/// Records every signature operation so Shelter can write accurate secret audit logs.
-pub struct EphemeralSshAgent {
-    socket_path: PathBuf,
-    _dir: tempfile::TempDir,
-    task: AbortHandle,
-    events: Arc<Mutex<Vec<SshSignEvent>>>,
-}
-
-impl fmt::Debug for EphemeralSshAgent {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("EphemeralSshAgent")
-            .field("socket_path", &self.socket_path)
-            .finish()
-    }
-}
-
-impl Drop for EphemeralSshAgent {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-/// Builder for [`EphemeralSshAgent`] that collects ephemeral CA-certified identities and optional
-/// fallback `SshKey` project secrets before binding the Unix socket.
-#[derive(Default)]
-pub struct EphemeralSshAgentBuilder {
-    identities: Vec<AgentIdentity>,
-}
-
-impl EphemeralSshAgentBuilder {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Generates an ephemeral ed25519 keypair in memory, returns its OpenSSH public key string so
-    /// the caller can sign a user certificate (locally or via `POST /api/v1/runner/jobs/{id}/ssh-cert`),
-    /// and returns a closure/pair to install the signed cert.
-    pub fn generate_ephemeral_ed25519() -> anyhow::Result<(SigningKey, String)> {
-        let seed = generate_ed25519_seed()?;
-        let signing_key = SigningKey::from_bytes(&seed);
-        let priv_key = private_key_from_seed(seed);
-        let pub_openssh = priv_key
-            .public_key()
-            .to_openssh()
-            .context("encode ephemeral ed25519 public key")?
-            .trim()
-            .to_owned();
-        Ok((signing_key, pub_openssh))
-    }
-
-    /// Adds a CA-signed OpenSSH user certificate paired with its ephemeral ed25519 signing key.
-    pub fn add_certified_ed25519(
-        &mut self,
-        signing_key: SigningKey,
-        cert_blob: Vec<u8>,
-        key_id: String,
-    ) {
-        self.identities.push(AgentIdentity {
-            blob: cert_blob,
-            comment: key_id,
-            secret_id: None,
-            signing_key,
-        });
-    }
-
-    /// Adds a fallback raw ed25519 SSH private key from a `ProjectSecretKind::SshKey` secret.
-    pub fn add_fallback_ssh_key(
-        &mut self,
-        secret_id: ProjectSecretId,
-        secret_name: String,
-        openssh_private_key: &str,
-    ) -> anyhow::Result<()> {
-        let parsed = PrivateKey::from_openssh(openssh_private_key.trim())
-            .with_context(|| format!("parse SSH private key secret {secret_name:?}"))?;
-        let ed = parsed
-            .key_data()
-            .ed25519()
-            .ok_or_else(|| anyhow::anyhow!("SSH key secret {secret_name:?} must be ed25519"))?;
-        let signing_key = SigningKey::from_bytes(ed.private.as_ref());
-        let pub_blob = parsed
-            .public_key()
-            .to_bytes()
-            .context("encode fallback SSH public key blob")?;
-        self.identities.push(AgentIdentity {
-            blob: pub_blob,
-            comment: format!("secret:{secret_name}"),
-            secret_id: Some(secret_id),
-            signing_key,
-        });
-        Ok(())
-    }
-
-    /// Binds a `0600` Unix socket in a fresh temporary directory and starts serving OpenSSH agent
-    /// requests until the returned handle is dropped.
-    pub fn start(self) -> anyhow::Result<EphemeralSshAgent> {
-        let dir = tempfile::Builder::new()
-            .prefix("shelter-ssh-agent-")
-            .tempdir()
-            .context("create temp dir for ephemeral SSH agent")?;
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
-            .context("chmod SSH agent dir 0700")?;
-        let socket_path = dir.path().join("agent.sock");
-        let listener =
-            UnixListener::bind(&socket_path).context("bind ephemeral SSH agent Unix socket")?;
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
-            .context("chmod SSH agent socket 0600")?;
-
-        let identities = Arc::new(self.identities);
-        let events: Arc<Mutex<Vec<SshSignEvent>>> = Arc::new(Mutex::new(Vec::new()));
-        let events_bg = Arc::clone(&events);
-
-        let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let ids = Arc::clone(&identities);
-                let ev = Arc::clone(&events_bg);
-                tokio::spawn(async move {
-                    let _ = serve_agent_conn(stream, ids, ev).await;
-                });
-            }
-        })
-        .abort_handle();
-
-        Ok(EphemeralSshAgent {
-            socket_path,
-            _dir: dir,
-            task,
-            events,
-        })
-    }
-}
-
-impl EphemeralSshAgent {
-    pub fn socket_path(&self) -> &Path {
-        &self.socket_path
-    }
-
-    pub fn sign_events(&self) -> Vec<SshSignEvent> {
-        self.events.lock().clone()
-    }
-}
-
-fn push_ssh_string(buf: &mut Vec<u8>, bytes: &[u8]) {
-    buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-    buf.extend_from_slice(bytes);
-}
-
-fn read_ssh_string<'a>(slice: &mut &'a [u8]) -> Option<&'a [u8]> {
-    if slice.len() < 4 {
-        return None;
-    }
-    let len = u32::from_be_bytes(slice[..4].try_into().ok()?) as usize;
-    *slice = &slice[4..];
-    if slice.len() < len {
-        return None;
-    }
-    let out = &slice[..len];
-    *slice = &slice[len..];
-    Some(out)
-}
-
-async fn write_agent_packet(stream: &mut UnixStream, payload: &[u8]) -> std::io::Result<()> {
-    stream
-        .write_all(&(payload.len() as u32).to_be_bytes())
-        .await?;
-    stream.write_all(payload).await?;
-    stream.flush().await
-}
-
-async fn serve_agent_conn(
-    mut stream: UnixStream,
-    identities: Arc<Vec<AgentIdentity>>,
-    events: Arc<Mutex<Vec<SshSignEvent>>>,
-) -> std::io::Result<()> {
-    loop {
-        let mut len_buf = [0u8; 4];
-        match stream.read_exact(&mut len_buf).await {
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(err) => return Err(err),
-        }
-        let msg_len = u32::from_be_bytes(len_buf) as usize;
-        if msg_len == 0 || msg_len > MAX_AGENT_MSG_LEN {
-            return Ok(());
-        }
-        let mut msg = vec![0u8; msg_len];
-        stream.read_exact(&mut msg).await?;
-
-        let reply = handle_agent_message(&msg, &identities, &events);
-        write_agent_packet(&mut stream, &reply).await?;
-    }
-}
-
-fn handle_agent_message(
-    msg: &[u8],
-    identities: &[AgentIdentity],
-    events: &Mutex<Vec<SshSignEvent>>,
-) -> Vec<u8> {
-    let Some((&msg_type, mut body)) = msg.split_first() else {
-        return vec![SSH_AGENT_FAILURE];
-    };
-    match msg_type {
-        SSH_AGENTC_REQUEST_IDENTITIES => {
-            let mut out = Vec::new();
-            out.push(SSH_AGENT_IDENTITIES_ANSWER);
-            out.extend_from_slice(&(identities.len() as u32).to_be_bytes());
-            for id in identities {
-                push_ssh_string(&mut out, &id.blob);
-                push_ssh_string(&mut out, id.comment.as_bytes());
-            }
-            out
-        }
-        SSH_AGENTC_SIGN_REQUEST => {
-            let Some(key_blob) = read_ssh_string(&mut body) else {
-                return vec![SSH_AGENT_FAILURE];
-            };
-            let Some(data) = read_ssh_string(&mut body) else {
-                return vec![SSH_AGENT_FAILURE];
-            };
-            // Trailing flags u32 (ignored for ed25519).
-            let Some(identity) = identities.iter().find(|id| id.blob == key_blob) else {
-                return vec![SSH_AGENT_FAILURE];
-            };
-            let sig = identity.signing_key.sign(data);
-            let mut sig_blob = Vec::with_capacity(4 + 11 + 4 + 64);
-            push_ssh_string(&mut sig_blob, b"ssh-ed25519");
-            push_ssh_string(&mut sig_blob, &sig.to_bytes());
-
-            events.lock().push(SshSignEvent {
-                timestamp: Utc::now(),
-                key_id: identity.comment.clone(),
-                secret_id: identity.secret_id.clone(),
-                data_sha256: hex::encode(sha2::Sha256::digest(data)),
-            });
-
-            let mut out = Vec::with_capacity(1 + 4 + sig_blob.len());
-            out.push(SSH_AGENT_SIGN_RESPONSE);
-            push_ssh_string(&mut out, &sig_blob);
-            out
-        }
-        _ => vec![SSH_AGENT_FAILURE],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::server::proposals::rows;
     use crate::tests::fixture::ProjectFixture;
-    use ed25519_dalek::{Signature, Verifier as _};
     use ssh_key::Certificate;
 
-    async fn roundtrip_agent(stream: &mut UnixStream, req: &[u8]) -> Vec<u8> {
-        write_agent_packet(stream, req).await.unwrap();
-        let mut len_buf = [0u8; 4];
-        stream.read_exact(&mut len_buf).await.unwrap();
-        let len = u32::from_be_bytes(len_buf) as usize;
-        let mut buf = vec![0u8; len];
-        stream.read_exact(&mut buf).await.unwrap();
-        buf
-    }
-
     #[tokio::test]
-    async fn project_ssh_ca_signs_user_cert_and_ephemeral_agent_signs_challenges() {
+    async fn the_project_ca_signs_a_certificate_for_the_configured_principals() {
         let f = ProjectFixture::new("alice/deploy").await;
         let project = f.project().await;
         let project_id = rows::project_id(&project);
@@ -1120,8 +874,10 @@ mod tests {
         let (ca_row, _) = ensure_active_ca_key(&f.state, &project_id).await.unwrap();
         let ca_pub = PublicKey::from_openssh(&ca_row.public_key).unwrap();
 
-        let (signing_key, pub_openssh) =
-            EphemeralSshAgentBuilder::generate_ephemeral_ed25519().unwrap();
+        let pub_openssh = shelter_effects::agent::EphemeralKey::generate()
+            .unwrap()
+            .public_key()
+            .unwrap();
         let signed = sign_effect_user_cert(
             &f.state,
             &project_id,
@@ -1147,49 +903,6 @@ mod tests {
             ca_pub.fingerprint(HashAlg::Sha256)
         );
         cert.verify_signature().unwrap();
-
-        // Start ephemeral host agent and exercise OpenSSH agent protocol over its Unix socket.
-        let mut builder = EphemeralSshAgentBuilder::new();
-        let verifying_key = signing_key.verifying_key();
-        builder.add_certified_ed25519(signing_key, signed.certificate_blob.clone(), signed.key_id);
-        let agent = builder.start().unwrap();
-
-        let mut client = UnixStream::connect(agent.socket_path()).await.unwrap();
-
-        // 1. REQUEST_IDENTITIES returns our cert blob + comment.
-        let id_resp = roundtrip_agent(&mut client, &[SSH_AGENTC_REQUEST_IDENTITIES]).await;
-        assert_eq!(id_resp[0], SSH_AGENT_IDENTITIES_ANSWER);
-        let count = u32::from_be_bytes(id_resp[1..5].try_into().unwrap());
-        assert_eq!(count, 1);
-        let mut rest = &id_resp[5..];
-        let returned_blob = read_ssh_string(&mut rest).unwrap();
-        let returned_comment = std::str::from_utf8(read_ssh_string(&mut rest).unwrap()).unwrap();
-        assert_eq!(returned_blob, signed.certificate_blob.as_slice());
-        assert_eq!(returned_comment, "shelter:alice/deploy:job-42:0123456789ab");
-
-        // 2. SIGN_REQUEST produces a valid ed25519 SSH signature and records an audit event.
-        let challenge = b"ssh-userauth-session-challenge-bytes";
-        let mut sign_req = vec![SSH_AGENTC_SIGN_REQUEST];
-        push_ssh_string(&mut sign_req, returned_blob);
-        push_ssh_string(&mut sign_req, challenge);
-        sign_req.extend_from_slice(&0u32.to_be_bytes());
-        let sign_resp = roundtrip_agent(&mut client, &sign_req).await;
-        assert_eq!(sign_resp[0], SSH_AGENT_SIGN_RESPONSE);
-        let mut srest = &sign_resp[1..];
-        let mut sig_blob = read_ssh_string(&mut srest).unwrap();
-        let sig_algo = read_ssh_string(&mut sig_blob).unwrap();
-        let sig_bytes = read_ssh_string(&mut sig_blob).unwrap();
-        assert_eq!(sig_algo, b"ssh-ed25519");
-        let sig = Signature::from_slice(sig_bytes).unwrap();
-        verifying_key.verify(challenge, &sig).unwrap();
-
-        let events = agent.sign_events();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].key_id, "shelter:alice/deploy:job-42:0123456789ab");
-
-        // 3. Unknown/mutation opcodes are refused (read-only agent).
-        let fail_resp = roundtrip_agent(&mut client, &[17u8]).await; // ADD_IDENTITY
-        assert_eq!(fail_resp, vec![SSH_AGENT_FAILURE]);
     }
 
     #[tokio::test]

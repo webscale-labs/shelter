@@ -162,7 +162,7 @@ impl ShelterBackend {
             ObjectKind::Tree => &[ObjectKind::Tree],
         };
         for &stored in kinds {
-            if project.locate(stored, id).is_some() {
+            if project.can_read(stored, id) {
                 return project
                     .read_payload(None, stored, id)
                     .await
@@ -179,11 +179,11 @@ impl ShelterBackend {
             .expect("the jj stores of the server use ShelterBackend")
     }
 
-    /// The kind a blob is stored under in the project, if it is published.
+    /// The kind a blob is stored under in the project, if the project has it.
     fn stored_blob_kind(project: &Project, id: &[u8]) -> Option<ObjectKind> {
         [ObjectKind::File, ObjectKind::Symlink]
             .into_iter()
-            .find(|&kind| project.locate(kind, id).is_some())
+            .find(|&kind| project.can_read(kind, id))
     }
 
     /// The size of the file `id`, from the header of its frame: nothing is decoded.
@@ -231,7 +231,7 @@ impl ShelterBackend {
     async fn read_pb_tree(&self, id: &[u8]) -> BackendResult<Arc<pb::Tree>> {
         let project = self.project()?;
         let id = Bytes::copy_from_slice(id);
-        if project.has_object(ObjectKind::Tree, &id) {
+        if project.can_read(ObjectKind::Tree, &id) {
             let of_tree = id.clone();
             let mut read = Box::pin(async move { project.read_tree(None, &of_tree).await });
             // jj reads trees ahead of what it diffs, and doesn't go on with those reads while it
@@ -592,8 +592,21 @@ impl Backend for ShelterBackend {
             };
             return Ok(self.to_commit(&commit, secure_sig));
         }
-        let payload = Self::scratch(ObjectKind::Commit, id.as_bytes())
-            .ok_or_else(|| not_found(ObjectKind::Commit, id.as_bytes()))?;
+        let Some(payload) = Self::scratch(ObjectKind::Commit, id.as_bytes()) else {
+            // Not one that the graph shows: the commit of a hidden ref, or none.
+            let known = project.load_hidden(id.as_bytes()).await;
+            let hidden = known
+                .map_err(|err| read_err(ObjectKind::Commit, id.as_bytes(), err))?
+                .then(|| project.hidden().commits.get(id.as_bytes()).cloned())
+                .flatten()
+                .ok_or_else(|| not_found(ObjectKind::Commit, id.as_bytes()))?;
+            let secure_sig = if hidden.signed {
+                self.secure_sig(id.as_bytes()).await?
+            } else {
+                None
+            };
+            return Ok(self.to_commit(&hidden, secure_sig));
+        };
         let commit = git::decode_commit(id.as_bytes(), &payload, &self.format)
             .map_err(|err| read_err(ObjectKind::Commit, id.as_bytes(), err.to_string()))?;
         let secure_sig = if commit.signed {

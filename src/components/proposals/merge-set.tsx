@@ -91,7 +91,7 @@ export function MergeSetControls({ path, number, title, offered, headingId }: {
             <DialogClose render={<Button variant="secondary" disabled={action.pending} />}>{view && "result" in view ? "Close" : "Cancel"}</DialogClose>
             <Button status={action.pending || view === null ? "loading" : "idle"} disabled={plan !== null && !plan.ready}
               onClick={() => { if (plan) void merge(plan); else check(); }}>
-              {plan ? <LiningFigures>{`Merge ${proposals(plan.proposals.length)}`}</LiningFigures>
+              {plan ? <LiningFigures>{mergeLabel(plan)}</LiningFigures>
                 : view && "result" in view ? "Check the rest" : "Try again"}
             </Button>
           </DialogFooter>
@@ -104,9 +104,16 @@ export function MergeSetControls({ path, number, title, offered, headingId }: {
 
 const proposals = (count: number) => `${count} ${plural(count, "proposal")}`;
 
+/** The set stops before the first proposal whose pin has to be updated. */
+function mergeLabel({ proposals: all }: MergeSetPlan): string {
+  const stop = all.findIndex((proposal) => proposal.pin_update_after);
+  return stop > 0 ? `Merge ${stop} of ${proposals(all.length)}` : `Merge ${proposals(all.length)}`;
+}
+
 function Plan({ path, plan, notice }: { path: string; plan: MergeSetPlan; notice: string | null }) {
   const count = plan.proposals.length;
   const blocked = plan.proposals.filter((proposal) => proposal.error).length;
+  const stops = plan.proposals.filter((proposal) => proposal.pin_update_after).length;
   const summary = blocked > 0
     ? `${blocked} of ${proposals(count)} ${plural(blocked, "isn’t", "aren’t")} ready, so nothing can merge yet.`
     : count === 1 ? "Everything it depends on has merged. It keeps all its changes (rebase)."
@@ -122,10 +129,12 @@ function Plan({ path, plan, notice }: { path: string; plan: MergeSetPlan; notice
             <Row key={`${proposal.path}#${proposal.number}`} path={path} position={index + 1} proposal={proposal} target={proposal.to_bookmark}>
               {missing.length === 0 ? <Gate pass>Ready to merge</Gate>
                 : missing.map((reason) => <Gate key={reason} pass={false}><span className="min-w-0 wrap-anywhere">{reason}</span></Gate>)}
+              {proposal.pin_update_after && <li className="wrap-anywhere text-muted-foreground">{proposal.pin_update_after}</li>}
             </Row>
           );
         })}
       </Rows>
+      {stops > 0 && <p className={caption}>The set stops before a proposal that pins one that just merged. Merge the rest here again once the check of the new pin passed.</p>}
       <p className={caption}>Proposals that have merged stay merged if a later one fails. Linked issues close when their proposal merges.</p>
     </>
   );
@@ -133,6 +142,8 @@ function Plan({ path, plan, notice }: { path: string; plan: MergeSetPlan; notice
 
 function Result({ path, result: { merged, failed, not_tried: rest } }: { path: string; result: MergeSetResult }) {
   const count = merged.length + (failed ? 1 : 0) + rest.length;
+  // The set stops there as planned: the pin has to be updated and checked first.
+  const paused = failed?.error.code === "pin_update_needed";
   return (
     <>
       <p role="status"><LiningFigures>{`Merged ${merged.length} of ${proposals(count)}. The rest stays open.`}</LiningFigures></p>
@@ -142,14 +153,15 @@ function Result({ path, result: { merged, failed, not_tried: rest } }: { path: s
         ))}
         {failed && (
           <Row path={path} position={merged.length + 1} proposal={failed.proposal}>
-            <li className="wrap-anywhere text-destructive">Failed: {failed.error.message}</li>
+            {paused ? <li className="wrap-anywhere">Waits for its pin: {failed.error.message}</li>
+              : <li className="wrap-anywhere text-destructive">Failed: {failed.error.message}</li>}
           </Row>
         )}
         {rest.map((proposal, index) => (
           <Row key={index} path={path} position={merged.length + index + 2} proposal={proposal}><li className="text-muted-foreground">Not tried</li></Row>
         ))}
       </Rows>
-      <p className={caption}>What has merged stays merged. Fix the one that failed, then merge the rest.</p>
+      <p className={caption}>What has merged stays merged. {paused ? "Merge the rest once the check of the new pin passed." : "Fix the one that failed, then merge the rest."}</p>
     </>
   );
 }

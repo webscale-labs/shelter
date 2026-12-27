@@ -37,9 +37,9 @@ export function formatMonth(value: string): string {
   return MONTH.format(new Date(value));
 }
 
-/** How long before `now` the time `value` was: "3 days ago", or "3d ago" narrow. */
+/** How far the time `value` is from `now`: "3 days ago" and "in 2 hours", or "3d ago" narrow. */
 export function relativeTime(value: string, now = Date.now(), style: RelativeStyle = "long"): string {
-  const seconds = Math.max(0, Math.floor((now - new Date(value).getTime()) / 1000));
-  const unit = UNITS.find(([length]) => seconds >= length);
-  return unit ? RELATIVE[style].format(-Math.floor(seconds / unit[0]), unit[1]) : "just now";
+  const seconds = (new Date(value).getTime() - now) / 1000;
+  const unit = UNITS.find(([length]) => Math.abs(seconds) >= length);
+  return unit ? RELATIVE[style].format(Math.trunc(seconds / unit[0]), unit[1]) : "just now";
 }

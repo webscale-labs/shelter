@@ -73,6 +73,7 @@ export function BuildLog({
   const cacheHitPct =
     summary.substituted > 0 && totalFinished > 0 ? Math.round((summary.substituted / totalFinished) * 100) : null;
   const hasBuilds = nodes.some((node) => node.kind === "build");
+  const onlyWarnings = diagnostics.every((message) => message.startsWith("warning:"));
   const visibleNodes = hideSubstituted
     ? nodes.filter((node) => node.kind !== "substitute" && node.kind !== "copy_path")
     : nodes;
@@ -149,8 +150,13 @@ export function BuildLog({
 
       <TabsContent value="steps" className="grid min-w-0 gap-2">
         {diagnostics.length > 0 && (
-          <div className="min-w-0 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2">
-            <p className="mb-1 text-caption font-semibold text-destructive">
+          <div
+            className={cn(
+              "min-w-0 rounded-md border px-3 py-2",
+              onlyWarnings ? "bg-card-muted" : "border-destructive/40 bg-destructive/5",
+            )}
+          >
+            <p className={cn("mb-1 text-caption font-semibold", onlyWarnings ? "text-foreground" : "text-destructive")}>
               Nix diagnostics ({diagnostics.length})
             </p>
             <pre className="max-h-48 overflow-auto font-mono text-[12px]/[18px] whitespace-pre-wrap break-words text-foreground">
@@ -247,6 +253,10 @@ function BuildWaterfall({
           <span className="inline-flex items-center gap-1.5">
             <span className="inline-block size-2.5 rounded-xs bg-success" />
             Local build
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="inline-block size-2.5 rounded-xs bg-warning" />
+            Slowest or running
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="inline-block size-2.5 rounded-xs bg-destructive" />

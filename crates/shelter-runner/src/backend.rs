@@ -5,10 +5,16 @@
 //! two traits without changing the runner worker loop, HTTP protocol, or Shelter server.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use async_trait::async_trait;
+use shelter_effects::Executor;
 use shelter_proto::pins::{ExtraFetchHost, GitPin, GitlabPin, SourcehutPin};
-use shelter_proto::runner::{EffectJobConfig, FetchCredentialsRef, RunnerJobStatus};
+#[cfg(doc)]
+use shelter_proto::runner::ReproOutput;
+use shelter_proto::runner::{
+    CredentialHit, FetchCredentialsRef, ReproOutcome, RunnerJobStatus, ScipBuild,
+};
 use tokio::io::AsyncWrite;
 
 /// A validated GitHub source pin fetched by the sandbox's network stage.
@@ -60,6 +66,8 @@ pub struct BackendSessionSpec<'a> {
 pub struct EvalOutput {
     pub manifest: Vec<u8>,
     pub diagnostics: String,
+    pub duration_ms: Option<u64>,
+    pub peak_rss_bytes: Option<u64>,
 }
 
 /// Failed flake/Tack manifest evaluation result.
@@ -78,25 +86,6 @@ pub struct CheckOutcome {
     pub graph_json: Option<String>,
 }
 
-/// Parameters for running a single Hercules CI effect inside an isolated effects sandbox.
-pub struct EffectRunSpec<'a> {
-    pub source: &'a Path,
-    pub project_path: &'a str,
-    pub commit_id: &'a str,
-    pub config: &'a EffectJobConfig,
-    pub ssh_agent_socket: &'a Path,
-}
-
-/// Outcome of running a Hercules CI effect inside an effects sandbox.
-#[derive(Clone, Debug)]
-pub struct EffectRunOutcome {
-    pub status: RunnerJobStatus,
-    pub exit_code: Option<i32>,
-    pub log: String,
-    /// `(rule_id, hit_count)` observed by the host-side egress proxy.
-    pub credential_hits: Vec<(String, u64)>,
-}
-
 /// Callback invoked with live log text and optional serialized `BuildGraph` JSON while checks run.
 pub type ProgressCallback<'a> = &'a mut (dyn FnMut(&str, Option<&str>) + Send);
 
@@ -112,13 +101,15 @@ pub trait SandboxBackend: Send + Sync {
     /// Directory on the runner host suitable for large temporary NAR export bundles.
     fn scratch_dir(&self) -> &Path;
 
+    /// Brings the caches on disk below their limits. Blocks.
+    fn collect_caches(&self) -> anyhow::Result<()>;
+
     /// Starts an isolated session with `spec.source` mounted read-only and locked inputs imported.
     async fn start(&self, spec: BackendSessionSpec<'_>) -> anyhow::Result<Box<dyn SandboxSession>>;
 
-    /// Executes a Hercules CI effect inside an isolated effects sandbox with host-side secret
-    /// placeholder substitution and an ephemeral host-side SSH agent over vsock.
-    async fn run_effect(&self, _spec: EffectRunSpec<'_>) -> anyhow::Result<EffectRunOutcome> {
-        anyhow::bail!("This sandbox backend does not support Hercules CI effect execution")
+    /// Runs effects, in VMs of their own that have a network. `None` if this sandbox cannot.
+    fn executor(&self) -> Option<&Executor> {
+        None
     }
 }
 
@@ -129,11 +120,37 @@ pub trait SandboxSession: Send + Sync {
     async fn evaluate(&self) -> Result<EvalOutput, EvalFailure>;
 
     /// Builds `packages` (derivation paths) and runs checks, streaming log + build graph JSON.
+    /// With a `package_limit`, the packages get that on top of the time of the checks, and those that
+    /// are not built by then are left out without failing the check.
     async fn check_streaming(
         &self,
         packages: &[&str],
+        package_limit: Option<Duration>,
         on_update: ProgressCallback<'_>,
     ) -> CheckOutcome;
+
+    /// Builds `derivation`, apart from any check. The error has the build's log.
+    async fn build(&self, derivation: &str, limit: Duration) -> anyhow::Result<()>;
+
+    /// The JSON of the runtime closures of those of `packages` that are built.
+    async fn snapshots(&self, packages: &[&str]) -> anyhow::Result<String>;
+
+    /// Makes the code index `build` and writes it to `target`. The error has the end of the log.
+    async fn build_scip(&self, build: &ScipBuild, target: &Path) -> anyhow::Result<()>;
+
+    /// Builds `derivation` again and compares every output with its first build. Writes the NARs of
+    /// outputs that differ to `nars`, named by [`ReproOutput::nar_name`], if they have at most
+    /// `max_nar` bytes each.
+    async fn rebuild(
+        &self,
+        derivation: &str,
+        limit: Duration,
+        max_nar: u64,
+        nars: &Path,
+    ) -> anyhow::Result<ReproOutcome>;
+
+    /// How often the fetch of the locked inputs used each credential.
+    fn fetch_credential_hits(&self) -> Vec<CredentialHit>;
 
     /// Exports `packages` and their runtime closures as a tar archive readable by `nix_cache::Bundle`.
     async fn export_nars(
@@ -141,6 +158,13 @@ pub trait SandboxSession: Send + Sync {
         packages: &[&str],
         out: &mut (dyn AsyncWrite + Unpin + Send),
     ) -> anyhow::Result<u64>;
+
+    /// Sets what the flake's `herculesCI` gets as arguments in later evaluations.
+    async fn set_repository(&self, repository: &serde_json::Value) -> anyhow::Result<()>;
+
+    /// Builds what the effect `derivation` needs, but not the effect, and writes that closure to
+    /// `target`. The error has the build's log.
+    async fn export_effect(&self, derivation: &str, target: &Path) -> anyhow::Result<()>;
 
     /// Tears down the sandbox cleanly and releases its resources.
     async fn close(self: Box<Self>);
@@ -202,30 +226,31 @@ pub fn host_nix_system() -> &'static str {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod linux_playpen {
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use anyhow::Context as _;
+    use anyhow::{Context as _, ensure};
     use async_trait::async_trait;
-    use playpen::egress::{CredentialRule, EgressPolicy, HostPattern, Secret};
-    use playpen::{
-        CgroupMode, ExecOptions, Image, Mount, Network, Runtime,
-        RuntimeConfig as PlaypenRuntimeConfig, SandboxSetup, SandboxSpec, SlotKind,
-    };
+    use playpen::CgroupMode;
+    use playpen::egress::{CredentialRule, HostPattern};
     use playpen_nix::{
-        CacheLimits, CacheScope, CheckStatus, ExtraFetchHost as PlaypenExtraHost,
-        FetchCredentials, GitPin as PlaypenGitPin, GithubPin, GitlabPin as PlaypenGitlabPin,
-        Limits, NixRunner, NixSession, PinnedTree, RunnerConfig, SessionSpec,
-        SourcehutPin as PlaypenSourcehutPin, TarballPin,
+        CacheLimits, CacheScope, CheckOptions, CheckStatus, ExtraFetchHost as PlaypenExtraHost,
+        FetchCredentials, FetchPins, GitPin as PlaypenGitPin, GithubPin,
+        GitlabPin as PlaypenGitlabPin, Limits, NixRunner, NixSession, PinnedTree, RebuildStatus,
+        RunnerConfig, ScipIndexer, SessionSpec, SourcehutPin as PlaypenSourcehutPin, TarballPin,
     };
-    use shelter_proto::runner::RunnerJobStatus;
-    use tokio::io::AsyncWrite;
+    use shelter_effects::{Executor, ExecutorConfig};
+    use shelter_proto::pins::SourcePins;
+    use shelter_proto::runner::{
+        CredentialHit, ReproOutcome, ReproOutput, ReproStatus, RunnerFileKind, RunnerJobStatus,
+        ScipBuild,
+    };
+    use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 
     use super::{
-        BackendSessionSpec, CacheMode, CgroupSelection, CheckOutcome, EffectRunOutcome,
-        EffectRunSpec, EvalFailure, EvalOutput, PlaypenBackendConfig, ProgressCallback,
-        SandboxBackend, SandboxSession, host_nix_system,
+        BackendSessionSpec, CacheMode, CgroupSelection, CheckOutcome, EvalFailure, EvalOutput,
+        PlaypenBackendConfig, ProgressCallback, SandboxBackend, SandboxSession, host_nix_system,
     };
 
     fn map_status(status: CheckStatus) -> RunnerJobStatus {
@@ -240,9 +265,9 @@ mod linux_playpen {
     /// Linux microVM sandbox backend powered by `playpen-nix` (`/dev/kvm` + `ci-guest.image`).
     pub struct PlaypenBackend {
         nix: NixRunner,
-        vmm: PathBuf,
-        image: PathBuf,
-        state_dir: PathBuf,
+        effects: Executor,
+        /// For the large files of running jobs. Empty when the runner starts.
+        scratch: PathBuf,
         system: &'static str,
     }
 
@@ -257,7 +282,7 @@ mod linux_playpen {
                 vmm: cfg.vmm.clone(),
                 image: cfg.image.clone(),
                 state_dir: cfg.state_dir.clone(),
-                cgroups,
+                cgroups: cgroups.clone(),
                 limits: Limits {
                     cpus: cfg.cpus,
                     memory_mib: cfg.memory_mib,
@@ -270,13 +295,68 @@ mod linux_playpen {
                 },
             })
             .context("could not initialize Playpen microVM runner")?;
-            Ok(Self {
-                nix,
+            let effects = Executor::open(ExecutorConfig {
                 vmm: cfg.vmm,
                 image: cfg.image,
-                state_dir: cfg.state_dir,
+                state_dir: cfg.state_dir.join("effects"),
+                cgroups,
+                cpus: cfg.cpus,
+                memory_mib: cfg.memory_mib,
+            })
+            .context("could not initialize the effects runner")?;
+            // The Nix runner has locked the directory, so these are of a runner that is gone.
+            let scratch = cfg.state_dir.join("scratch");
+            if scratch.try_exists()? {
+                std::fs::remove_dir_all(&scratch)?;
+            }
+            std::fs::create_dir(&scratch)?;
+            Ok(Self {
+                nix,
+                effects,
+                scratch,
                 system: host_nix_system(),
             })
+        }
+    }
+
+    /// `pins` as the sandbox compares them with those of the checkout.
+    fn fetch_pins(pins: &SourcePins) -> FetchPins {
+        let github = pins.github.iter().map(|pin| GithubPin {
+            owner: pin.owner.clone(),
+            repo: pin.repo.clone(),
+            rev: pin.rev.clone(),
+            nar_hash: pin.nar_hash.clone(),
+        });
+        let tarballs = pins.tarballs.iter().map(|pin| TarballPin {
+            url: pin.url.clone(),
+            nar_hash: pin.nar_hash.clone(),
+        });
+        let git = pins.git.iter().map(|pin| PlaypenGitPin {
+            url: pin.url.clone(),
+            rev: pin.rev.clone(),
+            nar_hash: pin.nar_hash.clone(),
+            ref_name: pin.ref_name.clone(),
+        });
+        let gitlab = pins.gitlab.iter().map(|pin| PlaypenGitlabPin {
+            host: pin.host.clone(),
+            owner: pin.owner.clone(),
+            repo: pin.repo.clone(),
+            rev: pin.rev.clone(),
+            nar_hash: pin.nar_hash.clone(),
+        });
+        let sourcehut = pins.sourcehut.iter().map(|pin| PlaypenSourcehutPin {
+            host: pin.host.clone(),
+            owner: pin.owner.clone(),
+            repo: pin.repo.clone(),
+            rev: pin.rev.clone(),
+            nar_hash: pin.nar_hash.clone(),
+        });
+        FetchPins {
+            github: github.collect(),
+            tarballs: tarballs.collect(),
+            git: git.collect(),
+            gitlab: gitlab.collect(),
+            sourcehut: sourcehut.collect(),
         }
     }
 
@@ -291,7 +371,12 @@ mod linux_playpen {
         }
 
         fn scratch_dir(&self) -> &Path {
-            &self.state_dir
+            &self.scratch
+        }
+
+        fn collect_caches(&self) -> anyhow::Result<()> {
+            // The runner is not told which projects are gone. Their caches are the least recently used.
+            Ok(self.nix.collect_caches(|_| true)?)
         }
 
         async fn start(
@@ -364,24 +449,28 @@ mod linux_playpen {
                     allow_private: h.allow_private,
                 })
                 .collect();
-            let fetch_credentials: Option<FetchCredentials> =
-                spec.fetch_credentials.map(|creds| {
-                    let rules = creds
-                        .rules
-                        .iter()
-                        .filter_map(|r| {
-                            let pattern = r.host.parse::<HostPattern>().ok()?;
-                            Some(
-                                CredentialRule::inject(pattern, r.header.clone(), r.value.clone())
-                                    .with_id(r.rule_id.clone()),
+            let credentials = match spec.fetch_credentials {
+                Some(creds) => {
+                    let mut rules = Vec::with_capacity(creds.rules.len());
+                    for rule in &creds.rules {
+                        let pattern = rule.host.parse::<HostPattern>()?;
+                        rules.push(
+                            CredentialRule::inject(
+                                pattern,
+                                rule.header.clone(),
+                                rule.value.clone(),
                             )
-                        })
-                        .collect();
-                    FetchCredentials {
+                            .with_id(rule.rule_id.clone()),
+                        );
+                    }
+                    let credentials = FetchCredentials {
                         cache_scope: creds.cache_scope.clone(),
                         rules,
-                    }
-                });
+                    };
+                    Some((credentials, fetch_pins(&creds.pins)))
+                }
+                None => None,
+            };
             let cache = match spec.cache {
                 CacheMode::Read { project } => CacheScope::Read {
                     project: project.clone(),
@@ -390,161 +479,44 @@ mod linux_playpen {
                     project: project.clone(),
                 },
             };
-            let session = self
-                .nix
-                .start(SessionSpec {
-                    source: spec.source,
-                    pins: &pins,
-                    tarballs: &tarballs,
-                    git_pins: &git_pins,
-                    gitlab_pins: &gitlab_pins,
-                    sourcehut_pins: &sourcehut_pins,
-                    pinned_trees: &pinned_trees,
-                    extra_fetch_hosts: &extra_fetch_hosts,
-                    fetch_credentials: fetch_credentials.as_ref(),
-                    cache: &cache,
-                })
-                .await?;
+            let session = SessionSpec {
+                source: spec.source,
+                pins: &pins,
+                tarballs: &tarballs,
+                git_pins: &git_pins,
+                gitlab_pins: &gitlab_pins,
+                sourcehut_pins: &sourcehut_pins,
+                pinned_trees: &pinned_trees,
+                extra_fetch_hosts: &extra_fetch_hosts,
+                fetch_credentials: credentials.as_ref().map(|(credentials, _)| credentials),
+                cache: &cache,
+            };
+            let session = match &credentials {
+                Some((_, trusted)) => self.nix.start_trusting(session, trusted).await?,
+                None => self.nix.start(session).await?,
+            };
             Ok(Box::new(PlaypenSession(session)))
         }
 
-        async fn run_effect(&self, spec: EffectRunSpec<'_>) -> anyhow::Result<EffectRunOutcome> {
-            let effects_state = self.state_dir.join("effects-runtime");
-            std::fs::create_dir_all(&effects_state)?;
-            let mut rt_cfg = PlaypenRuntimeConfig::new(&effects_state);
-            rt_cfg.vmm_binary = self.vmm.clone();
-            rt_cfg.enable_ssh_agent = true;
-            rt_cfg.fs_slots = vec![SlotKind::ReadOnly, SlotKind::ReadOnly];
-            let runtime = Runtime::new(rt_cfg).context("start Playpen effects runtime")?;
-
-            let mut policy = EgressPolicy::default();
-            for entry in &spec.config.allowed_deploy_hosts {
-                let pat: HostPattern = entry
-                    .host
-                    .parse()
-                    .with_context(|| format!("parse deploy host pattern {:?}", entry.host))?;
-                if entry.allow_private {
-                    policy.allow_private_hosts.push(pat);
-                } else {
-                    policy.allow.push(pat);
-                }
-            }
-            for rule in &spec.config.http_rules {
-                let pat: HostPattern = rule
-                    .host
-                    .parse()
-                    .with_context(|| format!("parse secret host pattern {:?}", rule.host))?;
-                policy.allow.push(pat.clone());
-                let mut cred =
-                    CredentialRule::replace(pat, &rule.placeholder, Secret::new(&rule.real_value))
-                        .with_id(&rule.rule_id);
-                if let Some(hdr) = &rule.header {
-                    cred = cred.with_header(hdr);
-                }
-                if rule.allow_plain_http {
-                    cred = cred.with_plain_http(true);
-                }
-                policy.credentials.push(cred);
-            }
-            let timeout_secs = spec.config.timeout_secs.max(60);
-            policy.idle_timeout = Some(Duration::from_secs(
-                timeout_secs.max(300).saturating_add(60),
-            ));
-
-            let meta_dir = tempfile::Builder::new()
-                .prefix("shelter-runner-effect-meta-")
-                .tempdir()
-                .context("create temp dir for remote effect metadata")?;
-            std::fs::set_permissions(meta_dir.path(), std::fs::Permissions::from_mode(0o700))?;
-            let secrets_host = meta_dir.path().join("hercules-ci-secrets.json");
-            std::fs::write(&secrets_host, spec.config.secrets_json.as_bytes())?;
-            std::fs::set_permissions(&secrets_host, std::fs::Permissions::from_mode(0o600))?;
-            let known_hosts_host = meta_dir.path().join("known_hosts");
-            std::fs::write(&known_hosts_host, spec.config.known_hosts.as_bytes())?;
-            std::fs::set_permissions(&known_hosts_host, std::fs::Permissions::from_mode(0o644))?;
-
-            let mut setup = SandboxSetup::default()
-                .mount(Mount::ro(spec.source, "/source"))
-                .mount(Mount::ro(meta_dir.path(), "/run/shelter-effect"))
-                .env("IN_HERCULES_CI_EFFECT", "true")
-                .env("HERCULES_CI_PROJECT_PATH", spec.project_path)
-                .env(
-                    "HERCULES_CI_SECRETS_JSON",
-                    "/run/shelter-effect/hercules-ci-secrets.json",
-                )
-                .env("SHELTER_KNOWN_HOSTS", "/run/shelter-effect/known_hosts")
-                .env("SHELTER_EFFECT_NAME", &spec.config.effect_name)
-                .env("SHELTER_COMMIT_ID", spec.commit_id)
-                .ssh_agent(spec.ssh_agent_socket);
-            setup.network = Network::Proxy(policy);
-
-            let image = Image::open(&self.image).context("open Playpen effects image")?;
-            let sandbox = runtime
-                .create(SandboxSpec::new(image), setup)
-                .await
-                .context("boot remote effects sandbox")?;
-
-            let script = format!(
-                "set -euo pipefail\n\
-                 echo \"[shelter-effect] running effect '{}' at commit {}\"\n\
-                 if [ -x /source/.shelter-effect ]; then\n\
-                   exec /source/.shelter-effect\n\
-                 fi\n\
-                 echo \"[shelter-effect] remote effect sandbox ready (no executable effect entrypoint staged)\"\n\
-                 exit 1\n",
-                spec.config.effect_name, spec.commit_id
-            );
-            let output = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
-                sandbox
-                    .exec(
-                        ["/bin/sh", "-c", &script],
-                        ExecOptions {
-                            cwd: Some("/source".to_owned()),
-                            ..Default::default()
-                        },
-                    )
-                    .await?
-                    .collect(16 << 20)
-                    .await
-            })
-            .await;
-            let credential_hits: Vec<(String, u64)> = sandbox
-                .egress_credential_hits()
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-            let _ = sandbox.stop().await;
-
-            match output {
-                Ok(Ok(out)) => {
-                    let mut log = String::from_utf8_lossy(&out.stdout).into_owned();
-                    if !out.stderr.is_empty() {
-                        if !log.is_empty() && !log.ends_with('\n') {
-                            log.push('\n');
-                        }
-                        log.push_str(&String::from_utf8_lossy(&out.stderr));
-                    }
-                    let status = if out.status.code == Some(0) {
-                        RunnerJobStatus::Passed
-                    } else {
-                        RunnerJobStatus::Failed
-                    };
-                    Ok(EffectRunOutcome {
-                        status,
-                        exit_code: out.status.code,
-                        log,
-                        credential_hits,
-                    })
-                }
-                Err(_) => Ok(EffectRunOutcome {
-                    status: RunnerJobStatus::TimedOut,
-                    exit_code: None,
-                    log: format!("Effect timed out after {timeout_secs}s"),
-                    credential_hits,
-                }),
-                Ok(Err(err)) => Err(err.into()),
-            }
+        fn executor(&self) -> Option<&Executor> {
+            Some(&self.effects)
         }
+    }
+
+    fn credential_hits(hits: &BTreeMap<String, u64>) -> Vec<CredentialHit> {
+        let hits = hits.iter().map(|(rule_id, &hits)| CredentialHit {
+            rule_id: rule_id.clone(),
+            hits,
+        });
+        hits.collect()
+    }
+
+    /// The uses of credentials by a fetch that failed with `error`.
+    pub fn failed_fetch_hits(error: &anyhow::Error) -> Vec<CredentialHit> {
+        let error = error.downcast_ref::<playpen_nix::Error>();
+        error
+            .and_then(playpen_nix::Error::fetch_credential_hits)
+            .map_or_else(Vec::new, credential_hits)
     }
 
     struct PlaypenSession(NixSession);
@@ -556,6 +528,8 @@ mod linux_playpen {
                 Ok(eval) => Ok(EvalOutput {
                     manifest: eval.manifest,
                     diagnostics: eval.diagnostics,
+                    duration_ms: Some(eval.eval_duration_ms),
+                    peak_rss_bytes: eval.eval_peak_rss_bytes,
                 }),
                 Err(fail) => Err(EvalFailure {
                     status: map_status(fail.status),
@@ -567,11 +541,16 @@ mod linux_playpen {
         async fn check_streaming(
             &self,
             packages: &[&str],
+            package_limit: Option<Duration>,
             on_update: ProgressCallback<'_>,
         ) -> CheckOutcome {
+            let options = CheckOptions {
+                package_limit,
+                ..CheckOptions::default()
+            };
             let outcome = self
                 .0
-                .check_streaming(packages, |log, graph| {
+                .check_streaming_with_options(packages, options, |log, graph| {
                     let graph_json = graph.and_then(|g| serde_json::to_string(g).ok());
                     on_update(log, graph_json.as_deref());
                 })
@@ -599,6 +578,93 @@ mod linux_playpen {
             Ok(self.0.export(packages, out).await?)
         }
 
+        async fn build(&self, derivation: &str, limit: Duration) -> anyhow::Result<()> {
+            Ok(self.0.build(derivation, limit).await?)
+        }
+
+        async fn snapshots(&self, packages: &[&str]) -> anyhow::Result<String> {
+            let json = self.0.snapshots(packages).await?;
+            String::from_utf8(json).context("the closures are not valid UTF-8")
+        }
+
+        async fn build_scip(&self, build: &ScipBuild, target: &Path) -> anyhow::Result<()> {
+            let max = RunnerFileKind::Scip.max_bytes();
+            let mut file = tokio::fs::File::create(target).await?;
+            match build.indexer.as_deref() {
+                None => {
+                    self.0.build_scip(&build.derivation, &mut file, max).await?;
+                }
+                Some(program) => {
+                    let indexer = [ScipIndexer::RustAnalyzer, ScipIndexer::ScipTypescript]
+                        .into_iter()
+                        .find(|indexer| indexer.program() == program)
+                        .with_context(|| format!("unknown indexer {program}"))?;
+                    let written = self
+                        .0
+                        .index_scip(&build.derivation, indexer, &mut file, max);
+                    ensure!(written.await?.is_some(), "the dev shell has no {program}");
+                }
+            }
+            file.flush().await?;
+            Ok(())
+        }
+
+        async fn rebuild(
+            &self,
+            derivation: &str,
+            limit: Duration,
+            max_nar: u64,
+            nars: &Path,
+        ) -> anyhow::Result<ReproOutcome> {
+            let outcome = self.0.rebuild(derivation, limit, max_nar).await?;
+            for (index, output) in outcome.outputs.iter().enumerate() {
+                if !output.has_nars {
+                    continue;
+                }
+                for rebuilt in [false, true] {
+                    let name = ReproOutput::nar_name(derivation, index, rebuilt)
+                        .context("a rebuilt derivation has a bad name")?;
+                    let mut file = tokio::fs::File::create(nars.join(name)).await?;
+                    self.0
+                        .rebuild_nar(index, rebuilt, &mut file, max_nar)
+                        .await?;
+                    file.flush().await?;
+                }
+            }
+            let outputs = outcome.outputs.into_iter().map(|output| ReproOutput {
+                name: output.name,
+                store_path: output.store_path,
+                original_hash: output.original_hash,
+                rebuilt_hash: output.rebuilt_hash,
+                has_nars: output.has_nars,
+            });
+            Ok(ReproOutcome {
+                derivation: derivation.to_owned(),
+                status: match outcome.status {
+                    RebuildStatus::Reproducible => ReproStatus::Reproducible,
+                    RebuildStatus::Differs => ReproStatus::Differs,
+                    RebuildStatus::Failed => ReproStatus::Failed,
+                },
+                outputs: outputs.collect(),
+                log: outcome.log,
+            })
+        }
+
+        fn fetch_credential_hits(&self) -> Vec<CredentialHit> {
+            credential_hits(self.0.fetch_credential_hits())
+        }
+
+        async fn set_repository(&self, repository: &serde_json::Value) -> anyhow::Result<()> {
+            Ok(self.0.set_repository(repository).await?)
+        }
+
+        async fn export_effect(&self, derivation: &str, target: &Path) -> anyhow::Result<()> {
+            let mut file = tokio::fs::File::create(target).await?;
+            self.0.export_effect(derivation, &mut file).await?;
+            file.flush().await?;
+            Ok(())
+        }
+
         async fn close(self: Box<Self>) {
             self.0.close().await;
         }
@@ -609,7 +675,16 @@ mod linux_playpen {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub use linux_playpen::PlaypenBackend;
+pub use linux_playpen::{PlaypenBackend, failed_fetch_hits};
+
+/// No fetch ran here.
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+pub fn failed_fetch_hits(_: &anyhow::Error) -> Vec<CredentialHit> {
+    Vec::new()
+}
 
 #[cfg(not(all(
     target_os = "linux",
@@ -644,7 +719,13 @@ impl SandboxBackend for PlaypenBackend {
     fn scratch_dir(&self) -> &Path {
         Path::new("/tmp")
     }
-    async fn start(&self, _spec: BackendSessionSpec<'_>) -> anyhow::Result<Box<dyn SandboxSession>> {
+    fn collect_caches(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn start(
+        &self,
+        _spec: BackendSessionSpec<'_>,
+    ) -> anyhow::Result<Box<dyn SandboxSession>> {
         anyhow::bail!("PlaypenBackend is unsupported on this host")
     }
 }

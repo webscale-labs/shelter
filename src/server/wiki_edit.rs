@@ -362,8 +362,10 @@ pub async fn save(
         file,
         base,
         contents,
+        more: Vec::new(),
         message,
         key: edit.key,
+        updater: false,
     };
     let path = projects::storage_path(&wiki.row).map_err(ApiError::internal)?;
     let saved = file_edit::save(state, &caller.id, &path, edit, to).await?;

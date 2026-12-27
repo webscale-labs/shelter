@@ -11,6 +11,7 @@ use treat::extract::Extract;
 use crate::AppState;
 use crate::server::api::QueryPairs;
 use crate::server::auth::RestOrDebugReader;
+use crate::server::error::ApiError;
 use crate::server::rest;
 
 /// The REST API's project reads, for a browser session, a bearer token, an API token as HTTP Basic
@@ -23,9 +24,14 @@ pub async fn handler(
     headers: HeaderMap,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
+    if ws.is_ok() && !caller.0.may_upgrade {
+        return rest::error_response(ApiError::forbidden(
+            "A page of another site can't open a terminal",
+        ));
+    }
     rest::project_get_with_debug(
         &state,
-        caller.0.0.as_ref(),
+        caller.0.caller.as_ref(),
         &params.rest,
         &query,
         &headers,

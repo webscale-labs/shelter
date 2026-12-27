@@ -6,6 +6,7 @@ import { BuildLog } from "@/components/ci/build-log";
 import { ClosureDiffView } from "@/components/ci/closure-diff";
 import { ClosureExplorer } from "@/components/ci/closure-explorer";
 import { DrvDiffView } from "@/components/ci/drv-diff";
+import { JobDebugControls } from "@/components/ci/job-debug-controls";
 import { useOrigin } from "@/components/shell/clone";
 import { errorMessage } from "@/components/problem";
 import { Badge, BadgeDot } from "@/components/ui/badge";
@@ -30,6 +31,7 @@ const ACTIONS: Record<string, string> = {
   devShells: "nix develop",
   nixosConfigurations: "nixos-rebuild",
   homeConfigurations: "home-manager",
+  "deploy.nodes": "deploy",
   templates: "nix flake init",
   checks: "nix build",
 };
@@ -41,6 +43,7 @@ const KIND_ORDER = [
   "devShells",
   "nixosConfigurations",
   "homeConfigurations",
+  "deploy.nodes",
   "templates",
   "nixosModules",
   "homeManagerModules",
@@ -168,6 +171,9 @@ function CopyOutputAction({
       }
       if (row.kind === "homeConfigurations") {
         return `home-manager build --flake "${ref}#${row.name}"`;
+      }
+      if (row.kind === "deploy.nodes") {
+        return `deploy "${ref}#${row.name}"`;
       }
       if (row.kind === "templates") {
         return `nix flake init -t "${ref}#${row.name}"`;
@@ -342,11 +348,14 @@ export function FlakeOutputs({
         {evaluation && evaluation.systemRuns.length > 0 ? (
           <div className="flex flex-wrap items-center gap-1.5">
             {evaluation.systemRuns.map((sr) => (
-              <Badge key={sr.system} size="sm" tone={SANDBOX_STATUS[sr.status].tone}>
-                {sr.status === "running" && <BadgeDot pulse />}
-                <span className="font-mono">{sr.system}</span>
-                {sr.runnerName && <span className="opacity-80">· {sr.runnerName}</span>}
-              </Badge>
+              <React.Fragment key={sr.system}>
+                <Badge size="sm" tone={SANDBOX_STATUS[sr.status].tone}>
+                  {sr.status === "running" && <BadgeDot pulse />}
+                  <span className="font-mono">{sr.system}</span>
+                  {sr.runnerName && <span className="opacity-80">· {sr.runnerName}</span>}
+                </Badge>
+                <JobDebugControls projectPath={path} jobId={sr.jobId} status={sr.status} />
+              </React.Fragment>
             ))}
           </div>
         ) : (
@@ -383,7 +392,8 @@ export function FlakeOutputs({
           <p className={caption}>The evaluation is queued. Its outputs appear here when it finishes.</p>
         )}
         {status === "running" && <p className={caption}>The sandbox job is running. This table updates itself.</p>}
-        {status === "passed" && outputs.length === 0 && (
+        {evaluation?.outputHidden && <p className={caption}>{evaluation.log}</p>}
+        {status === "passed" && !evaluation?.outputHidden && outputs.length === 0 && (
           <p className={caption}>
             {evaluate
               ? "The flake evaluates to no packages, checks, dev shells or apps."
@@ -598,7 +608,7 @@ export function FlakeOutputs({
           </details>
         )}
 
-        {(evaluation?.log || evaluation?.graph) && (
+        {evaluation && !evaluation.outputHidden && (evaluation.log || evaluation.graph) && (
           <details open={failed || undefined} className="text-caption">
             <summary className="cursor-pointer text-muted-foreground">Sandbox log</summary>
             <div className="mt-2">

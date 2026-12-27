@@ -929,6 +929,8 @@ html:root {
 /*
  * Fades the left and right edges of a horizontal scroller where content is hidden.
  * The scroll position drives the fade widths, and content that fits gets no fade.
+ * The animations have a duration, which means nothing with a scroll timeline, because the minifier
+ * writes a missing one as `0s`, and then the start fade shows before any scroll.
  * The outer half of the fade stays mostly hidden, so the cut-off reads at a glance.
  * Browsers without scroll-driven animations keep hard edges.
  */
@@ -946,8 +948,8 @@ html:root {
       transparent
     );
     animation:
-      dogwoman-scroll-fade-start linear both,
-      dogwoman-scroll-fade-end linear both;
+      dogwoman-scroll-fade-start 1ms linear both,
+      dogwoman-scroll-fade-end 1ms linear both;
     animation-timeline: scroll(x self);
     animation-range:
       0 var(--scroll-fade-size),
@@ -1032,8 +1034,8 @@ html:root {
       transparent
     );
     animation:
-      dogwoman-scroll-fade-start linear both,
-      dogwoman-scroll-fade-end linear both;
+      dogwoman-scroll-fade-start 1ms linear both,
+      dogwoman-scroll-fade-end 1ms linear both;
     animation-timeline: scroll(y self);
     animation-range:
       0 var(--scroll-fade-size),
@@ -1236,10 +1238,10 @@ html:root {
       );
     mask-composite: intersect;
     animation:
-      dogwoman-scroll-fade-start linear both,
-      dogwoman-scroll-fade-end linear both,
-      dogwoman-scroll-fade-top linear both,
-      dogwoman-scroll-fade-bottom linear both;
+      dogwoman-scroll-fade-start 1ms linear both,
+      dogwoman-scroll-fade-end 1ms linear both,
+      dogwoman-scroll-fade-top 1ms linear both,
+      dogwoman-scroll-fade-bottom 1ms linear both;
     animation-timeline: scroll(x self), scroll(x self), scroll(y self), scroll(y self);
     animation-range:
       0 var(--scroll-fade-size),

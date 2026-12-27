@@ -39,6 +39,7 @@ use crate::server::enums::{IssueState, ProjectRole, ProjectVisibility, ProposalS
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
 use crate::server::project::Project;
+use crate::server::project_data;
 use crate::server::proposals::links;
 use crate::server::proposals::merge::uninterrupted;
 use crate::server::storage::Listing;
@@ -632,8 +633,8 @@ fn merged(stored: project::Model, row: project::Model) -> project::ActiveModel {
     active
 }
 
-/// Deletes the rows of the projects `deleted`, which storage deleted together: a project and its
-/// subprojects. A subproject row that missed its own deletion goes with its parent too, also in a
+/// Deletes the rows and the files ([`project_data`]) of the projects `deleted`, which storage
+/// deleted together: a project and its subprojects. A subproject row that missed its own deletion goes with its parent too, also in a
 /// table without the foreign key that cascades. The records are already gone, so a failure is
 /// only logged, and delays the deletion until the next start; until then the pages of the parent
 /// leave the row out ([`subprojects::family`]). Those pages refresh, and so do the ones of the
@@ -643,10 +644,22 @@ pub async fn remove(state: &AppState, deleted: &[(StorageProjectId, ProjectPath)
     if let Some((_, path)) = deleted.first() {
         hooks::before_rows(path.as_str()).await;
     }
-    let ids: Vec<ProjectId> = deleted
+    let mut ids: Vec<ProjectId> = deleted
         .iter()
         .map(|(id, _)| ProjectId::from_uuid(id.uuid()))
         .collect();
+    let children = project::Entity::find()
+        .select_only()
+        .column(project::Column::Id)
+        .filter(project::Column::ParentId.is_in(ids.clone()))
+        .filter(project::Column::Id.is_not_in(ids.clone()))
+        .into_tuple::<ProjectId>()
+        .all(&state.db)
+        .await;
+    match children {
+        Ok(children) => ids.extend(children),
+        Err(err) => tracing::warn!(projects = ?ids, "could not list the subprojects: {err}"),
+    }
     // The links go with the rows.
     let linked = links::linked_projects(&state.db, &ids).await;
     let removed = project::Entity::delete_many()
@@ -660,6 +673,21 @@ pub async fn remove(state: &AppState, deleted: &[(StorageProjectId, ProjectPath)
     match removed {
         Ok(_) => links::touch_projects(state, linked).await,
         Err(err) => tracing::warn!(projects = ?ids, "the projects table missed a delete: {err}"),
+    }
+    // Storage has deleted the projects already, so their files go even if their rows did not.
+    let data_dir = state.data_dir.clone();
+    let files = tokio::task::spawn_blocking(move || {
+        for id in ids {
+            if let Err(err) = project_data::remove(&data_dir, &id) {
+                tracing::warn!(
+                    project = id.as_str(),
+                    "could not delete the files of a project: {err:#}"
+                );
+            }
+        }
+    });
+    if let Err(err) = files.await {
+        tracing::warn!("could not delete the files of deleted projects: {err}");
     }
     for (_, path) in deleted {
         if path.parent().is_some() {

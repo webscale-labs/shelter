@@ -1,20 +1,17 @@
-//! Ephemeral scratch CI & dry-run effect runs without throwaway commits
+//! Ephemeral scratch CI and dry-run effect runs without throwaway commits
 //! (`agent-docs/nix-forge-plan.md` §7).
 //!
-//! Scratch runs are user-owned, hidden (not advertised in `git-upload-pack`, excluded from
-//! `shelter_clones` and permanent `prune.rs` pins), capped per user/project, and automatically
-//! expire after 7 days or when a newer scratch run for the same `(user_id, change_id)` replaces
-//! them.
+//! A scratch run checks one commit for one user. The commit needs no bookmark: the server keeps it
+//! under a hidden ref ([`HiddenRef`]) for as long as the run, so no view, clone or revset shows it,
+//! and only the run's owner and the maintainers of the project can fetch it by its ID
+//! ([`fetchable`]). A run lives for 7 days. Then its row, its job with the log, and its hidden ref
+//! go together, and the packs that nothing else needs are released.
 //!
-//! Scratch effects use dry-run secrets (Decision #7):
-//! - HTTP secrets with a configured `dry_run_value` substitute that dry-run value.
-//! - HTTP secrets without a `dry_run_value` are denied or routed to [`RecordingSinkServer`], which
-//!   answers `200 OK` and records every outbound request without touching real external APIs.
-//! - SSH connections are disabled by default unless the project opts into `dry_run_ssh_enabled`
-//!   with dedicated `dry_run_ssh_principals`.
+//! The newest run of a change is its *current* one, and only those count against the limits. The
+//! runs that it replaced stay as history while there is room, the newest [`MAX_HISTORY`] of a
+//! change at most.
 
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,68 +22,89 @@ use jj_lib::backend::{CommitId, TreeValue};
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPathBuf;
-use parking_lot::Mutex;
-use sea_orm::{ConnectionTrait as _, DatabaseConnection, DbErr, FromQueryResult};
+use sea_orm::{
+    ConnectionTrait as _, DatabaseConnection, DbErr, FromQueryResult, TransactionTrait as _,
+};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::{UnixListener, UnixStream};
-use tokio::task::AbortHandle;
+use shelter_proto::ObjectKind;
+use treat::IntoError as _;
 use treat::extract::Extract;
 
 use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
-use crate::server::entities::user;
+use crate::server::ci::{
+    self, CacheAccess, CheckRun, CheckStatus, LiveRunState, RunUpdates, Runner, guest,
+};
+use crate::server::ci_automation::{self, Job, Outcome};
+use crate::server::ci_effects::{self, RecordedSinkRequest};
+use crate::server::ci_graph::BuildGraph;
+use crate::server::ci_runners;
+use crate::server::ci_shelter_pins::{OutputAudience, require_ci_output};
+use crate::server::entities::{project, user};
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::project::{Overlay, Project};
 use crate::server::projects::can_maintain;
+use crate::server::proposals::rows;
 use crate::server::proposals::service::{
     self as proposal_service, AnonymousSource, CreateProposal, ProposalSource,
 };
+use crate::server::push;
 use crate::server::query::statement;
 use crate::server::repo::backend::ShelterBackend;
-use crate::server::repo::files;
+use crate::server::repo::files::{self, EntryKind, PathRead};
+use crate::server::repo::jj_repo::backend_err;
+use crate::server::repo::job;
 use crate::server::server_commit::{self, NewCommit};
-use crate::server::storage::{ProjectPath, now_millis};
+use crate::server::storage::{
+    HiddenRef, MAX_PUBLISH_ATTEMPTS, ProjectId as StorageProjectId, ProjectPath, now_millis,
+};
+use crate::server::subprojects::is_wiki;
 use crate::server::typeid::{ProjectId, UserId};
 
 /// Scratch runs expire automatically after 7 days.
 pub const SCRATCH_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
-/// Maximum active scratch runs retained per `(project_id, user_id)`.
+/// Most changes of a user in a project that have a scratch run.
 pub const MAX_SCRATCH_RUNS_PER_USER_PROJECT: i64 = 20;
-/// Maximum cumulative uploaded bytes across active scratch runs per `(project_id, user_id)` (64 MiB).
+/// Most bytes in the packs of a user's scratch runs in a project (64 MiB).
 pub const MAX_SCRATCH_BYTES_PER_USER_PROJECT: i64 = 64 << 20;
-/// Maximum request body inspected by [`RecordingSinkServer`].
-const MAX_SINK_BODY_BYTES: usize = 1 << 20;
-
-/// One HTTP request recorded by [`RecordingSinkServer`] during a dry-run scratch effect.
-#[treat::schema]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecordedSinkRequest {
-    pub method: String,
-    pub path: String,
-    pub host: String,
-    pub content_length: i64,
-    pub timestamp: DateTime<Utc>,
-}
+/// Most runs of one change that are kept, the current one included.
+const MAX_HISTORY: usize = 12;
+/// How often a running check looks whether its run was deleted.
+const DELETED_POLL: Duration = Duration::from_secs(2);
 
 /// Request payload to start a scratch run on an uploaded commit.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct CreateScratchRunRequest {
     pub commit_id: String,
     pub change_id: String,
+    /// Also run the effects of the commit as a dry run, once its checks passed.
     #[serde(default)]
     pub run_effects: bool,
+    /// The only effect to run. `None` runs every push effect.
     #[serde(default)]
-    pub pack_bytes: i64,
+    pub effect: Option<String>,
+    /// The uploaded packs that hold the commit and its new objects; empty for a commit that the
+    /// server already has.
+    #[serde(default)]
+    pub packs: Vec<String>,
 }
 
-/// Request payload to edit a file on top of a scratch run and re-run it.
+/// Request payload to run a scratch run again with some files changed.
 #[treat::schema]
 #[derive(Clone, Debug)]
-pub struct EditScratchFileRequest {
+pub struct RerunScratchRequest {
+    /// The new contents of files. Without any, the same commit runs again.
+    pub edits: Vec<ScratchFileEdit>,
+    /// `None` keeps what the run had.
+    pub run_effects: Option<bool>,
+}
+
+#[treat::schema]
+#[derive(Clone, Debug)]
+pub struct ScratchFileEdit {
     pub file_path: String,
     pub content: String,
-    pub run_effects: Option<bool>,
 }
 
 /// View of a scratch run returned to browsers, REST clients, and `shl ci run`.
@@ -100,9 +118,15 @@ pub struct ScratchRunView {
     pub commit_id: String,
     pub ref_name: String,
     pub run_effects: bool,
+    /// The only effect that a dry run runs; `None` for all of them.
+    pub effect: Option<String>,
+    pub target_system: Option<String>,
     pub status: String,
+    /// The output so far. `None` in lists, and before there is any.
     pub log: Option<String>,
-    pub recorded_requests: Vec<RecordedSinkRequest>,
+    /// What the dry run of the effects would have sent. `None` in lists, if no dry run came to an
+    /// end, and for who may not see the output.
+    pub recorded_requests: Option<Vec<RecordedSinkRequest>>,
     pub url: String,
     pub jj_bring_back_command: String,
     pub created_at: DateTime<Utc>,
@@ -111,36 +135,61 @@ pub struct ScratchRunView {
 
 /// Full workbench payload for `/[owner]/[project]/scratch/[id]`.
 #[treat::schema]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ScratchRunWorkbench {
     pub run: ScratchRunView,
+    /// The build steps so far.
+    pub graph: Option<BuildGraph>,
     pub is_owner: bool,
-    /// Editable file paths discovered in the scratch commit (prioritizing `flake.nix` and root files).
+    /// Editable file paths of the scratch commit, `flake.nix` and other Nix files first.
     pub files: Vec<String>,
-    /// Other active scratch runs for the same `(user_id, change_id)`, newest first.
+    /// The runs of the same change that are kept, newest first.
     pub history: Vec<ScratchRunView>,
 }
 
-/// Creates the `shelter_scratch_runs` table if it does not exist.
+/// `AUTOINCREMENT`, so that who follows a run that is deleted never sees a later one instead.
+const RUNS_DDL: &str = "CREATE TABLE IF NOT EXISTS shelter_scratch_runs (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+     user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+     change_id TEXT NOT NULL,
+     commit_id TEXT NOT NULL,
+     ref_name TEXT NOT NULL,
+     run_effects INTEGER NOT NULL DEFAULT 0,
+     job_id INTEGER,
+     recorded_requests_json TEXT,
+     pack_bytes INTEGER NOT NULL DEFAULT 0,
+     created_at INTEGER NOT NULL,
+     expires_at INTEGER NOT NULL
+ )";
+
+/// Every column of [`RUNS_DDL`].
+const RUN_COLUMNS: &[&str] = &[
+    "id",
+    "project_id",
+    "user_id",
+    "change_id",
+    "commit_id",
+    "ref_name",
+    "run_effects",
+    "job_id",
+    "recorded_requests_json",
+    "pack_bytes",
+    "created_at",
+    "expires_at",
+];
+
+/// Creates the `shelter_scratch_runs` table, or rebuilds one that reuses IDs.
 pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    db.execute_raw(statement(
-        "CREATE TABLE IF NOT EXISTS shelter_scratch_runs (
-             id INTEGER PRIMARY KEY,
-             project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
-             user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-             change_id TEXT NOT NULL,
-             commit_id TEXT NOT NULL,
-             ref_name TEXT NOT NULL,
-             run_effects INTEGER NOT NULL DEFAULT 0,
-             job_id INTEGER,
-             recorded_requests_json TEXT,
-             pack_bytes INTEGER NOT NULL DEFAULT 0,
-             created_at INTEGER NOT NULL,
-             expires_at INTEGER NOT NULL
-         )",
-        [],
-    ))
-    .await?;
+    db.execute_raw(statement(RUNS_DDL, [])).await?;
+    let table = "shelter_scratch_runs";
+    if !super::db::table_sql(db, table)
+        .await?
+        .contains("AUTOINCREMENT")
+    {
+        let seen = [("ci_debug_sessions", "promoted_scratch_id")];
+        super::db::rebuild_table(db, table, RUNS_DDL, RUN_COLUMNS, &seen).await?;
+    }
     db.execute_raw(statement(
         "CREATE INDEX IF NOT EXISTS shelter_scratch_user_proj
          ON shelter_scratch_runs (project_id, user_id, change_id, id)",
@@ -153,50 +202,274 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         [],
     ))
     .await?;
+    db.execute_raw(statement(
+        "CREATE INDEX IF NOT EXISTS shelter_scratch_job ON shelter_scratch_runs (job_id)",
+        [],
+    ))
+    .await?;
     Ok(())
 }
 
-/// Deletes expired scratch run rows (older than 7 days).
-pub async fn purge_expired(db: &DatabaseConnection, now_ms: i64) -> Result<u64, DbErr> {
-    let res = db
-        .execute_raw(statement(
-            "DELETE FROM shelter_scratch_runs WHERE expires_at <= ?",
-            [now_ms.into()],
-        ))
-        .await?;
-    Ok(res.rows_affected())
+/// What [`remove_runs`] needs of a run.
+#[derive(FromQueryResult)]
+struct Stored {
+    id: i64,
+    project_id: ProjectId,
+    change_id: String,
+    ref_name: String,
+    job_id: Option<i64>,
+    pack_bytes: i64,
 }
 
-/// Spawns a periodic hourly cleanup task expiring scratch runs older than 7 days.
-pub fn spawn_expiry_janitor(db: DatabaseConnection) {
+const STORED: &str =
+    "SELECT id, project_id, change_id, ref_name, job_id, pack_bytes FROM shelter_scratch_runs";
+
+fn storage_id(project: &ProjectId) -> StorageProjectId {
+    StorageProjectId::new(*project.uuid().as_bytes())
+}
+
+/// Removes `runs` with their hidden refs, jobs, logs, and all there is to debug them. A check that is
+/// running stops ([`run`]), and so do debug VMs.
+async fn remove_runs(state: &AppState, runs: &[Stored]) -> ApiResult<()> {
+    let storage = state.registry.storage();
+    for run in runs {
+        // The ref goes first: without its row, nothing would find it again before it expires.
+        let project = storage_id(&run.project_id);
+        storage.drop_hidden_ref(project, &run.ref_name).await?;
+        let tx = state.db.begin().await?;
+        tx.execute_raw(statement(
+            "DELETE FROM shelter_scratch_runs WHERE id = ?",
+            [run.id.into()],
+        ))
+        .await?;
+        tx.execute_raw(statement(
+            "DELETE FROM sandbox_jobs WHERE id = ? AND kind = 'scratch'",
+            [run.job_id.into()],
+        ))
+        .await?;
+        for table in ["ci_debug_tokens", "ci_debug_sessions"] {
+            let sql = format!("DELETE FROM {table} WHERE job_id = ?");
+            tx.execute_raw(statement(sql, [run.job_id.into()])).await?;
+        }
+        tx.commit().await?;
+        if let Some(job) = run.job_id {
+            state.runner_hub.drop_live(job);
+            super::ci_debug::forget_job(state, job).await?;
+        }
+        if let Some(project) = state.registry.loaded(project).await {
+            project.forget_hidden().await?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes the runs that expired by `now_ms`, and the scratch jobs that belong to no run.
+pub(crate) async fn purge_expired(state: &AppState, now_ms: i64) -> ApiResult<usize> {
+    let expired = Stored::find_by_statement(statement(
+        &format!("{STORED} WHERE expires_at <= ?"),
+        [now_ms.into()],
+    ))
+    .all(&state.db)
+    .await?;
+    remove_runs(state, &expired).await?;
+    state
+        .db
+        .execute_raw(statement(
+            "DELETE FROM sandbox_jobs WHERE kind = 'scratch'
+               AND NOT EXISTS (SELECT 1 FROM shelter_scratch_runs s WHERE s.job_id = sandbox_jobs.id)",
+            [],
+        ))
+        .await?;
+    Ok(expired.len())
+}
+
+/// Removes expired runs now and every hour.
+pub fn spawn_expiry_janitor(state: AppState) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3600));
-        interval.tick().await;
         loop {
             interval.tick().await;
-            if let Err(err) = purge_expired(&db, now_millis()).await {
+            if let Err(err) = purge_expired(&state, now_millis()).await {
                 tracing::warn!(%err, "failed to purge expired scratch runs");
             }
         }
     });
 }
 
-fn bring_back_command(commit_id: &str, edited_file: Option<&str>) -> String {
-    let short = &commit_id[..commit_id.len().min(12)];
-    match edited_file {
-        Some(path) => format!("shl fetch && jj restore --from {short} -- {path}"),
-        None => format!("shl fetch && jj restore --from {short}"),
+/// Makes the tree of the run the content of the local working copy.
+fn bring_back_command(commit_id: &str) -> String {
+    format!("shl fetch --commit {commit_id} && jj restore --from {commit_id}")
+}
+
+/// The ID in `raw`, of `len` bytes.
+fn full_id(raw: &str, len: usize, what: &str) -> ApiResult<Bytes> {
+    hex::decode(raw.trim())
+        .ok()
+        .filter(|id| id.len() == len)
+        .map(Bytes::from)
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "bad_commit_or_change",
+                format!("{raw:?} is not a full {what} ID in hex"),
+            )
+        })
+}
+
+fn unknown_commit(id: &[u8]) -> ApiError {
+    ApiError::bad_request(
+        "unknown_commit",
+        format!(
+            "commit {} is not on the server and not in the uploaded packs",
+            hex::encode(id)
+        ),
+    )
+}
+
+/// The packs of the hidden ref to `commit`, if `viewer` may see a scratch run of it.
+async fn visible_packs(
+    state: &AppState,
+    viewer: &user::Model,
+    project: &Project,
+    commit: &[u8],
+) -> ApiResult<Option<Vec<String>>> {
+    let project_id = rows::project_id(project);
+    let owned = state
+        .db
+        .query_one_raw(statement(
+            "SELECT MAX(user_id = ?) FROM shelter_scratch_runs
+             WHERE project_id = ? AND commit_id = ? AND expires_at > ?",
+            [
+                viewer.id.as_str().into(),
+                project_id.as_str().into(),
+                hex::encode(commit).into(),
+                now_millis().into(),
+            ],
+        ))
+        .await?
+        .map(|row| row.try_get_by_index::<Option<bool>>(0))
+        .transpose()?
+        .flatten();
+    let visible = match owned {
+        None => false,
+        Some(true) => true,
+        Some(false) => can_maintain(&state.db, &project_id, viewer).await?,
+    };
+    if !visible {
+        return Ok(None);
     }
+    project.storage.hidden_packs(project.id, commit).await
 }
 
-fn valid_hex_id(raw: &str) -> bool {
-    let s = raw.trim();
-    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+/// The packs of the scratch commits among `wants` that `viewer` may fetch.
+pub(crate) async fn fetchable(
+    state: &AppState,
+    viewer: Option<&user::Model>,
+    project: &Project,
+    wants: &[Bytes],
+) -> ApiResult<Overlay> {
+    let mut packs = Vec::new();
+    if let Some(viewer) = viewer {
+        let wants: BTreeSet<&Bytes> = wants.iter().collect();
+        for want in wants {
+            if project.has_object(ObjectKind::Commit, want) {
+                continue;
+            }
+            match visible_packs(state, viewer, project, want).await? {
+                Some(found) => packs.extend(found),
+                // The fetch fails on it.
+                None => break,
+            }
+        }
+    }
+    project.load_overlay(&packs).await
 }
 
-/// Creates a hidden scratch run for `(caller, project_path, commit_id, change_id)`, superseding
-/// any earlier queued scratch job for the same `(user_id, change_id)` and enforcing per-user/project
-/// count & byte caps.
+/// Keeps `commit`, whose new objects are in `packs`, under the hidden ref `name` until
+/// `expires_at`. Fails like a push of the commit would if something is missing.
+async fn publish_hidden(
+    project: &Project,
+    name: &str,
+    commit: &Bytes,
+    packs: &[String],
+    expires_at: i64,
+) -> ApiResult<()> {
+    let _guard = project.write_lock.lock().await;
+    for _ in 0..MAX_PUBLISH_ATTEMPTS {
+        // The lock is not enough: `shelter-server prune` is another process.
+        project.refresh_locked().await?;
+        let seq = project.current_op().seq;
+        let overlay = project.load_overlay(packs).await?;
+        push::verify_closure(project, &overlay).await?;
+        let hidden = HiddenRef {
+            name: name.to_owned(),
+            commit: commit.clone(),
+            packs: overlay
+                .packs
+                .iter()
+                .map(|(meta, _)| meta.id.clone())
+                .collect(),
+            expires_at,
+        };
+        if project
+            .storage
+            .put_hidden_ref(project.id, seq, &hidden)
+            .await?
+        {
+            // jj may have the commit in its caches, and then never asks for it before its files.
+            project.load_hidden(commit).await?;
+            return Ok(());
+        }
+    }
+    Err(ApiError::conflict(
+        "concurrent_push",
+        "the project is being updated concurrently; try again",
+    ))
+}
+
+/// The system to check a scratch commit of `project` for: this server's own, else one that a
+/// remote runner has. Fails when no runner would ever take the job: one with dry runs of effects only
+/// goes to a runner that may have secrets.
+async fn target_system(
+    state: &AppState,
+    project: &project::Model,
+    run_effects: bool,
+) -> ApiResult<String> {
+    if is_wiki(&project.path) {
+        return Err(ApiError::bad_request(
+            "ci_disabled",
+            "A wiki has no sandbox checks",
+        ));
+    }
+    let local = state.ci.is_some();
+    let systems = if run_effects {
+        ci_runners::trusted_systems(&state.db, &project.id, local).await?
+    } else {
+        ci_runners::eligible_systems(&state.db, &project.id, local).await?
+    };
+    let preferred = [ci_automation::local_system(), "x86_64-linux"];
+    preferred
+        .into_iter()
+        .find(|system| systems.iter().any(|eligible| eligible == system))
+        .map(str::to_owned)
+        .or_else(|| systems.into_iter().next())
+        .ok_or_else(|| {
+            let missing = if run_effects {
+                "no enabled remote runner that may run effects serves the project"
+            } else {
+                "no enabled remote runner serves the project"
+            };
+            ApiError::conflict(
+                "no_runner",
+                format!(
+                    "No CI runner can take this run: sandbox CI is off on this server, and {missing}"
+                ),
+            )
+        })
+}
+
+/// Creates a hidden scratch run of `req.commit_id` for `caller`. It replaces the earlier runs of
+/// the same change: one that is still queued never starts, and none of them counts against the
+/// limits any more.
 pub(crate) async fn create_scratch_run(
     state: &AppState,
     caller: &user::Model,
@@ -204,150 +477,461 @@ pub(crate) async fn create_scratch_run(
     req: CreateScratchRunRequest,
 ) -> ApiResult<ScratchRunView> {
     let project_row = access::readable(&state.db, &caller.id, project_path.as_str()).await?;
-    let commit_id = req.commit_id.trim().to_ascii_lowercase();
-    let change_id = req.change_id.trim().to_ascii_lowercase();
-    if !valid_hex_id(&commit_id) || !valid_hex_id(&change_id) {
-        return Err(ApiError::bad_request(
-            "bad_commit_or_change",
-            "commit_id and change_id must be valid hex identifiers",
-        ));
+    let system = target_system(state, &project_row, req.run_effects).await?;
+    let project = state.registry.get(project_path).await?;
+    project.refresh().await?;
+    let commit = full_id(&req.commit_id, project.id_len(), "commit")?;
+    let change_len = project.format().change_id_length as usize;
+    let change_id = hex::encode(full_id(&req.change_id, change_len, "change")?);
+
+    let published = project.has_object(ObjectKind::Commit, &commit);
+    let mut packs = req.packs;
+    if packs.is_empty() && !published {
+        packs = visible_packs(state, caller, &project, &commit)
+            .await?
+            .ok_or_else(|| unknown_commit(&commit))?;
     }
-    let pack_bytes = req.pack_bytes.max(0);
+    let overlay = project.load_overlay(&packs).await?;
+    push::check_commits(&project, &overlay).await?;
+    if !published && !overlay.commits.contains_key(&commit) {
+        return Err(unknown_commit(&commit));
+    }
+    let bytes = overlay.packs.iter().map(|(meta, _)| meta.size).sum::<u64>();
+    let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
+
     let now = now_millis();
-    let _ = purge_expired(&state.db, now).await;
-
-    // Enforce per-user/project caps (excluding rows for this change_id which we are replacing).
-    #[derive(FromQueryResult)]
-    struct Usage {
-        cnt: i64,
-        bytes: i64,
-    }
-    let usage = Usage::find_by_statement(statement(
-        "SELECT COUNT(*) AS cnt, COALESCE(SUM(pack_bytes), 0) AS bytes
-         FROM shelter_scratch_runs
-         WHERE project_id = ? AND user_id = ? AND change_id <> ? AND expires_at > ?",
-        [
-            project_row.id.as_str().into(),
-            caller.id.as_str().into(),
-            change_id.as_str().into(),
-            now.into(),
-        ],
-    ))
-    .one(&state.db)
-    .await?
-    .unwrap_or(Usage { cnt: 0, bytes: 0 });
-
-    if usage.cnt >= MAX_SCRATCH_RUNS_PER_USER_PROJECT {
-        return Err(ApiError::conflict(
-            "scratch_quota_exceeded",
-            format!(
-                "At most {MAX_SCRATCH_RUNS_PER_USER_PROJECT} active scratch runs per user and project"
-            ),
-        ));
-    }
-    if usage.bytes.saturating_add(pack_bytes) > MAX_SCRATCH_BYTES_PER_USER_PROJECT {
-        return Err(ApiError::conflict(
-            "scratch_bytes_exceeded",
-            "Scratch run storage cap exceeded for this project (64 MiB limit)",
-        ));
-    }
-
-    // Supersede any earlier queued scratch job for this `(project_id, user_id, change_id)`.
-    let prev_job_ids: Vec<i64> = state
-        .db
-        .query_all_raw(statement(
-            "SELECT job_id FROM shelter_scratch_runs
-             WHERE project_id = ? AND user_id = ? AND change_id = ? AND job_id IS NOT NULL",
-            [
-                project_row.id.as_str().into(),
-                caller.id.as_str().into(),
-                change_id.as_str().into(),
-            ],
-        ))
-        .await?
-        .into_iter()
-        .filter_map(|r| r.try_get_by_index::<i64>(0).ok())
-        .collect();
-    for old_job_id in prev_job_ids {
-        let _ = state
-            .db
-            .execute_raw(statement(
-                "UPDATE sandbox_jobs SET status = 'superseded'
-                 WHERE id = ? AND kind = 'scratch' AND status = 'queued'",
-                [old_job_id.into()],
-            ))
-            .await;
-    }
-
     let expires_at = now.saturating_add(SCRATCH_TTL_MS);
-    let job_key = format!("scratch:{}:{change_id}:{now}", caller.id.as_str());
-    state
-        .db
-        .execute_raw(statement(
-            "INSERT INTO sandbox_jobs
-                 (project_id, kind, job_key, commit_id, target_system, bookmark, effect_name)
-             VALUES (?, 'scratch', ?, ?, 'x86_64-linux', ?, ?)",
-            [
-                project_row.id.as_str().into(),
-                job_key.as_str().into(),
-                commit_id.as_str().into(),
-                change_id.as_str().into(),
-                (req.run_effects.then_some("dry-run-effects")).into(),
-            ],
-        ))
+    let run = reserve(
+        state,
+        &project_row.id,
+        &caller.id,
+        &change_id,
+        &hex::encode(&commit),
+        req.run_effects,
+        bytes,
+        (now, expires_at),
+    )
+    .await?;
+    let started = async {
+        publish_hidden(&project, &run.ref_name, &commit, &packs, expires_at).await?;
+        // Its flake could print what the caller may not read.
+        require_ci_output(
+            state,
+            Some(&caller.id),
+            &project_row.id,
+            &hex::encode(&commit),
+        )
         .await?;
-    let job_id: i64 = state
-        .db
-        .query_one_raw(statement(
-            "SELECT id FROM sandbox_jobs WHERE project_id = ? AND kind = 'scratch' AND job_key = ?",
-            [project_row.id.as_str().into(), job_key.as_str().into()],
-        ))
-        .await?
-        .and_then(|r| r.try_get_by_index(0).ok())
-        .unwrap_or(0);
-
-    let ref_name = format!("scratch-{job_id}");
-    state
-        .db
-        .execute_raw(statement(
-            "INSERT INTO shelter_scratch_runs
-                 (project_id, user_id, change_id, commit_id, ref_name, run_effects, job_id, pack_bytes, created_at, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                project_row.id.as_str().into(),
-                caller.id.as_str().into(),
-                change_id.as_str().into(),
-                commit_id.as_str().into(),
-                ref_name.as_str().into(),
-                i64::from(req.run_effects).into(),
-                job_id.into(),
-                pack_bytes.into(),
-                now.into(),
-                expires_at.into(),
-            ],
-        ))
-        .await?;
-    let scratch_id: i64 = state
-        .db
-        .query_one_raw(statement(
-            "SELECT id FROM shelter_scratch_runs WHERE job_id = ? ORDER BY id DESC LIMIT 1",
-            [job_id.into()],
-        ))
-        .await?
-        .and_then(|r| r.try_get_by_index(0).ok())
-        .unwrap_or(0);
-
+        queue(
+            state,
+            caller,
+            &run,
+            &hex::encode(&commit),
+            &system,
+            req.effect.as_deref(),
+        )
+        .await
+    }
+    .await;
+    if let Err(err) = started {
+        if let Err(err) = remove_runs(state, std::slice::from_ref(&run)).await {
+            tracing::warn!(%err, run = run.id, "failed to remove a scratch run that did not start");
+        }
+        return Err(err);
+    }
+    if let Err(err) = trim_history(state, &project_row.id, &caller.id).await {
+        tracing::warn!(%err, "failed to remove replaced scratch runs");
+    }
     state.runner_hub.notify_jobs();
     get_scratch_run_inner(
         state,
         &caller.id,
         &project_row.id,
         &project_row.path,
-        scratch_id,
+        run.id,
     )
     .await
 }
 
+/// Inserts the row of a new run, unless the current runs of the caller's other changes leave no
+/// room for it. The check and the insert are one statement, so parallel requests can't pass
+/// together.
+#[allow(clippy::too_many_arguments)]
+async fn reserve(
+    state: &AppState,
+    project: &ProjectId,
+    user: &UserId,
+    change_id: &str,
+    commit_id: &str,
+    run_effects: bool,
+    bytes: i64,
+    (now, expires_at): (i64, i64),
+) -> ApiResult<Stored> {
+    const CURRENT: &str = "FROM shelter_scratch_runs WHERE id IN (
+             SELECT MAX(id) FROM shelter_scratch_runs
+             WHERE project_id = ?1 AND user_id = ?2 AND change_id <> ?3 AND expires_at > ?7
+             GROUP BY change_id)";
+    let inserted = Stored::find_by_statement(statement(
+        &format!(
+            "INSERT INTO shelter_scratch_runs
+                 (project_id, user_id, change_id, commit_id, ref_name, run_effects, pack_bytes, created_at, expires_at)
+             SELECT ?1, ?2, ?3, ?4, '', ?5, ?6, ?7, ?8
+             WHERE (SELECT COUNT(*) {CURRENT}) < ?9
+               AND (SELECT COALESCE(SUM(pack_bytes), 0) {CURRENT}) + ?6 <= ?10
+             RETURNING id, project_id, change_id, ref_name, job_id, pack_bytes"
+        ),
+        [
+            project.as_str().into(),
+            user.as_str().into(),
+            change_id.into(),
+            commit_id.into(),
+            i64::from(run_effects).into(),
+            bytes.into(),
+            now.into(),
+            expires_at.into(),
+            MAX_SCRATCH_RUNS_PER_USER_PROJECT.into(),
+            MAX_SCRATCH_BYTES_PER_USER_PROJECT.into(),
+        ],
+    ))
+    .one(&state.db)
+    .await?;
+    let Some(mut run) = inserted else {
+        return Err(ApiError::conflict(
+            "scratch_quota_exceeded",
+            format!(
+                "You have scratch runs of {MAX_SCRATCH_RUNS_PER_USER_PROJECT} changes, or of 64 MiB \
+                 together, in this project. Delete one, or wait until it expires"
+            ),
+        ));
+    };
+    // The jobs of earlier versions named their refs `scratch-<job>`.
+    run.ref_name = format!("scratch/{}", run.id);
+    state
+        .db
+        .execute_raw(statement(
+            "UPDATE shelter_scratch_runs SET ref_name = ? WHERE id = ?",
+            [run.ref_name.as_str().into(), run.id.into()],
+        ))
+        .await?;
+    Ok(run)
+}
+
+/// Queues the job of `run`, and drops the queued jobs of the runs it replaces.
+async fn queue(
+    state: &AppState,
+    caller: &user::Model,
+    run: &Stored,
+    commit_id: &str,
+    system: &str,
+    effect: Option<&str>,
+) -> ApiResult<()> {
+    let tx = state.db.begin().await?;
+    tx.execute_raw(statement(
+        "UPDATE sandbox_jobs SET status = 'superseded'
+         WHERE kind = 'scratch' AND status = 'queued' AND id IN (
+             SELECT job_id FROM shelter_scratch_runs
+             WHERE project_id = ? AND user_id = ? AND change_id = ? AND id < ?)",
+        [
+            run.project_id.as_str().into(),
+            caller.id.as_str().into(),
+            run.change_id.as_str().into(),
+            run.id.into(),
+        ],
+    ))
+    .await?;
+    tx.execute_raw(statement(
+        "INSERT INTO sandbox_jobs
+             (project_id, kind, job_key, commit_id, target_system, effect_name)
+         VALUES (?, 'scratch', ?, ?, ?, ?)",
+        [
+            run.project_id.as_str().into(),
+            run.ref_name.as_str().into(),
+            commit_id.into(),
+            system.into(),
+            effect.into(),
+        ],
+    ))
+    .await?;
+    tx.execute_raw(statement(
+        "UPDATE shelter_scratch_runs SET job_id = (
+             SELECT id FROM sandbox_jobs WHERE project_id = ? AND kind = 'scratch' AND job_key = ?)
+         WHERE id = ?",
+        [
+            run.project_id.as_str().into(),
+            run.ref_name.as_str().into(),
+            run.id.into(),
+        ],
+    ))
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Removes the replaced runs of `user` in `project` that exceed [`MAX_HISTORY`], or that don't fit
+/// beside the newer ones in [`MAX_SCRATCH_BYTES_PER_USER_PROJECT`].
+async fn trim_history(state: &AppState, project: &ProjectId, user: &UserId) -> ApiResult<()> {
+    let runs = Stored::find_by_statement(statement(
+        &format!("{STORED} WHERE project_id = ? AND user_id = ? ORDER BY id DESC"),
+        [project.as_str().into(), user.as_str().into()],
+    ))
+    .all(&state.db)
+    .await?;
+    let mut kept: HashMap<&str, usize> = HashMap::new();
+    let mut replaced = Vec::new();
+    let mut bytes = 0i64;
+    for run in &runs {
+        let count = kept.entry(&run.change_id).or_default();
+        *count += 1;
+        if *count == 1 {
+            bytes = bytes.saturating_add(run.pack_bytes);
+        } else {
+            replaced.push((run.id, *count));
+        }
+    }
+    let mut removed = BTreeSet::new();
+    for (id, count) in replaced {
+        let size = runs
+            .iter()
+            .find(|run| run.id == id)
+            .map_or(0, |run| run.pack_bytes);
+        let total = bytes.saturating_add(size);
+        if count > MAX_HISTORY || total > MAX_SCRATCH_BYTES_PER_USER_PROJECT {
+            removed.insert(id);
+        } else {
+            bytes = total;
+        }
+    }
+    let removed: Vec<Stored> = runs
+        .into_iter()
+        .filter(|run| removed.contains(&run.id))
+        .collect();
+    remove_runs(state, &removed).await
+}
+
+/// Deletes a run of the caller, or of anyone for a maintainer. A check that is running stops.
+pub(crate) async fn delete_run(
+    state: &AppState,
+    caller: &user::Model,
+    project_path: &ProjectPath,
+    scratch_id: i64,
+) -> ApiResult<()> {
+    let project = access::readable(&state.db, &caller.id, project_path.as_str()).await?;
+    run_owner(state, caller, &project.id, scratch_id).await?;
+    let runs = Stored::find_by_statement(statement(
+        &format!("{STORED} WHERE id = ?"),
+        [scratch_id.into()],
+    ))
+    .all(&state.db)
+    .await?;
+    remove_runs(state, &runs).await
+}
+
+/// The key of the live output of the scratch job `job_id`, in place of a proposal's ID.
+pub(super) fn live_key(job_id: i64) -> String {
+    format!("job:{job_id}")
+}
+
+/// Runs the scratch job `job` on this server, streaming its output. It stops when the run is
+/// deleted.
+pub(super) async fn run(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Result<Outcome> {
+    let updates = ci::live_updates(runner, live_key(job.id), &job.commit_id);
+    tokio::select! {
+        outcome = run_checks(state, runner, job, &updates) => outcome,
+        () = deleted(state, job.id) => anyhow::bail!("The scratch run was deleted"),
+    }
+}
+
+/// Waits until the job `job_id` is gone.
+async fn deleted(state: &AppState, job_id: i64) {
+    loop {
+        tokio::time::sleep(DELETED_POLL).await;
+        let row = state.db.query_one_raw(statement(
+            "SELECT 1 FROM sandbox_jobs WHERE id = ?",
+            [job_id.into()],
+        ));
+        if matches!(row.await, Ok(None)) {
+            return;
+        }
+    }
+}
+
+async fn run_checks(
+    state: &AppState,
+    runner: &Runner,
+    job: &Job,
+    updates: &RunUpdates,
+) -> anyhow::Result<Outcome> {
+    let checkout = ci::export_source(state, &job.project_id, &job.commit_id).await?;
+    if !checkout.has_nix_entrypoint()? {
+        return Ok(Outcome::without_manifest(
+            CheckStatus::Passed,
+            ci::NO_FLAKE.into(),
+        ));
+    }
+    updates.send_replace(Arc::new(LiveRunState {
+        run: CheckRun::running("Preparing locked dependencies…".into()),
+        graph: None,
+    }));
+    let vm = guest::start(state, runner, &checkout, Some(job.id), CacheAccess::Read).await?;
+    let (mut status, mut log, _, build_graph) =
+        guest::check_with_options(&vm, &[], true, Some(updates)).await;
+    if matches!(status, CheckStatus::Failed | CheckStatus::TimedOut) {
+        super::ci_debug::capture_failure_snapshot(
+            state,
+            job.id,
+            &job.project_id,
+            &job.commit_id,
+            &job.target_system,
+            &vm,
+            build_graph.as_deref(),
+        )
+        .await;
+    }
+    if status == CheckStatus::Passed {
+        let dry_run = dry_run(state, runner, &vm, job)
+            .await
+            .unwrap_or_else(|error| {
+                Some((
+                    CheckStatus::Error,
+                    format!("The dry run did not start: {error:#}"),
+                ))
+            });
+        if let Some((ended, output)) = dry_run {
+            status = ended;
+            if !log.is_empty() && !log.ends_with('\n') {
+                log.push('\n');
+            }
+            log.push_str(&output);
+        }
+    }
+    vm.close().await;
+    let mut outcome = Outcome::without_manifest(status, log);
+    outcome.build_graph = build_graph;
+    Ok(outcome)
+}
+
+/// Runs the effects of the scratch job `job` as a dry run in `vm`, where its checks passed, and
+/// records the requests they make. Gives the status and the output, or `None` if the run is
+/// without effects.
+async fn dry_run(
+    state: &AppState,
+    runner: &Runner,
+    vm: &guest::PreparedGuest,
+    job: &Job,
+) -> anyhow::Result<Option<(CheckStatus, String)>> {
+    let owner = state
+        .db
+        .query_one_raw(statement(
+            "SELECT user_id FROM shelter_scratch_runs WHERE job_id = ? AND run_effects = 1",
+            [job.id.into()],
+        ))
+        .await?;
+    let Some(owner) = owner else {
+        return Ok(None);
+    };
+    let owner: UserId = owner.try_get_by_index(0)?;
+    let ended = ci_effects::run_dry(
+        state,
+        runner,
+        vm,
+        job.id,
+        &job.project_id,
+        &job.commit_id,
+        job.effect_name.as_deref(),
+        &owner,
+    )
+    .await?;
+    store_requests(&state.db, job.id, &ended.recorded_requests).await?;
+    Ok(Some((ended.status, ended.log)))
+}
+
+async fn store_requests(
+    db: &DatabaseConnection,
+    job_id: i64,
+    requests: &[RecordedSinkRequest],
+) -> anyhow::Result<()> {
+    db.execute_raw(statement(
+        "UPDATE shelter_scratch_runs SET recorded_requests_json = ? WHERE job_id = ?",
+        [serde_json::to_string(requests)?.into(), job_id.into()],
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Records what the dry run of the scratch job `job_id` sent on a remote runner: the JSON of its
+/// requests.
+pub(super) async fn record_requests(
+    db: &DatabaseConnection,
+    job_id: i64,
+    json: &str,
+) -> anyhow::Result<()> {
+    let requests: Vec<RecordedSinkRequest> =
+        serde_json::from_str(json).context("The runner's recorded requests are malformed")?;
+    store_requests(db, job_id, &requests).await
+}
+
+/// The columns of a [`Row`]. `?1` is whether to read the output: lists don't check who may see it.
+const VIEW: &str = "SELECT s.id, s.job_id, s.change_id, s.commit_id, s.ref_name, s.run_effects,
+            CASE WHEN ?1 THEN s.recorded_requests_json END AS recorded_requests_json,
+            s.created_at, s.expires_at,
+            j.status, j.target_system, j.effect_name, CASE WHEN ?1 THEN j.log END AS log
+     FROM shelter_scratch_runs s LEFT JOIN sandbox_jobs j ON j.id = s.job_id";
+
+#[derive(FromQueryResult)]
+struct Row {
+    id: i64,
+    job_id: Option<i64>,
+    change_id: String,
+    commit_id: String,
+    ref_name: String,
+    run_effects: i64,
+    recorded_requests_json: Option<String>,
+    created_at: i64,
+    expires_at: i64,
+    status: Option<String>,
+    target_system: Option<String>,
+    effect_name: Option<String>,
+    log: Option<String>,
+}
+
+impl Row {
+    fn view(self, state: &AppState, project_path: &str) -> ApiResult<ScratchRunView> {
+        let origin = state.auth_runtime.origin.trim_end_matches('/');
+        let time = |millis| {
+            DateTime::from_timestamp_millis(millis)
+                .ok_or_else(|| ApiError::internal("a scratch run has a bad time"))
+        };
+        let recorded_requests = self
+            .recorded_requests_json
+            .map(|json| serde_json::from_str(&json).map_err(ApiError::internal))
+            .transpose()?;
+        Ok(ScratchRunView {
+            id: self.id,
+            job_id: self.job_id,
+            project_path: project_path.to_owned(),
+            change_id: self.change_id,
+            url: format!("{origin}/{project_path}/scratch/{}", self.id),
+            jj_bring_back_command: bring_back_command(&self.commit_id),
+            commit_id: self.commit_id,
+            ref_name: self.ref_name,
+            run_effects: self.run_effects != 0,
+            effect: self.effect_name,
+            target_system: self.target_system,
+            // Without a job, the server stopped before it queued one.
+            status: self.status.unwrap_or_else(|| "error".to_owned()),
+            log: self.log.filter(|log| !log.is_empty()),
+            recorded_requests,
+            created_at: time(self.created_at)?,
+            expires_at: time(self.expires_at)?,
+        })
+    }
+}
+
+fn not_found() -> ApiError {
+    ApiError::not_found("scratch_not_found", "Scratch run not found")
+}
+
+/// The run `scratch_id` of `user_id`, for themselves ([`read_run`]).
 pub(crate) async fn get_scratch_run_inner(
     state: &AppState,
     user_id: &UserId,
@@ -355,63 +939,58 @@ pub(crate) async fn get_scratch_run_inner(
     project_path: &str,
     scratch_id: i64,
 ) -> ApiResult<ScratchRunView> {
-    #[derive(FromQueryResult)]
-    struct Row {
-        id: i64,
-        job_id: Option<i64>,
-        change_id: String,
-        commit_id: String,
-        ref_name: String,
-        run_effects: i64,
-        recorded_requests_json: Option<String>,
-        created_at: i64,
-        expires_at: i64,
-        status: Option<String>,
-        log: Option<String>,
-    }
+    let run = read_run(
+        state,
+        user_id,
+        user_id,
+        project_id,
+        project_path,
+        scratch_id,
+    )
+    .await?;
+    Ok(run.0)
+}
+
+/// The run `scratch_id` of `owner` for `viewer`, with its output so far, and whether `viewer` may
+/// see that. Else the log only says why not.
+async fn read_run(
+    state: &AppState,
+    viewer: &UserId,
+    owner: &UserId,
+    project_id: &ProjectId,
+    project_path: &str,
+    scratch_id: i64,
+) -> ApiResult<(ScratchRunView, bool)> {
     let row = Row::find_by_statement(statement(
-        "SELECT s.id, s.job_id, s.change_id, s.commit_id, s.ref_name, s.run_effects,
-                s.recorded_requests_json, s.created_at, s.expires_at,
-                j.status, j.log
-         FROM shelter_scratch_runs s
-         LEFT JOIN sandbox_jobs j ON j.id = s.job_id
-         WHERE s.id = ? AND s.project_id = ? AND s.user_id = ?",
+        &format!(
+            "{VIEW} WHERE s.id = ?2 AND s.project_id = ?3 AND s.user_id = ?4 AND s.expires_at > ?5"
+        ),
         [
+            true.into(),
             scratch_id.into(),
             project_id.as_str().into(),
-            user_id.as_str().into(),
+            owner.as_str().into(),
+            now_millis().into(),
         ],
     ))
     .one(&state.db)
     .await?
-    .ok_or_else(|| ApiError::not_found("scratch_not_found", "Scratch run not found"))?;
-
-    let origin = state.auth_runtime.origin.trim_end_matches('/');
-    let recorded_requests: Vec<RecordedSinkRequest> = row
-        .recorded_requests_json
-        .as_deref()
-        .and_then(|j| serde_json::from_str(j).ok())
-        .unwrap_or_default();
-    let created_at = DateTime::from_timestamp_millis(row.created_at).unwrap_or_else(Utc::now);
-    let expires_at = DateTime::from_timestamp_millis(row.expires_at).unwrap_or_else(Utc::now);
-    let url = format!("{origin}/{project_path}/scratch/{}", row.id);
-    let jj_bring_back_command = bring_back_command(&row.commit_id, None);
-    Ok(ScratchRunView {
-        id: row.id,
-        job_id: row.job_id,
-        project_path: project_path.to_owned(),
-        change_id: row.change_id,
-        commit_id: row.commit_id,
-        ref_name: row.ref_name,
-        run_effects: row.run_effects != 0,
-        status: row.status.unwrap_or_else(|| "queued".to_owned()),
-        log: row.log,
-        recorded_requests,
-        url,
-        jj_bring_back_command,
-        created_at,
-        expires_at,
-    })
+    .ok_or_else(not_found)?;
+    let mut view = row.view(state, project_path)?;
+    let audience = OutputAudience::of(state, project_id, &view.commit_id).await?;
+    if let Some(refusal) = audience.refusal(&state.db, Some(viewer)).await? {
+        view.log = Some(refusal);
+        view.recorded_requests = None;
+        return Ok((view, false));
+    }
+    if view.status == "running"
+        && let Some(job) = view.job_id
+        && let Some(live) = ci::subscribe_live(state, &live_key(job), &view.commit_id)
+    {
+        let log = live.borrow().run.log.clone();
+        view.log = Some(log).filter(|log| !log.is_empty());
+    }
+    Ok((view, true))
 }
 
 pub(crate) async fn list_scratch_runs_inner(
@@ -421,43 +1000,49 @@ pub(crate) async fn list_scratch_runs_inner(
     project_path: &str,
     limit: u64,
 ) -> ApiResult<Vec<ScratchRunView>> {
-    let now = now_millis();
-    let lim = i64::try_from(limit.clamp(1, 50)).unwrap_or(20);
-    let ids: Vec<i64> = state
-        .db
-        .query_all_raw(statement(
-            "SELECT id FROM shelter_scratch_runs
-             WHERE project_id = ? AND user_id = ? AND expires_at > ?
-             ORDER BY id DESC LIMIT ?",
-            [
-                project_id.as_str().into(),
-                user_id.as_str().into(),
-                now.into(),
-                lim.into(),
-            ],
-        ))
-        .await?
-        .into_iter()
-        .filter_map(|r| r.try_get_by_index::<i64>(0).ok())
-        .collect();
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Ok(view) = get_scratch_run_inner(state, user_id, project_id, project_path, id).await
-        {
-            out.push(view);
-        }
-    }
-    Ok(out)
+    let limit = i64::try_from(limit.clamp(1, 50)).unwrap_or(20);
+    let rows = Row::find_by_statement(statement(
+        &format!(
+            "{VIEW} WHERE s.project_id = ?2 AND s.user_id = ?3 AND s.expires_at > ?4
+             ORDER BY s.id DESC LIMIT ?5"
+        ),
+        [
+            false.into(),
+            project_id.as_str().into(),
+            user_id.as_str().into(),
+            now_millis().into(),
+            limit.into(),
+        ],
+    ))
+    .all(&state.db)
+    .await?;
+    rows.into_iter()
+        .map(|row| row.view(state, project_path))
+        .collect()
 }
 
-/// Edits one file on top of an existing scratch run, creating a new hidden server-signed commit
-/// and queueing a fresh scratch run for it.
-pub(crate) async fn edit_and_rerun_inner(
+/// The path of a file in the repository, as a user typed it.
+fn file_path(raw: &str) -> ApiResult<RepoPathBuf> {
+    let path = RepoPathBuf::from_relative_path(raw.trim()).map_err(|err| {
+        ApiError::bad_request("bad_file_path", format!("Invalid file path: {err}"))
+    })?;
+    if path.is_root() {
+        return Err(ApiError::bad_request(
+            "bad_file_path",
+            "File path cannot be empty",
+        ));
+    }
+    Ok(path)
+}
+
+/// Runs an existing scratch run of `caller` again. Edited files go into a new hidden commit on top
+/// of its own, signed by the server.
+pub(crate) async fn rerun_inner(
     state: &AppState,
     caller: &user::Model,
     project_path: &ProjectPath,
     scratch_id: i64,
-    req: EditScratchFileRequest,
+    req: RerunScratchRequest,
 ) -> ApiResult<ScratchRunView> {
     let project_row = access::readable(&state.db, &caller.id, project_path.as_str()).await?;
     let prev = get_scratch_run_inner(
@@ -468,50 +1053,56 @@ pub(crate) async fn edit_and_rerun_inner(
         scratch_id,
     )
     .await?;
-    let parent_id = CommitId::try_from_hex(&prev.commit_id)
-        .ok_or_else(|| ApiError::bad_request("bad_commit", "Scratch parent commit is malformed"))?;
-    let repo_path = RepoPathBuf::from_relative_path(req.file_path.trim()).map_err(|err| {
-        ApiError::bad_request("bad_file_path", format!("Invalid file path: {err}"))
-    })?;
-    if repo_path.is_root() {
-        return Err(ApiError::bad_request(
-            "bad_file_path",
-            "File path cannot be empty",
-        ));
+    let parent = CommitId::try_from_hex(&prev.commit_id)
+        .ok_or_else(|| ApiError::internal("a scratch run has a malformed commit ID"))?;
+    let mut files = BTreeMap::new();
+    for edit in req.edits {
+        files.insert(
+            file_path(&edit.file_path)?,
+            Bytes::from(edit.content.into_bytes()),
+        );
     }
-
-    let snapshot = state.registry.snapshot(project_path).await?;
-    let written = server_commit::write(
-        state,
-        &snapshot,
-        caller,
-        NewCommit {
-            parent: parent_id,
-            files: vec![(repo_path.clone(), Bytes::from(req.content.into_bytes()))],
-            description: format!("scratch edit: {}", req.file_path.trim()),
+    if files.len() > MAX_WORKBENCH_FILES {
+        return Err(ApiError::too_large(format!(
+            "a run can change up to {MAX_WORKBENCH_FILES} files"
+        )));
+    }
+    // Before anything is written.
+    let run_effects = req.run_effects.unwrap_or(prev.run_effects);
+    target_system(state, &project_row, run_effects).await?;
+    let (commit_id, packs) = if files.is_empty() {
+        (parent, Vec::new())
+    } else {
+        let snapshot = state.registry.snapshot(project_path).await?;
+        let paths: Vec<_> = files
+            .keys()
+            .map(|path| path.as_internal_file_string())
+            .collect();
+        let commit = NewCommit {
+            parent,
+            description: format!("scratch edit: {}", paths.join(", ")),
+            files: files.into_iter().collect(),
             change_id: None,
-        },
-    )
-    .await?;
-
-    let new_commit_hex = hex::encode(written.id.as_bytes());
-    let mut view = create_scratch_run(
+        };
+        let written = server_commit::write(state, &snapshot, caller, commit).await?;
+        (written.id, written.packs)
+    };
+    create_scratch_run(
         state,
         caller,
         project_path,
         CreateScratchRunRequest {
-            commit_id: new_commit_hex.clone(),
+            commit_id: commit_id.hex(),
             change_id: prev.change_id,
-            run_effects: req.run_effects.unwrap_or(prev.run_effects),
-            pack_bytes: 0,
+            run_effects,
+            effect: prev.effect.filter(|_| run_effects),
+            packs,
         },
     )
-    .await?;
-    view.jj_bring_back_command = bring_back_command(&new_commit_hex, Some(req.file_path.trim()));
-    Ok(view)
+    .await
 }
 
-/// Lists the caller's active scratch runs for a project.
+/// Lists the caller's active scratch runs for a project, without their logs.
 #[treat::rpc(browser)]
 pub async fn project_scratch_runs(
     state: &AppState,
@@ -519,8 +1110,7 @@ pub async fn project_scratch_runs(
     path: String,
     limit: Option<u64>,
 ) -> ApiResult<Vec<ScratchRunView>> {
-    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
-    let project_row = access::readable(&state.db, &viewer.user().id, project_path.as_str()).await?;
+    let project_row = access::readable(&state.db, &viewer.user().id, &path).await?;
     list_scratch_runs_inner(
         state,
         &viewer.user().id,
@@ -531,7 +1121,8 @@ pub async fn project_scratch_runs(
     .await
 }
 
-/// Starts a scratch run from an existing commit in the project (browser RPC).
+/// Starts a scratch run from an existing commit in the project (browser RPC). `effect` limits a
+/// dry run of the effects to one of them.
 #[treat::rpc(browser)]
 pub async fn start_scratch_run(
     state: &AppState,
@@ -540,6 +1131,7 @@ pub async fn start_scratch_run(
     commit_id: String,
     change_id: String,
     run_effects: bool,
+    effect: Option<String>,
 ) -> ApiResult<ScratchRunView> {
     let project_path = access::project_path(state, &viewer.user().id, &path).await?;
     create_scratch_run(
@@ -550,23 +1142,36 @@ pub async fn start_scratch_run(
             commit_id,
             change_id,
             run_effects,
-            pack_bytes: 0,
+            effect,
+            packs: Vec::new(),
         },
     )
     .await
 }
 
-/// Edits a file (e.g. `flake.nix`) on a scratch run and queues a new scratch run on top.
+/// Runs a scratch run again, with the edits of its files, if any.
 #[treat::rpc(browser)]
-pub async fn edit_and_rerun_scratch(
+pub async fn rerun_scratch(
     state: &AppState,
     viewer: Extract<SignedIn>,
     path: String,
     scratch_id: i64,
-    input: EditScratchFileRequest,
+    input: RerunScratchRequest,
 ) -> ApiResult<ScratchRunView> {
     let project_path = access::project_path(state, &viewer.user().id, &path).await?;
-    edit_and_rerun_inner(state, viewer.user(), &project_path, scratch_id, input).await
+    rerun_inner(state, viewer.user(), &project_path, scratch_id, input).await
+}
+
+/// Deletes a scratch run with its log and its hidden commit.
+#[treat::rpc(browser)]
+pub async fn delete_scratch_run(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    scratch_id: i64,
+) -> ApiResult<()> {
+    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
+    delete_run(state, viewer.user(), &project_path, scratch_id).await
 }
 
 /// Maximum number of editable paths listed in the scratch workbench file picker.
@@ -574,88 +1179,91 @@ const MAX_WORKBENCH_FILES: usize = 128;
 /// Maximum file size loaded into the browser scratch editor (512 KiB).
 const MAX_WORKBENCH_FILE_BYTES: u64 = 512 << 10;
 
-async fn load_scratch_row_for_viewer(
+/// The owner of a run that `viewer` may see: their own, or anyone's for a maintainer.
+async fn run_owner(
     state: &AppState,
     viewer: &user::Model,
     project_id: &ProjectId,
-    project_path: &str,
     scratch_id: i64,
-) -> ApiResult<(ScratchRunView, UserId, bool)> {
-    #[derive(FromQueryResult)]
-    struct OwnerRow {
-        user_id: UserId,
+) -> ApiResult<UserId> {
+    let owner: UserId = state
+        .db
+        .query_one_raw(statement(
+            "SELECT user_id FROM shelter_scratch_runs
+             WHERE id = ? AND project_id = ? AND expires_at > ?",
+            [
+                scratch_id.into(),
+                project_id.as_str().into(),
+                now_millis().into(),
+            ],
+        ))
+        .await?
+        .ok_or_else(not_found)?
+        .try_get_by_index(0)?;
+    if owner != viewer.id && !can_maintain(&state.db, project_id, viewer).await? {
+        return Err(not_found());
     }
-    let owner = OwnerRow::find_by_statement(statement(
-        "SELECT user_id FROM shelter_scratch_runs WHERE id = ? AND project_id = ?",
-        [scratch_id.into(), project_id.as_str().into()],
-    ))
-    .one(&state.db)
-    .await?
-    .ok_or_else(|| ApiError::not_found("scratch_not_found", "Scratch run not found"))?;
-
-    let is_owner = owner.user_id.as_str() == viewer.id.as_str();
-    if !is_owner && !can_maintain(&state.db, project_id, viewer).await? {
-        return Err(ApiError::not_found(
-            "scratch_not_found",
-            "Scratch run not found",
-        ));
-    }
-    let owner_id = owner.user_id;
-    let run = get_scratch_run_inner(state, &owner_id, project_id, project_path, scratch_id).await?;
-    Ok((run, owner_id, is_owner))
+    Ok(owner)
 }
 
-async fn list_commit_editable_files(
+/// The place of `path` in the file picker: Nix files and those at the root come first.
+fn picker_rank(path: &str) -> u8 {
+    match path {
+        "flake.nix" => 0,
+        "flake.lock" => 1,
+        path if path.ends_with(".nix") => 2,
+        path if !path.contains('/') => 3,
+        _ => 4,
+    }
+}
+
+/// The first [`MAX_WORKBENCH_FILES`] files of a commit that the editor can load.
+async fn editable_files(
     state: &AppState,
     project_path: &ProjectPath,
     commit_hex: &str,
-) -> Vec<String> {
-    let Some(commit_id) = CommitId::try_from_hex(commit_hex) else {
-        return Vec::new();
-    };
-    let Ok(snapshot) = state.registry.snapshot(project_path).await else {
-        return Vec::new();
-    };
-    snapshot
-        .with_repo(move |repo| {
+) -> ApiResult<Vec<String>> {
+    let commit_id = CommitId::try_from_hex(commit_hex)
+        .ok_or_else(|| ApiError::internal("a scratch run has a malformed commit ID"))?;
+    let snapshot = state.registry.snapshot(project_path).await?;
+    let project = snapshot.project().clone();
+    let repo = snapshot.repo().clone();
+    let timeout = project.limits().revset_timeout;
+    job::run(&project, Some(timeout), move || {
+        futures::executor::block_on(async {
             let store = repo.store();
-            let Ok(commit) = store.get_commit(&commit_id) else {
-                return Vec::new();
-            };
+            let commit = store
+                .get_commit_async(&commit_id)
+                .await
+                .map_err(backend_err)?;
             let backend = ShelterBackend::of(store);
-            let mut paths = Vec::new();
-            for (repo_path, value) in commit.tree().entries() {
-                if paths.len() >= MAX_WORKBENCH_FILES {
-                    break;
-                }
-                let Ok(value) = value else { continue };
-                let Some(Some(TreeValue::File { id: file_id, .. })) = value.as_resolved() else {
+            let mut files = BTreeSet::new();
+            for (path, value) in commit.tree().entries() {
+                job::check()?;
+                let value = value.map_err(backend_err)?;
+                let Some(Some(TreeValue::File { id, .. })) = value.as_resolved() else {
                     continue;
                 };
-                let size = pollster::block_on(backend.file_size(file_id)).unwrap_or(u64::MAX);
-                if size > MAX_WORKBENCH_FILE_BYTES {
-                    continue;
+                let path = path.as_internal_file_string().to_owned();
+                files.insert((picker_rank(&path), path, id.clone()));
+                if files.len() > MAX_WORKBENCH_FILES {
+                    files.pop_last();
                 }
-                paths.push(repo_path.as_internal_file_string().to_owned());
             }
-            // Keep flake.nix / nix files near the top for instant access.
-            paths.sort_by(|a, b| {
-                let rank = |p: &str| match p {
-                    "flake.nix" => 0,
-                    "flake.lock" => 1,
-                    p if p.ends_with(".nix") => 2,
-                    p if !p.contains('/') => 3,
-                    _ => 4,
-                };
-                rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
-            });
-            paths
+            let mut paths = Vec::with_capacity(files.len());
+            for (_, path, id) in files {
+                if backend.file_size(&id).await.map_err(backend_err)? <= MAX_WORKBENCH_FILE_BYTES {
+                    paths.push(path);
+                }
+            }
+            Ok::<_, ApiError>(paths)
         })
-        .await
-        .unwrap_or_default()
+    })
+    .await
 }
 
-/// Loads the Scratch Run Workbench (run details, editable files, and same-change history).
+/// Loads the scratch run workbench: the run, its build steps, the files to edit, and the other
+/// runs of the change.
 #[treat::rpc(browser)]
 pub async fn scratch_run_workbench(
     state: &AppState,
@@ -663,49 +1271,94 @@ pub async fn scratch_run_workbench(
     path: String,
     scratch_id: i64,
 ) -> ApiResult<ScratchRunWorkbench> {
-    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
-    let project_row = access::readable(&state.db, &viewer.user().id, project_path.as_str()).await?;
-    let (run, owner_id, is_owner) = load_scratch_row_for_viewer(
+    workbench(state, viewer.user(), &path, scratch_id).await
+}
+
+async fn workbench(
+    state: &AppState,
+    viewer: &user::Model,
+    path: &str,
+    scratch_id: i64,
+) -> ApiResult<ScratchRunWorkbench> {
+    let project_path = access::project_path(state, &viewer.id, path).await?;
+    let project_row = access::readable(&state.db, &viewer.id, project_path.as_str()).await?;
+    let owner = run_owner(state, viewer, &project_row.id, scratch_id).await?;
+    let (run, visible) = read_run(
         state,
-        viewer.user(),
+        &viewer.id,
+        &owner,
         &project_row.id,
         &project_row.path,
         scratch_id,
     )
     .await?;
-    let files = list_commit_editable_files(state, &project_path, &run.commit_id).await;
-    let now = now_millis();
-    let history_ids: Vec<i64> = state
+    let graph: Option<String> = state
         .db
-        .query_all_raw(statement(
-            "SELECT id FROM shelter_scratch_runs
-             WHERE project_id = ? AND user_id = ? AND change_id = ? AND expires_at > ?
-             ORDER BY id DESC LIMIT 12",
-            [
-                project_row.id.as_str().into(),
-                owner_id.as_str().into(),
-                run.change_id.as_str().into(),
-                now.into(),
-            ],
+        .query_one_raw(statement(
+            "SELECT build_graph FROM sandbox_jobs WHERE id = ?",
+            [run.job_id.into()],
         ))
         .await?
-        .into_iter()
-        .filter_map(|r| r.try_get_by_index::<i64>(0).ok())
-        .collect();
-    let mut history = Vec::with_capacity(history_ids.len());
-    for hid in history_ids {
-        if let Ok(item) =
-            get_scratch_run_inner(state, &owner_id, &project_row.id, &project_row.path, hid).await
-        {
-            history.push(item);
-        }
-    }
+        .map(|row| row.try_get_by_index(0))
+        .transpose()?
+        .flatten();
+    let graph = graph
+        .filter(|_| visible)
+        .map(|json| BuildGraph::parse(&json).map_err(ApiError::internal))
+        .transpose()?;
+    let files = editable_files(state, &project_path, &run.commit_id).await?;
+    let history = Row::find_by_statement(statement(
+        &format!(
+            "{VIEW} WHERE s.project_id = ?2 AND s.user_id = ?3 AND s.change_id = ?4 AND s.expires_at > ?5
+             ORDER BY s.id DESC"
+        ),
+        [
+            false.into(),
+            project_row.id.as_str().into(),
+            owner.as_str().into(),
+            run.change_id.as_str().into(),
+            now_millis().into(),
+        ],
+    ))
+    .all(&state.db)
+    .await?
+    .into_iter()
+    .map(|row| row.view(state, &project_row.path))
+    .collect::<ApiResult<Vec<_>>>()?;
     Ok(ScratchRunWorkbench {
         run,
-        is_owner,
+        graph,
+        is_owner: owner == viewer.id,
         files,
         history,
     })
+}
+
+/// The events of the run `scratch_id` until it ends, for `viewer`, who may see it now.
+pub(crate) async fn follow(
+    state: &AppState,
+    viewer: &user::Model,
+    path: &str,
+    scratch_id: i64,
+) -> treat::Result<impl futures::Stream<Item = ci::CheckStreamEvent> + use<>> {
+    let project = access::readable(&state.db, &viewer.id, path)
+        .await
+        .map_err(ApiError::into_error)?;
+    let owner = run_owner(state, viewer, &project.id, scratch_id)
+        .await
+        .map_err(ApiError::into_error)?;
+    let read = read_run(
+        state,
+        &viewer.id,
+        &owner,
+        &project.id,
+        &project.path,
+        scratch_id,
+    );
+    let (run, _) = read.await.map_err(ApiError::into_error)?;
+    let job = run.job_id.ok_or_else(treat::not_found)?;
+    let followed = ci::Followed::Scratch(job);
+    ci::follow_run(state, &viewer.id, &project.id, followed, &run.commit_id).await
 }
 
 /// Reads a single UTF-8 file from a scratch run's commit for the browser editor.
@@ -717,65 +1370,57 @@ pub async fn read_scratch_file(
     scratch_id: i64,
     file_path: String,
 ) -> ApiResult<String> {
-    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
-    let project_row = access::readable(&state.db, &viewer.user().id, project_path.as_str()).await?;
-    let (run, _, _) = load_scratch_row_for_viewer(
+    let viewer = viewer.user();
+    let project_path = access::project_path(state, &viewer.id, &path).await?;
+    let project_row = access::readable(&state.db, &viewer.id, project_path.as_str()).await?;
+    let owner = run_owner(state, viewer, &project_row.id, scratch_id).await?;
+    let (run, _) = read_run(
         state,
-        viewer.user(),
+        &viewer.id,
+        &owner,
         &project_row.id,
         &project_row.path,
         scratch_id,
     )
     .await?;
-    let repo_path = RepoPathBuf::from_relative_path(file_path.trim()).map_err(|err| {
-        ApiError::bad_request("bad_file_path", format!("Invalid file path: {err}"))
-    })?;
-    if repo_path.is_root() {
+    let repo_path = self::file_path(&file_path)?;
+    let commit_id = CommitId::try_from_hex(&run.commit_id)
+        .ok_or_else(|| ApiError::internal("a scratch run has a malformed commit ID"))?;
+    let snapshot = state.registry.snapshot(&project_path).await?;
+    let read = snapshot
+        .read_path(
+            &commit_id,
+            &repo_path,
+            Some(MAX_WORKBENCH_FILE_BYTES as usize),
+        )
+        .await?;
+    let PathRead::File(file) = read else {
+        return Err(ApiError::not_found(
+            "file_not_found",
+            "File does not exist in this scratch commit",
+        ));
+    };
+    if file.kind != EntryKind::File {
         return Err(ApiError::bad_request(
-            "bad_file_path",
-            "File path cannot be empty",
+            "not_a_file",
+            "Only regular files can be edited in the scratch workbench",
         ));
     }
-    let commit_id = CommitId::try_from_hex(&run.commit_id)
-        .ok_or_else(|| ApiError::bad_request("bad_commit", "Scratch commit is malformed"))?;
-    let snapshot = state.registry.snapshot(&project_path).await?;
-    snapshot
-        .with_repo(move |repo| {
-            let store = repo.store();
-            let commit = store
-                .get_commit(&commit_id)
-                .map_err(|e| ApiError::internal(format!("read commit: {e}")))?;
-            let value = pollster::block_on(commit.tree().path_value(&repo_path))
-                .map_err(|e| ApiError::internal(format!("read tree path: {e}")))?;
-            let Some(Some(TreeValue::File { id: file_id, .. })) = value.as_resolved() else {
-                return Err(ApiError::not_found(
-                    "file_not_found",
-                    "File does not exist in this scratch commit",
-                ));
-            };
-            let backend = ShelterBackend::of(store);
-            let size = pollster::block_on(backend.file_size(file_id))
-                .map_err(|e| ApiError::internal(format!("stat file: {e}")))?;
-            if size > MAX_WORKBENCH_FILE_BYTES {
-                return Err(ApiError::bad_request(
-                    "file_too_large",
-                    "File exceeds the 512 KiB browser editor limit",
-                ));
-            }
-            let bytes = pollster::block_on(backend.read_file_bytes(file_id))
-                .map_err(|e| ApiError::internal(format!("read file: {e}")))?;
-            let Some(text) = files::text(&bytes) else {
-                return Err(ApiError::bad_request(
-                    "binary_file",
-                    "Binary files cannot be edited in the scratch workbench",
-                ));
-            };
-            Ok::<_, ApiError>(text.to_owned())
-        })
-        .await?
+    if file.truncated {
+        return Err(ApiError::bad_request(
+            "file_too_large",
+            "File exceeds the 512 KiB browser editor limit",
+        ));
+    }
+    files::text(&file.bytes).map(str::to_owned).ok_or_else(|| {
+        ApiError::bad_request(
+            "binary_file",
+            "Binary files cannot be edited in the scratch workbench",
+        )
+    })
 }
 
-/// Promotes a scratch run's commit directly into an open anonymous Proposal on the project.
+/// Promotes a passing scratch run's commit into an open anonymous proposal on the project.
 #[treat::rpc(browser)]
 pub async fn promote_scratch_to_proposal(
     state: &AppState,
@@ -785,19 +1430,39 @@ pub async fn promote_scratch_to_proposal(
     title: String,
     body: String,
 ) -> ApiResult<i64> {
-    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
-    let project_row = access::readable(&state.db, &viewer.user().id, project_path.as_str()).await?;
-    let prev = get_scratch_run_inner(
+    promote(state, viewer.user(), &path, scratch_id, title, body).await
+}
+
+async fn promote(
+    state: &AppState,
+    caller: &user::Model,
+    path: &str,
+    scratch_id: i64,
+    title: String,
+    body: String,
+) -> ApiResult<i64> {
+    let project_path = access::project_path(state, &caller.id, path).await?;
+    let project_row = access::readable(&state.db, &caller.id, project_path.as_str()).await?;
+    let run = get_scratch_run_inner(
         state,
-        &viewer.user().id,
+        &caller.id,
         &project_row.id,
         &project_row.path,
         scratch_id,
     )
     .await?;
+    if run.status != "passed" {
+        return Err(ApiError::conflict(
+            "scratch_not_passed",
+            "Only a scratch run that passed can become a proposal",
+        ));
+    }
+    let project = state.registry.get(&project_path).await?;
+    let commit = full_id(&run.commit_id, project.id_len(), "commit")?;
+    let packs = project.storage.hidden_packs(project.id, &commit).await?;
     let created = proposal_service::create(
         state,
-        viewer.user(),
+        caller,
         &project_path,
         CreateProposal {
             title,
@@ -807,8 +1472,8 @@ pub async fn promote_scratch_to_proposal(
             cuts: Vec::new(),
             closes: Vec::new(),
             source: ProposalSource::Anonymous(AnonymousSource {
-                head_commit_id: prev.commit_id,
-                packs: Vec::new(),
+                head_commit_id: run.commit_id,
+                packs: packs.unwrap_or_default(),
             }),
         },
     )
@@ -816,203 +1481,518 @@ pub async fn promote_scratch_to_proposal(
     Ok(created.proposal.number)
 }
 
-// ---------------------------------------------------------------------------
-// Dry-run Recording 200 Sink (Decision #7)
-// ---------------------------------------------------------------------------
-
-/// Host-side Unix-socket HTTP/1.1 sink used during scratch dry-run effects for hosts that have no
-/// configured `dry_run_value` or opt into non-destructive request recording. Answers `200 OK`
-/// without making any outbound network call.
-pub struct RecordingSinkServer {
-    socket_path: PathBuf,
-    _dir: tempfile::TempDir,
-    task: AbortHandle,
-    requests: Arc<Mutex<Vec<RecordedSinkRequest>>>,
-}
-
-impl Drop for RecordingSinkServer {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl RecordingSinkServer {
-    pub fn start() -> anyhow::Result<Self> {
-        let dir = tempfile::Builder::new()
-            .prefix("shelter-dryrun-sink-")
-            .tempdir()
-            .context("create temp dir for recording sink")?;
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
-        let socket_path = dir.path().join("sink.sock");
-        let listener = UnixListener::bind(&socket_path).context("bind recording sink socket")?;
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
-
-        let requests: Arc<Mutex<Vec<RecordedSinkRequest>>> = Arc::new(Mutex::new(Vec::new()));
-        let reqs_bg = Arc::clone(&requests);
-        let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let r = Arc::clone(&reqs_bg);
-                tokio::spawn(async move {
-                    let _ = handle_sink_conn(stream, r).await;
-                });
-            }
-        })
-        .abort_handle();
-
-        Ok(Self {
-            socket_path,
-            _dir: dir,
-            task,
-            requests,
-        })
-    }
-
-    pub fn socket_path(&self) -> &Path {
-        &self.socket_path
-    }
-
-    pub fn recorded_requests(&self) -> Vec<RecordedSinkRequest> {
-        self.requests.lock().clone()
-    }
-}
-
-async fn handle_sink_conn(
-    stream: UnixStream,
-    requests: Arc<Mutex<Vec<RecordedSinkRequest>>>,
-) -> std::io::Result<()> {
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    if reader.read_line(&mut line).await? == 0 {
-        return Ok(());
-    }
-    let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or("GET").to_owned();
-    let path = parts.next().unwrap_or("/").to_owned();
-
-    let mut host = String::new();
-    let mut content_length = 0usize;
-    loop {
-        let mut hdr = String::new();
-        let n = reader.read_line(&mut hdr).await?;
-        if n == 0 || hdr == "\r\n" || hdr == "\n" {
-            break;
-        }
-        if let Some((k, v)) = hdr.split_once(':') {
-            if k.eq_ignore_ascii_case("host") {
-                host = v.trim().to_owned();
-            } else if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse::<usize>().unwrap_or(0);
-            }
-        }
-    }
-    if content_length > 0 && content_length <= MAX_SINK_BODY_BYTES {
-        let mut discard = vec![0u8; content_length];
-        let _ = reader.read_exact(&mut discard).await;
-    }
-
-    requests.lock().push(RecordedSinkRequest {
-        method,
-        path,
-        host,
-        content_length: content_length as i64,
-        timestamp: Utc::now(),
-    });
-
-    let body = b"{\"dry_run_sink\":true}";
-    let resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    let mut s = reader.into_inner();
-    s.write_all(resp.as_bytes()).await?;
-    s.write_all(body).await?;
-    s.flush().await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prost::Message as _;
+    use serde_json::{Value, json};
+    use shelter_proto::pb;
+
+    use crate::server::project_data::ProjectFiles;
+    use crate::server::prune;
+    use crate::server::storage::UPLOAD_GRACE;
     use crate::tests::fixture::ProjectFixture;
+    use crate::tests::objects::Objects;
+    use crate::tests::{TestUser, project_uri, send_as, update};
 
-    #[tokio::test]
-    async fn scratch_runs_supersede_same_change_and_expire_after_ttl() {
+    async fn add_runner(f: &ProjectFixture, system: &str) {
+        f.state
+            .db
+            .execute_raw(statement(
+                "INSERT INTO ci_runners (id, name, token_hash, systems, created_by, created_at)
+                 VALUES (?1, ?1, ?1, json_array(?1), 'test', 0)",
+                [system.into()],
+            ))
+            .await
+            .unwrap();
+    }
+
+    /// A project with a runner and the trunk commit `base`.
+    async fn project() -> (ProjectFixture, Bytes) {
         let f = ProjectFixture::new("alice/scratch").await;
-        let path = f.project_path();
+        add_runner(&f, "x86_64-linux").await;
+        let mut objects = Objects::new();
+        let files = [("flake.nix", "{ outputs = _: { }; }"), ("a.txt", "a\n")];
+        let base = objects.commit_files(1, &[], "base", &files);
+        f.push(objects, vec![update("main", None, Some(&base))])
+            .await;
+        (f, base)
+    }
 
-        let r1 = create_scratch_run(
-            &f.state,
-            &f.alice.user,
-            &path,
-            CreateScratchRunRequest {
-                commit_id: "1111111111111111111111111111111111111111".into(),
-                change_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-                run_effects: false,
-                pack_bytes: 1024,
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(r1.status, "queued");
-        assert!(r1.url.contains("/alice/scratch/scratch/"));
+    fn request(commit: &Bytes, seed: u8, packs: &[&String]) -> Value {
+        json!({
+            "commit_id": hex::encode(commit),
+            "change_id": hex::encode([seed; 16]),
+            "packs": packs,
+        })
+    }
 
-        // Second run on same `(user, change_id)` supersedes first queued job.
-        let r2 = create_scratch_run(
-            &f.state,
-            &f.alice.user,
-            &path,
-            CreateScratchRunRequest {
-                commit_id: "2222222222222222222222222222222222222222".into(),
-                change_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-                run_effects: true,
-                pack_bytes: 2048,
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(r2.status, "queued");
+    /// Uploads a commit of `files` on `parent` and starts a run of it, as `shl ci run` does.
+    async fn start(
+        f: &ProjectFixture,
+        parent: &Bytes,
+        seed: u8,
+        files: &[(&str, &str)],
+    ) -> (Bytes, i64) {
+        let mut objects = Objects::new();
+        let commit = objects.commit_files(seed, &[parent], "work", files);
+        let pack = f.upload(objects).await;
+        let body = request(&commit, seed, &[&pack]);
+        let (status, run) = f
+            .rest(&f.alice, "POST", "scratch-runs", &[], Some(body))
+            .await;
+        assert_eq!(status, 201, "{run}");
+        assert_eq!(run["status"], "queued");
+        (commit, run["id"].as_i64().unwrap())
+    }
 
-        let proj_row = access::readable(&f.state.db, &f.alice.user.id, path.as_str())
-            .await
-            .unwrap();
-        let r1_after = get_scratch_run_inner(
-            &f.state,
-            &f.alice.user.id,
-            &proj_row.id,
-            &proj_row.path,
-            r1.id,
-        )
-        .await
-        .unwrap();
-        assert_eq!(r1_after.status, "superseded");
+    /// The content of `name` in the source that a check of `commit` gets.
+    async fn exported(state: &AppState, commit: &Bytes, name: &str) -> anyhow::Result<String> {
+        let row = access::readable(&state.db, None::<&UserId>, "alice/scratch").await;
+        let id = match row {
+            Ok(row) => row.id,
+            Err(_) => state
+                .db
+                .query_one_raw(statement("SELECT id FROM projects", []))
+                .await?
+                .unwrap()
+                .try_get_by_index(0)?,
+        };
+        let checkout = ci::export_source(state, &id, &hex::encode(commit)).await?;
+        Ok(std::fs::read_to_string(checkout.source().join(name))?)
+    }
 
-        // Purging past TTL cleans up expired scratch rows.
-        let deleted = purge_expired(&f.state.db, now_millis() + SCRATCH_TTL_MS + 1000)
-            .await
-            .unwrap();
-        assert_eq!(deleted, 2);
+    async fn fetch(f: &ProjectFixture, user: &TestUser, commit: &Bytes) -> (u16, usize) {
+        let request = pb::FetchRequest {
+            bookmarks: vec!["pr-1".into()],
+            skip_tags: true,
+            wants: vec![commit.clone()],
+            ..Default::default()
+        };
+        let uri = format!("{}/fetch", project_uri(f.path));
+        let bearer = user.bearer();
+        let reply = send_as(&f.app, "POST", &uri, Some(&bearer), request.encode_to_vec()).await;
+        (reply.status.as_u16(), reply.body.len())
+    }
+
+    async fn count(f: &ProjectFixture, table: &str) -> i64 {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        let row = f.state.db.query_one_raw(statement(&sql, [])).await.unwrap();
+        row.unwrap().try_get_by_index(0).unwrap()
     }
 
     #[tokio::test]
-    async fn recording_sink_answers_200_and_logs_requests() {
-        let sink = RecordingSinkServer::start().unwrap();
-        let mut client = UnixStream::connect(sink.socket_path()).await.unwrap();
-        client
-            .write_all(
-                b"POST /v1/deploys HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 4\r\n\r\ntest",
-            )
+    async fn a_new_commit_runs_hidden_and_survives_a_prune_until_it_expires() {
+        let (f, base) = project().await;
+        // An abandoned bookmark holds the only published copy of a file that the commit uses, so
+        // the server drops it from the upload.
+        let mut objects = Objects::new();
+        let old = objects.commit_files(7, &[&base], "old", &[("b.txt", "shared\n")]);
+        f.push(objects, vec![update("old", None, Some(&old))]).await;
+        f.push(Objects::new(), vec![update("old", Some(&old), None)])
+            .await;
+
+        let files = [
+            ("flake.nix", "{ }"),
+            ("b.txt", "shared\n"),
+            ("c.txt", "new\n"),
+        ];
+        let (commit, run) = start(&f, &base, 2, &files).await;
+        assert_eq!(exported(&f.state, &commit, "c.txt").await.unwrap(), "new\n");
+        assert_eq!(
+            exported(&f.state, &commit, "b.txt").await.unwrap(),
+            "shared\n"
+        );
+
+        // Nothing shows it, and only its owner and the maintainers can fetch it.
+        let project = f.project().await;
+        assert!(!project.has_object(ObjectKind::Commit, &commit));
+        assert_eq!(f.view().await.bookmarks.len(), 1);
+        let snapshot = f.state.registry.snapshot(&f.project_path()).await.unwrap();
+        assert!(snapshot.resolve(&hex::encode(&commit)).await.is_err());
+        assert_eq!(fetch(&f, &f.bob, &commit).await.0, 404);
+        assert_eq!(fetch(&f, &f.dave, &commit).await.0, 200);
+        let (status, fetched) = fetch(&f, &f.alice, &commit).await;
+        assert_eq!(status, 200);
+        assert!(
+            fetched > fetch(&f, &f.alice, &base).await.1,
+            "the new objects are missing"
+        );
+
+        // The packs outlive the grace period of uploads, and the objects a prune.
+        let storage = f.store.storage.clone();
+        let later = now_millis() + UPLOAD_GRACE.as_millis() as i64 + 1000;
+        assert_eq!(storage.release_expired(later).await.unwrap().packs, 0);
+        let report = prune::prune(storage.clone(), &f.project_path(), false)
             .await
             .unwrap();
-        let mut resp = Vec::new();
-        client.read_to_end(&mut resp).await.unwrap();
-        let text = String::from_utf8_lossy(&resp);
-        assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
-        assert!(text.contains("dry_run_sink"), "{text}");
+        assert_eq!(report.removed_commits, 1);
+        assert_eq!(
+            exported(&f.state, &commit, "b.txt").await.unwrap(),
+            "shared\n"
+        );
+        // Also in a process that has loaded nothing yet.
+        let restarted = f.store.state(Default::default()).await;
+        let snapshot = restarted
+            .registry
+            .snapshot(&f.project_path())
+            .await
+            .unwrap();
+        let archive = snapshot
+            .archive(&CommitId::new(commit.to_vec()), "source")
+            .await;
+        assert!(
+            !archive.unwrap().bytes.is_empty(),
+            "a remote runner needs the source"
+        );
+        assert_eq!(
+            exported(&restarted, &commit, "b.txt").await.unwrap(),
+            "shared\n"
+        );
+        assert_eq!(
+            exported(&restarted, &commit, "c.txt").await.unwrap(),
+            "new\n"
+        );
 
-        let logged = sink.recorded_requests();
-        assert_eq!(logged.len(), 1);
-        assert_eq!(logged[0].method, "POST");
-        assert_eq!(logged[0].path, "/v1/deploys");
-        assert_eq!(logged[0].host, "api.example.com");
-        assert_eq!(logged[0].content_length, 4);
+        let expiry = now_millis() + SCRATCH_TTL_MS + 1000;
+        assert_eq!(purge_expired(&f.state, now_millis()).await.unwrap(), 0);
+        assert_eq!(purge_expired(&f.state, expiry).await.unwrap(), 1);
+        assert_eq!(count(&f, "shelter_scratch_runs").await, 0);
+        assert_eq!(count(&f, "sandbox_jobs WHERE kind = 'scratch'").await, 0);
+        assert!(exported(&f.state, &commit, "c.txt").await.is_err());
+        assert_eq!(fetch(&f, &f.alice, &commit).await.0, 404);
+        assert!(storage.release_expired(expiry).await.unwrap().packs >= 1);
+        assert_eq!(f.store.pack_ids(project.id).await.len(), 1);
+        let gone = f
+            .rest(&f.alice, "GET", &format!("scratch-runs/{run}"), &[], None)
+            .await;
+        assert_eq!(gone.0, 404);
+    }
+
+    #[tokio::test]
+    async fn an_edit_builds_on_a_hidden_commit_and_only_a_passing_run_is_promoted() {
+        let (f, base) = project().await;
+        let (first_commit, first) =
+            start(&f, &base, 2, &[("flake.nix", "{ }"), ("c.txt", "1\n")]).await;
+        let edit =
+            json!({ "edits": [{ "filePath": "c.txt", "content": "2\n" }], "runEffects": null });
+        let uri = format!("scratch-runs/{first}/rerun");
+        let (status, run) = f.rest(&f.alice, "POST", &uri, &[], Some(edit)).await;
+        assert_eq!(status, 201, "{run}");
+        let commit = Bytes::from(hex::decode(run["commitId"].as_str().unwrap()).unwrap());
+        let second = run["id"].as_i64().unwrap();
+        assert_eq!(exported(&f.state, &commit, "c.txt").await.unwrap(), "2\n");
+        let project_row = access::readable(&f.state.db, &f.alice.user.id, f.path)
+            .await
+            .unwrap();
+        let replaced =
+            get_scratch_run_inner(&f.state, &f.alice.user.id, &project_row.id, f.path, first);
+        assert_eq!(replaced.await.unwrap().status, "superseded");
+
+        // The edit doesn't need the run that it was made on.
+        let uri = format!("scratch-runs/{first}");
+        assert_eq!(
+            f.rest_reply(&f.bob, "DELETE", &uri, &[], None).await.status,
+            404
+        );
+        assert_eq!(
+            f.rest_reply(&f.alice, "DELETE", &uri, &[], None)
+                .await
+                .status,
+            204
+        );
+        let storage = f.store.storage.clone();
+        prune::prune(storage.clone(), &f.project_path(), false)
+            .await
+            .unwrap();
+        let restarted = f.store.state(Default::default()).await;
+        assert_eq!(exported(&restarted, &commit, "c.txt").await.unwrap(), "2\n");
+        assert_eq!(
+            exported(&restarted, &commit, "flake.nix").await.unwrap(),
+            "{ }"
+        );
+        assert_eq!(fetch(&f, &f.alice, &first_commit).await.0, 404);
+
+        let user = &f.alice.user;
+        let promoted = || {
+            promote(
+                &f.state,
+                user,
+                f.path,
+                second,
+                "Title".into(),
+                String::new(),
+            )
+        };
+        assert_eq!(promoted().await.unwrap_err().code, "scratch_not_passed");
+        let passed = statement(
+            "UPDATE sandbox_jobs SET status = 'passed' WHERE status = 'queued'",
+            [],
+        );
+        f.state.db.execute_raw(passed).await.unwrap();
+        let number = promoted().await.unwrap();
+        assert_eq!(
+            f.revisions(number).await[0].head_commit_id,
+            hex::encode(&commit)
+        );
+        assert!(f.project().await.has_object(ObjectKind::Commit, &commit));
+        let path = f.project_path();
+        delete_run(&f.state, user, &path, second).await.unwrap();
+        storage
+            .release_expired(now_millis() + SCRATCH_TTL_MS)
+            .await
+            .unwrap();
+        assert_eq!(exported(&f.state, &commit, "c.txt").await.unwrap(), "2\n");
+    }
+
+    #[tokio::test]
+    async fn a_deleted_run_leaves_nothing_to_the_next_job() {
+        let (f, base) = project().await;
+        let (commit, run) = start(&f, &base, 2, &[("flake.nix", "{ }")]).await;
+        let number = async |sql: &str| -> i64 {
+            let row = f.state.db.query_one_raw(statement(sql, [])).await;
+            row.unwrap().unwrap().try_get_by_index(0).unwrap()
+        };
+        let job = number("SELECT max(id) FROM sandbox_jobs").await;
+        let project = rows::project_id(&*f.project().await);
+        let dir = ProjectFiles::DebugSnapshots
+            .dir(&f.state.data_dir, &project)
+            .join(job.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("meta.json"), "{}").unwrap();
+        let snapshot = "INSERT INTO ci_debug_snapshots
+                 (job_id, project_id, commit_id, system, snapshot_dir, build_dirs_json, created_at, expires_at)
+             VALUES (?, ?, ?, 'x86_64-linux', ?, '[\"/tmp/nix-build-secret-0\"]', 0, ?)";
+        let values = [
+            job.into(),
+            project.as_str().into(),
+            hex::encode(&commit).into(),
+            dir.to_string_lossy().into_owned().into(),
+            (now_millis() + 60_000).into(),
+        ];
+        f.state
+            .db
+            .execute_raw(statement(snapshot, values))
+            .await
+            .unwrap();
+        f.state
+            .db
+            .execute_raw(statement("UPDATE sandbox_jobs SET status = 'failed'", []))
+            .await
+            .unwrap();
+        let context = format!("ci/jobs/{job}/failure-context");
+        let (_, before) = f.rest(&f.alice, "GET", &context, &[], None).await;
+        assert_eq!(
+            before["build_dirs"],
+            json!(["/tmp/nix-build-secret-0"]),
+            "{before}"
+        );
+        // The snapshot is of this job's commit alone.
+        let set_commit = async |commit: &Bytes| {
+            let set = "UPDATE sandbox_jobs SET commit_id = ?";
+            let set = statement(set, [hex::encode(commit).into()]);
+            f.state.db.execute_raw(set).await.unwrap();
+        };
+        set_commit(&base).await;
+        let (_, wrong) = f.rest(&f.alice, "GET", &context, &[], None).await;
+        assert_eq!(wrong["build_dirs"], json!([]), "{wrong}");
+        set_commit(&commit).await;
+        let tokens = format!("ci/jobs/{job}/debug-tokens");
+        let minted = f
+            .rest(&f.alice, "POST", &tokens, &[], Some(json!({})))
+            .await;
+        assert_eq!(minted.0, 201, "{}", minted.1);
+
+        let uri = format!("scratch-runs/{run}");
+        assert_eq!(
+            f.rest_reply(&f.alice, "DELETE", &uri, &[], None)
+                .await
+                .status,
+            204
+        );
+        assert!(!dir.exists());
+        let job_row = format!("sandbox_jobs WHERE id = {job}");
+        for table in ["ci_debug_snapshots", "ci_debug_tokens", &job_row] {
+            assert_eq!(count(&f, table).await, 0, "{table}");
+        }
+        let (_, next) = start(&f, &base, 3, &[("flake.nix", "{ }")]).await;
+        assert!(next > run);
+        assert!(number("SELECT max(id) FROM sandbox_jobs").await > job);
+    }
+
+    #[tokio::test]
+    async fn lists_have_no_output() {
+        let (f, base) = project().await;
+        let (_, run) = start(&f, &base, 2, &[("flake.nix", "{ }")]).await;
+        let recorded = json!([{
+            "timestamp": "2026-01-01T00:00:00Z", "host": "private.example", "method": "POST", "path": "/", "contentLength": 1
+        }]);
+        for sql in [
+            format!("UPDATE shelter_scratch_runs SET recorded_requests_json = '{recorded}'"),
+            "UPDATE sandbox_jobs SET log = 'private'".to_owned(),
+        ] {
+            f.state.db.execute_raw(statement(sql, [])).await.unwrap();
+        }
+        let project = rows::project_id(&*f.project().await);
+        let user = &f.alice.user;
+        let shown = get_scratch_run_inner(&f.state, &user.id, &project, f.path, run)
+            .await
+            .unwrap();
+        assert_eq!(
+            shown.recorded_requests.map(|requests| requests.len()),
+            Some(1)
+        );
+        let (_, list) = f.rest(&f.alice, "GET", "scratch-runs", &[], None).await;
+        let workbench = workbench(&f.state, user, f.path, run).await.unwrap();
+        assert_eq!(workbench.history.len(), 1);
+        let history = serde_json::to_string(&workbench.history).unwrap();
+        for json in [list.to_string(), history] {
+            assert!(
+                json.contains("commitId") && !json.contains("private"),
+                "{json}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_starts_again_without_edits_or_with_several() {
+        let (f, base) = project().await;
+        let (commit, first) = start(&f, &base, 2, &[("flake.nix", "{ }")]).await;
+        let rerun = async |run: i64, edits: Value| {
+            let body = json!({ "edits": edits, "runEffects": null });
+            let uri = format!("scratch-runs/{run}/rerun");
+            let (status, run) = f.rest(&f.alice, "POST", &uri, &[], Some(body)).await;
+            assert_eq!(status, 201, "{run}");
+            run
+        };
+        let same = rerun(first, json!([])).await;
+        assert_eq!(same["commitId"], hex::encode(&commit));
+        let edits = json!([
+            { "filePath": "a.txt", "content": "a\n" },
+            { "filePath": "dir/b.txt", "content": "b\n" },
+        ]);
+        let edited = rerun(same["id"].as_i64().unwrap(), edits).await;
+        let commit = Bytes::from(hex::decode(edited["commitId"].as_str().unwrap()).unwrap());
+        for (name, content) in [("a.txt", "a\n"), ("dir/b.txt", "b\n"), ("flake.nix", "{ }")] {
+            assert_eq!(exported(&f.state, &commit, name).await.unwrap(), content);
+        }
+    }
+
+    #[tokio::test]
+    async fn replaced_runs_do_not_block_other_changes() {
+        let (f, base) = project().await;
+        for version in 0..MAX_SCRATCH_RUNS_PER_USER_PROJECT + 2 {
+            start(&f, &base, 2, &[("c.txt", &format!("{version}\n"))]).await;
+        }
+        assert_eq!(count(&f, "shelter_scratch_runs").await, MAX_HISTORY as i64);
+        assert_eq!(count(&f, "shelter_hidden_refs").await, MAX_HISTORY as i64);
+        for seed in 3..MAX_SCRATCH_RUNS_PER_USER_PROJECT as u8 + 2 {
+            start(&f, &base, seed, &[("c.txt", "other\n")]).await;
+        }
+        let (status, refused) = f
+            .rest(
+                &f.alice,
+                "POST",
+                "scratch-runs",
+                &[],
+                Some(request(&base, 99, &[])),
+            )
+            .await;
+        assert_eq!(
+            (status.as_u16(), &refused["code"]),
+            (409, &json!("scratch_quota_exceeded"))
+        );
+        // Another run of a change that has one still starts.
+        start(&f, &base, 3, &[("c.txt", "again\n")]).await;
+    }
+
+    #[tokio::test]
+    async fn refuses_unknown_commits_and_runs_that_no_runner_can_take() {
+        let f = ProjectFixture::new("alice/scratch").await;
+        let mut objects = Objects::new();
+        let base = objects.commit_files(1, &[], "base", &[("a.txt", "a\n")]);
+        f.push(objects, vec![update("main", None, Some(&base))])
+            .await;
+        let start = |body| f.rest(&f.alice, "POST", "scratch-runs", &[], Some(body));
+
+        let (status, body) = start(request(&base, 1, &[])).await;
+        assert_eq!((status.as_u16(), &body["code"]), (409, &json!("no_runner")));
+        add_runner(&f, "aarch64-linux").await;
+        let (status, body) = start(request(&base, 1, &[])).await;
+        assert_eq!(
+            (status.as_u16(), &body["targetSystem"]),
+            (201, &json!("aarch64-linux"))
+        );
+
+        // Never uploaded, uploaded without naming its pack, and without its parent.
+        let unknown = Bytes::from(vec![0x11; 20]);
+        let (_, body) = start(request(&unknown, 2, &[])).await;
+        assert_eq!(body["code"], "unknown_commit");
+        let mut parent = Objects::new();
+        let missing = parent.commit_files(3, &[&base], "parent", &[("a.txt", "b\n")]);
+        let mut objects = Objects::new();
+        let commit = objects.commit_files(4, &[&missing], "child", &[("a.txt", "c\n")]);
+        let pack = f.upload(objects).await;
+        let (_, body) = start(request(&commit, 4, &[])).await;
+        assert_eq!(body["code"], "unknown_commit");
+        let (_, body) = start(request(&commit, 4, &[&pack])).await;
+        assert_eq!(body["code"], "missing_object", "{body}");
+        assert_eq!(count(&f, "shelter_scratch_runs").await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_needs_a_runner_that_may_have_secrets() {
+        let f = ProjectFixture::new("alice/scratch").await;
+        let mut objects = Objects::new();
+        let base = objects.commit_files(1, &[], "base", &[("a.txt", "a\n")]);
+        f.push(objects, vec![update("main", None, Some(&base))])
+            .await;
+        let systems = ["aarch64-linux".to_owned()];
+        let db = &f.state.db;
+        let user = f.alice.user.id.as_str();
+        let shared = ci_runners::create_runner(db, None, "shared", &systems, &[], 1, user)
+            .await
+            .unwrap();
+        let start = async |run_effects: bool| {
+            let mut body = request(&base, 1, &[]);
+            body["run_effects"] = run_effects.into();
+            f.rest(&f.alice, "POST", "scratch-runs", &[], Some(body))
+                .await
+        };
+
+        let (status, body) = start(true).await;
+        assert_eq!((status.as_u16(), &body["code"]), (409, &json!("no_runner")));
+        assert!(body.to_string().contains("may run effects"), "{body}");
+        assert_eq!(count(&f, "shelter_scratch_runs").await, 0);
+        assert_eq!(start(false).await.0.as_u16(), 201);
+        ci_runners::set_runner_effects_trust(db, &shared.runner.id, true)
+            .await
+            .unwrap();
+        let (status, body) = start(true).await;
+        assert_eq!(
+            (status.as_u16(), &body["targetSystem"]),
+            (201, &json!("aarch64-linux"))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_event_stream_ends_with_the_result() {
+        use futures::StreamExt as _;
+
+        let (f, base) = project().await;
+        let (_, run) = start(&f, &base, 2, &[("c.txt", "1\n")]).await;
+        assert!(follow(&f.state, &f.bob.user, f.path, run).await.is_err());
+        let events = follow(&f.state, &f.alice.user, f.path, run).await.unwrap();
+        let mut events = std::pin::pin!(events);
+        let first = events.next().await.unwrap();
+        assert_eq!(first.snapshot.unwrap().status, CheckStatus::Queued);
+        let failed = "UPDATE sandbox_jobs SET status = 'failed', log = 'boom'";
+        f.state.db.execute_raw(statement(failed, [])).await.unwrap();
+        let last = events.next().await.unwrap().snapshot.unwrap();
+        assert_eq!(
+            (last.status, last.log.as_str()),
+            (CheckStatus::Failed, "boom")
+        );
+        assert!(events.next().await.is_none());
     }
 }

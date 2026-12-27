@@ -44,14 +44,8 @@
       nixosModules.shelter-runner = import ./nix/runner-module.nix;
       nixosModules.shelter-ssh-ca = import ./nix/ssh-ca-module.nix;
 
+      # `pkgs` is that of the system that runs the effect.
       lib.effects.deployRs = args:
-        let
-          targetPkgs = args.pkgs or pkgs;
-          builder = import ./nix/deploy-rs-effect.nix {
-            pkgs = targetPkgs;
-            deployRs = args.deployRs or targetPkgs.deploy-rs;
-          };
-        in
-        builder (builtins.removeAttrs args [ "pkgs" "deployRs" ]);
+        import ./nix/deploy-rs-effect.nix { pkgs = args.pkgs or pkgs; } (builtins.removeAttrs args [ "pkgs" ]);
     };
 }

@@ -4,10 +4,13 @@
 //! explain *why* a derivation hash changed: builder or argument changes, environment variable
 //! edits, input derivation version/hash changes, and source store path changes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use sha2::{Digest as _, Sha256};
 
 use crate::server::nix_diff::split_drv_name;
 use crate::server::nix_store;
@@ -15,6 +18,8 @@ use crate::server::nix_store;
 const MAX_ENV_KEYS: usize = 128;
 const MAX_ENV_VALUE_BYTES: usize = 512;
 const MAX_DIFF_ROWS: usize = 64;
+/// The derivation pairs that a search for a cause looks at.
+const MAX_CAUSE_PAIRS: usize = 4096;
 
 /// Environment variables whose values always change when the output hash changes (noisy self-refs).
 const SELF_NOISE_ENV_KEYS: &[&str] = &["out", "bin", "dev", "doc", "lib", "man", "outputs"];
@@ -178,8 +183,163 @@ pub struct DrvDiff {
     pub input_drv_changes: Vec<DrvInputChange>,
     pub added_srcs: Vec<String>,
     pub removed_srcs: Vec<String>,
-    /// Concise 2–4 hop causal explanation from root trigger to rebuilt derivation.
+    /// What changed, and through which derivations it reached this one: from the cause to the
+    /// rebuilt derivation. Empty when no cause is known.
     pub causal_chain: Vec<String>,
+}
+
+/// The derivations around the outputs of an evaluation, to follow a change to where it began
+/// (`attach-drvs.py` in Playpen). Paths are without `/nix/store/`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DrvGraph(Vec<DrvNode>);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrvNode {
+    #[serde(rename = "p")]
+    path: String,
+    /// The indices of its input derivations that are in the graph. `None` when the graph ends here.
+    #[serde(default, rename = "i", skip_serializing_if = "Option::is_none")]
+    inputs: Option<Vec<u32>>,
+    /// The store paths that it reads itself: files of the project or of a flake input.
+    #[serde(default, rename = "s", skip_serializing_if = "Vec::is_empty")]
+    srcs: Vec<String>,
+}
+
+impl DrvGraph {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn position(&self, drv: &str) -> Option<usize> {
+        let name = nix_store::base_name(drv)?;
+        self.0.iter().position(|node| node.path == name)
+    }
+
+    fn inputs(&self, node: usize) -> impl Iterator<Item = (usize, &str)> {
+        let inputs = self.0[node].inputs.as_deref().unwrap_or_default();
+        inputs.iter().filter_map(|&index| {
+            let index = index as usize;
+            Some((index, self.0.get(index)?.path.as_str()))
+        })
+    }
+}
+
+/// An input of a lock file that differs between two revisions.
+#[derive(Clone, Debug)]
+pub struct ChangedInput {
+    pub name: String,
+    /// The store paths of its source tree, without `/nix/store/`.
+    old_source: Option<String>,
+    new_source: Option<String>,
+}
+
+impl ChangedInput {
+    pub fn new(name: &str, old_nar_hash: Option<&str>, new_nar_hash: Option<&str>) -> Self {
+        Self {
+            name: name.to_owned(),
+            old_source: old_nar_hash.and_then(source_path),
+            new_source: new_nar_hash.and_then(source_path),
+        }
+    }
+}
+
+/// The name in the store of a source tree with this `sha256-…` NAR hash, as the inputs of a flake
+/// have it (`makeFixedOutputPath` in Nix's `store-dir-config.cc`).
+fn source_path(nar_hash: &str) -> Option<String> {
+    let hash = BASE64.decode(nar_hash.strip_prefix("sha256-")?).ok()?;
+    let text = format!("source:sha256:{}:/nix/store:source", hex::encode(hash));
+    let mut folded = [0; 20];
+    for (index, byte) in Sha256::digest(text.as_bytes()).iter().enumerate() {
+        folded[index % 20] ^= byte;
+    }
+    Some(format!("{}-source", nix_store::nix32(&folded)))
+}
+
+/// Everything that two revisions differ in. Evaluation is pure, so nothing else can be a cause.
+#[derive(Clone, Debug, Default)]
+pub struct Changes {
+    /// All changed files, unless it is `None`.
+    pub files: Option<Vec<String>>,
+    pub inputs: Vec<ChangedInput>,
+}
+
+impl Changes {
+    /// The one thing that the revisions differ in, if it is one.
+    fn only(&self) -> Option<String> {
+        let [file] = self.files.as_deref()? else {
+            return None;
+        };
+        if !matches!(file.as_str(), "flake.lock" | ".tack/pins.lock.json") {
+            return Some(format!("{file} changed"));
+        }
+        match self.inputs.as_slice() {
+            [input] => Some(format!("{} input updated", input.name)),
+            _ => Some(format!("{file} changed")),
+        }
+    }
+
+    /// What replaced the source `old` of a derivation with `new`, if that is certain.
+    fn of_source(&self, old: &str, new: &str) -> Option<String> {
+        for input in &self.inputs {
+            if input.old_source.as_deref() == Some(old) && input.new_source.as_deref() == Some(new)
+            {
+                return Some(format!("{} input updated", input.name));
+            }
+        }
+        // A file that an expression names has its name in the store too.
+        let name = store_name(new);
+        let mut named = self
+            .files
+            .iter()
+            .flatten()
+            .filter(|file| file.rsplit('/').next() == Some(name));
+        if let (Some(file), None) = (named.next(), named.next()) {
+            return Some(format!("{file} changed"));
+        }
+        if name != "source" {
+            return None;
+        }
+        // A tree that is none of the inputs is the project's own.
+        Some(
+            self.only()
+                .unwrap_or_else(|| "project source changed".to_owned()),
+        )
+    }
+}
+
+/// The name of the store path `path`, without its hash.
+fn store_name(path: &str) -> &str {
+    let base = path.strip_prefix("/nix/store/").unwrap_or(path);
+    base.get(33..).unwrap_or(base)
+}
+
+/// The entries that only `old` or only `new` has, paired by `name` where each has one of it.
+fn pair_changed<'a, T: Copy + Ord>(
+    old: impl IntoIterator<Item = (T, &'a str)>,
+    new: impl IntoIterator<Item = (T, &'a str)>,
+    name: impl Fn(&'a str) -> &'a str,
+) -> Vec<(Option<(T, &'a str)>, Option<(T, &'a str)>)> {
+    let (old, new): (Vec<_>, Vec<_>) = (old.into_iter().collect(), new.into_iter().collect());
+    let known = |list: &[(T, &'a str)]| list.iter().map(|entry| entry.1).collect::<HashSet<_>>();
+    let (in_old, in_new) = (known(&old), known(&new));
+    let mut names: BTreeMap<&str, (Vec<_>, Vec<_>)> = BTreeMap::new();
+    for entry in old.into_iter().filter(|entry| !in_new.contains(entry.1)) {
+        names.entry(name(entry.1)).or_default().0.push(entry);
+    }
+    for entry in new.into_iter().filter(|entry| !in_old.contains(entry.1)) {
+        names.entry(name(entry.1)).or_default().1.push(entry);
+    }
+    let mut pairs = Vec::new();
+    for (removed, added) in names.into_values() {
+        if let ([old], [new]) = (removed.as_slice(), added.as_slice()) {
+            pairs.push((Some(*old), Some(*new)));
+        } else {
+            pairs.extend(removed.into_iter().map(|entry| (Some(entry), None)));
+            pairs.extend(added.into_iter().map(|entry| (None, Some(entry))));
+        }
+    }
+    pairs
 }
 
 impl DrvDiff {
@@ -217,47 +377,32 @@ impl DrvDiff {
             }
         }
 
-        let old_inputs = group_input_drvs(&before.input_drvs);
-        let new_inputs = group_input_drvs(&after.input_drvs);
-        let mut names: BTreeSet<&str> = BTreeSet::new();
-        names.extend(old_inputs.keys().map(String::as_str));
-        names.extend(new_inputs.keys().map(String::as_str));
         let mut input_drv_changes = Vec::new();
-        for name in names {
-            let old = old_inputs.get(name);
-            let new = new_inputs.get(name);
-            if old == new {
+        for (old, new) in pair_changed(
+            before.input_drvs.keys().map(|drv| ((), drv.as_str())),
+            after.input_drvs.keys().map(|drv| ((), drv.as_str())),
+            |drv| split_drv_name(drv_short_name(drv)).0,
+        ) {
+            let version = |entry: Option<((), &str)>| {
+                let (_, version) = split_drv_name(drv_short_name(entry?.1));
+                (!version.is_empty()).then(|| version.to_owned())
+            };
+            let Some((_, drv)) = new.or(old) else {
                 continue;
-            }
-            let item = match (old, new) {
-                (None, Some((ver, drv))) => DrvInputChange {
-                    name: name.to_owned(),
-                    kind: DrvChangeKind::Added,
-                    old_version: None,
-                    new_version: ver.clone(),
-                    old_drv: None,
-                    new_drv: Some(drv.clone()),
-                },
-                (Some((ver, drv)), None) => DrvInputChange {
-                    name: name.to_owned(),
-                    kind: DrvChangeKind::Removed,
-                    old_version: ver.clone(),
-                    new_version: None,
-                    old_drv: Some(drv.clone()),
-                    new_drv: None,
-                },
-                (Some((ov, od)), Some((nv, nd))) => DrvInputChange {
-                    name: name.to_owned(),
-                    kind: DrvChangeKind::Changed,
-                    old_version: ov.clone(),
-                    new_version: nv.clone(),
-                    old_drv: Some(od.clone()),
-                    new_drv: Some(nd.clone()),
-                },
-                (None, None) => continue,
             };
             if input_drv_changes.len() < MAX_DIFF_ROWS {
-                input_drv_changes.push(item);
+                input_drv_changes.push(DrvInputChange {
+                    name: split_drv_name(drv_short_name(drv)).0.to_owned(),
+                    kind: match (old, new) {
+                        (None, _) => DrvChangeKind::Added,
+                        (_, None) => DrvChangeKind::Removed,
+                        _ => DrvChangeKind::Changed,
+                    },
+                    old_version: version(old),
+                    new_version: version(new),
+                    old_drv: old.map(|(_, drv)| drv.to_owned()),
+                    new_drv: new.map(|(_, drv)| drv.to_owned()),
+                });
             }
         }
 
@@ -287,179 +432,132 @@ impl DrvDiff {
             removed_srcs,
             causal_chain: Vec::new(),
         };
-        diff.causal_chain = diff.build_causal_chain(&[], &[]);
+        if let Some(fact) = diff.own_change() {
+            diff.causal_chain = vec![fact, diff.target()];
+        }
         diff
     }
 
-    /// Recomputes [`Self::causal_chain`] incorporating changed repo files and bumped lock inputs
-    /// so reviewers immediately see the shortest 2–4 hop root cause instead of transitive hash noise.
-    pub fn enrich_causal_chain(&mut self, changed_files: &[String], bumped_inputs: &[String]) {
-        self.causal_chain = self.build_causal_chain(changed_files, bumped_inputs);
+    /// Sets [`Self::causal_chain`] to the shortest way from one of `changes` to this derivation. A
+    /// change counts only if it is certain to be a cause: a source that differs in the derivation or
+    /// in one that it is built from is the file or the input that changed, or the revisions differ
+    /// in nothing else.
+    pub fn explain(&mut self, before: &DrvGraph, after: &DrvGraph, changes: &Changes) {
+        if let Some(chain) = self.shortest_chain(before, after, changes) {
+            self.causal_chain = chain;
+        } else if let Some(only) = changes.only() {
+            self.causal_chain = vec![only];
+            self.causal_chain.extend(self.own_change());
+            self.causal_chain.push(self.target());
+        }
     }
 
-    fn build_causal_chain(
-        &self,
-        changed_files: &[String],
-        bumped_inputs: &[String],
-    ) -> Vec<String> {
-        let mut hops: Vec<String> = Vec::with_capacity(4);
-        let target_label = format!("{}.drv", drv_short_name(&self.new_drv));
+    fn target(&self) -> String {
+        format!("{}.drv", drv_short_name(&self.new_drv))
+    }
 
-        // 1. Identify the highest-signal root trigger (lock bump or notable repo file change).
-        let src_changed = !self.added_srcs.is_empty()
-            || !self.removed_srcs.is_empty()
-            || self.env_changes.iter().any(|e| e.key == "src");
-
-        if let Some(lock_input) = pick_root_lock_input(bumped_inputs, &self.input_drv_changes) {
-            hops.push(format!("{lock_input} input updated"));
-        } else if let Some(file) =
-            pick_root_changed_file(changed_files, src_changed, &self.input_drv_changes)
-        {
-            hops.push(format!("{file} changed"));
-        } else if src_changed {
-            hops.push("source tree changed".to_owned());
-        }
-
-        // 2. Pick the most direct derivation attribute or build-input hop.
-        if self.builder_changed {
-            hops.push("builder changed".to_owned());
-        } else if self.args_changed {
-            hops.push("builder args changed".to_owned());
-        } else if let Some(env) = self
-            .env_changes
+    /// The change of this derivation itself that says most, if one does.
+    fn own_change(&self) -> Option<String> {
+        let updated: Vec<String> = self
+            .input_drv_changes
             .iter()
-            .find(|e| e.key != "src")
-            .or_else(|| self.env_changes.first())
-        {
-            if env.key == "src" && !hops.is_empty() {
-                // Already explained by source file change.
-            } else {
-                hops.push(format!("env.{} changed", env.key));
-            }
-        }
-
-        if let Some(input) = pick_primary_input_change(&self.input_drv_changes) {
-            let label = match (&input.old_version, &input.new_version) {
-                (Some(old), Some(new)) if old != new => format!("{} {old} → {new}", input.name),
-                (None, Some(new)) => format!("+{} {new}", input.name),
-                (Some(old), None) => format!("-{} {old}", input.name),
-                _ => format!("{}.drv", input.name),
-            };
-            if hops.last().map(String::as_str) != Some(label.as_str()) {
-                hops.push(label);
-            }
-        }
-
-        if hops.is_empty() {
-            hops.push("derivation inputs changed".to_owned());
-        }
-        if hops.last().map(String::as_str) != Some(target_label.as_str()) {
-            hops.push(target_label);
-        }
-        hops.truncate(4);
-        hops
-    }
-}
-
-fn pick_root_lock_input<'a>(
-    bumped_inputs: &'a [String],
-    input_drvs: &[DrvInputChange],
-) -> Option<&'a str> {
-    if bumped_inputs.is_empty() {
-        return None;
-    }
-    // Prefer an input whose name matches a changed input drv; otherwise take the first bump if
-    // any input derivation changed (classic nixpkgs / toolchain bump).
-    for input in bumped_inputs {
-        let lower = input.to_ascii_lowercase();
-        if input_drvs
-            .iter()
-            .any(|d| d.name.to_ascii_lowercase().contains(&lower))
-        {
-            return Some(input.as_str());
-        }
-    }
-    (!input_drvs.is_empty()).then(|| bumped_inputs[0].as_str())
-}
-
-fn pick_root_changed_file<'a>(
-    changed_files: &'a [String],
-    src_changed: bool,
-    input_drvs: &[DrvInputChange],
-) -> Option<&'a str> {
-    if changed_files.is_empty() {
-        return None;
-    }
-    // Prefer dependency lockfiles when vendor/deps derivations changed.
-    let has_vendor = input_drvs.iter().any(|d| {
-        let n = d.name.to_ascii_lowercase();
-        n.contains("vendor") || n.contains("cargo") || n.contains("npm") || n.contains("deps")
-    });
-    if has_vendor {
-        for lockfile in [
-            "Cargo.lock",
-            "bun.lock",
-            "package-lock.json",
-            "pnpm-lock.yaml",
-            "go.sum",
-            "flake.lock",
-        ] {
-            if let Some(found) = changed_files
-                .iter()
-                .find(|p| p.ends_with(lockfile) || p.as_str() == lockfile)
-            {
-                return Some(found.as_str());
-            }
-        }
-    }
-    if let Some(nix) = changed_files.iter().find(|p| p.ends_with(".nix"))
-        && !src_changed
-    {
-        return Some(nix.as_str());
-    }
-    if changed_files.len() == 1 {
-        return Some(changed_files[0].as_str());
-    }
-    if src_changed {
-        return changed_files.first().map(String::as_str);
-    }
-    changed_files.first().map(String::as_str)
-}
-
-fn pick_primary_input_change(changes: &[DrvInputChange]) -> Option<&DrvInputChange> {
-    // Prefer version-bumped or vendor/source input drvs over generic stdenv noise.
-    changes
-        .iter()
-        .find(|c| {
-            c.old_version.is_some() && c.new_version.is_some() && c.old_version != c.new_version
-        })
-        .or_else(|| {
-            changes.iter().find(|c| {
-                let n = c.name.to_ascii_lowercase();
-                n.contains("vendor") || n.contains("deps") || n.contains("source")
+            .filter_map(|input| match (&input.old_version, &input.new_version) {
+                (Some(old), Some(new)) if old != new => {
+                    Some(format!("{} {old} → {new}", input.name))
+                }
+                (None, Some(new)) if input.kind == DrvChangeKind::Added => {
+                    Some(format!("+{} {new}", input.name))
+                }
+                (Some(old), None) if input.kind == DrvChangeKind::Removed => {
+                    Some(format!("-{} {old}", input.name))
+                }
+                _ => None,
             })
-        })
-        .or_else(|| changes.first())
+            .collect();
+        match updated.as_slice() {
+            [] => {}
+            [one] => return Some(one.clone()),
+            [first, others @ ..] => {
+                return Some(format!("{first} and {} more", others.len()));
+            }
+        }
+        // A value that only names another store path follows from the change of that path.
+        let env = self.env_changes.iter().find(|change| {
+            let plain = |value: &Option<String>| value.as_deref().map(without_store_hashes);
+            plain(&change.old_value) != plain(&change.new_value)
+        });
+        env.map(|change| format!("env.{} changed", change.key))
+    }
+
+    fn shortest_chain(
+        &self,
+        before: &DrvGraph,
+        after: &DrvGraph,
+        changes: &Changes,
+    ) -> Option<Vec<String>> {
+        let start = (
+            before.position(&self.old_drv)?,
+            after.position(&self.new_drv)?,
+        );
+        // Each pair of versions of a derivation that was seen, with the index of the one it is an
+        // input of.
+        let mut seen = vec![(start, None)];
+        let mut known = HashSet::from([start]);
+        let mut queue = VecDeque::from([0]);
+        while let Some(at) = queue.pop_front() {
+            let (old, new) = seen[at].0;
+            let cause = pair_changed(
+                before.0[old].srcs.iter().map(|src| ((), src.as_str())),
+                after.0[new].srcs.iter().map(|src| ((), src.as_str())),
+                store_name,
+            )
+            .into_iter()
+            .find_map(|pair| changes.of_source(pair.0?.1, pair.1?.1));
+            if let Some(cause) = cause {
+                let mut chain = vec![cause];
+                let mut next = Some(at);
+                while let Some(index) = next {
+                    let ((_, new), parent) = seen[index];
+                    chain.push(format!("{}.drv", drv_short_name(&after.0[new].path)));
+                    next = parent;
+                }
+                // The middle of a long way says the least.
+                if chain.len() > 5 {
+                    chain.splice(2..chain.len() - 2, ["…".to_owned()]);
+                }
+                return Some(chain);
+            }
+            for pair in pair_changed(before.inputs(old), after.inputs(new), |path| {
+                split_drv_name(drv_short_name(path)).0
+            }) {
+                if let (Some((old, _)), Some((new, _))) = pair
+                    && seen.len() < MAX_CAUSE_PAIRS
+                    && known.insert((old, new))
+                {
+                    seen.push(((old, new), Some(at)));
+                    queue.push_back(seen.len() - 1);
+                }
+            }
+        }
+        None
+    }
 }
 
-fn group_input_drvs(
-    drvs: &BTreeMap<String, Vec<String>>,
-) -> BTreeMap<String, (Option<String>, String)> {
-    let mut map = BTreeMap::new();
-    for drv_path in drvs.keys() {
-        let short = drv_short_name(drv_path);
-        let (name, version) = split_drv_name(short);
-        let ver = (!version.is_empty()).then(|| version.to_owned());
-        map.entry(name.to_owned())
-            .or_insert_with(|| (ver, drv_path.clone()));
+/// `text` without the hashes of its store paths.
+fn without_store_hashes(text: &str) -> String {
+    let mut parts = text.split("/nix/store/");
+    let mut plain = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        plain.push_str("/nix/store/");
+        plain.push_str(part.get(32..).unwrap_or_default());
     }
-    map
+    plain
 }
 
 fn drv_short_name(drv_path: &str) -> &str {
     let base = drv_path.strip_prefix("/nix/store/").unwrap_or(drv_path);
-    let without_hash = base.get(33..).unwrap_or(base);
-    without_hash.strip_suffix(".drv").unwrap_or(without_hash)
+    let name = base.get(33..).unwrap_or(base);
+    name.strip_suffix(".drv").unwrap_or(name)
 }
 
 fn normalize_drv_key(raw: &str) -> String {
@@ -571,5 +669,88 @@ mod tests {
         );
         assert_eq!(diff.added_srcs.len(), 1);
         assert_eq!(diff.removed_srcs.len(), 1);
+        assert_eq!(
+            diff.causal_chain,
+            ["+pkg-config 0.29 and 1 more", "app-1.0.drv"]
+        );
+    }
+
+    fn path(hash: u32, name: &str) -> String {
+        format!("{hash:032}-{name}")
+    }
+
+    /// The chain of `app`, which is built from `deps`, when the sources of `deps` go from `old` to
+    /// `new`.
+    fn explained(old: &[String], new: &[String], changes: &Changes) -> Vec<String> {
+        let graph = |hash: u32, srcs: &[String]| {
+            let node = |name: &str, inputs: &[u32], srcs: &[String]| serde_json::json!({ "p": path(hash, name), "i": inputs, "s": srcs });
+            // `bash` is the same on both sides; `flags` differs, for no reason that is known.
+            let nodes = serde_json::json!([
+                node("app-1.0.drv", &[1, 2, 3], &[]),
+                node("app-deps-1.0.drv", &[3], srcs),
+                { "p": path(hash, "flags.drv") },
+                { "p": path(0, "bash-5.3.drv") },
+            ]);
+            serde_json::from_value::<DrvGraph>(nodes).unwrap()
+        };
+        let snapshot = |hash: u32| DrvSnapshot {
+            drv_path: format!("/nix/store/{}", path(hash, "app-1.0.drv")),
+            ..DrvSnapshot::default()
+        };
+        let mut diff = DrvDiff::between(&snapshot(1), &snapshot(2));
+        assert_eq!(diff.causal_chain, [String::new(); 0]);
+        diff.explain(&graph(1, old), &graph(2, new), changes);
+        diff.causal_chain
+    }
+
+    #[test]
+    fn a_rebuild_names_the_change_that_reached_it_and_no_other() {
+        let files = |names: &[&str]| Some(names.iter().map(|name| (*name).to_owned()).collect());
+        let changes = |names: &[&str]| Changes {
+            files: files(names),
+            inputs: Vec::new(),
+        };
+        let (old, new) = ([path(3, "Cargo.lock")], [path(4, "Cargo.lock")]);
+        let chain = explained(
+            &old,
+            &new,
+            &changes(&["README.md", "server/Cargo.lock", "a.nix"]),
+        );
+        assert_eq!(
+            chain,
+            [
+                "server/Cargo.lock changed",
+                "app-deps-1.0.drv",
+                "app-1.0.drv"
+            ]
+        );
+        // Either could be it.
+        let chain = explained(&old, &new, &changes(&["a/Cargo.lock", "b/Cargo.lock"]));
+        assert!(chain.is_empty(), "{chain:?}");
+        // Nothing here leads to the README.
+        let chain = explained(&old, &old, &changes(&["README.md", "a.nix"]));
+        assert!(chain.is_empty(), "{chain:?}");
+        // But the only change is the cause, wherever it went in.
+        let chain = explained(&old, &old, &changes(&["a.nix"]));
+        assert_eq!(chain, ["a.nix changed", "app-1.0.drv"]);
+
+        // `nix-store --add` of a directory with this hash.
+        let hash = "sha256-MyEwKR7frLkJXyCTAYmhACAemt2h4EszAo04ltEu78o=";
+        let source = "s1gbqa4hazf27kcgbjz2rc5mbjjl2n9j-source".to_owned();
+        let changes = Changes {
+            files: files(&["flake.lock", "README.md"]),
+            inputs: vec![
+                ChangedInput::new("nixpkgs", None, None),
+                ChangedInput::new("lib", Some(hash), Some(&hash.replace("My", "Ny"))),
+            ],
+        };
+        let updated = [source_path(&hash.replace("My", "Ny")).unwrap()];
+        let chain = explained(&[source.clone()], &updated, &changes);
+        assert_eq!(
+            chain,
+            ["lib input updated", "app-deps-1.0.drv", "app-1.0.drv"]
+        );
+        let chain = explained(&[source], &[path(5, "source")], &changes);
+        assert_eq!(chain[0], "project source changed");
     }
 }

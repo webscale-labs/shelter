@@ -16,23 +16,20 @@ pub struct ExtractedPins {
     pub gitlab: Vec<GitlabPin>,
     pub sourcehut: Vec<SourcehutPin>,
     pub shelter: Vec<ShelterPin>,
+    /// Sentences about the inputs that the locks have, but that this can't fetch.
+    pub unsupported: Vec<String>,
 }
 
 /// Extracts and validates deduplicated GitHub, tarball, Git, GitLab, and SourceHut pins from a
-/// checkout root.
-#[allow(dead_code)]
-pub fn extract_pins(source: &Path) -> anyhow::Result<ExtractedPins> {
-    extract_pins_with_options(source, None, &[])
-}
-
-/// Like [`extract_pins`], also extracting Shelter-hosted Git pins matching `shelter_origin` and
-/// allowing project-configured `extra_hosts`.
-pub fn extract_pins_with_options(
+/// checkout root. Those of the server at `shelter_origin` are apart, as it sends their trees, and the
+/// project may allow `extra_hosts`.
+pub fn extract_pins(
     source: &Path,
     shelter_origin: Option<&str>,
     extra_hosts: &[ExtraFetchHost],
 ) -> anyhow::Result<ExtractedPins> {
-    let extracted = shared::extract_source_pins_with_options(source, None, shelter_origin, extra_hosts)?;
+    let extracted =
+        shared::extract_source_pins_with_options(source, None, shelter_origin, extra_hosts)?;
     Ok(ExtractedPins {
         github: extracted
             .github
@@ -56,6 +53,7 @@ pub fn extract_pins_with_options(
         gitlab: extracted.gitlab,
         sourcehut: extracted.sourcehut,
         shelter: extracted.shelter,
+        unsupported: extracted.unsupported,
     })
 }
 
@@ -103,7 +101,7 @@ mod tests {
         )
         .unwrap();
 
-        let pins = extract_pins(dir.path()).unwrap();
+        let pins = extract_pins(dir.path(), None, &[]).unwrap();
         assert_eq!(pins.github.len(), 1);
         assert_eq!(pins.github[0].owner, "NixOS");
         assert_eq!(pins.tarballs.len(), 1);
@@ -126,6 +124,6 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        assert!(extract_pins(dir.path()).is_err());
+        assert!(extract_pins(dir.path(), None, &[]).is_err());
     }
 }

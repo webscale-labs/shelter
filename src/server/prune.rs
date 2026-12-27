@@ -4,13 +4,15 @@
 //!
 //! Prune plans a full clone of the current view (every term of every
 //! bookmark, tag and proposal ref) and of the project's pinned commits
-//! ([`Project::pinned_commits`]) with the shared [`Planner`], copies the
+//! ([`Project::pinned_commits`]) and hidden refs
+//! ([`HiddenRef`](crate::server::storage::HiddenRef)) with the shared [`Planner`], copies the
 //! stored frames of every planned object into one new pack, and publishes an
 //! operation that keeps the view and lists only that pack. Server processes
 //! that pick the operation up rebuild their index from the new pack list. The
 //! replaced packs stay readable for the superseded grace period, so in-flight
 //! reads keep working; then the serving process releases them and the asset
-//! collection removes their bytes.
+//! collection removes their bytes. The packs of the hidden refs are not published, so they stay as
+//! they are; only what those refs need of the published objects goes into the new pack.
 //!
 //! Pins keep proposal history forever (D4 of `agent-docs/proposals.md`). Unpin
 //! is the operator's way out, e.g. for a secret that was pushed by mistake: it
@@ -36,6 +38,8 @@ use crate::server::project::PackMeta;
 use crate::server::project::Project;
 use crate::server::project::ProjectSource;
 use crate::server::project::Registry;
+use crate::server::push;
+use crate::server::storage::HiddenRef;
 use crate::server::storage::MAX_PUBLISH_ATTEMPTS;
 use crate::server::storage::ProjectPath;
 use crate::server::storage::Storage;
@@ -124,7 +128,8 @@ pub async fn prune(
         // A fresh registry loads the latest state from storage.
         let registry = Registry::new(storage.clone(), Limits::default());
         let project = registry.get(key).await?;
-        let rewrite = plan_rewrite(&project).await?;
+        let hidden = storage.hidden_refs(project.id).await?;
+        let rewrite = plan_rewrite(&project, &hidden).await?;
         let mut report = rewrite.report.clone();
         if dry_run || report.removed_objects == 0 {
             return Ok(report);
@@ -136,7 +141,7 @@ pub async fn prune(
         op.packs = vec![pack_id.clone()];
         op.added_packs = vec![pack_id];
         let seq = op.seq;
-        if !storage.publish_op(project.id, &op).await? {
+        if !storage.publish_prune(project.id, &op, &hidden).await? {
             tracing::info!(project = %key, attempt, "another writer published operation {seq}; starting over");
             continue;
         }
@@ -212,8 +217,9 @@ struct FrameCopy {
     delta: bool,
 }
 
-/// Builds the pack of every object reachable from the current view and pins.
-async fn plan_rewrite(project: &Project) -> anyhow::Result<Rewrite> {
+/// Builds the pack of every published object reachable from the current view, the pins and the
+/// `hidden` refs.
+async fn plan_rewrite(project: &Project, hidden: &[HiddenRef]) -> anyhow::Result<Rewrite> {
     let op = project.current_op();
     let refs = op.view.iter().flat_map(|view| {
         view.bookmarks
@@ -221,7 +227,11 @@ async fn plan_rewrite(project: &Project) -> anyhow::Result<Rewrite> {
             .chain(&view.tags)
             .chain(&view.proposals)
     });
-    let commit_ids: Vec<Bytes> = project.with_graph(|graph| -> anyhow::Result<Vec<Bytes>> {
+    let packs = hidden
+        .iter()
+        .flat_map(|hidden| hidden.packs.iter().cloned());
+    let overlay = project.load_overlay(&packs.collect::<Vec<_>>()).await?;
+    let mut commit_ids: Vec<Bytes> = project.with_graph(|graph| -> anyhow::Result<Vec<Bytes>> {
         let mut wants = Vec::new();
         for target in refs.filter_map(|r| r.target.as_ref()) {
             for id in target.terms.iter().filter(|id| !id.is_empty()) {
@@ -240,6 +250,19 @@ async fn plan_rewrite(project: &Project) -> anyhow::Result<Rewrite> {
             })?;
             wants.push(node);
         }
+        // The published history that the hidden commits build on.
+        let mut seen = HashSet::new();
+        let mut pending: Vec<&Bytes> = hidden.iter().map(|hidden| &hidden.commit).collect();
+        while let Some(id) = pending.pop() {
+            if let Some(node) = graph.lookup(id) {
+                wants.push(node);
+            } else if seen.insert(id) {
+                let commit = overlay.commits.get(id).with_context(|| {
+                    format!("hidden commit {} is not in its packs", hex::encode(id))
+                })?;
+                pending.extend(&commit.parents);
+            }
+        }
         Ok(graph
             .missing(&wants, &[])
             .into_iter()
@@ -247,9 +270,10 @@ async fn plan_rewrite(project: &Project) -> anyhow::Result<Rewrite> {
             .collect())
     })?;
 
+    commit_ids.extend(push::new_commits(project, &overlay)?);
     let source = ProjectSource {
         project,
-        overlay: None,
+        overlay: Some(&overlay),
     };
     let mut planner = Planner::new(&source, project.root_commit_id(), project.empty_tree_id());
     for id in &commit_ids {
@@ -259,6 +283,8 @@ async fn plan_rewrite(project: &Project) -> anyhow::Result<Rewrite> {
         .into_items()
         .into_iter()
         .map(|item| (item.kind, item.id))
+        // The rest is only in the packs of the hidden refs, which stay.
+        .filter(|(kind, id)| project.has_object(*kind, id))
         .collect();
 
     // Pick one stored copy of every retained object, in pack-list order.

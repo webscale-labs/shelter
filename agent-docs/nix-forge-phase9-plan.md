@@ -1,6 +1,6 @@
 # Shelter Phase 9 Plan: Hosted Static & Pausable MicroVM Deployments + Deep Nix UX
 
-Date: 2026-12-26 · Status: Plan (continues [nix-forge-ux-plan.md](nix-forge-ux-plan.md); Phases 5–8 completed at Shelter `ouokkuok` and Playpen `f7e47b0`).
+Date: 2026-12-26 · Status: Plan (continues [nix-forge-ux-plan.md](nix-forge-ux-plan.md); Phases 5–8 landed at Shelter `ouokkuok` and Playpen `f7e47b0`, with their gaps closed by the review fixes that follow them. Phase 9 builds on their effects, scratch, and debug code, so those fixes come first).
 
 ## Locked Decisions
 
@@ -11,7 +11,7 @@ Date: 2026-12-26 · Status: Plan (continues [nix-forge-ux-plan.md](nix-forge-ux-
 | Configuration split | **Repo declares non-secret deploy spec** (`flake.nix` `shelterDeploy` or `shelter.toml`: kind `static` / `microvm`, flake output attr, port, healthcheck path, SPA fallback); **Project Settings controls privileged policy** (enable toggle, custom prod domain, public/private toggle, CPU/RAM caps, pause/snapshot idle timers, persistent `/data` toggle, secrets & egress bindings). |
 | Private repo access control | **Private repo previews require Shelter auth** (short-lived signed ticket handoff to an HttpOnly cookie scoped strictly to the preview host); **production has an explicit Public toggle** so a private repo can serve a public site/app. |
 | State & secrets isolation | **Opt-in persistent `/data` RW mount for production**; **proposal previews always get fresh ephemeral `/data`** and only receive secrets explicitly marked preview-safe. |
-| Proposal auto-deploy guard | **Auto-deploy proposals authored by project collaborators/maintainers**; external contributor proposals require a **one-click maintainer "Approve preview"** button before booting a microVM or attaching preview secrets/egress. |
+| Proposal auto-deploy guard | **Auto-deploy a commit only when a project collaborator/maintainer pushed it**. The proposal's author is not enough, because every reader can push to a bookmark that isn't protected. Any other commit requires a **one-click maintainer "Approve preview"**, which covers **that commit only**: a later push goes back to `pending_approval` and the preview keeps serving the approved commit. |
 | Bundled single-repo Nix UX | Exclusive Retained Closure Size · One-click & Agent FOD Hash Auto-Fix + `tree-sitter-nix` AST rewrites · NixOS Option Provenance · macOS Remote Linux Builder (`ssh-ng://`) · `nixosTest` structured timeline & README SVG badges. |
 
 ---
@@ -158,5 +158,7 @@ Date: 2026-12-26 · Status: Plan (continues [nix-forge-ux-plan.md](nix-forge-ux-
 
 - **Origin isolation:** Hosted deployments never share an origin with Shelter's main app; `deploy_proxy` always strips `_shl_deploy_auth` before forwarding to guest VMs.
 - **Single-writer `/data` invariant:** Production deployments with persistent `/data` enforce an exclusive lock so two VMs never mount the same RW `/data` directory simultaneously during blue/green swaps or restarts.
-- **Untrusted proposal containment:** External contributor proposals stay in `pending_approval` until a maintainer explicitly approves; even approved previews get `Network::None` by default, zero production secrets (only `allow_in_previews = true` secrets), ephemeral `/data`, strict cgroup RAM/CPU limits, and aggressive idle snapshotting.
+- **Untrusted proposal containment:** A commit that no collaborator pushed stays in `pending_approval` until a maintainer approves that exact commit ID (`hosted_deployments.commit_id`); approval never carries over to a later push. Even approved previews get `Network::None` by default, zero production secrets (only `allow_in_previews = true` secrets), ephemeral `/data`, strict cgroup RAM/CPU limits, and aggressive idle snapshotting.
+- **Private inputs:** A deployment can serve content of a private flake input. A preview is shown only to viewers who may see the CI output of its commit (`ci_shelter_pins::may_see_ci_output`), and making production public requires the maintainer to confirm each private input by name.
+- **Access is re-checked:** The `_shl_deploy_auth` cookie names a user and a host. The proxy checks that the user can still read the project on each request (cached for at most a minute) and closes open WebSockets when access ends.
 - **Remote builder isolation:** Every `ssh-ng://` builder session runs inside a fresh Playpen microVM (`Network::None`), never on the host's own `/nix/store`.

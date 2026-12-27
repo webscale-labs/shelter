@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use treat::axum::body::Body;
 use treat::axum::extract::State;
+use treat::axum::http::HeaderMap;
 use treat::axum::response::Response;
 use treat::extract::Extract;
 
@@ -16,11 +17,14 @@ use crate::server::rest::{MAX_DEBUG_JSON_BODY, error_response};
 pub async fn handler(
     State(state): State<Arc<AppState>>,
     caller: Extract<RestOrDebugCaller>,
+    headers: HeaderMap,
     body: Body,
 ) -> Response {
     let bytes = match api::read_body(body, MAX_DEBUG_JSON_BODY).await {
         Ok(b) => b,
         Err(err) => return error_response(err),
     };
-    mcp::handle_post(&state, &caller.0.0, &bytes).await
+    let version = headers.get("mcp-protocol-version");
+    let version = version.map(|version| version.to_str().unwrap_or_default());
+    mcp::handle_post(&state, &caller.0.0, version, &bytes).await
 }

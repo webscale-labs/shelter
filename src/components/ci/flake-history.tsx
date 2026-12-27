@@ -6,9 +6,12 @@ import {
   type BisectPredicateKind,
   type BisectRunView,
   cancelBisectRun,
+  getBisectRun,
   projectBisectRuns,
   startBisect,
 } from "$/ci_bisect";
+import { ClosureDiffView } from "@/components/ci/closure-diff";
+import { DrvDiffView } from "@/components/ci/drv-diff";
 import { errorMessage } from "@/components/problem";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -130,7 +133,11 @@ export function FlakeHistory({ path }: { path: string }) {
                       const match = entry.outputs.find((o) => `${o.kind}/${o.name}` === key);
                       return (
                         <td key={entry.commitId} className="px-2 py-1 text-center font-mono">
-                          {!match ? (
+                          {entry.outputHidden ? (
+                            <span className="text-muted-foreground" title="Built from an input that you can't read">
+                              hidden
+                            </span>
+                          ) : !match ? (
                             <span className="text-muted-foreground">—</span>
                           ) : match.ok ? (
                             <span className="font-bold text-success" title="Evaluated">
@@ -149,6 +156,9 @@ export function FlakeHistory({ path }: { path: string }) {
               </tbody>
             </table>
           </div>
+          <p className="mt-1.5 text-caption text-muted-foreground">
+            ✓ means that the output evaluates. The dot of a commit says how its build and checks ended.
+          </p>
         </TabsContent>
 
         {closureSeries.length > 0 && (
@@ -210,6 +220,20 @@ export function FlakeHistory({ path }: { path: string }) {
   );
 }
 
+const FAILED = ["failed", "error", "timed_out"];
+
+/** The newest failed build that came after a passed one, and the last one that passed before it. */
+function defaultRange(chronological: FlakeHistoryEntry[]): { good: string; bad: string } {
+  const passed = (entry: FlakeHistoryEntry) => entry.status === "passed";
+  const first = chronological.findIndex(passed);
+  const bad = chronological.filter((entry, index) => index > first && FAILED.includes(entry.status)).at(-1);
+  if (first < 0 || bad === undefined) {
+    return { good: chronological[Math.max(first, 0)]?.commitId ?? "", bad: chronological.at(-1)?.commitId ?? "" };
+  }
+  const good = chronological.slice(0, chronological.indexOf(bad)).filter(passed).at(-1);
+  return { good: good?.commitId ?? "", bad: bad.commitId };
+}
+
 function BisectPanel({
   path,
   chronological,
@@ -217,20 +241,7 @@ function BisectPanel({
   path: string;
   chronological: FlakeHistoryEntry[];
 }) {
-  const defaultGood = React.useMemo(
-    () => chronological.find((e) => e.status === "passed")?.commitId ?? chronological[0]?.commitId ?? "",
-    [chronological],
-  );
-  const defaultBad = React.useMemo(
-    () =>
-      [...chronological]
-        .reverse()
-        .find((e) => e.status === "failed" || e.status === "error" || e.status === "timed_out")
-        ?.commitId ??
-      chronological[chronological.length - 1]?.commitId ??
-      "",
-    [chronological],
-  );
+  const { good: defaultGood, bad: defaultBad } = React.useMemo(() => defaultRange(chronological), [chronological]);
 
   const [goodRev, setGoodRev] = React.useState(defaultGood);
   const [badRev, setBadRev] = React.useState(defaultBad);
@@ -240,17 +251,16 @@ function BisectPanel({
   const [starting, setStarting] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
 
+  const refreshFailed = React.useCallback((err: unknown) => setError(errorMessage(err)), []);
+
   React.useEffect(() => {
     setGoodRev((prev) => prev || defaultGood);
     setBadRev((prev) => prev || defaultBad);
   }, [defaultGood, defaultBad]);
 
   const refresh = React.useCallback(() => {
-    projectBisectRuns(path).then(
-      (list) => setRuns(list),
-      () => {},
-    );
-  }, [path]);
+    projectBisectRuns(path).then((list) => setRuns(list), refreshFailed);
+  }, [path, refreshFailed]);
 
   React.useEffect(() => {
     refresh();
@@ -274,6 +284,7 @@ function BisectPanel({
       predicateKind,
       predicateValue: predicateValue.trim(),
       maxSteps: 12,
+      system: null,
     }).then(
       (run) => {
         setRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
@@ -316,9 +327,9 @@ function BisectPanel({
             onChange={(e) => setPredicateKind(e.target.value as BisectPredicateKind)}
             className="h-7 rounded border border-input bg-background px-2 text-caption text-foreground"
           >
-            <option value="check">Check failure (optional output name)</option>
-            <option value="closure_delta">Closure growth exceeds MiB</option>
-            <option value="no_cve">Introduced CVE ID</option>
+            <option value="check">A check or package fails</option>
+            <option value="closure_delta">A package&apos;s closure grows</option>
+            <option value="no_cve">A CVE comes in</option>
           </select>
         </label>
         <label className="flex flex-col gap-1 text-muted-foreground">
@@ -326,8 +337,8 @@ function BisectPanel({
             {predicateKind === "closure_delta"
               ? "Max growth (MiB)"
               : predicateKind === "no_cve"
-                ? "CVE ID (or blank for any)"
-                : "Check / output name (optional)"}
+                ? "CVE ID (blank: any that the good revision lacks)"
+                : "Check or package (blank: all)"}
           </span>
           <input
             type="text"
@@ -338,7 +349,7 @@ function BisectPanel({
                 ? "10"
                 : predicateKind === "no_cve"
                   ? "CVE-2025-..."
-                  : "default"
+                  : "checks.unit"
             }
             className="h-7 rounded border border-input bg-background px-2 font-mono text-caption text-foreground"
           />
@@ -347,88 +358,163 @@ function BisectPanel({
           <Button type="submit" size="sm" disabled={starting}>
             {starting ? "Starting bisect…" : "Find offending commit"}
           </Button>
-          {error && <span className="text-danger">{error}</span>}
+          {error && <span className="text-destructive">{error}</span>}
         </div>
       </form>
 
       {runs.length > 0 && (
         <ul className="flex flex-col gap-2">
           {runs.map((run) => (
-            <li key={run.id} className="flex flex-col gap-1.5 rounded-md border bg-card p-2.5 text-caption">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-mono font-bold text-foreground">Bisect #{run.id}</span>
-                <Badge
-                  tone={
-                    run.status === "found"
-                      ? "success"
-                      : run.status === "failed" || run.status === "cancelled"
-                        ? "danger"
-                        : "accent"
-                  }
-                  size="sm"
-                >
-                  {run.status}
-                </Badge>
-                <span className="font-mono text-muted-foreground">
-                  {shortId(run.goodCommit)}..{shortId(run.badCommit)} ({run.totalCommits} commits)
-                </span>
-                <div className="flex-1" />
-                {(run.status === "queued" || run.status === "running") && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => void cancelBisectRun(path, run.id).then(refresh, () => {})}
-                  >
-                    Cancel
-                  </Button>
-                )}
-              </div>
-              {run.summary && <p className="text-foreground">{run.summary}</p>}
-              {run.culpritCommit && run.culpritParent && (
-                <p className="flex flex-wrap items-center gap-2 font-mono">
-                  <span className="text-muted-foreground">Culprit:</span>
-                  <a
-                    href={projectHref(path, "/flake/[...rev]", { rev: [commitRev(run.culpritCommit)] })}
-                    className="font-semibold text-foreground hover:underline"
-                  >
-                    {shortId(run.culpritCommit)}
-                  </a>
-                  <a
-                    href={compareHref(path, {
-                      from: shortId(run.culpritParent),
-                      to: shortId(run.culpritCommit),
-                      fromId: run.culpritParent,
-                      toId: run.culpritCommit,
-                    })}
-                    className="text-accent hover:underline"
-                  >
-                    Compare with parent →
-                  </a>
-                </p>
-              )}
-              {run.steps.length > 0 && (
-                <details className="text-[11px] text-muted-foreground">
-                  <summary className="cursor-pointer hover:text-foreground">
-                    {run.steps.length} probe step{run.steps.length === 1 ? "" : "s"}
-                  </summary>
-                  <ul className="mt-1 flex flex-col gap-0.5 font-mono">
-                    {run.steps.map((s) => (
-                      <li key={s.step}>
-                        #{s.step} {shortId(s.commitId)} →{" "}
-                        <span className={s.outcome === "bad" ? "text-destructive" : s.outcome === "good" ? "text-success" : ""}>
-                          {s.outcome}
-                        </span>
-                        {s.reusedCache ? " [cached]" : ""} · {s.detail}
-                      </li>
-                    ))}
-                  </ul>
-                </details>
-              )}
-            </li>
+            <BisectRun key={run.id} path={path} run={run} onCancel={() => cancelBisectRun(path, run.id).then(refresh, refreshFailed)} />
           ))}
         </ul>
       )}
     </div>
+  );
+}
+
+/** How a run ended, and what its badge says; `found` is the only success. */
+const RUN_STATUS: Record<string, { label: string; tone: "success" | "danger" | "warning" | "neutral" | "accent" }> = {
+  queued: { label: "queued", tone: "accent" },
+  running: { label: "running", tone: "accent" },
+  found: { label: "found", tone: "success" },
+  not_found: { label: "inconclusive", tone: "warning" },
+  failed: { label: "failed", tone: "danger" },
+  cancelled: { label: "cancelled", tone: "neutral" },
+};
+
+const CONDITION: Record<BisectPredicateKind, (value: string) => string> = {
+  check: (value) => (value ? `${value} fails` : "a check or package fails"),
+  closure_delta: (value) => `a closure grows by more than ${value} MiB`,
+  no_cve: (value) => (value ? `${value.toUpperCase()} comes in` : "a new CVE comes in"),
+};
+
+function BisectRun({ path, run, onCancel }: { path: string; run: BisectRunView; onCancel: () => void }) {
+  const status = RUN_STATUS[run.status] ?? { label: run.status, tone: "neutral" as const };
+  const commitLink = (commit: string) => (
+    <a
+      href={projectHref(path, "/flake/[...rev]", { rev: [commitRev(commit)] })}
+      className="font-semibold text-foreground hover:underline"
+    >
+      {shortId(commit)}
+    </a>
+  );
+  const compare = (from: string, to: string, label: string) => (
+    <a
+      href={compareHref(path, { from: shortId(from), to: shortId(to), fromId: from, toId: to })}
+      className="text-accent hover:underline"
+    >
+      {label} →
+    </a>
+  );
+  return (
+    <li className="flex flex-col gap-1.5 rounded-md border bg-card p-2.5 text-caption">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="font-mono font-bold text-foreground">Bisect #{run.id}</span>
+        <Badge tone={status.tone} size="sm">
+          {status.label}
+        </Badge>
+        <span className="text-muted-foreground">
+          {CONDITION[run.predicateKind](run.predicateValue)} ({run.system}) in{" "}
+          <span className="font-mono">
+            {shortId(run.goodCommit)}..{shortId(run.badCommit)}
+          </span>
+          , {run.totalCommits} commits
+        </span>
+        <div className="flex-1" />
+        {run.canCancel && (
+          <Button type="button" size="sm" variant="secondary" onClick={onCancel}>
+            Cancel
+          </Button>
+        )}
+      </div>
+      {run.summary !== null && <p className="text-foreground">{run.summary}</p>}
+      {run.detailsHidden && (
+        <p className="text-muted-foreground">
+          Details are hidden, because these commits use an input that you can&apos;t read.
+        </p>
+      )}
+      {run.culpritCommit !== null && run.culpritParent !== null ? (
+        <>
+          <p className="flex flex-wrap items-center gap-2 font-mono">
+            <span className="text-muted-foreground">Culprit:</span>
+            {commitLink(run.culpritCommit)}
+            {compare(run.culpritParent, run.culpritCommit, "Compare with parent")}
+          </p>
+          <CulpritChanges path={path} runId={run.id} />
+        </>
+      ) : (
+        run.lastGood !== null &&
+        run.firstBad !== null && (
+          <p className="flex flex-wrap items-center gap-2 font-mono">
+            <span className="text-muted-foreground">Left:</span>
+            <span>
+              {commitLink(run.lastGood)} (good) .. {commitLink(run.firstBad)} (bad)
+            </span>
+            {compare(run.lastGood, run.firstBad, "Compare")}
+          </p>
+        )
+      )}
+      {run.steps.length > 0 && (
+        <details className="text-[11px] text-muted-foreground">
+          <summary className="cursor-pointer hover:text-foreground">
+            {run.steps.length} tested commit{run.steps.length === 1 ? "" : "s"}
+          </summary>
+          <ul className="mt-1 flex flex-col gap-0.5 font-mono">
+            {run.steps.map((step) => (
+              <li key={step.step}>
+                #{step.step} {shortId(step.commitId)} →{" "}
+                <span
+                  className={step.outcome === "bad" ? "text-destructive" : step.outcome === "good" ? "text-success" : ""}
+                >
+                  {step.outcome}
+                </span>
+                {step.reusedCache ? " [earlier job]" : ""}
+                {step.detail && ` · ${step.detail}`}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </li>
+  );
+}
+
+/** What the found commit changed in derivations and closures, loaded when it is opened. */
+function CulpritChanges({ path, runId }: { path: string; runId: number }) {
+  const [changes, setChanges] = React.useState<BisectRunView["culpritChanges"] | string | undefined>(undefined);
+  const load = (open: boolean) => {
+    if (!open || (changes !== undefined && typeof changes !== "string")) return;
+    getBisectRun(path, runId).then(
+      (run) => setChanges(run.culpritChanges),
+      (err: unknown) => setChanges(errorMessage(err)),
+    );
+  };
+  return (
+    <details onToggle={(event) => load(event.currentTarget.open)}>
+      <summary className="cursor-pointer text-muted-foreground hover:text-foreground">What it changed</summary>
+      <div className="mt-1.5 flex flex-col gap-1.5">
+        {changes === undefined ? (
+          <p className="text-muted-foreground">Loading…</p>
+        ) : typeof changes === "string" ? (
+          <p className="text-destructive">{changes}</p>
+        ) : changes === null ? (
+          <p className="text-muted-foreground">One of the two commits was never evaluated, or its details are hidden.</p>
+        ) : changes.length === 0 ? (
+          <p className="text-muted-foreground">No output changed.</p>
+        ) : (
+          changes.map((change) => (
+            <div key={`${change.kind}/${change.system ?? ""}/${change.name}`} className="flex flex-col gap-1">
+              <span className="font-mono text-foreground">
+                {change.change} {change.kind}
+                {change.system !== null && `.${change.system}`}.{change.name}
+              </span>
+              {change.closureDiff && <ClosureDiffView diff={change.closureDiff} />}
+              {change.drvDiff && <DrvDiffView diff={change.drvDiff} />}
+            </div>
+          ))
+        )}
+      </div>
+    </details>
   );
 }

@@ -3,22 +3,28 @@
 //!
 //! Uses UTC cron-like fields matching Hercules CI's `when` attribute set (`minute`, `hour`,
 //! `dayOfWeek`, `dayOfMonth`).
+//!
+//! Both run the newest commit of `trunk()` whose build passed ([`latest_passed_trunk`]).
 
 use std::collections::BTreeSet;
 use std::time::Duration;
 
 use chrono::{DateTime, Datelike as _, TimeZone as _, Timelike as _, Utc};
 use jj_lib::object_id::ObjectId as _;
-use sea_orm::{ConnectionTrait as _, DatabaseConnection, DbErr, FromQueryResult};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult, TransactionTrait as _};
 use serde::{Deserialize, Serialize};
+use shelter_effects::meta::{EffectMeta, Trigger};
 use treat::extract::Extract;
 
 use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
+use crate::server::ci_automation::{FlakeOutput, local_system};
+use crate::server::ci_effects::{self, ScheduledEffect, immediate};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::projects::can_maintain;
 use crate::server::query::statement;
+use crate::server::repo::snapshot::ResolveError;
 use crate::server::storage::{ProjectPath, now_millis};
 use crate::server::typeid::ProjectId;
 
@@ -27,7 +33,7 @@ const SCHEDULER_POLL: Duration = Duration::from_secs(60);
 /// Schedule specification matching Hercules CI's `when` attribute set (UTC).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleWhen {
-    /// Minute of hour (0..=59). `None` defaults to `[0]` when `hour` is set, or every hour at `:00`.
+    /// Minute of hour (0..=59). `None` is minute 0.
     #[serde(default)]
     pub minute: Option<Vec<u8>>,
     /// Hour of day (0..=23). `None` matches every hour.
@@ -126,6 +132,16 @@ impl ScheduleWhen {
         })
     }
 
+    /// Without an hour or a minute, Hercules CI runs a job once at a time of its choice. This picks one
+    /// from `seed`, so that a job keeps its time and the jobs of a server spread over the day.
+    fn at_stable_time(mut self, seed: &str) -> Self {
+        use sha2::Digest as _;
+        let hash = sha2::Sha256::digest(seed);
+        self.hour.get_or_insert_with(|| vec![hash[0] % 24]);
+        self.minute.get_or_insert_with(|| vec![hash[1] % 60]);
+        self
+    }
+
     /// Computes the earliest UTC timestamp (epoch millis) strictly after `after_ms` matching this
     /// schedule, searching up to 366 days ahead.
     pub fn next_run_after(&self, after_ms: i64) -> Option<i64> {
@@ -196,6 +212,8 @@ pub struct CiScheduleSummary {
     pub id: i64,
     pub kind: String,
     pub target_name: String,
+    /// The system of an effect. Reproducibility checks run on every system.
+    pub target_system: Option<String>,
     pub enabled: bool,
     pub when_json: String,
     pub next_run_at: Option<DateTime<Utc>>,
@@ -203,26 +221,55 @@ pub struct CiScheduleSummary {
     pub last_status: Option<String>,
 }
 
-/// Creates the shared `ci_schedules` table if it does not exist.
+const SCHEDULES_DDL: &str = "CREATE TABLE IF NOT EXISTS ci_schedules (
+     id INTEGER PRIMARY KEY,
+     project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+     kind TEXT NOT NULL CHECK (kind IN ('hercules_effect', 'reproducibility')),
+     target_name TEXT NOT NULL,
+     target_system TEXT NOT NULL DEFAULT '',
+     effect_hosts TEXT,
+     effect_timeout_secs INTEGER,
+     when_json TEXT NOT NULL,
+     enabled INTEGER NOT NULL DEFAULT 1,
+     next_run_at INTEGER,
+     last_run_at INTEGER,
+     last_status TEXT,
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL,
+     UNIQUE (project_id, kind, target_name, target_system)
+ )";
+
+/// Creates the shared `ci_schedules` table, or rebuilds one from before schedules had a system: that is
+/// part of its unique key, which SQLite cannot change. The next trunk build brings the systems of
+/// effects; until then they ran on x86_64.
 pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    db.execute_raw(statement(
-        "CREATE TABLE IF NOT EXISTS ci_schedules (
-             id INTEGER PRIMARY KEY,
-             project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
-             kind TEXT NOT NULL CHECK (kind IN ('hercules_effect', 'reproducibility')),
-             target_name TEXT NOT NULL,
-             when_json TEXT NOT NULL,
-             enabled INTEGER NOT NULL DEFAULT 1,
-             next_run_at INTEGER,
-             last_run_at INTEGER,
-             last_status TEXT,
-             created_at INTEGER NOT NULL,
-             updated_at INTEGER NOT NULL,
-             UNIQUE (project_id, kind, target_name)
-         )",
-        [],
-    ))
-    .await?;
+    db.execute_raw(statement(SCHEDULES_DDL, [])).await?;
+    let has_system = db
+        .query_one_raw(statement(
+            "SELECT 1 FROM pragma_table_info('ci_schedules') WHERE name = 'target_system'",
+            [],
+        ))
+        .await?
+        .is_some();
+    if !has_system {
+        let txn = db.begin_with_options(immediate()).await?;
+        let columns =
+            "id, project_id, kind, target_name, when_json, enabled, next_run_at, last_run_at,
+             last_status, created_at, updated_at";
+        for sql in [
+            "ALTER TABLE ci_schedules RENAME TO ci_schedules_old",
+            SCHEDULES_DDL,
+            &format!(
+                "INSERT INTO ci_schedules ({columns}, target_system)
+                 SELECT {columns}, CASE kind WHEN 'hercules_effect' THEN 'x86_64-linux' ELSE '' END
+                 FROM ci_schedules_old"
+            ),
+            "DROP TABLE ci_schedules_old",
+        ] {
+            txn.execute_raw(statement(sql, [])).await?;
+        }
+        txn.commit().await?;
+    }
     db.execute_raw(statement(
         "CREATE INDEX IF NOT EXISTS ci_schedules_due ON ci_schedules (enabled, next_run_at) WHERE enabled = 1",
         [],
@@ -231,8 +278,7 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
     Ok(())
 }
 
-/// Upserts a CI schedule row (used both for Hercules `onSchedule` discovery and reproducibility
-/// opt-in).
+/// Creates or changes the reproducibility schedule of a project.
 pub async fn upsert_schedule(
     db: &DatabaseConnection,
     project_id: &ProjectId,
@@ -252,7 +298,7 @@ pub async fn upsert_schedule(
         "INSERT INTO ci_schedules
              (project_id, kind, target_name, when_json, enabled, next_run_at, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (project_id, kind, target_name) DO UPDATE SET
+         ON CONFLICT (project_id, kind, target_name, target_system) DO UPDATE SET
              when_json = excluded.when_json,
              enabled = excluded.enabled,
              next_run_at = CASE
@@ -270,6 +316,84 @@ pub async fn upsert_schedule(
             next_run.into(),
             now_ms.into(),
             now_ms.into(),
+        ],
+    ))
+    .await?;
+    Ok(())
+}
+
+/// What `last_status` says of a schedule whose `when` Shelter does not understand. It never runs.
+const INVALID: &str = "invalid_when";
+
+/// Makes the scheduled effects of a project those in `effects`, which trunk's newest build evaluated.
+/// Whether a maintainer disabled one stays as it is.
+pub(super) async fn sync_effects(
+    txn: &impl ConnectionTrait,
+    project_id: &ProjectId,
+    effects: &[(&FlakeOutput, EffectMeta)],
+    now_ms: i64,
+) -> Result<(), DbErr> {
+    let mut kept = Vec::new();
+    for (output, meta) in effects
+        .iter()
+        .filter(|(_, meta)| meta.trigger == Trigger::Schedule)
+    {
+        let name = output.name.as_str();
+        let system = output.system.as_deref().unwrap_or(local_system());
+        kept.push(serde_json::json!([name, system]));
+        let raw = meta.when.clone().unwrap_or_else(|| serde_json::json!({}));
+        let when = ScheduleWhen::from_hercules_json(&raw)
+            .map(|when| when.at_stable_time(&format!("{project_id}:{name}:{system}")));
+        let (when_json, next_run, status) = match &when {
+            Some(when) => (
+                serde_json::to_string(when),
+                when.next_run_after(now_ms),
+                None,
+            ),
+            None => (serde_json::to_string(&raw), None, Some(INVALID)),
+        };
+        txn.execute_raw(statement(
+            "INSERT INTO ci_schedules
+                 (project_id, kind, target_name, target_system, effect_hosts, effect_timeout_secs,
+                  when_json, next_run_at, last_status, created_at, updated_at)
+             VALUES (?1, 'hercules_effect', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+             ON CONFLICT (project_id, kind, target_name, target_system) DO UPDATE SET
+                 effect_hosts = excluded.effect_hosts,
+                 effect_timeout_secs = excluded.effect_timeout_secs,
+                 when_json = excluded.when_json,
+                 next_run_at = CASE
+                     WHEN ci_schedules.enabled = 0 THEN NULL
+                     WHEN ci_schedules.when_json <> excluded.when_json OR ci_schedules.next_run_at IS NULL
+                         THEN excluded.next_run_at
+                     ELSE ci_schedules.next_run_at
+                 END,
+                 last_status = CASE
+                     WHEN excluded.last_status IS NOT NULL THEN excluded.last_status
+                     WHEN ci_schedules.last_status = 'invalid_when' THEN NULL
+                     ELSE ci_schedules.last_status
+                 END,
+                 updated_at = excluded.updated_at",
+            [
+                project_id.as_str().into(),
+                name.into(),
+                system.into(),
+                ci_effects::hosts_json(meta).into(),
+                meta.timeout().into(),
+                when_json.unwrap_or_else(|_| "{}".into()).into(),
+                next_run.into(),
+                status.into(),
+                now_ms.into(),
+            ],
+        ))
+        .await?;
+    }
+    txn.execute_raw(statement(
+        "DELETE FROM ci_schedules
+         WHERE project_id = ? AND kind = 'hercules_effect'
+           AND json_array(target_name, target_system) NOT IN (SELECT value FROM json_each(?))",
+        [
+            project_id.as_str().into(),
+            serde_json::Value::from(kept).to_string().into(),
         ],
     ))
     .await?;
@@ -348,6 +472,7 @@ pub(crate) async fn list_for_project(
         id: i64,
         kind: String,
         target_name: String,
+        target_system: String,
         enabled: i64,
         when_json: String,
         next_run_at: Option<i64>,
@@ -355,7 +480,7 @@ pub(crate) async fn list_for_project(
         last_status: Option<String>,
     }
     let rows = Row::find_by_statement(statement(
-        "SELECT id, kind, target_name, enabled, when_json, next_run_at, last_run_at, last_status
+        "SELECT id, kind, target_name, target_system, enabled, when_json, next_run_at, last_run_at, last_status
          FROM ci_schedules WHERE project_id = ? ORDER BY kind, target_name",
         [project_id.as_str().into()],
     ))
@@ -367,6 +492,7 @@ pub(crate) async fn list_for_project(
             id: r.id,
             kind: r.kind,
             target_name: r.target_name,
+            target_system: Some(r.target_system).filter(|system| !system.is_empty()),
             enabled: r.enabled != 0,
             when_json: r.when_json,
             next_run_at: r.next_run_at.and_then(DateTime::from_timestamp_millis),
@@ -390,20 +516,79 @@ pub fn spawn_scheduler(state: AppState) {
     });
 }
 
+/// The commit of `trunk()`, never of a tag or another ref with the bookmark's name.
+pub(crate) async fn trunk_head(state: &AppState, path: &str) -> ApiResult<String> {
+    let snapshot = state.registry.snapshot(&parsed(path)?).await?;
+    Ok(snapshot.resolve("trunk()").await?.hex())
+}
+
+fn parsed(path: &str) -> ApiResult<ProjectPath> {
+    ProjectPath::parse(path)
+        .ok_or_else(|| ApiError::internal(format!("bad stored project path {path:?}")))
+}
+
+/// The newest commit of trunk that passed the trunk builds of all its systems, apart from systems whose
+/// last runner is gone. A commit that trunk no
+/// longer has, because the bookmark was moved back, does not count.
+pub(crate) async fn latest_passed_trunk(
+    state: &AppState,
+    project: &ProjectId,
+    path: &str,
+) -> ApiResult<Option<String>> {
+    #[derive(FromQueryResult)]
+    struct Built {
+        commit_id: String,
+    }
+    // The last build of a commit on a system decides.
+    let sql = format!(
+        "SELECT j.commit_id FROM sandbox_jobs j
+         WHERE j.project_id = ? AND j.kind = 'trunk'
+           AND j.id = (SELECT max(o.id) FROM sandbox_jobs o
+                       WHERE o.project_id = j.project_id AND o.commit_id = j.commit_id
+                         AND o.kind = 'trunk' AND o.target_system = j.target_system)
+           AND NOT (j.effects_ready = 1 AND j.status <> 'passed')
+           AND NOT {}
+         GROUP BY j.commit_id HAVING min(j.status = 'passed') = 1
+         ORDER BY max(j.id) DESC LIMIT 32",
+        super::ci_runners::abandoned(state.ci.is_some())
+    );
+    let built = Built::find_by_statement(statement(sql, [project.as_str().into()]))
+        .all(&state.db)
+        .await?;
+    let snapshot = state.registry.snapshot(&parsed(path)?).await?;
+    for Built { commit_id } in built {
+        match snapshot
+            .resolve(&format!("::trunk() & commit_id({commit_id})"))
+            .await
+        {
+            Ok(_) => return Ok(Some(commit_id)),
+            Err(ResolveError::NotFound(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(None)
+}
+
+#[derive(FromQueryResult)]
+struct DueRow {
+    id: i64,
+    project_id: ProjectId,
+    path: String,
+    default_bookmark: String,
+    kind: String,
+    target_name: String,
+    target_system: String,
+    effect_hosts: Option<String>,
+    effect_timeout_secs: Option<i32>,
+    when_json: String,
+    next_run_at: i64,
+}
+
 /// Fires all enabled schedules with `next_run_at <= now_ms`. Returns how many fired.
 pub async fn run_due_schedules(state: &AppState, now_ms: i64) -> ApiResult<usize> {
-    #[derive(FromQueryResult)]
-    struct DueRow {
-        id: i64,
-        project_id: ProjectId,
-        path: String,
-        default_bookmark: String,
-        kind: String,
-        target_name: String,
-        when_json: String,
-    }
     let rows = DueRow::find_by_statement(statement(
-        "SELECT s.id, s.project_id, p.path, p.default_bookmark, s.kind, s.target_name, s.when_json
+        "SELECT s.id, s.project_id, p.path, p.default_bookmark, s.kind, s.target_name, s.target_system,
+                s.effect_hosts, s.effect_timeout_secs, s.when_json, s.next_run_at
          FROM ci_schedules s
          JOIN projects p ON p.id = s.project_id
          WHERE s.enabled = 1 AND s.next_run_at IS NOT NULL AND s.next_run_at <= ?",
@@ -414,93 +599,122 @@ pub async fn run_due_schedules(state: &AppState, now_ms: i64) -> ApiResult<usize
 
     let mut fired = 0usize;
     for row in rows {
-        let next_run = serde_json::from_str::<ScheduleWhen>(&row.when_json)
-            .ok()
-            .and_then(|w| w.next_run_after(now_ms));
-        let _ = state
-            .db
-            .execute_raw(statement(
-                "UPDATE ci_schedules SET next_run_at = ?, last_run_at = ?, updated_at = ? WHERE id = ?",
-                [
-                    next_run.into(),
-                    now_ms.into(),
-                    now_ms.into(),
-                    row.id.into(),
-                ],
-            ))
-            .await;
-
-        let Some(project_path) = ProjectPath::parse(&row.path) else {
-            continue;
-        };
-        let Ok(snapshot) = state.registry.snapshot(&project_path).await else {
-            continue;
-        };
-        let Ok(head_id) = snapshot.resolve(&row.default_bookmark).await else {
-            continue;
-        };
-        let head_hex = hex::encode(head_id.as_bytes());
-
-        let status = match row.kind.as_str() {
-            "hercules_effect" => {
-                match super::ci_effects::enqueue_scheduled_effect(
-                    state,
-                    &row.project_id,
-                    &row.default_bookmark,
-                    &head_hex,
-                    &row.target_name,
-                    now_ms,
-                )
-                .await
-                {
-                    Ok(true) => "queued",
-                    Ok(false) => "skipped",
-                    Err(_) => "error",
-                }
+        match fire(state, &row, now_ms).await {
+            Ok(did) => fired += usize::from(did),
+            // One project must not stop the schedules of the others. This one is due again next time.
+            Err(error) => {
+                tracing::warn!(schedule = row.id, project = row.path, %error, "a CI schedule failed");
             }
-            "reproducibility" => {
-                let job_key = format!("repro:{now_ms}:{}", row.target_name);
-                match state
-                    .db
-                    .execute_raw(statement(
-                        "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, bookmark, effect_name, target_system)
-                         SELECT ?, 'reproducibility', ?, ?, ?, ?, 'x86_64-linux'
-                         WHERE NOT EXISTS (
-                             SELECT 1 FROM sandbox_jobs
-                             WHERE project_id = ? AND kind = 'reproducibility' AND status IN ('queued', 'running')
-                         )",
-                        [
-                            row.project_id.as_str().into(),
-                            job_key.into(),
-                            head_hex.as_str().into(),
-                            row.default_bookmark.as_str().into(),
-                            row.target_name.as_str().into(),
-                            row.project_id.as_str().into(),
-                        ],
-                    ))
-                    .await
-                {
-                    Ok(res) if res.rows_affected() > 0 => {
-                        state.runner_hub.notify_jobs();
-                        "queued"
-                    }
-                    Ok(_) => "skipped",
-                    Err(_) => "error",
-                }
-            }
-            _ => "error",
-        };
-
-        let _ = state
-            .db
-            .execute_raw(statement(
-                "UPDATE ci_schedules SET last_status = ? WHERE id = ?",
-                [status.into(), row.id.into()],
-            ))
-            .await;
-        fired += 1;
+        }
+    }
+    if fired > 0 {
+        state.runner_hub.notify_jobs();
     }
     Ok(fired)
+}
+
+/// Queues what `row` schedules and sets its next time, both or neither. Gives whether it was still due.
+async fn fire(state: &AppState, row: &DueRow, now_ms: i64) -> ApiResult<bool> {
+    let commit = latest_passed_trunk(state, &row.project_id, &row.path).await;
+    let next_run = serde_json::from_str::<ScheduleWhen>(&row.when_json)
+        .ok()
+        .and_then(|when| when.next_run_after(now_ms));
+    let txn = state.db.begin_with_options(immediate()).await?;
+    let claimed = txn
+        .execute_raw(statement(
+            "UPDATE ci_schedules SET next_run_at = ?, last_run_at = ?, updated_at = ?
+             WHERE id = ? AND enabled = 1 AND next_run_at = ?",
+            [
+                next_run.into(),
+                now_ms.into(),
+                now_ms.into(),
+                row.id.into(),
+                row.next_run_at.into(),
+            ],
+        ))
+        .await?;
+    if claimed.rows_affected() == 0 {
+        return Ok(false);
+    }
+    let status = match &commit {
+        Err(error) => {
+            tracing::warn!(schedule = row.id, project = row.path, %error, "cannot read trunk for a CI schedule");
+            "error"
+        }
+        Ok(None) => "no_passed_build",
+        Ok(Some(commit)) => match row.kind.as_str() {
+            "hercules_effect" => {
+                let effects = ci_effects::evaluated_effects(&txn, &row.project_id, commit).await?;
+                let evaluated = effects.into_iter().find(|(output, _)| {
+                    output.name == row.target_name
+                        && output.system.as_deref() == Some(&row.target_system)
+                });
+                let effect = ScheduledEffect {
+                    project: &row.project_id,
+                    name: &row.target_name,
+                    system: &row.target_system,
+                    hosts: row.effect_hosts.clone(),
+                    timeout_secs: row.effect_timeout_secs,
+                    derivation: evaluated.and_then(|(output, _)| output.derivation),
+                };
+                let bookmark = &row.default_bookmark;
+                if ci_effects::enqueue_scheduled_effect(&txn, effect, bookmark, commit, now_ms)
+                    .await?
+                {
+                    "queued"
+                } else {
+                    "still_running"
+                }
+            }
+            _ => queue_reproducibility(state, &txn, row, commit, now_ms).await?,
+        },
+    };
+    txn.execute_raw(statement(
+        "UPDATE ci_schedules SET last_status = ? WHERE id = ?",
+        [status.into(), row.id.into()],
+    ))
+    .await?;
+    txn.commit().await?;
+    Ok(true)
+}
+
+/// Queues rebuilds of `commit` on every system that has a runner and no rebuild waiting or running.
+async fn queue_reproducibility(
+    state: &AppState,
+    txn: &impl ConnectionTrait,
+    row: &DueRow,
+    commit: &str,
+    now_ms: i64,
+) -> Result<&'static str, DbErr> {
+    let project = &row.project_id;
+    let systems =
+        super::ci_runners::eligible_systems_conn(txn, project, state.ci.is_some()).await?;
+    if systems.is_empty() {
+        return Ok("no_runner");
+    }
+    let mut queued = false;
+    for system in systems {
+        let inserted = txn
+            .execute_raw(statement(
+                "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, bookmark, effect_name, target_system)
+                 SELECT ?1, 'reproducibility', ?2, ?3, ?4, ?5, ?6
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM sandbox_jobs
+                     WHERE project_id = ?1 AND kind = 'reproducibility' AND target_system = ?6
+                       AND status IN ('queued', 'running'))",
+                [
+                    project.as_str().into(),
+                    format!("repro:{now_ms}:{}:{system}", row.target_name).into(),
+                    commit.into(),
+                    row.default_bookmark.as_str().into(),
+                    row.target_name.as_str().into(),
+                    system.into(),
+                ],
+            ))
+            .await?;
+        queued |= inserted.rows_affected() > 0;
+    }
+    Ok(if queued { "queued" } else { "still_running" })
 }
 
 #[cfg(test)]
@@ -550,6 +764,210 @@ mod tests {
         );
         assert!(
             ScheduleWhen::from_hercules_json(&serde_json::json!({ "dayOfMonth": 0 })).is_none()
+        );
+    }
+
+    use shelter_proto::pb;
+
+    use crate::server::proposals::rows;
+    use crate::tests::fixture::ProjectFixture;
+    use crate::tests::objects::Objects;
+    use crate::tests::{force, push_request, update};
+
+    fn effect(name: &str, when: serde_json::Value) -> (FlakeOutput, EffectMeta) {
+        let fingerprint = serde_json::json!({ "trigger": "schedule", "when": when }).to_string();
+        let meta = EffectMeta::parse(Some(&fingerprint)).unwrap();
+        let output = FlakeOutput {
+            kind: "effects".into(),
+            system: Some("aarch64-linux".into()),
+            name: name.into(),
+            derivation: Some(format!("/nix/store/{}-e.drv", "0".repeat(32))),
+            fingerprint: Some(fingerprint),
+            error: None,
+            cached_store_path: None,
+            cached_nar_size: None,
+            closure_size: None,
+            closure_paths: None,
+        };
+        (output, meta)
+    }
+
+    async fn sync(f: &ProjectFixture, project: &ProjectId, effects: &[(FlakeOutput, EffectMeta)]) {
+        let effects: Vec<_> = effects
+            .iter()
+            .map(|(output, meta)| (output, meta.clone()))
+            .collect();
+        sync_effects(&f.state.db, project, &effects, 0)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_schedule_runs_the_last_built_commit_of_trunk_whatever_tags_are_called() {
+        let f = ProjectFixture::new("alice/nightly").await;
+        let project = rows::project_id(&*f.project().await);
+        let mut objects = Objects::new();
+        let tree = objects.tree(&[("flake.nix", b"{ }")]);
+        let built = objects.commit(1, &[], &tree, "built");
+        let failed = objects.commit(2, &[&built], &tree, "failed");
+        f.push(objects, vec![update("main", None, Some(&failed))])
+            .await;
+        // Bob may only read, and pushes a tag with the bookmark's name.
+        let mut objects = Objects::new();
+        let tree = objects.tree(&[("flake.nix", b"{ evil }")]);
+        let evil = objects.commit(3, &[], &tree, "evil");
+        let mut push = push_request(objects.finish(), Vec::new());
+        push.tags = vec![update("main", None, Some(&evil))];
+        assert!(f.push_as(&f.bob, push).await.accepted);
+
+        // The pushes queued these builds; now they end.
+        let end = async |commit: &[u8], status: &str| {
+            let update = statement(
+                "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, status) VALUES (?, 'trunk', ?, ?, ?)
+                 ON CONFLICT DO NOTHING",
+                [project.as_str().into(), format!("t{}", commit[0]).into(), hex::encode(commit).into(), status.into()],
+            );
+            f.state.db.execute_raw(update).await.unwrap();
+        };
+        let clear = statement("DELETE FROM sandbox_jobs", []);
+        f.state.db.execute_raw(clear).await.unwrap();
+        end(&built, "passed").await;
+        end(&failed, "failed").await;
+        end(&evil, "passed").await;
+
+        sync(
+            &f,
+            &project,
+            &[effect("schedule.nightly", serde_json::json!({}))],
+        )
+        .await;
+        let year = 400 * 24 * 3600 * 1000;
+        assert_eq!(run_due_schedules(&f.state, year).await.unwrap(), 1);
+        // It is due once: nothing runs twice.
+        assert_eq!(run_due_schedules(&f.state, year).await.unwrap(), 0);
+        let job = f.state.db.query_one_raw(statement(
+            "SELECT commit_id, target_system, effect_trigger FROM sandbox_jobs WHERE kind = 'effect'",
+            [],
+        ));
+        let job = job.await.unwrap().unwrap();
+        let column = |index| job.try_get_by_index::<String>(index).unwrap();
+        assert_eq!(
+            (column(0), &*column(1), &*column(2)),
+            (hex::encode(&built), "aarch64-linux", "schedule")
+        );
+
+        // While that run waits, the next time of the schedule adds none.
+        assert_eq!(run_due_schedules(&f.state, 2 * year).await.unwrap(), 1);
+        let row = &list_for_project(&f.state.db, &project).await.unwrap()[0];
+        assert_eq!(row.last_status.as_deref(), Some("still_running"));
+
+        // Trunk moved back to before the built commit: that one no longer counts.
+        let mut objects = Objects::new();
+        let tree = objects.tree(&[("flake.nix", b"{ new }")]);
+        let new = objects.commit(4, &[], &tree, "new");
+        f.push(objects, vec![force("main", &new)]).await;
+        assert_eq!(
+            latest_passed_trunk(&f.state, &project, f.path)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(f.target(pb::RefKind::Tag, "main").await, Some(evil));
+    }
+
+    #[tokio::test]
+    async fn a_new_build_keeps_a_disabled_schedule_disabled_and_drops_removed_ones() {
+        let f = ProjectFixture::new("alice/sync").await;
+        let project = rows::project_id(&*f.project().await);
+        let daily = serde_json::json!({ "hour": 3, "minute": 0 });
+        sync(
+            &f,
+            &project,
+            &[
+                effect("schedule.a", daily.clone()),
+                effect("schedule.b", daily.clone()),
+            ],
+        )
+        .await;
+        f.state
+            .db
+            .execute_raw(statement(
+                "UPDATE ci_schedules SET enabled = 0, next_run_at = NULL WHERE target_name = 'schedule.a'",
+                [],
+            ))
+            .await
+            .unwrap();
+
+        let broken = serde_json::json!({ "hour": 99 });
+        sync(
+            &f,
+            &project,
+            &[effect("schedule.a", daily), effect("schedule.c", broken)],
+        )
+        .await;
+        let rows = list_for_project(&f.state.db, &project).await.unwrap();
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    &*row.target_name,
+                    row.enabled,
+                    row.next_run_at.is_some(),
+                    row.last_status.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("schedule.a", false, false, None),
+                ("schedule.c", true, false, Some(INVALID))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_schedule_without_an_hour_runs_once_a_day_at_the_same_time() {
+        let when = ScheduleWhen::from_hercules_json(&serde_json::json!({}))
+            .unwrap()
+            .at_stable_time("a");
+        let first = when.next_run_after(0).unwrap();
+        assert_eq!(when.next_run_after(first), Some(first + 24 * 3600 * 1000));
+        assert_eq!(when, ScheduleWhen::default().at_stable_time("a"));
+    }
+
+    #[tokio::test]
+    async fn an_old_table_keeps_its_schedules() {
+        let f = ProjectFixture::new("alice/upgrade").await;
+        let project = rows::project_id(&*f.project().await);
+        for sql in [
+            "DROP TABLE ci_schedules",
+            "CREATE TABLE ci_schedules (
+                 id INTEGER PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+                 kind TEXT NOT NULL, target_name TEXT NOT NULL, when_json TEXT NOT NULL,
+                 enabled INTEGER NOT NULL DEFAULT 1, next_run_at INTEGER, last_run_at INTEGER, last_status TEXT,
+                 created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                 UNIQUE (project_id, kind, target_name))",
+        ] {
+            f.state.db.execute_raw(statement(sql, [])).await.unwrap();
+        }
+        f.state
+            .db
+            .execute_raw(statement(
+                "INSERT INTO ci_schedules (project_id, kind, target_name, when_json, enabled, created_at, updated_at)
+                 VALUES (?, 'hercules_effect', 'schedule.a', '{}', 0, 1, 1)",
+                [project.as_str().into()],
+            ))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            sync_schema(&f.state.db).await.unwrap();
+        }
+        let rows = list_for_project(&f.state.db, &project).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].enabled, rows[0].target_system.as_deref()),
+            (false, Some("x86_64-linux"))
         );
     }
 }

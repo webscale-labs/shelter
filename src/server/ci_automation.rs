@@ -2,33 +2,37 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, ensure};
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::RepoPathBuf;
 use sea_orm::sea_query::StringLen;
-use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult, SqliteTransactionMode,
-    TransactionOptions, TransactionTrait as _,
-};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult, TransactionTrait as _};
+use shelter_proto::runner::{BuildPlan, JobLimits, ReproOutcome, ReproStatus, RunnerFileKind};
 use treat::extract::Extract;
 
 use super::ci::guest::{self, PreparedGuest};
 use super::ci::{self, CacheAccess, CheckStatus, Runner};
+use super::ci_effects::immediate;
 use super::ci_graph::BuildGraph;
+use super::ci_repro::{self, Rebuilt};
+use super::ci_shelter_pins::{OutputAudience, require_ci_output};
 use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
+use crate::server::built_closures;
+use crate::server::ci_cve::{ProposalCves, proposal_cves};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::lock_diff::{self, LockFileDiff};
 use crate::server::nix_cache::{self, Bundle};
 use crate::server::nix_diff::{
     ClosureDiff, ClosureSnapshot, ClosureSnapshotView, OutputClosureDiff,
 };
-use crate::server::nix_drv_diff::{DrvDiff, DrvSnapshot};
+use crate::server::nix_drv_diff::{ChangedInput, Changes, DrvDiff, DrvGraph, DrvSnapshot};
 use crate::server::nix_nixos_diff::{NixosHostDiff, NixosSummary};
 use crate::server::nix_store;
 use crate::server::project::Project;
@@ -36,20 +40,24 @@ use crate::server::query::statement;
 use crate::server::reads::project_path;
 use crate::server::repo::files::{EntryKind, PathRead};
 use crate::server::repo::snapshot::Snapshot;
+use crate::server::scip_index::{self, ScipResult};
 use crate::server::storage::{BuildArtifact, ProjectPath, now_millis};
 use crate::server::subprojects::is_wiki;
-use crate::server::typeid::{ProjectId, ProposalId};
+use crate::server::typeid::{ProjectId, ProposalId, UserId};
 
 /// The flake output kind CI builds.
 const PACKAGES: &str = "packages";
+const EFFECTS: &str = "effects";
+/// Indices of the project's code.
+const SCIP: &str = "scip";
 /// Default devShell kind cached automatically on trunk when `projects.cache_dev_shells` is enabled.
 const DEV_SHELLS: &str = "devShells";
-/// Default system key (used for backwards-compatible `job_key` formatting).
+/// The system whose jobs have no suffix in their `job_key`, as those from before other systems.
 const BUILD_SYSTEM: &str = "x86_64-linux";
 const MAX_OUTPUTS: usize = 1024;
 
 /// Native Nix system of this server's in-process runner.
-fn local_system() -> &'static str {
+pub(super) fn local_system() -> &'static str {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         "aarch64-linux"
@@ -64,10 +72,12 @@ const MAX_OUTPUT_ERROR_BYTES: usize = 512;
 /// Page visits cannot occupy an unlimited fraction of the queue. Push jobs are not dropped.
 const MAX_QUEUED_EVALUATIONS: i64 = 32;
 
+/// `AUTOINCREMENT`, since snapshots of VMs, debug tokens, live output, and certificates name a job by
+/// its ID: that of a deleted job must never become another one's.
 const SANDBOX_JOBS_DDL: &str = "CREATE TABLE IF NOT EXISTS sandbox_jobs (
-     id INTEGER PRIMARY KEY,
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
      project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
-     kind TEXT NOT NULL CHECK (kind IN ('trunk', 'proposal', 'eval', 'effect', 'scratch', 'reproducibility')),
+     kind TEXT NOT NULL CHECK (kind IN ('trunk', 'proposal', 'eval', 'effect', 'scratch', 'reproducibility', 'deploy')),
      job_key TEXT NOT NULL,
      commit_id TEXT NOT NULL,
      before_commit TEXT,
@@ -91,142 +101,93 @@ const SANDBOX_JOBS_DDL: &str = "CREATE TABLE IF NOT EXISTS sandbox_jobs (
      no_supersede INTEGER NOT NULL DEFAULT 0,
      result_json TEXT,
      effect_cert_issued_attempt INTEGER,
+     effect_trigger TEXT,
+     trunk_seq INTEGER,
+     effect_hosts TEXT,
+     effect_timeout_secs INTEGER,
+     effect_derivation TEXT,
+     effects_ready INTEGER NOT NULL DEFAULT 0,
+     finished_at INTEGER,
      UNIQUE (project_id, kind, job_key)
  )";
+
+/// Every column of [`SANDBOX_JOBS_DDL`].
+const JOB_COLUMNS: &[&str] = &[
+    "id",
+    "project_id",
+    "kind",
+    "job_key",
+    "commit_id",
+    "before_commit",
+    "proposal_id",
+    "proposal_number",
+    "status",
+    "manifest",
+    "changes",
+    "log",
+    "image_id",
+    "build_graph",
+    "eval_stats",
+    "target_system",
+    "required_labels",
+    "runner_id",
+    "lease_token_hash",
+    "lease_expires_at",
+    "attempt",
+    "bookmark",
+    "effect_name",
+    "no_supersede",
+    "result_json",
+    "effect_cert_issued_attempt",
+    "effect_trigger",
+    "trunk_seq",
+    "effect_hosts",
+    "effect_timeout_secs",
+    "effect_derivation",
+    "effects_ready",
+    "finished_at",
+];
 
 pub(super) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
     db.execute_raw(statement(SANDBOX_JOBS_DDL, [])).await?;
 
-    // Upgrade older databases whose `sandbox_jobs` table has narrower CHECK constraints on `kind`
-    // or `status` via an idempotent table rebuild.
-    let existing_sql: Option<String> = db
-        .query_one_raw(statement(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sandbox_jobs'",
-            [],
-        ))
-        .await?
-        .and_then(|row| row.try_get_by_index(0).ok());
+    #[derive(FromQueryResult)]
+    struct Column {
+        name: String,
+    }
+    let columns = async |table: &str| -> Result<Vec<String>, DbErr> {
+        let columns = Column::find_by_statement(statement(
+            "SELECT name FROM pragma_table_info(?)",
+            [table.into()],
+        ));
+        Ok(columns.all(db).await?.into_iter().map(|c| c.name).collect())
+    };
 
-    let needs_rebuild = existing_sql
-        .as_deref()
-        .is_some_and(|sql| !sql.contains("'effect'") || !sql.contains("'superseded'"));
-
-    if needs_rebuild {
-        #[derive(FromQueryResult)]
-        struct Col {
-            name: String,
-        }
-        let cols: HashSet<String> = Col::find_by_statement(statement(
-            "SELECT name FROM pragma_table_info('sandbox_jobs')",
-            [],
-        ))
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|c| c.name)
-        .collect();
-
-        let sel = |col: &str, default_expr: &str| -> String {
-            if cols.contains(col) {
-                col.to_owned()
-            } else {
-                default_expr.to_owned()
-            }
-        };
-
-        let copy_sql = format!(
-            "INSERT INTO sandbox_jobs_v2 (
-                 id, project_id, kind, job_key, commit_id, before_commit, proposal_id,
-                 proposal_number, status, manifest, changes, log, image_id, build_graph,
-                 eval_stats, target_system, required_labels, runner_id, lease_token_hash,
-                 lease_expires_at, attempt, bookmark, effect_name, no_supersede, result_json,
-                 effect_cert_issued_attempt
-             )
-             SELECT
-                 id, project_id, kind, job_key, commit_id, before_commit, proposal_id,
-                 proposal_number, status, manifest, changes, log, {}, {},
-                 {}, {}, {}, {}, {},
-                 {}, {}, {}, {}, {}, {},
-                 {}
-             FROM sandbox_jobs",
-            sel("image_id", "NULL"),
-            sel("build_graph", "NULL"),
-            sel("eval_stats", "NULL"),
-            sel("target_system", "'x86_64-linux'"),
-            sel("required_labels", "'[]'"),
-            sel("runner_id", "NULL"),
-            sel("lease_token_hash", "NULL"),
-            sel("lease_expires_at", "NULL"),
-            sel("attempt", "0"),
-            sel("bookmark", "NULL"),
-            sel("effect_name", "NULL"),
-            sel("no_supersede", "0"),
-            sel("result_json", "NULL"),
-            sel("effect_cert_issued_attempt", "NULL"),
-        );
-
-        let create_v2 = SANDBOX_JOBS_DDL.replace(
-            "CREATE TABLE IF NOT EXISTS sandbox_jobs",
-            "CREATE TABLE sandbox_jobs_v2",
-        );
-
-        let txn = db
-            .begin_with_options(TransactionOptions {
-                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
-                ..Default::default()
-            })
-            .await?;
-        txn.execute_raw(statement("DROP TABLE IF EXISTS sandbox_jobs_v2", []))
-            .await?;
-        txn.execute_raw(statement(&create_v2, [])).await?;
-        txn.execute_raw(statement(&copy_sql, [])).await?;
-        txn.execute_raw(statement("DROP TABLE sandbox_jobs", []))
-            .await?;
-        txn.execute_raw(statement(
-            "ALTER TABLE sandbox_jobs_v2 RENAME TO sandbox_jobs",
-            [],
-        ))
-        .await?;
-        txn.commit().await?;
-    } else {
-        ci::add_missing_columns(
+    // An older table lacks columns, its CHECK constraints refuse the newer kinds and statuses, or it
+    // gives the IDs of deleted jobs to new ones.
+    let old = columns("sandbox_jobs").await?;
+    let current = super::db::table_sql(db, "sandbox_jobs").await?;
+    let complete = JOB_COLUMNS
+        .iter()
+        .all(|column| old.iter().any(|name| name == column))
+        && ["'deploy'", "'superseded'", "AUTOINCREMENT"]
+            .iter()
+            .all(|value| current.contains(value));
+    if !complete {
+        super::db::rebuild_table(
             db,
             "sandbox_jobs",
+            SANDBOX_JOBS_DDL,
+            JOB_COLUMNS,
             &[
-                "image_id",
-                "build_graph",
-                "eval_stats",
-                "bookmark",
-                "effect_name",
-                "result_json",
+                ("ci_debug_snapshots", "job_id"),
+                ("ci_debug_tokens", "job_id"),
+                ("ci_debug_sessions", "job_id"),
+                ("secret_audit_events", "job_id"),
+                ("shelter_scratch_runs", "job_id"),
             ],
         )
         .await?;
-        #[derive(FromQueryResult)]
-        struct Col {
-            name: String,
-        }
-        let present: HashSet<String> = Col::find_by_statement(statement(
-            "SELECT name FROM pragma_table_info('sandbox_jobs')",
-            [],
-        ))
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|c| c.name)
-        .collect();
-        for (col, ddl) in [
-            ("no_supersede", "INTEGER NOT NULL DEFAULT 0"),
-            ("effect_cert_issued_attempt", "INTEGER"),
-        ] {
-            if !present.contains(col) {
-                db.execute_raw(statement(
-                    &format!("ALTER TABLE sandbox_jobs ADD COLUMN {col} {ddl}"),
-                    [],
-                ))
-                .await?;
-            }
-        }
     }
 
     for index in [
@@ -234,38 +195,51 @@ pub(super) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_commit ON sandbox_jobs (project_id, commit_id, kind, id)",
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_proposal ON sandbox_jobs (proposal_id, commit_id, id)",
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_bookmark ON sandbox_jobs (project_id, bookmark, kind, status, id)",
+        "CREATE INDEX IF NOT EXISTS sandbox_jobs_lease ON sandbox_jobs (status, lease_expires_at) WHERE status = 'running'",
     ] {
         db.execute_raw(statement(index, [])).await?;
     }
     Ok(())
 }
 
+/// How often a job is started again after a server or a runner disappeared with it.
+pub(super) const MAX_ATTEMPTS: i64 = 2;
+
+/// Ends or requeues the jobs that ran in this server's process when it stopped. Those of remote runners
+/// go on: their leases end if their runners are gone too.
 pub(super) async fn recover(db: &DatabaseConnection) -> Result<(), DbErr> {
-    // Non-idempotent effects must never be automatically retried after a crash/restart.
+    // An effect may have changed something already, and a job that was running at every crash may
+    // be what causes them.
     db.execute_raw(statement(
         "UPDATE sandbox_jobs
-         SET status = 'error',
-             log = COALESCE(log, '') || '\nInterrupted by server restart; effects are not automatically retried.'
-         WHERE status = 'running' AND kind = 'effect'",
-        [],
+         SET status = 'error', finished_at = ?,
+             log = CASE kind WHEN 'effect'
+                 THEN COALESCE(log, '') || '\nInterrupted by a server restart. Effects are not run again by themselves.'
+                 ELSE 'The server stopped twice while this job ran; not retried.' END
+         WHERE status = 'running' AND runner_id IS NULL AND (kind = 'effect' OR attempt >= ?)",
+        [now_millis().into(), MAX_ATTEMPTS.into()],
     ))
     .await?;
     db.execute_raw(statement(
-        "UPDATE sandbox_jobs SET status = 'queued' WHERE status = 'running' AND kind <> 'effect'",
+        "UPDATE sandbox_jobs SET status = 'queued', log = NULL
+         WHERE status = 'running' AND runner_id IS NULL",
         [],
     ))
     .await?;
     Ok(())
 }
 
+/// Queues the build of `after`, the new tip of the default bookmark, for every system that has a runner.
+/// `local` says whether this server runs jobs itself.
 pub(crate) async fn queue_trunk(
     tx: &impl ConnectionTrait,
     project: &ProjectId,
     seq: u64,
     before: Option<&str>,
     after: &str,
+    local: bool,
 ) -> Result<(), DbErr> {
-    let systems = super::ci_runners::eligible_systems_conn(tx, project, true).await?;
+    let systems = super::ci_runners::eligible_systems_conn(tx, project, local).await?;
     for system in systems {
         let job_key = if system == BUILD_SYSTEM {
             seq.to_string()
@@ -301,30 +275,76 @@ pub(crate) async fn queue_proposal(
     version: i32,
     local: bool,
 ) -> Result<(), DbErr> {
-    let systems = super::ci_runners::eligible_systems_conn(tx, project, true).await?;
-    for system in systems {
+    let run = ProposalRun {
+        project,
+        proposal: proposal.as_str(),
+        number,
+        commit,
+        base,
+        key: format!("{proposal}:{version}"),
+    };
+    queue_checks(tx, &run, local).await?;
+    queue_evaluation(tx, project, commit, Some(number), local).await?;
+    Ok(())
+}
+
+/// The checks of a commit of a proposal, on every system that has a runner.
+pub(super) struct ProposalRun<'a> {
+    pub(super) project: &'a ProjectId,
+    pub(super) proposal: &'a str,
+    pub(super) number: i32,
+    pub(super) commit: &'a str,
+    pub(super) base: &'a str,
+    /// Unique among the runs of the project. A second one with it queues nothing.
+    pub(super) key: String,
+}
+
+/// Queues `run`. `local` says whether this server runs jobs itself.
+pub(super) async fn queue_checks(
+    db: &impl ConnectionTrait,
+    run: &ProposalRun<'_>,
+    local: bool,
+) -> Result<(), DbErr> {
+    for system in super::ci_runners::eligible_systems_conn(db, run.project, local).await? {
         let job_key = if system == BUILD_SYSTEM {
-            format!("{proposal}:{version}")
+            run.key.clone()
         } else {
-            format!("{proposal}:{version}:{system}")
+            format!("{}:{system}", run.key)
         };
-        tx.execute_raw(statement(
+        db.execute_raw(statement(
             "INSERT INTO sandbox_jobs
                  (project_id, kind, job_key, proposal_id, proposal_number, commit_id, before_commit, target_system)
              VALUES (?, 'proposal', ?, ?, ?, ?, ?, ?) ON CONFLICT (project_id, kind, job_key) DO NOTHING",
             [
-                project.to_string().into(),
+                run.project.as_str().into(),
                 job_key.into(),
-                proposal.to_string().into(),
-                number.into(),
-                commit.into(),
-                base.into(),
+                run.proposal.into(),
+                run.number.into(),
+                run.commit.into(),
+                run.base.into(),
                 system.into(),
             ],
         ))
         .await?;
     }
-    queue_evaluation(tx, project, commit, Some(number), local).await?;
+    Ok(())
+}
+
+/// Evaluates `commit`, the tip of proposal `#number`, again if that failed: its jobs can fetch more now.
+pub(super) async fn evaluate_again(
+    db: &impl ConnectionTrait,
+    project: &ProjectId,
+    commit: &str,
+    number: i32,
+    local: bool,
+) -> Result<(), DbErr> {
+    db.execute_raw(statement(
+        "DELETE FROM sandbox_jobs WHERE project_id = ? AND commit_id = ? AND kind = 'eval'
+         AND status IN ('failed', 'timed_out', 'error')",
+        [project.as_str().into(), commit.into()],
+    ))
+    .await?;
+    queue_evaluation(db, project, commit, Some(number), local).await?;
     Ok(())
 }
 
@@ -333,6 +353,33 @@ pub(crate) async fn queue_proposal(
 /// `proposal` is the number of the proposal whose tip it is, or `None` for a page visit. Page visits
 /// run first, and only they are refused when the queue is full. The row's `proposal_id` stays empty:
 /// it marks the jobs that run a proposal's checks.
+/// Deletes the queued evaluation `job` if the SQL condition `abandoned` still holds for it, and queues it
+/// for another system if one has a runner. Without the row, a visit to its page can queue it again.
+pub(super) async fn move_evaluation(
+    state: &AppState,
+    job: &Job,
+    abandoned: &str,
+) -> Result<bool, DbErr> {
+    let local = state.ci.is_some();
+    let (project, commit) = (&job.project_id, &job.commit_id);
+    let txn = state.db.begin_with_options(immediate()).await?;
+    let sql = format!("DELETE FROM sandbox_jobs AS j WHERE id = ? AND {abandoned}");
+    let deleted = txn.execute_raw(statement(sql, [job.id.into()])).await?;
+    if deleted.rows_affected() == 0 {
+        return Ok(false);
+    }
+    let systems = super::ci_runners::eligible_systems_conn(&txn, project, local).await?;
+    let queued = !systems.is_empty()
+        && queue_evaluation(&txn, project, commit, job.proposal_number, local).await?;
+    txn.commit().await?;
+    if queued {
+        state.runner_hub.notify_jobs();
+    } else {
+        finished(state, job).await;
+    }
+    Ok(true)
+}
+
 async fn queue_evaluation(
     db: &impl ConnectionTrait,
     project: &ProjectId,
@@ -343,9 +390,9 @@ async fn queue_evaluation(
     let systems = super::ci_runners::eligible_systems_conn(db, project, local).await?;
     let target_system = systems
         .iter()
-        .find(|s| s.as_str() == BUILD_SYSTEM)
+        .find(|s| s.as_str() == local_system())
         .or_else(|| systems.first())
-        .map_or(BUILD_SYSTEM, String::as_str);
+        .map_or(local_system(), String::as_str);
     let inserted = db
         .execute_raw(statement(
             "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system, proposal_number)
@@ -492,6 +539,9 @@ pub(super) struct Manifest {
     pub(super) outputs: Vec<FlakeOutput>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) drvs: BTreeMap<String, DrvSnapshot>,
+    /// What the outputs are built from, to explain a rebuild.
+    #[serde(default, skip_serializing_if = "DrvGraph::is_empty")]
+    graph: DrvGraph,
     /// Bounded semantic NixOS summaries keyed by `nixosConfigurations.<host>` name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) nixos_summaries: BTreeMap<String, NixosSummary>,
@@ -502,6 +552,25 @@ pub(super) struct Manifest {
 }
 
 impl Manifest {
+    /// The derivation, name and system of every package.
+    pub(super) fn packages(&self) -> Vec<(String, String, String)> {
+        let packages = self.outputs.iter().filter(|output| output.kind == PACKAGES);
+        packages
+            .filter_map(|output| {
+                let derivation = output.derivation.clone()?;
+                Some((derivation, output.name.clone(), output.system.clone()?))
+            })
+            .collect()
+    }
+
+    /// Adds what the host measured of the evaluation.
+    pub(super) fn set_cost(&mut self, duration_ms: Option<u64>, peak_rss_bytes: Option<u64>) {
+        if let Some(stats) = &mut self.stats {
+            stats.duration_ms = duration_ms.and_then(|ms| i64::try_from(ms).ok());
+            stats.peak_rss_bytes = peak_rss_bytes.and_then(|bytes| i64::try_from(bytes).ok());
+        }
+    }
+
     /// The value of `sandbox_jobs.eval_stats`.
     pub(super) fn stats_json(&self) -> Option<String> {
         self.stats
@@ -521,6 +590,8 @@ struct RawManifest {
     outputs: Vec<RawFlakeOutput>,
     #[serde(default)]
     drvs: BTreeMap<String, DrvSnapshot>,
+    #[serde(default)]
+    graph: DrvGraph,
     #[serde(default)]
     nixos_summaries: BTreeMap<String, NixosSummary>,
     #[serde(default)]
@@ -583,6 +654,7 @@ impl From<RawManifest> for Manifest {
             eval_status,
             outputs,
             drvs: raw.drvs,
+            graph: raw.graph,
             nixos_summaries,
             stats,
         }
@@ -599,20 +671,29 @@ fn stored_changes(json: &str) -> Result<Vec<FlakeChange>, serde_json::Error> {
         name: String,
         change: Change,
         #[serde(default)]
-        drv_diff: Option<DrvDiff>,
+        drv_diff: Option<serde_json::Value>,
     }
     let changes: Vec<StoredChange> = serde_json::from_str(json)?;
-    Ok(changes
+    changes
         .into_iter()
-        .map(|item| FlakeChange {
-            kind: item.kind,
-            system: item.system,
-            name: item.name,
-            change: item.change,
-            closure_diff: None,
-            drv_diff: item.drv_diff,
+        .map(|item| {
+            let drv_diff = item.drv_diff.map(|mut diff| {
+                if let Some(diff) = diff.as_object_mut() {
+                    diff.entry("causalChain")
+                        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+                }
+                serde_json::from_value::<DrvDiff>(diff)
+            });
+            Ok(FlakeChange {
+                kind: item.kind,
+                system: item.system,
+                name: item.name,
+                change: item.change,
+                closure_diff: None,
+                drv_diff: drv_diff.transpose()?,
+            })
         })
-        .collect())
+        .collect()
 }
 
 pub(super) fn decode_stored_manifest(json: &str) -> Result<Manifest, serde_json::Error> {
@@ -622,6 +703,7 @@ pub(super) fn decode_stored_manifest(json: &str) -> Result<Manifest, serde_json:
 #[treat::schema]
 #[derive(Clone, Debug)]
 pub struct SystemRunStatus {
+    pub job_id: i64,
     pub system: String,
     pub status: EvaluationStatus,
     pub runner_name: Option<String>,
@@ -639,6 +721,8 @@ pub struct FlakeEvaluation {
     pub graph: Option<BuildGraph>,
     /// Per-system execution status and runner attribution for this commit.
     pub system_runs: Vec<SystemRunStatus>,
+    /// Only the status is there, as the rest can show inputs that the viewer can't read. `log` says so.
+    pub output_hidden: bool,
 }
 
 impl FlakeEvaluation {
@@ -652,6 +736,7 @@ impl FlakeEvaluation {
             changes: None,
             graph: None,
             system_runs: Vec::new(),
+            output_hidden: false,
         }
     }
 }
@@ -675,7 +760,7 @@ fn evaluation_key(commit: &str) -> String {
 /// The exact revision a Flake page shows.
 struct Revision {
     path: ProjectPath,
-    project_id: String,
+    project_id: ProjectId,
     commit: String,
     id: CommitId,
 }
@@ -684,7 +769,7 @@ impl Revision {
     async fn resolve(state: &AppState, path: &str, commit: String) -> ApiResult<Self> {
         let path = project_path(path)?;
         let project = state.registry.get(&path).await?;
-        let project_id = crate::server::proposals::rows::project_id(&project).to_string();
+        let project_id = crate::server::proposals::rows::project_id(&project);
         let invalid = || ApiError::bad_request("bad_commit_id", "Invalid flake evaluation commit");
         if commit.len() != 2 * project.id_len() || commit.bytes().any(|c| c.is_ascii_uppercase()) {
             return Err(invalid());
@@ -698,12 +783,35 @@ impl Revision {
         })
     }
 
-    async fn recorded(&self, state: &AppState) -> ApiResult<Option<FlakeEvaluation>> {
-        let Some(row) = StoredEvaluation::find_by_statement(statement(
-            "SELECT status, before_commit, manifest, changes, log, build_graph FROM sandbox_jobs
+    /// Why `viewer` may not see what jobs for `commit` of the project gave.
+    async fn refusal(
+        &self,
+        state: &AppState,
+        viewer: &UserId,
+        commit: &str,
+    ) -> ApiResult<Option<String>> {
+        OutputAudience::of(state, &self.project_id, commit)
+            .await?
+            .refusal(&state.db, Some(viewer))
+            .await
+    }
+
+    /// The recorded evaluation as `viewer` may see it: at least its status.
+    async fn recorded(
+        &self,
+        state: &AppState,
+        viewer: &UserId,
+    ) -> ApiResult<Option<FlakeEvaluation>> {
+        // The build of a system whose last runner is gone says less than any other.
+        let sql = format!(
+            "SELECT status, before_commit, manifest, changes, log, build_graph FROM sandbox_jobs j
              WHERE project_id = ? AND commit_id = ?
              AND (kind = 'trunk' OR (kind = 'eval' AND (job_key = ? OR status = 'passed')))
-             ORDER BY CASE kind WHEN 'trunk' THEN 0 ELSE 1 END, id DESC LIMIT 1",
+             ORDER BY CASE kind WHEN 'trunk' THEN 0 ELSE 1 END, {}, id DESC LIMIT 1",
+            super::ci_runners::abandoned(state.ci.is_some())
+        );
+        let Some(row) = StoredEvaluation::find_by_statement(statement(
+            sql,
             [
                 self.project_id.as_str().into(),
                 self.commit.as_str().into(),
@@ -715,11 +823,8 @@ impl Revision {
         else {
             return Ok(None);
         };
-        let has_remote = if let Ok(pid) = ProjectId::parse(&self.project_id) {
-            super::ci_runners::has_enabled_runner(&state.db, Some(&pid)).await?
-        } else {
-            false
-        };
+        let has_remote =
+            super::ci_runners::has_enabled_runner(&state.db, Some(&self.project_id)).await?;
         if state.ci.is_none()
             && !has_remote
             && matches!(row.status, CheckStatus::Queued | CheckStatus::Running)
@@ -729,6 +834,19 @@ impl Revision {
                 None,
             )));
         }
+        let system_runs = self.system_runs(state).await?;
+        if let Some(refusal) = self.refusal(state, viewer, &self.commit).await? {
+            return Ok(Some(FlakeEvaluation {
+                system_runs,
+                output_hidden: true,
+                ..FlakeEvaluation::empty(row.status.into(), Some(refusal))
+            }));
+        }
+        // The changes and the log also show the revision before.
+        let before_refusal = match &row.before_commit {
+            Some(before) => self.refusal(state, viewer, before).await?,
+            None => None,
+        };
         let invalid = |error| {
             ApiError::internal(format!(
                 "could not read the saved flake evaluation: {error}"
@@ -744,6 +862,7 @@ impl Revision {
         let mut changes = row
             .changes
             .as_deref()
+            .filter(|_| before_refusal.is_none())
             .map(stored_changes)
             .transpose()
             .map_err(invalid)?;
@@ -759,7 +878,7 @@ impl Revision {
         if let Some(project) = &project {
             let builds = project
                 .storage
-                .read_builds(project.id, &self.commit)
+                .read_all_builds(project.id, &self.commit)
                 .await
                 .unwrap_or_default();
             for output in &mut manifest.outputs {
@@ -781,9 +900,7 @@ impl Revision {
                 } else {
                     (system.to_owned(), output.name.clone())
                 };
-                if let Some(snap_json) = new_snaps
-                    .get(&snap_key)
-                    .or_else(|| new_snaps.get(&(system.to_owned(), output.name.clone())))
+                if let Some(snap_json) = new_snaps.get(&snap_key)
                     && let Ok(snap) = ClosureSnapshot::parse(snap_json)
                 {
                     let view = snap.to_view();
@@ -822,15 +939,30 @@ impl Revision {
             .build_graph
             .as_deref()
             .and_then(|json| BuildGraph::parse(json).ok());
+        Ok(Some(FlakeEvaluation {
+            status: row.status.into(),
+            eval_status: manifest.eval_status,
+            description: manifest.description,
+            outputs: manifest.outputs,
+            changes,
+            log: before_refusal.or(row.log),
+            graph,
+            system_runs,
+            output_hidden: false,
+        }))
+    }
+
+    async fn system_runs(&self, state: &AppState) -> Result<Vec<SystemRunStatus>, DbErr> {
         #[derive(FromQueryResult)]
         struct SysRunRow {
+            id: i64,
             target_system: String,
             status: CheckStatus,
             runner_name: Option<String>,
         }
         let sys_rows = SysRunRow::find_by_statement(statement(
-            "SELECT j.target_system, j.status,
-                    COALESCE(r.name, CASE WHEN j.runner_id IS NULL AND j.status != 'queued' THEN 'local' ELSE NULL END) AS runner_name
+            "SELECT j.id, j.target_system, j.status,
+                    COALESCE(r.name, CASE WHEN j.runner_id IS NULL AND j.status != 'queued' AND j.attempt > 0 THEN 'local' ELSE NULL END) AS runner_name
              FROM sandbox_jobs j
              LEFT JOIN ci_runners r ON r.id = j.runner_id
              WHERE j.project_id = ? AND j.commit_id = ? AND j.kind IN ('trunk', 'eval')
@@ -838,13 +970,13 @@ impl Revision {
             [self.project_id.as_str().into(), self.commit.as_str().into()],
         ))
         .all(&state.db)
-        .await
-        .unwrap_or_default();
+        .await?;
         let mut seen_systems = HashSet::new();
         let mut system_runs = Vec::new();
         for r in sys_rows {
             if seen_systems.insert(r.target_system.clone()) {
                 system_runs.push(SystemRunStatus {
+                    job_id: r.id,
                     system: r.target_system,
                     status: r.status.into(),
                     runner_name: r.runner_name,
@@ -852,22 +984,14 @@ impl Revision {
             }
         }
         system_runs.sort_by(|a, b| a.system.cmp(&b.system));
-        Ok(Some(FlakeEvaluation {
-            status: row.status.into(),
-            eval_status: manifest.eval_status,
-            description: manifest.description,
-            outputs: manifest.outputs,
-            changes,
-            log: row.log,
-            graph,
-            system_runs,
-        }))
+        Ok(system_runs)
     }
 }
 
 /// Closure diffs for every package output built at both `from` and `to` (REST & RPC helper).
 pub async fn compare_closures(
     state: &AppState,
+    viewer: &UserId,
     path: &ProjectPath,
     from: &str,
     to: &str,
@@ -876,6 +1000,10 @@ pub async fn compare_closures(
     let from_id = snapshot.resolve(from).await?;
     let to_id = snapshot.resolve(to).await?;
     let project = snapshot.project();
+    let project_id = crate::server::proposals::rows::project_id(project);
+    for commit in [&from_id, &to_id] {
+        require_ci_output(state, Some(viewer), &project_id, &commit.hex()).await?;
+    }
     let old_snaps = project
         .storage
         .read_closure_snapshots(project.id, &from_id.hex())
@@ -916,6 +1044,10 @@ pub async fn closure_diff(
 ) -> ApiResult<Option<ClosureDiff>> {
     let path = access::project_path(state, &viewer.user().id, &path).await?;
     let project = state.registry.get(&path).await?;
+    let project_id = crate::server::proposals::rows::project_id(&project);
+    for commit in [&from_commit, &to_commit] {
+        require_ci_output(state, Some(&viewer.user().id), &project_id, commit).await?;
+    }
     let Some(old_json) = project
         .storage
         .read_closure_snapshot(project.id, &from_commit, &system, &attr)
@@ -951,6 +1083,8 @@ pub async fn closure_snapshot(
 ) -> ApiResult<Option<ClosureSnapshotView>> {
     let path = access::project_path(state, &viewer.user().id, &path).await?;
     let project = state.registry.get(&path).await?;
+    let project_id = crate::server::proposals::rows::project_id(&project);
+    require_ci_output(state, Some(&viewer.user().id), &project_id, &commit).await?;
     let Some(json) = project
         .storage
         .read_closure_snapshot(project.id, &commit, &system, &attr)
@@ -1036,12 +1170,25 @@ pub struct ProposalNixImpact {
     pub head_eval_errors: i64,
     /// Null unless both revisions were evaluated completely and under equal conditions.
     pub eval_cost: Option<EvalCost>,
-    /// Newly added/removed CVEs per changed output (head minus base, with repo TOML whitelist).
+    /// The CVEs that each changed package adds and removes, without those that the repository's
+    /// whitelist accepts.
     pub cve_diffs: Vec<crate::server::ci_cve::OutputCveDiff>,
+    /// Whether every changed output that users run was scanned and compared with trunk's. False
+    /// without a vulnerability database or closure data, and if CI doesn't build one of them, such as
+    /// a host: no CVE in `cve_diffs` then proves nothing about it, and `cve_note` names it.
+    pub cve_scanned: bool,
+    /// Whether that holds for every changed package that CI builds, and it built at least one if
+    /// there are outputs that it doesn't build. Lock updates may merge by themselves on this.
+    pub cve_built_scanned: bool,
+    /// Why the CVEs weren't scanned completely, or what is wrong with the whitelist.
+    pub cve_note: Option<String>,
     /// Semantic NixOS system diffs (systemd units, firewall ports, `/etc`, packages, kernel).
     pub nixos_diffs: Vec<NixosHostDiff>,
     /// Whether an evaluation of the commit is queued or running, so asking again will show more.
     pub evaluating: bool,
+    /// Why the viewer sees only the lock file changes: what the evaluations of the two commits gave
+    /// can show inputs that the viewer can't read.
+    pub output_hidden: Option<String>,
 }
 
 /// Computes the Nix impact (lockfile diffs, evaluated output changes, and closure deltas) of
@@ -1119,7 +1266,34 @@ pub(crate) async fn proposal_nix_impact_inner(
     }
 
     let project = snapshot.project();
-    let project_type_id = crate::server::proposals::rows::project_id(project).to_string();
+    let project_id = crate::server::proposals::rows::project_id(project);
+    let project_type_id = project_id.to_string();
+    let mut output_hidden = None;
+    for commit in std::iter::once(&head_hex).chain(&base_hex) {
+        let audience = OutputAudience::of(state, &project_id, commit).await?;
+        if let Some(refusal) = audience.refusal(&state.db, Some(user_id)).await? {
+            output_hidden = Some(refusal);
+            break;
+        }
+    }
+    if output_hidden.is_some() {
+        return Ok(ProposalNixImpact {
+            base_commit: base_hex,
+            head_commit: head_hex,
+            has_nix,
+            lock_diffs,
+            output_changes: None,
+            nixos_diffs: Vec::new(),
+            head_eval_errors: 0,
+            eval_cost: None,
+            cve_diffs: Vec::new(),
+            cve_scanned: false,
+            cve_built_scanned: false,
+            cve_note: None,
+            evaluating: false,
+            output_hidden,
+        });
+    }
     let load_manifest = async |commit_hex: &str| -> Option<Manifest> {
         let row = state
             .db
@@ -1155,64 +1329,87 @@ pub(crate) async fn proposal_nix_impact_inner(
         _ => Vec::new(),
     };
 
-    // Enrich each modified derivation's causal chain with changed repo files & bumped lock inputs.
-    if let Some(changes) = output_changes.as_mut()
-        && changes.iter().any(|c| c.drv_diff.is_some())
+    if let (Some(changes), Some(before), Some(after)) =
+        (output_changes.as_mut(), &base_manifest, &head_manifest)
+        && changes.iter().any(|change| change.drv_diff.is_some())
     {
-        let bumped_inputs: Vec<String> = lock_diffs
-            .iter()
-            .flat_map(|ld| ld.entries.iter().map(|e| e.name.clone()))
-            .collect();
-        let changed_files: Vec<String> = match base_hex.as_deref() {
-            Some(base) => crate::server::reads::compare(state, &path, base, &head_hex)
-                .await
-                .map(|diff| diff.files.into_iter().map(|f| f.path).take(64).collect())
-                .unwrap_or_default(),
-            None => Vec::new(),
+        let differences = Changes {
+            files: match base_hex.as_deref() {
+                Some(base) => crate::server::reads::compare(state, &path, base, &head_hex)
+                    .await
+                    .ok()
+                    .filter(|diff| {
+                        // Only a complete list says what else could be the cause.
+                        !diff.truncated
+                            && !diff.too_complex
+                            && usize::try_from(diff.changed) == Ok(diff.files.len())
+                    })
+                    .map(|diff| diff.files.into_iter().map(|file| file.path).collect()),
+                None => None,
+            },
+            inputs: lock_diffs
+                .iter()
+                .flat_map(|diff| &diff.entries)
+                .map(|entry| {
+                    ChangedInput::new(
+                        &entry.name,
+                        entry.old_nar_hash.as_deref(),
+                        entry.new_nar_hash.as_deref(),
+                    )
+                })
+                .collect(),
         };
-        for change in changes.iter_mut() {
-            if let Some(drv_diff) = change.drv_diff.as_mut() {
-                drv_diff.enrich_causal_chain(&changed_files, &bumped_inputs);
+        for change in changes {
+            if let Some(diff) = &mut change.drv_diff {
+                diff.explain(&before.graph, &after.graph, &differences);
             }
         }
     }
 
-    let mut cve_diffs = Vec::new();
-    if let Some(base) = base_hex.as_deref() {
-        let old_snaps = project
-            .storage
-            .read_closure_snapshots(project.id, base)
-            .await
-            .unwrap_or_default();
-        let new_snaps = project
-            .storage
-            .read_closure_snapshots(project.id, &head_hex)
-            .await
-            .unwrap_or_default();
-        if let Some(changes) = output_changes.as_mut() {
-            for change in changes.iter_mut() {
-                if change.kind != PACKAGES || change.change != Change::Modified {
-                    continue;
-                }
-                let Some(system) = change.system.as_deref() else {
-                    continue;
-                };
-                let key = (system.to_owned(), change.name.clone());
-                if let (Some(old_json), Some(new_json)) = (old_snaps.get(&key), new_snaps.get(&key))
-                    && let (Ok(old_snap), Ok(new_snap)) = (
-                        ClosureSnapshot::parse(old_json),
-                        ClosureSnapshot::parse(new_json),
-                    )
-                {
-                    change.closure_diff = Some(ClosureDiff::between(&old_snap, &new_snap));
-                }
+    let mut cves = ProposalCves::default();
+    if let (Some(base), Some(changes)) = (base_hex.as_deref(), output_changes.as_mut()) {
+        let closures = async |commit: &str| {
+            let evaluated =
+                built_closures::derivations(&state.db, &project_type_id, commit).await?;
+            built_closures::closures(&state.db, project, commit, evaluated.as_ref()).await
+        };
+        let old_closures = closures(base).await?;
+        let new_closures = closures(&head_hex).await?;
+        for change in changes.iter_mut() {
+            if change.kind != PACKAGES || change.change != Change::Modified {
+                continue;
+            }
+            let Some(system) = change.system.as_deref() else {
+                continue;
+            };
+            let key = (system.to_owned(), change.name.clone());
+            if let (Some(old), Some(new)) = (old_closures.get(&key), new_closures.get(&key))
+                && let (Ok(old_snap), Ok(new_snap)) = (
+                    ClosureSnapshot::parse(&old.json),
+                    ClosureSnapshot::parse(&new.json),
+                )
+            {
+                change.closure_diff = Some(ClosureDiff::between(&old_snap, &new_snap));
             }
         }
-        let pid = crate::server::proposals::rows::project_id(project);
-        cve_diffs = crate::server::ci_cve::compute_proposal_cve_diffs(
-            state, &path, &pid, base, &head_hex, &old_snaps, &new_snaps,
+        let systems = super::ci_runners::eligible_systems(
+            &state.db,
+            &crate::server::proposals::rows::project_id(project),
+            state.ci.is_some(),
         )
-        .await;
+        .await?;
+        cves = proposal_cves(
+            state,
+            &snapshot,
+            &head_hex,
+            changes,
+            &systems,
+            old_closures,
+            new_closures,
+        )
+        .await?;
+    } else if has_nix {
+        cves.note = Some("trunk and this commit aren't both evaluated yet".to_owned());
     }
 
     let eval_cost = match &base_hex {
@@ -1247,8 +1444,12 @@ pub(crate) async fn proposal_nix_impact_inner(
         nixos_diffs,
         head_eval_errors,
         eval_cost,
-        cve_diffs,
+        cve_diffs: cves.diffs,
+        cve_scanned: cves.scanned,
+        cve_built_scanned: cves.built_scanned,
+        cve_note: cves.note,
         evaluating,
+        output_hidden: None,
     })
 }
 
@@ -1275,6 +1476,8 @@ pub struct FlakeHistoryEntry {
     pub eval_status: EvalStatus,
     pub outputs: Vec<FlakeHistoryOutput>,
     pub closures: Vec<FlakeHistoryClosure>,
+    /// The viewer may see only the status, as the outputs can show inputs that they can't read.
+    pub output_hidden: bool,
 }
 
 /// Recent trunk evaluation & build history for a project (Hydra/Garnix-style matrix and closure
@@ -1288,7 +1491,8 @@ pub async fn flake_history(
 ) -> ApiResult<Vec<FlakeHistoryEntry>> {
     let path = access::project_path(state, &viewer.user().id, &path).await?;
     let project = state.registry.get(&path).await?;
-    let project_type_id = crate::server::proposals::rows::project_id(&project).to_string();
+    let project_id = crate::server::proposals::rows::project_id(&project);
+    let project_type_id = project_id.to_string();
     let limit = limit.unwrap_or(12).clamp(1, 20);
 
     #[derive(FromQueryResult)]
@@ -1296,31 +1500,48 @@ pub async fn flake_history(
         commit_id: String,
         status: CheckStatus,
         manifest: Option<String>,
+        /// What CI built the commit for, also if its runner is gone by now.
+        systems: String,
     }
 
     let rows = HistoryRow::find_by_statement(statement(
-        "SELECT commit_id, status, manifest FROM sandbox_jobs
-         WHERE project_id = ? AND kind = 'trunk' AND status NOT IN ('queued', 'running')
-         ORDER BY id DESC LIMIT ?",
-        [project_type_id.as_str().into(), (limit * 2).into()],
+        "SELECT commit_id, status, manifest,
+                (SELECT json_group_array(DISTINCT coalesce(built.target_system, ?1))
+                 FROM sandbox_jobs built
+                 WHERE built.project_id = job.project_id AND built.kind = 'trunk'
+                     AND built.commit_id = job.commit_id) AS systems
+         FROM sandbox_jobs job
+         WHERE project_id = ?2 AND kind = 'trunk' AND status NOT IN ('queued', 'running')
+         ORDER BY id DESC LIMIT ?3",
+        [
+            local_system().into(),
+            project_type_id.as_str().into(),
+            (limit * 2).into(),
+        ],
     ))
     .all(&state.db)
     .await?;
 
-    let eligible_systems: HashSet<String> = super::ci_runners::eligible_systems(
-        &state.db,
-        &crate::server::proposals::rows::project_id(&project),
-        true,
-    )
-    .await
-    .unwrap_or_else(|_| vec![local_system().to_owned()])
-    .into_iter()
-    .collect();
-
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
     for row in rows {
+        if entries.len() >= usize::try_from(limit).unwrap_or(12) {
+            break;
+        }
         if !seen.insert(row.commit_id.clone()) {
+            continue;
+        }
+        let audience = OutputAudience::of(state, &project_id, &row.commit_id).await?;
+        let refusal = audience.refusal(&state.db, Some(&viewer.user().id)).await?;
+        if refusal.is_some() {
+            entries.push(FlakeHistoryEntry {
+                commit_id: row.commit_id,
+                status: row.status.into(),
+                eval_status: EvalStatus::Complete,
+                outputs: Vec::new(),
+                closures: Vec::new(),
+                output_hidden: true,
+            });
             continue;
         }
         let manifest = row
@@ -1328,13 +1549,15 @@ pub async fn flake_history(
             .as_deref()
             .and_then(|json| decode_stored_manifest(json).ok())
             .unwrap_or_default();
+        let systems: Vec<String> =
+            serde_json::from_str(&row.systems).map_err(ApiError::internal)?;
         let outputs = manifest
             .outputs
             .into_iter()
             .filter(|o| {
                 o.system
-                    .as_deref()
-                    .is_none_or(|s| eligible_systems.contains(s))
+                    .as_ref()
+                    .is_none_or(|system| systems.contains(system))
             })
             .map(|o| FlakeHistoryOutput {
                 kind: o.kind,
@@ -1368,10 +1591,8 @@ pub async fn flake_history(
             eval_status: manifest.eval_status,
             outputs,
             closures,
+            output_hidden: false,
         });
-        if entries.len() >= usize::try_from(limit).unwrap_or(12) {
-            break;
-        }
     }
     Ok(entries)
 }
@@ -1489,7 +1710,7 @@ pub(crate) async fn flake_evaluation_inner(
     access::project_path(state, user_id, path).await?;
     Revision::resolve(state, path, commit.to_owned())
         .await?
-        .recorded(state)
+        .recorded(state, user_id)
         .await
 }
 
@@ -1502,9 +1723,10 @@ pub async fn evaluate_flake(
     path: String,
     commit: String,
 ) -> ApiResult<FlakeEvaluation> {
-    access::project_path(state, &viewer.user().id, &path).await?;
+    let viewer = &viewer.user().id;
+    access::project_path(state, viewer, &path).await?;
     let revision = Revision::resolve(state, &path, commit).await?;
-    if let Some(evaluation) = revision.recorded(state).await? {
+    if let Some(evaluation) = revision.recorded(state, viewer).await? {
         return Ok(evaluation);
     }
     if is_wiki(revision.path.as_str()) {
@@ -1513,8 +1735,7 @@ pub async fn evaluate_flake(
             Some("The flake of a wiki is not evaluated.".into()),
         ));
     }
-    let project_id = ProjectId::parse(&revision.project_id)
-        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let project_id = revision.project_id.clone();
     let has_remote = super::ci_runners::has_enabled_runner(&state.db, Some(&project_id)).await?;
     if state.ci.is_none() && !has_remote {
         return Ok(FlakeEvaluation::empty(EvaluationStatus::Disabled, None));
@@ -1529,6 +1750,12 @@ pub async fn evaluate_flake(
             ),
         ));
     }
+    if let Some(refusal) = revision.refusal(state, viewer, &revision.commit).await? {
+        return Ok(FlakeEvaluation {
+            output_hidden: true,
+            ..FlakeEvaluation::empty(EvaluationStatus::Error, Some(refusal))
+        });
+    }
     let queued = queue_evaluation(
         &state.db,
         &project_id,
@@ -1540,7 +1767,7 @@ pub async fn evaluate_flake(
     if queued {
         state.runner_hub.notify_jobs();
     }
-    if !queued && revision.recorded(state).await?.is_none() {
+    if !queued && revision.recorded(state, viewer).await?.is_none() {
         return Ok(FlakeEvaluation::empty(
             EvaluationStatus::Error,
             Some("The evaluation queue is full. Reload this page to try again.".into()),
@@ -1555,24 +1782,52 @@ pub async fn evaluate_flake(
     db_type = "String(StringLen::None)",
     rename_all = "snake_case"
 )]
-enum JobKind {
+pub(super) enum JobKind {
     Trunk,
     Proposal,
     Eval,
+    Effect,
     Scratch,
     Reproducibility,
+    /// A build of a deploy bookmark that is not the default one. It publishes nothing.
+    Deploy,
 }
 
-#[derive(FromQueryResult)]
-struct Job {
-    id: i64,
-    project_id: ProjectId,
-    kind: JobKind,
-    commit_id: String,
-    before_commit: Option<String>,
-    proposal_id: Option<String>,
-    target_system: String,
-    effect_name: Option<String>,
+/// What a runner has to know of a row of `sandbox_jobs`.
+#[derive(Clone, Debug, FromQueryResult)]
+pub(super) struct Job {
+    pub(super) id: i64,
+    pub(super) project_id: ProjectId,
+    pub(super) kind: JobKind,
+    pub(super) commit_id: String,
+    pub(super) before_commit: Option<String>,
+    pub(super) proposal_id: Option<String>,
+    pub(super) proposal_number: Option<i32>,
+    pub(super) target_system: String,
+    pub(super) bookmark: Option<String>,
+    /// The effect of an effect job, or the output kind that a reproducibility job rebuilds.
+    pub(super) effect_name: Option<String>,
+    pub(super) attempt: i64,
+}
+
+/// The columns of a [`Job`].
+pub(super) const JOB_ROW: &str = "id, project_id, kind, commit_id, before_commit, proposal_id,
+    proposal_number, target_system, bookmark, effect_name, attempt";
+
+/// The order in which queued jobs `j` start: builds and checks, effects, scratch runs, evaluations for
+/// page visits, those of proposal tips, and rebuilds.
+pub(super) const JOB_ORDER: &str = "CASE j.kind
+        WHEN 'effect' THEN 1
+        WHEN 'scratch' THEN 2
+        WHEN 'eval' THEN 3 + (j.proposal_number IS NOT NULL)
+        WHEN 'reproducibility' THEN 5
+        ELSE 0 END, j.id";
+
+impl Job {
+    /// Whether the job builds a bookmark that deploys: its result decides whether effects run.
+    pub(super) fn builds_bookmark(&self) -> bool {
+        matches!(self.kind, JobKind::Trunk | JobKind::Deploy)
+    }
 }
 
 pub(crate) fn spawn(state: &AppState) {
@@ -1596,100 +1851,130 @@ pub(crate) fn spawn(state: &AppState) {
     });
 }
 
-async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr> {
-    let Some(job) = Job::find_by_statement(statement(
-        "SELECT id, project_id, kind, commit_id, before_commit, proposal_id, target_system, effect_name
-         FROM sandbox_jobs WHERE id = coalesce(
-             (SELECT min(id) FROM sandbox_jobs
-              WHERE kind IN ('trunk', 'proposal') AND status = 'queued'
-                AND target_system = ?1 AND required_labels = '[]'),
-             (SELECT min(id) FROM sandbox_jobs
-              WHERE kind = 'scratch' AND status = 'queued'
-                AND target_system = ?1 AND required_labels = '[]'),
-             (SELECT id FROM sandbox_jobs
-              WHERE kind = 'eval' AND status = 'queued'
-                AND target_system = ?1 AND required_labels = '[]'
-              ORDER BY proposal_number IS NOT NULL, id LIMIT 1),
-             (SELECT min(id) FROM sandbox_jobs
-              WHERE kind = 'reproducibility' AND status = 'queued'
-                AND target_system = ?1 AND required_labels = '[]')
-         )",
-        [local_system().into()],
-    ))
-    .one(&state.db)
-    .await?
-    else {
+/// The condition for a queued job `j` that the in-process runner takes. Effects have a loop of their own.
+const LOCAL_JOB: &str = "j.status = 'queued' AND j.kind <> 'effect' AND j.target_system = ?1
+    AND j.required_labels = '[]'";
+
+/// Starts the next job for this server's own runner.
+async fn claim_next(db: &DatabaseConnection) -> Result<Option<Job>, DbErr> {
+    let sql = format!(
+        "UPDATE sandbox_jobs SET status = 'running', attempt = attempt + 1, log = NULL
+         WHERE id = (SELECT j.id FROM sandbox_jobs j WHERE {LOCAL_JOB} ORDER BY {JOB_ORDER} LIMIT 1)
+         RETURNING {JOB_ROW}"
+    );
+    Job::find_by_statement(statement(sql, [local_system().into()]))
+        .one(db)
+        .await
+}
+
+pub(crate) async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr> {
+    let waiting = format!("SELECT 1 FROM sandbox_jobs j WHERE {LOCAL_JOB} LIMIT 1");
+    let waiting = statement(waiting, [local_system().into()]);
+    if state.db.query_one_raw(waiting).await?.is_none() {
         return Ok(false);
-    };
+    }
+    // What is most urgent once there is room runs next.
     let Ok(_permit) = runner.slot.acquire().await else {
         return Ok(false);
     };
-    let claimed = state
-        .db
-        .execute_raw(statement(
-            "UPDATE sandbox_jobs SET status = 'running' WHERE id = ? AND status = 'queued'",
-            [job.id.into()],
-        ))
-        .await?;
-    if claimed.rows_affected() == 0 {
-        return Ok(true);
-    }
-    let mut result = execute(state, runner, &job).await.unwrap_or_else(|error| {
+    let Some(job) = claim_next(&state.db).await? else {
+        return Ok(false);
+    };
+    // On a task of its own: a panic must end the job, and not the queue.
+    let running = tokio::spawn({
+        let (state, runner, job) = (state.clone(), runner.clone(), job.clone());
+        async move { execute(&state, &runner, &job).await }
+    });
+    let result = running.await.map_err(anyhow::Error::from);
+    let outcome = result.flatten().unwrap_or_else(|error| {
         tracing::warn!(job = job.id, project = job.project_id.as_str(), commit = %job.commit_id, error = format_args!("{error:#}"), "sandbox job failed");
         Outcome::without_manifest(CheckStatus::Error, format!("{error:#}"))
     });
-    if result.log.len() > ci::MAX_LOG_BYTES {
-        ci::prefix_tail(&mut result.log, ci::TRUNCATED);
-    }
     // The image a manifest came from; the other columns do not depend on it.
-    let image = result
+    let image = outcome
         .manifest
         .is_some()
         .then(|| runner.machine.image_id().to_owned());
-    state
-        .db
-        .execute_raw(statement(
-            "UPDATE sandbox_jobs SET status = ?, manifest = ?, changes = ?, log = ?, image_id = ?, build_graph = ?, eval_stats = ?
-             WHERE id = ?",
-            [
-                sea_orm::ActiveEnum::to_value(&result.status).into(),
-                result.manifest.into(),
-                result.changes.into(),
-                result.log.into(),
-                image.into(),
-                result.build_graph.into(),
-                result.eval_stats.into(),
-                job.id.into(),
-            ],
-        ))
-        .await?;
+    store_outcome(state, &job, None, outcome, image).await?;
     ci::collect_caches(state, runner).await;
-    if job.kind == JobKind::Proposal
-        && let Some(proposal_id) = job.proposal_id.as_deref()
-    {
-        crate::server::lock_update::on_proposal_checks_finished(
-            state,
-            &job.project_id,
-            proposal_id,
-            &job.commit_id,
-            result.status == CheckStatus::Passed,
-        )
-        .await;
-    }
+    finished(state, &job).await;
     Ok(true)
 }
 
-struct Outcome {
-    status: CheckStatus,
-    manifest: Option<String>,
-    changes: Option<String>,
-    log: String,
-    build_graph: Option<String>,
-    eval_stats: Option<String>,
+/// Ends `job` with `outcome`, if it still runs under `lease`, the hash of a remote runner's lease token.
+/// Gives whether it did.
+pub(super) async fn store_outcome(
+    state: &AppState,
+    job: &Job,
+    lease: Option<&str>,
+    mut outcome: Outcome,
+    image: Option<String>,
+) -> Result<bool, DbErr> {
+    ci::limit_log(&mut outcome.log);
+    let passed = outcome.status == CheckStatus::Passed;
+    // Whoever sees that a proposal's checks are over finds their output too.
+    let txn = state.db.begin_with_options(immediate()).await?;
+    let stored = txn
+        .execute_raw(statement(
+            "UPDATE sandbox_jobs
+             SET status = ?, manifest = ?, changes = ?, log = ?, image_id = ?, build_graph = ?,
+                 eval_stats = ?, result_json = COALESCE(?, result_json), finished_at = ?,
+                 lease_expires_at = NULL
+             WHERE id = ? AND status = 'running' AND lease_token_hash IS ?",
+            [
+                sea_orm::ActiveEnum::to_value(&outcome.status).into(),
+                outcome.manifest.into(),
+                outcome.changes.into(),
+                outcome.log.into(),
+                image.into(),
+                outcome.build_graph.into(),
+                outcome.eval_stats.into(),
+                outcome.result.into(),
+                now_millis().into(),
+                job.id.into(),
+                lease.into(),
+            ],
+        ))
+        .await?;
+    let stored = stored.rows_affected() > 0;
+    if stored && job.kind == JobKind::Proposal {
+        ci::show_checks(&txn, job, passed, outcome.report, outcome.elapsed_ms).await?;
+    }
+    txn.commit().await?;
+    Ok(stored)
+}
+
+/// Tells who waits for `job` that it has ended, on whichever runner.
+pub(super) async fn finished(state: &AppState, job: &Job) {
+    let of_proposal = job.kind == JobKind::Proposal
+        || (job.kind == JobKind::Eval && job.proposal_number.is_some());
+    if of_proposal {
+        crate::server::lock_update::on_proposal_checks_finished(
+            state,
+            &job.project_id,
+            job.proposal_id.as_deref(),
+            &job.commit_id,
+        )
+        .await;
+    }
+}
+
+pub(super) struct Outcome {
+    pub(super) status: CheckStatus,
+    pub(super) manifest: Option<String>,
+    pub(super) changes: Option<String>,
+    pub(super) log: String,
+    pub(super) build_graph: Option<String>,
+    pub(super) eval_stats: Option<String>,
+    /// The summary of an effect.
+    pub(super) result: Option<String>,
+    /// The test results of a proposal's checks.
+    pub(super) report: Option<String>,
+    pub(super) elapsed_ms: Option<i32>,
 }
 
 impl Outcome {
-    fn without_manifest(status: CheckStatus, log: String) -> Self {
+    pub(super) fn without_manifest(status: CheckStatus, log: String) -> Self {
         Self {
             status,
             log,
@@ -1697,89 +1982,60 @@ impl Outcome {
             changes: None,
             build_graph: None,
             eval_stats: None,
+            result: None,
+            report: None,
+            elapsed_ms: None,
         }
+    }
+
+    /// Adds what the evaluation gave.
+    pub(super) fn with_manifest(
+        mut self,
+        manifest: &Manifest,
+        changes: Option<&[FlakeChange]>,
+    ) -> Result<Self, serde_json::Error> {
+        self.eval_stats = manifest.stats_json();
+        self.manifest = Some(serde_json::to_string(manifest)?);
+        self.changes = changes.map(serde_json::to_string).transpose()?;
+        Ok(self)
     }
 }
 
 async fn execute(state: &AppState, runner: &Arc<Runner>, job: &Job) -> anyhow::Result<Outcome> {
-    if job.kind == JobKind::Reproducibility {
-        return run_reproducibility(state, runner, job).await;
+    match job.kind {
+        JobKind::Trunk | JobKind::Deploy | JobKind::Eval => run_flake(state, runner, job).await,
+        JobKind::Proposal => ci::run(state, runner, job).await,
+        JobKind::Scratch => super::ci_scratch::run(state, runner, job).await,
+        JobKind::Reproducibility => run_reproducibility(state, runner, job).await,
+        JobKind::Effect => anyhow::bail!("Effects have a queue of their own"),
     }
-    if job.kind == JobKind::Scratch {
-        return run_scratch(state, runner, job).await;
-    }
-    if let Some(proposal) = &job.proposal_id {
-        let base = job
-            .before_commit
-            .as_deref()
-            .context("Missing proposal check base")?;
-        ensure!(
-            ci::claim(&state.db, proposal, &job.commit_id, base).await?,
-            "Sandbox check slot is busy"
-        );
-        let updates = ci::live_updates(runner, proposal.clone(), &job.commit_id);
-        let status = ci::run(
-            state,
-            runner,
-            proposal.clone(),
-            job.commit_id.clone(),
-            Some(job.id),
-            updates,
-        )
-        .await;
-        // Proposal state and its live log are finalized in proposal_ci_runs.
-        return Ok(Outcome::without_manifest(status, String::new()));
-    }
-    run_flake(state, runner, job).await
 }
 
-async fn run_scratch(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Result<Outcome> {
-    let checkout = ci::export_source(state, &job.project_id, &job.commit_id).await?;
-    let source = checkout.source();
-    if !checkout.has_nix_entrypoint()? {
-        return Ok(Outcome::without_manifest(
-            CheckStatus::Passed,
-            ci::NO_FLAKE.into(),
-        ));
+/// The NARs of a rebuild that one output may have.
+pub(super) const MAX_REBUILD_NAR: u64 = RunnerFileKind::ReproNar.max_bytes();
+
+/// Builds `packages` and runs the checks for `job`: the status, the log, and the build graph. Keeps a
+/// failed build for debug sessions.
+async fn check_job(
+    state: &AppState,
+    job: &Job,
+    vm: &PreparedGuest,
+    packages: &[&str],
+) -> (CheckStatus, String, Option<String>) {
+    let (status, log, _, graph) = guest::check_with_options(vm, packages, true, None).await;
+    if matches!(status, CheckStatus::Failed | CheckStatus::TimedOut) {
+        super::ci_debug::capture_failure_snapshot(
+            state,
+            job.id,
+            &job.project_id,
+            &job.commit_id,
+            &job.target_system,
+            vm,
+            graph.as_deref(),
+        )
+        .await;
     }
-    let vm = guest::start(
-        state,
-        runner,
-        &job.project_id,
-        &source,
-        &checkout.cache(),
-        CacheAccess::Read,
-    )
-    .await?;
-    let mut log = String::new();
-    let res = async {
-        let (status, checks, _, build_graph) =
-            guest::check_with_options(&vm, &[], true, None).await;
-        log.push_str(&checks);
-        if matches!(status, CheckStatus::Failed | CheckStatus::TimedOut) {
-            super::ci_debug::capture_failure_snapshot(
-                state,
-                job.id,
-                &job.project_id,
-                &job.commit_id,
-                &job.target_system,
-                &vm,
-                build_graph.as_deref(),
-            )
-            .await;
-        }
-        Ok(Outcome {
-            status,
-            manifest: None,
-            changes: None,
-            log,
-            build_graph,
-            eval_stats: None,
-        })
-    }
-    .await;
-    vm.close().await;
-    res
+    (status, log, graph)
 }
 
 async fn run_reproducibility(
@@ -1788,92 +2044,353 @@ async fn run_reproducibility(
     job: &Job,
 ) -> anyhow::Result<Outcome> {
     let checkout = ci::export_source(state, &job.project_id, &job.commit_id).await?;
-    let source = checkout.source();
     if !checkout.has_nix_entrypoint()? {
         return Ok(Outcome::without_manifest(
             CheckStatus::Passed,
             ci::NO_FLAKE.into(),
         ));
     }
-    let vm = guest::start(
-        state,
-        runner,
-        &job.project_id,
-        &source,
-        &checkout.cache(),
-        CacheAccess::Read,
-    )
-    .await?;
-    let mut log = String::new();
-    let selector = job.effect_name.as_deref().unwrap_or(PACKAGES);
-    let target_system = job.target_system.as_str();
-    let res = async {
-        let manifest = match evaluate(&vm).await {
-            Ok((m, diag)) => {
-                log.push_str(&diag);
-                m
+    let vm = guest::start(state, runner, &checkout, Some(job.id), CacheAccess::Read).await?;
+    let result = rebuild_outputs(state, runner, &vm, &checkout.project, job).await;
+    vm.close().await;
+    result
+}
+
+/// Rebuilds the outputs that `job` names, one derivation at a time, and records each result at once.
+/// Stops early when more urgent jobs wait, as this one has the only slot.
+async fn rebuild_outputs(
+    state: &AppState,
+    runner: &Runner,
+    vm: &PreparedGuest,
+    project: &Project,
+    job: &Job,
+) -> anyhow::Result<Outcome> {
+    let (manifest, mut log) = match evaluate(vm).await {
+        Ok(evaluated) => evaluated,
+        Err((status, error)) => return Ok(Outcome::without_manifest(status, error)),
+    };
+    let plan = plan_builds(state, project, job, &manifest, None, false).await?;
+    log.push_str(&plan.note);
+    let limits = JobLimits::default();
+    let started = Instant::now();
+    let mut nar_bytes = limits.rebuild_nar_bytes;
+    let mut results = Vec::new();
+    for (index, derivation) in plan.packages.iter().enumerate() {
+        let left = plan.packages.len() - index;
+        if started.elapsed() >= Duration::from_secs(limits.rebuild_total_secs) {
+            let _ = writeln!(
+                log,
+                "The time is up; {left} derivation(s) are left for the next run."
+            );
+            break;
+        }
+        if index > 0 && urgent_job_waits(&state.db).await? {
+            let _ = writeln!(
+                log,
+                "Other jobs wait; {left} derivation(s) are left for the next run."
+            );
+            break;
+        }
+        let nars = tempfile::Builder::new()
+            .prefix("rebuild-")
+            .tempdir_in(runner.machine.scratch())?;
+        let limit = Duration::from_secs(limits.rebuild_secs);
+        let max = nar_bytes.min(MAX_REBUILD_NAR);
+        let (outcome, kept) = guest::rebuild(vm, derivation, limit, max, nars.path()).await?;
+        nar_bytes = nar_bytes.saturating_sub(kept);
+        results.push(record_rebuild(state, job, &manifest, &outcome, Some(nars.path())).await?);
+        log.push_str(&results.last().expect("one was added").1);
+    }
+    let status = rebuild_status(results.iter().map(|(status, _)| *status), &mut log);
+    Ok(Outcome::without_manifest(status, log))
+}
+
+/// The result of a reproducibility job whose rebuilds ended as `results`.
+pub(super) fn rebuild_status(
+    results: impl Iterator<Item = ReproStatus>,
+    log: &mut String,
+) -> CheckStatus {
+    let results: Vec<_> = results.collect();
+    if results.is_empty() {
+        log.push_str("Nothing was rebuilt.\n");
+        return CheckStatus::Error;
+    }
+    if results
+        .iter()
+        .all(|status| *status == ReproStatus::Reproducible)
+    {
+        CheckStatus::Passed
+    } else {
+        CheckStatus::Failed
+    }
+}
+
+/// Records a rebuild for each output of `manifest` that it is for. Gives its result, and a line for
+/// the job's log.
+pub(super) async fn record_rebuild(
+    state: &AppState,
+    job: &Job,
+    manifest: &Manifest,
+    outcome: &ReproOutcome,
+    nars: Option<&Path>,
+) -> anyhow::Result<(ReproStatus, String)> {
+    let kind = job.effect_name.as_deref().unwrap_or(PACKAGES);
+    let names: Vec<String> = manifest
+        .outputs
+        .iter()
+        .filter(|output| {
+            output.kind == kind
+                && output.system.as_deref() == Some(&*job.target_system)
+                && output.derivation.as_deref() == Some(&*outcome.derivation)
+        })
+        .map(|output| output.name.clone())
+        .collect();
+    ensure!(
+        !names.is_empty(),
+        "{} is no {kind} output of the commit",
+        outcome.derivation
+    );
+    let rebuilt = Rebuilt {
+        project: &job.project_id,
+        commit: &job.commit_id,
+        system: &job.target_system,
+        kind,
+        names: &names,
+    };
+    ci_repro::record(state, &rebuilt, outcome, nars).await?;
+    let result = match outcome.status {
+        ReproStatus::Reproducible => "the same",
+        ReproStatus::Differs => "different",
+        ReproStatus::Failed => "failed",
+    };
+    let mut line = format!("Rebuilt {kind}.{}: {result}\n", names.join(", "));
+    if outcome.status == ReproStatus::Failed {
+        line.push_str(&outcome.log);
+        line.push('\n');
+    }
+    Ok((outcome.status, line))
+}
+
+/// The condition that people wait for the job `j`, so that rebuilds make room for it.
+pub(super) const URGENT: &str = "j.kind IN ('trunk', 'deploy', 'proposal', 'scratch')";
+
+/// Whether a build or a check waits for this server's own runner.
+async fn urgent_job_waits(db: &DatabaseConnection) -> Result<bool, DbErr> {
+    let sql = format!(
+        "SELECT 1 FROM sandbox_jobs j
+         WHERE {LOCAL_JOB} AND {URGENT} LIMIT 1"
+    );
+    let waiting = db.query_one_raw(statement(sql, [local_system().into()]));
+    Ok(waiting.await?.is_some())
+}
+
+/// Whether evaluating an output of `system`, or of all systems, failed. That fails a job, except for a
+/// code index, which is an extra.
+pub(super) fn has_eval_error(manifest: &Manifest, system: &str) -> bool {
+    manifest.outputs.iter().any(|output| {
+        output.error.is_some()
+            && output.kind != SCIP
+            && output.system.as_deref().is_none_or(|own| own == system)
+    })
+}
+
+/// What `job` builds of `manifest`, whoever runs it. `changes` are those since the revision that its
+/// bookmark had before, if that was evaluated; without them everything is built. `effects` says whether
+/// the runner may stage closures of effects.
+pub(super) async fn plan_builds(
+    state: &AppState,
+    project: &Project,
+    job: &Job,
+    manifest: &Manifest,
+    changes: Option<&[FlakeChange]>,
+    effects: bool,
+) -> anyhow::Result<BuildPlan> {
+    let system = job.target_system.as_str();
+    let owned = |drvs: Vec<&str>| drvs.into_iter().map(str::to_owned).collect::<Vec<_>>();
+    let mut plan = BuildPlan::default();
+    match job.kind {
+        JobKind::Trunk | JobKind::Deploy => {
+            plan.packages = owned(packages_to_build(manifest, changes, system, false));
+            if effects {
+                // Effects can share a derivation.
+                for derivation in effects_of(manifest, system) {
+                    if !plan.effects.iter().any(|known| known == derivation) {
+                        plan.effects.push(derivation.to_owned());
+                    }
+                }
             }
-            Err((status, err)) => {
-                log.push_str(&err);
-                return Ok(Outcome::without_manifest(status, log));
+            if job.kind == JobKind::Trunk {
+                if project_caches_dev_shells(&state.db, &job.project_id).await? {
+                    let all = packages_to_build(manifest, changes, system, true);
+                    let shells = all
+                        .into_iter()
+                        .filter(|drv| !plan.packages.iter().any(|p| p == drv));
+                    plan.dev_shells = owned(shells.collect());
+                }
+                plan.scip = scip_index::plan_builds(
+                    state,
+                    &job.project_id,
+                    &job.commit_id,
+                    system,
+                    &manifest.outputs,
+                )
+                .await;
             }
-        };
-        let matching: Vec<&FlakeOutput> = manifest
-            .outputs
-            .iter()
-            .filter(|o| {
-                o.kind == selector
-                    && o.error.is_none()
-                    && o.derivation.is_some()
-                    && o.system.as_deref() == Some(target_system)
-            })
-            .collect();
-        let drvs: Vec<&str> = matching
-            .iter()
-            .filter_map(|o| o.derivation.as_deref())
-            .collect();
-        let entries = guest::rebuild(&vm, &drvs).await?;
-        let mut any_diff_or_fail = false;
-        for (out, entry) in matching.iter().zip(entries.iter()) {
-            if entry.status != "reproducible" {
-                any_diff_or_fail = true;
+        }
+        JobKind::Proposal => {
+            return Ok(plan_proposal(state, project, &job.project_id, manifest, system).await);
+        }
+        JobKind::Reproducibility => {
+            let kind = job.effect_name.as_deref().unwrap_or(PACKAGES);
+            let last = ci_repro::last_checks(&state.db, &job.project_id, system, kind).await?;
+            let mut due: Vec<(i64, &str)> = manifest
+                .outputs
+                .iter()
+                .filter(|output| output.kind == kind && output.system.as_deref() == Some(system))
+                .filter_map(|output| {
+                    let checked = last.get(&output.name).copied().unwrap_or(0);
+                    Some((checked, output.derivation.as_deref()?))
+                })
+                .collect();
+            // Those that waited longest first, so that a run that ends early does not always leave out
+            // the same ones.
+            due.sort_unstable();
+            for (_, derivation) in due {
+                if !plan.packages.iter().any(|known| known == derivation) {
+                    plan.packages.push(derivation.to_owned());
+                }
             }
-            let _ = writeln!(log, "rebuild {}.{}: {}", out.kind, out.name, entry.status);
-            let _ = super::ci_repro::record_result(
-                &state.db,
-                &state.data_dir,
+            if plan.packages.is_empty() {
+                plan.note = format!("The flake has no {kind} for {system}.\n");
+            }
+        }
+        JobKind::Eval | JobKind::Scratch | JobKind::Effect => {}
+    }
+    Ok(plan)
+}
+
+/// The derivations of the effects of `manifest` for `system`.
+fn effects_of<'a>(manifest: &'a Manifest, system: &'a str) -> impl Iterator<Item = &'a str> {
+    manifest
+        .outputs
+        .iter()
+        .filter(move |output| {
+            output.kind == EFFECTS && output.system.as_deref().is_none_or(|own| own == system)
+        })
+        .filter_map(|output| output.derivation.as_deref())
+}
+
+/// What the build of a bookmark left besides its log.
+#[derive(Default)]
+pub(super) struct TrunkArtifacts {
+    /// The store paths in the project's binary cache.
+    pub(super) published: Vec<Published>,
+    /// The exported closure of each effect, by its derivation. The files are moved.
+    pub(super) effects: Vec<(String, PathBuf)>,
+    pub(super) scip: Vec<ScipResult>,
+}
+
+/// What follows a trunk or deploy build that ended as `status`, on whichever runner: records the
+/// outputs, stages the closures of effects, stores the code index, and queues the effects. Gives the
+/// job's status, and adds to its `log`.
+pub(super) async fn finish_trunk_job(
+    state: &AppState,
+    project: &Project,
+    job: &Job,
+    manifest: &Manifest,
+    status: CheckStatus,
+    artifacts: TrunkArtifacts,
+    log: &mut String,
+) -> anyhow::Result<CheckStatus> {
+    if status != CheckStatus::Passed {
+        return Ok(status);
+    }
+    if job.kind == JobKind::Trunk {
+        // A release of this commit can pin what is recorded here as package downloads.
+        if let Err(error) =
+            record_published(project, &job.commit_id, manifest, &artifacts.published).await
+        {
+            let _ = writeln!(
+                log,
+                "\nNix binary cache: could not record the build's outputs: {error:#}"
+            );
+        }
+        if !artifacts.scip.is_empty() {
+            let lines = scip_index::ingest(
+                state,
                 &job.project_id,
                 &job.commit_id,
-                target_system,
-                &out.name,
-                &entry.drv_path,
-                entry.store_path.as_deref(),
-                entry.status,
-                entry.original_nar.as_deref(),
-                entry.check_nar.as_deref(),
-                Some(&entry.log),
+                &job.target_system,
+                artifacts.scip,
             )
             .await;
+            let _ = write!(log, "\n{lines}");
         }
-        let _ = super::ci_repro::purge_expired_nars(&state.db, now_millis()).await;
-        Ok(Outcome::without_manifest(
-            if any_diff_or_fail {
-                CheckStatus::Failed
-            } else {
-                CheckStatus::Passed
-            },
-            log,
-        ))
     }
-    .await;
-    vm.close().await;
-    res
+    if has_eval_error(manifest, &job.target_system) {
+        return Ok(CheckStatus::Failed);
+    }
+    for (derivation, closure) in &artifacts.effects {
+        super::ci_effects::stage_effect_closure(
+            state,
+            &job.project_id,
+            &job.commit_id,
+            derivation,
+            closure,
+        )
+        .await
+        .with_context(|| format!("Could not keep the closure of the effect {derivation}"))?;
+    }
+    let bookmark = match &job.bookmark {
+        Some(bookmark) => bookmark.clone(),
+        None => default_bookmark(&state.db, &job.project_id).await?,
+    };
+    // An effect may start before this job has ended, and finds its derivation here.
+    state
+        .db
+        .execute_raw(statement(
+            "UPDATE sandbox_jobs SET manifest = ? WHERE id = ?",
+            [serde_json::to_string(manifest)?.into(), job.id.into()],
+        ))
+        .await?;
+    super::ci_effects::enqueue_effects_for_push(
+        state,
+        &job.project_id,
+        &bookmark,
+        &job.commit_id,
+        job.id,
+        &manifest.outputs,
+    )
+    .await
+    .context("Could not queue the effects")?;
+    Ok(CheckStatus::Passed)
+}
+
+async fn default_bookmark(db: &DatabaseConnection, project: &ProjectId) -> anyhow::Result<String> {
+    let row = db.query_one_raw(statement(
+        "SELECT default_bookmark FROM projects WHERE id = ?",
+        [project.as_str().into()],
+    ));
+    let row = row.await?.context("The project no longer exists")?;
+    Ok(row.try_get_by_index(0)?)
+}
+
+/// Gives `herculesCI` of the commit in `vm` the repository that `job` is for.
+async fn set_repository(state: &AppState, vm: &PreparedGuest, job: &Job) -> anyhow::Result<()> {
+    let info = super::ci_effects::repository_info(
+        state,
+        &job.project_id,
+        &job.commit_id,
+        job.bookmark.as_deref(),
+    )
+    .await?;
+    guest::set_repository(vm, &info).await
 }
 
 async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Result<Outcome> {
-    let trunk = job.kind == JobKind::Trunk;
+    let builds = job.builds_bookmark();
     let (before, mut log) = match job.before_commit.as_deref() {
-        Some(commit) => match previous_manifest(state, runner, &job.project_id, commit).await {
+        Some(commit) => match previous_manifest(state, runner, job, commit).await {
             Ok(manifest) => (Some(manifest), String::new()),
             Err(error) => (
                 None,
@@ -1885,40 +2402,35 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
         None => (None, String::new()),
     };
     let empty = Manifest::default();
-    let baseline = if trunk && job.before_commit.is_none() {
+    let baseline = if builds && job.before_commit.is_none() {
         Some(&empty)
     } else {
         before.as_ref()
     };
     let checkout = ci::export_source(state, &job.project_id, &job.commit_id).await?;
-    let source = checkout.source();
     if !checkout.has_nix_entrypoint()? {
-        return Ok(Outcome {
-            status: CheckStatus::Passed,
-            manifest: Some(serde_json::to_string(&empty)?),
-            changes: baseline
-                .map(|old| serde_json::to_string(&compare(old, &empty)))
-                .transpose()?,
-            log: ci::NO_FLAKE.into(),
-            build_graph: None,
-            eval_stats: None,
-        });
+        let changes = baseline.map(|old| compare(old, &empty));
+        let mut log = ci::NO_FLAKE.to_owned();
+        let mut status = CheckStatus::Passed;
+        if builds {
+            // The effects that an earlier commit scheduled end here.
+            let nothing = TrunkArtifacts::default();
+            let project = &checkout.project;
+            status =
+                finish_trunk_job(state, project, job, &empty, status, nothing, &mut log).await?;
+        }
+        let outcome = Outcome::without_manifest(status, log);
+        return Ok(outcome.with_manifest(&empty, changes.as_deref())?);
     }
-    let access = if trunk {
+    // A deploy bookmark is as trusted as trunk, but its builds are not what others get.
+    let access = if job.kind == JobKind::Trunk {
         CacheAccess::ReadWrite
     } else {
         CacheAccess::Read
     };
-    let vm = guest::start(
-        state,
-        runner,
-        &job.project_id,
-        &source,
-        &checkout.cache(),
-        access,
-    )
-    .await?;
+    let vm = guest::start(state, runner, &checkout, Some(job.id), access).await?;
     let result = async {
+        set_repository(state, &vm, job).await?;
         let manifest = match evaluate(&vm).await {
             Ok((manifest, diagnostic)) => {
                 log.push_str(&diagnostic);
@@ -1926,122 +2438,110 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
             }
             Err((status, error)) => {
                 log.push_str(&error);
-                let mut build_graph = None;
+                let mut outcome = Outcome::without_manifest(status, log);
                 // Checks still run if manifest evaluation fails for one output. Never guess a diff.
-                if trunk && status != CheckStatus::TimedOut {
-                    let (_, checks, _, graph) = guest::check(&vm, &[], None).await;
-                    log.push_str("\n\nChecks:\n");
-                    log.push_str(&checks);
-                    build_graph = graph;
+                if builds && status != CheckStatus::TimedOut {
+                    let (_, checks, graph) = check_job(state, job, &vm, &[]).await;
+                    let _ = write!(outcome.log, "\n\nChecks:\n{checks}");
+                    outcome.build_graph = graph;
                 }
-                return Ok(Outcome {
-                    status,
-                    log,
-                    manifest: None,
-                    changes: None,
-                    build_graph,
-                    eval_stats: None,
-                });
+                return Ok(outcome);
             }
         };
-        let target_system = job.target_system.as_str();
         let changes = baseline.map(|old| compare(old, &manifest));
-        let has_local_eval_error = manifest.outputs.iter().any(|output| {
-            output.error.is_some()
-                && output
-                    .system
-                    .as_deref()
-                    .is_none_or(|system| system == target_system)
-        });
-        let (status, build_graph) = if trunk {
-            let cache_dev_shells = project_caches_dev_shells(&state.db, &job.project_id).await;
-            let packages = packages_to_build(
-                &manifest,
-                changes.as_deref(),
-                target_system,
-                cache_dev_shells,
-            );
-            let _ = writeln!(
-                log,
-                "Building {} changed {} derivation(s) and running flake checks.",
-                packages.len(),
-                target_system
-            );
-            let (mut status, checks, _, build_graph) = guest::check(&vm, &packages, None).await;
-            log.push_str(&checks);
-            // A trunk build records the outputs it published for the exact commit, so a release
-            // of this commit can pin them as package downloads.
-            if status == CheckStatus::Passed && !packages.is_empty() {
-                let (cache_log, published) =
-                    publish_cache(state, runner, &vm, &checkout.project, &packages).await;
-                log.push_str(&cache_log);
-                if let Err(error) = record_published(
-                    state,
-                    &checkout.project,
-                    &job.commit_id,
-                    &manifest,
-                    &published,
-                )
-                .await
-                {
-                    let _ = write!(
-                        log,
-                        "\nNix binary cache: could not record the build's outputs: {error:#}"
-                    );
-                }
-            }
-            if has_local_eval_error && status == CheckStatus::Passed {
-                status = CheckStatus::Failed;
-            }
-            if status == CheckStatus::Passed {
-                let default_bm: String = state
-                    .db
-                    .query_one_raw(statement(
-                        "SELECT default_bookmark FROM projects WHERE id = ?",
-                        [job.project_id.as_str().into()],
-                    ))
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|r| r.try_get_by_index(0).ok())
-                    .unwrap_or_else(|| "main".to_owned());
-                if let Err(err) = super::ci_effects::enqueue_effects_for_push(
-                    state,
-                    &job.project_id,
-                    &default_bm,
-                    &job.commit_id,
-                    &job.id.to_string(),
-                    &manifest.outputs,
-                )
-                .await
-                {
-                    let _ = writeln!(log, "\nEffects: failed to enqueue push effects: {err:#}");
-                }
-            }
-            (status, build_graph)
-        } else if has_local_eval_error {
-            (CheckStatus::Failed, None)
-        } else {
-            (CheckStatus::Passed, None)
-        };
-        Ok(Outcome {
-            status,
-            eval_stats: manifest.stats_json(),
-            manifest: Some(serde_json::to_string(&manifest)?),
-            changes: changes
-                .map(|changes| serde_json::to_string(&changes))
-                .transpose()?,
-            log,
-            build_graph,
-        })
+        if !builds {
+            let status = match has_eval_error(&manifest, &job.target_system) {
+                true => CheckStatus::Failed,
+                false => CheckStatus::Passed,
+            };
+            let outcome = Outcome::without_manifest(status, log);
+            return Ok(outcome.with_manifest(&manifest, changes.as_deref())?);
+        }
+        let project = &checkout.project;
+        let plan = plan_builds(state, project, job, &manifest, changes.as_deref(), true).await?;
+        let (status, build_graph) =
+            build_bookmark(state, runner, &vm, project, job, &manifest, &plan, &mut log).await?;
+        let mut outcome = Outcome::without_manifest(status, log);
+        outcome.build_graph = build_graph;
+        Ok(outcome.with_manifest(&manifest, changes.as_deref())?)
     }
     .await;
     vm.close().await;
     result
 }
 
+/// Builds what `plan` says and runs the checks, then does what [`finish_trunk_job`] does. Gives the
+/// status and the build graph.
+#[allow(clippy::too_many_arguments)]
+async fn build_bookmark(
+    state: &AppState,
+    runner: &Runner,
+    vm: &PreparedGuest,
+    project: &Project,
+    job: &Job,
+    manifest: &Manifest,
+    plan: &BuildPlan,
+    log: &mut String,
+) -> anyhow::Result<(CheckStatus, Option<String>)> {
+    let packages: Vec<&str> = plan.packages.iter().map(String::as_str).collect();
+    let _ = writeln!(
+        log,
+        "Building {} changed {} derivation(s) and running flake checks.",
+        packages.len(),
+        job.target_system
+    );
+    let (mut status, checks, build_graph) = check_job(state, job, vm, &packages).await;
+    log.push_str(&checks);
+    let mut artifacts = TrunkArtifacts::default();
+    let files = tempfile::Builder::new()
+        .prefix("trunk-")
+        .tempdir_in(runner.machine.scratch())?;
+    if status == CheckStatus::Passed {
+        let mut publish = async |outputs: &[&str], log: &mut String| {
+            let (lines, published) = publish_cache(state, runner, vm, project, outputs).await;
+            log.push_str(&lines);
+            artifacts.published.extend(published);
+        };
+        if job.kind == JobKind::Trunk && !packages.is_empty() {
+            publish(&packages, log).await;
+        }
+        let limit = Duration::from_secs(JobLimits::default().optional_build_secs);
+        for shell in &plan.dev_shells {
+            // One export each: a shell whose closure is too large must not cost the packages theirs.
+            match guest::build(vm, shell, limit).await {
+                Ok(()) => publish(&[shell], log).await,
+                Err(error) => {
+                    let _ = writeln!(log, "\nThe default dev shell is not cached:\n{error:#}");
+                }
+            }
+        }
+        for build in &plan.scip {
+            let file = files.path().join(&build.name);
+            let max = RunnerFileKind::Scip.max_bytes();
+            let index = guest::build_scip(vm, build, &file, max).await;
+            artifacts.scip.push(ScipResult {
+                build: build.clone(),
+                index: index.map(|()| file).map_err(|error| format!("{error:#}")),
+            });
+        }
+        for (index, effect) in plan.effects.iter().enumerate() {
+            let file = files.path().join(format!("effect-{index}.tar"));
+            if let Err(error) = guest::export_effect(vm, effect, &file).await {
+                // Its push would deploy nothing, which nobody may take for a passed build.
+                let _ = writeln!(log, "\nThe inputs of an effect do not build:\n{error:#}");
+                status = CheckStatus::Failed;
+                break;
+            }
+            artifacts.effects.push((effect.clone(), file));
+        }
+    }
+    let status = finish_trunk_job(state, project, job, manifest, status, artifacts, log).await?;
+    Ok((status, build_graph))
+}
+
 /// A store path a trunk build published: enough to pin it as a release download and construct its
 /// runtime closure snapshot.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct Published {
     pub(super) store_path: String,
     pub(super) nar_hash: String,
@@ -2143,12 +2643,20 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(work).await?
 }
 
+/// Whether `path` is the output `out` of the derivation `drv`, whose name has no suffix, unlike
+/// that of `dev` or `man`. Every closure of a package is of the same output, so that closures of
+/// different commits compare.
+fn is_main_output(drv: &str, path: &str) -> bool {
+    let name = nix_store::parse(path).map(|(_, name)| name);
+    let built = nix_store::parse(drv).and_then(|(_, name)| name.strip_suffix(".drv"));
+    name.is_some() && name == built
+}
+
 /// Records the outputs of `manifest`'s packages in `published` as this commit's builds, keyed by
 /// attribute and system. Only a top-level package output is recorded: its deriver is the
 /// manifest output's derivation, so runtime-closure entries (which share no such deriver) are
 /// skipped.
 pub(super) async fn record_published(
-    state: &AppState,
     project: &Project,
     commit: &str,
     manifest: &Manifest,
@@ -2165,7 +2673,8 @@ pub(super) async fn record_published(
             let derivation = output.derivation.as_deref()?;
             let entry = published
                 .iter()
-                .find(|entry| entry.deriver.as_deref() == Some(derivation))?;
+                .filter(|entry| entry.deriver.as_deref() == Some(derivation))
+                .min_by_key(|entry| !is_main_output(derivation, &entry.store_path))?;
             Some(BuildArtifact {
                 kind: output.kind.clone(),
                 attr: output.name.clone(),
@@ -2215,115 +2724,104 @@ pub(super) async fn record_published(
             .record_closure_snapshots(project.id, commit, &snapshots, now)
             .await
             .context("record the build's closure snapshots")?;
-        let pid = crate::server::proposals::rows::project_id(project);
-        crate::server::ci_cve::scan_and_store_snapshots(state, &pid, commit, &snapshots).await;
     }
     Ok(())
 }
 
-/// Computes changed `packages` derivations for a proposal check relative to `trunk()` (bounded by
-/// `max_packages`), returning `(derivation_paths, Vec<(derivation_path, attr, system)>)`.
-pub(super) async fn proposal_changed_packages(
+/// Maximum changed packages built during a proposal check for closure & CVE diffing (§9),
+/// keeping proposal check runtime bounded.
+const MAX_PROPOSAL_PACKAGES: usize = 16;
+
+/// What a check of a proposal with `manifest` builds: the packages for `system` that differ from
+/// trunk's, in the order of the flake.
+pub(super) async fn plan_proposal(
     state: &AppState,
     project: &Project,
     project_id: &ProjectId,
-    head_manifest_json: &str,
-    max_packages: usize,
-) -> (Vec<String>, Vec<(String, String, String)>) {
-    let Ok(head_manifest) = decode_stored_manifest(head_manifest_json) else {
-        return (Vec::new(), Vec::new());
+    manifest: &Manifest,
+    system: &str,
+) -> BuildPlan {
+    let base = async {
+        let snapshot = state.registry.snapshot(&project.key).await.ok()?;
+        let base = snapshot.resolve("trunk()").await.ok()?.hex();
+        let saved = saved_manifest_for_commit(&state.db, project_id.as_str(), &base).await;
+        decode_stored_manifest(&saved.ok()??).ok()
     };
-    let target_system = local_system();
-    let base_manifest = match state.registry.snapshot(&project.key).await {
-        Ok(snap) => match snap.resolve("trunk()").await {
-            Ok(base_id) => {
-                let base_hex = base_id.hex();
-                match saved_manifest_for_commit(&state.db, project_id.as_str(), &base_hex).await {
-                    Ok(Some(json)) => decode_stored_manifest(&json).ok(),
-                    _ => None,
-                }
-            }
-            Err(_) => None,
-        },
-        Err(_) => None,
-    };
-    let changes = base_manifest
-        .as_ref()
-        .map(|before| compare(before, &head_manifest));
-    let mut drvs: Vec<String> =
-        packages_to_build(&head_manifest, changes.as_deref(), target_system, false)
-            .into_iter()
-            .take(max_packages)
-            .map(str::to_owned)
-            .collect();
-    drvs.sort();
-    drvs.dedup();
-    let mapping: Vec<(String, String, String)> = head_manifest
-        .outputs
-        .iter()
-        .filter(|o| o.kind == PACKAGES)
-        .filter_map(|o| {
-            let drv = o.derivation.as_deref()?;
-            let sys = o.system.as_deref()?;
-            if drvs.iter().any(|d| d == drv) {
-                Some((drv.to_owned(), o.name.clone(), sys.to_owned()))
-            } else {
-                None
-            }
-        })
+    // Without trunk's evaluation, every package may have changed.
+    let changes = base.await.map(|before| compare(&before, manifest));
+    let changed: HashSet<&str> = packages_to_build(manifest, changes.as_deref(), system, false)
+        .into_iter()
         .collect();
-    (drvs, mapping)
+    let mut plan = BuildPlan::default();
+    let mut skipped = Vec::new();
+    for output in &manifest.outputs {
+        let Some(drv) = output.derivation.as_deref() else {
+            continue;
+        };
+        if output.kind != PACKAGES
+            || !changed.contains(drv)
+            || plan.packages.iter().any(|known| known == drv)
+        {
+            continue;
+        }
+        if plan.packages.len() < MAX_PROPOSAL_PACKAGES {
+            plan.packages.push(drv.to_owned());
+        } else {
+            skipped.push(output.name.as_str());
+        }
+    }
+    if !skipped.is_empty() {
+        plan.note = format!(
+            "Not built, as a check builds at most {MAX_PROPOSAL_PACKAGES} changed packages: {}\n",
+            skipped.join(", ")
+        );
+    }
+    plan
 }
 
-/// Parses `playpen-nix-closure-snapshot` JSON output from a proposal check, saves the runtime
-/// closure snapshots (without binary cache publication), and scans them for CVEs (§9).
+/// Stores the runtime closures of packages that a proposal check built, from what
+/// `playpen-nix-closure-snapshot` printed. `packages` has the derivation, name and system of each
+/// ([`Manifest::packages`]). Nothing goes to the binary cache.
 pub(super) async fn record_proposal_snapshots(
-    state: &AppState,
     project: &Project,
-    project_id: &ProjectId,
     commit: &str,
-    drv_to_output: &[(String, String, String)],
-    snap_bytes: &[u8],
-) {
+    packages: &[(String, String, String)],
+    snapshots: &[u8],
+) -> anyhow::Result<()> {
     #[derive(serde::Deserialize)]
-    struct SnapEntry {
+    struct Entry {
         deriver: Option<String>,
         snapshot: ClosureSnapshot,
     }
     #[derive(serde::Deserialize)]
-    struct SnapPayload {
-        snapshots: Vec<SnapEntry>,
+    struct Payload {
+        snapshots: Vec<Entry>,
     }
-    let Ok(payload) = serde_json::from_slice::<SnapPayload>(snap_bytes) else {
-        return;
-    };
+    let payload: Payload =
+        serde_json::from_slice(snapshots).context("The closures of the packages are malformed")?;
     let mut rows = Vec::new();
-    for entry in payload.snapshots {
-        let Some(deriver) = entry.deriver.as_deref() else {
-            continue;
-        };
-        let Some(json) = entry.snapshot.to_json() else {
-            continue;
-        };
-        for (drv, attr, system) in drv_to_output {
-            if drv == deriver {
-                rows.push((attr.clone(), system.clone(), json.clone()));
-            }
-        }
+    for (drv, attr, system) in packages {
+        let entries = payload.snapshots.iter();
+        let entry = entries
+            .filter(|entry| entry.deriver.as_deref() == Some(drv))
+            .min_by_key(|entry| !is_main_output(drv, &entry.snapshot.path));
+        let Some(entry) = entry else { continue };
+        let json = entry
+            .snapshot
+            .to_json()
+            .context("The closure of a package is too large")?;
+        // Checked like any other: the project's code may have written it.
+        ClosureSnapshot::parse(&json)?;
+        rows.push((attr.clone(), system.clone(), json));
     }
     if rows.is_empty() {
-        return;
+        return Ok(());
     }
-    let now = now_millis();
-    if let Err(err) = project
+    project
         .storage
-        .record_closure_snapshots(project.id, commit, &rows, now)
-        .await
-    {
-        tracing::warn!(%err, "failed storing proposal closure snapshots");
-        return;
-    }
-    crate::server::ci_cve::scan_and_store_snapshots(state, project_id, commit, &rows).await;
+        .record_closure_snapshots(project.id, commit, &rows, now_millis())
+        .await?;
+    Ok(())
 }
 
 pub(super) async fn saved_manifest_for_commit(
@@ -2370,55 +2868,53 @@ async fn saved_manifest(
 async fn previous_manifest(
     state: &AppState,
     runner: &Runner,
-    project: &ProjectId,
+    job: &Job,
     commit: &str,
 ) -> anyhow::Result<Manifest> {
     let image = runner.machine.image_id();
-    match saved_manifest(&state.db, project.as_str(), commit, image).await? {
+    match saved_manifest(&state.db, job.project_id.as_str(), commit, image).await? {
         Some(saved) => {
             decode_stored_manifest(&saved).context("Could not read the saved evaluation")
         }
-        None => evaluate_baseline(state, runner, project, commit).await,
+        None => evaluate_baseline(state, runner, job, commit).await,
     }
 }
 
 async fn evaluate_baseline(
     state: &AppState,
     runner: &Runner,
-    project: &ProjectId,
+    job: &Job,
     commit: &str,
 ) -> anyhow::Result<Manifest> {
-    let checkout = ci::export_source(state, project, commit).await?;
-    let source = checkout.source();
+    let checkout = ci::export_source(state, &job.project_id, commit).await?;
     if !checkout.has_nix_entrypoint()? {
         return Ok(Manifest::default());
     }
     // Use the same mount path as the new revision: the path participates in Nix identities.
-    let vm = guest::start(
-        state,
-        runner,
-        project,
-        &source,
-        &checkout.cache(),
-        CacheAccess::Read,
-    )
-    .await?;
-    let result = evaluate(&vm)
-        .await
-        .map(|(manifest, _)| manifest)
-        .map_err(|(_, log)| anyhow::anyhow!(log));
+    let vm = guest::start(state, runner, &checkout, Some(job.id), CacheAccess::Read).await?;
+    let result = async {
+        // As for the new revision, or effects would seem to change with the branch.
+        let mut before = job.clone();
+        before.commit_id = commit.to_owned();
+        set_repository(state, &vm, &before).await?;
+        evaluate(&vm)
+            .await
+            .map(|(manifest, _)| manifest)
+            .map_err(|(_, log)| anyhow::anyhow!(log))
+    }
+    .await;
     vm.close().await;
     result
 }
 
-async fn evaluate(vm: &PreparedGuest) -> Result<(Manifest, String), (CheckStatus, String)> {
+/// Evaluates the flake in `vm`: the manifest and the diagnostics.
+pub(super) async fn evaluate(
+    vm: &PreparedGuest,
+) -> Result<(Manifest, String), (CheckStatus, String)> {
     let (bytes, diagnostic, duration_ms, peak_rss_bytes) = guest::evaluate(vm).await?;
     match parse_manifest(&bytes) {
         Ok(mut manifest) => {
-            if let Some(stats) = manifest.stats.as_mut() {
-                stats.duration_ms = i64::try_from(duration_ms).ok();
-                stats.peak_rss_bytes = peak_rss_bytes.and_then(|b| i64::try_from(b).ok());
-            }
+            manifest.set_cost(Some(duration_ms), peak_rss_bytes);
             Ok((manifest, diagnostic))
         }
         Err(error) => Err((
@@ -2426,31 +2922,6 @@ async fn evaluate(vm: &PreparedGuest) -> Result<(Manifest, String), (CheckStatus
             ci::with_detail(format!("{error:#}"), &diagnostic),
         )),
     }
-}
-
-/// Returns the latest trunk commit ID and its decoded manifest for `project_id`, if any.
-pub(super) async fn latest_trunk_commit_and_manifest(
-    db: &DatabaseConnection,
-    project_id: &ProjectId,
-) -> Result<Option<(String, Manifest)>, DbErr> {
-    #[derive(FromQueryResult)]
-    struct Row {
-        commit_id: String,
-        manifest: String,
-    }
-    let row = Row::find_by_statement(statement(
-        "SELECT commit_id, manifest FROM sandbox_jobs
-         WHERE project_id = ? AND kind IN ('trunk', 'eval') AND manifest IS NOT NULL
-         ORDER BY CASE kind WHEN 'trunk' THEN 0 ELSE 1 END, id DESC LIMIT 1",
-        [project_id.as_str().into()],
-    ))
-    .one(db)
-    .await?;
-    Ok(row.and_then(|r| {
-        decode_stored_manifest(&r.manifest)
-            .ok()
-            .map(|m| (r.commit_id, m))
-    }))
 }
 
 fn compute_nixos_diffs(before: &Manifest, after: &Manifest) -> Vec<NixosHostDiff> {
@@ -2471,16 +2942,16 @@ fn compute_nixos_diffs(before: &Manifest, after: &Manifest) -> Vec<NixosHostDiff
     diffs
 }
 
-async fn project_caches_dev_shells(db: &DatabaseConnection, project_id: &ProjectId) -> bool {
+async fn project_caches_dev_shells(
+    db: &DatabaseConnection,
+    project_id: &ProjectId,
+) -> Result<bool, DbErr> {
     db.query_one_raw(statement(
         "SELECT cache_dev_shells FROM projects WHERE id = ?",
         [project_id.as_str().into()],
     ))
-    .await
-    .ok()
-    .flatten()
-    .and_then(|row| row.try_get_by_index::<bool>(0).ok())
-    .unwrap_or(true)
+    .await?
+    .map_or(Ok(false), |row| row.try_get_by_index(0))
 }
 
 #[treat::schema]
@@ -2498,7 +2969,7 @@ pub async fn project_dev_shell_cache_setting(
 ) -> ApiResult<DevShellCacheSetting> {
     let project_path = access::project_path(state, &viewer.user().id, &path).await?;
     let project = access::readable(&state.db, &viewer.user().id, project_path.as_str()).await?;
-    let cache_dev_shells = project_caches_dev_shells(&state.db, &project.id).await;
+    let cache_dev_shells = project_caches_dev_shells(&state.db, &project.id).await?;
     let can_maintain =
         crate::server::projects::can_maintain(&state.db, &project.id, viewer.user()).await?;
     Ok(DevShellCacheSetting {
@@ -2695,7 +3166,7 @@ pub(super) fn compare(old: &Manifest, new: &Manifest) -> Vec<FlakeChange> {
     result
 }
 
-fn packages_to_build<'a>(
+pub(super) fn packages_to_build<'a>(
     manifest: &'a Manifest,
     changes: Option<&[FlakeChange]>,
     target_system: &str,
@@ -2750,6 +3221,7 @@ mod tests {
             description: None,
             eval_status: EvalStatus::Complete,
             drvs: BTreeMap::new(),
+            graph: DrvGraph::default(),
             nixos_summaries: BTreeMap::new(),
             outputs: packages
                 .iter()
@@ -3064,6 +3536,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_upgraded_database_never_reuses_a_job_id() {
+        let db = database().await;
+        ci::sync_schema(&db).await.unwrap();
+        let old = SANDBOX_JOBS_DDL
+            .replace(" AUTOINCREMENT", "")
+            .replace("IF NOT EXISTS ", "");
+        db.execute_unprepared(&format!(
+            "DROP TABLE sandbox_jobs; {old};
+             INSERT INTO sandbox_jobs (id, project_id, kind, job_key, commit_id, log)
+             VALUES (4, 'one', 'trunk', '4', 'c', 'kept'), (7, 'one', 'eval', '7', 'c', NULL);
+             CREATE TABLE ci_debug_tokens (job_id INTEGER NOT NULL);
+             INSERT INTO ci_debug_tokens VALUES (9)"
+        ))
+        .await
+        .unwrap();
+        let add = async |key: &str| -> i64 {
+            let insert = "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id)
+                 VALUES ('one', 'eval', ?, 'c') RETURNING id";
+            let row = db.query_one_raw(statement(insert, [key.into()])).await;
+            row.unwrap().unwrap().try_get_by_index(0).unwrap()
+        };
+        ci::sync_schema(&db).await.unwrap();
+        // A token still names the deleted job 9.
+        assert_eq!(add("a").await, 10);
+        db.execute_unprepared("DELETE FROM sandbox_jobs WHERE id > 4; DELETE FROM ci_debug_tokens")
+            .await
+            .unwrap();
+        // Neither a later start nor another rebuild forgets.
+        ci::sync_schema(&db).await.unwrap();
+        assert_eq!(add("b").await, 11);
+        db.execute_unprepared("DELETE FROM sandbox_jobs WHERE id > 4")
+            .await
+            .unwrap();
+        crate::server::db::rebuild_table(&db, "sandbox_jobs", SANDBOX_JOBS_DDL, JOB_COLUMNS, &[])
+            .await
+            .unwrap();
+        assert_eq!(add("c").await, 12);
+        let kept = db
+            .query_one_raw(statement("SELECT log FROM sandbox_jobs WHERE id = 4", []))
+            .await;
+        let kept: String = kept.unwrap().unwrap().try_get_by_index(0).unwrap();
+        assert_eq!(kept, "kept");
+    }
+
+    #[tokio::test]
     async fn a_database_from_before_image_ids_keeps_its_jobs() {
         let db = database().await;
         db.execute_unprepared(
@@ -3173,7 +3690,7 @@ mod tests {
                 bundle(&store_path, &derivation),
             )
             .await;
-            record_published(&f.state, &checkout.project, &commit, &manifest, &published)
+            record_published(&checkout.project, &commit, &manifest, &published)
                 .await
                 .unwrap();
             let held = async |project: &Project| {
@@ -3275,6 +3792,15 @@ mod tests {
         let stored = serde_json::to_string(&changes).unwrap();
         let read = stored_changes(&stored).unwrap();
         assert_eq!(serde_json::to_string(&read).unwrap(), stored);
+        assert_eq!(read[0].drv_diff.as_ref().unwrap().env_changes.len(), 1);
+        // Older jobs stored no causal chain.
+        let mut old: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        let removed = old[0]["drvDiff"]
+            .as_object_mut()
+            .unwrap()
+            .remove("causalChain");
+        assert!(removed.is_some());
+        let read = stored_changes(&old.to_string()).unwrap();
         assert_eq!(read[0].drv_diff.as_ref().unwrap().env_changes.len(), 1);
         // Older jobs stored no diffs.
         let old = r#"[{"kind":"packages","system":null,"name":"app","change":"modified"}]"#;
@@ -3418,6 +3944,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn this_server_takes_the_jobs_of_its_own_system_and_no_job_that_crashed_it_twice() {
+        let f = crate::tests::fixture::ProjectFixture::new("alice/local").await;
+        let project = crate::server::proposals::rows::project_id(&*f.project().await);
+        let db = &f.state.db;
+        queue_trunk(db, &project, 1, None, "00", true)
+            .await
+            .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system)
+             SELECT id, 'trunk', '2', '00', 'riscv64-linux' FROM projects",
+        )
+        .await
+        .unwrap();
+        for attempt in 1..=MAX_ATTEMPTS {
+            let job = claim_next(db).await.unwrap().unwrap();
+            assert_eq!(
+                (&*job.target_system, job.attempt),
+                (local_system(), attempt)
+            );
+            assert!(claim_next(db).await.unwrap().is_none());
+            // The server stops while the job runs.
+            recover(db).await.unwrap();
+        }
+        assert!(claim_next(db).await.unwrap().is_none());
+        let ended = statement("SELECT log FROM sandbox_jobs WHERE status = 'error'", []);
+        let ended = db.query_one_raw(ended).await.unwrap().unwrap();
+        let log: String = ended.try_get_by_index(0).unwrap();
+        assert!(log.contains("not retried"), "{log}");
+    }
+
+    #[tokio::test]
     async fn multi_system_fanout_queues_jobs_for_all_enabled_runner_architectures() {
         let f = crate::tests::fixture::ProjectFixture::new("alice/multiarch").await;
         let project_id = crate::server::proposals::rows::project_id(&*f.project().await);
@@ -3439,6 +3996,7 @@ mod tests {
             7,
             None,
             "0000000000000000000000000000000000000007",
+            true,
         )
         .await
         .unwrap();

@@ -24,6 +24,7 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPath;
 use jj_lib::repo_path::RepoPathBuf;
+use shelter_proto::ObjectKind;
 use shelter_proto::walk::MAX_PATH_BYTES;
 use shelter_proto::walk::MAX_TREE_DEPTH;
 use std::sync::Arc;
@@ -395,7 +396,7 @@ pub async fn commit(
     memoized
         .read("commit", &(commit_id,), async {
             let snapshot = state.registry.snapshot(path).await?;
-            let id = full_commit_id(commit_id, snapshot.repo().store().commit_id_length())?;
+            let id = published_commit_id(commit_id, &snapshot)?;
             let info = snapshot.commit(&id).await?;
             Ok::<_, ApiError>(CommitView {
                 op_seq: saturating_i64(snapshot.op_seq()),
@@ -403,6 +404,18 @@ pub async fn commit(
             })
         })
         .await
+}
+
+/// Parses the full ID of a published commit, visible or hidden. Any other is `object_not_found`,
+/// also the commit of a scratch run, which jj reads but only some may see.
+pub(crate) fn published_commit_id(text: &str, snapshot: &Snapshot) -> ApiResult<CommitId> {
+    let project = snapshot.project();
+    let id = full_commit_id(text, project.id_len())?;
+    if !project.has_object(ObjectKind::Commit, id.as_bytes()) {
+        let message = format!("commit {} not found", id.hex());
+        return Err(ApiError::not_found("object_not_found", message));
+    }
+    Ok(id)
 }
 
 /// Parses a full commit ID of `len` bytes from lower-case or upper-case hex.

@@ -55,7 +55,7 @@ use crate::server::viewer::shell_viewer;
 use crate::server::wiki::{self, SetUpWikiForm};
 use crate::server::wiki_edit::{self, PageEdit, SaveTo};
 use crate::server::{
-    ci, ci_automation, compare, live, reads, releases, wiki_search, work_item_search,
+    ci, ci_automation, compare, live, nix_eval, reads, releases, wiki_search, work_item_search,
 };
 
 const SECRET: &str = "alice/secret";
@@ -511,6 +511,7 @@ async fn visitors_neither_see_nor_start_checks() {
         let _ = ci::run_proposal_check(state, user(), form).await;
         let _ = ci_automation::flake_evaluation(state, user(), path(), commit()).await;
         let _ = ci_automation::evaluate_flake(state, user(), path(), commit()).await;
+        let _ = nix_eval::inspect_flake_attr(state, user(), path(), None, String::new()).await;
     };
 }
 
@@ -683,6 +684,7 @@ async fn rpcs_hide_a_private_project() {
             ci::proposal_check_report(path(), 1, ID.into(), String::new());
             ci_automation::flake_evaluation(path(), ID.into());
             ci_automation::evaluate_flake(path(), ID.into());
+            nix_eval::inspect_flake_attr(path(), None, "packages".into());
             live::project_live_stamp(path());
             issues::issue_detail(path(), 1);
             issues::related_issues(path(), "Something broke".into());
@@ -1257,16 +1259,17 @@ async fn an_open_check_stream_ends_when_its_reader_loses_access() {
     let reply = rest(app, &fixture.alice, "POST", SECRET, "proposals", &[], Some(body)).await;
     assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.body);
     let commit = hex::encode(&head);
+    let project = rows::project_id(&*fixture.project().await);
     let run = async |status: &str| {
         let sql = format!(
-            "INSERT INTO proposal_ci_runs (proposal_id, commit_id, status, log)
-             SELECT id, '{commit}', '{status}', 'the log' FROM proposals WHERE true
+            "INSERT INTO sandbox_jobs (project_id, kind, job_key, proposal_id, commit_id, status, log)
+             SELECT '{project}', 'proposal', 'check', id, '{commit}', '{status}', 'the log'
+             FROM proposals WHERE true
              ON CONFLICT DO UPDATE SET status = excluded.status"
         );
         state.db.execute_unprepared(&sql).await.unwrap();
     };
 
-    let project = rows::project_id(&*fixture.project().await);
     for (visibility, ends) in [
         (ProjectVisibility::Members, false),
         (ProjectVisibility::Private, true),

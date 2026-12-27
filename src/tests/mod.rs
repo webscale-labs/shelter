@@ -6,10 +6,15 @@
 
 mod api;
 mod auth;
+mod ci_debug;
+mod ci_history;
 mod ci_options;
+mod ci_output;
 mod collaborators;
 mod conformance;
 mod crud;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod effects_vm;
 mod entities;
 pub(crate) mod fixture;
 mod git_http;
@@ -24,16 +29,19 @@ mod proposals;
 mod proposals_links;
 mod proposals_merge;
 mod proposals_merge_set;
+mod proposals_pins;
 mod proposals_ranges;
 mod proposals_reviews;
 mod proposals_stack;
 mod proposals_threads;
 mod prune;
 mod reads;
+mod runner;
 mod release_pins;
 mod releases;
 mod rest_wire;
 mod server_signing;
+pub(crate) mod scip;
 mod signing;
 mod subproject_proposals;
 mod subproject_roles;
@@ -78,6 +86,8 @@ use treat::axum::body::Body;
 use treat::axum::extract::Query;
 use treat::axum::extract::Request;
 use treat::axum::extract::State;
+use treat::axum::extract::ws::WebSocketUpgrade;
+use treat::axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use treat::axum::http::HeaderMap;
 use treat::axum::http::HeaderValue;
 use treat::axum::http::StatusCode;
@@ -176,11 +186,12 @@ impl TestStore {
             work_item_search,
             ci: None,
             runner_hub: crate::server::ci_runner_api::CiRunnerHub::new(),
-            debug_hub: crate::server::ci_debug::DebugHub::new(),
+            debug_hub: crate::server::ci_debug::DebugHub::new(Default::default()),
             nix_cache: Arc::new(Cache::from_seed([9u8; 32])),
             signer: Arc::new(signer),
             secrets: Arc::new(crate::server::secrets::SecretVault::from_seed([7u8; 32])),
             data_dir: self.dir.path().to_path_buf(),
+            vuln_db: crate::server::vuln_db::VulnStore::new(self.dir.path()),
             auth,
             auth_runtime,
             live: crate::server::live::Live::new(),
@@ -584,20 +595,21 @@ fn router(state: AppState) -> Router {
             routing::get(
                 |State(state): State<Arc<AppState>>,
                  query: Query<QueryPairs>,
+                 ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
                  request: Request| async move {
                     let (parts, _) = request.into_parts();
-                    let caller = caller::<crate::server::auth::RestOrDebugReader>(&state, &parts).await?;
+                    let caller = caller(&state, &parts).await?;
                     let params = rest_project::Params {
                         rest: catch_all(&parts, REST_PROJECTS),
                     };
                     Ok::<_, Response>(
-                        crate::server::rest::project_get_with_debug(
-                            &state,
-                            caller.0.0.as_ref(),
-                            &params.rest,
-                            &query.0,
-                            &parts.headers,
-                            None,
+                        rest_project::get::handler(
+                            State(state),
+                            caller,
+                            params,
+                            query,
+                            parts.headers,
+                            ws,
                         )
                         .await,
                     )

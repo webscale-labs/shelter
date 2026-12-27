@@ -8,6 +8,7 @@ import type { ProposalLinkKind } from "$/enums";
 import type { ProposalLink, ProposalLinks } from "$/proposals/links";
 import { type ProposalPinsView, proposalPins, updateProposalPin } from "$/proposals/pins";
 import { addProposalLink, removeHiddenProposalLinks, removeProposalLink } from "$/proposals/rpc";
+import { errorMessage } from "@/components/problem";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -45,30 +46,46 @@ export function LinkedProposals({ path, number, links, editable }: {
   const heading = React.useRef<HTMLHeadingElement>(null);
   const [status, setStatus] = React.useState("");
   const [pins, setPins] = React.useState<ProposalPinsView | null>(null);
+  const [pinsError, setPinsError] = React.useState<string | null>(null);
+  const loads = React.useRef(0);
   const pinAction = useAction({ toastErrors: true });
 
-  React.useEffect(() => {
-    let active = true;
+  const loadPins = React.useCallback(() => {
+    const load = ++loads.current;
     proposalPins(path, number).then(
       (data) => {
-        if (active) setPins(data);
+        if (load !== loads.current) return;
+        setPins(data);
+        setPinsError(null);
       },
-      () => {},
+      (error: unknown) => {
+        if (load === loads.current) setPinsError(errorMessage(error));
+      },
     );
-    return () => {
-      active = false;
-    };
   }, [path, number]);
+  // A link that was added or removed changes what the pins say, too.
+  React.useEffect(() => {
+    loadPins();
+    return () => {
+      loads.current += 1;
+    };
+  }, [loadPins, links]);
 
   const notablePins = pins?.pins.filter((p) => p.status !== "branch") ?? [];
   const groups = linkGroups(links);
-  if (groups.length === 0 && notablePins.length === 0 && !editable) return null;
+  const problems = [
+    ...(pinsError ? [`The pinned inputs could not be loaded: ${pinsError}`] : []),
+    ...(pins?.warnings ?? []),
+  ];
+  const hasPins = notablePins.length > 0 || problems.length > 0;
+  if (groups.length === 0 && !hasPins && !editable) return null;
   return (
     <Card className="gap-3 p-3.5">
       <h2 ref={heading} tabIndex={-1} className="font-semibold outline-none">Linked proposals</h2>
-      {notablePins.length > 0 && (
+      {hasPins && (
         <section aria-label="Pinned inputs" className="grid gap-1.5">
           <h3 className={cn(caption, "font-bold")}>Pinned in flake.lock</h3>
+          {problems.map((problem) => <p key={problem} className="text-caption wrap-anywhere text-warning">{problem}</p>)}
           <ul className="grid gap-2">
             {notablePins.map((pin) => (
               <li key={pin.input} className="grid gap-1 text-caption">
@@ -95,7 +112,7 @@ export function LinkedProposals({ path, number, links, editable }: {
                             () => updateProposalPin(path, number, pin.input),
                             () => {
                               setStatus(`Updated pin ${pin.input}.`);
-                              void proposalPins(path, number).then(setPins, () => {});
+                              loadPins();
                             },
                           )
                         }
@@ -114,8 +131,8 @@ export function LinkedProposals({ path, number, links, editable }: {
                           void pinAction.run(
                             () => addProposalLink(path, number, targetRef, "depends_on"),
                             () => {
-                              setStatus(`Added depends_on link to ${targetRef}.`);
-                              void proposalPins(path, number).then(setPins, () => {});
+                              setStatus(`This depends on ${targetRef} now.`);
+                              loadPins();
                             },
                           );
                         }}
@@ -126,6 +143,12 @@ export function LinkedProposals({ path, number, links, editable }: {
                   </div>
                 </div>
                 {pin.warning && <p className="text-muted-foreground">{pin.warning}</p>}
+                {pin.update_command && editable && (
+                  <p className="text-muted-foreground">
+                    Only changes that you sign can update it: run{" "}
+                    <code className="font-mono wrap-anywhere text-foreground">{pin.update_command}</code> and push.
+                  </p>
+                )}
               </li>
             ))}
           </ul>

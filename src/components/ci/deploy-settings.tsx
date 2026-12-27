@@ -2,11 +2,6 @@
 
 import * as React from "react";
 import {
-  type EffectRunView,
-  projectEffects,
-  retryProjectEffect,
-} from "$/ci_effects";
-import {
   type CiScheduleSummary,
   projectCiSchedules,
   setCiScheduleEnabled,
@@ -21,6 +16,7 @@ import {
   rotateProjectSshCa,
   updateProjectDeploySettings,
 } from "$/ssh_ca";
+import { EffectRunList, useEffectRuns } from "@/components/ci/flake-effects";
 import { errorMessage } from "@/components/problem";
 import { SettingsSection } from "@/components/settings-nav";
 import { Time } from "@/components/time";
@@ -28,13 +24,27 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+
+/** What the last time of a schedule came to (`last_status` in `ci_schedules.rs`). */
+const SCHEDULE_STATUS: Record<string, string> = {
+  queued: "queued",
+  still_running: "skipped, because the run before it had not ended",
+  no_passed_build: "skipped, because no build of trunk has passed",
+  no_runner: "skipped, because no CI runner has the system",
+  invalid_when: "never runs: its time is not valid",
+  error: "could not be started",
+};
 
 export function DeploySettingsSection({ path }: { path: string }) {
   const [ca, setCa] = React.useState<ProjectSshCaView | null>(null);
   const [settings, setSettings] = React.useState<ProjectDeploySettingsView | null>(null);
-  const [effects, setEffects] = React.useState<EffectRunView[]>([]);
+  const effects = useEffectRuns(path);
   const [schedules, setSchedules] = React.useState<CiScheduleSummary[]>([]);
+  /** Loads that failed, by what they load. */
+  const [loadErrors, setLoadErrors] = React.useState<Record<string, string>>({});
   const [error, setError] = React.useState<string | null>(null);
+  const [formError, setFormError] = React.useState<string | null>(null);
   const [savedNotice, setSavedNotice] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
 
@@ -60,18 +70,26 @@ export function DeploySettingsSection({ path }: { path: string }) {
     setDryRunPrincipalsText(s.dryRunSshPrincipals.join(", "));
   }, []);
 
-  const reload = React.useCallback(() => {
-    void Promise.all([
-      projectSshCa(path).then(setCa, () => {}),
-      projectDeploySettings(path).then(applySettings, () => {}),
-      projectEffects(path, null, null, 20).then(setEffects, () => {}),
-      projectCiSchedules(path).then(setSchedules, () => {}),
-    ]);
-  }, [path, applySettings]);
-
   React.useEffect(() => {
-    reload();
-  }, [reload]);
+    let active = true;
+    const load = <T,>(what: string, request: Promise<T>, apply: (value: T) => void) => {
+      request.then(
+        (value) => {
+          if (active) apply(value);
+        },
+        (err: unknown) => {
+          if (active) setLoadErrors((errors) => ({ ...errors, [what]: errorMessage(err) }));
+        },
+      );
+    };
+    setLoadErrors({});
+    load("The SSH certificate authority", projectSshCa(path), setCa);
+    load("The deploy settings", projectDeploySettings(path), applySettings);
+    load("The schedules", projectCiSchedules(path), setSchedules);
+    return () => {
+      active = false;
+    };
+  }, [path, applySettings]);
 
   const handleRotateCa = async (revokePrevious: boolean) => {
     setBusy(true);
@@ -117,7 +135,7 @@ export function DeploySettingsSection({ path }: { path: string }) {
   const handleSaveSettings = async (event: React.FormEvent) => {
     event.preventDefault();
     setBusy(true);
-    setError(null);
+    setFormError(null);
     setSavedNotice(null);
     try {
       const splitList = (raw: string) =>
@@ -138,20 +156,7 @@ export function DeploySettingsSection({ path }: { path: string }) {
       applySettings(updated);
       setSavedNotice("Deploy settings saved.");
     } catch (err: unknown) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleRetryEffect = async (jobId: number) => {
-    setBusy(true);
-    setError(null);
-    try {
-      await retryProjectEffect(path, jobId);
-      reload();
-    } catch (err: unknown) {
-      setError(errorMessage(err));
+      setFormError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -186,21 +191,20 @@ export function DeploySettingsSection({ path }: { path: string }) {
           {error}
         </p>
       )}
-      {savedNotice && (
-        <p className="rounded-md border border-border bg-secondary/50 px-3 py-2 text-caption">
-          {savedNotice}
+      {Object.entries(loadErrors).map(([what, reason]) => (
+        <p key={what} role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-caption text-destructive">
+          {what} could not be loaded: {reason}
         </p>
-      )}
+      ))}
 
       {/* Per-project SSH CA */}
       {ca && (
         <div className="space-y-3 rounded-md border p-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
+            <div className="min-w-0">
               <h3 className="text-label font-semibold">Project SSH certificate authority</h3>
               <p className="text-caption text-muted-foreground">
-                Add this public key to <code>TrustedUserCAKeys</code> on deploy targets. Active
-                fingerprint: <code>{ca.activeFingerprint}</code>
+                Add this to the NixOS configuration of the hosts that effects deploy to. Active fingerprint: <code className="break-all">{ca.activeFingerprint}</code>
               </p>
             </div>
             <div className="flex gap-2">
@@ -240,8 +244,8 @@ export function DeploySettingsSection({ path }: { path: string }) {
         </div>
       )}
 
-      {/* Deploy settings form */}
-      <form onSubmit={(e) => void handleSaveSettings(e)} className="space-y-3 rounded-md border p-3.5">
+      {/* Only with the stored settings in it: a save replaces all of them. */}
+      {settings && <form onSubmit={(e) => void handleSaveSettings(e)} className="space-y-3 rounded-md border p-3.5">
         <h3 className="text-label font-semibold">Effect &amp; deploy configuration</h3>
 
         <div className="grid gap-3 sm:grid-cols-2">
@@ -254,7 +258,7 @@ export function DeploySettingsSection({ path }: { path: string }) {
               placeholder="main, staging"
             />
             <p className="text-xs text-muted-foreground">
-              Changes to deploy bookmarks are recorded in the project audit log.
+              Only who may push the default bookmark can move these. A move deploys once its build passes.
             </p>
           </div>
           <div className="space-y-1">
@@ -263,8 +267,12 @@ export function DeploySettingsSection({ path }: { path: string }) {
               id="ssh-principals"
               value={principalsText}
               onChange={(e) => setPrincipalsText(e.target.value)}
-              placeholder="deploy, root"
+              placeholder="deploy"
             />
+            <p className="text-xs text-muted-foreground">
+              What the certificates of deployments are for. Hosts choose the users that may log in with them.
+              Without any, deployments get no certificate.
+            </p>
           </div>
         </div>
 
@@ -281,13 +289,17 @@ export function DeploySettingsSection({ path }: { path: string }) {
         </div>
 
         <div className="space-y-1.5">
-          <Label>Allowed deploy hosts (egress allowlist)</Label>
+          <Label htmlFor="deploy-host">Allowed deploy hosts</Label>
+          <p className="text-xs text-muted-foreground">
+            Effects reach no other hosts, except those of the project&apos;s secrets. Without a port: 22, 80 and 443.
+          </p>
           <div className="flex flex-wrap items-center gap-2">
             <Input
+              id="deploy-host"
               value={newDeployHost}
               onChange={(e) => setNewDeployHost(e.target.value)}
               placeholder="prod.example.com:22 or node.tailnet.ts.net:22"
-              className="min-w-0 flex-1"
+              className="min-w-0 flex-1 max-sm:basis-full"
             />
             {settings?.canAllowPrivate && (
               <label className="flex items-center gap-1.5 text-xs">
@@ -322,13 +334,14 @@ export function DeploySettingsSection({ path }: { path: string }) {
 
         <div className="space-y-1">
           <Label htmlFor="known-hosts">Target SSH known_hosts</Label>
-          <textarea
+          <Textarea
             id="known-hosts"
             rows={4}
             value={knownHosts}
             onChange={(e) => setKnownHosts(e.target.value)}
             placeholder="prod.example.com ssh-ed25519 AAAAC3..."
-            className="w-full rounded-md border bg-background px-2.5 py-1.5 font-mono text-xs"
+            spellCheck={false}
+            className="font-mono text-xs"
           />
         </div>
 
@@ -339,11 +352,11 @@ export function DeploySettingsSection({ path }: { path: string }) {
               checked={dryRunSshEnabled}
               onChange={(e) => setDryRunSshEnabled(e.target.checked)}
             />
-            Allow scratch-run SSH dry-activate (off by default)
+            Let dry runs of maintainers log in to the deploy hosts, to dry-activate
           </label>
           {dryRunSshEnabled && (
             <div className="space-y-1">
-              <Label htmlFor="dry-run-principals">Dry-run SSH principals</Label>
+              <Label htmlFor="dry-run-principals">Principals of dry runs (other than those of deployments)</Label>
               <Input
                 id="dry-run-principals"
                 value={dryRunPrincipalsText}
@@ -357,70 +370,23 @@ export function DeploySettingsSection({ path }: { path: string }) {
         <Button type="submit" disabled={busy}>
           Save deploy settings
         </Button>
-      </form>
+        {/* Here, where the button is: the top of the section can be out of sight. */}
+        {formError && <p role="alert" className="text-caption text-destructive">{formError}</p>}
+        {savedNotice && <p role="status" className="text-caption text-success">{savedNotice}</p>}
+      </form>}
 
-      {/* Recent effect runs */}
       <div className="space-y-2">
         <h3 className="text-label font-semibold">Recent effect runs</h3>
-        {effects.length === 0 ? (
-          <p className="text-caption text-muted-foreground">No Hercules CI effect runs recorded yet.</p>
+        {effects.error !== null ? (
+          <p role="alert" className="text-caption text-destructive">
+            The effect runs could not be loaded: {effects.error}
+          </p>
+        ) : effects.runs === null ? (
+          <p className="text-caption text-muted-foreground">Loading the effect runs…</p>
+        ) : effects.runs.length === 0 ? (
+          <p className="text-caption text-muted-foreground">No effect has run yet.</p>
         ) : (
-          <ul className="divide-y rounded-md border">
-            {effects.map((run) => (
-              <li key={run.id} className="space-y-1.5 px-3.5 py-2.5 text-caption">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-semibold">{run.effectName}</span>
-                    <Badge
-                      size="sm"
-                      tone={
-                        run.status === "passed"
-                          ? "success"
-                          : run.status === "superseded" || run.status === "queued"
-                            ? "neutral"
-                            : "danger"
-                      }
-                    >
-                      {run.status}
-                    </Badge>
-                    {run.bookmark && <Badge size="sm" tone="outline">{run.bookmark}</Badge>}
-                    <code className="text-xs text-muted-foreground">{run.commitId.slice(0, 12)}</code>
-                    {run.result && (
-                      <span className="text-xs text-muted-foreground">
-                        {(run.result.durationMs / 1000).toFixed(1)}s
-                      </span>
-                    )}
-                  </div>
-                  {(run.status === "failed" || run.status === "timed_out" || run.status === "error") && (
-                    <Button type="button" size="sm" variant="secondary" disabled={busy} onClick={() => void handleRetryEffect(run.id)}>
-                      Retry
-                    </Button>
-                  )}
-                </div>
-
-                {run.result && run.result.entersVmSecrets.length > 0 && (
-                  <p className="text-xs font-medium text-amber-600 dark:text-amber-400">
-                    Warning: file secret(s) entered the VM: {run.result.entersVmSecrets.join(", ")}
-                  </p>
-                )}
-
-                {run.result && (run.result.hostsUsed.length > 0 || run.result.secretsUsed.length > 0 || run.result.sshSignCount > 0) && (
-                  <p className="text-xs text-muted-foreground">
-                    {run.result.hostsUsed.length > 0 && <>Hosts: {run.result.hostsUsed.join(", ")}. </>}
-                    {run.result.secretsUsed.length > 0 && <>Secrets: {run.result.secretsUsed.join(", ")}. </>}
-                    {run.result.sshSignCount > 0 && <>SSH signs: {run.result.sshSignCount}.</>}
-                  </p>
-                )}
-
-                {run.log && (
-                  <details className="text-xs">
-                    <summary className="cursor-pointer text-muted-foreground">Log output</summary>
-                    <pre className="mt-1 max-h-60 overflow-auto rounded bg-secondary/70 p-2">{run.log}</pre>
-                  </details>
-                )}
-              </li>
-            ))}
-          </ul>
+          <EffectRunList path={path} runs={effects.runs} />
         )}
       </div>
 
@@ -433,9 +399,12 @@ export function DeploySettingsSection({ path }: { path: string }) {
               <li key={s.id} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
                 <div>
                   <span className="font-medium">{s.targetName}</span>{" "}
-                  <Badge size="sm" tone="neutral">{s.kind}</Badge>
+                  <Badge size="sm" tone="neutral">{s.kind === "hercules_effect" ? "effect" : s.kind}</Badge>{" "}
+                  {s.targetSystem && <span className="text-xs text-muted-foreground">{s.targetSystem}</span>}
                   {s.lastStatus && (
-                    <span className="ml-2 text-xs text-muted-foreground">last: {s.lastStatus}</span>
+                    <span className="ml-2 text-xs text-muted-foreground">
+                      last: {SCHEDULE_STATUS[s.lastStatus] ?? s.lastStatus}
+                    </span>
                   )}
                   {s.nextRunAt && (
                     <span className="ml-2 text-xs text-muted-foreground">

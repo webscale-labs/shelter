@@ -63,6 +63,67 @@ pub struct CiOptions {
     /// Disk space for the public dependencies that CI downloaded, in MiB. 0 turns this cache off.
     #[arg(long, env = "SHELTER_CI_PUBLIC_CACHE_MIB", default_value_t = 20480)]
     pub ci_public_cache_mib: u64,
+
+    #[command(flatten)]
+    pub debug: DebugOptions,
+}
+
+/// The limits of debug VMs, and of the snapshots of failed builds that they start from.
+#[derive(clap::Args, Clone, Debug)]
+pub struct DebugOptions {
+    /// Debug virtual machines that may run at the same time, each of the size of a CI virtual
+    /// machine. 0 turns them off.
+    #[arg(long, env = "SHELTER_CI_DEBUG_SESSIONS", default_value_t = 4)]
+    pub ci_debug_sessions: usize,
+
+    /// Debug virtual machines that one user may run at the same time.
+    #[arg(long, env = "SHELTER_CI_DEBUG_SESSIONS_PER_USER", default_value_t = 2)]
+    pub ci_debug_sessions_per_user: usize,
+
+    /// Stop a debug virtual machine that nobody used for this many seconds.
+    #[arg(
+        long,
+        env = "SHELTER_CI_DEBUG_IDLE_SECS",
+        default_value_t = 900,
+        value_parser = clap::value_parser!(u64).range(1..=86_400)
+    )]
+    pub ci_debug_idle_secs: u64,
+
+    /// Stop every debug virtual machine after this many seconds.
+    #[arg(
+        long,
+        env = "SHELTER_CI_DEBUG_SESSION_SECS",
+        default_value_t = 7200,
+        value_parser = clap::value_parser!(u64).range(1..=86_400)
+    )]
+    pub ci_debug_session_secs: u64,
+
+    /// Disk space for the memory and disks of failed builds, from which debug virtual machines start
+    /// at once, and for the checkpoints of debug sessions, in MiB. The least recently used go first.
+    /// 0 keeps none, so that every debug virtual machine boots from the commit.
+    #[arg(long, env = "SHELTER_CI_DEBUG_SNAPSHOT_MIB", default_value_t = 16384)]
+    pub ci_debug_snapshot_mib: u64,
+
+    /// Keep a failed build for this many seconds.
+    #[arg(
+        long,
+        env = "SHELTER_CI_DEBUG_SNAPSHOT_SECS",
+        default_value_t = 7200,
+        value_parser = clap::value_parser!(u64).range(1..=2_592_000)
+    )]
+    pub ci_debug_snapshot_secs: u64,
+}
+
+#[cfg(test)]
+impl Default for DebugOptions {
+    /// What the command line gives without arguments.
+    fn default() -> Self {
+        use clap::{Args as _, FromArgMatches as _};
+        let command = Self::augment_args(clap::Command::new("defaults").no_binary_name(true))
+            .mut_args(|arg| arg.env(None::<&str>));
+        let matches = command.get_matches_from(std::iter::empty::<&str>());
+        Self::from_arg_matches(&matches).expect("every option has a default")
+    }
 }
 
 /// Where the cgroups of the CI virtual machines go.
@@ -93,8 +154,8 @@ pub fn state_dir(data: &Path) -> PathBuf {
     data.join("playpen")
 }
 
-/// The name of `project` in the build cache: its ID in the `projects` table, which stays the same
-/// when the project moves to another path.
+/// The build cache of `project` for jobs without private inputs: its ID in the `projects` table, which
+/// stays the same when the project moves to another path.
 pub fn cache_project(project: ProjectId) -> String {
     typeid::ProjectId::from_uuid(project.uuid()).into_string()
 }
@@ -127,7 +188,7 @@ pub async fn run_clear_build_cache(
     Ok(())
 }
 
-/// Clears the build cache of the project at `path`, once the CI job that reads it is over. Gives
+/// Clears the build caches of the project at `path`, once the CI jobs that read them are over. Gives
 /// `false` when it had none, and fails while a trunk job is still to save builds.
 pub(crate) async fn clear_build_cache(
     storage: &Storage,
@@ -156,12 +217,8 @@ pub(crate) async fn clear_build_cache(
             jobs.running,
             jobs.queued
         );
-        if !state_dir.join("build-cache").join(&project).try_exists()? {
-            return Ok(false);
-        }
     }
-    tokio::task::spawn_blocking(move || guest::clear_build_cache(&state_dir, &project)).await??;
-    Ok(true)
+    tokio::task::spawn_blocking(move || guest::clear_build_cache(&state_dir, &project)).await?
 }
 
 #[derive(FromQueryResult)]
@@ -221,6 +278,23 @@ mod tests {
         assert_eq!(
             cgroup("/sys/fs/cgroup/ci"),
             CgroupChoice::Path("/sys/fs/cgroup/ci".into())
+        );
+    }
+
+    #[test]
+    fn debug_sessions_have_defaults() {
+        let debug = DebugOptions::default();
+        assert_eq!(
+            (debug.ci_debug_sessions, debug.ci_debug_sessions_per_user),
+            (4, 2)
+        );
+        assert_eq!(
+            (debug.ci_debug_idle_secs, debug.ci_debug_session_secs),
+            (900, 7200)
+        );
+        assert_eq!(
+            (debug.ci_debug_snapshot_mib, debug.ci_debug_snapshot_secs),
+            (16384, 7200)
         );
     }
 

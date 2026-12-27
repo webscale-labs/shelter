@@ -97,7 +97,10 @@ pub fn extract_source_tar_gz(bytes: &[u8], dest_dir: &Path) -> anyhow::Result<()
                 symlink(&link_target, &target)?;
             }
         } else {
-            bail!("unsupported tar entry type {kind:?} at {}", raw_path.display());
+            bail!(
+                "unsupported tar entry type {kind:?} at {}",
+                raw_path.display()
+            );
         }
     }
 

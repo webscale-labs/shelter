@@ -14,10 +14,17 @@ import { Card } from "@/components/ui/card";
 import { plural, shortId } from "@/lib/format";
 import { commitRev, projectHref } from "@/lib/project-route";
 
+/** What a dry run pins: the commit of `rev`, a hex ID or a revset, or trunk. */
+function targetLabel(rev: string | null): string {
+  if (!rev || rev === "trunk()") return "trunk";
+  const commit = /^(?:commit_id\()?([0-9a-f]{8,})\)?$/.exec(rev)?.[1];
+  return commit ? shortId(commit) : rev;
+}
+
 /**
- * Reverse-dependency ("Used by") card on the Flake page listing visible downstream Shelter
- * projects that pin this repository in their trunk lockfile, with optional downstream scratch
- * dry-run triggers.
+ * The projects that pin this one in the lockfile on their trunk ("Used by"), as far as the viewer
+ * can see them, and dry runs of their checks with the commit `rev` of this project. Give it a `key`
+ * of both, as its state belongs to them.
  */
 export function FlakeDependentsCard({ path, rev }: { path: string; rev: string | null }) {
   const [data, setData] = React.useState<ProjectDependentsView | null>(null);
@@ -31,14 +38,24 @@ export function FlakeDependentsCard({ path, rev }: { path: string; rev: string |
       (res) => {
         if (active) setData(res);
       },
-      () => {},
+      (err: unknown) => {
+        if (active) setError(errorMessage(err));
+      },
     );
     return () => {
       active = false;
     };
   }, [path]);
 
-  if (!data || data.dependents.length === 0) return null;
+  if (!data) {
+    return error && (
+      <Card className="min-w-0 gap-2.5 p-3.5">
+        <h2 className="text-label font-bold text-foreground">Used by</h2>
+        <p role="alert" className="text-caption text-destructive">The dependents could not be loaded: {error}</p>
+      </Card>
+    );
+  }
+  if (data.dependents.length === 0) return null;
 
   const handleDryRun = (dependentPath: string) => {
     setRunningPath(dependentPath);
@@ -60,11 +77,13 @@ export function FlakeDependentsCard({ path, rev }: { path: string; rev: string |
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="text-label font-bold text-foreground">Used by</h2>
         <span className="text-caption text-muted-foreground">
-          {data.dependents.length} downstream {plural(data.dependents.length, "project")}
+          {data.more
+            ? `the first ${data.dependents.length} downstream projects`
+            : `${data.dependents.length} downstream ${plural(data.dependents.length, "project")}`}
         </span>
       </div>
 
-      {error && <p className="text-caption text-danger">{error}</p>}
+      {error && <p role="alert" className="text-caption text-destructive">{error}</p>}
 
       <ul className="flex flex-col divide-y divide-border rounded-md border">
         {data.dependents.map((dep) => {
@@ -126,11 +145,7 @@ export function FlakeDependentsCard({ path, rev }: { path: string; rev: string |
                     disabled={runningPath !== null}
                     onClick={() => handleDryRun(dep.projectPath)}
                   >
-                    {runningPath === dep.projectPath
-                      ? "Queueing…"
-                      : rev && rev !== "trunk()"
-                        ? `Dry-run against ${shortId(rev)}`
-                        : "Dry-run against trunk"}
+                    {runningPath === dep.projectPath ? "Queueing…" : `Dry-run against ${targetLabel(rev)}`}
                   </Button>
                 )}
               </div>

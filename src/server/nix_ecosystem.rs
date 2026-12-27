@@ -1,48 +1,70 @@
 //! Cross-repo Nix ecosystem graph, one-click `follows` cleanup proposals, and downstream dry-run
 //! checks (`agent-docs/nix-forge-ux-plan.md` §8.1).
 //!
-//! - [`sync_schema`] creates `shelter_input_dependents`, updated whenever a project's trunk moves
-//!   (and lazily backfillable when viewing a project's dependents).
+//! - `shelter_input_dependents` has the inputs hosted here that each project's trunk pins, in
+//!   `flake.lock` and `.tack/pins.lock.json`. [`follow_trunk`] rewrites a project's rows whenever its
+//!   trunk is at another commit than the one they are of (`shelter_lock_index`), after each operation
+//!   and, for all projects, at startup ([`spawn_backfill`]).
 //! - [`project_dependents`] lists downstream Shelter projects pinning a project, strictly filtered
-//!   through per-project read ACLs (`access::can_read`) so private dependents are never disclosed.
-//! - [`open_follows_cleanup_proposal`] deduplicates redundant transitive lock nodes in `flake.lock`
-//!   into `follows` edges and opens a server-signed proposal targeting trunk.
+//!   through per-project read ACLs (`access::readable_sql`) so private dependents are never
+//!   disclosed.
+//! - [`open_follows_cleanup_proposal`] lets duplicated transitive inputs follow the flake's own, in
+//!   `flake.nix` and `flake.lock` at once: Nix drops what only one of them says.
 //! - [`run_downstream_dry_run`] rewrites a downstream Shelter project's lockfile to point at a
 //!   specific commit of this project and queues an ephemeral scratch check on the downstream repo.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
 
+use anyhow::ensure;
 use bytes::Bytes;
-use jj_lib::backend::CommitId;
+use jj_lib::backend::{ChangeId, CommitId};
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::RepoPathBuf;
 use sea_orm::{
-    ColumnTrait as _, ConnectionTrait as _, DatabaseConnection, DbErr, EntityTrait as _,
-    FromQueryResult, QueryFilter as _,
+    ConnectionTrait as _, DatabaseConnection, DbErr, EntityTrait as _, FromQueryResult,
+    TransactionTrait as _,
 };
-use serde_json::Value as JsonValue;
+use serde_json::{Map, Value as JsonValue};
 use sha2::{Digest as _, Sha256};
-use shelter_proto::pins::match_shelter_git_url;
+use shelter_proto::pb;
+use shelter_proto::pins::{
+    flake_lock_shelter_inputs, match_shelter_git_url, tack_lock_shelter_inputs, valid_rev,
+};
 use treat::extract::Extract;
 
 use crate::AppState;
 use crate::server::access;
 use crate::server::auth::{SignedIn, Visitor};
 use crate::server::ci_scratch::{self, CreateScratchRunRequest};
+use crate::server::ci_shelter_pins;
 use crate::server::entities::project;
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::lock_update;
+use crate::server::flake_edit::{self, Follow};
+use crate::server::flake_lock::{self, LockTree, Reference, TreeInput};
+use crate::server::lock_update::{self, ShelterCommit};
 use crate::server::projects;
 use crate::server::proposals::file_edit::{self, FileEdit, SaveTo};
+use crate::server::proposals::rows;
 use crate::server::query::statement;
-use crate::server::repo::files::{self, EntryKind, PathRead};
+use crate::server::repo::snapshot::Snapshot;
 use crate::server::server_commit::{self, NewCommit};
 use crate::server::storage::{ProjectId as StorageProjectId, ProjectPath, now_millis};
-use crate::server::typeid::ProjectId;
+use crate::server::typeid::{ProjectId, UserId};
 use crate::server::visitors;
 
-const MAX_LOCK_BYTES: usize = 2 << 20;
+const TACK_LOCK: &str = ".tack/pins.lock.json";
+
 const MAX_COUNTED_BEHIND: usize = 200;
+
+/// Most dependents that one page shows.
+const MAX_DEPENDENTS: usize = 100;
+
+/// How long a page counts by how many commits the dependents are behind.
+const COUNT_TIME: Duration = Duration::from_secs(3);
+
+/// Most inputs that one cleanup lets follow another.
+const MAX_FOLLOWS: usize = 64;
 
 /// One downstream Shelter project pinning the viewed project in its trunk lockfile.
 #[treat::schema]
@@ -65,6 +87,8 @@ pub struct DependentProjectView {
 pub struct ProjectDependentsView {
     pub trunk_commit: Option<String>,
     pub dependents: Vec<DependentProjectView>,
+    /// There are more of them than `dependents` has.
+    pub more: bool,
 }
 
 /// Outcome of opening a one-click `follows` cleanup proposal.
@@ -87,7 +111,7 @@ pub struct DownstreamDryRunResult {
     pub dependency_commit_id: String,
 }
 
-/// Creates the `shelter_input_dependents` table if it does not already exist.
+/// Creates the tables of the dependents index if they do not already exist.
 pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
     db.execute_raw(statement(
         "CREATE TABLE IF NOT EXISTS shelter_input_dependents (
@@ -107,466 +131,353 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         [],
     ))
     .await?;
+    // The trunk commit whose lock files the rows of a dependent are of.
+    db.execute_raw(statement(
+        "CREATE TABLE IF NOT EXISTS shelter_lock_index (
+             project_id TEXT PRIMARY KEY REFERENCES projects (id) ON DELETE CASCADE,
+             commit_id TEXT NOT NULL
+         ) WITHOUT ROWID",
+        [],
+    ))
+    .await?;
     Ok(())
 }
 
-/// Parsed Shelter-hosted lock edge `(target_project_path, input_name, pinned_rev)`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LockDependencyEdge {
-    pub target_project_path: String,
-    pub input_name: String,
-    pub pinned_rev: String,
+// ---------- The dependents index ----------
+
+/// The commit of the default bookmark `trunk` in `view`; `None` without one, or in a conflict.
+fn trunk_commit(view: &pb::View, trunk: &str) -> Option<String> {
+    let target = rows::view_target(view, pb::RefKind::Bookmark, trunk)?;
+    Some(hex::encode(target.as_normal()?))
 }
 
-/// Extracts Shelter-hosted dependency edges from `flake.lock` and/or `.tack/pins.lock.json`.
-pub(crate) fn extract_shelter_edges(
-    flake_lock: Option<&str>,
-    tack_lock: Option<&str>,
-    origin: &str,
-) -> Vec<LockDependencyEdge> {
-    let mut edges: BTreeMap<(String, String), String> = BTreeMap::new();
-
-    if let Some(text) = flake_lock
-        && let Ok(doc) = serde_json::from_str::<JsonValue>(text)
-    {
-        let root_key = doc
-            .get("root")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("root");
-        let mut friendly_name: BTreeMap<String, String> = BTreeMap::new();
-        if let Some(root_inputs) = doc
-            .get("nodes")
-            .and_then(|n| n.get(root_key))
-            .and_then(|r| r.get("inputs"))
-            .and_then(JsonValue::as_object)
-        {
-            for (input_name, target) in root_inputs {
-                if let Some(node_key) = target.as_str() {
-                    friendly_name
-                        .entry(node_key.to_owned())
-                        .or_insert_with(|| input_name.clone());
-                }
-            }
-        }
-        if let Some(nodes) = doc.get("nodes").and_then(JsonValue::as_object) {
-            for (key, node) in nodes {
-                if key == root_key {
-                    continue;
-                }
-                let Some(locked) = node.get("locked").and_then(JsonValue::as_object) else {
-                    continue;
-                };
-                if locked.get("type").and_then(JsonValue::as_str) != Some("git") {
-                    continue;
-                }
-                let Some(url) = locked.get("url").and_then(JsonValue::as_str) else {
-                    continue;
-                };
-                let Some(rev) = locked
-                    .get("rev")
-                    .and_then(JsonValue::as_str)
-                    .filter(|r| !r.is_empty())
-                else {
-                    continue;
-                };
-                if let Some(project_path) = match_shelter_git_url(url, origin) {
-                    let input_name = friendly_name
-                        .get(key)
-                        .cloned()
-                        .unwrap_or_else(|| key.clone());
-                    edges.insert((project_path, input_name), rev.to_ascii_lowercase());
-                }
-            }
-        }
-    }
-
-    if let Some(text) = tack_lock
-        && let Ok(doc) = serde_json::from_str::<JsonValue>(text)
-        && let Some(pins) = doc.get("pins").and_then(JsonValue::as_object)
-    {
-        for (input_name, pin) in pins {
-            let Some(obj) = pin.as_object() else {
-                continue;
-            };
-            let url = obj
-                .get("url")
-                .or_else(|| obj.get("repository"))
-                .and_then(JsonValue::as_str);
-            let rev = obj
-                .get("rev")
-                .or_else(|| obj.get("revision"))
-                .and_then(JsonValue::as_str)
-                .filter(|r| !r.is_empty());
-            if let (Some(url), Some(rev)) = (url, rev)
-                && let Some(project_path) = match_shelter_git_url(url, origin)
-            {
-                edges
-                    .entry((project_path, input_name.clone()))
-                    .or_insert_with(|| rev.to_ascii_lowercase());
-            }
-        }
-    }
-
-    edges
-        .into_iter()
-        .map(
-            |((target_project_path, input_name), pinned_rev)| LockDependencyEdge {
-                target_project_path,
-                input_name,
-                pinned_rev,
-            },
-        )
-        .collect()
-}
-
-/// Updates `shelter_input_dependents` for `dependent_project_id` from its `commit_hex` lockfiles.
-pub(crate) async fn index_project_dependents(
+/// Brings the dependents index up to date with the trunk of the project `project_id` in `view`, whose
+/// default bookmark is `trunk`. That is cheap when the trunk didn't move.
+pub(crate) async fn follow_trunk(
     state: &AppState,
-    dependent_project_id: &ProjectId,
-    commit_hex: &str,
-) -> anyhow::Result<usize> {
-    let Some(commit_id) = CommitId::try_from_hex(commit_hex) else {
-        return Ok(0);
-    };
-    let storage_pid = StorageProjectId::new(*dependent_project_id.uuid().as_bytes());
-    let snapshot = state.registry.snapshot_by_id(storage_pid).await?;
-    let read_text = async |rel: &str| -> Option<String> {
-        let rp = RepoPathBuf::from_internal_string(rel).ok()?;
-        match snapshot
-            .read_path(&commit_id, &rp, Some(MAX_LOCK_BYTES))
-            .await
-            .ok()?
-        {
-            PathRead::File(file) if file.kind == EntryKind::File && !file.truncated => {
-                files::text(&file.bytes).map(str::to_owned)
-            }
-            _ => None,
-        }
-    };
-    let flake_lock = read_text("flake.lock").await;
-    let tack_lock = read_text(".tack/pins.lock.json").await;
-    let edges = extract_shelter_edges(
-        flake_lock.as_deref(),
-        tack_lock.as_deref(),
-        &state.auth_runtime.origin,
-    );
-
-    // Replace existing edges for this dependent project.
-    state
+    project_id: &ProjectId,
+    view: &pb::View,
+    trunk: &str,
+) -> anyhow::Result<()> {
+    let commit = trunk_commit(view, trunk).unwrap_or_default();
+    let sql = "SELECT commit_id FROM shelter_lock_index WHERE project_id = ?";
+    let indexed = state
         .db
-        .execute_raw(statement(
-            "DELETE FROM shelter_input_dependents WHERE dependent_project_id = ?",
-            [dependent_project_id.as_str().into()],
-        ))
+        .query_one_raw(statement(sql, [project_id.as_str().into()]))
         .await?;
+    let indexed: Option<String> = indexed.map(|row| row.try_get_by_index(0)).transpose()?;
+    if indexed.as_ref() != Some(&commit) {
+        index_project_dependents(state, project_id, &commit).await?;
+    }
+    Ok(())
+}
+
+/// Indexes, in the background, the projects whose trunk moved while nothing indexed it: all of them
+/// after an upgrade from a version without the index.
+pub fn spawn_backfill(state: AppState) {
+    tokio::spawn(async move {
+        if let Err(err) = backfill(&state).await {
+            tracing::warn!("cannot index the dependents of flakes: {err:#}");
+        }
+    });
+}
+
+async fn backfill(state: &AppState) -> anyhow::Result<()> {
+    for row in project::Entity::find().all(&state.db).await? {
+        // The stored view, without loading the project.
+        let id = StorageProjectId::new(*row.id.uuid().as_bytes());
+        let indexed = async {
+            let stored = state.registry.storage().latest_op(id).await?;
+            let view = stored.and_then(|op| op.view).unwrap_or_default();
+            follow_trunk(state, &row.id, &view, &row.default_bookmark).await
+        };
+        if let Err(err) = indexed.await {
+            tracing::warn!(project = row.path, "cannot index flake dependents: {err:#}");
+        }
+    }
+    Ok(())
+}
+
+/// Replaces the rows of the project `dependent` with the inputs in the lock files of its commit
+/// `commit`, which is empty for a project without a trunk. Returns how many there are.
+async fn index_project_dependents(
+    state: &AppState,
+    dependent: &ProjectId,
+    commit: &str,
+) -> anyhow::Result<usize> {
+    // The pinned commit of each input, by the paths of the projects and the inputs.
+    let mut pins: BTreeMap<(String, String), String> = BTreeMap::new();
+    if !commit.is_empty() {
+        let commit = rows::commit_id(commit)?;
+        let id = StorageProjectId::new(*dependent.uuid().as_bytes());
+        let snapshot = state.registry.snapshot_by_id(id).await?;
+        // A file that is no lock file pins nothing.
+        let flake = flake_lock::read_text(&snapshot, &commit, "flake.lock")
+            .await
+            .ok()
+            .flatten();
+        let tack = flake_lock::read_text(&snapshot, &commit, TACK_LOCK)
+            .await
+            .ok()
+            .flatten();
+        let origin = state.auth_runtime.origin.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            let flake = flake.and_then(|text| flake_lock_shelter_inputs(&text, &origin).ok());
+            let tack = tack.and_then(|text| tack_lock_shelter_inputs(&text, &origin).ok());
+            [flake, tack]
+                .into_iter()
+                .flatten()
+                .flat_map(|found| found.inputs)
+                .collect::<Vec<_>>()
+        })
+        .await?;
+        for input in found {
+            pins.entry((input.project_path, input.path.join("/")))
+                .or_insert(input.rev);
+        }
+    }
 
     let now = now_millis();
-    let mut inserted = 0usize;
-    for edge in edges {
-        let Some(dep_row) = project::Entity::find()
-            .filter(project::Column::Path.eq(&edge.target_project_path))
-            .one(&state.db)
-            .await?
-        else {
-            continue;
-        };
-        if dep_row.id == *dependent_project_id {
-            continue;
-        }
-        state
-            .db
+    let txn = state.db.begin().await?;
+    txn.execute_raw(statement(
+        "DELETE FROM shelter_input_dependents WHERE dependent_project_id = ?",
+        [dependent.as_str().into()],
+    ))
+    .await?;
+    let mut indexed = 0;
+    for ((path, input), rev) in pins {
+        let inserted = txn
             .execute_raw(statement(
                 "INSERT INTO shelter_input_dependents
-                     (dependency_project_id, dependent_project_id, input_name, pinned_commit_id, updated_at)
-                 VALUES (?, ?, ?, ?, ?)
-                 ON CONFLICT(dependency_project_id, dependent_project_id, input_name) DO UPDATE SET
-                     pinned_commit_id = excluded.pinned_commit_id,
-                     updated_at = excluded.updated_at",
+                     (dependency_project_id, dependent_project_id, input_name, pinned_commit_id,
+                      updated_at)
+                 SELECT id, ?2, ?3, ?4, ?5 FROM projects WHERE path = ?1 AND id <> ?2",
                 [
-                    dep_row.id.as_str().into(),
-                    dependent_project_id.as_str().into(),
-                    edge.input_name.into(),
-                    edge.pinned_rev.into(),
+                    path.into(),
+                    dependent.as_str().into(),
+                    input.into(),
+                    rev.into(),
                     now.into(),
                 ],
             ))
             .await?;
-        inserted += 1;
+        indexed += inserted.rows_affected() as usize;
     }
-    Ok(inserted)
+    txn.execute_raw(statement(
+        "INSERT INTO shelter_lock_index (project_id, commit_id) VALUES (?, ?)
+         ON CONFLICT (project_id) DO UPDATE SET commit_id = excluded.commit_id",
+        [dependent.as_str().into(), commit.into()],
+    ))
+    .await?;
+    txn.commit().await?;
+    Ok(indexed)
 }
 
 /// Lists Shelter projects that depend on `path` via their trunk lockfile, filtered by the viewer's
 /// read permissions so private dependents are never disclosed.
-#[treat::rpc]
+#[treat::rpc(browser)]
 pub async fn project_dependents(
     state: &AppState,
     visitor: Extract<Visitor>,
     path: String,
 ) -> ApiResult<ProjectDependentsView> {
     let (project_path, _permit) = visitors::page_read(state, &visitor, &path).await?;
-    let Some(dep_row) = projects::find_by_path(&state.db, project_path.as_str()).await? else {
+    let Some(dependency) = projects::find_by_path(&state.db, project_path.as_str()).await? else {
         return Err(ApiError::not_found(
             shelter_proto::http::error_code::PROJECT_NOT_FOUND,
             format!("project {project_path} not found"),
         ));
     };
-    project_dependents_inner(state, visitor.user(), &project_path, &dep_row.id).await
+    project_dependents_inner(state, visitor.id(), &project_path, &dependency).await
 }
 
 pub(crate) async fn project_dependents_inner(
     state: &AppState,
-    viewer: Option<&crate::server::entities::user::Model>,
-    dep_path: &ProjectPath,
-    dep_project_id: &ProjectId,
+    viewer: Option<&UserId>,
+    path: &ProjectPath,
+    dependency: &project::Model,
 ) -> ApiResult<ProjectDependentsView> {
     #[derive(FromQueryResult)]
-    struct EdgeRow {
-        dependent_project_id: ProjectId,
+    struct Pin {
+        project_id: ProjectId,
+        project_path: String,
         input_name: String,
         pinned_commit_id: String,
     }
-    let rows = EdgeRow::find_by_statement(statement(
-        "SELECT dependent_project_id, input_name, pinned_commit_id
-         FROM shelter_input_dependents
-         WHERE dependency_project_id = ?
-         ORDER BY updated_at DESC, input_name ASC",
-        [dep_project_id.as_str().into()],
+    let mut pins = Pin::find_by_statement(statement(
+        format!(
+            "SELECT p.id AS project_id, p.path AS project_path, d.input_name, d.pinned_commit_id
+             FROM shelter_input_dependents d JOIN projects p ON p.id = d.dependent_project_id
+             WHERE d.dependency_project_id = ?1 AND {}
+             ORDER BY p.path, d.input_name LIMIT ?3",
+            access::readable_sql("p", "?2")
+        ),
+        [
+            dependency.id.as_str().into(),
+            viewer.map(|viewer| viewer.as_str().to_owned()).into(),
+            (MAX_DEPENDENTS as i64 + 1).into(),
+        ],
     ))
     .all(&state.db)
     .await?;
+    let more = pins.len() > MAX_DEPENDENTS;
+    pins.truncate(MAX_DEPENDENTS);
 
-    let snapshot = state.registry.snapshot(dep_path).await.ok();
-    let trunk = match snapshot.as_ref() {
-        Some(snap) => snap.resolve("trunk()").await.ok(),
-        None => None,
-    };
-    let trunk_hex = trunk.as_ref().map(|c| c.hex());
-
-    let viewer_id = viewer.map(|u| &u.id);
-    let readable_set = access::readable_ids(
-        &state.db,
-        viewer_id,
-        rows.iter().map(|r| r.dependent_project_id.clone()),
-    )
-    .await?;
-
-    let mut dependents = Vec::new();
-    for row in rows {
-        // Strict ACL check: only show downstream projects this viewer is allowed to read.
-        if !readable_set.contains(&row.dependent_project_id) {
-            continue;
-        }
-        let Some(dependent_model) = project::Entity::find_by_id(row.dependent_project_id.clone())
-            .one(&state.db)
-            .await?
-        else {
-            continue;
-        };
-        let up_to_date = trunk_hex
-            .as_deref()
-            .is_some_and(|t| t.eq_ignore_ascii_case(&row.pinned_commit_id));
-        let (commits_behind, behind_more) = if up_to_date {
-            (Some(0), false)
-        } else if let (Some(snap), Some(trunk_id)) = (snapshot.as_ref(), trunk.as_ref()) {
-            let revset = format!(
-                "commit_id({})..commit_id({})",
-                row.pinned_commit_id,
-                trunk_id.hex()
-            );
-            match snap.count(&revset, MAX_COUNTED_BEHIND).await {
-                Ok((count, more)) => (Some(count as i64), more),
-                Err(_) => (None, false),
-            }
+    let snapshot = state.registry.snapshot(path).await?;
+    // A project without a commit has no trunk.
+    let trunk = snapshot
+        .resolve("trunk()")
+        .await
+        .ok()
+        .map(|commit| commit.hex());
+    let start = Instant::now();
+    let mut counted: HashMap<String, Option<(usize, bool)>> = HashMap::new();
+    let mut dependents = Vec::with_capacity(pins.len());
+    for pin in pins {
+        let rev = pin.pinned_commit_id;
+        let up_to_date = trunk.as_ref() == Some(&rev);
+        let behind = if up_to_date {
+            Some((0, false))
+        } else if let Some(behind) = counted.get(&rev) {
+            *behind
+        } else if let Some(trunk) = trunk.as_ref().filter(|_| start.elapsed() < COUNT_TIME)
+            && valid_rev(&rev)
+        {
+            let revset = format!("commit_id({rev})..commit_id({trunk})");
+            // The commit may be gone.
+            let behind = snapshot.count(&revset, MAX_COUNTED_BEHIND).await.ok();
+            counted.insert(rev.clone(), behind);
+            behind
         } else {
-            (None, false)
+            None
         };
-        // Signed-in users with read access to the dependent can launch an isolated scratch run on it.
-        let can_dry_run = viewer.is_some();
+        let can_dry_run = viewer.is_some()
+            && ci_shelter_pins::consumer_allowed_private_target(state, &pin.project_id, dependency)
+                .await?;
         dependents.push(DependentProjectView {
-            project_path: dependent_model.path,
-            input_name: row.input_name,
-            pinned_commit_id: row.pinned_commit_id,
-            commits_behind,
-            behind_more,
+            project_path: pin.project_path,
+            input_name: pin.input_name,
+            pinned_commit_id: rev,
+            commits_behind: behind.map(|(count, _)| count as i64),
+            behind_more: behind.is_some_and(|(_, more)| more),
             up_to_date,
             can_dry_run,
         });
     }
-    dependents.sort_by(|a, b| {
-        a.project_path
-            .cmp(&b.project_path)
-            .then_with(|| a.input_name.cmp(&b.input_name))
-    });
-
     Ok(ProjectDependentsView {
-        trunk_commit: trunk_hex,
+        trunk_commit: trunk,
         dependents,
+        more,
     })
 }
 
-/// Canonical upstream identity key for duplicate input detection, mirroring `src/lib/flake.ts`.
-fn canonical_lock_repo_key(locked: &serde_json::Map<String, JsonValue>) -> Option<String> {
-    let kind = locked.get("type").and_then(JsonValue::as_str)?;
-    if matches!(kind, "github" | "gitlab" | "sourcehut") {
-        let owner = locked.get("owner").and_then(JsonValue::as_str)?;
-        let repo = locked.get("repo").and_then(JsonValue::as_str)?;
-        return Some(format!(
-            "{kind}:{}/{}",
-            owner.to_ascii_lowercase(),
-            repo.to_ascii_lowercase()
-        ));
-    }
-    if let Some(url) = locked.get("url").and_then(JsonValue::as_str) {
-        return Some(url.split('?').next().unwrap_or(url).to_owned());
-    }
-    None
+// ---------- Letting inputs follow others ----------
+
+/// What an input is, whatever its commit: two inputs with the same one can be one. It mirrors
+/// `src/lib/flake.ts`.
+fn input_identity(input: &TreeInput<'_>) -> Option<String> {
+    let text = |name: &str| input.locked.get(name).and_then(JsonValue::as_str);
+    let kind = text("type")?;
+    let source = match kind {
+        "github" | "gitlab" | "sourcehut" => format!(
+            "{}/{}/{}",
+            text("host").unwrap_or_default(),
+            text("owner")?.to_ascii_lowercase(),
+            text("repo")?.to_ascii_lowercase()
+        ),
+        _ => {
+            let url = text("url")?;
+            url.split('?').next().unwrap_or(url).to_owned()
+        }
+    };
+    let dir = text("dir").unwrap_or_default();
+    Some(format!("{kind}:{source}?dir={dir}&flake={}", input.flake))
 }
 
-/// Deduplicates redundant transitive nodes in `flake.lock` JSON by converting non-root edges
-/// targeting duplicate repositories into `follows` pointers to the canonical node (preferring the
-/// root's own input when present), then pruning unreferenced duplicate nodes.
-pub(crate) fn deduplicate_flake_lock(
-    lock_text: &str,
-) -> anyhow::Result<(String, usize, usize, Vec<String>)> {
-    let mut doc: JsonValue = serde_json::from_str(lock_text)?;
-    let root_key = doc
-        .get("root")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("root")
-        .to_owned();
-    let Some(nodes_obj) = doc.get("nodes").and_then(JsonValue::as_object) else {
-        anyhow::bail!("flake.lock is missing a nodes object");
+/// `flake.nix` and `flake.lock` with fewer copies of the same input.
+struct FollowsCleanup {
+    nix: String,
+    lock: String,
+    follows: Vec<Follow>,
+    removed: usize,
+}
+
+/// Lets each nested input that is one of the flake's own inputs, too, follow that; `None` if there
+/// is none. It leaves out those that `flake.nix` gives another URL on purpose, and those that would
+/// make two inputs need each other.
+fn clean_follows(nix: &str, lock: &str) -> anyhow::Result<Option<FollowsCleanup>> {
+    let mut tree = LockTree::parse(lock)?;
+    let declared = flake_lock::declarations(nix)
+        .map_err(|err| err.context("the inputs in flake.nix can't be read"))?;
+    let before = tree.count();
+    let mut own: BTreeMap<String, String> = BTreeMap::new();
+    for name in tree.roots().filter(|name| flake_edit::valid_name(name)) {
+        let input = tree.input(std::slice::from_ref(name))?;
+        if let Some(identity) = input_identity(&input) {
+            own.entry(identity).or_insert_with(|| name.clone());
+        }
+    }
+    // Which of the flake's own inputs follow which others somewhere below.
+    let mut needs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let reaches = |needs: &BTreeMap<String, Vec<String>>, from: &str, to: &str| {
+        let (mut left, mut seen) = (vec![from.to_owned()], Vec::new());
+        while let Some(at) = left.pop() {
+            if at == to {
+                return true;
+            }
+            if !seen.contains(&at) {
+                left.extend(needs.get(&at).into_iter().flatten().cloned());
+                seen.push(at);
+            }
+        }
+        false
     };
-
-    // Map root node targets -> their root input name (e.g. "nixpkgs" -> "nixpkgs").
-    let mut root_target_to_input: BTreeMap<String, String> = BTreeMap::new();
-    if let Some(root_inputs) = nodes_obj
-        .get(&root_key)
-        .and_then(|r| r.get("inputs"))
-        .and_then(JsonValue::as_object)
-    {
-        for (input_name, target) in root_inputs {
-            if let Some(node_key) = target.as_str() {
-                root_target_to_input
-                    .entry(node_key.to_owned())
-                    .or_insert_with(|| input_name.clone());
-            }
-        }
-    }
-
-    // Group non-root lock nodes by canonical repository identity.
-    let mut by_canonical: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (key, node) in nodes_obj {
-        if key == &root_key {
-            continue;
-        }
-        let Some(locked) = node.get("locked").and_then(JsonValue::as_object) else {
-            continue;
+    let mut follows = Vec::new();
+    let duplicates = tree.inputs(MAX_FOLLOWS, |input| {
+        let [top, _, ..] = &input.path[..] else {
+            return false;
         };
-        if let Some(canon) = canonical_lock_repo_key(locked) {
-            by_canonical.entry(canon).or_default().push(key.clone());
-        }
-    }
-
-    // For each duplicated repository that has a root input, map every non-canonical duplicate node
-    // key -> the root input name it should follow.
-    let mut redirect_to_root_input: BTreeMap<String, String> = BTreeMap::new();
-    for copies in by_canonical.values_mut() {
-        if copies.len() < 2 {
-            continue;
-        }
-        copies.sort();
-        // Prefer a copy directly referenced by root; otherwise pick the lexicographically first
-        // root-reachable key only if root references one (flake.lock `follows` paths start at root).
-        let Some(canonical_key) = copies
-            .iter()
-            .find(|k| root_target_to_input.contains_key(*k))
-            .cloned()
-        else {
-            continue;
+        let target = input_identity(input).and_then(|identity| own.get(&identity));
+        let Some(target) = target else {
+            return false;
         };
-        let root_input_name = root_target_to_input[&canonical_key].clone();
-        for copy in copies.iter() {
-            if copy != &canonical_key {
-                redirect_to_root_input.insert(copy.clone(), root_input_name.clone());
-            }
+        let mut above = Some(&declared);
+        let mut replaced = false;
+        for name in &input.path {
+            let found = above.and_then(|inputs| inputs.get(name));
+            above = found.map(|input| &input.inputs);
+            replaced = found.is_some_and(|input| input.reference != None::<Reference>);
         }
+        if replaced
+            || !input.path.iter().all(|name| flake_edit::valid_name(name))
+            || reaches(&needs, target, top)
+        {
+            return false;
+        }
+        needs.entry(top.clone()).or_default().push(target.clone());
+        follows.push(Follow {
+            path: input.path.clone(),
+            target: target.clone(),
+        });
+        true
+    });
+    drop(duplicates);
+    if follows.is_empty() {
+        return Ok(None);
     }
-
-    if redirect_to_root_input.is_empty() {
-        return Ok((lock_text.to_owned(), 0, 0, Vec::new()));
+    for Follow { path, target } in &follows {
+        tree.follow(path, vec![target.clone()])?;
     }
-
-    let mut deduplicated_edges = 0usize;
-    let mut suggestions = Vec::new();
-
-    if let Some(nodes_mut) = doc.get_mut("nodes").and_then(JsonValue::as_object_mut) {
-        let keys: Vec<String> = nodes_mut.keys().cloned().collect();
-        for parent_key in keys {
-            if parent_key == root_key {
-                continue;
-            }
-            let Some(inputs) = nodes_mut
-                .get_mut(&parent_key)
-                .and_then(|n| n.get_mut("inputs"))
-                .and_then(JsonValue::as_object_mut)
-            else {
-                continue;
-            };
-            let parent_root_name = root_target_to_input
-                .get(&parent_key)
-                .cloned()
-                .unwrap_or_else(|| parent_key.clone());
-            for (child_name, target_val) in inputs.iter_mut() {
-                if let Some(target_key) = target_val.as_str()
-                    && let Some(root_input) = redirect_to_root_input.get(target_key)
-                {
-                    *target_val = JsonValue::Array(vec![JsonValue::String(root_input.clone())]);
-                    deduplicated_edges += 1;
-                    suggestions.push(format!(
-                        "inputs.{parent_root_name}.inputs.{child_name}.follows = \"{root_input}\";"
-                    ));
-                }
-            }
-        }
-
-        // Remove duplicate nodes that are no longer directly referenced by any string edge.
-        let mut still_referenced: BTreeSet<String> = BTreeSet::new();
-        still_referenced.insert(root_key.clone());
-        for node in nodes_mut.values() {
-            if let Some(inputs) = node.get("inputs").and_then(JsonValue::as_object) {
-                for target_val in inputs.values() {
-                    if let Some(key) = target_val.as_str() {
-                        still_referenced.insert(key.to_owned());
-                    }
-                }
-            }
-        }
-        let mut removed_nodes = 0usize;
-        let to_remove: Vec<String> = redirect_to_root_input
-            .keys()
-            .filter(|k| !still_referenced.contains(*k))
-            .cloned()
-            .collect();
-        for key in to_remove {
-            if nodes_mut.remove(&key).is_some() {
-                removed_nodes += 1;
-            }
-        }
-
-        let mut pretty = serde_json::to_string_pretty(&doc)?;
-        pretty.push('\n');
-        suggestions.sort();
-        suggestions.dedup();
-        return Ok((pretty, deduplicated_edges, removed_nodes, suggestions));
-    }
-
-    Ok((lock_text.to_owned(), 0, 0, Vec::new()))
+    Ok(Some(FollowsCleanup {
+        nix: flake_edit::add_follows(nix, &follows)?,
+        lock: tree.text()?,
+        removed: before - tree.count(),
+        follows,
+    }))
 }
 
 /// Opens a server-signed proposal deduplicating redundant transitive inputs in `flake.lock` into
-/// `follows` edges targeting the flake's root inputs.
+/// `follows` edges targeting the flake's root inputs, which `flake.nix` declares, too.
 #[treat::rpc(browser)]
 pub async fn open_follows_cleanup_proposal(
     state: &AppState,
@@ -574,11 +485,16 @@ pub async fn open_follows_cleanup_proposal(
     path: String,
 ) -> ApiResult<FollowsCleanupResult> {
     let project_path = access::project_path(state, &viewer.user().id, &path).await?;
-    let Some(project_row) = projects::find_by_path(&state.db, project_path.as_str()).await? else {
-        return Err(ApiError::not_found(
-            shelter_proto::http::error_code::PROJECT_NOT_FOUND,
-            format!("project {project_path} not found"),
-        ));
+    open_follows_cleanup(state, &viewer.user().id, &project_path).await
+}
+
+async fn open_follows_cleanup(
+    state: &AppState,
+    user: &UserId,
+    path: &ProjectPath,
+) -> ApiResult<FollowsCleanupResult> {
+    let Some(project_row) = projects::find_by_path(&state.db, path.as_str()).await? else {
+        return Err(ApiError::project_not_found(path));
     };
     if !projects::merge_rules(&state.db, &project_row)
         .await?
@@ -587,140 +503,159 @@ pub async fn open_follows_cleanup_proposal(
         return Err(ApiError::conflict(
             "signature_required",
             format!(
-                "{project_path} requires personal SSH signatures on every change, so Shelter \
-                 cannot open server-signed follows cleanup proposals."
+                "{path} requires personal SSH signatures on every change, so Shelter cannot open \
+                 server-signed follows cleanup proposals."
             ),
         ));
     }
-    let snapshot = state.registry.snapshot(&project_path).await?;
+    let snapshot = state.registry.snapshot(path).await?;
     let trunk = snapshot.resolve("trunk()").await?;
-    let rp = RepoPathBuf::from_internal_string("flake.lock")
-        .map_err(|err| ApiError::internal(format!("invalid path: {err}")))?;
-    let lock_text = match snapshot
-        .read_path(&trunk, &rp, Some(MAX_LOCK_BYTES))
-        .await?
-    {
-        PathRead::File(file) if file.kind == EntryKind::File && !file.truncated => {
-            files::text(&file.bytes)
-                .map(str::to_owned)
-                .ok_or_else(|| ApiError::bad_request("invalid_lock", "flake.lock is not UTF-8"))?
-        }
-        _ => {
-            return Err(ApiError::bad_request(
+    let read = async |name: &str| {
+        let text = read_file(&snapshot, &trunk, name).await?;
+        text.ok_or_else(|| {
+            ApiError::bad_request(
                 "missing_lockfile",
-                "This repository has no flake.lock on trunk.",
-            ));
-        }
+                format!("This repository has no {name} on trunk."),
+            )
+        })
     };
-
-    let (rewritten, deduplicated_edges, removed_nodes, suggestions) =
-        deduplicate_flake_lock(&lock_text)
-            .map_err(|err| ApiError::bad_request("dedup_failed", err.to_string()))?;
-    if deduplicated_edges == 0 {
+    let (nix, lock) = (read("flake.nix").await?, read("flake.lock").await?);
+    let cleanup = tokio::task::spawn_blocking(move || clean_follows(&nix, &lock))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(|err| ApiError::bad_request("dedup_failed", format!("{err:#}")))?;
+    let Some(cleanup) = cleanup else {
         return Err(ApiError::conflict(
             "no_duplicates",
-            "No deduplicatable transitive flake.lock inputs were found matching root inputs.",
+            "No nested input of flake.lock is a copy of one of the flake's own inputs.",
         ));
-    }
+    };
 
-    let mut body = format!(
-        "flake.lock: deduplicate {deduplicated_edges} transitive input{} via follows\n\n\
-         Removed {removed_nodes} duplicate lock node(s) by pointing transitive inputs at root inputs.\n",
-        if deduplicated_edges == 1 { "" } else { "s" }
+    let (edges, removed) = (cleanup.follows.len(), cleanup.removed);
+    let plural = if edges == 1 { "" } else { "s" };
+    let mut message = format!(
+        "flake: let {edges} nested input{plural} follow the flake's own\n\n\
+         This removes {removed} locked inputs. flake.nix now has:\n\n```nix\n"
     );
-    if !suggestions.is_empty() {
-        body.push_str("\nRecommended `flake.nix` declarations to keep future `nix flake update` runs deduplicated:\n\n```nix\n");
-        for line in &suggestions {
-            body.push_str(line);
-            body.push('\n');
-        }
-        body.push_str("```\n");
+    for follow in &cleanup.follows {
+        message.push_str(&format!("{follow}\n"));
     }
+    message.push_str("```\n");
 
-    let digest = hex::encode(&Sha256::digest(rewritten.as_bytes())[..8]);
-    let saved = file_edit::save(
-        state,
-        &viewer.user().id,
-        &project_path,
-        FileEdit {
-            file: rp,
-            base: trunk.clone(),
-            contents: rewritten,
-            message: body,
-            key: format!("follows-cleanup:{}:{digest}", trunk.hex()),
-        },
-        SaveTo::NewProposal(project_row.default_bookmark.clone()),
-    )
-    .await?;
-
+    let digest = Sha256::digest([cleanup.nix.as_bytes(), cleanup.lock.as_bytes()].concat());
+    let key = format!(
+        "follows-cleanup:{}:{}",
+        trunk.hex(),
+        hex::encode(&digest[..8])
+    );
+    let file = |name: &str| RepoPathBuf::from_internal_string(name).map_err(ApiError::internal);
+    let edit = FileEdit {
+        file: file("flake.nix")?,
+        base: trunk,
+        contents: cleanup.nix,
+        more: vec![(file("flake.lock")?, cleanup.lock)],
+        message,
+        key,
+        updater: false,
+    };
+    let to = SaveTo::NewProposal(project_row.default_bookmark.clone());
+    let saved = file_edit::save(state, user, path, edit, to).await?;
+    lock_update::record_proposal(&state.db, &project_row.id, &saved).await?;
     let proposal_number = saved
         .proposal
         .ok_or_else(|| ApiError::internal("proposal number missing after save"))?;
     Ok(FollowsCleanupResult {
         proposal_number,
-        deduplicated_edges: deduplicated_edges as i32,
-        removed_nodes: removed_nodes as i32,
+        deduplicated_edges: edges as i32,
+        removed_nodes: removed as i32,
         summary: format!(
-            "Opened proposal #{proposal_number} deduplicating {deduplicated_edges} input edge(s) and removing {removed_nodes} node(s)."
+            "Opened proposal #{proposal_number}, which lets {edges} nested input{plural} follow the \
+             flake's own and removes {removed} locked inputs."
         ),
     })
 }
 
-/// Rewrites a downstream project's `flake.lock` so any Shelter Git input targeting
-/// `dependency_path` points at `(rev, nar_hash, last_modified, rev_count)`.
-fn rewrite_downstream_flake_lock(
-    lock_text: &str,
+/// The text file `name` of `commit`; `None` if there is none.
+async fn read_file(
+    snapshot: &Snapshot,
+    commit: &CommitId,
+    name: &str,
+) -> ApiResult<Option<String>> {
+    let text = flake_lock::read_text(snapshot, commit, name).await;
+    text.map_err(|err| ApiError::bad_request("unreadable_file", format!("{err:#}")))
+}
+
+// ---------- Checking a commit in the projects that use it ----------
+
+/// The Tack lock file in `text` with each entry of the project `dependency` at `commit`; `None` if it
+/// has none.
+fn repin_tack(
+    text: &str,
     origin: &str,
-    dependency_path: &str,
-    meta: &lock_update::ShelterCommitLockMeta,
-) -> anyhow::Result<(String, usize)> {
-    let mut doc: JsonValue = serde_json::from_str(lock_text)?;
-    let root_key = doc
-        .get("root")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("root")
-        .to_owned();
-    let Some(nodes) = doc.get_mut("nodes").and_then(JsonValue::as_object_mut) else {
-        anyhow::bail!("downstream flake.lock is missing nodes");
-    };
-    let mut rewritten = 0usize;
-    for (key, node) in nodes.iter_mut() {
-        if key == &root_key {
-            continue;
+    dependency: &str,
+    commit: &ShelterCommit<'_>,
+) -> anyhow::Result<Option<String>> {
+    let mut json: JsonValue = serde_json::from_str(text)?;
+    let mut found = false;
+    let entries = json.as_object_mut().into_iter().flat_map(Map::values_mut);
+    for pin in entries.filter_map(JsonValue::as_object_mut) {
+        let text = |name: &str| pin.get(name).and_then(JsonValue::as_str);
+        let url = text("url").filter(|_| text("type") == Some("git"));
+        if url
+            .and_then(|url| match_shelter_git_url(url, origin))
+            .as_deref()
+            == Some(dependency)
+        {
+            lock_update::set_tack_pin(pin, &commit.meta);
+            found = true;
         }
-        let Some(locked) = node.get_mut("locked").and_then(JsonValue::as_object_mut) else {
-            continue;
-        };
-        if locked.get("type").and_then(JsonValue::as_str) != Some("git") {
-            continue;
-        }
-        let Some(url) = locked.get("url").and_then(JsonValue::as_str) else {
-            continue;
-        };
-        let Some(matched) = match_shelter_git_url(url, origin) else {
-            continue;
-        };
-        if matched != dependency_path {
-            continue;
-        }
-        locked.insert("rev".into(), JsonValue::String(meta.rev.clone()));
-        locked.insert("narHash".into(), JsonValue::String(meta.nar_hash.clone()));
-        locked.insert(
-            "lastModified".into(),
-            JsonValue::Number(meta.last_modified.into()),
-        );
-        if let Some(rev_count) = meta.rev_count {
-            locked.insert("revCount".into(), JsonValue::Number(rev_count.into()));
-        }
-        rewritten += 1;
     }
-    let mut out = serde_json::to_string_pretty(&doc)?;
-    out.push('\n');
-    Ok((out, rewritten))
+    Ok(if found {
+        Some(flake_lock::pretty(&json)?)
+    } else {
+        None
+    })
+}
+
+/// The `flake.lock` in `text`, beside the `flake.nix` in `nix`, with each input of the project
+/// `dependency` at `commit`; `None` if it has none.
+async fn repin_flake(
+    state: &AppState,
+    nix: Option<&str>,
+    text: &str,
+    dependency: &str,
+    commit: &ShelterCommit<'_>,
+) -> anyhow::Result<Option<String>> {
+    let origin = &state.auth_runtime.origin;
+    let lock = text.to_owned();
+    let mut tree = flake_lock::background(move || LockTree::parse(&lock)).await?;
+    let pins = tree.inputs(MAX_FOLLOWS + 1, |input| {
+        let text = |name: &str| input.locked.get(name).and_then(JsonValue::as_str);
+        let url = text("url").filter(|_| text("type") == Some("git"));
+        url.and_then(|url| match_shelter_git_url(url, origin))
+            .as_deref()
+            == Some(dependency)
+    });
+    let paths: Vec<_> = pins.into_iter().map(|input| input.path).collect();
+    ensure!(
+        paths.len() <= MAX_FOLLOWS,
+        "it has too many inputs of {dependency}"
+    );
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let overrides = lock_update::overrides(nix).await;
+    for path in paths {
+        commit
+            .lock(state, &mut tree, &path, overrides.as_ref(), None)
+            .await?;
+    }
+    Ok(Some(flake_lock::background(move || tree.text()).await?))
 }
 
 /// Launches an isolated scratch dry-run check on a downstream Shelter project with its `flake.lock`
-/// temporarily pointed at `dependency_rev` (default `trunk()`) of `dependency_path`.
+/// and Tack lock file temporarily pointed at `dependency_rev` (default `trunk()`) of
+/// `dependency_path`.
 #[treat::rpc(browser)]
 pub async fn run_downstream_dry_run(
     state: &AppState,
@@ -729,265 +664,543 @@ pub async fn run_downstream_dry_run(
     dependent_path: String,
     dependency_rev: Option<String>,
 ) -> ApiResult<DownstreamDryRunResult> {
-    let dep_path = access::project_path(state, &viewer.user().id, &dependency_path).await?;
-    let downstream_path = access::project_path(state, &viewer.user().id, &dependent_path).await?;
+    let user = viewer.user();
+    let dependency = access::readable(&state.db, &user.id, &dependency_path).await?;
+    let dependent = access::readable(&state.db, &user.id, &dependent_path).await?;
+    if !ci_shelter_pins::consumer_allowed_private_target(state, &dependent.id, &dependency).await? {
+        return Err(ApiError::forbidden(ci_shelter_pins::PRIVATE_INPUT_DENIED));
+    }
+    let (dependency_path, dependent_path) = (
+        access::project_path(state, &user.id, &dependency.path).await?,
+        access::project_path(state, &user.id, &dependent.path).await?,
+    );
 
-    let dep_snap = state.registry.snapshot(&dep_path).await?;
-    let rev_expr = dependency_rev
+    let rev = dependency_rev
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("trunk()");
-    let dep_commit = dep_snap.resolve(rev_expr).await?;
-    let meta = lock_update::compute_shelter_commit_lock_meta(state, &dep_path, &dep_commit)
-        .await
-        .map_err(|err| ApiError::internal(format!("failed to hash dependency commit: {err}")))?;
-
-    let downstream_snap = state.registry.snapshot(&downstream_path).await?;
-    let downstream_trunk = downstream_snap.resolve("trunk()").await?;
-    let rp = RepoPathBuf::from_internal_string("flake.lock")
-        .map_err(|err| ApiError::internal(format!("invalid path: {err}")))?;
-    let lock_text = match downstream_snap
-        .read_path(&downstream_trunk, &rp, Some(MAX_LOCK_BYTES))
-        .await?
-    {
-        PathRead::File(file) if file.kind == EntryKind::File && !file.truncated => {
-            files::text(&file.bytes).map(str::to_owned).ok_or_else(|| {
-                ApiError::bad_request("invalid_lock", "downstream flake.lock is not UTF-8")
-            })?
-        }
-        _ => {
-            return Err(ApiError::bad_request(
-                "missing_lockfile",
-                format!("{downstream_path} has no flake.lock on trunk"),
-            ));
-        }
-    };
-
-    let (updated_lock, count) = rewrite_downstream_flake_lock(
-        &lock_text,
-        &state.auth_runtime.origin,
-        dep_path.as_str(),
-        &meta,
+        .filter(|rev| !rev.is_empty());
+    let (snapshot, commit) = repinned(
+        state,
+        &dependency_path,
+        rev.unwrap_or("trunk()"),
+        &dependent_path,
     )
-    .map_err(|err| ApiError::bad_request("rewrite_failed", err.to_string()))?;
-    if count == 0 {
-        return Err(ApiError::bad_request(
-            "dependency_not_pinned",
-            format!("{downstream_path} does not pin {dep_path} in its flake.lock"),
-        ));
-    }
+    .await?;
+    let RepinnedLocks {
+        parent,
+        files,
+        dependency_commit_id,
+    } = commit;
 
+    // One change per dependency, so that a later run of it replaces this one.
+    let digest = Sha256::digest(format!("dry-run:{}:{}", dependency.id, dependent.id));
+    let change = &digest[..snapshot.project().format().change_id_length as usize];
     let written = server_commit::write(
         state,
-        &downstream_snap,
-        viewer.user(),
+        &snapshot,
+        user,
         NewCommit {
-            parent: downstream_trunk,
-            files: vec![(rp, Bytes::from(updated_lock.into_bytes()))],
+            parent,
+            files,
             description: format!(
-                "downstream dry-run: test {} @ {}",
-                dep_path,
-                &meta.rev[..meta.rev.len().min(12)]
+                "downstream dry-run: test {dependency_path} @ {}\n",
+                &dependency_commit_id[..12]
             ),
-            change_id: None,
+            change_id: Some(ChangeId::new(change.to_vec())),
         },
     )
     .await?;
 
-    let new_commit_hex = hex::encode(written.id.as_bytes());
-    let new_change_hex = hex::encode(&Sha256::digest(written.id.as_bytes())[..16]);
+    let commit_id = written.id.hex();
     let scratch = ci_scratch::create_scratch_run(
         state,
-        viewer.user(),
-        &downstream_path,
+        user,
+        &dependent_path,
         CreateScratchRunRequest {
-            commit_id: new_commit_hex.clone(),
-            change_id: new_change_hex,
+            commit_id: commit_id.clone(),
+            change_id: hex::encode(change),
             run_effects: false,
-            pack_bytes: 0,
+            effect: None,
+            packs: written.packs,
         },
     )
     .await?;
 
     Ok(DownstreamDryRunResult {
-        dependent_path: downstream_path.as_str().to_owned(),
+        dependent_path: dependent_path.as_str().to_owned(),
         scratch_run_id: scratch.id,
-        commit_id: new_commit_hex,
-        dependency_commit_id: meta.rev,
+        commit_id,
+        dependency_commit_id,
     })
+}
+
+/// The lock files of a dependent that name another commit of a dependency.
+struct RepinnedLocks {
+    /// The trunk that they go on top of.
+    parent: CommitId,
+    files: Vec<(RepoPathBuf, Bytes)>,
+    dependency_commit_id: String,
+}
+
+/// Points the lock files on the trunk of `dependent` at the commit `rev` of `dependency`. Gives them
+/// with the snapshot of the dependent.
+async fn repinned(
+    state: &AppState,
+    dependency: &ProjectPath,
+    rev: &str,
+    dependent: &ProjectPath,
+) -> ApiResult<(Snapshot, RepinnedLocks)> {
+    let source = state.registry.snapshot(dependency).await?;
+    let id = source.resolve(rev).await?;
+    let dependency_commit_id = id.hex();
+    let commit = ShelterCommit::at(&source, id)
+        .await
+        .map_err(ApiError::internal)?;
+
+    let snapshot = state.registry.snapshot(dependent).await?;
+    let trunk = snapshot.resolve("trunk()").await?;
+    let failed = |err: anyhow::Error| ApiError::bad_request("rewrite_failed", format!("{err:#}"));
+    let mut files = Vec::new();
+    let mut add = |name: &str, text: String| -> ApiResult<()> {
+        let file = RepoPathBuf::from_internal_string(name).map_err(ApiError::internal)?;
+        files.push((file, Bytes::from(text)));
+        Ok(())
+    };
+    let flake = read_file(&snapshot, &trunk, "flake.lock").await?;
+    let tack = read_file(&snapshot, &trunk, TACK_LOCK).await?;
+    if flake.is_none() && tack.is_none() {
+        return Err(ApiError::bad_request(
+            "missing_lockfile",
+            format!("{dependent} has neither flake.lock nor {TACK_LOCK} on trunk"),
+        ));
+    }
+    if let Some(text) = flake {
+        let nix = read_file(&snapshot, &trunk, "flake.nix").await?;
+        let repinned = repin_flake(state, nix.as_deref(), &text, dependency.as_str(), &commit);
+        if let Some(text) = repinned.await.map_err(failed)? {
+            add("flake.lock", text)?;
+        }
+    }
+    if let Some(text) = tack {
+        let origin = &state.auth_runtime.origin;
+        let repinned = repin_tack(&text, origin, dependency.as_str(), &commit);
+        if let Some(text) = repinned.map_err(failed)? {
+            add(TACK_LOCK, text)?;
+        }
+    }
+    if files.is_empty() {
+        return Err(ApiError::bad_request(
+            "dependency_not_pinned",
+            format!("{dependent} does not pin {dependency} in its lock files"),
+        ));
+    }
+    let locks = RepinnedLocks {
+        parent: trunk,
+        files,
+        dependency_commit_id,
+    };
+    Ok((snapshot, locks))
 }
 
 #[cfg(test)]
 mod tests {
+    use sea_orm::{ActiveModelTrait as _, IntoActiveModel as _, Set};
+    use serde_json::json;
+
     use super::*;
     use crate::server::enums::ProjectVisibility;
-    use crate::server::proposals::rows;
     use crate::tests::fixture::ProjectFixture;
     use crate::tests::objects::Objects;
     use crate::tests::{create_project, update};
-    use sea_orm::{ActiveModelTrait as _, IntoActiveModel as _, Set};
+
+    const NIX: &str = "{ outputs = _: { }; }\n";
+    const HASH: &str = "sha256-5AIVFLRcx8YAwbFTVPTs7YhwJH7JyHfAQsvXmpovcXI=";
+
+    /// `copies.before.lock` is of Nix 2.34.8, and `copies.after.lock` what `nix flake lock` makes of
+    /// it beside `copies.after.nix`.
+    #[test]
+    fn copies_of_inputs_follow_the_flakes_own_in_both_files() {
+        let nix = include_str!("../tests/flake_lock/copies.before.nix");
+        let lock = include_str!("../tests/flake_lock/copies.before.lock");
+        let cleanup = clean_follows(nix, lock).unwrap().unwrap();
+        if let Ok(dir) = std::env::var("SHELTER_WRITE_FIXTURES") {
+            std::fs::write(format!("{dir}/flake.nix"), &cleanup.nix).unwrap();
+            std::fs::write(format!("{dir}/flake.lock.ours"), &cleanup.lock).unwrap();
+        }
+        assert_eq!(
+            cleanup.nix,
+            include_str!("../tests/flake_lock/copies.after.nix")
+        );
+        assert_eq!(
+            cleanup.lock,
+            include_str!("../tests/flake_lock/copies.after.lock")
+        );
+        assert_eq!(cleanup.follows.len(), 6);
+        assert_eq!(cleanup.removed, 6);
+        // Nothing is left to do.
+        assert!(
+            clean_follows(&cleanup.nix, &cleanup.lock)
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
-    fn deduplicates_transitive_flake_lock_nodes_into_root_follows() {
-        let lock = r#"{
-  "nodes": {
-    "root": {
-      "inputs": {
-        "nixpkgs": "nixpkgs",
-        "tool": "tool"
-      }
-    },
-    "nixpkgs": {
-      "locked": {
-        "type": "github",
-        "owner": "NixOS",
-        "repo": "nixpkgs",
-        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-      }
-    },
-    "nixpkgs_2": {
-      "locked": {
-        "type": "github",
-        "owner": "NixOS",
-        "repo": "nixpkgs",
-        "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-      }
-    },
-    "tool": {
-      "inputs": {
-        "nixpkgs": "nixpkgs_2"
-      },
-      "locked": {
-        "type": "github",
-        "owner": "org",
-        "repo": "tool",
-        "rev": "cccccccccccccccccccccccccccccccccccccccc"
-      }
-    }
-  },
-  "root": "root",
-  "version": 7
-}"#;
-        let (out, edges, removed, suggestions) = deduplicate_flake_lock(lock).unwrap();
-        assert_eq!(edges, 1);
-        assert_eq!(removed, 1);
-        assert_eq!(
-            suggestions,
-            vec!["inputs.tool.inputs.nixpkgs.follows = \"nixpkgs\";"]
-        );
-        let parsed: JsonValue = serde_json::from_str(&out).unwrap();
-        assert!(parsed["nodes"].get("nixpkgs_2").is_none());
-        assert_eq!(
-            parsed["nodes"]["tool"]["inputs"]["nixpkgs"],
-            serde_json::json!(["nixpkgs"])
-        );
-    }
-
-    #[tokio::test]
-    async fn reverse_dependency_index_respects_private_dependent_acls() {
-        let f = ProjectFixture::new("alice/lib").await;
-        create_project(&f.app, "alice/app-public").await;
-        create_project(&f.app, "alice/app-private").await;
-        crate::tests::set_owner(&f.state, "alice/app-public", &f.alice).await;
-        crate::tests::set_owner(&f.state, "alice/app-private", &f.alice).await;
-
-        // Make alice/app-private private.
-        let priv_row = project::Entity::find()
-            .filter(project::Column::Path.eq("alice/app-private"))
-            .one(&f.state.db)
-            .await
-            .unwrap()
-            .unwrap();
-        let priv_id = priv_row.id.clone();
-        let mut active = priv_row.into_active_model();
-        active.visibility = Set(ProjectVisibility::Private);
-        active.update(&f.state.db).await.unwrap();
-
-        let pub_id = project::Entity::find()
-            .filter(project::Column::Path.eq("alice/app-public"))
-            .one(&f.state.db)
-            .await
-            .unwrap()
-            .unwrap()
-            .id;
-
-        // Push a commit to alice/lib.
-        let lib_commit = {
-            let mut objs = Objects::new();
-            let c = objs.commit_files(1, &[], "lib v1", &[("flake.nix", "{ outputs = _: {}; }")]);
-            let req =
-                crate::tests::push_request(objs.finish(), vec![update("main", None, Some(&c))]);
-            let reply = crate::tests::send_as(
-                &f.app,
-                "POST",
-                &format!("{}/push", crate::tests::project_uri("alice/lib")),
-                Some(&f.alice.bearer()),
-                prost::Message::encode_to_vec(&req),
-            )
-            .await;
-            assert_eq!(reply.status, treat::axum::http::StatusCode::OK);
-            hex::encode(c)
+    fn a_cleanup_keeps_what_is_not_a_copy() {
+        let input = |dir: &str, inputs: JsonValue| {
+            let source = json!({ "type": "github", "owner": "o", "repo": "r", "dir": dir });
+            json!({ "locked": source, "original": source, "inputs": inputs })
         };
+        let lock = |a: JsonValue, b: JsonValue, copy: JsonValue| {
+            let nodes = json!({
+                "root": { "inputs": { "a": "a", "b": "b" } }, "a": a, "b": b, "copy": copy,
+            });
+            json!({ "version": 7, "root": "root", "nodes": nodes }).to_string()
+        };
+        let nix = "{ inputs.a.url = \"github:o/r?dir=a\"; inputs.b.url = \"github:o/r?dir=b\"; \
+                   outputs = _: { }; }";
+        let none = json!({});
+        // Two flakes of one repository.
+        let other = lock(
+            input("a", json!({ "x": "copy" })),
+            input("b", none.clone()),
+            input("c", none.clone()),
+        );
+        assert!(clean_follows(nix, &other).unwrap().is_none());
+        // `b` needs `a` already, so `a` can't follow it.
+        let cycle = lock(
+            input("a", json!({ "x": "copy" })),
+            input("b", json!({ "x": ["a"], "y": "copy" })),
+            input("b", none.clone()),
+        );
+        let cleanup = clean_follows(nix, &cycle).unwrap().unwrap();
+        let paths: Vec<_> = cleanup
+            .follows
+            .iter()
+            .map(|follow| follow.path.join("/"))
+            .collect();
+        assert_eq!(paths, ["a/x"]);
+        // An input that flake.nix replaces on purpose.
+        let copy = lock(
+            input("a", json!({ "x": "copy" })),
+            input("b", none.clone()),
+            input("b", none),
+        );
+        assert!(clean_follows(nix, &copy).unwrap().is_some());
+        let forked = nix.replace(
+            "outputs",
+            "inputs.a.inputs.x.url = \"github:o/r?dir=b\"; outputs",
+        );
+        assert!(clean_follows(&forked, &copy).unwrap().is_none());
+    }
 
-        // Push flake.lock pinning alice/lib to both public and private apps.
-        let origin = f.state.auth_runtime.origin.trim_end_matches('/');
-        let lock_json = serde_json::json!({
+    async fn push(
+        f: &ProjectFixture,
+        path: &str,
+        (seed, parent): (u8, Option<&Bytes>),
+        files: &[(&str, &str)],
+    ) -> Bytes {
+        let mut objects = Objects::new();
+        let parents: Vec<&Bytes> = parent.into_iter().collect();
+        let tack: Vec<_> = (files.iter())
+            .filter_map(|(name, text)| Some((name.strip_prefix(".tack/")?, text.as_bytes())))
+            .collect();
+        let tack = (!tack.is_empty()).then(|| objects.tree(&tack));
+        let plain = files.iter().filter(|(name, _)| !name.contains('/'));
+        let blobs: Vec<_> = plain
+            .map(|(name, text)| {
+                (
+                    *name,
+                    objects.raw(shelter_proto::ObjectKind::File, text.as_bytes()),
+                )
+            })
+            .collect();
+        let mut entries: Vec<(&str, &str, &[u8])> = blobs
+            .iter()
+            .map(|(name, id)| ("100644", *name, &id[..]))
+            .collect();
+        entries.extend(tack.as_ref().map(|tree| ("40000", ".tack", &tree[..])));
+        let tree = objects.tree_entries(&entries);
+        let commit = objects.commit(seed, &parents, &tree, "c");
+        let request = crate::tests::push_request(
+            objects.finish(),
+            vec![update("main", parent, Some(&commit))],
+        );
+        let uri = format!("{}/push", crate::tests::project_uri(path));
+        let body = prost::Message::encode_to_vec(&request);
+        let reply =
+            crate::tests::send_as(&f.app, "POST", &uri, Some(&f.alice.bearer()), body).await;
+        let response: pb::PushResponse = prost::Message::decode(reply.body).unwrap();
+        assert!(response.accepted, "{response:?}");
+        commit
+    }
+
+    async fn net(paths: &[&'static str]) -> ProjectFixture {
+        let f = ProjectFixture::new(paths[0]).await;
+        for path in &paths[1..] {
+            create_project(&f.app, path).await;
+            crate::tests::set_owner(&f.state, path, &f.alice).await;
+        }
+        f
+    }
+
+    async fn row(f: &ProjectFixture, path: &str) -> project::Model {
+        projects::find_by_path(&f.state.db, path)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn make_private(f: &ProjectFixture, path: &str) {
+        let mut row = row(f, path).await.into_active_model();
+        row.visibility = Set(ProjectVisibility::Private);
+        row.update(&f.state.db).await.unwrap();
+    }
+
+    /// A `flake.lock` with the input `lib` at `commit` of the project at `path`.
+    fn flake_lock(f: &ProjectFixture, path: &str, commit: &Bytes) -> String {
+        let url = format!("{}/{path}.git", f.state.auth_runtime.origin);
+        let lock = json!({
             "root": "root",
             "version": 7,
             "nodes": {
-                "root": { "inputs": { "mylib": "mylib" } },
-                "mylib": {
-                    "locked": {
-                        "type": "git",
-                        "url": format!("{origin}/alice/lib.git"),
-                        "rev": lib_commit,
-                        "narHash": "sha256-5AIVFLRcx8YAwbFTVPTs7YhwJH7JyHfAQsvXmpovcXI="
-                    }
-                }
-            }
-        })
-        .to_string();
+                "root": { "inputs": { "lib": "lib" } },
+                "lib": {
+                    "locked": { "type": "git", "url": url, "rev": hex::encode(commit), "narHash": HASH },
+                    "original": { "type": "git", "url": url },
+                },
+            },
+        });
+        lock.to_string()
+    }
 
-        for (proj_path, proj_id) in [
-            ("alice/app-public", &pub_id),
-            ("alice/app-private", &priv_id),
+    fn tack_lock(f: &ProjectFixture, path: &str, commit: &Bytes) -> String {
+        let url = format!("{}/{path}.git", f.state.auth_runtime.origin);
+        let lock = json!({
+            "$declared": { "lib": format!("shelter:{path}") },
+            "lib": { "type": "git", "url": url, "rev": hex::encode(commit), "narHash": HASH, "signedBy": "x" },
+            "other": { "type": "github", "owner": "o", "repo": "r", "rev": "1".repeat(40) },
+        });
+        lock.to_string()
+    }
+
+    async fn dependents(
+        f: &ProjectFixture,
+        viewer: Option<&UserId>,
+        path: &str,
+    ) -> ProjectDependentsView {
+        let dependency = row(f, path).await;
+        let path = ProjectPath::parse(path).unwrap();
+        project_dependents_inner(&f.state, viewer, &path, &dependency)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn pushes_and_a_start_index_the_dependents_that_viewers_may_see() {
+        let f = net(&["used/lib", "used/flake", "used/tack", "used/private"]).await;
+        let lib = push(&f, "used/lib", (1, None), &[("flake.nix", NIX)]).await;
+        let lock = flake_lock(&f, "used/lib", &lib);
+        let tack = tack_lock(&f, "used/lib", &lib);
+        // No proposal and no CI, so nothing else follows these projects.
+        let flake = push(&f, "used/flake", (1, None), &[("flake.lock", &lock)]).await;
+        push(&f, "used/tack", (1, None), &[(TACK_LOCK, &tack)]).await;
+        push(&f, "used/private", (1, None), &[("flake.lock", &lock)]).await;
+        make_private(&f, "used/private").await;
+
+        let paths = |view: &ProjectDependentsView| -> Vec<String> {
+            view.dependents
+                .iter()
+                .map(|it| it.project_path.clone())
+                .collect()
+        };
+        let all = dependents(&f, Some(&f.alice.id), "used/lib").await;
+        assert_eq!(paths(&all), ["used/flake", "used/private", "used/tack"]);
+        assert!(
+            all.dependents
+                .iter()
+                .all(|it| it.up_to_date && it.can_dry_run && it.input_name == "lib")
+        );
+        let bobs = dependents(&f, Some(&f.bob.id), "used/lib").await;
+        assert_eq!(paths(&bobs), ["used/flake", "used/tack"]);
+        assert_eq!(
+            paths(&dependents(&f, None, "used/lib").await),
+            Vec::<String>::new()
+        );
+
+        push(
+            &f,
+            "used/lib",
+            (2, Some(&lib)),
+            &[("flake.nix", NIX), ("a", "")],
+        )
+        .await;
+        push(&f, "used/flake", (2, Some(&flake)), &[("a", "")]).await;
+        let after = dependents(&f, Some(&f.bob.id), "used/lib").await;
+        assert_eq!(paths(&after), ["used/tack"]);
+        assert_eq!(after.dependents[0].commits_behind, Some(1));
+
+        // A server from before the index has neither table, and a row that nobody checked.
+        for sql in [
+            "DELETE FROM shelter_input_dependents",
+            "DELETE FROM shelter_lock_index",
         ] {
-            let mut objs = Objects::new();
-            let c = objs.commit_files(2, &[], "pin lib", &[("flake.lock", lock_json.as_str())]);
-            let req =
-                crate::tests::push_request(objs.finish(), vec![update("main", None, Some(&c))]);
-            let reply = crate::tests::send_as(
-                &f.app,
-                "POST",
-                &format!("{}/push", crate::tests::project_uri(proj_path)),
-                Some(&f.alice.bearer()),
-                prost::Message::encode_to_vec(&req),
-            )
-            .await;
-            assert_eq!(reply.status, treat::axum::http::StatusCode::OK);
-            let indexed = index_project_dependents(&f.state, proj_id, &hex::encode(c))
-                .await
-                .unwrap();
-            assert_eq!(indexed, 1);
+            f.state.db.execute_raw(statement(sql, [])).await.unwrap();
         }
-
-        let lib_id = rows::project_id(&*f.project().await);
-        let lib_path = ProjectPath::parse("alice/lib").unwrap();
-
-        // Alice sees both dependents.
-        let alice_view =
-            project_dependents_inner(&f.state, Some(&f.alice.user), &lib_path, &lib_id)
+        assert!(
+            dependents(&f, Some(&f.bob.id), "used/lib")
                 .await
-                .unwrap();
-        assert_eq!(alice_view.dependents.len(), 2);
-        assert!(alice_view.dependents.iter().all(|d| d.up_to_date));
-
-        // Bob only sees the public dependent (private dependent is hidden).
-        let bob_view = project_dependents_inner(&f.state, Some(&f.bob.user), &lib_path, &lib_id)
+                .dependents
+                .is_empty()
+        );
+        backfill(&f.state).await.unwrap();
+        assert_eq!(
+            paths(&dependents(&f, Some(&f.bob.id), "used/lib").await),
+            ["used/tack"]
+        );
+        f.state
+            .db
+            .execute_raw(statement(
+                "UPDATE shelter_input_dependents SET pinned_commit_id = 'a)|all()|commit_id(a'",
+                [],
+            ))
             .await
             .unwrap();
-        assert_eq!(bob_view.dependents.len(), 1);
-        assert_eq!(bob_view.dependents[0].project_path, "alice/app-public");
+        let view = dependents(&f, Some(&f.bob.id), "used/lib").await;
+        assert_eq!(view.dependents[0].commits_behind, None);
+    }
+
+    #[tokio::test]
+    async fn a_lock_file_and_a_page_have_a_limited_number_of_dependents() {
+        let f = net(&["many/lib", "many/app"]).await;
+        let lib = push(&f, "many/lib", (1, None), &[("flake.nix", NIX)]).await;
+        let mut lock: JsonValue = serde_json::from_str(&flake_lock(&f, "many/lib", &lib)).unwrap();
+        for at in 0..500 {
+            let key = format!("n{at}");
+            lock["nodes"]["root"]["inputs"][&key] = json!(key);
+            lock["nodes"][&key] = lock["nodes"]["lib"].clone();
+        }
+        push(
+            &f,
+            "many/app",
+            (1, None),
+            &[("flake.lock", &lock.to_string())],
+        )
+        .await;
+        let count = async || {
+            let sql = "SELECT count(*) FROM shelter_input_dependents";
+            let row = f
+                .state
+                .db
+                .query_one_raw(statement(sql, []))
+                .await
+                .unwrap()
+                .unwrap();
+            row.try_get_by_index::<i64>(0).unwrap()
+        };
+        let indexed = count().await;
+        assert_eq!(indexed, shelter_proto::pins::MAX_LISTED_INPUTS as i64);
+
+        f.state
+            .db
+            .execute_raw(statement(
+                "WITH RECURSIVE n (i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+                 INSERT INTO shelter_input_dependents
+                 SELECT l.id, a.id, 'more' || i, ?, 0 FROM n
+                 JOIN projects l ON l.path = 'many/lib' JOIN projects a ON a.path = 'many/app'",
+                [hex::encode(&lib).into()],
+            ))
+            .await
+            .unwrap();
+        let view = dependents(&f, Some(&f.alice.id), "many/lib").await;
+        assert_eq!((view.dependents.len(), view.more), (MAX_DEPENDENTS, true));
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_pins_the_commit_with_its_inputs_in_both_kinds_of_lock_files() {
+        let f = net(&["dry/lib", "dry/app"]).await;
+        let lib = push(&f, "dry/lib", (1, None), &[("flake.nix", NIX)]).await;
+        let files = [
+            ("flake.nix", NIX),
+            ("flake.lock", &*flake_lock(&f, "dry/lib", &lib)),
+            (TACK_LOCK, &*tack_lock(&f, "dry/lib", &lib)),
+        ];
+        push(&f, "dry/app", (1, None), &files).await;
+        let dep = json!({ "type": "github", "owner": "o", "repo": "dep", "rev": "2".repeat(40) });
+        let lock = json!({
+            "root": "root",
+            "version": 7,
+            "nodes": {
+                "root": { "inputs": { "dep": "dep" } },
+                "dep": { "locked": dep, "original": { "type": "github", "owner": "o", "repo": "dep" } },
+            },
+        });
+        let nix = "{ inputs.dep.url = \"github:o/dep\"; outputs = _: { }; }";
+        let files = [("flake.nix", nix), ("flake.lock", &*lock.to_string())];
+        let new = hex::encode(push(&f, "dry/lib", (2, Some(&lib)), &files).await);
+
+        let path = |path: &str| ProjectPath::parse(path).unwrap();
+        let (_, locks) = repinned(&f.state, &path("dry/lib"), "trunk()", &path("dry/app"))
+            .await
+            .unwrap();
+        assert_eq!(locks.dependency_commit_id, new);
+        let read = |at: usize| -> JsonValue { serde_json::from_slice(&locks.files[at].1).unwrap() };
+        let flake = read(0);
+        assert_eq!(flake["nodes"]["lib"]["locked"]["rev"], new);
+        assert_eq!(flake["nodes"]["dep"]["locked"], dep);
+        let tack = read(1);
+        assert_eq!(locks.files[1].0.as_internal_file_string(), TACK_LOCK);
+        assert_eq!(tack["lib"]["rev"], new);
+        assert_ne!(tack["lib"]["narHash"], HASH);
+        assert!(tack["lib"].get("signedBy").is_none());
+        assert_eq!(tack["other"]["rev"], "1".repeat(40));
+
+        let other = repinned(&f.state, &path("dry/app"), "trunk()", &path("dry/lib")).await;
+        assert_eq!(other.err().unwrap().code, "dependency_not_pinned");
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_proposal_changes_both_files() {
+        let f = net(&["clean/app"]).await;
+        let files = [
+            (
+                "flake.nix",
+                include_str!("../tests/flake_lock/copies.before.nix"),
+            ),
+            (
+                "flake.lock",
+                include_str!("../tests/flake_lock/copies.before.lock"),
+            ),
+        ];
+        push(&f, "clean/app", (1, None), &files).await;
+        let path = f.project_path();
+        let opened = open_follows_cleanup(&f.state, &f.alice.user.id, &path)
+            .await
+            .unwrap();
+        assert_eq!(opened.deduplicated_edges, 6);
+        let revisions = f.revisions(opened.proposal_number.into()).await;
+        let head = rows::commit_id(&revisions[0].head_commit_id).unwrap();
+        let snapshot = f.state.registry.snapshot(&path).await.unwrap();
+        for (name, after) in [
+            (
+                "flake.nix",
+                include_str!("../tests/flake_lock/copies.after.nix"),
+            ),
+            (
+                "flake.lock",
+                include_str!("../tests/flake_lock/copies.after.lock"),
+            ),
+        ] {
+            let text = flake_lock::read_text(&snapshot, &head, name)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(text, after);
+        }
+        // A second click finds the same proposal.
+        let again = open_follows_cleanup(&f.state, &f.alice.user.id, &path)
+            .await
+            .unwrap();
+        assert_eq!(again.proposal_number, opened.proposal_number);
     }
 }

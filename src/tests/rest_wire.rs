@@ -276,6 +276,7 @@ fn a_release_reads_as_the_client_type() {
         wiki,
         sbom_spdx_name: None,
         sbom_cyclonedx_name: None,
+        sbom_missing: None,
         reproducibility: None,
     };
     let read: rest::Release = reread(&view(Some(version(WikiVersionKind::Bookmark, "v1"))));

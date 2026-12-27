@@ -1,3 +1,5 @@
+import { visitorUser } from "$/auth";
+import { commitEffects } from "$/ci_effects";
 import { type DiffView as Diff, resolveRevision, revisionDiff } from "$/reads";
 import { WithAccount } from "@/components/shell/visiting";
 import { LockDiffCards } from "@/components/ci/lock-diff";
@@ -21,12 +23,13 @@ export async function CommitDiff({ path, rev }: { path: string; rev: string }) {
   const diff = await settle(revisionDiff(path, rev));
   if ("failed" in diff) return <Problem message={diff.failed} />;
   const { commit } = diff;
+  const [effects] = (await visitorUser()) === null ? [] : await commitEffects(path, [commit.commitId]);
   const trunkId = (await trunk)?.commit.commitId;
   const body = commit.description.split("\n").slice(1).join("\n").trim();
   // Without the key, files folded in one change would stay folded in its parent.
   return (
     <div key={commit.commitId} className="flex min-w-0 flex-col gap-3">
-      <CommitLine commit={commit} />
+      <CommitLine commit={commit} effects={effects} />
       {body && (
         <Card size="sm" className="px-4 py-3">
           <p className="whitespace-pre-wrap text-label text-foreground">{body}</p>

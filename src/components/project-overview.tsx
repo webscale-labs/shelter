@@ -1,3 +1,5 @@
+import { visitorUser } from "$/auth";
+import { type CommitEffects, commitEffects } from "$/ci_effects";
 import {
   type CommitSummary,
   type FlakeView,
@@ -11,6 +13,7 @@ import {
 } from "$/reads";
 import { type ReleaseView, latestRelease } from "$/releases";
 import { WithAccount } from "@/components/shell/visiting";
+import { EffectBadge } from "@/components/ci/effect-badge";
 import { EmptyState } from "@/components/empty-state";
 import { OverviewNixQuickUse } from "@/components/project-nix-quick";
 import { type Failed, settle } from "@/components/problem";
@@ -56,10 +59,11 @@ export async function ProjectOverview({ path }: { path: string }) {
   const conflicted = refs.bookmarks.filter((bookmark) => bookmark.conflicted);
   // The root commit stands in for a default bookmark that does not exist yet; it has no parents.
   const trunk = root.commit.parents.length > 0 ? root.commit : null;
+  const [effects] = trunk === null || (await visitorUser()) === null ? [] : await commitEffects(path, [trunk.commitId]);
   return (
     <div className="flex min-w-0 flex-col gap-5">
       {conflicted.length > 0 && <ConflictedBookmarks path={path} bookmarks={conflicted} />}
-      {(release || trunk) && <RepositoryState path={path} release={release} trunk={trunk} />}
+      {(release || trunk) && <RepositoryState path={path} release={release} trunk={trunk} effects={effects} />}
       <div className="flex min-w-0 flex-col gap-4 xl:flex-row xl:items-start">
         <div className="min-w-0 flex-1">
           {readme === null ? (
@@ -82,10 +86,13 @@ function RepositoryState({
   path,
   release,
   trunk,
+  effects,
 }: {
   path: string;
   release: ReleaseView | null;
   trunk: CommitSummary | null;
+  /** How the effects of trunk's commit went. */
+  effects: CommitEffects | undefined;
 }) {
   const releaseCommit = release?.commit;
   return (
@@ -152,7 +159,10 @@ function RepositoryState({
             </>
           }
           meta={
-            <Time value={trunk.committer.timestamp} format="narrow" prefix="updated" className="text-muted-foreground max-md:hidden" />
+            <>
+              <EffectBadge effects={effects} />
+              <Time value={trunk.committer.timestamp} format="narrow" prefix="updated" className="text-muted-foreground max-md:hidden" />
+            </>
           }
         />
       )}

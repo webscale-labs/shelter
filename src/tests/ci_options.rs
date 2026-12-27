@@ -24,15 +24,16 @@ async fn clears_the_build_cache_of_the_named_project_only() {
     // A server that never ran CI has no caches at all.
     assert!(!clear(&path).await.unwrap());
 
-    let caches = state_dir(data.path()).join("build-cache");
+    let caches = state_dir(data.path()).join("build-caches");
     let own = caches.join(cache_project(project)).join("image");
+    let private = caches.join(format!("{}-{}", cache_project(project), "a".repeat(32))).join("image");
     let other = caches.join("0".repeat(32)).join("image");
-    for cache in [&own, &other] {
+    for cache in [&own, &private, &other] {
         std::fs::create_dir_all(cache.join("nar")).unwrap();
         std::fs::write(cache.join("nix-cache-info"), "StoreDir: /nix/store\n").unwrap();
     }
     assert!(clear(&path).await.unwrap());
-    assert!(!own.exists());
+    assert!(!own.exists() && !private.exists());
     assert!(other.join("nix-cache-info").exists());
 
     let missing = ProjectPath::parse("alice/other").unwrap();
@@ -49,7 +50,7 @@ async fn refuses_to_clear_while_a_trunk_job_may_still_save_builds() {
     let data = tempfile::tempdir().unwrap();
     let path = ProjectPath::parse("alice/demo").unwrap();
     let cache = state_dir(data.path())
-        .join("build-cache")
+        .join("build-caches")
         .join(cache_project(project));
     let clear = async || clear_build_cache(&store.storage, &db, data.path(), &path).await;
     let refusal = async || clear().await.unwrap_err().to_string();
@@ -63,12 +64,12 @@ async fn refuses_to_clear_while_a_trunk_job_may_still_save_builds() {
     };
 
     // The first job of a project has not made its cache yet.
-    ci::queue_trunk(&db, &id, 1, None, "bad").await.unwrap();
+    ci::queue_trunk(&db, &id, 1, None, "bad", true).await.unwrap();
     assert!(refusal().await.contains("0 running and 1 queued"));
 
     std::fs::create_dir_all(&cache).unwrap();
     set("running", "1").await;
-    ci::queue_trunk(&db, &id, 2, Some("bad"), "fix").await.unwrap();
+    ci::queue_trunk(&db, &id, 2, Some("bad"), "fix", true).await.unwrap();
     assert!(refusal().await.contains("1 running and 1 queued"));
 
     // A server that starts after a crash runs the interrupted job again.

@@ -8,6 +8,10 @@
 //! - Allowlisted HTTPS tarball pins (`type = "tarball"` in Tack locks)
 //! - Shelter-hosted Git pins (`type = "git"` whose URL matches the configured Shelter origin's
 //!   `/{owner}/{name}[.git]`, refusing `submodules`, `lfs`, `exportIgnore`, and unknown attrs)
+//!
+//! Lock files come from anyone who can push, so everything here takes time near-linear in the file
+//! and recurses on none of it. [`flake_lock_shelter_inputs`] and [`tack_lock_shelter_inputs`] list
+//! the inputs that this server hosts, with their input paths.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -24,6 +28,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use toml::Value as TomlValue;
 
+use crate::follows::{self, Follows, Found};
+use crate::http::is_valid_project_path;
 use crate::ids::is_lower_hex;
 
 /// Maximum lockfile size read from disk (2 MiB, matching `MAX_FLAKE_FILE`).
@@ -68,8 +74,20 @@ pub const DEFAULT_SOURCEHUT_HOST: &str = "git.sr.ht";
 /// Maximum extra fetch hosts a project may configure.
 pub const MAX_EXTRA_FETCH_HOSTS: usize = 32;
 
-const LOCK_VERSIONS: std::ops::RangeInclusive<i64> = 5..=7;
-const FOLLOWS_CHECK_STEPS: usize = 1 << 18;
+/// Most `follows` inputs that one `flake.lock` may have. Nix walks a chain of them recursively, so a
+/// longer one could crash the Nix that reads the file.
+pub const MAX_FOLLOWS: usize = 10_000;
+
+/// How many inputs deep a lock file is searched for the ones that this server hosts.
+pub const MAX_INPUT_DEPTH: usize = follows::MAX_PATH;
+
+/// Most inputs hosted on this server that are listed of one lock file.
+pub const MAX_LISTED_INPUTS: usize = 64;
+
+/// Most problems of a lock file, and most inputs without support, that are named.
+const MAX_NAMED: usize = 16;
+
+pub const LOCK_VERSIONS: std::ops::RangeInclusive<i64> = 5..=7;
 const TACK_RESERVED_NAMES: &[&str] = &["_meta", "_patched", "_nested", "$declared"];
 
 const SRI_BASE64: GeneralPurpose = GeneralPurpose::new(
@@ -160,6 +178,39 @@ pub struct SourcePins {
     #[serde(default)]
     pub sourcehut: Vec<SourcehutPin>,
     pub shelter: Vec<ShelterPin>,
+    /// The inputs that a check can't fetch, as a sentence each. A build that uses one fails inside
+    /// Nix, whose message doesn't say why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsupported: Vec<String>,
+}
+
+/// The pins of the lock files of one checkout, by what they fetch.
+#[derive(Default)]
+struct Collected {
+    github: BTreeMap<(String, String, String), String>,
+    tarballs: BTreeMap<String, String>,
+    git: BTreeMap<(String, String, Option<String>), String>,
+    gitlab: BTreeMap<(String, String, String, String), String>,
+    sourcehut: BTreeMap<(String, String, String, String), String>,
+    shelter: BTreeMap<(String, String, Option<String>), String>,
+    unsupported: Vec<String>,
+}
+
+impl Collected {
+    /// Records that a check can't fetch the input `name` of `file`, which `what` describes.
+    fn unsupported(&mut self, file: &str, name: &str, what: &str) {
+        // The names in a Tack lock file have no limit.
+        let name: String = name.chars().take(200).collect();
+        match self.unsupported.len().cmp(&MAX_NAMED) {
+            std::cmp::Ordering::Less => self.unsupported.push(format!(
+                "{file} input {name:?} is {what}, which checks cannot fetch"
+            )),
+            std::cmp::Ordering::Equal => self
+                .unsupported
+                .push("more inputs of kinds that checks cannot fetch".to_owned()),
+            std::cmp::Ordering::Greater => {}
+        }
+    }
 }
 
 /// Extracts all validated pins from `source/flake.lock` and `source/.tack/pins.lock.json`.
@@ -197,36 +248,24 @@ pub fn extract_source_pins_with_options(
         "at most {MAX_EXTRA_FETCH_HOSTS} extra fetch hosts are supported"
     );
     let normalized_origin = shelter_origin.and_then(normalize_origin);
-    let mut github = BTreeMap::new();
-    let mut tarballs = BTreeMap::new();
-    let mut git = BTreeMap::new();
-    let mut gitlab = BTreeMap::new();
-    let mut sourcehut = BTreeMap::new();
-    let mut shelter = BTreeMap::new();
-
-    collect_flake_lock(
-        source,
-        normalized_origin.as_deref(),
-        extra_hosts,
-        &mut github,
-        &mut tarballs,
-        &mut git,
-        &mut gitlab,
-        &mut sourcehut,
-        &mut shelter,
-    )?;
+    let mut pins = Collected::default();
+    collect_flake_lock(source, normalized_origin.as_deref(), extra_hosts, &mut pins)?;
     collect_tack_lock(
         source,
         groups,
         normalized_origin.as_deref(),
         extra_hosts,
-        &mut github,
-        &mut tarballs,
-        &mut git,
-        &mut gitlab,
-        &mut sourcehut,
-        &mut shelter,
+        &mut pins,
     )?;
+    let Collected {
+        github,
+        tarballs,
+        git,
+        gitlab,
+        sourcehut,
+        shelter,
+        unsupported,
+    } = pins;
 
     let total_net = github
         .len()
@@ -296,24 +335,40 @@ pub fn extract_source_pins_with_options(
                 dir,
             })
             .collect(),
+        unsupported,
     })
 }
 
-/// Matches a Git input URL against `shelter_origin`, returning the canonical project path
-/// (`owner/name`, without trailing `.git`) when the URL targets this Shelter server.
-///
-/// Accepts `http://` or `https://` URLs with optional `git+` prefix (matching `shelter_origin`'s
-/// scheme, host, and port), no userinfo, no query or fragment, and exactly two path segments.
-pub fn match_shelter_git_url(raw_url: &str, shelter_origin: &str) -> Option<String> {
-    let origin = normalize_origin(shelter_origin)?;
-    match_shelter_git_url_normalized(raw_url, &origin)
+/// The Git URL of a project on this server, as a lock file names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShelterGitUrl {
+    /// `owner/name`, or `owner/name+slug` for a subproject, without `.git`.
+    pub project_path: String,
+    /// The `?dir=` that older versions of Nix leave in the URL, besides the `dir` attribute.
+    pub dir: Option<String>,
 }
 
-fn match_shelter_git_url_normalized(raw_url: &str, origin: &str) -> Option<String> {
+/// Matches a Git input URL against `shelter_origin`, giving the project's path when the URL is of
+/// this server ([`parse_shelter_git_url`]).
+pub fn match_shelter_git_url(raw_url: &str, shelter_origin: &str) -> Option<String> {
+    Some(parse_shelter_git_url(raw_url, shelter_origin)?.project_path)
+}
+
+/// Reads the URL of a project on the server at `shelter_origin`.
+///
+/// It is an `http://` or `https://` URL, with an optional `git+` prefix, the scheme, host, and port
+/// of the origin, no userinfo and no fragment, and the path of a project. `dir` is the only query
+/// parameter it may have.
+pub fn parse_shelter_git_url(raw_url: &str, shelter_origin: &str) -> Option<ShelterGitUrl> {
+    shelter_git_url(raw_url, &normalize_origin(shelter_origin)?)
+}
+
+fn shelter_git_url(raw_url: &str, origin: &str) -> Option<ShelterGitUrl> {
     let url = raw_url.strip_prefix("git+").unwrap_or(raw_url);
+    let (url, dir) = split_dir_query(url)?;
     let (scheme, rest) = url.split_once("://")?;
     let (authority, path) = rest.split_once('/')?;
-    if authority.contains('@') || path.contains(['?', '#']) {
+    if authority.contains('@') || path.contains('#') {
         return None;
     }
     let normalized = format!(
@@ -326,11 +381,36 @@ fn match_shelter_git_url_normalized(raw_url: &str, origin: &str) -> Option<Strin
     }
     let path = path.trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
-    let (owner, name) = path.split_once('/')?;
-    if name.contains('/') || !valid_shelter_segment(owner) || !valid_shelter_project_name(name) {
-        return None;
+    is_valid_project_path(path).then(|| ShelterGitUrl {
+        project_path: path.to_owned(),
+        dir,
+    })
+}
+
+/// Splits `?dir=…` off `url`; `None` if it has another query, or a directory that is unsafe.
+fn split_dir_query(url: &str) -> Option<(&str, Option<String>)> {
+    let Some((url, query)) = url.split_once('?') else {
+        return Some((url, None));
+    };
+    let dir = percent_decode(query.strip_prefix("dir=")?)?;
+    valid_dir(&dir).then_some((url, Some(dir)))
+}
+
+/// Decodes a query value; `None` if it isn't one value of valid UTF-8.
+fn percent_decode(value: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(value.len());
+    let mut rest = value.bytes();
+    while let Some(byte) = rest.next() {
+        bytes.push(match byte {
+            b'&' | b'#' | b'+' => return None,
+            b'%' => {
+                let digits = [rest.next()?, rest.next()?];
+                u8::from_str_radix(std::str::from_utf8(&digits).ok()?, 16).ok()?
+            }
+            byte => byte,
+        });
     }
-    Some(format!("{owner}/{name}"))
+    String::from_utf8(bytes).ok()
 }
 
 fn normalize_origin(raw: &str) -> Option<String> {
@@ -347,26 +427,6 @@ fn normalize_origin(raw: &str) -> Option<String> {
     Some(format!("{scheme_lc}://{}", authority.to_ascii_lowercase()))
 }
 
-fn valid_shelter_segment(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 100
-        && s != "."
-        && s != ".."
-        && s.as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-fn valid_shelter_project_name(s: &str) -> bool {
-    // Allow embedded subprojects like `repo+wiki` alongside standard `repo` names.
-    match s.split_once('+') {
-        Some((base, sub)) => valid_shelter_segment(base) && valid_shelter_segment(sub),
-        None => valid_shelter_segment(s),
-    }
-}
-
 // ---------- flake.lock parsing & validation ----------
 
 struct ParsedLockRef {
@@ -380,17 +440,20 @@ struct ParsedLockRef {
     attrs: Vec<(String, String)>,
 }
 
-#[allow(clippy::too_many_arguments)]
+impl ParsedLockRef {
+    /// Whether it is a `path` input that is part of the flake above it, and so of its tree.
+    fn is_relative_path(&self) -> bool {
+        self.attrs
+            .iter()
+            .any(|(name, value)| name == "path" && !value.starts_with('/'))
+    }
+}
+
 fn collect_flake_lock(
     source: &Path,
     shelter_origin: Option<&str>,
     extra_hosts: &[ExtraFetchHost],
-    github: &mut BTreeMap<(String, String, String), String>,
-    tarballs: &mut BTreeMap<String, String>,
-    git: &mut BTreeMap<(String, String, Option<String>), String>,
-    gitlab: &mut BTreeMap<(String, String, String, String), String>,
-    sourcehut: &mut BTreeMap<(String, String, String, String), String>,
-    shelter: &mut BTreeMap<(String, String, Option<String>), String>,
+    pins: &mut Collected,
 ) -> anyhow::Result<()> {
     let path = source.join("flake.lock");
     let Some(text) = read_lock(&path)? else {
@@ -416,41 +479,64 @@ fn collect_flake_lock(
         let Some(kind) = locked.kind.as_deref() else {
             bail!("flake.lock input {key:?} has a locked reference without a type");
         };
-        match kind {
-            "github" => {
-                let pin = extract_github_pin(&key, &locked, "flake.lock")?;
-                insert_github_pin(github, pin, "flake.lock")?;
-            }
-            "tarball" => {
-                let pin = extract_tarball_pin(&key, &locked, extra_hosts, "flake.lock")?;
-                insert_tarball_pin(tarballs, pin, "flake.lock")?;
-            }
-            "git" => {
-                if let Some(origin) = shelter_origin
-                    && let Some(url) = locked.url.as_deref()
-                    && let Some(project_path) = match_shelter_git_url_normalized(url, origin)
-                {
-                    let pin = extract_shelter_pin(&key, &locked, project_path, "flake.lock")?;
-                    insert_shelter_pin(shelter, pin, "flake.lock")?;
-                } else if let Some(url) = locked.url.as_deref()
-                    && is_allowed_git_url(url, extra_hosts)
-                {
-                    let pin = extract_git_pin(&key, &locked, extra_hosts, "flake.lock")?;
-                    insert_git_pin(git, pin, "flake.lock")?;
-                }
-            }
-            "gitlab" => {
-                let pin = extract_gitlab_pin(&key, &locked, extra_hosts, "flake.lock")?;
-                insert_gitlab_pin(gitlab, pin, "flake.lock")?;
-            }
-            "sourcehut" => {
-                let pin = extract_sourcehut_pin(&key, &locked, extra_hosts, "flake.lock")?;
-                insert_sourcehut_pin(sourcehut, pin, "flake.lock")?;
-            }
-            _ => {}
-        }
+        collect_pin(&key, kind, &locked, shelter_origin, extra_hosts, "flake.lock", pins)?;
     }
     Ok(())
+}
+
+/// Adds the pin of the input `name` of `file`, which is `locked` with the type `kind`.
+fn collect_pin(
+    name: &str,
+    kind: &str,
+    locked: &ParsedLockRef,
+    shelter_origin: Option<&str>,
+    extra_hosts: &[ExtraFetchHost],
+    file: &str,
+    pins: &mut Collected,
+) -> anyhow::Result<()> {
+    match kind {
+        "github" => {
+            let pin = extract_github_pin(name, locked, file)?;
+            insert_github_pin(&mut pins.github, pin, file)
+        }
+        "tarball" => {
+            let pin = extract_tarball_pin(name, locked, extra_hosts, file)?;
+            insert_tarball_pin(&mut pins.tarballs, pin, file)
+        }
+        "git" => {
+            let url = locked.url.as_deref().unwrap_or_default();
+            if let Some(found) = shelter_origin.and_then(|origin| shelter_git_url(url, origin)) {
+                let pin = extract_shelter_pin(name, locked, found, file)?;
+                insert_shelter_pin(&mut pins.shelter, pin, file)
+            } else if allowed_git_url(url, extra_hosts).is_some() {
+                let pin = extract_git_pin(name, locked, extra_hosts, file)?;
+                insert_git_pin(&mut pins.git, pin, file)
+            } else {
+                pins.unsupported(file, name, "a Git input on a host that is not allowed");
+                Ok(())
+            }
+        }
+        "gitlab" => {
+            let pin = extract_gitlab_pin(name, locked, extra_hosts, file)?;
+            insert_gitlab_pin(&mut pins.gitlab, pin, file)
+        }
+        "sourcehut" => {
+            let pin = extract_sourcehut_pin(name, locked, extra_hosts, file)?;
+            insert_sourcehut_pin(&mut pins.sourcehut, pin, file)
+        }
+        "path" if locked.is_relative_path() => Ok(()),
+        kind => {
+            let kind: String = kind.chars().take(40).collect();
+            pins.unsupported(file, name, &format!("a {kind:?} input"));
+            Ok(())
+        }
+    }
+}
+
+/// Whether Nix can use the `flake.lock` in `text`: `Err` says what is wrong with it, e.g. an input
+/// that follows one that doesn't exist.
+pub fn check_flake_lock(text: &str) -> Result<(), String> {
+    parse_reachable_flake_nodes(text).map(|_| ())
 }
 
 /// Parses `flake.lock` (versions 5..=7), checks all reachable nodes and `follows` paths, and
@@ -484,12 +570,14 @@ fn parse_reachable_flake_nodes(
         .get("nodes")
         .and_then(JsonValue::as_object)
         .ok_or("has no nodes")?;
+    follows::check_sizes(nodes)?;
     if !nodes.contains_key(root) {
         return Err(format!("has no node for its root {root:?}"));
     }
 
-    let mut problems: Vec<String> = Vec::new();
-    let mut follows_paths: Vec<(String, String, Vec<String>)> = Vec::new();
+    let mut problems = Problems::default();
+    let mut follows = Follows::new(nodes, root);
+    let mut followers: Vec<(&str, &str, usize)> = Vec::new();
     let mut result = Vec::new();
     let mut seen = HashSet::from([root]);
     let mut queue = VecDeque::from([root]);
@@ -515,7 +603,14 @@ fn parse_reachable_flake_nodes(
                             .map(|v| v.as_str().map(str::to_owned))
                             .collect();
                         match path {
-                            Some(path) => follows_paths.push((key.to_owned(), name.clone(), path)),
+                            Some(path) if followers.len() < MAX_FOLLOWS => {
+                                followers.push((key, name.as_str(), follows.path(&path)));
+                            }
+                            Some(_) => {
+                                return Err(format!(
+                                    "has more than {MAX_FOLLOWS} inputs that follow another"
+                                ));
+                            }
                             None => problems.push(format!(
                                 "input {name:?} of {key:?} follows a path that is not a list of names"
                             )),
@@ -536,105 +631,55 @@ fn parse_reachable_flake_nodes(
     }
 
     // Validate follows paths (missing targets or cycles).
-    let mut steps_left = FOLLOWS_CHECK_STEPS;
-    for (node_key, input_name, path) in &follows_paths {
-        match resolve_follows(nodes, root, path, &mut steps_left) {
-            FollowResult::Target(_) => {}
-            FollowResult::Missing => problems.push(format!(
-                "input {input_name:?} of {node_key:?} follows {:?}, which does not exist",
-                path.join("/")
+    follows.resolve();
+    let mut steps = follows::CHECK_STEPS;
+    for (node, input, id) in followers {
+        match follows.find(id, &mut steps) {
+            (_, false) => return Err("has follows paths too long to check".to_owned()),
+            (Found::At(Some(_)), true) => {}
+            (Found::At(None), true) => problems.push(format!(
+                "input {input:?} of {node:?} follows {:?}, which does not exist",
+                follows.names(id).join("/")
             )),
-            FollowResult::Cycle => problems.push(format!(
-                "input {input_name:?} of {node_key:?} follows a cycle"
+            (Found::Cycle(cycle), true) => problems.push(format!(
+                "input {input:?} of {node:?} follows a cycle: {}",
+                cycle.unwrap_or_default()
             )),
-            FollowResult::BudgetExceeded => {
-                problems.push("has follows paths too long to check".to_owned());
-                break;
-            }
         }
     }
-
-    if !problems.is_empty() {
-        return Err(format!("lock graph Nix cannot use: {}", problems.join("; ")));
-    }
+    problems.check()?;
     Ok((root.to_owned(), result))
 }
 
-enum FollowResult<'a> {
-    Target(&'a str),
-    Missing,
-    Cycle,
-    BudgetExceeded,
+/// What is wrong with a lock file. Only the first [`MAX_NAMED`] problems are named.
+#[derive(Default)]
+struct Problems {
+    named: Vec<String>,
+    more: usize,
 }
 
-fn resolve_follows<'a>(
-    nodes: &'a JsonMap<String, JsonValue>,
-    root: &'a str,
-    path: &[String],
-    steps_left: &mut usize,
-) -> FollowResult<'a> {
-    let mut active_paths: Vec<Vec<String>> = Vec::new();
-    resolve_follows_inner(nodes, root, path, &mut active_paths, steps_left)
-}
-
-fn resolve_follows_inner<'a>(
-    nodes: &'a JsonMap<String, JsonValue>,
-    root: &'a str,
-    path: &[String],
-    active: &mut Vec<Vec<String>>,
-    steps_left: &mut usize,
-) -> FollowResult<'a> {
-    if active.iter().any(|p| p.as_slice() == path) {
-        return FollowResult::Cycle;
-    }
-    active.push(path.to_vec());
-    let mut current = root;
-    for seg in path {
-        if *steps_left == 0 {
-            active.pop();
-            return FollowResult::BudgetExceeded;
+impl Problems {
+    fn push(&mut self, problem: String) {
+        if self.named.len() < MAX_NAMED {
+            self.named.push(problem);
+        } else {
+            self.more += 1;
         }
-        *steps_left -= 1;
-        let Some(inputs) = nodes
-            .get(current)
-            .and_then(JsonValue::as_object)
-            .and_then(|n| n.get("inputs"))
-            .and_then(JsonValue::as_object)
-        else {
-            active.pop();
-            return FollowResult::Missing;
+    }
+
+    fn check(self) -> Result<(), String> {
+        if self.named.is_empty() {
+            return Ok(());
+        }
+        let more = match self.more {
+            0 => String::new(),
+            more => format!("; and {more} more"),
         };
-        match inputs.get(seg.as_str()) {
-            Some(JsonValue::String(next)) => {
-                if !nodes.contains_key(next.as_str()) {
-                    active.pop();
-                    return FollowResult::Missing;
-                }
-                current = next.as_str();
-            }
-            Some(JsonValue::Array(arr)) => {
-                let Some(next_path): Option<Vec<String>> =
-                    arr.iter().map(|v| v.as_str().map(str::to_owned)).collect()
-                else {
-                    active.pop();
-                    return FollowResult::Missing;
-                };
-                match resolve_follows_inner(nodes, root, &next_path, active, steps_left) {
-                    FollowResult::Target(t) => current = t,
-                    other => {
-                        active.pop();
-                        return other;
-                    }
-                }
-            }
-            _ => {
-                active.pop();
-                return FollowResult::Missing;
-            }
-        }
+        Err(format!(
+            "lock graph Nix cannot use: {}{more}",
+            self.named.join("; ")
+        ))
     }
-    active.pop();
-    FollowResult::Target(current)
 }
 
 fn parse_lock_ref(locked: Option<&JsonValue>, info: Option<&JsonValue>) -> Option<ParsedLockRef> {
@@ -687,18 +732,12 @@ fn parse_lock_ref(locked: Option<&JsonValue>, info: Option<&JsonValue>) -> Optio
 
 // ---------- Tack lock parsing & validation ----------
 
-#[allow(clippy::too_many_arguments)]
 fn collect_tack_lock(
     source: &Path,
     groups: Option<&HashSet<String>>,
     shelter_origin: Option<&str>,
     extra_hosts: &[ExtraFetchHost],
-    github: &mut BTreeMap<(String, String, String), String>,
-    tarballs: &mut BTreeMap<String, String>,
-    git: &mut BTreeMap<(String, String, Option<String>), String>,
-    gitlab: &mut BTreeMap<(String, String, String, String), String>,
-    sourcehut: &mut BTreeMap<(String, String, String, String), String>,
-    shelter: &mut BTreeMap<(String, String, Option<String>), String>,
+    pins: &mut Collected,
 ) -> anyhow::Result<()> {
     let tack_dir = source.join(".tack");
     match tack_dir.symlink_metadata() {
@@ -721,10 +760,12 @@ fn collect_tack_lock(
     let Some(text) = read_lock(&path)? else {
         return Ok(());
     };
-    let (omitted, declared_groups) = match read_lock(&tack_dir.join("pins.toml"))? {
-        Some(toml_text) => parse_tack_groups_and_omits(&toml_text).unwrap_or_default(),
-        None => (HashSet::new(), None),
+    let config = match read_lock(&tack_dir.join("pins.toml"))? {
+        Some(toml_text) => crate::toml_text::parse(&toml_text).ok(),
+        None => None,
     };
+    let (omitted, declared_groups) =
+        config.as_ref().map(tack_groups_and_omits).unwrap_or_default();
 
     let json: JsonValue = serde_json::from_str(&text)
         .map_err(|err| anyhow::anyhow!("{} is not a supported tack lock file: {err}", path.display()))?;
@@ -757,71 +798,41 @@ fn collect_tack_lock(
             let Some(pin_group) = declared.get(name.as_str()) else {
                 continue;
             };
-            if let (Some(allowed_groups), Some(group)) = (groups, pin_group.as_deref())
+            if let (Some(allowed_groups), Some(group)) = (groups, *pin_group)
                 && !allowed_groups.contains(group)
             {
                 continue;
             }
         }
         let parsed = parse_tack_entry(entry_obj);
-        match parsed.kind.as_deref() {
-            Some("github") => {
-                let pin = extract_github_pin(name, &parsed, ".tack/pins.lock.json")?;
-                insert_github_pin(github, pin, ".tack/pins.lock.json")?;
-            }
-            Some("tarball") => {
-                let pin = extract_tarball_pin(name, &parsed, extra_hosts, ".tack/pins.lock.json")?;
-                insert_tarball_pin(tarballs, pin, ".tack/pins.lock.json")?;
-            }
-            Some("git") => {
-                if let Some(origin) = shelter_origin
-                    && let Some(url) = parsed.url.as_deref()
-                    && let Some(project_path) = match_shelter_git_url_normalized(url, origin)
-                {
-                    let pin =
-                        extract_shelter_pin(name, &parsed, project_path, ".tack/pins.lock.json")?;
-                    insert_shelter_pin(shelter, pin, ".tack/pins.lock.json")?;
-                } else if let Some(url) = parsed.url.as_deref()
-                    && is_allowed_git_url(url, extra_hosts)
-                {
-                    let pin = extract_git_pin(name, &parsed, extra_hosts, ".tack/pins.lock.json")?;
-                    insert_git_pin(git, pin, ".tack/pins.lock.json")?;
-                }
-            }
-            Some("gitlab") => {
-                let pin = extract_gitlab_pin(name, &parsed, extra_hosts, ".tack/pins.lock.json")?;
-                insert_gitlab_pin(gitlab, pin, ".tack/pins.lock.json")?;
-            }
-            Some("sourcehut") => {
-                let pin =
-                    extract_sourcehut_pin(name, &parsed, extra_hosts, ".tack/pins.lock.json")?;
-                insert_sourcehut_pin(sourcehut, pin, ".tack/pins.lock.json")?;
-            }
-            Some(_) => continue,
-            None => bail!(
-                ".tack/pins.lock.json input {name:?} has a locked reference without a type"
-            ),
-        }
+        let kind = parsed.kind.as_deref().with_context(|| {
+            format!(".tack/pins.lock.json input {name:?} has a locked reference without a type")
+        })?;
+        collect_pin(
+            name,
+            kind,
+            &parsed,
+            shelter_origin,
+            extra_hosts,
+            ".tack/pins.lock.json",
+            pins,
+        )?;
     }
     Ok(())
 }
 
-type TackOmitAndGroups = (HashSet<String>, Option<BTreeMap<String, Option<String>>>);
+/// The names of the inputs that `pins.toml` leaves out, and the group of each that it declares. They
+/// borrow from it: a group can have as many inputs as fit in the file.
+type TackOmitAndGroups<'a> = (HashSet<&'a str>, Option<BTreeMap<&'a str, Option<&'a str>>>);
 
-fn parse_tack_groups_and_omits(toml_text: &str) -> Option<TackOmitAndGroups> {
-    let val: TomlValue = toml::from_str(toml_text).ok()?;
-    let root = val.as_table()?;
-    let mut omitted = HashSet::new();
-    if let Some(omit) = root.get("omit_inputs").and_then(TomlValue::as_table)
-        && let Some(names) = omit.get("names").and_then(TomlValue::as_array)
-    {
-        for item in names {
-            if let Some(s) = item.as_str() {
-                omitted.insert(s.to_owned());
-            }
-        }
-    }
-    let mut declared: BTreeMap<String, Option<String>> = BTreeMap::new();
+fn tack_groups_and_omits(root: &toml::Table) -> TackOmitAndGroups<'_> {
+    let omitted = root
+        .get("omit_inputs")
+        .and_then(TomlValue::as_table)
+        .and_then(|omit| omit.get("names"))
+        .and_then(TomlValue::as_array);
+    let omitted = omitted.into_iter().flatten().filter_map(TomlValue::as_str).collect();
+    let mut declared: BTreeMap<&str, Option<&str>> = BTreeMap::new();
     if let Some(inputs) = root.get("inputs").and_then(TomlValue::as_table) {
         for (name, entry) in inputs {
             let Some(table) = entry.as_table() else {
@@ -830,19 +841,15 @@ fn parse_tack_groups_and_omits(toml_text: &str) -> Option<TackOmitAndGroups> {
             if is_tack_nested_group(table) {
                 for (pin_name, pin_val) in table {
                     if pin_val.is_table() && !TACK_RESERVED_NAMES.contains(&pin_name.as_str()) {
-                        declared.insert(pin_name.clone(), Some(name.clone()));
+                        declared.insert(pin_name, Some(name));
                     }
                 }
             } else if !TACK_RESERVED_NAMES.contains(&name.as_str()) {
-                let group = table
-                    .get("group")
-                    .and_then(TomlValue::as_str)
-                    .map(str::to_owned);
-                declared.insert(name.clone(), group);
+                declared.insert(name, table.get("group").and_then(TomlValue::as_str));
             }
         }
     }
-    Some((omitted, Some(declared)))
+    (omitted, Some(declared))
 }
 
 fn is_tack_nested_group(table: &toml::map::Map<String, TomlValue>) -> bool {
@@ -992,12 +999,13 @@ fn extract_tarball_pin(
     })
 }
 
-fn is_allowed_git_url(url: &str, extra_hosts: &[ExtraFetchHost]) -> bool {
-    let Some((host, port)) = parse_https_url_host_port(url, false) else {
-        return false;
-    };
-    (port == 443 && ALLOWED_GIT_HOSTS.contains(&host.as_str()))
-        || extra_host_matches(extra_hosts, &host, port)
+/// `url` without the `?dir=` that older versions of Nix leave in it, if its host is allowed.
+fn allowed_git_url<'a>(url: &'a str, extra_hosts: &[ExtraFetchHost]) -> Option<&'a str> {
+    let (url, _) = split_dir_query(url)?;
+    let (host, port) = parse_https_url_host_port(url, false)?;
+    let allowed = (port == 443 && ALLOWED_GIT_HOSTS.contains(&host.as_str()))
+        || extra_host_matches(extra_hosts, &host, port);
+    allowed.then_some(url)
 }
 
 fn extract_git_pin(
@@ -1009,7 +1017,7 @@ fn extract_git_pin(
     let url = locked
         .url
         .as_deref()
-        .filter(|u| is_allowed_git_url(u, extra_hosts))
+        .and_then(|url| allowed_git_url(url, extra_hosts))
         .with_context(|| {
             format!("{origin} input {node:?} is a git input with an unsupported URL")
         })?;
@@ -1207,7 +1215,7 @@ fn extract_sourcehut_pin(
 fn extract_shelter_pin(
     node: &str,
     locked: &ParsedLockRef,
-    project_path: String,
+    url: ShelterGitUrl,
     origin: &str,
 ) -> anyhow::Result<ShelterPin> {
     let rev = locked
@@ -1224,7 +1232,7 @@ fn extract_shelter_pin(
         .as_deref()
         .filter(|hash| valid_sha256_sri(hash))
         .with_context(|| format!("{origin} Shelter input {node:?} has no SRI SHA-256 narHash"))?;
-    let mut dir = None;
+    let mut dir = url.dir;
     for (attr_name, attr_val) in &locked.attrs {
         match attr_name.as_str() {
             "revCount" => ensure!(
@@ -1263,7 +1271,7 @@ fn extract_shelter_pin(
         }
     }
     Ok(ShelterPin {
-        project_path,
+        project_path: url.project_path,
         rev: rev.to_owned(),
         nar_hash: normalize_sha256_sri(nar_hash),
         dir,
@@ -1415,6 +1423,164 @@ fn insert_shelter_pin(
         }
     }
     Ok(())
+}
+
+// ---------- Inputs hosted on this server ----------
+
+/// An input of a lock file that this server hosts, at an exact commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockedShelterInput {
+    /// The names of the inputs from the root to it, e.g. `["api", "core"]`.
+    pub path: Vec<String>,
+    /// The path of the project that it is of.
+    pub project_path: String,
+    /// 40-character lowercase hex commit ID.
+    pub rev: String,
+    /// The flake itself names the commit (`original.rev`), so the lock file can't move it.
+    pub fixed: bool,
+    /// An input that this server hosts, too, brings it.
+    pub inherited: bool,
+}
+
+/// The inputs of a lock file that this server hosts, by path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LockedShelterInputs {
+    /// At most [`MAX_LISTED_INPUTS`], each at most [`MAX_INPUT_DEPTH`] inputs deep.
+    pub inputs: Vec<LockedShelterInput>,
+    /// The file may have more of them.
+    pub more: bool,
+}
+
+/// Lists the inputs of the `flake.lock` in `text` that the server at `origin` hosts. An input that
+/// several others share is listed once, at its shortest path, and one that follows another isn't.
+/// `Err` says what the file is instead of a lock file.
+pub fn flake_lock_shelter_inputs(text: &str, origin: &str) -> Result<LockedShelterInputs, String> {
+    struct Reached<'a> {
+        key: &'a str,
+        /// The input above it in the list, and its name there.
+        above: Option<(usize, &'a str)>,
+        depth: usize,
+        inherited: bool,
+    }
+    let json: JsonValue =
+        serde_json::from_str(text).map_err(|err| format!("is not valid JSON: {err}"))?;
+    let root = json
+        .get("root")
+        .and_then(JsonValue::as_str)
+        .ok_or("has no root node")?;
+    let nodes = json
+        .get("nodes")
+        .and_then(JsonValue::as_object)
+        .ok_or("has no nodes")?;
+    follows::check_sizes(nodes)?;
+    let origin = normalize_origin(origin).unwrap_or_default();
+
+    let mut found = LockedShelterInputs::default();
+    let mut seen = HashSet::from([root]);
+    let mut reached = vec![Reached {
+        key: root,
+        above: None,
+        depth: 0,
+        inherited: false,
+    }];
+    let mut next = 0;
+    while next < reached.len() {
+        let at = next;
+        next += 1;
+        let Reached {
+            key,
+            depth,
+            mut inherited,
+            ..
+        } = reached[at];
+        let Some(node) = nodes.get(key).and_then(JsonValue::as_object) else {
+            continue;
+        };
+        let locked = node.get("locked").and_then(JsonValue::as_object);
+        if at != 0
+            && let Some((project_path, rev)) = locked.and_then(|locked| shelter_rev(locked, &origin))
+        {
+            if found.inputs.len() == MAX_LISTED_INPUTS {
+                found.more = true;
+                break;
+            }
+            let mut path = Vec::with_capacity(depth);
+            let mut above = reached[at].above;
+            while let Some((parent, name)) = above {
+                path.push(name.to_owned());
+                above = reached[parent].above;
+            }
+            path.reverse();
+            found.inputs.push(LockedShelterInput {
+                path,
+                project_path,
+                rev,
+                fixed: node.get("original").and_then(|it| it.get("rev")).is_some(),
+                inherited,
+            });
+            inherited = true;
+        }
+        let children = (node.get("inputs").and_then(JsonValue::as_object))
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, child)| Some((name.as_str(), child.as_str()?)));
+        for (name, child) in children {
+            if depth == MAX_INPUT_DEPTH {
+                found.more = true;
+                break;
+            }
+            if seen.insert(child) {
+                reached.push(Reached {
+                    key: child,
+                    above: Some((at, name)),
+                    depth: depth + 1,
+                    inherited,
+                });
+            }
+        }
+    }
+    found.inputs.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(found)
+}
+
+/// [`flake_lock_shelter_inputs`] of the Tack lock file in `text`, whose inputs are all direct ones.
+pub fn tack_lock_shelter_inputs(text: &str, origin: &str) -> Result<LockedShelterInputs, String> {
+    let json: JsonValue =
+        serde_json::from_str(text).map_err(|err| format!("is not valid JSON: {err}"))?;
+    let entries = json.as_object().ok_or("is not a JSON object")?;
+    let origin = normalize_origin(origin).unwrap_or_default();
+    let mut found = LockedShelterInputs::default();
+    for (name, entry) in entries {
+        if TACK_RESERVED_NAMES.contains(&name.as_str()) {
+            continue;
+        }
+        let Some((project_path, rev)) = entry
+            .as_object()
+            .and_then(|locked| shelter_rev(locked, &origin))
+        else {
+            continue;
+        };
+        if found.inputs.len() == MAX_LISTED_INPUTS {
+            found.more = true;
+            break;
+        }
+        found.inputs.push(LockedShelterInput {
+            path: vec![name.clone()],
+            project_path,
+            rev,
+            fixed: false,
+            inherited: false,
+        });
+    }
+    Ok(found)
+}
+
+/// The project and the commit of a `locked` Git input that the server at `origin` hosts.
+fn shelter_rev(locked: &JsonMap<String, JsonValue>, origin: &str) -> Option<(String, String)> {
+    let text = |name: &str| locked.get(name).and_then(JsonValue::as_str);
+    let rev = text("rev").filter(|rev| valid_rev(rev))?;
+    let url = text("url").filter(|_| text("type") == Some("git"))?;
+    Some((shelter_git_url(url, origin)?.project_path, rev.to_owned()))
 }
 
 fn read_lock(path: &Path) -> anyhow::Result<Option<String>> {
@@ -1910,5 +2076,281 @@ mod tests {
         assert_eq!(pins.sourcehut.len(), 1);
         assert_eq!(pins.sourcehut[0].host, "git.sr.ht");
         assert_eq!(pins.tarballs.len(), 1);
+    }
+
+    /// Runs `work` on a thread with the stack of a Tokio worker, which must end soon.
+    fn on_small_stack<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let start = std::time::Instant::now();
+        let thread = std::thread::Builder::new().stack_size(2 << 20);
+        let done = thread.spawn(work).unwrap().join().unwrap();
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+        done
+    }
+
+    /// A lock file whose root has the inputs `a0` to `a{hops - 1}`, each following the next one.
+    fn follows_chain(hops: usize) -> String {
+        let inputs: Vec<String> = (0..hops)
+            .map(|at| format!(r#""a{at}":["a{}"]"#, at + 1))
+            .collect();
+        format!(
+            r#"{{"version":7,"root":"r","nodes":{{"r":{{"inputs":{{{}}}}}}}}}"#,
+            inputs.join(",")
+        )
+    }
+
+    #[test]
+    fn a_follows_chain_as_long_as_the_file_is_an_error() {
+        let lock = follows_chain(100_000);
+        assert!(lock.len() <= MAX_LOCK_FILE_BYTES);
+        let error = on_small_stack(move || {
+            let (_t, source) = tree(Some(&lock));
+            extract_source_pins(&source, None).unwrap_err().to_string()
+        });
+        assert!(error.contains("inputs that follow another"), "{error}");
+
+        // The file limit aside, neither a longer chain nor the longest allowed one recurses.
+        for hops in [150_000, MAX_FOLLOWS] {
+            let lock = follows_chain(hops);
+            let error = on_small_stack(move || parse_reachable_flake_nodes(&lock).err());
+            let error = error.expect("the last input follows one that doesn't exist");
+            assert!(error.len() < 4096, "{error}");
+        }
+    }
+
+    #[test]
+    fn hostile_tack_files_take_little_time_and_stack() {
+        let read = |toml: String, lock: String| {
+            on_small_stack(move || {
+                let (_t, source) = tree(None);
+                std::fs::create_dir_all(source.join(".tack")).unwrap();
+                std::fs::write(source.join(".tack/pins.toml"), toml).unwrap();
+                std::fs::write(source.join(".tack/pins.lock.json"), lock).unwrap();
+                extract_source_pins(&source, None)
+            })
+        };
+        let lines: String = (0..150_000).map(|at| format!("a{at}={{}}\n")).collect();
+        let key = vec!["a"; 80].join(".");
+        for toml in [
+            // The name of a group with many inputs.
+            format!("[inputs.{}]\n{lines}", "g".repeat(400_000)),
+            format!("[inputs.{}]\n{lines}", "g".repeat(200)),
+            // Thousands of levels.
+            format!("{}a=1{}", format!("{key}={{").repeat(80), "}".repeat(80)),
+        ] {
+            assert!(toml.len() <= MAX_LOCK_FILE_BYTES);
+            assert_eq!(read(toml, "{}".to_owned()).unwrap(), SourcePins::default());
+        }
+        let name = "n".repeat(100_000);
+        let entries: Vec<String> =
+            (0..19).map(|at| format!(r#""{name}{at}":{{"type":"other"}}"#)).collect();
+        let pins = read(String::new(), format!("{{{}}}", entries.join(",")));
+        let named: usize = pins.unwrap().unsupported.iter().map(String::len).sum();
+        assert!(named < 10_000, "{named}");
+    }
+
+    #[test]
+    fn long_paths_and_names_are_refused_before_they_are_walked() {
+        let list = |names: &[&str], len: usize| {
+            let names: Vec<String> = (0..len).map(|at| format!("{:?}", names[at % names.len()])).collect();
+            names.join(",")
+        };
+        let lock = |a: usize, b: usize| {
+            format!(
+                r#"{{"version":7,"root":"r","nodes":{{
+                    "r":{{"inputs":{{"n":"n","x":[{}],"q":[{}]}}}},
+                    "n":{{"inputs":{{"r":"n"}},"locked":{{"type":"path","path":"./n"}}}}
+                }}}}"#,
+                format!(r#""n",{}"#, list(&["r"], a)),
+                format!(r#""x",{}"#, list(&["r"], b))
+            )
+        };
+        let read = |lock: String| {
+            on_small_stack(move || {
+                let listed = flake_lock_shelter_inputs(&lock, "https://x.example").err();
+                (parse_reachable_flake_nodes(&lock).err(), listed)
+            })
+        };
+        // Each step of `q` would walk all of `x`.
+        let start = std::time::Instant::now();
+        let long = lock(200_000, 200_000);
+        assert!(long.len() <= MAX_LOCK_FILE_BYTES);
+        let (error, listed) = read(long);
+        assert!(error.unwrap().contains("more than 64 names"));
+        assert!(listed.unwrap().contains("more than 64 names"));
+        let most = MAX_INPUT_DEPTH - 1;
+        assert_eq!(read(lock(most, most)).0, None);
+
+        let name = "n".repeat(1_000_000);
+        for inputs in [
+            format!(r#""{name}":"n""#),
+            format!(r#""a":"{name}""#),
+            format!(r#""a":["{name}"]"#),
+        ] {
+            let lock = format!(
+                r#"{{"version":7,"root":"r","nodes":{{"r":{{"inputs":{{{inputs}}}}},"n":{{}}}}}}"#
+            );
+            let (error, listed) = read(lock);
+            assert!(error.unwrap().contains("bytes") && listed.unwrap().contains("bytes"));
+        }
+
+        // The most that the limits allow: many long paths, each through another one.
+        let path = list(&["r"], most);
+        let inputs: Vec<String> = (0..5_000)
+            .map(|at| format!(r#""a{at}":["a{}",{path}]"#, at + 1))
+            .chain([r#""a5000":"n","n":"n""#.to_owned()])
+            .collect();
+        let lock = format!(
+            r#"{{"version":7,"root":"r","nodes":{{"r":{{"inputs":{{{}}}}},"n":{{"inputs":{{"r":"n"}}}}}}}}"#,
+            inputs.join(",")
+        );
+        assert!(lock.len() <= MAX_LOCK_FILE_BYTES);
+        assert_eq!(read(lock).0, None);
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn follows_lead_through_other_follows_and_name_cycles() {
+        let lock = |inputs: &str| {
+            format!(
+                r#"{{"version":7,"root":"r","nodes":{{
+                    "r":{{"inputs":{inputs}}},
+                    "a":{{"inputs":{{"n":["b","n"]}},"locked":{{"type":"path","path":"./a"}}}},
+                    "b":{{"inputs":{{"n":"n"}},"locked":{{"type":"path","path":"./b"}}}},
+                    "n":{{"locked":{{"type":"path","path":"./n"}}}}
+                }}}}"#
+            )
+        };
+        let read = |inputs: &str| parse_reachable_flake_nodes(&lock(inputs)).map(|_| ());
+        assert_eq!(read(r#"{"a":"a","b":"b","c":["a","n"],"d":["c"]}"#), Ok(()));
+        let cycle = read(r#"{"a":"a","b":"b","c":["d"],"d":["c"]}"#).unwrap_err();
+        assert!(cycle.contains("follows a cycle: d -> c -> d"), "{cycle}");
+        let missing = read(r#"{"a":"a","b":"b","c":["a","x"]}"#).unwrap_err();
+        assert!(missing.contains(r#"follows "a/x", which does not exist"#));
+    }
+
+    #[test]
+    fn urls_of_this_server_may_name_a_directory_and_any_valid_project() {
+        let origin = "https://shelter.example";
+        let read = |url: &str| {
+            parse_shelter_git_url(url, origin).map(|found| (found.project_path, found.dir))
+        };
+        let url = |rest: &str| format!("{origin}/{rest}");
+        assert_eq!(
+            read(&url("nea/api.git?dir=nix%2Fsub")),
+            Some(("nea/api".into(), Some("nix/sub".into())))
+        );
+        assert_eq!(read(&url("_nea/-api")), Some(("_nea/-api".into(), None)));
+        assert_eq!(
+            read(&url("nea/api+wiki.git")),
+            Some(("nea/api+wiki".into(), None))
+        );
+        for bad in [
+            "nea/api?dir=..%2Fup",
+            "nea/api?ref=main",
+            "nea/api?dir=a&ref=b",
+            "nea/.api",
+            "nea/api#x",
+        ] {
+            assert_eq!(read(&url(bad)), None, "{bad}");
+        }
+
+        let lock = format!(
+            r#"{{"version":7,"root":"root","nodes":{{
+                "root":{{"inputs":{{"api":"api"}}}},
+                "api":{{"locked":{{"type":"git","url":"{origin}/nea/api.git?dir=sub","rev":"{REV_A}","narHash":"{HASH_A}"}}}}
+            }}}}"#
+        );
+        let (_t, source) = tree(Some(&lock));
+        let pins = extract_source_pins(&source, Some(origin)).unwrap();
+        assert_eq!(pins.shelter[0].project_path, "nea/api");
+        assert_eq!(pins.shelter[0].dir.as_deref(), Some("sub"));
+    }
+
+    #[test]
+    fn names_the_inputs_that_checks_cannot_fetch() {
+        let lock = format!(
+            r#"{{"version":7,"root":"root","nodes":{{
+                "root":{{"inputs":{{"hg":"hg","own":"own","corp":"corp"}}}},
+                "hg":{{"locked":{{"type":"hg","url":"https://hg.example/x","rev":"{REV_A}"}}}},
+                "own":{{"locked":{{"type":"path","path":"./own"}}}},
+                "corp":{{"locked":{{"type":"git","url":"https://git.corp.example/x","rev":"{REV_A}","narHash":"{HASH_A}"}}}}
+            }}}}"#
+        );
+        let (_t, source) = tree(Some(&lock));
+        let pins = extract_source_pins(&source, None).unwrap();
+        assert_eq!(
+            pins.unsupported,
+            [
+                "flake.lock input \"corp\" is a Git input on a host that is not allowed, which checks cannot fetch",
+                "flake.lock input \"hg\" is a \"hg\" input, which checks cannot fetch",
+            ]
+        );
+    }
+
+    #[test]
+    fn listing_the_inputs_of_this_server_is_bounded() {
+        let origin = "https://shelter.example";
+        let node = |inputs: String, project: &str| {
+            format!(
+                r#"{{"inputs":{{{inputs}}},"locked":{{"type":"git","url":"{origin}/{project}","rev":"{REV_A}"}}}}"#
+            )
+        };
+        // api, api/core, and a GitHub input between two of them.
+        let lock = format!(
+            r#"{{"root":"root","nodes":{{
+                "root":{{"inputs":{{"api":"api","hub":"hub","same":["api"]}}}},
+                "api":{},
+                "core":{},
+                "hub":{{"inputs":{{"lib":"lib"}},"locked":{{"type":"github"}}}},
+                "lib":{}
+            }}}}"#,
+            node(r#""core":"core""#.into(), "nea/api"),
+            node(String::new(), "nea/core"),
+            node(String::new(), "nea/lib")
+        );
+        let found = flake_lock_shelter_inputs(&lock, origin).unwrap();
+        let listed: Vec<_> = (found.inputs.iter())
+            .map(|input| (input.path.join("/"), &*input.project_path, input.inherited))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("api".into(), "nea/api", false),
+                ("api/core".into(), "nea/core", true),
+                ("hub/lib".into(), "nea/lib", false),
+            ]
+        );
+        assert!(!found.more);
+
+        // A chain of 30,000 inputs, each hosted here.
+        let hops = 30_000;
+        let chain: Vec<String> = (0..hops)
+            .map(|at| {
+                let next = (at + 1) % hops;
+                format!(r#""n{at}":{{"inputs":{{"i":"n{next}"}},"locked":{{"type":"x"}}}}"#)
+            })
+            .collect();
+        let lock = format!(
+            r#"{{"root":"n0","nodes":{{{}}}}}"#,
+            chain.join(",")
+        );
+        let found =
+            on_small_stack(move || flake_lock_shelter_inputs(&lock, "https://x.example").unwrap());
+        assert!(found.inputs.is_empty() && found.more);
+    }
+
+    #[test]
+    fn lists_the_entries_of_a_tack_lock() {
+        let origin = "https://shelter.example";
+        let lock = format!(
+            r#"{{"$declared":{{"lib":"shelter:nea/lib"}},
+                "lib":{{"type":"git","url":"{origin}/nea/lib.git","rev":"{REV_A}"}},
+                "nixpkgs":{{"type":"github","owner":"NixOS","repo":"nixpkgs","rev":"{REV_B}"}}}}"#
+        );
+        let found = tack_lock_shelter_inputs(&lock, origin).unwrap();
+        assert_eq!(found.inputs.len(), 1);
+        assert_eq!(found.inputs[0].path, ["lib"]);
+        assert_eq!(found.inputs[0].project_path, "nea/lib");
     }
 }

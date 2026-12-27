@@ -198,6 +198,7 @@ const TREAT_CODES: &[(&str, ErrorCode)] = &[
     ("empty_proposal", ErrorCode::new("empty-proposal")),
     ("empty_review", ErrorCode::new("empty-review")),
     ("file_not_changed", ErrorCode::new("file-not-changed")),
+    ("file_not_found", ErrorCode::new("file-not-found")),
     ("file_too_large", ErrorCode::new("file-too-large")),
     (error_code::FORBIDDEN, ErrorCode::new("forbidden")),
     ("group_not_found", ErrorCode::new("group-not-found")),

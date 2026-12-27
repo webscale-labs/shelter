@@ -6,16 +6,13 @@ import {
   projectReproducibility,
   updateReproducibilitySchedule,
 } from "$/ci_repro";
-import {
-  type ScratchRunView,
-  editAndRerunScratch,
-  projectScratchRuns,
-} from "$/ci_scratch";
+import { type ScratchRunView, projectScratchRuns } from "$/ci_scratch";
 import {
   type ScipProjectStatusView,
   scipProjectStatus,
   upsertScipPackageOverride,
 } from "$/scip_index";
+import { ScratchStatus } from "@/components/ci/scratch-workbench";
 import { errorMessage } from "@/components/problem";
 import { SettingsSection } from "@/components/settings-nav";
 import { Time } from "@/components/time";
@@ -39,7 +36,9 @@ const WEEKDAYS: { value: string; label: string }[] = [
 export function ReproducibilityAndScipSection({ path }: { path: string }) {
   const [repro, setRepro] = React.useState<ProjectReproducibilityView | null>(null);
   const [scip, setScip] = React.useState<ScipProjectStatusView | null>(null);
-  const [scratches, setScratches] = React.useState<ScratchRunView[]>([]);
+  const [scratches, setScratches] = React.useState<ScratchRunView[] | null>(null);
+  /** Why each of the three reads failed. */
+  const [failures, setFailures] = React.useState<{ repro?: string; scip?: string; scratch?: string }>({});
   const [error, setError] = React.useState<string | null>(null);
   const [notice, setNotice] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
@@ -55,11 +54,6 @@ export function ReproducibilityAndScipSection({ path }: { path: string }) {
   const [pkgName, setPkgName] = React.useState("");
   const [targetProject, setTargetProject] = React.useState("");
 
-  // Scratch edit-and-rerun state
-  const [editingScratchId, setEditingScratchId] = React.useState<number | null>(null);
-  const [editFilePath, setEditFilePath] = React.useState("flake.nix");
-  const [editContent, setEditContent] = React.useState("");
-
   const applyRepro = React.useCallback((r: ProjectReproducibilityView) => {
     setRepro(r);
     setReproEnabled(r.enabled);
@@ -68,17 +62,29 @@ export function ReproducibilityAndScipSection({ path }: { path: string }) {
     setDayOfWeek(r.dayOfWeek == null ? "" : String(r.dayOfWeek));
   }, []);
 
-  const reload = React.useCallback(() => {
-    void Promise.all([
-      projectReproducibility(path).then(applyRepro, () => {}),
-      scipProjectStatus(path).then(setScip, () => {}),
-      projectScratchRuns(path, 15).then(setScratches, () => {}),
-    ]);
-  }, [path, applyRepro]);
-
   React.useEffect(() => {
-    reload();
-  }, [reload]);
+    let active = true;
+    setFailures({});
+    setRepro(null);
+    setScip(null);
+    setScratches(null);
+    const settle = <T,>(name: "repro" | "scip" | "scratch", read: Promise<T>, apply: (value: T) => void) => {
+      read.then(
+        (value) => {
+          if (active) apply(value);
+        },
+        (failure: unknown) => {
+          if (active) setFailures((others) => ({ ...others, [name]: errorMessage(failure) }));
+        },
+      );
+    };
+    settle("repro", projectReproducibility(path), applyRepro);
+    settle("scip", scipProjectStatus(path), setScip);
+    settle("scratch", projectScratchRuns(path, 15), setScratches);
+    return () => {
+      active = false;
+    };
+  }, [path, applyRepro]);
 
   const handleSaveRepro = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -119,29 +125,6 @@ export function ReproducibilityAndScipSection({ path }: { path: string }) {
       setPkgName("");
       setTargetProject("");
       setNotice("SCIP package override saved.");
-    } catch (err: unknown) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleEditScratch = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (editingScratchId == null) return;
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      await editAndRerunScratch(path, editingScratchId, {
-        filePath: editFilePath.trim(),
-        content: editContent,
-        runEffects: null,
-      });
-      setEditingScratchId(null);
-      setEditContent("");
-      setNotice("Created new scratch commit and queued re-run.");
-      reload();
     } catch (err: unknown) {
       setError(errorMessage(err));
     } finally {
@@ -225,7 +208,11 @@ export function ReproducibilityAndScipSection({ path }: { path: string }) {
 
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="text-xs text-muted-foreground">
-            {repro?.nextRunAt ? (
+            {failures.repro !== undefined ? (
+              <span className="text-destructive">Could not load the schedule: {failures.repro}</span>
+            ) : repro === null ? (
+              "Loading the schedule…"
+            ) : repro.nextRunAt ? (
               <>
                 Next check: <Time value={repro.nextRunAt} />
               </>
@@ -233,7 +220,7 @@ export function ReproducibilityAndScipSection({ path }: { path: string }) {
               "Not scheduled."
             )}
           </p>
-          <Button type="submit" size="sm" disabled={busy}>
+          <Button type="submit" size="sm" disabled={busy || repro === null}>
             Save schedule
           </Button>
         </div>
@@ -280,13 +267,20 @@ export function ReproducibilityAndScipSection({ path }: { path: string }) {
           {scip?.latestCommitId ? (
             <p className="text-caption text-muted-foreground">
               Indexed commit <code>{scip.latestCommitId.slice(0, 12)}</code> ({scip.fileCount}{" "}
-              files, {scip.symbolCount} symbols, source: {scip.source ?? "unknown"}).
+              files, {scip.symbolCount} definitions, source: {scip.source ?? "unknown"}).
             </p>
           ) : (
             <p className="text-caption text-muted-foreground">
-              {scip?.message ??
-                "Expose `scip.<system>.<name>` derivations in flake.nix to enable go-to-definition and cross-project links."}
+              {failures.scip !== undefined && (
+                <span className="text-destructive">Could not load the index: {failures.scip} </span>
+              )}
+              Expose <code>scip.&lt;system&gt;.&lt;name&gt;</code> derivations that make an <code>index.scip</code>, or put{" "}
+              <code>rust-analyzer</code> or <code>scip-typescript</code> in the default dev shell, for go-to-definition
+              and cross-project links.
             </p>
+          )}
+          {scip?.message && (
+            <p className="max-h-40 overflow-y-auto text-caption whitespace-pre-wrap text-muted-foreground">{scip.message}</p>
           )}
         </div>
 
@@ -315,9 +309,9 @@ export function ReproducibilityAndScipSection({ path }: { path: string }) {
         </form>
 
         {scip && scip.packageMappings.length > 0 && (
-          <ul className="divide-y rounded border text-xs">
+          <ul className="max-h-64 divide-y overflow-y-auto rounded border text-xs">
             {scip.packageMappings.map((m) => (
-              <li key={`${m.manager}:${m.packageName}`} className="flex items-center justify-between px-2.5 py-1.5">
+              <li key={`${m.isOverride}:${m.manager}:${m.packageName}`} className="flex items-center justify-between px-2.5 py-1.5">
                 <span>
                   <code>{m.manager}</code> / <strong>{m.packageName}</strong> →{" "}
                   <code>{m.targetProjectPath}</code>
@@ -335,79 +329,29 @@ export function ReproducibilityAndScipSection({ path }: { path: string }) {
           <h3 className="text-label font-semibold">Your scratch CI runs</h3>
           <p className="text-caption text-muted-foreground">
             Run <code>shl ci run [-r REV] [--effects]</code> from your working copy to test without
-            creating commits on a bookmark.
+            creating commits on a bookmark. Open a run to read its log, edit its files, or delete it.
           </p>
         </div>
 
-        {scratches.length === 0 ? (
+        {failures.scratch !== undefined ? (
+          <p className="text-caption text-destructive">Could not load your runs: {failures.scratch}</p>
+        ) : scratches === null ? (
+          <p className="text-caption text-muted-foreground">Loading…</p>
+        ) : scratches.length === 0 ? (
           <p className="text-caption text-muted-foreground">No active scratch runs.</p>
         ) : (
           <ul className="divide-y rounded border text-xs">
             {scratches.map((s) => (
-              <li key={s.id} className="space-y-1.5 px-2.5 py-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <a href={scratchHref(path, s.id)} className="font-semibold text-accent hover:underline">
-                      Scratch #{s.id}
-                    </a>
-                    <Badge
-                      size="sm"
-                      tone={
-                        s.status === "passed"
-                          ? "success"
-                          : s.status === "queued" || s.status === "running" || s.status === "superseded"
-                            ? "neutral"
-                            : "danger"
-                      }
-                    >
-                      {s.status}
-                    </Badge>
-                    {s.runEffects && <Badge size="sm" tone="warning">dry-run effects</Badge>}
-                    <code className="text-muted-foreground">{s.commitId.slice(0, 12)}</code>
-                  </div>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => {
-                      setEditingScratchId(editingScratchId === s.id ? null : s.id);
-                      setEditFilePath("flake.nix");
-                    }}
-                  >
-                    {editingScratchId === s.id ? "Cancel edit" : "Edit & re-run"}
-                  </Button>
-                </div>
-
-                <p className="text-muted-foreground">
-                  Bring back: <code>{s.jjBringBackCommand}</code>
-                </p>
-
-                {editingScratchId === s.id && (
-                  <form onSubmit={(e) => void handleEditScratch(e)} className="space-y-2 rounded border bg-secondary/40 p-2.5">
-                    <Input
-                      value={editFilePath}
-                      onChange={(e) => setEditFilePath(e.target.value)}
-                      placeholder="flake.nix"
-                    />
-                    <textarea
-                      rows={6}
-                      value={editContent}
-                      onChange={(e) => setEditContent(e.target.value)}
-                      placeholder="Updated file contents…"
-                      className="w-full rounded border bg-background p-2 font-mono text-xs"
-                    />
-                    <Button type="submit" size="sm" disabled={busy || !editFilePath.trim()}>
-                      Save scratch edit &amp; run again
-                    </Button>
-                  </form>
-                )}
-
-                {s.log && (
-                  <details>
-                    <summary className="cursor-pointer text-muted-foreground">Log output</summary>
-                    <pre className="mt-1 max-h-48 overflow-auto rounded bg-secondary/70 p-2">{s.log}</pre>
-                  </details>
-                )}
+              <li key={s.id} className="flex flex-wrap items-center gap-1.5 px-2.5 py-2">
+                <a href={scratchHref(path, s.id)} className="font-semibold text-accent hover:underline">
+                  Scratch #{s.id}
+                </a>
+                <ScratchStatus status={s.status} />
+                {s.runEffects && <Badge size="sm" tone="warning">dry-run effects</Badge>}
+                <code className="text-muted-foreground">{s.commitId.slice(0, 12)}</code>
+                <span className="ms-auto text-muted-foreground">
+                  <Time value={s.createdAt} />
+                </span>
               </li>
             ))}
           </ul>

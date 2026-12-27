@@ -5,13 +5,8 @@ import { File as PierreFile, type FileOptions, type SelectedLineRange } from "@p
 import { getHighlighterIfLoaded } from "@pierre/diffs";
 
 import { DIFF_CSS, DIFF_VARIABLES, DOGWOMAN_SHIKI_THEME_NAME, useHighlighterReady } from "@/lib/diffs";
-import {
-  matchScipOccurrence,
-  ScipCodeBanner,
-  type ScipFileContext,
-  useScipCodeIntel,
-  wordAtOffset,
-} from "@/components/code-scip";
+import { type ScipFileContext, ScipHoverCard, ScipJumpBack, ScipPanel, useScipCodeIntel } from "@/components/code-scip";
+import { useVisiting } from "@/components/shell/visiting";
 
 const FILE_OPTIONS = {
   theme: DOGWOMAN_SHIKI_THEME_NAME,
@@ -32,7 +27,8 @@ function hashLine(): number | null {
 
 /**
  * The text of a file with line numbers, highlighted for the language of `path`. The URL fragment
- * `#L{n}` (a link of the Symbols tab) selects line `n` and scrolls it into view.
+ * `#L{n}` (a link of the Symbols tab) selects line `n` and scrolls it into view. With `scip`, a
+ * reader with an account can follow the symbols that the project's code intelligence index has.
  *
  * Nothing moves while the highlighter loads. Once it has the theme (any page with code loaded it
  * before), a file whose language is still loading renders through Pierre as plain text, then in
@@ -53,11 +49,17 @@ export function FileView({
     () => (plain ? { name: path, contents: text, lang: "text" as const } : { name: path, contents: text }),
     [path, text, plain],
   );
-  const lines = React.useMemo(() => text.split("\n"), [text]);
   const [line, setLine] = React.useState<number | null>(null);
   const marker = React.useRef<HTMLDivElement>(null);
-  const codeRef = React.useRef<HTMLDivElement>(null);
-  const intel = useScipCodeIntel(scip, path);
+  // Its calls need an account; without one they would send the visitor to sign in.
+  const visiting = useVisiting();
+  const intel = useScipCodeIntel(visiting ? undefined : scip, path);
+  const withTokens = scip !== undefined && !visiting;
+  const { onTokenClick, onTokenEnter, onTokenLeave } = intel;
+  const options = React.useMemo<FileOptions<undefined, undefined>>(
+    () => (withTokens ? { ...FILE_OPTIONS, onTokenClick, onTokenEnter, onTokenLeave } : FILE_OPTIONS),
+    [withTokens, onTokenClick, onTokenEnter, onTokenLeave],
+  );
 
   React.useEffect(() => {
     const follow = () => setLine(hashLine());
@@ -69,51 +71,22 @@ export function FileView({
     if (line !== null) marker.current?.scrollIntoView({ block: "center" });
   }, [line, ready]);
 
-  const handleCodeClick = React.useCallback(
-    (event: React.MouseEvent<HTMLDivElement>) => {
-      const occurrences = intel.data?.occurrences;
-      if (!scip || !occurrences || occurrences.length === 0) return;
-      const container = codeRef.current;
-      if (!container) return;
-      const rect = container.getBoundingClientRect();
-      // Account for Pierre's `py-2` (8px) top padding and 20px line height.
-      const relY = event.clientY - rect.top - 8;
-      if (relY < 0) return;
-      const zeroLine = Math.floor(relY / LINE_HEIGHT);
-      if (zeroLine < 0 || zeroLine >= lines.length) return;
-      const selection = window.getSelection();
-      let word: string | null = null;
-      let col: number | null = null;
-      if (selection && selection.rangeCount > 0) {
-        const range = selection.getRangeAt(0);
-        const nodeText = range.startContainer.textContent ?? "";
-        word = wordAtOffset(nodeText, range.startOffset);
-      }
-      const lineText = lines[zeroLine] ?? "";
-      if (word) {
-        const idx = lineText.indexOf(word);
-        if (idx >= 0) col = idx;
-      }
-      const occ = matchScipOccurrence(occurrences, zeroLine, col, word);
-      if (occ) intel.inspectOccurrence(occ);
-    },
-    [intel, lines, scip],
-  );
-
   const selected = React.useMemo<SelectedLineRange | null>(() => (line === null ? null : { start: line, end: line }), [line]);
   return (
     <div>
-      {scip && <ScipCodeBanner scip={scip} filePath={path} intel={intel} />}
-      <div ref={codeRef} className="relative" onClick={handleCodeClick}>
+      <ScipJumpBack intel={intel} />
+      <ScipHoverCard intel={intel} />
+      <div className="relative">
         {line !== null && (
           <div ref={marker} aria-hidden className="pointer-events-none absolute inset-x-0" style={{ top: (line - 1) * LINE_HEIGHT, height: LINE_HEIGHT }} />
         )}
         {ready || plain ? (
-          <PierreFile file={file} options={FILE_OPTIONS} selectedLines={selected} style={DIFF_VARIABLES} className="block" />
+          <PierreFile file={file} options={options} selectedLines={selected} style={DIFF_VARIABLES} className="block" />
         ) : (
           <PlainFile text={text} />
         )}
       </div>
+      {scip && <ScipPanel scip={scip} filePath={path} intel={intel} />}
     </div>
   );
 }

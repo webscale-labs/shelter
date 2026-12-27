@@ -1,5 +1,5 @@
-//! Validated source pin extraction for `shelter-server`, delegating to [`shelter_proto::pins`]
-//! so the server and remote `shelter-runner` enforce identical lockfile rules.
+//! The pins of [`shelter_proto::pins`], which the server and `shelter-runner` extract by the same rules,
+//! as the sandbox takes them.
 
 // The dependency fetch runs only in the Linux x86_64/aarch64 sandbox; elsewhere nothing reads this.
 #![cfg(all(
@@ -7,64 +7,13 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 
-use std::collections::HashSet;
-use std::path::Path;
+use playpen_nix::{FetchPins, GitPin, GithubPin, GitlabPin, SourcehutPin, TarballPin};
+use shelter_proto::pins as shared;
 
-use playpen_nix::{GitPin, GithubPin, GitlabPin, SourcehutPin, TarballPin};
-use shelter_proto::pins::{self as shared, ExtraFetchHost, ShelterPin};
-
-/// Validated, deduplicated source pins extracted from `flake.lock` and `.tack/pins.lock.json`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct SourcePins {
-    pub(super) github: Vec<GithubPin>,
-    pub(super) tarballs: Vec<TarballPin>,
-    pub(super) git: Vec<GitPin>,
-    pub(super) gitlab: Vec<GitlabPin>,
-    pub(super) sourcehut: Vec<SourcehutPin>,
-    pub(super) shelter: Vec<ShelterPin>,
-}
-
-/// The distinct GitHub, allowlisted tarball, public Git/GitLab/SourceHut, and (when
-/// `shelter_origin` is set) Shelter pins of `source/flake.lock` and `source/.tack/pins.lock.json`,
-/// sorted and deduplicated.
-#[allow(dead_code)]
-pub(super) fn source_pins(source: &Path) -> anyhow::Result<SourcePins> {
-    source_pins_with_options(source, None, None, &[])
-}
-
-/// Like [`source_pins`], also extracting Shelter-hosted Git pins matching `shelter_origin` and
-/// allowing project-configured `extra_hosts`.
-pub(super) fn source_pins_for_origin(
-    source: &Path,
-    shelter_origin: Option<&str>,
-    extra_hosts: &[ExtraFetchHost],
-) -> anyhow::Result<SourcePins> {
-    source_pins_with_options(source, None, shelter_origin, extra_hosts)
-}
-
-/// Like [`source_pins`], optionally restricting Tack pins to ungrouped inputs plus inputs
-/// belonging to `groups` (when `Some`).
-#[allow(dead_code)]
-pub(super) fn source_pins_with_origin(
-    source: &Path,
-    groups: Option<&HashSet<String>>,
-    shelter_origin: Option<&str>,
-) -> anyhow::Result<SourcePins> {
-    source_pins_with_options(source, groups, shelter_origin, &[])
-}
-
-/// Full pin extraction entry point with optional Tack group filtering, Shelter origin, and
-/// project-configured extra fetch hosts.
-pub(super) fn source_pins_with_options(
-    source: &Path,
-    groups: Option<&HashSet<String>>,
-    shelter_origin: Option<&str>,
-    extra_hosts: &[ExtraFetchHost],
-) -> anyhow::Result<SourcePins> {
-    let extracted =
-        shared::extract_source_pins_with_options(source, groups, shelter_origin, extra_hosts)?;
-    Ok(SourcePins {
-        github: extracted
+/// The pins that a fetch VM fetches: all but those of this server.
+pub(super) fn fetch_pins(pins: shared::SourcePins) -> FetchPins {
+    FetchPins {
+        github: pins
             .github
             .into_iter()
             .map(|p| GithubPin {
@@ -74,7 +23,7 @@ pub(super) fn source_pins_with_options(
                 nar_hash: p.nar_hash,
             })
             .collect(),
-        tarballs: extracted
+        tarballs: pins
             .tarballs
             .into_iter()
             .map(|t| TarballPin {
@@ -82,7 +31,7 @@ pub(super) fn source_pins_with_options(
                 nar_hash: t.nar_hash,
             })
             .collect(),
-        git: extracted
+        git: pins
             .git
             .into_iter()
             .map(|g| GitPin {
@@ -92,7 +41,7 @@ pub(super) fn source_pins_with_options(
                 ref_name: g.ref_name,
             })
             .collect(),
-        gitlab: extracted
+        gitlab: pins
             .gitlab
             .into_iter()
             .map(|g| GitlabPin {
@@ -103,7 +52,7 @@ pub(super) fn source_pins_with_options(
                 nar_hash: g.nar_hash,
             })
             .collect(),
-        sourcehut: extracted
+        sourcehut: pins
             .sourcehut
             .into_iter()
             .map(|s| SourcehutPin {
@@ -114,15 +63,15 @@ pub(super) fn source_pins_with_options(
                 nar_hash: s.nar_hash,
             })
             .collect(),
-        shelter: extracted.shelter,
-    })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use shelter_proto::pins::{MAX_LOCK_FILE_BYTES, MAX_SOURCE_PINS, valid_sha256_sri};
 
@@ -130,6 +79,10 @@ mod tests {
     const REV_B: &str = "f4a03c008967841f2a0b3cb7c436fc6fc31671f6";
     const HASH_A: &str = "sha256-5AIVFLRcx8YAwbFTVPTs7YhwJH7JyHfAQsvXmpovcXI=";
     const HASH_B: &str = "sha256-ziZn2PvCJE5JEEpqTdxXwJpPB+L3YqoCpTAMCzyaP3U=";
+
+    fn source_pins(source: &Path) -> anyhow::Result<FetchPins> {
+        Ok(fetch_pins(shared::extract_source_pins(source, None)?))
+    }
 
     fn github_pins(source: &Path) -> anyhow::Result<Vec<GithubPin>> {
         Ok(source_pins(source)?.github)
@@ -441,7 +394,8 @@ url = "github:org/niri"
         assert_eq!(repos, ["builder", "core", "niri"]);
 
         let ci_only: HashSet<String> = ["ci".to_owned()].into_iter().collect();
-        let filtered = source_pins_with_origin(&source, Some(&ci_only), None).unwrap();
+        let filtered =
+            shared::extract_source_pins_for_groups(&source, Some(&ci_only), None).unwrap();
         let repos: Vec<&str> = filtered.github.iter().map(|p| p.repo.as_str()).collect();
         assert_eq!(repos, ["builder", "core"]);
     }

@@ -10,6 +10,8 @@
 //! * [`pack`]: the streaming pack format and its zstd / zstd-delta codecs.
 //! * [`walk`]: the object planner that decides which objects a sender has to
 //!   transmit for a set of commits, and which delta base to use for each.
+//! * [`follows`] and [`pins`]: a bounded reader of the lock files of Nix flakes, for the server and
+//!   the CI runner.
 //! * [`refs`] and [`http`]: small helpers and constants.
 //! * [`rest`]: the request and response types of the JSON REST API that clients use.
 //!
@@ -17,6 +19,7 @@
 //! object formats, not by jj's (unstable) library API. The server uses jj-lib
 //! for project reads; this crate stays independent for the protocol's sake.
 
+pub mod follows;
 pub mod git;
 pub mod http;
 pub mod ids;
@@ -25,6 +28,7 @@ pub mod pins;
 pub mod refs;
 pub mod rest;
 pub mod runner;
+pub mod toml_text;
 pub mod varint;
 pub mod walk;
 

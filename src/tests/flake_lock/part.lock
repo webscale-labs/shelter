@@ -1,0 +1,43 @@
+{
+  "nodes": {
+    "data": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1769904000,
+        "narHash": "sha256-tEh26/FyexE0i02c+dcCpvo+LL8VMRQ1RgZQLNSJbPY=",
+        "ref": "refs/heads/main",
+        "rev": "3281798832d0854707174b481f118e441b243224",
+        "revCount": 2,
+        "type": "git",
+        "url": "file:///tmp/lk/data"
+      },
+      "original": {
+        "type": "git",
+        "url": "file:///tmp/lk/data"
+      }
+    },
+    "lib": {
+      "locked": {
+        "lastModified": 1769904000,
+        "narHash": "sha256-Ltbjj9/UP+RrozSWxVMqzLgf++LlbWDSb7Dt1c+h/E0=",
+        "ref": "refs/heads/main",
+        "rev": "e6ec2434f6ed628e05ae4501bf82e42852f64ffb",
+        "revCount": 2,
+        "type": "git",
+        "url": "file:///tmp/lk/lib"
+      },
+      "original": {
+        "type": "git",
+        "url": "file:///tmp/lk/lib"
+      }
+    },
+    "root": {
+      "inputs": {
+        "data": "data",
+        "lib": "lib"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

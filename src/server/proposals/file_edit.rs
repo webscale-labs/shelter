@@ -1,6 +1,8 @@
-//! Saving an edit of one file that a user made on the web: as a commit on a bookmark, as a new
+//! Saving an edit of a file that a user made on the web: as a commit on a bookmark, as a new
 //! proposal, or on top of an open proposal. The wiki's editor uses it
-//! ([`wiki_edit`](crate::server::wiki_edit)); nothing here is about wikis.
+//! ([`wiki_edit`](crate::server::wiki_edit)); nothing here is about wikis. An edit that Shelter
+//! computes may change more files at once ([`FileEdit::more`]), such as `flake.nix` with its lock
+//! file.
 //!
 //! [`save`] gives nobody more than a push of the same commit would:
 //!
@@ -18,7 +20,8 @@
 //! # What the edit goes on top of
 //!
 //! The caller names the commit whose version of the file they edited ([`FileEdit::base`]). When the
-//! bookmark or the proposal is somewhere else by now, [`Snapshot::since`] compares that file:
+//! bookmark or the proposal is somewhere else by now, [`Snapshot::since`] compares that file, and
+//! each other one of the edit; one that changed is enough to refuse it:
 //!
 //! - It is the same in both commits: the edit goes on top of the current one. Changes of other
 //!   files don't matter, as nobody has to merge anything.
@@ -70,6 +73,7 @@ use crate::server::access;
 use crate::server::auth;
 use crate::server::entities::user;
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::lock_update;
 use crate::server::project::SERVER_CLIENT;
 use crate::server::projects;
 use crate::server::push::{self, Authority, PushContext};
@@ -93,11 +97,16 @@ pub struct FileEdit {
     pub base: CommitId,
     /// The whole file after the edit.
     pub contents: String,
+    /// The other files that the edit changes, each with its whole contents.
+    pub more: Vec<(RepoPathBuf, String)>,
     /// The description of the commit. Its first line is the title of a new proposal, and the rest
     /// its body. Empty for a default.
     pub message: String,
     /// The same for each try to save this edit (see the module documentation).
     pub key: String,
+    /// The lock updater made it, so its commit may fetch private inputs and merge by itself
+    /// ([`lock_update::only_updates`]).
+    pub updater: bool,
 }
 
 /// Where an edit goes.
@@ -228,6 +237,14 @@ struct Save<'a> {
     edit: &'a FileEdit,
 }
 
+impl FileEdit {
+    /// Every file that the edit changes, with its contents.
+    fn files(&self) -> impl Iterator<Item = (&RepoPathBuf, &String)> {
+        let more = self.more.iter().map(|(file, contents)| (file, contents));
+        std::iter::once((&self.file, &self.contents)).chain(more)
+    }
+}
+
 impl Save<'_> {
     fn file(&self) -> &str {
         self.edit.file.as_internal_file_string()
@@ -251,15 +268,17 @@ impl Save<'_> {
         ChangeId::new(id)
     }
 
-    /// Compares the file in `commit` with the edit.
+    /// Compares the files in `commit` with the edit.
     async fn since(&self, snapshot: &Snapshot, commit: &CommitId) -> ApiResult<Since> {
-        let FileEdit {
-            file,
-            base,
-            contents,
-            ..
-        } = self.edit;
-        snapshot.since(base, commit, file, contents).await
+        let mut all = Since::Edited;
+        for (file, contents) in self.edit.files() {
+            match (snapshot.since(&self.edit.base, commit, file, contents)).await? {
+                Since::Edited => {}
+                Since::Same => all = Since::Same,
+                Since::Changed => return Ok(Since::Changed),
+            }
+        }
+        Ok(all)
     }
 
     fn no_changes(&self, place: &str) -> ApiError {
@@ -281,8 +300,10 @@ impl Save<'_> {
         parent: &CommitId,
         change: ChangeId,
     ) -> ApiResult<(Written, String)> {
-        let file = &self.edit.file;
-        let old = snapshot.editable(parent, file).await?;
+        let old = snapshot.editable(parent, &self.edit.file).await?;
+        for (file, _) in &self.edit.more {
+            snapshot.editable(parent, file).await?;
+        }
         let message = match self.edit.message.trim() {
             "" => {
                 let verb = if old.is_some() { "Edit" } else { "Add" };
@@ -292,11 +313,18 @@ impl Save<'_> {
         };
         let commit = NewCommit {
             parent: parent.clone(),
-            files: vec![(file.clone(), Bytes::from(self.edit.contents.clone()))],
+            files: (self.edit.files())
+                .map(|(file, contents)| (file.clone(), Bytes::from(contents.clone())))
+                .collect(),
             description: format!("{message}\n"),
             change_id: Some(change),
         };
         let written = server_commit::write(self.state, snapshot, self.caller, commit).await?;
+        if self.edit.updater {
+            // Before anyone sees the commit, as its checks can start right after.
+            let project = &self.target.row.id;
+            lock_update::record_update(&self.state.db, project, &written.id).await?;
+        }
         Ok((written, message))
     }
 

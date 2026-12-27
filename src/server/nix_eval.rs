@@ -6,31 +6,60 @@
 //! zero secrets/network) and caches results briefly per `(project_id, commit_id, attr_path)` so
 //! exploring nested NixOS options feels instant.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use jj_lib::object_id::ObjectId as _;
-use sea_orm::ConnectionTrait as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use treat::axum::http::StatusCode;
 use treat::extract::Extract;
 
 use crate::AppState;
 use crate::server::access;
-use crate::server::auth::Visitor;
-use crate::server::ci::{self, CacheAccess};
-use crate::server::ci_guest as guest;
+use crate::server::auth::SignedIn;
+use crate::server::ci::{self, CacheAccess, guest};
+use crate::server::ci_automation::{self, Manifest};
+use crate::server::ci_shelter_pins::require_ci_output;
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::query::statement;
 use crate::server::storage::ProjectPath;
-use crate::server::typeid::ProjectId;
-use crate::server::visitors;
+use crate::server::typeid::{ProjectId, UserId};
 
 const EVAL_ATTR_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ATTR_OUTPUT_BYTES: u64 = 256 << 10;
 const CACHE_MAX_ENTRIES: usize = 256;
 const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+/// Most evaluations in a VM that one user may start in [`USER_WINDOW`].
+const USER_EVALUATIONS: usize = 30;
+const USER_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// When each user started their latest evaluations.
+static USER_STARTS: LazyLock<Mutex<HashMap<UserId, VecDeque<Instant>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Counts an evaluation that `user` starts now, or refuses it.
+fn count_evaluation(user: &UserId, now: Instant) -> ApiResult<()> {
+    let mut users = USER_STARTS.lock().map_err(ApiError::internal)?;
+    let recent = |start: &Instant| now.duration_since(*start) < USER_WINDOW;
+    users.retain(|_, starts| starts.back().is_some_and(recent));
+    let starts = users.entry(user.clone()).or_default();
+    while starts.front().is_some_and(|start| !recent(start)) {
+        starts.pop_front();
+    }
+    if starts.len() >= USER_EVALUATIONS {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "eval_rate_limited",
+            format!(
+                "You have started {USER_EVALUATIONS} evaluations in {} minutes; try again soon",
+                USER_WINDOW.as_secs() / 60
+            ),
+        ));
+    }
+    starts.push_back(now);
+    Ok(())
+}
 
 /// Result of inspecting a single flake attribute path.
 #[treat::schema]
@@ -103,91 +132,85 @@ fn cache_put(key: (String, String, String), result: FlakeAttrEvalResult) {
     );
 }
 
-/// Validates and normalizes an attribute path using `playpen_nix::validate_attr_path`.
+/// Validates and normalizes an attribute path as the sandbox takes it.
 pub(crate) fn validate_attr_path(raw: &str) -> ApiResult<String> {
-    playpen_nix::validate_attr_path(raw)
+    guest::validate_attr_path(raw)
         .map(str::to_owned)
         .map_err(|msg| ApiError::bad_request("bad_attr_path", msg))
 }
 
-/// Attempts to answer a top-level attribute query (such as `packages`, `packages.x86_64-linux`,
-/// `nixosConfigurations`, `devShells`, `checks`, or `apps`) from the commit's recorded evaluation
-/// manifest JSON when no local Playpen runner is enabled.
-pub(crate) fn lookup_in_manifest(manifest_json: &str, attr_path: &str) -> Option<String> {
-    let doc: JsonValue = serde_json::from_str(manifest_json).ok()?;
-    let segments: Vec<&str> = attr_path
-        .split('.')
-        .map(|s| s.trim_matches('"'))
-        .filter(|s| !s.is_empty())
-        .collect();
-    if segments.is_empty() {
-        return None;
+/// The names of an attribute path; a quoted one may contain dots.
+fn segments(attr_path: &str) -> Vec<String> {
+    let mut names = vec![String::new()];
+    let mut quoted = false;
+    for c in attr_path.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            '.' if !quoted => names.push(String::new()),
+            c => names.last_mut().expect("it starts with one").push(c),
+        }
     }
+    names
+}
 
-    // Direct lookup into `nixosSummaries` if querying `nixosConfigurations` or `nixosConfigurations.<host>`.
-    if segments[0] == "nixosConfigurations"
-        && let Some(summaries) = doc.get("nixosSummaries").and_then(JsonValue::as_object)
+/// The value of `attr_path` as far as the recorded evaluation tells it, as JSON: the outputs of a kind
+/// (such as `packages` or `packages.x86_64-linux`), one output, or a part of the summary of a NixOS
+/// configuration.
+fn lookup_in_manifest(manifest: &Manifest, attr_path: &str) -> Option<String> {
+    let names = segments(attr_path);
+    let (kind, rest) = names.split_first()?;
+    let mut tree = serde_json::Map::new();
+    for output in manifest
+        .outputs
+        .iter()
+        .filter(|output| output.kind == *kind)
     {
-        if segments.len() == 1 {
-            return serde_json::to_string_pretty(&JsonValue::Object(summaries.clone())).ok();
-        }
-        if let Some(host_val) = summaries.get(segments[1]) {
-            let mut cursor = host_val;
-            for seg in &segments[2..] {
-                cursor = cursor.get(*seg)?;
+        let summary = (kind == "nixosConfigurations")
+            .then(|| manifest.nixos_summaries.get(&output.name))
+            .flatten();
+        let value = match summary {
+            Some(summary) => serde_json::to_value(summary).ok()?,
+            None => {
+                let mut value = serde_json::Map::new();
+                for (name, text) in [
+                    ("drvPath", &output.derivation),
+                    ("program", &output.fingerprint),
+                    ("error", &output.error),
+                ] {
+                    if let Some(text) = text {
+                        value.insert(name.into(), text.as_str().into());
+                    }
+                }
+                if output.derivation.is_some() {
+                    value.insert("_type".into(), "derivation".into());
+                }
+                value.into()
             }
-            return serde_json::to_string_pretty(cursor).ok();
-        }
-    }
-
-    // Map flake output categories (`packages`, `devShells`, `checks`, `apps`, `nixosConfigurations`)
-    // from the manifest's `outputs` array.
-    let want_kind = match segments[0] {
-        "packages" => "package",
-        "devShells" => "devShell",
-        "checks" => "check",
-        "apps" => "app",
-        "nixosConfigurations" => "nixosConfiguration",
-        "nixosModules" => "nixosModule",
-        "overlays" => "overlay",
-        _ => return None,
-    };
-    let outputs = doc.get("outputs")?.as_array()?;
-    let mut tree: serde_json::Map<String, JsonValue> = serde_json::Map::new();
-    for item in outputs {
-        if item.get("kind").and_then(JsonValue::as_str) != Some(want_kind) {
-            continue;
-        }
-        let Some(name) = item.get("name").and_then(JsonValue::as_str) else {
-            continue;
         };
-        let system = item.get("system").and_then(JsonValue::as_str);
-        if let Some(sys) = system {
-            let entry = tree
-                .entry(sys.to_owned())
-                .or_insert_with(|| JsonValue::Object(serde_json::Map::new()));
-            if let Some(obj) = entry.as_object_mut() {
-                obj.insert(name.to_owned(), item.clone());
-            }
-        } else {
-            tree.insert(name.to_owned(), item.clone());
-        }
+        let siblings = match &output.system {
+            Some(system) => tree
+                .entry(system.clone())
+                .or_insert_with(|| JsonValue::Object(serde_json::Map::new()))
+                .as_object_mut()?,
+            None => &mut tree,
+        };
+        siblings.insert(output.name.clone(), value);
     }
     if tree.is_empty() {
         return None;
     }
-
-    let root_val = JsonValue::Object(tree);
-    let mut cursor = &root_val;
-    for seg in &segments[1..] {
-        cursor = cursor.get(*seg)?;
+    let tree = JsonValue::Object(tree);
+    let mut value = &tree;
+    for name in rest {
+        value = value.get(name)?;
     }
-    serde_json::to_string_pretty(cursor).ok()
+    serde_json::to_string_pretty(value).ok()
 }
 
 /// Core live flake attribute evaluator used by both the Treat RPC and REST endpoint.
 pub(crate) async fn inspect_flake_attr_inner(
     state: &AppState,
+    viewer: &UserId,
     project_id: &ProjectId,
     project_path: &ProjectPath,
     rev: Option<&str>,
@@ -201,6 +224,8 @@ pub(crate) async fn inspect_flake_attr_inner(
         .unwrap_or("trunk()");
     let commit = snapshot.resolve(rev_expr).await?;
     let commit_id = commit.hex();
+    // Before the cache too: it holds what others may see.
+    require_ci_output(state, Some(viewer), project_id, &commit_id).await?;
 
     let cache_key = (
         project_id.as_str().to_owned(),
@@ -213,37 +238,32 @@ pub(crate) async fn inspect_flake_attr_inner(
 
     // Prefer live strictly-offline Playpen VM evaluation when local CI is configured.
     if let Some(runner) = &state.ci {
-        let _permit = runner.slot.acquire().await.map_err(|_| {
+        // Checks and trunk builds need the slot too, so nobody waits here in front of them.
+        let _permit = runner.slot.try_acquire().map_err(|_| {
             ApiError::new(
-                treat::axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::SERVICE_UNAVAILABLE,
                 "eval_busy",
-                "Local sandbox runner is shutting down",
+                "The sandbox runner is busy with another job; try again soon",
             )
         })?;
+        count_evaluation(viewer, Instant::now())?;
         let checkout = ci::export_source(state, project_id, &commit_id)
             .await
-            .map_err(|err| ApiError::internal(format!("could not export commit: {err}")))?;
-        if !checkout.has_flake().unwrap_or(false) {
+            .map_err(|err| ApiError::internal(format!("could not export commit: {err:#}")))?;
+        if !checkout.has_flake()? {
             return Err(ApiError::bad_request(
                 "no_flake",
                 "This revision has no flake.nix at its root",
             ));
         }
-        let guest = guest::start(
-            state,
-            runner,
-            project_id,
-            &checkout.source(),
-            &checkout.cache(),
-            CacheAccess::Read,
-        )
-        .await
-        .map_err(|err| {
-            ApiError::bad_request(
-                "eval_setup_failed",
-                format!("Could not prepare offline evaluation sandbox: {err}"),
-            )
-        })?;
+        let guest = guest::start(state, runner, &checkout, None, CacheAccess::Read)
+            .await
+            .map_err(|err| {
+                ApiError::bad_request(
+                    "eval_setup_failed",
+                    format!("Could not prepare offline evaluation sandbox: {err:#}"),
+                )
+            })?;
         let eval_res =
             guest::eval_attr(&guest, &attr_path, EVAL_ATTR_TIMEOUT, MAX_ATTR_OUTPUT_BYTES).await;
         guest.close().await;
@@ -270,20 +290,15 @@ pub(crate) async fn inspect_flake_attr_inner(
 
     // Fallback when no local Playpen runner is configured: answer from recorded evaluation manifest
     // if one exists for this commit.
-    let manifest_row = state
-        .db
-        .query_one_raw(statement(
-            "SELECT manifest FROM sandbox_jobs
-             WHERE project_id = ? AND commit_id = ? AND manifest IS NOT NULL
-             ORDER BY id DESC LIMIT 1",
-            [project_id.as_str().into(), commit_id.as_str().into()],
-        ))
-        .await?;
-    if let Some(manifest_json) = manifest_row
-        .and_then(|r| r.try_get_by_index::<Option<String>>(0).ok())
-        .flatten()
-        && let Some(pretty) = lookup_in_manifest(&manifest_json, &attr_path)
-    {
+    let saved =
+        ci_automation::saved_manifest_for_commit(&state.db, project_id.as_str(), &commit_id)
+            .await?;
+    let manifest = saved
+        .as_deref()
+        .map(ci_automation::decode_stored_manifest)
+        .transpose()
+        .map_err(|err| ApiError::internal(format!("could not read the saved evaluation: {err}")))?;
+    if let Some(pretty) = manifest.and_then(|manifest| lookup_in_manifest(&manifest, &attr_path)) {
         let result = FlakeAttrEvalResult {
             commit_id,
             attr_path,
@@ -299,31 +314,29 @@ pub(crate) async fn inspect_flake_attr_inner(
     }
 
     Err(ApiError::new(
-        treat::axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::SERVICE_UNAVAILABLE,
         "eval_unavailable",
         "Live flake attribute evaluation requires a local Playpen sandbox runner (no cached manifest matched this attribute path)",
     ))
 }
 
-/// Evaluates a single flake attribute path strictly offline for the Flake page inspector.
+/// Evaluates a single flake attribute path strictly offline for the Flake page inspector. It starts a
+/// VM, so it needs an account.
 #[treat::rpc(browser)]
 pub async fn inspect_flake_attr(
     state: &AppState,
-    visitor: Extract<Visitor>,
+    viewer: Extract<SignedIn>,
     path: String,
     rev: Option<String>,
     attr_path: String,
 ) -> ApiResult<FlakeAttrEvalResult> {
-    let (project_path, _permit) = visitors::page_read(state, &visitor, &path).await?;
-    let project_row = access::readable(
-        &state.db,
-        visitor.user().map(|u| &u.id),
-        project_path.as_str(),
-    )
-    .await?;
+    let viewer = &viewer.user().id;
+    let project_path = access::project_path(state, viewer, &path).await?;
+    let project = access::readable(&state.db, viewer, project_path.as_str()).await?;
     inspect_flake_attr_inner(
         state,
-        &project_row.id,
+        viewer,
+        &project.id,
         &project_path,
         rev.as_deref(),
         &attr_path,
@@ -335,27 +348,60 @@ pub async fn inspect_flake_attr(
 mod tests {
     use super::*;
 
+    /// What `playpen-nix-eval` prints, stored and read back as a job does it.
     #[test]
-    fn manifest_fallback_resolves_packages_and_nixos_summaries() {
-        let manifest = r#"{
+    fn the_fallback_reads_a_stored_manifest() {
+        let guest = serde_json::json!({
             "outputs": [
-                { "kind": "package", "system": "x86_64-linux", "name": "default", "drvPath": "/nix/store/aaa-app.drv" },
-                { "kind": "devShell", "system": "x86_64-linux", "name": "default", "drvPath": "/nix/store/bbb-shell.drv" }
+                { "kind": "packages", "system": "x86_64-linux", "name": "default",
+                  "derivation": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-app.drv" },
+                { "kind": "packages", "system": "x86_64-linux", "name": "v1.2",
+                  "derivation": "/nix/store/cccccccccccccccccccccccccccccccc-old.drv" },
+                { "kind": "packages", "system": "aarch64-linux", "name": "default", "error": "broken" },
+                { "kind": "devShells", "system": "x86_64-linux", "name": "default",
+                  "derivation": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-shell.drv" },
+                { "kind": "nixosConfigurations", "name": "prod",
+                  "derivation": "/nix/store/dddddddddddddddddddddddddddddddd-system.drv",
+                  "nixosSummary": { "kernelVersion": "6.12.1" } },
             ],
-            "nixosSummaries": {
-                "prod": {
-                    "kernelVersion": "6.12.1",
-                    "firewall": { "enable": true, "allowedTCPPorts": [22, 443] }
-                }
-            }
-        }"#;
-        let pkg = lookup_in_manifest(manifest, "packages.x86_64-linux.default").unwrap();
-        assert!(pkg.contains("/nix/store/aaa-app.drv"));
+        });
+        let manifest = ci_automation::parse_manifest(guest.to_string().as_bytes()).unwrap();
+        let stored = serde_json::to_string(&manifest).unwrap();
+        let manifest = ci_automation::decode_stored_manifest(&stored).unwrap();
+        let look = |path: &str| -> Option<JsonValue> {
+            Some(serde_json::from_str(&lookup_in_manifest(&manifest, path)?).unwrap())
+        };
+        assert_eq!(
+            look("packages.x86_64-linux.default").unwrap()["drvPath"],
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-app.drv"
+        );
+        assert_eq!(
+            look(r#"packages.x86_64-linux."v1.2".drvPath"#).unwrap(),
+            "/nix/store/cccccccccccccccccccccccccccccccc-old.drv"
+        );
+        assert_eq!(
+            look("packages").unwrap()["aarch64-linux"]["default"]["error"],
+            "broken"
+        );
+        let shells = look("devShells.x86_64-linux").unwrap();
+        assert_eq!(shells.as_object().unwrap().len(), 1);
+        let kernel = look("nixosConfigurations.prod").unwrap().to_string();
+        assert!(kernel.contains("6.12.1"), "{kernel}");
+        assert_eq!(look("packages.x86_64-linux.missing"), None);
+        assert_eq!(look("lib"), None);
+    }
 
-        let fw = lookup_in_manifest(manifest, "nixosConfigurations.prod.firewall").unwrap();
-        assert!(fw.contains("443"));
-
-        assert!(lookup_in_manifest(manifest, "lib.unknown").is_none());
+    #[test]
+    fn each_user_starts_only_so_many_evaluations() {
+        let (alice, bob) = (UserId::new(), UserId::new());
+        let now = Instant::now();
+        for _ in 0..USER_EVALUATIONS {
+            count_evaluation(&alice, now).unwrap();
+        }
+        let refused = count_evaluation(&alice, now).unwrap_err();
+        assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+        count_evaluation(&bob, now).unwrap();
+        count_evaluation(&alice, now + USER_WINDOW).unwrap();
     }
 
     #[test]

@@ -45,8 +45,10 @@ pub struct AppState {
     pub(crate) signer: Arc<server::server_signing::ServerSigner>,
     /// Master encryption key (`secrets.key`) for per-project secrets and SSH CA keys.
     pub(crate) secrets: Arc<server::secrets::SecretVault>,
-    /// Server data directory (`--data` / `SHELTER_DATA`), used for shared caches like `vuln-db/`.
+    /// Server data directory (`--data` / `SHELTER_DATA`), used for files beside the database.
     pub(crate) data_dir: PathBuf,
+    /// The advisories that CVE reports scan closures with.
+    pub(crate) vuln_db: Arc<server::vuln_db::VulnStore>,
     pub auth: treat_auth::Auth<ShelterUsers>,
     pub auth_runtime: AuthRuntime,
     /// The live stamps of the projects' proposal and issue pages.
@@ -213,6 +215,9 @@ struct ServeArgs {
     ci: CiOptions,
 
     #[command(flatten)]
+    vuln_feed: server::vuln_feed::VulnFeedOptions,
+
+    #[command(flatten)]
     auth: AuthArgs,
 }
 
@@ -316,6 +321,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyhow::Result<()> {
+    let vuln_feeds = args.vuln_feed.feeds()?;
     let limits = Limits {
         max_pack_size: args.max_pack_mib << 20,
         max_inline_pack_size: args.max_inline_pack_mib << 20,
@@ -344,6 +350,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         );
     }
     server::ci::mark_interrupted(&db).await?;
+    server::ci_bisect::mark_interrupted(&db).await?;
     treat_auth::Auth::<ShelterUsers>::migrate(storage.pool()).await?;
 
     let AuthArgs {
@@ -379,7 +386,8 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
             .context("failed to open the commit signing key")?,
     );
     let secrets = Arc::new(
-        server::secrets::SecretVault::open(data_dir)
+        server::secrets::SecretVault::open(data_dir, &db)
+            .await
             .context("failed to open the project secrets key")?,
     );
     let state = AppState {
@@ -388,26 +396,35 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         work_item_search,
         ci,
         runner_hub: server::ci_runner_api::CiRunnerHub::new(),
-        debug_hub: server::ci_debug::DebugHub::new(),
+        debug_hub: server::ci_debug::DebugHub::new(args.ci.debug.clone()),
         nix_cache,
         signer,
         secrets,
         data_dir: data_dir.to_path_buf(),
+        vuln_db: server::vuln_db::VulnStore::new(data_dir),
         auth: auth_service,
         auth_runtime,
         live: server::live::Live::new(),
     };
     projects::reconcile(&state).await?;
     server::proposals::indexer::reconcile(&state).await?;
+    if let Err(error) = server::project_data::sweep(&state).await {
+        tracing::warn!("could not look for the files of deleted projects: {error:#}");
+    }
     server::ci_automation::spawn(&state);
     server::ci_effects::spawn_local_pool(state.clone());
     server::ci_schedules::spawn_scheduler(state.clone());
-    server::ci_scratch::spawn_expiry_janitor(state.db.clone());
+    server::ci_scratch::spawn_expiry_janitor(state.clone());
     server::ci_debug::spawn_janitor(state.clone());
     server::ci_runner_api::spawn_lease_reaper(state.clone());
+    server::ci_repro::spawn_janitor(state.clone());
     server::settings_deletion::spawn_due_janitor(state.clone());
     server::lock_update::spawn_scheduler(state.clone());
-    server::ci_cve::spawn_daily_refresh(state.data_dir.clone());
+    server::proposals::pins::spawn_updater(state.clone());
+    server::nix_ecosystem::spawn_backfill(state.clone());
+    if let Some(feeds) = vuln_feeds {
+        server::vuln_feed::spawn_daily_refresh(state.vuln_db.clone(), feeds);
+    }
 
     // `npm run` builds the artifact and exports its path and fingerprint.
     let path = std::env::var("TREAT_TEST_BUN_ARTIFACT")

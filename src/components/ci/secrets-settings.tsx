@@ -28,6 +28,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 
 const SECRET_KINDS: { value: ProjectSecretKind; label: string }[] = [
   { value: "http_header", label: "HTTP header / token (stays on host)" },
@@ -41,6 +42,14 @@ const AVAILABILITY_OPTIONS: { value: SecretAvailability; label: string }[] = [
   { value: "source_fetch", label: "Private flake input fetch (HTTP only)" },
 ];
 
+/** Shorter, for the badges of a stored secret. */
+const KIND_NAMES: Record<ProjectSecretKind, string> = { http_header: "HTTP", ssh_key: "SSH key", file: "file" };
+const AVAILABILITY_NAMES: Record<SecretAvailability, string> = {
+  trunk_effects: "trunk effects",
+  trunk_and_scheduled: "trunk & scheduled effects",
+  source_fetch: "input fetches",
+};
+
 export function SecretsSettingsSection({
   path,
   initialManualOnly,
@@ -48,15 +57,18 @@ export function SecretsSettingsSection({
   path: string;
   initialManualOnly: boolean;
 }) {
-  const [secrets, setSecrets] = React.useState<ProjectSecretSummary[]>([]);
+  const [secrets, setSecrets] = React.useState<ProjectSecretSummary[] | null>(null);
   const [audit, setAudit] = React.useState<SecretAuditSummary[]>([]);
   const [hosts, setHosts] = React.useState<ProjectFetchHostSummary[]>([]);
   const [grants, setGrants] = React.useState<ProjectInputGrantSummary[]>([]);
   const [manualOnly, setManualOnly] = React.useState(initialManualOnly);
   const [error, setError] = React.useState<string | null>(null);
+  /** Loads that failed, by what they load. */
+  const [loadErrors, setLoadErrors] = React.useState<Record<string, string>>({});
   const [busy, setBusy] = React.useState(false);
 
   // Secret form state (write-only)
+  const [secretError, setSecretError] = React.useState<string | null>(null);
   const [name, setName] = React.useState("");
   const [kind, setKind] = React.useState<ProjectSecretKind>("http_header");
   const [headerName, setHeaderName] = React.useState("");
@@ -71,12 +83,16 @@ export function SecretsSettingsSection({
   const [consumerPath, setConsumerPath] = React.useState("");
 
   const reload = React.useCallback(() => {
-    void Promise.all([
-      projectSecrets(path).then(setSecrets, () => {}),
-      projectSecretAudit(path, 25).then(setAudit, () => {}),
-      projectFetchHosts(path).then(setHosts, () => {}),
-      projectInputGrants(path).then(setGrants, () => {}),
-    ]);
+    const load = <T,>(what: string, request: Promise<T>, apply: (value: T) => void) => {
+      request.then(apply, (err: unknown) =>
+        setLoadErrors((errors) => ({ ...errors, [what]: errorMessage(err) })),
+      );
+    };
+    setLoadErrors({});
+    load("The secrets", projectSecrets(path), setSecrets);
+    load("The uses of secrets", projectSecretAudit(path, 25), setAudit);
+    load("The fetch hosts", projectFetchHosts(path), setHosts);
+    load("The input grants", projectInputGrants(path), setGrants);
   }, [path]);
 
   React.useEffect(() => {
@@ -86,7 +102,7 @@ export function SecretsSettingsSection({
   const handleSaveSecret = async (event: React.FormEvent) => {
     event.preventDefault();
     setBusy(true);
-    setError(null);
+    setSecretError(null);
     try {
       const parsedHosts = allowedHosts
         .split(/[,\s]+/)
@@ -99,7 +115,7 @@ export function SecretsSettingsSection({
         allowedHosts: parsedHosts,
         availability,
         value: secretValue,
-        dryRunValue: dryRunValue.trim() || null,
+        dryRunValue: kind === "ssh_key" ? null : dryRunValue || null,
       });
       setName("");
       setHeaderName("");
@@ -108,7 +124,7 @@ export function SecretsSettingsSection({
       setDryRunValue("");
       reload();
     } catch (err: unknown) {
-      setError(errorMessage(err));
+      setSecretError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -219,9 +235,17 @@ export function SecretsSettingsSection({
         </p>
       )}
 
+      {Object.entries(loadErrors).map(([what, reason]) => (
+        <p key={what} role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-caption text-destructive">
+          {what} could not be loaded: {reason}
+        </p>
+      ))}
+
       <div className="flex flex-col gap-3">
         <h3 className="text-label font-semibold">Project secrets</h3>
-        {secrets.length === 0 ? (
+        {secrets === null ? (
+          !loadErrors["The secrets"] && <p className="text-caption text-muted-foreground">Loading the secrets…</p>
+        ) : secrets.length === 0 ? (
           <p className="text-caption text-muted-foreground">No secrets stored for this project.</p>
         ) : (
           <ul className="divide-y rounded-md border">
@@ -230,14 +254,13 @@ export function SecretsSettingsSection({
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="font-mono font-semibold text-foreground">{sec.name}</span>
-                    <Badge size="sm" tone="neutral">{sec.kind}</Badge>
-                    <Badge size="sm" tone="outline">{sec.availability}</Badge>
+                    <Badge size="sm" tone="neutral">{KIND_NAMES[sec.kind]}</Badge>
+                    <Badge size="sm" tone="outline">{AVAILABILITY_NAMES[sec.availability]}</Badge>
                     {sec.entersVm && <Badge size="sm" tone="warning">enters the VM</Badge>}
                     {sec.hasDryRunValue && <Badge size="sm" tone="outline">dry-run set</Badge>}
                   </div>
                   <p className="mt-0.5 text-muted-foreground">
-                    {sec.allowedHosts.length > 0 ? `Hosts: ${sec.allowedHosts.join(", ")}` : "No host restriction"}
-                    {" · "}v{sec.version}
+                    {sec.allowedHosts.length > 0 ? `Hosts: ${sec.allowedHosts.join(", ")} · ` : ""}v{sec.version}
                     {sec.lastUsedAt && (
                       <>
                         {" · Last used "}
@@ -299,24 +322,68 @@ export function SecretsSettingsSection({
               />
             </div>
           </div>
+          {availability === "source_fetch" && (
+            <p className="text-caption text-muted-foreground">
+              Only people with a role in this project see the logs of builds that use such an input. But trunk builds go
+              into the project&apos;s binary cache, where <strong>everyone who can read this project</strong> can download
+              them, and a build can contain the source of its inputs.
+            </p>
+          )}
           {kind === "http_header" && (
             <div className="grid gap-1">
               <Label htmlFor="secret-header">HTTP header name (optional; defaults to authorization)</Label>
               <Input id="secret-header" value={headerName} onChange={(e) => setHeaderName(e.target.value)} placeholder="authorization" />
             </div>
           )}
-          <div className="grid gap-2 sm:grid-cols-2">
-            <div className="grid gap-1">
-              <Label htmlFor="secret-value">Secret value (write-only)</Label>
-              <Input id="secret-value" type="password" value={secretValue} onChange={(e) => setSecretValue(e.target.value)} required />
+          {kind === "http_header" ? (
+            <div className="grid gap-2 sm:grid-cols-2">
+              <div className="grid gap-1">
+                <Label htmlFor="secret-value">Secret value (write-only)</Label>
+                <Input id="secret-value" type="password" autoComplete="off" value={secretValue} onChange={(e) => setSecretValue(e.target.value)} required />
+              </div>
+              <div className="grid gap-1">
+                <Label htmlFor="secret-dry-run">Dry-run value for scratch runs (optional)</Label>
+                <Input id="secret-dry-run" autoComplete="off" value={dryRunValue} onChange={(e) => setDryRunValue(e.target.value)} placeholder="Without one, dry runs only record its requests" />
+              </div>
             </div>
-            <div className="grid gap-1">
-              <Label htmlFor="secret-dry-run">Dry-run value for scratch runs (optional)</Label>
-              <Input id="secret-dry-run" value={dryRunValue} onChange={(e) => setDryRunValue(e.target.value)} placeholder="Leave blank to deny egress in scratch runs" />
-            </div>
-          </div>
+          ) : (
+            // A one-line field drops the line breaks of keys and files.
+            <>
+              <div className="grid gap-1">
+                <Label htmlFor="secret-value">
+                  {kind === "ssh_key" ? "Private key, without a passphrase (write-only)" : "Contents of the file (write-only)"}
+                </Label>
+                <Textarea
+                  id="secret-value"
+                  rows={5}
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="font-mono text-xs"
+                  value={secretValue}
+                  onChange={(e) => setSecretValue(e.target.value)}
+                  placeholder={kind === "ssh_key" ? "-----BEGIN OPENSSH PRIVATE KEY-----" : undefined}
+                  required
+                />
+              </div>
+              {kind === "file" && (
+                <div className="grid gap-1">
+                  <Label htmlFor="secret-dry-run">Contents for dry runs (optional)</Label>
+                  <Textarea
+                    id="secret-dry-run"
+                    rows={3}
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="font-mono text-xs"
+                    value={dryRunValue}
+                    onChange={(e) => setDryRunValue(e.target.value)}
+                  />
+                </div>
+              )}
+            </>
+          )}
           <div>
             <Button type="submit" disabled={busy}>Save secret</Button>
+            {secretError && <p role="alert" className="mt-2 text-caption text-destructive">{secretError}</p>}
           </div>
         </form>
 
@@ -362,7 +429,7 @@ export function SecretsSettingsSection({
           </ul>
         )}
         <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => void handleAddHost(e)}>
-          <Input className="max-w-xs" value={newHost} onChange={(e) => setNewHost(e.target.value)} placeholder="git.example.org or git.internal:8443" />
+          <Input aria-label="Fetch host" className="max-w-xs" value={newHost} onChange={(e) => setNewHost(e.target.value)} placeholder="git.example.org or git.internal:8443" />
           <label className="flex items-center gap-1.5 text-caption">
             <input type="checkbox" checked={allowPrivate} onChange={(e) => setAllowPrivate(e.target.checked)} />
             Allow private IPs (admin)
@@ -374,14 +441,16 @@ export function SecretsSettingsSection({
       <div className="flex flex-col gap-2.5 border-t pt-4">
         <h3 className="text-label font-semibold">Private-project input grants</h3>
         <p className="text-caption text-muted-foreground">
-          Allow another project on this server to export commits of this private project as pinned Nix flake inputs.
+          Allow another project on this server to export commits of this private project as pinned Nix flake inputs. Its
+          trunk builds go into its binary cache, where <strong>everyone who can read that project</strong> can download
+          them, and a build can contain the source of its inputs.
         </p>
         {grants.length > 0 && (
           <ul className="divide-y rounded-md border text-caption">
             {grants.map((g) => (
               <li key={g.consumerProjectId} className="flex items-center justify-between gap-2 px-3 py-2">
-                <span className="font-mono">{g.consumerPath}</span>
-                <Button type="button" variant="secondary" size="sm" disabled={busy} onClick={() => void handleRevokeGrant(g.consumerPath)}>
+                <span className="font-mono">{g.consumerPath ?? "A project that you can't read"}</span>
+                <Button type="button" variant="secondary" size="sm" disabled={busy} onClick={() => void handleRevokeGrant(g.consumerProjectId)}>
                   Revoke
                 </Button>
               </li>
@@ -389,7 +458,7 @@ export function SecretsSettingsSection({
           </ul>
         )}
         <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => void handleAddGrant(e)}>
-          <Input className="max-w-xs" value={consumerPath} onChange={(e) => setConsumerPath(e.target.value)} placeholder="owner/consumer-repo" />
+          <Input aria-label="Project to grant access to" className="max-w-xs" value={consumerPath} onChange={(e) => setConsumerPath(e.target.value)} placeholder="owner/consumer-repo" />
           <Button type="submit" variant="secondary" disabled={busy}>Grant access</Button>
         </form>
       </div>

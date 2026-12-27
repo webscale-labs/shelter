@@ -97,6 +97,8 @@ Before D is complete, `build`/`start` are local-machine workflows, not distribut
 | `--ci-cpus`, `--ci-memory-mib`, `--ci-check-timeout-secs` | `SHELTER_CI_CPUS`, `SHELTER_CI_MEMORY_MIB`, `SHELTER_CI_CHECK_TIMEOUT_SECS` | `2`, `4096`, `300` |
 | `--ci-cgroup` | `SHELTER_CI_CGROUP` | `off`; or `self`, or the absolute path of a delegated cgroup ([docs/operations.md](docs/operations.md#cgroups)) |
 | `--ci-build-cache-mib`, `--ci-public-cache-mib` | `SHELTER_CI_BUILD_CACHE_MIB`, `SHELTER_CI_PUBLIC_CACHE_MIB` | `20480`, `20480`; `0` turns a cache off |
+| `--ci-debug-sessions`, `--ci-debug-sessions-per-user`, `--ci-debug-idle-secs`, `--ci-debug-session-secs` | `SHELTER_CI_DEBUG_SESSIONS`, `SHELTER_CI_DEBUG_SESSIONS_PER_USER`, `SHELTER_CI_DEBUG_IDLE_SECS`, `SHELTER_CI_DEBUG_SESSION_SECS` | `4`, `2`, `900`, `7200` ([docs/operations.md](docs/operations.md#debugging-failed-builds)) |
+| `--ci-debug-snapshot-mib`, `--ci-debug-snapshot-secs` | `SHELTER_CI_DEBUG_SNAPSHOT_MIB`, `SHELTER_CI_DEBUG_SNAPSHOT_SECS` | `16384`, `7200`; `0` MiB keeps no failed builds |
 
 ## Storage
 

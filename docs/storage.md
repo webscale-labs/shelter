@@ -18,6 +18,8 @@ shelter_projects     project_id → path, ProjectConfig
 shelter_operations   (project_id, seq) → StoredOperation, inserted once
 shelter_pins         (project_id, commit_id): the commits pinned for proposal history
 shelter_packs        the pack files of a project, and when each may be released
+shelter_hidden_refs  (project_id, name): commits kept for a while that no view shows
+shelter_hidden_packs the packs of each hidden ref
 shelter_clones       cached full-clone responses and the view each one answers
 shelter_archives     (project_id, archive_id): the source archives of releases
 Assets               pack files, clone snapshots, and release archives, one namespace per project
@@ -203,6 +205,23 @@ copying frames verbatim, full and delta. No decompression is needed. It then
 commits an operation with the new pack list and an unchanged view through
 the same insert-once log, so compaction is safe alongside concurrent pushes.
 
+## Hidden refs
+
+A scratch CI run needs a commit that no bookmark has. The server keeps it
+under a *hidden ref* until the run expires after 7 days, or is deleted:
+
+* The packs of the commit stay uploads: no operation lists them, so views,
+  clones, revsets, `has` and Git never see their objects. A push that has the
+  same objects stores them again. The packs of one hidden ref, with what is
+  published, are the whole history of its commit.
+* Reads of files and trees by ID find the objects once the commit was read,
+  which loads the packs of its ref.
+* `POST …/fetch` sends the commit when its ID is in `wants`, to the owner of
+  the run and to the project's maintainers. To anyone else it is
+  `unknown_commit`.
+* A hidden ref is checked against the latest operation and stored only while
+  that is still the latest, so a prune can't remove what it needs in between.
+
 ## Prune
 
 `shelter-server prune <project-path>` (or `cargo run -- prune
@@ -211,7 +230,8 @@ ref and no pin reaches any more, such as a secret pushed by mistake and then
 force-pushed away. It:
 
 1. reads the current operation and plans every commit reachable from its
-   bookmarks, tags, proposal refs and the project's pinned commits;
+   bookmarks, tags, proposal refs, the project's pinned commits and its
+   hidden refs;
 2. writes one new pack with those objects: their full frames, plus the
    stored delta frames whose base is also kept;
 3. commits operation `seq + 1`: an unchanged view and pins,
@@ -262,6 +282,7 @@ Nothing needs a `gc` command. Each minute the server releases:
 | Uploads that no operation published (rejected, abandoned or pending pushes) | 24 hours | the last upload; covers the CLI's pending-pack reuse |
 | Uploads whose push was refused because a folder is nested too deep, a path is too long, or a commit has too many parents or conflict sides | at once | no push can publish them |
 | Packs the latest operation stopped listing (compaction, prune) | 10 minutes | the operation that dropped them; covers reads that started earlier |
+| Hidden refs | at once | their expiry; the packs that only they held go with the uploads above |
 | Clone snapshots replaced by a newer view | 10 minutes | the replacement |
 
 The asset collection, which also runs each minute, then deletes the bytes of

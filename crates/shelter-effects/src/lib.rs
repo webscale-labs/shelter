@@ -1,0 +1,127 @@
+//! Runs Hercules CI effects the same way on the Shelter server and on a remote runner.
+//!
+//! [`Executor`] boots a microVM for one effect. What the VM can reach is on the host's side: an egress
+//! proxy that puts secrets in place of placeholders, an SSH agent ([`agent`]), and the state API and the
+//! dry run's recorder ([`services`]). Whoever runs the effect supplies the rest with [`EffectHost`].
+
+pub mod agent;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod executor;
+mod dry_run;
+mod mask;
+pub mod meta;
+mod services;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use shelter_proto::runner::{
+    CompleteRequest, CredentialHit, EffectResultSummary, RunnerJobStatus, SshSignRef,
+};
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use executor::{ENVIRONMENT, Executor, ExecutorConfig, FILES, debug_files};
+pub use dry_run::{DRY_RUN_LIMIT, DryRunReport, EffectSource, dry_run, export};
+pub use mask::mask_fetch_error;
+pub use services::{MAX_STATE_BYTES, RecordedRequest, STATE_HOST, valid_state_name};
+
+/// The most log text an effect keeps, like every other job: the newest output wins.
+pub const MAX_LOG_BYTES: usize = 64 << 10;
+
+/// How long an effect's closure may take to get into its VM, on top of the effect's own time.
+pub const IMPORT_LIMIT_SECS: u64 = 300;
+
+/// The rule that puts the state API's token in place of its placeholder.
+pub const STATE_RULE: &str = "internal:hercules-ci";
+
+/// Effects need a microVM, so on other systems no executor exists.
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+pub enum Executor {}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+impl Executor {
+    pub async fn run(
+        &self,
+        _: &shelter_proto::runner::EffectJobConfig,
+        _: &std::path::Path,
+        _: std::sync::Arc<dyn EffectHost>,
+    ) -> EffectReport {
+        match *self {}
+    }
+
+    pub async fn run_until(
+        &self,
+        _: &shelter_proto::runner::EffectJobConfig,
+        _: &std::path::Path,
+        _: std::sync::Arc<dyn EffectHost>,
+        _: impl Future<Output = ()> + Send,
+    ) -> EffectReport {
+        match *self {}
+    }
+}
+
+/// What an effect needs from whoever runs it.
+#[async_trait]
+pub trait EffectHost: Send + Sync {
+    /// Signs a user certificate for `public_key` with the project's SSH CA. Called at most once.
+    async fn certificate(&self, public_key: &str) -> anyhow::Result<Certificate>;
+    async fn read_state(&self, name: &str) -> anyhow::Result<Option<Bytes>>;
+    async fn write_state(&self, name: &str, data: Bytes) -> anyhow::Result<()>;
+    /// Gets the whole current log about once a second while it changes.
+    async fn log(&self, log: String);
+}
+
+pub struct Certificate {
+    pub openssh: String,
+    pub key_id: String,
+}
+
+/// How an effect ended.
+#[derive(Clone, Debug)]
+pub struct EffectReport {
+    pub status: RunnerJobStatus,
+    /// Without secret values, at most [`MAX_LOG_BYTES`] and one line.
+    pub log: String,
+    pub summary: EffectResultSummary,
+    pub credential_hits: Vec<CredentialHit>,
+    pub ssh_signs: Vec<SshSignRef>,
+    /// What a dry run would have sent.
+    pub recorded: Vec<RecordedRequest>,
+}
+
+impl EffectReport {
+    /// An effect that never started.
+    pub fn error(message: String) -> Self {
+        Self {
+            status: RunnerJobStatus::Error,
+            log: message,
+            summary: EffectResultSummary::default(),
+            credential_hits: Vec::new(),
+            ssh_signs: Vec::new(),
+            recorded: Vec::new(),
+        }
+    }
+}
+
+impl From<EffectReport> for CompleteRequest {
+    fn from(report: EffectReport) -> Self {
+        CompleteRequest {
+            elapsed_ms: Some(report.summary.duration_ms),
+            effect_result: Some(report.summary),
+            credential_hits: report.credential_hits,
+            ssh_signs: report.ssh_signs,
+            ..CompleteRequest::new(report.status, report.log)
+        }
+    }
+}

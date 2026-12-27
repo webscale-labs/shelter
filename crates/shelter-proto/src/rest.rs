@@ -436,6 +436,9 @@ pub struct ProposalPinEntry {
     pub target_commit_id: Option<String>,
     #[serde(default)]
     pub can_update: bool,
+    /// The command that updates the pin, if the caller has to push the update.
+    #[serde(default)]
+    pub update_command: Option<Text>,
     #[serde(default)]
     pub has_depends_on_link: bool,
     #[serde(default)]
@@ -475,6 +478,9 @@ pub struct PlannedMerge {
     pub to_bookmark: Text,
     /// The head the merge lands (hex), for [`ConfirmedMerge`].
     pub head_commit_id: Option<String>,
+    /// Why the set stops before this proposal, for an update of a pin; `None` if it doesn't.
+    #[serde(default)]
+    pub pin_update_after: Option<Text>,
     /// Why it can't merge; `None` when it is ready.
     pub error: Option<MergeFailure>,
 }
