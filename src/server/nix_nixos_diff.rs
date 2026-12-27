@@ -4,7 +4,7 @@
 //! reviewers immediately see restarted systemd units, firewall port changes, `/etc` modifications,
 //! package upgrades, and kernel changes before merging or deploying.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
 use jj_lib::object_id::ObjectId as _;
@@ -406,6 +406,8 @@ pub struct NixosFleetHost {
     pub system: Option<String>,
     pub kernel_version: Option<String>,
     pub unit_count: i64,
+    /// The manifest leaves out some of its units, so there may be more.
+    pub more_units: bool,
     pub open_tcp_ports: Vec<i32>,
     /// The push effect of trunk that names the host in its `shelterHosts`, which **Deploy** runs.
     pub deploy_effect: Option<String>,
@@ -433,6 +435,8 @@ pub struct ProjectNixosFleet {
     pub nixos_ca_snippet: Option<String>,
     pub can_maintain: bool,
 }
+
+type HostSummaries = BTreeMap<String, NixosSummary>;
 
 /// Counting stops here, and the page shows `100+`.
 const MAX_BEHIND: usize = 100;
@@ -475,6 +479,9 @@ async fn fleet_of(
     let effects = ci_effects::evaluated_effects(&state.db, &project.id, &trunk).await?;
     let deployments = Deployment::of_project(&state.db, &project.id).await?;
     let snapshot = state.registry.snapshot(&project_path).await?;
+    // The summaries of each deployed commit, by host; `None` for one whose output the viewer may not
+    // see. It may show inputs that they can't read, which trunk has dropped.
+    let mut deployed_summaries: HashMap<&str, Option<HostSummaries>> = HashMap::new();
     for output in &manifest.outputs {
         if !matches!(output.kind.as_str(), "nixosConfigurations" | "deploy.nodes")
             || output.error.is_some()
@@ -499,18 +506,23 @@ async fn fleet_of(
                 Err(ResolveError::NotFound(_)) => None,
                 Err(error) => return Err(error.into()),
             };
-            // The deployed commit may show inputs that the viewer can't read, which trunk has dropped.
-            if let Some(summary) = summary
-                && may_see_ci_output(state, Some(&viewer.id), &project, commit_id).await?
-                && let Some(deployed) =
-                    host_summary(&state.db, &project.id, commit_id, &output.name).await?
-            {
-                pending_diff = NixosHostDiff::between(
-                    &output.name,
-                    output.system.as_deref(),
-                    &deployed,
-                    summary,
-                );
+            if let Some(summary) = summary.filter(|_| *commit_id != trunk) {
+                if !deployed_summaries.contains_key(commit_id.as_str()) {
+                    let found =
+                        if may_see_ci_output(state, Some(&viewer.id), &project, commit_id).await? {
+                            host_summaries(&state.db, &project.id, commit_id).await?
+                        } else {
+                            None
+                        };
+                    deployed_summaries.insert(commit_id, found);
+                }
+                pending_diff = deployed_summaries[commit_id.as_str()]
+                    .as_ref()
+                    .and_then(|hosts| hosts.get(&output.name))
+                    .and_then(|deployed| {
+                        let system = output.system.as_deref();
+                        NixosHostDiff::between(&output.name, system, deployed, summary)
+                    });
             }
         }
         fleet.hosts.push(NixosFleetHost {
@@ -518,6 +530,7 @@ async fn fleet_of(
             system: output.system.clone(),
             kernel_version: summary.and_then(|summary| summary.kernel_version.clone()),
             unit_count: summary.map_or(0, |summary| summary.systemd_units.len() as i64),
+            more_units: summary.is_some_and(|summary| summary.is_truncated("systemdUnits")),
             open_tcp_ports: summary
                 .map(|summary| summary.firewall.allowed_tcp_ports.clone())
                 .unwrap_or_default(),
@@ -586,15 +599,18 @@ async fn trunk_manifest(
         ))
         .await?;
     let Some(row) = row else { return Ok(None) };
-    Ok(Some((row.try_get_by_index(0)?, stored_manifest(&row, 1)?)))
+    Ok(Some((
+        row.try_get_by_index(0)?,
+        stored_manifest(&row, 1).await?,
+    )))
 }
 
-async fn host_summary(
+/// The summaries of the hosts at `commit`; `None` without an evaluation of it.
+async fn host_summaries(
     db: &DatabaseConnection,
     project: &ProjectId,
     commit: &str,
-    host: &str,
-) -> ApiResult<Option<NixosSummary>> {
+) -> ApiResult<Option<HostSummaries>> {
     let row = db
         .query_one_raw(statement(
             "SELECT manifest FROM sandbox_jobs
@@ -604,12 +620,15 @@ async fn host_summary(
         ))
         .await?;
     let Some(row) = row else { return Ok(None) };
-    Ok(stored_manifest(&row, 0)?.nixos_summaries.remove(host))
+    Ok(Some(stored_manifest(&row, 0).await?.nixos_summaries))
 }
 
-fn stored_manifest(row: &QueryResult, column: usize) -> ApiResult<Manifest> {
+/// Reads a manifest, which can have megabytes, away from the async threads.
+async fn stored_manifest(row: &QueryResult, column: usize) -> ApiResult<Manifest> {
     let json: String = row.try_get_by_index(column)?;
-    decode_stored_manifest(&json)
+    tokio::task::spawn_blocking(move || decode_stored_manifest(&json))
+        .await
+        .map_err(ApiError::internal)?
         .map_err(|err| ApiError::internal(format!("bad stored manifest: {err}")))
 }
 
@@ -799,7 +818,8 @@ mod tests {
             serde_json::json!({
                 "outputs": [
                     { "kind": "nixosConfigurations", "name": "web1", "system": "x86_64-linux",
-                      "nixosSummary": { "kernelVersion": kernel } },
+                      "nixosSummary": { "kernelVersion": kernel, "truncated": ["systemdUnits"],
+                                        "systemdUnits": [{ "name": "a.service", "hash": "1" }] } },
                     { "kind": "nixosConfigurations", "name": "web10", "system": "x86_64-linux" },
                     { "kind": "deploy.nodes", "name": "db", "system": "aarch64-linux" },
                     { "kind": "effects", "name": "rollout", "system": "x86_64-linux",
@@ -884,6 +904,7 @@ mod tests {
         assert_eq!(web1.last_deployed_commit.as_ref(), Some(&old));
         assert_eq!((web1.commits_behind, web1.deploying), (Some(2), true));
         assert!(web1.last_deployed_at.is_some());
+        assert_eq!((web1.unit_count, web1.more_units), (1, true));
         let kernel = web1
             .pending_diff
             .as_ref()

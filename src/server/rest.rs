@@ -29,10 +29,10 @@
 //! | `proposals/{n}/threads?revision=V` | [`DiffThreads`](crate::server::proposals::threads::DiffThreads): the diff threads positioned at revision `V` (default: the latest), with per-file counts |
 //! | `proposals/{n}/reviews` | [`ProposalReviewView`](crate::server::proposals::reviews::ProposalReviewView)s of proposal `#n`, oldest first |
 //! | `proposals/{n}/progress` | the caller's [`ProposalReviewProgress`](crate::server::proposals::reviews::ProposalReviewProgress): files viewed and changes reviewed that are still valid |
-//! | `proposals/{n}/timeline` | [`ProposalTimelineItem`](crate::server::proposals::reviews::ProposalTimelineItem)s: comments, reviews, events, and revisions, oldest first |
+//! | `proposals/{n}/timeline` | [`ProposalTimeline`](crate::server::proposals::reviews::ProposalTimeline): the last comments, reviews, events, and revisions, oldest first; `?until=` takes the `earlier` of a page for the one before it |
 //! | `proposals/{n}/evolution` | [`ProposalEvolution`](crate::server::proposals::evolution::ProposalEvolution): each change across the revisions |
 //! | `proposals/{n}/interdiff?from=V&to=V&hide_rebase_only=true\|false` | [`ProposalInterdiff`](crate::server::proposals::evolution::ProposalInterdiff) (`to` defaults to the latest revision, `from` to the one before; `revision_not_found`, 404) |
-//! | `releases` | [`ReleaseList`](crate::server::releases::ReleaseList): published releases newest first, and drafts for a maintainer |
+//! | `releases?q=TEXT&offset=N&limit=N` | [`ReleaseList`](crate::server::releases::ReleaseList): published releases newest first (at most 100 per page), without `closureDiff`, and drafts for a maintainer |
 //! | `releases/{tag}` | [`ReleaseView`](crate::server::releases::ReleaseView) (`release_not_found`, 404) |
 //! | `releases/{tag}/{file}` | the bytes of a published release's file: its source archive, or the NAR of a pinned package |
 //! | `collaborators` | [`CollaboratorSettings`](crate::server::collaborators::CollaboratorSettings): the owner, the collaborators, and the open invites, for a maintainer. Like the writes below it, it takes the guard `?project_id=HEX` (`project_id_mismatch`, 409) |
@@ -87,7 +87,7 @@
 //!
 //! | Write | Body | Effect |
 //! | --- | --- | --- |
-//! | `POST proposals/{n}/reviews` | [`SubmitReview`](crate::server::proposals::reviews::SubmitReview) | submits a review (`201`, a [`ProposalReviewView`](crate::server::proposals::reviews::ProposalReviewView)) |
+//! | `POST proposals/{n}/reviews` | [`SubmitReview`](crate::server::proposals::reviews::SubmitReview) | submits a review (`201`, a [`ProposalReviewView`](crate::server::proposals::reviews::ProposalReviewView)). A verdict names its `head_commit_id`, and a `scope` its `group_id` and `commit_ids` |
 //! | `PUT proposals/{n}/files/viewed/{path…}` | — | marks the file viewed at its current content ([`ProposalReviewProgress`](crate::server::proposals::reviews::ProposalReviewProgress)) |
 //! | `DELETE proposals/{n}/files/viewed/{path…}` | — | clears the mark |
 //! | `PUT proposals/{n}/changes/{change_id}/reviewed` | — | marks the change reviewed at its current commit ([`ProposalReviewProgress`](crate::server::proposals::reviews::ProposalReviewProgress)) |
@@ -202,7 +202,7 @@ use crate::server::proposals::threads;
 use crate::server::reads;
 use crate::server::reads::DiffView;
 use crate::server::releases;
-use crate::server::releases::{ReleaseBody, ReleasePatch};
+use crate::server::releases::{MAX_RELEASES, ReleaseBody, ReleasePatch, ReleaseQuery};
 use crate::server::repo::files;
 use crate::server::repo::job::MERGES_BUSY;
 use crate::server::repo::merges;
@@ -210,6 +210,7 @@ use crate::server::scip_index;
 use crate::server::secrets::{self, UpsertProjectSecret};
 use crate::server::storage::ProjectPath;
 use crate::server::visitors;
+use shelter_proto::http::error_code::{PACKS_CHECKING, UPLOADS_BUSY};
 
 pub const MAX_JSON_BODY: u64 = 1 << 20;
 /// Larger body limit for CI debug file uploads (4 MiB file base64-encoded + JSON wrapper).
@@ -234,7 +235,7 @@ pub fn error_response(err: ApiError) -> Response {
         details: err.details.as_ref(),
     };
     let mut response = (err.status, Json(body)).into_response();
-    if [visitors::BUSY, MERGES_BUSY].contains(&err.code) {
+    if [visitors::BUSY, MERGES_BUSY, UPLOADS_BUSY, PACKS_CHECKING].contains(&err.code) {
         let headers = response.headers_mut();
         headers.insert(header::RETRY_AFTER, visitors::RETRY_AFTER);
     }
@@ -308,7 +309,7 @@ pub async fn project_get_with_debug(
             "debug_token_scope",
             "Job-scoped debug tokens are only accepted on their assigned CI job debug endpoints",
         )),
-        Some(crate::server::ci_debug::DebugCaller::User(user)) => {
+        Some(crate::server::ci_debug::DebugCaller::User(user, _)) => {
             project_get(state, Some(user), segments, query).await
         }
         None => project_get(state, None, segments, query).await,
@@ -341,7 +342,7 @@ pub async fn project_post_with_debug(
         .await;
     }
     match caller {
-        crate::server::ci_debug::DebugCaller::User(user) => {
+        crate::server::ci_debug::DebugCaller::User(user, _) => {
             project_post(state, user, segments, query, body).await
         }
         crate::server::ci_debug::DebugCaller::DebugToken(_) => error_response(ApiError::new(
@@ -378,7 +379,7 @@ pub async fn project_put_with_debug(
         .await;
     }
     match caller {
-        crate::server::ci_debug::DebugCaller::User(user) => {
+        crate::server::ci_debug::DebugCaller::User(user, _) => {
             project_put(state, user, segments, body).await
         }
         crate::server::ci_debug::DebugCaller::DebugToken(_) => error_response(ApiError::new(
@@ -414,7 +415,7 @@ pub async fn project_delete_with_debug(
         .await;
     }
     match caller {
-        crate::server::ci_debug::DebugCaller::User(user) => {
+        crate::server::ci_debug::DebugCaller::User(user, _) => {
             project_delete(state, user, segments, query).await
         }
         crate::server::ci_debug::DebugCaller::DebugToken(_) => error_response(ApiError::new(
@@ -464,19 +465,24 @@ pub async fn project_get(
         if caller.is_none() {
             check_visitor(&parts)?;
         }
-        // A stored file needs no work of the project's repository.
-        let read = match parts.as_slice() {
-            ["nix-cache", ..] | ["releases", _, _] => None,
-            _ => visitors::admit_read(state, user, &path).await?,
-        };
-        if caller.is_none() {
-            check_public(state, &path, &parts).await?;
-        }
         let limit = &state.registry.caches().visitor_transfers;
-        let permit = visitors::admit(limit, user).await?;
-        let response = self::resource(state, caller, path, resource, &parts, query).await?;
+        let (read, permit) = match parts.as_slice() {
+            // A stored file needs no work of the project's repository.
+            ["nix-cache", ..] | ["releases", _, _] => (None, visitors::admit(limit, user).await?),
+            _ => {
+                let read = visitors::admit_read(state, user, &path).await?;
+                (read, visitors::admit_now(limit, user)?)
+            }
+        };
+        let answer = async {
+            if caller.is_none() {
+                check_public(state, &path, &parts).await?;
+            }
+            self::resource(state, caller, path, resource, &parts, query).await
+        };
+        let response = visitors::within(&read, answer).await?;
         drop(read);
-        Ok(visitors::hold(state, response, permit))
+        Ok(visitors::hold(state, response, user, permit))
     };
     answer.await.unwrap_or_else(error_response)
 }
@@ -549,7 +555,7 @@ async fn resource(
         ["proposals", n, "timeline"] => {
             let number = proposal_number(n)?;
             Ok(json(
-                &reviews::timeline(state, user()?, &path, number).await?,
+                &reviews::timeline(state, user()?, &path, number, param(query, "until")).await?,
             ))
         }
         ["proposals", n, "evolution"] => {
@@ -601,7 +607,18 @@ async fn resource(
             let caller = user()?;
             Box::pin(project_get_nix_forge(state, caller, &path, parts, query)).await
         }
-        ["releases"] => Ok(json(&boxed(|| releases::list(state, caller, &path)).await?)),
+        ["releases"] => {
+            let signed = |value: Option<usize>| value.map(|n| i64::try_from(n).unwrap_or(i64::MAX));
+            let list = ReleaseQuery {
+                search: param(query, "q").unwrap_or_default().to_owned(),
+                offset: signed(number(query, "offset")?).unwrap_or(0),
+                limit: signed(number(query, "limit")?).unwrap_or(MAX_RELEASES as i64),
+                compare_first: false,
+            };
+            Ok(json(
+                &boxed(|| releases::list(state, caller, &path, list)).await?,
+            ))
+        }
         ["nix-cache"] | ["nix-cache", "nix-cache-info"] => {
             Ok(plain(nix_cache::info(state, path.as_str()).await?))
         }
@@ -1195,7 +1212,9 @@ fn raw_content_type(name: &str, head: &[u8], size: Option<u64>) -> &'static str 
 fn number(query: &QueryPairs, name: &str) -> ApiResult<Option<usize>> {
     param(query, name)
         .map(|value| {
-            value.parse().map_err(|_| {
+            // The database takes no larger ones.
+            let number = value.parse().ok().filter(|n| i64::try_from(*n).is_ok());
+            number.ok_or_else(|| {
                 ApiError::bad_request(
                     "bad_parameter",
                     format!("{name} must be a non-negative number, not {value:?}"),

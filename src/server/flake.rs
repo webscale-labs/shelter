@@ -782,7 +782,8 @@ fn interpret(
     };
     let empty = matches!(bound, Bound::EmptySet);
     match path {
-        ["inputs", name, rest @ ..] => {
+        // `inputs.self` sets how the flake itself is fetched, e.g. with its submodules.
+        ["inputs", name, rest @ ..] if *name != "self" => {
             let at = *inputs.entry((*name).to_owned()).or_insert_with(|| {
                 nix.inputs.push(NixInput {
                     name: (*name).to_owned(),
@@ -2527,6 +2528,17 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         assert_eq!(problems, [FULL]);
         assert!(!nix.attrs.is_empty() && nix.attrs.len() < 100);
+    }
+
+    #[test]
+    fn attributes_of_the_flake_itself_are_no_input() {
+        let (nix, problems) = parse_nix(
+            "{ inputs.self.submodules = true; inputs.a.url = \"github:o/r\"; outputs = _: { }; }",
+        );
+        assert_eq!(problems, Vec::<String>::new());
+        let names: Vec<_> = nix.inputs.iter().map(|input| &input.name).collect();
+        assert_eq!(names, ["a"]);
+        assert_eq!(nix.attrs, [attr("inputs.self.submodules", boolean(true))]);
     }
 
     #[test]

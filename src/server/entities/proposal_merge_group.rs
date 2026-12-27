@@ -22,6 +22,7 @@ pub struct Model {
     /// Position among the proposal's merged groups (1 for the first group that landed).
     pub merge_order: Option<i32>,
     pub merge_strategy: Option<ProposalMergeStrategy>,
+    #[sea_orm(indexed)]
     pub merged_by_id: Option<UserId>,
     pub merged_op_seq: Option<i64>,
     pub merged_base_commit_id: Option<String>,

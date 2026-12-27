@@ -1050,9 +1050,15 @@ async fn the_settings_of_a_wiki_follow_the_roles_of_its_project() {
     };
     let id = project_id(&wiki).into_string();
     let save = async |id: &str, description: &str, bookmark: &str| {
+        // As it is now, also for a viewer whom the page would refuse.
+        let row = projects::find_by_path(&state.db, WIKI)
+            .await
+            .unwrap()
+            .unwrap();
         let form = SaveWikiSettings {
             path: PARENT.into(),
             project_id: id.into(),
+            opened: settings::opened(&row, ()).unwrap(),
             description: description.into(),
             default_bookmark: bookmark.into(),
         };

@@ -125,6 +125,21 @@ impl FileData {
     }
 }
 
+/// Most bytes of the target of a symbolic link that pages and answers show: the longest path that
+/// Linux takes.
+const MAX_SHOWN_TARGET: usize = 4096;
+
+/// The target of a symbolic link as pages and answers show it: a longer one is cut.
+pub(super) fn shown_target(target: &str) -> String {
+    if target.len() <= MAX_SHOWN_TARGET {
+        return target.to_owned();
+    }
+    format!(
+        "{}…",
+        &target[..target.floor_char_boundary(MAX_SHOWN_TARGET)]
+    )
+}
+
 /// A path of a commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PathRead {
@@ -212,7 +227,7 @@ impl Snapshot {
                 Some(Some(TreeValue::Symlink(id))) => {
                     let target = store.read_symlink(&path, id).await.map_err(backend_err)?;
                     FileData {
-                        symlink_target: Some(target.clone()),
+                        symlink_target: Some(shown_target(&target)),
                         ..FileData::cut(EntryKind::Symlink, false, target.into(), cap)
                     }
                 }

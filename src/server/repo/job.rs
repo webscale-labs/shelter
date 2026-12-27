@@ -60,6 +60,7 @@ use crate::server::repo::merges::NewCommits;
 use crate::server::repo::merges::TooComplex;
 use crate::server::server_signing::ServerSigner;
 use crate::server::storage::ProjectId;
+use crate::server::visitors;
 
 /// The stack of a job: that of a blocking thread, as Tokio makes them by default.
 const STACK: usize = 2 << 20;
@@ -179,6 +180,8 @@ impl ScratchBudget {
 /// [`ObjectKind::File`] whether jj wrote them as files or symlinks, like Git keeps one blob.
 pub struct Session {
     budget: Arc<ScratchBudget>,
+    /// The part of `budget` that visitors have, for one of them.
+    visitors: Option<Arc<ScratchBudget>>,
     kept: Mutex<Kept>,
 }
 
@@ -190,11 +193,20 @@ struct Kept {
 }
 
 impl Session {
-    fn new(budget: Arc<ScratchBudget>) -> Self {
+    fn new(budget: Arc<ScratchBudget>, visitors: Option<Arc<ScratchBudget>>) -> Self {
         Self {
             budget,
+            visitors,
             kept: Mutex::default(),
         }
+    }
+
+    fn reserve(&self, bytes: usize) -> Result<(), String> {
+        let Some(visitors) = &self.visitors else {
+            return self.budget.reserve(bytes);
+        };
+        visitors.reserve(bytes)?;
+        (self.budget.reserve(bytes)).inspect_err(|_| visitors.release(bytes))
     }
 
     fn key(kind: ObjectKind, id: &[u8]) -> (ObjectKind, Bytes) {
@@ -218,7 +230,7 @@ impl Session {
         if kept.objects.contains_key(&key) {
             return Ok(());
         }
-        if let Err(err) = self.budget.reserve(payload.len()) {
+        if let Err(err) = self.reserve(payload.len()) {
             if kept.bytes + payload.len() > self.budget.limit {
                 return Err(TooComplex::Bytes.into());
             }
@@ -244,16 +256,27 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.budget.release(self.kept.get_mut().bytes);
+        let bytes = self.kept.get_mut().bytes;
+        self.budget.release(bytes);
+        if let Some(visitors) = &self.visitors {
+            visitors.release(bytes);
+        }
     }
 }
 
 /// The merges and diffs that may hold much memory at once ([`Limits::large_merges`]).
 pub struct LargeMerges {
     count: usize,
-    /// The projects of those running, each as often as it has one.
-    running: Mutex<Vec<ProjectId>>,
+    running: Mutex<Vec<LargeMerge>>,
     freed: Condvar,
+}
+
+/// Whose large merge or diff runs or waits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct LargeMerge {
+    pub project: ProjectId,
+    /// It is of a visitor without an account ([`visitors::reading`]).
+    pub visitor: bool,
 }
 
 impl LargeMerges {
@@ -265,27 +288,38 @@ impl LargeMerges {
         }
     }
 
-    /// Blocks the thread until one is free for `project`, or the caller has to `give_up`. The last
-    /// one is for other projects.
-    pub fn take(&self, project: ProjectId, give_up: impl Fn() -> bool) -> Result<(), Busy> {
+    /// Blocks the thread until one is free for `asked`, or the caller has to `give_up`. The last
+    /// one is for other projects, and visitors leave one more to users, in all and in each project.
+    pub fn take(&self, asked: LargeMerge, give_up: impl Fn() -> bool) -> Result<(), Busy> {
         let most = self.count.saturating_sub(1).max(1);
+        let of_visitors = most.saturating_sub(1).max(1);
+        let is_full = |running: &[LargeMerge]| {
+            let of = |visitor: bool, project: Option<ProjectId>| {
+                let counts = |of: &&LargeMerge| {
+                    (of.visitor || !visitor) && project.is_none_or(|id| id == of.project)
+                };
+                running.iter().filter(counts).count()
+            };
+            let project = Some(asked.project);
+            running.len() >= self.count
+                || of(false, project) >= most
+                || asked.visitor && (of(true, None) >= most || of(true, project) >= of_visitors)
+        };
         let mut running = self.running.lock();
-        while running.len() >= self.count
-            || running.iter().filter(|of| **of == project).count() >= most
-        {
+        while is_full(&running) {
             if give_up() {
                 return Err(Busy::new());
             }
             self.freed
                 .wait_for(&mut running, Duration::from_millis(100));
         }
-        running.push(project);
+        running.push(asked);
         Ok(())
     }
 
-    pub fn give_back(&self, project: ProjectId) {
+    pub fn give_back(&self, taken: LargeMerge) {
         let mut running = self.running.lock();
-        if let Some(at) = running.iter().position(|of| *of == project) {
+        if let Some(at) = running.iter().position(|of| *of == taken) {
             running.swap_remove(at);
         }
         self.freed.notify_all();
@@ -356,7 +390,8 @@ impl PathReads {
 /// The context of the job running on this thread.
 pub struct Job {
     limits: Arc<Limits>,
-    project: ProjectId,
+    /// Whose it is, in case it has a large merge.
+    of: LargeMerge,
     counted: Mutex<Option<Counted>>,
     large_merges: Arc<LargeMerges>,
     /// Whether the current merge or diff is one of `large_merges`.
@@ -463,7 +498,7 @@ impl Job {
                     || until.is_some_and(|at| now >= at)
                     || last.is_some_and(|at| now >= at)
             };
-            (self.large_merges.take(self.project, give_up))
+            (self.large_merges.take(self.of, give_up))
                 .map_err(|err| BackendError::Other(err.into()))?;
             self.large.store(true, Ordering::Relaxed);
         }
@@ -472,7 +507,7 @@ impl Job {
 
     fn forget_large(&self) {
         if self.large.swap(false, Ordering::Relaxed) {
-            self.large_merges.give_back(self.project);
+            self.large_merges.give_back(self.of);
         }
     }
 
@@ -690,17 +725,25 @@ where
         .await
         .map_err(closed)?;
     let cancelled = Arc::new(AtomicBool::new(false));
+    let caches = project.caches();
+    let visitor = visitors::reading();
     let job = Arc::new(Job {
         limits: project.limits.clone(),
-        project: project.id,
+        of: LargeMerge {
+            project: project.id,
+            visitor,
+        },
         counted: Mutex::new(None),
-        large_merges: project.caches().large_merges.clone(),
+        large_merges: caches.large_merges.clone(),
         large: AtomicBool::new(false),
         timeout,
         deadline: timeout.map(|timeout| Instant::now() + timeout),
         cancelled: cancelled.clone(),
         failed: Mutex::new(None),
-        scratch: Session::new(project.caches().scratch.clone()),
+        scratch: Session::new(
+            caches.scratch.clone(),
+            visitor.then(|| caches.visitor_scratch.clone()),
+        ),
         signatures: Mutex::new(HashMap::new()),
         signer: Mutex::new(None),
     });

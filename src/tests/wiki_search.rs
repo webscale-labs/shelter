@@ -272,6 +272,27 @@ async fn a_match_shows_its_heading_and_a_piece_of_plain_text() {
     }
 }
 
+/// A heading can be as long as its file, and many pages can be the same file.
+#[tokio::test]
+async fn an_answer_has_no_long_anchor() {
+    let text = format!("# Title\n\n## Needle {}\n\ntext\n", "long ".repeat(1_000));
+    let (f, _) = Fixture::with_files(&[("guide.md", &text)]).await;
+    let heading = f.first("needle").await.heading.unwrap();
+    assert!(marked(&heading.text).starts_with("[Needle] long"));
+    assert_eq!(heading.anchor, "");
+}
+
+/// Many links that share a long definition take no more memory or time than the text has.
+#[test]
+fn links_of_one_long_definition_parse_in_no_time() {
+    let definition = format!("[a]: http://x/{}\n\n", "b".repeat(500_000));
+    let source = definition + &"[a] x\n\n".repeat(70_000);
+    let start = std::time::Instant::now();
+    let document = Document::parse(&source, 4 << 20).unwrap();
+    assert!(document.memory() < source.len());
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+}
+
 /// The IDs of the headings, and whether the file has a title, are those of `markdown.tsx`.
 #[test]
 fn anchors_and_titles_are_those_of_the_page() {
@@ -283,6 +304,7 @@ fn anchors_and_titles_are_those_of_the_page() {
         "# A `b  c` *d*_e_ __f__\n\n## A b--c d_e_ f\n\n## A b--c d_e_ f\n",
         "Setext\ntwo lines\n===\n\nOther\n---\n\n### Closed ###\n\n####\n\n#### \n",
         "# [link](a.md \"title\") ![image](b.png) [ref][name] [undefined] <https://x.example/y>\n",
+        "# [ref][name] [name][] ![name] ~one~ &Dcaron; &nope;\n\n[name]: a.md\n",
         "## Größe & Ω — 日本語 ½ ① a\u{301} 🎉 x\n\n## &amp; &eacute; &mdash; &#233; \\* \\_\n",
         "> # In a quote\n\n- # In a list\n\n  text\n\n1. ## In another\n",
         "<!-- a comment -->\n\n<!--\ntwo\n-->\n# After comments\n",

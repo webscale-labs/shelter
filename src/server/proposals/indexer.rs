@@ -20,7 +20,8 @@
 //!   source ref. A source bookmark it deleted closes nothing.
 //! - A revision after the first reconciles the proposal's cut points against the previous
 //!   revision's stack ([`stack::reconcile`]): each broken cut moves or is dropped, with a
-//!   `cut_reconciled` event. A stack that cannot be loaded (pruned commits, too large) is logged
+//!   `cut_reconciled` event. What was in a draft group stays a draft in the group that takes it
+//!   ([`rows::carried_drafts`]). A stack that cannot be loaded (pruned commits, too large) is logged
 //!   and leaves the cuts alone.
 //! - A deleted source bookmark closes its proposal (`state_changed` with reason
 //!   `source_deleted`, `closed_at`, `last_op_seq`). A deleted `pr-N` is the server's own close or
@@ -34,7 +35,12 @@
 //! anonymous proposal that has a revision and no merge in flight (reason `ref_deleted`: a close
 //! whose rows never committed, or a reopen whose ref never published). A proposal the indexer
 //! closes has its latest head and base pinned ([`service::pin_latest`]), and the projects of the
-//! proposals linked with it have their live stamps touched ([`links::touch_linked`]).
+//! proposals linked with it have their live stamps touched ([`links::touch_linked`]). An anonymous
+//! proposal without `pr-N` and without a revision is left from a create that stopped in between, so
+//! it is deleted.
+//!
+//! A run that fails after an operation was published is tried again in the background until it works
+//! ([`retry`]).
 //!
 //! When sandbox CI is configured, the same transaction also queues its jobs: a `trunk` job for
 //! every operation that moved the default bookmark to a resolved commit (server merges included),
@@ -50,9 +56,8 @@
 //! to follow the rules of trunk would be saved, signed, and published. An operation from before
 //! operations named it queues no `trunk` job. The same goes for the deploy bookmarks and `deploy` jobs.
 //!
-//! [`reconcile`] runs at startup: it deletes the `pr-N` refs no proposal owns, and the anonymous
-//! proposals whose create crashed between the database rows and the `pr-N` publish (no
-//! revision, `pr-N` absent), then indexes each project.
+//! [`reconcile`] runs at startup: it deletes the `pr-N` refs no proposal owns, then indexes each
+//! project.
 //!
 //! Every run first finishes or drops the merge intents (`proposals.pending_merge`) that a crash
 //! left behind ([`merge::recover`]), so a merge's operation never indexes as a plain push.
@@ -60,6 +65,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use chrono::Utc;
 use jj_lib::backend::ChangeId;
@@ -68,7 +74,7 @@ use jj_lib::object_id::ObjectId as _;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ActiveValue::Unchanged, ColumnTrait, DbErr, EntityTrait,
-    QueryFilter, TransactionTrait,
+    QueryFilter,
 };
 use serde_json::json;
 use shelter_proto::pb;
@@ -86,12 +92,14 @@ use crate::server::ci_effects;
 use crate::server::ci_runners;
 use crate::server::entities::{project, proposal, proposal_merge_group, proposal_revision};
 use crate::server::enums::{
-    ProposalEventKind, ProposalRevisionTrigger, ProposalSourceKind, ProposalState,
+    ProposalEventKind, ProposalGroupState, ProposalRevisionTrigger, ProposalSourceKind,
+    ProposalState,
 };
-use crate::server::error::ApiResult;
+use crate::server::error::{ApiError, ApiResult};
 use crate::server::nix_ecosystem;
 use crate::server::num::saturating_i64;
 use crate::server::project::Project;
+use crate::server::projects;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectId as StorageProjectId;
 use crate::server::storage::ProjectPath;
@@ -125,8 +133,68 @@ pub async fn index_project(
 ) -> ApiResult<()> {
     let project_id = rows::project_id(project);
     let _guard = lock(&project_id).await;
-    index_locked(state, project, &project_id, actor.as_ref()).await?;
+    if let Err(err) = index_locked(state, project, &project_id, actor.as_ref()).await {
+        retry(state, &project_id, actor.as_ref());
+        return Err(err);
+    }
     state.live.touch(project.key.as_str()).await;
+    Ok(())
+}
+
+/// How long [`retry`] waits before each try. The last one repeats.
+const RETRIES: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+    Duration::from_secs(600),
+];
+
+/// The projects that [`retry`] is busy with.
+static RETRYING: LazyLock<parking_lot::Mutex<HashSet<ProjectId>>> = LazyLock::new(Default::default);
+
+/// Indexes a project in the background until that works, after a run failed whose operation is
+/// published: nobody else may come to index it, and its jobs and revisions would be missing.
+/// `actor` is that of the failed run.
+pub(super) fn retry(state: &AppState, project_id: &ProjectId, actor: Option<&Actor>) {
+    if !RETRYING.lock().insert(project_id.clone()) {
+        return;
+    }
+    let (state, project_id, actor) = (state.clone(), project_id.clone(), actor.cloned());
+    tokio::spawn(async move {
+        let mut waits = RETRIES.iter();
+        let mut wait = RETRIES[0];
+        loop {
+            wait = waits.next().copied().unwrap_or(wait);
+            tokio::time::sleep(wait).await;
+            match index_again(&state, &project_id, actor.as_ref()).await {
+                Ok(()) => break,
+                Err(err) => tracing::warn!(project = %project_id, "indexing failed again: {err}"),
+            }
+        }
+        RETRYING.lock().remove(&project_id);
+    });
+}
+
+/// One try of [`retry`]. A project that is gone needs no index.
+async fn index_again(
+    state: &AppState,
+    project_id: &ProjectId,
+    actor: Option<&Actor>,
+) -> ApiResult<()> {
+    let row = project::Entity::find_by_id(project_id.clone())
+        .one(&state.db)
+        .await?;
+    let Some(path) = row.and_then(|row| ProjectPath::parse(&row.path)) else {
+        return Ok(());
+    };
+    let project = state.registry.get(&path).await?;
+    if rows::project_id(&project) != *project_id {
+        return Err(ApiError::conflict("stale_state", "the project was moved"));
+    }
+    let _guard = lock(project_id).await;
+    index_locked(state, &project, project_id, actor).await?;
+    state.live.touch(path.as_str()).await;
     Ok(())
 }
 
@@ -304,6 +372,7 @@ fn revision_trigger(first: bool, merged: bool) -> ProposalRevisionTrigger {
 #[derive(Clone, Debug)]
 struct Latest {
     version: i32,
+    op_seq: u64,
     head: String,
     base: String,
 }
@@ -312,6 +381,7 @@ impl From<proposal_revision::Model> for Latest {
     fn from(revision: proposal_revision::Model) -> Self {
         Self {
             version: revision.version,
+            op_seq: u64::try_from(revision.op_seq).unwrap_or(0),
             head: revision.head_commit_id,
             base: revision.base_commit_id,
         }
@@ -324,6 +394,14 @@ struct CutFix {
     new: Option<String>,
 }
 
+/// What a new revision does to the merge groups of its proposal.
+#[derive(Default)]
+struct CutFixes {
+    cuts: Vec<CutFix>,
+    /// Which groups are drafts then ([`rows::carried_drafts`]).
+    drafts: Vec<(Option<ChangeId>, ProposalGroupState)>,
+}
+
 /// The rows one change writes.
 enum Step {
     Record {
@@ -333,7 +411,7 @@ enum Step {
         revision: proposal_revision::ActiveModel,
         trigger: ProposalRevisionTrigger,
         actor: Option<UserId>,
-        cuts: Vec<CutFix>,
+        cuts: CutFixes,
     },
     Close {
         proposal_id: ProposalId,
@@ -343,12 +421,15 @@ enum Step {
         seq: u64,
         actor: Option<UserId>,
     },
+    /// The proposal of a create that stopped before it published `pr-N`.
+    Delete(proposal::Model),
 }
 
 impl Step {
     fn proposal_id(&self) -> &ProposalId {
         match self {
             Self::Record { proposal_id, .. } | Self::Close { proposal_id, .. } => proposal_id,
+            Self::Delete(proposal) => &proposal.id,
         }
     }
 }
@@ -472,11 +553,17 @@ impl Run<'_> {
         else {
             let reason = if proposal.source_kind == ProposalSourceKind::Bookmark {
                 CloseReason::SourceDeleted
-            } else if proposal.pending_merge.is_none() && self.latest(&proposal.id).await?.is_some()
-            {
+            } else if proposal.pending_merge.is_some() {
+                return Ok(None);
+            } else if self.latest(&proposal.id).await?.is_some() {
                 CloseReason::RefDeleted
             } else {
-                return Ok(None);
+                tracing::info!(
+                    project = %self.project.key,
+                    number = row.number,
+                    "deleting a proposal whose create never published its ref"
+                );
+                return Ok(Some(Step::Delete(proposal.clone())));
             };
             return Ok(Some(Step::Close {
                 proposal_id: proposal.id.clone(),
@@ -512,6 +599,10 @@ impl Run<'_> {
         };
         let head = hex::encode(head);
         let previous = self.latest(&proposal.id).await?;
+        // Whatever came before the latest revision is recorded already.
+        if previous.as_ref().is_some_and(|latest| seq < latest.op_seq) {
+            return Ok(None);
+        }
         let merged = self.merged_at(&proposal.id, seq).await?;
         if !merged && previous.as_ref().is_some_and(|latest| latest.head == head) {
             return Ok(None);
@@ -541,12 +632,13 @@ impl Run<'_> {
         }
         let next = Latest {
             version: previous.as_ref().map_or(1, |latest| latest.version + 1),
+            op_seq: seq,
             head,
             base,
         };
         let cuts = match &previous {
             Some(previous) => self.reconcile_cuts(proposal, previous, &next).await?,
-            None => Vec::new(),
+            None => CutFixes::default(),
         };
         let trigger = revision_trigger(previous.is_none(), merged);
         Ok(Some(
@@ -584,6 +676,7 @@ impl Run<'_> {
         }
         let next = Latest {
             version: previous.as_ref().map_or(1, |latest| latest.version + 1),
+            op_seq: seq,
             head: target.clone(),
             base: target,
         };
@@ -594,7 +687,7 @@ impl Run<'_> {
             seq,
             next,
             trigger,
-            Vec::new(),
+            CutFixes::default(),
         )))
     }
 
@@ -606,7 +699,7 @@ impl Run<'_> {
         seq: u64,
         next: Latest,
         trigger: ProposalRevisionTrigger,
-        cuts: Vec<CutFix>,
+        cuts: CutFixes,
     ) -> Step {
         let actor = self.actor_at(seq);
         let revision = proposal_revision::ActiveModel {
@@ -643,13 +736,13 @@ impl Run<'_> {
     }
 
     /// The cuts of `proposal` that break from the `previous` revision's stack to the `current`
-    /// one, and where they go.
+    /// one, and where they go, with the groups that are drafts then.
     async fn reconcile_cuts(
         &mut self,
         proposal: &proposal::Model,
         previous: &Latest,
         current: &Latest,
-    ) -> ApiResult<Vec<CutFix>> {
+    ) -> ApiResult<CutFixes> {
         let groups = rows::groups(&self.state.db, &proposal.id).await?;
         let cuts: Vec<(ChangeId, &proposal_merge_group::Model)> = rows::cut_rows(&groups)
             .filter_map(|group| {
@@ -658,19 +751,23 @@ impl Run<'_> {
             })
             .collect();
         if cuts.is_empty() {
-            return Ok(Vec::new());
+            return Ok(CutFixes::default());
         }
         let Some(before) = self.stack(&previous.base, &previous.head).await else {
-            return Ok(Vec::new());
+            return Ok(CutFixes::default());
         };
         let Some(after) = self.stack(&current.base, &current.head).await else {
-            return Ok(Vec::new());
+            return Ok(CutFixes::default());
         };
         let ids: Vec<ChangeId> = cuts.iter().map(|(id, _)| id.clone()).collect();
-        let reconciliation = stack::reconcile(&before, &after, &ids);
-        Ok(reconciliation
-            .decisions
-            .into_iter()
+        let decisions = stack::reconcile(&before, &after, &ids);
+        let mut now: Vec<ChangeId> = (ids.iter())
+            .filter(|id| !decisions.iter().any(|decision| decision.old == **id))
+            .cloned()
+            .collect();
+        now.extend(decisions.iter().filter_map(|decision| decision.new.clone()));
+        let drafts = rows::carried_drafts(&groups, &before, &after, &now);
+        let cuts = (decisions.into_iter())
             .filter_map(|decision| {
                 let (_, group) = cuts.iter().find(|(id, _)| *id == decision.old)?;
                 Some(CutFix {
@@ -678,7 +775,8 @@ impl Run<'_> {
                     new: decision.new.map(|id| id.reverse_hex()),
                 })
             })
-            .collect())
+            .collect();
+        Ok(CutFixes { cuts, drafts })
     }
 
     /// Clears the test results of the commits of a proposal that end none of its groups since its
@@ -760,7 +858,7 @@ impl Run<'_> {
         moves: Option<&pb::StoredOperation>,
     ) -> ApiResult<()> {
         let now = Utc::now();
-        let txn = self.state.db.begin().await?;
+        let txn = projects::write_txn(self.state).await?;
         let mut queued_any = false;
         for step in &steps {
             match step {
@@ -796,7 +894,7 @@ impl Run<'_> {
                         queued_any = true;
                     }
                     revision.clone().insert(&txn).await?;
-                    for fix in cuts {
+                    for fix in &cuts.cuts {
                         match &fix.new {
                             Some(new) => {
                                 proposal_merge_group::ActiveModel {
@@ -828,6 +926,7 @@ impl Run<'_> {
                         )
                         .await?;
                     }
+                    rows::set_drafts(&txn, proposal_id, &cuts.drafts, now).await?;
                     rows::touch(&txn, proposal_id, now).await?;
                 }
                 Step::Close {
@@ -863,6 +962,7 @@ impl Run<'_> {
                     )
                     .await?;
                 }
+                Step::Delete(proposal) => rows::delete(&txn, proposal).await?,
             }
         }
         if let Some(trunk) = &trunk {
@@ -909,6 +1009,9 @@ impl Run<'_> {
                     // target moves on without it.
                     service::pin_latest(self.state, self.project, &proposal_id, number).await;
                 }
+                Step::Delete(proposal) => {
+                    self.active.retain(|row| row.proposal.id != proposal.id);
+                }
             }
         }
         Ok(())
@@ -954,8 +1057,6 @@ async fn advance_cursor<C: sea_orm::ConnectionTrait>(
 ///
 /// - deletes the `pr-N` refs that no draft or open proposal (or merge in flight) owns: the
 ///   orphans of creates whose rows were deleted after their ref published;
-/// - deletes the anonymous proposals of crashed creates (no revision, and their `pr-N` absent
-///   from the current view);
 /// - indexes the project, which also finishes merge intents.
 ///
 /// A project with no draft or open proposal, no merge intent, no proposal merged after its
@@ -971,6 +1072,7 @@ pub async fn reconcile(state: &AppState) -> anyhow::Result<()> {
         };
         if let Err(err) = reconcile_project(state, &path, &row).await {
             tracing::warn!(project = row.path, "proposal indexing failed: {err}");
+            retry(state, &row.id, None);
         }
     }
     Ok(())
@@ -1055,24 +1157,6 @@ async fn reconcile_project(
             "delete orphaned proposal refs".to_owned(),
         )
         .await?;
-    }
-    let view = project.current_view();
-    for row in &active {
-        let proposal = &row.proposal;
-        if proposal.source_kind != ProposalSourceKind::Anonymous
-            || rows::view_target(&view, pb::RefKind::Proposal, &proposal.source_ref).is_some()
-            || rows::latest_revision(&state.db, &proposal.id)
-                .await?
-                .is_some()
-        {
-            continue;
-        }
-        tracing::info!(
-            project = %path,
-            number = row.number,
-            "deleting a proposal whose create never published its ref"
-        );
-        rows::delete(&state.db, proposal).await?;
     }
     index_locked(state, &project, project_id, None).await?;
     state.live.touch(path.as_str()).await;

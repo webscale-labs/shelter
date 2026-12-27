@@ -16,11 +16,11 @@ import { projectHref } from "@/lib/project-route";
 const selectClass = "h-8 max-w-full rounded-md border border-border bg-background px-2 text-caption text-foreground focus-ring";
 
 type Answer = string | boolean;
-type Answers = Record<number, Answer>;
+type Answers = Record<string, Answer>;
 
 /** One empty answer for each field of `template`, in field order. */
 function emptyAnswers(template: IssueTemplate) {
-  return template.fields.map(({ order }) => ({ order, text: "", checked: false }));
+  return template.fields.map(({ label }) => ({ label, text: "", checked: false }));
 }
 
 export function CreateIssueDialog({ path, templates, initial, back }: { path: string; templates: IssueTemplate[]; initial?: string; back: string }) {
@@ -36,11 +36,10 @@ export function CreateIssueDialog({ path, templates, initial, back }: { path: st
   // The answers as the controls show them; the list items hold them for the submission.
   const [values, setValues] = useState<Answers>({});
   const template = templates.find((item) => item.key === type.value) ?? templates[0];
-  const canReview = Boolean(title.value.trim()) && template.fields.every(({ order, required }) => {
-    const value = values[order];
+  const canReview = Boolean(title.value.trim()) && template.fields.every(({ label, required }) => {
+    const value = values[label];
     return !required || (typeof value === "string" ? value.trim().length > 0 : value === true);
   });
-  const labels = { bug: "Something isn’t working as expected", feature: "Suggest an improvement", question: "Get help with this project" };
 
   function close() {
     setOpen(false);
@@ -71,17 +70,13 @@ export function CreateIssueDialog({ path, templates, initial, back }: { path: st
           {form.hidden}
           <HiddenFields fields={[form.fields.path, form.fields.template, form.fields.body]} />
           {answers.items.map((item) => (
-            <HiddenFields key={item.key} fields={[item.fields.order, item.fields.text]} checks={[item.fields.checked]} />
+            <HiddenFields key={item.key} fields={[item.fields.label, item.fields.text]} checks={[item.fields.checked]} />
           ))}
           {step !== 2 && <input {...title.input({ type: "hidden" })} />}
           <DialogHeader>
             <DialogEyebrow>Step {step} of 3</DialogEyebrow>
             <DialogTitle>{step === 1 ? "Create an issue" : step === 2 ? template.formTitle : "Review your issue"}</DialogTitle>
-            <DialogDescription>
-              {step === 1 ? "What would you like to do? We’ll guide you through the rest."
-                : step === 2 ? template.formIntro || "Share the details maintainers need to respond."
-                  : "Check the details before posting to the project."}
-            </DialogDescription>
+            {step === 2 && template.formIntro && <DialogDescription>{template.formIntro}</DialogDescription>}
           </DialogHeader>
           {step === 1 && (
             <RadioGroup value={type.value} aria-label="Issue type" onValueChange={(value) => {
@@ -94,8 +89,7 @@ export function CreateIssueDialog({ path, templates, initial, back }: { path: st
               }
             }}>
               {templates.map((item) => <RadioGroupCard key={item.key} value={item.key}
-                title={item.key === "feature" ? "Request a feature" : item.name}
-                description={labels[item.key as keyof typeof labels] ?? item.description} />)}
+                title={item.name} description={item.description} />)}
             </RadioGroup>
           )}
           {step === 2 && (
@@ -106,7 +100,7 @@ export function CreateIssueDialog({ path, templates, initial, back }: { path: st
               {answers.items.map((item, index) => {
                 const field = template.fields[index];
                 return field && <AnswerControl key={item.key} fields={item.fields} field={field}
-                  onAnswer={(value) => setValues((current) => ({ ...current, [field.order]: value }))} />;
+                  onAnswer={(value) => setValues((current) => ({ ...current, [field.label]: value }))} />;
               })}
               <div className="flex flex-col gap-1">
                 <label htmlFor="issue-description" className="text-label font-semibold">Additional context <span className="font-normal text-muted-foreground">(optional)</span></label>
@@ -125,16 +119,15 @@ export function CreateIssueDialog({ path, templates, initial, back }: { path: st
                 </div>
               )}
               <p className="break-words text-label font-semibold">{title.value}</p>
-              {template.fields.filter((field) => values[field.order]).map((field) => (
-                <div key={field.order} className="text-caption"><p className="font-semibold">{field.label}</p><p className="whitespace-pre-wrap break-words">{values[field.order] === true ? "Yes" : values[field.order]}</p></div>
+              {template.fields.filter((field) => values[field.label]).map((field) => (
+                <div key={field.label} className="text-caption"><p className="font-semibold">{field.label}</p><p className="whitespace-pre-wrap break-words">{values[field.label] === true ? "Yes" : values[field.label]}</p></div>
               ))}
               {body.value.trim() && <p className="whitespace-pre-wrap break-words text-caption">{body.value}</p>}
               <FormErrors form={form} />
             </div>
           )}
-          <DialogFooter className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-caption text-muted-foreground">{step === 1 ? "Next: describe the issue" : step === 2 ? "Next: review and submit" : "Ready to post?"}</span>
-            <div className="flex gap-2">
+          <DialogFooter>
+            <div className="flex justify-end gap-2">
               <Button type="button" variant="secondary" disabled={form.pending} onClick={() => step === 1 ? close() : setStep(step - 1)}>{step === 1 ? "Cancel" : "Back"}</Button>
               {step === 3 ? <Button key="submit" type="submit" variant="primary" disabled={form.pending}>Create issue</Button>
                 : <Button key="continue" type="button" variant="primary" disabled={step === 2 && !canReview} onClick={() => setStep(step + 1)}>Continue</Button>}

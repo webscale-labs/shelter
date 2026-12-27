@@ -14,6 +14,7 @@ Implementation: [`storage.rs`](../src/server/storage.rs),
 ## Records
 
 ```text
+shelter_store        the store ID, see below
 shelter_projects     project_id → path, ProjectConfig
 shelter_operations   (project_id, seq) → StoredOperation, inserted once
 shelter_pins         (project_id, commit_id): the commits pinned for proposal history
@@ -21,6 +22,7 @@ shelter_packs        the pack files of a project, and when each may be released
 shelter_hidden_refs  (project_id, name): commits kept for a while that no view shows
 shelter_hidden_packs the packs of each hidden ref
 shelter_clones       cached full-clone responses and the view each one answers
+shelter_large_clones full clones that are too large to cache
 shelter_archives     (project_id, archive_id): the source archives of releases
 Assets               pack files, clone snapshots, and release archives, one namespace per project
 ```
@@ -51,6 +53,33 @@ version: stop them all, upgrade, start again. The storage version is not bumped
 for every new field, and an older binary decodes newer operations without the
 fields it doesn't know (for example `View.proposals`), so its next write would
 drop them for good. There is no rolling upgrade.
+
+## The store ID
+
+The server deletes stored files that its database doesn't list, so the wrong
+database next to them would cost all of them. To prevent that, the database,
+the asset store (`assets/store-id`, or the object `store-id` in the bucket)
+and the data directory (`store-id`) keep the same random ID. The first start of
+a new installation writes it. The server doesn't start, and deletes nothing, if
+
+* the store or the data directory has another ID than the database, or files but
+  no ID;
+* the store is empty, though the database lists files.
+
+The usual cause is a wrong `--data` or bucket, a missing `--s3-bucket`, or a
+`shelter.db` that is gone. Correct the option, or restore the `shelter.db` that
+belongs to the files. If the database is the right one, for example after an
+upgrade from a version without the ID or after you moved the files, tie the
+files to it with the options of the server, then start again:
+
+```sh
+shelter-server adopt-store --data /path/to/data
+```
+
+The next start then deletes every stored file that this database doesn't list,
+once it is an hour old. Back up the stored files together with `shelter.db` (as
+`sqlite3 shelter.db ".backup FILE"` copies it, also from a running server): a
+file that is newer than the restored database goes, too.
 
 ## The operation log
 
@@ -127,18 +156,23 @@ whose ID is the pack ID, with the index first:
 
 ```text
 file   = prefix index pack
-prefix = "SHSP" version:u8 reserved:u24 index_len:u64le    16 bytes, version = 1
+prefix = "SHSP" version:u8 memory:u24le index_len:u64le    16 bytes, version = 1
 index  = PackIndex (protobuf)                               index_len bytes
 pack   = the stored pack (protocol/specification.md §3)
 ```
+
+`memory` is how much memory the server needs for the index, by the estimate of
+[`--max-index-mib`](operations.md#limits-of-a-push): the low 19 bits, shifted left by
+the number in the upper five. It is zero in packs from before this field; those count as
+12 times their `index_len`.
 
 Frame offsets in the index are relative to the start of `pack`. Naming the
 file by the SHA-256 of all its bytes means the asset store needs no table
 from pack IDs to its own IDs, and a pack can never exist without its index.
 
 Loading a project reads only the indexes, never the pack data. Each index
-costs one ranged read of the file's first 64 KiB, plus a second one for the
-rest of an index that doesn't fit. The server builds:
+costs two ranged reads: one of the 16 bytes that tell how much memory it takes, and
+one of the index, once there is room for it. The server builds:
 
 * an in-memory **object index**, `(kind, id) → (pack, offset, length, …)`;
 * an in-memory **commit graph** with generation numbers and change IDs, used
@@ -151,8 +185,8 @@ handful of requests rather than one per object.
 
 ### Compress once, copy on read
 
-All compression happens at **push** time. On every **read** path the
-server only copies bytes:
+Shelter's own packs are compressed at **push** time. On the **read** paths of the
+protocol the server only copies bytes:
 
 | Request | Server work |
 | --- | --- |
@@ -161,8 +195,15 @@ server only copies bytes:
 | `GET …/objects/…` | one ranged read, sent as stored with `Content-Encoding: zstd` (or decompressed once for clients without zstd) |
 
 Read cost therefore depends on bytes served, not on history depth or how
-much delta work a request could trigger. The server never computes a delta,
-and nobody can make it do so by crafting `haves`.
+much delta work a request could trigger. The server never computes a delta for
+them, and nobody can make it do so by crafting `haves`.
+
+**Git clients** are the exception. Their packs have another format, so the server
+decodes each object, computes deltas against the versions in parent commits, and
+compresses with zlib at 130–165 MiB/s per thread. At most half of the cores do that
+at once, a few MiB for each client in turn, on threads of their own. The
+[clone cache](#clone-cache) saves full clones that work, but not shallow ones, or
+fetches of one branch.
 
 The price is storage. Every version of every object is kept compressed in
 full, where a delta-only store would keep most versions as small deltas.
@@ -185,7 +226,21 @@ server's work per repeat clone drops to one lookup and a copy of stored bytes.
 
 * The snapshot is keyed by the view's refs, so compaction doesn't
   invalidate it.
-* Only one task builds a snapshot at a time. Concurrent cloners wait for it.
+* All clients that want the same clone share one build. It goes to a temporary
+  file first, and ends five minutes after the last of them left. While the refs
+  change fast, each state has a build of its own, and an older one never replaces a
+  newer one.
+* At most 8 builds run at once on the server, which bounds their memory and disk.
+  Past that, clones are streamed.
+* Git clients wait as long as the build takes, and get an empty packet every 5
+  seconds meanwhile. Clones by `shl` cost little to stream, as they only copy
+  frames, so they are streamed after 15 seconds.
+* A build that fails is logged, and the clone is streamed.
+* A streamed clone takes one of the 16 places of its user. Waiting for a build and
+  getting a stored snapshot take none.
+* A clone over `--clone-cache-mib` is remembered until a prune, or until it has
+  fewer commits because refs went away, and then streamed at once. A higher limit
+  makes the server try again.
 * When the refs change, the old snapshot is retired and kept for a 10-minute
   grace period so that clients redirected just before a push can still
   download it.
@@ -201,10 +256,11 @@ Every push adds a pack. Left alone, a busy project accumulates thousands
 of small packs, which means thousands of index reads on a cold start. The
 server compacts automatically. After a push, if a project has more than
 `--compact-min-packs` packs (default 32), a background task merges the
-smallest ones (each under 64 MiB, up to 512 MiB in total) into one pack by
+smallest ones (each under 64 MiB, up to 512 MiB in total, and a quarter of `--max-index-mib`) into one pack by
 copying frames verbatim, full and delta. No decompression is needed. It then
 commits an operation with the new pack list and an unchanged view through
 the same insert-once log, so compaction is safe alongside concurrent pushes.
+Pushes only wait for that last step, not for the copy.
 
 ## Hidden refs
 
@@ -215,8 +271,9 @@ under a *hidden ref* until the run expires after 7 days, or is deleted:
   clones, revsets, `has` and Git never see their objects. A push that has the
   same objects stores them again. The packs of one hidden ref, with what is
   published, are the whole history of its commit.
-* Reads of files and trees by ID find the objects once the commit was read,
-  which loads the packs of its ref.
+* The indexes of its packs are loaded when something of the commit is read, and take
+  room like a project ([operations.md](operations.md#limits-of-a-push)). They leave
+  when another needs it and nobody reads them.
 * `POST …/fetch` sends the commit when its ID is in `wants`, to the owner of
   the run and to the project's maintainers. To anyone else it is
   `unknown_commit`.
@@ -287,7 +344,7 @@ Nothing needs a `gc` command. Each minute the server releases:
 | What | Released after | Measured from |
 | --- | --- | --- |
 | Uploads that no operation published (rejected, abandoned or pending pushes) | 24 hours | the last upload; covers the CLI's pending-pack reuse |
-| Uploads whose push was refused because a folder is nested too deep, a path is too long, or a commit has too many parents or conflict sides | at once | no push can publish them |
+| Uploaded packs with a commit that a push refused because a folder is nested too deep, a path is too long, or it has too many parents or conflict sides | at once | no push can publish them |
 | Packs the latest operation stopped listing (compaction, prune) | 10 minutes | the operation that dropped them; covers reads that started earlier |
 | Hidden refs | at once | their expiry; the packs that only they held go with the uploads above |
 | Clone snapshots replaced by a newer view | 10 minutes | the replacement |
@@ -301,16 +358,25 @@ until the project is deleted.
 
 | Component | Size | Bounded by |
 | --- | --- | --- |
-| Object index | ~150 bytes per object | active projects only (listing projects loads none) |
-| Commit graph | ~500 bytes + description per commit | active projects only |
-| Payload, tree and whole-pack caches | shared | `--cache-mib` (default 512) |
+| Object index | ~250 bytes per object | active projects only (listing projects loads none) |
+| Commit graph | ~700 bytes + twice its text per commit | active projects only; with the object index, `--max-index-mib` per project, and one and a half times that for all |
+| Payloads, trees, whole small packs, and answers of reads | shared | `--cache-mib` (default 512) |
+| A pack that is uploaded, up to 16 at once, 4 on fewer than 8 cores | up to 0.4 GiB, usually far less | 16 to 128 MiB of decoded delta bases, a sixteenth of the memory for all, and a delta of 128 MiB with its base |
+| The new objects and commits of an upload or a push | as in a project | `--max-index-mib` for each, and for all over 32 MiB together; a quarter of it for all others |
+| A clone or a fetch | up to 6 MiB, and ~150 bytes per object sent | per client, 16 for each user |
+| The same for Git | up to 60 MiB, and ~300 bytes per object sent | the same 16 |
+| A clone snapshot that is being built | the same | 8 on the server |
 | Text of searched wikis | about twice their Markdown files, shared | 128 MiB ([operations.md](operations.md#wiki-search)) |
 
 A project is loaded on first use and **unloaded after 10 minutes without
 requests** (`--project-idle-secs`). Server memory therefore scales with the
 working set of active projects plus a fixed cache budget, not with the
-number of hosted projects. A project with a million objects needs
-roughly 150–250 MB while it is loaded.
+number of hosted projects. A project with a million objects, 100,000 of them
+commits, needs roughly 300–400 MB while it is loaded.
+
+Large uploads and the packs made of them, and new clone snapshots, are in
+temporary files in the data directory, which have no names and go away with their
+request. Files over 8 MiB are checked and sent piece by piece.
 
 ## jj repository cache
 
@@ -319,6 +385,7 @@ Reads for Shelter's own features go through jj-lib (see
 read that way gets a jj repository in `<data>/jj/<project id>/`: jj's
 operation store and commit index over a backend that reads the project's
 packs. Objects jj writes while it merges or rebases stay in a bounded
-in-memory scratch store and are never published. The directory is a cache:
-deleting it loses nothing, and the next read rebuilds it. Deleting a project
-removes it.
+in-memory scratch store. Only a merge on the server publishes them, the ones
+that its result needs, in a pack of its own. The directory is a cache:
+deleting it loses nothing, and the next read rebuilds it, also when it is
+damaged. Deleting a project removes it.

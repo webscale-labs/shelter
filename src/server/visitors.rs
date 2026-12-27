@@ -16,6 +16,11 @@
 //! one, and a page renders to its end whether or not the client reads it.
 //!
 //! The limit of a project's reads is below that of its jj jobs, so users always find room there.
+//! What else visitors share with users makes a difference between them by [`reading`]: the memory
+//! for large merges and diffs, and the reads that run once for all who ask.
+//!
+//! None of this holds for a page that renders for a user, also when it shows what a visitor gets
+//! ([`Visitor::is_limited`]).
 //!
 //! [`Limits::visitor_renders`]: crate::server::project::Limits::visitor_renders
 //! [`Limits::visitor_sign_ins`]: crate::server::project::Limits::visitor_sign_ins
@@ -27,7 +32,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt as _;
@@ -51,6 +56,7 @@ use crate::server::reads;
 use crate::server::repo::snapshot::ResolveError;
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::UserId;
+use crate::server::work::Work;
 
 /// How long a visitor's request waits for others to end.
 const WAIT: Duration = Duration::from_secs(2);
@@ -61,6 +67,9 @@ const PROJECT_WAIT: Duration = Duration::from_secs(15);
 
 /// Responses are sent in pieces of that many bytes. One that is no larger has no limit.
 pub const PIECE: usize = 64 << 10;
+
+/// Bytes in a second that a client must take on average.
+const SLOWEST: u64 = 8 << 10;
 
 /// Most pieces of a response that wait in its connection. HTTP/2 has many responses in one.
 const PIECES: usize = 4;
@@ -98,6 +107,18 @@ pub async fn admit(
     }
 }
 
+/// [`admit`] without a wait, for a request that already has a [`ReadPermit`]: other reads must not
+/// wait for the clients that hold `limit`.
+pub fn admit_now(
+    limit: &Arc<Semaphore>,
+    user: Option<&UserId>,
+) -> ApiResult<Option<OwnedSemaphorePermit>> {
+    match user {
+        Some(_) => Ok(None),
+        None => (limit.clone().try_acquire_owned().map(Some)).map_err(|_| busy()),
+    }
+}
+
 /// The visitors' reads of each project that run or wait now.
 pub struct ProjectReads {
     most: usize,
@@ -125,9 +146,10 @@ impl ProjectReads {
         limit
     }
 
-    /// Whether a read of the project at `path` would have to wait.
-    pub fn is_full(&self, path: &ProjectPath) -> bool {
-        self.of(path).available_permits() == 0
+    /// How many more reads of the project at `path` may run now.
+    #[cfg(test)]
+    pub(crate) fn free(&self, path: &ProjectPath) -> usize {
+        self.of(path).available_permits()
     }
 }
 
@@ -135,6 +157,37 @@ impl ProjectReads {
 pub struct ReadPermit {
     _project: OwnedSemaphorePermit,
     _process: OwnedSemaphorePermit,
+}
+
+#[cfg(test)]
+impl ReadPermit {
+    pub(crate) fn for_test() -> Self {
+        let permit = || Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        Self {
+            _project: permit(),
+            _process: permit(),
+        }
+    }
+}
+
+tokio::task_local! {
+    /// Set in a read of a visitor.
+    static READING: ();
+}
+
+/// Runs `read` with its `permit`. With one it is of a visitor, which [`reading`] then says.
+pub async fn within<T>(permit: &Option<ReadPermit>, read: impl Future<Output = T>) -> T {
+    // The future of a read is large, and this holds it twice.
+    let read = Box::pin(read);
+    match permit {
+        Some(_) => READING.scope((), read).await,
+        None => read.await,
+    }
+}
+
+/// Whether the current task runs a read of a visitor ([`within`]), so that it gives way to users.
+pub fn reading() -> bool {
+    READING.try_with(|()| ()).is_ok()
 }
 
 /// Takes the room of a read of the project at `path` for a visitor. A `user` needs none.
@@ -155,14 +208,17 @@ pub async fn admit_read(
 }
 
 /// `path` as the path of a project that `visitor` may read ([`access::project_path`]), with the
-/// permit of a page's read, to hold while it runs.
+/// permit of a page's read, which runs [`within`] it.
 pub async fn page_read(
     state: &AppState,
     visitor: &Visitor,
     path: &str,
 ) -> ApiResult<(ProjectPath, Option<ReadPermit>)> {
     let path = access::project_path(state, visitor.id(), path).await?;
-    let permit = admit_read(state, visitor.id(), &path)
+    if !visitor.is_limited() {
+        return Ok((path, None));
+    }
+    let permit = admit_read(state, None, &path)
         .await
         .inspect_err(|_| visitor.fail_page())?;
     Ok((path, permit))
@@ -178,7 +234,7 @@ pub async fn page_read_at(
 ) -> ApiResult<(ProjectPath, Option<ReadPermit>)> {
     check_rev(visitor.id(), rev).inspect_err(|_| visitor.fail_page())?;
     let (path, permit) = page_read(state, visitor, path).await?;
-    check_reads(state, visitor.id(), &path, rev)
+    within(&permit, check_reads(state, visitor.id(), &path, rev))
         .await
         .inspect_err(|_| visitor.fail_page())?;
     Ok((path, permit))
@@ -328,6 +384,20 @@ pub struct Query {
     _room: Option<OwnedSemaphorePermit>,
 }
 
+impl Query {
+    /// Takes a place for what a user's small body unpacked to, if that is more than
+    /// [`SMALL_QUERY`] and there is none yet, before it waits for something else.
+    pub async fn hold(&mut self, work: &Work, user: Option<&UserId>, size: u64) -> ApiResult<()> {
+        if let Some(user) = user
+            && size > SMALL_QUERY
+            && self._room.is_none()
+        {
+            self._room = Some(work.admit_query(user).await?);
+        }
+        Ok(())
+    }
+}
+
 /// Most bytes of a form that take no room of the bodies of all visitors, so that signing in works
 /// also when others use it up.
 const SMALL_FORM: usize = 64 << 10;
@@ -344,7 +414,40 @@ pub async fn read_query(state: &AppState, user: Option<&UserId>, body: Body) -> 
     read_body(state, body, 0).await
 }
 
-/// Reads the body of a visitor's request for a page, like [`read_query`], and as early.
+/// Most bytes of a user's fetch that take no place. A clone has fewer, also with thousands of refs.
+const SMALL_QUERY: u64 = 256 << 10;
+
+/// [`read_query`] of a fetch, with the permit of a visitor. A user who sends more than
+/// [`SMALL_QUERY`] takes a place first ([`Work::admit_query`]),
+/// which the query then has. What the fetch costs has a limit of its own
+/// ([`Limits::user_fetches`](crate::server::project::Limits::user_fetches)).
+pub async fn read_fetch(
+    state: &AppState,
+    user: Option<&UserId>,
+    body: Body,
+) -> ApiResult<(Query, Option<OwnedSemaphorePermit>)> {
+    let caches = state.registry.caches();
+    if let Some(id) = user {
+        let small = (body.size_hint().upper()).is_some_and(|size| size <= SMALL_QUERY);
+        let room = match small {
+            true => None,
+            false => Some(caches.work.admit_query(id).await?),
+        };
+        let query = read_query(state, user, body).await?;
+        return Ok((
+            Query {
+                _room: room,
+                ..query
+            },
+            None,
+        ));
+    }
+    let query = read_query(state, None, body).await?;
+    Ok((query, admit(&caches.visitor_transfers, None).await?))
+}
+
+/// Reads the body of a visitor's request for a page, or of a call, like [`read_query`], and as
+/// early.
 pub async fn read_form(state: &AppState, body: Body) -> ApiResult<Query> {
     read_body(state, body, SMALL_FORM).await
 }
@@ -419,7 +522,7 @@ impl Room {
         }
         let size = u32::try_from(size).ok()?;
         let taken = self.all.clone().try_acquire_many_owned(size).ok()?;
-        Some(keep(response, taken, self.idle))
+        Some(keep(response, Some(taken), self.idle))
     }
 }
 
@@ -429,17 +532,19 @@ pub fn hold_page(state: &AppState, response: Response) -> Option<Response> {
 }
 
 /// `response`, which keeps `permit` until its body is sent or dropped, or until the client has
-/// taken nothing for [`Limits::visitor_idle`](crate::server::project::Limits::visitor_idle): then
-/// the body breaks off. Only a visitor has a permit, so what never changes is of a public project
-/// then, and shared caches may keep it.
+/// taken nothing for [`Limits::visitor_idle`](crate::server::project::Limits::visitor_idle), or much
+/// less than [`SLOWEST`] on average: then the body breaks off. This holds for a `user` too, as a
+/// response also keeps the project that it is of in memory. What a visitor gets and never changes is
+/// of a public project, so shared caches may keep it.
 pub fn hold(
     state: &AppState,
     response: Response,
+    user: Option<&UserId>,
     permit: Option<OwnedSemaphorePermit>,
 ) -> Response {
-    let Some(permit) = permit else {
-        return response;
-    };
+    if user.is_some() {
+        return keep(response, permit, state.registry.limits().visitor_idle);
+    }
     let mut response = response;
     if let Some(value) = response.headers_mut().get_mut(header::CACHE_CONTROL)
         && value == IMMUTABLE_PRIVATE
@@ -453,7 +558,7 @@ pub fn hold(
 }
 
 /// [`hold`] for a client that may take nothing for `idle`.
-fn keep(response: Response, permit: OwnedSemaphorePermit, idle: Duration) -> Response {
+fn keep(response: Response, permit: Option<OwnedSemaphorePermit>, idle: Duration) -> Response {
     let (mut parts, body) = response.into_parts();
     let size = body.size_hint().exact();
     // The connection takes that much at once.
@@ -498,9 +603,16 @@ impl AsRef<[u8]> for Unsent {
     }
 }
 
-/// Sends `body` in pieces to a response, and gives up when its client takes none for `idle`.
-async fn send(body: Body, to: mpsc::Sender<Sent>, permit: OwnedSemaphorePermit, idle: Duration) {
+/// Sends `body` in pieces to a response, and gives up when its client takes none for `idle`, or makes
+/// it wait longer than that in all, and the time that [`SLOWEST`] takes for what it got.
+async fn send(
+    body: Body,
+    to: mpsc::Sender<Sent>,
+    permit: Option<OwnedSemaphorePermit>,
+    idle: Duration,
+) {
     let mut body = body.into_data_stream();
+    let (mut waited, mut sent) = (Duration::ZERO, 0);
     let slots = Arc::new(Semaphore::new(PIECES));
     loop {
         let chunk = tokio::select! {
@@ -523,6 +635,8 @@ async fn send(body: Body, to: mpsc::Sender<Sent>, permit: OwnedSemaphorePermit, 
             if copy {
                 piece = Bytes::copy_from_slice(&piece);
             }
+            sent += piece.len() as u64;
+            let start = Instant::now();
             let Ok(Ok(slot)) = timeout(idle, slots.clone().acquire_owned()).await else {
                 return;
             };
@@ -531,6 +645,10 @@ async fn send(body: Body, to: mpsc::Sender<Sent>, permit: OwnedSemaphorePermit, 
                 _slot: slot,
             });
             if !matches!(timeout(idle, to.send(Sent::Data(piece))).await, Ok(Ok(()))) {
+                return;
+            }
+            waited += start.elapsed();
+            if waited > idle + Duration::from_secs(sent / SLOWEST) {
                 return;
             }
         }

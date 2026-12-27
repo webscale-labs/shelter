@@ -6,8 +6,8 @@
 //! (`commit_id(F)..commit_id(T)`), at most [`MAX_COMPARE_CHANGES`] of it, in jj's order. A listed
 //! commit belongs to a merged group of this project when it is in the group's
 //! `merged_base_commit_id..merged_head_commit_id`: walking from each listed group head down its
-//! listed parents, stopping at the group's base (older groups first; a commit keeps the first
-//! group that reaches it). The line counts come from one stats job ([`Snapshot::diff_stats`]).
+//! listed parents, stopping at the history of the group's base (older groups first; a commit keeps
+//! the first group that reaches it). The line counts come from one stats job ([`Snapshot::diff_stats`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -34,7 +34,7 @@ use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
 use crate::server::repo::snapshot::{CommitInfo, Snapshot};
 use crate::server::server_signing;
-use crate::server::signing::{CommitSignature, KeyRing};
+use crate::server::signing::{self, CommitSignature, KeyRing};
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::{ProposalId, UserId};
 
@@ -267,10 +267,8 @@ pub(crate) async fn signers(
         })
         .await?;
     let keys = KeyRing::load(&state.db).await?;
-    let mut verified: HashMap<CommitId, CommitSignature> = sigs
-        .into_iter()
-        .map(|(id, sig)| (id, keys.verify_secure_sig(sig.as_ref())))
-        .collect();
+    let made = signing::verify_commits(&keys, sigs.values().map(Option::as_ref)).await?;
+    let mut verified: HashMap<CommitId, CommitSignature> = sigs.into_keys().zip(made).collect();
     let project_id = project_id(snapshot.project());
     let made = verified.iter_mut().map(|(id, sig)| (id.hex(), sig));
     server_signing::settle(&state.db, &keys, &project_id, made).await?;
@@ -360,27 +358,39 @@ async fn landed(
 }
 
 /// The group (index into `groups`) of each of `commits`: walking from each listed group head
-/// down its listed parents, stopping at the group's base and at commits an older group took.
+/// down its listed parents, stopping at the history of the group's base and at commits an older
+/// group took.
 fn owners(commits: &[CommitInfo], groups: &[Landed]) -> Vec<Option<usize>> {
     let index: HashMap<&CommitId, usize> = commits
         .iter()
         .enumerate()
         .map(|(at, info)| (&info.id, at))
         .collect();
+    let parents = |at: usize| {
+        let parents = commits[at].parents.iter();
+        parents.filter_map(|parent| index.get(parent).copied())
+    };
     let mut owners = vec![None; commits.len()];
     let mut stack = Vec::new();
     for (group_at, group) in groups.iter().enumerate() {
         let Some(&head) = index.get(&group.head) else {
             continue;
         };
+        // What the target had before, which a merge commit in the group can reach on another way.
+        // Without a listed base, none of that is listed.
+        let mut before = vec![false; commits.len()];
+        stack.extend(group.base.as_ref().and_then(|base| index.get(base)));
+        while let Some(at) = stack.pop() {
+            if !std::mem::replace(&mut before[at], true) {
+                stack.extend(parents(at));
+            }
+        }
         stack.push(head);
         while let Some(at) = stack.pop() {
-            let info = &commits[at];
-            if owners[at].is_some() || group.base.as_ref() == Some(&info.id) {
-                continue;
+            if owners[at].is_none() && !before[at] {
+                owners[at] = Some(group_at);
+                stack.extend(parents(at));
             }
-            owners[at] = Some(group_at);
-            stack.extend(info.parents.iter().filter_map(|parent| index.get(parent)));
         }
     }
     owners
@@ -427,4 +437,79 @@ pub async fn compare_changes(
         &to,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use jj_lib::backend::{ChangeId, MillisSinceEpoch, Signature, Timestamp};
+
+    use super::*;
+
+    fn id(name: &str) -> CommitId {
+        CommitId::from_bytes(name.as_bytes())
+    }
+
+    fn commit(name: &str, parents: &[&str]) -> CommitInfo {
+        let signature = Signature {
+            name: String::new(),
+            email: String::new(),
+            timestamp: Timestamp {
+                timestamp: MillisSinceEpoch(0),
+                tz_offset: 0,
+            },
+        };
+        CommitInfo {
+            id: id(name),
+            change_id: ChangeId::from_bytes(name.as_bytes()),
+            commit_prefix_len: 1,
+            change_prefix_len: 1,
+            parents: parents.iter().map(|parent| id(parent)).collect(),
+            description: String::new(),
+            author: signature.clone(),
+            committer: signature,
+            conflicted: false,
+            divergent: false,
+            signed: false,
+        }
+    }
+
+    fn landed(head: &str, base: &str) -> Landed {
+        Landed {
+            head: id(head),
+            base: Some(id(base)),
+            proposal_id: ProposalId::new(),
+            merged_by_id: None,
+            reference: MergedGroupRef {
+                proposal_number: 1,
+                proposal_title: String::new(),
+                source_ref: String::new(),
+                merge_order: None,
+                merged_by: None,
+                merged_at: None,
+            },
+        }
+    }
+
+    /// `jj new main feature` with `feature` right on `main`: once `feature` has landed, the merge lands
+    /// on it, and reaches what was on `main` before through its other parent.
+    #[test]
+    fn a_landed_merge_commit_takes_nothing_that_was_there_before() {
+        let commits = [
+            commit("merge", &["pushed", "feature"]),
+            commit("feature", &["pushed"]),
+            commit("pushed", &["earlier"]),
+            commit("earlier", &["from"]),
+        ];
+        let groups = [landed("feature", "pushed"), landed("merge", "feature")];
+        assert_eq!(owners(&commits, &groups), [Some(1), Some(0), None, None]);
+        // A side that the target didn't have belongs to the merge.
+        let commits = [
+            commit("merge", &["base", "side"]),
+            commit("side", &["earlier"]),
+            commit("base", &["earlier"]),
+            commit("earlier", &["from"]),
+        ];
+        let groups = [landed("merge", "base")];
+        assert_eq!(owners(&commits, &groups), [Some(0), Some(0), None, None]);
+    }
 }

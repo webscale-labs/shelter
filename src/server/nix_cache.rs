@@ -14,7 +14,7 @@
 //!
 //! | Request | Answer |
 //! | --- | --- |
-//! | `nix-cache-info` | the store directory, mass-query flag, priority, and the cache key |
+//! | `nix-cache-info` | the store directory, mass-query flag, and priority |
 //! | `{hash}.narinfo` | the signed metadata of that NAR |
 //! | `nar/{hash}.nar` | the NAR bytes |
 //!
@@ -47,19 +47,19 @@ use crate::server::project_data::ProjectFiles;
 use crate::server::proposals::rows::project_id;
 use crate::server::reads;
 use crate::server::storage::ProjectId as StorageProjectId;
-use crate::server::storage::{NewNar, Storage, now_millis};
+use crate::server::storage::{NewNar, Storage, now_millis, stored_response};
 use crate::server::typeid::ProjectId;
 
 /// The priority the cache advertises to Nix (lower is preferred).
 const PRIORITY: u8 = 40;
 
-/// The largest number of store paths one export may publish.
-const MAX_EXPORT_ENTRIES: usize = 512;
+/// The largest number of store paths one export may publish, as in Playpen's `export-cache.py`.
+const MAX_EXPORT_ENTRIES: usize = 4096;
 
 /// The largest NAR the host stores (a single store path's dump).
 const MAX_NAR_BYTES: u64 = 512 << 20;
 
-const MAX_MANIFEST_BYTES: u64 = 4 << 20;
+const MAX_MANIFEST_BYTES: u64 = 16 << 20;
 
 /// The file of the key that signed the caches of all projects in older servers.
 const OLD_KEY_FILE: &str = "nix-cache.key";
@@ -270,7 +270,7 @@ impl Export {
     }
 
     /// Reads the text of [`Self::narinfo`], also with a signature.
-    fn from_narinfo(text: &str) -> anyhow::Result<Self> {
+    pub(super) fn from_narinfo(text: &str) -> anyhow::Result<Self> {
         let field = |name: &str| {
             text.lines()
                 .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
@@ -377,7 +377,6 @@ pub async fn narinfo(state: &AppState, path: &str, hash: &str) -> ApiResult<Stri
 pub async fn nar_response(state: &AppState, path: &str, hash: &str) -> ApiResult<Response> {
     use treat::axum::http::HeaderValue;
     use treat::axum::http::header;
-    use treat::axum::response::IntoResponse as _;
 
     if !nix_store::is_nix32(hash, SHA256_LEN) {
         return Err(no_nar("nar_not_found"));
@@ -386,7 +385,7 @@ pub async fn nar_response(state: &AppState, path: &str, hash: &str) -> ApiResult
     let Some(bytes) = project.storage.read_nar(project.id, hash, None).await? else {
         return Err(no_nar("nar_not_found"));
     };
-    let mut response = bytes.into_body().into_response();
+    let mut response = stored_response(bytes);
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
@@ -429,7 +428,8 @@ pub async fn publish(
 }
 
 /// A guest export on disk, all of it validated: the tar that the CI guest writes, with
-/// a `manifest.json` and a `nar/<hash>.nar` member for each of its entries.
+/// a `manifest.json` and a `nar/<hash>.nar` member for each different NAR of its entries. Store paths with
+/// the same contents, such as two builds of one library, share theirs.
 ///
 /// Its methods block.
 pub struct Bundle {
@@ -499,15 +499,16 @@ impl Bundle {
                 nars.len() < MAX_EXPORT_ENTRIES,
                 "the bundle holds too many NARs"
             );
+            ensure!(
+                !nars.contains_key(hash),
+                "the bundle holds a NAR twice: {hash}"
+            );
             let nar = BundledNar {
                 offset: member.raw_file_position(),
                 size: member.size(),
                 sha256: sha256(&mut member)?,
             };
-            ensure!(
-                nars.insert(hash.to_owned(), nar).is_none(),
-                "the bundle holds a NAR twice: {hash}"
-            );
+            nars.insert(hash.to_owned(), nar);
         }
         let manifest = manifest.context("the bundle has no manifest.json")?;
         ensure!(
@@ -515,24 +516,26 @@ impl Bundle {
             "the bundle holds too many store paths"
         );
         let mut entries = Vec::with_capacity(manifest.entries.len());
-        let mut seen = HashSet::new();
+        let mut paths = HashSet::new();
+        let mut listed = HashSet::new();
         for export in manifest.entries {
+            export.validate()?;
             ensure!(
-                seen.insert(export.nar_hash.clone()),
-                "the bundle lists a NAR twice: {}",
-                export.nar_hash
+                paths.insert(export.path_hash().to_owned()),
+                "the bundle lists {} twice",
+                export.store_path
             );
             let nar = nars
-                .remove(&export.nar_hash)
+                .get(&export.nar_hash)
                 .with_context(|| format!("the bundle lacks the NAR of {}", export.store_path))?;
-            export.validate()?;
             export.validate_nar(nar.size, &nar.sha256)?;
+            listed.insert(export.nar_hash.clone());
             entries.push((export, nar.offset));
         }
         ensure!(
-            nars.is_empty(),
+            listed.len() == nars.len(),
             "the bundle holds {} NARs its manifest does not list",
-            nars.len()
+            nars.len() - listed.len()
         );
         Ok(Self { file, entries })
     }
@@ -779,14 +782,33 @@ mod tests {
     }
 
     #[test]
-    fn two_store_paths_with_the_same_nar_are_refused() {
-        let nar: &[u8] = b"a NAR body";
-        let hash = nar_hash(nar);
-        let manifest = manifest(&[nar, nar]);
-        refused(&bundle_tar(&manifest, &[(&hash, nar)]), "lists a NAR twice");
+    fn store_paths_with_the_same_contents_share_a_nar() {
+        let nars: [&[u8]; 3] = [b"a NAR body", b"another", b"a NAR body"];
+        let hashes = nars.map(nar_hash);
+        let members = [(&*hashes[0], nars[0]), (&*hashes[1], nars[1])];
+        let bundle = open(&bundle_tar(&manifest(&nars), &members)).unwrap();
+        assert_eq!(bundle.len(), 3);
+        for index in 0..3 {
+            let entry = bundle.entry(index).unwrap();
+            assert!(
+                entry
+                    .export()
+                    .store_path
+                    .ends_with(&format!("{index}-demo"))
+            );
+            assert_eq!(entry.nar, nars[index]);
+        }
+
         refused(
-            &bundle_tar(&manifest, &[(&hash, nar), (&hash, nar)]),
+            &bundle_tar(&manifest(&nars), &[members[0], members[1], members[0]]),
             "holds a NAR twice",
+        );
+        let mut twice: serde_json::Value = serde_json::from_str(&manifest(&nars[..1])).unwrap();
+        let entry = twice["entries"][0].clone();
+        twice["entries"].as_array_mut().unwrap().push(entry);
+        refused(
+            &bundle_tar(&twice.to_string(), &members[..1]),
+            "0-demo twice",
         );
     }
 }

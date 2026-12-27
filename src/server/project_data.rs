@@ -16,6 +16,7 @@ use crate::server::ci;
 use crate::server::ci_options;
 use crate::server::entities::project;
 use crate::server::query::statement;
+use crate::server::repo::jj_repo;
 use crate::server::typeid::ProjectId;
 
 /// What a directory of the data directory holds for each project.
@@ -66,6 +67,13 @@ impl ProjectFiles {
     }
 }
 
+/// The directories in `data_dir` with a subdirectory per project.
+pub(crate) fn roots(data_dir: &Path) -> impl Iterator<Item = PathBuf> {
+    ProjectFiles::ALL
+        .into_iter()
+        .map(|kind| kind.root(data_dir))
+}
+
 /// Deletes the files of `project`, also the sources that CI fetched with its credentials, trying
 /// every kind before it reports the first failure. Blocks.
 ///
@@ -86,6 +94,10 @@ pub(crate) fn remove(data_dir: &Path, project: &ProjectId) -> anyhow::Result<()>
 /// Deletes the files that no project owns: those of projects deleted while a job still wrote
 /// them, or by a server that stopped or could not delete them.
 pub(crate) async fn sweep(state: &AppState) -> anyhow::Result<()> {
+    for dir in state.registry.storage().ownerless_jj_dirs().await? {
+        tracing::info!(path = %dir.display(), "deleting the jj cache of a deleted project");
+        jj_repo::delete_cache(dir).await;
+    }
     let data_dir = state.data_dir.clone();
     let found = tokio::task::spawn_blocking(move || list(&data_dir)).await??;
     if found.is_empty() {
@@ -128,8 +140,7 @@ pub(crate) async fn sweep(state: &AppState) -> anyhow::Result<()> {
 /// Every entry of the directories of [`ProjectFiles`], by its name.
 fn list(data_dir: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
     let mut found = Vec::new();
-    for kind in ProjectFiles::ALL {
-        let root = kind.root(data_dir);
+    for root in roots(data_dir) {
         let entries = match std::fs::read_dir(&root) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -213,10 +224,18 @@ mod tests {
         }
         assert!(kept.1.iter().all(|dir| dir.join("a/b/secret").exists()));
 
-        // A job that still ran wrote more.
+        // A job that still ran wrote more, and the server stopped before it deleted the jj cache.
         let late = fill(&state, &projects[0].0);
+        let jj = |id: &ProjectId| {
+            let id = crate::server::storage::ProjectId::new(*id.uuid().as_bytes());
+            let dir = state.registry.storage().jj_dir(id);
+            std::fs::create_dir_all(dir.join("repo")).unwrap();
+            dir
+        };
+        let (late_jj, kept_jj) = (jj(&projects[0].0), jj(&kept.0));
         sweep(&state).await.unwrap();
         assert!(late.iter().all(|dir| !dir.exists()), "{late:?}");
+        assert!(!late_jj.exists() && kept_jj.exists());
         assert!(kept.1.iter().all(|dir| dir.join("a/b/secret").exists()));
     }
 }

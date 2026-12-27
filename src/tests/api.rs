@@ -970,6 +970,8 @@ async fn uploads_validate_known_objects_has_is_capped_and_etags_match_loosely() 
         )
         .await;
         assert_eq!(reply.status, StatusCode::NOT_MODIFIED, "{if_none_match}");
+        let cache_control = &reply.headers["cache-control"];
+        assert_eq!(cache_control, "private, no-cache", "{if_none_match}");
     }
     let reply = send(
         &app,
@@ -1426,6 +1428,20 @@ async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writer
             ),
         ]
     );
+    // Nor a bookmark or tag that reads as a commit.
+    let id = hex::encode_upper(&c1);
+    let update_id = update(&id, None, Some(&c2));
+    let request = pb::PushRequest {
+        bookmarks: vec![update_id.clone()],
+        tags: vec![update_id],
+        ..Default::default()
+    };
+    let response = super::push(&app, PATH, request).await;
+    assert!(!response.accepted);
+    let refused =
+        ["bookmark", "tag"].map(|kind| format!("{kind} name {id} looks like a commit ID"));
+    let messages: Vec<&str> = outcomes(&response).iter().map(|(_, _, why)| *why).collect();
+    assert_eq!(messages, refused);
 
     // The server creates one.
     let created = publish(

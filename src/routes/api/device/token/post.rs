@@ -5,17 +5,17 @@
 
 use std::sync::Arc;
 
-use treat::axum::body::Bytes;
+use treat::axum::body::Body;
 use treat::axum::extract::State;
-use treat::axum::response::Response;
+use treat::axum::response::{IntoResponse as _, Response};
 use treat::extract::Context;
 
 use crate::AppState;
+use crate::server::visitors;
 
-pub async fn handler(
-    State(state): State<Arc<AppState>>,
-    context: Context,
-    body: Bytes,
-) -> Response {
-    state.auth.device().token(&context, &body).await
+pub async fn handler(State(state): State<Arc<AppState>>, context: Context, body: Body) -> Response {
+    match visitors::read_form(&state, body).await {
+        Ok(form) => state.auth.device().token(&context, &form.bytes).await,
+        Err(err) => err.into_response(),
+    }
 }

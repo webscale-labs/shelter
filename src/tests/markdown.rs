@@ -144,6 +144,146 @@ fn long_document(size: usize) -> String {
     text
 }
 
+/// The HTML of each of `texts`, without the attributes that only style it.
+fn render_bare(texts: &[&str]) -> Vec<String> {
+    let texts: Vec<String> = texts.iter().map(|text| (*text).to_owned()).collect();
+    let styling = regex::Regex::new(
+        r#" (?:class|data-slot|loading)="[^"]*"|</?(?:span|div)(?: [^>]*)?>|</?tbody>"#,
+    )
+    .unwrap();
+    let pages = render(&texts);
+    pages
+        .iter()
+        .map(|html| styling.replace_all(html, "").into_owned())
+        .collect()
+}
+
+fn assert_renders(cases: &[(&str, &str)]) {
+    let texts: Vec<&str> = cases.iter().map(|(text, _)| *text).collect();
+    for ((text, expected), html) in cases.iter().zip(render_bare(&texts)) {
+        assert_eq!(html, *expected, "{text:?}");
+    }
+}
+
+#[test]
+fn brackets_are_text_unless_they_have_an_address() {
+    assert_renders(&[
+        (
+            "arr[0] and map[key][1], [WIP] Please",
+            "<p>arr[0] and map[key][1], [WIP] Please</p>",
+        ),
+        (
+            "[the docs][ref], [ref][], [Ref] and [no][such]\n\n[ref]: https://a.example/?a&amp;b \"Title\"",
+            "<p><a href=\"https://a.example/?a&amp;b\" title=\"Title\">the docs</a>, \
+             <a href=\"https://a.example/?a&amp;b\" title=\"Title\">ref</a>, \
+             <a href=\"https://a.example/?a&amp;b\" title=\"Title\">Ref</a> and [no][such]</p>",
+        ),
+        (
+            "## [1.2.0]\n\n> [1.2.0]: https://a.example",
+            "<h2 id=\"doc-120\"><a href=\"https://a.example\">1.2.0</a></h2><blockquote></blockquote>",
+        ),
+        (
+            "![*An* image][pic]\n\n[pic]: a\\_b.png",
+            "<p><img src=\"a_b.png\" alt=\"An image\"/></p>",
+        ),
+        (
+            "[see [1] here](a.md) and [![badge]][ci]\n\n[badge]: b.svg\n[ci]: c",
+            "<p><a href=\"a.md\">see [1] here</a> and <a href=\"c\"><img src=\"b.svg\" alt=\"badge\"/></a></p>",
+        ),
+        // Not a definition, but a footnote, and an address that is refused.
+        (
+            "Text[^1] [x](javascript:a)\n\n[^1]: note",
+            "<p>Text[^1] x</p><p>[^1]: note</p>",
+        ),
+    ]);
+}
+
+#[test]
+fn an_empty_cell_keeps_its_column() {
+    let head = "| Name | Old | New |\n| :-- | --: | :-: |\n";
+    let table = |rows: &str| {
+        format!(
+            "<table><thead><tr><th align=\"left\">Name</th><th align=\"right\">Old</th>\
+             <th align=\"center\">New</th></tr></thead>{rows}</table>"
+        )
+    };
+    let row = |[name, old, new]: [&str; 3]| {
+        format!(
+            "<tr><td align=\"left\">{name}</td><td align=\"right\">{old}</td><td align=\"center\">{new}</td></tr>"
+        )
+    };
+    let text = format!(
+        "{head}| cpu | | 3 |\n| | 1 | 2 |\na || c\n| short |\n| 1 | 2 | 3 | 4 |\n| `a \\| b` | c \\| d | |"
+    );
+    let rows = [
+        ["cpu", "", "3"],
+        ["", "1", "2"],
+        ["a", "", "c"],
+        ["short", "", ""],
+        ["1", "2", "3"],
+        ["<code>a | b</code>", "c | d", ""],
+    ];
+    assert_renders(&[(&text, &table(&rows.map(row).concat()))]);
+}
+
+#[test]
+fn code_shows_as_it_is_written() {
+    assert_renders(&[
+        (
+            "1. Run\n\n   ```sh\n   docker run \\\n     image\n\n   next\n   ```",
+            "<ol><li><p>Run</p><pre><code>docker run \\\n  image\n\nnext</code></pre></li></ol>",
+        ),
+        (
+            "> ```\n> a\n>  b\n> ```",
+            "<blockquote><pre><code>a\n b</code></pre></blockquote>",
+        ),
+        ("    a\n\n      b\n", "<pre><code>a\n\n  b</code></pre>"),
+        ("  ```\n  a\n    b\n  ```", "<pre><code>a\n  b</code></pre>"),
+        ("  ```\n\n  a\n  ```", "<pre><code>\na</code></pre>"),
+        (
+            "- ```\n\n    a\n  ```",
+            "<ul><li><pre><code>\n  a</code></pre></li></ul>",
+        ),
+        (
+            "> `a\n> b` and `` ` ``",
+            "<blockquote><p><code>a b</code> and <code>`</code></p></blockquote>",
+        ),
+    ]);
+}
+
+#[test]
+fn windows_line_ends_change_nothing() {
+    let text = "<p align=\"center\">\nlogo\n</p>\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\nx  \ny\n\n\
+                ```\na\nb\n```\n\n[ref]: a.md\n\n[ref]\n";
+    let pages = render(&[text.to_owned(), text.replace('\n', "\r\n")]);
+    assert_eq!(pages[0], pages[1]);
+    for part in ["<table", "<br/>", "<pre", "href=\"a.md\""] {
+        assert!(pages[1].contains(part), "{part}: {}", pages[1]);
+    }
+}
+
+#[test]
+fn other_markup_follows_commonmark_and_github() {
+    assert_renders(&[
+        // Only an empty line makes the paragraphs of a list.
+        (
+            "- a\n  - b\n- [x] c",
+            "<ul><li>a<ul><li>b</li></ul></li><li><input type=\"checkbox\" disabled=\"\" readOnly=\"\" checked=\"\"/>c</li></ul>",
+        ),
+        ("- a\n\n- b", "<ul><li><p>a</p></li><li><p>b</p></li></ul>"),
+        (
+            "~one~ ~~two~~ ~~~three~~~ ~5 and ~6",
+            "<p><del>one</del> <del>two</del> ~~~three~~~ ~5 and ~6</p>",
+        ),
+        ("&nbsp;a &rarr; &#8594; &eacute;", "<p>\u{a0}a → → é</p>"),
+        ("<!-- a --> kept\n\n<!-- gone -->", "<p> kept</p>"),
+        (
+            "[www.a.example](b)",
+            "<p><a href=\"b\">www.a.example</a></p>",
+        ),
+    ]);
+}
+
 /// Names that every JavaScript object has are no entities.
 #[test]
 fn an_unknown_entity_shows_as_it_is() {
@@ -199,10 +339,68 @@ fn a_long_document_shows_in_full() {
 /// So many small blocks parse in no time, but React takes seconds for them.
 #[test]
 fn a_text_of_too_many_blocks_shows_as_it_is() {
-    let texts = [fill("a\n\n", 1_000_000), fill("`a` ", 1_000_000)];
+    let texts = [
+        fill("a\n\n", 1_000_000),
+        fill("`a` ", 1_000_000),
+    ];
     for (html, text) in render(&texts).iter().zip(&texts) {
         assert!(is_plain(html, text));
     }
+}
+
+/// A page has a limited multiple of its text, whatever the text makes it repeat.
+#[test]
+fn a_short_text_makes_no_long_page() {
+    let half = 32_000;
+    let long = "b".repeat(half);
+    let uses = |label: &str| fill(&format!("{label}\n\n"), half);
+    let mut texts: Vec<String> = [
+        format!("[a]: http://x/{long}\n\n{}", fill("[a][a][a]\n\n", half)),
+        format!("[a]: http://x/{long}\n\n{}", uses("![a]")),
+        format!("[a]: x \"{long}\"\n\n{}", uses("[a]")),
+        format!("[a]: {long}\n\n{}", uses("[b][a]")),
+        // A refused address shows nothing, but takes time to read.
+        format!("[a]: foo:{long}\n\n{}", uses("[a]")),
+    ]
+    .into();
+    // Each row shows a cell for each of the columns.
+    let wide = |columns, rows| {
+        let line = |cell: &str| cell.repeat(columns);
+        format!("{}\n{}\n{}", line("|a"), line("|-"), "|\n".repeat(rows))
+    };
+    texts.push(wide(1_500, 1_500));
+    let pages = render(&texts);
+    for (text, html) in texts.iter().zip(&pages) {
+        assert!(!html.contains(REASON));
+        let ratio = html.len() / text.len();
+        assert!(ratio < 100, "{ratio}: {}", &text[..40]);
+    }
+    // What has no room shows its source.
+    assert!(pages[0].contains(">a</span></a>") && pages[0].contains("[a][a][a]</p>"));
+    // Usual texts have room for all.
+    let texts = [
+        format!("{}\n\n[a]: https://a.example/{}", fill("[a] ", 4_000), "b".repeat(80)),
+        wide(20, 100),
+    ];
+    let pages = render(&texts);
+    assert_eq!(pages[0].matches("<a ").count(), 1_000);
+    assert_eq!(pages[1].matches("<td").count(), 2_000);
+}
+
+/// The budget of the parser doesn't cover what rendering does.
+#[test]
+fn rendering_takes_no_longer_for_odd_code() {
+    let texts = [
+        format!("` {}`", "a".repeat(1_000_000)),
+        format!("` {}`", " a".repeat(500_000)),
+        "` a ` ` a` `a ` `  `".to_owned(),
+    ];
+    let pages = render(&texts);
+    assert!(pages[0].contains("> aaa"));
+    assert_eq!(
+        render_bare(&[&texts[2]]),
+        ["<p><code>a</code> <code> a</code> <code>a </code> <code>  </code></p>"]
+    );
 }
 
 #[test]
@@ -314,6 +512,47 @@ fn a_text_that_shows_as_it_is_has_no_links_and_no_title() {
 }
 
 /// A table ends at a line `---`, which is a rule. It was a heading with the source of the table.
+/// The parts of a page that patterns look for take no longer in text made for them.
+#[test]
+fn addresses_and_conflict_labels_are_read_in_no_time() {
+    let result = run_bun(
+        r##"
+        // Vite provides the routes.
+        Bun.plugin({ name: "routes", setup: (build) => build.module("$routes", () => ({ exports: { href: () => "" }, loader: "object" })) });
+        const { resolveRepoPath } = await import("./src/lib/project-route.ts");
+        const { parseJjConflictMarkers } = await import("./src/components/ui/conflict-view.tsx");
+        const start = performance.now();
+        const paths = ["?".repeat(1_000_000) + "\u2028x", "../b.md?x#y", "b.md#x\n?", "#x"].map((target) => resolveRepoPath("docs/a.md", target));
+        const labels = ["main to it to side #1", "a to ".repeat(200_000) + "\u2028x"].map((label) => {
+          const text = `<<<<<<< Conflict 1 of 1\n%%%%%%% diff from ${label}\n-a\n+b\n+++++++ side #2\nc\n>>>>>>> Conflict 1 of 1 ends\n`;
+          const conflict = parseJjConflictMarkers(text).find((region) => region.kind === "conflict");
+          return [conflict.bases[0].label.slice(0, 10), conflict.sides[0].label];
+        });
+        console.log(JSON.stringify([paths, labels, performance.now() - start < 5_000]));
+        "##,
+        &Value::Null,
+    );
+    let expected = json!([
+        ["docs", "b.md", "docs/b.md", "docs"],
+        [["main to it", "side #1"], ["a to a to ", "\u{2028}x"]],
+        true
+    ]);
+    assert_eq!(result, expected);
+}
+
+/// Link definitions show nothing, so they don't count as parts of the page. Footnotes do.
+#[test]
+fn a_long_changelog_shows_with_its_formatting() {
+    let entries = |label: &str| -> String {
+        (0..15_000)
+            .map(|at| format!("- [{label}{at}]\n\n[{label}{at}]: https://a.example/{at}\n\n"))
+            .collect()
+    };
+    let pages = render(&[entries("v"), entries("^") + &entries("^")]);
+    assert_eq!(pages[0].matches("<a ").count(), 15_000);
+    assert!(pages[1].contains(REASON));
+}
+
 #[test]
 fn a_rule_can_follow_a_table() {
     let html = &render(&["| a |\n| - |\n| b |\n---\nafter\n".to_owned()])[0];

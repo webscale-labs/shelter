@@ -2,23 +2,29 @@
 //! [`crate::server::signing_keys`]): signatures made the way Git and jj make them, the REST
 //! key API, and the merge gate's need for verified signatures.
 
+use ed25519_dalek::Signer as _;
 use jj_lib::backend::{ChangeId, CommitId, SecureSig};
 use serde_json::{Value, json};
+use sha2::Digest as _;
+use shelter_proto::http::SIGNING_KEY_NAMESPACE;
 use ssh_key::private::{Ed25519Keypair, KeypairData};
-use ssh_key::{HashAlg, LineEnding, PrivateKey};
+use ssh_key::public::{KeyData, SkEd25519};
+use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey, PublicKey, Signature, SshSig};
+use treat::RequestContext;
 use treat::axum::body::Body;
-use treat::axum::http::StatusCode;
+use treat::axum::http::{StatusCode, header};
 use treat::axum::response::Response;
+use treat::extract::FromTreatRequest as _;
 
 use super::objects::{COMMIT_TIME, change, commit_body, git_format};
-use super::{TestStore, body_bytes, insert_user};
+use super::{TestStore, TestUser, body_bytes, insert_user, user_with_token};
 use crate::AppState;
-use crate::server::entities::user;
+use crate::server::auth::ApiCaller;
 use crate::server::enums::ProjectRole;
 use crate::server::project::Limits;
 use crate::server::projects::MergeRules;
 use crate::server::proposals::stack::{self, DependencyGate, GroupStatus, Stack, StackCommit};
-use crate::server::signing::{CommitSignature, KeyRing};
+use crate::server::signing::{self, CommitSignature, KeyRing};
 use crate::server::signing_keys;
 use crate::server::typeid::ProjectId;
 
@@ -70,8 +76,33 @@ async fn json_body(response: Response) -> Value {
     serde_json::from_slice(&body_bytes(response).await).unwrap()
 }
 
-async fn rest_add(state: &AppState, caller: &user::Model, body: Value) -> Response {
-    signing_keys::rest_add(state, caller, Body::from(body.to_string())).await
+/// The request of `caller` that adds a key with the JSON `body`.
+async fn rest_add(state: &AppState, caller: &TestUser, body: Value) -> Response {
+    let mut request = treat::axum::http::Request::new(());
+    let headers = request.headers_mut();
+    headers.insert(header::AUTHORIZATION, caller.bearer().parse().unwrap());
+    request.extensions_mut().insert(state.auth.clone());
+    let context = RequestContext::for_test(request);
+    let caller = ApiCaller::from_treat_request(&context, state)
+        .await
+        .unwrap();
+    signing_keys::rest_add(state, &caller, Body::from(body.to_string())).await
+}
+
+async fn challenge(state: &AppState, caller: &TestUser) -> String {
+    let answer = json_body(signing_keys::rest_challenge(state, &caller.user)).await;
+    answer["challenge"].as_str().unwrap().to_owned()
+}
+
+/// The body that adds `key` titled `title`, with a proof that `caller` holds it.
+async fn proof(state: &AppState, caller: &TestUser, key: &PrivateKey, title: &str) -> Value {
+    let challenge = challenge(state, caller).await;
+    let signature = key
+        .sign(SIGNING_KEY_NAMESPACE, HashAlg::Sha512, challenge.as_bytes())
+        .unwrap()
+        .to_pem(LineEnding::LF)
+        .unwrap();
+    json!({ "title": title, "challenge": challenge, "signature": signature })
 }
 
 #[tokio::test]
@@ -144,16 +175,12 @@ async fn signatures_verify_only_with_registered_keys_of_active_users() {
 async fn rest_adds_lists_and_deletes_signing_keys() {
     let store = TestStore::new().await;
     let state = store.state(Limits::default()).await;
-    let alice = insert_user(&state, "alice", false).await;
-    let bob = insert_user(&state, "bob", false).await;
+    let alice = user_with_token(&state, "alice", false).await;
+    let bob = user_with_token(&state, "bob", false).await;
     let laptop = key(1, "alice@laptop");
 
-    let response = rest_add(
-        &state,
-        &alice,
-        json!({ "title": "Laptop", "public_key": public_line(&laptop) }),
-    )
-    .await;
+    let body = proof(&state, &alice, &laptop, "Laptop").await;
+    let response = rest_add(&state, &alice, body).await;
     assert_eq!(response.status(), StatusCode::CREATED);
     let created = json_body(response).await;
     assert_eq!(created["title"], "Laptop");
@@ -168,65 +195,177 @@ async fn rest_adds_lists_and_deletes_signing_keys() {
 
     // A key belongs to one user, whoever registers it again.
     for caller in [&alice, &bob] {
-        let response = rest_add(
-            &state,
-            caller,
-            json!({ "title": "", "public_key": public_line(&laptop) }),
-        )
-        .await;
+        let body = proof(&state, caller, &laptop, "").await;
+        let response = rest_add(&state, caller, body).await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(json_body(response).await["code"], "key_exists");
     }
-    for bad in [
-        "not a key",
-        "ssh-ed25519 AAAA",
-        format!("{}\n{}", public_line(&laptop), public_line(&key(3, ""))).as_str(),
-    ] {
-        let response = rest_add(&state, &alice, json!({ "public_key": bad })).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad:?}");
-        assert_eq!(json_body(response).await["code"], "bad_key");
-    }
-    let response = rest_add(
-        &state,
-        &alice,
-        json!({ "title": "x".repeat(101), "public_key": public_line(&key(4, "")) }),
-    )
-    .await;
+    let body = proof(&state, &alice, &key(4, ""), &"x".repeat(101)).await;
+    let response = rest_add(&state, &alice, body).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(json_body(response).await["code"], "bad_title");
 
-    // Without a comment or a title, the title is the algorithm.
-    let response = rest_add(
-        &state,
-        &bob,
-        json!({ "public_key": public_line(&key(5, "")) }),
-    )
-    .await;
+    // Without a title, it is the algorithm.
+    let body = proof(&state, &bob, &key(5, "bob@desk"), " ").await;
+    let response = rest_add(&state, &bob, body).await;
     assert_eq!(response.status(), StatusCode::CREATED);
     assert_eq!(json_body(response).await["title"], "ssh-ed25519");
 
-    let listed = json_body(signing_keys::rest_list(&state, &alice).await).await;
+    let listed = json_body(signing_keys::rest_list(&state, &alice.user).await).await;
     assert_eq!(listed.as_array().unwrap().len(), 1);
     assert_eq!(listed[0]["id"], id.as_str());
-    let listed = json_body(signing_keys::rest_list(&state, &bob).await).await;
+    let listed = json_body(signing_keys::rest_list(&state, &bob.user).await).await;
     assert_eq!(listed.as_array().unwrap().len(), 1);
 
     // Only the owner deletes a key.
-    let response = signing_keys::rest_delete(&state, &bob, &id).await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert_eq!(json_body(response).await["code"], "not_found");
-    let response = signing_keys::rest_delete(&state, &alice, &id).await;
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    let response = signing_keys::rest_delete(&state, &alice, &id).await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    let response = signing_keys::rest_delete(&state, &alice, "nonsense").await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    let listed = json_body(signing_keys::rest_list(&state, &alice).await).await;
+    for (caller, id, status) in [
+        (&bob, id.as_str(), StatusCode::NOT_FOUND),
+        (&alice, &id, StatusCode::NO_CONTENT),
+        (&alice, &id, StatusCode::NOT_FOUND),
+        (&alice, "nonsense", StatusCode::NOT_FOUND),
+    ] {
+        let response = signing_keys::rest_delete(&state, &caller.user, id).await;
+        assert_eq!(response.status(), status);
+    }
+    let listed = json_body(signing_keys::rest_list(&state, &alice.user).await).await;
     assert_eq!(listed, json!([]));
 
-    // A deleted key can be registered again, by anyone.
-    let response = rest_add(&state, &bob, json!({ "public_key": public_line(&laptop) })).await;
+    // A deleted key can be registered again, by anyone who holds it.
+    let body = proof(&state, &bob, &laptop, "").await;
+    let response = rest_add(&state, &bob, body).await;
     assert_eq!(response.status(), StatusCode::CREATED);
+}
+
+/// Nobody registers a key they can't sign with, and a proof serves only who got its challenge.
+#[tokio::test]
+async fn a_key_needs_a_proof_of_its_owner() {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let alice = user_with_token(&state, "alice", false).await;
+    let mallory = user_with_token(&state, "mallory", false).await;
+    let laptop = key(1, "");
+    let good = proof(&state, &alice, &laptop, "").await;
+    let armor = |namespace: &str, text: &str| {
+        let signature = laptop.sign(namespace, HashAlg::Sha512, text.as_bytes());
+        signature.unwrap().to_pem(LineEnding::LF).unwrap()
+    };
+    let with = |field: &str, value: String| {
+        let mut body = good.clone();
+        body[field] = value.into();
+        body
+    };
+    let text = good["challenge"].as_str().unwrap().to_owned();
+    // The key of the signature replaced by another one's.
+    let mut forged = SshSig::from_pem(good["signature"].as_str().unwrap()).unwrap();
+    forged = SshSig::new(
+        key(2, "").public_key().key_data().clone(),
+        forged.namespace(),
+        forged.hash_alg(),
+        forged.signature().clone(),
+    )
+    .unwrap();
+    let forged = forged.to_pem(LineEnding::LF).unwrap();
+    let mut later = text.clone();
+    later.replace_range(text.len() - 70..text.len() - 69, "9");
+    for (caller, body) in [
+        // Alice's proof doesn't bind her key to another account.
+        (&mallory, good.clone()),
+        (&alice, with("signature", public_line(&laptop))),
+        (&alice, with("signature", String::new())),
+        (&alice, with("signature", armor("git", &text))),
+        (
+            &alice,
+            with("signature", armor(SIGNING_KEY_NAMESPACE, "other")),
+        ),
+        (&alice, with("signature", forged)),
+        (&alice, with("challenge", String::new())),
+        // Another end, which the server didn't write.
+        (
+            &alice,
+            json!({
+                "signature": armor(SIGNING_KEY_NAMESPACE, &later),
+                "challenge": later,
+            }),
+        ),
+    ] {
+        let response = rest_add(&state, caller, body.clone()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(json_body(response).await["code"], "bad_proof", "{body}");
+    }
+    assert!(text.starts_with("http://localhost:7070 alice "), "{text}");
+    let response = rest_add(&state, &alice, good).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+}
+
+/// The command that the settings page shows, with each kind of key that `ssh-keygen` makes.
+#[tokio::test]
+async fn ssh_keygen_proves_keys_of_each_algorithm() {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let alice = user_with_token(&state, "alice", false).await;
+    let dir = tempfile::tempdir().unwrap();
+    for (kind, bits, algorithm) in [
+        ("ed25519", "256", "ssh-ed25519"),
+        ("ecdsa", "256", "ecdsa-sha2-nistp256"),
+        ("ecdsa", "384", "ecdsa-sha2-nistp384"),
+        ("rsa", "2048", "ssh-rsa"),
+    ] {
+        let path = dir.path().join(format!("{kind}{bits}"));
+        let made = std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", kind, "-b", bits, "-N", "", "-f"])
+            .arg(&path)
+            .status();
+        assert!(made.unwrap().success());
+        let challenge = challenge(&state, &alice).await;
+        let signed = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "printf %s '{challenge}' | ssh-keygen -Y sign -n {SIGNING_KEY_NAMESPACE} -f {}",
+                path.display()
+            ))
+            .output()
+            .unwrap();
+        let signature = String::from_utf8(signed.stdout).unwrap();
+        let body = json!({ "challenge": challenge, "signature": signature });
+        let response = rest_add(&state, &alice, body).await;
+        let status = response.status();
+        let added = json_body(response).await;
+        assert_eq!(status, StatusCode::CREATED, "{algorithm}: {added}");
+        assert_eq!(added["key_type"], algorithm);
+        let line = std::fs::read_to_string(path.with_extension("pub")).unwrap();
+        let public = PublicKey::from_openssh(&line).unwrap();
+        let fingerprint = public.fingerprint(HashAlg::Sha256).to_string();
+        assert_eq!(added["fingerprint"], fingerprint);
+    }
+}
+
+/// A hardware key signs a hash of the application, its flags, its counter, and the data.
+#[tokio::test]
+async fn a_hardware_key_proves_itself() {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let alice = user_with_token(&state, "alice", false).await;
+    let device = Ed25519Keypair::from_seed(&[77; 32]);
+    let public = KeyData::SkEd25519(SkEd25519::new(device.public, "ssh:"));
+    let challenge = challenge(&state, &alice).await;
+    let data = SshSig::signed_data(SIGNING_KEY_NAMESPACE, HashAlg::Sha512, challenge.as_bytes());
+    let mut suffix = vec![1];
+    suffix.extend(5_u32.to_be_bytes());
+    let mut signed = sha2::Sha256::digest("ssh:").to_vec();
+    signed.extend(&suffix);
+    signed.extend(sha2::Sha256::digest(data.unwrap()));
+    let key = ed25519_dalek::SigningKey::from_bytes(&[77; 32]);
+    let mut bytes = key.sign(&signed).to_bytes().to_vec();
+    bytes.extend(suffix);
+    let signature = Signature::new(Algorithm::SkEd25519, bytes).unwrap();
+    let signature = SshSig::new(public, SIGNING_KEY_NAMESPACE, HashAlg::Sha512, signature);
+    let signature = signature.unwrap().to_pem(LineEnding::LF).unwrap();
+    let body = json!({ "challenge": challenge, "signature": signature });
+    let response = rest_add(&state, &alice, body).await;
+    let status = response.status();
+    let added = json_body(response).await;
+    assert_eq!(status, StatusCode::CREATED, "{added}");
+    assert_eq!(added["key_type"], "sk-ssh-ed25519@openssh.com");
 }
 
 #[tokio::test]
@@ -302,4 +441,55 @@ async fn signature_gate_needs_verified_signatures() {
         reports[1].signatures.unverified_change_ids,
         [ChangeId::new(vec![2; 16]).reverse_hex()]
     );
+}
+
+/// What a request remembers of a signature is only whether it is valid: who made it follows the
+/// keys as they are now.
+#[tokio::test]
+async fn remembered_signatures_follow_the_registered_keys() {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let alice = insert_user(&state, "alice", false).await;
+    let bob = insert_user(&state, "bob", false).await;
+    let laptop = key(61, "");
+    let split = |payload: &[u8]| {
+        let (data, sig) = shelter_proto::git::commit_signature(payload)
+            .unwrap()
+            .unwrap();
+        SecureSig { data, sig }
+    };
+    // More than one batch.
+    let mut commits: Vec<_> = (0..150)
+        .map(|n| {
+            let unsigned = unsigned_commit(&format!("remembered {n}"));
+            split(&sign(&unsigned, &laptop, "git"))
+        })
+        .collect();
+    commits[70].data = commits[71].data.clone();
+    let signers = async || {
+        let keys = KeyRing::load(&state.db).await.unwrap();
+        let sigs = commits.iter().map(Some).chain([None]);
+        let mut found = signing::verify_commits(&keys, sigs).await.unwrap();
+        assert_eq!(found.pop(), Some(CommitSignature::Unsigned));
+        let forged = found.remove(70);
+        assert_eq!(forged, CommitSignature::Unverified);
+        let names = |signature: &CommitSignature| signature.signer().map(str::to_owned);
+        let first = names(&found[0]);
+        assert!(found.iter().all(|signature| names(signature) == first));
+        first
+    };
+
+    assert_eq!(signers().await, None);
+    let added = signing_keys::add(&state.db, &alice, "", &public_line(&laptop))
+        .await
+        .unwrap();
+    assert_eq!(signers().await.as_deref(), Some("alice"));
+    assert_eq!(signers().await.as_deref(), Some("alice"));
+    let removed = signing_keys::rest_delete(&state, &alice, &added.id).await;
+    assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+    assert_eq!(signers().await, None);
+    signing_keys::add(&state.db, &bob, "", &public_line(&laptop))
+        .await
+        .unwrap();
+    assert_eq!(signers().await.as_deref(), Some("bob"));
 }

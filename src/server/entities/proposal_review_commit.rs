@@ -13,6 +13,8 @@ pub struct Model {
     pub review_id: ProposalReviewId,
     #[sea_orm(primary_key, auto_increment = false)]
     pub change_id: String,
+    /// More than one commit of the stack can have the change.
+    #[sea_orm(primary_key, auto_increment = false)]
     pub commit_id: String,
     #[sea_orm(belongs_to, from = "review_id", to = "id", on_delete = "Cascade")]
     pub review: BelongsTo<super::proposal_review::Entity>,

@@ -9,12 +9,12 @@ use crate::AppState;
 use crate::server::auth::ApiCaller;
 use crate::server::signing_keys;
 
-/// Registers an SSH signing key for the caller from a JSON body `{"title"?, "public_key"}`, for a
-/// browser session or a bearer token.
+/// Registers an SSH signing key for the caller from a JSON body
+/// `{"title"?, "challenge", "signature"}`, for a fresh browser session or a bearer token.
 pub async fn handler(
     State(state): State<Arc<AppState>>,
     caller: Extract<ApiCaller>,
     body: Body,
 ) -> Response {
-    signing_keys::rest_add(&state, caller.user(), body).await
+    signing_keys::rest_add(&state, &caller, body).await
 }

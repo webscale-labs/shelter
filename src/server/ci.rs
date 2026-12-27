@@ -15,6 +15,7 @@ use std::io::Write as _;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail, ensure};
@@ -61,6 +62,8 @@ pub(super) const TRUNCATED: &str = "[Earlier output truncated]\n";
 pub(crate) struct Runner {
     pub(super) machine: guest::Machine,
     pub(super) slot: Arc<tokio::sync::Semaphore>,
+    /// How many deployments wait for `slot` ([`Self::urgent_slot`]).
+    wanted: AtomicUsize,
     live: parking_lot::Mutex<Option<LiveCheck>>,
 }
 
@@ -74,8 +77,29 @@ impl Runner {
         Ok(Arc::new(Self {
             machine: guest::Machine::open(vmm, image, state_dir, options)?,
             slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            wanted: AtomicUsize::new(0),
             live: parking_lot::Mutex::new(None),
         }))
+    }
+
+    /// Waits for the slot, and has the job that holds it make room if nobody waits for that one.
+    pub(crate) async fn urgent_slot(
+        &self,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, tokio::sync::AcquireError> {
+        struct Waits<'a>(&'a AtomicUsize);
+        impl Drop for Waits<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        self.wanted.fetch_add(1, Ordering::Relaxed);
+        let _waits = Waits(&self.wanted);
+        self.slot.acquire().await
+    }
+
+    /// Whether someone waits in [`Self::urgent_slot`]. No queued job says so: a deployment runs already.
+    pub(super) fn is_wanted(&self) -> bool {
+        self.wanted.load(Ordering::Relaxed) > 0
     }
 }
 
@@ -148,16 +172,10 @@ pub(super) mod guest {
         runner: &Runner,
         _: &super::Checkout,
         _: Option<i64>,
+        _: Option<&str>,
         _: CacheAccess,
     ) -> anyhow::Result<PreparedGuest> {
         match runner.machine {}
-    }
-
-    pub(crate) async fn set_repository(
-        guest: &PreparedGuest,
-        _: &serde_json::Value,
-    ) -> anyhow::Result<()> {
-        match *guest {}
     }
 
     pub(crate) async fn export_effect(
@@ -1604,7 +1622,13 @@ pub(super) async fn export_source(
     project: &ProjectId,
     commit: &str,
 ) -> anyhow::Result<Checkout> {
-    let temp = Arc::new(tempfile::Builder::new().prefix("shelter-ci-").tempdir()?);
+    // Below the runner's scratch directory, which a server empties when it starts.
+    let mut dir = tempfile::Builder::new();
+    let dir = dir.prefix("shelter-ci-");
+    let temp = Arc::new(match &state.ci {
+        Some(runner) => dir.tempdir_in(runner.machine.scratch())?,
+        None => dir.tempdir()?,
+    });
     std::fs::create_dir(temp.path().join("source"))?;
     let id = CommitId::try_from_hex(commit).context("Invalid check commit")?;
     let project = tokio::time::timeout(EXPORT_TIMEOUT, export(state, project, id, temp.clone()))

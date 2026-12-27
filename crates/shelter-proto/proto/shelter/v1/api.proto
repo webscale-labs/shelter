@@ -24,6 +24,10 @@ message ServerInfo {
   uint64 max_inline_pack_size = 5;
   // Object formats this server can host, e.g. ["git"].
   repeated string object_formats = 6;
+  // Largest sum of the decoded sizes of the frames of one pack.
+  uint64 max_pack_decoded_size = 7;
+  // Most frames in one pack.
+  uint64 max_pack_objects = 8;
 }
 
 // Describes how object IDs are computed. It is fixed when a project is

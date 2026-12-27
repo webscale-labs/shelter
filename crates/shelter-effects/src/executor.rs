@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,7 +18,7 @@ use shelter_proto::runner::{CredentialHit, EffectJobConfig, EffectResultSummary,
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant as Deadline;
 
-use crate::agent::{EphemeralKey, SshAgent, SshAgentBuilder};
+use crate::agent::{EphemeralKey, SshAgent, SshAgentBuilder, ssh_host};
 use crate::mask::MaskedLog;
 use crate::services::{MemoryStore, Recorder, STATE_HOST, Service, Store};
 use crate::{EffectHost, EffectReport, IMPORT_LIMIT_SECS, STATE_RULE};
@@ -54,6 +54,8 @@ pub struct ExecutorConfig {
 pub struct Executor {
     runtime: Arc<Runtime>,
     spec: SandboxSpec,
+    /// For the files with secrets that running effects read. Empty when the executor opens.
+    files: PathBuf,
 }
 
 /// How the builder ended.
@@ -86,9 +88,17 @@ impl Executor {
             SandboxSpec::new(Image::open(&config.image).context("open the effects image")?);
         spec.cpus = config.cpus;
         spec.memory_mib = config.memory_mib;
+        let runtime = Runtime::new(runtime).context("start the effects runtime")?;
+        // The runtime has locked the directory, so these are of a process that is gone.
+        let files = config.state_dir.join("files");
+        if files.try_exists()? {
+            std::fs::remove_dir_all(&files)?;
+        }
+        std::fs::DirBuilder::new().mode(0o700).create(&files)?;
         Ok(Self {
-            runtime: Runtime::new(runtime).context("start the effects runtime")?,
+            runtime,
             spec,
+            files,
         })
     }
 
@@ -231,9 +241,9 @@ impl Executor {
         });
 
         let files = tempfile::Builder::new()
-            .prefix("shelter-effect-files-")
-            .tempdir()?;
-        std::fs::set_permissions(files.path(), std::fs::Permissions::from_mode(0o700))?;
+            .prefix("effect-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(&self.files)?;
         for (name, text) in guest_files(config, &secrets.json)? {
             let path = files.path().join(name);
             std::fs::write(&path, text)?;
@@ -415,7 +425,12 @@ async fn start_agent(
         *key_id = Some(certificate.key_id);
     }
     for key in &config.ssh_keys {
-        agent.secret_key(&key.secret_id, &key.name, &key.private_key)?;
+        agent.secret_key(
+            &key.secret_id,
+            &key.name,
+            &key.private_key,
+            &key.allowed_hosts,
+        )?;
     }
     agent.start(&config.known_hosts)
 }
@@ -545,6 +560,9 @@ fn egress(config: &EffectJobConfig, state: &Path, recorder: &Path) -> anyhow::Re
             allowed.push(pattern(&other)?);
         }
     }
+    for host in config.ssh_keys.iter().flat_map(|key| &key.allowed_hosts) {
+        policy.allow.push(pattern(&ssh_host(host)?)?);
+    }
     for rule in &config.http_rules {
         let host = pattern(&rule.host)?;
         if rule.host != STATE_HOST && !recorded.contains(rule.host.as_str()) {
@@ -624,7 +642,7 @@ mod tests {
             assert!(file(serde_json::json!({ "secretsMap": map })).is_err());
         }
     }
-    use shelter_proto::runner::{EffectCredentialRuleRef, EffectHostEntryRef};
+    use shelter_proto::runner::{EffectCredentialRuleRef, EffectHostEntryRef, EffectSshKeyRef};
 
     fn policy(dry_run: bool, ssh_enabled: bool) -> EgressPolicy {
         let rule = |host: &str| EffectCredentialRuleRef {
@@ -646,6 +664,17 @@ mod tests {
                     allow_private: host.starts_with("db"),
                 })
                 .into(),
+            // The server sends no keys for a dry run.
+            ssh_keys: if dry_run {
+                Vec::new()
+            } else {
+                vec![EffectSshKeyRef {
+                    secret_id: "sec_1".into(),
+                    name: "DEPLOY".into(),
+                    private_key: String::new(),
+                    allowed_hosts: vec!["key.example".into(), "other.example:2222".into()],
+                }]
+            },
             http_rules: vec![rule("api.example")],
             recorded_hosts: if dry_run {
                 vec!["prod.example".into()]
@@ -685,10 +714,14 @@ mod tests {
             ("web.example", 22),
             ("db.example", 5432),
             ("api.example", 443),
+            ("key.example", 22),
+            ("other.example", 2222),
         ] {
             assert_eq!(reaches(&real, host, port), "network", "{host}:{port}");
         }
         assert_eq!(reaches(&real, "db.example", 443), "nothing");
+        assert_eq!(reaches(&real, "key.example", 443), "nothing");
+        assert_eq!(reaches(&real, "other.example", 22), "nothing");
         assert_eq!(reaches(&real, STATE_HOST, 80), "state");
 
         for (ssh, raw) in [(false, "nothing"), (true, "network")] {

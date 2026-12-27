@@ -25,11 +25,11 @@ mod objects;
 mod pending;
 mod project;
 mod proposal;
-mod proposals_file;
 mod push;
 mod remotes;
 mod runtime;
 mod servers;
+mod trunk;
 
 use std::io::Write as _;
 use std::path::Path;
@@ -164,6 +164,17 @@ impl RemoteArg {
     pub(crate) fn name(&self) -> Option<&str> {
         self.remote.as_deref()
     }
+
+    /// The project of `--project`, or of `$SHELTER_PROJECT` unless `--remote`
+    /// names another one.
+    pub(crate) fn or_project(&self, project: Option<&str>) -> Option<String> {
+        if project.is_some() || self.remote.is_some() {
+            return project.map(str::to_owned);
+        }
+        std::env::var("SHELTER_PROJECT")
+            .ok()
+            .filter(|project| !project.is_empty())
+    }
 }
 
 /// Writes `.jj/.gitignore` in a colocated workspace so Git (and editors, Nix,
@@ -252,9 +263,7 @@ async fn cmd_init(
     command: &CommandHelper,
     args: &InitArgs,
 ) -> Result<(), CommandError> {
-    if command.global_args().no_integrate_operation {
-        return Err(cli_error("--no-integrate-operation is not respected"));
-    }
+    refuse_unintegrated(command)?;
     if command.global_args().ignore_working_copy {
         return Err(cli_error("--ignore-working-copy is not respected"));
     }
@@ -315,6 +324,15 @@ async fn cmd_init(
         "Publish it with `shl project create <project>`, or connect an existing project with \
          `shl remote add origin <project>`."
     )?;
+    Ok(())
+}
+
+/// Refuses `--no-integrate-operation` for a command that also changes what no
+/// jj operation holds: Git refs, `remotes.toml`, or the server.
+pub(crate) fn refuse_unintegrated(command: &CommandHelper) -> Result<(), CommandError> {
+    if command.global_args().no_integrate_operation {
+        return Err(cli_error("--no-integrate-operation is not respected"));
+    }
     Ok(())
 }
 

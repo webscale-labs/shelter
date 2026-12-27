@@ -25,11 +25,15 @@ URL="$BASE/alice/demo"
 SERVER_PID= LAUNCHER_PID=
 # `npm start`'s launcher runs target/release/shelter-server inside the Treat
 # checkout's Nix shell with the local Bun runtime. SERVER_PID is the server
-# process itself, found by its port, so stopping it ends the launcher too.
+# process itself, found by its port, so stopping it ends the launcher too. Until
+# it listens, only the launcher is known, which gets a process group of its own.
 start_server() {
+  SERVER_PID=
+  set -m
   node "$ROOT/scripts/treat.mjs" start --listen "127.0.0.1:$PORT" --data "$TMP/server-data" \
     >>"$TMP/server.log" 2>&1 &
   LAUNCHER_PID=$!
+  set +m
   for _ in $(seq 600); do
     if curl -sf "$BASE/healthz" >/dev/null; then
       SERVER_PID="$(lsof -t -i "tcp:$PORT" -s tcp:LISTEN)"
@@ -41,7 +45,11 @@ start_server() {
   exit 1
 }
 stop_server() {
-  kill "$SERVER_PID" 2>/dev/null || true
+  if [[ -n "$SERVER_PID" ]]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+  elif [[ -n "$LAUNCHER_PID" ]]; then
+    kill -- "-$LAUNCHER_PID" 2>/dev/null || true
+  fi
   wait "$LAUNCHER_PID" 2>/dev/null || true
 }
 cleanup() {

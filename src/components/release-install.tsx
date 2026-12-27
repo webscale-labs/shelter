@@ -44,7 +44,7 @@ export function NixInstall({
       )}
       {href !== null && (
         <div className="flex min-w-0 flex-col gap-1.5">
-          <span className="text-caption text-muted-foreground">Or install the source archive as a flake:</span>
+          <span className="text-caption text-muted-foreground">Install the source archive as a flake:</span>
           <Snippet prompt copyButton="text">
             {origin === null ? "" : `nix profile install ${shellWord(`${origin}${href}`)}`}
           </Snippet>

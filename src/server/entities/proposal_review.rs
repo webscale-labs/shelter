@@ -19,6 +19,7 @@ pub struct Model {
     pub state: ProposalReviewState,
     pub content: Option<String>,
     pub op_seq: i64,
+    #[sea_orm(indexed)]
     pub target_group_id: Option<ProposalMergeGroupId>,
     pub created_at: DateTimeUtc,
     #[sea_orm(belongs_to, from = "proposal_id", to = "id", on_delete = "Cascade")]

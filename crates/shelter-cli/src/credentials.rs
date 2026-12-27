@@ -23,6 +23,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::Context as _;
+use anyhow::anyhow;
 use anyhow::bail;
 use serde::Deserialize;
 use serde::Serialize;
@@ -33,11 +34,7 @@ const FILE_ENV: &str = "SHELTER_CREDENTIALS";
 const TOKEN_ENV: &str = "SHELTER_TOKEN";
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(
-    untagged,
-    deny_unknown_fields,
-    expecting = "either `token` or both `username` and `password`"
-)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum Credential {
     Bearer { token: String },
     Basic { username: String, password: String },
@@ -62,7 +59,23 @@ struct CredentialsFile {
 
 impl CredentialsFile {
     fn parse(path: &Path, text: &str) -> anyhow::Result<Self> {
-        let file: Self = fsutil::parse_toml(path, text)?;
+        // The message of the parser can quote the file, which holds secrets.
+        let file: Self = toml::from_str(text).map_err(|err| {
+            let end = err.span().map_or(0, |span| span.start.min(text.len()));
+            let before = &text.as_bytes()[..end];
+            let line = before.iter().filter(|byte| **byte == b'\n').count() + 1;
+            let column = before
+                .iter()
+                .rev()
+                .take_while(|byte| **byte != b'\n')
+                .count()
+                + 1;
+            anyhow!(
+                "failed to parse {} at line {line}, column {column}: each server there has \
+                 either `token` or both `username` and `password`, in quotes",
+                path.display()
+            )
+        })?;
         let servers = file
             .servers
             .into_iter()
@@ -204,14 +217,19 @@ pub fn store(server: &str, credential: Credential) -> anyhow::Result<()> {
     write_file(&file)
 }
 
-/// Removes the entry for `server`. Returns whether there was one.
-pub fn remove(server: &str) -> anyhow::Result<bool> {
+/// Fails if [`store`] would, because the file can't be read as it is.
+pub fn check() -> anyhow::Result<()> {
+    read_file().map(drop)
+}
+
+/// Removes the entry for `server` and returns it.
+pub fn remove(server: &str) -> anyhow::Result<Option<Credential>> {
     let mut file = read_file()?;
-    if file.servers.remove(&normalize_server(server)).is_none() {
-        return Ok(false);
+    let removed = file.servers.remove(&normalize_server(server));
+    if removed.is_some() {
+        write_file(&file)?;
     }
-    write_file(&file)?;
-    Ok(true)
+    Ok(removed)
 }
 
 pub fn list() -> anyhow::Result<Vec<String>> {
@@ -308,6 +326,24 @@ mod tests {
             format!("{err:#}").contains("either `token` or both"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn an_error_does_not_quote_the_file() {
+        for text in [
+            "[servers.\"https://host\"]\ntoken = \"s3cret\n",
+            "servers = \"s3cret\"\n",
+            "[servers]\nhost = \"s3cret\"\n",
+            "[servers.\"https://host\"]\ntoken = s3cret\n",
+            "s3cret",
+        ] {
+            let Err(err) = CredentialsFile::parse(Path::new("credentials.toml"), text) else {
+                panic!("{text:?} parsed");
+            };
+            let message = format!("{err:?}");
+            assert!(!message.contains("s3cret"), "{message}");
+            assert!(message.contains("line "), "{message}");
+        }
     }
 
     #[test]

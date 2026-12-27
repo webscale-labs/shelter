@@ -14,6 +14,7 @@ pub struct Model {
     pub id: ProposalEventId,
     #[sea_orm(indexed)]
     pub proposal_id: ProposalId,
+    #[sea_orm(indexed)]
     pub actor_id: Option<UserId>,
     pub kind: ProposalEventKind,
     pub payload: Option<Json>,

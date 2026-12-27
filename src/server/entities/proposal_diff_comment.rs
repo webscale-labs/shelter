@@ -15,7 +15,9 @@ pub struct Model {
     pub id: ProposalDiffCommentId,
     #[sea_orm(indexed)]
     pub thread_id: ProposalDiffThreadId,
+    #[sea_orm(indexed)]
     pub author_id: UserId,
+    #[sea_orm(indexed)]
     pub review_id: Option<ProposalReviewId>,
     #[sea_orm(default_value = false)]
     pub is_pending: bool,

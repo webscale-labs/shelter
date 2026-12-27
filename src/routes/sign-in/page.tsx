@@ -7,9 +7,17 @@ import { Snippet } from "@/components/ui/snippet";
 import { localPath } from "@/lib/project-route";
 import type { PageProps } from "./$types";
 
+/** `SignInProblem` in `auth.rs`. */
+const PROBLEMS: Record<string, string> = {
+  refused: "This GitHub account can’t sign in here.",
+  too_many_attempts: "Too many attempts. Try again in a minute.",
+  failed: "Signing in with GitHub didn’t work. Try again.",
+};
+
 export default async function SignInPage({ request, response }: PageProps) {
   // Browsers drop tabs and line breaks from a URL, so `/\t/host` would lead off the site.
   const next = localPath(request.searchParams.get("next")?.replace(/[\t\r\n]/g, "") ?? "") ?? siteLinks.home;
+  const problem = PROBLEMS[request.searchParams.get("problem") ?? ""];
   const [user, enabled] = await Promise.all([visitorUser(), githubAuthEnabled()]);
   if (user) {
     return response.redirectLocal(next);
@@ -38,6 +46,7 @@ export default async function SignInPage({ request, response }: PageProps) {
               </p>
             )}
 
+            {problem !== undefined && <p role="alert" className="text-caption text-destructive">{problem}</p>}
             <KeptDraftNote />
             <GitHubSignInForm next={next} disabled={!enabled} />
 

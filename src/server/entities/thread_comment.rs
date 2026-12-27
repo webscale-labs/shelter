@@ -19,8 +19,6 @@ pub struct Model {
     pub work_item: BelongsTo<super::work_item::Entity>,
     #[sea_orm(belongs_to, from = "author_id", to = "id", on_delete = "Cascade")]
     pub author: BelongsTo<super::user::Entity>,
-    #[sea_orm(has_many)]
-    pub revisions: HasMany<super::thread_comment_revision::Entity>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

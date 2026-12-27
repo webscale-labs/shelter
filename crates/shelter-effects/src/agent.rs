@@ -10,10 +10,11 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, anyhow, ensure};
 use base64::Engine as _;
-use ed25519_dalek::{Signer as _, SigningKey};
+use ed25519_dalek::{Signer as _, SigningKey, Verifier as _};
 use parking_lot::Mutex;
+use shelter_proto::host_pattern::{self, canonical_host_pattern};
 use shelter_proto::runner::SshSignRef;
-use ssh_key::{Certificate, PrivateKey, private::Ed25519Keypair};
+use ssh_key::{Certificate, PrivateKey, PublicKey, Signature, private::Ed25519Keypair};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::AbortHandle;
@@ -36,6 +37,8 @@ struct Identity {
     comment: String,
     secret_id: Option<String>,
     key: SigningKey,
+    /// The only hosts for which it signs. Without any, all.
+    hosts: Vec<String>,
 }
 
 /// A new key that only lives in memory.
@@ -93,12 +96,21 @@ impl SshAgentBuilder {
             comment: key_id.to_owned(),
             secret_id: None,
             key: key.0,
+            hosts: Vec::new(),
         });
         Ok(())
     }
 
-    /// Adds the SSH key secret `name`.
-    pub fn secret_key(&mut self, secret_id: &str, name: &str, openssh: &str) -> anyhow::Result<()> {
+    /// Adds the SSH key secret `name`, which only signs for `hosts` if there are any.
+    pub fn secret_key(
+        &mut self,
+        secret_id: &str,
+        name: &str,
+        openssh: &str,
+        hosts: &[String],
+    ) -> anyhow::Result<()> {
+        let hosts = hosts.iter().map(|host| ssh_host(host));
+        let hosts = hosts.collect::<anyhow::Result<_>>()?;
         let parsed = parse_private_key(openssh)
             .with_context(|| format!("read the SSH key secret {name}"))?;
         let pair = parsed
@@ -113,6 +125,7 @@ impl SshAgentBuilder {
             comment: format!("secret:{name}"),
             secret_id: Some(secret_id.to_owned()),
             key: SigningKey::from_bytes(pair.private.as_ref()),
+            hosts,
         });
         Ok(())
     }
@@ -152,8 +165,8 @@ impl SshAgentBuilder {
 
 struct Shared {
     identities: Vec<Identity>,
-    /// The key of each host, in SSH's wire format, with the host's name.
-    hosts: Vec<(Vec<u8>, String)>,
+    /// The key of each host, in SSH's wire format, with the names of the host.
+    hosts: Vec<(Vec<u8>, Vec<String>)>,
     signs: Mutex<Vec<SshSignRef>>,
 }
 
@@ -180,18 +193,72 @@ impl SshAgent {
     }
 }
 
-/// The host keys of `known_hosts`. Hashed names stay unknown.
-fn host_keys(known_hosts: &str) -> Vec<(Vec<u8>, String)> {
-    known_hosts
+/// The host keys of `known_hosts`, each with the names of all its lines: `ssh-keyscan` writes one for each
+/// name. Hashed names stay unknown.
+fn host_keys(known_hosts: &str) -> Vec<(Vec<u8>, Vec<String>)> {
+    let lines = known_hosts
         .lines()
-        .filter(|line| !line.starts_with(['#', '@', '|']))
-        .filter_map(|line| {
-            let mut fields = line.split_ascii_whitespace();
-            let (names, _kind, key) = (fields.next()?, fields.next()?, fields.next()?);
-            let key = base64::engine::general_purpose::STANDARD.decode(key).ok()?;
-            Some((key, names.split(',').next()?.to_owned()))
-        })
-        .collect()
+        .filter(|line| !line.starts_with(['#', '@', '|']));
+    let lines = lines.filter_map(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        let (names, _kind, key) = (fields.next()?, fields.next()?, fields.next()?);
+        let key = base64::engine::general_purpose::STANDARD.decode(key).ok()?;
+        Some((key, names.split(',').map(str::to_owned)))
+    });
+    let mut hosts: Vec<(Vec<u8>, Vec<String>)> = Vec::new();
+    for (key, names) in lines {
+        match hosts.iter_mut().find(|(known, _)| *known == key) {
+            Some((_, all)) => all.extend(names),
+            None => hosts.push((key, names.collect())),
+        }
+    }
+    hosts
+}
+
+/// The host pattern of an entry of an SSH key's hosts, for port 22 unless it says another one.
+pub(crate) fn ssh_host(host: &str) -> anyhow::Result<String> {
+    let host = canonical_host_pattern(host).with_context(|| format!("invalid host {host:?}"))?;
+    Ok(match host_pattern::split_pattern(&host) {
+        (_, Some(_)) => host,
+        (_, None) => format!("{host}:22"),
+    })
+}
+
+/// Whether one of `patterns` covers the host `name` of `known_hosts`, which is `host` or `[host]:port`.
+fn covers(patterns: &[String], name: &str) -> bool {
+    let (host, port) = match name
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once("]:"))
+    {
+        Some((host, port)) => (host, port.parse().ok()),
+        None => (name, Some(22)),
+    };
+    let host = host.to_ascii_lowercase();
+    port.is_some_and(|port| {
+        let mut patterns = patterns.iter();
+        patterns.any(|pattern| host_pattern::covers(pattern, &host, port))
+    })
+}
+
+/// The login that a connection to the agent is for.
+struct Session {
+    id: Vec<u8>,
+    /// The names of its host.
+    host: Vec<String>,
+}
+
+/// Reads `session-bind@openssh.com`: the host's key, the session, and the host's signature of that. The
+/// guest could name any host whose public key it knows, but only the host itself can sign.
+fn bind(body: &mut &[u8], shared: &Shared) -> Option<Session> {
+    let (key, id, signature) = (take(body)?, take(body)?, take(body)?);
+    let (_, host) = shared.hosts.iter().find(|(known, _)| known == key)?;
+    let signature = Signature::try_from(signature).ok()?;
+    let key = PublicKey::from_bytes(key).ok()?;
+    key.key_data().verify(id, &signature).ok()?;
+    Some(Session {
+        id: id.to_vec(),
+        host: host.clone(),
+    })
 }
 
 fn put(buffer: &mut Vec<u8>, bytes: &[u8]) {
@@ -207,8 +274,8 @@ fn take<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
 }
 
 async fn serve(mut stream: UnixStream, shared: &Shared) -> std::io::Result<()> {
-    // The host of this connection: OpenSSH opens one for each login.
-    let mut host = None;
+    // OpenSSH opens a connection for each login.
+    let mut session = None;
     loop {
         let mut length = [0u8; 4];
         match stream.read_exact(&mut length).await {
@@ -221,14 +288,14 @@ async fn serve(mut stream: UnixStream, shared: &Shared) -> std::io::Result<()> {
         }
         let mut message = vec![0u8; length];
         stream.read_exact(&mut message).await?;
-        let answer = answer(&message, shared, &mut host).unwrap_or_else(|| vec![FAILURE]);
+        let answer = answer(&message, shared, &mut session).unwrap_or_else(|| vec![FAILURE]);
         let mut packet = Vec::with_capacity(answer.len() + 4);
         put(&mut packet, &answer);
         stream.write_all(&packet).await?;
     }
 }
 
-fn answer(message: &[u8], shared: &Shared, host: &mut Option<String>) -> Option<Vec<u8>> {
+fn answer(message: &[u8], shared: &Shared, session: &mut Option<Session>) -> Option<Vec<u8>> {
     let (&kind, mut body) = message.split_first()?;
     match kind {
         REQUEST_IDENTITIES => {
@@ -246,6 +313,15 @@ fn answer(message: &[u8], shared: &Shared, host: &mut Option<String>) -> Option<
                 .identities
                 .iter()
                 .find(|identity| identity.blob == blob)?;
+            // What a login signs starts with its session.
+            let host = session
+                .as_ref()
+                .filter(|session| take(&mut &*data) == Some(&session.id));
+            let host = host.map_or(&[][..], |session| &session.host);
+            let host = match &identity.hosts[..] {
+                [] => host.first(),
+                allowed => Some(host.iter().find(|name| covers(allowed, name))?),
+            };
             let mut signature = Vec::new();
             put(&mut signature, b"ssh-ed25519");
             put(&mut signature, &identity.key.sign(data).to_bytes());
@@ -254,7 +330,7 @@ fn answer(message: &[u8], shared: &Shared, host: &mut Option<String>) -> Option<
                 signs.push(SshSignRef {
                     key_id: identity.comment.clone(),
                     secret_id: identity.secret_id.clone(),
-                    host: host.clone(),
+                    host: host.cloned(),
                     at_ms: chrono::Utc::now().timestamp_millis(),
                 });
             }
@@ -263,12 +339,7 @@ fn answer(message: &[u8], shared: &Shared, host: &mut Option<String>) -> Option<
             Some(out)
         }
         EXTENSION if take(&mut body)? == b"session-bind@openssh.com" => {
-            let key = take(&mut body)?;
-            *host = shared
-                .hosts
-                .iter()
-                .find(|(known, _)| known == key)
-                .map(|(_, name)| name.clone());
+            *session = bind(&mut body, shared);
             Some(vec![SUCCESS])
         }
         _ => None,
@@ -278,7 +349,6 @@ fn answer(message: &[u8], shared: &Shared, host: &mut Option<String>) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signature, Verifier as _};
     use ssh_key::LineEnding;
 
     async fn ask(stream: &mut UnixStream, message: &[u8]) -> Vec<u8> {
@@ -292,6 +362,48 @@ mod tests {
         answer
     }
 
+    /// The key of a host, and its line in `known_hosts`.
+    fn host(seed: u8, names: &str) -> (SigningKey, String) {
+        let key = SigningKey::from_bytes(&[seed; 32]);
+        let public = PrivateKey::from(Ed25519Keypair::from_seed(&[seed; 32]));
+        let public = public.public_key().to_openssh().unwrap();
+        (key, format!("{names} {public}\n"))
+    }
+
+    /// Says that the connection is for `session` with the host whose public key is that of `host`, with a
+    /// signature by `signer`.
+    fn bind_to(host: &SigningKey, signer: &SigningKey, session: &[u8]) -> Vec<u8> {
+        let mut key = Vec::new();
+        put(&mut key, b"ssh-ed25519");
+        put(&mut key, host.verifying_key().as_bytes());
+        let mut signature = Vec::new();
+        put(&mut signature, b"ssh-ed25519");
+        put(&mut signature, &signer.sign(session).to_bytes());
+        let mut bind = vec![EXTENSION];
+        for part in [&b"session-bind@openssh.com"[..], &key, session, &signature] {
+            put(&mut bind, part);
+        }
+        bind.push(0);
+        bind
+    }
+
+    /// Asks for the signature of a login in `session` with the key `blob`.
+    fn login(blob: &[u8], session: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let mut data = Vec::new();
+        put(&mut data, session);
+        data.push(50);
+        let mut sign = vec![SIGN_REQUEST];
+        put(&mut sign, blob);
+        put(&mut sign, &data);
+        sign.extend_from_slice(&[0; 4]);
+        (sign, data)
+    }
+
+    async fn first_identity(stream: &mut UnixStream) -> Vec<u8> {
+        let identities = ask(stream, &[REQUEST_IDENTITIES]).await;
+        take(&mut &identities[5..]).unwrap().to_vec()
+    }
+
     #[tokio::test]
     async fn signatures_are_recorded_with_the_host_they_are_for() {
         let key = EphemeralKey::generate().unwrap();
@@ -299,52 +411,76 @@ mod tests {
         let pem = PrivateKey::from(Ed25519Keypair::from_seed(&key.0.to_bytes()))
             .to_openssh(LineEnding::LF)
             .unwrap();
-        let host = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]))
-            .public_key()
-            .clone();
-
+        let (web, known) = host(7, "web1.example,10.0.0.1");
         let mut builder = SshAgentBuilder::default();
-        builder.secret_key("sec_1", "DEPLOY", &pem).unwrap();
-        let agent = builder
-            .start(&format!(
-                "# hosts\nweb1.example,10.0.0.1 {}\n",
-                host.to_openssh().unwrap()
-            ))
-            .unwrap();
+        builder.secret_key("sec_1", "DEPLOY", &pem, &[]).unwrap();
+        let agent = builder.start(&format!("# hosts\n{known}")).unwrap();
         let mut stream = UnixStream::connect(agent.socket()).await.unwrap();
 
-        let mut identities = &ask(&mut stream, &[REQUEST_IDENTITIES]).await[5..];
-        let blob = take(&mut identities).unwrap().to_vec();
-        let mut bind = vec![EXTENSION];
-        for part in [
-            b"session-bind@openssh.com".as_slice(),
-            &host.to_bytes().unwrap(),
-            b"session",
-            b"signature",
-        ] {
-            put(&mut bind, part);
-        }
-        bind.push(0);
+        let blob = first_identity(&mut stream).await;
+        let bind = bind_to(&web, &web, b"session");
         assert_eq!(ask(&mut stream, &bind).await, [SUCCESS]);
-
-        let mut sign = vec![SIGN_REQUEST];
-        put(&mut sign, &blob);
-        put(&mut sign, b"challenge");
-        sign.extend_from_slice(&[0; 4]);
+        let (sign, data) = login(&blob, b"session");
         let answer = ask(&mut stream, &sign).await;
         assert_eq!(answer[0], SIGN_RESPONSE);
         let mut signature = take(&mut &answer[1..]).unwrap();
         assert_eq!(take(&mut signature).unwrap(), b"ssh-ed25519");
-        let signature = Signature::from_slice(take(&mut signature).unwrap()).unwrap();
-        verifying.verify(b"challenge", &signature).unwrap();
+        let signature = take(&mut signature).unwrap();
+        let signature = ed25519_dalek::Signature::from_slice(signature).unwrap();
+        verifying.verify(&data, &signature).unwrap();
+        // A key without hosts signs for any, and nobody vouches for this one.
+        assert_eq!(
+            ask(&mut stream, &login(&blob, b"other").0).await[0],
+            SIGN_RESPONSE
+        );
 
         // Adding an identity is refused.
         assert_eq!(ask(&mut stream, &[17]).await, [FAILURE]);
         let signs = agent.signs();
-        assert_eq!(signs.len(), 1);
+        assert_eq!(signs.len(), 2);
         assert_eq!(signs[0].host.as_deref(), Some("web1.example"));
         assert_eq!(signs[0].secret_id.as_deref(), Some("sec_1"));
         assert_eq!(signs[0].key_id, "secret:DEPLOY");
+        assert_eq!(signs[1].host, None);
+    }
+
+    #[tokio::test]
+    async fn a_key_with_hosts_signs_only_for_logins_on_these() {
+        let pem = PrivateKey::from(Ed25519Keypair::from_seed(&[1; 32]))
+            .to_openssh(LineEnding::LF)
+            .unwrap();
+        // As `ssh-keyscan 10.0.0.1 web1.example` writes them.
+        let (web, first_line) = host(7, "10.0.0.1");
+        let web_line = format!("{first_line}{}", host(7, "web1.example").1);
+        let (alternate, alternate_line) = host(8, "[db.example]:2222");
+        let (other, other_line) = host(9, "other.example,[web1.example]:2222");
+        let (unknown, _) = host(10, "unknown");
+        let mut builder = SshAgentBuilder::default();
+        let hosts = ["web1.example", "db.example:2222"].map(str::to_owned);
+        builder.secret_key("sec_1", "DEPLOY", &pem, &hosts).unwrap();
+        let known = format!("{web_line}{alternate_line}{other_line}");
+        let agent = builder.start(&known).unwrap();
+        for (host, signer, bound, signed, allowed) in [
+            (&web, &web, b"one", b"one", true),
+            (&alternate, &alternate, b"one", b"one", true),
+            (&other, &other, b"one", b"one", false),
+            (&unknown, &unknown, b"one", b"one", false),
+            // The guest names an allowed host, but talks to another one.
+            (&web, &other, b"one", b"one", false),
+            (&web, &web, b"one", b"two", false),
+        ] {
+            let mut stream = UnixStream::connect(agent.socket()).await.unwrap();
+            let blob = first_identity(&mut stream).await;
+            let (sign, _) = login(&blob, signed);
+            assert_eq!(ask(&mut stream, &sign).await, [FAILURE], "without a host");
+            ask(&mut stream, &bind_to(host, signer, bound)).await;
+            assert_eq!(ask(&mut stream, &sign).await[0] == SIGN_RESPONSE, allowed);
+        }
+        let signs = agent.signs().into_iter().filter_map(|sign| sign.host);
+        assert_eq!(
+            signs.collect::<Vec<_>>(),
+            ["web1.example", "[db.example]:2222"]
+        );
     }
 
     #[test]

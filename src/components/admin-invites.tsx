@@ -1,16 +1,19 @@
 "use client";
 
+import { useState } from "react";
 import { FormErrors, useField, useForm } from "@treatjs/react";
-import { createInvite, revokeInvite, type ContributorAdmin, type ServerInviteSummary } from "$/auth";
+import { type AccountChange, changeAccount } from "$/accounts";
+import { createInvite, revokeInvite, type ContributorAdmin, type ContributorSummary, type ServerInviteSummary } from "$/auth";
 import { HiddenFields } from "@/components/hidden-fields";
 import { FieldIssues } from "@/components/field-issues";
 import { siteLinks } from "@/components/shell/links";
 import { Time } from "@/components/time";
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuLinkItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLinkItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { initial } from "@/lib/format";
@@ -26,7 +29,7 @@ export function AdminInvites({ pendingInvites, people }: ContributorAdmin) {
     <div className="flex min-w-0 flex-col gap-3.5 md:gap-4">
       <InviteContributor />
       <Card className={panel}>
-        <PanelHeading title="Pending invites" description="These GitHub users can join. Revoking an invite removes their access to sign up." />
+        <PanelHeading title="Pending invites" />
         {pendingInvites.length === 0 ? <p className={`${muted} border-t pt-3`}>No pending invites.</p> : (
           <div>
             <div aria-hidden className={`${headings} ${inviteColumns}`}>
@@ -39,17 +42,18 @@ export function AdminInvites({ pendingInvites, people }: ContributorAdmin) {
         )}
       </Card>
       <Card className={panel}>
-        <PanelHeading title="People" description="Everyone with an account on this server." />
+        <PanelHeading title="People" />
         <div>
           <div aria-hidden className={`${headings} ${peopleColumns}`}>
             <span>Name</span><span>GitHub</span><span>Role</span><span>Joined</span>
           </div>
           <ul aria-label="People" className="divide-y border-t">
-            {people.map(({ username, displayName, avatarUrl, isAdmin, createdAt }) => {
+            {people.map((person) => {
+              const { id, username, displayName, avatarUrl, isAdmin, banned, createdAt } = person;
               const name = displayName || username;
               const profile = siteLinks.profile(username);
               return (
-                <li key={username} className={`grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2.5 py-3 md:gap-4 ${peopleColumns}`}>
+                <li key={id} className={`grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2.5 py-3 md:gap-4 ${peopleColumns}`}>
                   <div className="flex min-w-0 items-center gap-2.5">
                     <Avatar aria-hidden>
                       {avatarUrl && <AvatarImage src={avatarUrl} alt="" />}
@@ -63,30 +67,96 @@ export function AdminInvites({ pendingInvites, people }: ContributorAdmin) {
                     </div>
                   </div>
                   <span className={`hidden wrap-anywhere md:block ${muted}`} aria-label={`GitHub username: ${username}`}>@{username}</span>
-                  <Badge tone={isAdmin ? "accent" : "neutral"} size="sm" className="h-4 px-1.5">
-                    {isAdmin ? "Admin" : "Contributor"}
+                  <Badge tone={banned ? "danger" : isAdmin ? "accent" : "neutral"} size="sm" className="h-4 px-1.5">
+                    {banned ? "Banned" : isAdmin ? "Admin" : "Contributor"}
                   </Badge>
                   <span className={`hidden md:block ${muted}`}>
                     <span className="sr-only">Joined </span><Time value={createdAt} format="month" />
                   </span>
-                  <DropdownMenu>
-                    <DropdownMenuTrigger render={<Button variant="secondary" size="icon-sm" aria-label={`Actions for @${username}`} />}>
-                      <span aria-hidden>⋯</span>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end">
-                      <DropdownMenuLinkItem href={profile}>View profile</DropdownMenuLinkItem>
-                    </DropdownMenuContent>
-                  </DropdownMenu>
+                  <PersonActions person={person} />
                 </li>
               );
             })}
           </ul>
         </div>
       </Card>
-      <aside className="rounded-md border bg-secondary p-3.5 text-caption md:bg-transparent">
-        Contributors can push bookmarks, open proposals, and file issues. Project rules determine who can merge into trunk.
-      </aside>
     </div>
+  );
+}
+
+const CHANGES: Record<AccountChange, { item: string; title: string; text: string; action: string }> = {
+  ban: {
+    item: "Ban…", title: "Ban", action: "Ban",
+    text: "Signs them out everywhere and ends their API tokens, runners, and CI runs. Their signatures and approvals stop counting.",
+  },
+  unban: {
+    item: "Lift ban…", title: "Lift the ban of", action: "Lift ban",
+    text: "They can sign in again. Their signatures, approvals, and runners count again.",
+  },
+  make_admin: {
+    item: "Make admin…", title: "Make an admin of", action: "Make admin",
+    text: "Admins manage this server and every project on it, private ones too.",
+  },
+  remove_admin: {
+    item: "Remove admin role…", title: "Remove the admin role of", action: "Remove role",
+    text: "They keep their account and their own projects.",
+  },
+};
+
+function PersonActions({ person }: { person: ContributorSummary }) {
+  const { username, isAdmin, banned, you } = person;
+  const [change, setChange] = useState<AccountChange | null>(null);
+  const offered: AccountChange[] = [isAdmin ? "remove_admin" : "make_admin"];
+  if (banned) offered.push("unban");
+  else if (!you) offered.push("ban");
+  return (
+    <>
+      <DropdownMenu>
+        <DropdownMenuTrigger render={<Button variant="secondary" size="icon-sm" aria-label={`Actions for @${username}`} />}>
+          <span aria-hidden>⋯</span>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end">
+          <DropdownMenuLinkItem href={siteLinks.profile(username)}>View profile</DropdownMenuLinkItem>
+          {offered.map((option) => (
+            <DropdownMenuItem key={option} onClick={() => setChange(option)}>{CHANGES[option].item}</DropdownMenuItem>
+          ))}
+        </DropdownMenuContent>
+      </DropdownMenu>
+      <AlertDialog open={change !== null} onOpenChange={(open) => {
+        if (!open) setChange(null);
+      }}>
+        <AlertDialogContent>
+          {change !== null && <ChangeAccount key={change} person={person} change={change} onDone={() => setChange(null)} />}
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
+  );
+}
+
+function ChangeAccount({ person, change, onDone }: { person: ContributorSummary; change: AccountChange; onDone: () => void }) {
+  const form = useForm(changeAccount, { key: `${person.id}:${change}`, initial: { userId: person.id, change } });
+  const { title, text, action } = CHANGES[change];
+  return (
+    <form {...form.props} className="flex flex-col gap-3.5" onSubmit={(event) => {
+      event.preventDefault();
+      void form.submit().then((outcome) => {
+        if (outcome.type === "redirect") onDone();
+      });
+    }}>
+      {form.hidden}
+      <HiddenFields fields={[form.fields.userId, form.fields.change]} />
+      <AlertDialogHeader>
+        <AlertDialogTitle>{title} @{person.username}?</AlertDialogTitle>
+        <AlertDialogDescription>{text}</AlertDialogDescription>
+      </AlertDialogHeader>
+      <FormErrors form={form} className="text-caption" />
+      <AlertDialogFooter>
+        <AlertDialogCancel disabled={form.pending}>Cancel</AlertDialogCancel>
+        <AlertDialogAction type="submit" variant={change === "unban" || change === "make_admin" ? "primary" : "destructive"} disabled={form.pending}>
+          {action}
+        </AlertDialogAction>
+      </AlertDialogFooter>
+    </form>
   );
 }
 
@@ -95,7 +165,7 @@ function InviteContributor() {
   const loginField = useField(form.fields.githubLogin);
   return (
     <Card className={panel}>
-      <PanelHeading title="Invite a contributor" description="Accounts are invite-only. Invitees sign in with GitHub and join as contributors." />
+      <PanelHeading title="Invite a contributor" />
       <form {...form.props} className="grid min-w-0 gap-3.5">
         {form.hidden}
         <Field className="md:max-w-[50%]">
@@ -105,7 +175,7 @@ function InviteContributor() {
         </Field>
         <FormErrors form={form} />
         <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
-          <p className={muted}>Ask them to sign in with the invited username. Shelter sends no email.</p>
+          <p className={muted}>They sign in with this GitHub account. Shelter sends no email.</p>
           <Button type="submit" size="sm" className="max-md:h-9 max-md:text-label" disabled={form.pending}>Invite contributor</Button>
         </div>
       </form>
@@ -143,11 +213,6 @@ function PendingInvite({ invite }: { invite: ServerInviteSummary }) {
   );
 }
 
-function PanelHeading({ title, description }: { title: string; description: string }) {
-  return (
-    <div className="grid gap-[3px]">
-      <h2 className="text-body font-bold">{title}</h2>
-      <p className={muted}>{description}</p>
-    </div>
-  );
+function PanelHeading({ title }: { title: string }) {
+  return <h2 className="text-body font-bold">{title}</h2>;
 }

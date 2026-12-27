@@ -21,6 +21,7 @@
 
 pub mod follows;
 pub mod git;
+pub mod host_pattern;
 pub mod http;
 pub mod ids;
 pub mod pack;

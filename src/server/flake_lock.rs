@@ -24,7 +24,7 @@
 //! ([`MAX_PARTS`]) recurse. Still, a file can take a moment, so async callers use [`background`].
 
 use std::collections::btree_map;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context as _, bail, ensure};
@@ -819,6 +819,26 @@ impl LockTree {
             .map(|(name, _)| name)
     }
 
+    /// Which of the flake's own inputs each of them needs, because it or an input below it follows
+    /// that or an input of that.
+    pub fn needs(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut needs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (top, edge) in &self.nodes[0].inputs {
+            let mut left = vec![edge];
+            while let Some(edge) = left.pop() {
+                match edge {
+                    Edge::Node(node) => left.extend(self.nodes[*node].inputs.values()),
+                    Edge::Follows(path) => {
+                        if let Some(target) = path.first().filter(|target| *target != top) {
+                            needs.entry(top.clone()).or_default().insert(target.clone());
+                        }
+                    }
+                }
+            }
+        }
+        needs
+    }
+
     /// How many inputs the file has.
     pub fn count(&self) -> usize {
         let mut count = 0;
@@ -1134,14 +1154,16 @@ fn overridden<'a>(
     (replaced, below)
 }
 
-/// The directory of a flake below its source, as its reference `original` has it.
+/// The directory of a flake below its source, which its reference `original` may write as `./sub/`.
 pub fn flake_dir(original: &Attrs, origin: &str) -> String {
     let dir = original.get("dir").and_then(Value::as_str);
     let of_url = || {
         let url = original.get("url").and_then(Value::as_str)?;
         parse_shelter_git_url(url, origin)?.dir
     };
-    dir.map(str::to_owned).or_else(of_url).unwrap_or_default()
+    let dir = dir.map(str::to_owned).or_else(of_url).unwrap_or_default();
+    // One outside of the source has no files, so it is not found.
+    join("", &dir).unwrap_or(dir)
 }
 
 #[cfg(test)]
@@ -1298,6 +1320,19 @@ mod tests {
             path("api/core")
         );
         assert!(tree.input(&path("api/nope")).is_err());
+    }
+
+    #[test]
+    fn the_directory_of_a_flake_has_one_form() {
+        for (dir, expected) in [
+            ("./sub/", "sub"),
+            (".", ""),
+            ("a//b/../c", "a/c"),
+            ("../x", "../x"),
+        ] {
+            let original = Attrs::from_iter([("dir".to_owned(), dir.into())]);
+            assert_eq!(flake_dir(&original, "https://shelter.example"), expected);
+        }
     }
 
     #[test]

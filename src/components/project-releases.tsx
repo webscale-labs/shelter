@@ -7,6 +7,7 @@ import { ClosureDiffView } from "@/components/ci/closure-diff";
 import { ClosureExplorer } from "@/components/ci/closure-explorer";
 import { EmptyState } from "@/components/empty-state";
 import { Markdown } from "@/components/markdown";
+import { PageLinks } from "@/components/page-links";
 import { Problem, settle } from "@/components/problem";
 import { ACCENT_LINK, BackLink } from "@/components/text-links";
 import { Time } from "@/components/time";
@@ -40,21 +41,27 @@ function draftHref(path: string, tag: string): string {
 /** Release notes link out only to absolute URLs, and show no images of the repository. */
 const noRelative = () => null;
 
+const PAGE_SIZE = 25;
+
 /**
- * The Releases section: the latest release in full, the older ones folded, and a maintainer's
+ * The Releases section: the first release of the page in full, the others folded, and a maintainer's
  * drafts. `query` (`?q=`) keeps the releases whose tag, title, or notes contain it.
  */
-export async function ProjectReleases({ path, query }: { path: string; query: string }) {
-  const [list, wikiBookmarks] = await Promise.all([settle(projectReleases(path)), maintainersWikiBookmarks(path)]);
+export async function ProjectReleases({ path, query, offset }: { path: string; query: string; offset: number }) {
+  const [list, wikiBookmarks] = await Promise.all([
+    settle(projectReleases(path, query, offset)),
+    maintainersWikiBookmarks(path),
+  ]);
   if ("failed" in list) return <Problem message={list.failed} />;
-  const needle = query.trim().toLowerCase();
-  const matches = needle
-    ? list.releases.filter((release) =>
-      [release.tag, release.title, release.notes].some((text) => text.toLowerCase().includes(needle)),
-    )
-    : list.releases;
-  const latest = list.releases[0];
-  const [first, ...older] = matches;
+  const { latest } = list;
+  const [first, ...older] = list.releases;
+  const base = projectHref(path, "/releases");
+  const pageHref = (offset: number) => {
+    const params = new URLSearchParams();
+    if (query) params.set("q", query);
+    if (offset > 0) params.set("offset", String(offset));
+    return withSearch(base, params);
+  };
   const newRelease = projectHref(path, "/releases/new");
   return (
     <section aria-label="Releases" className="flex min-w-0 flex-col gap-5">
@@ -74,12 +81,14 @@ export async function ProjectReleases({ path, query }: { path: string; query: st
           </Button>
         )}
       </header>
-      <SearchArea
-        className="md:-order-1"
-        list={{ noun: "releases", base: projectHref(path, "/releases"), value: query, fields: {}, placeholder: "Filter releases by tag, title, or notes…", maxLength: 160 }}
-      />
+      <WithAccount otherwise={<SearchArea className="md:-order-1" />}>
+        <SearchArea
+          className="md:-order-1"
+          list={{ noun: "releases", base, value: query, fields: {}, placeholder: "Filter releases by tag, title, or notes…", maxLength: 160 }}
+        />
+      </WithAccount>
       {list.drafts.length > 0 && <Drafts path={path} drafts={list.drafts} />}
-      {list.releases.length === 0 ? (
+      {list.total === 0 ? (
         <EmptyState title="No releases yet">
           {list.canMaintain
             ? "Publish a release to tag a change on trunk and offer its source archive for download."
@@ -89,19 +98,24 @@ export async function ProjectReleases({ path, query }: { path: string; query: st
         <EmptyState
           title="No matching releases"
           action={
-            <Button size="sm" variant="secondary" render={<a href={projectHref(path, "/releases")} />}>
+            <Button size="sm" variant="secondary" render={<a href={base} />}>
               Clear search
             </Button>
           }
         >
-          No release has “{query.trim()}” in its tag, title, or notes.
+          {query && `No release has “${query}” in its tag, title, or notes.`}
         </EmptyState>
       ) : (
         <div className="flex min-w-0 flex-col gap-3.5">
-          <ReleaseCard path={path} release={first} latest={first.id === latest?.id} wikiBookmarks={wikiBookmarks} />
+          <ReleaseCard path={path} release={first} latest={first.tag === latest?.tag} wikiBookmarks={wikiBookmarks} />
           {older.length > 0 && <OlderReleases path={path} releases={older} wikiBookmarks={wikiBookmarks} />}
         </div>
       )}
+      <PageLinks
+        label="Release pages"
+        previous={offset > 0 ? pageHref(Math.max(0, offset - PAGE_SIZE)) : null}
+        next={list.more ? pageHref(offset + PAGE_SIZE) : null}
+      />
       {list.canMaintain && (
         <Button size="xl" className="w-full md:hidden" render={<a href={newRelease} />}>
           New release
@@ -172,11 +186,14 @@ export function ReleaseCard({
   path,
   release,
   latest,
+  folded = false,
   wikiBookmarks,
 }: {
   path: string;
   release: ReleaseView;
   latest: boolean;
+  /** One of the older releases of the list. */
+  folded?: boolean;
   wikiBookmarks: string[] | null;
 }) {
   const commit = release.commit;
@@ -263,7 +280,7 @@ export function ReleaseCard({
         </div>
       )}
       <ReleaseWiki path={path} release={release} bookmarks={wikiBookmarks} />
-      {release.downloads.length > 0 && <Downloads path={path} release={release} />}
+      {release.downloads.length > 0 && <Downloads path={path} release={release} folded={folded} />}
       {(release.sbomSpdxName !== null ||
         release.sbomCyclonedxName !== null ||
         release.sbomMissing !== null ||
@@ -343,8 +360,11 @@ function DownloadChecksum({ sha256, name }: { sha256: string; name: string }) {
   );
 }
 
-/** A table on wider screens; on a phone, one row per file with its facts below its name. */
-function Downloads({ path, release }: { path: string; release: ReleaseView }) {
+/**
+ * A table on wider screens; on a phone, one row per file with its facts below its name. The closure
+ * changes of a `folded` release are only on its own page.
+ */
+function Downloads({ path, release, folded }: { path: string; release: ReleaseView; folded: boolean }) {
   const files = release.downloads.map((file) => ({ ...file, href: releaseDownloadHref(path, release.tag, file.name) }));
   const diffs = files.filter((file) => file.closureDiff !== null);
   return (
@@ -433,6 +453,11 @@ function Downloads({ path, release }: { path: string; release: ReleaseView }) {
           ))}
         </div>
       )}
+      {folded && release.previous && files.some((file) => file.storePath !== null) && (
+        <a href={releaseHref(path, release.tag)} className={cn(ACCENT_LINK, "self-start text-caption")}>
+          Closure changes since {release.previous.tag} →
+        </a>
+      )}
       {release.commit &&
         files.some((file) => file.storePath !== null) && (
           // Reading a closure needs an account. It loads when its section opens.
@@ -508,7 +533,7 @@ function OlderReleases({
               </CollapsibleTrigger>
               <CollapsibleContent>
                 <div className="border-t bg-background p-3">
-                  <ReleaseCard path={path} release={release} latest={false} wikiBookmarks={wikiBookmarks} />
+                  <ReleaseCard path={path} release={release} latest={false} folded wikiBookmarks={wikiBookmarks} />
                 </div>
               </CollapsibleContent>
             </Collapsible>
@@ -591,7 +616,7 @@ async function preview(path: string, revision: string): Promise<RevisionPreview 
 
 /** The New release page, or the form of the draft `draftTag`. Only maintainers write releases. */
 export async function NewRelease({ path, draftTag }: { path: string; draftTag: string | null }) {
-  const [list, wikiBookmarks] = await Promise.all([settle(projectReleases(path)), settle(releaseWikiBookmarks(path))]);
+  const [list, wikiBookmarks] = await Promise.all([settle(projectReleases(path, "", 0)), settle(releaseWikiBookmarks(path))]);
   if ("failed" in list) return <Problem message={list.failed} />;
   if (wikiBookmarks !== null && "failed" in wikiBookmarks) return <Problem message={wikiBookmarks.failed} />;
   const draft = draftTag === null ? null : (list.drafts.find((item) => item.tag === draftTag) ?? null);
@@ -623,7 +648,7 @@ export async function NewRelease({ path, draftTag }: { path: string; draftTag: s
             wiki: draft.wiki,
           }
         }
-        lastTag={list.releases[0]?.tag ?? null}
+        lastTag={list.latest?.tag ?? null}
         preview={await preview(path, revision)}
         wikiBookmarks={wikiBookmarks}
       />

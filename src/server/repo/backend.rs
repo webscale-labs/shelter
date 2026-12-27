@@ -142,7 +142,8 @@ impl ShelterBackend {
             return Ok(());
         };
         let project = self.project()?;
-        let size = match Self::stored_blob_kind(&project, id) {
+        let stored = Self::stored_blob_kind(&project, id).await;
+        let size = match stored.map_err(|err| read_err(ObjectKind::File, id, err))? {
             Some(kind) => {
                 (project.payload_size(kind, id).await).map_err(|err| read_err(kind, id, err))?
             }
@@ -161,15 +162,14 @@ impl ShelterBackend {
             ObjectKind::Commit => &[ObjectKind::Commit],
             ObjectKind::Tree => &[ObjectKind::Tree],
         };
-        for &stored in kinds {
-            if project.can_read(stored, id) {
-                return project
-                    .read_payload(None, stored, id)
-                    .await
-                    .map_err(|err| read_err(kind, id, err));
-            }
+        let stored = Self::stored_kind(&project, kinds, id).await;
+        match stored.map_err(|err| read_err(kind, id, err))? {
+            Some(stored) => project
+                .read_payload(None, stored, id)
+                .await
+                .map_err(|err| read_err(kind, id, err)),
+            None => Self::scratch(kind, id).ok_or_else(|| not_found(kind, id)),
         }
-        Self::scratch(kind, id).ok_or_else(|| not_found(kind, id))
     }
 
     /// The backend of `store`: every jj store of this server has a [`ShelterBackend`].
@@ -180,10 +180,27 @@ impl ShelterBackend {
     }
 
     /// The kind a blob is stored under in the project, if the project has it.
-    pub(crate) fn stored_blob_kind(project: &Project, id: &[u8]) -> Option<ObjectKind> {
-        [ObjectKind::File, ObjectKind::Symlink]
-            .into_iter()
-            .find(|&kind| project.can_read(kind, id))
+    pub(crate) async fn stored_blob_kind(
+        project: &Project,
+        id: &[u8],
+    ) -> Result<Option<ObjectKind>, ApiError> {
+        Self::stored_kind(project, &[ObjectKind::File, ObjectKind::Symlink], id).await
+    }
+
+    /// The one of `kinds` that the project has the object `id` under. `None` for one that the current
+    /// job wrote, or that is nowhere.
+    async fn stored_kind(
+        project: &Project,
+        kinds: &[ObjectKind],
+        id: &[u8],
+    ) -> Result<Option<ObjectKind>, ApiError> {
+        if let Some(&kind) = kinds.iter().find(|&&kind| project.can_read(kind, id)) {
+            return Ok(Some(kind));
+        }
+        if kinds.iter().any(|&kind| Self::scratch(kind, id).is_some()) {
+            return Ok(None);
+        }
+        Ok(project.recall(kinds, id).await?.map(|(kind, _)| kind))
     }
 
     /// The size of the file `id`, from the header of its frame: nothing is decoded.
@@ -191,7 +208,8 @@ impl ShelterBackend {
         self.check_id(id.as_bytes(), "file")?;
         let project = self.project()?;
         let id = id.as_bytes();
-        match Self::stored_blob_kind(&project, id) {
+        let stored = Self::stored_blob_kind(&project, id).await;
+        match stored.map_err(|err| read_err(ObjectKind::File, id, err))? {
             Some(kind) => project
                 .payload_size(kind, id)
                 .await
@@ -208,7 +226,8 @@ impl ShelterBackend {
         self.check_id(id.as_bytes(), "file")?;
         let project = self.project()?;
         let id = id.as_bytes();
-        match Self::stored_blob_kind(&project, id) {
+        let stored = Self::stored_blob_kind(&project, id).await;
+        match stored.map_err(|err| read_err(ObjectKind::File, id, err))? {
             Some(kind) => project
                 .read_payload_head(kind, id, max)
                 .await
@@ -231,7 +250,9 @@ impl ShelterBackend {
     async fn read_pb_tree(&self, id: &[u8]) -> BackendResult<Arc<pb::Tree>> {
         let project = self.project()?;
         let id = Bytes::copy_from_slice(id);
-        if project.can_read(ObjectKind::Tree, &id) {
+        let stored = Self::stored_kind(&project, &[ObjectKind::Tree], &id).await;
+        let stored = stored.map_err(|err| read_err(ObjectKind::Tree, &id, err))?;
+        if stored.is_some() {
             let of_tree = id.clone();
             let mut read = Box::pin(async move { project.read_tree(None, &of_tree).await });
             // jj reads trees ahead of what it diffs, and doesn't go on with those reads while it
@@ -594,11 +615,9 @@ impl Backend for ShelterBackend {
         }
         let Some(payload) = Self::scratch(ObjectKind::Commit, id.as_bytes()) else {
             // Not one that the graph shows: the commit of a hidden ref, or none.
-            let known = project.load_hidden(id.as_bytes()).await;
-            let hidden = known
+            let hidden = project.hidden_commit(id.as_bytes()).await;
+            let hidden = hidden
                 .map_err(|err| read_err(ObjectKind::Commit, id.as_bytes(), err))?
-                .then(|| project.hidden().commits.get(id.as_bytes()).cloned())
-                .flatten()
                 .ok_or_else(|| not_found(ObjectKind::Commit, id.as_bytes()))?;
             let secure_sig = if hidden.signed {
                 self.secure_sig(id.as_bytes()).await?

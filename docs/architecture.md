@@ -25,17 +25,19 @@ how the pieces fit together and why they are shaped the way they are.
 | Crate | Depends on jj? | Role |
 | --- | --- | --- |
 | [`shelter-proto`](../crates/shelter-proto) | no | Protobuf messages (generated with `prost` + `protox`, no `protoc` needed), Git object hashing, decoding and encoding, the pack format and codecs, ref helpers, and the **object planner** both sides share. |
-| `shelter-server` ([`src/`](../src)) | jj-lib 0.44, for reads only | The Treat application: the protocol endpoints, read-only Git Smart HTTP, the web UI, SQLite records and Treat Assets, the in-memory index and commit graph, ingest, fetch, push, and the `prune` and `token` (API tokens) commands. |
+| `shelter-server` ([`src/`](../src)) | jj-lib 0.44, for reads and merges | The Treat application: the protocol endpoints, read-only Git Smart HTTP, the web UI, SQLite records and Treat Assets, the in-memory index and commit graph, ingest, fetch, push, and the `prune` and `token` (API tokens) commands. |
 | [`shelter-cli`](../crates/shelter-cli) | jj-cli and jj-lib 0.44 | The `shl` binary: all of jj plus `init`, `clone`, `fetch`, `push`, `remote`, `project`, `server` and `auth`. Raw Git object I/O, pack building, and the Git-ref bridge to jj-lib's ref import and export. |
 
 The **protocol path of the server does not use jj**. Push, fetch and
 verification decode Git objects with `shelter-proto`, which derives jj
 metadata the way jj's Git backend does, so the protocol never depends on
-jj-lib's changing API. The server links jj-lib only to **read** projects for
-Shelter's own features (files, commits, diffs, conflicts, revsets): a custom
-jj backend over the stored objects and a per-project jj repository cache, see
-[agent-docs/project-reads.md](../agent-docs/project-reads.md). The server and
-the CLI share one jj-lib version and upgrade together.
+jj-lib's changing API. The server links jj-lib to **read** projects for
+Shelter's own features (files, commits, diffs, conflicts, revsets), and to
+**merge** proposals: a custom jj backend over the stored objects and a
+per-project jj repository cache, see
+[agent-docs/project-reads.md](../agent-docs/project-reads.md). What a merge
+writes is published like a push. The server and the CLI share one jj-lib
+version and upgrade together.
 
 ## Key decisions
 
@@ -101,18 +103,19 @@ Everything else is immutable, content-addressed pack data kept as Treat
 Assets, which the server releases once no operation needs it. See
 [storage.md](storage.md).
 
-### Every protocol request is authenticated
+### Requests have an API token, except reads of public projects
 
-The protocol and the read-only Git Smart HTTP routes need an API token on
-every request: `Authorization: Bearer` from `shl`, or the HTTP Basic password
-from `git`. Tokens are `treat-auth` API tokens, issued by the web UI, the
+The protocol and the read-only Git Smart HTTP routes need an API token:
+`Authorization: Bearer` from `shl`, or the HTTP Basic password from `git`.
+Only what reads a public project works without one, within
+[limits of its own](operations.md#crawlers-ci-and-heavy-read-traffic). Tokens are `treat-auth` API tokens, issued by the web UI, the
 CLI's device sign-in, or `shelter-server token`. Authorization is by role:
 any user reads and pushes ordinary bookmarks and tags, creates need the
 caller's own owner segment, edits and deletes a maintainer, and direct pushes
 to the default bookmark, or to a bookmark of a wiki that a release pins,
 follow the project's Trunk rules (admin push, verified SSH signatures, no
-conflicts), checked inside the push's write lock against the commits that
-land. See §7.2 and §5.11.6b of the
+conflicts), checked inside the push's write lock, with the roles of that moment,
+against the commits that land. See §7.2 and §5.11.6b of the
 [specification](protocol/specification.md) and
 [authentication.md](../agent-docs/authentication.md).
 
@@ -143,14 +146,16 @@ unchanged.
 ```text
 shl push
  ├─ jj-cli: load workspace and config, snapshot the working copy
- ├─ select bookmarks (jj git push rules); classify; -c/--named in a transaction
- ├─ sign-on-push; check descriptions, private commits, conflicts, reproducibility
+ ├─ GET …/{owner}/{name}: still the same project, and its default bookmark
+ ├─ select bookmarks (jj git push rules); classify
+ ├─ check descriptions, authors, private commits, conflicts; sign-on-push in a
+ │  transaction of its own; reproducibility
  ├─ revsets: ancestors(new) ~ ancestors(known)          → candidates
  ├─ POST …/has (known ∪ candidates)                      → missing commits
  ├─ Planner(GitObjects) with predecessor hints           → object list
  ├─ small: build one pack                                → POST …/push {pack, ref CAS updates}
- │  large: GET …/view lease check; packs ≤ max-pack-size
- │         POST …/packs?base=… for each                  → POST …/push {packs, ref CAS updates}
+ │  large: GET …/view lease check; build a pack of ~64 MiB,
+ │         POST …/packs?base=…, and so on                → POST …/push {packs, ref CAS updates}
  │     server: authenticate the token (401 otherwise);
  │             decode, hash every object, dedupe;
  │             store a full frame per object (+ the uploaded delta);
@@ -160,8 +165,8 @@ shl push
  │             unsigned_commits or trunk_rule),
  │             insert operation (project, seq+1), update the in-memory index
  │             → maybe compact in the background
- └─ refs.lock; jj transaction: set name@origin, export refs/remotes/origin/*;
-    commit the operation
+ └─ refs.lock; load the repository again; jj transaction: set name@origin,
+    export refs/remotes/origin/*; commit the operation
 ```
 
 ## Request flow: fetch
@@ -175,7 +180,9 @@ shl fetch
  │             by copying stored frames (full clones cached)
  ├─ PackDecoder: write each object raw into the Git odb, verify its ID;
  │  resume with extra haves after a dropped connection
- ├─ refs.lock; write refs/remotes/origin/* from the view
+ ├─ refs.lock; load the repository again; ask again if it has seen a newer
+ │  operation of the server than the answer shows
+ ├─ write refs/remotes/origin/* from the view
  └─ jj transaction: jj-lib import of origin's bookmarks (name@origin,
                     merges, abandon unreachable, rewrites, evolog);
                     tags by hand; rebase descendants; update the working copy

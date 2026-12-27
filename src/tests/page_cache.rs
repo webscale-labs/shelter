@@ -7,28 +7,40 @@ use std::time::Duration;
 use bytes::Bytes;
 use serde_json::json;
 use sha2::Digest as _;
-use treat::IntoError as _;
 use treat::axum::Router;
 use treat::axum::body::Body;
 use treat::axum::extract::Request;
 use treat::axum::http::{HeaderMap, StatusCode, header};
 use treat::axum::middleware::from_fn_with_state;
 use treat::axum::response::{IntoResponse as _, Response};
+use treat::{IntoError as _, RequestContext};
 use treat_auth::{AuthSession, AuthStore as _, SessionKey};
 
 use super::fixture::ProjectFixture;
 use super::objects::Objects;
 use super::visibility::set_visibility;
+use super::visitors::{all_given_back, bodies};
 use super::{TestUser, body_bytes, create_project, rest, send_as, update};
+use crate::server::auth::Visitor;
 use crate::server::enums::ProjectVisibility::{Members, Private, Public};
 use crate::server::error::ApiError;
 use crate::server::page_cache::{self, Fill};
 use crate::server::project::Limits;
+use crate::server::reads;
 
 const PATH: &str = "alice/demo";
 const PAGE: &str = "/alice/demo/flake";
 const OVERVIEW: &str = "/alice/demo";
 const SHARED: &str = "public, max-age=0, s-maxage=60";
+
+/// Whether the page renders for a user: for the cache, or for that user alone.
+fn of_user(request: &Request) -> bool {
+    let fill = request.extensions().get::<Fill>();
+    fill.map_or_else(
+        || request.headers().contains_key(header::COOKIE),
+        Fill::is_of_user,
+    )
+}
 
 struct Pages {
     fixture: ProjectFixture,
@@ -47,6 +59,7 @@ impl Pages {
         set_visibility(&fixture.state, PATH, Public).await;
         let renders = Arc::new(AtomicUsize::new(0));
         let count = renders.clone();
+        let state = fixture.state.clone();
         let render = async move |request: Request| -> Response {
             let render = count.fetch_add(1, Ordering::SeqCst) + 1;
             let (parts, body) = request.into_parts();
@@ -67,6 +80,19 @@ impl Pages {
             );
             match request.uri().query().unwrap_or_default() {
                 "slow" => tokio::time::sleep(Duration::from_millis(200)).await,
+                "slow-visitor" if !of_user(&request) => {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+                "reads" => {
+                    let (parts, _) = request.into_parts();
+                    let mut head = super::request_head(&state, &parts);
+                    *head.extensions_mut() = parts.extensions;
+                    head.extensions_mut().insert(state.auth.clone());
+                    let context = RequestContext::for_test(head);
+                    let visitor = super::guard::<Visitor>(&context, &state).await;
+                    let refs = reads::project_refs(&state, visitor, PATH.into()).await;
+                    assert!(refs.is_ok(), "{refs:?}");
+                }
                 "busy" if render > 1 => request.extensions().get::<Fill>().unwrap().fail(),
                 "timeout" => {
                     let status = StatusCode::SERVICE_UNAVAILABLE;
@@ -499,17 +525,116 @@ async fn visitors_render_within_their_limit() {
         );
     }
     let started = std::time::Instant::now();
-    let own = super::body_bytes(get(&uncached, session).await).await;
-    assert_eq!(own, format!("render 5 for {session}"));
-    assert!(started.elapsed() < Duration::from_secs(1));
-    drop(taken);
     let shared = super::body_bytes(get(&uncached, session).await).await;
-    assert_eq!(shared, "render 6");
-    assert_eq!(caches.visitor_renders.available_permits(), all as usize);
+    assert_eq!(shared, "render 5");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    // It is there for visitors then.
+    assert_eq!(pages.body(&uncached).await, "render 5");
+    drop(taken);
 
     // A user doesn't wait for the rest of a page that already failed.
     let stuck = super::body_bytes(get(&format!("{OVERVIEW}?stuck"), session).await).await;
-    assert_eq!(stuck, format!("render 8 for {session}"));
+    assert_eq!(stuck, format!("render 7 for {session}"));
+}
+
+/// A user waits neither for the render of a visitor nor for the reads that visitors may do.
+#[tokio::test]
+async fn users_wait_for_no_visitor() {
+    let pages = Pages::new().await;
+    let state = &pages.fixture.state;
+    let session = &*pages.signed_in().await;
+    let as_user = async |uri: &str| {
+        let request = Request::builder().uri(uri).header(header::COOKIE, session);
+        let request = request.body(Body::empty()).unwrap();
+        let response = tower::ServiceExt::oneshot(pages.app.clone(), request);
+        let response = tokio::time::timeout(Duration::from_secs(1), response).await;
+        let response = response.expect("a user waits").unwrap();
+        (response.headers().clone(), body_bytes(response).await)
+    };
+    let slow = &format!("{OVERVIEW}?slow-visitor");
+    let (of_visitor, ()) = tokio::join!(pages.body(slow), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (_, body) = as_user(slow).await;
+        assert_eq!(body, format!("render 2 for {session}"));
+    });
+    assert_eq!(of_visitor, "render 1");
+
+    let mut reads = Vec::new();
+    for _ in 0..state.registry.limits().visitor_project_reads {
+        let path = pages.fixture.project_path();
+        let read = crate::server::visitors::admit_read(state, None, &path);
+        reads.push(read.await.unwrap());
+    }
+    let (headers, body) = as_user(&format!("{OVERVIEW}?reads")).await;
+    assert_eq!(
+        (&headers[header::CACHE_CONTROL], &*body),
+        (&SHARED.parse().unwrap(), &b"render 3"[..])
+    );
+}
+
+/// Every permit and byte that a page or a call of a visitor takes comes back, however it ends.
+#[tokio::test]
+async fn visitors_give_everything_back() {
+    let pages = Pages::with_limits(Limits {
+        visitor_idle: Duration::from_millis(300),
+        visitor_body_time: Duration::from_millis(300),
+        ..Limits::default()
+    })
+    .await;
+    let state = &pages.fixture.state;
+    let open = async |method: &str, uri: &str, body: Body| {
+        let request = Request::builder().method(method).uri(uri);
+        let request = request.body(body).unwrap();
+        tower::ServiceExt::oneshot(pages.app.clone(), request)
+            .await
+            .unwrap()
+    };
+    let places = [OVERVIEW, PAGE, "/sign-in", "/_treat/call/x"];
+    for place in places {
+        for how in [
+            "", "slow", "reads", "error", "cookie", "broken", "medium", "large",
+        ] {
+            let uri = &format!("{place}?{how}");
+            let read = open("GET", uri, Body::empty()).await.into_body();
+            let _ = http_body_util::BodyExt::collect(read).await;
+            all_given_back(state, PATH, uri).await;
+            for millis in [0, 1, 50] {
+                state.registry.caches().pages.expire();
+                let answer = open("GET", uri, Body::empty());
+                let left = tokio::time::timeout(Duration::from_millis(millis), answer).await;
+                drop(left);
+            }
+            all_given_back(state, PATH, &format!("a client left {uri}")).await;
+            let unread = open("GET", uri, Body::empty()).await;
+            all_given_back(state, PATH, &format!("nobody read {uri}")).await;
+            drop(unread);
+        }
+        for (how, body) in bodies() {
+            let status = open("POST", place, body).await.status();
+            let expected = match how {
+                "a body" => StatusCode::OK,
+                "a broken body" => StatusCode::BAD_REQUEST,
+                _ => StatusCode::REQUEST_TIMEOUT,
+            };
+            assert_eq!(status, expected, "{how} to {place}");
+            all_given_back(state, PATH, &format!("{how} to {place}")).await;
+        }
+    }
+
+    // The bodies of calls count together, but not those of users.
+    let room = state.registry.caches().visitor_body_bytes.clone();
+    let taken = room.available_permits() as u32;
+    let taken = room.try_acquire_many_owned(taken).unwrap();
+    let call = async |cookie: &str| {
+        let [(_, body), ..] = bodies();
+        let request = Request::builder().method("POST").uri("/_treat/call/x");
+        let request = request.header(header::COOKIE, cookie).body(body).unwrap();
+        let response = tower::ServiceExt::oneshot(pages.app.clone(), request);
+        response.await.unwrap().status()
+    };
+    assert_eq!(call("a=b").await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(call(&pages.signed_in().await).await, StatusCode::OK);
+    drop(taken);
 }
 
 /// Only a live session makes a user. Another cookie, however it looks, gets what a visitor gets.

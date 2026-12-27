@@ -22,7 +22,7 @@ use crate::backend::{
     BackendSessionSpec, CacheMode, CheckOutcome, EvalFailure, PinnedTreeInput, SandboxBackend,
     SandboxSession, failed_fetch_hits,
 };
-use crate::client::{RunnerClient, refused_status};
+use crate::client::{Retry, RunnerClient, refused_status};
 use crate::effect::{run_dry_effects, run_effect_job};
 use crate::pins::extract_pins;
 
@@ -265,6 +265,24 @@ pub async fn execute_job<B: SandboxBackend + 'static>(
 ) {
     let started = Instant::now();
     let job = &job;
+    let request = HeartbeatRequest {
+        active_jobs: active_jobs.load(Ordering::Relaxed),
+        image_id: Some(backend.image_id().to_owned()),
+    };
+    // Before anything else: until the server knows that the job arrived, it may give it to another runner,
+    // also an effect.
+    match confirm(client, job, &request, started).await {
+        None => {}
+        Some(lost) => {
+            tracing::info!(job_id = %job.job_id, ?lost, "the job was taken back before it started");
+            if lost == Lost::Cancelled {
+                let log = "The server cancelled the job.".to_owned();
+                let request = CompleteRequest::new(RunnerJobStatus::Cancelled, log);
+                submit(client, job, request).await;
+            }
+            return;
+        }
+    }
     let (progress, updates) = watch::channel(Progress::default());
     let mut lost = pin!(keep_lease(
         client,
@@ -316,11 +334,11 @@ pub async fn execute_job<B: SandboxBackend + 'static>(
     };
     if cancelled {
         // The lease ends by itself if this does not arrive.
-        submit(client, job, &request).await;
+        submit(client, job, request).await;
         return;
     }
     tokio::select! {
-        () = submit(client, job, &request) => {}
+        () = submit(client, job, request) => {}
         _ = &mut lost => {
             // Also after the server took the result, but before its answer was here.
             tracing::info!(job_id = %job.job_id, "the job's lease ended");
@@ -328,10 +346,40 @@ pub async fn execute_job<B: SandboxBackend + 'static>(
     }
 }
 
-/// Reports the end of a job. The endpoint is idempotent, so failures are retried.
-async fn submit(client: &RunnerClient, job: &ClaimedJob, request: &CompleteRequest) {
-    for attempt in 1..=5 {
-        match client.complete(job, request).await {
+/// Tells the server that the job arrived. Gives why it must not start, if so.
+async fn confirm(
+    client: &RunnerClient,
+    job: &ClaimedJob,
+    request: &HeartbeatRequest,
+    claimed: Instant,
+) -> Option<Lost> {
+    let end = claimed + lease_time(job);
+    loop {
+        let heartbeat = client.heartbeat(&job.job_id, &job.lease_token, request);
+        match tokio::time::timeout_at(end.into(), heartbeat).await {
+            Ok(Ok(answer)) => return answer.cancelled.then_some(Lost::Cancelled),
+            Ok(Err(error)) if is_gone(&error) => return Some(Lost::Gone),
+            Ok(Err(error)) => {
+                tracing::warn!(job_id = %job.job_id, "could not confirm a job: {error:#}");
+                tokio::time::sleep(HEARTBEAT_RETRY).await;
+            }
+            Err(_) => return Some(Lost::Gone),
+        }
+    }
+}
+
+/// How long a job may go on after the last heartbeat that the server answered.
+fn lease_time(job: &ClaimedJob) -> Duration {
+    Duration::from_secs(job.lease_ttl_secs).max(LEASE_MARGIN * 2) - LEASE_MARGIN
+}
+
+/// Reports the end of a job, again and again until the server takes it: the caller stops this when the lease
+/// is over. If the server refuses the result itself, the job still ends, as an error that says why.
+async fn submit(client: &RunnerClient, job: &ClaimedJob, mut request: CompleteRequest) {
+    let mut refused = false;
+    let mut retry = Retry::new();
+    loop {
+        let error = match client.complete(job, &request).await {
             Ok(_) => {
                 tracing::info!(
                     job_id = %job.job_id,
@@ -341,18 +389,29 @@ async fn submit(client: &RunnerClient, job: &ClaimedJob, request: &CompleteReque
                 );
                 return;
             }
-            Err(error) => {
-                tracing::warn!(
-                    job_id = %job.job_id,
-                    attempt,
-                    "failed to submit job completion: {error:#}"
-                );
-                if is_gone(&error) {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_secs(attempt * 2)).await;
-            }
+            Err(error) => error,
+        };
+        if is_gone(&error) {
+            tracing::warn!(job_id = %job.job_id, "the job's lease is over: {error:#}");
+            return;
         }
+        let Err(error) = retry.after(error).await else {
+            continue;
+        };
+        tracing::error!(job_id = %job.job_id, "could not submit a job's result: {error:#}");
+        if refused || request.status == RunnerJobStatus::Cancelled {
+            return;
+        }
+        refused = true;
+        retry = Retry::new();
+        let log = format!("The server did not take the result of this job: {error:#}");
+        request = CompleteRequest {
+            effect_result: request.effect_result,
+            credential_hits: request.credential_hits,
+            ssh_signs: request.ssh_signs,
+            elapsed_ms: request.elapsed_ms,
+            ..CompleteRequest::new(RunnerJobStatus::Error, log)
+        };
     }
 }
 
@@ -373,7 +432,7 @@ async fn keep_lease(
     job: &ClaimedJob,
     claimed: Instant,
 ) -> Lost {
-    let ttl = Duration::from_secs(job.lease_ttl_secs).max(LEASE_MARGIN * 2) - LEASE_MARGIN;
+    let ttl = lease_time(job);
     let interval = ttl / 4;
     let mut renewed = claimed;
     let mut wait = interval;

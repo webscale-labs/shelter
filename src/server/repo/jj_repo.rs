@@ -389,20 +389,28 @@ impl Mirror {
     async fn run_locked(&self) -> ApiResult<Loaded> {
         let settings = settings()?;
         let commits = self.project.with_graph(|graph| graph.commit_count());
-        let mut loader = self.open(&settings).await?;
-        let mut head = self.head(&loader).await?;
-        if self.check && !self.index_is_live(&head.repo)? {
-            tracing::info!(
-                project = %self.project.key,
-                "the jj cache lists commits the project dropped; rebuilding it"
-            );
-            self.clear()?;
-            loader = self.open(&settings).await?;
-            head = Head {
-                repo: loader.load_at_head().await.map_err(jj_err)?,
-                commits: 0,
-            };
-        }
+        let opened = async {
+            let loader = self.open(&settings).await?;
+            self.head(&loader).await
+        };
+        let head = match opened.await {
+            Ok(head) if !self.check || self.index_is_live(&head.repo)? => head,
+            Ok(_) => {
+                tracing::info!(
+                    project = %self.project.key,
+                    "the jj cache lists commits the project dropped; rebuilding it"
+                );
+                self.rebuild(&settings).await?
+            }
+            // jj writes some files without a sync, so a power loss can leave them empty.
+            Err(err) => {
+                tracing::warn!(
+                    project = %self.project.key,
+                    "the jj cache is damaged; rebuilding it: {err}"
+                );
+                self.rebuild(&settings).await?
+            }
+        };
         // The head's index has every commit an earlier operation indexed. If it lacks commits
         // pushed since, the operation is mirrored again to index them.
         if let Some(op_id) = self.mirrored_op()?
@@ -438,6 +446,16 @@ impl Mirror {
             commits,
         };
         Ok((repo, head))
+    }
+
+    /// Starts the directory anew.
+    async fn rebuild(&self, settings: &UserSettings) -> ApiResult<Head> {
+        self.clear()?;
+        let loader = self.open(settings).await?;
+        Ok(Head {
+            repo: loader.load_at_head().await.map_err(jj_err)?,
+            commits: 0,
+        })
     }
 
     /// The repository at the directory's head operation: the one this instance last saw if it

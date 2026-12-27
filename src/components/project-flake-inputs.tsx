@@ -223,7 +223,7 @@ function DuplicatesNotice({ path, duplicates }: { path?: string; duplicates: Dup
   const [proposal, setProposal] = React.useState<FollowsCleanupResult | null>(null);
   const [proposalErr, setProposalErr] = React.useState<string | null>(null);
 
-  const canPropose = path !== undefined && duplicates.some((d) => d.rootName !== null);
+  const canPropose = path !== undefined && duplicates.some((d) => d.own.length > 0 && followsFix(d) !== "");
 
   const handleOpenProposal = () => {
     if (!path) return;
@@ -249,7 +249,7 @@ function DuplicatesNotice({ path, duplicates }: { path?: string; duplicates: Dup
         </Badge>
         {duplicates
           .slice(0, 2)
-          .map((d) => `${d.copies.length}× ${d.rootName ?? d.canonical.split("/").at(-1)}`)
+          .map((d) => `${d.copies.length}× ${d.own[0]?.name ?? d.canonical.split("/").at(-1)}`)
           .join(", ")}
       </summary>
       {canPropose && (

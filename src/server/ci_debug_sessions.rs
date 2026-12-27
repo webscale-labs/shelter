@@ -26,8 +26,8 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::RepoPathBuf;
 use parking_lot::Mutex;
 use playpen_nix::{
-    DebugExecRequest, DebugExecResult, DebugFileType, DebugMode, DebugStreamChunk, DebugVm,
-    DebugWorkspaceDiff, MAX_DEBUG_FILE_BYTES, Utf8Stream,
+    DebugDirListing, DebugExecRequest, DebugExecResult, DebugFileType, DebugMode, DebugStreamChunk,
+    DebugVm, DebugWorkspaceDiff, MAX_DEBUG_FILE_BYTES, Utf8Stream,
 };
 use sea_orm::{ConnectionTrait as _, DatabaseConnection, DbErr, EntityTrait as _};
 use serde::{Deserialize, Serialize};
@@ -70,6 +70,8 @@ const MAX_EXEC_OUTPUT_BYTES: usize = 512 << 10;
 /// What a promotion may change: the server reads all of it before it writes the commit.
 const MAX_PROMOTE_FILES: usize = 2_000;
 const MAX_PROMOTE_BYTES: u64 = 32 << 20;
+/// What one session does at once, terminals aside: each answer is in the server's memory.
+const MAX_REQUESTS: usize = 8;
 const MAX_TERMINAL_MESSAGE_BYTES: usize = 1 << 20;
 /// How long a checkpoint or a rewind waits for the commands that use the VM.
 const EXCLUSIVE_WAIT: Duration = Duration::from_secs(5);
@@ -186,15 +188,23 @@ impl Session {
     }
 
     /// Does `work`, which uses the VM, unless the session ends or `caller` loses their access first.
-    /// `work` is dropped then, which kills its command.
+    /// `work` is dropped then, which kills its command. Refused while [`MAX_REQUESTS`] others are under way.
     async fn run<T>(
         &self,
         state: &AppState,
         caller: &DebugCaller,
         work: impl Future<Output = ApiResult<T>>,
     ) -> ApiResult<T> {
-        self.busy.fetch_add(1, Ordering::Relaxed);
+        let others = self.busy.fetch_add(1, Ordering::Relaxed);
         let _busy = Busy(self);
+        if others >= MAX_REQUESTS {
+            return Err(ApiError::conflict(
+                "session_busy",
+                format!(
+                    "The debug session already does {MAX_REQUESTS} things at once; try again when one has ended"
+                ),
+            ));
+        }
         tokio::select! {
             biased;
             () = self.ended() => Err(session_closed()),
@@ -577,7 +587,7 @@ async fn live_sessions(
     let mut live = Vec::new();
     for session in state.debug_hub.sessions() {
         let in_scope = match caller {
-            DebugCaller::User(_) => true,
+            DebugCaller::User(..) => true,
             DebugCaller::DebugToken(token) => {
                 (&token.project_id, token.job_id) == (&session.project_id, session.job_id)
             }
@@ -686,8 +696,8 @@ pub(crate) async fn call(
                 let listed = vm.list_dir(&path).await;
                 listed.map_err(failed("list_dir_failed"))
             });
-            let entries = list.await?;
-            Ok(json!({ "path": path, "entries": entries }))
+            let DebugDirListing { entries, truncated } = list.await?;
+            Ok(json!({ "path": path, "entries": entries, "truncated": truncated }))
         }
         SessionRequest::Rebuild(body) => rebuild(state, caller, &session, body).await,
         SessionRequest::Checkpoint => checkpoint(state, caller, &session).await,
@@ -1012,7 +1022,7 @@ pub(super) async fn reap(state: &AppState) {
         let status = if idle || reached(session.created_at, options.ci_debug_session_secs) {
             "expired"
         } else {
-            let owner = DebugCaller::User(session.owner.clone());
+            let owner = DebugCaller::User(session.owner.clone(), None);
             let access = recheck(state, &owner, &session.project_id, session.job_id);
             match tokio::time::timeout(REAP_CHECK_LIMIT, access).await {
                 Ok(Err(refusal)) if !refusal.status.is_server_error() => "revoked",
@@ -1227,6 +1237,44 @@ async fn serve_terminal(
 mod tests {
     use super::*;
     use playpen_nix::DebugWorkspaceChange;
+
+    use crate::tests::fixture::ProjectFixture;
+
+    #[tokio::test]
+    async fn a_session_does_a_limited_number_of_things_at_once() {
+        let f = ProjectFixture::new("alice/debug").await;
+        let caller = DebugCaller::User(f.alice.user.clone(), None);
+        let session = Session {
+            id: "dbg_1".into(),
+            project_id: crate::server::proposals::rows::project_id(&*f.project().await),
+            job_id: 1,
+            commit_id: String::new(),
+            owner: f.alice.user.clone(),
+            mode: "cold_boot",
+            effect: None,
+            failed_drvs: Vec::new(),
+            preparation_log: String::new(),
+            created_at: 0,
+            last_used: AtomicI64::new(0),
+            busy: AtomicUsize::new(0),
+            closing: watch::Sender::new(false),
+            vm: RwLock::new(None),
+            build_dirs: Mutex::default(),
+            checkpoints: Mutex::default(),
+        };
+        let endless = || session.run(&f.state, &caller, std::future::pending::<ApiResult<()>>());
+        let mut running: Vec<_> = (0..MAX_REQUESTS).map(|_| Box::pin(endless())).collect();
+        for request in &mut running {
+            assert!(request.now_or_never().is_none());
+        }
+        for _ in 0..2 {
+            let refused = endless().now_or_never().unwrap().unwrap_err();
+            assert_eq!(refused.code, "session_busy");
+        }
+        running.pop();
+        let next = session.run(&f.state, &caller, async { Ok(1) });
+        assert_eq!(next.await.unwrap(), 1);
+    }
 
     #[test]
     fn a_promotion_has_limits_that_are_checked_before_a_file_is_read() {

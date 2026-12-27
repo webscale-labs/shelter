@@ -47,7 +47,7 @@ pub struct Model {
     /// The commit's root directory has a `flake.nix`; set when published.
     #[sea_orm(default_value = false)]
     pub has_flake: bool,
-    /// Who created the draft or published the release.
+    /// Who saved the draft last, or published the release.
     #[sea_orm(indexed)]
     pub author_id: Option<UserId>,
     pub created_at: DateTimeUtc,

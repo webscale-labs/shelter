@@ -504,11 +504,9 @@ pub(crate) async fn list_for_project(
 
 /// Spawns the periodic background task checking `ci_schedules`.
 pub fn spawn_scheduler(state: AppState) {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(SCHEDULER_POLL);
-        interval.tick().await;
-        loop {
-            interval.tick().await;
+    state.background.clone().every(SCHEDULER_POLL, move || {
+        let state = state.clone();
+        async move {
             if let Err(err) = run_due_schedules(&state, now_millis()).await {
                 tracing::warn!(%err, "CI scheduler tick failed");
             }

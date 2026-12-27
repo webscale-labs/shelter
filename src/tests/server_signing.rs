@@ -407,12 +407,18 @@ async fn user_keys_only_refuses_the_servers_signature() {
     t.propose(&[Some(&t.alice_key), Some(&t.alice_key)], &[10])
         .await;
     t.rules(true, false).await;
-    let (status, body) = t.merge("rebase").await;
-    assert_eq!(
-        (status, code(&body)),
-        (StatusCode::CONFLICT, "signature_required"),
-        "{body}"
-    );
+    let gates = t.detail().await["groups"][0]["gates"].clone();
+    assert_eq!(gates["signatures"]["needs_rebase"], true);
+    assert_eq!(gates["mergeable"], false);
+    for strategy in ["rebase", "squash"] {
+        let (status, body) = t.merge(strategy).await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::CONFLICT, "not_mergeable"),
+            "{body}"
+        );
+        assert!(body["message"].as_str().unwrap().contains("needs a rebase"));
+    }
 
     // Rewritten while the project accepted it, the rest no longer counts as signed.
     t.rules(true, true).await;

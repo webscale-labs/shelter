@@ -7,7 +7,7 @@ The Flake section (`/{owner}/{name}/flake[/{rev}]`) shows what can be read from 
 | Piece | Where |
 | --- | --- |
 | Parser (pure, no I/O) | `src/server/flake.rs`: `parse_lock`, `parse_nix`, and the `scan` that bounds what reaches `rnix` |
-| Read + job wrapper | `reads::flake` in `src/server/reads.rs` (reads both files at the revision's root, at most 1 MiB each, parses them as a project job under the revset timeout) |
+| Read + job wrapper | `reads::flake` in `src/server/reads.rs` (reads both files at the revision's root, at most 2 MiB each, parses them as a project job under the revset timeout) |
 | RPC | `flakeInfo({ path, rev? })` → `FlakeView \| null` (`rev` defaults to `trunk()`), signed-in users only |
 | REST | `GET /api/v1/projects/{owner}/{name}/flake/{rev}` → the same JSON; 404 `no_flake` when the revision has neither file. Needs a session or an API token |
 | Evaluation RPCs | From `$/ci_automation`, both browser-callable: `flakeEvaluation(path, commit)` → `FlakeEvaluation \| null` reads the exact commit's recorded result; `evaluateFlake(path, commit)` → `FlakeEvaluation` reads it and queues an offline evaluation on the first visit |
@@ -58,13 +58,13 @@ The table is a client component, so a poll re-renders only it; the static sectio
 ## Inputs and dependents
 
 - **Lockfile updates** (`src/server/lock_update.rs`): a run opens or updates one proposal. In `flake.lock`, an updated input brings the inputs that its new commit locks, as `nix flake update` does (`src/server/flake_lock.rs`, whose tests compare with files that Nix 2.34 wrote). An input whose commit `flake.nix` names, one with a `follows`, and one from the registry are skipped with the reason. The proposal text gets an impact section after the checks, with details only if everyone who can read the project may see the output of its checks. Auto-merge wants every check and the evaluation to pass, a CVE scan without new ones, a stack that only the updater wrote, and no moved Tack pin that `TackInput::hold` names. An input that could not be looked up is in `failed`, not `skipped`, and makes the run an error that is tried again within a day.
-- **Lockfile cards** (`src/server/lock_diff.rs`): inputs of `flake.lock` are paired by their path from the root, as Nix renumbers node keys. The files are the author's, so a card names an unusual or changed host, and calls a signer what the file claims (`old_claimed_signer`, `new_claimed_signer`). A merge is compared with the merge of its parents. A file that can't be read gives `unreadable` instead of removed inputs.
-- **Duplicated inputs**: two lock nodes count as the same input if they have the same host, repository, `dir`, and `flake = false`. The cleanup proposal adds `follows` lines to `flake.nix` (`src/server/flake_edit.rs`) and makes the same change in `flake.lock`. It leaves inputs alone that `flake.nix` gives another URL. Tack locks have no nested inputs, so there is nothing to clean up in them.
+- **Lockfile cards** (`src/server/lock_diff.rs`): inputs of `flake.lock` are paired by their path from the root, as Nix renumbers node keys. The files are the author's, so a card names an unusual or changed host, and calls a signer what the file claims (`old_claimed_signer`, `new_claimed_signer`). The source of a tarball is shown without what each revision changes in its URL (the revision, the query, the name of a NixOS release), and two releases of NixOS channels get a comparison of NixOS/nixpkgs. An input that now follows nothing (`follows = ""`) is removed. A merge is compared with the merge of its parents. A file that can't be read gives `unreadable` instead of removed inputs.
+- **Duplicated inputs**: two lock nodes count as the same input if they have the same host, repository, `dir`, and `flake = false`, or, for tarballs, the same URL in `flake.nix`. The cleanup proposal adds `follows` lines to `flake.nix` (`src/server/flake_edit.rs`) and makes the same change in `flake.lock`. An input that asks for a branch, tag, or commit only follows one of the flake's own inputs that asks for the same; one that asks for none follows the flake's only input of the repository, or the one of its name. The cleanup leaves inputs alone that `flake.nix` gives another URL, and those that would make two inputs need each other. Tack locks have no nested inputs, so there is nothing to clean up in them.
 - **Used by** (`src/server/nix_ecosystem.rs`): the projects whose trunk pins this one in `flake.lock` or the Tack lock, as far as the viewer can read them, at most 100. The index follows every change of trunk, with or without CI, and a new server version fills it in the background. A dry run is a scratch run of the dependent's trunk with the pin moved to a commit of this project, from the Flake page or the Checks tab of a proposal.
 
 **Why an output was rebuilt** (`nix_drv_diff.rs`): the manifest has the derivations of its outputs (`drvs`) and, for up to 640 of them, what they are built from (`graph`). The Nix impact card follows a changed output through the inputs that changed with it to the nearest source that did: a file of the project, by its name in the store, or an input of the lock file, by the store path of its `narHash`. That is the start of "Rebuilt because". Without such a way a file or an input is only named if it is all that the two commits differ in; otherwise the line shows the change of the derivation itself, or none.
 
-**NixOS hosts** (`nix_nixos_diff.rs`): the manifest has a summary of each host's units, `/etc` files, packages, and open ports. All hosts share 2,048 entries per list, at most 512 for one, and a summary names the lists that leave some out (`truncated`). A name missing from such a list is not reported as removed, or as added when the earlier list was cut, and the card says that there may be more.
+**NixOS hosts** (`nix_nixos_diff.rs`): the manifest has a summary of each host's units, `/etc` files, packages, and open ports. All hosts share 2,048 entries per list, at most 512 for one, and a summary names the lists that leave some out (`truncated`). A name missing from such a list is not reported as removed, or as added when the earlier list was cut, and the card says that there may be more. The fleet then shows a count like `512+ units`.
 
 ## CVE reports
 
@@ -94,7 +94,8 @@ stored, so a new advisory also shows for old builds. `docs/operations.md` has ho
 ## Reproducibility
 
 `ci_repro.rs` stores one row per rebuilt output in `shelter_reproducibility_results`; the page shows the newest of each
-`(system, output_kind, output_name)`.
+`(system, output_kind, output_name)` that trunk still has. Older rows are deleted once their NARs have expired, except
+those of a release's commit.
 
 - **Rebuilding.** Playpen's `NixSession::rebuild` imports the first build from the project's cache or makes it, stages
   the inputs to build it again, and compares all outputs. `outputs_json` has both NAR hashes of each. They alone decide
@@ -102,7 +103,7 @@ stored, so a new advisory also shows for old builds. `docs/operations.md` has ho
 - **NARs** of outputs that differ lie in `repro-nars/<project>/<result>/<index>.{original,rebuilt}` and are served by
   `GET reproducibility/{id}/nars/{index}/{original|rebuilt}`. An hourly task deletes them after 7 days, or above 2 GiB
   per project.
-- **The file list** comes from a parser that reads both NARs as streams. A guest wrote them, so it checks lengths,
+- **The file list**, with empty directories, comes from a parser that reads both NARs as streams. A guest wrote them, so it checks lengths,
   padding, names and order, and limits depth and entries. At most 500 files are kept (`diff_truncated`).
 - Viewers who can't read a private input of the commit see only the status, as for other CI output.
 

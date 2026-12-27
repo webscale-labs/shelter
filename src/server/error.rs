@@ -198,6 +198,7 @@ const TREAT_CODES: &[(&str, ErrorCode)] = &[
     ("concurrent_push", ErrorCode::new("concurrent-push")),
     ("conflict_too_large", ErrorCode::new("conflict-too-large")),
     ("conflicted_ref", ErrorCode::new("conflicted-ref")),
+    ("confirm_unreviewed", ErrorCode::new("confirm-unreviewed")),
     ("cut_not_found", ErrorCode::new("cut-not-found")),
     ("divergent_change", ErrorCode::new("divergent-change")),
     ("empty_proposal", ErrorCode::new("empty-proposal")),
@@ -235,6 +236,7 @@ const TREAT_CODES: &[(&str, ErrorCode)] = &[
     ("proposal_exists", ErrorCode::new("proposal-exists")),
     ("proposal_merged", ErrorCode::new("proposal-merged")),
     ("proposal_not_found", ErrorCode::new("proposal-not-found")),
+    ("reauth_required", ErrorCode::new("reauth-required")),
     ("release_conflicted", ErrorCode::new("release-conflicted")),
     ("release_exists", ErrorCode::new("release-exists")),
     ("release_published", ErrorCode::new("release-published")),
@@ -295,7 +297,15 @@ impl IntoResponse for ApiError {
             body.encode_to_vec(),
         )
             .into_response();
-        if [visitors::BUSY, MERGES_BUSY].contains(&self.code) {
+        if [
+            visitors::BUSY,
+            MERGES_BUSY,
+            error_code::UPLOADS_BUSY,
+            error_code::PROJECTS_BUSY,
+            error_code::PACKS_CHECKING,
+        ]
+        .contains(&self.code)
+        {
             let headers = response.headers_mut();
             headers.insert(header::RETRY_AFTER, visitors::RETRY_AFTER);
         }
@@ -357,11 +367,14 @@ impl From<WalkError> for ApiError {
             WalkError::TooManyParents { .. } => {
                 Self::bad_request(error_code::TOO_MANY_PARENTS, err.to_string())
             }
-            WalkError::TooManySides { .. } => {
+            WalkError::TooManySides { .. } | WalkError::TooManyLabels { .. } => {
                 Self::bad_request(error_code::TOO_MANY_SIDES, err.to_string())
             }
             WalkError::Malformed { .. } => Self::bad_request("bad_object", err.to_string()),
-            WalkError::Other(_) => Self::internal(err),
+            WalkError::Other(err) => match err.downcast::<Self>() {
+                Ok(err) => *err,
+                Err(err) => Self::internal(err),
+            },
         }
     }
 }

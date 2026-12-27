@@ -17,7 +17,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ConnectionTrait, DatabaseConnection, DbErr, EntityTrait as _, FromQueryResult,
-    SqliteTransactionMode, TransactionOptions, TransactionTrait as _,
+    QueryFilter as _, SqliteTransactionMode, TransactionOptions, TransactionTrait as _,
 };
 use shelter_effects::meta::{EffectMeta, Trigger};
 use shelter_effects::{
@@ -26,24 +26,24 @@ use shelter_effects::{
 };
 use shelter_proto::pb;
 use shelter_proto::runner::{
-    CompleteRequest, CredentialHit, EffectCredentialRuleRef, EffectHostEntryRef, EffectJobConfig,
+    CredentialHit, EffectCredentialRuleRef, EffectHostEntryRef, EffectJobConfig,
     EffectResultSummary, EffectSshKeyRef, RunnerJobStatus, SshSignRef, derivation_file_name,
 };
 use treat::extract::Extract;
 
 use super::ci::guest::{self, PreparedGuest};
 use super::ci::{self, CacheAccess, CheckStatus, Runner};
-use super::ci_automation::{FlakeOutput, local_system};
+use super::ci_automation::{self, FlakeOutput, local_system};
 use crate::AppState;
 use crate::server::access;
-use crate::server::auth::SignedIn;
+use crate::server::auth::{SignedIn, not_banned};
 use crate::server::entities::{project, project_secret, user};
 use crate::server::enums::ProjectSecretKind;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::project_data::ProjectFiles;
 use crate::server::projects::can_maintain;
 use crate::server::query::statement;
-use crate::server::secrets::{self, DecryptedSecret};
+use crate::server::secrets::{self, DecryptedSecret, SecretUse};
 use crate::server::ssh_ca::{self, EffectiveDeploySettings, SignedEffectCert};
 use crate::server::storage::now_millis;
 use crate::server::typeid::{ProjectId, ProjectSecretId, UserId};
@@ -247,6 +247,7 @@ fn add_secrets(config: &mut EffectJobConfig, secrets: &[DecryptedSecret]) -> any
                 secret_id: secret.id.as_str().to_owned(),
                 name: secret.name.clone(),
                 private_key: secret.value.clone(),
+                allowed_hosts: secret.allowed_hosts.clone(),
             }),
             (ProjectSecretKind::File, Some(value)) => {
                 let object = serde_json::from_str::<serde_json::Value>(value)
@@ -288,7 +289,7 @@ async fn effect_config(state: &AppState, job: &JobRow) -> anyhow::Result<EffectJ
         .filter(|secret| secret.kind == ProjectSecretKind::File)
     {
         secrets::record_audit_event(
-            state,
+            &state.db,
             &project.id,
             Some(&secret.id),
             &secret.name,
@@ -355,8 +356,10 @@ fn dry_run_principals(settings: &EffectiveDeploySettings) -> &[String] {
     }
 }
 
+/// Whether the requester `id` maintains the project now, and isn't banned.
 async fn is_maintainer(state: &AppState, project: &ProjectId, id: &UserId) -> anyhow::Result<bool> {
-    let Some(user) = user::Entity::find_by_id(id.clone()).one(&state.db).await? else {
+    let user = user::Entity::find_by_id(id.clone()).filter(not_banned());
+    let Some(user) = user.one(&state.db).await? else {
         return Ok(false);
     };
     Ok(can_maintain(&state.db, project, &user).await?)
@@ -375,7 +378,7 @@ async fn scratch_requester(state: &AppState, job_id: i64) -> anyhow::Result<Opti
     Ok(scratch.one(&state.db).await?.map(|scratch| scratch.user_id))
 }
 
-/// Signs the one certificate of an effect job's attempt for `public_key`, or a certificate for a dry
+/// Signs the certificate of an effect job's attempt for `public_key`, the only key that gets one, or a certificate for a dry
 /// run, which has principals of its own.
 pub(crate) async fn issue_certificate(
     state: &AppState,
@@ -406,10 +409,12 @@ pub(crate) async fn issue_certificate(
         let claimed = state
             .db
             .execute_raw(statement(
-                "UPDATE sandbox_jobs SET effect_cert_issued_attempt = attempt
-                 WHERE id = ? AND status = 'running'
-                   AND (effect_cert_issued_attempt IS NULL OR effect_cert_issued_attempt < attempt)",
-                [job_id.into()],
+                // The same key gets it again: the answer to the runner may have got lost.
+                "UPDATE sandbox_jobs SET effect_cert_issued_attempt = attempt, effect_cert_key = ?2
+                 WHERE id = ?1 AND status = 'running'
+                   AND (effect_cert_issued_attempt IS NULL OR effect_cert_issued_attempt < attempt
+                        OR effect_cert_key = ?2)",
+                [job_id.into(), public_key.into()],
             ))
             .await?;
         ensure!(
@@ -434,7 +439,7 @@ pub(crate) async fn issue_certificate(
     )
     .await?;
     secrets::record_audit_event(
-        state,
+        &state.db,
         &project.id,
         None,
         &signed.key_id,
@@ -566,7 +571,8 @@ pub(crate) async fn staged_closure(
     closure_of(state, &JobRow::find(&state.db, job_id).await?).await
 }
 
-/// Keeps the closure that was exported to `tar`, which is moved, and drops those of old commits.
+/// Keeps the closure that was exported to `tar`, which is moved, and drops those of old commits. Without
+/// `tar`, the closure has to be there already: the server stopped before it could store the end of the job.
 pub(crate) async fn stage_effect_closure(
     state: &AppState,
     project: &ProjectId,
@@ -577,8 +583,11 @@ pub(crate) async fn stage_effect_closure(
     let target = effect_closure_file(&state.data_dir, project, commit, derivation)?;
     let dir = target.parent().context("a closure lies in a directory")?;
     tokio::fs::create_dir_all(dir).await?;
-    move_file(tar, &target).await?;
-
+    if let Err(error) = move_file(tar, &target).await
+        && !(error.kind() == std::io::ErrorKind::NotFound && tokio::fs::try_exists(&target).await?)
+    {
+        return Err(error.into());
+    }
     prune_closures(state, project, commit, MAX_CLOSURE_BYTES).await
 }
 
@@ -608,16 +617,30 @@ async fn prune_closures(
         .collect::<Result<Vec<_>, _>>()?;
     let root = ProjectFiles::EffectClosures.dir(&state.data_dir, project);
     tokio::task::spawn_blocking(move || {
+        // Another job can delete the same ones at the same time.
+        fn present<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+            match result {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                result => result.map(Some),
+            }
+        }
         let mut commits = Vec::new();
         for entry in std::fs::read_dir(&root)? {
             let entry = entry?;
+            let (Some(files), Some(meta)) = (
+                present(std::fs::read_dir(entry.path()))?,
+                present(entry.metadata())?,
+            ) else {
+                continue;
+            };
             let mut size = 0;
-            for file in std::fs::read_dir(entry.path())? {
-                size += file?.metadata()?.len();
+            for file in files {
+                let Some(file) = present(file)? else { continue };
+                size += present(file.metadata())?.map_or(0, |meta| meta.len());
             }
             let name = entry.file_name();
             let needed = needed.iter().any(|commit| name == commit.as_str());
-            commits.push((needed, entry.metadata()?.modified()?, entry.path(), size));
+            commits.push((needed, meta.modified()?, entry.path(), size));
         }
         // What must stay counts first, then the newest.
         commits.sort_unstable_by(|a, b| b.cmp(a));
@@ -625,7 +648,7 @@ async fn prune_closures(
         for (index, (needed, _, path, size)) in commits.into_iter().enumerate() {
             total += size;
             if !needed && (index >= KEPT_CLOSURES || total > max) {
-                std::fs::remove_dir_all(path)?;
+                present(std::fs::remove_dir_all(path))?;
                 total -= size;
             }
         }
@@ -892,21 +915,6 @@ pub(crate) async fn enqueue_effects_for_push(
 /// Queues the effects of pushes that wait for a build which no runner will take, because the last one for
 /// its system was removed, disabled, or lost its trust.
 pub(super) async fn release_waiting_pushes(state: &AppState) -> ApiResult<()> {
-    #[derive(FromQueryResult)]
-    struct Waiting {
-        id: i64,
-        project_id: ProjectId,
-        kind: String,
-        job_key: String,
-        bookmark: Option<String>,
-    }
-    #[derive(FromQueryResult)]
-    struct Built {
-        id: i64,
-        commit_id: String,
-        bookmark: String,
-        manifest: String,
-    }
     let abandoned = format!(
         "SELECT j.id, j.project_id, j.kind, j.job_key, j.bookmark FROM sandbox_jobs j
          WHERE j.kind IN ('trunk', 'deploy') AND j.effects_ready = 0 AND {} ORDER BY j.id",
@@ -914,49 +922,74 @@ pub(super) async fn release_waiting_pushes(state: &AppState) -> ApiResult<()> {
     );
     let abandoned = Waiting::find_by_statement(statement(abandoned, [])).all(&state.db);
     for job in abandoned.await? {
-        let seq = job.job_key.split(':').next().unwrap_or_default();
-        // One build that waited for the others has what is to be queued.
-        let built = Built::find_by_statement(statement(
-            "SELECT j.id, j.commit_id, coalesce(j.bookmark, p.default_bookmark) AS bookmark, j.manifest
-             FROM sandbox_jobs j JOIN projects p ON p.id = j.project_id
-             WHERE j.project_id = ?1 AND j.kind = ?2 AND (j.job_key = ?3 OR j.job_key LIKE ?3 || ':%')
-               AND j.bookmark IS ?4 AND j.effects_ready = 1 AND j.status IN ('running', 'passed')
-               AND j.manifest IS NOT NULL LIMIT 1",
-            [
-                job.project_id.as_str().into(),
-                job.kind.as_str().into(),
-                seq.into(),
-                job.bookmark.as_deref().into(),
-            ],
-        ))
-        .one(&state.db)
-        .await?;
-        // Without one, the first to pass finds that this job doesn't count, if that is still so.
-        let Some(built) = built else {
-            continue;
-        };
-        let outputs = super::ci_automation::decode_stored_manifest(&built.manifest)
-            .map_err(ApiError::internal)?
-            .outputs;
-        let Built {
-            id,
-            commit_id,
-            bookmark,
-            ..
-        } = &built;
-        enqueue_effects_for_push(state, &job.project_id, bookmark, commit_id, *id, &outputs)
-            .await?;
-        // From now on it holds nothing up, however it ends. It still builds if a runner comes back.
-        state
-            .db
-            .execute_raw(statement(
-                "UPDATE sandbox_jobs SET effects_ready = 1 WHERE id = ? AND status = 'queued'",
-                [job.id.into()],
-            ))
-            .await?;
-        if job.kind == "trunk" {
-            super::ci_automation::queue_cache_jobs(state, &job.project_id, *id).await;
+        if let Err(error) = release_push(state, &job).await {
+            // The other pushes must not wait for it, and the next round tries it again.
+            tracing::warn!(
+                project = job.project_id.as_str(),
+                job = job.id,
+                "could not queue the effects of a push whose build has no runner: {error}"
+            );
         }
+    }
+    Ok(())
+}
+
+/// A build that no runner will take.
+#[derive(FromQueryResult)]
+struct Waiting {
+    id: i64,
+    project_id: ProjectId,
+    kind: String,
+    job_key: String,
+    bookmark: Option<String>,
+}
+
+/// Queues the effects of the push of `job`, if a build of it for another system waited for `job` alone.
+async fn release_push(state: &AppState, job: &Waiting) -> ApiResult<()> {
+    #[derive(FromQueryResult)]
+    struct Built {
+        id: i64,
+        commit_id: String,
+        bookmark: String,
+        manifest: String,
+    }
+    let seq = job.job_key.split(':').next().unwrap_or_default();
+    // One build that waited for the others has what is to be queued.
+    let built = Built::find_by_statement(statement(
+        "SELECT j.id, j.commit_id, coalesce(j.bookmark, p.default_bookmark) AS bookmark, j.manifest
+         FROM sandbox_jobs j JOIN projects p ON p.id = j.project_id
+         WHERE j.project_id = ?1 AND j.kind = ?2 AND (j.job_key = ?3 OR j.job_key LIKE ?3 || ':%')
+           AND j.bookmark IS ?4 AND j.effects_ready = 1 AND j.status IN ('running', 'passed')
+           AND j.manifest IS NOT NULL LIMIT 1",
+        [
+            job.project_id.as_str().into(),
+            job.kind.as_str().into(),
+            seq.into(),
+            job.bookmark.as_deref().into(),
+        ],
+    ))
+    .one(&state.db)
+    .await?;
+    // Without one, the first to pass finds that this job doesn't count, if that is still so.
+    let Some(built) = built else {
+        return Ok(());
+    };
+    let manifest = ci_automation::decode_stored_manifest(&built.manifest);
+    let outputs = manifest.map_err(ApiError::internal)?.outputs;
+    let (project, bookmark, commit) = (&job.project_id, &built.bookmark, &built.commit_id);
+    enqueue_effects_for_push(state, project, bookmark, commit, built.id, &outputs).await?;
+    // From now on it holds nothing up, however it ends. It still builds if a runner comes back.
+    state
+        .db
+        .execute_raw(statement(
+            "UPDATE sandbox_jobs SET effects_ready = 1 WHERE id = ? AND status = 'queued'",
+            [job.id.into()],
+        ))
+        .await?;
+    if job.kind == "trunk" {
+        ci_automation::queue_cache_jobs(state, project, built.id, true)
+            .await
+            .map_err(ApiError::internal)?;
     }
     Ok(())
 }
@@ -1239,18 +1272,16 @@ pub(crate) fn spawn_local_pool(state: AppState) {
     let Some(runner) = state.ci.clone() else {
         return;
     };
-    tokio::spawn(async move {
+    let background = state.background.clone();
+    background.clone().spawn_effects(async move {
         let slots = Arc::new(tokio::sync::Semaphore::new(LOCAL_EFFECTS));
-        loop {
-            let slot = slots
-                .clone()
-                .acquire_owned()
-                .await
-                .expect("the pool never closes");
+        // A stopping server claims nothing: an effect that is cut off never runs again.
+        while let Some(slot) = background.until_stop(slots.clone().acquire_owned()).await {
+            let slot = slot.expect("the pool never closes");
             match claim(&state.db).await {
                 Ok(Some(job)) => {
                     let (state, runner) = (state.clone(), runner.clone());
-                    tokio::spawn(async move {
+                    background.spawn_effects(async move {
                         let _slot = slot;
                         run_local(&state, runner, job).await;
                     });
@@ -1260,7 +1291,7 @@ pub(crate) fn spawn_local_pool(state: AppState) {
                 Err(error) => tracing::warn!(%error, "could not look for effects to run"),
             }
             drop(slot);
-            tokio::time::sleep(LOCAL_POLL).await;
+            background.until_stop(tokio::time::sleep(LOCAL_POLL)).await;
         }
     });
 }
@@ -1290,25 +1321,20 @@ pub(super) const NO_EFFECT_RUNS: &str = "NOT EXISTS (
       AND r.bookmark IS j.bookmark)";
 
 async fn run_local(state: &AppState, runner: Arc<Runner>, job: JobRow) {
-    // On a task of its own: even a panic must not leave the bookmark blocked.
-    let running = tokio::spawn({
+    let run = {
         let (state, job) = (state.clone(), job.clone());
         async move { execute(&state, &runner, &job).await }
-    });
-    let report = match running.await {
-        Ok(Ok(report)) => report,
-        Ok(Err(error)) => {
-            EffectReport::error(format!("Shelter could not run the effect: {error:#}"))
-        }
-        Err(error) => EffectReport::error(format!("Shelter could not run the effect: {error}")),
     };
-    if let Err(error) = finish(state, &job, report).await {
-        tracing::error!(
-            job = job.id,
-            error = format_args!("{error:#}"),
-            "could not store an effect's result"
-        );
-    }
+    // With its project, an effect loses the right to deploy.
+    let Some(ended) = ci_automation::run_while_wanted(&state.db, job.id, run).await else {
+        return;
+    };
+    let report = ended.unwrap_or_else(|error| {
+        EffectReport::error(format!("Shelter could not run the effect: {error:#}"))
+    });
+    finish(state, &job, report).await;
+    // The next effect of the bookmark may have waited for this one, on another runner too.
+    state.runner_hub.notify_jobs();
 }
 
 async fn execute(state: &AppState, runner: &Runner, job: &JobRow) -> anyhow::Result<EffectReport> {
@@ -1334,7 +1360,7 @@ async fn build_closure(
     job: &JobRow,
     name: &str,
 ) -> anyhow::Result<PathBuf> {
-    let _slot = runner.slot.acquire().await?;
+    let _slot = runner.urgent_slot().await?;
     let checkout = ci::export_source(state, &job.project_id, &job.commit_id).await?;
     let vm = guest::start(
         state,
@@ -1361,116 +1387,100 @@ async fn build_closure(
     built.context("The effect's inputs could not be built")
 }
 
-/// Stores how the effect of `job` ended.
-async fn finish(state: &AppState, job: &JobRow, mut report: EffectReport) -> anyhow::Result<()> {
+/// Stores how the effect of `job` ended, and what it used in the audit log.
+async fn finish(state: &AppState, job: &JobRow, mut report: EffectReport) {
     ci::limit_log(&mut report.log);
-    record_uses(
-        state,
-        &job.project_id,
-        job.id,
-        &report.credential_hits,
-        &report.ssh_signs,
-    )
-    .await?;
-    state
-        .db
-        .execute_raw(statement(
+    let summary = serde_json::to_string(&report.summary).ok();
+    let end = async |status: CheckStatus, log: String| {
+        let end = statement(
             "UPDATE sandbox_jobs SET status = ?, log = ?, result_json = ?, finished_at = ?
              WHERE id = ? AND status = 'running'",
             [
-                sea_orm::ActiveEnum::to_value(&status_of(report.status)).into(),
-                report.log.into(),
-                serde_json::to_string(&report.summary)?.into(),
+                sea_orm::ActiveEnum::to_value(&status).into(),
+                log.into(),
+                summary.clone().into(),
                 now_millis().into(),
                 job.id.into(),
             ],
-        ))
-        .await?;
-    Ok(())
+        );
+        let txn = state.db.begin_with_options(immediate()).await?;
+        if txn.execute_raw(end).await?.rows_affected() > 0 {
+            let (hits, signs) = (&report.credential_hits, &report.ssh_signs);
+            let uses = secret_uses(&txn, &job.project_id, hits, signs).await?;
+            secrets::record_uses(&txn, Some(job.id), &job.project_id, &uses).await?;
+        }
+        txn.commit().await
+    };
+    let status = status_of(report.status);
+    let mut store = ci_automation::EndStore::new(job.id);
+    while let Err(error) = end(status, report.log.clone()).await {
+        if store.refused(&error) {
+            let log = format!(
+                "The effect ended as {:?}, but the database did not take its result: {error}",
+                report.status
+            );
+            if end(CheckStatus::Error, log).await.is_ok() {
+                return;
+            }
+        }
+        store.wait().await;
+    }
 }
 
-/// Records what a remote effect used in the audit log. Gives the job's `result_json`.
-pub(crate) async fn record_remote_effect_result(
-    state: &AppState,
+/// The uses of the project's secrets by an effect. A rule's ID is that of its secret and the number of
+/// its host, as [`add_secrets`] gave it.
+pub(crate) async fn secret_uses(
+    db: &impl ConnectionTrait,
     project: &ProjectId,
-    job_id: i64,
-    req: &CompleteRequest,
-) -> anyhow::Result<Option<String>> {
-    record_uses(state, project, job_id, &req.credential_hits, &req.ssh_signs).await?;
-    Ok(req
-        .effect_result
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()?)
-}
-
-/// Writes the uses of the project's credentials by the job `job_id` to the audit log. A rule's ID is
-/// that of its secret and the number of its host, as [`add_secrets`] gave it.
-async fn record_uses(
-    state: &AppState,
-    project: &ProjectId,
-    job_id: i64,
     hits: &[CredentialHit],
     signs: &[SshSignRef],
-) -> anyhow::Result<()> {
+) -> Result<Vec<SecretUse>, DbErr> {
+    let mut uses = Vec::with_capacity(hits.len() + signs.len());
     for CredentialHit { rule_id, hits } in hits.iter().filter(|hit| hit.hits > 0) {
+        // Others are of no secret.
         let Some((secret, index)) = rule_id.rsplit_once(':') else {
             continue;
         };
-        let secret =
-            ProjectSecretId::parse(secret).map_err(|error| anyhow!("rule {rule_id:?}: {error}"))?;
+        let Ok(secret) = ProjectSecretId::parse(secret) else {
+            continue;
+        };
         // Deleted since: its use is still worth a row.
         let row = project_secret::Entity::find_by_id(secret)
-            .one(&state.db)
+            .one(db)
             .await?
             .filter(|row| row.project_id == *project);
         let hosts: Vec<String> = row
             .as_ref()
-            .map(|row| serde_json::from_value(row.allowed_hosts.clone()))
-            .transpose()?
+            .and_then(|row| serde_json::from_value(row.allowed_hosts.clone()).ok())
             .unwrap_or_default();
         let entry = index.parse().ok().and_then(|index: usize| hosts.get(index));
         let (host, port) = secrets::audit_host(entry.map_or("", String::as_str));
-        let name = row.as_ref().map_or("deleted secret", |row| &row.name);
-        let header = row
-            .as_ref()
-            .and_then(|row| row.header_name.as_deref())
-            .unwrap_or("placeholder");
-        secrets::record_audit_event(
-            state,
-            project,
-            row.as_ref().map(|row| &row.id),
+        let (secret_id, name, header) = match row {
+            Some(row) => (Some(row.id), row.name, row.header_name),
+            None => (None, "deleted secret".to_owned(), None),
+        };
+        uses.push(SecretUse {
+            secret_id,
             name,
-            Some(job_id),
-            host,
+            host: host.to_owned(),
             port,
-            header,
-            *hits,
-        )
-        .await?;
+            action: header.unwrap_or_else(|| "placeholder".to_owned()),
+            hits: *hits,
+        });
     }
-    for sign in signs {
-        let secret = sign
-            .secret_id
-            .as_deref()
-            .map(ProjectSecretId::parse)
-            .transpose();
-        let secret = secret.map_err(|error| anyhow!("SSH key of an effect: {error}"))?;
+    uses.extend(signs.iter().map(|sign| {
+        let secret = sign.secret_id.as_deref();
         let (host, port) = known_host(sign.host.as_deref().unwrap_or("unknown host"));
-        secrets::record_audit_event(
-            state,
-            project,
-            secret.as_ref(),
-            &sign.key_id,
-            Some(job_id),
-            host,
+        SecretUse {
+            secret_id: secret.and_then(|id| ProjectSecretId::parse(id).ok()),
+            name: sign.key_id.clone(),
+            host: host.to_owned(),
             port,
-            "ssh_sign",
-            1,
-        )
-        .await?;
-    }
-    Ok(())
+            action: "ssh_sign".to_owned(),
+            hits: 1,
+        }
+    }));
+    Ok(uses)
 }
 
 /// The host and port of a name in `known_hosts`, which is `host` or `[host]:port`.
@@ -1945,6 +1955,48 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_effect_does_not_end_without_its_audit_log() {
+        let f = ProjectFixture::new("alice/audit").await;
+        let project = rows::project_id(&*f.project().await);
+        let sql = "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system, effect_name, status)
+                   VALUES (?, 'effect', 'one', '01', 'x86_64-linux', 'one', 'running') RETURNING id";
+        let row = statement(sql, [project.as_str().into()]);
+        let row = f.state.db.query_one_raw(row).await.unwrap().unwrap();
+        let job = JobRow::find(&f.state.db, row.try_get_by_index(0).unwrap());
+        let job = job.await.unwrap();
+        let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON secret_audit_events
+                      BEGIN SELECT RAISE(ABORT, 'the disk is full'); END";
+        f.state.db.execute_unprepared(refuse).await.unwrap();
+        let mut report = EffectReport::error("ended".into());
+        report.credential_hits = vec![
+            CredentialHit {
+                rule_id: format!("{}:0", ProjectSecretId::new().as_str()),
+                hits: 2,
+            },
+            // The rule of the state API, and nonsense.
+            CredentialHit {
+                rule_id: STATE_RULE.into(),
+                hits: 1,
+            },
+        ];
+        let accept = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let running = "SELECT 1 FROM sandbox_jobs WHERE status = 'running'";
+            let running = f.state.db.query_one_raw(statement(running, []));
+            assert!(running.await.unwrap().is_some());
+            let accept = "DROP TRIGGER refuse";
+            f.state.db.execute_unprepared(accept).await.unwrap();
+        };
+        tokio::join!(finish(&f.state, &job, report), accept);
+        let sql = "SELECT j.log, e.hit_count FROM sandbox_jobs j JOIN secret_audit_events e ON e.job_id = j.id
+                   WHERE j.status = 'error'";
+        let rows = f.state.db.query_all_raw(statement(sql, [])).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let row: (String, i64) = rows[0].try_get_many_by_index().unwrap();
+        assert_eq!(row, ("ended".to_owned(), 2));
+    }
+
     #[test]
     fn only_file_secrets_enter_the_vm_and_a_dry_run_has_no_real_value() {
         let secrets = [
@@ -1971,6 +2023,7 @@ mod tests {
         assert_eq!(file["AWS"]["data"]["id"], "real-aws");
         assert_eq!(config.enters_vm_secrets, ["AWS"]);
         assert_eq!(config.ssh_keys[0].private_key, "real-key");
+        assert_eq!(config.ssh_keys[0].allowed_hosts, ["key.example"]);
         let api = config
             .http_rules
             .iter()
@@ -2186,6 +2239,14 @@ mod tests {
         // The oldest that nothing needs is the finished effect's.
         assert_eq!(left(), ["c1", "c3", "c4", "c5", "new"]);
         prune_closures(state, &q.project, "new", 0).await.unwrap();
+        assert_eq!(left(), ["c1", "c4", "c5", "new"]);
+        // The builds of several systems end at the same time.
+        for age in 0..300 {
+            stage(&format!("old-{age}"), 2000 + age);
+        }
+        let prune = || prune_closures(state, &q.project, "new", 0);
+        let pruned = tokio::join!(prune(), prune(), prune());
+        pruned.0.and(pruned.1).and(pruned.2).unwrap();
         assert_eq!(left(), ["c1", "c4", "c5", "new"]);
     }
 

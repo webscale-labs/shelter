@@ -32,6 +32,7 @@ use crate::server::project::Project;
 use crate::server::projects;
 use crate::server::proposals::indexer;
 use crate::server::proposals::merge::{PendingCommit, PendingGroup, PendingMerge, hooks};
+use crate::server::proposals::reviews::{ReviewedCommit, record_verdict};
 use crate::server::proposals::stack::MAX_STACK_COMMITS;
 use crate::server::proposals::{rows, rpc};
 use crate::server::push;
@@ -150,6 +151,21 @@ impl Fixture {
             .await
             .unwrap();
         }
+        let commits: Vec<_> = (commits.iter())
+            .map(|(seed, commit)| ReviewedCommit {
+                change_id: change(*seed),
+                commit_id: hex::encode(commit),
+            })
+            .collect();
+        record_verdict(
+            &self.state.db,
+            &review.proposal_id,
+            &user.id,
+            &commits,
+            true,
+        )
+        .await
+        .unwrap();
         review.id
     }
 
@@ -1379,7 +1395,7 @@ async fn a_merge_that_fails_after_its_operation_is_finished_and_succeeds() {
     let (_, timeline) = f
         .rest(&f.dave, "GET", "proposals/1/timeline", &[], None)
         .await;
-    let merges = (timeline.as_array().unwrap().iter())
+    let merges = (timeline["items"].as_array().unwrap().iter())
         .filter(|item| item["event"]["kind"] == "group_merged");
     assert_eq!(merges.count(), 1, "{timeline}");
 }
@@ -2127,4 +2143,146 @@ async fn compare_changes_group_merged_and_pushed_changes() {
     assert_eq!(body["contributors"], json!(["Alice"]));
     assert_eq!(body["fromSigner"], Value::Null);
     assert_eq!(body["toSigner"], Value::Null);
+}
+
+/// Another proposal lands the commits of this one as they are. A merge then records that, which
+/// closes its issues and frees what depends on it.
+#[tokio::test]
+async fn a_proposal_whose_commits_landed_unchanged_can_be_recorded_as_merged() {
+    for anonymous in [false, true] {
+        let f = Fixture::new("alice/same").await;
+        let mut objects = Objects::new();
+        let t1 = objects.commit_files(1, &[], "trunk", BASE);
+        let a = objects.commit_files(10, &[&t1], "a", &[("a.txt", "a1\n")]);
+        let b = objects.commit_files(11, &[&a], "b", &[("a.txt", "a2\n")]);
+        let bookmarks = [("main", &t1), ("one", &a), ("two", &b)];
+        let bookmarks = bookmarks.map(|(name, id)| update(name, None, Some(id)));
+        f.push(objects, bookmarks.to_vec()).await;
+        let source = if anonymous {
+            json!({ "anonymous": { "head_commit_id": hex::encode(&a) } })
+        } else {
+            json!({ "bookmark": "one" })
+        };
+        f.create(source, vec![]).await;
+        f.create(json!({ "bookmark": "two" }), vec![]).await;
+        f.approve(1, &[(10, &a)]).await;
+        f.approve(2, &[(10, &a), (11, &b)]).await;
+        let (status, body) = f.merge(2, false, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["new_target"], hex::encode(&b));
+
+        let detail = f.detail(1).await;
+        assert_eq!(detail["proposal"]["next_group_mergeable"], true, "{detail}");
+        let (status, body) = f.merge(1, false, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["new_target"], hex::encode(&b));
+        assert_eq!(body["proposal"]["proposal"]["state"], "merged");
+        assert_eq!(f.target(pb::RefKind::Bookmark, "main").await, Some(b));
+    }
+}
+
+/// A source that was moved back to trunk proposes nothing.
+#[tokio::test]
+async fn a_source_moved_back_to_trunk_has_nothing_to_merge() {
+    let f = Fixture::new("alice/back").await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit_files(1, &[], "trunk", BASE);
+    let a = objects.commit_files(10, &[&t1], "a", &[("a.txt", "a1\n")]);
+    let bookmarks = [("main", &t1), ("one", &a)].map(|(name, id)| update(name, None, Some(id)));
+    f.push(objects, bookmarks.to_vec()).await;
+    f.configure(|row| row.trunk_merge_approvals_required = Set(0))
+        .await;
+    f.create(json!({ "bookmark": "one" }), vec![]).await;
+    let back = super::push_request(Bytes::new(), vec![force("one", &t1)]);
+    assert!(f.push_as(&f.alice, back).await.accepted);
+    let detail = f.detail(1).await;
+    assert_eq!(detail["proposal"]["next_group_mergeable"], false);
+    assert_eq!(detail["proposal"]["change_count"], 0);
+}
+
+/// Proposal #2 is stacked on #1, whose merge rewrote their common change.
+#[tokio::test]
+async fn a_change_that_landed_through_another_proposal_takes_comments_and_shows_as_merged() {
+    let f = Fixture::new("alice/stacked").await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit_files(1, &[], "trunk", BASE);
+    let t2 = objects.commit_files(2, &[&t1], "trunk 2", &[("a.txt", "a\n"), ("t.txt", "t\n")]);
+    let a = objects.commit_files(10, &[&t1], "a", &[("a.txt", "a\n"), ("f.txt", "1\n")]);
+    let b = objects.commit_files(11, &[&a], "b", &[("a.txt", "a\n"), ("f.txt", "1\n2\n")]);
+    let c = objects.commit_files(12, &[&b], "c", &[("a.txt", "a\n"), ("f.txt", "1\n2\n3\n")]);
+    let bookmarks = [("main", &t2), ("one", &a), ("two", &b)];
+    let bookmarks = bookmarks.map(|(name, id)| update(name, None, Some(id)));
+    f.push(objects, bookmarks.to_vec()).await;
+    for source in ["one", "two"] {
+        f.create(json!({ "bookmark": source }), vec![]).await;
+    }
+    f.approve(1, &[(10, &a)]).await;
+    let (status, body) = f.merge(1, false, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ne!(body["new_target"], hex::encode(&a));
+    f.push(Objects::new(), vec![update("two", Some(&b), Some(&c))])
+        .await;
+
+    // The landed change added the first line.
+    let thread = json!({
+        "change_id": change(12), "commit_id": hex::encode(&c), "file_path": "f.txt",
+        "side": "new", "line": 1, "body": "Why?",
+    });
+    let (status, thread) = f
+        .rest(&f.bob, "POST", "proposals/2/threads", &[], Some(thread))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    assert_eq!(thread["change_id"], change(12));
+    assert_eq!(thread["position"]["line"], 1);
+
+    let (status, evolution) = f
+        .rest(&f.bob, "GET", "proposals/2/evolution", &[], None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{evolution}");
+    let rows = evolution["changes"].as_array().unwrap();
+    let row = rows.iter().find(|row| row["change_id"] == change(10));
+    let last = row.unwrap()["cells"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["transition"], "merged", "{evolution}");
+
+    // The index page offers neither the source that merged nor one that trunk has.
+    let mut objects = Objects::new();
+    let new = objects.commit_files(13, &[&t1], "new", &[("a.txt", "new\n")]);
+    let bookmarks = [("new", &new), ("old", &t1)].map(|(name, id)| update(name, None, Some(id)));
+    f.push(objects, bookmarks.to_vec()).await;
+    assert!(f.target(pb::RefKind::Bookmark, "one").await.is_some());
+    let (state, _, context) = signed_in_member(&f.store).await;
+    let viewer = super::guard(&context, &state).await;
+    let index = rpc::proposal_index(&state, viewer, f.path.into(), None).await;
+    let offered: Vec<String> = (index.unwrap().bookmarks.into_iter())
+        .map(|bookmark| bookmark.name)
+        .collect();
+    assert_eq!(offered, ["new"]);
+}
+
+/// The rules of trunk change while a merge waits for its turn.
+#[tokio::test]
+async fn a_merge_that_waited_follows_the_rules_of_its_turn() {
+    let f = Fixture::new("alice/waits").await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit_files(1, &[], "trunk", BASE);
+    let a = objects.commit_files(10, &[&t1], "a", &[("a.txt", "a1\n")]);
+    let bookmarks = [("main", &t1), ("one", &a)].map(|(name, id)| update(name, None, Some(id)));
+    f.push(objects, bookmarks.to_vec()).await;
+    f.configure(|row| row.trunk_merge_approvals_required = Set(0))
+        .await;
+    f.create(json!({ "bookmark": "one" }), vec![]).await;
+    let guard = indexer::lock(&rows::project_id(&*f.project().await)).await;
+    let body = json!({ "head_commit_id": hex::encode(&a) });
+    let change = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        f.configure(|row| row.trunk_merge_approvals_required = Set(1))
+            .await;
+        drop(guard);
+    };
+    let ((status, body), ()) = tokio::join!(f.merge(1, false, body), change);
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "not_mergeable"),
+        "{body}"
+    );
 }

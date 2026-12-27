@@ -5,7 +5,7 @@
 //! UTC schedule. A derivation is built again and every output compared with the first build. Of
 //! outputs that differ, Shelter keeps both NARs for 7 days and lists the files that differ.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -88,7 +88,8 @@ pub struct ReproResultView {
     /// The flake output kind, such as `packages`.
     pub output_kind: String,
     pub output_name: String,
-    pub drv_path: String,
+    /// None with `output_hidden`, as with `store_path`.
+    pub drv_path: Option<String>,
     pub store_path: Option<String>,
     /// `"reproducible"`, `"differs"`, or `"failed"`.
     pub status: String,
@@ -203,21 +204,22 @@ pub(crate) struct Rebuilt<'a> {
     pub names: &'a [String],
 }
 
-/// Records what a rebuild gave, for each flake output the derivation is. `nars` is a directory with
-/// the NARs of differing outputs, named by [`ReproOutput::nar_name`]. They are moved out of it.
+/// Records what a rebuild gave, for each flake output the derivation is, and gives its result. `nars` is a
+/// directory with the NARs of differing outputs, named by [`ReproOutput::nar_name`]. They are moved out
+/// of it.
 pub(crate) async fn record(
     state: &AppState,
     rebuilt: &Rebuilt<'_>,
     outcome: &ReproOutcome,
     nars: Option<&Path>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<ReproStatus> {
     let differs = |output: &ReproOutput| output.original_hash != output.rebuilt_hash;
     // The hashes decide, not what a runner makes of them.
-    let status = match outcome.status {
-        ReproStatus::Failed => "failed",
-        _ if outcome.outputs.is_empty() => "failed",
-        _ if outcome.outputs.iter().any(differs) => "differs",
-        _ => "reproducible",
+    let (result, status) = match outcome.status {
+        ReproStatus::Failed => (ReproStatus::Failed, "failed"),
+        _ if outcome.outputs.is_empty() => (ReproStatus::Failed, "failed"),
+        _ if outcome.outputs.iter().any(differs) => (ReproStatus::Differs, "differs"),
+        _ => (ReproStatus::Reproducible, "reproducible"),
     };
     let mut outputs = outcome.outputs.clone();
     let mut files = Vec::new();
@@ -316,7 +318,25 @@ pub(crate) async fn record(
             tokio::fs::remove_file(path).await?;
         }
     }
+    remove_old_results(&state.db, rebuilt.project).await?;
     purge(state, now).await?;
+    Ok(result)
+}
+
+/// Removes the results of `project` that nothing shows any more: a page shows the newest one of each output,
+/// and a release those of its commit. One whose NARs are still there goes once they have expired.
+async fn remove_old_results(db: &DatabaseConnection, project: &ProjectId) -> Result<(), DbErr> {
+    db.execute_raw(statement(
+        "DELETE FROM shelter_reproducibility_results AS old
+         WHERE project_id = ?1 AND nar_bytes = 0
+             AND id < (SELECT max(id) FROM shelter_reproducibility_results new
+                       WHERE new.project_id = ?1 AND new.system = old.system
+                           AND new.output_kind = old.output_kind AND new.output_name = old.output_name)
+             AND commit_id NOT IN (SELECT commit_id FROM releases
+                                   WHERE project_id = ?1 AND commit_id IS NOT NULL)",
+        [project.as_str().into()],
+    ))
+    .await?;
     Ok(())
 }
 
@@ -352,39 +372,51 @@ pub(crate) async fn purge(state: &AppState, now: i64) -> anyhow::Result<usize> {
     ))
     .all(&state.db)
     .await?;
+    let mut purged = 0;
     for row in &rows {
-        let gone = |result: std::io::Result<()>| match result {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
+        let purge = async {
+            let gone = |result: std::io::Result<()>| match result {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            };
+            let dir = result_dir(&state.data_dir, &row.project_id, row.id);
+            gone(tokio::fs::remove_dir_all(&dir).await)
+                .with_context(|| format!("could not delete {}", dir.display()))?;
+            for path in [&row.orig_nar_path, &row.check_nar_path]
+                .into_iter()
+                .flatten()
+            {
+                gone(tokio::fs::remove_file(path).await)
+                    .with_context(|| format!("could not delete {path}"))?;
+            }
+            state
+                .db
+                .execute_raw(statement(
+                    "UPDATE shelter_reproducibility_results
+                     SET nar_bytes = 0, orig_nar_path = NULL, check_nar_path = NULL WHERE id = ?",
+                    [row.id.into()],
+                ))
+                .await?;
+            remove_old_results(&state.db, &row.project_id).await?;
+            anyhow::Ok(())
         };
-        let dir = result_dir(&state.data_dir, &row.project_id, row.id);
-        gone(tokio::fs::remove_dir_all(&dir).await)
-            .with_context(|| format!("could not delete {}", dir.display()))?;
-        for path in [&row.orig_nar_path, &row.check_nar_path]
-            .into_iter()
-            .flatten()
-        {
-            gone(tokio::fs::remove_file(path).await)
-                .with_context(|| format!("could not delete {path}"))?;
+        match purge.await {
+            Ok(()) => purged += 1,
+            // The next time tries again. The others must not wait for it.
+            Err(error) => tracing::warn!(
+                project = row.project_id.as_str(),
+                "could not delete the NARs of a rebuild: {error:#}"
+            ),
         }
-        state
-            .db
-            .execute_raw(statement(
-                "UPDATE shelter_reproducibility_results
-                 SET nar_bytes = 0, orig_nar_path = NULL, check_nar_path = NULL WHERE id = ?",
-                [row.id.into()],
-            ))
-            .await?;
     }
-    Ok(rows.len())
+    Ok(purged)
 }
 
 /// Deletes expired NARs every hour.
 pub(crate) fn spawn_janitor(state: AppState) {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(PURGE_INTERVAL);
-        loop {
-            interval.tick().await;
+    state.background.clone().every(PURGE_INTERVAL, move || {
+        let state = state.clone();
+        async move {
             if let Err(error) = purge(&state, now_millis()).await {
                 tracing::warn!("could not delete expired reproducibility NARs: {error:#}");
             }
@@ -437,6 +469,32 @@ pub(crate) async fn open_nar(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(missing()),
         Err(error) => Err(ApiError::internal(error)),
     }
+}
+
+/// The kinds and names of the outputs that trunk has now, for each system on which it was evaluated.
+async fn trunk_outputs(
+    db: &DatabaseConnection,
+    project: &ProjectId,
+) -> Result<BTreeMap<String, HashSet<(String, String)>>, DbErr> {
+    let rows = db
+        .query_all_raw(statement(
+            "SELECT job.target_system, output.value ->> '$.kind', output.value ->> '$.name'
+             FROM sandbox_jobs job LEFT JOIN json_each(job.manifest, '$.outputs') output
+                 ON output.value ->> '$.system' = job.target_system
+             WHERE job.id IN (SELECT max(id) FROM sandbox_jobs
+                              WHERE project_id = ? AND kind = 'trunk' AND manifest IS NOT NULL
+                              GROUP BY target_system)",
+            [project.as_str().into()],
+        ))
+        .await?;
+    let mut outputs: BTreeMap<String, HashSet<(String, String)>> = BTreeMap::new();
+    for row in rows {
+        let names = outputs.entry(row.try_get_by_index(0)?).or_default();
+        if let (Some(kind), Some(name)) = (row.try_get_by_index(1)?, row.try_get_by_index(2)?) {
+            names.insert((kind, name));
+        }
+    }
+    Ok(outputs)
 }
 
 pub(crate) async fn get_reproducibility_inner(
@@ -520,10 +578,17 @@ pub(crate) async fn get_reproducibility_inner(
     ))
     .all(db)
     .await?;
+    let trunk = trunk_outputs(db, project_id).await?;
 
     let mut refusals: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut results = Vec::with_capacity(rows.len());
     for row in rows {
+        // An output that trunk no longer has is never rebuilt again.
+        if let Some(outputs) = trunk.get(&row.system)
+            && !outputs.contains(&(row.output_kind.clone(), row.output_name.clone()))
+        {
+            continue;
+        }
         let output_hidden = match refusals.get(&row.commit_id) {
             Some(refusal) => refusal.clone(),
             None => {
@@ -567,8 +632,8 @@ pub(crate) async fn get_reproducibility_inner(
             system: row.system,
             output_kind: row.output_kind,
             output_name: row.output_name,
-            drv_path: row.drv_path,
-            store_path: row.store_path,
+            drv_path: Some(row.drv_path).filter(|_| visible),
+            store_path: row.store_path.filter(|_| visible),
             status: row.status,
             diff_files,
             diff_truncated: row.diff_truncated,
@@ -741,7 +806,7 @@ impl<R: Read> NarReader<R> {
         Ok((len, hash.finalize().into()))
     }
 
-    /// Every file and symlink by its path; the archive itself is `.` when it is one.
+    /// Every file, symlink and empty directory by its path; the archive itself is `.` when it is one.
     fn entries(mut self) -> anyhow::Result<BTreeMap<String, NarEntryMeta>> {
         self.expect("nix-archive-1")?;
         let mut found = BTreeMap::new();
@@ -836,6 +901,23 @@ impl<R: Read> NarReader<R> {
                         break;
                     }
                     b")" => {
+                        if last.is_empty() {
+                            let mut path = std::mem::take(directory);
+                            if path.is_empty() {
+                                path.push('.');
+                            }
+                            path_bytes += path.len();
+                            directories -= 1;
+                            found.insert(
+                                path,
+                                NarEntryMeta {
+                                    kind: "directory",
+                                    executable: false,
+                                    size: 0,
+                                    digest: [0; 32],
+                                },
+                            );
+                        }
                         open.pop();
                         if !open.is_empty() {
                             self.expect(")")?;
@@ -853,7 +935,10 @@ fn diff_nars(original: impl Read, rebuilt: impl Read) -> anyhow::Result<Vec<Repr
     let read = |input| NarReader { input }.entries();
     let before = read(Box::new(original) as Box<dyn Read>).context("read the original NAR")?;
     let after = read(Box::new(rebuilt) as Box<dyn Read>).context("read the rebuilt NAR")?;
-    let size = |meta: Option<&NarEntryMeta>| meta.and_then(|meta| i64::try_from(meta.size).ok());
+    let size = |meta: Option<&NarEntryMeta>| {
+        let meta = meta.filter(|meta| meta.kind != "directory")?;
+        i64::try_from(meta.size).ok()
+    };
     let mut paths: Vec<&String> = before.keys().chain(after.keys()).collect();
     paths.sort_unstable();
     paths.dedup();
@@ -947,6 +1032,7 @@ mod tests {
             ("empty", directory(&[])),
             ("link", link(b"bin/app")),
             ("new", file(b"4567")),
+            ("spare", directory(&[("log", directory(&[]))])),
         ]));
         let diff = diff_nars(&*original, &*rebuilt).unwrap();
         let found: Vec<_> = diff
@@ -967,8 +1053,12 @@ mod tests {
                 ("bin/tool", "modified", Some(4), Some(4)),
                 ("gone", "removed", Some(3), None),
                 ("new", "added", None, Some(4)),
+                ("spare/log", "added", None, None),
             ]
         );
+        // An empty directory in place of a file, and nothing else.
+        let empty = diff_nars(&*nar(directory(&[])), &*nar(file(b""))).unwrap();
+        assert_eq!((&*empty[0].path, empty.len()), (".", 1));
         assert_eq!(diff_nars(&*original, &*original).unwrap(), []);
         let single = diff_nars(&*nar(file(b"a")), &*nar(file(b"b"))).unwrap();
         assert_eq!(single[0].path, ".");
@@ -1063,9 +1153,8 @@ mod tests {
             kind: "packages",
             names: &names,
         };
-        record(&f.state, &rebuilt, &outcome, Some(nars.path()))
-            .await
-            .unwrap();
+        let recorded = record(&f.state, &rebuilt, &outcome, Some(nars.path())).await;
+        assert_eq!(recorded.unwrap(), ReproStatus::Differs);
         assert_eq!(std::fs::read_dir(nars.path()).unwrap().count(), 0);
 
         let view = async || {
@@ -1104,5 +1193,34 @@ mod tests {
         );
         let left = std::fs::read_dir(ProjectFiles::ReproNars.dir(&f.state.data_dir, &project));
         assert_eq!(left.unwrap().count(), 0);
+
+        // Only the newest result of each output stays, and the page has those that trunk still has.
+        let outcome = ReproOutcome {
+            outputs: vec![output("out", "same", "same")],
+            ..outcome
+        };
+        for expected in [2, 2] {
+            record(&f.state, &rebuilt, &outcome, None).await.unwrap();
+            let count = "SELECT count(*) FROM shelter_reproducibility_results";
+            let count = f.state.db.query_one_raw(statement(count, [])).await;
+            let count: i64 = count.unwrap().unwrap().try_get_by_index(0).unwrap();
+            assert_eq!(count, expected);
+        }
+        let trunk =
+            "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, status, manifest)
+             VALUES (?, 'trunk', 'now', ?, 'passed', ?)";
+        let manifest = r#"{"outputs":[{"kind":"packages","system":"x86_64-linux","name":"app"}]}"#;
+        let values = [
+            project.as_str().into(),
+            commit.as_str().into(),
+            manifest.into(),
+        ];
+        f.state
+            .db
+            .execute_raw(statement(trunk, values))
+            .await
+            .unwrap();
+        let shown = view().await.results;
+        assert_eq!((shown.len(), &*shown[0].output_name), (1, "app"));
     }
 }

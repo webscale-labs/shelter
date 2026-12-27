@@ -59,7 +59,7 @@
 //! 4. **Finalize** ([`finalize`]), one transaction: the landed groups freeze (`merged`, order,
 //!    strategy, merger, operation, base and head, change IDs), each commit that landed as another
 //!    one, or that the rebase of the rest replaced, gets a [`proposal_landed_commit`] row, approvals of remaining commits
-//!    that rebased without conflicts move to their new commits (`proposal_review_commits`), each
+//!    that rebased without conflicts move to their new commits (`proposal_approvals` and `proposal_review_commits`), each
 //!    group records a `group_merged` event, and the final group merges the proposal (`merged_at`,
 //!    `last_op_seq`, a `state_changed` event, and with `close_issues` its linked issues close).
 //!    The intent is cleared, and the projects of the proposals linked with this one have their
@@ -110,7 +110,7 @@ use jj_lib::signing::SignBehavior;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ActiveValue::Unchanged, ColumnTrait, EntityTrait,
-    QueryFilter, TransactionTrait,
+    QueryFilter,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -130,8 +130,8 @@ use super::stack::{ChecksStatus, ComplexityGate, Group, MergeGates, Stack, Stack
 use crate::AppState;
 use crate::server::auth;
 use crate::server::entities::{
-    issue, proposal, proposal_issue, proposal_landed_commit, proposal_merge_group, proposal_review,
-    proposal_review_commit, user,
+    issue, proposal, proposal_approval, proposal_issue, proposal_landed_commit,
+    proposal_merge_group, proposal_review, proposal_review_commit, user,
 };
 use crate::server::enums::{
     IssueState, ProposalEventKind, ProposalGroupState, ProposalMergeStrategy, ProposalSourceKind,
@@ -142,6 +142,7 @@ use crate::server::ingest::ingest_pack;
 use crate::server::num::saturating_i64;
 use crate::server::project::Project;
 use crate::server::project::SERVER_CLIENT;
+use crate::server::projects;
 use crate::server::push;
 use crate::server::push::{Authority, PushContext};
 use crate::server::reads::Memoized;
@@ -462,9 +463,8 @@ pub async fn preview(
     request: MergeRequest,
 ) -> ApiResult<MergeResult> {
     request.check()?;
-    let target = service::target(state, path).await?;
     let pending = {
-        let _guard = indexer::lock(&target.row.id).await;
+        let (target, _guard) = service::locked(state, path).await?;
         indexer::index_locked(state, &target.project, &target.row.id, None).await?;
         plan(state, caller, &target, number, &request, None)
             .await?
@@ -520,11 +520,17 @@ pub(super) async fn land(
     request: &MergeRequest,
 ) -> ApiResult<(PendingMerge, u64)> {
     request.check()?;
-    let target = service::target(state, path).await?;
+    let (mut target, _guard) = service::locked(state, path).await?;
     let project_id = target.row.id.clone();
-    let _guard = indexer::lock(&project_id).await;
     let mut attempt = 1;
     loop {
+        if attempt > 1 {
+            // Its merge rules may have changed too.
+            target = service::target(state, path).await?;
+            if target.row.id != project_id {
+                return Err(service::replaced(path));
+            }
+        }
         // Indexing first (which also finishes leftover intents) reconciles the cuts of every
         // push the plan is about to see.
         indexer::index_locked(state, &target.project, &project_id, None).await?;
@@ -547,11 +553,7 @@ pub(super) async fn land(
                     op_seq: seq,
                     user: caller.id.clone(),
                 };
-                if let Err(err) =
-                    indexer::index_locked(state, &target.project, &project_id, Some(&actor)).await
-                {
-                    tracing::warn!(project = %path, "proposal indexing failed: {err}");
-                }
+                service::index(state, &target.project, &project_id, Some(&actor)).await;
                 state.live.touch(path.as_str()).await;
                 return Ok((pending, seq));
             }
@@ -1080,7 +1082,11 @@ fn blockers(gates: &MergeGates) -> Vec<Cow<'static, str>> {
         reasons.push("has conflicted changes".into());
     }
     if !gates.signatures.satisfied {
-        reasons.push("has changes without an accepted signature".into());
+        reasons.push(if gates.signatures.unverified_change_ids.is_empty() {
+            "needs a rebase that only its signers can make".into()
+        } else {
+            "has changes without an accepted signature".into()
+        });
     }
     if !gates.dependencies.satisfied {
         let hidden = match gates.dependencies.hidden {
@@ -1412,25 +1418,12 @@ pub(super) async fn preview_conflicts(snapshot: &Snapshot, stack: &Stack) -> Api
     remembered(snapshot, stack, rebased).await
 }
 
-/// Whether landing all of `stack` with the `rebase` strategy keeps every commit: each one has a
-/// parent in the stack or sits on its base, and none on a commit that landed as another one, so
-/// [`Replay::rebase`] leaves it as it is.
-pub(super) fn keeps_commits(stack: &Stack) -> bool {
-    stack.commits().iter().all(|commit| {
-        let mut parents = commit.parents.iter();
-        parents
-            .clone()
-            .any(|parent| parent == stack.base() || stack.index_of(parent).is_some())
-            && !parents.any(|parent| stack.landed().contains_key(parent))
-    })
-}
-
 /// Whether a merge can rebase `stack`: not if the parents of one of its changes are too complex to
 /// merge ([`merges::too_complex`]). It can if it keeps every commit. A rebase that turned out too
 /// complex on the way ([`remembered`]) is no gate, since a squash may still work.
 pub(super) async fn complexity(snapshot: &Snapshot, stack: &Stack) -> ApiResult<ComplexityGate> {
     let is_merge = |commit: &StackCommit| commit.parents.len() > 1;
-    if keeps_commits(stack) {
+    if stack.keeps_commits() {
         return Ok(ComplexityGate::default());
     }
     let mut complex = Vec::new();
@@ -1794,8 +1787,7 @@ async fn publish(
     let packs = if plan.pack.is_empty() {
         Vec::new()
     } else {
-        let ingested = ingest_pack(project, plan.pack.clone(), &[]).await?;
-        let pack_id = ingested.response.pack_id;
+        let pack_id = ingest_pack(project, plan.pack.clone(), &[]).await?.pack_id;
         if pack_id.is_empty() {
             Vec::new()
         } else {
@@ -1875,7 +1867,7 @@ pub(super) async fn finalize(
     let now = Utc::now();
     let op_seq = saturating_i64(seq);
     let actor = Some(pending.actor.clone());
-    let txn = state.db.begin().await?;
+    let txn = projects::write_txn(state).await?;
     for (index, group) in pending.groups.iter().enumerate() {
         proposal_merge_group::Entity::update_many()
             .col_expr(
@@ -1985,6 +1977,16 @@ pub(super) async fn finalize(
                 .filter(proposal_review_commit::Column::ReviewId.is_in(reviews.clone()))
                 .filter(proposal_review_commit::Column::ChangeId.eq(commit.change_id.clone()))
                 .filter(proposal_review_commit::Column::CommitId.eq(commit.old_commit_id.clone()))
+                .exec(&txn)
+                .await?;
+            proposal_approval::Entity::update_many()
+                .col_expr(
+                    proposal_approval::Column::CommitId,
+                    Expr::value(commit.new_commit_id.clone()),
+                )
+                .filter(proposal_approval::Column::ProposalId.eq(proposal_id.clone()))
+                .filter(proposal_approval::Column::ChangeId.eq(commit.change_id.clone()))
+                .filter(proposal_approval::Column::CommitId.eq(commit.old_commit_id.clone()))
                 .exec(&txn)
                 .await?;
         }

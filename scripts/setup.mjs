@@ -21,15 +21,15 @@ try {
     }
   }
   if (!inside) {
-    inShell(source, "setup.mjs", [source]);
+    await inShell(source, "setup.mjs", [source]);
   } else {
-    setup(source);
+    await setup(source);
   }
 } catch (error) {
   report(error);
 }
 
-function setup(source) {
+async function setup(source) {
   // Bun parses the checkout's TOML; no separately maintained frontend/version pins.
   const versions = Bun.TOML.parse(readFileSync(join(source, "versions.toml"), "utf8"));
   const workspace = Bun.TOML.parse(readFileSync(join(source, "Cargo.toml"), "utf8"));
@@ -51,12 +51,12 @@ function setup(source) {
   // This gate checks current ABI/bridge inputs, reuses a matching library, and publishes
   // the matching bridge digest. Existence alone cannot establish ABI safety.
   console.log("Verifying the checkout's embedded runtime (the first build can be large).");
-  run("cargo", ["run", "--locked", "-p", "xtask", "--", "artifact", "verify"], { cwd: source });
+  await run("cargo", ["run", "--locked", "-p", "xtask", "--", "artifact", "verify"], { cwd: source });
   const fingerprint = readFileSync(fingerprintFile, "utf8").trim();
   if (!/^[0-9a-f]{64}$/.test(fingerprint)) throw new Error("Invalid published runtime fingerprint");
 
-  run("bun", ["install", "--frozen-lockfile"], { cwd: source });
-  run("cargo", ["build", "--locked", "-p", "treat-cli", "--bin", "treat"], { cwd: source });
+  await run("bun", ["install", "--frozen-lockfile"], { cwd: source });
+  await run("cargo", ["build", "--locked", "-p", "treat-cli", "--bin", "treat"], { cwd: source });
   const metadata = spawnSync("cargo", ["metadata", "--no-deps", "--format-version", "1"], {
     cwd: source, encoding: "utf8",
   });
@@ -100,7 +100,7 @@ function setup(source) {
     const packageFile = json(join(directory, "package.json"));
     if (packageFile.version !== version) throw new Error(`${packageFile.name} is not ${version}`);
     const temporary = join(packages, `${name}.tmp.tgz`);
-    run("bun", ["pm", "pack", "--filename", temporary], { cwd: directory });
+    await run("bun", ["pm", "pack", "--filename", temporary], { cwd: directory });
     const digest = createHash("sha256").update(readFileSync(temporary)).digest("hex");
     const filename = `treatjs-${name}-${version}-${digest}.tgz`;
     renameSync(temporary, join(packages, filename));
@@ -110,10 +110,16 @@ function setup(source) {
     pkg.overrides[packageFile.name] = specifier;
   }
   writeFileSync(join(project, "package.json"), `${JSON.stringify(pkg, null, 2)}\n`);
-  run("bun", ["install"]);
+  await run("bun", ["install"]);
   writeFileSync(join(local, "config.json"), `${JSON.stringify({
     source, fingerprint, artifact: join(local, "lib", artifactName),
   }, null, 2)}\n`);
-  run("bun", [join(project, "scripts/treat.mjs"), "--inside", "gen"]);
+  // For a systemd unit that starts the server itself (docs/operations.md, "Running under systemd").
+  writeFileSync(join(local, "server.env"), [
+    `TREAT_TEST_BUN_ARTIFACT=${join(local, "lib", artifactName)}`,
+    `TREAT_TEST_BUN_BUILD_FINGERPRINT=${fingerprint}`,
+    "",
+  ].join("\n"));
+  await run("bun", [join(project, "scripts/treat.mjs"), "--inside", "gen"]);
   console.log("\nShelter is ready. Run npm run dev (http://127.0.0.1:3000).");
 }

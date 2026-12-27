@@ -61,9 +61,9 @@ test("Nix and TOML keys are quoted when they have to be", () => {
 });
 
 test("a follows fix quotes the names of the lock file", () => {
-  const copy = (referrer: string) => ({ nodeKey: referrer, rev: null, lastModified: null, referrers: [referrer] });
+  const copy = (referrer: string) => ({ nodeKey: referrer, rev: null, lastModified: null, branch: null, referrers: [referrer] });
   const fix = (...referrers: string[]) =>
-    followsFix({ canonical: "x", rootName: "nixpkgs", copies: referrers.map(copy), distinctRevs: 2 });
+    followsFix({ canonical: "x", own: [{ name: "nixpkgs", branch: null }], copies: referrers.map(copy), distinctRevs: 2 });
   expect(fix("nixpkgs", "my.dep/nixpkgs")).toBe('inputs."my.dep".inputs.nixpkgs.follows = "nixpkgs";');
   expect(fix("nixpkgs", "a\x1b/nixpkgs")).toBe("");
 });

@@ -98,6 +98,7 @@ use super::pins::{self, Earlier};
 use super::rows;
 use super::service;
 use super::stack;
+use super::stack::Stack;
 use super::stack::{DependencyGate, MergeGates, UnmergedDependency};
 use crate::AppState;
 use crate::server::access;
@@ -800,8 +801,7 @@ async fn plan_with_ids(
         .map(|member| member.path)
         .collect();
     for path in paths {
-        let target = service::target(state, &reads::project_path(&path)?).await?;
-        let _guard = indexer::lock(&target.row.id).await;
+        let (target, _guard) = service::locked(state, &reads::project_path(&path)?).await?;
         indexer::index_locked(state, &target.project, &target.row.id, None).await?;
     }
     service::ensure_mutable(&service::find_row(state, path, number).await?, true)?;
@@ -841,7 +841,7 @@ async fn plan_with_ids(
         let gate = DependencyGate::of(gate.unmerged, gate.hidden);
         let loaded = service::load_with(state, target, inputs, row, gate).await?;
         // An earlier one of the same bookmark moves it, so that this one is rewritten.
-        let keeps_commits = (loaded.evaluation.stack.as_ref()).is_some_and(merge::keeps_commits)
+        let keeps_commits = (loaded.evaluation.stack.as_ref()).is_some_and(Stack::keeps_commits)
             && !(proposals.iter()).any(|earlier| {
                 earlier.path == path.as_str()
                     && earlier.to_bookmark == loaded.row.proposal.to_bookmark
@@ -961,7 +961,7 @@ async fn spoiled_by(
     {
         let (target, head) = (rows::commit_id(target)?, rows::commit_id(head)?);
         let stack = stack::load(&inputs.snapshot, &target, &head).await?;
-        if !merge::keeps_commits(&stack) {
+        if !stack.keeps_commits() {
             return Ok(Some(ApiError::conflict(
                 "signature_required",
                 format!(

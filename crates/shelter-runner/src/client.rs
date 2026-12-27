@@ -1,7 +1,7 @@
 //! Typed HTTP client for `shelter-runner` talking to `shelter-server` (`/api/v1/runner/*`).
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use futures::StreamExt as _;
@@ -18,12 +18,19 @@ use tokio::io::AsyncWriteExt as _;
 
 /// For small requests.
 const SHORT: Duration = Duration::from_secs(15);
+/// For the server to compare a manifest with what it has.
+const PLAN: Duration = Duration::from_secs(60);
 /// For the server to export a commit.
 const DOWNLOAD: Duration = Duration::from_secs(120);
 /// For files of up to some gigabytes.
 const TRANSFER: Duration = Duration::from_secs(1800);
 /// For the server to store what a job made.
 const COMPLETE: Duration = Duration::from_secs(300);
+/// How long a request about a job is sent again if the server fails to answer it. A job whose server is
+/// away loses its lease before that, and stops.
+const RETRY_FOR: Duration = Duration::from_secs(300);
+/// The longest pause between two tries. The first ones are shorter.
+const RETRY_PAUSE: Duration = Duration::from_secs(10);
 
 /// The server answered, but not with success.
 #[derive(Debug)]
@@ -46,6 +53,66 @@ pub fn refused_status(error: &anyhow::Error) -> Option<StatusCode> {
     error
         .downcast_ref::<Refused>()
         .map(|refused| refused.status)
+}
+
+/// Whether the same request may still succeed after `error`: it got no answer, as the server restarts, or one
+/// that says so.
+pub fn is_passing(error: &anyhow::Error) -> bool {
+    match refused_status(error) {
+        Some(status) => {
+            status.is_server_error()
+                || matches!(
+                    status,
+                    StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+                )
+        }
+        None => error.downcast_ref::<reqwest::Error>().is_some(),
+    }
+}
+
+/// Paces the tries of a request about a job while the server [may](is_passing) still take it. The server
+/// gives the same answer to a request that it has had before.
+pub(crate) struct Retry {
+    failing: Option<Instant>,
+    pause: Duration,
+}
+
+impl Retry {
+    pub(crate) fn new() -> Self {
+        Self {
+            failing: None,
+            pause: Duration::from_millis(500),
+        }
+    }
+
+    /// Waits before the next try. Gives `error` back if there should be none.
+    pub(crate) async fn after(&mut self, error: anyhow::Error) -> anyhow::Result<()> {
+        let since = *self.failing.get_or_insert_with(Instant::now);
+        if !is_passing(&error) || since.elapsed() >= RETRY_FOR {
+            return Err(error);
+        }
+        tracing::warn!("a request failed; sending it again: {error:#}");
+        tokio::time::sleep(self.pause).await;
+        self.pause = (self.pause * 2).min(RETRY_PAUSE);
+        Ok(())
+    }
+}
+
+/// Gives the answer of `$request`, an `anyhow::Result`, and evaluates it again as [`Retry`] says.
+macro_rules! persist {
+    ($request:expr) => {{
+        let mut retry = Retry::new();
+        loop {
+            match $request {
+                Ok(answer) => break Ok(answer),
+                Err(error) => {
+                    if let Err(error) = retry.after(error).await {
+                        break Err(error);
+                    }
+                }
+            }
+        }
+    }};
 }
 
 /// Pull-only HTTPS client from `shelter-runner` to `shelter-server`.
@@ -133,6 +200,15 @@ impl RunnerClient {
         } else {
             format!("{}{url}", self.base_url)
         };
+        persist!(self.try_download(job, &url, what).await)
+    }
+
+    async fn try_download(
+        &self,
+        job: &ClaimedJob,
+        url: &str,
+        what: &str,
+    ) -> anyhow::Result<Vec<u8>> {
         let request = self
             .http
             .get(url)
@@ -163,8 +239,8 @@ impl RunnerClient {
         let request = PlanRequest {
             manifest_json: manifest_json.to_owned(),
         };
-        self.post(&job.job_id, &job.lease_token, "plan", &request, SHORT)
-            .await
+        let (id, token) = (&job.job_id, &job.lease_token);
+        persist!(self.post(id, token, "plan", &request, PLAN).await)
     }
 
     /// Requests a single-use short-lived OpenSSH user certificate for an active `effect` job.
@@ -174,7 +250,7 @@ impl RunnerClient {
         lease_token: &str,
         req: &SshCertRequest,
     ) -> anyhow::Result<SshCertResponse> {
-        self.post(job_id, lease_token, "ssh-cert", req, SHORT).await
+        persist!(self.post(job_id, lease_token, "ssh-cert", req, SHORT).await)
     }
 
     /// Extends a running job's lease and checks whether the server cancelled it.
@@ -204,20 +280,13 @@ impl RunnerClient {
         job: &ClaimedJob,
         file: &Path,
     ) -> anyhow::Result<ArtifactUploadResponse> {
-        let (body, len) = file_body(file).await?;
-        let request = self
-            .http
-            .post(self.job_url(&job.job_id, "artifacts"))
-            .bearer_auth(&job.lease_token)
-            .header(reqwest::header::CONTENT_TYPE, "application/x-tar")
-            .header(reqwest::header::CONTENT_LENGTH, len)
-            .timeout(TRANSFER)
-            .body(body);
-        send(request, "upload the build")
-            .await?
-            .json()
-            .await
-            .context("decode ArtifactUploadResponse")
+        let url = self.job_url(&job.job_id, "artifacts");
+        let send = async || {
+            let answer = upload(self.http.post(&url), job, file, "upload the build").await?;
+            let answer = answer.json().await;
+            answer.context("decode ArtifactUploadResponse")
+        };
+        persist!(send().await)
     }
 
     /// Uploads the contents of `file` as the job's file `name` of this `kind`.
@@ -228,16 +297,9 @@ impl RunnerClient {
         name: &str,
         file: &Path,
     ) -> anyhow::Result<()> {
-        let (body, len) = file_body(file).await?;
-        let request = self
-            .http
-            .put(self.job_url(&job.job_id, &format!("files/{}/{name}", kind.as_str())))
-            .bearer_auth(&job.lease_token)
-            .header(reqwest::header::CONTENT_LENGTH, len)
-            .timeout(TRANSFER)
-            .body(body);
-        send(request, &format!("upload {} {name}", kind.as_str())).await?;
-        Ok(())
+        let what = format!("upload {} {name}", kind.as_str());
+        let url = self.job_url(&job.job_id, &format!("files/{}/{name}", kind.as_str()));
+        persist!(upload(self.http.put(&url), job, file, &what).await).map(drop)
     }
 
     /// Writes the job's file `name` of this `kind` to `target`. Gives whether there is one.
@@ -249,12 +311,23 @@ impl RunnerClient {
         target: &Path,
     ) -> anyhow::Result<bool> {
         let what = format!("download {} {name}", kind.as_str());
+        persist!(self.try_download_file(job, kind, name, target, &what).await)
+    }
+
+    async fn try_download_file(
+        &self,
+        job: &ClaimedJob,
+        kind: RunnerFileKind,
+        name: &str,
+        target: &Path,
+        what: &str,
+    ) -> anyhow::Result<bool> {
         let request = self
             .http
             .get(self.job_url(&job.job_id, &format!("files/{}/{name}", kind.as_str())))
             .bearer_auth(&job.lease_token)
             .timeout(TRANSFER);
-        let answer = match send(request, &what).await {
+        let answer = match send(request, what).await {
             Err(error) if refused_status(&error) == Some(StatusCode::NOT_FOUND) => {
                 return Ok(false);
             }
@@ -264,7 +337,7 @@ impl RunnerClient {
         let mut body = answer.bytes_stream();
         let mut size = 0u64;
         while let Some(chunk) = body.next().await {
-            let chunk = chunk.with_context(|| what.clone())?;
+            let chunk = chunk.with_context(|| what.to_owned())?;
             size += chunk.len() as u64;
             anyhow::ensure!(size <= kind.max_bytes(), "{what}: it is too large");
             file.write_all(&chunk).await?;
@@ -284,8 +357,20 @@ impl RunnerClient {
     }
 }
 
-async fn file_body(path: &Path) -> anyhow::Result<(reqwest::Body, u64)> {
+/// Sends the contents of `path` with `request`, which does `what` for `job`.
+async fn upload(
+    request: RequestBuilder,
+    job: &ClaimedJob,
+    path: &Path,
+    what: &str,
+) -> anyhow::Result<Response> {
     let file = tokio::fs::File::open(path).await?;
     let len = file.metadata().await?.len();
-    Ok((reqwest::Body::from(file), len))
+    let request = request
+        .bearer_auth(&job.lease_token)
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .header(reqwest::header::CONTENT_LENGTH, len)
+        .timeout(TRANSFER)
+        .body(reqwest::Body::from(file));
+    send(request, what).await
 }

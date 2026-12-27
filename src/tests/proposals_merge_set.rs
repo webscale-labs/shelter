@@ -1250,7 +1250,7 @@ async fn a_set_with_user_keys_only_takes_what_lands_without_a_rewrite() {
     assert_eq!(main_of(&f, web).await, above);
     // And #3 fails, as the plan said.
     let refused = merge_alone(&f, web, 3).await;
-    assert_refused(refused, StatusCode::CONFLICT, "signature_required");
+    assert_refused(refused, StatusCode::CONFLICT, "not_mergeable");
 }
 
 #[tokio::test]

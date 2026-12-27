@@ -8,11 +8,14 @@
 //! `/api/shelter/v1/projects/{owner}/{name}` is the project itself and
 //! `/api/shelter/v1/projects/{owner}/{name}/{endpoint}` its endpoints.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::Context as _;
+use futures::FutureExt as _;
+use futures::Stream;
 use futures::StreamExt as _;
 use prost::Message;
 use prost::Name;
@@ -30,12 +33,15 @@ use shelter_proto::http::CONTENT_TYPE_OBJECT;
 use shelter_proto::http::CONTENT_TYPE_PROTOBUF;
 use shelter_proto::http::ERROR_CODE_HEADER;
 use shelter_proto::http::MAX_HAS_IDS;
+use shelter_proto::http::MAX_PUSH_PACKS;
 use shelter_proto::http::error_code;
 use shelter_proto::ids::is_lower_hex;
 use shelter_proto::pack::Encoding;
 use shelter_proto::pack::parse_single_frame;
 use shelter_proto::pb;
+use tokio::io::AsyncWriteExt as _;
 use tracing::Instrument as _;
+use treat::axum::BoxError;
 use treat::axum::body::Body;
 use treat::axum::body::Bytes;
 use treat::axum::body::HttpBody as _;
@@ -51,12 +57,14 @@ use treat::axum::response::Response;
 
 use crate::AppState;
 use crate::server::access;
+use crate::server::auth::active_user;
 use crate::server::ci_scratch;
 use crate::server::entities::{project, user};
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::fetch;
 use crate::server::ingest;
+use crate::server::ingest::Upload;
 use crate::server::project::Project;
 use crate::server::project::Registry;
 use crate::server::project::check_guard;
@@ -67,11 +75,18 @@ use crate::server::settings_deletion;
 use crate::server::storage::Listing;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
+use crate::server::storage::over_quota;
 use crate::server::typeid::UserId;
 use crate::server::visitors;
 
-/// Smallest limit for the bodies of pushes.
-const MIN_BODY_LIMIT: u64 = 64 << 20;
+/// Largest body of a push, besides its inline pack.
+const MAX_PUSH_BODY: u64 = 8 << 20;
+
+/// An upload up to this size stays in memory.
+const SMALL_UPLOAD: usize = 1 << 20;
+
+/// Objects from this size on are sent as they are read.
+const LARGE_OBJECT: u64 = 1 << 20;
 
 /// Largest body that creates or edits a project.
 const MAX_SETTINGS_BODY: u64 = 1 << 20;
@@ -140,6 +155,38 @@ fn decode_query<T: Message + Default>(body: &Bytes) -> ApiResult<T> {
         }
     }
     decode(body.clone())
+}
+
+/// [`decode`] for a push. Its fields, those of its updates, and those of their targets are counted
+/// before any of them takes memory.
+fn decode_push(body: Bytes) -> ApiResult<pb::PushRequest> {
+    /// Counts the fields of the message `body`, whose fields with the numbers in the first of
+    /// `nested` are messages that the rest of `nested` describes.
+    fn count(mut body: &[u8], nested: &[&[u32]], items: &mut usize) -> ApiResult<()> {
+        while !body.is_empty() {
+            *items += 1;
+            if *items > MAX_QUERY_ITEMS {
+                return Err(ApiError::too_large(format!(
+                    "the push lists more than {MAX_QUERY_ITEMS} items"
+                )));
+            }
+            let (tag, wire_type) = prost::encoding::decode_key(&mut body)?;
+            let message = nested.first().is_some_and(|tags| tags.contains(&tag))
+                && wire_type == prost::encoding::WireType::LengthDelimited;
+            if message {
+                let mut rest = body;
+                let len = prost::encoding::decode_varint(&mut rest)?;
+                let field = usize::try_from(len).ok().and_then(|len| rest.get(..len));
+                // A length that is too large fails below.
+                count(field.unwrap_or_default(), &nested[1..], items)?;
+            }
+            prost::encoding::skip_field(wire_type, tag, &mut body, Default::default())?;
+        }
+        Ok(())
+    }
+    // `bookmarks`, `tags`, and `proposals`; the `expected` and `new_target` of each.
+    count(&body, &[&[2, 3, 8], &[2, 3]], &mut 0)?;
+    decode(body)
 }
 
 /// The query parameters of a request, in order. `?base=` of a pack upload repeats.
@@ -348,6 +395,7 @@ async fn with_error_body(response: Response) -> Response {
         status if status.is_server_error() => "internal",
         _ => "bad_message",
     };
+    let retry_after = response.headers().get(header::RETRY_AFTER).cloned();
     let message = match treat::axum::body::to_bytes(response.into_body(), 16 << 10).await {
         Ok(body) if !body.is_empty() => String::from_utf8_lossy(&body).trim().to_owned(),
         _ => status
@@ -355,7 +403,12 @@ async fn with_error_body(response: Response) -> Response {
             .unwrap_or("request failed")
             .to_owned(),
     };
-    ApiError::new(status, code, message).into_response()
+    let mut response = ApiError::new(status, code, message).into_response();
+    if let Some(retry_after) = retry_after {
+        let headers = response.headers_mut();
+        headers.insert(header::RETRY_AFTER, retry_after);
+    }
+    response
 }
 
 /// `GET /api/shelter/v1/info` (§5.1).
@@ -371,6 +424,8 @@ pub fn info(registry: &Registry) -> Proto<pb::ServerInfo> {
         ],
         max_pack_size: limits.max_pack_size,
         max_inline_pack_size: limits.max_inline_pack_size,
+        max_pack_decoded_size: limits.max_pack_decoded,
+        max_pack_objects: limits.max_pack_objects,
         object_formats: vec![shelter_proto::git::FORMAT_NAME.into()],
     })
 }
@@ -517,7 +572,20 @@ pub async fn project_get(
     let limit = &state.registry.caches().visitor_transfers;
     let permit = visitors::admit(limit, caller).await?;
     let response = read_project(state, rest, params, headers, caller).await?;
-    Ok(visitors::hold(state, response, permit))
+    Ok(visitors::hold(state, response, caller, permit))
+}
+
+/// The project at `key`, which `caller` may read, if it is the one that the `project_id` guard in
+/// `params` names.
+async fn guarded_project(
+    state: &AppState,
+    caller: Option<&UserId>,
+    key: &ProjectPath,
+    params: &QueryPairs,
+) -> ApiResult<Arc<Project>> {
+    let project = access::project(state, caller, key).await?;
+    check_guard(key, project.id, query_guard(params))?;
+    Ok(project)
 }
 
 async fn read_project(
@@ -528,28 +596,27 @@ async fn read_project(
     caller: Option<&UserId>,
 ) -> ApiResult<Response> {
     let (key, endpoint) = split_project_path(rest)?;
+    let project = || guarded_project(state, caller, &key, params);
     match Endpoint::parse(endpoint) {
         Some(Endpoint::Project) => {
-            let project = access::project(state, caller, &key).await?;
+            let project = project().await?;
             project.refresh().await?;
             let mut info = project.info();
             let subprojects = project.storage.subprojects(project.id).await?;
             info.subprojects = subprojects.iter().map(ToString::to_string).collect();
             Ok(Proto(info).into_response())
         }
-        Some(Endpoint::View) => view(access::project(state, caller, &key).await?, headers).await,
+        Some(Endpoint::View) => view(project().await?, headers).await,
         Some(Endpoint::Ops) => {
-            let project = access::project(state, caller, &key).await?;
+            let project = project().await?;
             // It names the commits that were removed.
             caller.ok_or_else(access::sign_in_required)?;
             ops(project, params).await
         }
-        Some(Endpoint::Clones(hash)) => {
-            fetch::clone_body(access::project(state, caller, &key).await?, hash, headers).await
-        }
+        Some(Endpoint::Clones(hash)) => fetch::clone_body(project().await?, hash, headers).await,
         Some(Endpoint::Objects(rest)) => match rest.split_once('/') {
             Some((kind, id)) => {
-                let project = access::project(state, caller, &key).await?;
+                let project = project().await?;
                 object(state, project, kind, id, headers, caller).await
             }
             None => Err(no_endpoint(&Method::GET, endpoint)),
@@ -574,16 +641,14 @@ pub async fn project_post(
     let (key, endpoint) = split_project_path(rest)?;
     let registry = &state.registry;
     let limits = registry.limits();
-    let inline_limit = MIN_BODY_LIMIT.max(limits.max_inline_pack_size + (1 << 20));
     let endpoint_kind = Endpoint::parse(endpoint);
     if let Some(read @ (Endpoint::Fetch | Endpoint::Has)) = endpoint_kind {
         let id = caller.map(|caller| &caller.id);
         // Before the body, which a caller without access needn't send, and again after it, which
         // may take long.
-        access::check(state, id, &key).await?;
-        let query = visitors::read_query(state, id, body).await?;
-        let permit = visitors::admit(&registry.caches().visitor_transfers, id).await?;
-        let project = access::project(state, id, &key).await?;
+        check_request(state, id, &key, &params).await?;
+        let (query, permit) = visitors::read_fetch(state, id, body).await?;
+        let project = guarded_project(state, id, &key, &params).await?;
         let response = match read {
             Endpoint::Fetch => {
                 let request: pb::FetchRequest = decode_query(&query.bytes)?;
@@ -591,14 +656,14 @@ pub async fn project_post(
                     check_wants(state, &project, &request.wants).await?;
                 }
                 let hidden = ci_scratch::fetchable(state, caller, &project, &request.wants).await?;
-                fetch::fetch(project, request, hidden).await?
+                fetch::fetch(project, request, hidden, id).await?
             }
             _ => {
                 let request = decode_query(&query.bytes)?;
                 Proto(has(&project, request, id.is_none()).await?).into_response()
             }
         };
-        return Ok(visitors::hold(state, response, permit));
+        return Ok(visitors::hold(state, response, id, permit));
     }
     let caller = caller.ok_or_else(access::sign_in_required)?;
     match endpoint_kind {
@@ -611,35 +676,73 @@ pub async fn project_post(
             Ok((StatusCode::CREATED, Proto(project.info())).into_response())
         }
         Some(Endpoint::Packs) => {
-            access::check(state, &caller.id, &key).await?;
-            let body = read_body(body, limits.max_pack_size).await?;
-            let project = access::project(state, &caller.id, &key).await?;
+            check_request(state, Some(&caller.id), &key, &params).await?;
             let bases: Vec<String> = params
-                .into_iter()
+                .iter()
                 .filter(|(name, _)| name == "base")
-                .map(|(_, value)| value)
+                .map(|(_, value)| value.clone())
                 .collect();
-            let ingested = ingest::ingest_pack(&project, body, &bases).await?;
-            Ok(Proto(ingested.response).into_response())
+            if bases.len() > MAX_PUSH_PACKS {
+                return Err(ApiError::too_large(format!(
+                    "an upload names at most {MAX_PUSH_PACKS} base packs"
+                )));
+            }
+            let _permit = registry.caches().work.admit_upload(&caller.id).await?;
+            let quota = limits.upload_quota;
+            if registry.storage().uploaded_bytes(&caller.id).await? >= quota {
+                return Err(over_quota(quota));
+            }
+            let dir = registry.storage().local_dir();
+            let upload = spool_body(body, limits.max_pack_size, dir).await?;
+            let project = guarded_project(state, Some(&caller.id), &key, &params).await?;
+            let stored = ingest::receive_pack(&project, upload, &bases, &caller.id).await?;
+            Ok(Proto(stored).into_response())
         }
         Some(Endpoint::Push) => {
-            access::check(state, &caller.id, &key).await?;
-            let request: pb::PushRequest = decode(read_body(body, inline_limit).await?)?;
-            let project = access::project(state, &caller.id, &key).await?;
+            check_request(state, Some(&caller.id), &key, &params).await?;
+            let permit = registry.caches().work.admit_upload(&caller.id).await?;
+            let limit = limits.max_inline_pack_size.saturating_add(MAX_PUSH_BODY);
+            let request = decode_push(read_body(body, limit).await?)?;
+            let project = guarded_project(state, Some(&caller.id), &key, &params).await?;
+            let span = tracing::info_span!("push", project = %project.key, user = %caller.id);
+            let received = push::receive(&project, request, &caller.id)
+                .instrument(span.clone())
+                .await?;
             // On a task of its own: a client that disconnects must not keep what it pushed from
             // being indexed.
-            let (state, caller) = (state.clone(), caller.clone());
-            let pushed = tokio::spawn(async move {
-                let response = push(&state, project.clone(), request, &caller).await?;
+            let (state, caller) = (state.clone(), caller.id.clone());
+            let publish = async move {
+                let _permit = permit;
+                let response = publish(&state, &project, received, &caller).await?;
                 if response.accepted {
+                    project.compact_soon();
                     index_push(&state, &project, &response, &caller).await;
                 }
                 ApiResult::Ok(response)
-            });
+            };
+            let pushed = tokio::spawn(publish.instrument(span));
             Ok(Proto(pushed.await.map_err(ApiError::internal)??).into_response())
         }
         _ => Err(no_endpoint(&Method::POST, endpoint)),
     }
+}
+
+/// Checks, before the body of a request arrives, that `caller` may read the project at `key`, and
+/// that it is the one that the `project_id` guard in `params` names.
+async fn check_request(
+    state: &AppState,
+    caller: Option<&UserId>,
+    key: &ProjectPath,
+    params: &QueryPairs,
+) -> ApiResult<()> {
+    access::check(state, caller, key).await?;
+    if param(params, "project_id").is_none() {
+        return Ok(());
+    }
+    let stored = state.registry.storage().project(key).await?;
+    let id = stored.and_then(|stored| ProjectId::from_bytes(&stored.project_id));
+    let id = id.ok_or_else(|| ApiError::project_not_found(key))?;
+    check_guard(key, id, query_guard(params))
 }
 
 /// Brings the rows of `project` up to date with the push of `caller` that `response` answers.
@@ -647,7 +750,7 @@ async fn index_push(
     state: &AppState,
     project: &Arc<Project>,
     response: &pb::PushResponse,
-    caller: &user::Model,
+    caller: &UserId,
 ) {
     let updated_at = project.current_op().timestamp_millis;
     mirror(state, &project.info(), updated_at, projects::advance).await;
@@ -658,7 +761,7 @@ async fn index_push(
         .any(|result| result.outcome() == pb::ref_update_result::Outcome::Updated);
     let actor = wrote.then(|| proposals::indexer::Actor {
         op_seq: response.op_seq,
-        user: caller.id.clone(),
+        user: caller.clone(),
     });
     if let Err(err) = proposals::indexer::index_project(state, project, actor).await {
         tracing::warn!(project = %project.key, "proposal indexing failed: {err}");
@@ -755,8 +858,13 @@ pub async fn project_patch(
         }
     }
     // Checked once the project is known to exist (§5.13.1).
-    let guard = project_id_guard(&std::mem::take(&mut request.project_id));
-    let info = projects::update(state, &key, guard, request).await?;
+    check_guard(
+        &key,
+        project.id,
+        project_id_guard(&std::mem::take(&mut request.project_id)),
+    )?;
+    // The rights are those on this project, not on another one that took the path since.
+    let info = projects::update(state, &key, Ok(Some(project.id)), request).await?;
     Ok(Proto(info).into_response())
 }
 
@@ -779,12 +887,11 @@ pub async fn project_delete(
     // Checked once the project is known to exist (§5.14).
     check_guard(&key, project.id, query_guard(params))?;
     if cancel {
-        settings_deletion::cancel_deletion(state, project.id).await?;
-        tracing::info!(project = %key, user = %caller.id, "cancelled the deletion of a project");
+        settings_deletion::cancel_deletion(state, project.id, &caller.id).await?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    let delete_at_millis = settings_deletion::schedule_deletion(state, project.id).await?;
-    tracing::info!(project = %key, user = %caller.id, delete_at_millis, "scheduled the deletion of a project");
+    let delete_at_millis =
+        settings_deletion::schedule_deletion(state, project.id, &caller.id).await?;
     let deletion = Proto(pb::ProjectDeletion { delete_at_millis });
     Ok((StatusCode::ACCEPTED, deletion).into_response())
 }
@@ -839,12 +946,7 @@ async fn mirror<F>(
 /// A larger one is refused before it is read if it says its length.
 pub async fn read_body(body: Body, limit: u64) -> ApiResult<Bytes> {
     check_length(&body, limit)?;
-    let chunks = futures::stream::unfold(body.into_data_stream(), async |mut chunks| {
-        match tokio::time::timeout(BODY_IDLE, chunks.next()).await {
-            Ok(chunk) => Some((chunk?.map_err(|err| err.into_inner()), chunks)),
-            Err(stalled) => Some((Err(stalled.into()), chunks)),
-        }
-    });
+    let chunks = steady_chunks(body);
     let limit_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
     treat::axum::body::to_bytes(Body::from_stream(chunks), limit_bytes)
         .await
@@ -856,6 +958,49 @@ pub async fn read_body(body: Body, limit: u64) -> ApiResult<Bytes> {
                 unreadable_body(&err)
             }
         })
+}
+
+/// The chunks of `body`, which fails when it brings nothing for [`BODY_IDLE`].
+fn steady_chunks(body: Body) -> impl Stream<Item = Result<Bytes, BoxError>> {
+    futures::stream::unfold(
+        body.into_data_stream(),
+        async |mut chunks| match tokio::time::timeout(BODY_IDLE, chunks.next()).await {
+            Ok(chunk) => Some((chunk?.map_err(|err| err.into_inner()), chunks)),
+            Err(stalled) => Some((Err(stalled.into()), chunks)),
+        },
+    )
+}
+
+/// [`read_body`] of an upload, which goes to a file in `dir` if it is large. The file has no name,
+/// so it goes away with the upload.
+async fn spool_body(body: Body, limit: u64, dir: &Path) -> ApiResult<Upload> {
+    check_length(&body, limit)?;
+    let mut chunks = std::pin::pin!(steady_chunks(body));
+    let mut small = Vec::new();
+    let mut file: Option<tokio::fs::File> = None;
+    let mut len = 0;
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|err| unreadable_body(&err))?;
+        len += chunk.len() as u64;
+        if len > limit {
+            return Err(body_too_large(limit));
+        }
+        if file.is_none() && small.len() + chunk.len() > SMALL_UPLOAD {
+            let new = file.insert(tokio::fs::File::from_std(tempfile::tempfile_in(dir)?));
+            new.write_all(&std::mem::take(&mut small)).await?;
+        }
+        match &mut file {
+            Some(file) => file.write_all(&chunk).await?,
+            None => small.extend_from_slice(&chunk),
+        }
+    }
+    Ok(match file {
+        Some(mut file) => {
+            file.flush().await?;
+            Upload::File(file.into_std().await, len)
+        }
+        None => Upload::Memory(small.into()),
+    })
 }
 
 /// Refuses a body that says that it is longer than `limit`.
@@ -897,12 +1042,15 @@ async fn view(project: Arc<Project>, headers: &HeaderMap) -> ApiResult<Response>
     let view = project.current_view();
     let etag = format!("\"op-{}\"", view.op_seq);
     let etag_header = HeaderValue::from_str(&etag).expect("an op number is a valid header value");
-    if if_none_match(headers, &etag) {
-        return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag_header)]).into_response());
-    }
     let no_cache = HeaderValue::from_static("private, no-cache");
-    let no_cache = (header::CACHE_CONTROL, no_cache);
-    Ok(([(header::ETAG, etag_header), no_cache], Proto(view)).into_response())
+    let headers_of_both = [
+        (header::ETAG, etag_header),
+        (header::CACHE_CONTROL, no_cache),
+    ];
+    if if_none_match(headers, &etag) {
+        return Ok((StatusCode::NOT_MODIFIED, headers_of_both).into_response());
+    }
+    Ok((headers_of_both, Proto(view)).into_response())
 }
 
 /// Refuses a visitor who asks for a commit that isn't public, as if it didn't exist.
@@ -937,28 +1085,26 @@ async fn has(
     })
 }
 
-/// Publishes a push by `caller`, with the proposal and trunk facts of the database
-/// ([`proposals::access::push_context`]), then compacts in the background.
-async fn push(
+/// Publishes a push of the user `caller` with the rights that they have when it is written.
+async fn publish(
     state: &AppState,
-    project: Arc<Project>,
-    request: pb::PushRequest,
-    caller: &user::Model,
+    project: &Arc<Project>,
+    received: push::Received,
+    caller: &UserId,
 ) -> ApiResult<pb::PushResponse> {
-    let span = tracing::info_span!(
-        "push",
-        project = %project.key,
-        user = %caller.id,
-    );
-    let project_id = proposals::rows::project_id(&project);
-    let context = proposals::access::push_context(&state.db, &project_id, caller).await?;
-    let response = push::push(&project, request, &context)
-        .instrument(span)
-        .await?;
-    if response.accepted {
-        project.compact_soon();
-    }
-    Ok(response)
+    let context = || {
+        let (state, caller, key) = (state.clone(), caller.clone(), project.key.clone());
+        let project_id = proposals::rows::project_id(project);
+        async move {
+            let caller = active_user(&state, &caller).await?;
+            if !access::may_read(&state.db, &caller.id, &project_id).await? {
+                return Err(ApiError::project_not_found(&key));
+            }
+            Ok(proposals::access::push_context(&state.db, &project_id, &caller).await?)
+        }
+        .boxed()
+    };
+    received.publish(project, &context).await
 }
 
 /// `GET .../ops?limit=N&before=S`: newest first.
@@ -1052,11 +1198,23 @@ async fn object(
         && loc.encoding == Encoding::Zstd
         && accepts_zstd(headers)
     {
+        let encoding = (header::CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+        if u64::from(loc.len) > LARGE_OBJECT {
+            let (len, data) = project.stream_stored(loc, kind, &id).await?;
+            let len = (header::CONTENT_LENGTH, HeaderValue::from(len));
+            let headers = [content_type, encoding, len];
+            return Ok((cache_headers, headers, Body::from_stream(data)).into_response());
+        }
         let frame_bytes = project.read_frame_bytes(&loc).await?;
         let frame = parse_single_frame(&frame_bytes).map_err(ApiError::internal)?;
         let data = frame_bytes.slice_ref(frame.data);
-        let encoding = (header::CONTENT_ENCODING, HeaderValue::from_static("zstd"));
         return Ok((cache_headers, [content_type, encoding], data).into_response());
+    }
+    if project.payload_size(kind, &id).await? > LARGE_OBJECT {
+        let (len, payload) = project.stream_payload(kind, &id).await?;
+        let len = (header::CONTENT_LENGTH, HeaderValue::from(len));
+        let payload = Body::from_stream(payload);
+        return Ok((cache_headers, [content_type, len], payload).into_response());
     }
     let payload = project.read_payload(None, kind, &id).await?;
     Ok((cache_headers, [content_type], payload).into_response())
@@ -1104,9 +1262,11 @@ mod tests {
             (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
             (StatusCode::IM_A_TEAPOT, "bad_message"),
         ] {
-            let response = with_error_body((status, "no").into_response()).await;
+            let refused = (status, [(header::RETRY_AFTER, "7")], "no");
+            let response = with_error_body(refused.into_response()).await;
             assert_eq!(response.status(), status);
             assert_eq!(response.headers()[ERROR_CODE_HEADER], code);
+            assert_eq!(response.headers()[header::RETRY_AFTER], "7");
         }
     }
 }

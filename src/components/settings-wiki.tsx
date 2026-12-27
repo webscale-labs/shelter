@@ -58,6 +58,7 @@ function WikiForm({ path, settings }: { path: string; settings: WikiSettings }) 
     initial: {
       path,
       projectId: settings.projectId,
+      opened: settings.opened,
       description: settings.description,
       defaultBookmark: settings.defaultBookmark,
     },
@@ -76,7 +77,7 @@ function WikiForm({ path, settings }: { path: string; settings: WikiSettings }) 
       }}
     >
       {form.hidden}
-      <HiddenFields fields={[form.fields.path, form.fields.projectId, form.fields.defaultBookmark]} />
+      <HiddenFields fields={[form.fields.path, form.fields.projectId, form.fields.opened, form.fields.defaultBookmark]} />
       <label className="flex flex-col gap-1.5 text-caption font-semibold" htmlFor={description.id}>
         Description of the wiki
         <Input {...description.input({ maxLength: 2048 })} className="font-normal" />

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use jj_lib::backend::{CommitId, FileId, TreeValue};
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPath;
-use pulldown_cmark::{CowStr, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use unicode_normalization::char::decompose_compatible;
@@ -73,10 +73,7 @@ impl Document {
     pub fn parse(source: &str, max: usize) -> Option<Self> {
         let options =
             Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-        // The page shows `[label][name]` as a link also when nothing defines the name.
-        let undefined =
-            |_: pulldown_cmark::BrokenLink<'_>| Some((CowStr::Borrowed(""), CowStr::Borrowed("")));
-        let parser = Parser::new_with_broken_link_callback(source, options, Some(undefined));
+        let parser = Parser::new_ext(source, options);
         let mut builder = Builder::default();
         // The end of the comments at the start, until something else shows whether that is a title.
         let mut lead = Some(0);
@@ -215,21 +212,17 @@ impl Builder {
                 self.start_text(&anchor);
             }
             Event::Start(Tag::HtmlBlock) => {
+                static COMMENT: LazyLock<Regex> = LazyLock::new(|| {
+                    Regex::new(r"(?s)<!--(?:-?>|.*?(?:-->|$))").expect("the pattern is valid")
+                });
                 self.space = true;
-                if !is_comment(source) && !source.trim_start().starts_with("<?") {
-                    self.push(source);
+                if !source.trim_start().starts_with("<?") {
+                    self.push(&COMMENT.replace_all(source, ""));
                 }
             }
             Event::Text(text) => {
-                // The page leaves entities that it doesn't know as they are.
-                let entity = source.starts_with('&') && *text != *source;
-                let text = if entity && !shows_entity(source) {
-                    source
-                } else {
-                    &text
-                };
-                self.push(text);
-                self.push_heading(text);
+                self.push(&text);
+                self.push_heading(&text);
             }
             Event::Code(code) => {
                 self.push(&code);
@@ -370,15 +363,6 @@ impl Builder {
 
 fn is_comment(html: &str) -> bool {
     html.trim_start().starts_with("<!--")
-}
-
-/// Whether the page decodes `entity`: `decodeEntity` in `markdown.tsx`.
-fn shows_entity(entity: &str) -> bool {
-    const NAMED: [&str; 12] = [
-        "&amp;", "&lt;", "&gt;", "&quot;", "&apos;", "&nbsp;", "&copy;", "&reg;", "&trade;",
-        "&hellip;", "&mdash;", "&ndash;",
-    ];
-    entity.starts_with("&#") || NAMED.contains(&entity)
 }
 
 /// `text` for a comparison that doesn't tell apart upper and lower case, letters with and without

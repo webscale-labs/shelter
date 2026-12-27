@@ -57,7 +57,10 @@ pub enum AuthCommand {
         /// Server alias or root URL (default: the default server)
         server: Option<String>,
     },
-    /// Remove the stored credentials of a server
+    /// Sign out of a server and remove its stored credentials
+    ///
+    /// Revokes the token of a browser sign-in on the server. A token that
+    /// `--with-token` stored stays valid, as it may be in use elsewhere.
     Logout {
         /// Server alias or root URL (default: the default server)
         server: Option<String>,
@@ -161,6 +164,29 @@ fn open_browser(url: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Revokes `token`, which is no longer stored, if a browser sign-in made it.
+/// The user reads it when it stays valid.
+async fn end_token(ui: &Ui, server_url: &str, token: String) -> Result<(), CommandError> {
+    let client = Client::for_server(server_url)
+        .map_err(user_error)?
+        .with_bearer_token(token);
+    let page = format!("{server_url}/settings");
+    match net(client.end_token()).await {
+        Ok(true) => writeln!(ui.status(), "Revoked its token")?,
+        Ok(false) => writeln!(
+            ui.hint_default(),
+            "The API token stays valid. Revoke it at {page} if nothing else uses it."
+        )?,
+        // It had ended already.
+        Err(err) if client::is_unauthorized(&err) => {}
+        Err(err) => writeln!(
+            ui.warning_default(),
+            "The token may still be valid, end it under Sessions at {page}: {err:#}"
+        )?,
+    }
+    Ok(())
+}
+
 pub async fn cmd_auth(ui: &mut Ui, subcommand: AuthCommand) -> Result<(), CommandError> {
     match subcommand {
         AuthCommand::Login {
@@ -178,9 +204,13 @@ pub async fn cmd_auth(ui: &mut Ui, subcommand: AuthCommand) -> Result<(), Comman
                 None if with_token => Credential::Bearer {
                     token: read_secret(ui, "Token")?,
                 },
-                None => Credential::Bearer {
-                    token: device_login(ui, &server_url, !no_browser).await?,
-                },
+                None => {
+                    // A file that can't take the token would lose it after the approval.
+                    credentials::check().map_err(user_error)?;
+                    Credential::Bearer {
+                        token: device_login(ui, &server_url, !no_browser).await?,
+                    }
+                }
             };
             credentials::store(&server_url, credential).map_err(user_error)?;
             writeln!(ui.status(), "Stored credentials for {server_url}")?;
@@ -217,12 +247,14 @@ pub async fn cmd_auth(ui: &mut Ui, subcommand: AuthCommand) -> Result<(), Comman
         }
         AuthCommand::Logout { server } => {
             let server_url = server_url(server.as_deref())?;
-            if credentials::remove(&server_url).map_err(user_error)? {
-                writeln!(ui.status(), "Removed credentials for {server_url}")?;
-            } else {
+            let Some(credential) = credentials::remove(&server_url).map_err(user_error)? else {
                 return Err(user_error(format!(
                     "No credentials stored for {server_url}"
                 )));
+            };
+            writeln!(ui.status(), "Removed credentials for {server_url}")?;
+            if let Credential::Bearer { token } = credential {
+                end_token(ui, &server_url, token).await?;
             }
         }
         AuthCommand::List => {

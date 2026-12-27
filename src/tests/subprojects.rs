@@ -550,7 +550,7 @@ async fn a_dropped_request_still_writes_the_rows() {
     let due = now_millis();
     store
         .storage
-        .schedule_deletion(parent.id, due - 1)
+        .schedule_deletion(parent.id, due - 1, None)
         .await
         .unwrap();
     wait_at(&BEFORE_ROWS, PARENT, || ())
@@ -786,12 +786,12 @@ async fn deleting_the_parent_deletes_everything_of_the_wiki() {
     let pack = store.pack_ids(wiki).await.remove(0);
     let body = Bytes::from_static(b"snapshot");
     let clone = storage
-        .put_clone(wiki, CloneKind::Git, "view", body)
+        .put_clone(wiki, CloneKind::Git, Some("view"), &body[..])
         .await
         .unwrap();
     let archive = storage.put_archive(wiki, b"archive").await.unwrap();
     storage
-        .schedule_deletion(wiki, now_millis() + 1_000_000)
+        .schedule_deletion(wiki, now_millis() + 1_000_000, None)
         .await
         .unwrap();
     for project in [PARENT, WIKI] {
@@ -850,12 +850,18 @@ async fn a_scheduled_deletion_of_the_parent_takes_the_wiki_along() {
         create_project(&app, &parent).await;
         let wiki = create_wiki(&state, &parent).await.id;
         let parent = load(&state, &parent).await.id;
-        storage.schedule_deletion(parent, now - 1).await.unwrap();
+        storage
+            .schedule_deletion(parent, now - 1, None)
+            .await
+            .unwrap();
         if let Some(at) = own {
-            storage.schedule_deletion(wiki, at).await.unwrap();
+            storage.schedule_deletion(wiki, at, None).await.unwrap();
         }
         if case == "cancelled" {
-            storage.schedule_deletion(wiki, now - 2).await.unwrap();
+            storage
+                .schedule_deletion(wiki, now - 2, None)
+                .await
+                .unwrap();
             storage.cancel_deletion(wiki).await.unwrap();
         }
         let deleted = delete_due(&state, now).await.unwrap();
@@ -872,7 +878,10 @@ async fn a_scheduled_deletion_of_the_parent_takes_the_wiki_along() {
     create_wiki(&state, PARENT).await;
     let kept = families(&state).await;
     let parent = load(&state, PARENT).await.id;
-    storage.schedule_deletion(parent, now - 1).await.unwrap();
+    storage
+        .schedule_deletion(parent, now - 1, None)
+        .await
+        .unwrap();
     storage.cancel_deletion(parent).await.unwrap();
     assert_eq!(delete_due(&state, now).await.unwrap(), []);
     assert_eq!(families(&state).await, kept);
@@ -1019,7 +1028,7 @@ async fn reconcile_finishes_a_deletion() {
     assert_eq!(storage.delete_project(a).await.unwrap().len(), 2);
     let b = load(&state, "nea/b").await.id;
     storage
-        .schedule_deletion(b, now_millis() - 1)
+        .schedule_deletion(b, now_millis() - 1, None)
         .await
         .unwrap();
     assert_eq!(storage.delete_due(b, now_millis()).await.unwrap().len(), 2);

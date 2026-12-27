@@ -63,9 +63,17 @@ use crate::ids::is_valid_term_count;
 use crate::pb;
 use crate::pb::tree_entry::Value;
 
-/// The most entries that a folder of a new tree and the folders around it have together, also in the
-/// trees they are compared with. The walk holds them all.
-pub const MAX_OPEN_ENTRIES: usize = 4_000_000;
+/// The most entries that a folder of a new tree and the folders around it have together. The walk
+/// holds them all.
+pub const MAX_OPEN_ENTRIES: usize = 2_000_000;
+
+/// The most entries of the base trees that the walk holds at once. It leaves out the base trees
+/// that don't fit, the last parents and hints first: then it plans again what only those have, which
+/// the receiver may ignore.
+const MAX_BASE_ENTRIES: usize = 1_000_000;
+
+/// The most move sources of a commit. Content that moved from others is planned again.
+const MAX_MOVE_SOURCES: usize = 1_000_000;
 
 #[derive(Debug, Error)]
 pub enum WalkError {
@@ -97,6 +105,8 @@ pub enum WalkError {
     TooManyParents { parents: usize },
     #[error("a conflict of {sides} sides has more than the {MAX_CONFLICT_SIDES} allowed")]
     TooManySides { sides: usize },
+    #[error("{labels} conflict labels for {trees} root trees")]
+    TooManyLabels { labels: usize, trees: usize },
     #[error(transparent)]
     Other(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -145,7 +155,7 @@ pub const MAX_PARENTS: usize = 1000;
 pub const MAX_CONFLICT_SIDES: usize = MAX_PARENTS;
 
 /// Refuses a commit with more than [`MAX_PARENTS`] parents or
-/// [`MAX_CONFLICT_SIDES`] sides.
+/// [`MAX_CONFLICT_SIDES`] sides, and what [`check_labels`] does.
 pub fn check_commit(commit: &pb::Commit) -> Result<(), WalkError> {
     let parents = commit.parents.len();
     if parents > MAX_PARENTS {
@@ -154,6 +164,17 @@ pub fn check_commit(commit: &pb::Commit) -> Result<(), WalkError> {
     let sides = commit.root_tree.len().div_ceil(2);
     if sides > MAX_CONFLICT_SIDES {
         return Err(WalkError::TooManySides { sides });
+    }
+    check_labels(commit)
+}
+
+/// Refuses a commit with more labels than its root tree has terms. jj ignores labels that are all
+/// empty, whatever their number, but never writes them, and each takes far more memory than the byte
+/// or two that it has in the commit.
+pub fn check_labels(commit: &pb::Commit) -> Result<(), WalkError> {
+    let (labels, trees) = (commit.conflict_labels.len(), commit.root_tree.len());
+    if labels > trees {
+        return Err(WalkError::TooManyLabels { labels, trees });
     }
     Ok(())
 }
@@ -274,6 +295,10 @@ pub struct Planner<'a, S: ?Sized> {
 /// The trees at one path of the base roots, without the empty one.
 type BaseTrees = Arc<[Arc<pb::Tree>]>;
 
+fn entries(trees: &BaseTrees) -> usize {
+    trees.iter().map(|tree| tree.entries.len()).sum()
+}
+
 /// From how many base trees on the walk collects [`InBases`] first: a lookup of each entry in each
 /// of them takes longer than one pass over all, as most of their entries are the same.
 const MANY_BASES: usize = 16;
@@ -370,6 +395,9 @@ impl MoveSources {
     /// Adds the base-tree entry `name` of a folder with `room` that is not at
     /// its path in the new tree.
     fn add(&mut self, name: &str, value: &Value, room: Room) {
+        if self.objects.len() >= MAX_MOVE_SOURCES {
+            return;
+        }
         let (key, room) = match value {
             Value::TreeId(id) => ((ObjectKind::Tree, id.clone()), room.below(name)),
             Value::File(file) => ((ObjectKind::File, file.id.clone()), room),
@@ -434,10 +462,9 @@ struct Frame {
 }
 
 impl Frame {
-    /// The entries that it holds.
-    fn entries(&self) -> usize {
-        let trees = self.base_trees.iter().chain([&self.tree]);
-        trees.map(|tree| tree.entries.len()).sum()
+    /// The entries of its tree, and those of its base trees.
+    fn entries(&self) -> (usize, usize) {
+        (self.tree.entries.len(), entries(&self.base_trees))
     }
 
     /// The room in its folder `name`.
@@ -642,7 +669,7 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
             }
             let tree = self.source.tree(&id).await?;
             let base_trees = match bases {
-                Some(bases) => self.base_trees(&bases).await?,
+                Some(bases) => self.base_trees(&bases, MAX_BASE_ENTRIES).await?,
                 None => known_trees.clone(),
             };
             for_each_new_entry(&base_trees, |base_entry| {
@@ -680,18 +707,26 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
         if let Some(trees) = &self.known_trees {
             return Ok(trees.clone());
         }
-        let trees = self.base_trees(&self.known_roots.ids).await?;
+        let trees = self
+            .base_trees(&self.known_roots.ids, MAX_BASE_ENTRIES)
+            .await?;
         Ok(self.known_trees.insert(trees).clone())
     }
 
-    /// Reads the trees `bases`, each once, except the empty one. Many parents often share a few
+    /// Reads the trees `bases`, each once, except the empty one, up to the first that has more
+    /// entries than are left of `room`. Many parents often share a few
     /// trees, and what the walk keeps of them ([`InBases`]) grows with each tree.
-    async fn base_trees(&self, bases: &[Bytes]) -> Result<BaseTrees, WalkError> {
+    async fn base_trees(&self, bases: &[Bytes], mut room: usize) -> Result<BaseTrees, WalkError> {
         let mut trees = Vec::new();
         let mut seen = HashSet::new();
         for base in bases {
             if *base != self.empty_tree_id && seen.insert(base) {
-                trees.push(self.source.tree(base).await?);
+                let tree = self.source.tree(base).await?;
+                let Some(left) = room.checked_sub(tree.entries.len()) else {
+                    break;
+                };
+                room = left;
+                trees.push(tree);
             }
         }
         Ok(trees.into())
@@ -727,11 +762,14 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
             conflict,
             next: 0,
         };
-        let mut open = frame.entries();
+        let (mut open, mut open_bases) = frame.entries();
         loop {
             if let Some(child) = self.walk_entries(&above, &mut frame).await? {
-                let child = self.open(child).await?;
-                open += child.entries();
+                let room = MAX_BASE_ENTRIES.saturating_sub(open_bases);
+                let child = self.open(child, room).await?;
+                let (entries, bases) = child.entries();
+                open += entries;
+                open_bases += bases;
                 if self.limited && open > MAX_OPEN_ENTRIES {
                     let path = entry_path(&above, &frame);
                     return Err(WalkError::TooManyEntries { path });
@@ -743,7 +781,9 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
                 true => Room::UNKNOWN,
                 false => frame.room,
             };
-            open -= frame.entries();
+            let (entries, bases) = frame.entries();
+            open -= entries;
+            open_bases -= bases;
             self.emit(ObjectKind::Tree, frame.id, room, frame.base);
             match above.pop() {
                 Some(parent) => frame = parent,
@@ -752,9 +792,10 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
         }
     }
 
-    async fn open(&self, child: Child) -> Result<Frame, WalkError> {
+    /// Reads `child`, and base trees of at most `room` entries.
+    async fn open(&self, child: Child, room: usize) -> Result<Frame, WalkError> {
         let tree = self.source.tree(&child.id).await?;
-        let base_trees = self.base_trees(&child.bases).await?;
+        let base_trees = self.base_trees(&child.bases, room).await?;
         Ok(Frame {
             in_bases: InBases::all(&tree, &base_trees),
             tree,
@@ -1802,5 +1843,68 @@ mod tests {
                 .unwrap_err()
                 .ends_with(TOO_DEEP)
         );
+    }
+
+    /// A source of root trees that differ in one file, which counts the entries that are in use.
+    struct BigTrees {
+        store: MemStore,
+        trees: Vec<Bytes>,
+        entries: usize,
+        used: std::sync::Mutex<(Vec<std::sync::Weak<pb::Tree>>, usize)>,
+    }
+
+    #[async_trait]
+    impl ObjectSource for BigTrees {
+        async fn commit(&self, id: &Bytes) -> Result<Arc<pb::Commit>, WalkError> {
+            self.store.commit(id).await
+        }
+
+        async fn tree(&self, id: &Bytes) -> Result<Arc<pb::Tree>, WalkError> {
+            let index = self.trees.iter().position(|tree| tree == id).unwrap();
+            let file = |n: usize| pb::TreeEntry {
+                name: format!("{n:06}"),
+                value: Some(Value::File(pb::File {
+                    id: Bytes::from(vec![if n == index { 1 } else { 0 }; 20]),
+                    executable: false,
+                })),
+            };
+            let tree = Arc::new(pb::Tree {
+                entries: (0..self.entries).map(file).collect(),
+            });
+            let mut used = self.used.lock().unwrap();
+            used.0.retain(|tree| tree.strong_count() > 0);
+            used.0.push(Arc::downgrade(&tree));
+            used.1 = used.1.max(used.0.len() * self.entries);
+            Ok(tree)
+        }
+    }
+
+    #[tokio::test]
+    async fn merges_hold_few_base_trees() {
+        let entries = 100_000;
+        let mut store = MemStore::default();
+        let trees: Vec<Bytes> = (0..40)
+            .map(|n| store.put(ObjectKind::Tree, vec![n; 40]))
+            .collect();
+        let mut merge = format!("tree {}\n", hex::encode(&trees[39]));
+        for tree in &trees[..39] {
+            let parent = store.put_commit(None, tree);
+            merge.push_str(&format!("parent {}\n", hex::encode(parent)));
+        }
+        merge.push_str("author A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\n");
+        let merge = store.put(ObjectKind::Commit, merge.into_bytes());
+        let source = BigTrees {
+            store,
+            trees,
+            entries,
+            used: Default::default(),
+        };
+        let format = format();
+        let mut planner = Planner::new(&source, format.root_commit_id, format.empty_tree_id);
+        planner.add_commit(&merge).await.unwrap();
+        // The commit, its tree, and the file that no parent has.
+        assert_eq!(planner.items().len(), 3);
+        let most = source.used.lock().unwrap().1;
+        assert!(most <= MAX_BASE_ENTRIES + 3 * entries, "{most}");
     }
 }

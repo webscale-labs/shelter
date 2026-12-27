@@ -129,26 +129,27 @@ impl CommitGraph {
         // Insert in topological order (iterative post-order DFS) so that
         // parents always get their index and generation first.
         let added = batch.len();
+        self.index.reserve(added);
+        self.nodes.reserve(added);
         let mut remaining = batch;
         let ids: Vec<Bytes> = remaining.keys().cloned().collect();
         for start in ids {
-            let mut stack = vec![(start, false)];
-            while let Some((id, parents_done)) = stack.pop() {
-                if self.index.contains_key(&id) {
-                    continue;
-                }
-                let Some(commit) = remaining.get(&id) else {
+            // Each with the parent to look at next.
+            let mut stack = vec![(start, 0)];
+            while let Some((id, next)) = stack.last_mut() {
+                let Some(commit) = remaining.get(id) else {
+                    stack.pop();
                     continue;
                 };
-                if !parents_done {
-                    stack.push((id.clone(), true));
-                    for parent in &commit.parents {
-                        if !self.index.contains_key(parent) {
-                            stack.push((parent.clone(), false));
-                        }
-                    }
+                let mut parents = commit.parents.iter().enumerate().skip(*next);
+                if let Some((at, parent)) = parents.find(|(_, id)| remaining.contains_key(*id)) {
+                    *next = at + 1;
+                    let parent = parent.clone();
+                    stack.push((parent, 0));
                     continue;
                 }
+                let id = std::mem::take(id);
+                stack.pop();
                 let commit = remaining.remove(&id).unwrap();
                 let parents: Vec<NodeIndex> =
                     commit.parents.iter().map(|p| self.index[p]).collect();

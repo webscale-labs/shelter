@@ -14,11 +14,13 @@ import {
   moveProposalCut,
   previewMerge,
   removeProposalCut,
+  reopenProposal,
   setProposalGroupDraft,
   setProposalState,
   submitProposalReview,
 } from "$/proposals/rpc";
 import { FieldIssues } from "@/components/field-issues";
+import { HiddenFields } from "@/components/hidden-fields";
 import { LiningFigures } from "@/components/lining-figures";
 import { errorMessage } from "@/components/problem";
 import { SingleToggleGroup } from "@/components/ui/single-toggle-group";
@@ -38,7 +40,7 @@ import { firstLine, plural, shortId } from "@/lib/format";
 import { commitRev, subprojectSlug } from "@/lib/project-route";
 
 import { ClosesField } from "./closes-field";
-import { groupNumber, isActiveState, unmergedGroups } from "./review-data";
+import { groupCommits, groupNumber, isActiveState, unmergedGroups } from "./review-data";
 import { useAction } from "./use-action";
 
 function ActionError({ error }: { error: string | null }) {
@@ -79,7 +81,7 @@ export function ProposalMenu({ path, detail }: { path: string; detail: ProposalD
           {item.state === "draft" && <DropdownMenuItem onClick={() => setState("open")}>Mark ready for review</DropdownMenuItem>}
           {item.state === "open" && <DropdownMenuItem onClick={() => setState("draft")}>Convert to draft</DropdownMenuItem>}
           {item.state === "closed"
-            ? <DropdownMenuItem onClick={() => setState("open")}>Reopen proposal</DropdownMenuItem>
+            ? <DropdownMenuItem onClick={() => action.run(() => reopenProposal(path, item.number))}>Reopen proposal</DropdownMenuItem>
             : <DropdownMenuItem onClick={() => setState("closed")}>Close proposal</DropdownMenuItem>}
         </DropdownMenuContent>
       </DropdownMenu>
@@ -96,13 +98,17 @@ export function ProposalMenu({ path, detail }: { path: string; detail: ProposalD
 function ProposalEditForm({ path, detail, onDone }: { path: string; detail: ProposalDetail; onDone: () => void }) {
   const closes = detail.issues.map((issue) => issue.number);
   const form = useForm(editProposal, {
-    initial: { path, number: detail.proposal.number, title: detail.proposal.title, body: detail.body, closes },
+    initial: {
+      path, number: detail.proposal.number, title: detail.proposal.title, body: detail.body, closes,
+      openedTitle: detail.proposal.title, openedBody: detail.body, openedCloses: closes,
+    },
   });
   const pathField = useField(form.fields.path);
   const number = useField(form.fields.number);
   const title = useField(form.fields.title);
   const body = useField(form.fields.body);
   const closeList = useFieldArray(form.fields.closes);
+  const openedCloses = useFieldArray(form.fields.openedCloses);
   return (
     <form {...form.props} className="grid gap-3" onSubmit={(event) => {
       event.preventDefault();
@@ -112,6 +118,7 @@ function ProposalEditForm({ path, detail, onDone }: { path: string; detail: Prop
       <input {...pathField.input({ type: "hidden" })} />
       <input {...number.input({ type: "hidden" })} />
       <input {...body.input({ type: "hidden" })} />
+      <HiddenFields fields={[form.fields.openedTitle, form.fields.openedBody, ...openedCloses.items.map((item) => item.fields)]} />
       <label className="grid gap-1" htmlFor={title.id}>Title<Input {...title.input({ required: true, maxLength: 200 })} /></label>
       <FieldIssues field={title} />
       <MarkdownEditor aria-label="Description" variant="comment" value={body.value} onChange={body.set} />
@@ -149,9 +156,27 @@ export function ProposalComposer({ path, detail, progress, pendingCount }: {
       </form>
       <div className="flex flex-wrap justify-end gap-2">
         <Button type="submit" form={id} size="sm" variant="secondary" disabled={!body.value.trim() || form.pending}>Comment</Button>
-        <ProposalReview path={path} detail={detail} progress={progress} pendingCount={pendingCount} initialBody={body.value} />
+        {isActiveState(detail.proposal.state)
+          ? <ProposalReview path={path} detail={detail} progress={progress} pendingCount={pendingCount} initialBody={body.value} />
+          : pendingCount > 0 && <PostHeldComments path={path} number={detail.proposal.number} count={pendingCount} />}
       </div>
     </div>
+  );
+}
+
+/** Posts what the user held for a review that can't be submitted any more. */
+function PostHeldComments({ path, number, count }: { path: string; number: number; count: number }) {
+  const form = useForm(submitProposalReview, {
+    initial: { path, number, reviewState: "commented", body: "", groupId: "", commitIds: [], headCommitId: "" },
+  });
+  const { fields } = form;
+  return (
+    <form {...form.props}>
+      {form.hidden}
+      <HiddenFields fields={[fields.path, fields.number, fields.reviewState, fields.body, fields.groupId, fields.headCommitId]} />
+      <Button type="submit" size="sm" disabled={form.pending}>Post {count} pending {plural(count, "comment")}</Button>
+      <FormErrors form={form} />
+    </form>
   );
 }
 
@@ -177,14 +202,17 @@ export function ProposalReview({ path, detail, progress, group, pendingCount = 0
   const grouped = unmerged.length > 1;
   const scoped = grouped ? group : undefined;
   const [open, setOpen] = React.useState(false);
+  const commitIds = scoped ? groupCommits(detail, scoped).map((commit) => commit.commit_id) : [];
   const form = useForm(submitProposalReview, {
-    key: `${scoped?.id ?? ""}#${item.head_commit_id ?? ""}`,
+    // A cut can give the group other commits, which the server then refuses as not reviewed.
+    key: `${scoped?.id ?? ""}#${item.head_commit_id ?? ""}#${commitIds[0] ?? ""}#${commitIds.length}`,
     initial: {
       path,
       number: item.number,
       reviewState: "commented",
       body: "",
       groupId: scoped?.id ?? "",
+      commitIds,
       headCommitId: item.head_commit_id ?? "",
     },
   });
@@ -193,6 +221,7 @@ export function ProposalReview({ path, detail, progress, group, pendingCount = 0
   const verdict = useField(form.fields.reviewState);
   const body = useField(form.fields.body);
   const groupId = useField(form.fields.groupId);
+  const commitList = useFieldArray(form.fields.commitIds);
   const head = useField(form.fields.headCommitId);
   if (!isActiveState(item.state) || !item.head_commit_id || !detail.commits.length) return null;
   const needsBody = verdict.value === "commented" && pendingCount === 0;
@@ -220,6 +249,7 @@ export function ProposalReview({ path, detail, progress, group, pendingCount = 0
           <input {...number.input({ type: "hidden" })} />
           <input {...verdict.input({ type: "hidden" })} />
           <input {...groupId.input({ type: "hidden" })} />
+          <HiddenFields fields={commitList.items.map((item) => item.fields)} />
           <input {...head.input({ type: "hidden" })} />
           <div className="grid gap-0.5">
             <h2 className="font-semibold">

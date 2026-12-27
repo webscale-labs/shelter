@@ -12,7 +12,7 @@ export function GitHubSignInForm({
   readonly next?: string;
   readonly disabled?: boolean;
 }) {
-  const form = useForm(startGithubSignIn, { initial: { next } });
+  const form = useForm(startGithubSignIn, { key: next, initial: { next } });
 
   return (
     <form {...form.props} className="flex flex-col gap-3">

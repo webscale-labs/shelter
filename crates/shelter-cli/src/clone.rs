@@ -20,9 +20,11 @@ use shelter_proto::pb;
 use crate::ColocateArgs;
 use crate::fetch;
 use crate::fetch::FetchScope;
+use crate::refuse_unintegrated;
 use crate::remotes;
 use crate::remotes::RemoteEntry;
 use crate::remotes::RemotesFile;
+use crate::trunk;
 
 #[derive(clap::Args, Clone, Debug)]
 pub struct CloneArgs {
@@ -46,6 +48,7 @@ pub async fn cmd_clone(
     command: &CommandHelper,
     args: &CloneArgs,
 ) -> Result<(), CommandError> {
+    refuse_unintegrated(command)?;
     if command.global_args().at_operation.is_some() {
         return Err(cli_error("--at-op is not respected"));
     }
@@ -174,7 +177,7 @@ async fn clone_into(
     remote_name: &str,
     colocate: bool,
 ) -> Result<WorkspaceCommandHelper, CommandError> {
-    let (settings, _) = command.settings_for_new_workspace(ui, wc_path)?;
+    let (settings, config_env) = command.settings_for_new_workspace(ui, wc_path)?;
     let (workspace, repo) = if colocate {
         Workspace::init_colocated_git(&settings, wc_path, gix::hash::Kind::Sha1).await?
     } else {
@@ -207,17 +210,13 @@ async fn clone_into(
         .get_bool("git.track-default-bookmark-on-clone")?;
     let remote = RemoteName::new(remote_name);
     let repo_path = workspace_command.repo_path().to_owned();
+    let scope = FetchScope::default();
+    // Nobody else uses the new repository, so what was loaded stays current.
+    let repo = workspace_command.repo().clone();
+    let download = fetch::download(repo.as_ref(), &repo_path, remote_name, entry, &scope).await?;
+    let lock = remotes::lock_refs(&repo_path)?;
     let mut tx = workspace_command.start_transaction();
-    let fetched = fetch::fetch_into(
-        ui,
-        tx.repo_mut(),
-        &repo_path,
-        remote,
-        entry,
-        &FetchScope::default(),
-        &options,
-    )
-    .await?;
+    let applied = fetch::apply(ui, tx.repo_mut(), remote, &download, &scope, options).await?;
     let default_symbol = RefName::new(&entry.default_bookmark).to_remote_symbol(remote);
     if track_default
         && tx
@@ -228,10 +227,12 @@ async fn clone_into(
     {
         tx.repo_mut().track_remote_bookmark(default_symbol).await?;
     }
-    fetch::print_transfer(ui, &fetched.outcome)?;
-    print_git_import_stats(ui, &tx, &fetched.stats)?;
+    fetch::print_transfer(ui, &download.outcome)?;
+    print_git_import_stats(ui, &tx, &applied.stats)?;
     tx.finish(ui, "fetch from shelter remote into empty repo")
         .await?;
-    drop(fetched.lock);
+    remotes::record_op_seq(&repo_path, remote_name, download.op_seq())?;
+    drop(lock);
+    trunk::set(ui, &config_env, remote_name, &entry.default_bookmark)?;
     Ok(workspace_command)
 }

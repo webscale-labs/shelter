@@ -23,6 +23,7 @@ pub struct Model {
     pub original_commit_id: String,
     pub original_revision_version: i32,
     pub resolved_at: Option<DateTimeUtc>,
+    #[sea_orm(indexed)]
     pub resolved_by_id: Option<UserId>,
     pub created_at: DateTimeUtc,
     #[sea_orm(belongs_to, from = "proposal_id", to = "id", on_delete = "Cascade")]

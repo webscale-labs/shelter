@@ -380,7 +380,7 @@ async fn a_wiki_proposal_closes_an_issue_of_the_parent() {
     // The issue's page shows the wiki's proposal, and can unlink and link it.
     let shown = async || {
         let number = i32::try_from(issue).unwrap();
-        let detail = issue_detail(&f.state, f.viewer().await, PARENT.into(), number).await;
+        let detail = issue_detail(&f.state, f.viewer().await, PARENT.into(), number, None).await;
         detail.unwrap().unwrap()
     };
     let linked = async || {
@@ -739,7 +739,7 @@ async fn a_code_and_a_wiki_proposal_link_and_merge_together() {
             None,
         )
         .await;
-    let added = timeline
+    let added = timeline["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -966,7 +966,7 @@ async fn the_pages_of_the_parent_refresh_when_its_wiki_comes_moves_and_goes() {
     let now = now_millis();
     store
         .storage
-        .schedule_deletion(wiki.id, now - 1)
+        .schedule_deletion(wiki.id, now - 1, None)
         .await
         .unwrap();
     assert_eq!(delete_due(&state, now).await.unwrap().len(), 1);
@@ -1020,7 +1020,13 @@ async fn a_leftover_row_of_the_wiki_breaks_nothing_of_the_parent() {
         let viewer = f.viewer().await;
         let palette = project_palette_matches(&f.state, viewer, PARENT.into(), "teach".into());
         assert_eq!(palette.await.unwrap().len(), all.len());
-        let detail = issue_detail(&f.state, f.viewer().await, PARENT.into(), issue as i32);
+        let detail = issue_detail(
+            &f.state,
+            f.viewer().await,
+            PARENT.into(),
+            issue as i32,
+            None,
+        );
         assert_eq!(detail.await.unwrap().unwrap().proposals.len(), all.len());
     };
     check(&[], &[]).await;
@@ -1124,7 +1130,7 @@ async fn the_title_of_an_issue_is_one_line_too() {
         edit_issue(&f.state, f.viewer().await, form).await
     };
     let shown = async || {
-        let detail = issue_detail(&f.state, f.viewer().await, PARENT.into(), number).await;
+        let detail = issue_detail(&f.state, f.viewer().await, PARENT.into(), number, None).await;
         let detail = detail.unwrap().unwrap();
         (detail.summary.title, detail.body)
     };

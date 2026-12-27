@@ -43,6 +43,7 @@ use crate::server::ci_runners;
 use crate::server::ci_shelter_pins::{OutputAudience, require_ci_output};
 use crate::server::entities::{project, user};
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::fetch::unknown_commit as unknown_wanted;
 use crate::server::project::{Overlay, Project};
 use crate::server::projects::can_maintain;
 use crate::server::proposals::rows;
@@ -66,7 +67,8 @@ use crate::server::typeid::{ProjectId, UserId};
 pub const SCRATCH_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// Most changes of a user in a project that have a scratch run.
 pub const MAX_SCRATCH_RUNS_PER_USER_PROJECT: i64 = 20;
-/// Most bytes in the packs of a user's scratch runs in a project (64 MiB).
+/// Most bytes in the packs of a user's scratch runs in a project, with the memory that their indexes
+/// take when they are read (64 MiB).
 pub const MAX_SCRATCH_BYTES_PER_USER_PROJECT: i64 = 64 << 20;
 /// Most runs of one change that are kept, the current one included.
 const MAX_HISTORY: usize = 12;
@@ -271,7 +273,16 @@ pub(crate) async fn purge_expired(state: &AppState, now_ms: i64) -> ApiResult<us
     ))
     .all(&state.db)
     .await?;
-    remove_runs(state, &expired).await?;
+    let mut removed = 0;
+    for run in &expired {
+        // One that can't be removed must not keep the others. It is tried again the next time.
+        match remove_runs(state, std::slice::from_ref(run)).await {
+            Ok(()) => removed += 1,
+            Err(err) => {
+                tracing::warn!(%err, run = run.id, "failed to remove an expired scratch run");
+            }
+        }
+    }
     state
         .db
         .execute_raw(statement(
@@ -280,15 +291,15 @@ pub(crate) async fn purge_expired(state: &AppState, now_ms: i64) -> ApiResult<us
             [],
         ))
         .await?;
-    Ok(expired.len())
+    Ok(removed)
 }
 
 /// Removes expired runs now and every hour.
 pub fn spawn_expiry_janitor(state: AppState) {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(3600));
-        loop {
-            interval.tick().await;
+    let hour = Duration::from_secs(3600);
+    state.background.clone().every(hour, move || {
+        let state = state.clone();
+        async move {
             if let Err(err) = purge_expired(&state, now_millis()).await {
                 tracing::warn!(%err, "failed to purge expired scratch runs");
             }
@@ -366,7 +377,7 @@ pub(crate) async fn fetchable(
     viewer: Option<&user::Model>,
     project: &Project,
     wants: &[Bytes],
-) -> ApiResult<Overlay> {
+) -> ApiResult<Arc<Overlay>> {
     let mut packs = Vec::new();
     if let Some(viewer) = viewer {
         let wants: BTreeSet<&Bytes> = wants.iter().collect();
@@ -376,38 +387,39 @@ pub(crate) async fn fetchable(
             }
             match visible_packs(state, viewer, project, want).await? {
                 Some(found) => packs.extend(found),
-                // The fetch fails on it.
-                None => break,
+                // Others may have it loaded.
+                None => return Err(unknown_wanted(want)),
             }
         }
     }
-    project.load_overlay(&packs).await
+    project.hidden_packs(&packs).await
 }
 
 /// Keeps `commit`, whose new objects are in `packs`, under the hidden ref `name` until
-/// `expires_at`. Fails like a push of the commit would if something is missing.
+/// `expires_at`. `checked` is the check of the packs.
 async fn publish_hidden(
     project: &Project,
     name: &str,
     commit: &Bytes,
     packs: &[String],
+    checked: Option<&push::Checked>,
     expires_at: i64,
 ) -> ApiResult<()> {
+    // Waits for the room of large packs before the lock, not under it.
+    let _room = project.admit_packs(packs).await?;
     let _guard = project.write_lock.lock().await;
     for _ in 0..MAX_PUBLISH_ATTEMPTS {
         // The lock is not enough: `shelter-server prune` is another process.
         project.refresh_locked().await?;
         let seq = project.current_op().seq;
-        let overlay = project.load_overlay(packs).await?;
-        push::verify_closure(project, &overlay).await?;
+        let overlay = project.load_admitted(packs).await?;
+        if !overlay.packs.is_empty() && !checked.is_some_and(|checked| checked.holds(project)) {
+            break;
+        }
         let hidden = HiddenRef {
             name: name.to_owned(),
             commit: commit.clone(),
-            packs: overlay
-                .packs
-                .iter()
-                .map(|(meta, _)| meta.id.clone())
-                .collect(),
+            packs: overlay.packs.iter().map(|meta| meta.id.clone()).collect(),
             expires_at,
         };
         if project
@@ -415,8 +427,6 @@ async fn publish_hidden(
             .put_hidden_ref(project.id, seq, &hidden)
             .await?
         {
-            // jj may have the commit in its caches, and then never asks for it before its files.
-            project.load_hidden(commit).await?;
             return Ok(());
         }
     }
@@ -478,6 +488,8 @@ pub(crate) async fn create_scratch_run(
 ) -> ApiResult<ScratchRunView> {
     let project_row = access::readable(&state.db, &caller.id, project_path.as_str()).await?;
     let system = target_system(state, &project_row, req.run_effects).await?;
+    let work = &state.registry.caches().work;
+    let _permit = work.admit_upload(&caller.id).await?;
     let project = state.registry.get(project_path).await?;
     project.refresh().await?;
     let commit = full_id(&req.commit_id, project.id_len(), "commit")?;
@@ -496,8 +508,14 @@ pub(crate) async fn create_scratch_run(
     if !published && !overlay.commits.contains_key(&commit) {
         return Err(unknown_commit(&commit));
     }
-    let bytes = overlay.packs.iter().map(|(meta, _)| meta.size).sum::<u64>();
+    let sizes = overlay.packs.iter().map(|meta| meta.size + meta.memory);
+    let bytes = sizes.sum::<u64>();
     let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
+    // Loaded again under the lock, and a large one has the only permit for them.
+    drop(overlay);
+
+    let checked = push::check(&project, &packs, &caller.id).await?;
+    push::require(&project, &packs, checked.as_ref()).await?;
 
     let now = now_millis();
     let expires_at = now.saturating_add(SCRATCH_TTL_MS);
@@ -513,7 +531,15 @@ pub(crate) async fn create_scratch_run(
     )
     .await?;
     let started = async {
-        publish_hidden(&project, &run.ref_name, &commit, &packs, expires_at).await?;
+        publish_hidden(
+            &project,
+            &run.ref_name,
+            &commit,
+            &packs,
+            checked.as_ref(),
+            expires_at,
+        )
+        .await?;
         // Its flake could print what the caller may not read.
         require_ci_output(
             state,
@@ -720,6 +746,20 @@ pub(crate) async fn delete_run(
     let runs = Stored::find_by_statement(statement(
         &format!("{STORED} WHERE id = ?"),
         [scratch_id.into()],
+    ))
+    .all(&state.db)
+    .await?;
+    remove_runs(state, &runs).await
+}
+
+/// Removes the runs of the banned `user` that wait or run. Those that ended stay until they expire.
+pub(crate) async fn stop_runs_of(state: &AppState, user: &UserId) -> ApiResult<()> {
+    let runs = Stored::find_by_statement(statement(
+        &format!(
+            "{STORED} WHERE user_id = ? AND job_id IN
+               (SELECT id FROM sandbox_jobs WHERE status IN ('queued', 'running'))"
+        ),
+        [user.as_str().into()],
     ))
     .all(&state.db)
     .await?;
@@ -1496,6 +1536,7 @@ mod tests {
     use serde_json::{Value, json};
     use shelter_proto::pb;
 
+    use crate::server::accounts::{self, AccountChange};
     use crate::server::project_data::ProjectFiles;
     use crate::server::prune;
     use crate::server::storage::UPLOAD_GRACE;
@@ -1826,6 +1867,59 @@ mod tests {
         let (_, next) = start(&f, &base, 3, &[("flake.nix", "{ }")]).await;
         assert!(next > run);
         assert!(number("SELECT max(id) FROM sandbox_jobs").await > job);
+    }
+
+    #[tokio::test]
+    async fn a_ban_ends_the_runs_and_bisects_of_a_maintainer() {
+        let (f, base) = project().await;
+        let (_, done) = start(&f, &base, 2, &[("flake.nix", "{ }")]).await;
+        let sql = "UPDATE sandbox_jobs SET status = 'passed'";
+        f.state.db.execute_raw(statement(sql, [])).await.unwrap();
+        let (_, waiting) = start(&f, &base, 3, &[("flake.nix", "{ a = 1; }")]).await;
+        let find = async |sql: &str| -> Option<i64> {
+            let row = f.state.db.query_one_raw(statement(sql, [])).await.unwrap();
+            row.map(|row| row.try_get_by_index(0).unwrap())
+        };
+        let sql = "UPDATE shelter_scratch_runs SET run_effects = 1";
+        f.state.db.execute_raw(statement(sql, [])).await.unwrap();
+        let sql = "INSERT INTO ci_bisect_runs
+                     (project_id, created_by_user_id, good_commit, bad_commit, predicate_kind,
+                      status, created_at)
+                   SELECT project_id, user_id, commit_id, commit_id, 'check', 'queued', 0
+                     FROM shelter_scratch_runs LIMIT 1";
+        f.state.db.execute_raw(statement(sql, [])).await.unwrap();
+
+        // The ban in the database counts at once, before the server ends the work.
+        let sql = format!("SELECT job_id FROM shelter_scratch_runs WHERE id = {waiting}");
+        let job = find(&sql).await.unwrap();
+        let withheld = async || {
+            let config = ci_effects::remote_dry_run_config(&f.state, job).await;
+            config.unwrap().unwrap().only_mapped_secrets
+        };
+        assert!(!withheld().await);
+        let set = async |banned: i64| {
+            let sql = "UPDATE treat_auth_accounts SET banned = ? WHERE user_id = ?";
+            let values = [banned.into(), f.alice.user.id.as_str().into()];
+            f.state
+                .db
+                .execute_raw(statement(sql, values))
+                .await
+                .unwrap();
+        };
+        set(1).await;
+        assert!(withheld().await);
+        set(0).await;
+
+        accounts::apply(&f.state, &f.dave.user, &f.alice.user.id, AccountChange::Ban)
+            .await
+            .unwrap();
+        assert_eq!(count(&f, "shelter_scratch_runs").await, 1);
+        let jobs = find("SELECT count(*) FROM sandbox_jobs WHERE kind = 'scratch'").await;
+        assert_eq!(jobs, Some(1));
+        let kept = find("SELECT id FROM shelter_scratch_runs").await;
+        assert_eq!(kept, Some(done));
+        let ended = find("SELECT count(*) FROM ci_bisect_runs WHERE status = 'cancelled'").await;
+        assert_eq!(ended, Some(1));
     }
 
     #[tokio::test]

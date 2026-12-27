@@ -163,7 +163,7 @@ impl Worker {
         source: &str,
         limit: usize,
         time: Duration,
-    ) -> Result<Vec<NixModuleOption>, Failure> {
+    ) -> Result<(Vec<NixModuleOption>, bool), Failure> {
         let request = Request::NixOptions {
             file: file.into(),
             source: source.into(),

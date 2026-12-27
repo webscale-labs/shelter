@@ -63,6 +63,7 @@ use crate::server::repo::backend::ShelterBackend;
 use crate::server::repo::files::BINARY_SNIFF_BYTES;
 use crate::server::repo::files::file_terms_size;
 use crate::server::repo::files::is_binary_head;
+use crate::server::repo::files::shown_target;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
 use crate::server::repo::lines;
@@ -406,7 +407,7 @@ async fn describe(
         }) => "Executable file.".to_owned(),
         Some(TreeValue::Symlink(id)) => {
             let target = store.read_symlink(path, id).await.map_err(backend_err)?;
-            format!("Symbolic link to {target}.")
+            format!("Symbolic link to {}.", shown_target(&target))
         }
         Some(TreeValue::Tree(_)) => "Directory.".to_owned(),
         Some(TreeValue::GitSubmodule(id)) => format!("Git submodule at commit {}.", id.hex()),

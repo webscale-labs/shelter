@@ -6,7 +6,7 @@
 //!
 //! | File | Content |
 //! | --- | --- |
-//! | `files` | The path of each document, one per line; other files name it by its line number. |
+//! | `files` | The path of each document, one per line, and a tab and the number of its [`Columns`] unless they count UTF-16; other files name it by its line number. |
 //! | `file-<hash>` | [`FileIndex`] of one document, as JSON; the hash is that of its path. |
 //! | `symbols-<n>` | [`SHARDS`] files with a line per occurrence and documentation of a symbol. The symbol decides on the file, without its package version. |
 //! | `names` | A line per definition, for the search. |
@@ -44,7 +44,7 @@ pub(crate) const MAX_LOCATIONS: usize = 500;
 pub(crate) struct Span(pub i32, pub i32, pub i32, pub i32);
 
 /// What the columns of a document count, by the numbers of SCIP's `PositionEncoding`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum Columns {
     Utf8,
     #[default]
@@ -435,7 +435,11 @@ impl Writer<'_> {
         );
         let id = self.paths.len();
         self.paths.insert(path.to_owned());
-        writeln!(self.files, "{path}")?;
+        match columns {
+            Columns::Utf8 => writeln!(self.files, "{path}\t1")?,
+            Columns::Utf16 => writeln!(self.files, "{path}")?,
+            Columns::Utf32 => writeln!(self.files, "{path}\t3")?,
+        }
 
         let mut index = FileIndex {
             columns,
@@ -572,6 +576,8 @@ pub(crate) fn read_file(dir: &Path, path: &str) -> anyhow::Result<Option<FileInd
 pub(crate) struct Location {
     pub path: String,
     pub span: Span,
+    /// What the columns of `span` count.
+    pub columns: Columns,
 }
 
 /// What an index knows about a global symbol.
@@ -676,8 +682,12 @@ pub(crate) fn find(dir: &Path, symbol: &str, any_version: bool) -> anyhow::Resul
     let locate = |list: Vec<(usize, Span)>| {
         list.into_iter()
             .filter_map(|(file, span)| {
-                let path = paths.get(&file)?.clone();
-                Some(Location { path, span })
+                let (path, columns) = paths.get(&file)?.clone();
+                Some(Location {
+                    path,
+                    span,
+                    columns,
+                })
             })
             .collect()
     };
@@ -689,17 +699,26 @@ pub(crate) fn find(dir: &Path, symbol: &str, any_version: bool) -> anyhow::Resul
     })
 }
 
-/// The paths of the documents with these `ids`.
-fn paths(dir: &Path, ids: impl Iterator<Item = usize>) -> anyhow::Result<BTreeMap<usize, String>> {
+/// The paths of the documents with these `ids`, and what their columns count.
+fn paths(
+    dir: &Path,
+    ids: impl Iterator<Item = usize>,
+) -> anyhow::Result<BTreeMap<usize, (String, Columns)>> {
     let wanted: BTreeSet<usize> = ids.collect();
     let mut found = BTreeMap::new();
     let Some(last) = wanted.last() else {
         return Ok(found);
     };
     let mut id = 0;
-    each_line(dir, "files", |path| {
+    each_line(dir, "files", |line| {
         if wanted.contains(&id) {
-            found.insert(id, path.to_owned());
+            let (path, columns) = match line.split_once('\t') {
+                None => (line, Columns::Utf16),
+                Some((path, "1")) => (path, Columns::Utf8),
+                Some((path, "3")) => (path, Columns::Utf32),
+                Some(_) => bail!("a file of the index has unknown columns"),
+            };
+            found.insert(id, (path.to_owned(), columns));
         }
         id += 1;
         Ok(id <= *last)
@@ -733,7 +752,8 @@ pub(crate) fn search(dirs: &[PathBuf], query: &str, limit: usize) -> anyhow::Res
             };
             let name = display_name(symbol);
             let lower = name.to_lowercase();
-            let leaf = lower.rsplit([':', '.']).next().unwrap_or(&lower);
+            // rust-analyzer calls a method `impl#[Reader]read().`.
+            let leaf = lower.rsplit([':', '.', ']']).next().unwrap_or(&lower);
             let rank = if leaf == query {
                 0
             } else if leaf.starts_with(&query) {
@@ -777,7 +797,7 @@ pub(crate) fn search(dirs: &[PathBuf], query: &str, limit: usize) -> anyhow::Res
     Ok(best
         .into_iter()
         .filter_map(|(_, _, name, symbol, index, file, line)| {
-            let path = paths_of[index].get(&file)?.clone();
+            let path = paths_of[index].get(&file)?.0.clone();
             Some(Match {
                 symbol,
                 name,
@@ -872,6 +892,8 @@ mod tests {
             "verify/other().",
             "auth/reverify().",
             "auth/verify_all().",
+            "impl#[Token][`Check<T>`]verify().",
+            "impl#[Verify]new().",
             "x().",
         ];
         let symbols: Vec<String> = names
@@ -893,9 +915,11 @@ mod tests {
         };
         let ranked = [
             "auth::verify",
+            "impl::[Token][Check<T>]verify",
             "auth::verify_all",
             "verify::other",
             "auth::reverify",
+            "impl::[Verify]new",
         ];
         assert_eq!(names(10), ranked);
         assert_eq!(names(2), ranked[..2]);

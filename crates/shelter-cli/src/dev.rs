@@ -531,8 +531,9 @@ pub(crate) struct EvalArgs {
     /// Revision to inspect (defaults to `trunk()`)
     #[arg(short = 'r', long = "rev")]
     rev: Option<String>,
-    /// Project reference (URL, `ALIAS:owner/name`, or `owner/name`; defaults to current repo remote)
-    #[arg(long = "project", env = "SHELTER_PROJECT")]
+    /// Project reference (URL, `ALIAS:owner/name`, or `owner/name`; defaults to `$SHELTER_PROJECT`,
+    /// else the current repo's remote)
+    #[arg(long = "project", conflicts_with = "remote")]
     project: Option<String>,
     /// Emit raw JSON metadata wrapper instead of just the evaluated value JSON
     #[arg(long)]
@@ -569,8 +570,8 @@ async fn cmd_eval(
     command: &CommandHelper,
     args: &EvalArgs,
 ) -> Result<(), CommandError> {
-    let client = if let Some(ref project_ref) = args.project {
-        let url = servers::project_url(project_ref).map_err(user_error)?;
+    let client = if let Some(project) = args.remote.or_project(args.project.as_deref()) {
+        let url = servers::project_url(&project).map_err(user_error)?;
         let (server, path) = split_project_url(&url).map_err(user_error)?;
         Client::new(&server, &path).map_err(user_error)?
     } else {

@@ -200,7 +200,6 @@ define_typeid!(ProposalEventId, "proposal_event");
 define_typeid!(ProposalDiffThreadId, "proposal_diff_thread");
 define_typeid!(ProposalDiffCommentId, "proposal_diff_comment");
 define_typeid!(ThreadCommentId, "thread_comment");
-define_typeid!(ThreadCommentRevisionId, "thread_comment_revision");
 define_typeid!(IssueTypeId, "issue_type");
 define_typeid!(ServerInviteId, "server_invite");
 define_typeid!(SigningKeyId, "signing_key");

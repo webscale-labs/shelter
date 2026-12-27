@@ -83,6 +83,10 @@ const MAX_MATCHES: usize = 30;
 const SNIPPET_CHARS: usize = 180;
 const TITLE_CHARS: usize = 120;
 
+/// Longest anchor in an answer, in bytes. A heading can be as long as its file, and many pages can be
+/// that file; a match below one leads to the start of its page.
+const MAX_ANCHOR: usize = 1024;
+
 /// Characters that a snippet shows before its first match.
 const LEAD_CHARS: usize = 40;
 
@@ -684,7 +688,10 @@ impl Query {
             if section > 0 && Some(section) != document.title() {
                 heading = Some(WikiMatchHeading {
                     text: self.excerpt(document.heading(section), TITLE_CHARS),
-                    anchor: document.anchor(section).to_owned(),
+                    anchor: Some(document.anchor(section))
+                        .filter(|anchor| anchor.len() <= MAX_ANCHOR)
+                        .unwrap_or_default()
+                        .to_owned(),
                 });
             }
             text = self.excerpt(document.text(section), SNIPPET_CHARS);
@@ -755,7 +762,8 @@ pub struct WikiMatch {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WikiMatchHeading {
     pub text: Vec<SnippetPart>,
-    /// The ID of the heading, without the prefix that the page puts before it.
+    /// The ID of the heading, without the prefix that the page puts before it; empty if it is too
+    /// long.
     pub anchor: String,
 }
 

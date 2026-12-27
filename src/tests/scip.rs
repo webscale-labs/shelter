@@ -20,6 +20,7 @@ use crate::server::ci_runner_api;
 use crate::server::ci_runners;
 use crate::server::enums::ProjectVisibility;
 use crate::server::project_data::ProjectFiles;
+use crate::server::projects;
 use crate::server::proposals::{indexer, rows};
 use crate::server::scip_index::{self, ScipResult};
 use crate::server::storage::ProjectPath;
@@ -384,7 +385,9 @@ async fn the_first_project_with_a_package_keeps_it_and_an_override_wins() {
 
     let other = p.f.add("alice/other").await;
     let mut objects = Objects::new();
-    let commit = objects.commit_files(5, &[], "other", &[("main.rs", "verify()\n")]);
+    // A lock file that no job can use pins nothing.
+    let files = [("main.rs", "verify()\n"), ("flake.lock", "{")];
+    let commit = objects.commit_files(5, &[], "other", &files);
     p.f.push_to("alice/other", objects, None, &commit).await;
     let commit = hex::encode(&commit);
     // Another version of the package: what matters is its name.
@@ -406,7 +409,7 @@ async fn the_first_project_with_a_package_keeps_it_and_an_override_wins() {
         "lib.rs".to_owned(),
         2,
     );
-    assert_eq!(find().await, [owned]);
+    assert_eq!(find().await, [owned.clone()]);
 
     treat::assets::sqlx::query(
         "INSERT INTO shelter_scip_packages
@@ -420,6 +423,29 @@ async fn the_first_project_with_a_package_keeps_it_and_an_override_wins() {
     .unwrap();
     let chosen = ("alice/copy".to_owned(), copied, "lib.rs".to_owned(), 0);
     assert_eq!(find().await, [chosen]);
+    // Who may not read the project that an override names still sees that there is one.
+    let row = projects::find_by_path(&p.f.state.db, "alice/other").await;
+    let row = row.unwrap().unwrap();
+    let overrides = async |viewer: &TestUser| {
+        let view = scip_index::project_status(&p.f.state, &viewer.id, &row);
+        let mappings = view.await.unwrap().package_mappings.into_iter();
+        mappings
+            .filter(|mapping| mapping.is_override)
+            .map(|mapping| mapping.target_project_path)
+            .collect::<Vec<_>>()
+    };
+    let mut target = super::project_row(&p.f.state, "alice/copy").await;
+    target.visibility = Set(ProjectVisibility::Private);
+    sea_orm::ActiveModelTrait::update(target, &p.f.state.db)
+        .await
+        .unwrap();
+    assert_eq!(overrides(&p.f.alice).await, [Some("alice/copy".to_owned())]);
+    assert_eq!(overrides(&p.f.bob).await, [None]);
+    scip_index::remove_override(&p.f.state, &other, "cargo", "alice-api")
+        .await
+        .unwrap();
+    assert_eq!(overrides(&p.f.alice).await, []);
+    assert_eq!(find().await, [owned]);
 }
 
 #[tokio::test]
@@ -487,6 +513,20 @@ async fn a_commit_without_an_index_uses_its_nearest_ancestors_and_drops_changed_
         f.definitions(&f.alice, "alice/web", &between, a, "").await,
         [at(&between, 1)]
     );
+    let column = async |commit: &str| {
+        let query = [("commit", commit), ("symbol", a)];
+        let (_, found) = f.scip(&f.alice, "alice/web", "references", &query).await;
+        [
+            found["references"][0]["startCol"].clone(),
+            found["references"][0]["commitId"].clone(),
+        ]
+    };
+    for commit in [&base, &between] {
+        assert_eq!(
+            column(commit).await,
+            [Value::from(12), commit.as_str().into()]
+        );
+    }
 
     // `b` changed at the tip, so without an index there its position is only right at the old commit.
     treat::assets::sqlx::query("DELETE FROM shelter_scip_commits WHERE commit_id = ?")
@@ -502,6 +542,7 @@ async fn a_commit_without_an_index_uses_its_nearest_ancestors_and_drops_changed_
         f.definitions(&f.alice, "alice/web", &tip, b, "").await,
         [at(&base, 1)]
     );
+    assert_eq!(column(&tip).await, [Value::from(12), base.as_str().into()]);
     let query = [("commit", tip.as_str()), ("path", "lib.rs")];
     let (_, file) = f.scip(&f.alice, "alice/web", "occurrences", &query).await;
     assert_eq!(file["occurrences"].as_array().unwrap().len(), 1, "{file}");

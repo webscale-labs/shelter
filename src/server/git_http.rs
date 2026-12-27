@@ -18,14 +18,16 @@
 //! commits against `CommitGraph`, plans missing objects with `Planner`, and streams a Git
 //! Packfile v2 built by [`git_pack`]. Conflicted bookmarks and tags have no single target, so
 //! they are not advertised. Proposal refs (`pr-N`) are never advertised, and the clone cache key
-//! ([`view_key`]) covers bookmarks and tags only, so proposal updates keep cached clones valid.
+//! ([`view_key`](crate::server::fetch::view_key)) covers bookmarks and tags only, so proposal updates keep cached clones valid.
 //!
 //! Shallow fetches (`--depth`) are supported; `--shallow-since`, `--shallow-exclude`,
 //! `--deepen` and partial clone (`--filter`) are refused with an error the client prints. Full
 //! clones are cached in storage per view, like Shelter's own clones.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -38,7 +40,7 @@ use shelter_proto::pb;
 use shelter_proto::walk::ObjectSource;
 use shelter_proto::walk::Planner;
 use shelter_proto::walk::WalkError;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use treat::RequestContext;
 use treat::axum::body::Body;
@@ -59,9 +61,7 @@ use crate::server::api::{self, MAX_QUERY_BODY, MAX_QUERY_ITEMS};
 use crate::server::auth::ProtocolReader;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
-use crate::server::fetch::CloneSnapshot;
-use crate::server::fetch::clone_snapshot;
-use crate::server::fetch::view_key;
+use crate::server::fetch::{PLACE_WAIT, Snapshot, clone_snapshot, place};
 use crate::server::git_pack;
 use crate::server::git_pack::GitObject;
 use crate::server::git_pack::PackChunk;
@@ -71,10 +71,12 @@ use crate::server::pkt_line;
 use crate::server::pkt_line::{Pkt, PktError};
 use crate::server::project::Project;
 use crate::server::project::ProjectSource;
+use crate::server::storage;
 use crate::server::storage::CloneKind;
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::UserId;
 use crate::server::visitors;
+use crate::server::visitors::Query;
 
 const SERVICE_UPLOAD_PACK: &str = "git-upload-pack";
 const SERVICE_RECEIVE_PACK: &str = "git-receive-pack";
@@ -161,25 +163,24 @@ async fn answer(
         .await
         .map_err(unreadable)?;
     let (parts, body) = request.into_parts();
-    let query = match route {
+    let (query, permit) = match route {
         GitRoute::UploadPack { .. } => {
-            let query = visitors::read_query(state, caller, body).await;
-            Some(query.map_err(map_api_error)?)
+            let read = visitors::read_fetch(state, caller, body).await;
+            let (query, permit) = read.map_err(map_api_error)?;
+            (Some(query), permit)
         }
-        _ => None,
+        _ => {
+            let limit = &state.registry.caches().visitor_transfers;
+            let permit = visitors::admit(limit, caller).await;
+            (None, permit.map_err(map_api_error)?)
+        }
     };
-    let limit = &state.registry.caches().visitor_transfers;
-    let permit = visitors::admit(limit, caller)
-        .await
-        .map_err(map_api_error)?;
     let project = load_git_project(state, caller, key).await?;
-    let response = match &query {
-        Some(query) => {
-            handle_upload_pack(state, caller, project, &parts.headers, &query.bytes).await?
-        }
+    let response = match query {
+        Some(query) => handle_upload_pack(state, caller, project, &parts.headers, query).await?,
         None => handle_info_refs(&project, &parts.headers),
     };
-    Ok(visitors::hold(state, response, permit))
+    Ok(visitors::hold(state, response, caller, permit))
 }
 
 /// `response`, which asks `git` for credentials if it is a `401`.
@@ -476,18 +477,22 @@ async fn handle_upload_pack(
     caller: Option<&UserId>,
     project: Arc<Project>,
     headers: &HeaderMap,
-    body: &Bytes,
+    query: Query,
 ) -> Result<Response, Response> {
-    let body = unpack(headers, body)?;
+    let body = unpack(headers, &query.bytes)?;
     let packets = pkt_line::parse(&body, MAX_QUERY_ITEMS).map_err(|err| match err {
         PktError::TooMany(_) => plain_error(StatusCode::PAYLOAD_TOO_LARGE, err),
         err => bad_request(err),
     })?;
-    Ok(if wants_protocol_v2(headers) {
-        handle_v2_command(state, caller, project, &packets).await
+    let reply = if wants_protocol_v2(headers) {
+        handle_v2_command(state, caller, &project, &packets).await?
     } else {
-        handle_v1_upload_pack(state, caller, project, &packets).await
-    })
+        handle_v1_upload_pack(state, caller, &project, &packets).await?
+    };
+    match reply {
+        Reply::Done(response) => Ok(response),
+        Reply::Pack(pack) => send_pack(project, pack, caller, query).await,
+    }
 }
 
 /// The refusal of a wanted commit that the project doesn't have, or that the caller may not have.
@@ -612,7 +617,8 @@ impl FetchArgs {
         } else if let Some(depth) = line.strip_prefix("deepen ") {
             match depth.parse::<u32>() {
                 Ok(depth) if depth > 0 => self.depth = Some(depth),
-                _ => return Err(err_response(format!("invalid depth {depth:?}"))),
+                // Not the value: it can be longer than a packet.
+                _ => return Err(err_response("invalid depth")),
             }
         } else if let Some(rest) = ["deepen-since ", "deepen-not "]
             .into_iter()
@@ -633,32 +639,49 @@ impl FetchArgs {
     }
 }
 
+/// What a request gets.
+enum Reply {
+    Done(Response),
+    Pack(PackReply),
+}
+
+/// A pack, after `prefix`.
+struct PackReply {
+    prefix: Vec<u8>,
+    args: FetchArgs,
+    framing: PackFraming,
+    contents: Contents,
+}
+
+enum Contents {
+    /// All of the view of an operation, which its clients get alike.
+    Full(Arc<pb::StoredOperation>),
+    Negotiated(Negotiation),
+}
+
 /// Handles a Protocol v2 `POST .../git-upload-pack` request (`ls-refs` or `fetch`).
 async fn handle_v2_command(
     state: &AppState,
     caller: Option<&UserId>,
-    project: Arc<Project>,
+    project: &Project,
     packets: &[Pkt<'_>],
-) -> Response {
+) -> Result<Reply, Response> {
     let mut command: Option<&str> = None;
     let mut packets = packets.iter();
     for pkt in packets.by_ref() {
         match pkt {
             Pkt::Delim | Pkt::Flush => break,
             Pkt::ResponseEnd => {
-                return bad_request("unexpected response-end packet in v2 request");
+                return Err(bad_request("unexpected response-end packet in v2 request"));
             }
             Pkt::Data(_) => {
-                let line = match data_line(pkt, "v2 header line") {
-                    Ok(line) => line,
-                    Err(resp) => return resp,
-                };
+                let line = data_line(pkt, "v2 header line")?;
                 if let Some(cmd) = line.strip_prefix("command=") {
                     command = Some(cmd);
                 } else if let Some(fmt) = line.strip_prefix("object-format=")
                     && fmt != "sha1"
                 {
-                    return bad_request(format!("unsupported object-format {fmt:?}"));
+                    return Err(bad_request(format!("unsupported object-format {fmt:?}")));
                 }
             }
         }
@@ -666,17 +689,47 @@ async fn handle_v2_command(
 
     let mut args = Vec::new();
     for pkt in packets.take_while(|pkt| **pkt != Pkt::Flush) {
-        match data_line(pkt, "v2 arguments") {
-            Ok(line) => args.push(line),
-            Err(resp) => return resp,
-        }
+        args.push(data_line(pkt, "v2 arguments")?);
     }
 
     match command {
-        Some("ls-refs") => handle_v2_ls_refs(&project, &args),
+        Some("ls-refs") => Ok(Reply::Done(handle_v2_ls_refs(project, &args))),
         Some("fetch") => handle_v2_fetch(state, caller, project, &args).await,
-        Some(other) => bad_request(format!("unsupported protocol v2 command {other:?}")),
-        None => bad_request("missing protocol v2 command"),
+        Some(other) => Err(bad_request(format!(
+            "unsupported protocol v2 command {other:?}"
+        ))),
+        None => Err(bad_request("missing protocol v2 command")),
+    }
+}
+
+/// The most `ref-prefix` lines that `ls-refs` looks at. With more it lists all refs, as a server
+/// may.
+const MAX_REF_PREFIXES: usize = 10_000;
+
+/// The prefixes that the refs of an `ls-refs` answer have; empty for all refs.
+struct RefPrefixes<'a> {
+    /// Sorted, and none starts with another.
+    prefixes: Vec<&'a str>,
+}
+
+impl<'a> RefPrefixes<'a> {
+    fn new(mut prefixes: Vec<&'a str>) -> Self {
+        if prefixes.len() > MAX_REF_PREFIXES {
+            prefixes.clear();
+        }
+        prefixes.sort_unstable();
+        // Those that start with another one follow it.
+        prefixes.dedup_by(|next, kept| next.starts_with(*kept));
+        Self { prefixes }
+    }
+
+    fn match_name(&self, name: &str) -> bool {
+        // Of the prefixes up to `name`, the last is the only one that it can start with.
+        let after = self.prefixes.partition_point(|prefix| *prefix <= name);
+        match after.checked_sub(1) {
+            Some(last) => name.starts_with(self.prefixes[last]),
+            None => self.prefixes.is_empty(),
+        }
     }
 }
 
@@ -698,9 +751,8 @@ fn handle_v2_ls_refs(project: &Project, args: &[&str]) -> Response {
         }
     }
 
-    let matches_prefix = |name: &str| -> bool {
-        prefixes.is_empty() || prefixes.iter().any(|prefix| name.starts_with(prefix))
-    };
+    let prefixes = RefPrefixes::new(prefixes);
+    let matches_prefix = |name: &str| prefixes.match_name(name);
 
     let project_refs = collect_refs(project, &project.current_view());
     let mut out = Vec::new();
@@ -733,17 +785,14 @@ fn handle_v2_ls_refs(project: &Project, args: &[&str]) -> Response {
 async fn handle_v2_fetch(
     state: &AppState,
     caller: Option<&UserId>,
-    project: Arc<Project>,
+    project: &Project,
     lines: &[&str],
-) -> Response {
+) -> Result<Reply, Response> {
     let mut args = FetchArgs::default();
     let mut wait_for_done = false;
     for &line in lines {
         if let Some(hex_oid) = line.strip_prefix("want ") {
-            match parse_oid(hex_oid) {
-                Ok(oid) => args.wants.push(oid),
-                Err(response) => return response,
-            }
+            args.wants.push(parse_oid(hex_oid)?);
         } else if line == "thin-pack" {
             args.thin_pack = true;
         } else if line == "ofs-delta" {
@@ -751,19 +800,20 @@ async fn handle_v2_fetch(
         } else if line == "wait-for-done" {
             wait_for_done = true;
         } else {
-            match args.parse_line(line) {
-                Ok(true) => {}
-                // `no-progress`, `include-tag` (tags are lightweight) and unknown lines.
-                Ok(false) => {}
-                Err(resp) => return resp,
-            }
+            // Others are `no-progress`, `include-tag` (tags are lightweight) and unknown lines.
+            args.parse_line(line)?;
         }
     }
 
-    let negotiation = match negotiate_for(state, caller, &project, &args).await {
-        Ok(n) => n,
-        Err(resp) => return resp,
-    };
+    if let Some(op) = full_clone(project, &args) {
+        return Ok(Reply::Pack(PackReply {
+            prefix: b"000dpackfile\n".to_vec(),
+            args,
+            framing: PackFraming::SideBand64k,
+            contents: Contents::Full(op),
+        }));
+    }
+    let negotiation = negotiate_for(state, caller, project, &args).await?;
 
     let mut out = Vec::new();
     if !args.done {
@@ -777,7 +827,7 @@ async fn handle_v2_fetch(
         }
         if !negotiation.ready || wait_for_done {
             pkt_line::push_flush(&mut out);
-            return upload_pack_response(Body::from(out));
+            return Ok(Reply::Done(upload_pack_response(Body::from(out))));
         }
         // Enough is known in common: send the pack without waiting for `done`.
         pkt_line::push_line(&mut out, b"ready\n");
@@ -789,16 +839,21 @@ async fn handle_v2_fetch(
         pkt_line::push_delim(&mut out);
     }
     pkt_line::push_line(&mut out, b"packfile\n");
-    send_pack(project, &args, negotiation, out, PackFraming::SideBand64k).await
+    Ok(Reply::Pack(PackReply {
+        prefix: out,
+        args,
+        framing: PackFraming::SideBand64k,
+        contents: Contents::Negotiated(negotiation),
+    }))
 }
 
 /// Handles a Protocol v1 `POST .../git-upload-pack` request.
 async fn handle_v1_upload_pack(
     state: &AppState,
     caller: Option<&UserId>,
-    project: Arc<Project>,
+    project: &Project,
     packets: &[Pkt<'_>],
-) -> Response {
+) -> Result<Reply, Response> {
     let mut args = FetchArgs::default();
     let mut side_band_64k = false;
     let mut side_band = false;
@@ -809,24 +864,16 @@ async fn handle_v1_upload_pack(
     // up to a flush.
     let mut packets = packets.iter().peekable();
     while let Some(pkt) = packets.next_if(|pkt| **pkt != Pkt::Flush) {
-        let line = match data_line(pkt, "want line") {
-            Ok(line) => line,
-            Err(resp) => return resp,
-        };
+        let line = data_line(pkt, "want line")?;
         let Some(rest) = line.strip_prefix("want ") else {
-            if let Err(resp) = args.parse_line(line) {
-                return resp;
-            }
+            args.parse_line(line)?;
             continue;
         };
         let mut parts = rest.split_whitespace();
         let Some(hex_oid) = parts.next() else {
-            return bad_request("malformed want line");
+            return Err(bad_request("malformed want line"));
         };
-        match parse_oid(hex_oid) {
-            Ok(oid) => args.wants.push(oid),
-            Err(response) => return response,
-        }
+        args.wants.push(parse_oid(hex_oid)?);
         if args.wants.len() > 1 {
             continue;
         }
@@ -839,12 +886,10 @@ async fn handle_v1_upload_pack(
                 "thin-pack" => args.thin_pack = true,
                 "ofs-delta" => args.ofs_delta = true,
                 "deepen-relative" => {
-                    if let Err(resp) = args.parse_line(cap) {
-                        return resp;
-                    }
+                    args.parse_line(cap)?;
                 }
                 other if other.starts_with("object-format=") && other != "object-format=sha1" => {
-                    return bad_request(format!("unsupported {other}"));
+                    return Err(bad_request(format!("unsupported {other}")));
                 }
                 _ => {}
             }
@@ -854,32 +899,21 @@ async fn handle_v1_upload_pack(
 
     if args.wants.is_empty() {
         // Client aborted before requesting any commits (valid in Smart HTTP v1).
-        return upload_pack_response(Body::empty());
+        return Ok(Reply::Done(upload_pack_response(Body::empty())));
     }
     let has_negotiation = packets.peek().is_some();
 
     // Have lines and an optional `done`.
     for pkt in packets.filter(|pkt| **pkt != Pkt::Flush) {
-        let line = match data_line(pkt, "have line") {
-            Ok(line) => line,
-            Err(resp) => return resp,
-        };
+        let line = data_line(pkt, "have line")?;
         if line == "done" {
             args.done = true;
             break;
         }
         if let Some(hex_oid) = line.strip_prefix("have ") {
-            match parse_oid(hex_oid) {
-                Ok(oid) => args.haves.push(oid),
-                Err(response) => return response,
-            }
+            args.haves.push(parse_oid(hex_oid)?);
         }
     }
-
-    let negotiation = match negotiate_for(state, caller, &project, &args).await {
-        Ok(n) => n,
-        Err(resp) => return resp,
-    };
 
     let framing = if side_band_64k {
         PackFraming::SideBand64k
@@ -888,6 +922,15 @@ async fn handle_v1_upload_pack(
     } else {
         PackFraming::Raw
     };
+    if let Some(op) = full_clone(project, &args) {
+        return Ok(Reply::Pack(PackReply {
+            prefix: b"0008NAK\n".to_vec(),
+            args,
+            framing,
+            contents: Contents::Full(op),
+        }));
+    }
+    let negotiation = negotiate_for(state, caller, project, &args).await?;
 
     let mut out = Vec::new();
     if args.depth.is_some() {
@@ -896,7 +939,7 @@ async fn handle_v1_upload_pack(
         pkt_line::push_flush(&mut out);
         // A stateless client sends its wants alone first and reads only this.
         if !has_negotiation {
-            return upload_pack_response(Body::from(out));
+            return Ok(Reply::Done(upload_pack_response(Body::from(out))));
         }
     }
 
@@ -911,7 +954,7 @@ async fn handle_v1_upload_pack(
                 pkt_line::push_fmt(&mut out, format_args!("ACK {} ready\n", hex::encode(last)));
             }
             pkt_line::push_line(&mut out, b"NAK\n");
-            return upload_pack_response(Body::from(out));
+            return Ok(Reply::Done(upload_pack_response(Body::from(out))));
         }
         if multi_ack {
             for oid in &negotiation.common_haves {
@@ -921,18 +964,23 @@ async fn handle_v1_upload_pack(
                 );
             }
             pkt_line::push_line(&mut out, b"NAK\n");
-            return upload_pack_response(Body::from(out));
+            return Ok(Reply::Done(upload_pack_response(Body::from(out))));
         }
         // Plain v1 (no multi_ack): NAK ends this round; a common ACK sends the pack right away.
         let Some(first_common) = negotiation.common_haves.first() else {
             pkt_line::push_line(&mut out, b"NAK\n");
-            return upload_pack_response(Body::from(out));
+            return Ok(Reply::Done(upload_pack_response(Body::from(out))));
         };
         pkt_line::push_fmt(
             &mut out,
             format_args!("ACK {}\n", hex::encode(first_common)),
         );
-        return send_pack(project, &args, negotiation, out, framing).await;
+        return Ok(Reply::Pack(PackReply {
+            prefix: out,
+            args,
+            framing,
+            contents: Contents::Negotiated(negotiation),
+        }));
     }
 
     match negotiation.common_haves.first() {
@@ -944,8 +992,16 @@ async fn handle_v1_upload_pack(
         }
         None => pkt_line::push_line(&mut out, b"NAK\n"),
     }
-    send_pack(project, &args, negotiation, out, framing).await
+    Ok(Reply::Pack(PackReply {
+        prefix: out,
+        args,
+        framing,
+        contents: Contents::Negotiated(negotiation),
+    }))
 }
+
+/// The depth that `git fetch --unshallow` asks for.
+const INFINITE_DEPTH: u32 = 0x7fff_ffff;
 
 /// Commits visited at most when testing whether negotiation can stop.
 const READY_BUDGET: usize = 100_000;
@@ -992,14 +1048,31 @@ async fn negotiate_for(
             return Err(unknown_want(id));
         }
     }
-    negotiate(project, args)
+    negotiate(project, args, caller.is_none())
 }
 
 /// Resolves a fetch against the project's in-memory `CommitGraph`, with
 /// Git's shallow semantics: the client's shallow commits and the boundary of
 /// `deepen` count as having no parents, and a client shallow commit that the
-/// new depth reaches past is *unshallowed* by sending its parents.
-fn negotiate(project: &Project, args: &FetchArgs) -> Result<Negotiation, Response> {
+/// new depth reaches past is *unshallowed* by sending its parents. `--unshallow` does that for all
+/// of them, also where the wanted history doesn't reach them any more; for a `visitor`, only with
+/// parents that a ref reaches.
+fn negotiate(project: &Project, args: &FetchArgs, visitor: bool) -> Result<Negotiation, Response> {
+    let mut complete: HashMap<Bytes, Vec<Bytes>> = HashMap::new();
+    if args.depth == Some(INFINITE_DEPTH) {
+        project.with_graph(|graph| {
+            for (id, node) in args
+                .shallow
+                .iter()
+                .filter_map(|id| Some((id, graph.lookup(id)?)))
+            {
+                let parents = graph.parents(node).map(|parent| graph.id(parent).clone());
+                complete.insert(id.clone(), parents.collect());
+            }
+        });
+        let public = |id: &Bytes| !visitor || project.refs_reach(id);
+        complete.retain(|_, parents| parents.iter().all(public));
+    }
     project.with_graph(|graph| {
         let mut want_nodes = Vec::with_capacity(args.wants.len());
         for id in &args.wants {
@@ -1037,7 +1110,7 @@ fn negotiate(project: &Project, args: &FetchArgs) -> Result<Negotiation, Respons
                 }
             }
             for &node in &client_shallow {
-                if inside.contains(&node) {
+                if inside.contains(&node) || complete.contains_key(graph.id(node)) {
                     unshallow.push(graph.id(node).clone());
                     send_from.extend(graph.parents(node));
                 }
@@ -1065,36 +1138,80 @@ fn negotiate(project: &Project, args: &FetchArgs) -> Result<Negotiation, Respons
     })
 }
 
-/// Plans the pack and sends it after `prefix`. A full clone by a client that
-/// takes `OFS_DELTA` entries is served from the Git clone snapshot of the
-/// view, like Shelter's own clones.
+/// Sends the pack of `reply`. A full clone is served from the Git clone snapshot of the view, like
+/// Shelter's own clones. For any other pack, and a clone without a snapshot, the client needs a
+/// place of its `user` ([`place`]).
+///
+/// With a side-band, both waits take as long as they need within the response, and [`KEEP_ALIVE`]
+/// packets go out meanwhile. Any number of clients may wait there, so none has a plan yet, and one
+/// whose large `query` has a place gives that up only then.
 async fn send_pack(
     project: Arc<Project>,
-    args: &FetchArgs,
-    negotiation: Negotiation,
-    prefix: Vec<u8>,
-    framing: PackFraming,
-) -> Response {
+    reply: PackReply,
+    user: Option<&UserId>,
+    mut query: Query,
+) -> Result<Response, Response> {
+    let PackReply {
+        prefix,
+        args,
+        framing,
+        contents,
+    } = reply;
     let options = PackOptions {
         ofs_delta: args.ofs_delta,
         thin: args.thin_pack,
     };
-    let pack = match full_clone_view(&project, args) {
-        Some(view_key) => full_clone_pack(&project, &view_key, &negotiation, options).await,
-        None => fresh_pack(&project, &negotiation, options)
-            .await
-            .map(|rx| ReceiverStream::new(rx).boxed()),
+    let ids = args.wants.len() + args.haves.len() + args.shallow.len();
+    let work = &project.caches().work;
+    let held = query.hold(work, user, (ids * size_of::<Bytes>()) as u64);
+    held.await.map_err(map_api_error)?;
+    let user = user.cloned();
+    let framed = framing != PackFraming::Raw;
+    let pack = async move {
+        let patience = (!framed).then_some(PLACE_WAIT);
+        let negotiation = match contents {
+            Contents::Full(op) => {
+                drop((args, query));
+                return full_clone_pack(&project, op, user.as_ref(), options, framed).await;
+            }
+            Contents::Negotiated(negotiation) => negotiation,
+        };
+        // The list of commits is made again after a wait.
+        let free = place(&project, user.as_ref(), Some(Duration::ZERO)).await;
+        let (place, negotiation) = match free {
+            Ok(place) => (place, negotiation),
+            Err(_) => {
+                drop(negotiation);
+                let place = place(&project, user.as_ref(), patience).await?;
+                (place, renegotiate(&project, &args, user.is_none())?)
+            }
+        };
+        drop((args, query));
+        fresh_pack(&project, &negotiation, options, place).await
     };
-    match pack {
-        Ok(pack) => pack_response(prefix, pack, framing),
-        Err(err) => map_api_error(err),
+    if framed {
+        return Ok(pack_response(prefix, pack, framing));
     }
+    let pack = pack.await.map_err(map_api_error)?;
+    Ok(pack_response(prefix, std::future::ready(Ok(pack)), framing))
 }
 
-/// The key of the current view if `args` asks for all of it from scratch,
-/// with a pack the clone cache can hold.
-fn full_clone_view(project: &Project, args: &FetchArgs) -> Option<String> {
-    if !args.haves.is_empty()
+/// [`negotiate`] of what was negotiated before. It only fails if a prune removed a wanted commit
+/// since.
+fn renegotiate(project: &Project, args: &FetchArgs, visitor: bool) -> ApiResult<Negotiation> {
+    negotiate(project, args, visitor).map_err(|_| {
+        ApiError::conflict(
+            "concurrent_push",
+            "the project changed since its refs were listed; run the command again",
+        )
+    })
+}
+
+/// The current operation if `args` asks for all of its view from scratch, with a pack the clone
+/// cache can hold. A snapshot must never answer for another view, so it stays with the request.
+fn full_clone(project: &Project, args: &FetchArgs) -> Option<Arc<pb::StoredOperation>> {
+    if !args.done
+        || !args.haves.is_empty()
         || !args.shallow.is_empty()
         || args.depth.is_some()
         || !args.ofs_delta
@@ -1102,18 +1219,36 @@ fn full_clone_view(project: &Project, args: &FetchArgs) -> Option<String> {
     {
         return None;
     }
-    // The wants and the key must come from the same view, so a snapshot
-    // never answers for a view it doesn't contain.
-    let view = project.current_view();
-    let refs = collect_refs(project, &view);
-    let tips: HashSet<&Bytes> = refs.refs.iter().map(|(_, oid)| oid).collect();
-    let wants: HashSet<&Bytes> = args.wants.iter().collect();
-    (wants == tips).then(|| view_key(&view))
+    let op = project.current_op();
+    let tips = op.view.as_ref().map(tips).unwrap_or_default();
+    let same = args.wants.iter().collect::<HashSet<_>>() == tips.iter().collect();
+    same.then_some(op)
+}
+
+/// The commits that the refs of `view` advertise to Git.
+fn tips(view: &pb::View) -> Vec<Bytes> {
+    let refs = view.bookmarks.iter().chain(&view.tags);
+    refs.filter_map(|r| r.target.as_ref()?.as_normal().cloned())
+        .collect()
 }
 
 type PackStream = BoxStream<'static, PackChunk>;
 
+/// A pack that is made for one client, or for a snapshot. It has `place` until it is sent.
 async fn fresh_pack(
+    project: &Arc<Project>,
+    negotiation: &Negotiation,
+    options: PackOptions,
+    place: Option<OwnedSemaphorePermit>,
+) -> ApiResult<PackStream> {
+    let pack = spawn_pack(project, negotiation, options).await?;
+    let pack = ReceiverStream::new(pack).inspect(move |_| {
+        let _held = &place;
+    });
+    Ok(pack.boxed())
+}
+
+async fn spawn_pack(
     project: &Arc<Project>,
     negotiation: &Negotiation,
     options: PackOptions,
@@ -1122,35 +1257,48 @@ async fn fresh_pack(
     Ok(git_pack::spawn_pack(project.clone(), objects, options))
 }
 
-/// The pack of a full clone of the view `view_key`: its stored snapshot, or
-/// a new one.
+/// The pack of a full clone of the view of `op`: its stored snapshot, or a new one if there is
+/// none ([`clone_snapshot`]). A client that is not `framed` waits for the snapshot only for
+/// [`Limits::clone_wait`](crate::server::project::Limits::clone_wait).
 async fn full_clone_pack(
     project: &Arc<Project>,
-    view_key: &str,
-    negotiation: &Negotiation,
+    op: Arc<pb::StoredOperation>,
+    user: Option<&UserId>,
     options: PackOptions,
+    framed: bool,
 ) -> ApiResult<PackStream> {
-    let snapshot = clone_snapshot(project, CloneKind::Git, view_key, async || {
-        fresh_pack(project, negotiation, options).await
-    })
-    .await?;
-    match snapshot {
-        CloneSnapshot::Stored(hash) => match project.storage.read_clone(project.id, &hash).await? {
-            Some(snapshot) => Ok(snapshot
-                .into_body()
-                .into_data_stream()
-                .map(|chunk| chunk.map_err(ApiError::internal))
-                .boxed()),
-            // Released since the lookup.
-            None => {
-                Ok(ReceiverStream::new(fresh_pack(project, negotiation, options).await?).boxed())
-            }
-        },
-        CloneSnapshot::Built { body, .. } => {
-            Ok(futures::stream::once(async move { Ok(body) }).boxed())
+    let all = |project: &Project, op: &pb::StoredOperation| {
+        let args = FetchArgs {
+            wants: op.view.as_ref().map(tips).unwrap_or_default(),
+            done: true,
+            ..FetchArgs::default()
+        };
+        renegotiate(project, &args, false)
+    };
+    let produce = {
+        let (project, op) = (project.clone(), op.clone());
+        move || async move { spawn_pack(&project, &all(&project, &op)?, options).await }
+    };
+    let hash = match clone_snapshot(project, CloneKind::Git, &op, produce).await? {
+        Snapshot::Stored(hash) => Some(hash),
+        Snapshot::Building(mut build) if framed => build.done().await,
+        Snapshot::Building(mut build) => {
+            let done = tokio::time::timeout(project.limits().clone_wait, build.done()).await;
+            done.ok().flatten()
         }
-        CloneSnapshot::Streamed(pack) => Ok(pack),
+        Snapshot::Missing => None,
+    };
+    if let Some(hash) = hash {
+        match project.storage.read_clone(project.id, &hash).await {
+            Ok(Some(snapshot)) => return Ok(storage::pieces(snapshot).boxed()),
+            Ok(None) => {}
+            Err(err) => {
+                tracing::error!(project = %project.key, "reading a cached clone failed: {err}")
+            }
+        }
     }
+    let place = place(project, user, (!framed).then_some(PLACE_WAIT)).await?;
+    fresh_pack(project, &all(project, &op)?, options, place).await
 }
 
 /// [`ProjectSource`] that shows the commits in `cut` without parents, so the
@@ -1259,15 +1407,56 @@ impl PackFraming {
     }
 }
 
-/// Streams `prefix`, then `pack` in `framing`. A failure mid-pack is sent on
-/// the side-band error channel, or aborts a raw body.
-fn pack_response(prefix: Vec<u8>, mut pack: PackStream, framing: PackFraming) -> Response {
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
-    tokio::spawn(async move {
+/// An empty side-band packet, which Git ignores: `git upload-pack` sends the
+/// same one (`uploadpack.keepAlive`).
+const KEEP_ALIVE: &[u8] = b"0005\x01";
+
+/// How long a client with a side-band gets nothing before a [`KEEP_ALIVE`].
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// What `work` gives, with [`KEEP_ALIVE`] packets to `tx` until then if
+/// `framing` has a side-band. `None` if the client left.
+async fn keep_alive<T>(
+    tx: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+    framing: PackFraming,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    if framing == PackFraming::Raw {
+        return Some(work.await);
+    }
+    let mut work = std::pin::pin!(work);
+    loop {
+        if let Ok(done) = tokio::time::timeout(KEEP_ALIVE_INTERVAL, &mut work).await {
+            return Some(done);
+        }
+        tx.send(Ok(Bytes::from_static(KEEP_ALIVE))).await.ok()?;
+    }
+}
+
+/// Streams `prefix`, then the pack that `pack` gives in `framing`. A failure
+/// after the start of the response is sent on the side-band error channel, or
+/// aborts a raw body.
+fn pack_response(
+    prefix: Vec<u8>,
+    pack: impl Future<Output = ApiResult<PackStream>> + Send + 'static,
+    framing: PackFraming,
+) -> Response {
+    let (sender, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let tx = sender.clone();
+    let frame = async move {
         if !prefix.is_empty() && tx.send(Ok(Bytes::from(prefix))).await.is_err() {
             return;
         }
-        while let Some(chunk) = pack.next().await {
+        let mut pack = match keep_alive(&tx, framing, pack).await {
+            Some(Ok(pack)) => pack,
+            Some(Err(err)) => {
+                tracing::error!("git clone failed: {err}");
+                let _ = tx.send(pack_error(&err, framing)).await;
+                return;
+            }
+            None => return,
+        };
+        while let Some(chunk) = keep_alive(&tx, framing, pack.next()).await.flatten() {
             let out = match chunk {
                 Ok(bytes) => Ok(frame_pack_bytes(bytes, framing)),
                 Err(err) => {
@@ -1281,6 +1470,13 @@ fn pack_response(prefix: Vec<u8>, mut pack: PackStream, framing: PackFraming) ->
         }
         if framing != PackFraming::Raw {
             let _ = tx.send(Ok(Bytes::from_static(b"0000"))).await;
+        }
+    };
+    tokio::spawn(async move {
+        tokio::select! {
+            () = frame => {}
+            // The client went away. That drops the pack, which may wait for its next job.
+            () = sender.closed() => {}
         }
     });
     upload_pack_response(Body::from_stream(ReceiverStream::new(rx)))
@@ -1315,6 +1511,35 @@ fn parse_oid(hex_oid: &str) -> Result<Bytes, Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ref_prefixes() {
+        let given = vec![
+            "refs/tags/",
+            "refs/heads/a",
+            "HEAD",
+            "refs/heads/ab",
+            "refs/heads/a",
+        ];
+        let prefixes = RefPrefixes::new(given.clone());
+        assert_eq!(prefixes.prefixes, ["HEAD", "refs/heads/a", "refs/tags/"]);
+        for name in [
+            "HEAD",
+            "refs/heads/a",
+            "refs/heads/abc",
+            "refs/heads/b",
+            "refs/heads/",
+            "refs/tags/v1",
+            "refs/a",
+            "",
+        ] {
+            let expected = given.iter().any(|prefix| name.starts_with(prefix));
+            assert_eq!(prefixes.match_name(name), expected, "{name}");
+        }
+        assert!(RefPrefixes::new(Vec::new()).match_name("refs/heads/a"));
+        let many = vec!["refs/x"; MAX_REF_PREFIXES + 1];
+        assert!(RefPrefixes::new(many).match_name("refs/heads/a"));
+    }
 
     #[test]
     fn route_matching_and_isolation() {

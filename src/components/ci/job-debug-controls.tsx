@@ -630,7 +630,7 @@ function DebugWorkbench({
           </DialogTitle>
           <DialogDescription>
             Read-only <code className="font-mono">/source</code> · writable{" "}
-            <code className="font-mono">/workspace</code> · zero network or live secrets.
+            <code className="font-mono">/workspace</code> · no network or secrets.
             {session && (
               <>
                 {" "}The VM goes on when you close this window, and <Time value={session.expires_at} prefix="ends" />
@@ -899,7 +899,7 @@ function DebugWorkbench({
                         This is too large to show whole. New files that a .gitignore lists are left out.
                       </p>
                     )}
-                    <ul className="flex flex-wrap gap-1.5">
+                    <ul className="relative flex max-h-64 shrink-0 flex-wrap gap-1.5 overflow-y-auto">
                       {diff.changes.map((change) => (
                         <li key={change.path}>
                           <Badge size="sm" tone={CHANGE_TONE[change.kind]}>

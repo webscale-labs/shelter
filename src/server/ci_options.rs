@@ -263,7 +263,8 @@ pub(crate) async fn clear_build_cache(
             "{path} has {} running and {} queued trunk jobs, and {} running job(s) that add packages to \
              its binary cache. They would save builds again after the build cache is cleared. The jobs \
              for the binary cache were told to stop after the package that they build now, within about \
-             10 minutes. Run this again then, and when the trunk jobs have finished.",
+             10 minutes if the server runs. One that is stopped ends them once started. Run this again \
+             then, and when the trunk jobs have finished.",
             jobs.running,
             jobs.queued,
             jobs.caching

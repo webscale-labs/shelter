@@ -119,10 +119,11 @@ function readJjTerms(body: Line[], length: number): Terms | undefined {
     if (marker?.length === length) {
       if (marker.char === "%") {
         // jj before conflict labels wrote "diff from base to side #1" on a single line.
-        const legacy = /^diff from (.+) to (.+)$/.exec(marker.label)
-        const label = legacy?.[1] ?? marker.label.replace(/^diff from:\s*/, "")
+        const to = marker.label.startsWith("diff from ") ? marker.label.lastIndexOf(" to ") : -1
+        const legacy = to > "diff from ".length
+        const label = legacy ? marker.label.slice("diff from ".length, to) : marker.label.replace(/^diff from:\s*/, "")
         bases.push({ label, lines: [] })
-        sides.push({ label: legacy?.[2] ?? "", lines: [] })
+        sides.push({ label: legacy ? marker.label.slice(to + " to ".length) : "", lines: [] })
         state = "diff"
         continue
       }

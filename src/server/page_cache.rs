@@ -19,9 +19,10 @@
 //! before it is sent, so a slow reader holds up nobody.
 //!
 //! The pages of visitors, also those that are not kept, render within a limit of their own
-//! ([`Limits::visitor_renders`]), and the rest get a `503` ([`busy`]). A user doesn't wait for
-//! them: when visitors have no room, or use it up meanwhile, the user gets a page of their own. Who
-//! is a user, the session tells ([`auth::has_user`]), not that there is a cookie.
+//! ([`Limits::visitor_renders`]), and the rest get a `503` ([`busy`]). None of their limits holds
+//! for a shared document that renders for a user, nor for its reads, and a user doesn't wait for
+//! the render of a visitor, but gets a page of their own. Who is a user, the session tells
+//! ([`auth::has_user`]), not that there is a cookie.
 //!
 //! [`Limits::visitor_renders`]: crate::server::project::Limits::visitor_renders
 
@@ -36,7 +37,7 @@ use futures::StreamExt as _;
 use lru::LruCache;
 use parking_lot::Mutex;
 use shelter_proto::http::split_subproject_path;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedMutexGuard};
 use treat::axum::body::{Body, BodyDataStream, HttpBody as _};
 use treat::axum::extract::{Request, State};
 use treat::axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
@@ -65,8 +66,11 @@ const MAX_PAGE: usize = 4 << 20;
 const OVERHEAD: usize = 1 << 10;
 
 /// The mark of the render of a page for the cache, in the extensions of its request.
-#[derive(Clone, Default)]
-pub struct Fill(Arc<Failure>);
+#[derive(Clone)]
+pub struct Fill {
+    failure: Arc<Failure>,
+    of_user: bool,
+}
 
 #[derive(Default)]
 struct Failure {
@@ -75,26 +79,56 @@ struct Failure {
 }
 
 impl Fill {
+    /// The mark of a render for a user, or for a visitor.
+    fn new(of_user: bool) -> Self {
+        Self {
+            failure: Arc::default(),
+            of_user,
+        }
+    }
+
+    /// Whether the page renders for a user, though it shows what a visitor gets.
+    pub fn is_of_user(&self) -> bool {
+        self.of_user
+    }
+
     /// Keeps the page out of the cache, as a read of it failed.
     pub fn fail(&self) {
-        self.0.failed.store(true, Ordering::Relaxed);
-        self.0.now.notify_one();
+        self.failure.failed.store(true, Ordering::Relaxed);
+        self.failure.now.notify_one();
     }
 
     fn failed(&self) -> bool {
-        self.0.failed.load(Ordering::Relaxed)
+        self.failure.failed.load(Ordering::Relaxed)
     }
 
     /// Waits for [`Fill::fail`]. One caller can wait.
     async fn wait(&self) {
-        self.0.now.notified().await;
+        self.failure.now.notified().await;
     }
 }
 
 pub struct PageCache {
     pages: Mutex<Pages>,
-    /// The lock of each page that renders now.
-    fills: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    /// Each page that renders now.
+    renders: Mutex<HashMap<String, Render>>,
+}
+
+struct Render {
+    /// Held until the render ends.
+    running: Weak<tokio::sync::Mutex<()>>,
+    of_user: bool,
+}
+
+/// Whose turn it is to render a page.
+enum Turn {
+    /// The caller's, as long as it keeps this.
+    Own(OwnedMutexGuard<()>),
+    /// Someone else renders it. The lock is free when that ends.
+    Other {
+        running: Arc<tokio::sync::Mutex<()>>,
+        of_user: bool,
+    },
 }
 
 struct Pages {
@@ -116,7 +150,7 @@ impl PageCache {
                 map: LruCache::unbounded(),
                 total: 0,
             }),
-            fills: Mutex::default(),
+            renders: Mutex::default(),
         }
     }
 
@@ -155,16 +189,25 @@ impl PageCache {
         }
     }
 
-    /// The lock of the render of the page at `key`.
-    fn fill(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut fills = self.fills.lock();
-        if let Some(fill) = fills.get(key).and_then(Weak::upgrade) {
-            return fill;
+    /// The turn to render the page at `key`, for a user or a visitor.
+    fn turn(&self, key: &str, of_user: bool) -> Turn {
+        let mut renders = self.renders.lock();
+        if let Some(render) = renders.get(key)
+            && let Some(running) = render.running.upgrade()
+            && running.try_lock().is_err()
+        {
+            let of_user = render.of_user;
+            return Turn::Other { running, of_user };
         }
-        fills.retain(|_, fill| fill.strong_count() > 0);
-        let fill = Arc::default();
-        fills.insert(key.to_owned(), Arc::downgrade(&fill));
-        fill
+        renders.retain(|_, render| render.running.strong_count() > 0);
+        let running = Arc::new(tokio::sync::Mutex::new(()));
+        let render = Render {
+            running: Arc::downgrade(&running),
+            of_user,
+        };
+        renders.insert(key.to_owned(), render);
+        let turn = running.try_lock_owned();
+        Turn::Own(turn.expect("nobody else has the lock"))
     }
 }
 
@@ -246,46 +289,44 @@ pub async fn serve(State(state): State<AppState>, request: Request, next: Next) 
     if let Some(page) = old.as_ref().filter(|page| page.is_fresh()) {
         return answer(page);
     }
-    let full = || {
-        let project = target.project.as_ref();
-        caches.visitor_renders.available_permits() == 0
-            || caches.visitor_reads.available_permits() == 0
-            || project.is_some_and(|path| caches.visitor_projects.is_full(path))
-    };
-    if of_user && old.is_none() && full() {
-        return next.run(request).await;
-    }
-    let fill = cache.fill(&key);
-    let filling = fill.try_lock();
-    if filling.is_err() {
-        if let Some(old) = old {
-            return answer(&old);
+    let turn = match cache.turn(&key, of_user) {
+        Turn::Own(turn) => Some(turn),
+        Turn::Other {
+            running,
+            of_user: by_user,
+        } => {
+            if let Some(old) = &old {
+                return answer(old);
+            }
+            if of_user && !by_user {
+                // That render may wait for the limits of visitors.
+                return next.run(request).await;
+            }
+            drop(running.lock().await);
+            None
         }
-        // When that render gives no page to keep, each request that waited renders its own.
-        drop(fill.lock().await);
-    }
+    };
     if let Some(page) = cache.get(&key, version).filter(|page| page.is_fresh()) {
         return answer(&page);
     }
+    if turn.is_none() && of_user {
+        // That render gave no page to keep, and another one hardly would.
+        return next.run(request).await;
+    }
     let permit = if of_user {
-        caches.visitor_renders.clone().try_acquire_owned().ok()
+        None
     } else {
-        // Without a user, so there is a permit unless it fails.
-        (visitors::admit(&caches.visitor_renders, None).await).unwrap_or_default()
-    };
-    let Some(permit) = permit else {
-        return match old {
-            Some(old) => answer(&old),
-            None if of_user => next.run(request).await,
-            None => busy(),
-        };
+        match visitors::admit(&caches.visitor_renders, None).await {
+            Ok(permit) => permit,
+            Err(_) => return old.map_or_else(busy, |old| answer(&old)),
+        }
     };
 
     let (mut parts, _) = request.into_parts();
-    // A user doesn't get the failed page of a visitor, whose limits don't hold for them.
+    // A user doesn't get the page without what a visitor may not read, or with a failed read.
     let own = of_user.then(|| (parts.clone(), next.clone()));
     parts.headers.remove(header::COOKIE);
-    let mark = Fill::default();
+    let mark = Fill::new(of_user);
     parts.extensions.insert(mark.clone());
     let errors = error::server_errors();
     let rendered = Instant::now();
@@ -319,23 +360,47 @@ pub async fn serve(State(state): State<AppState>, request: Request, next: Next) 
         return answer(&old);
     }
     if let Some((parts, next)) = own {
-        drop(permit);
+        drop(turn);
         return next.run(Request::from_parts(parts, Body::empty())).await;
     }
     let response = response.expect("only a page with another one to show stops early");
     complete(&state, response, permit).await
 }
 
-/// Answers a browser call. Its reads have limits of their own, but not its answer.
+/// Answers a browser call. Its reads have limits of their own, but not its body and its answer.
 async fn serve_call(state: &AppState, request: Request, next: Next) -> Response {
     let headers = request.headers().clone();
+    let mut of_user = None;
+    let mut form = None;
+    let request = if request.body().is_end_stream() {
+        request
+    } else if auth::has_user(state, &headers).await {
+        of_user = Some(true);
+        request
+    } else {
+        of_user = Some(false);
+        let (parts, body) = request.into_parts();
+        let read = match visitors::read_form(state, body).await {
+            Ok(read) => form.insert(read),
+            Err(err) => return err.into_response(),
+        };
+        Request::from_parts(parts, Body::from(read.bytes.clone()))
+    };
     let response = next.run(request).await;
+    drop(form);
     let size = response.body().size_hint().exact();
-    let large = size.is_some_and(|size| size > visitors::PIECE as u64);
-    if !large || auth::has_user(state, &headers).await {
+    if size.is_none_or(|size| size <= visitors::PIECE as u64) {
         return response;
     }
-    sent(state, response)
+    let of_user = match of_user {
+        Some(of_user) => of_user,
+        None => auth::has_user(state, &headers).await,
+    };
+    if of_user {
+        response
+    } else {
+        sent(state, response)
+    }
 }
 
 /// Answers a visitor's request for a page that the cache doesn't have, within the limit of such

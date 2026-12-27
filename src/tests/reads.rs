@@ -1498,6 +1498,62 @@ async fn module_options_are_found_beside_hostile_files() {
     assert!(found.unread.contains(&"c.nix".to_owned()));
 }
 
+/// A list that leaves something out says so.
+#[tokio::test]
+async fn module_options_say_that_there_are_more() {
+    use crate::server::nix_options::scan_commit_options;
+
+    let module = |options: usize| {
+        let options = (0..options).map(|n| format!("o{n} = mkOption {{ }}; "));
+        format!("{{ {} }}", options.collect::<String>())
+    };
+    let deep = format!(
+        "{{ {}o = mkOption {{ }};{} }}",
+        "a = { ".repeat(200),
+        " };".repeat(200)
+    );
+    let files = |count: usize| (0..count).map(|n| (format!("{n:02}.nix"), "{ }".to_owned()));
+    let one = |text: String| vec![("a.nix".to_owned(), text)];
+    let cases = [
+        (one(module(500)), 500, false),
+        (one(module(501)), 500, true),
+        (
+            vec![("a.nix".into(), module(500)), ("b.nix".into(), module(1))],
+            500,
+            true,
+        ),
+        (files(64).collect(), 0, false),
+        (files(65).collect(), 0, true),
+        (one(deep), 0, true),
+    ];
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let commits: Vec<_> = (cases.iter().zip(1..))
+        .map(|((files, ..), n)| {
+            let files: Vec<_> = (files.iter())
+                .map(|(name, text)| (name.as_str(), text.as_bytes()))
+                .collect();
+            let tree = objects.tree(&files);
+            objects.commit(n, &[], &tree, "options")
+        })
+        .collect();
+    let names: Vec<_> = (0..commits.len()).map(|n| format!("b{n}")).collect();
+    let refs: Vec<_> = names.iter().map(String::as_str).zip(&commits).collect();
+    fixture.push(objects, &refs, &[]).await;
+    let registry = &fixture.state.registry;
+    let snapshot = registry.snapshot(&Fixture::path()).await.unwrap();
+    for ((_, options, truncated), name) in cases.into_iter().zip(names) {
+        let id = snapshot.resolve(&name).await.unwrap();
+        let found = scan_commit_options(&snapshot, id, None).await.unwrap();
+        assert_eq!(found.unread, [""; 0], "{name}");
+        assert_eq!(
+            (found.options.len(), found.truncated),
+            (options, truncated),
+            "{name}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn rest_serves_json_and_json_errors() {
     let fixture = Fixture::new().await;
@@ -2595,6 +2651,109 @@ async fn deep_revsets_are_refused_before_jj_parses_them() {
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
+/// Patterns that globset, regex or jj would expand on the stack or in memory without end. They run on
+/// a job's thread of 2 MiB, whose overflow would end this process.
+#[tokio::test]
+async fn hostile_patterns_are_refused_before_jj_compiles_them() {
+    use crate::server::reads;
+
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let tree = objects.tree(&[("a.txt", b"a\n")]);
+    let a = objects.commit(1, &[], &tree, "feat(web): a {brace}");
+    fixture.push(objects, &[("main", &a)], &[]).await;
+    let path = Fixture::path();
+    let log = async |revset: &str| reads::log(&fixture.state, &path, Some(revset), 0, None).await;
+    let braces = |open: &str, levels: usize, inner: &str| {
+        format!("{}{inner}{}", open.repeat(levels), "}".repeat(levels))
+    };
+    let hostile = [
+        format!("description(\"{}\")", braces("{", 8_000, "")),
+        format!("description('{}')", braces("{", 8_000, "")),
+        format!("description(glob:'{}')", braces("{", 300, "x")),
+        format!("description(glob-i:('{}'))", braces("{", 300, "x")),
+        format!("bookmarks('{}')", braces("{", 7_500, "")),
+        format!("diff_lines(\"{}\")", braces("{", 7_500, "")),
+        // A brace that an escape hides from a look at the text.
+        format!("description(\"{}\")", braces("\\x7b", 3_000, "")),
+        // Braces that globset doesn't count, which close nothing.
+        format!("description('{}')", braces("{[}]", 2_500, "")),
+        format!("description('{}')", braces("{\\}", 2_500, "")),
+        format!("description('{}')", braces("{[]}]", 2_500, "")),
+        format!("description('{}')", braces("{[!]}]", 2_000, "")),
+        format!(
+            "description(regex:'{}{}')",
+            "(".repeat(8_000),
+            ")".repeat(8_000)
+        ),
+        format!(
+            "description(regex:'{}')",
+            "(?:".repeat(200) + &")".repeat(200)
+        ),
+        format!("description(regex:'x{}')", "{1}".repeat(5_000)),
+        r"description(regex:'\w{1000}')".to_owned(),
+        r"description(regex-i:'((x{100}){100}){100}')".to_owned(),
+        vec![r"description(regex:'\w{9}')"; 400].join("|"),
+        // Older operations hold commits that a push removed since.
+        "at_operation(@-, all())".to_owned(),
+        "main | heads(at_operation(@--, all()))".to_owned(),
+    ];
+    for revset in &hostile {
+        let start: String = revset.chars().take(40).collect();
+        let err = log(revset).await.unwrap_err();
+        assert_eq!(err.code, "bad_revset", "{start}: {}", err.message);
+        let err = reads::resolve(&fixture.state, &path, revset)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "bad_revset", "{start}: {}", err.message);
+    }
+
+    for revset in [
+        format!("description('{}*')", braces("{", 50, "feat")),
+        format!(
+            "description(regex:'{}feat{}')",
+            "(".repeat(40),
+            ")".repeat(40)
+        ),
+        r"description(regex:'^(feat|fix)(\(\w+\))?: .{1,50}')".to_owned(),
+        r"description(regex-i:'\b\w{3,40}\b')".to_owned(),
+        r"description('*\{brace\}*')".to_owned(),
+        "description('*[{]brace[}]*')".to_owned(),
+        "description(substring:'{brace}')".to_owned(),
+    ] {
+        let page = log(&revset).await.unwrap();
+        assert_eq!(page.commits.len(), 1, "{revset}");
+    }
+}
+
+/// A date can be relative to now, so the same revset can answer differently without an operation.
+#[tokio::test]
+async fn logs_by_date_are_not_kept() {
+    use crate::server::reads;
+
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let tree = objects.tree(&[("a.txt", b"a\n")]);
+    let a = objects.commit(1, &[], &tree, "a");
+    fixture.push(objects, &[("main", &a)], &[]).await;
+    let path = Fixture::path();
+    let project = fixture.state.registry.get(&path).await.unwrap();
+    let state = reads::Memoized::of(&fixture.state, &path).await.unwrap();
+    let runs = std::cell::Cell::new(0);
+    let read = async |revset: &str| {
+        let args = (revset.to_owned(), 0);
+        let read = async {
+            runs.set(runs.get() + 1);
+            Ok::<_, ApiError>(runs.get())
+        };
+        state.read("log", &args, read).await.unwrap()
+    };
+    let by_date = "main & author_date(after:\"1 day ago\")";
+    assert_eq!((read(by_date).await, read(by_date).await), (1, 2));
+    assert_eq!((read("main").await, read("main").await), (3, 3));
+    drop(project);
+}
+
 #[tokio::test]
 async fn large_files_are_decoded_only_up_to_the_cap() {
     use crate::server::reads;
@@ -3185,5 +3344,37 @@ async fn large_raw_files_arrive_whole() {
         assert!(reply.body == content, "{name}");
         // Only its start was decoded at once.
         assert!(project.decoded_bytes() - before <= 2 << 20, "{name}");
+    }
+}
+
+/// A power loss can leave files of the jj cache empty, as jj writes them without a sync. Reads then make
+/// it anew.
+#[tokio::test]
+async fn a_damaged_jj_cache_is_rebuilt() {
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let tree = objects.tree(&[("a.txt", b"a\n")]);
+    let a = objects.commit(1, &[], &tree, "a");
+    fixture.push(objects, &[("main", &a)], &[]).await;
+    fixture.snapshot().await;
+    let repo = fixture
+        .store
+        .storage
+        .jj_dir(fixture.project().await.id)
+        .join("repo");
+    assert!(repo.join("shelter/ready").exists());
+    for damaged in ["store/type", "op_store/type", "index/type", "op_heads"] {
+        let path = repo.join(damaged);
+        assert!(path.exists(), "{damaged}");
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path).unwrap();
+        } else {
+            std::fs::write(&path, b"").unwrap();
+        }
+        // The next server, which has nothing in memory.
+        let state = fixture.store.state(Limits::default()).await;
+        let snapshot = state.registry.snapshot(&Fixture::path()).await;
+        let found = snapshot.unwrap().resolve("main").await.unwrap();
+        assert_eq!(found, commit_id(&a), "{damaged}");
     }
 }

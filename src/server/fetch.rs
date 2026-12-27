@@ -13,8 +13,10 @@
 //!    frame otherwise. The pack's end record carries the object count.
 //!
 //! Nothing is compressed or decompressed on this path: the pack is a
-//! byte-for-byte concatenation of stored frames. Full clones (no haves, no
-//! filters) are additionally cached in storage per view, so repeated clones
+//! byte-for-byte concatenation of stored frames. It is read at most
+//! [`MAX_READ`] bytes at a time, and sent in chunks of [`CHUNK_SIZE`] as the
+//! client takes them. Full clones (no haves, no
+//! filters) are additionally cached in storage per view ([`clone_snapshot`]), so repeated clones
 //! (CI, mirrors, scrapers) cost one sequential read instead of a walk of
 //! the whole project.
 //!
@@ -35,10 +37,11 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures::StreamExt as _;
-use futures::stream::BoxStream;
+use parking_lot::Mutex;
 use prost::Message as _;
 use shelter_proto::ObjectKind;
 use shelter_proto::http::CAPABILITY_ABORT_RECORD;
@@ -49,8 +52,12 @@ use shelter_proto::pack::PackWriter;
 use shelter_proto::pb;
 use shelter_proto::walk::PlanItem;
 use shelter_proto::walk::Planner;
-use tokio::sync::mpsc;
+use tokio::io::AsyncSeekExt as _;
+use tokio::io::AsyncWriteExt as _;
+use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
+use tokio::time::timeout;
 use tokio_stream::wrappers::ReceiverStream;
+use tracing::Instrument as _;
 use treat::assets::AssetId;
 use treat::axum::body::Body;
 use treat::axum::http::HeaderMap;
@@ -65,7 +72,8 @@ use crate::server::project::Overlay;
 use crate::server::project::PackMeta;
 use crate::server::project::Project;
 use crate::server::project::ProjectSource;
-use crate::server::storage::CloneKind;
+use crate::server::storage::{CloneKind, stored_response};
+use crate::server::typeid::UserId;
 
 /// Change ID -> commits the client has with that change ID.
 type PredecessorHints = HashMap<Bytes, Vec<Bytes>>;
@@ -76,8 +84,8 @@ type Chunks = mpsc::Sender<Chunk>;
 /// Flush the pack writer to the response once this much is buffered.
 const CHUNK_SIZE: usize = 256 * 1024;
 
-/// Adjacent stored frames are copied with reads of at most this size.
-const MAX_READ: u64 = 8 << 20;
+/// Stored frames are copied with reads of at most this size, adjacent ones together.
+const MAX_READ: u64 = 4 << 20;
 
 /// Most commits the client has, outside the wanted history, offered to the planner as bases.
 const MAX_HINTS: usize = 10_000;
@@ -96,14 +104,15 @@ struct Selection {
     commits: Vec<Bytes>,
     hints: PredecessorHints,
     /// The packs of the hidden refs that hold some of `commits`.
-    hidden: Overlay,
+    hidden: Arc<Overlay>,
 }
 
 /// Answers a fetch. `hidden` has the packs of the hidden refs whose commits the caller may fetch.
 pub async fn fetch(
     project: Arc<Project>,
     request: pb::FetchRequest,
-    hidden: Overlay,
+    hidden: Arc<Overlay>,
+    user: Option<&UserId>,
 ) -> ApiResult<Response> {
     project.refresh().await?;
     let full_clone = request.haves.is_empty()
@@ -112,14 +121,36 @@ pub async fn fetch(
         && request.proposals.is_empty()
         && !request.skip_tags;
     if full_clone && project.limits().clone_cache_max > 0 {
-        return cached_clone(project, request).await;
+        return cached_clone(project, request, user).await;
     }
+    let place = place(&project, user, Some(PLACE_WAIT)).await?;
     let selection = select(&project, project.current_view(), &request, hidden)?;
-    let abort_record = request
-        .capabilities
-        .iter()
-        .any(|capability| capability == CAPABILITY_ABORT_RECORD);
-    Ok(stream_response(project, selection, abort_record))
+    let abort_record = takes_abort_record(&request);
+    Ok(stream_response(project, selection, abort_record, place))
+}
+
+/// How long a fetch waits for a [`place`]. `shl` leaves when it gets nothing for a minute, of which
+/// a clone may have waited [`Limits::clone_wait`](crate::server::project::Limits::clone_wait).
+pub(crate) const PLACE_WAIT: Duration = Duration::from_secs(30);
+
+/// The place of a fetch that is planned for one client of `user` ([`Work::admit_fetch`]), to be held
+/// until its response is sent. Visitors have the limit of all their requests instead.
+///
+/// [`Work::admit_fetch`]: crate::server::work::Work::admit_fetch
+pub(crate) async fn place(
+    project: &Project,
+    user: Option<&UserId>,
+    patience: Option<Duration>,
+) -> ApiResult<Option<OwnedSemaphorePermit>> {
+    match user {
+        Some(user) => (project.caches().work.admit_fetch(user, patience).await).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn takes_abort_record(request: &pb::FetchRequest) -> bool {
+    let mut capabilities = request.capabilities.iter();
+    capabilities.any(|capability| capability == CAPABILITY_ABORT_RECORD)
 }
 
 /// Selects what a fetch of `view` (the project's current view) sends.
@@ -127,7 +158,7 @@ fn select(
     project: &Project,
     view: pb::View,
     request: &pb::FetchRequest,
-    hidden: Overlay,
+    hidden: Arc<Overlay>,
 ) -> ApiResult<Selection> {
     let unpublished = wanted_hidden(project, &hidden, &request.wants);
     let partial = !request.bookmarks.is_empty();
@@ -297,37 +328,70 @@ fn choose_frames(
     Ok(frames)
 }
 
-/// Copies frames into the pack writer. Adjacent frames of the same pack are
-/// fetched with a single read.
-async fn copy_frames(
-    project: &Project,
-    frames: &[FrameRef],
-    writer: &mut PackWriter,
-) -> ApiResult<()> {
-    let mut i = 0;
-    while i < frames.len() {
-        let first = &frames[i];
-        let mut end = first.offset + u64::from(first.len);
-        let mut j = i + 1;
-        while j < frames.len()
-            && Arc::ptr_eq(&frames[j].pack, &first.pack)
-            && frames[j].offset == end
-            && end - first.offset < MAX_READ
-        {
-            end += u64::from(frames[j].len);
-            j += 1;
-        }
-        let run = project
-            .read_pack_range(&first.pack, first.offset, (end - first.offset) as u32)
-            .await?;
-        let mut at = 0usize;
-        for frame in &frames[i..j] {
-            writer.push_encoded_frame(&run[at..at + frame.len as usize]);
-            at += frame.len as usize;
-        }
-        i = j;
+/// The pack of a response, which goes to the client in chunks.
+struct Sender<'a> {
+    project: &'a Project,
+    writer: PackWriter,
+    tx: &'a Chunks,
+}
+
+/// The client went away.
+struct Gone;
+
+impl Sender<'_> {
+    /// Sends what the writer has.
+    async fn flush(&mut self) -> Result<(), Gone> {
+        let chunk = Bytes::from(self.writer.take_buffered());
+        self.tx.send(Ok(chunk)).await.map_err(|_| Gone)
     }
-    Ok(())
+
+    /// Appends the next bytes of a frame, which `last` ends.
+    async fn push(&mut self, bytes: &[u8], last: bool) -> Result<(), Gone> {
+        let mut pieces = bytes.chunks(CHUNK_SIZE).peekable();
+        while let Some(piece) = pieces.next() {
+            self.writer
+                .push_frame_part(piece, last && pieces.peek().is_none());
+            if self.writer.buffered_len() >= CHUNK_SIZE {
+                self.flush().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies stored `frames`. Adjacent ones of the same pack are fetched with a single read.
+    async fn copy(&mut self, frames: &[FrameRef]) -> ApiResult<Result<(), Gone>> {
+        let mut i = 0;
+        while i < frames.len() {
+            let first = &frames[i];
+            let mut end = first.offset + u64::from(first.len);
+            let mut j = i + 1;
+            while let Some(next) = frames.get(j)
+                && Arc::ptr_eq(&next.pack, &first.pack)
+                && next.offset == end
+                && end + u64::from(next.len) - first.offset <= MAX_READ
+            {
+                end += u64::from(next.len);
+                j += 1;
+            }
+            // More than one read is only for a single large frame.
+            let mut at = first.offset;
+            while at < end {
+                let len = MAX_READ.min(end - at);
+                let run = self.project.read_pack_range(&first.pack, at, len as u32);
+                let mut run = run.await?;
+                at += len;
+                for frame in &frames[i..j] {
+                    let part = run.split_to(run.len().min(frame.len as usize));
+                    let last = j - i > 1 || at == end;
+                    if self.push(&part, last).await.is_err() {
+                        return Ok(Err(Gone));
+                    }
+                }
+            }
+            i = j;
+        }
+        Ok(Ok(()))
+    }
 }
 
 /// Plans and writes the pack commit by commit, sending it in chunks.
@@ -337,13 +401,13 @@ async fn write_pack(project: &Project, selection: &Selection, tx: &Chunks) -> Ap
         overlay: Some(&selection.hidden),
     };
     let mut planner = Planner::new(&source, project.root_commit_id(), project.empty_tree_id());
-    let mut writer = PackWriter::new();
+    let mut pack = Sender {
+        project,
+        writer: PackWriter::new(),
+        tx,
+    };
     // Send the pack header at once, so an abort record always follows it.
-    if tx
-        .send(Ok(Bytes::from(writer.take_buffered())))
-        .await
-        .is_err()
-    {
+    if pack.flush().await.is_err() {
         return Ok(());
     }
     let mut sent = HashSet::new();
@@ -355,16 +419,11 @@ async fn write_pack(project: &Project, selection: &Selection, tx: &Chunks) -> Ap
             .unwrap_or_default();
         planner.add_commit_with_hints(id, hints).await?;
         let frames = choose_frames(project, &selection.hidden, &planner.take_items(), &mut sent)?;
-        copy_frames(project, &frames, &mut writer).await?;
-        if writer.buffered_len() >= CHUNK_SIZE
-            && tx
-                .send(Ok(Bytes::from(writer.take_buffered())))
-                .await
-                .is_err()
-        {
-            return Ok(()); // client went away
+        if pack.copy(&frames).await?.is_err() {
+            return Ok(());
         }
     }
+    let mut writer = pack.writer;
     let objects = writer.object_count();
     let mut last = writer.take_buffered();
     let (rest, _) = writer.finish();
@@ -411,89 +470,266 @@ fn fetch_response(body: Body) -> Response {
     ([(header::CONTENT_TYPE, CONTENT_TYPE_FETCH)], body).into_response()
 }
 
-fn stream_response(project: Arc<Project>, selection: Selection, abort_record: bool) -> Response {
-    fetch_response(Body::from_stream(ReceiverStream::new(spawn_producer(
-        project,
-        selection,
-        abort_record,
-    ))))
+fn stream_response(
+    project: Arc<Project>,
+    selection: Selection,
+    abort_record: bool,
+    place: Option<OwnedSemaphorePermit>,
+) -> Response {
+    let chunks = ReceiverStream::new(spawn_producer(project, selection, abort_record));
+    let chunks = chunks.inspect(move |_| {
+        let _held = &place;
+    });
+    fetch_response(Body::from_stream(chunks))
 }
 
 /// Answers a full clone with `303 See Other` to its content-addressed,
 /// immutable cache entry (`clones/{hash}`, relative to `.../fetch`),
 /// building the entry if needed. The redirect target is a plain `GET` that
 /// the client may cache forever ([`IMMUTABLE_PRIVATE`]), and repeated clones of one view cost the
-/// server one tiny lookup. Only one task builds an entry at a time; concurrent
-/// cloners wait for it. Responses larger than the cache limit are streamed
+/// server one tiny lookup. Responses larger than the cache limit are streamed
 /// instead. Storing an entry retires the entries of earlier views; they stay
 /// downloadable for the superseded grace period.
-async fn cached_clone(project: Arc<Project>, request: pb::FetchRequest) -> ApiResult<Response> {
-    // One read of the view: the snapshot must hold exactly the view it is stored under.
-    let view = project.current_view();
-    let view_key = view_key(&view);
-    let snapshot = clone_snapshot(&project, CloneKind::Shelter, &view_key, async || {
-        let selection = select(&project, view, &request, Overlay::default())?;
-        // Snapshots are shared by every cloner, so they never carry an abort record.
-        Ok(spawn_producer(project.clone(), selection, false))
-    })
-    .await?;
-    Ok(match snapshot {
-        CloneSnapshot::Stored(hash) | CloneSnapshot::Built { hash, .. } => redirect_to_clone(&hash),
-        CloneSnapshot::Streamed(body) => fetch_response(Body::from_stream(body)),
-    })
+async fn cached_clone(
+    project: Arc<Project>,
+    request: pb::FetchRequest,
+    user: Option<&UserId>,
+) -> ApiResult<Response> {
+    // One read of the view: the snapshot must hold exactly the view it is stored under. Any number
+    // of clients may wait here, so none has a copy.
+    let op = project.current_op();
+    let produce = {
+        let (project, op, request) = (project.clone(), op.clone(), request.clone());
+        move || async move {
+            let selection = select(&project, view_of(&op), &request, Arc::default())?;
+            // Snapshots are shared by every cloner, so they never carry an abort record.
+            Ok(spawn_producer(project, selection, false))
+        }
+    };
+    let kind = CloneKind::Shelter;
+    let mut build = match clone_snapshot(&project, kind, &op, produce).await? {
+        Snapshot::Stored(hash) => return Ok(redirect_to_clone(&hash)),
+        Snapshot::Building(build) => Some(build),
+        Snapshot::Missing => None,
+    };
+    if let Some(running) = &mut build {
+        match timeout(project.limits().clone_wait, running.done()).await {
+            Ok(Some(hash)) => return Ok(redirect_to_clone(&hash)),
+            Ok(None) => build = None,
+            Err(_) => {}
+        }
+    }
+    // Whatever comes first: the snapshot may still be ready before a place is free.
+    let ready = async {
+        match &mut build {
+            Some(build) => match build.done().await {
+                Some(hash) => hash,
+                None => std::future::pending().await,
+            },
+            None => std::future::pending().await,
+        }
+    };
+    let place = tokio::select! {
+        biased;
+        place = place(&project, user, Some(PLACE_WAIT)) => place?,
+        hash = ready => return Ok(redirect_to_clone(&hash)),
+    };
+    let selection = select(&project, view_of(&op), &request, Arc::default())?;
+    let abort_record = takes_abort_record(&request);
+    Ok(stream_response(project, selection, abort_record, place))
 }
 
-/// The full clone of one view, as [`clone_snapshot`] gives it.
-pub(crate) enum CloneSnapshot<E> {
-    /// The stored snapshot `hash`.
+pub(crate) fn view_of(op: &pb::StoredOperation) -> pb::View {
+    op.view.clone().unwrap_or_default()
+}
+
+/// The builds of clone snapshots that run in a project, by the protocol and the [`view_key`].
+#[derive(Default)]
+pub struct CloneBuilds(pub(crate) Mutex<HashMap<(CloneKind, String), BuildState>>);
+
+/// `None` until the build is done, then the hash of the snapshot, if there is one.
+type BuildState = watch::Sender<Option<Option<String>>>;
+
+/// The build of a clone snapshot, for one of those who share it. A build whose last client leaves
+/// goes on for [`Limits::clone_build_kept`](crate::server::project::Limits::clone_build_kept), and
+/// then ends.
+pub(crate) struct CloneBuild(watch::Receiver<Option<Option<String>>>);
+
+impl CloneBuild {
+    /// The hash of the snapshot once it is stored, or `None` if that failed.
+    pub(crate) async fn done(&mut self) -> Option<String> {
+        // An error is a build that panicked.
+        let done = self.0.wait_for(Option::is_some).await.ok()?;
+        done.clone().flatten()
+    }
+}
+
+/// What [`clone_snapshot`] found.
+pub(crate) enum Snapshot {
+    /// The hash of the stored snapshot.
     Stored(String),
-    /// A snapshot this call built and stored as `hash`.
-    Built { hash: String, body: Bytes },
-    /// A response larger than the cache limit, streamed instead of stored.
-    Streamed(BoxStream<'static, Result<Bytes, E>>),
+    /// It is being built.
+    Building(CloneBuild),
+    /// There will be none, so the caller sends the clone itself.
+    Missing,
 }
 
-/// The full clone of `kind` of the view `view_key`: its stored snapshot, or the chunks of
-/// `produce`, stored unless they outgrow the cache limit. Only one task of a project builds a
-/// snapshot at a time; concurrent cloners wait for it, then find it stored.
-pub(crate) async fn clone_snapshot<E: Send + 'static>(
-    project: &Project,
+/// The snapshot of the full clone of `kind` of the view of `op`. If there is none, it is built from
+/// the chunks of `produce`. All who ask for the same one share one build.
+///
+/// A snapshot only saves work: without one, the clone is streamed. So a build that fails is logged,
+/// and fails no clone. One that outgrows the cache limit is remembered until a prune, or until the
+/// clone has fewer commits ([`Storage::clone_exceeds`]). While
+/// [`Limits::clone_builds`](crate::server::project::Limits::clone_builds) others run, none is built:
+/// that bounds the memory of their plans and their files.
+///
+/// [`Storage::clone_exceeds`]: crate::server::storage::Storage::clone_exceeds
+pub(crate) async fn clone_snapshot<E, F>(
+    project: &Arc<Project>,
     kind: CloneKind,
-    view_key: &str,
-    produce: impl AsyncFnOnce() -> ApiResult<mpsc::Receiver<Result<Bytes, E>>>,
-) -> ApiResult<CloneSnapshot<E>>
+    op: &pb::StoredOperation,
+    produce: impl FnOnce() -> F + Send + 'static,
+) -> ApiResult<Snapshot>
 where
+    E: Send + 'static,
+    F: Future<Output = ApiResult<mpsc::Receiver<Result<Bytes, E>>>> + Send + 'static,
     ApiError: From<E>,
 {
     let storage = &project.storage;
-    if let Some(hash) = storage.clone_for_view(project.id, kind, view_key).await? {
-        return Ok(CloneSnapshot::Stored(hash));
+    let view_key = op
+        .view
+        .as_ref()
+        .map_or_else(|| view_key(&pb::View::default()), view_key);
+    if let Some(hash) = storage.clone_for_view(project.id, kind, &view_key).await? {
+        return Ok(Snapshot::Stored(hash));
     }
-    let _guard = project.clone_lock.lock().await;
-    if let Some(hash) = storage.clone_for_view(project.id, kind, view_key).await? {
-        return Ok(CloneSnapshot::Stored(hash));
+    let key = (kind, view_key);
+    let running = |builds: &HashMap<_, BuildState>| {
+        let build = builds.get(&key)?;
+        Some(Snapshot::Building(CloneBuild(build.subscribe())))
+    };
+    if let Some(build) = running(&project.clones.0.lock()) {
+        return Ok(build);
     }
-    let mut rx = produce().await?;
-    let limit = project.limits().clone_cache_max;
-    let mut chunks: Vec<Bytes> = Vec::new();
-    let mut size = 0u64;
-    while let Some(chunk) = rx.recv().await {
-        let chunk = chunk?;
-        size += chunk.len() as u64;
-        chunks.push(chunk);
-        if size > limit {
-            let head = futures::stream::iter(chunks.into_iter().map(Ok));
-            return Ok(CloneSnapshot::Streamed(
-                head.chain(ReceiverStream::new(rx)).boxed(),
-            ));
+    let commits = clone_size(project, op);
+    let most = project.limits().clone_cache_max;
+    if storage
+        .clone_exceeds(project.id, kind, most, commits)
+        .await?
+    {
+        return Ok(Snapshot::Missing);
+    }
+    let mut builds = project.clones.0.lock();
+    if let Some(build) = running(&builds) {
+        return Ok(build);
+    }
+    let Ok(permit) = project.caches().work.clones.clone().try_acquire_owned() else {
+        return Ok(Snapshot::Missing);
+    };
+    let (sender, done) = watch::channel(None);
+    builds.insert(key.clone(), sender.clone());
+    drop(builds);
+    let entry = BuildEntry {
+        project: project.clone(),
+        key,
+    };
+    let build = async move {
+        let _permit = permit;
+        let (project, (kind, view_key)) = (&entry.project, &entry.key);
+        let built = tokio::select! {
+            built = build_snapshot(project, *kind, view_key, commits, produce) => built,
+            () = abandoned(&sender, project.limits().clone_build_kept) => return,
+        };
+        let hash = built.unwrap_or_else(|err| {
+            tracing::error!(project = %project.key, ?kind, "caching a full clone failed: {err}");
+            None
+        });
+        sender.send_replace(Some(hash));
+    };
+    tokio::spawn(build.in_current_span());
+    Ok(Snapshot::Building(CloneBuild(done)))
+}
+
+/// The entry of a build in [`CloneBuilds`], which goes with it, however it ends.
+struct BuildEntry {
+    project: Arc<Project>,
+    key: (CloneKind, String),
+}
+
+impl Drop for BuildEntry {
+    fn drop(&mut self) {
+        self.project.clones.0.lock().remove(&self.key);
+    }
+}
+
+/// Returns once nobody has waited for `build` for as long as `kept`.
+async fn abandoned(build: &BuildState, kept: Duration) {
+    loop {
+        build.closed().await;
+        tokio::time::sleep(kept).await;
+        if build.receiver_count() == 0 {
+            return;
         }
     }
-    let body = Bytes::from(chunks.concat());
-    let hash = storage
-        .put_clone(project.id, kind, view_key, body.clone())
-        .await?;
+}
+
+/// How many commits the full clone of `op` has.
+fn clone_size(project: &Project, op: &pb::StoredOperation) -> usize {
+    project.with_graph(|graph| {
+        let refs = op
+            .view
+            .iter()
+            .flat_map(|view| view.bookmarks.iter().chain(&view.tags));
+        let ids = refs
+            .filter_map(|r| r.target.as_ref())
+            .flat_map(|target| target.added_ids());
+        let wants: Vec<_> = ids.filter_map(|id| graph.lookup(id)).collect();
+        graph.missing(&wants, &[]).len()
+    })
+}
+
+/// Builds and stores a snapshot, by way of a file; gives its hash. `None` if it outgrows the cache
+/// limit.
+async fn build_snapshot<E, F>(
+    project: &Project,
+    kind: CloneKind,
+    view_key: &str,
+    commits: usize,
+    produce: impl FnOnce() -> F,
+) -> ApiResult<Option<String>>
+where
+    F: Future<Output = ApiResult<mpsc::Receiver<Result<Bytes, E>>>>,
+    ApiError: From<E>,
+{
+    let storage = &project.storage;
+    // Another build may have ended since the caller looked.
+    if let Some(hash) = storage.clone_for_view(project.id, kind, view_key).await? {
+        return Ok(Some(hash));
+    }
+    let most = project.limits().clone_cache_max;
+    let mut chunks = produce().await?;
+    let file = tempfile::tempfile_in(storage.local_dir())?;
+    let mut file = tokio::fs::File::from_std(file);
+    let mut size = 0u64;
+    while let Some(chunk) = chunks.recv().await {
+        let chunk = chunk?;
+        size += chunk.len() as u64;
+        if size > most {
+            (storage.set_clone_exceeds(project.id, kind, most, commits)).await?;
+            tracing::info!(project = %project.key, ?kind, "the full clone is too large to cache");
+            return Ok(None);
+        }
+        file.write_all(&chunk).await?;
+    }
+    // Only this reports a failure of the last write.
+    file.flush().await?;
+    file.rewind().await?;
+    // Never in the place of the snapshot of a newer view.
+    let current = self::view_key(&project.current_view()) == view_key;
+    let view_key = current.then_some(view_key);
+    let hash = storage.put_clone(project.id, kind, view_key, file).await?;
     tracing::info!(project = %project.key, clone = %hash, ?kind, "cached full clone");
-    Ok(CloneSnapshot::Built { hash, body })
+    Ok(Some(hash))
 }
 
 fn redirect_to_clone(hash: &str) -> Response {
@@ -529,7 +765,7 @@ pub async fn clone_body(
     Ok((
         [(header::CONTENT_TYPE, CONTENT_TYPE_FETCH.to_owned())],
         cache_headers,
-        snapshot.into_body(),
+        stored_response(snapshot),
     )
         .into_response())
 }

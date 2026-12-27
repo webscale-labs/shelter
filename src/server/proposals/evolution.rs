@@ -4,9 +4,9 @@
 //! Each revision's stack is loaded from its pinned `base_commit_id..head_commit_id`
 //! ([`stack::load`](super::stack::load); history is read by commit ID, decision D4). A revision
 //! whose stack cannot be read (pruned, or too large), or that is older than the newest
-//! [`MAX_REQUEST_STACKS`](super::threads::MAX_REQUEST_STACKS) revisions, is a column with
-//! `available: false` and no cells; the next available revision compares against the last
-//! available one. A request's jj work shares one deadline ([`Budget`]).
+//! [`MAX_REQUEST_STACKS`](super::threads::MAX_REQUEST_STACKS) revisions, or than those that fill
+//! [`MAX_CELLS`], is `available: false` and no column of the matrix; the next available revision
+//! compares against the last available one. A request's jj work shares one deadline ([`Budget`]).
 //!
 //! - Rows are the change IDs of every revision, oldest first: a change first seen in a later
 //!   revision is placed after the change before it in that revision's stack.
@@ -16,7 +16,8 @@
 //!   `rebase_to_dest_parent` of the previous commit onto the new commit's parents gives the new
 //!   tree), `auto_rebased` (the same, in a revision the server recorded after a merge),
 //!   `rewritten` (anything else), and for a change gone from the stack `merged` (a group that
-//!   had merged by the revision's operation holds it) or `abandoned`, in the first revision it
+//!   had merged by the revision's operation holds it, or the target of the revision has its commit,
+//!   such as from another proposal) or `abandoned`, in the first revision it
 //!   is missing from only.
 //! - Each column lists the reviews submitted while it was the latest revision.
 //! - An interdiff from revision `A` to `B` lists the changes of `B` in stack order, then those
@@ -30,7 +31,7 @@
 //!   [`Limits::max_diff_bytes`](crate::server::project::Limits::max_diff_bytes); changes past them, or past the deadline, have
 //!   no diff and the interdiff is `truncated`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use jj_lib::backend::{ChangeId, CommitId};
 use jj_lib::object_id::ObjectId as _;
@@ -40,7 +41,8 @@ use super::dto::ProposalRevisionView;
 use super::reviews;
 use super::rows;
 use super::service;
-use super::stack::Stack;
+use super::stack;
+use super::stack::{Stack, StackCommit};
 use super::threads::{Budget, timed_out};
 use crate::AppState;
 use crate::server::entities::{proposal_revision, user};
@@ -53,6 +55,9 @@ use crate::server::repo::merges::{self, TooComplex};
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectPath;
 
+/// Most cells of a matrix of more than two revisions: 64 revisions of about 300 changes, or 10 of
+/// 2,000.
+pub const MAX_CELLS: usize = 20_000;
 /// Most diffs one interdiff computes.
 pub const MAX_INTERDIFF_DIFFS: usize = 100;
 
@@ -86,7 +91,7 @@ pub struct EvolutionChange {
     pub change_id: String,
     /// The first line of the description of the change's latest commit.
     pub description: String,
-    /// One cell per revision, in the order of [`ProposalEvolution::revisions`].
+    /// One cell per available revision, in the order of [`ProposalEvolution::revisions`].
     pub cells: Vec<EvolutionCell>,
 }
 
@@ -106,7 +111,7 @@ pub struct EvolutionReview {
 pub struct EvolutionRevision {
     pub revision: ProposalRevisionView,
     /// Its stack was read; otherwise (pruned, too large, or older than the revisions one
-    /// request reads) its cells are empty.
+    /// request reads) the matrix leaves it out.
     pub available: bool,
     /// Reviews submitted while it was the latest revision.
     pub reviews: Vec<EvolutionReview>,
@@ -226,6 +231,126 @@ async fn classify(
     .await
 }
 
+/// A revision whose stack was read.
+struct Column {
+    stack: Stack,
+    /// The server recorded it after a merge.
+    auto: bool,
+    /// The changes that had landed by then, among those that the revision before it holds.
+    landed: HashSet<ChangeId>,
+}
+
+/// The rows and cells of the matrix, before the commits are compared.
+struct Matrix {
+    order: Vec<ChangeId>,
+    cells: Vec<Vec<EvolutionCell>>,
+    /// The old and new commit of each cell in `pending`, which has its row, its column, and
+    /// whether the server recorded that.
+    pairs: Vec<(CommitId, CommitId)>,
+    pending: Vec<(usize, usize, bool)>,
+    /// The latest commit of each row.
+    latest: Vec<CommitId>,
+}
+
+/// The changes of the `columns`, oldest first: a new change goes after the change before it in its
+/// stack, or before the first known change after it when it leads the stack.
+fn rows_of(columns: &[Column]) -> Vec<ChangeId> {
+    // A circular list that starts at the placeholder 0: the rows by index, with their neighbours.
+    let mut rows: Vec<Option<&ChangeId>> = vec![None];
+    let (mut next, mut previous) = (vec![0], vec![0]);
+    let mut index: HashMap<&ChangeId, usize> = HashMap::new();
+    let mut insert =
+        |after: usize, change, index: &mut HashMap<_, _>, previous: &mut Vec<usize>| {
+            let (row, before) = (rows.len(), next[after]);
+            rows.push(Some(change));
+            next.push(before);
+            previous.push(after);
+            next[after] = row;
+            previous[before] = row;
+            index.insert(change, row);
+            row
+        };
+    for column in columns {
+        let mut seen = HashSet::new();
+        let mut leading: Vec<&ChangeId> = Vec::new();
+        let mut after: Option<usize> = None;
+        for commit in column.stack.commits() {
+            let change = &commit.change_id;
+            if !seen.insert(change) {
+                continue;
+            }
+            if let Some(&known) = index.get(change) {
+                let mut at = previous[known];
+                for change in leading.drain(..) {
+                    at = insert(at, change, &mut index, &mut previous);
+                }
+                after = Some(known);
+            } else if let Some(at) = after {
+                after = Some(insert(at, change, &mut index, &mut previous));
+            } else {
+                leading.push(change);
+            }
+        }
+        let mut at = previous[0];
+        for change in leading {
+            at = insert(at, change, &mut index, &mut previous);
+        }
+    }
+    let mut order = Vec::with_capacity(rows.len());
+    let mut at = next[0];
+    while let Some(change) = rows[at] {
+        order.push(change.clone());
+        at = next[at];
+    }
+    order
+}
+
+/// The matrix of `columns`, oldest first.
+fn matrix(columns: &[Column]) -> Matrix {
+    let order = rows_of(columns);
+    let mut cells = Vec::with_capacity(order.len());
+    let mut pairs = Vec::new();
+    let mut pending = Vec::new();
+    let mut latest = Vec::with_capacity(order.len());
+    for (row, change) in order.iter().enumerate() {
+        let mut before: Option<&CommitId> = None;
+        let mut last = None;
+        let mut transitions = Vec::with_capacity(columns.len());
+        for (index, column) in columns.iter().enumerate() {
+            let now = column.stack.commit_of(change);
+            let transition = match (now, before) {
+                (None, None) => None,
+                (Some(_), None) => Some(EvolutionTransition::New),
+                (Some(now), Some(before)) if now == before => Some(EvolutionTransition::Unchanged),
+                (Some(now), Some(before)) => {
+                    pending.push((row, index, column.auto));
+                    pairs.push((before.clone(), now.clone()));
+                    Some(EvolutionTransition::Rewritten)
+                }
+                (None, Some(_)) if column.landed.contains(change) => {
+                    Some(EvolutionTransition::Merged)
+                }
+                (None, Some(_)) => Some(EvolutionTransition::Abandoned),
+            };
+            transitions.push(EvolutionCell {
+                commit_id: now.map(CommitId::hex),
+                transition,
+            });
+            before = now;
+            last = now.or(last);
+        }
+        cells.push(transitions);
+        latest.extend(last.cloned());
+    }
+    Matrix {
+        order,
+        cells,
+        pairs,
+        pending,
+        latest,
+    }
+}
+
 /// The Evolution matrix of proposal `#number` (see the module documentation).
 pub async fn evolution(
     state: &AppState,
@@ -237,109 +362,83 @@ pub async fn evolution(
     let proposal = &current.row.proposal;
     let revisions = rows::revisions(&state.db, &proposal.id).await?;
     let mut budget = Budget::new(&current.snapshot);
-    // The newest revisions' stacks, as far as the budget goes.
+    // The newest revisions' stacks, as far as the budget and the matrix go.
     let mut stacks: Vec<Option<Stack>> = Vec::with_capacity(revisions.len());
+    let mut known: HashSet<ChangeId> = HashSet::new();
+    let mut columns = 0;
+    let mut full = false;
     for revision in revisions.iter().rev() {
-        stacks.push(if budget.take_stack() {
+        let mut stack = if !full && budget.take_stack() {
             revision_stack(&budget, &current.snapshot, revision).await?
         } else {
             None
-        });
+        };
+        if let Some(found) = &stack {
+            let changes = found.commits().iter().map(|commit| &commit.change_id);
+            let new: HashSet<&ChangeId> = changes.filter(|id| !known.contains(*id)).collect();
+            full = columns >= 2 && (known.len() + new.len()) * (columns + 1) > MAX_CELLS;
+            if full {
+                stack = None;
+            } else {
+                let new: Vec<ChangeId> = new.into_iter().cloned().collect();
+                known.extend(new);
+                columns += 1;
+            }
+        }
+        stacks.push(stack);
     }
     stacks.reverse();
+    let available: Vec<bool> = stacks.iter().map(Option::is_some).collect();
     // The change IDs of each merged group, with the operation that merged it.
-    let merged: Vec<(i64, HashSet<String>)> = current
+    let merged: Vec<(i64, HashSet<ChangeId>)> = current
         .groups
         .iter()
         .filter(|group| group.state == ProposalGroupState::Merged)
         .filter_map(|group| {
             let ids = serde_json::from_value::<Vec<String>>(group.merged_change_ids.clone()?);
-            Some((group.merged_op_seq?, ids.ok()?.into_iter().collect()))
+            let ids = ids.ok()?;
+            let ids = ids.iter().filter_map(|id| rows::change_id(id));
+            Some((group.merged_op_seq?, ids.collect()))
         })
         .collect();
-    let merged_by = |op_seq: i64, change: &ChangeId| {
-        let hex = change.reverse_hex();
-        merged
-            .iter()
-            .any(|(merged_at, ids)| *merged_at <= op_seq && ids.contains(&hex))
-    };
-
-    // Rows, oldest first: a new change goes after the change before it in its stack, or before
-    // the first known change after it when it leads the stack.
-    let mut order: Vec<ChangeId> = Vec::new();
-    for stack in stacks.iter().flatten() {
-        let mut seen = HashSet::new();
-        let mut leading: Vec<ChangeId> = Vec::new();
-        let mut after: Option<usize> = None;
-        for commit in stack.commits() {
-            let change = &commit.change_id;
-            if !seen.insert(change.clone()) {
-                continue;
-            }
-            if let Some(index) = order.iter().position(|known| known == change) {
-                let count = leading.len();
-                order.splice(index..index, leading.drain(..));
-                after = Some(index + count);
-            } else if let Some(index) = after {
-                order.insert(index + 1, change.clone());
-                after = Some(index + 1);
-            } else {
-                leading.push(change.clone());
+    let mut revisions_read: Vec<Column> = Vec::with_capacity(columns);
+    for (revision, stack) in revisions.iter().zip(stacks) {
+        let Some(stack) = stack else { continue };
+        let mut landed: HashSet<ChangeId> = HashSet::new();
+        for (_, changes) in merged.iter().filter(|(at, _)| *at <= revision.op_seq) {
+            landed.extend(changes.iter().cloned());
+        }
+        if let Some(before) = revisions_read.last() {
+            let gone: Vec<&StackCommit> = (before.stack.commits().iter())
+                .filter(|commit| stack.commit_of(&commit.change_id).is_none())
+                .filter(|commit| !landed.contains(&commit.change_id))
+                .collect();
+            if !gone.is_empty() {
+                let ids = (before.stack.commits().iter())
+                    .map(|commit| commit.commit_id.clone())
+                    .collect();
+                let project = current.snapshot.project();
+                let found = budget.run(stack::on_target(project, stack.base(), ids));
+                let found = found.await?;
+                let elsewhere = gone.iter().filter(|gone| found.contains(&gone.commit_id));
+                landed.extend(elsewhere.map(|commit| commit.change_id.clone()));
             }
         }
-        order.extend(leading);
+        revisions_read.push(Column {
+            stack,
+            auto: revision.trigger == ProposalRevisionTrigger::GroupMerged,
+            landed,
+        });
     }
-
-    // Transitions; pairs to classify in one job.
-    let mut cells: Vec<Vec<EvolutionCell>> = vec![Vec::with_capacity(revisions.len()); order.len()];
-    let mut pairs: Vec<(CommitId, CommitId)> = Vec::new();
-    let mut pending: Vec<(usize, usize, bool)> = Vec::new();
-    let mut previous: Option<&Stack> = None;
-    for (column, (revision, stack)) in revisions.iter().zip(&stacks).enumerate() {
-        let auto = matches!(
-            revision.trigger,
-            ProposalRevisionTrigger::AutoRebased | ProposalRevisionTrigger::GroupMerged
-        );
-        for (row, change) in order.iter().enumerate() {
-            let now = stack.as_ref().and_then(|stack| stack.commit_of(change));
-            let before = previous.and_then(|stack| stack.commit_of(change));
-            let transition = match (stack, now, before) {
-                (None, _, _) | (Some(_), None, None) => None,
-                (Some(_), Some(_), None) => Some(EvolutionTransition::New),
-                (Some(_), Some(now), Some(before)) if now == before => {
-                    Some(EvolutionTransition::Unchanged)
-                }
-                (Some(_), Some(now), Some(before)) => {
-                    pending.push((row, column, auto));
-                    pairs.push((before.clone(), now.clone()));
-                    Some(EvolutionTransition::Rewritten)
-                }
-                (Some(_), None, Some(_)) if merged_by(revision.op_seq, change) => {
-                    Some(EvolutionTransition::Merged)
-                }
-                (Some(_), None, Some(_)) => Some(EvolutionTransition::Abandoned),
-            };
-            cells[row].push(EvolutionCell {
-                commit_id: now.map(CommitId::hex),
-                transition,
-            });
-        }
-        if let Some(stack) = stack {
-            previous = Some(stack);
-        }
-    }
-    let latest: Vec<CommitId> = order
-        .iter()
-        .map(|change| {
-            stacks
-                .iter()
-                .rev()
-                .flatten()
-                .find_map(|stack| stack.commit_of(change))
-                .cloned()
-                .ok_or_else(|| ApiError::internal("a row without a commit"))
-        })
-        .collect::<ApiResult<_>>()?;
+    let Matrix {
+        order,
+        mut cells,
+        pairs,
+        pending,
+        latest,
+    } = tokio::task::spawn_blocking(move || matrix(&revisions_read))
+        .await
+        .map_err(ApiError::internal)?;
     let (relations, descriptions) = budget
         .run(classify(&current.snapshot, pairs, latest))
         .await?;
@@ -353,7 +452,7 @@ pub async fn evolution(
         }
     }
 
-    let submitted = reviews::load_reviews(state, proposal, &revisions).await?;
+    let submitted = reviews::load_reviews(state, proposal, &revisions, None, false).await?;
     let names = service::usernames(
         state,
         revisions
@@ -363,10 +462,10 @@ pub async fn evolution(
     .await?;
     let columns = revisions
         .iter()
-        .zip(&stacks)
-        .map(|(revision, stack)| EvolutionRevision {
+        .zip(available)
+        .map(|(revision, available)| EvolutionRevision {
             revision: ProposalRevisionView::of(revision, &names),
-            available: stack.is_some(),
+            available,
             reviews: submitted
                 .iter()
                 .filter(|review| review.revision == Some(i64::from(revision.version)))
@@ -563,4 +662,55 @@ pub async fn interdiff(
         changes,
         truncated,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::signing::CommitSignature;
+
+    fn column(changes: &[u16]) -> Column {
+        let id = |change: &u16| change.to_be_bytes().to_vec();
+        let commits: Vec<StackCommit> = (changes.iter().enumerate())
+            .map(|(index, change)| StackCommit {
+                commit_id: CommitId::new(id(change)),
+                change_id: ChangeId::new(id(change)),
+                parents: index
+                    .checked_sub(1)
+                    .map(|parent| CommitId::new(id(&changes[parent])))
+                    .into_iter()
+                    .collect(),
+                conflicted: false,
+                signed: false,
+                secure_sig: None,
+                signature: CommitSignature::Unsigned,
+            })
+            .collect();
+        let head = CommitId::new(id(changes.last().unwrap_or(&0)));
+        Column {
+            stack: Stack::new(CommitId::new(vec![0]), head, commits),
+            auto: false,
+            landed: HashSet::new(),
+        }
+    }
+
+    fn order(columns: &[&[u16]]) -> Vec<u16> {
+        let columns: Vec<Column> = columns.iter().map(|changes| column(changes)).collect();
+        let rows = rows_of(&columns);
+        let number = |change: &ChangeId| u16::from_be_bytes(change.as_bytes().try_into().unwrap());
+        rows.iter().map(number).collect()
+    }
+
+    #[test]
+    fn a_new_change_goes_beside_its_neighbours() {
+        assert_eq!(order(&[]), [0u16; 0]);
+        assert_eq!(order(&[&[1, 2, 3]]), [1, 2, 3]);
+        // After the change before it, or before the first known one.
+        assert_eq!(order(&[&[1, 3], &[1, 2, 3, 4]]), [1, 2, 3, 4]);
+        assert_eq!(order(&[&[3, 4], &[1, 2, 4]]), [3, 1, 2, 4]);
+        // Without a known one, at the end.
+        assert_eq!(order(&[&[1, 2], &[5, 6], &[4, 5, 7]]), [1, 2, 4, 5, 7, 6]);
+        // A moved change keeps its row.
+        assert_eq!(order(&[&[1, 2, 3], &[3, 1, 9]]), [1, 9, 2, 3]);
+    }
 }

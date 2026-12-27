@@ -116,8 +116,8 @@ Examples:
 | Hash | Use |
 | --- | --- |
 | SHA-1 | Git object IDs (§2.3) |
-| BLAKE3 (32-byte output) | Pack checksum (§3.5), clone snapshot hash and clone cache key (§5.7) |
-| SHA-256 | Reference server's pack IDs (§5.10.4) |
+| BLAKE3 (32-byte output) | Pack checksum (§3.5), clone cache key (§5.7) |
+| SHA-256 | Clone snapshot hash (§5.6.4), reference server's pack IDs (§5.10.4) |
 
 ---
 
@@ -146,7 +146,7 @@ their Git object databases unchanged.
 
 ### 2.2 Object format
 
-Each project has an object format, fixed at creation:
+Each project has an object format, given at creation (§5.4.1):
 
 ```proto
 message ObjectFormat {
@@ -283,7 +283,7 @@ Lines end with LF (`0x0A`) only. A CR is ordinary data.
 ```text
 pos = 0
 loop:
-    if pos == len(payload): message = ""; stop             (no separator)
+    if pos == len(payload): error "no empty line after the commit headers"
     if payload[pos] == LF: message = payload[pos+1:]; stop  (empty line)
     line = payload[pos : next LF]          no LF → error "truncated commit header"
     name = line up to its first space      no space, or space at index 0 → error
@@ -310,9 +310,12 @@ The first headers MUST be, in this exact order and each single-line:
 3. `author`;
 4. `committer`.
 
-Upper-case hex in `tree` or `parent` makes the commit malformed. A missing
+Upper-case hex in `tree` or `parent` makes the commit malformed, and so does a
+`parent` that is the root commit: only a commit without `parent` headers has
+the root commit as its parent, and Git can't read another. A missing
 or misplaced required header yields `expected "X" header, found "Y"` or
-`missing "X" header`. All remaining headers are *extra headers*. When a name
+`missing "X" header`. All remaining headers are *extra headers*. The first of them
+MUST be single-line if it is `encoding`. When a name
 repeats among the extra headers, the first occurrence wins.
 
 #### 2.6.4 Signatures
@@ -321,12 +324,13 @@ An `author` or `committer` value is decoded as follows:
 
 1. `right` = index of the **last** `>`. None is an error.
 2. `left` = index of the **first** `<`. None is an error.
-3. The name is the bytes before `left`, minus one trailing space if present.
+3. The name is the bytes before `left`, without the Unicode white space around
+   them.
 4. The email is the bytes between the run of `<` starting at `left` and the
-   run of `>` ending at `right`. An empty or inverted range is an error
-   (`empty identity`).
-5. After `right`, skip one space if present. Take the longest prefix made of
-   `+ - 0-9 space tab`. That prefix is the time text.
+   run of `>` ending at `right`, without the white space around them. An
+   inverted range is an error (`empty identity`).
+5. The bytes after `right`, without one leading space, are the time text. One
+   that isn't `+ - 0-9 space tab` is an error.
 6. Parse the time text (step 7). If it fails, use seconds `0` and offset `0`.
 7. Time parsing, which matches gitoxide:
    * Split on whitespace. The first token is the seconds. If it doesn't
@@ -406,15 +410,17 @@ this catches are:
 Sections 2.5–2.7 define exactly which objects are valid. The rules were
 derived from jj-lib 0.44's Git backend, which parses with gitoxide. That is
 why the decoder tolerates upper-case hex in `jj:trees`, `±hhmmss` offsets
-and unparseable times. The rules are:
+and times without digits. The rules are:
 
-* A receiver MUST accept every object §2.5–§2.7 accept. A server that is
+* A receiver MUST accept every object §2.5–§2.7 accept, up to the sizes of
+  §3.9. A server that is
   stricter would refuse commits jj writes, and a client that is stricter
   would fail fetches the server accepted.
 * A server MUST reject every object §2.5–§2.7 reject, because clients rely
   on the server to keep undecodable objects out of projects.
 * Later API versions MAY widen the accepted set to follow jj. They MUST NOT
-  narrow it, because projects already hold such objects.
+  narrow it, because projects already hold such objects. The exception is an
+  object that neither jj nor Git can read: nobody can fetch a project with one.
 
 ### 2.7 Symlinks and files
 
@@ -475,7 +481,8 @@ rules. A valid name:
 * contains no control characters, no Unicode whitespace, and none of
   `~ ^ : ? * [ \`;
 * splits on `/` into components that are all non-empty, none starting with
-  `.`, none ending with `.lock`.
+  `.`, none ending with `.lock`, and none longer than 250 bytes: Git keeps the
+  lock of a ref in `<component>.lock`, and file names have at most 255 bytes.
 
 Valid examples are `main`, `feature/x`, `v1.2.3`, `user@host`, `a@b{c}`,
 `naïve`, `@a` and `a/HEAD`. Invalid examples are `a.lock`, `a/.b`, `a..b`,
@@ -503,6 +510,11 @@ another, so bookmark `a` and bookmark `a/b` cannot coexist. This lets each
 name exist as a Git ref file. The server enforces the rule on the view a push
 would produce (§5.11.4). Across bookmarks and proposals, the reserved names
 above prevent the same conflict.
+
+**Commit IDs.** A push can't create a bookmark or tag whose name is 40 hex digits, in upper or
+lower case: jj and Git clients would read the name as a commit, or the commit's ID as the ref
+(§5.11.3). Existing refs with such names can still be moved and deleted. A project's default
+bookmark can't have such a name either.
 
 ### 2.11 Ref targets
 
@@ -586,7 +598,10 @@ payload. The rules are:
 
 * `data` MUST be exactly one zstd frame. Readers MUST reject trailing bytes
   and further frames, skippable frames included.
-* The frame's window log MUST NOT exceed 27.
+* The window that the frame's header asks for MUST NOT exceed 2^27 bytes. Readers
+  MUST check the header, also of a frame that declares its content size, and
+  also when that makes the content the window (single segment): zstd ignores
+  its own limit in calls that decompress such a frame at once.
 * The decompressed length MUST equal `size`. Readers decompress into a
   buffer of at most `size` bytes and fail on any difference.
 
@@ -657,6 +672,10 @@ Splitting a plan at commit boundaries keeps the order across packs.
 Receivers MUST tolerate redundant frames. That covers objects they already
 have and the same object twice.
 
+The reference server checks the order only for delta bases. A push of packs with
+another order is still complete (§5.11.6), and what the server sends is ordered
+by its own plan.
+
 ### 3.7 Streaming decoder *(reference behavior)*
 
 The reference `PackDecoder` is a state machine:
@@ -704,16 +723,34 @@ encode(payload, base):
 | --- | --- | --- |
 | Upload pack body | `max_pack_size`, default 1 GiB | n/a |
 | Inline push pack | `max_inline_pack_size`, default 8 MiB | n/a |
-| Decoded object `size` | 512 MiB | 1 GiB |
-| Delta window | 2^27 | 2^27 |
+| Frames of an uploaded pack | `max_pack_objects`, default 1,000,000 | n/a |
+| `size` of all frames of an uploaded pack together | `max_pack_decoded_size`, default 16 GiB | n/a |
+| Commits of an uploaded pack together | 256 MiB, where each new one counts 512 bytes more | n/a |
+| Memory for the commits and object list of an uploaded pack, with those of its base packs | the limit of §5.11.2 | n/a |
+| Decoded file `size` | 512 MiB | 1 GiB |
+| Decoded commit `size` | 4 MiB | 1 GiB |
+| Decoded tree `size` | 32 MiB | 1 GiB |
+| Decoded symlink `size` | 1 MiB | 1 GiB |
+| `size` of a zstd-delta frame and its base together | 2^27 bytes | n/a |
+| `data_len` of a frame, except a full frame of a file | `size` + 8 MiB | n/a |
+| Zstd window | 2^27 | 2^27 |
 | Fetch response header | n/a | 256 MiB |
 | Folders nested in each other | 512, for what a push adds | 512, for what a push adds |
 | Path of a file, folder, symlink or submodule | 4,096 bytes, for what a push adds | the same |
 | Parents of a commit | 1,000, for what a push adds | the same |
 | Sides of a conflicted commit | 1,000, for what a push adds | the same |
 
-A frame whose `size` exceeds the object limit is rejected before any
-allocation. The server reports it as `400 bad_pack`.
+A frame whose `size` exceeds the limit of its kind is rejected before any
+allocation. The server reports that, a delta whose base is too large, and a frame
+whose data is too long as `400 bad_pack`.
+
+The limits of a whole pack answer `413 too_large`; a client splits the pack.
+Without them, a few bytes could keep a server busy for hours: 16 KiB of zstd data
+decode to 512 MiB, and a delta of 100 bytes to a tree of a megabyte. A client
+with many versions of large folders therefore has to split its packs by
+`max_pack_decoded_size` long before they reach `max_pack_size`. A server MAY also
+answer `413 too_large` when delta bases that are not in its memory make it decode
+more than four times `max_pack_decoded_size`.
 
 The last four are not limits of the format: a client MUST accept deeper trees,
 longer paths, and commits with more parents or sides in a fetch. §6.1.5 and
@@ -787,6 +824,8 @@ message ServerInfo {
   uint64 max_pack_size = 4;
   uint64 max_inline_pack_size = 5;
   repeated string object_formats = 6;
+  uint64 max_pack_decoded_size = 7; // §3.9
+  uint64 max_pack_objects = 8;
 }
 
 message ObjectFormat {
@@ -973,23 +1012,24 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | --- | --- | --- |
 | 400 | `bad_message` | The body isn't the expected protobuf message, can't be read, or a query parameter is invalid (`invalid limit "x"`). Also the fallback code for other 4xx responses produced outside the handlers. |
 | 400 | `bad_project_path` | The path fails §2.9, or so does `UpdateProjectRequest.path`. Also a create at a subproject path, a move to one, and a move of a subproject. |
-| 400 | `bad_project_id` | `UpdateProjectRequest.project_id` is neither empty nor 16 bytes, or the `project_id` query parameter of `DELETE` is not 32 lower-case hex characters. |
+| 400 | `bad_project_id` | `UpdateProjectRequest.project_id` is neither empty nor 16 bytes, or the `project_id` query parameter (§5) is not 32 lower-case hex characters. |
 | 400 | `bad_description` | The description of a new or updated project has more than 2,048 bytes. |
 | 400 | `bad_object_format` | `CreateProjectRequest.object_format` is missing or fails §5.4.1. |
-| 400 | `bad_ref_name` | The default bookmark of a new or updated project is invalid, or reserved for proposal refs (§2.10). |
+| 400 | `bad_ref_name` | The default bookmark of a new or updated project is invalid, reserved for proposal refs, or looks like a commit ID (§2.10). |
 | 400 | `bad_ref_target` | A push's `expected` or `new_target` fails §2.11. |
-| 400 | `bad_pack` | Pack framing, magic, version, flags, varint, count, checksum, size limit, or decompression error, including zstd data that isn't exactly one frame. |
+| 400 | `bad_pack` | Pack framing, magic, version, flags, varint, count, checksum, the size limit of an object (§3.9), or decompression error, including zstd data that isn't exactly one frame. |
 | 400 | `bad_object_id` | A frame ID or base ID has the wrong length, or an object URL ID is bad. |
 | 400 | `missing_delta_base` | A delta base is not available (§3.4). |
 | 400 | `bad_object` | A commit, tree or symlink fails §2.5–§2.7. |
 | 400 | `object_id_mismatch` | A payload doesn't hash to its frame ID. |
 | 400 | `bad_pack_id` | A pack ID in `PushRequest.packs` or `?base=` is not 64 lower-case hex characters. |
-| 400 | `unknown_pack` | A pack ID was never uploaded to this project. |
+| 400 | `unknown_pack` | The server has no pack with that ID in this project: it was never uploaded, or it was dropped since (§5.10.3). |
 | 400 | `missing_object` | The push is not closed (§5.11.6). |
-| 400 | `tree_too_deep` | A pushed commit adds a folder nested more than 512 folders deep, or one that has more than 4,000,000 entries together with the folders around it (§5.11.6, §6.1.5). |
+| 400 | `tree_too_deep` | A pushed commit adds a folder nested more than 512 folders deep, or one that has more than 2,000,000 entries together with the folders around it (§5.11.6, §6.1.5). |
 | 400 | `path_too_long` | A pushed commit adds a path longer than 4,096 bytes (§5.11.6, §6.1.5). |
 | 400 | `too_many_parents` | A pushed commit has more than 1,000 parents (§5.11.2, §6.1.6). |
-| 400 | `too_many_sides` | A pushed commit is a conflict of more than 1,000 sides (§5.11.2, §6.1.6). |
+| 400 | `too_many_sides` | A pushed commit is a conflict of more than 1,000 sides, or has more conflict labels than root trees (§5.10, §5.11.2, §6.1.6). |
+| 400 | `too_many_refs` | A push would give the project more than 50,000 bookmarks and tags together (§5.11.2). |
 | 400 | `bad_kind` | Unknown kind in the object URL. |
 | 400 | `bad_clone_id` | The clone hash is not 64 lower-case hex characters. |
 | 401 | `unauthorized` | The request needs credentials and carries none (also a read of a project that is missing or not public), or it carries credentials of another scheme, a wrong, expired or revoked token, or an `Authorization` header that isn't visible ASCII (§7.2). |
@@ -1002,14 +1042,19 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | 404 | `clone_expired` | The clone snapshot is gone. Repeat the fetch. |
 | 405 | `method_not_allowed` | A known endpoint with the wrong method. |
 | 409 | `project_exists` | Creation of an existing project, or a move onto one. |
-| 409 | `project_id_mismatch` | The project at the path doesn't have the `project_id` a `PATCH` or `DELETE` names. |
+| 409 | `project_id_mismatch` | The project at the path doesn't have the `project_id` that the request names (§5). |
 | 409 | `concurrent_push` | The push, or a `PATCH`, lost the race for the next operation 5 times. |
 | 409 | `bookmark_pinned` | A push deletes a bookmark that a release pins (§5.11.6b). The message names the bookmark and the releases. |
 | 409 | `unsigned_commits` | A push moves a protected bookmark to a landing commit without a verified signature (§5.11.6b). The message names the bookmark and the commits, also any conflicted ones. |
 | 409 | `trunk_rule` | A push moves a protected bookmark to conflicted commits, all of them signed if the project requires it (§5.11.6b). The message names the bookmark and the commits. |
-| 413 | `too_large` | A body exceeds its limit (§4.6), or a `has` request lists more than 50,000 IDs. |
+| 413 | `too_large` | A body or a list in a request exceeds its limit (§4.6), a pack one of those of whole packs (§3.9), or the packs that a request names, or the project with them, that of the memory for them (§5.11.2). |
+| 413 | `upload_quota` | The caller's uploads that no push published have more than 128 GiB together (§5.10.3). |
 | 429 | `rate_limited` | Too many authentication attempts; retry after the `Retry-After` header. |
 | 408 | `request_timeout` | The body took too long to arrive (§4.6). |
+| 503 | `uploads_busy` | The caller already has two requests running that have or name packs (uploads, pushes, new proposals, scratch runs), or 16 fetches that the server plans for one client (all but full clones with a snapshot), or the server has no memory left for another large push, for more than a minute; retry after the `Retry-After` header. |
+| 503 | `timeout` | Decoding an upload took more than 45 minutes, or checking the pushed history more than 6 hours; push it in parts. |
+| 503 | `packs_checking` | The server still checks the packs that the push names (§5.11.2). Send the same request again. |
+| 503 | `projects_busy` | Others in use take all the memory for projects, and this one isn't loaded, or has no room for what the request adds; retry after the `Retry-After` header. |
 | 503 | `visitors_busy` | Too many requests without credentials at once; retry after the `Retry-After` header, or send credentials. |
 | 500 | `internal` | Storage failure or another server-side fault. |
 
@@ -1022,7 +1067,8 @@ the header. A rejected push is **not** an error. It answers `200` with
 | Request | Limit |
 | --- | --- |
 | `POST …/packs` | `max_pack_size` |
-| `POST …/push` | `max(64 MiB, max_inline_pack_size + 1 MiB)` |
+| `POST …/push` | `max_inline_pack_size` + 8 MiB, 10,000 ref updates, 4,096 packs, and 200,000 entries in all |
+| `?base=` of `POST …/packs` | 4,096, as far as they fit in the 64 KiB of a request line |
 | `POST …/fetch`, `POST …/has` | 8 MiB, and 200,000 entries in all |
 | Creating a project, and PATCH bodies | 1 MiB |
 | `PushRequest.pack` | `max_inline_pack_size` (checked after decoding the request) |
@@ -1064,9 +1110,9 @@ Project endpoints:
 * The path is checked before the project is loaded, and the project
   before endpoint-specific parameters. A missing project answers
   `404 project_not_found` on every endpoint except creation.
-* The POST and PATCH endpoint name is checked before the body is read. So is
-  the access to the project for `fetch`, `has`, `packs` and `push`, and again
-  once the body has arrived.
+* The POST and PATCH endpoint name is checked before the body is read. So are
+  the access to the project and the `project_id` guard for `fetch`, `has`, `packs`
+  and `push`, and again once the body has arrived.
 * Other methods answer `405 method_not_allowed`.
 * Unknown paths under `/api/shelter/` answer `404 not_found`. Other unknown
   paths answer `404` without an `Error` body.
@@ -1114,8 +1160,16 @@ Push, `has` and uploads define no response capabilities in version 1.
 `…` stands for `/api/shelter/v1/projects/{path}`. Reads of a
 public project (`GET` except `ops`, fetch, and `has`) work without credentials; every other
 request needs an authenticated caller (§7.2), and fails with
-`401 unauthorized` before anything else is checked. Wrong credentials fail
-the same way on every endpoint.
+`401 unauthorized` before anything but the project path is checked. Wrong
+credentials fail the same way on every endpoint.
+
+**Project guard.** Every request to an existing project takes the query parameter
+`project_id`, the project's ID as 32 lower-case hex characters; a `PATCH` has it
+in its body instead (§5.13). If another project is at the path, for example
+because the one that the client knows was moved and its path taken, the request
+fails with `409 project_id_mismatch` before it reads or changes anything. Another
+value answers `400 bad_project_id`. Without the parameter there is no check.
+Clients SHOULD send it for every project whose ID they have recorded.
 
 ### 5.1 `GET /api/shelter/v1/info`
 
@@ -1128,6 +1182,8 @@ Response: `ServerInfo`.
 | `capabilities` | `["abort-record", "proposals", "scheduled-deletion"]` |
 | `max_pack_size` | `1073741824` by default |
 | `max_inline_pack_size` | `8388608` by default |
+| `max_pack_decoded_size` | `17179869184` |
+| `max_pack_objects` | `1000000` |
 | `object_formats` | `["git"]` |
 
 A server lists in `capabilities` every feature it supports (§4.9).
@@ -1178,9 +1234,9 @@ reference server records the caller as the project's owner.
 | `object_format` is set | `400 bad_object_format` `missing object format` |
 | `name == "git"` | `bad_object_format` |
 | `object_id_length == 20` | `bad_object_format` |
-| `0 < change_id_length ≤ object_id_length` | `bad_object_format` |
-| `root_commit_id` and `empty_tree_id` are `object_id_length` bytes | `bad_object_format` |
-| `root_change_id` is `change_id_length` bytes | `bad_object_format` |
+| `change_id_length == 16` | `bad_object_format` |
+| `root_commit_id` is 20 zero bytes | `bad_object_format` |
+| `root_change_id` is 16 zero bytes | `bad_object_format` |
 | `empty_tree_id` is the hash of the empty tree | `bad_object_format` |
 | `default_bookmark` (`""` → `main`) is a valid ref name | `400 bad_ref_name` |
 | `description` has at most 2,048 bytes | `400 bad_description` |
@@ -1236,7 +1292,8 @@ Request: `FetchRequest`. Response: `200`,
    The server sends this before planning anything.
 9. Plan commit by commit (§6.1), passing as hints the indexed commits with
    the same change ID. After each commit, choose frames (§6.4) and append
-   them to the pack. The reference server flushes every 256 KiB.
+   them to the pack. The reference server flushes every 256 KiB, also in the
+   middle of a commit or a frame, and reads at most 4 MiB ahead of the client.
 10. Write the end record and trailer.
 
 The response is a consistent snapshot. Its objects match the view at
@@ -1272,7 +1329,7 @@ carries no proposal refs. For a full clone the server MAY answer:
 Location: clones/{hash}
 ```
 
-`hash` is the lower-case hex BLAKE3 of the complete response body (header
+`hash` is the lower-case hex SHA-256 of the complete response body (header
 and pack) that the server stored. The location is relative, so against
 `…/fetch` it resolves to `…/clones/{hash}`, which also works behind
 path-rewriting proxies.
@@ -1285,11 +1342,13 @@ path-rewriting proxies.
   tags, such as compaction or proposal ref updates, happened since.
 
 The reference server redirects whenever the clone cache is enabled. It
-builds the snapshot on first request, serializing builders per project,
-then redirects. If the body grows past the cache limit (default 256 MiB), it
-streams the response directly with `200` instead. Snapshots are shared by all
-cloners, so they never contain an abort record. A failure while building or
-streaming one aborts the connection.
+builds the snapshot on first request, once for all clients that ask for the same
+view, then redirects. A build ends five minutes after the last of them left. When it
+takes more than 15 seconds or fails, or 8 others run, the server streams the response
+with `200`, once the caller has a place for it (`503 uploads_busy`, §4.5). If the body
+grows past the cache limit (default 256 MiB), the server streams the response
+directly with `200` instead, and doesn't try to build a snapshot again until a
+prune, or until the clone has fewer commits. Snapshots are shared by all cloners, so they never contain an abort record.
 
 ### 5.7 `GET …/clones/{hash}`
 
@@ -1349,8 +1408,9 @@ A malformed path such as `objects/tree` without an ID answers
 Uploads a pack without publishing it.
 
 * Query: `base=ID`, repeated. Each names an earlier upload to **this
-  project**, published or not, whose objects may serve as delta bases.
-  Other query parameters are ignored.
+  project**, published or not, whose objects may serve as delta bases. Every
+  upload loads the lists of their objects, so clients SHOULD name only packs that
+  its deltas need. Other query parameters, except `project_id` (§5), are ignored.
 * Body: a pack, at most `max_pack_size` bytes.
 * Response: `PackUploadResponse`.
 
@@ -1363,12 +1423,16 @@ check magic/length/header, then the trailer checksum      → 400 bad_pack
 for each frame in order:
     received += 1
     len(id) ≠ L or (delta and len(base_id) ≠ L)           → 400 bad_object_id
+    size over the limit of the kind (§3.9)                → 400 bad_pack
+    a limit of the whole pack exceeded (§3.9)             → 413 too_large
     if delta: base payload from, in order:
         an earlier frame of this upload, a published object, an object of a base pack
         none                                              → 400 missing_delta_base
-    decode (size > 512 MiB, zstd failure, size mismatch)  → 400 bad_pack
+        larger than 2^27 bytes together with the payload  → 400 bad_pack
+    decode (zstd failure, size mismatch)                  → 400 bad_pack
     SHA-1 check                                           → 400 object_id_mismatch
     commit: §2.6 decode    tree: §2.5 decode    symlink: UTF-8   → 400 bad_object
+    commit: more conflict labels than root_tree terms     → 400 too_many_sides
     if (kind, id) seen earlier in this upload, or already published:
         don't store it again
 at the end record: data after it, or count mismatch       → 400 bad_pack
@@ -1377,6 +1441,9 @@ at the end record: data after it, or count mismatch       → 400 bad_pack
 Every frame is validated, including frames of objects the server already
 has, so an accepted upload contains no invalid frame. Validation completes
 before anything is stored, so a failed upload stores nothing.
+
+The reference server writes the body of a larger upload to a file, and decodes a
+few uploads at a time, in turns. It stops when the client leaves.
 
 #### 5.10.2 Response
 
@@ -1398,7 +1465,14 @@ before anything is stored, so a failed upload stores nothing.
   the object endpoint only when a push that names it is accepted and writes
   an operation.
 * A server MAY delete unpublished uploads after a grace period. The reference
-  `gc` waits 24 hours by default, matching the client's reuse window (§7.6.6).
+  server waits 24 hours, matching the client's reuse window (§7.6.6). It also
+  deletes packs that a compaction or a prune replaced, 10 minutes later. Naming a
+  deleted pack answers `400 unknown_pack`; a client that needs its objects uploads
+  them again.
+* The uploads of one user that no push has published have at most 128 GiB
+  together, as stored, over all projects, inline packs included. Another upload answers
+  `413 upload_quota` until a push publishes some, or they are deleted. Operators
+  can set another limit.
 
 #### 5.10.4 Reference stored pack *(reference behavior)*
 
@@ -1408,7 +1482,7 @@ recompressed with plain zstd for the full frame, and the uploaded delta frame
 is kept beside it when smaller. The stored file is:
 
 ```text
-file   = "SHSP" ‖ 0x01 ‖ 00 00 00 ‖ u64le(len(index)) ‖ index ‖ pack
+file   = "SHSP" ‖ 0x01 ‖ u24le(memory) ‖ u64le(len(index)) ‖ index ‖ pack
 index  = PackIndex protobuf (storage.proto)
 pack_id = hex(SHA-256(file))
 ```
@@ -1424,7 +1498,7 @@ were evaluated, or an error.
 
 | Field | Meaning |
 | --- | --- |
-| `packs` | Pack IDs from `…/packs` to publish. IDs already published are ignored. |
+| `packs` | Pack IDs from `…/packs` to publish. Those already published are ignored for as long as the server has them (§5.10.3). |
 | `pack` | Optional inline pack, ingested like §5.10 with `packs` as its `?base=` list. |
 | `bookmarks`, `tags` | Compare-and-swap updates. |
 | `proposals` | Compare-and-swap moves of existing proposal refs (§2.10). A push never creates or deletes one. |
@@ -1438,6 +1512,10 @@ In a `RefUpdate`, unset `expected` means "the ref must not exist", unset
 #### 5.11.2 Server algorithm
 
 ```text
+0. More than 10,000 updates or 4,096 packs            → 413 too_large
+   The commits and object lists of the unpublished packs, or those of the project
+   together with them, need more memory than the server allows
+                                                    → 413 too_large
 1. For every update (bookmarks, then tags, then proposals), validate
    expected and new_target if set (§2.11)          → 400 bad_ref_target, nothing evaluated
    message: "{field} of {bookmark|tag|proposal} \"{name}\": {reason}"
@@ -1455,6 +1533,8 @@ In a `RefUpdate`, unset `expected` means "the ref must not exist", unset
    c. Evaluate every update (§5.11.3).
    d. Check prefix conflicts (§5.11.4).
    e. If any result is STALE or INVALID: reject (§5.11.5).
+   e'. More bookmarks and tags than before, and than 50,000
+                                                    → 400 too_many_refs
    f. If no result is UPDATED: accept without writing (§5.11.5).
    g. Verify closure (§5.11.6)                       → 400 missing_object /
                                                       tree_too_deep / path_too_long
@@ -1472,9 +1552,21 @@ In a `RefUpdate`, unset `expected` means "the ref must not exist", unset
 The messages of (b') are
 `commit {hex}: {n} parents are more than the 1000 allowed` and
 `commit {hex}: a conflict of {n} sides has more than the 1000 allowed`. No push
-can publish the packs of the overlay then, so the server drops them at once, as
+can publish a pack with that commit, so the server drops it at once, as
 in §5.11.6. Whatever else reads uploaded packs before they are published, for
 example to open a proposal from them, makes the same check first.
+
+The reference server does the work of (b') and (g) before it takes the lock of
+step 3, as it can take hours, and reports its outcome in the order above. It goes
+on when the client leaves. A request waits for it for 20 seconds, and then answers
+`503 packs_checking`. The client MUST then send the same request, with the same
+packs, again after a short wait, as often as it gets this answer. It finds the
+running check, or its result, which is kept for an hour, unless the server restarts,
+the project is pruned or compacted, or 32 later checks of the caller have ended.
+Otherwise the check runs again. The answer has published
+nothing, and the same holds for a proposal or a scratch run that names packs. What
+the caller may do (their access to the project, §5.11.3 and §5.11.6b) is read
+inside step 3, so a ban or a lost role also stops a push that is already running.
 
 #### 5.11.3 Evaluating one update
 
@@ -1487,6 +1579,7 @@ current target, or unset.
 | 1 | the name is valid (§2.10) | `INVALID` | `invalid ref name` |
 | 2 | the name hasn't appeared earlier among updates of the same kind | `INVALID` | `ref updated twice in one push` |
 | 2a | a bookmark update that creates a ref (`actual` unset, `new_target` set) doesn't use a reserved name: `pr-N`, or a name whose first `/`-component is `pr-N` (§2.10) | `INVALID` | `bookmark name {name} is reserved for proposal refs` |
+| 2a′ | a bookmark or tag update that creates a ref doesn't use a name of 40 hex digits (§2.10) | `INVALID` | `{kind} name {name} looks like a commit ID` |
 | 2b | a proposal update's name has the form `pr-N` | `INVALID` | `proposal ref names have the form pr-N` |
 | 2c | …the proposal ref exists (`actual` set) | `INVALID` | `proposal {name} does not exist; proposals are opened through the REST API` |
 | 2d | …`new_target` is set | `INVALID` | `proposal refs cannot be deleted by a push; close the proposal instead` |
@@ -1559,13 +1652,13 @@ doesn't already have:
 4. No new commit may add a folder that is nested too deep, or a path that is
    too long (§6.1.5), else `400 tree_too_deep` with
    `commit {hex}: the folder {path} is nested more than 512 folders deep`
-   (or `… and those around it have more than 4000000 entries together`, which
-   also counts what they are compared with), or
+   (or `… and those around it have more than 2000000 entries together`), or
    `400 path_too_long` with
    `commit {hex}: the path {path} is longer than 4096 bytes`. The middle of a
-   long `{path}` is left out. No push can publish the packs of the overlay
-   then, so the server drops them at once instead of after the upload grace
-   period: naming them again answers `400 unknown_pack`.
+   long `{path}` is left out. No push can publish a pack with that commit
+   then, so the server drops it at once instead of after the upload grace
+   period: naming it again answers `400 unknown_pack`. The other packs of the
+   push stay.
 
 By the argument in §6.1.4 this proves the closure invariant for the new
 commits. A client's planner MAY skip more than the server's, for example
@@ -1644,7 +1737,8 @@ With `trunk_merge_no_conflicts`, no landing commit may be conflicted. A
 violation fails the whole push with `409 unsigned_commits` when a landing
 commit has no verified signature, else with `409 trunk_rule`, message
 `{bookmark} only takes commits that follow its rules; not signed with a verified key: {hex}, …; conflicted: {hex}, …`
-(each part only when it applies). A delete lands nothing. Nothing is written
+(each part only when it applies). Each part names at most 10 commits, followed by
+` and {n} more ({total} in all)`. A delete lands nothing. Nothing is written
 on either error, so a client can fix the commits and push again.
 
 Proposal merges are not pushes: the server moves the target bookmark itself,
@@ -1795,6 +1889,8 @@ Other query parameters are ignored. `project_id` is the guard of §5.13.2.
 * The request is idempotent: while a deletion is pending, it answers the date
   that is set, and never moves it. After a cancellation (§5.15), a new request
   starts a new delay.
+* *(reference behavior)* The deletion holds only while the user who requested it last maintains the
+  project and isn't banned. Otherwise the project stays, and a new request starts a new delay.
 * Until then the project works as before, on every endpoint. The schedule
   belongs to the `project_id`, so it stays with the project when it moves.
 * Deletion removes the project's refs, operation log and stored objects.
@@ -2003,6 +2099,15 @@ Only what a commit *adds* counts:
   conflict between two commits at the limit couldn't be pushed. Where the same
   Git tree is the root tree of another commit, it is measured like any tree.
 
+A folder of a new tree and the folders around it also have at most 2,000,000
+entries together, because the walk holds them all at once.
+
+Every planner, also one that builds a fetch response, SHOULD bound the memory of
+the base trees it compares with. The reference planner holds at most 1,000,000
+entries of them at once, and at most 1,000,000 move sources per commit. It leaves
+out the bases that don't fit, the last parents and hints first. That is always
+safe: it plans again what only those have, which receivers tolerate (§3.6).
+
 512 is the deepest that every common client can read. Git built with MSVC stops
 at 512 levels (`core.maxTreeDepth`; other builds stop at 2,048), and macOS opens
 paths of up to 1,024 bytes, which is 512 folders with names of one character.
@@ -2015,9 +2120,10 @@ of some kilobytes whose paths fill gigabytes of memory.
 
 A planner whose output becomes a push refuses a commit with
 
-* more than 1,000 parents, where one that is named twice counts twice; or
-* more than 1,000 conflict sides, which is a root tree of more than 1,999 terms
-  (§2.6).
+* more than 1,000 parents, where one that is named twice counts twice;
+* more than 1,000 conflict sides, which is a root tree of more than 1,999 terms; or
+* more conflict labels than `root_tree` terms (§2.6). Such labels are all empty, or
+  the commit would be malformed. jj ignores them, and never writes any.
 
 It checks this before it reads the parents or trees of the commit, and a server
 before any of its steps does (§5.11.2). A commit that the server has already is
@@ -2159,24 +2265,35 @@ wins.
 * A bearer token is sent as `Authorization: Bearer {token}`. A user name and
   password are sent as HTTP Basic.
 * `SHELTER_TOKEN`, when non-empty, overrides stored credentials.
-* Timeouts are 15 s to connect and 60 s without receiving data.
+* Timeouts are 15 s to connect and 60 s without receiving data. Uploads
+  (`packs` and `push`) instead fail when the server takes no data for 180 s, or
+  gives no answer within 60 minutes after the body.
 
-### 7.3 Object format check
+### 7.3 Object format and project check
 
 Before every clone, fetch and push, compare all six `ObjectFormat` fields
 (§2.2) with the local repository and stop on any difference.
+
+Every project request of a remote carries the `project_id` recorded for it as
+the guard `?project_id=`. With `409 project_id_mismatch`, stop: the project at
+the path is another one, whose refs and history have nothing to do with the
+remote-tracking refs, and which must not get the local history. Before a fetch,
+a push or a new proposal, `GET` the project and record its default bookmark.
 
 ### 7.4 Clone
 
 1. Discover (§7.1). Check that the default local format matches before
    touching disk.
-2. Create a non-colocated, Git-backed jj repository and compare formats.
+2. Create a Git-backed jj repository, colocated per `git.colocate` (on by
+   default), and compare formats.
 3. Save the remote.
 4. Fetch with an empty `FetchRequest`. That is a full clone, so expect a 303
    (§5.6.4). Don't record synthetic predecessors.
 5. If `git.track-default-bookmark-on-clone` is true (the default), track the
    default bookmark.
-6. Create a working-copy commit on the default bookmark's target.
+6. Set the repository's revset alias `trunk()` to the default bookmark, since
+   jj's own default only knows the usual names.
+7. Create a working-copy commit on the default bookmark's target.
 
 ### 7.5 Fetch
 
@@ -2184,22 +2301,30 @@ Before every clone, fetch and push, compare all six `ObjectFormat` fields
 
 | Field | Value |
 | --- | --- |
-| `haves` | Deduplicated added IDs of every remote bookmark and remote tag (all remotes), every local bookmark and every local tag, kept only if present in the local index |
+| `haves` | Deduplicated added IDs of every remote bookmark and remote tag (all remotes), every local bookmark and every local tag, kept only if present in the local index; the heads that an earlier fetch received before it failed (§7.5.3) |
 | `bookmarks` | `-b` names, else empty |
 | `skip_tags` | `--no-tags` |
 | `wants` | empty |
 | `capabilities` | `["abort-record"]` |
+| `proposals` | The refs `pr-N` of the tracked proposals |
+
+In a shallow Git repository, some haves have ancestors that Git left out. The
+client claims them all the same, since the server only relies on what a new
+commit's parents have. If a received commit then lacks a parent, a delta its
+base, or a ref of the answer or an entry of `wants` its commit, the client starts again with only the haves that have no shallow root
+(`.git/shallow`) among their ancestors.
 
 #### 7.5.2 Streaming import
 
 1. Read until a complete `varint(len) ‖ FetchResponseHeader` is buffered.
    Reject `len` over 256 MiB.
 2. Feed the rest into the pack decoder. For each frame:
-   * resolve a delta base from recently received payloads (LRU, 1024 entries,
-     each ≤ 4 MiB) or the local object database, else fail with "the server
-     sent a delta against … which is missing locally";
+   * resolve a delta base from recently received payloads (LRU of 64 MiB) or
+     the local object database, else fail with "the server sent a delta
+     against … which is missing locally";
    * decode with a 1 GiB size limit;
    * decode trees (§2.5) and commits (§2.6) to validate them;
+   * fail if a parent of a commit was neither received nor is here;
    * before the first commit, write the empty tree;
    * write the payload into the Git object database, which computes the ID.
      A mismatch aborts.
@@ -2208,20 +2333,28 @@ Before every clone, fetch and push, compare all six `ObjectFormat` fields
 
 #### 7.5.3 Resume
 
-* A transport error, or a stream ending before the trailer, is an
-  *interruption*. Pack errors, object errors and abort records are fatal.
-* On interruption, retry up to 3 times. Before each retry, add to `haves` the
+* A transport error, a stream ending before the trailer, or a `502`, `503` or
+  `504` is an *interruption*. Pack errors, object errors, abort records and
+  every other server error are fatal, and so is an interruption before the first
+  byte of an answer.
+* On interruption, retry. Wait 1 s before the first retry, and twice as long
+  before each next one, up to 30 s. Give up after 6 retries in a row that
+  brought no new commit. Before each retry, add to `haves` the
   heads of the commits received so far, meaning received commits that aren't
   a parent of another received commit. Frames arrive in dependency order, so
   each received commit's closure is complete.
 * The header of the last attempt is the one applied.
-* Received heads are registered with jj even when the fetch finally fails.
+* Received heads are registered with jj even when the fetch finally fails, and
+  recorded in `.jj/repo/shelter/received/<remote>`, one hex ID per line. The
+  next fetch adds those that jj still keeps from garbage collection to its
+  `haves`. A fetch that succeeds removes the file.
 
 #### 7.5.4 Applying the view
 
 All of this happens in one jj transaction. The reference client delegates
-bookmark import to jj-lib 0.44 (`git::import_some_refs`) and implements tag
-import itself with the same rules. This section states those rules so a
+bookmark import to jj-lib 0.44 (`git::import_some_refs`), without
+`abandon-unreachable-commits`. It abandons and rewrites commits itself, and
+implements tag import itself with the same rules. This section states those rules so a
 client without jj-lib reaches the same result.
 
 ##### 7.5.4.1 Steps
@@ -2231,16 +2364,55 @@ client without jj-lib reaches the same result.
    weren't requested.
 2. Every bookmark target MUST exist locally as a commit, else fail with
    "… points to commit … which the server did not send".
-3. Take `.jj/repo/shelter/refs.lock`.
+3. Take `.jj/repo/shelter/refs.lock`, which every command holds while it changes
+   refs, and load the repository as it is by then. If it has recorded a newer
+   `op_seq` of the server than that of the view, fetch again under the lock and
+   apply that answer: an older view would move refs back.
 4. Make the Git refs `refs/remotes/<remote>/*` match the bookmarks, only the
    requested names when partial. Delete first, so `a` can become `a/b`. A
-   client that doesn't mirror Git refs skips this step.
+   client that doesn't mirror Git refs skips this step. Each ref is
+   compare-and-swapped from the value just read.
 5. Apply the bookmark changes (§7.5.4.2) with kind *bookmark*.
 6. Unless `skip_tags`, apply the tag changes with kind *tag*. Tags go second,
    so the bookmark pass still sees the old tag targets as pins, and the tag
    pass then abandons commits that only old tags reached.
 7. Commit the transaction. Then rebase descendants of abandoned and rewritten
    commits (§7.5.4.6) and update the working copy if it moved.
+8. Record the `op_seq` of the view with the remote, then release the lock.
+
+Between steps 5 and 6, the tracked proposal refs are applied by the same rules
+as untracked remote bookmarks, with one more pin (§7.5.4.4): the old target of a
+ref that the server no longer has, unless
+`GET /api/v1/projects/{path}/proposals/{n}` says `merged`. For a proposal that
+merged, or whose ref moved, the answer also lists the merged groups. An old
+commit whose change is in one of them, and that §7.5.4.5 doesn't rewrite, is
+recorded as rewritten into the visible commit of its change below the
+`merged_head_commit_id` of the group. If there isn't exactly one, it is recorded
+as abandoned, with the `merged_head_commit_id` in place of its parents. If that
+commit isn't visible here, the old one is a pin.
+
+For every kind of ref, an old commit is not rewritten (§7.5.4.5) into a new
+version of it, and what a bookmark of the remote has is a pin, by these rules,
+with all refs as they are after the fetch:
+
+1. A commit that a tracked bookmark of the remote has stays.
+2. A commit stays if a local bookmark that is at or ahead of its tracked remote
+   bookmark `B` has it, the new version isn't on `B`, and that either doesn't
+   have `B` as an ancestor, or has commits as ancestors that neither `B` nor the
+   local bookmark has, but a bookmark that didn't have the old commit.
+3. A commit that an untracked bookmark or a proposal ref has stays, unless the new
+   version is on the default bookmark.
+
+Of several new versions left, those on the default bookmark win. The heads that
+the proposal refs have after the fetch are pins in the passes before theirs.
+
+For proposal refs, an abandoned commit without an abandoned or rewritten parent,
+but with a rewritten descendant, gets the parents of the new version of the
+nearest one in place of its own: it may have landed with another proposal.
+
+A partial view (§5.6) removes no proposal ref: the commits that a
+merge made of the proposal come with the bookmarks, and local work follows only
+if both arrive together.
 
 ##### 7.5.4.2 Applying one kind
 
@@ -2431,7 +2603,8 @@ combine. Each selected bookmark is then classified:
 | update | pushed | pushed |
 
 Before sending, the commits each update would publish are checked. They
-need descriptions unless `--allow-empty-description`, may not match
+need descriptions unless `--allow-empty-description`, an author and a committer with
+name and email, may not match
 `git.private-commits` unless `--allow-private`, and must pass §2.6.6.
 Conflicted commits get a warning, and an error when they would land on the
 project's default bookmark without `--allow-conflicts`. A failed check is
@@ -2465,29 +2638,38 @@ A push with no new targets skips `has`.
 
 * Plan `missing` with predecessor hints (§6.3).
 * Encode each item with §3.8, using the item's suggested base.
-* Split into packs of at most `max_pack_size` bytes. Each pack ends right
-  after a commit frame. A pack's size is
+* Split into packs of about 64 MiB, 256 MiB of payloads and 250,000 objects. Each
+  pack ends right after a commit frame, so a commit that adds more makes a
+  larger pack, of at most `max_pack_size` bytes. A pack's size is
   `8 + frame bytes + 1 + len(varint(count)) + 32`. A single commit whose
   frames alone exceed the limit is an error naming the commit.
+* Build each pack only when the one before is uploaded.
 
 #### 7.6.4 Sending
 
 ```mermaid
 flowchart TD
-    A[packs built] --> B{exactly one pack and size ≤ max_inline_pack_size?}
+    A[first pack built] --> B{no other pack and size ≤ max_inline_pack_size?}
     B -- yes --> C[POST push with inline pack]
     B -- no --> D{any packs?}
     D -- no --> E[POST push, no pack]
     D -- yes --> F[GET view: each update's actual must equal expected or new target]
     F -- lease broken --> G[fail: fetch first]
-    F -- ok --> H[POST packs?base=all pack IDs so far, in order]
-    H --> I[record pending upload; append pack_id unless empty]
+    F -- ok --> H[POST packs?base=packs with delta bases]
+    H --> I[record pending upload; append pack_id unless empty; build the next pack]
     I --> H
     H -- done --> J[POST push with packs list]
 ```
 
-Every upload names, as `?base=`, the reused pending packs and every earlier
-pack of this push, so deltas may cross pack boundaries.
+Deltas may cross pack boundaries: every upload names, as `?base=`, the reused
+pending packs, and the earlier packs of this push that have the base of one of its
+deltas. A URL has no room for the names of too many packs, so with more than 500
+reused ones, an upload names none of them, and only makes deltas against the
+earlier packs of this push.
+
+A bare upload, for a scratch run or a new proposal, puts the head commit into a
+pack of its own. When only the head is rewritten afterwards, the other packs can
+still be reused (§7.6.6).
 
 #### 7.6.5 Retries
 
@@ -2495,6 +2677,8 @@ pack of this push, so deltas may cross pack boundaries.
 | --- | --- |
 | `413 too_large` | Refresh limits from `GET /api/shelter/v1/info`, persist them, rebuild packs, retry once. |
 | `unknown_pack` or `missing_object`, with pending packs reused | Drop the reused entries, replan without them, retry once. |
+| `503 uploads_busy` or `projects_busy`, for `fetch`, `has`, and a request that has or names packs | Send the request again after 1 s, then 2, 4, 8 and from there 10 s, up to 60 times. |
+| `503 packs_checking` | Wait 2 s and send the request again, without a limit. |
 | anything else | Fail. |
 
 #### 7.6.6 Pending uploads
@@ -2511,21 +2695,33 @@ uploaded-at = 1767225600      # Unix seconds
 * Each successful upload appends an entry.
 * Entries older than 24 hours are ignored. Unparseable files are treated as
   empty.
-* A push reuses every entry with at least one commit in `missing`. It lists
-  the entry's packs in `PushRequest.packs` and treats its commits as present.
-* An accepted push clears the file.
+* A push reuses an entry only if all its commits are in `missing`, since the
+  server publishes every commit in a pack that a push names: an entry may have an
+  earlier version of a commit that the user has replaced, say to remove a secret.
+  The parents of its commits must be on the server or in another reused entry. The
+  push lists the entry's packs in `PushRequest.packs` and treats its commits as
+  present.
+* An accepted push, or a proposal created with the packs, removes the entries it
+  named.
 
 #### 7.6.7 Results
 
-* **Accepted.** Set each `name@remote` to the new target, tracked, or remove
-  it for deletions. Clear pending uploads, export the remote's Git refs and
-  commit the jj transaction.
-* **Rejected.** Discard the transaction and report each `STALE` result as
+* **Accepted.** Take `refs.lock` and load the repository again (§7.5.4.1), but
+  don't snapshot the working copy yet: what was edited during the push must not
+  amend the published commit, which only becomes immutable with this step. Set
+  each `name@remote` to the new target, tracked, or remove it for deletions. If
+  the repository has seen the `op_seq` of the response or a later one, leave a ref
+  that is neither at its old nor at its new target: a fetch has moved it on. Create
+  the bookmarks of `-c` and `--named`, export the remote's Git refs, commit the
+  jj transaction, and record the `op_seq`.
+* **Rejected.** Report each `STALE` result as
   "bookmark X moved on the server (to A) since it was last fetched (at B);
   run `shl fetch` first". Report `INVALID` results with the server's
   message.
 * A retried push whose first response was lost is accepted with `UNCHANGED`
-  results and recorded like any accepted push.
+  results and recorded like any accepted push. So that a retry sends the same
+  commits, commits signed for a push (`git.sign-on-push`) are committed to the
+  repository before it.
 
 ---
 
@@ -2554,7 +2750,7 @@ uploaded-at = 1767225600      # Unix seconds
 | Project path segments | 2 |
 | Project segment length | 1–100 |
 | Subproject slug length | 1–32 |
-| Ref name length | 1–255 bytes |
+| Ref name length | 1–255 bytes, each component ≤ 250 |
 | Pack magic, version | `SHPK`, 1 |
 | Pack header, trailer | 8 bytes, 32 bytes |
 | Empty pack | 42 bytes |
@@ -2565,9 +2761,17 @@ uploaded-at = 1767225600      # Unix seconds
 | zstd level (reference) | 3 |
 | `max_pack_size` default | 1 GiB |
 | `max_inline_pack_size` default | 8 MiB |
-| Push body limit | max(64 MiB, inline + 1 MiB) |
+| `max_pack_decoded_size` default | 16 GiB |
+| `max_pack_objects` default | 1,000,000 |
+| Commits of an uploaded pack | ≤ 256 MiB |
+| Delta and base together, uploads | ≤ 2^27 bytes |
+| Push body limit | inline + 8 MiB, 200,000 entries |
+| Ref updates, packs of a push | ≤ 10,000, ≤ 4,096 |
+| Bookmarks and tags of a project | ≤ 50,000 |
+| Unpublished uploads of a user, default | 128 GiB |
+| Uploads and pushes of a user at once | 2 |
 | Fetch and `has` body limit | 8 MiB, 200,000 entries |
-| Server object size limit | 512 MiB |
+| Server object size limit | file 512 MiB, tree 32 MiB, commit 4 MiB, symlink 1 MiB |
 | Client object size limit | 1 GiB |
 | Nested folders that a push may add | ≤ 512 |
 | Path that a push may add | ≤ 4096 bytes |
@@ -2578,7 +2782,8 @@ uploaded-at = 1767225600      # Unix seconds
 | Hint commits | 10,000 |
 | `has` IDs per request | ≤ 50,000 (server enforces) |
 | Abort record message | ≤ 1 MiB |
-| Fetch resume retries | 3 |
+| Fetch resume retries without a new commit | 6, after 1 to 30 s |
+| Client pack target | 64 MiB, 256 MiB of payloads, 250,000 objects |
 | Clone cache limit default | 256 MiB |
 | Clone snapshot grace | 600 s |
 | Pending upload reuse window | 24 h |

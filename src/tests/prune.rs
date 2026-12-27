@@ -1,6 +1,8 @@
 //! `prune` and the release of superseded packs against a temporary store
 //! shared by two server processes.
 
+use std::time::Duration;
+
 use bytes::Bytes;
 use prost::Message as _;
 use sha2::Digest as _;
@@ -9,7 +11,7 @@ use shelter_proto::pb;
 use treat::axum::Router;
 use treat::axum::http::StatusCode;
 
-use super::objects::{git_commit, object_id};
+use super::objects::{Objects, git_commit, object_id};
 use super::{TestStore, call, create_project, push_pack, storage_id, update, view};
 use crate::server::pack_file;
 use crate::server::project::Limits;
@@ -20,6 +22,7 @@ use crate::server::push;
 use crate::server::push::Authority;
 use crate::server::push::Publish;
 use crate::server::push::PushContext;
+use crate::server::storage::HiddenRef;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
 use crate::server::storage::Released;
@@ -151,7 +154,11 @@ async fn prune_and_release_remove_unreachable_objects() {
             ..expected
         }
     );
-    assert_eq!(report.pack_id, dry.pack_id);
+    // A dry run writes no pack.
+    assert_eq!(
+        (dry.pack_id, dry.removed_bytes),
+        (None, report.removed_bytes)
+    );
     assert_eq!(store.clone_count(project).await, 0);
     let new_pack = report.pack_id.clone().unwrap();
     let op = storage.latest_op(project).await.unwrap().unwrap();
@@ -558,4 +565,139 @@ async fn pins_keep_proposal_history_through_pushes_compaction_and_prune() {
         let (actual, _) = call(&fresh, "GET", &uri, Vec::new()).await;
         assert_eq!(actual, status, "commit {}", hex::encode(id));
     }
+}
+
+/// While a compaction copies packs, such as from a slow S3 server, pushes go on, and it then keeps them.
+#[tokio::test]
+async fn pushes_go_on_while_packs_are_copied() {
+    const LONG: Duration = Duration::from_secs(20);
+    let store = TestStore::new().await;
+    let limits = Limits {
+        compact_min_packs: 2,
+        ..Limits::default()
+    };
+    let state = store.state(limits).await;
+    let app = super::router(state.clone());
+    let id = create(&app).await;
+    let project = state
+        .registry
+        .get(&ProjectPath::parse(PATH).unwrap())
+        .await
+        .unwrap();
+    let mut head: Option<Bytes> = None;
+    let mut push_next = async |name: &str| {
+        let parents: Vec<&Bytes> = head.iter().collect();
+        let (pack, commit) = git_commit(name, &parents, &[("f.txt", name.as_bytes(), None)]);
+        let expected = head.clone();
+        push(&app, pack, expected.as_ref(), &commit).await;
+        head = Some(commit);
+    };
+    push_next("first").await;
+    let first = store.asset_file(&store.pack_ids(id).await[0]);
+    push_next("second").await;
+
+    // Whoever opens the pipe waits: the compaction that the third push starts.
+    let pipe = first.with_extension("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    let content = std::fs::read(&first).unwrap();
+    std::fs::rename(&pipe, &first).unwrap();
+    push_next("third").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let others = async {
+        push_next("fourth").await;
+        push_next("fifth").await;
+    };
+    tokio::time::timeout(LONG, others)
+        .await
+        .expect("a push waits");
+    assert_eq!(project.current_op().packs.len(), 5);
+
+    // That one fails, and the next has them all.
+    std::fs::rename(&first, &pipe).unwrap();
+    std::fs::write(&first, content).unwrap();
+    drop(std::fs::OpenOptions::new().write(true).open(&pipe).unwrap());
+    let compact = async {
+        while project.maybe_compact().await.unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(LONG, compact).await.unwrap();
+    assert_eq!(project.current_op().packs.len(), 1);
+    for name in ["first", "second", "third", "fourth", "fifth"] {
+        let file = object_id(ObjectKind::File, name.as_bytes());
+        assert_eq!(get_object(&app, &file).await, StatusCode::OK, "{name}");
+    }
+}
+
+/// The packs of a hidden ref can hold other commits, whose parents a prune removes. They neither keep a
+/// later prune from running nor cost the hidden commit objects that it shares with them.
+#[tokio::test]
+async fn unrelated_commits_beside_a_hidden_one_dont_count() {
+    let store = TestStore::new().await;
+    let storage = store.storage.clone();
+    let key = ProjectPath::parse(PATH).unwrap();
+    let app = store.app(Limits::default()).await;
+    let id = create(&app).await;
+    let (pack, kept) = git_commit("kept", &[], &[("a.txt", b"a\n", None)]);
+    push(&app, pack, None, &kept).await;
+    // A bookmark that goes away, with a folder that the server therefore has.
+    let mut objects = Objects::new();
+    let folder = objects.tree(&[("shared.txt", b"shared\n")]);
+    let tree = objects.tree_entries(&[("40000", "folder", &folder)]);
+    let gone = objects.commit(1, &[], &tree, "gone");
+    let bookmark = |expected, new| vec![update("topic", expected, new)];
+    push_pack(&app, PATH, objects.finish(), bookmark(None, Some(&gone))).await;
+    push_pack(&app, PATH, Bytes::new(), bookmark(Some(&gone), None)).await;
+
+    let mut objects = Objects::new();
+    let unrelated: Vec<Bytes> = (2..10)
+        .map(|seed| objects.commit(seed, &[&gone], &tree, "on what goes away"))
+        .collect();
+    let hidden = objects.commit(20, &[&kept], &tree, "hidden");
+    let (status, body) = call(&app, "POST", &format!("{PROJECT}/packs"), objects.finish()).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let pack = pb::PackUploadResponse::decode(body).unwrap().pack_id;
+    let project = Registry::new(storage.clone(), Limits::default())
+        .get(&key)
+        .await
+        .unwrap();
+    let hidden = HiddenRef {
+        name: "scratch".into(),
+        commit: hidden,
+        packs: vec![pack],
+        expires_at: now_millis() + 3_600_000,
+    };
+    let seq = project.current_op().seq;
+    assert!(storage.put_hidden_ref(id, seq, &hidden).await.unwrap());
+
+    let report = prune::prune(storage.clone(), &key, false).await.unwrap();
+    assert_eq!((report.removed_commits, report.removed_objects), (1, 1));
+    let again = prune::prune(storage.clone(), &key, false).await.unwrap();
+    assert_eq!(again.op_seq, None);
+    let project = Registry::new(storage, Limits::default())
+        .get(&key)
+        .await
+        .unwrap();
+    assert!(
+        project
+            .hidden_commit(&hidden.commit)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let shared = object_id(ObjectKind::File, b"shared\n");
+    for (kind, id) in [
+        (ObjectKind::Tree, &tree),
+        (ObjectKind::Tree, &folder),
+        (ObjectKind::File, &shared),
+    ] {
+        project.read_payload(None, kind, id).await.unwrap();
+    }
+    assert!(!project.has_object(ObjectKind::Commit, &gone));
+    assert!(
+        unrelated
+            .iter()
+            .all(|id| !project.has_object(ObjectKind::Commit, id))
+    );
 }

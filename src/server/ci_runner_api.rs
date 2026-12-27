@@ -45,10 +45,12 @@ use crate::server::ci_automation::{
     self, FlakeChange, JOB_ORDER, JOB_ROW, Job, JobKind, Manifest, Outcome, Published,
     TrunkArtifacts,
 };
+use crate::server::ci_effects::{self, immediate};
 use crate::server::ci_graph::{BuildGraph, BuildGraphHead};
 use crate::server::ci_options::cache_project;
 use crate::server::ci_report::read_report;
 use crate::server::ci_runners::{self, RunnerRow, TRUSTED};
+use crate::server::ci_scratch;
 use crate::server::ci_shelter_pins::{self, JobInputs};
 use crate::server::nix_cache::Bundle;
 use crate::server::project::Project;
@@ -56,9 +58,9 @@ use crate::server::project_data::ProjectFiles;
 use crate::server::query::statement;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::scip_index::ScipResult;
+use crate::server::secrets::{self, SecretUse};
 use crate::server::storage::{ProjectId as StorageProjectId, now_millis};
 use crate::server::typeid::ProjectId;
-use crate::server::{ci_effects, ci_scratch, secrets};
 
 /// Maximum JSON request body size (4 MiB).
 const MAX_JSON_BODY: usize = 4 << 20;
@@ -386,6 +388,9 @@ struct Lease {
     /// for the project on a runner that an admin or the operator answers for.
     uploader: String,
     running: bool,
+    /// Whether the runner said that it has the job. If not, it never started: the answer to its poll got
+    /// lost, or the runner stopped at that moment.
+    confirmed: bool,
     expires_at: Option<i64>,
     /// Whether the runner may still have the job: someone can pause it or take its trust away, and who
     /// answers for it can lose the right to do that.
@@ -400,6 +405,7 @@ impl FromQueryResult for Lease {
             runner: row.try_get(prefix, "runner_id")?,
             uploader: row.try_get(prefix, "uploader")?,
             running: row.try_get::<String>(prefix, "status")? == "running",
+            confirmed: row.try_get(prefix, "lease_confirmed")?,
             expires_at: row.try_get(prefix, "lease_expires_at")?,
             allowed: row.try_get(prefix, "allowed")?,
         })
@@ -410,7 +416,7 @@ impl Lease {
     /// The leases for which `condition` holds.
     fn select(condition: &str) -> String {
         format!(
-            "SELECT {JOB_ROW}, status, runner_id, lease_token_hash, lease_expires_at,
+            "SELECT {JOB_ROW}, status, runner_id, lease_token_hash, lease_confirmed, lease_expires_at,
                     coalesce((SELECT r.owner_id FROM ci_runners r WHERE r.id = runner_id
                               AND r.scope_project_id IS NOT NULL AND r.owner_id <> 'server'),
                              project_id) AS uploader,
@@ -659,10 +665,15 @@ pub async fn handle_poll(state: &AppState, headers: HeaderMap, body: Body) -> Re
     let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
 
     loop {
+        if state.background.is_closing() {
+            return StatusCode::NO_CONTENT.into_response();
+        }
         // Register notification BEFORE checking DB to avoid missed wakeups.
         let notified = state.runner_hub.job_notify.notified();
         // A paused runner waits here like one for which there is nothing, until it is resumed.
-        let claimed = if full {
+        // Nor does a stopping server give out jobs, whose reports its exit would cut off. The poll waits
+        // on, as the runner would ask again at once.
+        let claimed = if full || state.background.is_stopping() {
             Ok(None)
         } else {
             try_claim_job(state, &runner).await
@@ -674,10 +685,10 @@ pub async fn handle_poll(state: &AppState, headers: HeaderMap, body: Body) -> Re
                     "UPDATE ci_runners SET active_jobs = active_jobs + 1 WHERE id = ?",
                     [runner.id.as_str().into()],
                 ));
-                return match busy.await {
-                    Ok(_) => json_ok(&PollAnswer::Job(Box::new(claimed))),
-                    Err(err) => internal(err),
-                };
+                if let Err(error) = busy.await {
+                    tracing::warn!(runner = %runner.id, "could not count a runner's jobs: {error}");
+                }
+                return json_ok(&PollAnswer::Job(Box::new(claimed)));
             }
             Ok(None) => {}
             Err(err) => return internal(err),
@@ -687,7 +698,8 @@ pub async fn handle_poll(state: &AppState, headers: HeaderMap, body: Body) -> Re
             return StatusCode::NO_CONTENT.into_response();
         }
         let remaining = deadline - now_inst;
-        let _ = tokio::time::timeout(remaining, notified).await;
+        let wait = tokio::time::timeout(remaining, notified);
+        state.background.until_close(wait).await;
     }
 }
 
@@ -734,7 +746,7 @@ async fn try_claim_job(state: &AppState, runner: &RunnerRow) -> anyhow::Result<O
     let sql = format!(
         "UPDATE sandbox_jobs
          SET status = 'running', runner_id = ?1, lease_token_hash = ?2, lease_expires_at = ?3,
-             attempt = attempt + 1, log = NULL
+             lease_confirmed = 0, attempt = attempt + 1, log = NULL
          WHERE id = (SELECT j.id FROM sandbox_jobs j JOIN ci_runners r ON r.id = ?1 AND r.token_hash = ?4
                      WHERE {} ORDER BY {JOB_ORDER} LIMIT 1)
          RETURNING {JOB_ROW}",
@@ -767,7 +779,7 @@ async fn try_claim_job(state: &AppState, runner: &RunnerRow) -> anyhow::Result<O
                     Some(lease) if lease.allowed => return Ok(Some(claimed)),
                     Some(lease) => {
                         let reason = "The runner may no longer run this job.";
-                        lose_job(state, &lease, None, reason).await?;
+                        lose_job(state, &lease, None, reason, Vec::new()).await?;
                     }
                     None => {}
                 }
@@ -1146,7 +1158,14 @@ pub async fn handle_put_file(
         let mut used = 0;
         let mut entries = tokio::fs::read_dir(&dir).await?;
         while let Some(entry) = entries.next_entry().await? {
-            used += entry.metadata().await?.len();
+            // The runner sends a file again if it got no answer.
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|file| file != name && is_file_name(file))
+            {
+                used += entry.metadata().await?.len();
+            }
         }
         let file = tempfile::NamedTempFile::new_in(&dir)?.into_temp_path();
         std::io::Result::Ok((used, file))
@@ -1239,11 +1258,12 @@ pub(crate) fn file_body(file: tokio::fs::File) -> Body {
     }))
 }
 
-/// Keeps the job of `lease` with its runner for another lease time. Gives whether it still had it.
+/// Keeps the job of `lease` with its runner for another lease time, and notes that it has got the job. Gives
+/// whether it still had it.
 async fn renew(db: &DatabaseConnection, lease: &Lease) -> Result<bool, DbErr> {
     let renewed = db
         .execute_raw(statement(
-            "UPDATE sandbox_jobs SET lease_expires_at = ?
+            "UPDATE sandbox_jobs SET lease_expires_at = ?, lease_confirmed = 1
              WHERE id = ? AND status = 'running' AND lease_token_hash = ?",
             [
                 lease_end().into(),
@@ -1512,6 +1532,12 @@ async fn read_published(uploads: &Path) -> anyhow::Result<Vec<Published>> {
 /// On disk, because a job outlives a restart of this server.
 async fn remember_published(uploads: &Path, published: Vec<Published>) -> anyhow::Result<()> {
     let mut all = read_published(uploads).await?;
+    // The runner sends an export again if it got no answer.
+    all.retain(|known| {
+        published
+            .iter()
+            .all(|new| new.store_path != known.store_path)
+    });
     all.extend(published);
     let staged = uploads.join("published.new");
     tokio::fs::write(&staged, serde_json::to_vec(&all)?).await?;
@@ -1582,24 +1608,14 @@ async fn complete_alone(
         // Already completed by a request whose answer got lost, or given to another runner.
         return Ok(());
     };
-    record_uses(state, job, &req).await;
+    let uses = secret_uses(state, job, &req).await?;
     if req.status == RunnerJobStatus::Cancelled || !lease.allowed {
-        if job.kind == JobKind::Effect {
-            // It used the secrets, although its result does not count.
-            let used =
-                ci_effects::record_remote_effect_result(state, &job.project_id, job.id, &req);
-            if let Err(error) = used.await {
-                tracing::error!(
-                    job = job.id,
-                    "could not record what a stopped effect used: {error:#}"
-                );
-            }
-        }
         lose_job(
             state,
             &lease,
             None,
             "The runner may no longer run this job.",
+            uses,
         )
         .await?;
         return Ok(());
@@ -1620,6 +1636,7 @@ async fn complete_alone(
             Outcome::without_manifest(CheckStatus::Error, log)
         }
     };
+    outcome.uses = uses;
     outcome.report = req
         .report_json
         .and_then(|json| read_report(json.into_bytes(), &mut outcome.log));
@@ -1638,34 +1655,37 @@ async fn complete_alone(
     Ok(())
 }
 
-/// Puts the uses of the project's secrets that the runner reports in the audit log.
-async fn record_uses(state: &AppState, job: &Job, req: &CompleteRequest) {
-    let hits: BTreeMap<String, u64> = req
-        .credential_hits
-        .iter()
-        .map(|hit| (hit.rule_id.clone(), hit.hits))
-        .collect();
-    let recorded = async {
-        if !hits.is_empty()
-            && let Some(credentials) =
-                secrets::fetch_credentials_for_project(state, &job.project_id).await?
-        {
-            secrets::record_source_fetches(
-                state,
-                &job.project_id,
-                Some(job.id),
-                &credentials,
-                &hits,
-            )
-            .await?;
-        }
-        anyhow::Ok(())
-    };
-    if let Err(error) = recorded.await {
-        tracing::error!(
-            job = job.id,
-            "could not record the use of the project's credentials: {error:#}"
-        );
+/// The uses of the project's secrets that the runner reports. An error of the database is one: the
+/// runner then reports again.
+async fn secret_uses(
+    state: &AppState,
+    job: &Job,
+    req: &CompleteRequest,
+) -> Result<Vec<SecretUse>, DbErr> {
+    if job.kind == JobKind::Effect {
+        let (hits, signs) = (&req.credential_hits, &req.ssh_signs);
+        return ci_effects::secret_uses(&state.db, &job.project_id, hits, signs).await;
+    }
+    if req.credential_hits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let hits = req.credential_hits.iter();
+    let hits = hits.map(|hit| (hit.rule_id.clone(), hit.hits)).collect();
+    match secrets::fetch_credentials_for_project(state, &job.project_id).await {
+        Ok(credentials) => Ok(credentials.map_or_else(Vec::new, |credentials| {
+            secrets::source_fetches(&credentials, &hits)
+        })),
+        Err(error) => match error.downcast::<DbErr>() {
+            Ok(error) => Err(error),
+            Err(error) => {
+                tracing::error!(
+                    job = job.id,
+                    ?hits,
+                    "could not record the use of the project's credentials: {error:#}"
+                );
+                Ok(Vec::new())
+            }
+        },
     }
 }
 
@@ -1685,17 +1705,9 @@ async fn outcome_of(
         RunnerJobStatus::Error | RunnerJobStatus::Cancelled => CheckStatus::Error,
     };
     if job.kind == JobKind::Effect {
-        let recorded =
-            ci_effects::record_remote_effect_result(state, &job.project_id, job.id, req).await;
         let mut outcome = Outcome::without_manifest(status, std::mem::take(log));
-        match recorded {
-            Ok(result) => outcome.result = result,
-            // The effect ran, whatever became of its audit log.
-            Err(error) => tracing::error!(
-                job = job.id,
-                "could not record what an effect used: {error:#}"
-            ),
-        }
+        let result = req.effect_result.as_ref().map(serde_json::to_string);
+        outcome.result = result.transpose()?;
         return Ok(outcome);
     }
     if job.kind == JobKind::Scratch {
@@ -1759,20 +1771,19 @@ async fn outcome_of(
         }
         JobKind::Cache => {
             // Without a manifest there was no flake, so nothing to add.
+            let mut progress = false;
             if status == CheckStatus::Passed && req.manifest_json.is_some() {
                 let published = read_published(&uploads).await?;
-                ci_automation::finish_cache_job(
-                    state,
-                    project,
-                    job,
-                    &manifest,
-                    &req.attempted,
-                    &published,
-                    log,
+                let attempted = &req.attempted;
+                progress = ci_automation::finish_cache_job(
+                    project, job, &manifest, attempted, &published, log,
                 )
                 .await?;
             }
-            return Ok(Outcome::without_manifest(status, std::mem::take(log)));
+            return Ok(Outcome {
+                progress,
+                ..Outcome::without_manifest(status, std::mem::take(log))
+            });
         }
         JobKind::Trunk | JobKind::Deploy => {
             let artifacts = if status == CheckStatus::Passed {
@@ -1816,8 +1827,13 @@ async fn uploaded_artifacts(
     for derivation in plan.effects {
         let name = derivation_file_name(&derivation).context("An effect has a bad derivation")?;
         let file = effects.join(name);
+        // A server that stopped after it staged the closure, and before it stored the end of the job, gets
+        // the result again.
+        let (data, project, commit) =
+            (&state.data_dir, &lease.job.project_id, &lease.job.commit_id);
+        let staged = ci_effects::effect_closure_file(data, project, commit, &derivation)?;
         ensure!(
-            tokio::fs::try_exists(&file).await?,
+            tokio::fs::try_exists(&file).await? || tokio::fs::try_exists(staged).await?,
             "The runner did not send the inputs of the effect {derivation}"
         );
         artifacts.effects.push((derivation, file));
@@ -1845,7 +1861,7 @@ async fn store_end(
     outcome: Outcome,
     image: Option<String>,
 ) -> anyhow::Result<bool> {
-    if !ci_automation::store_outcome(state, job, Some(hash), outcome, image).await? {
+    if !ci_automation::store_outcome(state, job, Some(hash), outcome, image).await {
         return Ok(false);
     }
     state.runner_hub.finish_live(job);
@@ -1886,10 +1902,12 @@ async fn lose_job(
     lease: &Lease,
     expired: Option<i64>,
     reason: &str,
+    uses: Vec<SecretUse>,
 ) -> anyhow::Result<bool> {
     let job = &lease.job;
     // An effect may have changed something already.
-    let again = job.kind != JobKind::Effect
+    let may_have_run = job.kind == JobKind::Effect && lease.confirmed;
+    let again = !may_have_run
         && (job.tries() < ci_automation::MAX_ATTEMPTS
             || (expired.is_none() && job.builds_bookmark()));
     if !again {
@@ -1908,7 +1926,7 @@ async fn lose_job(
                 return Ok(false);
             }
         }
-        let log = if job.kind == JobKind::Effect {
+        let log = if may_have_run {
             let before: Option<String> = state
                 .db
                 .query_one_raw(statement(
@@ -1926,10 +1944,12 @@ async fn lose_job(
         } else {
             format!("{reason} The job ran {} times; not retried.", job.tries())
         };
-        return end_job(state, job, &lease.hash, CheckStatus::Error, log).await;
+        let mut outcome = Outcome::without_manifest(CheckStatus::Error, log);
+        outcome.uses = uses;
+        return store_end(state, job, &lease.hash, outcome, None).await;
     }
-    let requeued = state
-        .db
+    let txn = state.db.begin_with_options(immediate()).await?;
+    let requeued = txn
         .execute_raw(statement(
             "UPDATE sandbox_jobs
              SET status = 'queued', runner_id = NULL, lease_token_hash = NULL,
@@ -1945,6 +1965,8 @@ async fn lose_job(
     if requeued.rows_affected() == 0 {
         return Ok(false);
     }
+    secrets::record_uses(&txn, Some(job.id), &job.project_id, &uses).await?;
+    txn.commit().await?;
     state.runner_hub.finish_live(job);
     remove_uploads(state, job).await;
     state.runner_hub.notify_jobs();
@@ -1995,10 +2017,18 @@ pub(crate) async fn end_leases(state: &AppState, id: &str, reason: &str) -> anyh
         Lease::select("status = 'running' AND runner_id = ?"),
         [id.into()],
     ));
+    let mut failed = None;
     for lease in leases.all(&state.db).await? {
-        lose_job(state, &lease, None, reason).await?;
+        // The other jobs have to stop too.
+        if let Err(error) = lose_job(state, &lease, None, reason, Vec::new()).await {
+            tracing::error!(
+                job = lease.job.id,
+                "could not take a job from its runner: {error:#}"
+            );
+            failed = Some(error);
+        }
     }
-    Ok(())
+    failed.map_or(Ok(()), Err)
 }
 
 /// Ends the live output of jobs that are gone, for example with their project.
@@ -2032,8 +2062,19 @@ pub(crate) async fn reap_expired_leases(state: &AppState, now: i64) -> anyhow::R
         {
             continue;
         }
-        let reason = "The runner stopped answering.";
-        count += usize::from(lose_job(state, &lease, Some(now), reason).await?);
+        let reason = if lease.confirmed {
+            "The runner stopped answering."
+        } else {
+            "The runner never confirmed that it got this job."
+        };
+        match lose_job(state, &lease, Some(now), reason, Vec::new()).await {
+            Ok(lost) => count += usize::from(lost),
+            // The next round tries it again.
+            Err(error) => tracing::warn!(
+                job = lease.job.id,
+                "could not take a job from a runner that is gone: {error:#}"
+            ),
+        }
     }
     Ok(count)
 }
@@ -2058,35 +2099,47 @@ pub(crate) async fn end_abandoned_jobs(state: &AppState) -> anyhow::Result<usize
         .await?;
     let mut count = 0;
     for job in jobs {
-        if job.kind == JobKind::Eval {
-            count += usize::from(ci_automation::move_evaluation(state, &job, &abandoned).await?);
-            continue;
+        match end_abandoned_job(state, &job, &abandoned).await {
+            Ok(ended) => count += usize::from(ended),
+            // The next round tries it again.
+            Err(error) => tracing::warn!(
+                job = job.id,
+                "could not end a job that no CI runner can take: {error:#}"
+            ),
         }
-        let log = format!(
-            "No CI runner for {} takes this project's jobs any more. Start this again once one does.",
-            job.target_system
-        );
-        let txn = state.db.begin_with_options(ci_effects::immediate()).await?;
-        let ended = txn
-            .execute_raw(statement(
-                format!(
-                    "UPDATE sandbox_jobs AS j SET status = 'error', effects_ready = 1, log = ?, finished_at = ?
-                     WHERE id = ? AND {abandoned}"
-                ),
-                [log.into(), now_millis().into(), job.id.into()],
-            ))
-            .await?;
-        if ended.rows_affected() == 0 {
-            continue;
-        }
-        if job.kind == JobKind::Proposal {
-            ci::show_abandoned(&txn, &job, local).await?;
-        }
-        txn.commit().await?;
-        ci_automation::finished(state, &job).await;
-        count += 1;
     }
     Ok(count)
+}
+
+/// Ends `job` if the SQL condition `abandoned` still holds for it. Gives whether it did.
+async fn end_abandoned_job(state: &AppState, job: &Job, abandoned: &str) -> anyhow::Result<bool> {
+    if job.kind == JobKind::Eval {
+        return Ok(ci_automation::move_evaluation(state, job, abandoned).await?);
+    }
+    let log = format!(
+        "No CI runner for {} takes this project's jobs any more. Start this again once one does.",
+        job.target_system
+    );
+    let txn = state.db.begin_with_options(ci_effects::immediate()).await?;
+    let ended = txn
+        .execute_raw(statement(
+            format!(
+                "UPDATE sandbox_jobs AS j SET status = 'error', effects_ready = 1, log = ?, finished_at = ?,
+                     cache_failures = cache_failures + (kind = 'cache')
+                 WHERE id = ? AND {abandoned}"
+            ),
+            [log.into(), now_millis().into(), job.id.into()],
+        ))
+        .await?;
+    if ended.rows_affected() == 0 {
+        return Ok(false);
+    }
+    if job.kind == JobKind::Proposal {
+        ci::show_abandoned(&txn, job, state.ci.is_some()).await?;
+    }
+    txn.commit().await?;
+    ci_automation::finished(state, job).await;
+    Ok(true)
 }
 
 /// Deletes uploads of jobs that no runner has any more, which a server that stopped left.
@@ -2128,34 +2181,41 @@ async fn sweep_uploads(state: &AppState) -> anyhow::Result<()> {
 
 /// Spawns the background lease expiry reaper task.
 pub(crate) fn spawn_lease_reaper(state: AppState) {
-    tokio::spawn(async move {
+    state.background.clone().spawn(async move {
         if let Err(error) = sweep_uploads(&state).await {
             tracing::warn!("could not delete old uploads of CI runners: {error:#}");
         }
-        let mut interval = tokio::time::interval(LEASE_REAP_INTERVAL);
-        loop {
-            interval.tick().await;
-            if let Err(error) = sweep_live(&state).await {
-                tracing::warn!("could not end the live output of deleted jobs: {error:#}");
-            }
-            match reap_expired_leases(&state, now_millis()).await {
-                Ok(n) if n > 0 => {
-                    tracing::info!(reaped = n, "reaped expired remote CI runner leases");
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!("failed to reap expired CI runner leases: {error:#}");
-                }
-            }
-            match end_abandoned_jobs(&state).await {
-                Ok(0) => {}
-                Ok(ended) => tracing::info!(ended, "ended jobs that no CI runner can take"),
-                Err(error) => {
-                    tracing::warn!("failed to end jobs that no CI runner can take: {error:#}");
-                }
-            }
-        }
+        state
+            .background
+            .clone()
+            .every(LEASE_REAP_INTERVAL, move || {
+                let state = state.clone();
+                async move { reap(&state).await }
+            });
     });
+}
+
+/// One pass of [`spawn_lease_reaper`].
+async fn reap(state: &AppState) {
+    if let Err(error) = sweep_live(state).await {
+        tracing::warn!("could not end the live output of deleted jobs: {error:#}");
+    }
+    match reap_expired_leases(state, now_millis()).await {
+        Ok(n) if n > 0 => {
+            tracing::info!(reaped = n, "reaped expired remote CI runner leases");
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!("failed to reap expired CI runner leases: {error:#}");
+        }
+    }
+    match end_abandoned_jobs(state).await {
+        Ok(0) => {}
+        Ok(ended) => tracing::info!(ended, "ended jobs that no CI runner can take"),
+        Err(error) => {
+            tracing::warn!("failed to end jobs that no CI runner can take: {error:#}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2971,7 +3031,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ssh_cert_endpoint_issues_at_most_one_cert_per_effect_lease_attempt() {
+    async fn an_attempt_of_an_effect_gets_a_certificate_for_one_key() {
         let f = ProjectFixture::new("alice/eff-cert").await;
         let project_id = rows::project_id(&*f.project().await);
         // Configure deploy SSH principals.
@@ -3025,6 +3085,15 @@ mod tests {
             ..PollRequest::new(Vec::new())
         })
         .unwrap();
+        // A stopping server still answers, but gives out no job.
+        let stopping = AppState {
+            background: Default::default(),
+            ..f.state.clone()
+        };
+        stopping.background.stop();
+        let body = Body::from(poll_body.clone());
+        let refused = handle_poll(&stopping, auth_headers(&runner.token), body).await;
+        assert_eq!(refused.status(), StatusCode::NO_CONTENT);
         let (st, bytes) = read_body_bytes(
             handle_poll(&f.state, auth_headers(&runner.token), Body::from(poll_body)).await,
         )
@@ -3033,46 +3102,38 @@ mod tests {
         let claimed: ClaimedJob = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(claimed.kind, RunnerJobKind::Effect);
 
-        let pub_openssh = shelter_effects::agent::EphemeralKey::generate()
-            .unwrap()
-            .public_key()
-            .unwrap();
-        let req_bytes = serde_json::to_vec(&SshCertRequest {
-            public_key: pub_openssh,
-            remaining_timeout_secs: Some(240),
-        })
-        .unwrap();
-
-        // First request succeeds and returns a valid cert.
-        let (st1, body1) = read_body_bytes(
-            handle_ssh_cert(
+        let request = async |public_key: &str| {
+            let request = serde_json::to_vec(&SshCertRequest {
+                public_key: public_key.to_owned(),
+                remaining_timeout_secs: Some(240),
+            });
+            let answer = handle_ssh_cert(
                 &f.state,
                 auth_headers(&claimed.lease_token),
                 &claimed.job_id,
-                Body::from(req_bytes.clone()),
-            )
-            .await,
-        )
-        .await;
-        assert_eq!(st1, StatusCode::OK, "{}", String::from_utf8_lossy(&body1));
-        let cert_resp: SshCertResponse = serde_json::from_slice(&body1).unwrap();
-        assert!(cert_resp.key_id.contains("alice/eff-cert"));
-        // The effect may run for 300 seconds once its closure is in the VM.
-        let valid = cert_resp.valid_before - cert_resp.valid_after;
-        assert!((300..=900).contains(&valid), "{valid}");
+                Body::from(request.unwrap()),
+            );
+            read_body_bytes(answer.await).await
+        };
+        let keys = [(); 2].map(|()| {
+            let key = shelter_effects::agent::EphemeralKey::generate().unwrap();
+            key.public_key().unwrap()
+        });
 
-        // Second request on the same lease attempt is rejected with 409 Conflict.
-        let (st2, body2) = read_body_bytes(
-            handle_ssh_cert(
-                &f.state,
-                auth_headers(&claimed.lease_token),
-                &claimed.job_id,
-                Body::from(req_bytes),
-            )
-            .await,
-        )
-        .await;
-        assert_eq!(st2, StatusCode::CONFLICT);
-        assert!(String::from_utf8_lossy(&body2).contains("ssh_cert_refused"));
+        // The runner asks for the same key again if the answer got lost.
+        for _ in 0..2 {
+            let (status, body) = request(&keys[0]).await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            let cert_resp: SshCertResponse = serde_json::from_slice(&body).unwrap();
+            assert!(cert_resp.key_id.contains("alice/eff-cert"));
+            // The effect may run for 300 seconds once its closure is in the VM.
+            let valid = cert_resp.valid_before - cert_resp.valid_after;
+            assert!((300..=900).contains(&valid), "{valid}");
+        }
+
+        // Another key gets none in the same attempt.
+        let (status, body) = request(&keys[1]).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(String::from_utf8_lossy(&body).contains("ssh_cert_refused"));
     }
 }

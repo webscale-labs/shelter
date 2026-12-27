@@ -111,6 +111,8 @@ unicase = "2.10"
 # Parses `flake.nix` into a syntax tree (rowan's) for the static flake read; nothing is evaluated.
 rnix = "0.15"
 rowan = "0.17"
+# Signs the requests for the store ID in a bucket (`src/server/store_id.rs`), as Treat does for assets.
+rusty-s3 = { version = "0.11", default-features = false, features = ["aws-lc-rs", "xml"] }
 # AST-based file outlines for the Code page's Symbols tab (`src/server/symbols.rs`). Hostile files
 # crash the grammars, so they only run in the processes of `src/server/parse_worker.rs`. Every
 # grammar crate below is MIT or Apache-2.0 licensed.
@@ -159,6 +161,7 @@ tar = "0.4"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "process"] }
 tokio-stream.workspace = true
+tokio-util = { version = "0.7", features = ["rt"] }
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

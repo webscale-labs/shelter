@@ -35,7 +35,11 @@ struct Server {
     /// The files of a debug VM's `/source` and `/workspace`, and its answer to `diff`.
     files: Vec<(&'static str, &'static str)>,
     diff: Value,
+    /// Lists of its folders lack every name.
+    cut: bool,
     exec: Value,
+    /// The failure context of job 3.
+    failure: Value,
 }
 
 impl Server {
@@ -98,6 +102,7 @@ impl Server {
                 self.polled += 1;
                 ("200 OK", run)
             }
+            ("GET", "ci/jobs/3/failure-context") => ("200 OK", self.failure.clone()),
             ("GET", "ci/jobs/3/debug-sessions/s1/diff") => ("200 OK", self.diff.clone()),
             ("POST", "ci/jobs/3/debug-sessions/s1/exec") => ("200 OK", self.exec.clone()),
             ("GET", "ci/jobs/3/debug-sessions/s1/list") => {
@@ -106,10 +111,13 @@ impl Server {
                     .files
                     .iter()
                     .filter_map(|(path, _)| path.strip_prefix(&dir)?.strip_prefix('/'))
-                    .filter(|name| !name.contains('/'))
+                    .filter(|name| !self.cut && !name.contains('/'))
                     .map(|name| json!({ "name": name, "kind": "file", "mode": 0o644 }))
                     .collect();
-                ("200 OK", json!({ "entries": entries }))
+                (
+                    "200 OK",
+                    json!({ "entries": entries, "truncated": self.cut }),
+                )
             }
             ("GET", "ci/jobs/3/debug-sessions/s1/files") => {
                 let path = query.strip_prefix("path=").unwrap().replace("%2F", "/");
@@ -414,12 +422,124 @@ fn debug_edits_are_applied_as_a_whole_or_not_at_all() {
         "new\n"
     );
 
+    // The folder has more files than the server lists.
+    let ls = ["ci", "debug", "ls", "s1", "/source", "--job", "3"];
+    assert!(!f.shl.ok(&f.repo, &ls).1.contains("cut"));
+    {
+        let mut server = f.server.lock().unwrap();
+        server.cut = true;
+        server.exec = json!({ "exit_code": 0, "stdout": "81a4\n" });
+        server.diff = json!({ "changes": [change("a.txt", "modified")] });
+    }
+    assert!(f.shl.ok(&f.repo, &ls).1.contains("cut the list"));
+    std::fs::write(f.repo.join("a.txt"), "a\n").unwrap();
+    f.shl.ok(&f.repo, &args);
+    let applied = std::fs::read_to_string(f.repo.join("a.txt")).unwrap();
+    assert_eq!(applied, "fixed\n");
+    f.server.lock().unwrap().exec = json!({ "exit_code": 1, "stdout": "" });
+    assert!(f.shl.fails(&f.repo, &args).contains("is missing"));
+    f.server.lock().unwrap().cut = false;
+
     f.server.lock().unwrap().diff = json!({ "changes": [change(".git/config", "added")] });
     assert!(f.shl.fails(&f.repo, &args).contains("refusing"));
     f.server.lock().unwrap().diff = json!({
         "changes": [change("a.txt", "removed"), change("new.txt", "removed")]
     });
     assert!(f.shl.fails(&f.repo, &args).contains("is empty"));
+}
+
+/// The state of a failed job, and which project it is asked for.
+#[test]
+fn inspect_shows_the_logs_of_the_project_that_a_flag_names() {
+    let f = Fixture::new(Server {
+        failure: json!({
+            "job_id": 3,
+            "kind": "check",
+            "status": "failed",
+            "commit_id": "abc",
+            "failed_drvs": [{
+                "label": "hello",
+                "phase": "buildPhase",
+                "log_tail": ["cc hello.c", "hello.c:1: \u{1b}[31merror\u{1b}[0m"],
+            }],
+            "log_tail": "building hello\nerror: 1 build failed\n",
+        }),
+        ..Server::default()
+    });
+    let inspect = ["ci", "inspect", "3"];
+    let (stdout, _) = f.shl.ok(&f.repo, &inspect);
+    for line in [
+        "      cc hello.c\n      hello.c:1: error\n",
+        "End of the log:\n  building hello\n  error: 1 build failed\n",
+    ] {
+        assert!(stdout.contains(line), "{stdout}");
+    }
+
+    let elsewhere = f
+        .shl
+        .with_env("SHELTER_PROJECT", format!("{}/alice/other", f.http.url));
+    f.shl.fails(&f.repo, &["ci", "inspect", "4"]);
+    elsewhere.fails(&f.repo, &inspect);
+    let remote = [&inspect[..], &["--remote", "origin"]].concat();
+    elsewhere.ok(&f.repo, &remote);
+    let project = format!("{}/{PROJECT}", f.http.url);
+    elsewhere.ok(&f.repo, &[&inspect[..], &["--project", &project]].concat());
+    let both = [&remote[..], &["--project", &project]].concat();
+    let stderr = f.shl.fails(&f.repo, &both);
+    assert!(stderr.contains("cannot be used with"), "{stderr}");
+}
+
+/// A tool that boots a VM doesn't hold up the others, and can be cancelled.
+#[test]
+fn mcp_requests_run_at_the_same_time() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let released = Arc::new(AtomicBool::new(false));
+    let http = common::MockServer::start({
+        let released = released.clone();
+        move |_, request: &Request| {
+            assert_eq!(request.target, "/api/v1/mcp");
+            let message: Value = serde_json::from_slice(&request.body).unwrap();
+            while message["method"] == "slow" && !released.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let answer = json!({ "jsonrpc": "2.0", "id": message["id"], "result": {} });
+            let response: Response = match message["id"].is_null() {
+                true => ("202 Accepted", "application/json", vec![]),
+                false => ("200 OK", "application/json", answer.to_string().into()),
+            };
+            Some(response)
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
+    let mut mcp = shl
+        .command(tmp.path(), &["mcp", "--server", &http.url])
+        .spawn()
+        .unwrap();
+    let mut stdin = mcp.stdin.take().unwrap();
+    let mut stdout = BufReader::new(mcp.stdout.take().unwrap()).lines();
+    let mut send = |message: Value| writeln!(stdin, "{message}").unwrap();
+    let mut answered = || -> Value {
+        let line = stdout.next().unwrap().unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()["id"].clone()
+    };
+    send(json!({ "jsonrpc": "2.0", "id": 1, "method": "slow" }));
+    send(json!({ "jsonrpc": "2.0", "id": "two", "method": "slow" }));
+    send(json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }));
+    assert_eq!(answered(), 3);
+    let cancel = json!({ "requestId": 1 });
+    send(json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": cancel }));
+    send(json!({ "jsonrpc": "2.0", "id": 4, "method": "ping" }));
+    assert_eq!(answered(), 4);
+    // The end of the input doesn't cut off the answer that is still to come.
+    drop(stdin);
+    released.store(true, Ordering::Relaxed);
+    assert_eq!(answered(), "two");
+    assert!(stdout.next().is_none());
+    assert!(mcp.wait().unwrap().success());
 }
 
 /// A `nix` that writes what it gets to `seen`, then runs `then`.

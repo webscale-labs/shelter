@@ -103,7 +103,10 @@ Commit error classes (spec §2.6):
 | `unexpected_header` | `tree`, `author` or `committer` is not where it must be, or is multi-line. |
 | `malformed_tree_header` | `tree` is not exactly 40 lower-case hex digits. |
 | `malformed_parent_header` | Same for a `parent` header, or a multi-line `parent`. |
-| `malformed_signature` | `author`/`committer` lacks `>` or `<`. |
+| `root_parent` | A `parent` header names the root commit (20 zero bytes). |
+| `malformed_encoding_header` | An `encoding` header right after `committer` has several lines. |
+| `missing_commit_separator` | No empty line follows the headers. |
+| `malformed_signature` | `author`/`committer` lacks `>` or `<`, or has other bytes after the email than `+ - 0-9`, space and tab. |
 | `timestamp_out_of_range` | `seconds × 1000` overflows a signed 64-bit integer. |
 | `invalid_jj_trees` | A `jj:trees` term is not hex of 20 bytes. |
 | `jj_trees_term_count` | `jj:trees` has 1 or an even number of terms. |

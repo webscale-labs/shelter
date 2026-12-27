@@ -3,11 +3,12 @@
 import * as React from "react";
 import { TreatServerError } from "@treatjs/client";
 import { FormErrors, useField, useForm } from "@treatjs/react";
-import { addSigningKey, removeSigningKey, type SigningKeySummary } from "$/signing_keys";
+import { addSigningKey, removeSigningKey, signingKeyChallenge, type SigningKeySummary } from "$/signing_keys";
 import { type ApiTokenSummary, type CreatedApiToken, createApiToken, revokeApiToken } from "$/tokens";
 import { HiddenFields } from "@/components/hidden-fields";
 import { EmptyNote } from "@/components/empty-state";
 import { FieldIssues } from "@/components/field-issues";
+import { errorMessage } from "@/components/problem";
 import { GitHubSignInForm } from "@/components/github-sign-in-form";
 import { siteLinks } from "@/components/shell/links";
 import { Time } from "@/components/time";
@@ -163,15 +164,10 @@ export function SigningKeysSection({
   readonly signingKeys: SigningKeySummary[];
   readonly fresh: boolean;
 }) {
-  const form = useForm(addSigningKey, { initial: { title: "", publicKey: "" } });
-  const title = useField(form.fields.title);
-  const publicKey = useField(form.fields.publicKey);
-
   return (
     <SettingsSection id="signing-keys" title="Signing keys" description={
       <p className="text-caption text-muted-foreground">
-        Shelter verifies SSH-signed commits against these public keys and shows them as signed by you. Trunk rules
-        that require signed changes count only verified signatures.
+        Commits signed with these SSH keys show as signed by you.
       </p>
     }>
 
@@ -200,45 +196,7 @@ export function SigningKeysSection({
       {!fresh ? (
         <ReauthNotice action="add a signing key" next={`${siteLinks.settings}#signing-keys`} />
       ) : (
-        <form
-          {...form.props}
-          className="flex flex-col gap-2.5"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void form.submit().then((outcome) => {
-              if (outcome.type === "success") form.reset({ title: "", publicKey: "" });
-            });
-          }}
-        >
-          {form.hidden}
-          <h3 className="text-label font-semibold">Add a key</h3>
-          <Field>
-            <label htmlFor={title.id} className="text-caption font-semibold">
-              Title
-            </label>
-            <Input {...title.input({ placeholder: "e.g. laptop", maxLength: 100 })} />
-            <FieldIssues field={title} />
-          </Field>
-          <Field>
-            <label htmlFor={publicKey.id} className="text-caption font-semibold">
-              Public key
-            </label>
-            <Textarea
-              {...publicKey.textarea({
-                placeholder: "ssh-ed25519 AAAA… you@example.com",
-                rows: 3,
-                spellCheck: false,
-                autoComplete: "off",
-              })}
-              className="font-mono text-caption"
-            />
-            <FieldIssues field={publicKey} />
-          </Field>
-          <FormErrors form={form} />
-          <Button type="submit" className="self-end" disabled={form.pending}>
-            Add key
-          </Button>
-        </form>
+        <AddSigningKey />
       )}
 
       <div className="flex flex-col gap-2 rounded-md border border-border bg-card-muted px-3 py-2.5">
@@ -254,17 +212,106 @@ export function SigningKeysSection({
             "jj config set --user git.sign-on-push true",
           ]}
         />
-        <p className="text-caption text-muted-foreground">Or register the key from your terminal:</p>
-        <Snippet prompt className="w-full">
-          shl key add ~/.ssh/id_ed25519.pub
-        </Snippet>
       </div>
     </SettingsSection>
   );
 }
 
+/** Adds a key: `shl key add`, or `ssh-keygen` and its output here. Both prove that the user holds the key. */
+function AddSigningKey() {
+  const [challenge, setChallenge] = React.useState<string | null>(null);
+  const [error, setError] = React.useState<string | null>(null);
+  const [busy, setBusy] = React.useState(false);
+
+  const start = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      setChallenge(await signingKeyChallenge());
+    } catch (err: unknown) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-2.5">
+      <h3 className="text-label font-semibold">Add a key</h3>
+      <Snippet prompt className="w-full">
+        shl key add ~/.ssh/id_ed25519
+      </Snippet>
+      {challenge !== null ? (
+        <SignatureForm key={challenge} challenge={challenge} onDone={() => setChallenge(null)} onRestart={() => void start()} />
+      ) : (
+        <Button variant="secondary" className="self-start" disabled={busy} onClick={() => void start()}>
+          Add without shl…
+        </Button>
+      )}
+      {error !== null && <p role="alert" className="text-caption text-destructive">{error}</p>}
+    </div>
+  );
+}
+
+function SignatureForm({ challenge, onDone, onRestart }: {
+  readonly challenge: string;
+  readonly onDone: () => void;
+  readonly onRestart: () => void;
+}) {
+  const form = useForm(addSigningKey, { initial: { title: "", challenge, signature: "" } });
+  const title = useField(form.fields.title);
+  const signature = useField(form.fields.signature);
+
+  return (
+    <form
+      {...form.props}
+      className="flex flex-col gap-2.5"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void form.submit().then((outcome) => {
+          if (outcome.type === "success") onDone();
+        });
+      }}
+    >
+      {form.hidden}
+      <HiddenFields fields={[form.fields.challenge]} />
+      <p className="text-caption">Sign this with your key, within 15 minutes:</p>
+      <Snippet prompt className="w-full">
+        {`printf %s '${challenge}' | ssh-keygen -Y sign -n shelter-signing-key -f ~/.ssh/id_ed25519`}
+      </Snippet>
+      <Field>
+        <label htmlFor={signature.id} className="text-caption font-semibold">
+          Output
+        </label>
+        <Textarea
+          {...signature.textarea({
+            placeholder: "-----BEGIN SSH SIGNATURE-----",
+            rows: 5,
+            spellCheck: false,
+            autoComplete: "off",
+          })}
+          className="font-mono text-caption"
+        />
+        <FieldIssues field={signature} />
+      </Field>
+      <Field>
+        <label htmlFor={title.id} className="text-caption font-semibold">
+          Title
+        </label>
+        <Input {...title.input({ placeholder: "e.g. laptop", maxLength: 100 })} />
+        <FieldIssues field={title} />
+      </Field>
+      <FormErrors form={form} />
+      <div className="flex justify-end gap-2">
+        <Button type="button" variant="ghost" disabled={form.pending} onClick={onRestart}>New command</Button>
+        <Button type="submit" disabled={form.pending}>Add key</Button>
+      </div>
+    </form>
+  );
+}
+
 function RemoveSigningKeyButton({ id, title }: { readonly id: string; readonly title: string }) {
-  const form = useForm(removeSigningKey, { initial: { id } });
+  const form = useForm(removeSigningKey, { key: id, initial: { id } });
 
   return (
     <form {...form.props} className="flex flex-col items-end gap-1">

@@ -143,6 +143,11 @@ export function withSearch(url: string, search?: SearchParams): string {
   return query ? `${url}?${query}` : url;
 }
 
+/** The reply `id` of an issue, on whichever page of the replies it is. */
+export function replyHref(path: string, number: number, id: string): string {
+  return `${withSearch(projectHref(path, "/issues/[number]", { number }), new URLSearchParams({ reply: id }))}#reply-${id}`;
+}
+
 /** The largest issue or proposal number and page offset: the server keeps them as `i32`. */
 const MAX_I32 = 2147483647;
 
@@ -158,8 +163,8 @@ export function pageOffset(searchParams: Pick<SearchParams, "get">): number {
 }
 
 /**
- * The revision that names the commit with the full ID `commitId` and nothing else. A plain ID
- * would name a bookmark or tag of that name first, as jj resolves symbols.
+ * The revision that names the commit with the full ID `commitId` and nothing else, also as a part
+ * of a longer revset, where a plain ID would name a bookmark or tag of that name first.
  */
 export function commitRev(commitId: string): string {
   return `commit_id(${commitId})`;
@@ -171,8 +176,14 @@ export function rawHref(path: string, commitId: string, file: string): string {
   });
 }
 
+/** The tag `new` is in the URL as `tag:new`, since `/releases/new` is the form. No tag has a `:`. */
 export function releaseHref(path: string, tag: string): string {
-  return projectHref(path, "/releases/[...tag]", { tag: tag.split("/") });
+  return projectHref(path, "/releases/[...tag]", { tag: tag === "new" ? ["tag:new"] : tag.split("/") });
+}
+
+/** The tag that the segments of a `releaseHref` name. */
+export function releaseTag(segments: readonly string[]): string {
+  return segments.join("/").replace(/^tag:/, "");
 }
 
 export function releaseDownloadHref(path: string, tag: string, name: string): string {
@@ -224,7 +235,7 @@ export function parentDirs(file: string): string[] {
  * escape. A query or fragment is dropped.
  */
 export function resolveRepoPath(file: string, target: string): string | null {
-  const clean = target.replace(/[?#].*$/, "");
+  const [clean] = target.split(/[?#]/, 1);
   // Decoded first, because an escaped `.` or `/` counts as the character, in browsers too.
   let decoded: string;
   try {

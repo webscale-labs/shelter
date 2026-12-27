@@ -152,8 +152,7 @@ pub async fn save(
 ) -> ApiResult<Saved> {
     let (state, caller, path) = (state.clone(), caller.clone(), path.clone());
     uninterrupted(async move {
-        let target = service::target(&state, &path).await?;
-        let _guard = indexer::lock(&target.row.id).await;
+        let (target, _guard) = service::locked(&state, &path).await?;
         // Waiting for the lock can take as long as a merge.
         let caller = auth::active_user(&state, &caller).await?;
         access::readable(&state.db, &caller.id, path.as_str()).await?;
@@ -546,7 +545,14 @@ impl Save<'_> {
                 packs,
             }),
         };
-        let number = service::create_locked(self.state, self.caller, self.target, input).await?;
+        let number = service::create_locked(
+            self.state,
+            self.caller,
+            self.target,
+            input,
+            push::Proof::Own,
+        )
+        .await?;
         Ok(Saved {
             commit_id: id,
             proposal: Some(number),

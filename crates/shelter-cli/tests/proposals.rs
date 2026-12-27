@@ -1,786 +1,17 @@
 //! End-to-end tests of proposal tracking (`shl proposal fetch`/`untrack` and
 //! `shl fetch`) and of `shl push` against an in-process mock of the Shelter
-//! protocol. The mock keeps every object it receives and answers `info`, the
-//! project, `view`, `has`, `packs`, `push` (compare-and-swap of bookmarks and
-//! existing proposal refs) and `fetch` (the requested refs and every object
-//! as one pack). Tests stand in for the server's own proposal writes (create,
-//! rebase, delete) by editing its refs directly.
+//! protocol ([`common::shelter`]).
 
 mod common;
 
 use std::collections::BTreeMap;
-use std::collections::HashMap;
-use std::collections::HashSet;
-use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::Mutex;
 
-use bytes::Bytes;
-use common::Response;
 use common::Shl;
 use common::TOKEN;
 use common::git_ok;
-use prost::Message as _;
-use shelter_proto::ObjectKind;
-use shelter_proto::pack::PackReader;
-use shelter_proto::pack::PackWriter;
-use shelter_proto::pb;
-use shelter_proto::pb::ref_update_result::Outcome;
+use common::shelter::*;
 use tempfile::TempDir;
-
-const PROJECT: &str = "alice/demo";
-/// Another project of the server, of which it knows only the proposals in
-/// [`ServerState::others`].
-const OTHER: &str = "bob/api";
-
-impl Shl {
-    /// The template `template` for the single revision `revset`.
-    fn show(&self, cwd: &Path, revset: &str, template: &str) -> String {
-        self.ok(cwd, &["log", "--no-graph", "-r", revset, "-T", template])
-            .0
-    }
-}
-
-fn git_refs(repo: &Path) -> String {
-    String::from_utf8_lossy(&common::git(repo, &["show-ref"]).stdout).into_owned()
-}
-
-fn tracking_file(repo: &Path) -> Option<String> {
-    std::fs::read_to_string(repo.join(".jj/repo/shelter/proposals.toml")).ok()
-}
-
-#[derive(Default)]
-struct ServerState {
-    /// Every object received, by ID.
-    objects: HashMap<Vec<u8>, (ObjectKind, Vec<u8>)>,
-    /// Object IDs in the order they arrived (parents before children).
-    order: Vec<Vec<u8>>,
-    bookmarks: BTreeMap<String, Vec<u8>>,
-    proposals: BTreeMap<String, Vec<u8>>,
-    op_seq: u64,
-    packs: u64,
-    /// Pack IDs this server issued.
-    uploaded: HashSet<String>,
-    /// Proposals opened over REST.
-    rest: Vec<MockProposal>,
-    /// The titles of the proposals of [`OTHER`], by number.
-    others: BTreeMap<u64, String>,
-    /// The project that has the proposal, by number, for those that another
-    /// project of the same family has.
-    elsewhere: BTreeMap<u64, &'static str>,
-    /// The paths of the project's subprojects.
-    subprojects: Vec<String>,
-    links: Vec<MockLink>,
-    /// How many `depends_on` and `related` links each proposal has to
-    /// projects that the user can't read.
-    hidden_links: [u64; 2],
-    /// The pack lists of the accepted anonymous creates.
-    created_packs: Vec<Vec<String>>,
-    /// Fail the next `POST proposals` with this error code.
-    fail_next_create: Option<String>,
-    /// Close the connection instead of answering the next successful
-    /// `POST proposals` (a lost response).
-    lose_next_create_response: bool,
-    /// Close the connection without answering the current request.
-    drop_response: bool,
-    /// Has no links yet, like an older server.
-    no_links: bool,
-    /// Don't advertise the `proposals` capability.
-    no_proposals: bool,
-    /// Requests that change something (`METHOD path`).
-    writes: Vec<String>,
-    /// The descriptions of the pushes.
-    descriptions: Vec<String>,
-}
-
-#[derive(Clone, Debug)]
-struct MockProposal {
-    number: u64,
-    title: String,
-    body: String,
-    state: String,
-    anonymous: bool,
-    source_ref: String,
-    to_bookmark: String,
-    cuts: Vec<String>,
-    /// Heads of the recorded revisions.
-    revisions: Vec<Vec<u8>>,
-    /// How many of the merge groups are merged.
-    merged: usize,
-}
-
-/// A link between two proposals, each a project path and a number.
-struct MockLink {
-    from: (String, u64),
-    to: (String, u64),
-    kind: String,
-}
-
-struct MockCommit {
-    parents: Vec<Vec<u8>>,
-    change_id: String,
-    description: String,
-}
-
-impl ServerState {
-    fn ingest(&mut self, pack: &[u8]) {
-        let mut reader = PackReader::new(pack).unwrap();
-        while let Some(located) = reader.next_frame().unwrap() {
-            let frame = located.frame;
-            let base = frame.base.map(|base| self.objects[base].1.clone());
-            let payload = frame.decode(base.as_deref(), 1 << 30).unwrap();
-            if self
-                .objects
-                .insert(frame.id.to_vec(), (frame.kind, payload))
-                .is_none()
-            {
-                self.order.push(frame.id.to_vec());
-            }
-        }
-    }
-
-    fn commit(&self, id: &[u8]) -> Option<MockCommit> {
-        let (kind, payload) = self.objects.get(id)?;
-        if *kind != ObjectKind::Commit {
-            return None;
-        }
-        let text = String::from_utf8_lossy(payload);
-        let (headers, message) = text.split_once("\n\n").unwrap_or((&text, ""));
-        let mut commit = MockCommit {
-            parents: vec![],
-            change_id: String::new(),
-            description: message.lines().next().unwrap_or("").to_owned(),
-        };
-        for line in headers.lines() {
-            if let Some(parent) = line.strip_prefix("parent ") {
-                commit.parents.push(hex::decode(parent).unwrap());
-            } else if let Some(change_id) = line.strip_prefix("change-id ") {
-                commit.change_id = change_id.to_owned();
-            }
-        }
-        Some(commit)
-    }
-
-    fn rest_head(&self, proposal: &MockProposal) -> Option<Vec<u8>> {
-        let refs = if proposal.anonymous {
-            &self.proposals
-        } else {
-            &self.bookmarks
-        };
-        refs.get(&proposal.source_ref).cloned()
-    }
-
-    /// Records a revision for every proposal whose head moved.
-    fn index_revisions(&mut self) {
-        let heads: Vec<_> = self.rest.iter().map(|p| self.rest_head(p)).collect();
-        for (proposal, head) in self.rest.iter_mut().zip(heads) {
-            if let Some(head) = head
-                && proposal.revisions.last() != Some(&head)
-            {
-                proposal.revisions.push(head);
-            }
-        }
-    }
-
-    fn summary(&self, proposal: &MockProposal) -> serde_json::Value {
-        let groups = self.groups(proposal);
-        serde_json::json!({
-            "number": proposal.number,
-            "title": proposal.title,
-            "state": proposal.state,
-            "source_kind": if proposal.anonymous { "anonymous" } else { "bookmark" },
-            "source_ref": proposal.source_ref,
-            "to_bookmark": proposal.to_bookmark,
-            "author": "alice",
-            "head_commit_id": self.rest_head(proposal).map(hex::encode),
-            "revision": (!proposal.revisions.is_empty()).then_some(proposal.revisions.len()),
-            "group_count": groups.len(),
-            "merged_groups": proposal.merged.min(groups.len()),
-            "next_group_mergeable": false,
-            "gate_error": null,
-        })
-    }
-
-    /// The stack `to_bookmark..head` along first parents, oldest first.
-    fn stack(&self, proposal: &MockProposal) -> Vec<(Vec<u8>, MockCommit)> {
-        let base = self.bookmarks.get(&proposal.to_bookmark);
-        let mut stack = vec![];
-        let mut next = self.rest_head(proposal);
-        while let Some(id) = next {
-            if Some(&id) == base {
-                break;
-            }
-            let Some(commit) = self.commit(&id) else {
-                break;
-            };
-            next = commit.parents.first().cloned();
-            stack.push((id, commit));
-        }
-        stack.reverse();
-        stack
-    }
-
-    /// The merge groups: the stack split after every cut; the first
-    /// `proposal.merged` are merged.
-    fn groups(&self, proposal: &MockProposal) -> Vec<serde_json::Value> {
-        let mut groups = vec![];
-        let mut changes = vec![];
-        let stack = self.stack(proposal);
-        for (index, (id, commit)) in stack.iter().enumerate() {
-            changes.push(commit.change_id.clone());
-            if index + 1 == stack.len() || proposal.cuts.contains(&commit.change_id) {
-                let merged = groups.len() < proposal.merged;
-                groups.push(serde_json::json!({
-                    "title": null,
-                    "state": if merged { "merged" } else { "open" },
-                    "change_ids": std::mem::take(&mut changes),
-                    "tip_commit_id": (!merged).then(|| hex::encode(id)),
-                    "approved_by": [],
-                    "merged_head_commit_id": merged.then(|| hex::encode(id)),
-                }));
-            }
-        }
-        groups
-    }
-
-    fn detail(&self, proposal: &MockProposal) -> serde_json::Value {
-        let commits: Vec<_> = self
-            .stack(proposal)
-            .into_iter()
-            .map(|(id, commit)| {
-                serde_json::json!({
-                    "commit_id": hex::encode(id),
-                    "change_id": commit.change_id,
-                    "description": commit.description,
-                    "conflicted": false,
-                })
-            })
-            .collect();
-        serde_json::json!({
-            "proposal": self.summary(proposal),
-            "body": proposal.body,
-            "commits": commits,
-            "groups": self.groups(proposal),
-        })
-    }
-
-    /// `POST …/proposals`. Like the server, an anonymous create accepts an
-    /// empty pack list when the head is already there, and rejects pack IDs
-    /// it didn't issue.
-    fn create_proposal(
-        &mut self,
-        request: &serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
-        if let Some(code) = self.fail_next_create.take() {
-            return Err(code);
-        }
-        let number = self.rest.len() as u64 + 1;
-        let source = &request["source"];
-        let (anonymous, source_ref) = if let Some(anonymous) = source.get("anonymous") {
-            let head = hex::decode(anonymous["head_commit_id"].as_str().unwrap()).unwrap();
-            let packs: Vec<String> = anonymous["packs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|pack| pack.as_str().unwrap().to_owned())
-                .collect();
-            if packs.iter().any(|pack| !self.uploaded.contains(pack)) {
-                return Err("unknown_pack".to_owned());
-            }
-            if !self.has_commit(&head) {
-                return Err("unknown_commit".to_owned());
-            }
-            self.created_packs.push(packs);
-            let name = format!("pr-{number}");
-            self.proposals.insert(name.clone(), head);
-            self.op_seq += 1;
-            (true, name)
-        } else {
-            let bookmark = source["bookmark"].as_str().unwrap().to_owned();
-            if !self.bookmarks.contains_key(&bookmark) {
-                return Err("bookmark_not_found".to_owned());
-            }
-            (false, bookmark)
-        };
-        let draft = request["draft"].as_bool().unwrap();
-        self.rest.push(MockProposal {
-            number,
-            title: request["title"].as_str().unwrap().to_owned(),
-            body: request["body"].as_str().unwrap().to_owned(),
-            state: if draft { "draft" } else { "open" }.to_owned(),
-            anonymous,
-            source_ref,
-            to_bookmark: request["to_bookmark"].as_str().unwrap_or("main").to_owned(),
-            cuts: request["cuts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|cut| cut.as_str().unwrap().to_owned())
-                .collect(),
-            revisions: vec![],
-            merged: 0,
-        });
-        self.index_revisions();
-        Ok(self.detail(&self.rest[number as usize - 1]))
-    }
-
-    fn title_of(&self, (path, number): &(String, u64)) -> Option<&str> {
-        if path == OTHER {
-            return self.others.get(number).map(String::as_str);
-        }
-        if self
-            .elsewhere
-            .get(number)
-            .is_some_and(|holder| holder == path)
-        {
-            return Some("Elsewhere");
-        }
-        (path == PROJECT)
-            .then(|| self.rest.get(*number as usize - 1))
-            .flatten()
-            .map(|proposal| proposal.title.as_str())
-    }
-
-    /// `GET …/proposals/{n}/links`; linked proposals with an even number
-    /// have a failed check.
-    fn links_of(&self, end: &(String, u64)) -> serde_json::Value {
-        let show = |link: &MockLink, other: &(String, u64)| {
-            serde_json::json!({
-                "kind": link.kind,
-                "path": other.0,
-                "number": other.1,
-                "title": self.title_of(other).unwrap(),
-                "state": "open",
-                "checks": (other.1 % 2 == 0).then_some("failed"),
-            })
-        };
-        let outgoing = self.links.iter().filter(|link| link.from == *end);
-        let incoming = self.links.iter().filter(|link| link.to == *end);
-        serde_json::json!({
-            "outgoing": outgoing.map(|link| show(link, &link.to)).collect::<Vec<_>>(),
-            "incoming": incoming.map(|link| show(link, &link.from)).collect::<Vec<_>>(),
-            "hidden": { "depends_on": self.hidden_links[0], "related": self.hidden_links[1] },
-        })
-    }
-
-    /// `POST …/proposals/{n}/links`, with the server's refusals.
-    fn add_link(
-        &mut self,
-        from: (String, u64),
-        request: &serde_json::Value,
-    ) -> (&'static str, serde_json::Value) {
-        let refuse = |status, code: &str| {
-            let message = format!("refused by {code}");
-            (
-                status,
-                serde_json::json!({"code": code, "message": message}),
-            )
-        };
-        let (path, number) = request["to"].as_str().unwrap().rsplit_once('#').unwrap();
-        let number = number.parse().unwrap();
-        // Any project of a family finds the proposal in the one that has it.
-        let path = match (path, self.elsewhere.get(&number)) {
-            ("" | PROJECT, Some(holder)) => holder,
-            ("", None) => PROJECT,
-            (path, _) => path,
-        };
-        let to = (path.to_owned(), number);
-        if self.title_of(&to).is_none() {
-            return refuse("404 Not Found", "proposal_not_found");
-        }
-        if (self.links.iter()).any(|link| link.from == from && link.to == to) {
-            return refuse("409 Conflict", "link_exists");
-        }
-        self.links.push(MockLink {
-            from: from.clone(),
-            to,
-            kind: request["kind"].as_str().unwrap().to_owned(),
-        });
-        ("201 Created", self.links_of(&from))
-    }
-
-    /// The REST API under `/api/v1/projects/{PROJECT}/`.
-    fn rest(
-        &mut self,
-        method: &str,
-        resource: &str,
-        query: &str,
-        body: &[u8],
-    ) -> (&'static str, serde_json::Value) {
-        self.index_revisions();
-        let not_found = || {
-            (
-                "404 Not Found",
-                serde_json::json!({"code": "proposal_not_found", "message": "no such proposal"}),
-            )
-        };
-        // Like the server, it names the project that has the proposal, in the
-        // answer about its links too: `pr view` asks for both at once.
-        let elsewhere = self.elsewhere.clone();
-        let missing = |n: &str| {
-            let (status, mut error) = not_found();
-            if let Some(path) = n.parse().ok().and_then(|n| elsewhere.get(&n)) {
-                let message = format!("proposal #{n} is in {path}, not in {PROJECT}");
-                error["message"] = message.into();
-            }
-            (status, error)
-        };
-        let segments: Vec<&str> = resource.split('/').collect();
-        let find = |n: &str| n.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
-        match (method, segments.as_slice()) {
-            ("GET", ["proposals"]) => {
-                let params: Vec<(&str, &str)> = query
-                    .split('&')
-                    .filter_map(|pair| pair.split_once('='))
-                    .collect();
-                let param = |name: &str| {
-                    params
-                        .iter()
-                        .find(|(key, _)| *key == name)
-                        .map(|(_, value)| value.replace("%40", "@"))
-                };
-                let proposals: Vec<_> = self
-                    .rest
-                    .iter()
-                    .rev()
-                    .filter(|p| param("state").is_none_or(|state| p.state == state))
-                    .filter(|p| param("source_ref").is_none_or(|r| p.source_ref == r))
-                    .filter(|_| param("author").is_none_or(|a| a == "@me" || a == "alice"))
-                    .map(|p| self.summary(p))
-                    .collect();
-                (
-                    "200 OK",
-                    serde_json::json!({"proposals": proposals, "more": false}),
-                )
-            }
-            ("POST", ["proposals"]) => {
-                match self.create_proposal(&serde_json::from_slice(body).unwrap()) {
-                    Ok(detail) => {
-                        self.drop_response = std::mem::take(&mut self.lose_next_create_response);
-                        ("201 Created", detail)
-                    }
-                    Err(code) => (
-                        "409 Conflict",
-                        serde_json::json!({"code": code, "message": "create failed"}),
-                    ),
-                }
-            }
-            ("GET", ["proposals", n]) => match find(n).and_then(|i| self.rest.get(i)) {
-                Some(proposal) => ("200 OK", self.detail(proposal)),
-                None => missing(n),
-            },
-            ("GET" | "POST", ["proposals", n, "links"]) if !self.no_links => {
-                let Some(index) = find(n).filter(|i| *i < self.rest.len()) else {
-                    return missing(n);
-                };
-                let end = (PROJECT.to_owned(), index as u64 + 1);
-                if method == "POST" {
-                    self.add_link(end, &serde_json::from_slice(body).unwrap())
-                } else {
-                    ("200 OK", self.links_of(&end))
-                }
-            }
-            ("PATCH", ["proposals", n]) => {
-                let Some(index) = find(n).filter(|i| *i < self.rest.len()) else {
-                    return not_found();
-                };
-                let patch: serde_json::Value = serde_json::from_slice(body).unwrap();
-                let proposal = &mut self.rest[index];
-                if let Some(title) = patch["title"].as_str() {
-                    proposal.title = title.to_owned();
-                }
-                if let Some(body) = patch["body"].as_str() {
-                    proposal.body = body.to_owned();
-                }
-                if let Some(state) = patch["state"].as_str() {
-                    proposal.state = state.to_owned();
-                }
-                ("200 OK", self.detail(&self.rest[index]))
-            }
-            ("PUT", ["proposals", n, "cuts", change_id]) => {
-                let Some(index) = find(n).filter(|i| *i < self.rest.len()) else {
-                    return not_found();
-                };
-                self.rest[index].cuts.push((*change_id).to_owned());
-                ("200 OK", self.detail(&self.rest[index]))
-            }
-            _ => (
-                "404 Not Found",
-                serde_json::json!({"code": "not_found", "message": "no such resource"}),
-            ),
-        }
-    }
-
-    fn has_commit(&self, id: &[u8]) -> bool {
-        self.objects
-            .get(id)
-            .is_some_and(|(kind, _)| *kind == ObjectKind::Commit)
-    }
-
-    fn refs(refs: &BTreeMap<String, Vec<u8>>) -> Vec<pb::Ref> {
-        refs.iter()
-            .map(|(name, id)| pb::Ref {
-                name: name.clone(),
-                target: Some(target(id)),
-            })
-            .collect()
-    }
-
-    fn view(&self) -> pb::View {
-        pb::View {
-            op_seq: self.op_seq,
-            bookmarks: Self::refs(&self.bookmarks),
-            tags: vec![],
-            proposals: Self::refs(&self.proposals),
-        }
-    }
-
-    fn fetch(&self, request: &pb::FetchRequest) -> Vec<u8> {
-        let partial = !request.bookmarks.is_empty();
-        let mut view = self.view();
-        view.bookmarks
-            .retain(|r| !partial || request.bookmarks.contains(&r.name));
-        view.proposals
-            .retain(|r| request.proposals.contains(&r.name));
-        let mut out = pb::FetchResponseHeader {
-            view: Some(view),
-            partial,
-        }
-        .encode_length_delimited_to_vec();
-        let mut writer = PackWriter::new();
-        for id in &self.order {
-            let (kind, payload) = &self.objects[id];
-            writer.push_object(*kind, id, payload, None, 3).unwrap();
-        }
-        out.extend_from_slice(&writer.finish_to_vec().0);
-        out
-    }
-
-    fn push(&mut self, request: &pb::PushRequest) -> pb::PushResponse {
-        self.descriptions.push(request.description.clone());
-        if !request.pack.is_empty() {
-            self.ingest(&request.pack);
-        }
-        let mut results = vec![];
-        let mut accepted = true;
-        for (kind, updates) in [
-            (pb::RefKind::Bookmark, &request.bookmarks),
-            (pb::RefKind::Proposal, &request.proposals),
-        ] {
-            for update in updates {
-                let refs = match kind {
-                    pb::RefKind::Proposal => &self.proposals,
-                    _ => &self.bookmarks,
-                };
-                let actual = refs.get(&update.name).map(|id| target(id));
-                let new = update.new_target.as_ref().map(|t| t.terms[0].to_vec());
-                let (outcome, message) = if actual != update.expected {
-                    (Outcome::Stale, String::new())
-                } else if new.as_ref().is_some_and(|id| !self.has_commit(id)) {
-                    (Outcome::Invalid, "missing commit".to_owned())
-                } else if kind == pb::RefKind::Proposal && (actual.is_none() || new.is_none()) {
-                    (Outcome::Invalid, "can't create or delete".to_owned())
-                } else if kind == pb::RefKind::Bookmark
-                    && shelter_proto::refs::is_reserved_bookmark_name(&update.name)
-                {
-                    (Outcome::Invalid, "reserved name".to_owned())
-                } else {
-                    (Outcome::Updated, String::new())
-                };
-                accepted &= outcome == Outcome::Updated;
-                results.push(pb::RefUpdateResult {
-                    name: update.name.clone(),
-                    kind: kind as i32,
-                    outcome: outcome as i32,
-                    actual,
-                    message,
-                });
-            }
-        }
-        if accepted {
-            for (kind, updates) in [
-                (pb::RefKind::Bookmark, &request.bookmarks),
-                (pb::RefKind::Proposal, &request.proposals),
-            ] {
-                let refs = match kind {
-                    pb::RefKind::Proposal => &mut self.proposals,
-                    _ => &mut self.bookmarks,
-                };
-                for update in updates {
-                    match &update.new_target {
-                        Some(new) => refs.insert(update.name.clone(), new.terms[0].to_vec()),
-                        None => refs.remove(&update.name),
-                    };
-                }
-            }
-            self.op_seq += 1;
-        }
-        pb::PushResponse {
-            accepted,
-            op_seq: self.op_seq,
-            results,
-            message: String::new(),
-        }
-    }
-}
-
-fn target(id: &[u8]) -> pb::RefTarget {
-    pb::RefTarget {
-        terms: vec![Bytes::copy_from_slice(id)],
-    }
-}
-
-struct MockServer {
-    http: common::MockServer,
-    state: Arc<Mutex<ServerState>>,
-}
-
-impl MockServer {
-    fn start() -> Self {
-        let state = Arc::new(Mutex::new(ServerState::default()));
-        let http = common::MockServer::start({
-            let state = state.clone();
-            move |_, request| {
-                let response = if request.authorized {
-                    handle(&state, &request.method, &request.target, &request.body)
-                } else {
-                    common::unauthorized()
-                };
-                let drop_response = std::mem::take(&mut state.lock().unwrap().drop_response);
-                (!drop_response).then_some(response)
-            }
-        });
-        Self { http, state }
-    }
-
-    fn project_url(&self) -> String {
-        format!("{}/{PROJECT}", self.http.url)
-    }
-
-    /// Turns bookmark `bookmark` into proposal ref `proposal`, like the
-    /// server's create (or rebase) of an anonymous proposal.
-    fn move_bookmark_to_proposal(&self, bookmark: &str, proposal: &str) {
-        let mut state = self.state.lock().unwrap();
-        let id = state.bookmarks.remove(bookmark).unwrap();
-        state.proposals.insert(proposal.to_owned(), id);
-        state.op_seq += 1;
-    }
-
-    fn proposal(&self, name: &str) -> Option<String> {
-        self.state
-            .lock()
-            .unwrap()
-            .proposals
-            .get(name)
-            .map(hex::encode)
-    }
-
-    fn delete_proposal(&self, name: &str) {
-        let mut state = self.state.lock().unwrap();
-        state.proposals.remove(name).unwrap();
-        state.op_seq += 1;
-    }
-
-    fn rest_proposal(&self, number: u64) -> MockProposal {
-        self.state.lock().unwrap().rest[number as usize - 1].clone()
-    }
-
-    fn writes(&self) -> Vec<String> {
-        self.state.lock().unwrap().writes.clone()
-    }
-}
-
-fn handle(state: &Mutex<ServerState>, method: &str, target: &str, body: &[u8]) -> Response {
-    const PROTOBUF: &str = "application/x-protobuf";
-    let ok = |message: Vec<u8>| ("200 OK", PROTOBUF, message);
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let project_prefix = format!("/api/shelter/v1/projects/{PROJECT}");
-    let rest_prefix = format!("/api/v1/projects/{PROJECT}/");
-    let mut state = state.lock().unwrap();
-    if method != "GET" && !path.ends_with("/has") && !path.ends_with("/fetch") {
-        state.writes.push(format!("{method} {path}"));
-    }
-    if let Some(resource) = path.strip_prefix(&rest_prefix) {
-        let (status, json) = state.rest(method, resource, query, body);
-        return (
-            status,
-            "application/json",
-            serde_json::to_vec(&json).unwrap(),
-        );
-    }
-    match (method, path) {
-        ("GET", "/api/shelter/v1/info") => {
-            let capabilities: &[&str] = if state.no_proposals {
-                &["abort-record"]
-            } else {
-                &["abort-record", "proposals", "scheduled-deletion"]
-            };
-            ok(common::server_info(capabilities).encode_to_vec())
-        }
-        ("GET", path) if path == project_prefix => ok(pb::ProjectInfo {
-            path: PROJECT.into(),
-            project_id: Bytes::from(vec![7; 16]),
-            object_format: Some(common::git_format()),
-            default_bookmark: "main".into(),
-            subprojects: state.subprojects.clone(),
-            ..Default::default()
-        }
-        .encode_to_vec()),
-        ("DELETE", path) if path == project_prefix => (
-            "202 Accepted",
-            PROTOBUF,
-            pb::ProjectDeletion {
-                delete_at_millis: 1_800_000_000_000,
-            }
-            .encode_to_vec(),
-        ),
-        (method, path) if path.starts_with(&format!("{project_prefix}/")) => {
-            let endpoint = &path[project_prefix.len() + 1..];
-            match (method, endpoint) {
-                ("GET", "view") => ok(state.view().encode_to_vec()),
-                ("POST", "has") => {
-                    let request = pb::HasRequest::decode(body).unwrap();
-                    let mut bitmap = vec![0u8; request.commit_ids.len().div_ceil(8)];
-                    for (i, id) in request.commit_ids.iter().enumerate() {
-                        if state.has_commit(id) {
-                            bitmap[i / 8] |= 1 << (i % 8);
-                        }
-                    }
-                    ok(pb::HasResponse {
-                        bitmap: Bytes::from(bitmap),
-                    }
-                    .encode_to_vec())
-                }
-                ("POST", "packs") => {
-                    state.ingest(body);
-                    state.packs += 1;
-                    let pack_id = format!("pack-{}", state.packs);
-                    state.uploaded.insert(pack_id);
-                    ok(pb::PackUploadResponse {
-                        pack_id: format!("pack-{}", state.packs),
-                        ..Default::default()
-                    }
-                    .encode_to_vec())
-                }
-                ("POST", "push") => {
-                    let request = pb::PushRequest::decode(body).unwrap();
-                    ok(state.push(&request).encode_to_vec())
-                }
-                ("POST", "fetch") => {
-                    let request = pb::FetchRequest::decode(body).unwrap();
-                    (
-                        "200 OK",
-                        "application/x-shelter-fetch",
-                        state.fetch(&request),
-                    )
-                }
-                _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
-            }
-        }
-        _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
-    }
-}
 
 /// A tracked proposal is fetched as the untracked `pr-1@origin`, survives
 /// full fetches, carries local descendants along when the server rewrites
@@ -817,7 +48,7 @@ fn tracked_proposal_lifecycle() {
     assert!(!git_refs(&alice).contains("refs/remotes/origin/pr-1"));
     let stderr = shl.fails(&alice, &["proposal", "fetch", "2"]);
     assert!(stderr.contains("has no proposal ref pr-2"), "{stderr}");
-    assert_eq!(tracking_file(&alice), None);
+    assert!(tracked(&alice).is_empty());
 
     // Tracking the proposal brings `pr-1@origin`, untracked, without a
     // local bookmark, mirrored as a Git ref.
@@ -845,9 +76,7 @@ fn tracked_proposal_lifecycle() {
         "{}",
         git_refs(&alice)
     );
-    let file = tracking_file(&alice).unwrap();
-    assert!(file.contains("number = 1"), "{file}");
-    assert!(file.contains(&head), "{file}");
+    assert_eq!(tracked(&alice), BTreeMap::from([(1, head.clone())]));
 
     // Alice builds on the proposal; a full fetch keeps it.
     shl.ok(&alice, &["new", "pr-1@origin", "-m", "local"]);
@@ -879,7 +108,7 @@ fn tracked_proposal_lifecycle() {
     assert_eq!(shl.show(&alice, "@", "description"), "local\n");
     assert_eq!(shl.show(&alice, "@-", "description"), "feature v2\n");
     assert_eq!(shl.show(&alice, "@-", "commit_id"), new_head);
-    assert!(tracking_file(&alice).unwrap().contains(&new_head));
+    assert_eq!(tracked(&alice)[&1], new_head);
     assert!(git_refs(&alice).contains(&format!("{new_head} refs/remotes/origin/pr-1")));
 
     // `pr-N` is never pushed as a bookmark, even after tracking it locally.
@@ -913,28 +142,33 @@ fn tracked_proposal_lifecycle() {
     assert!(stderr.contains("Stopped tracking proposal #1"), "{stderr}");
     shl.fails(&bob, &["log", "-r", "pr-1@origin"]);
     assert!(!git_refs(&bob).contains("refs/remotes/origin/pr-1"));
-    assert_eq!(tracking_file(&bob), None);
+    assert!(tracked(&bob).is_empty());
 
     // The server deletes the proposal (merged: its commits are on `main`
     // now): the next fetch untracks it and keeps the merged commits.
-    server.delete_proposal("pr-1");
+    server.end_proposal(1, "merged");
+    let stderr = shl.fails(&alice, &["pr", "fetch", "1"]);
+    assert!(stderr.contains("`shl fetch` untracks it"), "{stderr}");
+    shl.ok(&alice, &["fetch", "-b", "main"]);
+    assert!(tracked(&alice).contains_key(&1));
     let (_, stderr) = shl.ok(&alice, &["fetch"]);
     assert!(
-        stderr.contains("Untracked proposal #1: pr-1 is gone from the server"),
+        stderr.contains("Untracked proposal #1: it was merged."),
         "{stderr}"
     );
     shl.fails(&alice, &["log", "-r", "pr-1@origin"]);
     assert!(!git_refs(&alice).contains("refs/remotes/origin/pr-1"));
-    assert_eq!(tracking_file(&alice), None);
+    assert!(tracked(&alice).is_empty());
     assert_eq!(shl.show(&alice, "main", "description"), "local\n");
     assert_eq!(shl.show(&alice, "main-", "commit_id"), new_head);
 }
 
 /// When the server deletes a tracked proposal, local descendants of its
-/// commits follow a rebase-merge onto the target bookmark (same change ID),
-/// and fall back onto the proposal's base when it was closed.
+/// commits follow a rebase-merge onto the target bookmark (same change ID).
+/// They stay where they are after a close, and when the commit that a merge made
+/// isn't here.
 #[test]
-fn deleted_proposal_moves_local_descendants() {
+fn local_work_on_a_deleted_proposal() {
     let server = MockServer::start();
     let tmp = tempfile::tempdir().unwrap();
     let shl = Shl::new(tmp.path(), Some(TOKEN));
@@ -947,26 +181,30 @@ fn deleted_proposal_moves_local_descendants() {
     shl.ok(&alice, &["describe", "-m", "base"]);
     shl.ok(&alice, &["bookmark", "create", "main", "-r", "@"]);
     shl.ok(&alice, &["push", "-b", "main"]);
-    let base = shl.show(&alice, "main", "commit_id");
 
-    // Bob proposes #1 and #2.
+    // Bob proposes #1 to #4.
     shl.ok(tmp.path(), &["clone", &url, "bob"]);
     let bob = tmp.path().join("bob");
-    for (n, file) in [(1, "one.txt"), (2, "two.txt")] {
+    for n in 1..=4 {
         shl.ok(&bob, &["new", "main", "-m", &format!("feature {n}")]);
-        std::fs::write(bob.join(file), "x\n").unwrap();
+        std::fs::write(bob.join(format!("{n}.txt")), "x\n").unwrap();
         shl.ok(&bob, &["push", "--named", &format!("tmp{n}=@")]);
         server.move_bookmark_to_proposal(&format!("tmp{n}"), &format!("pr-{n}"));
     }
 
-    // Alice builds on both.
-    shl.ok(&alice, &["pr", "fetch", "1"]);
-    shl.ok(&alice, &["pr", "fetch", "2"]);
-    shl.ok(&alice, &["new", "pr-1@origin", "-m", "on one"]);
-    shl.ok(&alice, &["new", "pr-2@origin", "-m", "on two"]);
+    // Alice builds on three of them.
+    for n in 1..=4 {
+        shl.ok(&alice, &["pr", "fetch", &n.to_string()]);
+    }
+    for n in 1..=3 {
+        let on = format!("pr-{n}@origin");
+        shl.ok(&alice, &["new", &on, "-m", &format!("on {n}")]);
+    }
 
     // The server rebase-merges #1 into `main` (Bob's rewritten commit stands
-    // in for it) and closes #2.
+    // in for it), squash-merges #3 into a commit that is gone again, has merged
+    // #4 without its change, and closes #2.
+    let third = shl.show(&bob, "description(substring:\"feature 3\")", "change_id");
     shl.ok(&bob, &["pr", "fetch", "1"]);
     shl.ok(
         &bob,
@@ -985,38 +223,36 @@ fn deleted_proposal_moves_local_descendants() {
         let id = state.bookmarks.remove("merged").unwrap();
         state.bookmarks.insert("main".to_owned(), id.clone());
         state.proposals.clear();
+        state.ended = BTreeMap::from([(1, "merged"), (2, "closed"), (3, "merged"), (4, "merged")]);
+        state.landed.insert(3, vec![(vec![third], "ab".repeat(20))]);
+        state.op_seq += 1;
         hex::encode(id)
     };
 
     let (_, stderr) = shl.ok(&alice, &["fetch"]);
-    assert!(stderr.contains("Untracked proposal #1"), "{stderr}");
-    assert!(stderr.contains("Untracked proposal #2"), "{stderr}");
-    assert_eq!(tracking_file(&alice), None);
+    assert!(
+        stderr.contains("Untracked proposal #1: it was merged."),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("Untracked proposal #2: it was closed. Its commits stay here."),
+        "{stderr}"
+    );
+    assert!(tracked(&alice).is_empty());
     assert_eq!(
-        shl.show(&alice, "description(substring:\"on one\")-", "commit_id"),
+        shl.show(&alice, "description(substring:\"on 1\")-", "commit_id"),
         merged
     );
-    assert_eq!(
-        shl.show(&alice, "description(substring:\"on two\")-", "commit_id"),
-        base
-    );
-    assert_eq!(
-        shl.show(&alice, "description(substring:\"feature 2\")", "commit_id"),
-        ""
-    );
-}
-
-/// Alice's repository with `main` published and `@` a new empty change on
-/// it.
-fn published_repo(shl: &Shl, tmp: &TempDir, url: &str) -> PathBuf {
-    shl.ok(tmp.path(), &["init", "alice"]);
-    let alice = tmp.path().join("alice");
-    shl.ok(&alice, &["remote", "add", "origin", url]);
-    std::fs::write(alice.join("base.txt"), "base\n").unwrap();
-    shl.ok(&alice, &["describe", "-m", "base"]);
-    shl.ok(&alice, &["bookmark", "create", "main", "-r", "@"]);
-    shl.ok(&alice, &["push", "-b", "main"]);
-    alice
+    for n in [2, 3] {
+        let below = format!("description(substring:\"on {n}\")-");
+        assert_eq!(
+            shl.show(&alice, &below, "description"),
+            format!("feature {n}\n")
+        );
+    }
+    assert!(alice.join("3.txt").exists());
+    let four = "description(substring:\"feature 4\")";
+    assert_eq!(shl.show(&alice, four, "commit_id"), "");
 }
 
 /// `shl pr` opens an anonymous proposal for a fresh stack and tracks it,
@@ -1049,7 +285,7 @@ fn smart_create_and_update() {
     let head = shl.show(&alice, "@", "commit_id");
     assert_eq!(server.proposal("pr-1").unwrap(), head);
     assert_eq!(shl.show(&alice, "pr-1@origin", "commit_id"), head);
-    assert!(tracking_file(&alice).unwrap().contains(&head));
+    assert_eq!(tracked(&alice)[&1], head);
     assert_eq!(
         server
             .state
@@ -1176,7 +412,7 @@ fn bookmark_proposal_and_dry_run() {
         "{stderr}"
     );
     assert_eq!(server.writes(), writes);
-    assert_eq!(tracking_file(&alice), None);
+    assert!(tracked(&alice).is_empty());
     assert!(server.state.lock().unwrap().rest.is_empty());
 
     let (_, stderr) = shl.ok(&alice, &["pr", "-b", "feat", "-t", "Feature"]);
@@ -1192,7 +428,7 @@ fn bookmark_proposal_and_dry_run() {
     let proposal = server.rest_proposal(1);
     assert!(!proposal.anonymous);
     assert_eq!(proposal.source_ref, "feat");
-    assert_eq!(tracking_file(&alice), None);
+    assert!(tracked(&alice).is_empty());
     assert!(server.state.lock().unwrap().proposals.is_empty());
 
     shl.ok(&alice, &["new", "-m", "more"]);
@@ -1242,7 +478,7 @@ fn checkout_groups() {
         "{stderr}"
     );
     assert_eq!(shl.show(&bob, "@-", "commit_id"), one);
-    assert!(tracking_file(&bob).unwrap().contains("number = 1"));
+    assert!(tracked(&bob).contains_key(&1));
     shl.ok(&bob, &["pr", "checkout", "1"]);
     assert_eq!(shl.show(&bob, "@-", "commit_id"), two);
     let stderr = shl.fails(&bob, &["pr", "checkout", "1", "--group", "3"]);
@@ -1286,7 +522,7 @@ fn a_proposal_of_the_wiki_is_refused_by_name() {
         );
     }
     assert_eq!(server.writes(), before);
-    assert_eq!(tracking_file(&alice), None);
+    assert!(tracked(&alice).is_empty());
     // A number that nobody has names no other project.
     let stderr = shl.fails(&alice, &["pr", "8"]);
     assert!(stderr.contains("no such proposal"), "{stderr}");
@@ -1410,7 +646,7 @@ fn stack_base_is_the_target_bookmark() {
     shl.ok(&alice, &["describe", "-m", "base"]);
     shl.ok(&alice, &["bookmark", "create", "main", "-r", "@"]);
     shl.ok(&alice, &["push", "-b", "main"]);
-    shl.ok(&alice, &["new", "-m", "feature"]);
+    shl.ok(&alice, &["new", "main", "-m", "feature"]);
     std::fs::write(alice.join("feature.txt"), "feature\n").unwrap();
     let (_, stderr) = shl.ok(&alice, &["pr", "--dry-run"]);
     assert!(
@@ -1586,7 +822,7 @@ fn create_recovers_untracked_proposals() {
         "{stderr}"
     );
     assert_eq!(server.state.lock().unwrap().rest.len(), 1);
-    assert!(tracking_file(&alice).unwrap().contains("number = 1"));
+    assert!(tracked(&alice).contains_key(&1));
 
     // Tracking #2 fails locally (its Git ref can't be written): the error
     // says that #2 exists, and the next `shl pr` tracks it.
@@ -1599,7 +835,7 @@ fn create_recovers_untracked_proposals() {
         stderr.contains("Run `shl pr fetch 2` to track it."),
         "{stderr}"
     );
-    assert!(!tracking_file(&alice).unwrap().contains("number = 2"));
+    assert!(!tracked(&alice).contains_key(&2));
     git_ok(&alice, &["update-ref", "-d", "refs/remotes/origin/pr-2/x"]);
     let (_, stderr) = shl.ok(&alice, &["pr"]);
     assert!(stderr.contains("Proposal #2 already has head"), "{stderr}");
@@ -1608,7 +844,7 @@ fn create_recovers_untracked_proposals() {
         "{stderr}"
     );
     assert_eq!(server.state.lock().unwrap().rest.len(), 2);
-    assert!(tracking_file(&alice).unwrap().contains("number = 2"));
+    assert!(tracked(&alice).contains_key(&2));
 }
 
 /// A create naming pending packs the server doesn't have (here: another
@@ -1657,6 +893,9 @@ fn untrack_keeps_local_work() {
     std::fs::write(alice.join("a.txt"), "a\n").unwrap();
     shl.ok(&alice, &["pr"]);
 
+    let shl = shl
+        .with_env("JJ_USER", "Bob")
+        .with_env("JJ_EMAIL", "bob@example.com");
     shl.ok(tmp.path(), &["clone", &url, "bob"]);
     let bob = tmp.path().join("bob");
     shl.ok(&bob, &["pr", "checkout", "1"]);
@@ -1912,7 +1151,7 @@ fn a_failed_link_keeps_the_new_proposal() {
         "{stderr}"
     );
     assert_eq!(server.state.lock().unwrap().links.len(), 1);
-    assert!(tracking_file(&alice).unwrap().contains("number = 1"));
+    assert!(tracked(&alice).contains_key(&1));
 }
 
 /// `view` lists the dependencies, the dependents, then the related
@@ -2056,7 +1295,7 @@ fn server_without_proposals() {
     let (_, stderr) = shl.ok(&alice, &["fetch"]);
     assert!(stderr.contains("doesn't support proposals"), "{stderr}");
     assert!(!stderr.contains("Untracked proposal"), "{stderr}");
-    assert!(tracking_file(&alice).unwrap().contains("number = 1"));
+    assert!(tracked(&alice).contains_key(&1));
     assert_eq!(shl.show(&alice, "pr-1@origin", "commit_id"), head);
     for args in [
         &["pr", "list"][..],

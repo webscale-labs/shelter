@@ -344,7 +344,6 @@ async fn a_stored_tree_that_is_too_deep_fails_only_what_reads_it() {
     let pack = ingest_pack(&project, objects.finish(), &[])
         .await
         .unwrap()
-        .response
         .pack_id;
     let mut op = next_op(&project.current_op(), "restore".into(), "test".into());
     op.packs.push(pack.clone());

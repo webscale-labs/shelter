@@ -11,8 +11,9 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use shelter_proto::runner::{
-    CacheClear, ClaimedJob, CompleteRequest, CredentialHit, PollAnswer, PollRequest, ReproOutcome,
-    ReproOutput, ReproStatus, RunnerJobKind, RunnerJobStatus, ScipBuild, SshSignRef,
+    CacheClear, ClaimedJob, CompleteRequest, CredentialHit, HeartbeatRequest, PollAnswer,
+    PollRequest, ReproOutcome, ReproOutput, ReproStatus, RunnerJobKind, RunnerJobStatus, ScipBuild,
+    SshSignRef,
 };
 use shelter_runner::archive::extract_source_tar_gz;
 use shelter_runner::backend::{
@@ -68,6 +69,8 @@ pub(super) struct Script {
     pub(super) unstable: Vec<String>,
     /// What does not build.
     pub(super) broken: Vec<String>,
+    /// No VM starts.
+    pub(super) dead: bool,
 }
 
 pub(super) struct FakeVm {
@@ -118,6 +121,7 @@ impl SandboxBackend for FakeVm {
     }
 
     async fn start(&self, spec: BackendSessionSpec<'_>) -> anyhow::Result<Box<dyn SandboxSession>> {
+        anyhow::ensure!(!self.script.dead, "the VM does not start");
         for tree in spec.pinned_trees {
             let mut names: Vec<String> = std::fs::read_dir(&tree.path)?
                 .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -196,9 +200,11 @@ impl SandboxSession for FakeSession {
         })
         .to_string();
         let _stops = Stops(self.calls.clone());
-        while self.endless {
-            on_update("building\n", Some(&graph));
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        if self.endless {
+            loop {
+                on_update("building\n", Some(&graph));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
         CheckOutcome {
             status: self.check,
@@ -320,7 +326,7 @@ pub(super) fn drv(name: &str) -> String {
 }
 
 /// The store path of the only output of a derivation.
-fn output_of(drv: &str) -> String {
+pub(super) fn output_of(drv: &str) -> String {
     let name = names(&[drv]);
     format!("/nix/store/{}-{name}", path_hash(&name))
 }
@@ -725,7 +731,7 @@ async fn a_trunk_build_publishes_what_changed_and_deploys_it() {
 }
 
 impl Runners {
-    async fn is_cached(&self, name: &str) -> bool {
+    pub(super) async fn is_cached(&self, name: &str) -> bool {
         let project = self.f.project().await;
         let hash = path_hash(name);
         let read = project.storage.read_narinfo(project.id, &hash).await;
@@ -815,7 +821,8 @@ async fn a_trunk_build_adds_unchanged_packages_that_the_cache_lost() {
     let project = r.f.project().await;
     let builds = project.storage.read_builds(project.id, &new).await.unwrap();
     let built: Vec<_> = builds.iter().map(|build| build.attr.as_str()).collect();
-    assert_eq!(built, ["app", "lib"]);
+    // So does what the cache still has, since the records of that were lost too.
+    assert_eq!(built, ["app", "lib", "tool"]);
 
     // A project without pushes: a maintainer starts the build of trunk again.
     r.lose("lib").await;
@@ -1165,7 +1172,7 @@ async fn clearing_the_build_cache_ends_the_additions_to_the_binary_cache() {
         count
     };
 
-    // One runs, with two more packages to go.
+    // One runs, but hasn't started its first package.
     r.queue("cache", &commit, None, None).await;
     let job = r.claim(&runner).await.unwrap();
     assert_eq!(job.kind, RunnerJobKind::Cache);
@@ -1178,7 +1185,7 @@ async fn clearing_the_build_cache_ends_the_additions_to_the_binary_cache() {
     execute_job(&r.client(&runner), &vm, &active, job).await;
     let calls = vm.calls();
     let built = calls.iter().filter(|call| call.starts_with("build"));
-    assert_eq!(built.count(), 1, "{calls:?}");
+    assert_eq!(built.count(), 0, "{calls:?}");
     assert_eq!(cache_jobs().await, 0);
     clear().await.unwrap();
     // The runner has deleted its old files.
@@ -1921,15 +1928,25 @@ async fn one_effect_of_a_bookmark_runs_at_a_time_and_survives_a_restart() {
             .unwrap();
     }
 
+    let reap = async || {
+        let reaped = reap_expired_leases(&r.f.state, now_millis() + 120_000).await;
+        assert_eq!(reaped.unwrap(), 1);
+    };
+    // The answer to the poll got lost, so nothing started.
+    r.claim(&runners[0]).await.unwrap();
+    reap().await;
+    assert_eq!(r.status(jobs[0]).await, "queued");
     let claimed = r.claim(&runners[0]).await.unwrap();
     assert_eq!(claimed.job_id, jobs[0].to_string());
+    let heartbeat = HeartbeatRequest::default();
+    r.client(&runners[0])
+        .heartbeat(&claimed.job_id, &claimed.lease_token, &heartbeat)
+        .await
+        .unwrap();
     ci::mark_interrupted(&r.f.state.db).await.unwrap();
     assert_eq!(r.status(jobs[0]).await, "running");
     // The runner is gone: the effect does not run again by itself, and the next one may start.
-    let reaped = reap_expired_leases(&r.f.state, now_millis() + 120_000)
-        .await
-        .unwrap();
-    assert_eq!(reaped, 1);
+    reap().await;
     assert_eq!(r.status(jobs[0]).await, "error");
     let next = r.claim(&runners[1]).await.unwrap();
     assert_eq!(next.job_id, jobs[1].to_string());
@@ -1942,6 +1959,14 @@ async fn an_effect_whose_runner_was_disabled_still_records_what_it_used() {
     let runner = r.enroll(true).await;
     let job = r.queue("effect", &commit, None, Some("one")).await;
     let claimed = r.claim(&runner).await.unwrap();
+    r.client(&runner)
+        .heartbeat(
+            &claimed.job_id,
+            &claimed.lease_token,
+            &HeartbeatRequest::default(),
+        )
+        .await
+        .unwrap();
     ci_runners::set_runner_enabled(&r.f.state.db, &runner.runner.id, Some(&r.project), false)
         .await
         .unwrap();
@@ -1954,10 +1979,18 @@ async fn an_effect_whose_runner_was_disabled_still_records_what_it_used() {
         }],
         ..CompleteRequest::new(RunnerJobStatus::Cancelled, String::new())
     };
-    r.client(&runner)
-        .complete(&claimed, &request)
-        .await
-        .unwrap();
+    let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON secret_audit_events
+                  BEGIN SELECT RAISE(ABORT, 'the disk is full'); END";
+    r.f.state.db.execute_unprepared(refuse).await.unwrap();
+    let client = r.client(&runner);
+    let accept = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(r.status(job).await, "running", "not without its audit log");
+        let accept = "DROP TRIGGER refuse";
+        r.f.state.db.execute_unprepared(accept).await.unwrap();
+    };
+    let (completed, ()) = tokio::join!(client.complete(&claimed, &request), accept);
+    completed.unwrap();
     assert_eq!(r.status(job).await, "error");
     let rows = "SELECT count(*) FROM secret_audit_events WHERE job_id = ?";
     let rows = r.f.state.db.query_one_raw(statement(rows, [job.into()]));

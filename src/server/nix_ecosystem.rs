@@ -13,7 +13,7 @@
 //! - [`run_downstream_dry_run`] rewrites a downstream Shelter project's lockfile to point at a
 //!   specific commit of this project and queues an ephemeral scratch check on the downstream repo.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use anyhow::ensure;
@@ -176,8 +176,9 @@ pub(crate) async fn follow_trunk(
 /// Indexes, in the background, the projects whose trunk moved while nothing indexed it: all of them
 /// after an upgrade from a version without the index.
 pub fn spawn_backfill(state: AppState) {
-    tokio::spawn(async move {
-        if let Err(err) = backfill(&state).await {
+    let background = state.background.clone();
+    background.clone().spawn(async move {
+        if let Some(Err(err)) = background.until_stop(backfill(&state)).await {
             tracing::warn!("cannot index the dependents of flakes: {err:#}");
         }
     });
@@ -344,9 +345,14 @@ pub(crate) async fn project_dependents_inner(
         } else if let Some(trunk) = trunk.as_ref().filter(|_| start.elapsed() < COUNT_TIME)
             && valid_rev(&rev)
         {
-            let revset = format!("commit_id({rev})..commit_id({trunk})");
-            // The commit may be gone.
-            let behind = snapshot.count(&revset, MAX_COUNTED_BEHIND).await.ok();
+            // The commit may be gone: then the range would be all of trunk.
+            let behind = match snapshot.resolve(&format!("commit_id({rev})")).await {
+                Ok(_) => {
+                    let revset = format!("commit_id({rev})..commit_id({trunk})");
+                    snapshot.count(&revset, MAX_COUNTED_BEHIND).await.ok()
+                }
+                Err(_) => None,
+            };
             counted.insert(rev.clone(), behind);
             behind
         } else {
@@ -387,12 +393,44 @@ fn input_identity(input: &TreeInput<'_>) -> Option<String> {
             text("repo")?.to_ascii_lowercase()
         ),
         _ => {
-            let url = text("url")?;
+            // The locked URL of a channel's or a forge's tarball is another one for each revision.
+            let asked = |name: &str| input.original.get(name).and_then(JsonValue::as_str);
+            let asked = asked("url").filter(|_| kind == "tarball" && asked("type") == Some(kind));
+            let url = asked.or_else(|| text("url"))?;
             url.split('?').next().unwrap_or(url).to_owned()
         }
     };
     let dir = text("dir").unwrap_or_default();
     Some(format!("{kind}:{source}?dir={dir}&flake={}", input.flake))
+}
+
+/// One of the flake's own inputs, which copies of it can follow.
+struct Own {
+    name: String,
+    branch: Option<String>,
+}
+
+/// The branch, tag, or commit that whoever declared `input` asked for; `None` for the default one.
+fn asked_branch(input: &TreeInput<'_>) -> Option<String> {
+    let text = |name: &str| input.original.get(name).and_then(JsonValue::as_str);
+    let name = text("rev").or_else(|| text("ref"))?;
+    Some(name.strip_prefix("refs/heads/").unwrap_or(name).to_owned())
+}
+
+/// Which of `own`, which are all of the repository of `input`, `input` can follow: one of the same
+/// branch. An input that asks for no branch can follow the only one of another. It mirrors
+/// `src/lib/flake.ts`.
+fn follow_target<'a>(own: &'a [Own], input: &TreeInput<'_>) -> Option<&'a str> {
+    let branch = asked_branch(input);
+    let named = |own: &&Own| input.path.last() == Some(&own.name);
+    let same = || own.iter().filter(|own| own.branch == branch);
+    let found = same().find(named).or_else(|| same().next());
+    let found = found.or_else(|| match own {
+        _ if branch.is_some() => None,
+        [only] => Some(only),
+        several => several.iter().find(named),
+    });
+    found.map(|own| own.name.as_str())
 }
 
 /// `flake.nix` and `flake.lock` with fewer copies of the same input.
@@ -405,7 +443,7 @@ pub(crate) struct FollowsCleanup {
 }
 
 /// Lets each nested input that is one of the flake's own inputs, too, follow that; `None` if there
-/// is none. It leaves out those that `flake.nix` gives another URL on purpose, and those that would
+/// is none. It leaves out those of another branch ([`follow_target`]), those that `flake.nix` gives another URL on purpose, and those that would
 /// make two inputs need each other. A hostile `flake.nix` can crash the parser, so the server calls
 /// this through [`Worker::clean_follows`].
 pub(crate) fn clean_follows(nix: &str, lock: &str) -> anyhow::Result<Option<FollowsCleanup>> {
@@ -413,16 +451,19 @@ pub(crate) fn clean_follows(nix: &str, lock: &str) -> anyhow::Result<Option<Foll
     let declared = flake_lock::declarations(nix)
         .map_err(|err| err.context("the inputs in flake.nix can't be read"))?;
     let before = tree.count();
-    let mut own: BTreeMap<String, String> = BTreeMap::new();
+    let mut own: BTreeMap<String, Vec<Own>> = BTreeMap::new();
     for name in tree.roots().filter(|name| flake_edit::valid_name(name)) {
         let input = tree.input(std::slice::from_ref(name))?;
         if let Some(identity) = input_identity(&input) {
-            own.entry(identity).or_insert_with(|| name.clone());
+            own.entry(identity).or_default().push(Own {
+                name: name.clone(),
+                branch: asked_branch(&input),
+            });
         }
     }
     // Which of the flake's own inputs follow which others somewhere below.
-    let mut needs: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let reaches = |needs: &BTreeMap<String, Vec<String>>, from: &str, to: &str| {
+    let mut needs = tree.needs();
+    let reaches = |needs: &BTreeMap<String, BTreeSet<String>>, from: &str, to: &str| {
         let (mut left, mut seen) = (vec![from.to_owned()], Vec::new());
         while let Some(at) = left.pop() {
             if at == to {
@@ -440,8 +481,8 @@ pub(crate) fn clean_follows(nix: &str, lock: &str) -> anyhow::Result<Option<Foll
         let [top, _, ..] = &input.path[..] else {
             return false;
         };
-        let target = input_identity(input).and_then(|identity| own.get(&identity));
-        let Some(target) = target else {
+        let copied = input_identity(input).and_then(|identity| own.get(&identity));
+        let Some(target) = copied.and_then(|own| follow_target(own, input)) else {
             return false;
         };
         let mut above = Some(&declared);
@@ -457,10 +498,11 @@ pub(crate) fn clean_follows(nix: &str, lock: &str) -> anyhow::Result<Option<Foll
         {
             return false;
         }
-        needs.entry(top.clone()).or_default().push(target.clone());
+        let needed = needs.entry(top.clone()).or_default();
+        needed.insert(target.to_owned());
         follows.push(Follow {
             path: input.path.clone(),
-            target: target.clone(),
+            target: target.to_owned(),
         });
         true
     });
@@ -872,19 +914,13 @@ mod tests {
             input("c", none.clone()),
         );
         assert!(clean_follows(nix, &other).unwrap().is_none());
-        // `b` needs `a` already, so `a` can't follow it.
+        // `b` needs `a` already, so `a` can't follow it, and `b` can't follow itself.
         let cycle = lock(
             input("a", json!({ "x": "copy" })),
             input("b", json!({ "x": ["a"], "y": "copy" })),
             input("b", none.clone()),
         );
-        let cleanup = clean_follows(nix, &cycle).unwrap().unwrap();
-        let paths: Vec<_> = cleanup
-            .follows
-            .iter()
-            .map(|follow| follow.path.join("/"))
-            .collect();
-        assert_eq!(paths, ["a/x"]);
+        assert!(clean_follows(nix, &cycle).unwrap().is_none());
         // An input that flake.nix replaces on purpose.
         let copy = lock(
             input("a", json!({ "x": "copy" })),
@@ -897,6 +933,63 @@ mod tests {
             "inputs.a.inputs.x.url = \"github:o/r?dir=b\"; outputs",
         );
         assert!(clean_follows(&forked, &copy).unwrap().is_none());
+    }
+
+    #[test]
+    fn copies_follow_the_input_of_their_branch() {
+        let source = |branch: Option<&str>| {
+            let mut source = json!({ "type": "github", "owner": "NixOS", "repo": "nixpkgs" });
+            if let Some(branch) = branch {
+                source["ref"] = branch.into();
+            }
+            source
+        };
+        let node = |original: JsonValue| json!({ "locked": source(None), "original": original });
+        let cleaned = |own: &[(&str, Option<&str>)], nested: &str, original: JsonValue| {
+            let mut nodes = json!({ "copy": node(original) });
+            let mut inputs = json!({ "tool": "tool" });
+            let mut nix = "{ inputs.tool.url = \"github:o/tool\";\n".to_owned();
+            nodes["tool"] = json!({
+                "locked": { "type": "github", "owner": "o", "repo": "tool" },
+                "original": { "type": "github", "owner": "o", "repo": "tool" },
+                "inputs": { nested: "copy" },
+            });
+            for (name, branch) in own {
+                nodes[*name] = node(source(*branch));
+                inputs[*name] = (*name).into();
+                let branch = branch
+                    .map(|branch| format!("/{branch}"))
+                    .unwrap_or_default();
+                nix += &format!("inputs.{name}.url = \"github:NixOS/nixpkgs{branch}\";\n");
+            }
+            nix += "outputs = _: { }; }";
+            nodes["root"] = json!({ "inputs": inputs });
+            let lock = json!({ "version": 7, "root": "root", "nodes": nodes }).to_string();
+            let cleanup = clean_follows(&nix, &lock).unwrap()?;
+            Some(cleanup.follows[0].target.clone())
+        };
+        let (stable, unstable) = (Some("nixos-26.11"), Some("nixos-unstable"));
+        let both = [("nixpkgs", stable), ("nixpkgs-unstable", unstable)];
+        let target = |target: &str| Some(target.to_owned());
+        assert_eq!(
+            cleaned(&both, "nixpkgs", source(unstable)),
+            target("nixpkgs-unstable")
+        );
+        assert_eq!(cleaned(&both, "nixpkgs", source(stable)), target("nixpkgs"));
+        assert_eq!(cleaned(&both, "nixpkgs", source(Some("master"))), None);
+        // One own input of another branch is no copy either.
+        assert_eq!(cleaned(&both[..1], "nixpkgs", source(unstable)), None);
+        // One that asks for no branch takes what there is, or the one of its name.
+        let any = || json!({ "type": "indirect", "id": "nixpkgs" });
+        assert_eq!(cleaned(&both[..1], "pkgs", any()), target("nixpkgs"));
+        assert_eq!(cleaned(&both, "nixpkgs", any()), target("nixpkgs"));
+        assert_eq!(cleaned(&both, "pkgs", any()), None);
+        let default = [("a", stable), ("b", None)];
+        assert_eq!(cleaned(&default, "a", any()), target("b"));
+        // A commit that the tool's author chose.
+        let mut fixed = source(None);
+        fixed["rev"] = "1".repeat(40).into();
+        assert_eq!(cleaned(&both, "nixpkgs", fixed), None);
     }
 
     async fn push(
@@ -1063,16 +1156,14 @@ mod tests {
             paths(&dependents(&f, Some(&f.bob.id), "used/lib").await),
             ["used/tack"]
         );
-        f.state
-            .db
-            .execute_raw(statement(
-                "UPDATE shelter_input_dependents SET pinned_commit_id = 'a)|all()|commit_id(a'",
-                [],
-            ))
-            .await
-            .unwrap();
-        let view = dependents(&f, Some(&f.bob.id), "used/lib").await;
-        assert_eq!(view.dependents[0].commits_behind, None);
+        // A commit that doesn't exist, and text that is none.
+        for pinned in ["ab".repeat(20), "a)|all()|commit_id(a".to_owned()] {
+            let sql = "UPDATE shelter_input_dependents SET pinned_commit_id = ?";
+            let update = statement(sql, [pinned.into()]);
+            f.state.db.execute_raw(update).await.unwrap();
+            let view = dependents(&f, Some(&f.bob.id), "used/lib").await;
+            assert_eq!(view.dependents[0].commits_behind, None);
+        }
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@ use crate::server::typeid::{IssueTypeId, LabelId};
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub issue_type_id: IssueTypeId,
-    #[sea_orm(primary_key, auto_increment = false)]
+    #[sea_orm(primary_key, auto_increment = false, indexed)]
     pub label_id: LabelId,
     #[sea_orm(belongs_to, from = "issue_type_id", to = "id", on_delete = "Cascade")]
     pub issue_type: BelongsTo<super::issue_type::Entity>,

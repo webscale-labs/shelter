@@ -21,7 +21,8 @@ from `jj` through the aliases in the [README](../README.md#using-the-cli).
 * Shelter mirrors them as Git refs `refs/remotes/<remote>/<name>` in the
   backing Git repository. See [Git refs](#git-refs).
 * Every `shl` command that changes the repository is recorded as a single
-  jj operation (`jj op log`), and `jj undo` reverts its local effect.
+  jj operation (`jj op log`), and `jj undo` reverts its local effect. A push
+  that signs commits records the signatures as an operation of their own.
 
 `shl --version` prints both versions, e.g. `shl 0.1.0 (jj 0.44.0)`. The jj
 version must match your `jj` binary because both write the same on-disk
@@ -153,6 +154,7 @@ project-id = "<hex>"
 default-bookmark = "main"
 max-pack-size = 1073741824
 max-inline-pack-size = 8388608
+op-seq = 42                                  # newest server operation seen here
 
 [remotes.origin.object-format]
 name = "git"
@@ -185,8 +187,9 @@ Elsewhere it gets the default format (Git, SHA-1) and no remote is added.
 
 ### Rules
 
-* A remote name must be a valid jj remote name other than `git`, and must
-  not be the name of a Git remote in the backing Git repository. Both would
+* A remote name consists of letters, digits, `.`, `_` and `-`, works in a Git
+  ref (not `..` or `x.lock`), and is not `git` or the name of a Git remote in
+  the backing Git repository. Both would
   share the `name@remote` bookmarks and the Git refs `refs/remotes/<name>/`.
   `fetch` and `push` refuse to run while such a collision exists.
 * `remote set-url` runs discovery again. If the new project has the same
@@ -197,6 +200,17 @@ Elsewhere it gets the default format (Git, SHA-1) and no remote is added.
   in a jj operation first, then the entry in `remotes.toml`.
 * Every `fetch` and `push` compares the local object format with the
   recorded one, all six fields, and stops on any difference.
+* `fetch`, `push`, `proposal` and `ci run` send the recorded `project-id`, and
+  the server refuses them if another project has taken the path since. Nothing
+  is uploaded, and nothing changes here.
+* `clone`, `remote add` and `project create` set the revset alias `trunk()` in
+  the repository's jj config to the default bookmark of the remote, so its
+  commits are immutable. `remote add` and `project create` leave a `trunk()`
+  alone that you have set, or that finds a commit already. The alias follows
+  when the default bookmark changes, and goes with `remote remove`. If the
+  config can't be written, there is only a warning.
+* `fetch`, `push` and `proposal` notice when the default bookmark was changed on
+  the web, and record it.
 
 ### Editing, moving and deleting projects
 
@@ -289,7 +303,7 @@ shl auth login https://shelter.example.com --with-token     # reads an API token
 shl auth login https://shelter.example.com --username alice # Basic, asks for a password (for a proxy)
 shl auth status work                                        # checks that the server accepts the credential
 shl auth list
-shl auth logout work
+shl auth logout work                                        # also revokes the token of a browser sign-in
 ```
 
 Without `SERVER`, `login`, `status` and `logout` use the default server.
@@ -359,12 +373,15 @@ names the commits) and these steps as a hint. Re-sign the commits
 `shl key` manages the signing keys of your account on a server
 (`/api/v1/user/signing-keys`).
 
-* `key add [PATH]` uploads an OpenSSH public key (`ssh-ed25519 AAAA…`). PATH
-  is a public key file, or a private key file whose `.pub` file is read.
+* `key add [PATH]` registers a key, and signs a challenge of the server with it through
+  `ssh-keygen` (or jj's `signing.backends.ssh.program`) to prove that you hold it. It asks for
+  a passphrase or a touch if the key needs one. PATH is a private key file, or a public key
+  file whose private key is next to it or in the SSH agent.
   Without PATH it uses jj's settings: `signing.backend` must be `ssh` and
   `signing.key` set, either the key itself or an absolute path (`~/`
   expanded) to a public or private key, as for jj. `--title` defaults to the
-  key's comment. A key registered by anyone already fails with `key_exists`.
+  key's comment. A key registered by anyone already fails with `key_exists`. The server's
+  public URL must be the one that `shl` uses: a key isn't signed for another server.
 * `key list` prints the fingerprint (`SHA256:…`), type, title and date
   added of each key.
 * `key remove` takes a key's ID or fingerprint.
@@ -428,11 +445,11 @@ ID for the other commands:
   the failure.
 * `diff` shows the edits in the VM's `/workspace`. `apply` writes them to your
   working copy: all of them, or none if a file differs from what the VM started
-  from. It never writes into `.git` or `.jj`, or through a symlink.
+  from or can't be written. It never writes into `.git` or `.jj`, or through a symlink.
 * `promote` starts a scratch run of the edits.
 
 Outside the project's repository, name it with `--project PROJECT` or
-`$SHELTER_PROJECT`. A debug token (`shld_…`), which works for one job only, goes
+`$SHELTER_PROJECT`, over which `--remote` wins. A debug token (`shld_…`), which works for one job only, goes
 into `$SHELTER_DEBUG_TOKEN`. There is also `--token`, but `apply` refuses it,
 since the operation log would record it.
 
@@ -482,7 +499,8 @@ shl dev -- cargo test                 # a command in the shell
 server, offline, and prints it as JSON.
 
 `shl mcp` connects a coding agent to the server's MCP tools with your
-credentials, or with a debug token in `$SHELTER_DEBUG_TOKEN`.
+credentials, or with a debug token in `$SHELTER_DEBUG_TOKEN`. Requests run at the
+same time, so the agent can go on, ping, or cancel one while a VM boots.
 
 ## Behaviour
 
@@ -494,11 +512,23 @@ copy into `@`, honouring `snapshot.auto-track` and
 (`jj workspace update-stale`). `--ignore-working-copy` skips snapshotting
 and working-copy updates.
 
+### Several commands at once
+
+Commands talk to the server first. Then they take `.jj/repo/shelter/refs.lock`,
+load the repository and snapshot the working copy again, and record the outcome
+in what other commands and your editor made of it meanwhile. If another command
+has recorded a newer state of the server while a fetch was loading, the fetch
+asks the server again, so refs never move back.
+
+`--no-integrate-operation` is refused by the commands that change Git refs,
+`remotes.toml` or the server, since no jj operation holds those.
+
 ### Fetch
 
 `shl fetch` writes the server's bookmarks as Git refs
 `refs/remotes/<remote>/<name>`, then imports them with jj's own Git import.
-Bookmarks therefore behave exactly as with `jj git fetch`:
+Bookmarks therefore behave as with `jj git fetch`, except that local work leaves
+a branch only if that branch was rewritten or merged (see below):
 
 * `name@origin` is updated for every bookmark and tag.
 * **Tracked** bookmarks are merged into your local bookmarks. If both moved,
@@ -513,6 +543,19 @@ Bookmarks therefore behave exactly as with `jj git fetch`:
   recorded as rewrites, so your local descendants are **rebased onto the new
   versions**. This needs `git.record-synthetic-predecessors` and
   `git.abandon-unreachable-commits`, both on by default.
+* A rewritten commit **stays**, and your work on it too, unlike with
+  `jj git fetch`, in these cases:
+  * A bookmark that you track still has it. For example, `feat` was merged into
+    `main` by fast-forward and then amended, or `feat2` is stacked on `feat`,
+    which was merged and deleted.
+  * Another bookmark or a tracked proposal still has it, and the new version
+    isn't on the default bookmark.
+  * A local bookmark that is ahead of the one it tracks would leave that, or get
+    commits of another bookmark.
+
+  `shl fetch` says so in one line if `@` is on such a commit. `jj rebase` moves
+  your work when you want that. If a change landed on several bookmarks, your
+  work goes to the version on the default bookmark.
 * `jj evolog` links each fetched rewrite to the version it replaced, if
   `git.record-synthetic-predecessors` is on (the default).
 * Remote tags have no Git refs. Shelter applies them itself in the same jj
@@ -520,8 +563,8 @@ Bookmarks therefore behave exactly as with `jj git fetch`:
   that only a tag brought in gets no evolog link.
 * If `@` moved as a result, the working copy is updated.
 
-`-b NAME` fetches only the named bookmarks. Other bookmarks are left alone
-and are not treated as deleted. `--no-tags` skips tags. Tracked proposals
+`-b NAME` fetches only the named bookmarks, with a warning for one that doesn't
+exist. Other bookmarks are left alone and are not treated as deleted. `--no-tags` skips tags. Tracked proposals
 (see [Proposals](#proposals)) are fetched either way, unless the server
 doesn't advertise the `proposals` capability: then they aren't requested
 (nor untracked), with a warning.
@@ -531,7 +574,14 @@ Server bookmarks whose name is reserved for proposal refs (`pr-N`, or
 are skipped with a warning.
 
 Objects are written as they arrive, with progress on stderr. An interrupted
-fetch resumes from the last complete commit, up to 3 times.
+fetch resumes from the last complete commit. It waits a second before that, then
+twice as long each time, up to 30 seconds, and gives up after 6 attempts in a row
+that brought no commit. The next fetch then goes on from the commits that arrived.
+A clone that gives up is removed, like one of `jj git clone`. On a connection that
+keeps failing, use `shl init`, `shl remote add` and `shl fetch` instead.
+
+In a shallow clone of Git, `shl fetch` gets the history that Git left out if a
+bookmark, a tag or `--commit` needs it.
 
 ### Git refs
 
@@ -547,12 +597,19 @@ fetch resumes from the last complete commit, up to 3 times.
   nothing to change after a Shelter command.
 * Remote tags aren't mirrored, because Git has no remote tags.
 * Shelter commands hold `.jj/repo/shelter/refs.lock` while they update the
-  refs, so concurrent Shelter commands can't interleave their updates.
+  refs ([above](#several-commands-at-once)). A ref that was left behind by a
+  command that was killed is put right by the next one.
 
 ### Network
 
 * Connections time out after 15 seconds.
-* A request that receives no data for 60 seconds fails.
+* A request that receives no data for 60 seconds fails. `$SHELTER_TIMEOUT` sets
+  another number of seconds.
+* An upload may take as long as it needs. It fails when the server takes no data
+  for three times that long, or gives no answer within an hour after the
+  upload.
+* The server runs two uploads of a user at a time, and 16 fetches. `shl` waits for
+  its turn, for 10 minutes or more.
 * Requests identify themselves as `shelter-cli/<version>`.
 
 ### Push
@@ -574,8 +631,8 @@ Bookmark selection follows `jj git push`:
 `--deleted` can't be combined with them. A bookmark pushed with `-b` that
 doesn't track any remote yet starts tracking this one.
 
-`--dry-run` shows the bookmark updates and object counts without uploading
-anything.
+`--dry-run` runs all checks of a push, and shows the bookmark updates and object
+counts without uploading anything.
 
 ### Push safety
 
@@ -589,15 +646,16 @@ anything.
 | A bookmark selected with `-b` already tracks another remote and doesn't exist on this one | Error, hint `jj bookmark track NAME@REMOTE` (works right after `remote add`) | Same |
 | A locally deleted bookmark without `--deleted` or `-b` | Warning, not deleted on the server | Same |
 | A commit has no description | Refused unless `--allow-empty-description` (warning and skip for bulk selections) | Same |
+| A commit has no author or committer (`user.name` and `user.email` weren't set) | Refused (warning and skip for bulk selections) | Same |
 | A commit matches `git.private-commits` | Refused unless `--allow-private` (warning and skip for bulk selections) | Same |
 | A commit has conflicts | Warning. Refused without `--allow-conflicts` when the bookmark is the project's default bookmark | Refused unless `--allow-conflicts` |
 | A commit's jj metadata isn't reproducible from its Git object | Refused | Pushed, metadata lost |
 | A commit adds a folder nested more than 512 folders deep, or a path longer than 4,096 bytes | Refused before anything is sent; the message names the commit and the folder or path | Pushed |
 | A commit has more than 1,000 parents, or a conflict of more than 1,000 sides | Refused before anything is sent; the message names the commit | Pushed |
-| `git.sign-on-push` is set | Your unsigned commits are signed before planning (not on `--dry-run`) | Same |
+| `git.sign-on-push` is set | Your unsigned commits are signed before anything is sent (not on `--dry-run`), and stay signed if the push fails, so it can be repeated | Signatures are lost if the push fails |
 | `-c`/`--named` and the push fails or is a dry run | No bookmark is created | Bookmarks may be kept |
 | A bookmark name is reserved for proposal refs (`pr-N` or `pr-N/...`) | Refused with `-b`, `-c` and `--named`; skipped with a warning otherwise (`pr-N@<remote>` refs are skipped silently) | n/a |
-| The push creates, moves or deletes the default bookmark or, in a wiki, a bookmark that a release pins, and the project disallows direct pushes to it or you are not a project admin | Server refuses (`403 trunk_push_forbidden`); the message is shown with a hint to use `shl proposal` | n/a |
+| The push creates, moves or deletes the default bookmark, a deploy bookmark or, in a wiki, a bookmark that a release pins, and the project disallows direct pushes to it or you are not a project admin | Server refuses (`403 trunk_push_forbidden`); the message is shown with a hint to use `shl proposal` | n/a |
 | The push deletes a bookmark that a release pins | Server refuses for everyone (`409 bookmark_pinned`); the message names the releases. A maintainer can give them another wiki version first | n/a |
 | A commit landing on such a bookmark is not signed with a verified key, or is conflicted, under the project's trunk rules | Server refuses (`409 unsigned_commits` when a commit isn't signed with a verified key, else `409 trunk_rule`; the message names the commits); for signatures, a hint shows the jj signing setup and `shl key add` ([Signing](#signing)) | n/a |
 
@@ -608,10 +666,13 @@ Conflicted commits travel as jj conflicts, so collaborators can fetch and
 resolve them.
 
 Small pushes go out in one request after the `has` check. Larger pushes check
-the leases first, then upload packs of at most the server's `max-pack-size`.
-Uploaded packs are remembered in `.jj/repo/shelter/pending/<remote>.toml` for
-24 hours, so a push retried after a rejection or a dropped connection
-doesn't upload them again.
+the leases first, then build and upload one pack after the other, of about 64 MiB
+each. Only a commit that adds more than that needs a larger one, up to the
+server's `max-pack-size`. Uploaded packs are remembered in
+`.jj/repo/shelter/pending/<remote>.toml` for 24 hours, so a push retried after a
+rejection or a dropped connection doesn't upload them again. A push uses such a
+pack only if it would send every commit in it anyway, so it never publishes the
+earlier version of a commit that you uploaded for a scratch run.
 
 ### Proposals
 
@@ -644,14 +705,22 @@ Which proposal `shl pr` updates:
    proposal short. The status line says so.
 2. Otherwise, a tracked `pr-N@<remote>` whose change is in
    `BOOKMARK@<remote>..TARGET` → update `#N`, extending it to the target.
-   `--new` skips rules 1 and 2.
-3. No tracked proposal found → open a new anonymous proposal: the push
+3. Otherwise, a tracked `pr-N@<remote>` that shares another change with the
+   stack, and whose own change is gone, e.g. since you squashed it into the one
+   below → update `#N` to the target. It goes before rule 2 if the
+   shared change is above the one that rule 2 finds, as in the upper one of two
+   stacked proposals. `--new` skips rules 1 to 3.
+4. No tracked proposal found → open a new anonymous proposal: the push
    safety checks run (empty descriptions, private commits, signing per
    `git.sign-on-push`, conflict warnings), the commits are uploaded as
    packs, `POST /api/v1/projects/{owner}/{name}/proposals` opens `#N`, and
    `pr-N@<remote>` is tracked at once.
-4. A rule that finds several tracked proposals → refused, listing them;
-   pass `shl pr NUMBER` or `--new`.
+5. A rule that finds several tracked proposals, or a proposal that shares a
+   change with the stack while its own change still exists beside it → refused,
+   naming them; pass `shl pr NUMBER` or `--new`.
+
+The target bookmark is always the one that the output names, also when an admin
+changes the project's default bookmark at the same moment.
 
 Opening a proposal survives lost answers and local failures:
 
@@ -670,10 +739,11 @@ Opening a proposal survives lost answers and local failures:
 
 Updates, options and subcommands:
 
-* Updating `#N` is a compare-and-swap push of `pr-N` from its last seen
-  commit (like `shl push`, so a concurrent update fails as stale); then `-t`,
+* Updating `#N` is a compare-and-swap push of `pr-N` from `pr-N@<remote>`
+  (like `shl push`, so an update that you haven't fetched, or whose fetch you
+  have undone, makes it fail as stale); then `-t`,
   `-m`, `--draft` and `--cut` edit the proposal, and the new revision is
-  printed. `--to` only applies to new proposals.
+  printed. `--to` can't change the target of an existing proposal.
 * `-b BOOKMARK` proposes a bookmark: it is pushed first when it differs from
   `BOOKMARK@<remote>`, with the checks of `shl push -b` (an untracked or
   conflicted `BOOKMARK@<remote>` is refused with the same hint), then a
@@ -741,18 +811,10 @@ shl pr untrack 42    # stop tracking it
 * `fetch N` fetches only `pr-N` (no bookmarks, no tags) and fails if the
   server has no such ref. Only open anonymous proposals have one; a
   proposal from a bookmark comes with `shl fetch`.
-* Tracked proposals are recorded per remote in
-  `.jj/repo/shelter/proposals.toml`, with the commit `pr-N` was last seen at
-  (the expected value when the proposal is next updated):
-
-  ```toml
-  [[remotes.origin.proposals]]
-  number = 42
-  last-seen-commit = "<hex>"
-  ```
 * A tracked proposal is the remote bookmark `pr-42@origin`, **untracked**
   in jj's sense: it never becomes a local bookmark, auto-tracking doesn't
-  apply to it, and `shl push` never pushes it. It works in revsets
+  apply to it, and `shl push` never pushes it. Nothing else records that it is
+  tracked, so `jj undo` and `jj op restore` apply to it too. It works in revsets
   (`jj log -r 'pr-42@origin'`, `jj diff --from pr-42@origin`) and keeps its
   commits visible. Unlike other untracked remote bookmarks, its commits are
   **mutable**: `shl` ships a default `builtin_immutable_heads()` of
@@ -771,17 +833,25 @@ shl pr untrack 42    # stop tracking it
   server rebased one, `pr-42@origin` moves and, as with bookmarks, `@` and
   your other descendants of the old commits are rebased onto the new
   versions (a commit that reappears on a bookmark fetched in the same
-  operation, e.g. after a merge, counts too). When the server no longer has
-  `pr-42` (merged or closed), the fetch untracks it, removes `pr-42@origin`
-  and its Git ref, and says so.
-* `untrack N` removes `pr-N@<remote>` and its Git ref. Commits only it kept
-  visible are abandoned unless `git.abandon-unreachable-commits = false`;
-  commits that another visible head reaches (your work on top of the
-  proposal, including an empty `@` from `checkout`) stay.
+  operation, e.g. after a merge, counts too). Changes that the new version
+  lacks are abandoned. What was on a change that a merge squashed moves onto the
+  squashed commit.
+* When the server no longer has `pr-42`, a fetch of all bookmarks (without
+  `-b`) untracks it, removes
+  `pr-42@origin` and its Git ref, and says whether it was merged or closed. The
+  commits of a merged proposal are abandoned, and your work on them moves onto
+  what the merge made of them (they stay if that isn't here). Those of a closed
+  one stay.
+* What another ref still has stays by the same rules as with
+  [bookmarks](#fetch). So local `main` and the work on it stay where they are when
+  a proposal merges its commits into `release`.
+* `untrack N` removes `pr-N@<remote>` and its Git ref. Commits of others that
+  only it kept visible are abandoned unless
+  `git.abandon-unreachable-commits = false`. Your own commits stay (those with
+  your `user.email` as the author), and so do the commits below other work and
+  working copies, including an empty `@` from `checkout`.
 * `remote remove` and a `remote set-url` to another project forget the
   remote's tracked proposals.
-* `proposals.toml` is read and written under `.jj/repo/shelter/refs.lock`,
-  so concurrent Shelter commands don't lose each other's changes.
 
 #### Proposals of a wiki
 

@@ -15,6 +15,8 @@ const MIN_SECRET: usize = 4;
 /// A line of a longer value, such as a PEM file, is masked from this length on. A shorter one can be
 /// ordinary text, or easy to guess for whoever has a say in what an effect prints.
 const MIN_LINE: usize = 16;
+/// The same for the value in a line like `KEY=value`: an effect prints it without the key.
+const MIN_VALUE: usize = 8;
 
 /// The end of a log without the secrets of an effect.
 pub(crate) struct MaskedLog {
@@ -172,15 +174,35 @@ fn add(secrets: &mut BTreeSet<String>, value: &str) {
     for text in [value, trimmed] {
         secrets.insert(base64::engine::general_purpose::STANDARD.encode(text));
     }
-    if trimmed.contains('\n') {
-        for line in trimmed
-            .lines()
-            .map(str::trim)
-            .filter(|line| line.len() >= MIN_LINE)
-        {
-            // The armor of a key is no secret.
-            if !line.starts_with("-----") {
-                secrets.insert(line.to_owned());
+    // The armor of a key is no secret.
+    let lines = trimmed.lines().map(str::trim);
+    for line in lines.filter(|line| !line.starts_with("-----")) {
+        if line.len() >= MIN_LINE {
+            secrets.insert(line.to_owned());
+        }
+        // An environment, INI, YAML or `.netrc` file.
+        let assigned = line.split_once(['=', ':']).map(|(_, value)| value.trim());
+        // What some formats take for a comment, others take for the rest of the value.
+        let uncommented = assigned.and_then(|value| {
+            let marks = [" #", "\t#", " ;", "\t;"];
+            let end = marks.iter().filter_map(|mark| value.find(mark)).min()?;
+            Some(value[..end].trim_end())
+        });
+        let words = line.split_ascii_whitespace();
+        let words = words.filter(|word| word.len() >= MIN_LINE);
+        // As in `export A=1 B=2`.
+        let inner = words
+            .clone()
+            .filter_map(|word| Some(word.split_once('=')?.1));
+        let values = assigned.into_iter().chain(uncommented);
+        for value in values.chain(words).chain(inner) {
+            let plain = value.trim_end_matches([',', ';']);
+            let plain = plain.trim_matches(['"', '\'']);
+            for value in [value, plain] {
+                if value.len() >= MIN_VALUE {
+                    secrets.insert(value.to_owned());
+                    secrets.insert(base64::engine::general_purpose::STANDARD.encode(value));
+                }
             }
         }
     }
@@ -227,6 +249,24 @@ mod tests {
         log.push(b"region = eu\naws_secret_access_key = 0123456789\n");
         log.push(b"region = eu, from the README");
         assert_eq!(log.finish(), "***\nregion = eu, from the README");
+    }
+
+    #[test]
+    fn the_values_in_a_file_are_masked_without_their_keys() {
+        let mut log = log(&[
+            "export AWS_SECRET_ACCESS_KEY=\"wJalrXUtnFEMI/K7MDENG\"\nregion = eu",
+            "token: hunter2-hunter2",
+            "A_KEY=quoted-no-1 # rotated in May\nB_KEY='with spaces' ; old\nexport C=1 D_KEY=second-of-two E=2",
+            "machine example.org login ci password 0123456789abcdef",
+        ]);
+        log.push(b"+ curl -H wJalrXUtnFEMI/K7MDENG\n[hunter2-hunter2] 0123456789abcdef\n");
+        let encoded = base64::engine::general_purpose::STANDARD.encode("hunter2-hunter2");
+        log.push(format!("{encoded} in eu for example.org\n").as_bytes());
+        log.push(b"quoted-no-1, with spaces, second-of-two\n");
+        assert_eq!(
+            log.finish(),
+            "+ curl -H ***\n[***] ***\n*** in eu for example.org\n***, ***, ***\n"
+        );
     }
 
     #[test]

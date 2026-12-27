@@ -11,8 +11,9 @@ use crate::server::typeid::{ProjectId, UserId};
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub target_project_id: ProjectId,
-    #[sea_orm(primary_key, auto_increment = false)]
+    #[sea_orm(primary_key, auto_increment = false, indexed)]
     pub consumer_project_id: ProjectId,
+    #[sea_orm(indexed)]
     pub granted_by_id: Option<UserId>,
     pub created_at: DateTimeUtc,
     #[sea_orm(

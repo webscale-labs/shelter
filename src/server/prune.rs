@@ -27,13 +27,13 @@ use anyhow::Context as _;
 use anyhow::bail;
 use bytes::Bytes;
 use shelter_proto::ObjectKind;
-use shelter_proto::pack::HEADER_LEN;
-use shelter_proto::pack::PackWriter;
 use shelter_proto::pb;
 use shelter_proto::walk::Planner;
 
+use crate::server::pack_file::PackBuilder;
 use crate::server::pack_file::PackFile;
 use crate::server::project::Limits;
+use crate::server::project::Overlay;
 use crate::server::project::PackMeta;
 use crate::server::project::Project;
 use crate::server::project::ProjectSource;
@@ -78,13 +78,13 @@ pub struct PruneReport {
     /// The operation prune published; `None` for dry runs and when nothing
     /// was unreachable.
     pub op_seq: Option<u64>,
-    /// The pack holding the retained objects (also computed for dry runs).
+    /// The pack holding the retained objects; `None` when `op_seq` is.
     pub pack_id: Option<String>,
     pub retained_commits: u64,
     pub retained_objects: u64,
     pub removed_commits: u64,
     pub removed_objects: u64,
-    /// Size of the replaced packs minus the size of the new pack.
+    /// Size of the replaced packs minus the frames that the new pack keeps of them.
     pub removed_bytes: u64,
     /// Clone-cache entries deleted.
     pub removed_cache_entries: u64,
@@ -126,17 +126,19 @@ pub async fn prune(
 ) -> anyhow::Result<PruneReport> {
     for attempt in 1..=MAX_PUBLISH_ATTEMPTS {
         // A fresh registry loads the latest state from storage.
-        let registry = Registry::new(storage.clone(), Limits::default());
+        let registry = Registry::new(storage.clone(), limits());
         let project = registry.get(key).await?;
         let hidden = storage.hidden_refs(project.id).await?;
         let rewrite = plan_rewrite(&project, &hidden).await?;
         let mut report = rewrite.report.clone();
+        // Neither needs a copy of the project.
         if dry_run || report.removed_objects == 0 {
             return Ok(report);
         }
         let current = project.current_op();
-        storage.put_pack(project.id, &rewrite.file).await?;
-        let pack_id = rewrite.file.id.clone();
+        let file = copy_frames(&project, rewrite).await?;
+        let pack_id = storage.put_pack(project.id, &file, None).await?.id;
+        report.pack_id = Some(pack_id.clone());
         let mut op = next_op(&current, "prune".into(), "shelter-server prune".into());
         op.packs = vec![pack_id.clone()];
         op.added_packs = vec![pack_id];
@@ -181,7 +183,7 @@ pub async fn unpin(
     commits: &[Bytes],
 ) -> anyhow::Result<u64> {
     for attempt in 1..=MAX_PUBLISH_ATTEMPTS {
-        let registry = Registry::new(storage.clone(), Limits::default());
+        let registry = Registry::new(storage.clone(), limits());
         let project = registry.get(key).await?;
         let pinned = project.pinned_commits();
         if let Some(id) = commits.iter().find(|id| !pinned.contains(*id)) {
@@ -203,9 +205,22 @@ pub async fn unpin(
     bail!("project {key} kept changing; gave up after {MAX_PUBLISH_ATTEMPTS} attempts")
 }
 
+/// A prune loads every project, as it is what makes a large one smaller.
+fn limits() -> Limits {
+    Limits {
+        max_index: 1 << 40,
+        ..Limits::default()
+    }
+}
+
+/// The pack that a prune writes.
 struct Rewrite {
     report: PruneReport,
-    file: PackFile,
+    /// Its index; the offsets are still to come.
+    entries: Vec<pb::PackIndexEntry>,
+    commits: Vec<pb::IndexedCommit>,
+    /// The frames to copy, by source pack.
+    copies: Vec<(Arc<PackMeta>, Vec<FrameCopy>)>,
 }
 
 /// A frame to copy from a source pack into the new pack.
@@ -217,7 +232,7 @@ struct FrameCopy {
     delta: bool,
 }
 
-/// Builds the pack of every published object reachable from the current view, the pins and the
+/// Plans the pack of every published object reachable from the current view, the pins and the
 /// `hidden` refs.
 async fn plan_rewrite(project: &Project, hidden: &[HiddenRef]) -> anyhow::Result<Rewrite> {
     let op = project.current_op();
@@ -227,10 +242,12 @@ async fn plan_rewrite(project: &Project, hidden: &[HiddenRef]) -> anyhow::Result
             .chain(&view.tags)
             .chain(&view.proposals)
     });
-    let packs = hidden
-        .iter()
-        .flat_map(|hidden| hidden.packs.iter().cloned());
-    let overlay = project.load_overlay(&packs.collect::<Vec<_>>()).await?;
+    let packs = hidden.iter().flat_map(|hidden| &hidden.packs);
+    let packs: Vec<String> = packs.cloned().collect();
+    let overlay = project.load_admitted(&packs).await?;
+    // Of the commits in the hidden packs, only those that the refs reach. Another one can build on what a
+    // prune removed before.
+    let mut needed = Overlay::default();
     let mut commit_ids: Vec<Bytes> = project.with_graph(|graph| -> anyhow::Result<Vec<Bytes>> {
         let mut wants = Vec::new();
         for target in refs.filter_map(|r| r.target.as_ref()) {
@@ -251,15 +268,15 @@ async fn plan_rewrite(project: &Project, hidden: &[HiddenRef]) -> anyhow::Result
             wants.push(node);
         }
         // The published history that the hidden commits build on.
-        let mut seen = HashSet::new();
         let mut pending: Vec<&Bytes> = hidden.iter().map(|hidden| &hidden.commit).collect();
         while let Some(id) = pending.pop() {
             if let Some(node) = graph.lookup(id) {
                 wants.push(node);
-            } else if seen.insert(id) {
+            } else if !needed.commits.contains_key(id) {
                 let commit = overlay.commits.get(id).with_context(|| {
                     format!("hidden commit {} is not in its packs", hex::encode(id))
                 })?;
+                needed.commits.insert(id.clone(), commit.clone());
                 pending.extend(&commit.parents);
             }
         }
@@ -270,7 +287,7 @@ async fn plan_rewrite(project: &Project, hidden: &[HiddenRef]) -> anyhow::Result
             .collect())
     })?;
 
-    commit_ids.extend(push::new_commits(project, &overlay)?);
+    commit_ids.extend(push::new_commits(project, &needed)?);
     let source = ProjectSource {
         project,
         overlay: Some(&overlay),
@@ -340,7 +357,7 @@ async fn plan_rewrite(project: &Project, hidden: &[HiddenRef]) -> anyhow::Result
             }
         }
         pack_copies.sort_by_key(|copy| copy.offset);
-        copies.push((meta, pack_copies));
+        copies.push((Arc::new(meta), pack_copies));
     }
     let retained_commits = retained
         .iter()
@@ -362,9 +379,34 @@ async fn plan_rewrite(project: &Project, hidden: &[HiddenRef]) -> anyhow::Result
         .filter(|(kind, _)| *kind == ObjectKind::Commit as u32)
         .count() as u64;
 
-    let mut writer = PackWriter::new();
-    let mut offset = HEADER_LEN as u64;
-    for (meta, pack_copies) in &copies {
+    let kept: u64 = copies
+        .iter()
+        .flat_map(|(_, copies)| copies)
+        .map(|copy| u64::from(copy.len))
+        .sum();
+    let report = PruneReport {
+        op_seq: None,
+        pack_id: None,
+        retained_commits,
+        retained_objects: retained.len() as u64,
+        removed_commits: total_commits - retained_commits,
+        removed_objects: total_objects - retained.len() as u64,
+        removed_bytes: old_size.saturating_sub(kept),
+        removed_cache_entries: 0,
+    };
+    Ok(Rewrite {
+        report,
+        entries,
+        commits,
+        copies,
+    })
+}
+
+/// Copies the frames of `rewrite` into its pack, through a file on the local disk.
+async fn copy_frames(project: &Project, rewrite: Rewrite) -> anyhow::Result<PackFile> {
+    let mut entries = rewrite.entries;
+    let mut pack = PackBuilder::new(project.storage.local_dir())?;
+    for (meta, pack_copies) in &rewrite.copies {
         for run in runs(pack_copies) {
             let start = run[0].offset;
             let last = &run[run.len() - 1];
@@ -374,30 +416,17 @@ async fn plan_rewrite(project: &Project, hidden: &[HiddenRef]) -> anyhow::Result
                 .await?;
             for copy in run {
                 let at = (copy.offset - start) as usize;
-                writer.push_encoded_frame(&bytes[at..at + copy.len as usize]);
+                let offset = pack.push_frame(&bytes[at..at + copy.len as usize])?;
                 let entry = &mut entries[copy.entry];
                 if copy.delta {
                     entry.delta_offset = offset;
                 } else {
                     entry.offset = offset;
                 }
-                offset += u64::from(copy.len);
             }
         }
     }
-    let (bytes, _) = writer.finish_to_vec();
-    let (file, index) = PackFile::build(entries, commits, bytes);
-    let report = PruneReport {
-        op_seq: None,
-        pack_id: Some(file.id.clone()),
-        retained_commits,
-        retained_objects: retained.len() as u64,
-        removed_commits: total_commits - retained_commits,
-        removed_objects: total_objects - retained.len() as u64,
-        removed_bytes: old_size.saturating_sub(index.pack_size),
-        removed_cache_entries: 0,
-    };
-    Ok(Rewrite { report, file })
+    Ok(pack.finish(entries, rewrite.commits)?.0)
 }
 
 /// Splits `copies`, sorted by offset, into runs of adjacent frames to read at once. A run stops

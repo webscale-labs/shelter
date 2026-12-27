@@ -62,7 +62,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_flake_and_tack_pins_and_refuses_disallowed_tarballs() {
+    fn extracts_flake_and_tack_pins_and_names_the_others() {
         let dir = tempfile::tempdir().unwrap();
         let hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
         let rev = "0123456789abcdef0123456789abcdef01234567";
@@ -111,19 +111,21 @@ mod tests {
                 .starts_with("https://releases.nixos.org/")
         );
 
-        // Disallowed tarball URL is explicitly rejected (matching server policy).
+        // The log of the job names it.
         std::fs::write(
             dir.path().join(".tack/pins.lock.json"),
             serde_json::json!({
-                "evil-tar": {
+                "other-tar": {
                     "type": "tarball",
-                    "url": "https://evil.example/payload.tar.gz",
+                    "url": "https://tar.example/payload.tar.gz",
                     "narHash": hash
                 }
             })
             .to_string(),
         )
         .unwrap();
-        assert!(extract_pins(dir.path(), None, &[]).is_err());
+        let pins = extract_pins(dir.path(), None, &[]).unwrap();
+        assert!(pins.tarballs.is_empty());
+        assert!(pins.unsupported[0].contains("tar.example"), "{pins:?}");
     }
 }

@@ -6,7 +6,7 @@
 //! ordinary rows with random TypeIDs. The effective list keeps every untouched default between
 //! the materialized ones and appends custom types.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use chrono::Utc;
 use sea_orm::{
@@ -19,13 +19,11 @@ use treat::form::{ActionError, ActionResult};
 use treat::schema::{Issue, issue};
 
 use crate::AppState;
-use crate::server::entities::{
-    issue_type, issue_type_form_field, issue_type_label, label, project,
-};
+use crate::server::entities::{issue_type, issue_type_form_field, issue_type_label, project};
 use crate::server::enums::FormFieldType;
 use crate::server::issues::{self, BUILTIN_KEYS, EffectiveTemplate, IssueField};
 use crate::server::settings::SaveProjectIssueType;
-use crate::server::typeid::{IssueTypeId, LabelId, ProjectId};
+use crate::server::typeid::{IssueTypeId, ProjectId};
 
 const MAX_NAME: usize = 80;
 const MAX_DESCRIPTION: usize = 2_048;
@@ -208,41 +206,7 @@ async fn replace_labels(
     issue_type_id: &IssueTypeId,
     names: &[String],
 ) -> treat::Result<()> {
-    let mut known: HashMap<String, LabelId> = label::Entity::find()
-        .filter(label::Column::ProjectId.eq(project.clone()))
-        .all(tx)
-        .await?
-        .into_iter()
-        .map(|row| (row.name.to_lowercase(), row.id))
-        .collect();
-    let mut ids = Vec::with_capacity(names.len());
-    for name in names {
-        let key = name.to_lowercase();
-        if let Some(id) = known.get(&key) {
-            ids.push(id.clone());
-            continue;
-        }
-        label::Entity::insert(label::ActiveModel {
-            id: Set(LabelId::new()),
-            project_id: Set(project.clone()),
-            name: Set(name.clone()),
-            description: Set(String::new()),
-            color: Set(issues::label_color(name).into()),
-            created_at: Set(Utc::now()),
-        })
-        .on_conflict_do_nothing_on([label::Column::ProjectId, label::Column::Name])
-        .exec(tx)
-        .await?;
-        let stored = label::Entity::find()
-            .filter(label::Column::ProjectId.eq(project.clone()))
-            .all(tx)
-            .await?
-            .into_iter()
-            .find(|row| row.name.eq_ignore_ascii_case(name))
-            .ok_or_else(|| treat::Error::internal("Issue label not found"))?;
-        known.insert(key, stored.id.clone());
-        ids.push(stored.id);
-    }
+    let ids = issues::label_ids(tx, project, names).await?;
     issue_type_label::Entity::delete_many()
         .filter(issue_type_label::Column::IssueTypeId.eq(issue_type_id.clone()))
         .exec(tx)

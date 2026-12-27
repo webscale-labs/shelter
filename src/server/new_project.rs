@@ -4,7 +4,8 @@
 //! Git (SHA-1) object format of a new jj repository, and the signed-in user owns its live row, so
 //! they maintain it. With `trunk`, the server then writes one commit on the root commit (with the
 //! starter files the form asked for, or none) and publishes the project's default bookmark at it,
-//! so the project starts with a trunk to clone and push onto.
+//! so the project starts with a trunk to clone and push onto. Both steps go on when the request ends
+//! early, and a failure of the second takes the project back.
 
 use bytes::Bytes;
 use jj_lib::object_id::ObjectId as _;
@@ -25,9 +26,11 @@ use crate::server::entities::user;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::project::SERVER_CLIENT;
 use crate::server::projects;
+use crate::server::proposals::indexer;
+use crate::server::proposals::merge::uninterrupted;
 use crate::server::push::{self, Authority, PushContext};
 use crate::server::server_commit::{self, NewCommit, Written};
-use crate::server::storage::ProjectPath;
+use crate::server::storage::{ProjectPath, now_millis};
 
 #[treat::schema]
 pub struct NewProjectForm {
@@ -101,8 +104,23 @@ pub async fn create_project(
         default_bookmark: String::new(),
         description: description.to_owned(),
     };
-    match projects::create(state, &path, request, &viewer.id).await {
-        Ok(_) => {}
+    let files = form.trunk.then(|| {
+        let mut files = Vec::new();
+        if form.readme {
+            files.push(("README.md", readme(name, description)));
+        }
+        if form.flake {
+            files.push(("flake.nix", flake(name, description)));
+            files.push(("flake.lock", FLAKE_LOCK.to_owned()));
+        }
+        files
+    });
+    let created = {
+        let (state, path, viewer) = (state.clone(), path.clone(), viewer.clone());
+        uninterrupted(async move { create(&state, &path, request, &viewer, files).await })
+    };
+    match created.await {
+        Ok(()) => {}
         Err(err) if err.code == error_code::PROJECT_EXISTS => {
             return Err(
                 issue(error_code::PROJECT_EXISTS, format!("{path} already exists"))
@@ -113,24 +131,44 @@ pub async fn create_project(
         Err(err) => return Err(err.into()),
     }
     tracing::info!(project = %path, user = %viewer.id, "created project");
-
-    if form.trunk {
-        let mut files = Vec::new();
-        if form.readme {
-            files.push(("README.md", readme(name, description)));
-        }
-        if form.flake {
-            files.push(("flake.nix", flake(name, description)));
-            files.push(("flake.lock", FLAKE_LOCK.to_owned()));
-        }
-        first_commit(state, &path, viewer, files).await?;
-    }
     let href = treat::href!(
         "/[owner]/[project]",
         owner = path.owner(),
         project = path.name()
     )?;
     Err(treat::redirect_local(href).into())
+}
+
+/// Creates the project at `path` for `owner`, with a first commit of `files` if there are any to
+/// write, or neither.
+async fn create(
+    state: &AppState,
+    path: &ProjectPath,
+    request: pb::CreateProjectRequest,
+    owner: &user::Model,
+    files: Option<Vec<(&'static str, String)>>,
+) -> ApiResult<()> {
+    let project = projects::create(state, path, request, &owner.id).await?;
+    let Some(files) = files else {
+        return Ok(());
+    };
+    let result = first_commit(state, path, owner, files).await;
+    // A push that came first keeps the project.
+    if result.is_err() && project.current_op().seq == 0 {
+        let now = now_millis();
+        let undone = match project
+            .storage
+            .schedule_deletion(project.id, now, None)
+            .await
+        {
+            Ok(_) => projects::delete_due(state, project.id, now).await.map(drop),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = undone {
+            tracing::warn!(project = %path, "an empty project was left behind: {err}");
+        }
+    }
+    result
 }
 
 /// The object format of a new jj repository with a SHA-1 Git backend, as `shl project create`
@@ -215,6 +253,10 @@ pub(crate) async fn first_commit(
         && let Err(err) = projects::advance(state, row).await
     {
         tracing::warn!(project = %path, "the projects table missed the first commit: {err}");
+    }
+    // The next index run finds what this one misses.
+    if let Err(err) = indexer::index_project(state, &project, None).await {
+        tracing::warn!(project = %path, "the first commit was not indexed: {err}");
     }
     Ok(())
 }
@@ -314,6 +356,12 @@ mod tests {
             ("flake.lock", FLAKE_LOCK.to_owned()),
         ];
         first_commit(&state, &path, &alice, files).await.unwrap();
+        // Its checks are queued, and what depends on it knows its pins.
+        let row = projects::find_by_path(&state.db, path.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((row.op_seq, row.proposals_op_seq), (1, 1));
 
         let snapshot = state.registry.snapshot(&path).await.unwrap();
         let trunk = snapshot.resolve("main").await.unwrap();
@@ -365,6 +413,35 @@ mod tests {
             original.ref_name.unwrap()
         );
         assert!(flake("paws", "Dogs").contains(&url), "{url}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_commit_takes_the_project_back() {
+        let store = TestStore::new().await;
+        let state = store.state(Limits::default()).await;
+        let path = ProjectPath::parse("alice/paws").unwrap();
+        let alice = insert_user(&state, "alice", false).await;
+        let request = pb::CreateProjectRequest {
+            object_format: Some(git_format()),
+            ..Default::default()
+        };
+        let create = async |name| {
+            let files = vec![(name, "text".to_owned())];
+            create(&state, &path, request.clone(), &alice, Some(files)).await
+        };
+        assert!(create("no//path").await.is_err());
+        assert!(
+            state
+                .registry
+                .storage()
+                .project(&path)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let row = projects::find_by_path(&state.db, path.as_str()).await;
+        assert!(row.unwrap().is_none());
+        create("README.md").await.unwrap();
     }
 
     #[test]

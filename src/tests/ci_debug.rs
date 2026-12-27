@@ -245,7 +245,7 @@ pub(super) mod vm {
     //! These need what the tests of playpen-nix need, and skip themselves without it.
 
     use std::io::Write as _;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -292,10 +292,13 @@ pub(super) mod vm {
 
     pub(in crate::tests) fn runner(state: &AppState) -> Option<Arc<Runner>> {
         let (vmm, image) = guest_image()?;
+        Some(open(state, &vmm, &image))
+    }
+
+    pub(in crate::tests) fn open(state: &AppState, vmm: &Path, image: &Path) -> Arc<Runner> {
         let options = <Options as clap::Parser>::parse_from(["test", "--ci-memory-mib=2048"]).ci;
         let state_dir = state.data_dir.join("playpen");
-        let runner = Runner::open(&vmm, &image, &state_dir, &options);
-        Some(runner.unwrap())
+        Runner::open(vmm, image, &state_dir, &options).unwrap()
     }
 
     struct Debug<'a> {
@@ -590,8 +593,23 @@ pub(super) mod vm {
         wait_for("error", "revoked_debug_token").await;
         server.abort();
 
-        // Fix, verify, promote, and the scratch run passes.
+        // A list ends somewhere.
         let session = format!("/{second}");
+        let list = format!("{session}/list");
+        let listed = debug.ok("GET", &list, Value::Null).await;
+        assert_eq!(listed["truncated"], false, "{listed}");
+        let fill = "for ((i = 0; i < 6000; i++)); do : > name-$i; done";
+        let clear = "rm name-*";
+        for (script, cut) in [(fill, true), (clear, false)] {
+            let run = json!({ "argv": ["bash", "-c", script] });
+            let ran = debug.ok("POST", &format!("{session}/exec"), run).await;
+            assert_eq!(ran["exit_code"], 0, "{ran}");
+            let listed = debug.ok("GET", &list, Value::Null).await;
+            assert_eq!(listed["truncated"], cut);
+            assert_eq!(listed["entries"].as_array().unwrap().len() == 5000, cut);
+        }
+
+        // Fix, verify, promote, and the scratch run passes.
         let script = "echo good > value; ln -s value alias; echo x > run; chmod +x run; mkdir -p .git && echo x > .git/config";
         let edit = json!({ "argv": ["bash", "-c", script] });
         let edited = debug.ok("POST", &format!("{session}/exec"), edit).await;

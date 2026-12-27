@@ -25,7 +25,9 @@
 //!    pinned artifacts, and the pin of the wiki ([`release_pins::store`]), in one transaction.
 //!
 //! The steps up to 5 write nothing. The others write to four places that share no transaction, in
-//! this order, so that a second try succeeds after a failure at any point:
+//! this order, so that a second try succeeds after a failure at any point. If the revision names
+//! another commit by then, as `trunk()` does after a push, it has to be the tag (`409 tag_exists`
+//! says so):
 //!
 //! - The release row comes last, because it shows everything else. Before it exists, nothing
 //!   refers to what a failed try left: publishing again gives the same archive, adopts the tag
@@ -46,19 +48,21 @@
 //! The REST API ([`crate::server::rest`]) serves releases.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
+use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait as _, ColumnTrait as _, ConnectionTrait, EntityTrait as _,
-    PaginatorTrait as _, QueryFilter as _, QueryOrder as _, QuerySelect as _, Select, Set, SqlErr,
+    ActiveModelTrait as _, ColumnTrait as _, Condition, ConnectionTrait, DbErr, EntityTrait as _,
+    FromQueryResult, IntoSimpleExpr as _, QueryFilter as _, QueryOrder as _, QuerySelect as _,
+    Select, Set, SqlErr,
 };
 use serde::{Deserialize, Serialize};
 use shelter_proto::http::is_valid_ref_name;
 use shelter_proto::pb;
+use shelter_proto::refs::is_commit_id_name;
 use treat::axum::http::{HeaderValue, header};
 use treat::axum::response::{IntoResponse as _, Response};
 use treat::extract::Extract;
@@ -81,7 +85,7 @@ use crate::server::project::Project;
 use crate::server::projects::{self, can_maintain, maintains};
 use crate::server::proposals::rows;
 use crate::server::proposals::service::{publish_server, usernames};
-use crate::server::query::statement;
+use crate::server::query::{PAGE_SIZE, Page, statement};
 use crate::server::reads::CommitSummary;
 use crate::server::release_pins::{self, WikiVersion, WikiVersionKind};
 use crate::server::release_sbom::{
@@ -89,11 +93,12 @@ use crate::server::release_sbom::{
     SbomFile, SbomFormat,
 };
 use crate::server::repo::snapshot::{CommitInfo, Snapshot};
-use crate::server::storage::{ProjectId as StorageProjectId, ProjectPath};
+use crate::server::storage::{ProjectId as StorageProjectId, ProjectPath, stored_response};
 use crate::server::subprojects;
 use crate::server::typeid::{ProjectId, ReleaseId, UserId};
 use crate::server::visitors;
 
+/// Most releases of a page of a list.
 pub const MAX_RELEASES: u64 = 100;
 
 /// Most changes counted between two releases.
@@ -108,14 +113,37 @@ pub const MAX_NOTES_CHARS: usize = 50_000;
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseList {
-    /// Published releases, newest first, at most [`MAX_RELEASES`].
+    /// A page of the published releases that match, newest first.
     pub releases: Vec<ReleaseView>,
-    /// All published releases.
+    /// There are more of them after this page.
+    pub more: bool,
+    /// All published releases, and when the newest was published.
     pub total: i64,
+    pub latest: Option<LatestRelease>,
     /// Drafts, most recently edited first; only for maintainers.
     pub drafts: Vec<ReleaseView>,
     /// The caller may write releases.
     pub can_maintain: bool,
+}
+
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LatestRelease {
+    pub tag: String,
+    pub published_at: Option<DateTime<Utc>>,
+}
+
+/// Which releases a list has.
+#[derive(Clone, Debug)]
+pub struct ReleaseQuery {
+    /// What the tag, the title, or the notes contain; empty for all.
+    pub search: String,
+    pub offset: i64,
+    /// Most releases of a page.
+    pub limit: i64,
+    /// Compare the packages of the first release with those of the one before it
+    /// ([`ReleaseDownload::closure_diff`]).
+    pub compare_first: bool,
 }
 
 #[treat::schema]
@@ -129,7 +157,7 @@ pub struct ReleaseView {
     /// The revision as typed when the release was written.
     pub revision: String,
     pub state: ReleaseState,
-    /// Username of who created the draft or published the release.
+    /// Username of who saved the draft last, or published the release.
     pub author: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -199,7 +227,7 @@ pub struct ReleaseDownload {
     /// source archive.
     pub store_path: Option<String>,
     /// Closure size and dependency diff against the previous release's matching package, when
-    /// closure snapshots were recorded for both releases.
+    /// closure snapshots were recorded for both releases. A list leaves it out.
     pub closure_diff: Option<ClosureDiff>,
 }
 
@@ -327,7 +355,7 @@ impl Fields {
             error: ApiError::bad_request(code, message),
         };
         let tag = self.tag.trim();
-        if !is_valid_ref_name(tag) {
+        if !valid_tag(tag) {
             return Err(Rejected {
                 field: Field::Tag,
                 error: bad_tag(tag),
@@ -385,7 +413,7 @@ fn check_packages(packages: Vec<ReleasePackage>) -> ApiResult<Vec<ReleasePackage
     let mut checked = packages
         .into_iter()
         .map(|package| {
-            let attr = package.attr.trim();
+            let attr = package.attr.as_str();
             let system = package.system.trim();
             if !valid_attr(attr) || !valid_system(system) {
                 return Err(ApiError::bad_request(
@@ -404,16 +432,10 @@ fn check_packages(packages: Vec<ReleasePackage>) -> ApiResult<Vec<ReleasePackage
     Ok(checked)
 }
 
-/// A flake package attribute chain: non-empty `.`-separated Nix identifiers.
+/// Whether CI can have recorded a package with the attribute `attr`. Nix allows any name, such as
+/// `gtk+`.
 fn valid_attr(attr: &str) -> bool {
-    !attr.is_empty()
-        && attr.len() <= 256
-        && attr.split('.').all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_'".contains(&b))
-        })
+    !attr.is_empty() && attr.len() <= 256 && !attr.contains(char::is_control)
 }
 
 /// A Nix system: `<cpu>-<os>`, such as `x86_64-linux`.
@@ -423,6 +445,10 @@ fn valid_system(system: &str) -> bool {
         && system
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.'".contains(&b))
+}
+
+fn valid_tag(tag: &str) -> bool {
+    is_valid_ref_name(tag) && !is_commit_id_name(tag)
 }
 
 fn bad_tag(tag: &str) -> ApiError {
@@ -502,25 +528,62 @@ pub fn archive_name(path: &ProjectPath, tag: &str) -> String {
     format!("{name}-{}.tar.gz", version.replace('/', "-"))
 }
 
-/// The releases of the project at `path`: drafts only for a maintainer.
+/// The longest search of a release list, in bytes.
+const MAX_SEARCH: usize = 512;
+
+/// The published releases of the project at `path` that match `query`, and its drafts, which only a
+/// maintainer gets. A search reads all notes, and needs an account.
 pub async fn list(
     state: &AppState,
     caller: Option<&user::Model>,
     path: &ProjectPath,
+    query: ReleaseQuery,
 ) -> ApiResult<ReleaseList> {
+    let search = query.search.trim();
+    if !search.is_empty() && caller.is_none() {
+        return Err(access::sign_in_required());
+    }
+    if search.len() > MAX_SEARCH {
+        return Err(ApiError::bad_request(
+            "bad_search",
+            "Release search is too long",
+        ));
+    }
     let row = project_row(state, path).await?;
     let maintainer = maintains(&state.db, &row.id, caller).await?;
-    let total = published(&row).count(&state.db).await?;
-    // One more than shown: the previous release of the last one shown.
-    let rows = published(&row)
-        .limit(MAX_RELEASES + 1)
+    let known = published_commits(&state.db, &row).await?;
+    let mut matching = published(&row);
+    if !search.is_empty() {
+        let contains = |column: release::Column| {
+            Expr::cust_with_exprs(
+                "instr(lower(?), lower(?)) > 0",
+                [column.into_simple_expr(), Expr::val(search)],
+            )
+        };
+        matching = matching.filter(
+            Condition::any()
+                .add(contains(release::Column::Tag))
+                .add(contains(release::Column::Title))
+                .add(contains(release::Column::Notes)),
+        );
+    }
+    let limit = query.limit.clamp(1, MAX_RELEASES as i64) as usize;
+    let mut rows = matching
+        .offset(Page::at(query.offset).offset as u64)
+        .limit(limit as u64 + 1)
         .all(&state.db)
         .await?;
+    let more = rows.len() > limit;
+    rows.truncate(limit);
     let releases = if rows.is_empty() {
         Vec::new()
     } else {
         let snapshot = state.registry.snapshot(path).await?;
-        published_views(state, &row, &snapshot, &rows, MAX_RELEASES as usize).await?
+        let mut views = published_views(state, &row, &snapshot, &rows, &known).await?;
+        if query.compare_first {
+            compare_packages(&snapshot, &rows[0], &mut views[0]).await?;
+        }
+        views
     };
     let drafts = if maintainer {
         let rows = release::Entity::find()
@@ -535,10 +598,42 @@ pub async fn list(
     };
     Ok(ReleaseList {
         releases,
-        total: saturating_i64(total),
+        more,
+        total: saturating_i64(known.len()),
+        latest: known.into_iter().next().map(|newest| LatestRelease {
+            tag: newest.tag,
+            published_at: newest.published_at,
+        }),
         drafts,
         can_maintain: maintainer && path.parent().is_none(),
     })
+}
+
+/// A published release and the commit it tags.
+#[derive(FromQueryResult)]
+struct PublishedCommit {
+    id: ReleaseId,
+    tag: String,
+    commit_id: Option<String>,
+    published_at: Option<DateTime<Utc>>,
+}
+
+/// All published releases of `row`, newest first.
+async fn published_commits(
+    db: &impl ConnectionTrait,
+    row: &project::Model,
+) -> Result<Vec<PublishedCommit>, DbErr> {
+    published(row)
+        .select_only()
+        .columns([
+            release::Column::Id,
+            release::Column::Tag,
+            release::Column::CommitId,
+            release::Column::PublishedAt,
+        ])
+        .into_model()
+        .all(db)
+        .await
 }
 
 /// The release `tag` of the project at `path`; a draft only for a maintainer.
@@ -572,53 +667,54 @@ async fn view(
             .pop()
             .ok_or_else(|| not_found(&tag));
     }
-    let previous = published(row)
-        .filter(release::Column::PublishedAt.lt(found.published_at))
-        .one(&state.db)
-        .await?;
-    let tag = found.tag.clone();
-    let rows: Vec<release::Model> = std::iter::once(found).chain(previous).collect();
+    let known = published_commits(&state.db, row).await?;
     let snapshot = state.registry.snapshot(path).await?;
-    published_views(state, row, &snapshot, &rows, 1)
+    let rows = [found];
+    let mut view = published_views(state, row, &snapshot, &rows, &known)
         .await?
         .pop()
-        .ok_or_else(|| not_found(&tag))
+        .ok_or_else(|| not_found(&rows[0].tag))?;
+    compare_packages(&snapshot, &rows[0], &mut view).await?;
+    Ok(view)
 }
 
-/// The views of the first `shown` of the published releases `rows` (newest first) of `project`,
-/// each with the row after it as its previous release.
+/// The views of the published releases `rows` of `project`, without the comparisons of their
+/// packages ([`compare_packages`]). `known` has all its published releases, newest first.
 async fn published_views(
     state: &AppState,
     project: &project::Model,
     snapshot: &Snapshot,
     rows: &[release::Model],
-    shown: usize,
+    known: &[PublishedCommit],
 ) -> ApiResult<Vec<ReleaseView>> {
     let commit_id =
         |row: &release::Model| row.commit_id.as_deref().and_then(CommitId::try_from_hex);
     let mut infos: Vec<Option<CommitInfo>> = Vec::with_capacity(rows.len());
-    for row in rows.iter().take(shown) {
+    for row in rows {
         infos.push(match commit_id(row) {
             Some(id) => snapshot.commit(&id).await.ok(),
             None => None,
         });
     }
-    let known: Vec<&CommitInfo> = infos.iter().flatten().collect();
-    let mut signers = compare::signers(state, snapshot, &known).await?.into_iter();
-    // `signers` has one entry for each known commit, in order.
+    let found: Vec<&CommitInfo> = infos.iter().flatten().collect();
+    let mut signers = compare::signers(state, snapshot, &found).await?.into_iter();
+    // `signers` has one entry for each commit that was found, in order.
     let commits: Vec<Option<(CommitInfo, Option<String>)>> = infos
         .into_iter()
         .map(|info| info.map(|info| (info, signers.next().flatten())))
         .collect();
     let names = usernames(state, rows.iter().filter_map(|row| row.author_id.clone())).await?;
-    let mut wiki = release_pins::shown(state, project, &rows[..shown.min(rows.len())]).await?;
+    let mut wiki = release_pins::shown(state, project, rows).await?;
     let path = snapshot.project().key.clone();
-    let mut closures = Closures::default();
     let mut views = Vec::with_capacity(commits.len());
-    for (at, (row, commit)) in rows.iter().zip(commits).enumerate() {
+    for (row, commit) in rows.iter().zip(commits) {
         let (info, signer) = commit.unzip();
         let signer = signer.flatten();
-        let previous = match (rows.get(at + 1), commit_id(row)) {
+        let older = known
+            .iter()
+            .position(|other| other.id == row.id)
+            .and_then(|at| known.get(at + 1));
+        let previous = match (older, commit_id(row)) {
             (Some(older), Some(this)) => {
                 let older_id = older.commit_id.clone().unwrap_or_default();
                 let revset = format!("commit_id({older_id})..commit_id({})", this.hex());
@@ -674,20 +770,7 @@ async fn published_views(
             &proofs,
             pinned.len(),
         );
-        for artifact in pinned {
-            let closure_diff = match (previous.as_ref(), row.commit_id.as_deref()) {
-                (Some(previous), Some(commit)) => {
-                    let old = closures
-                        .get(snapshot, &previous.commit_id, &artifact)
-                        .await?;
-                    let new = closures.get(snapshot, commit, &artifact).await?;
-                    old.zip(new)
-                        .map(|(old, new)| ClosureDiff::between(&old, &new))
-                }
-                _ => None,
-            };
-            downloads.push(artifact.download(closure_diff));
-        }
+        downloads.extend(pinned.iter().map(PinnedArtifact::download));
         let mut view = ReleaseView {
             commit: info.as_ref().map(CommitSummary::from),
             signer,
@@ -709,34 +792,41 @@ async fn published_views(
     Ok(views)
 }
 
-/// The closures read for one list of releases, where each is needed for its release and the next.
-#[derive(Default)]
-struct Closures(HashMap<(String, String, String), Option<Arc<ClosureSnapshot>>>);
-
-impl Closures {
-    /// The closure recorded at `commit` for the package of `artifact`.
-    async fn get(
-        &mut self,
-        snapshot: &Snapshot,
-        commit: &str,
-        artifact: &PinnedArtifact,
-    ) -> ApiResult<Option<Arc<ClosureSnapshot>>> {
-        let (system, attr) = (&artifact.system, &artifact.attr);
-        let key = (commit.to_owned(), system.clone(), attr.clone());
-        if let Some(known) = self.0.get(&key) {
-            return Ok(known.clone());
+/// Compares the closure of each package of the published release `row` with that of the same package
+/// in the release before it, for its `view`. Each may have thousands of paths, so it reads them one
+/// package at a time, and only for one release of a page.
+async fn compare_packages(
+    snapshot: &Snapshot,
+    row: &release::Model,
+    view: &mut ReleaseView,
+) -> ApiResult<()> {
+    let (Some(previous), Some(commit)) = (&view.previous, &row.commit_id) else {
+        return Ok(());
+    };
+    let project = snapshot.project();
+    for file in &mut view.downloads {
+        if file.store_path.is_none() {
+            continue;
         }
-        let project = snapshot.project();
-        let json = project
-            .storage
-            .read_closure_snapshot(project.id, commit, system, attr)
-            .await?;
-        let closure = json
-            .and_then(|json| ClosureSnapshot::parse(&json).ok())
-            .map(Arc::new);
-        self.0.insert(key, closure.clone());
-        Ok(closure)
+        let read = async |commit: &str| {
+            let (system, attr) = (&file.system, &file.label);
+            project
+                .storage
+                .read_closure_snapshot(project.id, commit, system, attr)
+                .await
+        };
+        let (Some(old), Some(new)) = (read(&previous.commit_id).await?, read(commit).await?) else {
+            continue;
+        };
+        file.closure_diff = tokio::task::spawn_blocking(move || {
+            let old = ClosureSnapshot::parse(&old).ok()?;
+            let new = ClosureSnapshot::parse(&new).ok()?;
+            Some(ClosureDiff::between(&old, &new))
+        })
+        .await
+        .map_err(ApiError::internal)?;
     }
+    Ok(())
 }
 
 /// The views of drafts: their selection, each package with whether a build at the draft's
@@ -853,8 +943,8 @@ impl PinnedArtifact {
     }
 
     /// The download row of this artifact: bytes are the NAR of the output, named
-    /// `<attr>-<system>.nar` (sanitized to a safe file name).
-    fn download(&self, closure_diff: Option<ClosureDiff>) -> ReleaseDownload {
+    /// `<attr>-<system>.nar` ([`artifact_file`]).
+    fn download(&self) -> ReleaseDownload {
         ReleaseDownload {
             label: self.attr.clone(),
             name: format!("{}.nar", artifact_file(&self.attr, &self.system)),
@@ -862,26 +952,24 @@ impl PinnedArtifact {
             size: self.size,
             sha256: self.nar_sha256.clone(),
             store_path: Some(self.store_path.clone()),
-            closure_diff,
+            closure_diff: None,
         }
     }
 }
 
-/// The file name (without extension) of a package download: `<attr>-<system>`, with anything
-/// outside `[A-Za-z0-9._-]` replaced by `_` so it is a safe `Content-Disposition` file name.
+/// The file name (without extension) of a package download: `<attr>-<system>`. Anything outside
+/// `[A-Za-z0-9._+-]` is replaced by `_`, so it is a safe `Content-Disposition` file name, and a hash
+/// of the package then tells it from others.
 fn artifact_file(attr: &str, system: &str) -> String {
-    let clean = |text: &str| -> String {
-        text.chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect()
-    };
-    format!("{}-{}", clean(attr), clean(system))
+    let safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+');
+    let name = format!("{attr}-{system}");
+    if name.chars().all(safe) {
+        return name;
+    }
+    let hash = blake3::hash(format!("{attr}\0{system}").as_bytes()).to_hex();
+    let attr = attr.replace(|c| !safe(c), "_");
+    let system = system.replace(|c| !safe(c), "_");
+    format!("{attr}-{}-{system}", &hash[..8])
 }
 
 /// The package selection stored in a draft's `packages` JSON.
@@ -1294,10 +1382,19 @@ pub async fn delete(
     if draft.state != ReleaseState::Draft {
         return Err(already_published(tag));
     }
-    release::Entity::delete_by_id(draft.id)
+    // Another request may have published or deleted it since.
+    let deleted = release::Entity::delete_by_id(draft.id.clone())
+        .filter(release::Column::State.eq(ReleaseState::Draft))
         .exec(&state.db)
         .await?;
-    Ok(())
+    if deleted.rows_affected > 0 {
+        return Ok(());
+    }
+    let left = release::Entity::find_by_id(draft.id).one(&state.db).await?;
+    Err(match left {
+        Some(_) => already_published(tag),
+        None => not_found(tag),
+    })
 }
 
 fn already_published(tag: &str) -> ApiError {
@@ -1507,7 +1604,10 @@ async fn publish_tag(
         Some(_) => {
             return Err(ApiError::conflict(
                 "tag_exists",
-                format!("tag {} points at another commit", fields.tag),
+                format!(
+                    "tag {0} points at another commit; to release that one, set the revision to {0}",
+                    fields.tag
+                ),
             ));
         }
     };
@@ -1594,7 +1694,7 @@ pub async fn download(
             .await?
             .ok_or_else(missing)?;
         (
-            bytes.into_body().into_response(),
+            stored_response(bytes),
             "application/gzip",
             sha256.to_owned(),
             found.archive_size,
@@ -1611,7 +1711,7 @@ pub async fn download(
             .await?
             .ok_or_else(missing)?;
         (
-            bytes.into_body().into_response(),
+            stored_response(bytes),
             format.content_type(),
             stored.sha256.clone(),
             Some(stored.size),
@@ -1624,7 +1724,7 @@ pub async fn download(
             .filter_map(|artifact| {
                 Some(ProvenArtifact {
                     proof: artifact.proof(&rows)?,
-                    file: artifact.download(None).name,
+                    file: artifact.download().name,
                     sha256: artifact.nar_sha256.clone(),
                     store_path: artifact.store_path.clone(),
                 })
@@ -1644,7 +1744,7 @@ pub async fn download(
     } else {
         let artifact = artifacts_of(&found)
             .into_iter()
-            .find(|artifact| artifact.download(None).name == file)
+            .find(|artifact| artifact.download().name == file)
             .ok_or_else(missing)?;
         let read = project
             .storage
@@ -1653,7 +1753,7 @@ pub async fn download(
             return Err(gone(state, &row.id, &artifact).await?);
         };
         (
-            bytes.into_body().into_response(),
+            stored_response(bytes),
             "application/x-nix-nar",
             artifact.nar_sha256,
             Some(artifact.size),
@@ -1683,26 +1783,44 @@ pub async fn project_releases(
     state: &AppState,
     visitor: Extract<Visitor>,
     path: String,
+    search: String,
+    offset: i64,
 ) -> ApiResult<ReleaseList> {
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
-    list(state, visitor.user(), &path).await
+    // Each search is a page of its own.
+    if !search.trim().is_empty() && visitor.user().is_none() {
+        visitor.fail_page();
+        return Err(access::sign_in_required());
+    }
+    let (path, permit) = visitors::page_read(state, &visitor, &path).await?;
+    let query = ReleaseQuery {
+        search,
+        offset,
+        limit: PAGE_SIZE,
+        compare_first: true,
+    };
+    visitors::within(&permit, list(state, visitor.user(), &path, query)).await
 }
 
+/// The newest published release, without `closure_diff`.
 #[treat::rpc]
 pub async fn latest_release(
     state: &AppState,
     visitor: Extract<Visitor>,
     path: String,
 ) -> ApiResult<Option<ReleaseView>> {
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
+    let (path, permit) = visitors::page_read(state, &visitor, &path).await?;
     let row = project_row(state, &path).await?;
     let newest = published(&row).one(&state.db).await?;
-    match newest {
-        Some(newest) => view(state, visitor.user(), &path, &row, newest)
-            .await
-            .map(Some),
-        None => Ok(None),
-    }
+    let Some(newest) = newest else {
+        return Ok(None);
+    };
+    let known = published_commits(&state.db, &row).await?;
+    let views = async {
+        let snapshot = state.registry.snapshot(&path).await?;
+        published_views(state, &row, &snapshot, &[newest], &known).await
+    };
+    let views: Vec<ReleaseView> = visitors::within(&permit, views).await?;
+    Ok(views.into_iter().next())
 }
 
 /// The release `tag` of the project at `path`, or `None` when it has none (or it is a draft and
@@ -1714,8 +1832,8 @@ pub async fn project_release(
     path: String,
     tag: String,
 ) -> ApiResult<Option<ReleaseView>> {
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
-    match detail(state, visitor.user(), &path, &tag).await {
+    let (path, permit) = visitors::page_read(state, &visitor, &path).await?;
+    match visitors::within(&permit, detail(state, visitor.user(), &path, &tag)).await {
         Ok(view) => Ok(Some(view)),
         Err(err) if err.code == "release_not_found" => Ok(None),
         Err(err) => Err(err),
@@ -1810,7 +1928,7 @@ pub async fn preview_release_wiki(
     let path = access::project_path(state, &signed_in.user().id, &path).await?;
     let row = maintained(state, signed_in.user(), &path).await?;
     let tag = tag.trim();
-    if wiki.kind == WikiVersionKind::Tag && !is_valid_ref_name(tag) {
+    if wiki.kind == WikiVersionKind::Tag && !valid_tag(tag) {
         return Err(bad_tag(tag));
     }
     let published = find(state, &row, tag)
@@ -1912,7 +2030,12 @@ pub async fn save_release(
             "/[owner]/[project]/releases/[...tag]",
             owner = owner,
             project = project,
-            tag = saved.tag.split('/')
+            // As `releaseHref` in `src/lib/project-route.ts`.
+            tag = match saved.tag.as_str() {
+                "new" => "tag:new",
+                tag => tag,
+            }
+            .split('/')
         )
     } else {
         treat::href!(

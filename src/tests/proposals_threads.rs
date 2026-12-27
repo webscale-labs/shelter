@@ -4,6 +4,7 @@
 use std::ops::Deref;
 
 use bytes::Bytes;
+use chrono::Utc;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::{Value, json};
 use shelter_proto::ObjectKind;
@@ -12,8 +13,11 @@ use treat::axum::http::StatusCode;
 use super::fixture::ProjectFixture;
 use super::objects::{Objects, change};
 use super::{TestUser, code, update};
-use crate::server::entities::proposal_revision;
+use crate::server::entities::{proposal_diff_comment, proposal_diff_thread, proposal_revision};
+use crate::server::enums::DiffSide;
 use crate::server::project::Limits;
+use crate::server::proposals::threads::{MAX_PENDING, MAX_THREADS};
+use crate::server::typeid::{ProposalDiffCommentId, ProposalDiffThreadId};
 
 const PATH: &str = "alice/threads";
 const MAX_SIDE: u64 = 256;
@@ -670,4 +674,95 @@ async fn unreadable_revision_stacks_do_not_fail_threads() {
         .open(&f.bob, new_thread(&a, &change(10), "new", 1, "One"))
         .await;
     assert_eq!(again["original_revision"], 1);
+}
+
+/// What one user holds for a review neither blocks others nor grows without bound, and a maintainer
+/// can delete what they posted.
+#[tokio::test]
+async fn held_comments_are_in_nobody_elses_way() {
+    let f = Fixture::new().await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit_files(1, &[], "change", &[("f.txt", "1\n")]);
+    let a = objects.commit_files(10, &[&t1], "change", &[("f.txt", "2\n")]);
+    let bookmarks = [("main", &t1), ("feature", &a)].map(|(name, id)| update(name, None, Some(id)));
+    f.push(objects, bookmarks.to_vec()).await;
+    let create = json!({ "title": "Feature", "source": { "bookmark": "feature" } });
+    let created = f.rest(&f.alice, "POST", "proposals", &[], Some(create));
+    assert_eq!(created.await.0, StatusCode::CREATED);
+    let mut held = new_thread(&a, &change(10), "new", 1, "Held");
+    held["pending"] = json!(true);
+    let first = f.open(&f.carol, held.clone()).await;
+
+    // As if carol and others had opened more.
+    let row = f.row(1).await.unwrap();
+    assert_eq!(first["comments"][0]["pending"], true);
+    let copy = async |count: i64, author: &TestUser| {
+        let now = Utc::now();
+        let ids: Vec<_> = (0..count).map(|_| ProposalDiffThreadId::new()).collect();
+        let threads = ids.iter().map(|id| proposal_diff_thread::ActiveModel {
+            id: Set(id.clone()),
+            proposal_id: Set(row.proposal.id.clone()),
+            change_id: Set(change(10)),
+            file_path: Set("f.txt".into()),
+            side: Set(DiffSide::New),
+            line: Set(1),
+            original_commit_id: Set(hex::encode(&a)),
+            original_revision_version: Set(1),
+            resolved_at: Set(None),
+            resolved_by_id: Set(None),
+            created_at: Set(now),
+        });
+        proposal_diff_thread::Entity::insert_many(threads)
+            .exec(&f.state.db)
+            .await
+            .unwrap();
+        let comments = ids.iter().map(|id| proposal_diff_comment::ActiveModel {
+            id: Set(ProposalDiffCommentId::new()),
+            thread_id: Set(id.clone()),
+            author_id: Set(author.user.id.clone()),
+            review_id: Set(None),
+            is_pending: Set(true),
+            body: Set("x".into()),
+            created_at: Set(now),
+            updated_at: Set(now),
+        });
+        proposal_diff_comment::Entity::insert_many(comments)
+            .exec(&f.state.db)
+            .await
+            .unwrap();
+    };
+    copy(MAX_PENDING - 1, &f.carol).await;
+    copy(MAX_THREADS, &f.dave).await;
+    let more = f
+        .rest(&f.carol, "POST", "proposals/1/threads", &[], Some(held))
+        .await;
+    assert_eq!(
+        (more.0, code(&more.1)),
+        (StatusCode::CONFLICT, "comment_limit"),
+        "{}",
+        more.1
+    );
+    let posted = f
+        .open(&f.bob, new_thread(&a, &change(10), "new", 1, "Bob"))
+        .await;
+
+    // Bob and dave, a maintainer, may delete it. Carol may not.
+    let deletable = async |user: &TestUser| {
+        let list = f.threads(user, None).await;
+        thread(&list, &posted["id"])["comments"][0]["can_delete"].clone()
+    };
+    assert_eq!(deletable(&f.carol).await, false);
+    assert_eq!(deletable(&f.bob).await, true);
+    let comment = format!(
+        "proposals/1/threads/{}/comments/{}",
+        posted["id"].as_str().unwrap(),
+        posted["comments"][0]["id"].as_str().unwrap()
+    );
+    let refused = f.rest(&f.carol, "DELETE", &comment, &[], None).await;
+    assert_eq!(refused.0, StatusCode::FORBIDDEN);
+    let edit = Some(json!({ "body": "Changed" }));
+    let refused = f.rest(&f.dave, "PATCH", &comment, &[], edit).await;
+    assert_eq!(refused.0, StatusCode::FORBIDDEN);
+    let deleted = f.rest(&f.dave, "DELETE", &comment, &[], None).await;
+    assert_eq!(deleted.0, StatusCode::OK, "{}", deleted.1);
 }

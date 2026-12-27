@@ -25,6 +25,7 @@ use crate::client::normalize_server_url;
 use crate::collaborators;
 use crate::collaborators::CollaboratorsCommand;
 use crate::collaborators::InvitesCommand;
+use crate::refuse_unintegrated;
 use crate::remotes;
 use crate::remotes::RemoteEntry;
 use crate::remotes::RemotesFile;
@@ -32,6 +33,7 @@ use crate::runtime::net;
 use crate::servers;
 use crate::servers::ListScope;
 use crate::servers::ServersFile;
+use crate::trunk;
 
 /// Number of projects requested per page by `project list`.
 const LIST_PAGE_SIZE: u32 = 100;
@@ -238,7 +240,7 @@ fn mismatch_error(target: &Target) -> CommandError {
              one the remote was set up with; nothing was changed"
         ))
         .hinted(format!(
-            "Inspect it with `shl project info {name}`; point the remote at the right project \
+            "Inspect it with `shl project info {url}`; point the remote at the right project \
              with `shl remote set-url {name} <project>`"
         )),
         None => user_error(format!(
@@ -291,25 +293,25 @@ fn parse_new_path(path: &str) -> anyhow::Result<String> {
 
 /// Updates the remotes of the project `info` describes (matched by project
 /// ID) to its current path and default bookmark. Returns the names of the
-/// changed remotes, with whether each one moved.
-fn repoint_remotes(remotes: &mut RemotesFile, info: &pb::ProjectInfo) -> Vec<(String, bool)> {
+/// changed remotes, with what they were and what they are.
+fn repoint_remotes(
+    remotes: &mut RemotesFile,
+    info: &pb::ProjectInfo,
+) -> Vec<(String, RemoteEntry, RemoteEntry)> {
     let project_id = hex::encode(&info.project_id);
     let mut changed = Vec::new();
     for (name, entry) in &mut remotes.remotes {
         if entry.project_id != project_id {
             continue;
         }
-        let moved = entry.path != info.path;
-        if moved {
+        let old = entry.clone();
+        if entry.path != info.path {
             entry.path = info.path.clone();
             entry.url = format!("{}/{}", entry.server, info.path);
         }
-        let rebookmarked = entry.default_bookmark != info.default_bookmark;
-        if rebookmarked {
-            entry.default_bookmark = info.default_bookmark.clone();
-        }
-        if moved || rebookmarked {
-            changed.push((name.clone(), moved));
+        entry.default_bookmark = info.default_bookmark.clone();
+        if *entry != old {
+            changed.push((name.clone(), old, entry.clone()));
         }
     }
     changed
@@ -419,7 +421,8 @@ pub async fn cmd_project(
             description,
         } => {
             let url = servers::project_url(&project).map_err(user_error)?;
-            let mut workspace_command = if has_workspace(command) {
+            let workspace_command = if has_workspace(command) {
+                refuse_unintegrated(command)?;
                 Some(command.workspace_helper_no_snapshot(ui).await?)
             } else if remote.is_some() {
                 return Err(user_error(
@@ -457,18 +460,17 @@ pub async fn cmd_project(
                 one_line(&info.path),
                 client.url()
             )?;
-            if let Some(workspace_command) = &mut workspace_command {
+            if let Some(workspace_command) = workspace_command {
                 let repo_path = workspace_command.repo_path().to_owned();
-                let mut remotes_file = RemotesFile::load(&repo_path).map_err(user_error)?;
                 let entry = RemoteEntry::new(&client, &server_info, &info).map_err(user_error)?;
-                remotes::register_in_view(ui, workspace_command, &remote).await?;
-                remotes_file.remotes.insert(remote.clone(), entry);
-                remotes_file.save(&repo_path).map_err(user_error)?;
-                writeln!(
-                    ui.status(),
-                    "Added Shelter remote {remote} -> {}",
-                    client.url()
-                )?;
+                remotes::add_remote(ui, command, &repo_path, &remote, entry)
+                    .await
+                    .map_err(|err| {
+                        err.hinted(format!(
+                            "The project exists. Add it with `shl remote add <name> {}`.",
+                            client.url()
+                        ))
+                    })?;
             }
         }
         ProjectCommand::Info { target } => {
@@ -634,19 +636,23 @@ pub async fn cmd_project(
                 }
             }
             if let Some(repo_path) = workspace_repo_path(ui, command, target.repo_path).await? {
-                let mut remotes_file = RemotesFile::load(&repo_path).map_err(user_error)?;
-                let changed = repoint_remotes(&mut remotes_file, &info);
-                if !changed.is_empty() {
-                    remotes_file.save(&repo_path).map_err(user_error)?;
-                }
-                for (name, moved) in changed {
-                    if moved {
+                let changed =
+                    RemotesFile::update(&repo_path, |remotes| repoint_remotes(remotes, &info))?;
+                for (name, old, new) in changed {
+                    if old.path != new.path {
                         writeln!(
                             ui.status(),
                             "Shelter remote {name} now points to {}",
-                            remotes_file.remotes[&name].url
+                            new.url
                         )?;
                     }
+                    trunk::replace(
+                        ui,
+                        command.config_env(),
+                        &name,
+                        &old.default_bookmark,
+                        Some(&new.default_bookmark),
+                    )?;
                 }
             }
         }
@@ -773,6 +779,7 @@ mod tests {
             default_bookmark: "main".into(),
             max_pack_size: 1 << 30,
             max_inline_pack_size: 8 << 20,
+            op_seq: 0,
             object_format: ObjectFormatEntry::from_pb(&remotes::default_git_format()),
         }
     }
@@ -832,10 +839,8 @@ mod tests {
     fn repoints_every_remote_of_a_moved_project() {
         let mut remotes = remotes_file();
         let changed = repoint_remotes(&mut remotes, &info("alice/renamed", "main"));
-        assert_eq!(
-            changed,
-            [("mirror".to_owned(), true), ("origin".to_owned(), true)]
-        );
+        let names: Vec<_> = changed.iter().map(|(name, ..)| name.as_str()).collect();
+        assert_eq!(names, ["mirror", "origin"]);
         let origin = &remotes.remotes["origin"];
         assert_eq!(origin.url, "https://host/prefix/alice/renamed");
         assert_eq!(origin.server, "https://host/prefix");
@@ -853,10 +858,7 @@ mod tests {
     fn updates_the_default_bookmark_without_moving() {
         let mut remotes = remotes_file();
         let changed = repoint_remotes(&mut remotes, &info("alice/project", "trunk"));
-        assert_eq!(
-            changed,
-            [("mirror".to_owned(), false), ("origin".to_owned(), false)]
-        );
+        assert_eq!(changed.len(), 2);
         assert_eq!(remotes.remotes["origin"].default_bookmark, "trunk");
         assert_eq!(
             remotes.remotes["origin"].url,

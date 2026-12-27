@@ -20,6 +20,7 @@ pub struct Model {
     pub body: String,
     pub form_values: Option<Json>,
     /// The reply a maintainer or the author marked as answering a question.
+    #[sea_orm(indexed)]
     pub answer_comment_id: Option<ThreadCommentId>,
     pub state: IssueState,
     pub created_at: DateTimeUtc,

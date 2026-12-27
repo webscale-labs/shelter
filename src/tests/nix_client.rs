@@ -9,7 +9,7 @@ use super::fixture::ProjectFixture;
 use super::git_http::spawn_server;
 use super::visibility::set_visibility;
 use crate::server::enums::ProjectVisibility;
-use crate::server::nix_cache::{self, Entry, Export};
+use crate::server::nix_cache::{self, Bundle};
 use crate::server::nix_store;
 
 struct Client {
@@ -104,6 +104,36 @@ impl Client {
     }
 }
 
+/// The export of store paths, each with its NAR and references, as the CI guest writes it: paths with the
+/// same contents share a NAR.
+fn export(paths: &[(&str, &[u8], &[&str])]) -> std::fs::File {
+    let mut nars = std::collections::BTreeMap::new();
+    let entries: Vec<_> = paths
+        .iter()
+        .map(|(path, nar, references)| {
+            let hash = nix_cache::nar_hash(nar);
+            nars.insert(hash.clone(), *nar);
+            serde_json::json!({
+                "store_path": path, "nar_hash": hash, "nar_size": nar.len(),
+                "references": references, "deriver": null,
+            })
+        })
+        .collect();
+    let manifest = serde_json::json!({ "entries": entries }).to_string();
+    let mut tar = tar::Builder::new(tempfile::tempfile().unwrap());
+    let mut add = |name: &str, body: &[u8]| {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, name, body).unwrap();
+    };
+    add("manifest.json", manifest.as_bytes());
+    for (hash, nar) in nars {
+        add(&format!("nar/{hash}.nar"), nar);
+    }
+    tar.into_inner().unwrap()
+}
+
 fn installed(client: &Client, store: &str, path: &str) -> std::path::PathBuf {
     let root: &Path = client.dir.path();
     root.join(store).join(path.trim_start_matches('/'))
@@ -134,19 +164,17 @@ async fn nix_takes_a_package_only_with_the_key_of_its_project() {
     // Its hash part is not that of its content, so that only a signature can vouch for it.
     let app = format!("{}/{}-app", nix_store::STORE_DIR, "a".repeat(32));
     let (_, app_nar) = client.package("the app").await;
+    // The same library from two derivations, as in the closure of nixpkgs' htop.
+    let twin = format!("{}/{}-package", nix_store::STORE_DIR, "b".repeat(32));
     let project = f.project().await;
-    for (path, nar, references) in [
-        (&dep, dep_nar, Vec::new()),
-        (&app, app_nar, vec![dep.clone()]),
-    ] {
-        let export = Export {
-            nar_hash: nix_cache::nar_hash(&nar),
-            store_path: path.clone(),
-            nar_size: nar.len() as u64,
-            references,
-            deriver: None,
-        };
-        let entry = Entry::new(export, nar).unwrap();
+    let bundle = Bundle::open(export(&[
+        (&dep, &dep_nar, &[]),
+        (&twin, &dep_nar, &[]),
+        (&app, &app_nar, &[&dep, &twin]),
+    ]))
+    .unwrap();
+    for index in 0..bundle.len() {
+        let entry = bundle.entry(index).unwrap();
         nix_cache::publish(&project.storage, project.id, &entry)
             .await
             .unwrap();
@@ -165,7 +193,8 @@ async fn nix_takes_a_package_only_with_the_key_of_its_project() {
         .await;
     assert!(ok, "{info}");
     let name = own.split(':').next().unwrap();
-    assert!(info.contains(name) && info.contains(&dep), "{info}");
+    assert!(info.contains(name), "{info}");
+    assert!(info.contains(&dep) && info.contains(&twin), "{info}");
 
     // The key of all projects of an older server, whose name every config had.
     let old = format!("shelter-cache:{}", own.split(':').nth(1).unwrap());
@@ -178,7 +207,10 @@ async fn nix_takes_a_package_only_with_the_key_of_its_project() {
     assert!(ok, "{answer}");
     let content = std::fs::read_to_string(installed(&client, "own", &app)).unwrap();
     assert_eq!(content, "the app");
-    assert!(installed(&client, "own", &dep).exists());
+    for library in [&dep, &twin] {
+        let content = std::fs::read_to_string(installed(&client, "own", library)).unwrap();
+        assert_eq!(content, "a dependency");
+    }
     // Nix itself checks the signature and the content of what it has now.
     let store = client.store("own");
     let verify = [
@@ -191,6 +223,7 @@ async fn nix_takes_a_package_only_with_the_key_of_its_project() {
         "--option",
         "trusted-public-keys",
         &own,
+        "--recursive",
         &app,
     ];
     let (ok, answer) = client.run(&verify).await;

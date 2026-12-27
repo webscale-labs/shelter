@@ -2,8 +2,14 @@
 //! ([`super::git_http`]).
 //!
 //! Shelter stores objects as zstd frames, so every object is decoded and
-//! compressed again with zlib. Payloads are read in batches, with nearby
-//! frames of a stored pack fetched in one read ([`Project::read_payloads`]).
+//! compressed again with zlib. That takes much time and can take much memory:
+//!
+//! * The work runs in short jobs on blocking threads ([`work::run`]), of which only so many run at
+//!   once ([`Limits::pack_jobs`]). No job waits for a client.
+//! * The stored frames are read in batches of [`READ_BATCH`] bytes, with nearby
+//!   frames of a stored pack fetched in one read ([`Project::read_frames`]), and decoded one by one.
+//! * Objects over [`MAX_DELTA_SIZE`], whose size is in their frames, are decoded and compressed in
+//!   pieces.
 //!
 //! Trees and blobs are sent as Git deltas against the planner's suggested
 //! base (the object at the same path in a parent commit) when that at least
@@ -13,20 +19,28 @@
 //! against an object they have. Delta chains are capped at
 //! [`MAX_DELTA_DEPTH`], like `git repack`'s default, so the client's reads
 //! stay fast.
+//!
+//! [`Limits::pack_jobs`]: crate::server::project::Limits::pack_jobs
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use futures::StreamExt as _;
+use futures::stream::BoxStream;
 use sha1::Digest as _;
 use shelter_proto::ObjectKind;
+use shelter_proto::pack::parse_frame_header;
 use tokio::sync::mpsc;
 
 use crate::server::cache::ByteLru;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
+use crate::server::project::ObjLoc;
 use crate::server::project::Project;
+use crate::server::work;
 
 /// Git object type codes in pack entry headers.
 const OBJ_COMMIT: u8 = 1;
@@ -40,17 +54,20 @@ const OBJ_REF_DELTA: u8 = 7;
 /// fifth less build time, and full clones are cached anyway.
 const ZLIB_LEVEL: i32 = 6;
 
-/// Length of the SHA-1 trailer of a pack.
-const TRAILER_LEN: u64 = 20;
-
 /// Hand the buffered pack to the response once this much is written.
 const CHUNK_SIZE: usize = 256 * 1024;
 
-/// Objects whose payloads are read together.
-const READ_BATCH: usize = 1024;
+/// Bytes of stored frames that are read together. A larger one is read piece by piece.
+const READ_BATCH: u64 = 4 << 20;
+
+/// Most objects that are read together.
+const READ_OBJECTS: usize = 1024;
+
+/// A job ends once it has decoded this many bytes, delta bases included: the next one is another client's turn.
+const JOB_SIZE: usize = 8 << 20;
 
 /// Payloads of entries already in the pack kept for use as delta bases.
-const RECENT_PAYLOADS: usize = 64 << 20;
+const RECENT_PAYLOADS: usize = 32 << 20;
 
 /// Longest delta chain in a generated pack (`git repack --depth` default).
 const MAX_DELTA_DEPTH: u8 = 50;
@@ -59,7 +76,7 @@ const MAX_DELTA_DEPTH: u8 = 50;
 const MIN_DELTA_SIZE: usize = 64;
 
 /// Objects and bases larger than this are never sent as deltas.
-const MAX_DELTA_SIZE: usize = 16 << 20;
+const MAX_DELTA_SIZE: u64 = 16 << 20;
 
 /// Bytes of the source hashed per index entry when building a delta.
 const DELTA_BLOCK: usize = 16;
@@ -105,7 +122,12 @@ pub fn spawn_pack(
 ) -> mpsc::Receiver<PackChunk> {
     let (tx, rx) = mpsc::channel(4);
     tokio::spawn(async move {
-        if let Err(err) = write_pack(&project, &objects, options, &tx).await {
+        let written = tokio::select! {
+            written = write_pack(&project, objects, options, &tx) => written,
+            // The client went away.
+            () = tx.closed() => return,
+        };
+        if let Err(err) = written {
             tracing::error!(project = %project.key, "git pack failed: {err}");
             let _ = tx.send(Err(err)).await;
         }
@@ -114,91 +136,73 @@ pub fn spawn_pack(
 }
 
 async fn write_pack(
-    project: &Project,
-    objects: &[GitObject],
+    project: &Arc<Project>,
+    objects: Vec<GitObject>,
     options: PackOptions,
     tx: &mpsc::Sender<PackChunk>,
 ) -> ApiResult<()> {
-    let count = u32::try_from(objects.len())
-        .map_err(|_| ApiError::internal("pack object count exceeds u32::MAX"))?;
-    let mut writer = PackWriter::new(count);
-    let in_pack: HashSet<(u8, &Bytes)> = objects
-        .iter()
-        .map(|object| (git_type(object.kind), &object.id))
-        .collect();
-    let mut placed: HashMap<(u8, Bytes), (u64, u8)> = HashMap::with_capacity(objects.len());
-    let recent: ByteLru<(u8, Bytes)> = ByteLru::new(RECENT_PAYLOADS);
-    let empty_tree_id = project.empty_tree_id();
-    let mut deltas = 0usize;
-
-    for batch in objects.chunks(READ_BATCH) {
-        let keys: Vec<_> = batch
-            .iter()
-            .map(|object| (object.kind, object.id.clone()))
-            .collect();
-        let payloads = project.read_payloads(&keys).await?;
-        for (object, payload) in batch.iter().zip(payloads) {
-            let ty = git_type(object.kind);
-            let offset = writer.offset();
-            let base = object
-                .base
-                .as_ref()
-                .filter(|_| ty != OBJ_COMMIT)
-                .filter(|base| **base != empty_tree_id)
-                .filter(|_| (MIN_DELTA_SIZE..=MAX_DELTA_SIZE).contains(&payload.len()));
-            let delta = match base {
-                Some(base_id) => {
-                    let bases = DeltaBases {
-                        project,
-                        placed: &placed,
-                        recent: &recent,
-                        in_pack: &in_pack,
-                        thin: options.thin,
-                    };
-                    bases.delta(object.kind, base_id, &payload).await?
-                }
-                None => None,
+    let limit = &project.caches().work.packs;
+    let mut packer = Packer::new(project.clone(), objects, options)?;
+    loop {
+        packer.read().await?;
+        let done = packer.next == packer.objects.len();
+        let (rest, mut chunk) = work::run(limit, move || async move {
+            packer.work().await?;
+            let chunk = match done {
+                true => packer.writer.finish(),
+                false => packer.writer.take(),
             };
-            let depth = match delta {
-                Some(Delta {
-                    base_id,
-                    base_offset,
-                    depth,
-                    data,
-                }) => {
-                    match base_offset {
-                        Some(base_offset) if options.ofs_delta => {
-                            writer.push_ofs_delta(offset - base_offset, &data)?;
-                        }
-                        _ => writer.push_ref_delta(base_id, &data)?,
-                    }
-                    deltas += 1;
-                    depth
-                }
-                None => {
-                    writer.push_whole(ty, &payload)?;
-                    0
-                }
-            };
-            placed.insert((ty, object.id.clone()), (offset, depth));
-            if ty != OBJ_COMMIT {
-                recent.insert((ty, object.id.clone()), payload);
-            }
-            if writer.buffered() >= CHUNK_SIZE && tx.send(Ok(writer.take())).await.is_err() {
+            Ok((packer, chunk))
+        })
+        .await?;
+        packer = rest;
+        while !chunk.is_empty() {
+            let piece = chunk.split_to(chunk.len().min(CHUNK_SIZE));
+            if tx.send(Ok(piece)).await.is_err() {
                 return Ok(()); // client went away
             }
         }
+        if done {
+            break;
+        }
     }
-    let size = writer.offset() + TRAILER_LEN;
-    let _ = tx.send(Ok(writer.finish())).await;
     tracing::info!(
         project = %project.key,
-        objects = objects.len(),
-        deltas,
-        bytes = size,
+        objects = packer.objects.len(),
+        deltas = packer.deltas,
+        bytes = packer.writer.offset(),
         "git pack sent"
     );
     Ok(())
+}
+
+/// Where the payload of an object comes from.
+enum Source {
+    /// The empty tree, which is not stored.
+    Empty,
+    /// The stored frame.
+    Frame(ObjLoc, Bytes),
+    /// The object is decoded in pieces.
+    Pieces,
+}
+
+/// A pack that is being built.
+struct Packer {
+    project: Arc<Project>,
+    objects: Vec<GitObject>,
+    options: PackOptions,
+    writer: PackWriter,
+    in_pack: HashSet<(u8, Bytes)>,
+    /// Pack offset and delta-chain depth of each entry written so far.
+    placed: HashMap<(u8, Bytes), (u64, u8)>,
+    recent: ByteLru<(u8, Bytes)>,
+    deltas: usize,
+    /// Index of the object to write next.
+    next: usize,
+    /// The sources of the objects from `next` on that are read.
+    sources: VecDeque<Source>,
+    /// The rest of the payload of the object at `next`, if a part of it is written.
+    pieces: Option<BoxStream<'static, ApiResult<Bytes>>>,
 }
 
 /// A Git delta of an object against its suggested base.
@@ -211,50 +215,216 @@ struct Delta<'a> {
     data: Vec<u8>,
 }
 
-/// What [`write_pack`] knows about the possible delta bases of the next object.
-struct DeltaBases<'a> {
-    project: &'a Project,
-    /// Pack offset and delta-chain depth of each entry written so far.
-    placed: &'a HashMap<(u8, Bytes), (u64, u8)>,
-    recent: &'a ByteLru<(u8, Bytes)>,
-    in_pack: &'a HashSet<(u8, &'a Bytes)>,
-    thin: bool,
-}
+impl Packer {
+    fn new(
+        project: Arc<Project>,
+        objects: Vec<GitObject>,
+        options: PackOptions,
+    ) -> ApiResult<Self> {
+        let count = u32::try_from(objects.len())
+            .map_err(|_| ApiError::internal("pack object count exceeds u32::MAX"))?;
+        Ok(Self {
+            project,
+            options,
+            writer: PackWriter::new(count),
+            in_pack: objects
+                .iter()
+                .map(|object| (git_type(object.kind), object.id.clone()))
+                .collect(),
+            placed: HashMap::with_capacity(objects.len()),
+            recent: ByteLru::new(RECENT_PAYLOADS),
+            deltas: 0,
+            next: 0,
+            sources: VecDeque::new(),
+            pieces: None,
+            objects,
+        })
+    }
 
-impl DeltaBases<'_> {
-    /// The delta of `payload` against `base_id`, or `None` when the base can't be referenced,
-    /// would make the chain too deep, or doesn't at least halve the object.
-    async fn delta<'b>(
-        &self,
-        kind: ObjectKind,
-        base_id: &'b Bytes,
-        payload: &[u8],
-    ) -> ApiResult<Option<Delta<'b>>> {
-        let ty = git_type(kind);
-        let key = (ty, base_id.clone());
-        let (base_offset, depth) = match self.placed.get(&key) {
-            Some(&(_, base_depth)) if base_depth >= MAX_DELTA_DEPTH => return Ok(None),
-            Some(&(base_offset, base_depth)) => (Some(base_offset), base_depth + 1),
-            // A base later in the pack can't be referenced before the client has it; the
-            // planner never does this.
-            None if self.thin && !self.in_pack.contains(&(ty, base_id)) => (None, 1),
-            None => return Ok(None),
-        };
-        let base_payload = match self.recent.get(&key) {
-            Some(payload) => payload,
-            None => self.project.read_payload(None, kind, base_id).await?,
-        };
-        if base_payload.len() > MAX_DELTA_SIZE {
-            return Ok(None);
+    /// Reads the frames of the next objects, if none are left.
+    async fn read(&mut self) -> ApiResult<()> {
+        if !self.sources.is_empty() {
+            return Ok(());
         }
-        Ok(
-            encode_delta(&base_payload, payload, payload.len() / 2).map(|data| Delta {
+        let empty_tree_id = self.project.empty_tree_id();
+        let mut locs = Vec::new();
+        let mut size = 0;
+        for object in self.objects[self.next..].iter().take(READ_OBJECTS) {
+            if object.kind == ObjectKind::Tree && object.id == empty_tree_id {
+                self.sources.push_back(Source::Empty);
+                continue;
+            }
+            let loc = self.project.locate(object.kind, &object.id);
+            let loc = loc.ok_or_else(|| {
+                let id = hex::encode(&object.id);
+                ApiError::internal(format!("{} {id} vanished", object.kind))
+            })?;
+            if u64::from(loc.len) > READ_BATCH {
+                self.sources.push_back(Source::Pieces);
+                continue;
+            }
+            size += u64::from(loc.len);
+            if size > READ_BATCH {
+                break;
+            }
+            self.sources
+                .push_back(Source::Frame(loc.clone(), Bytes::new()));
+            locs.push(loc);
+        }
+        let mut frames = self.project.read_frames(&locs).await?.into_iter();
+        for source in &mut self.sources {
+            if let Source::Frame(_, bytes) = source
+                && let Some(frame) = frames.next()
+            {
+                *bytes = frame;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the objects that are read, up to about [`JOB_SIZE`] bytes.
+    async fn work(&mut self) -> ApiResult<()> {
+        let mut decoded = 0;
+        while decoded < JOB_SIZE
+            && let Some(source) = self.sources.front()
+        {
+            work::pause().await;
+            if self.pieces.is_none() {
+                let object = &self.objects[self.next];
+                let payload = match source {
+                    Source::Empty => Some(Bytes::new()),
+                    Source::Frame(loc, frame) => {
+                        let size = parse_frame_header(frame).map_err(ApiError::internal)?.size;
+                        match size <= MAX_DELTA_SIZE {
+                            true => Some(self.project.decode_full_frame(
+                                frame,
+                                loc,
+                                object.kind,
+                                &object.id,
+                            )?),
+                            false => None,
+                        }
+                    }
+                    Source::Pieces => None,
+                };
+                if let Some(payload) = payload {
+                    decoded += payload.len();
+                    decoded += self.write(payload).await?;
+                    self.sources.pop_front();
+                    continue;
+                }
+                let (size, pieces) = self.project.stream_payload(object.kind, &object.id).await?;
+                let ty = git_type(object.kind);
+                let entry = (self.writer.offset(), 0);
+                self.placed.insert((ty, object.id.clone()), entry);
+                self.writer.push_entry_header(ty, size);
+                self.writer.deflate.reset();
+                self.pieces = Some(pieces);
+            }
+            let Some(pieces) = &mut self.pieces else {
+                continue;
+            };
+            match pieces.next().await.transpose()? {
+                Some(piece) => {
+                    decoded += piece.len();
+                    self.writer.deflate_part(&piece, false)?;
+                }
+                None => {
+                    self.writer.deflate_part(&[], true)?;
+                    self.pieces = None;
+                    self.sources.pop_front();
+                    self.next += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the next object, whose payload is `payload`. Gives the size of the delta base that it
+    /// had to read.
+    async fn write(&mut self, payload: Bytes) -> ApiResult<usize> {
+        let object = &self.objects[self.next];
+        let ty = git_type(object.kind);
+        let offset = self.writer.offset();
+        let (delta, read) = self.delta(object, &payload).await?;
+        let depth = match delta {
+            Some(Delta {
                 base_id,
                 base_offset,
                 depth,
                 data,
-            }),
-        )
+            }) => {
+                match base_offset {
+                    Some(base_offset) if self.options.ofs_delta => {
+                        self.writer.push_ofs_delta(offset - base_offset, &data)?;
+                    }
+                    _ => self.writer.push_ref_delta(base_id, &data)?,
+                }
+                self.deltas += 1;
+                depth
+            }
+            None => {
+                self.writer.push_whole(ty, &payload)?;
+                0
+            }
+        };
+        self.placed.insert((ty, object.id.clone()), (offset, depth));
+        if ty != OBJ_COMMIT {
+            self.recent.insert((ty, object.id.clone()), payload);
+        }
+        self.next += 1;
+        Ok(read)
+    }
+
+    /// The delta of `object`, whose payload is `payload`, against its suggested base. `None` when
+    /// it has none, or the base can't be referenced,
+    /// would make the chain too deep, or doesn't at least halve the object.
+    /// With it goes the size of the base, if that was not in memory.
+    async fn delta<'b>(
+        &self,
+        object: &'b GitObject,
+        payload: &[u8],
+    ) -> ApiResult<(Option<Delta<'b>>, usize)> {
+        let ty = git_type(object.kind);
+        let base_id = object
+            .base
+            .as_ref()
+            .filter(|_| ty != OBJ_COMMIT)
+            .filter(|base| **base != self.project.empty_tree_id())
+            .filter(|_| payload.len() >= MIN_DELTA_SIZE);
+        let Some(base_id) = base_id else {
+            return Ok((None, 0));
+        };
+        let key = (ty, base_id.clone());
+        let (base_offset, depth) = match self.placed.get(&key) {
+            Some(&(_, base_depth)) if base_depth >= MAX_DELTA_DEPTH => return Ok((None, 0)),
+            Some(&(base_offset, base_depth)) => (Some(base_offset), base_depth + 1),
+            // A base later in the pack can't be referenced before the client has it; the
+            // planner never does this.
+            None if self.options.thin && !self.in_pack.contains(&key) => (None, 1),
+            None => return Ok((None, 0)),
+        };
+        let mut read = 0;
+        let base = match self.recent.get(&key) {
+            Some(payload) => Some(payload),
+            None => {
+                let base = self
+                    .project
+                    .read_payload_within(None, object.kind, base_id, MAX_DELTA_SIZE)
+                    .await?;
+                read = base.as_ref().map_or(0, Bytes::len);
+                base
+            }
+        };
+        let delta = base
+            .and_then(|base| encode_delta(&base, payload, payload.len() / 2))
+            .map(|data| Delta {
+                base_id,
+                base_offset,
+                depth,
+                data,
+            });
+        Ok((delta, read))
     }
 }
 
@@ -284,10 +454,6 @@ impl PackWriter {
     /// Offset of the next entry from the start of the pack.
     fn offset(&self) -> u64 {
         self.taken + self.buf.len() as u64
-    }
-
-    fn buffered(&self) -> usize {
-        self.buf.len()
     }
 
     fn push_whole(&mut self, ty: u8, payload: &[u8]) -> ApiResult<()> {
@@ -351,6 +517,36 @@ impl PackWriter {
         Ok(())
     }
 
+    /// Compresses the next part of an object's payload; `last` ends it.
+    fn deflate_part(&mut self, mut data: &[u8], last: bool) -> ApiResult<()> {
+        let flush = match last {
+            true => zlib_rs::DeflateFlush::Finish,
+            false => zlib_rs::DeflateFlush::NoFlush,
+        };
+        loop {
+            let start = self.buf.len();
+            self.buf.resize(start + CHUNK_SIZE, 0);
+            let before = (self.deflate.total_in(), self.deflate.total_out());
+            let status = self
+                .deflate
+                .compress(data, &mut self.buf[start..], flush)
+                .map_err(|err| {
+                    ApiError::internal(format!("zlib compression failed: {}", err.as_str()))
+                })?;
+            data = &data[(self.deflate.total_in() - before.0) as usize..];
+            let written = (self.deflate.total_out() - before.1) as usize;
+            self.buf.truncate(start + written);
+            let done = match last {
+                true => status == zlib_rs::Status::StreamEnd,
+                // Room left means that it took all of the data.
+                false => written < CHUNK_SIZE,
+            };
+            if done {
+                return Ok(());
+            }
+        }
+    }
+
     fn take(&mut self) -> Bytes {
         self.hasher.update(&self.buf);
         self.taken += self.buf.len() as u64;
@@ -361,11 +557,12 @@ impl PackWriter {
     }
 
     /// The remaining bytes and the SHA-1 trailer.
-    fn finish(mut self) -> Bytes {
+    fn finish(&mut self) -> Bytes {
         self.hasher.update(&self.buf);
-        let trailer = self.hasher.finalize();
+        let trailer = self.hasher.finalize_reset();
         self.buf.extend_from_slice(&trailer);
-        Bytes::from(self.buf)
+        self.taken += self.buf.len() as u64;
+        Bytes::from(std::mem::take(&mut self.buf))
     }
 }
 

@@ -14,9 +14,11 @@ use super::{
     parse_fetch, project_uri, push_pack, push_request, send_as, storage_id, update,
     user_with_token, view,
 };
+use crate::server::accounts::{self, AccountChange};
 use crate::server::enums::ProjectRole;
 use crate::server::ingest;
 use crate::server::project::Limits;
+use crate::server::projects::read_project_header;
 use crate::server::push;
 use crate::server::settings_deletion::{DELETION_DELAY, delete_due, schedule_deletion};
 use crate::server::storage::{ProjectId, ProjectPath, now_millis};
@@ -154,7 +156,7 @@ async fn edits_description_and_default_bookmark() {
     assert_eq!(info(&other, "alice/demo").await, edited);
 
     // Invalid names, and names reserved for proposal refs (no push could create them).
-    for bookmark in ["bad..name", "-x", "HEAD", "pr-1", "pr-2/x"] {
+    for bookmark in ["bad..name", "-x", "HEAD", "pr-1", "pr-2/x", &"a".repeat(40)] {
         let request = pb::UpdateProjectRequest {
             default_bookmark: Some(bookmark.into()),
             description: Some("not written".into()),
@@ -536,9 +538,17 @@ async fn deletes_wait_and_can_be_cancelled() {
 
         // The settings of the project show the same deletion, and scheduling it again there or here
         // keeps the date.
-        assert_eq!(schedule_deletion(&f.state, id).await.unwrap(), due);
+        assert_eq!(
+            schedule_deletion(&f.state, id, &f.alice.user.id)
+                .await
+                .unwrap(),
+            due
+        );
         storage.cancel_deletion(id).await.unwrap();
-        storage.schedule_deletion(id, due - 5000).await.unwrap();
+        storage
+            .schedule_deletion(id, due - 5000, None)
+            .await
+            .unwrap();
         let again = delete(&f.alice, "").await;
         let again = pb::ProjectDeletion::decode(again.body)
             .unwrap()
@@ -580,6 +590,56 @@ async fn deletes_wait_and_can_be_cancelled() {
     }
     let gone = delete(&f.alice, "/deletion").await;
     assert_eq!(gone.status, StatusCode::NOT_FOUND);
+}
+
+/// A schedule holds only while who asked for it may still delete the project.
+#[tokio::test]
+async fn a_deletion_ends_with_the_rights_of_who_scheduled_it() {
+    let f = ProjectFixture::new("alice/demo").await;
+    f.collaborate(&f.bob.user, ProjectRole::Maintainer, false)
+        .await;
+    f.collaborate(&f.carol.user, ProjectRole::Contributor, false)
+        .await;
+    let uri = project_uri("alice/demo");
+    let delete = async |user: &TestUser| {
+        let reply = send_as(&f.app, "DELETE", &uri, Some(&user.bearer()), vec![]).await;
+        assert_eq!(reply.status, StatusCode::ACCEPTED);
+        let deletion = pb::ProjectDeletion::decode(reply.body).unwrap();
+        deletion.delete_at_millis
+    };
+    let shown = async |viewer: &TestUser| {
+        let header = read_project_header(&f.state.db, &viewer.user, "alice/demo").await;
+        let at = header.unwrap().unwrap().delete_at;
+        at.map(|at| at.timestamp_millis())
+    };
+    let ban = async |change| {
+        accounts::apply(&f.state, &f.dave.user, &f.bob.user.id, change)
+            .await
+            .unwrap();
+    };
+
+    let due = delete(&f.bob).await;
+    assert_eq!(shown(&f.alice).await, Some(due));
+    assert_eq!(shown(&f.carol).await, None);
+    ban(AccountChange::Ban).await;
+    assert_eq!(shown(&f.alice).await, None);
+    assert_eq!(delete_due(&f.state, due).await.unwrap(), []);
+    // It is gone for good, and the project is still there.
+    ban(AccountChange::Unban).await;
+    assert_eq!(shown(&f.alice).await, None);
+    info(&f.app, "alice/demo").await;
+
+    // The owner's own request doesn't take over the short rest of one that doesn't hold.
+    let id = f.project().await.id;
+    let bob = Some(f.bob.user.id.as_str());
+    let storage = &f.store.storage;
+    let soon = now_millis() + 1000;
+    storage.schedule_deletion(id, soon, bob).await.unwrap();
+    ban(AccountChange::Ban).await;
+    let due = delete(&f.alice).await;
+    assert!(due > soon + 60_000);
+    assert_eq!(shown(&f.alice).await, Some(due));
+    assert_eq!(delete_due(&f.state, due).await.unwrap().len(), 1);
 }
 
 #[tokio::test]

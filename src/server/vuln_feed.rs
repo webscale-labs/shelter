@@ -13,6 +13,7 @@ use anyhow::{Context as _, ensure};
 use futures::StreamExt as _;
 use reqwest::{StatusCode, Url};
 
+use super::background::Background;
 use super::vuln_db::{self, Advisory, Document, VulnStore};
 
 const REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
@@ -96,17 +97,19 @@ pub struct Feeds {
 }
 
 /// Refreshes the database now and then every day.
-pub fn spawn_daily_refresh(store: Arc<VulnStore>, feeds: Feeds) {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(REFRESH);
-        loop {
-            interval.tick().await;
-            match refresh(&store, &feeds).await {
-                Ok(count) => tracing::info!(count, "refreshed the vulnerability database"),
-                Err(error) => tracing::warn!(
+pub fn spawn_daily_refresh(background: &Background, store: Arc<VulnStore>, feeds: Feeds) {
+    let feeds = Arc::new(feeds);
+    let stopping = background.clone();
+    background.every(REFRESH, move || {
+        let (stopping, store, feeds) = (stopping.clone(), store.clone(), feeds.clone());
+        async move {
+            match stopping.until_stop(refresh(&store, &feeds)).await {
+                Some(Ok(count)) => tracing::info!(count, "refreshed the vulnerability database"),
+                Some(Err(error)) => tracing::warn!(
                     error = format_args!("{error:#}"),
                     "could not refresh the vulnerability database; keeping the last one"
                 ),
+                None => {}
             }
         }
     });

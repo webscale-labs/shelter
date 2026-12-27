@@ -111,14 +111,19 @@ export type DuplicateCopy = {
   nodeKey: string;
   rev: string | null;
   lastModified: number | null;
+  /** The branch, tag, or commit that its flake asks for, if any. */
+  branch: string | null;
   /** The paths of the inputs that lock this node, e.g. `fenix/nixpkgs`, without those that follow one. */
   referrers: string[];
 };
 
+/** An input that the flake itself declares. */
+type OwnInput = { name: string; branch: string | null };
+
 export type DuplicateFlakeInput = {
   canonical: string;
-  /** Short name used by root if root also declares this repo (e.g. `nixpkgs`). */
-  rootName: string | null;
+  /** The flake's own inputs of this repository, e.g. `nixpkgs` and `nixpkgs-unstable`. */
+  own: OwnInput[];
   copies: DuplicateCopy[];
   distinctRevs: number;
 };
@@ -138,8 +143,11 @@ function canonicalRepoKey(node: LockNode): string | null {
     const host = attr("host");
     source = `${ref.kind}:${host ? `${host}/` : ""}${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}`;
   } else {
-    if (!ref.url) return null;
-    source = ref.url.split("?")[0] ?? ref.url;
+    // The locked URL of a channel's or a forge's tarball is another one for each revision.
+    const asked = ref.kind === "tarball" && node.original?.kind === "tarball" ? node.original.url : null;
+    const url = asked ?? ref.url;
+    if (!url) return null;
+    source = url.split("?")[0] ?? url;
   }
   const dir = attr("dir");
   return `${source}${dir ? `?dir=${dir}` : ""}${node.flake === false ? " (not a flake)" : ""}`;
@@ -164,20 +172,42 @@ function inputPaths(lock: FlakeLock): Map<string, string[]> {
   return paths;
 }
 
+/** The branch, tag, or commit that `node` was declared with; `null` for the default one. */
+function askedBranch(node: LockNode): string | null {
+  const name = node.original?.rev ?? node.original?.refName ?? null;
+  return name === null ? null : name.replace(/^refs\/heads\//, "");
+}
+
 /**
- * The lines of flake.nix that make the copies of `duplicate` one: the flake's own input, or else the
- * one with the shortest path.
+ * Which of `inputs`, all of one repository, an input called `name` can follow: one of the same branch.
+ * An input that asks for no branch can follow the only one of another. The server's cleanup
+ * (`follow_target` in `nix_ecosystem.rs`) goes by the same.
  */
-export function followsFix({ rootName, copies }: DuplicateFlakeInput): string {
-  const paths = copies.flatMap((copy) => copy.referrers).sort((a, b) => a.split("/").length - b.split("/").length);
-  const target = rootName ?? paths[0];
-  const follows = target === undefined ? null : nixString(target);
-  if (follows === null) return "";
-  return paths
-    .filter((path) => path !== target && path.includes("/"))
-    .flatMap((path) => {
-      const attr = nixAttrPath([...path.split("/").flatMap((name) => ["inputs", name]), "follows"]);
-      return attr === null ? [] : [`${attr} = ${follows};`];
+function followTarget(inputs: OwnInput[], branch: string | null, name: string | undefined): string | undefined {
+  const same = inputs.filter((input) => input.branch === branch);
+  const found = same.find((input) => input.name === name) ?? same[0];
+  if (found || branch !== null) return found?.name;
+  return (inputs.length === 1 ? inputs[0] : inputs.find((input) => input.name === name))?.name;
+}
+
+/**
+ * The lines of flake.nix that make the copies of `duplicate` fewer: they follow the flake's own input
+ * of their branch, or, if it has none of the repository, the copy of their branch with the shortest path.
+ */
+export function followsFix({ own, copies }: DuplicateFlakeInput): string {
+  const nested = copies
+    .flatMap(({ branch, referrers }) => referrers.map((path) => ({ branch, path, names: path.split("/") })))
+    .sort((a, b) => a.names.length - b.names.length);
+  return nested
+    .flatMap(({ branch, path, names }) => {
+      const target =
+        own.length > 0
+          ? followTarget(own, branch, names.at(-1))
+          : nested.find((copy) => branch === null || copy.branch === branch)?.path;
+      if (target === undefined || target === path || names.length < 2) return [];
+      const attr = nixAttrPath([...names.flatMap((name) => ["inputs", name]), "follows"]);
+      const follows = nixString(target);
+      return attr === null || follows === null ? [] : [`${attr} = ${follows};`];
     })
     .join("\n");
 }
@@ -188,10 +218,12 @@ export function followsFix({ rootName, copies }: DuplicateFlakeInput): string {
  */
 export function duplicateFlakeInputs(lock: FlakeLock | null): DuplicateFlakeInput[] {
   if (!lock) return [];
-  const rootNode = lock.nodes.find((node) => node.key === lock.root);
-  const rootTargetToName = new Map<string, string>();
-  for (const input of rootNode?.inputs ?? []) {
-    if (input.target) rootTargetToName.set(input.target, input.name);
+  const nodes = new Map(lock.nodes.map((node) => [node.key, node]));
+  const own = new Map<string, OwnInput[]>();
+  for (const input of nodes.get(lock.root)?.inputs ?? []) {
+    const node = input.node ? nodes.get(input.node) : undefined;
+    const key = node && canonicalRepoKey(node);
+    if (key) own.set(key, [...(own.get(key) ?? []), { name: input.name, branch: askedBranch(node) }]);
   }
 
   const paths = inputPaths(lock);
@@ -217,6 +249,7 @@ export function duplicateFlakeInputs(lock: FlakeLock | null): DuplicateFlakeInpu
       nodeKey: node.key,
       rev: node.locked?.rev ?? null,
       lastModified: node.locked?.lastModified ?? null,
+      branch: askedBranch(node),
       referrers: referrersByNode.get(node.key) ?? [],
     });
     byCanonical.set(key, copies);
@@ -226,10 +259,9 @@ export function duplicateFlakeInputs(lock: FlakeLock | null): DuplicateFlakeInpu
   for (const [canonical, copies] of byCanonical.entries()) {
     if (copies.length < 2) continue;
     const revs = new Set(copies.map((c) => c.rev ?? c.nodeKey));
-    const rootCopy = copies.find((c) => rootTargetToName.has(c.nodeKey));
     duplicates.push({
       canonical,
-      rootName: rootCopy ? (rootTargetToName.get(rootCopy.nodeKey) ?? null) : null,
+      own: own.get(canonical) ?? [],
       copies: copies.sort((a, b) => a.nodeKey.localeCompare(b.nodeKey)),
       distinctRevs: revs.size,
     });

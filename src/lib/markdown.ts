@@ -1,25 +1,31 @@
-import type { Tree } from "@lezer/common";
+import type { SyntaxNode, Tree } from "@lezer/common";
 import {
   type BlockContext,
+  type DelimiterType,
   type Element,
   GFM,
-  type InlineContext,
+  InlineContext,
   type LeafBlock,
   type Line,
   type MarkdownConfig,
   parser,
 } from "@lezer/markdown";
 
+import { unescapeMarkdown } from "@/lib/html-entities";
+
 /**
- * A Markdown text and its syntax tree. `tree` is `null` for a text that would take too long to
- * show: such a text shows as it is.
+ * A Markdown text and its syntax tree, with where each of its links and images leads, by the start
+ * of its node. `tree` is `null` for a text that would take too long to show: such a text shows as it
+ * is.
  *
  * The parser takes quadratic time on some texts, and every page of the server waits while one is
  * rendered. So it works within a budget of steps that grows with the length of the text. Only the
  * text decides how many steps it takes, never the time, so the server and the browser agree on
  * which texts show as they are.
  */
-export type MarkdownDocument = { text: string; tree: Tree | null };
+export type MarkdownDocument = { text: string; tree: Tree | null; links: ReadonlyMap<number, LinkDestination> };
+
+export type LinkDestination = { url: string; title: string | null };
 
 /** The steps that every text may take, and those for each character. One takes about a nanosecond. */
 const BASE_STEPS = 1_000_000;
@@ -28,8 +34,11 @@ const STEPS_PER_CHARACTER = 100;
 /** The deepest nesting of blocks in each other, and of inline markup. The parser and React recurse. */
 const MAX_DEPTH = 100;
 
-/** The most nodes that show. A page of so many takes most of a second, and has several MB. */
+/** The most nodes that show. A page of so many takes most of a second, and has more than ten MB. */
 const MAX_NODES = 100_000;
+
+/** The nodes that take as much of a page as several others. */
+const WEIGHTS: Readonly<Record<string, number>> = { Link: 3, URL: 3, Image: 2, InlineCode: 2 };
 
 /** The steps for one line in one block around it. */
 const LINE_STEPS = 8;
@@ -57,22 +66,229 @@ export const MARKS = new Set([
   "TaskMarker",
 ]);
 
-export function readMarkdown(text: string): MarkdownDocument {
-  work = new Work(text);
+/** Reads `source`. The document has its text with `\n` for each line break, as the parser knows no other. */
+export function readMarkdown(source: string): MarkdownDocument {
+  const text = source.replace(/\r\n?/g, "\n");
   try {
+    definitions = readDefinitions(text);
+    links = new Map();
+    work = new Work(text);
     const tree = markdownParser.parse(text);
     let nodes = 0;
     tree.iterate({
-      enter: ({ name }) => {
-        if (!MARKS.has(name)) nodes++;
+      enter: ({ name, node }) => {
+        if (MARKS.has(name)) return;
+        // A definition shows nothing, unless it is a footnote.
+        if (name === "LinkReference" && !text.startsWith("[^", node.from)) return false;
+        // The address in a link shows nothing by itself.
+        const inLink = name === "URL" && (node.parent?.name === "Link" || node.parent?.name === "Image");
+        if (!inLink) nodes += WEIGHTS[name] ?? 1;
       },
     });
-    return { text, tree: nodes > MAX_NODES ? null : tree };
+    if (nodes <= MAX_NODES) return { text, tree, links };
   } catch (error) {
-    if (error instanceof TooMuchWork) return { text, tree: null };
-    throw error;
+    if (!(error instanceof TooMuchWork)) throw error;
   }
+  return { text, tree: null, links: new Map() };
 }
+
+/** The source of `node` without the quote marks of the lines that it goes on in. */
+export function sourceOf(text: string, node: SyntaxNode): string {
+  let output = "";
+  let at = node.from;
+  for (const mark of node.getChildren("QuoteMark")) {
+    output += text.slice(at, mark.from);
+    at = text[mark.to] === " " ? mark.to + 1 : mark.to;
+  }
+  return output + text.slice(at, node.to);
+}
+
+/** The text that is being parsed now: what its labels lead to, and what its links do. */
+let definitions: ReadonlyMap<string, LinkDestination> = new Map();
+let links = new Map<number, LinkDestination>();
+
+/** Set while only the blocks of a text are parsed. */
+let blocksOnly = false;
+
+/**
+ * The link definitions of `text`. A link can come before its definition, and brackets without one
+ * are text, so the parser has to know them all before it parses any inline text.
+ */
+function readDefinitions(text: string): ReadonlyMap<string, LinkDestination> {
+  const found = new Map<string, LinkDestination>();
+  if (!text.includes("]:")) return found;
+  work = new Work(text);
+  blocksOnly = true;
+  try {
+    markdownParser.parse(text).iterate({
+      enter: ({ name, node }) => {
+        if (name !== "LinkReference") return;
+        const [label, target, title] = ["LinkLabel", "URL", "LinkTitle"].map((part) => node.getChild(part));
+        if (!label || !target) return;
+        const key = labelKey(sourceOf(text, label).slice(1, -1));
+        // GitHub's footnotes look like definitions.
+        if (key.startsWith("^") || found.has(key)) return;
+        found.set(key, destination(sourceOf(text, target), title ? sourceOf(text, title) : null));
+      },
+    });
+  } finally {
+    blocksOnly = false;
+  }
+  return found;
+}
+
+/** Labels are the same if they differ only in case and in white space. */
+function labelKey(label: string): string {
+  return label.trim().replace(/\s+/g, " ").toLowerCase().toUpperCase();
+}
+
+/** The link to `url` with `title`, both as they are in the source. */
+function destination(url: string, title: string | null): LinkDestination {
+  return {
+    url: unescapeMarkdown(url.replace(/^<([^]*)>$/, "$1")),
+    title: title && unescapeMarkdown(title.slice(1, -1)),
+  };
+}
+
+/** The longest label of a link, as in CommonMark. */
+const MAX_LABEL = 999;
+
+/** A bracket that may open a link or an image, as the parser has it. `side` is 0 for one that can't any more. */
+type Opening = { type: DelimiterType; from: number; to: number; side: number };
+
+/**
+ * Ends a link or an image at `]`: with its address after it, or with the label of a definition. The
+ * parser's own takes any brackets for a link, and doesn't know the definitions.
+ */
+function linkEnd(cx: InlineContext, next: number, at: number): number {
+  if (next !== 93 /* ] */) return -1;
+  const parts = (cx as unknown as { parts: (Element | Opening | null)[] }).parts;
+  const isLinkStart = (part: Element | Opening | null): part is Opening =>
+    part !== null && part.type === InlineContext.linkStart;
+  let index = parts.length - 1;
+  while (index >= 0 && !isLinkStart(parts[index]) && (parts[index] as Opening | null)?.type !== InlineContext.imageStart) index--;
+  if (index < 0) return -1;
+  const opening = parts[index] as Opening;
+  const end = opening.side === 0 ? null : (inlineEnd(cx, at + 1) ?? referenceEnd(cx, opening.to, at));
+  if (end === null) {
+    parts[index] = null;
+    return -1;
+  }
+  const content = cx.takeContent(index);
+  const image = !isLinkStart(opening);
+  // A link has no other link in it.
+  if (!image) for (const part of parts) if (isLinkStart(part)) part.side = 0;
+  links.set(opening.from, end.destination);
+  return cx.addElement(
+    cx.elt(image ? "Image" : "Link", opening.from, end.to, [
+      cx.elt("LinkMark", opening.from, opening.to),
+      ...content,
+      cx.elt("LinkMark", at, at + 1),
+      ...end.elements,
+    ]),
+  );
+}
+
+type LinkEnd = { to: number; destination: LinkDestination; elements: Element[] };
+
+/** `(url "title")` at `at`. */
+function inlineEnd(cx: InlineContext, at: number): LinkEnd | null {
+  if (cx.char(at) !== 40 /* ( */) return null;
+  const from = cx.skipSpace(at + 1);
+  const to = urlEnd(cx, from);
+  if (to < 0) return null;
+  const elements = [cx.elt("LinkMark", at, at + 1)];
+  if (to > from) elements.push(cx.elt("URL", from, to));
+  let end = cx.skipSpace(to);
+  let title: string | null = null;
+  if (end > to) {
+    TITLE.lastIndex = end - cx.offset;
+    title = TITLE.exec(cx.text)?.[0] ?? null;
+    if (title !== null) {
+      elements.push(cx.elt("LinkTitle", end, end + title.length));
+      end = cx.skipSpace(end + title.length);
+    }
+  }
+  if (cx.char(end) !== 41 /* ) */) return null;
+  elements.push(cx.elt("LinkMark", end, end + 1));
+  return { to: end + 1, destination: destination(cx.slice(from, to), title), elements };
+}
+
+const TITLE = /"[^"\\]*(?:\\[^][^"\\]*)*"|'[^'\\]*(?:\\[^][^'\\]*)*'|\([^()\\]*(?:\\[^][^()\\]*)*\)/y;
+
+/** The end of the address at `from`, which may be empty; -1 if there is none. */
+function urlEnd(cx: InlineContext, from: number): number {
+  const angled = cx.char(from) === 60; /* < */
+  let depth = 0;
+  for (let at = angled ? from + 1 : from; at < cx.end; at++) {
+    const char = cx.char(at);
+    if (char === 92 /* \ */ && cx.char(at + 1) > 32) at++;
+    else if (angled) {
+      if (char === 62 /* > */) return at + 1;
+      if (char === 60 /* < */ || char === 10) return -1;
+    } else if (char <= 32) return depth === 0 ? at : -1;
+    else if (char === 40 /* ( */) depth++;
+    else if (char === 41 /* ) */ && depth-- === 0) return at;
+  }
+  return -1;
+}
+
+/** `[label]`, `[]`, or nothing at the end of the brackets from `from` to `close`, if there is a definition for it. */
+function referenceEnd(cx: InlineContext, from: number, close: number): LinkEnd | null {
+  if (definitions.size === 0) return null;
+  const at = close + 1;
+  if (cx.char(at) === 91 /* [ */) {
+    LABEL.lastIndex = at + 1 - cx.offset;
+    const label = LABEL.exec(cx.text)?.[0];
+    const end = at + 1 + (label?.length ?? 0);
+    if (label !== undefined && cx.char(end) === 93 /* ] */) {
+      work.spend(label.length);
+      if (label !== "") {
+        const defined = definitions.get(labelKey(label));
+        return defined ? { to: end + 1, destination: defined, elements: [cx.elt("LinkLabel", at, end + 1)] } : null;
+      }
+      const defined = definitionOf(cx, from, close);
+      return defined && { to: end + 1, destination: defined, elements: [cx.elt("LinkLabel", at, end + 1)] };
+    }
+  }
+  const defined = definitionOf(cx, from, close);
+  return defined && { to: at, destination: defined, elements: [] };
+}
+
+/** What can be in the brackets of a label. */
+const LABEL = /(?:[^[\]\\]|\\[^]){0,999}/y;
+
+/** The definition whose label is the text from `from` to `to`. */
+function definitionOf(cx: InlineContext, from: number, to: number): LinkDestination | null {
+  if (to - from > MAX_LABEL) return null;
+  work.spend(to - from);
+  LABEL.lastIndex = from - cx.offset;
+  const label = LABEL.exec(cx.text)?.[0] ?? "";
+  return label.length === to - from ? (definitions.get(labelKey(label)) ?? null) : null;
+}
+
+const STRUCK = [1, 2].map(() => ({ resolve: "Strikethrough", mark: "StrikethroughMark" }));
+
+/** One or two `~` on each side strike a text out, as on GitHub. The parser's own takes only two. */
+function strikethrough(cx: InlineContext, next: number, at: number): number {
+  if (next !== 126 /* ~ */ || cx.char(at - 1) === next) return -1;
+  const end = endOfRun(cx, next, at);
+  if (end - at > 2) return -1;
+  const [before, after] = [cx.slice(at - 1, at), cx.slice(end, end + 1)];
+  const [spaceBefore, spaceAfter] = [before, after].map((char) => /^\s?$/.test(char));
+  const [markBefore, markAfter] = [before, after].map((char) => /[\p{P}\p{S}]/u.test(char));
+  const opens = !spaceAfter && (!markAfter || spaceBefore || markBefore);
+  const closes = !spaceBefore && (!markBefore || spaceAfter || markAfter);
+  return cx.addDelimiter(STRUCK[end - at - 1], at, end, opens, closes);
+}
+
+/** What the parser does otherwise than CommonMark and GitHub. */
+const corrections: MarkdownConfig = {
+  parseInline: [
+    { name: "LinkEnd", parse: linkEnd },
+    { name: "Strikethrough", parse: strikethrough },
+  ],
+};
 
 class TooMuchWork extends Error {}
 
@@ -354,11 +570,11 @@ const ruleBelowTable: MarkdownConfig = {
   ],
 };
 
-const markdownParser = parser.configure([counting, ruleBelowTable, GFM]);
+const markdownParser = parser.configure([counting, ruleBelowTable, GFM, corrections]);
 
 const parseInline = markdownParser.parseInline;
 markdownParser.parseInline = function (text, offset) {
-  if (text === "") return [];
+  if (text === "" || blocksOnly) return [];
   const elements = parseInline.call(this, text, offset);
   work.finishInline(text, offset, elements);
   return elements;

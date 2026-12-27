@@ -279,7 +279,8 @@ pub(super) async fn start(
             Err(error) => error.fetch_credential_hits(),
         };
         if let Some(hits) = hits {
-            secrets::record_source_fetches(state, &project, job_id, &fetch.credentials, hits)
+            let uses = secrets::source_fetches(&fetch.credentials, hits);
+            secrets::record_uses(&state.db, job_id, &project, &uses)
                 .await
                 .context("could not record the use of the project's credentials")?;
         }

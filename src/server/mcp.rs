@@ -474,7 +474,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "debug_list_dir",
-            "description": "List entries in an allowed directory inside the debug VM (defaults to /workspace).",
+            "description": "List entries in an allowed directory inside the debug VM (defaults to /workspace). Of a larger directory it gives any 5000, with truncated: true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -674,7 +674,7 @@ mod tests {
             let row = f.state.db.query_one_raw(statement(insert, values)).await;
             jobs.push(row.unwrap().unwrap().try_get_by_index::<i64>(0).unwrap());
         }
-        let alice = DebugCaller::User(f.alice.user.clone());
+        let alice = DebugCaller::User(f.alice.user.clone(), None);
         let request = MintDebugTokenRequest::default();
         let minted = mint_debug_token(&f.state, &alice, &f.project_path(), jobs[0], request).await;
         let token = verify_debug_token(&f.state, &minted.unwrap().token).await;
@@ -716,7 +716,7 @@ mod tests {
     #[tokio::test]
     async fn a_batch_needs_a_version_that_has_them() {
         let f = ProjectFixture::new("alice/demo").await;
-        let alice = DebugCaller::User(f.alice.user.clone());
+        let alice = DebugCaller::User(f.alice.user.clone(), None);
         let ping = |id: Value| json!({ "jsonrpc": "2.0", "id": id, "method": "ping" });
         let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
         let batch = json!([ping(json!(1)), initialized, ping(json!("b")), { "id": 3 }]);

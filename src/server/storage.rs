@@ -1,10 +1,12 @@
 //! Storage of hosted projects: Treat Assets for the bytes, SQLite for the records.
 //!
 //! ```text
+//! shelter_store        the store ID (`store_id.rs`)
 //! shelter_projects     path → project_id, ProjectConfig
 //! shelter_operations   (project_id, seq) → StoredOperation, inserted once
 //! shelter_pins         the pinned commits of a project (the deltas of its operations, applied)
 //! shelter_packs        the pack files of a project and when each may be released
+//! shelter_uploads      who uploaded a pack that is not published, and its size
 //! shelter_hidden_refs  commits kept for a while that no view shows ([`HiddenRef`])
 //! shelter_hidden_packs the packs of each hidden ref
 //! shelter_clones       cached full-clone responses and the view each one answers
@@ -42,19 +44,26 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::future::Future;
 use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use futures::{Stream, StreamExt as _, TryStreamExt as _};
+use parking_lot::Mutex;
 use prost::Message as _;
 use shelter_proto::http::error_code;
 use shelter_proto::http::is_valid_project_path;
 use shelter_proto::http::split_subproject_path;
 use shelter_proto::pb;
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncRead, ReadBuf};
+use tokio::time::Instant;
 use treat::assets::AssetBytes;
 use treat::assets::AssetId;
 use treat::assets::AssetNamespace;
@@ -68,6 +77,9 @@ use treat::assets::sqlx::SqliteConnection;
 use treat::assets::sqlx::SqlitePool;
 use treat::assets::sqlx::sqlite::SqliteConnectOptions;
 use treat::assets::sqlx::sqlite::SqliteJournalMode;
+use treat::axum::body::Body;
+use treat::axum::http::{StatusCode, header};
+use treat::axum::response::{IntoResponse as _, Response};
 use treat::sqlite::{WriteQueue, WriteTx};
 use uuid::Uuid;
 
@@ -78,7 +90,9 @@ use crate::server::nix_store;
 use crate::server::num::saturating_i64;
 use crate::server::pack_file::PackFile;
 use crate::server::project::MOVE_PREFIX;
+use crate::server::project::PackMeta;
 use crate::server::project::SERVER_CLIENT;
+use crate::server::store_id::Places;
 use crate::server::typeid;
 
 pub const PACKS: &str = "packs";
@@ -101,7 +115,7 @@ pub const MAX_PROJECT_CLOSURE_SNAPSHOTS: i64 = 1024;
 const MAX_EXPORT_TRIES: i64 = 3;
 
 /// The protocol a clone snapshot answers. Each kind keeps its own snapshot of the latest view.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CloneKind {
     /// A Shelter fetch response.
     Shelter,
@@ -133,6 +147,11 @@ const COLLECT_AFTER: Duration = Duration::from_secs(60 * 60);
 
 /// The tables of the records. Each statement is idempotent, so every start runs them.
 const TABLES: &str = r#"
+-- One row: the store ID (`store_id.rs`).
+CREATE TABLE IF NOT EXISTS shelter_store (
+    one INTEGER NOT NULL PRIMARY KEY CHECK (one = 1),
+    id TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS shelter_projects (
     project_id BLOB NOT NULL PRIMARY KEY,
     path TEXT NOT NULL UNIQUE,
@@ -162,6 +181,16 @@ CREATE TABLE IF NOT EXISTS shelter_packs (
     retired_at INTEGER,
     PRIMARY KEY (project_id, pack_id)
 ) WITHOUT ROWID;
+-- Who uploaded a pack that no operation has published: their uploads together have a limit.
+CREATE TABLE IF NOT EXISTS shelter_uploads (
+    project_id BLOB NOT NULL,
+    pack_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    PRIMARY KEY (project_id, pack_id, user_id),
+    FOREIGN KEY (project_id, pack_id) REFERENCES shelter_packs (project_id, pack_id) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS shelter_uploads_by_user ON shelter_uploads (user_id);
 CREATE TABLE IF NOT EXISTS shelter_hidden_refs (
     project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
     name TEXT NOT NULL,
@@ -189,6 +218,16 @@ CREATE TABLE IF NOT EXISTS shelter_clones (
     -- When a newer snapshot replaced it.
     retired_at INTEGER,
     PRIMARY KEY (project_id, clone_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS shelter_large_clones (
+    -- The full clones that are too large for a snapshot, until a prune or until the refs shrink.
+    project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
+    kind TEXT NOT NULL,
+    -- The clone has more bytes than this, the limit back then,
+    bytes INTEGER NOT NULL,
+    -- and had this many commits. One with fewer may fit.
+    commits INTEGER NOT NULL,
+    PRIMARY KEY (project_id, kind)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS shelter_archives (
     project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
@@ -262,10 +301,27 @@ CREATE INDEX IF NOT EXISTS shelter_closure_snapshots_by_output ON shelter_closur
 CREATE TABLE IF NOT EXISTS shelter_deletions (
     project_id BLOB NOT NULL PRIMARY KEY REFERENCES shelter_projects (project_id) ON DELETE CASCADE,
     -- When the project is permanently deleted, in milliseconds since the epoch.
-    delete_at INTEGER NOT NULL
+    delete_at INTEGER NOT NULL,
+    -- The user who asked for it last; NULL for the server itself.
+    requested_by TEXT
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS shelter_deletions_by_due ON shelter_deletions (delete_at);
 "#;
+
+/// Drops a `shelter_large_clones` without the column `commits`. The server finds out again what it
+/// said.
+async fn migrate_large_clones(pool: &SqlitePool) -> anyhow::Result<()> {
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('shelter_large_clones')")
+            .fetch_all(pool)
+            .await?;
+    if !columns.is_empty() && !columns.iter().any(|name| name == "commits") {
+        sqlx::raw_sql("DROP TABLE shelter_large_clones")
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
 
 /// Gives the `shelter_clones` of an older database its `kind` column, which the `git:` prefix of
 /// the view key of a Git snapshot used to stand for, then indexes the column. Idempotent.
@@ -292,6 +348,24 @@ async fn migrate_clone_kind(pool: &SqlitePool) -> anyhow::Result<()> {
     )
     .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Gives the `shelter_deletions` of an older database its `requested_by` column.
+async fn migrate_deletions(pool: &SqlitePool) -> anyhow::Result<()> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let old: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM pragma_table_info('shelter_deletions') \
+                            WHERE name = 'requested_by')",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if old {
+        sqlx::query("ALTER TABLE shelter_deletions ADD COLUMN requested_by TEXT")
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -553,48 +627,46 @@ pub struct CacheRoots {
     pub paths: HashSet<String>,
 }
 
-/// What a binary cache has: the hash part of each path, and those of what it references.
-struct HeldPaths(HashMap<String, Vec<String>>);
+/// A derivation whose outputs a binary cache has with their closures, although no job recorded that, and the
+/// narinfo and the asset ID of each of these paths.
+pub type HeldExport = (String, Vec<(String, String)>);
+
+/// What a binary cache has: the narinfo and the asset ID of each path, by its hash part.
+struct HeldPaths(HashMap<String, (String, String)>);
 
 impl HeldPaths {
     async fn read(tx: &mut SqliteConnection, project: ProjectId) -> ApiResult<Self> {
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT path_hash, narinfo FROM shelter_nars WHERE project_id = ?")
-                .bind(project.as_bytes())
-                .fetch_all(tx)
-                .await?;
-        let references = |narinfo: &str| {
-            parse_narinfo_references(narinfo)
-                .iter()
-                .filter_map(|path| Some(nix_store::parse(path)?.0.to_owned()))
-                .collect()
-        };
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT path_hash, narinfo, nar_id FROM shelter_nars WHERE project_id = ?",
+        )
+        .bind(project.as_bytes())
+        .fetch_all(tx)
+        .await?;
         Ok(Self(
             rows.into_iter()
-                .map(|(hash, narinfo)| (hash, references(&narinfo)))
+                .map(|(hash, narinfo, nar)| (hash, (narinfo, nar)))
                 .collect(),
         ))
     }
 
-    /// Whether it has all of `paths` and everything they need at run time.
-    fn has_closures(&self, paths: &[String]) -> bool {
-        let mut pending: Vec<&str> = paths
-            .iter()
-            .map(|path| nix_store::parse(path).map_or("", |(hash, _)| hash))
-            .collect();
-        let mut seen: HashSet<&str> = pending.iter().copied().collect();
+    /// `paths` and everything they need at run time, if it has all of that.
+    fn closures(&self, paths: &[String]) -> Option<Vec<(String, String)>> {
+        let hash = |path: &String| nix_store::parse(path).map(|(hash, _)| hash.to_owned());
+        let mut pending = paths.iter().map(hash).collect::<Option<Vec<_>>>()?;
+        let mut seen: HashSet<String> = pending.iter().cloned().collect();
+        let mut found = Vec::new();
         while let Some(path) = pending.pop() {
-            let Some(references) = self.0.get(path) else {
-                return false;
-            };
+            let entry = self.0.get(&path)?;
+            let references = parse_narinfo_references(&entry.0);
             pending.extend(
                 references
                     .iter()
-                    .map(String::as_str)
-                    .filter(|path| seen.insert(path)),
+                    .filter_map(hash)
+                    .filter(|path| seen.insert(path.clone())),
             );
+            found.push(entry.clone());
         }
-        true
+        Some(found)
     }
 }
 
@@ -608,11 +680,20 @@ pub struct CacheCleanup {
 impl Storage {
     /// Opens the SQLite database at `database`, creating it if needed, and the asset service on
     /// `blobs`, then creates the tables. With `collect`, the asset service removes unreferenced
-    /// Assets after its grace horizon; only the serving process collects.
+    /// Assets after its grace horizon; only the serving process collects. It fails, and changes
+    /// nothing, if `blobs` belongs to another database ([`Places`]).
     pub async fn open(database: &Path, blobs: Blobs, collect: bool) -> anyhow::Result<Self> {
         if let Some(parent) = database.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+        let local_dir = database
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        let places = Places::new(database, &local_dir, &blobs)?;
+        if collect && !database.try_exists()? {
+            places.check_new().await?;
         }
         // WAL lets reads run beside each write (and each live commit). Foreign keys make a write
         // of a deleted project fail (`project_not_found`) instead of leaving orphaned rows.
@@ -651,15 +732,18 @@ impl Storage {
         };
         let assets = builder.database(pool.clone()).build();
         drop_old_exports(&pool).await?;
+        migrate_large_clones(&pool).await?;
         sqlx::raw_sql(TABLES).execute(&pool).await?;
         migrate_clone_kind(&pool).await?;
+        migrate_deletions(&pool).await?;
         migrate_nar_derivers(&pool).await?;
+        // Before the migration of the assets, which starts the collection.
+        if collect && let Err(err) = places.bind(&pool).await {
+            pool.close().await;
+            return Err(err);
+        }
         assets.migrate().await?;
         let description = format!("{location} (records in {})", database.display());
-        let local_dir = database
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         Ok(Self {
             queue: WriteQueue::new(pool.clone()),
             pool,
@@ -667,6 +751,17 @@ impl Storage {
             description,
             local_dir,
         })
+    }
+
+    /// Makes the files in `blobs`, and those beside the `database`, the ones of this database: the
+    /// next server deletes all that it doesn't list.
+    pub async fn adopt(database: &Path, blobs: Blobs) -> anyhow::Result<()> {
+        let local_dir = database.parent().unwrap_or(Path::new("."));
+        let places = Places::new(database, local_dir, &blobs)?;
+        let storage = Self::open(database, blobs, false).await?;
+        places.adopt(&storage.pool).await?;
+        storage.pool.close().await;
+        Ok(())
     }
 
     pub fn description(&self) -> &str {
@@ -677,9 +772,36 @@ impl Storage {
     /// `crate::server::repo::jj_repo`). It stays local, next to the database, also when the
     /// packs are in S3.
     pub fn jj_dir(&self, project: ProjectId) -> PathBuf {
-        self.local_dir
-            .join("jj")
-            .join(hex::encode(project.as_bytes()))
+        self.jj_root().join(hex::encode(project.as_bytes()))
+    }
+
+    fn jj_root(&self) -> PathBuf {
+        self.local_dir.join("jj")
+    }
+
+    /// The jj repositories of projects that don't exist any more.
+    pub async fn ownerless_jj_dirs(&self) -> anyhow::Result<Vec<PathBuf>> {
+        let root = self.jj_root();
+        let mut entries = match tokio::fs::read_dir(&root).await {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(err).with_context(|| format!("could not list {}", root.display()));
+            }
+        };
+        let mut ownerless = Vec::new();
+        while let Some(entry) = entries.next_entry().await? {
+            let id = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| hex::decode(name).ok());
+            if let Some(id) = id.and_then(|id| ProjectId::from_bytes(&id))
+                && !self.project_exists(id).await?
+            {
+                ownerless.push(entry.path());
+            }
+        }
+        Ok(ownerless)
     }
 
     /// The directory of the server's own metadata files (auth and cache keys), next to the
@@ -762,8 +884,8 @@ impl Storage {
         Ok(family.into_iter().skip(1).map(|(_, path)| path).collect())
     }
 
-    /// When the pending permanent deletion of `project` is due, in milliseconds since the
-    /// epoch. `None` when no deletion is scheduled.
+    /// When the pending permanent deletion of `project` is due, whoever asked for it.
+    #[cfg(test)]
     pub async fn deletion_at(&self, project: ProjectId) -> ApiResult<Option<i64>> {
         let at: Option<i64> =
             sqlx::query_scalar("SELECT delete_at FROM shelter_deletions WHERE project_id = ?")
@@ -775,20 +897,26 @@ impl Storage {
 
     /// Schedules the permanent deletion of `project` for `delete_at` (milliseconds since the
     /// epoch), and returns when it is due: a pending schedule keeps its date, so a repeated
-    /// request doesn't extend the delay. Fails with `project_not_found` if the project doesn't
-    /// exist.
-    pub async fn schedule_deletion(&self, project: ProjectId, delete_at: i64) -> ApiResult<i64> {
+    /// request doesn't extend the delay, but is then the request of `requested_by`. Fails with
+    /// `project_not_found` if the project doesn't exist.
+    pub async fn schedule_deletion(
+        &self,
+        project: ProjectId,
+        delete_at: i64,
+        requested_by: Option<&str>,
+    ) -> ApiResult<i64> {
         let mut tx = self.queue.begin().await?;
         if !project_exists(&mut tx, project).await? {
             return Err(gone(project));
         }
         let due = sqlx::query_scalar(
-            "INSERT INTO shelter_deletions (project_id, delete_at) VALUES (?, ?) \
-             ON CONFLICT DO UPDATE SET delete_at = shelter_deletions.delete_at \
+            "INSERT INTO shelter_deletions (project_id, delete_at, requested_by) VALUES (?, ?, ?) \
+             ON CONFLICT DO UPDATE SET requested_by = excluded.requested_by \
              RETURNING delete_at",
         )
         .bind(project.as_bytes())
         .bind(delete_at)
+        .bind(requested_by)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -998,6 +1126,7 @@ impl Storage {
             }
         }
         for delete in [
+            "DELETE FROM shelter_large_clones WHERE project_id = ?",
             "DELETE FROM shelter_hidden_packs WHERE project_id = ?",
             "DELETE FROM shelter_hidden_refs WHERE project_id = ?",
             "DELETE FROM shelter_operations WHERE project_id = ?",
@@ -1237,6 +1366,13 @@ impl Storage {
                 return Err(unknown_pack(pack_id));
             }
         }
+        for pack_id in &op.added_packs {
+            sqlx::query("DELETE FROM shelter_uploads WHERE project_id = ? AND pack_id = ?")
+                .bind(project.as_bytes())
+                .bind(pack_id)
+                .execute(&mut *tx)
+                .await?;
+        }
         let published: Vec<String> = sqlx::query_scalar(
             "SELECT pack_id FROM shelter_packs \
              WHERE project_id = ? AND published = 1 AND retired_at IS NULL",
@@ -1360,12 +1496,19 @@ impl Storage {
     }
 
     /// Stores a pack file and keeps it readable for [`UPLOAD_GRACE`], or until an operation
-    /// stops listing it. Storing the same file again restarts the grace period.
-    pub async fn put_pack(&self, project: ProjectId, file: &PackFile) -> ApiResult<()> {
-        let id: AssetId = file.id.parse().map_err(ApiError::internal)?;
+    /// stops listing it. Storing the same file again restarts the grace period. The pack ID is in
+    /// the result. An upload that takes its `uploader` over the quota fails with `upload_quota`
+    /// ([`over_quota`]).
+    pub async fn put_pack(
+        &self,
+        project: ProjectId,
+        file: &PackFile,
+        uploader: Option<Uploader<'_>>,
+    ) -> ApiResult<PackMeta> {
         let namespace = project.namespace();
-        let bytes = (&file.head[..]).chain(&file.pack[..]);
-        self.assets.put(&namespace, Some(&id), bytes).await?;
+        let bytes = file.reader().await?;
+        let id = self.put(&namespace, bytes).await?;
+        let meta = file.meta(id.to_string());
         let mut tx = self.queue.begin().await?;
         sqlx::query(
             "INSERT INTO shelter_packs (project_id, pack_id, uploaded_at) VALUES (?, ?, ?) \
@@ -1375,16 +1518,37 @@ impl Storage {
                retired_at = NULL",
         )
         .bind(project.as_bytes())
-        .bind(&file.id)
+        .bind(&meta.id)
         .bind(now_millis())
         .execute(&mut *tx)
         .await
         .map_err(|err| written(err, project))?;
+        if let Some(Uploader { user, quota }) = uploader {
+            sqlx::query(
+                "INSERT INTO shelter_uploads (project_id, pack_id, user_id, bytes) \
+                 SELECT project_id, pack_id, ?, ? FROM shelter_packs \
+                 WHERE project_id = ? AND pack_id = ? AND published = 0 ON CONFLICT DO NOTHING",
+            )
+            .bind(user.as_str())
+            .bind(saturating_i64(file.size()))
+            .bind(project.as_bytes())
+            .bind(&meta.id)
+            .execute(&mut *tx)
+            .await?;
+            if read_uploaded_bytes(&mut *tx, user).await? > quota {
+                return Err(over_quota(quota));
+            }
+        }
         self.assets
             .reference(&mut tx, &namespace, &id, PACKS)
             .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(meta)
+    }
+
+    /// Bytes of the packs that `user` uploaded and that are stored, but not published.
+    pub async fn uploaded_bytes(&self, user: &typeid::UserId) -> ApiResult<u64> {
+        read_uploaded_bytes(&mut *self.pool.acquire().await?, user).await
     }
 
     /// Reads bytes of a pack file: all of it, or the part of the non-empty `range` inside the
@@ -1406,11 +1570,9 @@ impl Storage {
             Some(range) => Some(ByteRange::Closed(range.start, range.end - 1)),
             None => None,
         };
-        let Some(read) = self
-            .assets
-            .read(&project.namespace(), &id, PACKS, byte_range)
-            .await?
-        else {
+        let namespace = project.namespace();
+        let read = self.assets.read(&namespace, &id, PACKS, byte_range);
+        let Some(read) = in_time(read).await?? else {
             return Ok(None);
         };
         let length = read.length();
@@ -1439,40 +1601,105 @@ impl Storage {
         .await?)
     }
 
-    /// Stores a full-clone response for a view and returns its ID, the SHA-256 of its bytes.
-    /// The snapshots of the same kind for other views are retired: they stay readable for
-    /// [`SUPERSEDED_GRACE`], so clients redirected to them just before a push can still
-    /// download them.
+    /// Puts the bytes of `body` into the store. Fails when the store takes nothing for
+    /// [`STORE_PUT_IDLE`].
+    async fn put(
+        &self,
+        namespace: &AssetNamespace,
+        body: impl AsyncRead + Unpin,
+    ) -> ApiResult<AssetId> {
+        let put = |body| async move { Ok(self.assets.put(namespace, None, body).await?) };
+        put_in_time(STORE_PUT_IDLE, body, put).await
+    }
+
+    /// Whether the full clone of `kind`, with now `commits` commits, is known to have more than
+    /// `most` bytes.
+    pub async fn clone_exceeds(
+        &self,
+        project: ProjectId,
+        kind: CloneKind,
+        most: u64,
+        commits: usize,
+    ) -> ApiResult<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM shelter_large_clones \
+             WHERE project_id = ? AND kind = ? AND bytes >= ? AND commits <= ?)",
+        )
+        .bind(project.as_bytes())
+        .bind(kind.as_str())
+        .bind(saturating_i64(most))
+        .bind(saturating_i64(commits as u64))
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Records that the full clone of `kind`, of `commits` commits, has more than `bytes` bytes, until
+    /// [`Self::drop_clones`].
+    pub async fn set_clone_exceeds(
+        &self,
+        project: ProjectId,
+        kind: CloneKind,
+        bytes: u64,
+        commits: usize,
+    ) -> ApiResult<()> {
+        let mut tx = self.queue.begin().await?;
+        sqlx::query(
+            "INSERT INTO shelter_large_clones (project_id, kind, bytes, commits) \
+             VALUES (?, ?, ?, ?) ON CONFLICT (project_id, kind) \
+             DO UPDATE SET bytes = excluded.bytes, commits = excluded.commits",
+        )
+        .bind(project.as_bytes())
+        .bind(kind.as_str())
+        .bind(saturating_i64(bytes))
+        .bind(saturating_i64(commits as u64))
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| written(err, project))?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Stores the snapshot `body` of the full clone of `kind`; gives its ID. As the clone of
+    /// `view_key` it replaces that of every other view. Without a `view_key`, it is of a view that
+    /// is over: it only serves those who wait for it, and goes like a replaced one.
     pub async fn put_clone(
         &self,
         project: ProjectId,
         kind: CloneKind,
-        view_key: &str,
-        body: Bytes,
+        view_key: Option<&str>,
+        body: impl AsyncRead + Unpin,
     ) -> ApiResult<String> {
         let namespace = project.namespace();
-        let id = self.assets.put(&namespace, None, &body[..]).await?;
+        let id = self.put(&namespace, body).await?;
         let clone_id = id.to_string();
+        let now = now_millis();
         let mut tx = self.queue.begin().await?;
+        if view_key.is_some() {
+            sqlx::query(
+                "UPDATE shelter_clones SET view_key = NULL, retired_at = ? \
+                 WHERE project_id = ? AND kind = ? AND view_key IS NOT NULL AND clone_id != ?",
+            )
+            .bind(now)
+            .bind(project.as_bytes())
+            .bind(kind.as_str())
+            .bind(&clone_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        // The same bytes can be the clone of the present view already, which then stays.
         sqlx::query(
-            "UPDATE shelter_clones SET view_key = NULL, retired_at = ? \
-             WHERE project_id = ? AND kind = ? AND view_key IS NOT NULL AND clone_id != ?",
-        )
-        .bind(now_millis())
-        .bind(project.as_bytes())
-        .bind(kind.as_str())
-        .bind(&clone_id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "INSERT INTO shelter_clones (project_id, clone_id, kind, view_key) VALUES (?, ?, ?, ?) \
+            "INSERT INTO shelter_clones (project_id, clone_id, kind, view_key, retired_at) \
+             VALUES (?, ?, ?, ?, ?) \
              ON CONFLICT (project_id, clone_id) DO UPDATE SET \
-               kind = excluded.kind, view_key = excluded.view_key, retired_at = NULL",
+               kind = excluded.kind, view_key = excluded.view_key, \
+               retired_at = excluded.retired_at \
+             WHERE excluded.view_key IS NOT NULL OR shelter_clones.view_key IS NULL",
         )
         .bind(project.as_bytes())
         .bind(&clone_id)
         .bind(kind.as_str())
         .bind(view_key)
+        .bind(view_key.is_none().then_some(now))
         .execute(&mut *tx)
         .await
         .map_err(|err| written(err, project))?;
@@ -1492,17 +1719,15 @@ impl Storage {
         let Ok(id) = clone_id.parse::<AssetId>() else {
             return Ok(None);
         };
-        Ok(self
-            .assets
-            .read(&project.namespace(), &id, CLONES, None)
-            .await?)
+        let namespace = project.namespace();
+        Ok(in_time(self.assets.read(&namespace, &id, CLONES, None)).await??)
     }
 
     /// Stores a release archive and keeps it for as long as the project lives; gives its ID, the
     /// SHA-256 of its bytes (hex). Storing the same bytes again changes nothing.
     pub async fn put_archive(&self, project: ProjectId, body: &[u8]) -> ApiResult<String> {
         let namespace = project.namespace();
-        let id = self.assets.put(&namespace, None, body).await?;
+        let id = self.put(&namespace, body).await?;
         let archive_id = id.to_string();
         let mut tx = self.queue.begin().await?;
         let inserted = sqlx::query(
@@ -1533,10 +1758,8 @@ impl Storage {
         let Ok(id) = archive_id.parse::<AssetId>() else {
             return Ok(None);
         };
-        Ok(self
-            .assets
-            .read(&project.namespace(), &id, ARCHIVES, None)
-            .await?)
+        let namespace = project.namespace();
+        Ok(in_time(self.assets.read(&namespace, &id, ARCHIVES, None)).await??)
     }
 
     /// Stores a validated NAR and its `.narinfo` in the project's binary cache, unless the cache has
@@ -1550,7 +1773,7 @@ impl Storage {
         now: i64,
     ) -> ApiResult<(String, String)> {
         let namespace = project.namespace();
-        let id = self.assets.put(&namespace, None, nar.body).await?;
+        let id = self.put(&namespace, nar.body).await?;
         let mut tx = self.queue.begin().await?;
         let inserted = sqlx::query(
             "INSERT INTO shelter_nars (project_id, path_hash, nar_hash, narinfo, nar_id, created_at) \
@@ -1640,10 +1863,8 @@ impl Storage {
             return Ok(None);
         };
         let id: AssetId = nar_id.parse().map_err(ApiError::internal)?;
-        Ok(self
-            .assets
-            .read(&project.namespace(), &id, NARS, range)
-            .await?)
+        let namespace = project.namespace();
+        Ok(in_time(self.assets.read(&namespace, &id, NARS, range)).await??)
     }
 
     /// Records the flake outputs a trunk build of `commit` produced, replacing earlier records of
@@ -1885,15 +2106,15 @@ impl Storage {
     /// failed too often, in the order to try them: the ones with the fewest failed tries first, and of
     /// these the ones that waited longest, so that slow ones don't hold up the others.
     ///
-    /// `wanted` has the store paths of all outputs of each derivation, if known. An older server kept no
-    /// record of what it added. If the cache holds all outputs of a derivation without a record, with
-    /// their closures, it gets one.
+    /// `wanted` has the store paths of all outputs of each derivation, if known. A job that was interrupted
+    /// recorded nothing of what it added. A derivation that the cache holds with all outputs and their
+    /// closures is given apart, for the caller to record.
     pub async fn missing_exports(
         &self,
         project: ProjectId,
         wanted: &BTreeMap<String, Option<Vec<String>>>,
-    ) -> ApiResult<Vec<String>> {
-        let mut tx = self.queue.begin().await?;
+    ) -> ApiResult<(Vec<String>, Vec<HeldExport>)> {
+        let mut tx = self.pool.begin().await?;
         let names: Vec<&String> = wanted.keys().collect();
         let known: Vec<(String, Option<bool>, Option<i64>, Option<i64>)> = sqlx::query_as(
             "SELECT wanted.value, e.published, e.tries, e.tried_at \
@@ -1905,36 +2126,30 @@ impl Storage {
         .fetch_all(&mut *tx)
         .await?;
         let mut missing: Vec<(i64, i64, String)> = Vec::new();
+        let mut unrecorded = Vec::new();
         let mut held: Option<HeldPaths> = None;
         for (derivation, published, tries, tried_at) in known {
-            let outputs = wanted.get(&derivation).and_then(Option::as_ref);
-            if published.is_none()
-                && let Some(outputs) = outputs
-            {
-                if held.is_none() {
-                    held = Some(HeldPaths::read(&mut tx, project).await?);
-                }
-                if held.as_ref().is_some_and(|held| held.has_closures(outputs)) {
-                    sqlx::query(
-                        "INSERT INTO shelter_exports (project_id, derivation, published) \
-                         VALUES (?, ?, 1)",
-                    )
-                    .bind(project.as_bytes())
-                    .bind(&derivation)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|err| written(err, project))?;
+            if published == Some(true) {
+                continue;
+            }
+            if let Some(outputs) = wanted.get(&derivation).and_then(Option::as_ref) {
+                let held = match &mut held {
+                    Some(held) => held,
+                    None => held.insert(HeldPaths::read(&mut tx, project).await?),
+                };
+                if let Some(paths) = held.closures(outputs) {
+                    unrecorded.push((derivation, paths));
                     continue;
                 }
             }
             let tries = tries.unwrap_or(0);
-            if published != Some(true) && tries < MAX_EXPORT_TRIES {
+            if tries < MAX_EXPORT_TRIES {
                 missing.push((tries, tried_at.unwrap_or(0), derivation));
             }
         }
-        tx.commit().await?;
         missing.sort_unstable();
-        Ok(missing.into_iter().map(|(_, _, drv)| drv).collect())
+        let missing = missing.into_iter().map(|(_, _, drv)| drv).collect();
+        Ok((missing, unrecorded))
     }
 
     /// Records that a job starts with `derivation`.
@@ -1960,7 +2175,7 @@ impl Storage {
     }
 
     /// Records that the cache now holds `published` completely, and that an attempt to add each of
-    /// `failed` came to nothing, and why.
+    /// `failed` came to nothing, and why. What another job published meanwhile stays published.
     pub async fn record_exports(
         &self,
         project: ProjectId,
@@ -1980,8 +2195,8 @@ impl Storage {
                 serde_json::to_string(failed),
                 "INSERT INTO shelter_exports (project_id, derivation, tries, tried_at, error) \
                  SELECT ?1, key, 1, ?3, value FROM json_each(?2) WHERE true \
-                 ON CONFLICT DO UPDATE SET published = 0, tries = tries + 1, \
-                     tried_at = excluded.tried_at, error = excluded.error",
+                 ON CONFLICT DO UPDATE SET tries = tries + 1, \
+                     tried_at = excluded.tried_at, error = excluded.error WHERE published = 0",
             ),
         ] {
             sqlx::query(sql)
@@ -2249,6 +2464,10 @@ impl Storage {
         .bind(project.as_bytes())
         .fetch_all(&mut *tx)
         .await?;
+        sqlx::query("DELETE FROM shelter_large_clones WHERE project_id = ?")
+            .bind(project.as_bytes())
+            .execute(&mut *tx)
+            .await?;
         for clone_id in &clones {
             let id: AssetId = clone_id.parse().map_err(ApiError::internal)?;
             self.assets
@@ -2335,6 +2554,34 @@ impl Storage {
             clones: clones.len() as u64,
         })
     }
+}
+
+/// The user whose upload a pack is, with the most bytes that their unpublished packs may have.
+#[derive(Clone, Copy)]
+pub struct Uploader<'a> {
+    pub user: &'a typeid::UserId,
+    pub quota: u64,
+}
+
+/// The refusal of an upload of a user whose unpublished packs would have more than `quota` bytes.
+pub fn over_quota(quota: u64) -> ApiError {
+    ApiError::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        error_code::UPLOAD_QUOTA,
+        format!(
+            "your uploads that no push has published may have {quota} bytes together; push what you \
+             uploaded, or wait until the server drops it after 24 hours"
+        ),
+    )
+}
+
+async fn read_uploaded_bytes(conn: &mut SqliteConnection, user: &typeid::UserId) -> ApiResult<u64> {
+    let bytes: i64 =
+        sqlx::query_scalar("SELECT COALESCE(SUM(bytes), 0) FROM shelter_uploads WHERE user_id = ?")
+            .bind(user.as_str())
+            .fetch_one(conn)
+            .await?;
+    Ok(u64::try_from(bytes).unwrap_or_default())
 }
 
 /// The operation after `current`, with its view and pack list, made now by `client`.
@@ -2540,10 +2787,103 @@ fn gone(project: ProjectId) -> ApiError {
     )
 }
 
+/// How long the store may send nothing during a read. The S3 client has no limit of its own.
+const STORE_IDLE: Duration = Duration::from_secs(30);
+
+/// Fails once `work` of the store takes longer than [`STORE_IDLE`].
+async fn in_time<T>(work: impl Future<Output = T>) -> ApiResult<T> {
+    tokio::time::timeout(STORE_IDLE, work).await.map_err(|_| {
+        let seconds = STORE_IDLE.as_secs();
+        ApiError::internal(format!("the store sent nothing for {seconds} seconds"))
+    })
+}
+
+/// How long the store may take for one part of what it stores, which has 8 MiB up to 8 GiB in all.
+const STORE_PUT_IDLE: Duration = Duration::from_secs(5 * 60);
+
+/// Runs `put` with `body`. Fails once it neither reads on nor ends for `idle`, not counting the
+/// time that it waits for `body` itself.
+async fn put_in_time<R, F>(
+    idle: Duration,
+    body: R,
+    put: impl FnOnce(TimedReader<R>) -> F,
+) -> ApiResult<AssetId>
+where
+    F: Future<Output = ApiResult<AssetId>>,
+{
+    let busy_since = Arc::new(Mutex::new(Some(Instant::now())));
+    let mut put = std::pin::pin!(put(TimedReader {
+        body,
+        busy_since: busy_since.clone(),
+    }));
+    loop {
+        let since = *busy_since.lock();
+        let deadline = since.unwrap_or_else(Instant::now) + idle;
+        if let Ok(done) = tokio::time::timeout_at(deadline, &mut put).await {
+            return done;
+        }
+        if since.is_some() && *busy_since.lock() == since {
+            let seconds = idle.as_secs();
+            return Err(ApiError::internal(format!(
+                "the store took nothing for {seconds} seconds"
+            )));
+        }
+    }
+}
+
+/// The body of a [`put_in_time`].
+struct TimedReader<R> {
+    body: R,
+    /// Since when the store works on what it has read; `None` while it waits for the body.
+    busy_since: Arc<Mutex<Option<Instant>>>,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for TimedReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let read = Pin::new(&mut self.body).poll_read(context, buffer);
+        *self.busy_since.lock() = read.is_ready().then(Instant::now);
+        read
+    }
+}
+
+/// The bytes of `read` in pieces. A store that sends nothing for [`STORE_IDLE`] ends them with an
+/// error.
+pub fn pieces(read: AssetBytes) -> impl Stream<Item = ApiResult<Bytes>> + Send + 'static {
+    let stream = read.into_body().into_data_stream();
+    futures::stream::unfold(Some(stream), |stream| async move {
+        let mut stream = stream?;
+        let piece = match in_time(stream.next()).await {
+            Ok(piece) => {
+                piece?.map_err(|err| ApiError::internal(format!("asset read failed: {err}")))
+            }
+            Err(err) => Err(err),
+        };
+        let rest = piece.is_ok().then_some(stream);
+        Some((piece, rest))
+    })
+}
+
+/// A response with all the bytes of `read`, from [`pieces`].
+pub fn stored_response(read: AssetBytes) -> Response {
+    let length = [(header::CONTENT_LENGTH, read.length())];
+    let pieces = pieces(read).inspect_err(|err| tracing::error!("a download broke off: {err}"));
+    (length, Body::from_stream(pieces)).into_response()
+}
+
 async fn read_all(read: AssetBytes) -> ApiResult<Bytes> {
-    treat::axum::body::to_bytes(read.into_body(), usize::MAX)
-        .await
-        .map_err(|err| ApiError::internal(format!("asset read failed: {err}")))
+    let mut pieces: Vec<Bytes> = pieces(read).try_collect().await?;
+    if pieces.len() == 1 {
+        return Ok(pieces.remove(0));
+    }
+    let mut bytes = BytesMut::with_capacity(pieces.iter().map(Bytes::len).sum());
+    for piece in pieces {
+        bytes.extend_from_slice(&piece);
+    }
+    Ok(bytes.freeze())
 }
 
 fn config_id(config: &pb::ProjectConfig) -> ApiResult<ProjectId> {
@@ -2570,4 +2910,36 @@ pub fn now_millis() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
         .map_or(0, |since| saturating_i64(since.as_millis()))
+}
+
+#[cfg(test)]
+mod store_tests {
+    use tokio::io::AsyncReadExt as _;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_put_fails_when_the_store_stops_but_not_when_its_body_is_slow() {
+        let id: AssetId = "0".repeat(64).parse().unwrap();
+        let idle = Duration::from_millis(100);
+        let stuck = put_in_time(idle, &b"abc"[..], |mut body| async move {
+            body.read_u8().await?;
+            std::future::pending().await
+        });
+        assert!(stuck.await.is_err());
+
+        let (mut writer, reader) = tokio::io::duplex(8);
+        let slow = put_in_time(idle, reader, |mut body| async move {
+            body.read_to_end(&mut Vec::new()).await?;
+            Ok(id)
+        });
+        let write = async move {
+            tokio::time::sleep(3 * idle).await;
+            tokio::io::AsyncWriteExt::write_all(&mut writer, b"abc")
+                .await
+                .unwrap();
+        };
+        let (stored, ()) = tokio::join!(slow, write);
+        stored.unwrap();
+    }
 }

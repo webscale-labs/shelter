@@ -40,11 +40,24 @@ pub const CAPABILITY_SCHEDULED_DELETION: &str = "scheduled-deletion";
 /// Most commit IDs in one `has` request.
 pub const MAX_HAS_IDS: usize = 50_000;
 
+/// Most ref updates in one push.
+pub const MAX_PUSH_UPDATES: usize = 10_000;
+
+/// Most packs that a push names, and most `?base=` of an upload.
+pub const MAX_PUSH_PACKS: usize = 4_096;
+
+/// Most bookmarks and tags of a project together. Each operation records all of them.
+pub const MAX_PROJECT_REFS: usize = 50_000;
+
 /// The OAuth client ID of `shl` in the device authorization grant (RFC 8628).
 pub const DEVICE_CLIENT_ID: &str = "shl";
 
 /// The one scope `shl` asks for. Tokens are not limited by scope: it only names the access.
 pub const DEVICE_SCOPE: &str = "api";
+
+/// The SSH signature namespace in which a user signs the server's challenge with a signing key that
+/// they add.
+pub const SIGNING_KEY_NAMESPACE: &str = "shelter-signing-key";
 
 /// The device authorization endpoint, relative to the server root.
 pub const DEVICE_CODE_PATH: &str = "/api/device/code";
@@ -64,10 +77,17 @@ pub mod error_code {
     pub const MISSING_OBJECT: &str = "missing_object";
     /// A push adds a path longer than `walk::MAX_PATH_BYTES`.
     pub const PATH_TOO_LONG: &str = "path_too_long";
+    /// The server still checks the packs that a push or a proposal names. The same request again
+    /// gets the result once there is one.
+    pub const PACKS_CHECKING: &str = "packs_checking";
     pub const PROJECT_EXISTS: &str = "project_exists";
+    /// Other projects in use take all the memory for projects; the answer has a `Retry-After`.
+    pub const PROJECTS_BUSY: &str = "projects_busy";
     pub const PROJECT_ID_MISMATCH: &str = "project_id_mismatch";
     pub const PROJECT_NOT_FOUND: &str = "project_not_found";
     pub const TOO_LARGE: &str = "too_large";
+    /// A push would give the project more bookmarks and tags than [`MAX_PROJECT_REFS`](super::MAX_PROJECT_REFS).
+    pub const TOO_MANY_REFS: &str = "too_many_refs";
     /// A push adds a commit with more parents than `walk::MAX_PARENTS`.
     pub const TOO_MANY_PARENTS: &str = "too_many_parents";
     /// A push adds a conflicted commit with more sides than `walk::MAX_CONFLICT_SIDES`.
@@ -83,6 +103,10 @@ pub mod error_code {
     /// A push lands commits without a verified signature on a protected bookmark that requires
     /// them.
     pub const UNSIGNED_COMMITS: &str = "unsigned_commits";
+    /// The caller's uploads that no push published take too much room.
+    pub const UPLOAD_QUOTA: &str = "upload_quota";
+    /// The caller sends too much at once; the answer has a `Retry-After`.
+    pub const UPLOADS_BUSY: &str = "uploads_busy";
 }
 
 /// Validates one segment of a project path.
@@ -170,7 +194,8 @@ pub fn project_api_url(server: &str, project_path: &str, endpoint: &str) -> Stri
 ///
 /// - 1-255 bytes;
 /// - `/`-separated components, none empty (no leading, trailing or doubled
-///   `/`), none starting with `.` or ending with `.lock`;
+///   `/`), none starting with `.` or ending with `.lock`, and none longer than
+///   250 bytes: Git writes `<component>.lock`, and file systems take 255;
 /// - no `..`, no `@{`, not exactly `@` or `HEAD`, not ending with `.`;
 /// - no control characters, whitespace (Unicode included), or any of
 ///   `~ ^ : ? * [ \`;
@@ -189,7 +214,10 @@ pub fn is_valid_ref_name(name: &str) -> bool {
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || FORBIDDEN.contains(&c))
         && name.split('/').all(|component| {
-            !component.is_empty() && !component.starts_with('.') && !component.ends_with(".lock")
+            !component.is_empty()
+                && component.len() <= 250
+                && !component.starts_with('.')
+                && !component.ends_with(".lock")
         })
 }
 
@@ -259,8 +287,9 @@ mod tests {
 
     #[test]
     fn ref_names() {
-        let longest = "a".repeat(255);
-        let too_long = "a".repeat(256);
+        let longest = format!("{}/{}", "a".repeat(250), "a".repeat(4));
+        let too_long = format!("{}/{}", "a".repeat(250), "a".repeat(5));
+        let too_long_component = "a".repeat(251);
         let valid = [
             "main",
             "feature/x",
@@ -312,6 +341,7 @@ mod tests {
             "a[b",
             "a\\b",
             too_long.as_str(),
+            too_long_component.as_str(),
         ];
         for name in invalid {
             assert!(!is_valid_ref_name(name), "{name:?} should be invalid");

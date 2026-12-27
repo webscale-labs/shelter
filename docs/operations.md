@@ -21,14 +21,14 @@ more answer `503` with `Retry-After`. Limit the rate per address at the reverse
 proxy as well.
 
 Within the protocol, any authenticated user who may see a project may read it,
-upload packs, and push bookmarks and tags other than a project's default bookmark and the bookmarks of
-its wiki that a release pins. Creating a
+upload packs, and push bookmarks and tags other than a project's default bookmark, its
+[deploy bookmarks](#effects-and-deployments), and the bookmarks of its wiki that a release pins. Creating a
 project needs the path's owner segment to be the caller's username (or a
 server admin); editing, moving and deleting need a project maintainer (server
 admin, owner, or accepted `admin`/`maintainer` collaborator). Direct pushes
-that create, move or delete the default bookmark follow the project's Trunk
+that create, move or delete one of those follow the project's Trunk
 rules page: they need "moved by admin push" and a project admin (server admin,
-owner, or accepted `admin` collaborator), else `403 forbidden`; when they move
+owner, or accepted `admin` collaborator), else `403 trunk_push_forbidden`; when they move
 it, the landing commits must also be signed (when "changes signed" is on) and
 free of conflicts (when "no conflicts" is on), else `409 unsigned_commits` or
 `409 trunk_rule` (specification §5.11.6b). Signed means with a registered key
@@ -41,7 +41,9 @@ settings or a protocol `PATCH`; maintainers see them read-only.
 Project settings are available to server admins, the project owner, and
 active project admins and maintainers. Deleting a project, in its Danger zone
 or with `shl project delete`, schedules its permanent deletion in seven days.
-A maintainer can cancel it before the deadline in either place. Nothing deletes
+A maintainer can cancel it before the deadline in either place, and sees the date on
+every page of the project. If whoever scheduled it is banned or no longer maintains the
+project by then, the project stays. Nothing deletes
 a project at once. The project's subprojects, such as its wiki, are deleted with
 it.
 
@@ -66,6 +68,54 @@ Everyone who can read the project can edit wiki pages on the web, as a proposal.
 Project admins can also commit to a bookmark directly, if the project lets them
 move trunk with a push. Each edit is one commit, which Shelter signs for the
 user, so a project that accepts signatures of users only has no web editor.
+
+### Accounts, admins and bans
+
+An account needs an invite, from the Contributors page or by its login in
+`SHELTER_ADMIN_GITHUB_LOGINS`. The first GitHub account that signs in with a listed
+login becomes a server admin, once. The login then belongs to that account's numeric GitHub
+ID: whoever gets the login after a rename has no part in it.
+
+Server admins ban people and choose other admins on the Contributors page. On
+the server host:
+
+```sh
+shelter-server user list
+shelter-server user ban <github-login>
+shelter-server user unban <github-login>
+shelter-server user admin <github-login>
+shelter-server user unadmin <github-login>
+shelter-server user release-login <github-login>
+```
+
+A ban ends the person's browser sessions, API tokens and CLI sign-ins, open live
+pages, debug terminals and debug VMs, their [runners](#who-answers-for-a-runner),
+and their scratch runs and bisects that wait or run. Their commit signatures and approvals stop
+counting, and project deletions that they scheduled don't happen. Invites to the server that they
+sent as an admin and nobody accepted go away. A running server applies a ban
+from the command line to open pages, terminals, runs and bisects within 5 seconds, and to debug VMs
+within 30. An unban brings back
+runners, signatures and approvals; the person signs in again.
+
+What the person set up in a project stays, as it belongs to the project: secrets, deploy
+settings, hosts, private inputs that they approved, and collaborators they added or invited. **After
+banning a maintainer who meant harm, check the settings of their projects.** Scheduled lock updates
+run as whoever saved them, so another maintainer has to save them again. The last server admin can't be
+banned or lose the role.
+
+`release-login` is for a listed login whose GitHub account is lost: the next account that signs in with
+it becomes an admin.
+
+### Sign-in limits
+
+One client address may fail each way to sign in (GitHub's answer, a bearer
+token, a CLI code) 30 times a minute, and start 100 sign-ins in 10 seconds; more get
+`429` with `Retry-After`. Tokens that work are never refused. IPv6 addresses
+count by their /64 network. Behind a reverse proxy, the client is the one in
+`X-Forwarded-For`, which the server believes only from
+`--trusted-proxies` (`SHELTER_TRUSTED_PROXIES`, addresses and networks, separated by
+commas; default `127.0.0.0/8,::1`). **Set it if the proxy runs on another
+machine**, else all clients share the limits of the proxy.
 
 ### API tokens
 
@@ -234,6 +284,13 @@ wrong with it, if it adds more than
 | Parents of one commit | 1,000 | `too_many_parents` |
 | Sides of the conflicts in one commit | 1,000 | `too_many_sides` |
 
+| Labels of the sides of a conflict | for 1,000 sides | `too_many_sides` |
+| A commit, with its message | 4 MiB | `bad_pack` |
+| A tree, which is one folder of about 800,000 files | 32 MiB | `bad_pack` |
+| A symlink's target | 1 MiB | `bad_pack` |
+| A file | 512 MiB | `bad_pack` |
+| Bookmarks and tags of the project together | 50,000 | `too_many_refs` |
+
 All are fixed, and far beyond what real projects have. Deeper trees and longer
 paths don't work in every client
 ([details](protocol/specification.md#615-folder-and-path-limits)). The work to
@@ -243,7 +300,95 @@ many seconds
 ([details](protocol/specification.md#616-parent-and-conflict-limits)). The limits
 hold for every way into a project: `shl push` (which already stops before it
 sends anything), uploads, proposals, merges, and edits on the web. Git over HTTP
-is read-only. A refused push changes nothing, and the server drops its packs.
+is read-only. A refused push changes nothing, and the server drops the packs with
+the commits that it can't take.
+
+Other limits keep one push from using up the server. They answer `413`, and `shl`
+splits what it sends to fit in:
+
+| What | Limit |
+| --- | --- |
+| An uploaded pack | `--max-pack-mib` (1024), 1,000,000 objects, 16 GiB of decoded objects, 256 MiB of commits |
+| A push, an uploaded pack with its base packs, and a project | `--max-index-mib` of memory for commits and object lists |
+| A push | 10,000 bookmarks and tags, 4,096 packs |
+| What one user uploaded and no push published, over all projects | `--upload-quota-gib` (128). It is dropped after 24 hours |
+
+The server keeps every commit with its message, and the list of all objects, of the
+projects in use in memory. `--max-index-mib` limits the memory that these take, by an
+estimate that is a bit higher than what the server uses at any time:
+
+| What | Counts as |
+| --- | --- |
+| An object, commits too | 320 bytes, and 96 more if the server keeps a delta of it |
+| A commit | 1 KiB more, twice its message and names, and 96 bytes for each parent, root tree and conflict label |
+
+All loaded projects together have one and a half times the limit, and what is being
+uploaded and pushed one and a quarter. A push takes the same once more while it is
+checked and published, so up to four times the limit is in use. By default, the limit
+is a fifth of the memory of the machine or cgroup, after what the caches take:
+`--cache-mib`, and up to 2 GiB for uploads. That is 5.9 GiB with 32 GiB and 16 cores,
+and never less than 64 MiB.
+
+The commits of scratch runs that somebody reads count with the projects, and are the
+first to leave the memory. When the projects have no more room, the server unloads
+some that nobody uses, or answers `503 projects_busy` if there are none. A project that needs more than one and
+a half times the limit isn't loaded at all. It answers `500` with what it needs, and
+other projects stay loaded. `shelter-server prune` works on it all the same.
+
+A response keeps its project in memory. So the server breaks off one whose client
+takes nothing for two minutes, or less than 8 KiB a second on average.
+
+A fetch that the server plans for one client takes memory for each object it sends. A
+user can have 16 of those running at once. They are shallow clones, clones of one
+branch, fetches of what changed, and full clones that have no snapshot. Others wait:
+Git clients for as long as it takes, `shl` for 30 seconds at a time, after which it
+gets `503 uploads_busy` and asks again. Full clones that get a stored snapshot, or
+wait while one is built, don't count, so any number of CI jobs can clone with one
+account. Of uploads, and of fetches with a list of more than 256 KiB, at most 32
+requests of a user wait; others get the `503` at once.
+
+Lower `--upload-quota-gib` if the disk is smaller than what your users could fill, and
+raise it for a larger import.
+
+Two pushes with `shl` into empty projects show what to expect. Client and server ran
+on one machine with an AMD Ryzen 7 9700X (8 cores), 30 GiB of memory and an NVMe
+disk, with an earlier version of the server that used more memory, and without
+compaction:
+
+| | git/git, all of `master` | nixpkgs, from the start to March 2017 |
+| --- | --- | --- |
+| Commits, objects | 83,404, 415,102 | 103,791, 842,215 |
+| Sent | 103 MiB | 600 MiB |
+| Stored | 3.4 GiB | 5.0 GiB |
+| Commits and object lists on disk | not measured | 77 MiB |
+| Whole push | 6 min 15 s | 4 min to 4 min 30 s |
+| Of that, the check after the last upload | not measured | 40 s to 65 s |
+| Most memory of the server | 1.6 GiB | 2.6 GiB |
+| `git clone` | 1 min 48 s | 1 min 32 s |
+
+All of nixpkgs has 1,153,428 commits and 8,586,048 objects (December 2026), and was not
+pushed as a whole. If the rest is like the first part, it needs about 5,000 MiB of
+`--max-index-mib`, which a machine of 28 GiB has by default, and 55 GiB on disk. Its
+folders have grown since, so expect more.
+
+Uploads are stored with each object compressed by itself, so they take several
+times the size of a Git repository.
+
+A user can have two uploads, pushes, new proposals from uploaded commits, or scratch
+runs running at once; more wait for up to a minute, and
+then get `503 uploads_busy`. The server decodes uploads and checks pushes
+on a quarter of the cores, at most four at once. Long ones take turns of two
+seconds with the others, so a large import doesn't hold up small pushes, of its
+project or another. Four times as many can be started; more wait. After
+45 minutes, with its waits, the decoding of an upload is stopped with `503 timeout`,
+and the check of a push after six hours. What runs for more than a minute has only
+half of the places, so that short work always gets some soon.
+
+The check of a push goes on when the client leaves. `shl` gets a sign of life every
+20 seconds and waits as long as the check takes; a push that was interrupted finds
+the check, or its result, when it is sent again within an hour. A restart of the
+server, or a prune or a compaction of the project, loses it, and so do 32 later
+checks of the same user.
 
 A project that has a deeper tree from an older version of the server keeps
 working. It can be cloned, pruned, and pushed to, as long as a push doesn't
@@ -293,7 +438,8 @@ A diff carries up to 8 MiB of patches; the files after that only have their
 counts. `fork_point()` and `merge_point()` take up to 100 commits.
 
 Merges and diffs that hold more than 32 MiB wait for each other: three run at
-once, in all projects together, and at most two of one project. One that waits
+once, in all projects together, and at most two of one project. People without
+an account get at most two of them, and one in each project. One that waits
 longer than 5 seconds answers `503 merges_busy` with `Retry-After`.
 
 ## Parser processes
@@ -520,7 +666,10 @@ never had a runner, on a server without sandbox CI, merges without checks.
   from other runners. Other uploads wait. State files of effects have places of their own. An upload fails if it sends
   nothing for a minute, stays below 256 KiB a second on average after its first minute, or takes longer than half an
   hour.
-* Restarting the server doesn't interrupt jobs on remote runners, if it is back within that minute.
+* Restarting the server doesn't interrupt jobs on remote runners, if it answers again within that minute. The runner sends
+  what the restart cut off again, also the result of a job.
+* A runner starts a job once the server knows that it has it. If either of them stops right before, the job goes back
+  to the queue, also an effect.
 * The server signs what a runner sends for trunk with the project's cache key, after checking that every file has
   the hash it claims. It can't check that the runner built it from the source, so add only machines you trust to
   build.
@@ -560,8 +709,9 @@ machines together. Keep these in mind:
 
 * Don't set `DelegateSubgroup=`. The server then starts in a cgroup without
   controllers, and the virtual machines get no limits.
-* Leave `KillMode=` and `OOMPolicy=` at their defaults. With
-  `OOMPolicy=stop`, one virtual machine that runs out of memory stops the
+* Set `KillMode=mixed`, as [below](#running-under-systemd): with the default, a
+  stop kills the virtual machines at once.
+* Leave `OOMPolicy=` at its default. With `OOMPolicy=stop`, one virtual machine that runs out of memory stops the
   whole unit; with `Delegate=yes` the default is `continue`.
 * Give the server a unit or scope of its own. `self` moves everything in the
   cgroup, so from a terminal it would move the shell and all that runs in it.
@@ -586,7 +736,8 @@ with S3 storage:
 | `public-cache/` | Public dependencies that jobs of any project downloaded | `--ci-public-cache-mib` (20480) |
 | `dependency-bundles/` | Sources of flake inputs | 8 GiB |
 
-Files of the running job are in `scratch/` there. A server that starts empties it.
+Files of the running job are in `scratch/` there, and those of effects, with their secrets, in `effects/files/`. A
+server that starts empties both.
 
 The rest lies next to it, in the data directory itself. Each directory has one
 per project ID:
@@ -662,8 +813,11 @@ then deletes the files in the background.
 didn't change if the cache lacks them: because the build that made them failed its checks, or because a cleanup
 of an older version removed them although trunk still had them. Deployments of the push come first, and it makes
 room after the package at hand when builds, checks or deployments wait for the runner. It takes at most half an
-hour; another one adds the rest. What fails
-three times, for example because it needs more than 512 store paths, is left alone until its derivation changes
+hour; another one adds the rest. So does one after a job that was interrupted, or whose virtual machine didn't
+start. After three such jobs in a row there is no other until the next build of trunk, and the Flake page
+shows the log of the last one. When it starts, and every hour, the server looks for packages that no job is about to
+add. What fails
+three times, for example because it needs more than 4096 store paths, is left alone until its derivation changes
 or a maintainer starts the checks by hand. The Flake page lists it with the reason under **Not in the binary
 cache**. For a push that builds for several systems, this starts once all of them are done.
 
@@ -710,19 +864,31 @@ push replaces those that still wait, except effects with `noSupersede = true`.
 An effect never runs again by itself after an error, since it may have done part
 of its work. Maintainers can retry it, or roll back to a commit whose effect passed.
 
+When a project is deleted, its running jobs and effects stop within seconds on the
+server's own runner, and within a quarter of a minute on others.
+
 The project's settings have what effects may use:
 
 * **Deploy bookmarks.** The default bookmark, and any others whose moves deploy too.
   Who may push the default bookmark may push these, and nobody else, so a
-  reader's push never deploys.
+  reader's push never deploys. A bookmark that you add is checked first: its commits
+  outside the default bookmark's history (at most 10,000) must follow the signature and conflict
+  rules, and come from merged proposals. Only a project admin who may push the
+  default bookmark can add one with other commits, after a confirmation.
 * **Hosts.** An effect reaches the deploy hosts of the settings, the hosts of the
-  project's secrets, and nothing else. Only server admins may allow hosts with
+  project's HTTP and SSH secrets, and nothing else. Only server admins may allow hosts with
   private addresses.
 * **Secrets.** An effect with a `secretsMap` gets the secrets that it names, and
   any other effect gets all. `HERCULES_CI_SECRETS_JSON` has a placeholder for each HTTP secret.
   The host puts the value in its place on requests to the secret's hosts. SSH
-  keys are in an agent on the host. Only `file` secrets enter the virtual machine.
-  The log shows `***` for the values of all of them.
+  keys are in an agent on the host. One with hosts only signs logins on these: put
+  their host keys, under the same names, in the known hosts of the settings. It takes
+  OpenSSH 8.9 or later in the effect. A host without a port means port 22. A key
+  without hosts signs for every host that the effect reaches. Only `file` secrets
+  enter the virtual machine, so these have no hosts.
+  The log shows `***` for the values of all of them, and for each line of a file and
+  the value in lines like `KEY=value`. Lines below 16 characters and such values below
+  8 are not masked.
 * **Time.** 60 to 3,600 seconds. An effect can set its own with `effectTimeout`.
 
 The log and the names of secrets and hosts are for people who may see the commit's
@@ -803,6 +969,9 @@ the size that `--ci-cpus` and `--ci-memory-mib` set, so leave memory for them.
 | `--ci-debug-session-secs` | 7200 | How long one runs in any case |
 | `--ci-debug-snapshot-mib` | 16384 | Disk space for failed builds and for the checkpoints of debug sessions. 0 keeps none |
 | `--ci-debug-snapshot-secs` | 7200 | How long a failed build is kept |
+
+One session does at most 8 things at once, terminals aside, and lists at most
+5,000 names of a directory.
 
 A failed build takes up to the memory of its virtual machine plus what the job
 wrote to disk. One that is larger than the whole budget is not kept, which the
@@ -899,15 +1068,18 @@ nixpkgs applied to a version. Accept such findings in the project's
 
 ## Crawlers, CI and heavy read traffic
 
-Read requests never make the server compress anything, so their cost is
-proportional to the bytes served (see [storage.md](storage.md)). On top of
-that:
+Reads of the protocol never make the server compress anything, so their cost is
+proportional to the bytes served. Packs for Git clients are compressed, on at most
+half of the cores (see [storage.md](storage.md#compress-once-copy-on-read)). On top
+of that:
 
 * **Clones are redirects to immutable snapshots.** A full clone gets
   `303 See Other` to `…/clones/{hash}`, a content-addressed response built
   once per ref state, so thousands of CI jobs cloning the same project cost
   the server one lookup and a copy of stored bytes each. Git clones over
-  Smart HTTP have their own cached snapshots.
+  Smart HTTP have their own cached snapshots, and wait while one is built instead
+  of each building a pack. At most 8 snapshots are built at once on the server, so
+  they use up to 2 GiB of the data directory (8 times `--clone-cache-mib`).
 * **Listing projects is cheap.** `GET /api/shelter/v1/projects` reads one row
   per listed project, and per project it leaves out because the caller may
   not read it, pages through at most 1000 at a time, and loads nothing into
@@ -927,7 +1099,8 @@ that:
   | Reads behind pages and REST | 16 in all, 2 for each project, of 32 and 4 jobs | they wait, then `503` |
   | Clones, fetches, NARs, and other downloads | 16 | `503`; `401` for Git, which then sends the credentials it has |
   | Pages and their data over 64 KiB that wait to be read | 128 MiB together | `503` with `Retry-After` |
-  | Request bodies | 64 MiB together, and 60 seconds to send one | `503`, `408` |
+  | Merges and diffs over 32 MiB | 2 of the [3](#limits-of-merges), 1 for each project | they wait, then `503` |
+  | Request bodies, also of browser calls and the sign-in of `shl` | 64 MiB together, 8 MiB each, and 60 seconds to send one. For pages, calls and the sign-in, the first 64 KiB don't count | `503`, `413`, `408` |
 
   A download may be as slow as it likes, but a client that takes nothing for two
   minutes loses its connection's place, and the download breaks off. When the
@@ -959,6 +1132,72 @@ that:
 * **Rate limiting** per client IP belongs in the reverse proxy, e.g. Caddy's
   `rate_limit` or nginx `limit_req`.
 
+## Stopping and restarting
+
+At SIGTERM or SIGINT, the server starts no other CI job. While effects run on its
+own runner, it waits for them and goes on answering, so that remote runners keep
+their jobs. Then it closes its port, and requests and builds have up to 20 seconds
+to end. All of this takes at most `--shutdown-secs` (default 30); what still runs
+is cut off. A second signal ends the server at once.
+
+| Cut off | What happens |
+| --- | --- |
+| A build or check on the server's own runner | It runs again after the start, once |
+| An effect on the server's own runner, such as a deployment | It ends with an error and doesn't run again by itself: it may have changed something |
+| A job on a remote runner | Nothing, if the server answers again within about half a minute after it closed its port |
+| A push, clone or other request | The client gets an error. A push is accepted as a whole or not at all |
+
+Raise the limit if the server itself runs long deployments, or give them to a
+[remote runner](#remote-runners).
+
+### Running under systemd
+
+Let the unit start the server itself, from a checkout where `npm run setup` and
+`npm run build` have run:
+
+```ini
+[Unit]
+Description=Shelter
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=shelter
+# For CI, with access to /dev/kvm
+SupplementaryGroups=kvm
+WorkingDirectory=/srv/shelter
+# Where the server finds its JavaScript runtime. Setup writes this file.
+EnvironmentFile=/srv/shelter/.treat-local/server.env
+# Your settings, such as SHELTER_ORIGIN and SHELTER_CI_VMM
+EnvironmentFile=/etc/shelter.env
+Environment=SHELTER_DATA=/var/lib/shelter
+Environment=SHELTER_CI_CGROUP=self
+Environment=SHELTER_SHUTDOWN_SECS=600
+ExecStart=/srv/shelter/target/release/shelter-server
+StateDirectory=shelter
+StateDirectoryMode=0700
+Delegate=yes
+KillMode=mixed
+TimeoutStopSec=630
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+* `KillMode=mixed` sends SIGTERM to the server alone. With the default, the
+  virtual machines get it too, so a deployment is cut off at once.
+* `TimeoutStopSec=` must be a few seconds longer than `--shutdown-secs`. Its
+  default is 90 seconds.
+* The server does not read the checkout's `.env`; only `npm start` does.
+* `npm start` as `ExecStart=` also needs `KillMode=mixed`: with the default, the
+  server gets two signals, and the second ends it at once.
+
+The server binds its port before it touches any job, and starts its background
+work last, so a start that fails leaves waiting jobs alone. It also refuses to
+start beside files that belong to another database: see
+[storage.md](storage.md#the-store-id).
+
 ## Upgrades
 
 Upgrade every process that uses a data directory at once: stop the serving
@@ -967,6 +1206,10 @@ included), install the new binary, start again. Rolling upgrades are not
 supported. An older binary reads newer operations without the fields it
 doesn't know, such as proposal refs, and its next write (a push, compaction
 or prune) would drop them for good. See [storage.md](storage.md#records).
+
+Only one server can serve a data directory. It locks `server.lock` there until it
+ends, and a second one refuses to start before it changes anything. `prune`,
+`unpin`, `token` and the other commands may run beside it.
 
 With sandbox CI, build the VMM and the guest image from the same checkout as the
 new server, and set `--ci-vmm` and `--ci-image` to them before you start it. The

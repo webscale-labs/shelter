@@ -3,6 +3,7 @@
 
 use std::ops::Deref;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use chrono::Utc;
@@ -30,6 +31,7 @@ use crate::server::enums::{
     WorkItemKind,
 };
 use crate::server::project::{Limits, Project};
+use crate::server::projects;
 use crate::server::proposals::access;
 use crate::server::proposals::indexer;
 use crate::server::proposals::rows;
@@ -204,6 +206,17 @@ async fn bookmark_and_anonymous_proposals_record_revisions_and_guard_pushes() {
     assert_eq!(detail["latest_revision"]["op_seq"], pushed.op_seq);
     assert_eq!(detail["latest_revision"]["head_commit_id"], hex::encode(&d));
     assert!(f.project().await.current_op().added_pins.is_empty());
+
+    // Its packs have nothing but its own commits.
+    let mut objects = Objects::new();
+    let e = objects.commit_files(20, &[&t1], "e", A_TXT);
+    objects.commit_files(22, &[&t1], "other", A_TXT);
+    let pack = f.upload(objects).await;
+    let source = json!({ "anonymous": { "head_commit_id": hex::encode(&e), "packs": [pack] } });
+    let body = Some(create(source, vec![]));
+    let (status, refused) = f.rest(&f.alice, "POST", "proposals", &[], body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused["code"], "unrelated_commits");
 
     // An anonymous proposal from an uploaded pack.
     let mut objects = Objects::new();
@@ -816,6 +829,10 @@ async fn the_indexer_is_idempotent_and_recovers_crashed_creates() {
     let b = objects.commit_files(11, &[&a], "b", A_TXT);
     f.push(objects, vec![update("feature", Some(&a), Some(&b))])
         .await;
+    let mut objects = Objects::new();
+    let c = objects.commit_files(12, &[&b], "c", A_TXT);
+    f.push(objects, vec![update("feature", Some(&b), Some(&c))])
+        .await;
     let ids = |revisions: Vec<proposal_revision::Model>| -> Vec<(i32, i64, String)> {
         revisions
             .into_iter()
@@ -823,7 +840,7 @@ async fn the_indexer_is_idempotent_and_recovers_crashed_creates() {
             .collect()
     };
     let before = ids(f.revisions(1).await);
-    assert_eq!(before.len(), 2);
+    assert_eq!(before.len(), 3);
 
     // Reruns record nothing again, even from the start of the log.
     let project = f.project().await;
@@ -889,6 +906,76 @@ async fn the_indexer_is_idempotent_and_recovers_crashed_creates() {
         crate::server::enums::ProposalRevisionTrigger::Opened
     );
     assert_eq!(ids(f.revisions(1).await), before);
+}
+
+/// An index run that has to write while someone else does waits for its turn, although it reads the
+/// queue first.
+#[tokio::test]
+async fn the_indexer_waits_for_another_writer() {
+    let f = Fixture::new().await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
+    f.push(objects, vec![update("main", None, Some(&t1))]).await;
+    let project = f.project().await;
+    project::Entity::update_many()
+        .col_expr(project::Column::ProposalsOpSeq, Expr::value(0))
+        .exec(&f.state.db)
+        .await
+        .unwrap();
+    let other = projects::write_txn(&f.state).await.unwrap();
+    let state = f.state.clone();
+    let run = tokio::spawn(async move {
+        indexer::index_project_with_automation(&state, &project, None, true).await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!run.is_finished());
+    other.commit().await.unwrap();
+    run.await.unwrap().unwrap();
+    assert_eq!(sandbox_jobs(&f).await.len(), 1);
+}
+
+/// The database refuses the index of an accepted push for a while. Nobody pushes again.
+#[tokio::test]
+async fn a_failed_index_run_is_tried_again() {
+    let f = Fixture::new().await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
+    let a = objects.commit_files(10, &[&t1], "a", A_TXT);
+    let bookmarks = [("main", &t1), ("feature", &a)].map(|(name, id)| update(name, None, Some(id)));
+    f.push(objects, bookmarks.to_vec()).await;
+    let create = json!({ "title": "Feature", "source": { "bookmark": "feature" } });
+    let (status, _) = f
+        .rest(&f.alice, "POST", "proposals", &[], Some(create))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pool = f.store.storage.pool();
+    sqlx::query(
+        "CREATE TRIGGER broken BEFORE INSERT ON proposal_revisions
+         BEGIN SELECT RAISE(ABORT, 'broken'); END",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut objects = Objects::new();
+    let b = objects.commit_files(11, &[&a], "b", A_TXT);
+    f.push(objects, vec![update("feature", Some(&a), Some(&b))])
+        .await;
+    assert_eq!(f.revisions(1).await.len(), 1);
+    sqlx::query("DROP TRIGGER broken")
+        .execute(pool)
+        .await
+        .unwrap();
+    let recorded = async {
+        while f.revisions(1).await.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), recorded)
+        .await
+        .unwrap();
+    let revision = f.revisions(1).await.pop().unwrap();
+    assert_eq!(revision.head_commit_id, hex::encode(&b));
+    assert_eq!(revision.actor_id.as_ref(), Some(&f.alice.id));
 }
 
 /// The sandbox jobs of the store, oldest first, as
@@ -1624,4 +1711,133 @@ async fn a_new_title_is_one_line_and_an_old_one_stays() {
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert_eq!(detail["proposal"]["title"], "Old\ntitle");
     assert_eq!(detail["body"], "New");
+}
+
+/// Whoever creates a proposal may leave at any moment: it is there with its ref and revision, or not
+/// at all.
+#[tokio::test]
+async fn a_create_whose_client_leaves_is_finished_or_never_started() {
+    let f = Fixture::new().await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
+    let a = objects.commit_files(10, &[&t1], "a", &[("a.txt", "b\n")]);
+    let bookmarks = [("main", &t1), ("a", &a)].map(|(name, id)| update(name, None, Some(id)));
+    f.push(objects, bookmarks.to_vec()).await;
+    let project_id = rows::project_id(&*f.project().await);
+    let path = f.project_path();
+    for wait in 0..12 {
+        let input = service::CreateProposal {
+            title: format!("after {wait}"),
+            body: String::new(),
+            to_bookmark: None,
+            draft: false,
+            cuts: Vec::new(),
+            closes: Vec::new(),
+            source: service::ProposalSource::Anonymous(service::AnonymousSource {
+                head_commit_id: hex::encode(&a),
+                packs: Vec::new(),
+            }),
+        };
+        let create = service::create(&f.state, &f.alice.user, &path, input);
+        let _ = tokio::time::timeout(Duration::from_millis(4 * wait), create).await;
+    }
+    // Every one that started has the lock before this does.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _guard = indexer::lock(&project_id).await;
+    let active = rows::active(&f.state.db, &project_id).await.unwrap();
+    assert!(!active.is_empty());
+    let refs = f.view().await.proposals;
+    assert_eq!(refs.len(), active.len());
+    for row in active {
+        assert_eq!(f.revisions(row.number.into()).await.len(), 1);
+    }
+}
+
+/// What is left of a create that stopped before its ref goes with the next index run.
+#[tokio::test]
+async fn the_indexer_deletes_a_proposal_that_never_got_its_ref() {
+    let f = Fixture::new().await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
+    f.push(objects, vec![update("main", None, Some(&t1))]).await;
+    insert_anonymous(&f, 5).await;
+    let mut objects = Objects::new();
+    let t2 = objects.commit_files(2, &[&t1], "trunk 2", A_TXT);
+    f.push(objects, vec![update("main", Some(&t1), Some(&t2))])
+        .await;
+    assert!(f.row(5).await.is_none());
+}
+
+#[tokio::test]
+async fn limits_of_titles_descriptions_and_offsets() {
+    let f = Fixture::new().await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
+    let a = objects.commit_files(10, &[&t1], "a", &[("a.txt", "b\n")]);
+    let bookmarks = [("main", &t1), ("a", &a)].map(|(name, id)| update(name, None, Some(id)));
+    f.push(objects, bookmarks.to_vec()).await;
+    let create = async |title: usize, body: usize| {
+        let source = json!({ "bookmark": "a" });
+        let input =
+            json!({ "title": "é".repeat(title), "body": "b".repeat(body), "source": source });
+        let (status, body) = f
+            .rest(&f.alice, "POST", "proposals", &[], Some(input))
+            .await;
+        (status, body["code"].as_str().map(str::to_owned))
+    };
+    let refused = |code: &str| (StatusCode::BAD_REQUEST, Some(code.to_owned()));
+    assert_eq!(create(201, 0).await, refused("bad_title"));
+    assert_eq!(create(1, 65_537).await, refused("bad_body"));
+    assert_eq!(create(200, 65_536).await.0, StatusCode::CREATED);
+    for offset in ["9223372036854775808", "18446744073709551615"] {
+        let query = [("offset", offset)];
+        let (status, body) = f.rest(&f.alice, "GET", "proposals", &query, None).await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::BAD_REQUEST, "bad_parameter")
+        );
+    }
+}
+
+/// Two users edit a proposal in forms that they opened at the same time.
+#[tokio::test]
+async fn an_edit_form_changes_only_what_its_user_changed() {
+    let f = Fixture::new().await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
+    let a = objects.commit_files(10, &[&t1], "a", &[("a.txt", "b\n")]);
+    let bookmarks = [("main", &t1), ("a", &a)].map(|(name, id)| update(name, None, Some(id)));
+    f.push(objects, bookmarks.to_vec()).await;
+    let input = json!({ "title": "Old", "body": "one\ntwo", "source": { "bookmark": "a" } });
+    let created = f.rest(&f.alice, "POST", "proposals", &[], Some(input));
+    assert_eq!(created.await.0, StatusCode::CREATED);
+    let path = f.project_path();
+    let save = async |by: &super::TestUser, title: &str, body: &str| {
+        let patch = service::ProposalPatch {
+            title: Some(title.into()),
+            body: Some(body.into()),
+            state: None,
+            reopen: false,
+            closes: Some(Vec::new()),
+            opened: Some(service::OpenedProposal {
+                title: "Old".into(),
+                body: "one\ntwo".into(),
+                closes: Vec::new(),
+            }),
+        };
+        service::update(&f.state, &by.user, &path, 1, patch).await
+    };
+    let (title, body) = tokio::join!(
+        save(&f.alice, "New", "one\r\ntwo"),
+        save(&f.dave, "Old", "three")
+    );
+    title.unwrap();
+    body.unwrap();
+    let detail = f.detail(1).await;
+    assert_eq!(detail["proposal"]["title"], "New");
+    assert_eq!(detail["body"], "three");
+    assert_eq!(
+        save(&f.dave, "Newer", "one\ntwo").await.unwrap_err().code,
+        "stale_state"
+    );
 }

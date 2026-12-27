@@ -10,9 +10,11 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{Context as _, ensure};
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait as _, ColumnTrait as _, DatabaseConnection, DbErr, EntityTrait as _,
-    IntoActiveModel as _, QueryFilter as _, QueryOrder as _, QuerySelect as _, Set,
+    ActiveModelTrait as _, ColumnTrait as _, ConnectionTrait, DatabaseConnection, DbErr,
+    EntityTrait as _, IntoActiveModel as _, QueryFilter as _, QueryOrder as _, QuerySelect as _,
+    Set,
 };
+use shelter_proto::host_pattern::{canonical_host_pattern, split_pattern};
 use treat::extract::Extract;
 
 use crate::AppState;
@@ -312,6 +314,13 @@ fn validate_header_name(raw: Option<&str>) -> ApiResult<Option<String>> {
 }
 
 fn validate_allowed_hosts(kind: ProjectSecretKind, raw: &[String]) -> ApiResult<Vec<String>> {
+    if kind == ProjectSecretKind::File && raw.iter().any(|entry| !entry.trim().is_empty()) {
+        return Err(ApiError::bad_request(
+            "hosts_not_enforced",
+            "An effect reads a file secret itself, so hosts can't limit where it goes. Add the hosts that \
+             it needs to the deploy hosts.",
+        ));
+    }
     if raw.len() > MAX_ALLOWED_HOSTS {
         return Err(ApiError::bad_request(
             "too_many_hosts",
@@ -320,16 +329,16 @@ fn validate_allowed_hosts(kind: ProjectSecretKind, raw: &[String]) -> ApiResult<
     }
     let mut out = Vec::new();
     for entry in raw {
-        let host = entry.trim().to_ascii_lowercase();
+        let host = entry.trim();
         if host.is_empty() {
             continue;
         }
-        if !valid_host_pattern(&host) {
-            return Err(ApiError::bad_request(
+        let host = canonical_host_pattern(host).ok_or_else(|| {
+            ApiError::bad_request(
                 "bad_host_pattern",
                 format!("Invalid allowed host pattern {entry:?}"),
-            ));
-        }
+            )
+        })?;
         if !out.contains(&host) {
             out.push(host);
         }
@@ -343,87 +352,11 @@ fn validate_allowed_hosts(kind: ProjectSecretKind, raw: &[String]) -> ApiResult<
     Ok(out)
 }
 
-/// Validates a Playpen-compatible `HostPattern` (`host`, `*.example.com`, `[::1]:8080`, `host:22`).
-/// Rejects bare `*` wildcards for secrets so a project cannot accidentally expose credentials to
-/// every host.
-fn valid_host_pattern(pattern: &str) -> bool {
-    if pattern.is_empty() || pattern.len() > 260 || pattern == "*" || pattern.starts_with("*:") {
-        return false;
-    }
-    let (host, port) = if let Some(rest) = pattern.strip_prefix('[') {
-        let Some((v6, after)) = rest.split_once(']') else {
-            return false;
-        };
-        if v6.parse::<std::net::Ipv6Addr>().is_err() {
-            return false;
-        }
-        let port = match after {
-            "" => None,
-            r => match r.strip_prefix(':') {
-                Some(p) => Some(p),
-                None => return false,
-            },
-        };
-        (v6, port)
-    } else if let Some((h, p)) = pattern.split_once(':') {
-        (h, Some(p))
-    } else {
-        (pattern, None)
-    };
-    if let Some(p) = port {
-        match p.parse::<u16>() {
-            Ok(n) if n > 0 => {}
-            _ => return false,
-        }
-    }
-    let dns = host.strip_prefix("*.").unwrap_or(host);
-    if dns.parse::<std::net::IpAddr>().is_ok() {
-        return !host.starts_with("*.");
-    }
-    !dns.is_empty()
-        && dns.len() <= 253
-        && dns.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && label.bytes().all(|b| {
-                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
-                })
-        })
-}
-
-/// The host and the port of the validated `pattern`; `None` for one that names none, which stands
-/// for 80 and 443.
-fn split_pattern(pattern: &str) -> (&str, Option<u16>) {
-    if let Some((address, rest)) = pattern
-        .strip_prefix('[')
-        .and_then(|rest| rest.split_once(']'))
-    {
-        let port = rest.strip_prefix(':').and_then(|port| port.parse().ok());
-        return (address, port);
-    }
-    match pattern.split_once(':') {
-        Some((host, port)) => (host, port.parse().ok()),
-        None => (pattern, None),
-    }
-}
-
 /// The host and port to record for a use of a rule for `pattern`. Fetches use HTTPS, so the port is
 /// 443 unless the pattern names another.
 pub(crate) fn audit_host(pattern: &str) -> (&str, u16) {
     let (host, port) = split_pattern(pattern);
     (host, port.unwrap_or(443))
-}
-
-/// Whether Playpen's proxy uses a credential for `pattern` in a request to `host:port`.
-pub(crate) fn pattern_covers(pattern: &str, host: &str, port: u16) -> bool {
-    let (name, wanted) = split_pattern(pattern);
-    wanted.map_or(matches!(port, 80 | 443), |wanted| wanted == port)
-        && match name.strip_prefix("*.") {
-            Some(domain) => host
-                .strip_suffix(domain)
-                .is_some_and(|rest| rest.len() > 1 && rest.ends_with('.')),
-            None => name == host,
-        }
 }
 
 async fn require_maintainer(
@@ -631,11 +564,42 @@ pub(crate) async fn list_audit(
         .collect())
 }
 
+/// A use of a secret, for the audit log.
+#[derive(Clone, Debug)]
+pub(crate) struct SecretUse {
+    pub secret_id: Option<ProjectSecretId>,
+    /// The secret's name, or the ID of a certificate or key.
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub action: String,
+    pub hits: u64,
+}
+
+/// Writes what `job` used to the audit log. In one transaction with the end of the job, so that neither
+/// is there without the other.
+pub(crate) async fn record_uses(
+    db: &impl ConnectionTrait,
+    job: Option<i64>,
+    project: &ProjectId,
+    uses: &[SecretUse],
+) -> Result<(), DbErr> {
+    for used in uses {
+        let secret = used.secret_id.as_ref();
+        let (host, port, action) = (&used.host, used.port, &used.action);
+        record_audit_event(
+            db, project, secret, &used.name, job, host, port, action, used.hits,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Records secret usage (from Playpen's `CredentialEvent`s / `credential_hits` or SSH agent logs)
 /// and updates `last_used_at` on the secret row.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_audit_event(
-    state: &AppState,
+    db: &impl ConnectionTrait,
     project_id: &ProjectId,
     secret_id: Option<&ProjectSecretId>,
     secret_name: &str,
@@ -644,15 +608,14 @@ pub(crate) async fn record_audit_event(
     port: u16,
     action: &str,
     hit_count: u64,
-) -> anyhow::Result<()> {
+) -> Result<(), DbErr> {
     let now = Utc::now();
     // The job may have outlived the secret.
     let secret = match secret_id {
-        Some(id) => {
-            project_secret::Entity::find_by_id(id.clone())
-                .one(&state.db)
-                .await?
-        }
+        Some(id) => project_secret::Entity::find_by_id(id.clone())
+            .one(db)
+            .await?
+            .filter(|secret| secret.project_id == *project_id),
         None => None,
     };
     secret_audit_event::ActiveModel {
@@ -667,12 +630,12 @@ pub(crate) async fn record_audit_event(
         hit_count: Set(i64::try_from(hit_count).unwrap_or(i64::MAX)),
         created_at: Set(now),
     }
-    .insert(&state.db)
+    .insert(db)
     .await?;
     if let Some(secret) = secret {
         let mut active = secret.into_active_model();
         active.last_used_at = Set(Some(now));
-        active.update(&state.db).await?;
+        active.update(db).await?;
     }
     Ok(())
 }
@@ -798,36 +761,25 @@ pub(crate) async fn source_fetch_scope(
     Ok((!rows.is_empty()).then(|| scope_of(project_id, &rows)))
 }
 
-/// Records what the proxy counted for a fetch of `job_id` with `credentials`, by the ID of the rule.
-pub(crate) async fn record_source_fetches(
-    state: &AppState,
-    project_id: &ProjectId,
-    job_id: Option<i64>,
+/// The uses of `credentials` that the proxy counted for a fetch, by the ID of the rule.
+pub(crate) fn source_fetches(
     credentials: &ProjectFetchCredentials,
     hits: &BTreeMap<String, u64>,
-) -> anyhow::Result<()> {
-    for (id, &hits) in hits {
-        let Some(rule) = credentials.rules.iter().find(|rule| rule.id == *id) else {
-            continue;
-        };
-        if hits == 0 {
-            continue;
-        }
+) -> Vec<SecretUse> {
+    let used = hits.iter().filter(|(_, hits)| **hits > 0);
+    used.filter_map(|(id, &hits)| {
+        let rule = credentials.rules.iter().find(|rule| rule.id == *id)?;
         let (host, port) = audit_host(&rule.host);
-        record_audit_event(
-            state,
-            project_id,
-            Some(&rule.secret_id),
-            &rule.secret_name,
-            job_id,
-            host,
+        Some(SecretUse {
+            secret_id: Some(rule.secret_id.clone()),
+            name: rule.secret_name.clone(),
+            host: host.to_owned(),
             port,
-            "source_fetch",
+            action: "source_fetch".to_owned(),
             hits,
-        )
-        .await?;
-    }
-    Ok(())
+        })
+    })
+    .collect()
 }
 
 /// Decrypts secrets of `project_id` available for a scheduled or trunk job.
@@ -940,6 +892,19 @@ mod tests {
     }
 
     #[test]
+    fn only_secrets_that_stay_outside_have_hosts() {
+        let hosts = ["web1.example".to_owned()];
+        for (kind, taken) in [
+            (ProjectSecretKind::HttpHeader, true),
+            (ProjectSecretKind::SshKey, true),
+            (ProjectSecretKind::File, false),
+        ] {
+            assert_eq!(validate_allowed_hosts(kind, &hosts).is_ok(), taken);
+        }
+        assert!(validate_allowed_hosts(ProjectSecretKind::File, &[" ".into()]).is_ok());
+    }
+
+    #[test]
     fn patterns_cover_what_the_proxy_matches() {
         for (pattern, host, port, covers) in [
             ("gitlab.com", "gitlab.com", 443, true),
@@ -952,13 +917,91 @@ mod tests {
             ("[::1]:8080", "::1", 8080, true),
         ] {
             assert_eq!(
-                pattern_covers(pattern, host, port),
+                shelter_proto::host_pattern::covers(pattern, host, port),
                 covers,
                 "{pattern} {host}:{port}"
             );
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            {
+                let playpen: playpen::egress::HostPattern = pattern.parse().unwrap();
+                assert_eq!(playpen.matches(host, port), covers, "{pattern} in Playpen");
+            }
         }
         assert_eq!(audit_host("git.corp:8443"), ("git.corp", 8443));
         assert_eq!(audit_host("gitlab.com"), ("gitlab.com", 443));
+    }
+
+    /// Settings and Playpen, which gets the patterns when an effect starts, take the same ones.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn host_patterns_are_those_of_playpen() {
+        use playpen::egress::HostPattern;
+        let mut taken = Vec::new();
+        for host in [
+            "web1.example.com",
+            "Web1.Example.COM.",
+            "localhost",
+            "a_b.example",
+            "-a.example",
+            "a-",
+            "10.0.0.1",
+            "10.0.0",
+            "127.1",
+            "1.2.3.4.5",
+            "0x7f.1",
+            "x.0x7f",
+            "2130706433",
+            "1.2.3.0x4",
+            "::1",
+            "[::1]",
+            "[0:0::1]",
+            "[::1",
+            "::ffff:1.2.3.4",
+            "[1.2.3.4]",
+            "[]",
+            "a:b:c",
+            "",
+            ".",
+            "..",
+            "a..b",
+            ".a",
+            "a b",
+            "a/b",
+            "u@h",
+            "a*.b",
+            "é.example",
+            "x.123",
+            &"a".repeat(63),
+            &"a".repeat(64),
+            &["a"; 127].join("."),
+            &["a"; 128].join("."),
+        ] {
+            for host in [host.to_owned(), format!("*.{host}")] {
+                for port in ["", ":22", ":0", ":65536", ":", ":+22", ":x"] {
+                    let pattern = format!("{host}{port}");
+                    let read = pattern.parse::<HostPattern>().ok();
+                    let ours = canonical_host_pattern(&pattern);
+                    let canonical = ours
+                        .as_ref()
+                        .map(|ours| ours.parse::<HostPattern>().unwrap());
+                    assert_eq!(canonical, read, "{pattern:?}");
+                    taken.extend(ours);
+                }
+            }
+        }
+        assert!(
+            taken.contains(&"[::1]:22".to_owned()) && taken.contains(&"*.localhost".to_owned())
+        );
+        for every in ["*", "*:22"] {
+            assert!(every.parse::<HostPattern>().is_ok());
+            assert_eq!(canonical_host_pattern(every), None);
+        }
     }
 
     #[tokio::test]
@@ -1167,7 +1210,7 @@ mod tests {
 
         // Record audit event and verify last_used_at updates.
         record_audit_event(
-            &f.state,
+            &f.state.db,
             &project_id,
             Some(&api_dec.id),
             &api_dec.name,

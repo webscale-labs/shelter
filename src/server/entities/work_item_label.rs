@@ -8,7 +8,7 @@ use crate::server::typeid::{LabelId, WorkItemId};
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub work_item_id: WorkItemId,
-    #[sea_orm(primary_key, auto_increment = false)]
+    #[sea_orm(primary_key, auto_increment = false, indexed)]
     pub label_id: LabelId,
     pub created_at: DateTimeUtc,
     #[sea_orm(belongs_to, from = "work_item_id", to = "id", on_delete = "Cascade")]

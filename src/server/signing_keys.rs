@@ -12,24 +12,29 @@
 //! | Request | Answer |
 //! | --- | --- |
 //! | `GET /api/v1/user/signing-keys` | `200`, the caller's keys, oldest first |
-//! | `POST /api/v1/user/signing-keys` `{"title"?, "public_key"}` | `201`, the new key; `400 bad_key`, `400 bad_title`, `409 key_exists`, `409 too_many_keys` |
+//! | `GET /api/v1/user/signing-keys/challenge` | `200`, `{"challenge"}`, valid for 15 minutes |
+//! | `POST /api/v1/user/signing-keys` `{"title"?, "challenge", "signature"}` | `201`, the new key; `400 bad_proof`, `400 bad_key`, `400 bad_title`, `409 key_exists`, `409 too_many_keys`; `403 reauth_required` for a session that is not fresh |
 //! | `DELETE /api/v1/user/signing-keys/{id}` | `204`; `404 not_found` |
 //!
-//! A key is one OpenSSH public key line, `<algorithm> <base64> [comment]`, of the algorithms
-//! [`ALLOWED_ALGORITHMS`] (RSA of 2048 to 4096 bits, the sizes the verifier accepts). It is
-//! stored without its comment, and its title defaults to the comment, else the algorithm. A key
-//! belongs to one user: its SHA-256 fingerprint is unique across the server (`key_exists`), and
-//! nobody can register a key that the server signs with. A user has at most
-//! [`MAX_KEYS_PER_USER`] keys.
+//! Whoever adds a key proves that they hold it: they sign the server's [`challenge`] with it, in the
+//! SSH signature namespace [`SIGNING_KEY_NAMESPACE`], and the signature brings the public key along
+//! ([`proven_key`]). `shl key add` does both steps; the settings page shows the `ssh-keygen`
+//! command. The challenge names this server and the user, so that a signature serves no other
+//! account and no other server, and no commit has that namespace.
+//!
+//! A key is of the algorithms [`ALLOWED_ALGORITHMS`] (RSA of 2048 to 4096 bits, the sizes the
+//! verifier accepts). Its title defaults to the algorithm. A key belongs to one user: its SHA-256
+//! fingerprint is unique across the server (`key_exists`), and nobody can register a key that the
+//! server signs with. A user has at most [`MAX_KEYS_PER_USER`] keys.
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait as _, ColumnTrait as _, DatabaseConnection, EntityTrait as _,
     PaginatorTrait as _, QueryFilter as _, QueryOrder as _, Set, SqlErr,
 };
-use shelter_proto::http::error_code;
-use shelter_proto::rest::{AddSigningKey, SigningKey};
-use ssh_key::{Algorithm, HashAlg, PublicKey};
+use shelter_proto::http::{SIGNING_KEY_NAMESPACE, error_code};
+use shelter_proto::rest::{AddSigningKey, SigningKey, SigningKeyChallenge};
+use ssh_key::{Algorithm, HashAlg, PublicKey, SshSig};
 use treat::axum::Json;
 use treat::axum::body::Body;
 use treat::axum::http::StatusCode;
@@ -37,14 +42,16 @@ use treat::axum::response::{IntoResponse as _, Response};
 use treat::extract::Extract;
 use treat::form::{ActionResult, ValidatedForm};
 use treat::schema::issue as field_issue;
+use treat_auth::Caller;
 
 use crate::AppState;
 use crate::server::api;
-use crate::server::auth::SignedIn;
+use crate::server::auth::{ApiCaller, SignedIn};
 use crate::server::entities::{signing_key, user};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::rest;
 use crate::server::server_signing;
+use crate::server::tokens;
 use crate::server::typeid::SigningKeyId;
 
 const MAX_KEYS_PER_USER: u64 = 50;
@@ -59,6 +66,9 @@ const ALLOWED_ALGORITHMS: [&str; 6] = [
     "sk-ssh-ed25519@openssh.com",
     "sk-ecdsa-sha2-nistp256@openssh.com",
 ];
+
+/// How long a [`challenge`] can be answered.
+const CHALLENGE_LIFETIME_SECS: u64 = 15 * 60;
 
 const MIN_RSA_BITS: usize = 2048;
 
@@ -105,10 +115,12 @@ impl From<&SigningKeySummary> for SigningKey {
 #[treat::schema]
 #[derive(Clone, Debug)]
 pub struct AddSigningKeyForm {
-    /// Empty for the key's comment, else its algorithm.
+    /// Empty for the key's algorithm.
     pub title: String,
+    pub challenge: String,
+    /// What `ssh-keygen -Y sign` printed for the challenge.
     #[check(min_length(1))]
-    pub public_key: String,
+    pub signature: String,
 }
 
 #[treat::schema]
@@ -127,6 +139,12 @@ pub async fn signing_keys(
     list(&state.db, signed_in.user()).await
 }
 
+/// What the signed-in user signs with the key that they add.
+#[treat::rpc(browser)]
+pub async fn signing_key_challenge(state: &AppState, signed_in: Extract<SignedIn>) -> String {
+    challenge(state, signed_in.user(), tokens::now())
+}
+
 /// Registers a signing key for the signed-in user. A session that is not fresh fails with
 /// `reauth-required`: a stale or hijacked session must not bind a key to the account.
 #[treat::rpc(browser)]
@@ -136,21 +154,33 @@ pub async fn add_signing_key(
     form: ValidatedForm<AddSigningKeyForm>,
 ) -> ActionResult<SigningKeySummary> {
     let session = &signed_in.0.0;
-    // treat-auth keeps its own freshness check private; only `Session::is_fresh` is public.
     if !session.is_fresh() {
-        return Err(treat::Error::public("sign in again to add a signing key")
-            .with_code(treat_auth::codes::REAUTH_REQUIRED)
-            .with_status(treat::FailureStatus::FORBIDDEN)
-            .into());
+        return Err(stale_session().into());
     }
     let form = form.into_inner();
-    let key = parse_public_key(&form.public_key).map_err(|message| {
-        field_issue("bad_key", message).at(treat::field!(AddSigningKeyForm.public_key))
-    })?;
-    let title = key_title(&form.title, &key).map_err(|message| {
-        field_issue("bad_title", message).at(treat::field!(AddSigningKeyForm.title))
-    })?;
-    Ok(insert(&state.db, session.user(), title, key).await?)
+    let user = session.user();
+    let added = async {
+        let key = proven_key(state, user, &form.challenge, &form.signature)?;
+        add(&state.db, user, &form.title, &key).await
+    };
+    Ok(added.await.map_err(|err| {
+        let field = match err.code {
+            "bad_proof" | "bad_key" => treat::field!(AddSigningKeyForm.signature),
+            "bad_title" => treat::field!(AddSigningKeyForm.title),
+            _ => return treat::form::ActionError::from(err),
+        };
+        field_issue(err.code, err.message).at(field).into()
+    })?)
+}
+
+/// A stale or hijacked session must not bind a key to the account.
+fn stale_session() -> ApiError {
+    // treat-auth keeps its own freshness check private; only `Session::is_fresh` is public.
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "reauth_required",
+        "sign in again to add a signing key",
+    )
 }
 
 /// Removes the signed-in user's signing key `id`, and tells whether the user had it.
@@ -174,14 +204,29 @@ pub async fn rest_list(state: &AppState, caller: &user::Model) -> Response {
     }
 }
 
-/// `POST /api/v1/user/signing-keys` by `caller`, with a JSON body `{"title"?, "public_key"}`.
-pub async fn rest_add(state: &AppState, caller: &user::Model, body: Body) -> Response {
+/// `GET /api/v1/user/signing-keys/challenge` by `caller`.
+pub fn rest_challenge(state: &AppState, caller: &user::Model) -> Response {
+    Json(SigningKeyChallenge {
+        challenge: challenge(state, caller, tokens::now()),
+    })
+    .into_response()
+}
+
+/// `POST /api/v1/user/signing-keys` by `caller`, with a JSON body [`AddSigningKey`].
+pub async fn rest_add(state: &AppState, caller: &ApiCaller, body: Body) -> Response {
     let result = async {
+        if let Caller::Session(session) = &caller.0
+            && !session.is_fresh()
+        {
+            return Err(stale_session());
+        }
         let bytes = api::read_body(body, rest::MAX_JSON_BODY).await?;
         let body: AddSigningKey = serde_json::from_slice(&bytes).map_err(|err| {
             ApiError::bad_request("bad_json", format!("invalid request body: {err}"))
         })?;
-        add(&state.db, caller, &body.title, &body.public_key).await
+        let user = caller.user();
+        let key = proven_key(state, user, &body.challenge, &body.signature)?;
+        add(&state.db, user, &body.title, &key).await
     }
     .await;
     match result {
@@ -213,8 +258,60 @@ async fn list(db: &DatabaseConnection, user: &user::Model) -> ApiResult<Vec<Sign
     Ok(keys.into_iter().map(SigningKeySummary::from).collect())
 }
 
-/// Registers the OpenSSH public key `public_key` for `user`, titled `title` (see the module
-/// documentation for the rules).
+/// What `user` signs to show that they hold a key, at `now` (seconds since the Unix epoch):
+/// `<origin> <username> <end> <MAC>`. The server keeps nothing of it. The MAC covers the user's ID
+/// too, so that nobody signs in the name of whoever gets the username later.
+fn challenge(state: &AppState, user: &user::Model, now: u64) -> String {
+    let end = now.saturating_add(CHALLENGE_LIFETIME_SECS);
+    let text = format!("{} {} {end}", state.auth_runtime.origin, user.username);
+    let mac = challenge_mac(state, user, &text).to_hex();
+    format!("{text} {mac}")
+}
+
+fn challenge_mac(state: &AppState, user: &user::Model, text: &str) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new_keyed(&state.auth_runtime.challenge_key);
+    hasher.update(user.id.as_str().as_bytes());
+    hasher.update(b"\n");
+    hasher.update(text.as_bytes());
+    hasher.finalize()
+}
+
+/// The public key, as an OpenSSH line, that made the armored SSH signature `signature` over
+/// `challenge`, which `user` got from [`challenge`] not long ago; else `400 bad_proof`.
+fn proven_key(
+    state: &AppState,
+    user: &user::Model,
+    challenge: &str,
+    signature: &str,
+) -> ApiResult<String> {
+    let refused = |message: &str| ApiError::bad_request("bad_proof", message);
+    let end = challenge.rsplit_once(' ').and_then(|(text, mac)| {
+        let mac = blake3::Hash::from_hex(mac).ok()?;
+        // `Hash` compares in constant time.
+        let ours = challenge_mac(state, user, text) == mac;
+        ours.then(|| text.rsplit(' ').next()?.parse::<u64>().ok())?
+    });
+    if end.is_none_or(|end| end <= tokens::now()) {
+        return Err(refused(
+            "the challenge is not yours or too old; get a new one",
+        ));
+    }
+    let signature = SshSig::from_pem(signature.trim())
+        .map_err(|_| refused("not an SSH signature; paste all that ssh-keygen printed"))?;
+    if signature.namespace() != SIGNING_KEY_NAMESPACE {
+        return Err(refused("the signature is of another namespace"));
+    }
+    let key = PublicKey::new(signature.public_key().clone(), "");
+    let line = key.to_openssh().map_err(|err| refused(&err.to_string()))?;
+    // An algorithm the verifier lacks would only fail as a wrong signature.
+    parse_public_key(&line).map_err(|message| ApiError::bad_request("bad_key", message))?;
+    key.verify(SIGNING_KEY_NAMESPACE, challenge.as_bytes(), &signature)
+        .map_err(|_| refused("the signature is not of this challenge"))?;
+    Ok(line)
+}
+
+/// Registers the OpenSSH public key `public_key` for `user`, who holds it ([`proven_key`]), titled
+/// `title` (see the module documentation for the rules).
 pub(crate) async fn add(
     db: &DatabaseConnection,
     user: &user::Model,

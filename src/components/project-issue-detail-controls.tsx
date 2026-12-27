@@ -21,7 +21,7 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { copyWithToast } from "@/lib/clipboard";
 import { initial } from "@/lib/format";
-import { projectHref } from "@/lib/project-route";
+import { projectHref, replyHref } from "@/lib/project-route";
 import { PROPOSAL_STATES } from "@/lib/proposal-states";
 import { cn } from "@/lib/utils";
 
@@ -341,7 +341,7 @@ export function IssueCommentActions({
           <HugeiconsIcon icon={MoreHorizontalIcon} strokeWidth={2} />
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-56">
-          <DropdownMenuItem onClick={() => copyWithToast(`${issueUrl(path, number)}#reply-${commentId}`, "Copied the reply link")}>
+          <DropdownMenuItem onClick={() => copyWithToast(`${location.origin}${replyHref(path, number, commentId)}`, "Copied the reply link")}>
             <HugeiconsIcon icon={Copy01Icon} strokeWidth={2} />
             Copy reply link
           </DropdownMenuItem>

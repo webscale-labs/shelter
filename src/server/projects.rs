@@ -28,6 +28,7 @@ use sea_orm::{
     DatabaseTransaction, DbErr, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter,
     QueryOrder, QuerySelect, SqliteTransactionMode, TransactionOptions, TransactionTrait,
 };
+use serde::{Deserialize, Serialize};
 use shelter_proto::http::split_subproject_path;
 use shelter_proto::pb;
 
@@ -42,6 +43,7 @@ use crate::server::project::Project;
 use crate::server::project_data;
 use crate::server::proposals::links;
 use crate::server::proposals::merge::uninterrupted;
+use crate::server::settings_deletion;
 use crate::server::storage::Listing;
 use crate::server::storage::ProjectId as StorageProjectId;
 use crate::server::storage::ProjectPath;
@@ -116,6 +118,8 @@ pub struct ProjectHeader {
     pub leavable_id: Option<String>,
     /// The project has a wiki, with or without pages.
     pub has_wiki: bool,
+    /// When the project is permanently deleted, if that is scheduled and the viewer maintains it.
+    pub delete_at: Option<DateTime<Utc>>,
 }
 
 /// The header of the project at `path` for the viewer, or `None` when no project that
@@ -159,9 +163,16 @@ pub async fn read_project_header<'a, C: ConnectionTrait>(
         }
         _ => false,
     };
+    let can_maintain = maintains(db, &row.id, viewer).await?;
+    let delete_at = if can_maintain {
+        settings_deletion::deletion_due(db, &row.id).await?
+    } else {
+        None
+    };
     Ok(Some(ProjectHeader {
         leavable_id: collaborates.then(|| row.id.to_string()),
-        can_maintain: maintains(db, &row.id, viewer).await?,
+        can_maintain,
+        delete_at,
         has_wiki: subprojects::wiki(db, &row).await?.is_some(),
         path: row.path,
         description: row.description,
@@ -216,7 +227,7 @@ pub async fn governing<'a, C: ConnectionTrait>(
 }
 
 /// What a project requires of merges and of direct moves of its trunk.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeRules {
     /// The role a merge needs.
     pub role: ProjectRole,
@@ -436,7 +447,9 @@ pub async fn create(
             row.visibility = ProjectVisibility::Members;
             Ok(insert(&state, row).await?)
         };
-        let undo = async |stored: &[(StorageProjectId, ProjectPath)]| remove(&state, stored).await;
+        let undo = async |stored: &[(StorageProjectId, ProjectPath)]| {
+            remove(&state, stored).await;
+        };
         state.registry.create(&key, request, mirror, undo).await
     })
     .await
@@ -474,9 +487,14 @@ pub async fn delete_due(
 ) -> ApiResult<Vec<(StorageProjectId, ProjectPath)>> {
     let state = state.clone();
     uninterrupted(async move {
-        let mirror =
-            async |deleted: &[(StorageProjectId, ProjectPath)]| remove(&state, deleted).await;
-        state.registry.delete_due(id, now, mirror).await
+        let mut gone = Vec::new();
+        let mirror = async |deleted: &[(StorageProjectId, ProjectPath)]| {
+            gone = remove(&state, deleted).await;
+        };
+        let deleted = state.registry.delete_due(id, now, mirror).await;
+        // They can be many gigabytes, so the registry is unlocked by now.
+        remove_files(&state, gone).await;
+        deleted
     })
     .await
 }
@@ -631,13 +649,16 @@ fn merged(stored: project::Model, row: project::Model) -> project::ActiveModel {
     active
 }
 
-/// Deletes the rows and the files ([`project_data`]) of the projects `deleted`, which storage
-/// deleted together: a project and its subprojects. A subproject row that missed its own deletion goes with its parent too, also in a
-/// table without the foreign key that cascades. The records are already gone, so a failure is
-/// only logged, and delays the deletion until the next start; until then the pages of the parent
-/// leave the row out ([`subprojects::family`]). Those pages refresh, and so do the ones of the
-/// proposals that were linked with theirs.
-pub async fn remove(state: &AppState, deleted: &[(StorageProjectId, ProjectPath)]) {
+/// Deletes the rows of the projects `deleted`, which storage deleted together: a project and its
+/// subprojects. Gives the projects whose files are left to delete ([`remove_files`]). A subproject row
+/// that missed its own deletion goes with its parent too, also in a table without the foreign key that
+/// cascades. The records are already gone, so a failure is only logged, and delays the deletion until
+/// the next start; until then the pages of the parent leave the row out ([`subprojects::family`]).
+/// Those pages refresh, and so do the ones of the proposals that were linked with theirs.
+pub async fn remove(
+    state: &AppState,
+    deleted: &[(StorageProjectId, ProjectPath)],
+) -> Vec<ProjectId> {
     #[cfg(test)]
     if let Some((_, path)) = deleted.first() {
         hooks::before_rows(path.as_str()).await;
@@ -672,7 +693,18 @@ pub async fn remove(state: &AppState, deleted: &[(StorageProjectId, ProjectPath)
         Ok(_) => links::touch_projects(state, linked).await,
         Err(err) => tracing::warn!(projects = ?ids, "the projects table missed a delete: {err}"),
     }
-    // Storage has deleted the projects already, so their files go even if their rows did not.
+    for (_, path) in deleted {
+        state.live.touch(path.as_str()).await;
+    }
+    ids
+}
+
+/// Deletes the files ([`project_data`]) of the projects `ids`, which storage has deleted already, so
+/// also of those whose rows are still there.
+async fn remove_files(state: &AppState, ids: Vec<ProjectId>) {
+    if ids.is_empty() {
+        return;
+    }
     let data_dir = state.data_dir.clone();
     let files = tokio::task::spawn_blocking(move || {
         for id in ids {
@@ -686,9 +718,6 @@ pub async fn remove(state: &AppState, deleted: &[(StorageProjectId, ProjectPath)
     });
     if let Err(err) = files.await {
         tracing::warn!("could not delete the files of deleted projects: {err}");
-    }
-    for (_, path) in deleted {
-        state.live.touch(path.as_str()).await;
     }
 }
 

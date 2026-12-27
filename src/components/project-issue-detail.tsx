@@ -1,5 +1,5 @@
 import { Fragment, type ReactNode } from "react";
-import type { ArticleKind, IssueDetail, IssuePerson } from "$/issues";
+import type { ArticleKind, IssueComment, IssueDetail, IssuePerson } from "$/issues";
 import { Markdown } from "@/components/markdown";
 import { IssueReply, IssueVote } from "@/components/project-issue-controls";
 import { IssueCommentActions, IssueDetailActions, IssueDetailPicker, type IssueDetailPickerItem } from "@/components/project-issue-detail-controls";
@@ -13,7 +13,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { initial, plural } from "@/lib/format";
-import { localPath, projectHref, proposalHref } from "@/lib/project-route";
+import { localPath, projectHref, proposalHref, replyHref } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 import { PROPOSAL_STATES } from "@/lib/proposal-states";
 
@@ -41,7 +41,7 @@ const fieldTitles: Record<string, string> = {
 
 export function ProjectIssueDetail({ path, detail }: { path: string; detail: IssueDetail }) {
   const now = Date.now();
-  const { summary: issue, articleKind: kind, canChangeState, answerId } = detail;
+  const { summary: issue, articleKind: kind, canChangeState, answer } = detail;
   const style = typeStyles[kind];
   const typeName = style.label ?? detail.typeName;
   const author = { username: issue.author, avatarUrl: detail.authorAvatar };
@@ -68,8 +68,8 @@ export function ProjectIssueDetail({ path, detail }: { path: string; detail: Iss
                 {issue.title} <span className="ml-2.5 whitespace-nowrap text-muted-foreground max-md:hidden">#{issue.number}</span>
               </h1>
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-caption text-muted-foreground">
-                <Badge size="sm" tone={closed && !answerId ? "neutral" : "success"} className="font-normal">
-                  {answerId ? "Answered" : closed ? "Closed" : "Open"}
+                <Badge size="sm" tone={closed && !answer ? "neutral" : "success"} className="font-normal">
+                  {answer ? "Answered" : closed ? "Closed" : "Open"}
                 </Badge>
                 {typeName && <Badge size="sm" className="font-normal">{typeName}</Badge>}
                 {labels.map(({ name }) => <Badge key={name} size="sm" className={cn("font-normal", kind === "feature" && "max-md:hidden")}>{name}</Badge>)}
@@ -149,13 +149,8 @@ function IssueReport({ detail, bodyLabel }: { detail: IssueDetail; bodyLabel: st
 }
 
 function IssueSidebar({ path, detail }: { path: string; detail: IssueDetail }) {
-  const { summary: issue, assignees, people, projectLabels, proposals, viewer } = detail;
+  const { summary: issue, assignees, people, participants, projectLabels, proposals, viewer, answer } = detail;
   const linked = proposals.filter((item) => item.linked);
-  const answer = detail.comments.find(({ id }) => id === detail.answerId);
-  const participants = Array.from(new Map([{
-    username: issue.author, avatarUrl: detail.authorAvatar,
-  }, ...detail.comments.map(({ author, avatarUrl }) => ({ username: author, avatarUrl }))]
-    .map((person) => [person.username, person] as const)).values());
   const assigneeChoices = people.map((person) => {
     const assignment = assignees.find(({ username }) => username === person.username);
     return {
@@ -193,7 +188,7 @@ function IssueSidebar({ path, detail }: { path: string; detail: IssueDetail }) {
         </dl>
       </Card>
       <div className="min-w-0 overflow-hidden max-md:divide-y max-md:rounded-md max-md:border max-md:bg-card md:grid md:gap-2.5">
-        <SidebarBlock title="Assignees" mobileTitle="Assignee" control={picker("assignee", assigneeChoices)}>
+        <SidebarBlock title="Assignees" mobileTitle="Assignee" control={viewer !== null && people.length === 0 ? null : picker("assignee", assigneeChoices)}>
           {assignees.length ? assignees.map((person) => (
             <div className="flex min-w-0 items-center gap-2" key={person.username}>
               <div className="max-md:hidden"><PersonAvatar person={person} className="size-[22px]" /></div><a href={siteLinks.profile(person.username)} className="hover:underline">{person.username}</a>
@@ -223,7 +218,7 @@ function IssueSidebar({ path, detail }: { path: string; detail: IssueDetail }) {
         </SidebarBlock>
         {answer && (
           <SidebarBlock title="Answer" multiline mobileOnly>
-            <a href={`#reply-${answer.id}`} className="line-clamp-2 font-bold hover:underline">{answer.body}</a>
+            <a href={replyHref(path, issue.number, answer.id)} className="line-clamp-2 font-bold hover:underline">{answer.body}</a>
             <span className="text-muted-foreground">by {answer.author}</span>
           </SidebarBlock>
         )}
@@ -261,11 +256,9 @@ function SidebarBlock({ title, mobileTitle, control, children, multiline, mobile
 }
 
 function IssueDiscussion({ path, detail, now }: { path: string; detail: IssueDetail; now: number }) {
-  const { summary: issue, comments, answerId, canChangeState } = detail;
-  const rows = comments.map((comment, index) => ({
-    time: comment.createdAt,
-    key: comment.id,
-    node: (
+  const { summary: issue, comments, answer, canChangeState } = detail;
+  const answerId = answer?.id ?? null;
+  const card = (comment: IssueComment, last: boolean) => (
       <Card id={`reply-${comment.id}`} size="sm" className={cn("group/reply scroll-m-20 gap-2 px-3.5 py-3 md:px-4 md:py-3.5", comment.id === answerId && "border-primary ring-1 ring-inset ring-primary/60")}>
         <div className="flex flex-wrap items-center gap-2">
           <div className="max-md:hidden"><PersonAvatar person={{ username: comment.author, avatarUrl: comment.avatarUrl }} /></div>
@@ -273,13 +266,17 @@ function IssueDiscussion({ path, detail, now }: { path: string; detail: IssueDet
           {comment.isMaintainer && <Badge tone="accent" size="sm" className="font-normal">Maintainer</Badge>}
           {comment.id === answerId && <Badge tone="success" size="sm" className="font-normal">✓ Answer</Badge>}
           <span className="text-caption text-muted-foreground"><Time value={comment.createdAt} now={now} /></span>
-          <div className={cn("ml-auto", index !== comments.length - 1 && comment.id !== answerId && "opacity-0 group-focus-within/reply:opacity-100 group-hover/reply:opacity-100 max-md:opacity-100")}>
+          <div className={cn("ml-auto", !last && comment.id !== answerId && "opacity-0 group-focus-within/reply:opacity-100 group-hover/reply:opacity-100 max-md:opacity-100")}>
             <IssueCommentActions path={path} number={issue.number} commentId={comment.id} canMarkAnswer={canChangeState && detail.articleKind === "question"} answerId={answerId} />
           </div>
         </div>
         <IssueMarkdown text={comment.body} />
       </Card>
-    ),
+  );
+  const rows = comments.map((comment, index) => ({
+    time: comment.createdAt,
+    key: comment.id,
+    node: card(comment, index === comments.length - 1),
   }));
   const activity: { time: string; key: string; node: ReactNode }[] = [];
   for (const proposal of detail.proposals) {
@@ -315,7 +312,18 @@ function IssueDiscussion({ path, detail, now }: { path: string; detail: IssueDet
       </details>,
     });
   }
-  return [...activity, ...rows].sort((a, b) => Date.parse(a.time) - Date.parse(b.time)).map(({ key, node }) => <Fragment key={key}>{node}</Fragment>);
+  return (
+    <>
+      {answer && comments.every(({ id }) => id !== answerId) && card(answer, false)}
+      {detail.earlier !== null && (
+        <Button size="sm" variant="secondary" className="self-start" render={<a href={replyHref(path, issue.number, detail.earlier)} />}>Earlier replies</Button>
+      )}
+      {[...activity, ...rows].sort((a, b) => Date.parse(a.time) - Date.parse(b.time)).map(({ key, node }) => <Fragment key={key}>{node}</Fragment>)}
+      {detail.later && (
+        <Button size="sm" variant="secondary" className="self-start" render={<a href={`${projectHref(path, "/issues/[number]", { number: issue.number })}#discussion`} />}>Latest replies</Button>
+      )}
+    </>
+  );
 }
 
 function ActivityLine({ symbol, children }: { symbol: string; children: ReactNode }) {

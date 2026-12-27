@@ -3,7 +3,8 @@
 //! Whoever has root in the VM chooses the paths and contents, so nothing here trusts them. A path
 //! can't leave the working copy, name `.git` or `.jj`, or pass through a symlink, and files are
 //! replaced, never written through. A file that differs from the source of the VM is left alone,
-//! and with it everything else: an edit is applied as a whole or not at all.
+//! and with it everything else: an edit is applied as a whole or not at all. When a write fails
+//! midway, the files that changed before it are changed back.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -233,25 +234,69 @@ fn write(root: &Path, dest: &Path, entry: &Entry) -> anyhow::Result<()> {
     result.with_context(|| format!("failed to write {}", dest.display()))
 }
 
-/// Writes `edits` to the working copy at `root`. Changes nothing if a path is refused, or if a
-/// file there is neither what the VM started from nor what it has now. Gives the number of paths
-/// that changed.
-pub fn apply(root: &Path, edits: &[Edit]) -> anyhow::Result<usize> {
-    let planned = plan(root, edits)?;
-    for dest in planned
-        .iter()
-        .filter(|(_, new)| new.is_none())
-        .map(|(dest, _)| dest)
-    {
-        fs::remove_file(dest).with_context(|| format!("failed to remove {}", dest.display()))?;
-        remove_empty_parents(root, dest);
-    }
-    for (dest, new) in &planned {
-        if let Some(entry) = new {
-            write(root, dest, entry)?;
+/// Edits that were not applied.
+#[derive(Debug)]
+pub struct Failure {
+    pub error: anyhow::Error,
+    /// The files that changed all the same, since they could not be changed back.
+    pub changed: Vec<String>,
+}
+
+impl From<anyhow::Error> for Failure {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            changed: vec![],
         }
     }
-    Ok(planned.len())
+}
+
+/// Makes `dest` what `entry` says, where `None` is nothing.
+fn put(root: &Path, dest: &Path, entry: Option<&Entry>) -> anyhow::Result<()> {
+    if let Some(entry) = entry {
+        return write(root, dest, entry);
+    }
+    match fs::remove_file(dest) {
+        Err(err) if err.kind() != ErrorKind::NotFound => {
+            return Err(err).with_context(|| format!("failed to remove {}", dest.display()));
+        }
+        _ => {}
+    }
+    remove_empty_parents(root, dest);
+    Ok(())
+}
+
+/// Writes `edits` to the working copy at `root`. Changes nothing if a path is refused, if a file
+/// there is neither what the VM started from nor what it has now, or if a write fails. Gives the
+/// number of paths that changed.
+pub fn apply(root: &Path, edits: &[Edit]) -> Result<usize, Failure> {
+    let planned = plan(root, edits)?;
+    let mut before = Vec::with_capacity(planned.len());
+    for dest in planned.keys() {
+        before.push((dest, read(dest)?));
+    }
+    // Files go first, so that a folder can take the place of one, and the other way round.
+    let removals = planned.iter().filter(|(_, new)| new.is_none());
+    let writes = planned.iter().filter(|(_, new)| new.is_some());
+    let result = removals
+        .chain(writes)
+        .try_for_each(|(dest, new)| put(root, dest, new.as_ref()));
+    let Err(error) = result else {
+        return Ok(planned.len());
+    };
+    let (absent, present): (Vec<_>, Vec<_>) = before.iter().partition(|(_, old)| old.is_none());
+    let mut changed = vec![];
+    for (dest, old) in absent.into_iter().chain(present) {
+        let undone = match read(dest) {
+            Ok(now) if now == *old => true,
+            _ => put(root, dest, old.as_ref()).is_ok(),
+        };
+        if !undone {
+            let path = dest.strip_prefix(root).unwrap_or(dest);
+            changed.push(path.display().to_string());
+        }
+    }
+    Err(Failure { error, changed })
 }
 
 #[cfg(all(test, unix))]
@@ -274,7 +319,7 @@ mod tests {
     }
 
     fn refused(root: &Path, edit: Edit) -> String {
-        format!("{:#}", apply(root, &[edit]).unwrap_err())
+        format!("{:#}", apply(root, &[edit]).unwrap_err().error)
     }
 
     #[test]
@@ -347,13 +392,51 @@ mod tests {
             edit("b", file("1"), None),
             edit("done", file("1"), file("2")),
         ];
-        let err = format!("{:#}", apply(root, &edits).unwrap_err());
+        let err = format!("{:#}", apply(root, &edits).unwrap_err().error);
         assert!(err.contains("\n  b") && !err.contains("\n  a"), "{err}");
         assert_eq!(fs::read_to_string(root.join("a")).unwrap(), "1");
         fs::write(root.join("b"), "1").unwrap();
         assert_eq!(apply(root, &edits).unwrap(), 2);
         assert_eq!(fs::read_to_string(root.join("a")).unwrap(), "2");
         assert!(!root.join("b").exists());
+    }
+
+    #[test]
+    fn a_failed_write_changes_everything_back() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["gone/only", "a", "locked/file"] {
+            fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+            fs::write(root.join(name), "1").unwrap();
+        }
+        let set_mode = |mode| {
+            fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o555);
+        if fs::write(root.join("locked/probe"), "").is_ok() {
+            return; // Root writes anyway.
+        }
+        let edits = [
+            edit("a", file("1"), file("2")),
+            edit("gone/only", file("1"), None),
+            edit("gone", None, file("a file now")),
+            edit("b/new", None, file("2")),
+            edit("locked/file", file("1"), file("2")),
+        ];
+        let failure = apply(root, &edits).unwrap_err();
+        set_mode(0o755);
+        assert!(
+            format!("{:#}", failure.error).contains("locked/file"),
+            "{:#}",
+            failure.error
+        );
+        assert!(failure.changed.is_empty(), "{:?}", failure.changed);
+        for name in ["gone/only", "a", "locked/file"] {
+            assert_eq!(fs::read_to_string(root.join(name)).unwrap(), "1", "{name}");
+        }
+        assert!(!root.join("b").exists());
+        assert_eq!(apply(root, &edits).unwrap(), 5);
     }
 
     #[test]

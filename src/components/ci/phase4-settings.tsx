@@ -9,6 +9,7 @@ import {
 import { type ScratchRunView, projectScratchRuns } from "$/ci_scratch";
 import {
   type ScipProjectStatusView,
+  removeScipPackageOverride,
   scipProjectStatus,
   upsertScipPackageOverride,
 } from "$/scip_index";
@@ -125,6 +126,20 @@ export function ReproducibilityAndScipSection({ path }: { path: string }) {
       setPkgName("");
       setTargetProject("");
       setNotice("SCIP package override saved.");
+    } catch (err: unknown) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemoveScipOverride = async (manager: string, packageName: string) => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      setScip(await removeScipPackageOverride(path, manager, packageName));
+      setNotice("SCIP package override removed.");
     } catch (err: unknown) {
       setError(errorMessage(err));
     } finally {
@@ -308,9 +323,23 @@ export function ReproducibilityAndScipSection({ path }: { path: string }) {
               <li key={`${m.isOverride}:${m.manager}:${m.packageName}`} className="flex items-center justify-between px-2.5 py-1.5">
                 <span>
                   <code>{m.manager}</code> / <strong>{m.packageName}</strong> →{" "}
-                  <code>{m.targetProjectPath}</code>
+                  {m.targetProjectPath === null ? "a project you can't read" : <code>{m.targetProjectPath}</code>}
                 </span>
-                {m.isOverride && <Badge size="sm" tone="accent">override</Badge>}
+                {m.isOverride && (
+                  <span className="flex items-center gap-1.5">
+                    <Badge size="sm" tone="accent">override</Badge>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy}
+                      aria-label={`Remove the override of ${m.packageName}`}
+                      onClick={() => void handleRemoveScipOverride(m.manager, m.packageName)}
+                    >
+                      Remove
+                    </Button>
+                  </span>
+                )}
               </li>
             ))}
           </ul>

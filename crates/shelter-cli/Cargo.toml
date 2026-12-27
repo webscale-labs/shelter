@@ -33,7 +33,7 @@ lru.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
 prost.workspace = true
-reqwest = { workspace = true, features = ["query"] }
+reqwest = { workspace = true, features = ["query", "stream"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"

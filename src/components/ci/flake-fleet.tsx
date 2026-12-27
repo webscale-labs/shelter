@@ -174,7 +174,7 @@ export function FlakeFleetCard({ path }: { path: string }) {
                 <TableCell className="hidden text-caption text-muted-foreground md:table-cell">
                   {[
                     host.kernelVersion ? `Linux ${host.kernelVersion}` : null,
-                    host.unitCount > 0 ? `${host.unitCount} ${plural(host.unitCount, "unit")}` : null,
+                    host.unitCount > 0 ? `${host.unitCount}${host.moreUnits ? "+" : ""} ${plural(host.unitCount, "unit")}` : null,
                     host.openTcpPorts.length > 0 ? `TCP ${host.openTcpPorts.slice(0, 4).join(", ")}` : null,
                   ]
                     .filter(Boolean)

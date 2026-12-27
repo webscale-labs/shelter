@@ -10,7 +10,7 @@ use crate::server::typeid::{ProposalId, UserId};
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub proposal_id: ProposalId,
-    #[sea_orm(primary_key, auto_increment = false)]
+    #[sea_orm(primary_key, auto_increment = false, indexed)]
     pub user_id: UserId,
     #[sea_orm(primary_key, auto_increment = false)]
     pub change_id: String,

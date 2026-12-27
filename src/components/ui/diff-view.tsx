@@ -447,9 +447,10 @@ function DiffFile<T = unknown>({
     [effectiveLayout, lineDiffType, wrap, bodyHidden, latest]
   )
 
-  const lineAnnotations = React.useMemo<DiffLineAnnotation<DiffAnnotation<unknown>>[] | undefined>(
+  // Without a list, the diff would keep the annotations that it has.
+  const lineAnnotations = React.useMemo<DiffLineAnnotation<DiffAnnotation<unknown>>[]>(
     () =>
-      annotations?.map((annotation) => ({
+      (annotations ?? []).map((annotation) => ({
         side: annotation.side,
         lineNumber: annotation.lineNumber,
         metadata: annotation as DiffAnnotation<unknown>,

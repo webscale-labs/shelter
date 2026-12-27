@@ -10,13 +10,13 @@ use treat::assets::sqlx::SqlitePool;
 use crate::server::ci_effects::immediate;
 use crate::server::entities::{
     issue, issue_assignee, issue_type, issue_type_form_field, issue_type_label, issue_upvote,
-    label, project, project_collaborator, project_deploy_setting, project_fetch_host,
-    project_input_grant, project_secret, project_ssh_ca_key, proposal, proposal_change_review,
-    proposal_diff_comment, proposal_diff_thread, proposal_event, proposal_file_view,
-    proposal_issue, proposal_landed_commit, proposal_link, proposal_merge_group, proposal_review,
-    proposal_review_commit, proposal_revision, release, release_subproject_pin, secret_audit_event,
-    server_invite, server_signature, server_signing_key, signing_key, thread_comment,
-    thread_comment_revision, user, work_item, work_item_label,
+    label, listed_admin, project, project_collaborator, project_deploy_setting, project_fetch_host,
+    project_input_grant, project_secret, project_ssh_ca_key, proposal, proposal_approval,
+    proposal_change_review, proposal_diff_comment, proposal_diff_thread, proposal_event,
+    proposal_file_view, proposal_issue, proposal_landed_commit, proposal_link,
+    proposal_merge_group, proposal_review, proposal_review_commit, proposal_revision, release,
+    release_subproject_pin, secret_audit_event, server_invite, server_signature,
+    server_signing_key, signing_key, thread_comment, user, work_item, work_item_label,
 };
 use crate::server::query::statement;
 use crate::server::typeid::{ProjectId, WorkItemId};
@@ -109,6 +109,7 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
     db.get_schema_builder()
         .register(user::Entity)
         .register(server_invite::Entity)
+        .register(listed_admin::Entity)
         .register(signing_key::Entity)
         .register(server_signing_key::Entity)
         .register(project::Entity)
@@ -124,7 +125,6 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         .register(label::Entity)
         .register(work_item_label::Entity)
         .register(thread_comment::Entity)
-        .register(thread_comment_revision::Entity)
         .register(issue_type::Entity)
         .register(issue_type_label::Entity)
         .register(issue_type_form_field::Entity)
@@ -136,6 +136,7 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         .register(proposal_landed_commit::Entity)
         .register(proposal_review::Entity)
         .register(proposal_review_commit::Entity)
+        .register(proposal_approval::Entity)
         .register(proposal_issue::Entity)
         .register(proposal_link::Entity)
         .register(proposal_diff_thread::Entity)
@@ -173,6 +174,38 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
             .if_not_exists(),
     )
     .await?;
+    // A page of a conversation reads the last rows, whose texts come before their time.
+    for (table, column) in [
+        ("thread_comments", "work_item_id"),
+        ("proposal_reviews", "proposal_id"),
+    ] {
+        db.execute_raw(statement(
+            format!(
+                "CREATE INDEX IF NOT EXISTS idx_{table}_page ON {table} ({column}, created_at, id)"
+            ),
+            [],
+        ))
+        .await?;
+    }
+    // The foreign keys of tables without an entity. A delete of the row that one names looks for the
+    // rows with it.
+    for (table, column) in [
+        ("ci_bisect_runs", "created_by_user_id"),
+        ("ci_cache_clears", "project_id"),
+        ("ci_debug_sessions", "user_id"),
+        ("ci_debug_snapshots", "project_id"),
+        ("ci_debug_tokens", "created_by_user_id"),
+        ("ci_input_approvals", "approved_by"),
+        ("lock_update_schedules", "actor_user_id"),
+        ("shelter_scip_packages", "target_project_id"),
+        ("shelter_scratch_runs", "user_id"),
+    ] {
+        db.execute_raw(statement(
+            format!("CREATE INDEX IF NOT EXISTS idx_{table}_{column} ON {table} ({column})"),
+            [],
+        ))
+        .await?;
+    }
     // Work item numbers come from a persistent sequence, so a deleted issue or proposal never
     // frees its number for reuse. See [`next_work_item_scoped_id`].
     db.execute_raw(statement(

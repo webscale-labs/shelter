@@ -18,9 +18,9 @@ use crate::server::nix_diff::{ClosureEntry, ClosureSnapshot};
 use crate::server::nix_store;
 use crate::server::proposals::rows;
 use crate::server::release_sbom::ATTESTATION_NAMESPACE;
-use crate::server::releases::{correct_pins, hooks};
+use crate::server::releases::{self, correct_pins, hooks};
 use crate::server::server_signing::{ServerSigner, verify_namespace};
-use crate::server::storage::{BuildArtifact, NewNar, now_millis};
+use crate::server::storage::{BuildArtifact, NewNar, ProjectPath, now_millis};
 
 const PATH: &str = "alice/tool";
 
@@ -308,6 +308,122 @@ async fn drafts_are_for_maintainers_and_tags_are_not_moved() {
     assert_eq!(body["code"], "bad_tag");
 }
 
+/// The delete reads the draft, and then waits for the write lock of the publish.
+#[tokio::test]
+async fn deleting_a_draft_never_deletes_what_was_published_meanwhile() {
+    const PATH: &str = "alice/racing";
+    let (f, _, second) = project_at(PATH).await;
+    let body = release("v1", &second, "One", &[], false);
+    let (status, _) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let deletion = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let (state, alice, slot) = (f.state.clone(), f.alice.user.clone(), deletion.clone());
+    let hook: hooks::After = Box::new(move |step| {
+        let (state, alice, slot) = (state.clone(), alice.clone(), slot.clone());
+        Box::pin(async move {
+            if step == hooks::Step::Row {
+                let path = ProjectPath::parse(PATH).unwrap();
+                let delete = async move { releases::delete(&state, &alice, &path, "v1").await };
+                *slot.lock() = Some(tokio::spawn(delete));
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            Ok(())
+        })
+    });
+    hooks::AFTER.lock().insert(PATH.to_owned(), hook);
+    let body = json!({ "publish": true });
+    let (status, view) = json_call(&f, &f.alice, "PATCH", "releases/v1", Some(body)).await;
+    hooks::AFTER.lock().remove(PATH);
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let deletion = deletion.lock().take().unwrap();
+    let refused = deletion.await.unwrap().unwrap_err();
+    assert_eq!(refused.code, "release_published");
+    let (status, view) = json_call(&f, &f.carol, "GET", "releases/v1", None).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["state"], "published");
+}
+
+/// Two requests publish one draft: the second finds it published. A save that comes last doesn't
+/// make it a draft again.
+#[tokio::test]
+async fn a_draft_is_published_once() {
+    const PATH: &str = "alice/twice";
+    let (f, _, second) = project_at(PATH).await;
+    let body = release("v1", &second, "One", &[], false);
+    let (status, _) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let first = std::sync::Arc::new(parking_lot::Mutex::new(true));
+    let (state, alice) = (f.state.clone(), f.alice.user.clone());
+    let hook: hooks::After = Box::new(move |step| {
+        let first = std::mem::take(&mut *first.lock());
+        let (state, alice) = (state.clone(), alice.clone());
+        Box::pin(async move {
+            if first {
+                assert_eq!(step, hooks::Step::Archive);
+                let path = ProjectPath::parse(PATH).unwrap();
+                let patch = releases::ReleasePatch {
+                    title: Some("Other".into()),
+                    publish: true,
+                    ..Default::default()
+                };
+                Box::pin(releases::update(&state, &alice, &path, "v1", patch)).await?;
+            }
+            Ok(())
+        })
+    });
+    hooks::AFTER.lock().insert(PATH.to_owned(), hook);
+    let body = json!({ "publish": true });
+    let (status, view) = json_call(&f, &f.alice, "PATCH", "releases/v1", Some(body)).await;
+    hooks::AFTER.lock().remove(PATH);
+    assert_eq!(status, StatusCode::CONFLICT, "{view}");
+    let (_, view) = json_call(&f, &f.carol, "GET", "releases/v1", None).await;
+    assert_eq!(view["title"], "Other");
+}
+
+#[tokio::test]
+async fn a_list_finds_every_release_and_knows_the_one_before_each() {
+    let (f, first, second) = project().await;
+    for (tag, commit) in [
+        ("v1", &first),
+        ("v2", &second),
+        ("w3", &second),
+        ("v4", &second),
+    ] {
+        let body = release(tag, commit, &format!("Ünicode {tag}"), &[], true);
+        let (status, view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{view}");
+    }
+    let list = async |query: &[(&str, &str)]| {
+        let reply = f.rest_reply(&f.carol, "GET", "releases", query, None).await;
+        let list = reply.json();
+        let tags: Vec<_> = list["releases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|release| {
+                let previous = release["previous"]["tag"].as_str().map(str::to_owned);
+                (release["tag"].as_str().unwrap().to_owned(), previous)
+            })
+            .collect();
+        assert_eq!(
+            (&list["total"], &list["latest"]["tag"]),
+            (&json!(4), &json!("v4"))
+        );
+        (tags, list["more"] == true)
+    };
+    let entry = |tag: &str, previous: Option<&str>| (tag.to_owned(), previous.map(str::to_owned));
+    let (v4, w3) = (entry("v4", Some("w3")), entry("w3", Some("v2")));
+    let (v2, v1) = (entry("v2", Some("v1")), entry("v1", None));
+    assert_eq!(list(&[("limit", "2")]).await, (vec![v4.clone(), w3], true));
+    // The release before one that matches need not match.
+    let found = list(&[("q", "Ünicode V"), ("limit", "2")]).await;
+    assert_eq!(found, (vec![v4, v2], true));
+    let found = list(&[("q", "Ünicode V"), ("limit", "2"), ("offset", "2")]).await;
+    assert_eq!(found, (vec![v1], false));
+    assert_eq!(list(&[("q", "%")]).await, (vec![], false));
+}
+
 /// Seeds a build of `commit` for `attr`/`system` with the NAR `nar` published to the cache.
 async fn seed_build(f: &Fixture, commit: &Bytes, attr: &str, system: &str, nar: &[u8]) -> String {
     let project = f.project().await;
@@ -315,7 +431,8 @@ async fn seed_build(f: &Fixture, commit: &Bytes, attr: &str, system: &str, nar: 
     let id = format!("{attr}.{system}.{}", hex::encode(nar));
     let id = hex::encode(sha2::Sha256::digest(id));
     let path_hash = id[..nix_store::HASH_LEN].replace('e', "0");
-    let store_path = format!("{}/{path_hash}-{attr}", nix_store::STORE_DIR);
+    let name = attr.replace(['/', ' '], "-");
+    let store_path = format!("{}/{path_hash}-{name}", nix_store::STORE_DIR);
     let nar_hash = nix_cache::nar_hash(nar);
     let narinfo = format!("StorePath: {store_path}\nNarSize: {}\n", nar.len());
     project
@@ -426,6 +543,63 @@ async fn a_draft_shows_which_selected_packages_have_a_build() {
         .find(|b| b["system"] == "aarch64-linux")
         .unwrap();
     assert_eq!(arm["ready"], false);
+}
+
+/// CI records any attribute that Nix allows, and each file has a name of its own.
+#[tokio::test]
+async fn a_package_may_have_any_name() {
+    let (f, _, second) = project().await;
+    let names = ["gtk+", "a b", "a_b", "a/b"];
+    for name in names {
+        seed_build(&f, &second, name, "x86_64-linux", name.as_bytes()).await;
+    }
+    let mut body = release("v1", &second, "One", &[], true);
+    body["packages"] = names
+        .iter()
+        .map(|name| json!({ "attr": name, "system": "x86_64-linux" }))
+        .collect();
+    let (status, view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    let files: Vec<_> = view["downloads"].as_array().unwrap()[1..].to_vec();
+    assert_eq!(files.len(), names.len());
+    for file in files {
+        let (label, name) = (
+            file["label"].as_str().unwrap(),
+            file["name"].as_str().unwrap(),
+        );
+        assert_eq!(label == "gtk+", name == "gtk+-x86_64-linux.nar", "{name}");
+        assert_eq!(label == "a_b", name == "a_b-x86_64-linux.nar", "{name}");
+        let resource = format!("releases/v1/{}", name.replace('+', "%2B"));
+        let (status, bytes) = call(&f, &f.carol, "GET", &resource, None).await;
+        assert_eq!(status, StatusCode::OK, "{name}");
+        assert_eq!(bytes, label.as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn only_the_page_of_a_release_compares_its_closures() {
+    let (f, first, second) = project().await;
+    for (tag, commit, deps) in [
+        ("v1", &first, &["glibc-2.40"] as &[&str]),
+        ("v2", &second, &["glibc-2.41", "zlib-1"]),
+    ] {
+        let path = seed_build(&f, commit, "tool", "x86_64-linux", tag.as_bytes()).await;
+        seed_closure(&f, commit, "tool", &path, deps).await;
+        let body = release(tag, commit, tag, &["x86_64-linux"], true);
+        let (status, view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{view}");
+    }
+    let (_, view) = json_call(&f, &f.carol, "GET", "releases/v2", None).await;
+    let diff = &view["downloads"][1]["closureDiff"];
+    assert_eq!(
+        (&diff["pathCountBefore"], &diff["pathCountAfter"]),
+        (&json!(2), &json!(3))
+    );
+    let (_, list) = json_call(&f, &f.carol, "GET", "releases", None).await;
+    assert_eq!(
+        list["releases"][0]["downloads"][1]["closureDiff"],
+        Value::Null
+    );
 }
 
 /// Records the runtime closure of the build at `store_path`: the package and `deps`, of which each

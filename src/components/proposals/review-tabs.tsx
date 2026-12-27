@@ -696,9 +696,6 @@ function revisionCell(revision: EvolutionRevision) {
         base <ChangeId id={detail.base_commit_id} prefixLength={0} aria-label="Copy base commit ID" className="text-caption" />
         · head <ChangeId id={detail.head_commit_id} prefixLength={0} aria-label="Copy head commit ID" className="text-caption" />
       </span>
-      {!revision.available && (
-        <span className="text-caption text-warning-text">stack unavailable</span>
-      )}
     </div>
   );
 }
@@ -777,6 +774,8 @@ export async function ProposalEvolution({ path, detail, searchParams }: Proposal
   if ("failed" in evolution) return <Problem message={evolution.failed} />;
 
   const versions = evolution.revisions.map((revision) => revision.revision.version);
+  const columns = evolution.revisions.filter((revision) => revision.available);
+  const missing = versions.length - columns.length;
   const latest = versions.at(-1) ?? 1;
   const requestedTo = Number.parseInt(searchParams.get("to") ?? "", 10);
   const to = versions.includes(requestedTo) ? requestedTo : latest;
@@ -800,7 +799,7 @@ export async function ProposalEvolution({ path, detail, searchParams }: Proposal
   return (
     <div className="flex min-w-0 flex-col gap-4">
       <h2 className="text-label font-bold text-foreground">
-        <LiningFigures>{`${evolution.revisions.length} ${plural(evolution.revisions.length, "revision")}`}</LiningFigures>
+        <LiningFigures>{`${versions.length} ${plural(versions.length, "revision")}${missing > 0 ? ` · ${missing} not shown` : ""}`}</LiningFigures>
       </h2>
       {"failed" in loaded && <ThreadsFailed message={loaded.failed} />}
 
@@ -811,13 +810,13 @@ export async function ProposalEvolution({ path, detail, searchParams }: Proposal
               <th scope="col" className="w-[300px] px-3.5 py-2.5 text-start align-top font-normal">
                 Change
               </th>
-              {evolution.revisions.map((revision, index) => (
+              {columns.map((revision, index) => (
                 <th
                   key={revision.revision.version}
                   scope="col"
                   className={cn(
                     "min-w-[160px] px-3.5 py-2.5 text-start align-top font-normal",
-                    index === evolution.revisions.length - 1 && "bg-secondary",
+                    index === columns.length - 1 && "bg-secondary",
                   )}
                 >
                   {revisionCell(revision)}
@@ -836,7 +835,7 @@ export async function ProposalEvolution({ path, detail, searchParams }: Proposal
                 </th>
                 {change.cells.map((cell, index) => (
                   <td
-                    key={`${change.change_id}:${evolution.revisions[index]?.revision.version ?? index}`}
+                    key={`${change.change_id}:${columns[index]?.revision.version ?? index}`}
                     className={cn("px-3.5 py-2.5", index === change.cells.length - 1 && "bg-secondary")}
                   >
                     <span className="flex flex-wrap items-center gap-2">
@@ -853,7 +852,7 @@ export async function ProposalEvolution({ path, detail, searchParams }: Proposal
             ))}
             {evolution.changes.length === 0 && (
               <tr>
-                <td colSpan={evolution.revisions.length + 1} className="px-3.5 py-4 text-muted-foreground">
+                <td colSpan={columns.length + 1} className="px-3.5 py-4 text-muted-foreground">
                   No changes recorded.
                 </td>
               </tr>

@@ -5,12 +5,14 @@
 //! by construction. jj metadata is derived from raw commits the same way
 //! jj's Git backend derives it.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
+use std::hash::Hash;
 use std::io::IsTerminal as _;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -29,6 +31,7 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::store::Store;
 use lru::LruCache;
 use parking_lot::Mutex;
+use reqwest::StatusCode;
 use shelter_proto::ObjectKind;
 use shelter_proto::git;
 use shelter_proto::ids::short_hex;
@@ -39,6 +42,7 @@ use shelter_proto::pack::OwnedFrame;
 use shelter_proto::pack::PackDecoder;
 use shelter_proto::pack::PackWriter;
 use shelter_proto::pb;
+use shelter_proto::rest::one_line;
 use shelter_proto::varint;
 use shelter_proto::walk::ObjectSource;
 use shelter_proto::walk::PlanItem;
@@ -46,6 +50,7 @@ use shelter_proto::walk::WalkError;
 
 use crate::client::Client;
 use crate::client::FetchBody;
+use crate::client::ServerError;
 use crate::convert::id_bytes;
 use crate::display::human_bytes;
 use crate::remotes::local_format;
@@ -54,13 +59,22 @@ use crate::remotes::local_format;
 const MAX_OBJECT_SIZE: u64 = 1 << 30;
 /// Largest fetch response header accepted.
 const MAX_HEADER_SIZE: usize = 256 << 20;
-/// Resumptions of an interrupted fetch.
-const MAX_FETCH_RETRIES: usize = 3;
-/// Received payloads kept as delta bases for later frames.
-const RECENT_PAYLOADS: usize = 1024;
-/// Payloads larger than this are re-read from the object database when
-/// needed as a delta base instead of being kept in memory.
-const MAX_RECENT_PAYLOAD: usize = 4 << 20;
+/// Resumptions of an interrupted fetch without a new commit in between.
+const MAX_FETCH_RETRIES: u32 = 6;
+/// The longest wait before a resumption; the first one takes a second, and each next one twice as
+/// long.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
+/// Bytes of received payloads kept as delta bases for later frames. Others are read again from the
+/// object database.
+const RECENT_PAYLOADS: usize = 64 << 20;
+/// Bytes of decoded trees kept for planning a push.
+const TREE_CACHE: usize = 128 << 20;
+/// Packs are cut at these sizes, although the server takes larger ones: a pack is built in memory,
+/// and an interrupted push only has to repeat the pack it was sending. The objects of one commit
+/// stay together, so they may exceed them.
+const PACK_SIZE: u64 = 64 << 20;
+const PACK_RAW_SIZE: u64 = 256 << 20;
+const PACK_OBJECTS: usize = 250_000;
 
 fn git_kind(kind: ObjectKind) -> gix::objs::Kind {
     match kind {
@@ -79,11 +93,49 @@ fn git_backend(store: &Store) -> anyhow::Result<&GitBackend> {
     })
 }
 
+/// An LRU cache of at most `budget` bytes.
+struct ByteLru<K: Hash + Eq, V> {
+    map: LruCache<K, (V, usize)>,
+    total: usize,
+    budget: usize,
+}
+
+impl<K: Hash + Eq, V: Clone> ByteLru<K, V> {
+    fn new(budget: usize) -> Self {
+        Self {
+            map: LruCache::unbounded(),
+            total: 0,
+            budget,
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        self.map.get(key).map(|(value, _)| value.clone())
+    }
+
+    /// Keeps `value`, which takes `size` bytes, unless it would push out most others.
+    fn put(&mut self, key: K, value: V, size: usize) {
+        if size > self.budget / 4 {
+            return;
+        }
+        self.total += size;
+        if let Some((_, old)) = self.map.put(key, (value, size)) {
+            self.total -= old;
+        }
+        while self.total > self.budget {
+            let Some((_, (_, evicted))) = self.map.pop_lru() else {
+                break;
+            };
+            self.total -= evicted;
+        }
+    }
+}
+
 pub struct GitObjects {
     store: Arc<Store>,
     repo: Mutex<gix::Repository>,
     format: pb::ObjectFormat,
-    trees: Mutex<LruCache<Bytes, Arc<pb::Tree>>>,
+    trees: Mutex<ByteLru<Bytes, Arc<pb::Tree>>>,
 }
 
 impl GitObjects {
@@ -95,7 +147,7 @@ impl GitObjects {
             store: store.clone(),
             repo: Mutex::new(repo),
             format: local_format(store),
-            trees: Mutex::new(LruCache::new(NonZeroUsize::new(10_000).unwrap())),
+            trees: Mutex::new(ByteLru::new(TREE_CACHE)),
         })
     }
 
@@ -156,7 +208,18 @@ impl GitObjects {
         Ok(())
     }
 
-    fn shallow_roots(&self) -> anyhow::Result<HashSet<gix::ObjectId>> {
+    /// Whether jj keeps `id` and its history from Git's garbage collection.
+    pub fn is_kept(&self, id: &CommitId) -> bool {
+        let name = format!("refs/jj/keep/{}", id.hex());
+        matches!(self.repo.lock().try_find_reference(&name), Ok(Some(_)))
+    }
+
+    fn has_object(&self, id: &[u8]) -> bool {
+        gix::ObjectId::try_from(id).is_ok_and(|id| self.repo.lock().objects.exists(&id))
+    }
+
+    /// The commits whose parents Git left out of a shallow clone.
+    pub fn shallow_roots(&self) -> anyhow::Result<HashSet<gix::ObjectId>> {
         let repo = self.repo.lock();
         let roots = repo
             .shallow_commits()
@@ -181,7 +244,7 @@ impl ObjectSource for GitObjects {
     }
 
     async fn tree(&self, id: &Bytes) -> Result<Arc<pb::Tree>, WalkError> {
-        if let Some(tree) = self.trees.lock().get(id).cloned() {
+        if let Some(tree) = self.trees.lock().get(id) {
             return Ok(tree);
         }
         let raw = self.read_raw(ObjectKind::Tree, id)?;
@@ -194,7 +257,9 @@ impl ObjectSource for GitObjects {
                 }
             })?;
         let tree = Arc::new(tree);
-        self.trees.lock().put(id.clone(), tree.clone());
+        // Decoded, an entry takes a few times its raw size.
+        let size = 4 * raw.len() + 64;
+        self.trees.lock().put(id.clone(), tree.clone(), size);
         Ok(tree)
     }
 }
@@ -361,12 +426,14 @@ pub async fn check_reproducible(
 }
 
 pub struct BuiltPack {
-    pub bytes: Vec<u8>,
-    pub objects: usize,
+    pub bytes: Bytes,
     /// Total size of the decoded payloads.
     pub raw_size: u64,
     /// Commits in this pack, in pack order.
     pub commits: Vec<CommitId>,
+    /// The earlier packs of the same [`PackBuilder`], by number from 0, that have the bases of
+    /// deltas in this one.
+    pub bases: BTreeSet<usize>,
 }
 
 fn packed_len(frames_len: usize, objects: usize) -> u64 {
@@ -380,31 +447,47 @@ struct FrameGroup {
     frames: Vec<Vec<u8>>,
     len: usize,
     raw_size: u64,
+    /// Objects of the group that later deltas may be based on.
+    bases_for_later: Vec<Bytes>,
+    /// The bases of the group's deltas.
+    bases: Vec<Bytes>,
 }
 
-/// Distributes encoded frames over packs of at most `max` bytes, ending each
-/// pack right after a commit frame.
+/// Distributes encoded frames over packs of about `target` bytes, ending each
+/// pack right after a commit frame. A commit whose frames need more than
+/// `max` bytes is an error.
 struct PackSplitter {
+    target: u64,
     max: u64,
-    packs: Vec<BuiltPack>,
+    /// Finished packs that weren't taken yet.
+    ready: VecDeque<BuiltPack>,
+    /// How many packs were finished: the number of the one being filled.
+    finished: usize,
+    /// The packs that have the objects of [`FrameGroup::bases_for_later`].
+    located: HashMap<Bytes, usize>,
     writer: PackWriter,
     frames_len: usize,
     objects: usize,
     raw_size: u64,
     commits: Vec<CommitId>,
+    bases: BTreeSet<usize>,
     group: FrameGroup,
 }
 
 impl PackSplitter {
-    fn new(max: u64) -> Self {
+    fn new(target: u64, max: u64) -> Self {
         Self {
+            target: target.min(max),
             max,
-            packs: Vec::new(),
+            ready: VecDeque::new(),
+            finished: 0,
+            located: HashMap::new(),
             writer: PackWriter::new(),
             frames_len: 0,
             objects: 0,
             raw_size: 0,
             commits: Vec::new(),
+            bases: BTreeSet::new(),
             group: FrameGroup::default(),
         }
     }
@@ -438,11 +521,11 @@ impl PackSplitter {
                 self.max
             );
         }
+        let objects = self.objects + group.frames.len();
         if self.objects > 0
-            && packed_len(
-                self.frames_len + group.len,
-                self.objects + group.frames.len(),
-            ) > self.max
+            && (packed_len(self.frames_len + group.len, objects) > self.target
+                || self.raw_size + group.raw_size > PACK_RAW_SIZE
+                || objects > PACK_OBJECTS)
         {
             self.flush();
         }
@@ -453,71 +536,141 @@ impl PackSplitter {
             self.writer.push_encoded_frame(frame);
         }
         self.commits.extend(commit);
+        let located = (group.bases.iter()).filter_map(|base| self.located.get(base).copied());
+        self.bases
+            .extend(located.filter(|pack| *pack != self.finished));
+        for id in group.bases_for_later {
+            self.located.insert(id, self.finished);
+        }
         Ok(())
     }
 
     fn flush(&mut self) {
         let writer = std::mem::take(&mut self.writer);
         let (bytes, _) = writer.finish_to_vec();
-        self.packs.push(BuiltPack {
-            bytes,
-            objects: std::mem::take(&mut self.objects),
+        self.ready.push_back(BuiltPack {
+            bytes: bytes.into(),
             raw_size: std::mem::take(&mut self.raw_size),
             commits: std::mem::take(&mut self.commits),
+            bases: std::mem::take(&mut self.bases),
         });
         self.frames_len = 0;
+        self.objects = 0;
+        self.finished += 1;
     }
 
-    fn finish(mut self) -> anyhow::Result<Vec<BuiltPack>> {
+    fn finish(&mut self) -> anyhow::Result<()> {
         if !self.group.frames.is_empty() {
             self.close_group(None)?;
         }
         if self.objects > 0 {
             self.flush();
         }
-        Ok(self.packs)
+        Ok(())
     }
 }
 
-/// Encodes planned items into packs of at most `max_pack_size` bytes, split
-/// at commit boundaries (a pack ends right after a commit frame). Delta
-/// bases may be in earlier packs of the same call. A single commit whose
-/// objects exceed the limit is an error naming the commit.
-pub async fn build_packs(
-    objects: &GitObjects,
-    items: &[PlanItem],
-    max_pack_size: u64,
-) -> anyhow::Result<Vec<BuiltPack>> {
-    let mut splitter = PackSplitter::new(max_pack_size);
-    for item in items {
-        let payload = objects.read_raw(item.kind, &item.id)?;
-        let base_payload = item
-            .base
-            .as_ref()
-            .map(|base| objects.read_raw(item.kind, base))
+/// Encodes planned items into packs, one at a time, split at commit
+/// boundaries (a pack ends right after a commit frame). Delta bases may be in
+/// earlier packs ([`BuiltPack::bases`]). A single commit whose objects exceed
+/// the server's limit is an error naming the commit.
+pub struct PackBuilder<'a> {
+    objects: &'a GitObjects,
+    items: std::slice::Iter<'a, PlanItem>,
+    /// The bases that the items name.
+    bases: HashSet<&'a Bytes>,
+    /// Whether deltas may have bases that aren't in these packs.
+    other_bases: bool,
+    splitter: PackSplitter,
+    /// Starts a pack of its own.
+    last: Option<&'a CommitId>,
+}
+
+impl<'a> PackBuilder<'a> {
+    /// Packs `items` for a server that takes packs of up to `max_pack_size`
+    /// bytes.
+    pub fn new(objects: &'a GitObjects, items: &'a [PlanItem], max_pack_size: u64) -> Self {
+        Self {
+            objects,
+            items: items.iter(),
+            bases: items.iter().filter_map(|item| item.base.as_ref()).collect(),
+            other_bases: true,
+            splitter: PackSplitter::new(PACK_SIZE, max_pack_size),
+            last: None,
+        }
+    }
+
+    /// Gives the last of `commits`, which are those of the items, a pack of
+    /// its own.
+    pub fn split_last(mut self, commits: &'a [CommitId]) -> Self {
+        self.last = commits.last();
+        self
+    }
+
+    /// Makes no delta whose base isn't in an earlier pack.
+    pub fn without_other_bases(mut self) -> Self {
+        self.other_bases = false;
+        self
+    }
+
+    /// The next pack, or `None` after the last one.
+    pub fn next(&mut self) -> anyhow::Result<Option<BuiltPack>> {
+        while self.splitter.ready.is_empty() {
+            let Some(item) = self.items.next() else {
+                self.splitter.finish()?;
+                break;
+            };
+            self.add(item)?;
+        }
+        Ok(self.splitter.ready.pop_front())
+    }
+
+    /// Whether [`Self::next`] has no more packs.
+    pub fn is_finished(&self) -> bool {
+        self.splitter.ready.is_empty()
+            && self.items.len() == 0
+            && self.splitter.objects == 0
+            && self.splitter.group.frames.is_empty()
+    }
+
+    fn add(&mut self, item: &PlanItem) -> anyhow::Result<()> {
+        let payload = self.objects.read_raw(item.kind, &item.id)?;
+        let located = &self.splitter.located;
+        let base =
+            (item.base.as_ref()).filter(|base| self.other_bases || located.contains_key(*base));
+        let base_payload = base
+            .map(|base| self.objects.read_raw(item.kind, base))
             .transpose()?;
         let encoded = pack::encode_payload(
             &payload,
-            item.base.as_deref().zip(base_payload.as_deref()),
+            base.map(|base| &base[..]).zip(base_payload.as_deref()),
             pack::DEFAULT_COMPRESSION_LEVEL,
         )?;
+        let base = base.filter(|_| matches!(encoded.encoding, Encoding::ZstdDelta));
         let frame = Frame {
             kind: item.kind,
             encoding: encoded.encoding,
             id: &item.id,
-            base: match encoded.encoding {
-                Encoding::ZstdDelta => item.base.as_deref(),
-                _ => None,
-            },
+            base: base.map(|base| &base[..]),
             size: payload.len() as u64,
             data: &encoded.data,
         };
         let mut bytes = Vec::with_capacity(frame.encoded_len());
         frame.write_to(&mut bytes);
+        let splitter = &mut self.splitter;
+        splitter.group.bases.extend(base.cloned());
+        if self.bases.contains(&item.id) {
+            splitter.group.bases_for_later.push(item.id.clone());
+        }
         let commit = (item.kind == ObjectKind::Commit).then(|| CommitId::from_bytes(&item.id));
-        splitter.push(bytes, payload.len() as u64, commit)?;
+        if let Some(commit) = &commit
+            && self.last == Some(commit)
+            && splitter.objects > 0
+        {
+            splitter.flush();
+        }
+        splitter.push(bytes, payload.len() as u64, commit)
     }
-    splitter.finish()
 }
 
 pub struct FetchOutcome {
@@ -530,16 +683,43 @@ pub struct FetchOutcome {
     pub bytes: u64,
 }
 
+/// A fetch that failed after all resumptions.
+pub struct FetchFailure {
+    pub error: anyhow::Error,
+    /// The heads of the commits that arrived. Their history is complete, and jj keeps them.
+    pub received: Vec<CommitId>,
+}
+
+impl From<anyhow::Error> for FetchFailure {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            received: vec![],
+        }
+    }
+}
+
 /// Why a fetch attempt failed.
 enum AttemptError {
     /// Transport failure or truncated response; the fetch can resume.
     Interrupted(anyhow::Error),
+    /// The server left out something that a shallow clone lacks, since the clone has a descendant.
+    Shallow,
     Fatal(anyhow::Error),
 }
 
 impl AttemptError {
     fn classify(err: anyhow::Error) -> Self {
-        if err.chain().any(|cause| cause.is::<reqwest::Error>()) {
+        // What a proxy answers while the server restarts.
+        let unavailable = err.downcast_ref::<ServerError>().is_some_and(|server| {
+            matches!(
+                server.status,
+                StatusCode::BAD_GATEWAY
+                    | StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::GATEWAY_TIMEOUT
+            )
+        });
+        if unavailable || err.chain().any(|cause| cause.is::<reqwest::Error>()) {
             Self::Interrupted(err)
         } else {
             Self::Fatal(err)
@@ -557,7 +737,9 @@ impl From<pack::PackError> for AttemptError {
     fn from(err: pack::PackError) -> Self {
         match err {
             pack::PackError::Aborted { code, message } => Self::Fatal(anyhow!(
-                "the server failed while sending the fetch: {message} (server error `{code}`)"
+                "the server failed while sending the fetch: {} (server error `{}`)",
+                one_line(&message),
+                one_line(&code)
             )),
             err => Self::Fatal(anyhow::Error::new(err).context("the server sent a corrupt pack")),
         }
@@ -604,7 +786,9 @@ impl Progress {
 /// Import state shared by all attempts of one fetch.
 struct Importer<'a> {
     objects: &'a GitObjects,
-    recent: LruCache<(ObjectKind, Bytes), Bytes>,
+    /// Whether Git left commits out of this repository.
+    shallow: bool,
+    recent: ByteLru<(ObjectKind, Bytes), Bytes>,
     commits: Vec<CommitId>,
     /// Parents of every received commit.
     parents: HashMap<Bytes, Vec<Bytes>>,
@@ -615,10 +799,11 @@ struct Importer<'a> {
 }
 
 impl<'a> Importer<'a> {
-    fn new(objects: &'a GitObjects) -> Self {
+    fn new(objects: &'a GitObjects, shallow: bool) -> Self {
         Self {
             objects,
-            recent: LruCache::new(NonZeroUsize::new(RECENT_PAYLOADS).unwrap()),
+            shallow,
+            recent: ByteLru::new(RECENT_PAYLOADS),
             commits: Vec::new(),
             parents: HashMap::new(),
             object_count: 0,
@@ -628,20 +813,41 @@ impl<'a> Importer<'a> {
         }
     }
 
-    fn base_payload(&mut self, kind: ObjectKind, base: &Bytes) -> anyhow::Result<Bytes> {
+    fn base_payload(&mut self, kind: ObjectKind, base: &Bytes) -> Result<Bytes, AttemptError> {
         if let Some(payload) = self.recent.get(&(kind, base.clone())) {
-            return Ok(payload.clone());
+            return Ok(payload);
         }
-        let payload = self.objects.read_raw(kind, base).map_err(|err| {
-            anyhow!(
+        match self.objects.read_raw(kind, base) {
+            Ok(payload) => Ok(Bytes::from(payload)),
+            Err(WalkError::NotFound { .. }) if self.shallow => Err(AttemptError::Shallow),
+            Err(err) => Err(AttemptError::Fatal(anyhow!(
                 "the server sent a delta against {kind} {}, which is missing locally: {err}",
                 hex::encode(base)
-            )
-        })?;
-        Ok(Bytes::from(payload))
+            ))),
+        }
     }
 
-    fn import(&mut self, frame: OwnedFrame) -> anyhow::Result<()> {
+    /// Checks that `commit` has all its parents here. One that lacks them is no use, and `git gc`
+    /// fails while a ref keeps it.
+    fn check_parents(&self, commit: &pb::Commit, id: &Bytes) -> Result<(), AttemptError> {
+        let root = &self.objects.format.root_commit_id;
+        let missing = commit.parents.iter().find(|parent| {
+            *parent != root
+                && !self.parents.contains_key(*parent)
+                && !self.objects.has_object(parent)
+        });
+        match missing {
+            None => Ok(()),
+            Some(_) if self.shallow => Err(AttemptError::Shallow),
+            Some(parent) => Err(AttemptError::Fatal(anyhow!(
+                "the server sent commit {} without its parent {}, which is missing locally",
+                hex::encode(id),
+                hex::encode(parent)
+            ))),
+        }
+    }
+
+    fn import(&mut self, frame: OwnedFrame) -> Result<(), AttemptError> {
         let kind = frame.kind;
         let base = frame
             .base
@@ -667,6 +873,7 @@ impl<'a> Importer<'a> {
             ObjectKind::Commit => {
                 let commit = git::decode_commit(&id, &payload, &self.objects.format)
                     .map_err(|err| malformed(err.to_string()))?;
+                self.check_parents(&commit, &id)?;
                 if !self.wrote_empty_tree {
                     let empty = self.objects.format.empty_tree_id.clone();
                     self.objects.write_raw(ObjectKind::Tree, &empty, b"")?;
@@ -689,9 +896,8 @@ impl<'a> Importer<'a> {
 
     fn finish_object(&mut self, kind: ObjectKind, id: Bytes, payload: Vec<u8>) {
         self.object_count += 1;
-        if payload.len() <= MAX_RECENT_PAYLOAD {
-            self.recent.put((kind, id), Bytes::from(payload));
-        }
+        let size = payload.len();
+        self.recent.put((kind, id), Bytes::from(payload), size);
         self.progress.update(self.object_count, self.bytes, false);
     }
 
@@ -749,7 +955,23 @@ impl<'a> Importer<'a> {
             decoder.push(&chunk);
         }
         decoder.finish()?;
+        if self.shallow && !self.has_targets(&header, &request.wants) {
+            return Err(AttemptError::Shallow);
+        }
         Ok(header)
+    }
+
+    /// Whether everything that the fetch asked for is here. The server leaves out what is below
+    /// the `haves`, also where Git cut it off.
+    fn has_targets(&self, header: &pb::FetchResponseHeader, wants: &[Bytes]) -> bool {
+        let refs = header
+            .view
+            .iter()
+            .flat_map(|view| itertools::chain!(&view.bookmarks, &view.tags, &view.proposals));
+        refs.filter_map(|r| r.target.as_ref())
+            .flat_map(|target| &target.terms)
+            .chain(wants)
+            .all(|id| self.objects.has_object(id))
     }
 }
 
@@ -775,55 +997,85 @@ fn decode_header(buf: &[u8]) -> anyhow::Result<Option<(pb::FetchResponseHeader, 
     Ok(Some((header, buf.len() - cursor.len() + len)))
 }
 
-/// Fetches into the object database, resuming an interrupted fetch (up to
-/// [`MAX_FETCH_RETRIES`] times) with the heads of the commits received so far
-/// as `haves`. The header of the last attempt wins; commits received before a
+/// Fetches into the object database. An interrupted fetch resumes with the
+/// heads of the commits received so far as `haves`, after a wait that grows
+/// with each of up to [`MAX_FETCH_RETRIES`] attempts in a row that brought no
+/// commit. The header of the last attempt wins; commits received before a
 /// failure are imported either way.
+///
+/// `complete_haves` are the `haves` of `request` whose whole history is here,
+/// which are fewer in a shallow clone of Git. If the server relies on
+/// anything that the others lack, the fetch starts again with only these.
 pub async fn fetch_and_import(
     client: &Client,
     objects: &GitObjects,
     mut request: pb::FetchRequest,
-) -> anyhow::Result<FetchOutcome> {
-    let mut importer = Importer::new(objects);
+    complete_haves: &[Bytes],
+) -> Result<FetchOutcome, FetchFailure> {
+    let shallow = complete_haves.len() < request.haves.len();
+    let mut importer = Importer::new(objects, shallow);
     let mut retries = 0;
+    let mut commits_before = 0;
     let result = loop {
-        match importer.attempt(client, &request).await {
+        let result = importer.attempt(client, &request).await;
+        importer
+            .progress
+            .finish(importer.object_count, importer.bytes);
+        let err = match result {
             Ok(header) => break Ok(header),
-            Err(AttemptError::Interrupted(err)) if retries < MAX_FETCH_RETRIES => {
-                retries += 1;
-                let known: HashSet<Bytes> = request.haves.iter().cloned().collect();
-                request.haves.extend(
-                    importer
-                        .heads()
-                        .into_iter()
-                        .map(id_bytes)
-                        .filter(|id| !known.contains(id)),
-                );
-                importer
-                    .progress
-                    .finish(importer.object_count, importer.bytes);
-                eprintln!("Fetch interrupted ({err:#}); resuming ({retries}/{MAX_FETCH_RETRIES})");
+            Err(AttemptError::Shallow) => {
+                eprintln!("This Git repository is shallow; fetching the history it lacks.");
+                importer = Importer::new(objects, false);
+                commits_before = 0;
+                request.haves = complete_haves.to_vec();
+                continue;
             }
-            Err(AttemptError::Interrupted(err) | AttemptError::Fatal(err)) => break Err(err),
+            Err(AttemptError::Interrupted(err)) => err,
+            Err(AttemptError::Fatal(err)) => break Err(err),
+        };
+        if importer.commits.len() > commits_before {
+            commits_before = importer.commits.len();
+            retries = 0;
         }
+        // Without any answer yet, the server is rather unreachable than interrupted.
+        if importer.bytes == 0 || retries == MAX_FETCH_RETRIES {
+            break Err(err);
+        }
+        let wait = Duration::from_secs(1 << retries).min(MAX_RETRY_WAIT);
+        retries += 1;
+        let known: HashSet<Bytes> = request.haves.iter().cloned().collect();
+        request.haves.extend(
+            importer
+                .heads()
+                .into_iter()
+                .map(id_bytes)
+                .filter(|id| !known.contains(id)),
+        );
+        eprintln!(
+            "Fetch interrupted ({err:#}); resuming in {} s ({retries}/{MAX_FETCH_RETRIES})",
+            wait.as_secs()
+        );
+        tokio::time::sleep(wait).await;
     };
-    importer
-        .progress
-        .finish(importer.object_count, importer.bytes);
     // Commits received before a failure are complete; register them either way.
     let heads = importer.heads();
     if !heads.is_empty() {
         git_backend(&objects.store)?
-            .import_head_commits(heads)
+            .import_head_commits(heads.iter().copied())
             .context("failed to import the received commits")?;
     }
-    let header = result?;
-    Ok(FetchOutcome {
-        header,
-        commits: importer.commits,
-        objects: importer.object_count,
-        bytes: importer.bytes,
-    })
+    match result {
+        Ok(header) => Ok(FetchOutcome {
+            header,
+            commits: importer.commits,
+            objects: importer.object_count,
+            bytes: importer.bytes,
+        }),
+        Err(error) => Err(FetchFailure {
+            error,
+            received: heads.into_iter().cloned().collect(),
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -840,21 +1092,21 @@ mod tests {
 
     /// Pushes `groups` (frames per commit, each `frame_len` bytes).
     fn split(groups: &[usize], frame_len: usize, max: u64) -> anyhow::Result<Vec<BuiltPack>> {
-        let mut splitter = PackSplitter::new(max);
+        let mut splitter = PackSplitter::new(max, max);
         for (i, &frames) in groups.iter().enumerate() {
             for j in 0..frames {
                 let commit = (j + 1 == frames).then(|| commit_id(i as u8));
                 splitter.push(frame(frame_len), frame_len as u64, commit)?;
             }
         }
-        splitter.finish()
+        splitter.finish()?;
+        Ok(splitter.ready.into())
     }
 
     #[test]
     fn single_pack_when_everything_fits() {
         let packs = split(&[2, 3, 1], 100, 1 << 20).unwrap();
         assert_eq!(packs.len(), 1);
-        assert_eq!(packs[0].objects, 6);
         assert_eq!(packs[0].raw_size, 600);
         assert_eq!(packs[0].commits, [commit_id(0), commit_id(1), commit_id(2)]);
         assert_eq!(packs[0].bytes.len() as u64, packed_len(600, 6));
@@ -867,9 +1119,9 @@ mod tests {
         let packs = split(&[3, 3, 3], 100, max).unwrap();
         assert_eq!(packs.len(), 2);
         assert_eq!(packs[0].commits, [commit_id(0), commit_id(1)]);
-        assert_eq!(packs[0].objects, 6);
+        assert_eq!(packs[0].raw_size, 600);
         assert_eq!(packs[1].commits, [commit_id(2)]);
-        assert_eq!(packs[1].objects, 3);
+        assert_eq!(packs[1].raw_size, 300);
         assert!(packs.iter().all(|pack| pack.bytes.len() as u64 <= max));
 
         let packs = split(&[3, 3, 3], 100, max - 1).unwrap();
@@ -886,15 +1138,56 @@ mod tests {
 
     #[test]
     fn trailing_objects_without_commit() {
-        let mut splitter = PackSplitter::new(packed_len(200, 2));
+        let max = packed_len(200, 2);
+        let mut splitter = PackSplitter::new(max, max);
         splitter.push(frame(100), 100, None).unwrap();
         splitter.push(frame(100), 100, Some(commit_id(0))).unwrap();
         splitter.push(frame(100), 100, None).unwrap();
-        let packs = splitter.finish().unwrap();
+        splitter.finish().unwrap();
+        let packs = splitter.ready;
         assert_eq!(packs.len(), 2);
         assert_eq!(packs[0].commits, [commit_id(0)]);
-        assert_eq!(packs[1].objects, 1);
+        assert_eq!(packs[1].raw_size, 100);
         assert!(packs[1].commits.is_empty());
+    }
+
+    #[test]
+    fn a_pack_names_the_packs_of_its_bases_only() {
+        let id = |n: u8| Bytes::from(vec![n; 20]);
+        let max = packed_len(200, 2);
+        let mut splitter = PackSplitter::new(max, 10 * max);
+        // Each group is a pack: the third has more than the target, but not more than the limit.
+        for (group, bases) in [(0, vec![]), (1, vec![0]), (2, vec![9, 0, 2]), (3, vec![2])] {
+            splitter.group.bases.extend(bases.into_iter().map(id));
+            splitter.group.bases_for_later.push(id(group));
+            for _ in 0..group {
+                splitter.push(frame(100), 100, None).unwrap();
+            }
+            splitter
+                .push(frame(100), 100, Some(commit_id(group)))
+                .unwrap();
+        }
+        splitter.finish().unwrap();
+        let packs: Vec<_> = (splitter.ready.iter())
+            .map(|pack| (pack.commits.len(), Vec::from_iter(pack.bases.clone())))
+            .collect();
+        assert_eq!(
+            packs,
+            [(1, vec![]), (1, vec![0]), (1, vec![0]), (1, vec![2])]
+        );
+    }
+
+    #[test]
+    fn the_cache_is_limited_by_bytes() {
+        let mut cache = ByteLru::new(100);
+        for n in 0..10 {
+            cache.put(n, n, 25);
+        }
+        assert_eq!((cache.total, cache.map.len()), (100, 4));
+        assert_eq!((cache.get(&5), cache.get(&6)), (None, Some(6)));
+        cache.put(6, 6, 5);
+        cache.put(11, 11, 26);
+        assert_eq!((cache.total, cache.get(&11)), (80, None));
     }
 
     #[test]

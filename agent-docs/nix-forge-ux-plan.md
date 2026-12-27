@@ -143,7 +143,7 @@ All routes live under `/api/v1/projects/{owner}/{project}/ci/jobs/{job_id}/...` 
 | `GET .../debug-sessions/{sid}/files?path=...` | Read a file from `/workspace`, `/source`, `/tmp/nix-build-*`, or `/nix/store/*` (UTF-8 or base64, size-capped). |
 | `PUT .../debug-sessions/{sid}/files?path=...` | Write/create a file inside `/workspace` (rejects path traversal and writes outside `/workspace`). |
 | `DELETE .../debug-sessions/{sid}/files?path=...` | Delete a file inside `/workspace`. |
-| `GET .../debug-sessions/{sid}/list?path=...` | List directory entries (`name`, `kind`, `size`, `mode`). |
+| `GET .../debug-sessions/{sid}/list?path=...` | List directory entries (`name`, `kind`, `size`, `mode`): at most 5,000, with `truncated` if there are more. A session refuses a ninth request at once with `409 session_busy`. |
 | `POST .../debug-sessions/{sid}/rebuild` | Run offline `nix build` (for specified drv/attr) or `nix flake check` against `/workspace` using the VM's warm `/nix/store`. Returns `{ passed, status, log, graph, failed_drvs, build_dirs }`; `build_dirs` has what failed builds left, the newest first. |
 | `POST .../debug-sessions/{sid}/checkpoint` | Save a fast rewind point inside the session; returns `{ checkpoint_id }`. |
 | `POST .../debug-sessions/{sid}/reset` | Rewind VM + `/workspace` to the initial failure state or a `checkpoint_id` (~30 ms). |

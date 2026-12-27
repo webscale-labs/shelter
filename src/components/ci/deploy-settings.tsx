@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { TreatServerError } from "@treatjs/client";
 import {
   type CiScheduleSummary,
   projectCiSchedules,
@@ -20,6 +21,7 @@ import { EffectRunList, useEffectRuns } from "@/components/ci/flake-effects";
 import { errorMessage } from "@/components/problem";
 import { SettingsSection } from "@/components/settings-nav";
 import { Time } from "@/components/time";
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -38,6 +40,7 @@ const SCHEDULE_STATUS: Record<string, string> = {
 
 export function DeploySettingsSection({ path }: { path: string }) {
   const [ca, setCa] = React.useState<ProjectSshCaView | null>(null);
+  const [revoking, setRevoking] = React.useState(false);
   const [settings, setSettings] = React.useState<ProjectDeploySettingsView | null>(null);
   const effects = useEffectRuns(path);
   const [schedules, setSchedules] = React.useState<CiScheduleSummary[]>([]);
@@ -47,6 +50,8 @@ export function DeploySettingsSection({ path }: { path: string }) {
   const [formError, setFormError] = React.useState<string | null>(null);
   const [savedNotice, setSavedNotice] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
+  /** What the server says of the unreviewed commits on a new deploy bookmark, to confirm. */
+  const [unreviewed, setUnreviewed] = React.useState<string | null>(null);
 
   // Editable deploy settings form state
   const [bookmarksText, setBookmarksText] = React.useState("main");
@@ -132,9 +137,10 @@ export function DeploySettingsSection({ path }: { path: string }) {
     setDeployHosts((prev) => prev.filter((item) => item.host !== host));
   };
 
-  const handleSaveSettings = async (event: React.FormEvent) => {
-    event.preventDefault();
+  const handleSaveSettings = async (acceptUnreviewed: boolean) => {
+    if (!settings) return;
     setBusy(true);
+    setUnreviewed(null);
     setFormError(null);
     setSavedNotice(null);
     try {
@@ -145,6 +151,8 @@ export function DeploySettingsSection({ path }: { path: string }) {
           .filter(Boolean);
       const parsedTimeout = Number.parseInt(timeoutSecs, 10);
       const updated = await updateProjectDeploySettings(path, {
+        opened: settings,
+        acceptUnreviewed,
         deployBookmarks: splitList(bookmarksText),
         sshPrincipals: splitList(principalsText),
         knownHosts,
@@ -156,7 +164,8 @@ export function DeploySettingsSection({ path }: { path: string }) {
       applySettings(updated);
       setSavedNotice("Deploy settings saved.");
     } catch (err: unknown) {
-      setFormError(errorMessage(err));
+      if (err instanceof TreatServerError && err.code === "confirm-unreviewed") setUnreviewed(errorMessage(err));
+      else setFormError(errorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -208,9 +217,26 @@ export function DeploySettingsSection({ path }: { path: string }) {
               <Button type="button" size="sm" variant="secondary" disabled={busy} onClick={() => void handleRotateCa(false)}>
                 Rotate CA key
               </Button>
-              <Button type="button" size="sm" variant="destructive" disabled={busy} onClick={() => void handleRotateCa(true)}>
-                Rotate &amp; revoke old
-              </Button>
+              <AlertDialog open={revoking} onOpenChange={setRevoking}>
+                <AlertDialogTrigger render={<Button size="sm" variant="destructive" disabled={busy} />}>
+                  Rotate &amp; revoke old…
+                </AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>Rotate and revoke the old key?</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      Deployments fail until every deploy host trusts the new key.
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>Cancel</AlertDialogCancel>
+                    <AlertDialogAction onClick={() => {
+                      setRevoking(false);
+                      void handleRotateCa(true);
+                    }}>Rotate &amp; revoke</AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
             </div>
           </div>
 
@@ -223,7 +249,7 @@ export function DeploySettingsSection({ path }: { path: string }) {
                 {ca.keys.map((k) => (
                   <li key={k.fingerprint} className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <code>{k.fingerprint}</code>
+                      <code className="break-all">{k.fingerprint}</code>
                       {k.active && <Badge size="sm" tone="success">active</Badge>}
                       {k.retiredAt && !k.revokedAt && <Badge size="sm" tone="neutral">retired</Badge>}
                       {k.revokedAt && <Badge size="sm" tone="danger">revoked</Badge>}
@@ -241,8 +267,10 @@ export function DeploySettingsSection({ path }: { path: string }) {
         </div>
       )}
 
-      {/* Only with the stored settings in it: a save replaces all of them. */}
-      {settings && <form onSubmit={(e) => void handleSaveSettings(e)} className="space-y-3 rounded-md border p-3.5">
+      {settings && <form onSubmit={(event) => {
+        event.preventDefault();
+        void handleSaveSettings(false);
+      }} className="space-y-3 rounded-md border p-3.5">
         <h3 className="text-label font-semibold">Effect &amp; deploy configuration</h3>
 
         <div className="grid gap-3 sm:grid-cols-2">
@@ -370,6 +398,20 @@ export function DeploySettingsSection({ path }: { path: string }) {
         {formError && <p role="alert" className="text-caption text-destructive">{formError}</p>}
         {savedNotice && <p role="status" className="text-caption text-success">{savedNotice}</p>}
       </form>}
+      <AlertDialog open={unreviewed !== null} onOpenChange={(open) => {
+        if (!open) setUnreviewed(null);
+      }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Deploy unreviewed commits?</AlertDialogTitle>
+            <AlertDialogDescription>{unreviewed}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void handleSaveSettings(true)}>Add anyway</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <div className="space-y-2">
         <h3 className="text-label font-semibold">Recent effect runs</h3>

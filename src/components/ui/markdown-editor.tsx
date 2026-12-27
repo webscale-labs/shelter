@@ -747,7 +747,7 @@ const referenceMarks: Record<MarkdownCompletionKind, Decoration> = {
 /* References typed by hand. Change IDs need jj's full 8 letters here, so words aren't mistaken for them. */
 const REFERENCE_PATTERNS: [MarkdownCompletionKind, RegExp][] = [
   ["user", /(?<![\w@`/])@[A-Za-z0-9](?:[\w.-]*[A-Za-z0-9_])?/g],
-  ["issue", /(?<![\w&#`/])(?:[\w.-]+\/[\w.-]+)?#\d+\b/g],
+  ["issue", /(?<![\w&#`/.-])[\w.-]+\/[\w.-]+#\d+\b|(?<![\w&#`/])#\d+\b/g],
   ["change", /(?<![\w])[k-z]{8,32}(?![\w])/g],
 ]
 

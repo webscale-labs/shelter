@@ -4,6 +4,10 @@
 
 mod common;
 
+use std::io::Write as _;
+use std::path::Path;
+use std::process::Command;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -15,33 +19,60 @@ use common::TOKEN;
 use prost::Message as _;
 
 const USER_CODE: &str = "WXYZ-1234";
-const KEY: &str =
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOmc5Bl0Wy2Ty0hiqI1n5MaUgP2ZZbS0cAquJ0F1k4Vd alice@laptop";
-const OTHER_KEY: &str =
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBq0Jm6Qkq9VZ5xQ3Zb1dYlS8m0gUu0d3Q1oV7bWm2Xn alice@desk";
+const CHALLENGE: &str = "https://shelter.example.com alice 1798391000 00ff";
 
 #[derive(Clone)]
 struct MockKey {
     id: String,
     title: String,
-    public_key: String,
+    /// `SHA256:…`, from the signature.
+    fingerprint: String,
 }
 
 impl MockKey {
-    fn fingerprint(&self) -> String {
-        let data = self.public_key.split_whitespace().nth(1).unwrap();
-        format!("SHA256:{}", &data[data.len() - 20..])
-    }
-
     fn json(&self) -> serde_json::Value {
         serde_json::json!({
             "id": self.id,
             "title": self.title,
-            "key_type": self.public_key.split_whitespace().next().unwrap(),
-            "fingerprint": self.fingerprint(),
+            "key_type": "ssh-ed25519",
+            "fingerprint": self.fingerprint,
             "created_at": "2026-12-01T10:00:00Z",
         })
     }
+}
+
+/// Makes a key file without a passphrase, and gives its fingerprint.
+fn make_key(path: &Path, comment: &str) -> String {
+    let make = |args: &[&str]| {
+        let output = Command::new("ssh-keygen").args(args).arg(path).output();
+        let output = output.unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    make(&["-q", "-t", "ed25519", "-N", "", "-C", comment, "-f"]);
+    let shown = make(&["-l", "-f"]);
+    shown.split_whitespace().nth(1).unwrap().to_owned()
+}
+
+/// The fingerprint of the key that made `signature` over [`CHALLENGE`], as `ssh-keygen` checks it.
+fn checked(signature: &str) -> Option<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("sig");
+    std::fs::write(&file, signature).unwrap();
+    let mut child = Command::new("ssh-keygen")
+        .args(["-Y", "check-novalidate", "-n", "shelter-signing-key", "-s"])
+        .arg(&file)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(CHALLENGE.as_bytes()).unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let key = text.split_whitespace().last()?.to_owned();
+    output.status.success().then_some(key)
 }
 
 #[derive(Default)]
@@ -52,6 +83,8 @@ struct State {
     refused: Vec<String>,
     /// Bodies of the device code requests.
     device_requests: Vec<String>,
+    /// Requests to revoke the token.
+    ended: u32,
 }
 
 struct Mock {
@@ -127,7 +160,7 @@ fn handle(state: &Mutex<State>, url: &str, request: &Request) -> Response {
         return if request.target.starts_with("/api/shelter/") {
             common::unauthorized()
         } else {
-            rest_error("401 Unauthorized", "unauthorized")
+            rest_error("401 Unauthorized", "signed-out")
         };
     }
     const KEYS: &str = "/api/v1/user/signing-keys";
@@ -137,26 +170,28 @@ fn handle(state: &Mutex<State>, url: &str, request: &Request) -> Response {
             "application/x-protobuf",
             common::server_info(&["abort-record"]).encode_to_vec(),
         ),
+        ("GET", "/api/v1/user/signing-keys/challenge") => {
+            json("200 OK", serde_json::json!({ "challenge": CHALLENGE }))
+        }
+        ("DELETE", "/api/v1/user/token") => {
+            state.ended += 1;
+            json("200 OK", serde_json::json!({ "revoked": state.ended == 1 }))
+        }
         ("GET", KEYS) => json("200 OK", state.keys.iter().map(MockKey::json).collect()),
         ("POST", KEYS) => {
             let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-            let public_key = body["public_key"].as_str().unwrap().to_owned();
-            if !public_key.starts_with("ssh-") {
-                return rest_error("400 Bad Request", "bad_key");
-            }
-            let data = public_key.split_whitespace().nth(1);
-            if state
-                .keys
-                .iter()
-                .any(|key| key.public_key.split_whitespace().nth(1) == data)
-            {
+            assert_eq!(body["challenge"], CHALLENGE);
+            let Some(fingerprint) = checked(body["signature"].as_str().unwrap()) else {
+                return rest_error("400 Bad Request", "bad_proof");
+            };
+            if state.keys.iter().any(|key| key.fingerprint == fingerprint) {
                 return rest_error("409 Conflict", "key_exists");
             }
             state.next_id += 1;
             let key = MockKey {
                 id: format!("sigkey_{}", state.next_id),
                 title: body["title"].as_str().unwrap().to_owned(),
-                public_key,
+                fingerprint,
             };
             state.keys.push(key.clone());
             json("201 Created", key.json())
@@ -236,9 +271,49 @@ fn device_login_stores_the_token() {
     assert_eq!(requests.len(), 1);
     assert!(requests[0].contains("client_id=shl"), "{requests:?}");
     assert!(requests[0].contains("scope=api"), "{requests:?}");
+
+    // A logout ends the token on the server, or says that it stays valid.
+    let (_, stderr) = shl.ok(dir, &["auth", "logout", url]);
+    assert!(stderr.contains("Revoked its token"), "{stderr}");
+    let login = ["auth", "login", url, "--with-token"];
+    shl.ok_with_stdin(dir, &login, &format!("{TOKEN}\n"));
+    let (_, stderr) = shl.ok(dir, &["auth", "logout", url]);
+    assert!(stderr.contains("stays valid"), "{stderr}");
+    // One that ended on the server needs no warning.
+    shl.ok_with_stdin(dir, &login, "ended\n");
+    let (_, stderr) = shl.ok(dir, &["auth", "logout", url]);
+    assert!(!stderr.contains("valid"), "{stderr}");
+    assert_eq!(mock.refused(), ["DELETE /api/v1/user/token"]);
+    let (stdout, _) = shl.ok(dir, &["auth", "list"]);
+    assert_eq!(stdout, "");
 }
 
-/// `shl key add` takes a file or jj's `signing.key`; `list` and `remove`
+/// A credentials file that can't take the token stops a login before the user approves it.
+#[test]
+fn device_login_checks_the_credentials_file_first() {
+    let mock = Mock::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let shl = Shl::new(dir, None);
+    std::fs::write(
+        &shl.credentials,
+        "[servers.\"https://host\"]\ntoken = \"s3cret\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let private = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(&shl.credentials, private).unwrap();
+    }
+    let url = mock.server.url.as_str();
+    let stderr = shl.fails(dir, &["auth", "login", url, "--no-browser"]);
+    assert!(stderr.contains("line 2"), "{stderr}");
+    assert!(!stderr.contains("s3cret"), "{stderr}");
+    assert!(mock.state.lock().unwrap().device_requests.is_empty());
+}
+
+/// `shl key add` takes a file or jj's `signing.key`, and signs with it; `list` and `remove`
 /// (by fingerprint) manage the keys.
 #[test]
 fn key_add_list_remove() {
@@ -248,26 +323,26 @@ fn key_add_list_remove() {
     let shl = Shl::new(dir, Some(TOKEN));
     let url = mock.server.url.as_str();
 
+    // A long comment is cut to what the server takes.
+    let laptop = make_key(
+        &dir.join("laptop"),
+        &format!("alice@laptop {}", "x".repeat(120)),
+    );
     let public = dir.join("laptop.pub");
-    std::fs::write(&public, format!("{KEY}\n")).unwrap();
-    let (_, stderr) = shl.ok(
-        dir,
-        &["key", "add", public.to_str().unwrap(), "--server", url],
-    );
+    let add = ["key", "add", public.to_str().unwrap(), "--server", url];
+    let (_, stderr) = shl.ok(dir, &add);
     assert!(stderr.contains("Added signing key SHA256:"), "{stderr}");
-    assert_eq!(mock.keys()[0].title, "alice@laptop");
-    assert_eq!(mock.keys()[0].public_key, KEY);
+    assert!(mock.keys()[0].title.starts_with("alice@laptop x"));
+    assert_eq!(mock.keys()[0].title.len(), 100);
+    assert_eq!(mock.keys()[0].fingerprint, laptop);
 
-    let stderr = shl.fails(
-        dir,
-        &["key", "add", public.to_str().unwrap(), "--server", url],
-    );
+    let stderr = shl.fails(dir, &add);
     assert!(stderr.contains("key_exists"), "{stderr}");
 
-    // jj's signing key: a private key path, whose `.pub` file is read.
+    // jj's signing key: a private key path, also without its `.pub` file.
     let private = dir.join("id_desk");
-    std::fs::write(&private, "-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
-    std::fs::write(dir.join("id_desk.pub"), format!("{OTHER_KEY}\n")).unwrap();
+    let desk = make_key(&private, "alice@desk");
+    std::fs::remove_file(dir.join("id_desk.pub")).unwrap();
     let stderr = shl.fails(dir, &["key", "add", "--server", url]);
     assert!(stderr.contains("signing.backend"), "{stderr}");
     std::fs::write(
@@ -280,7 +355,18 @@ fn key_add_list_remove() {
     .unwrap();
     shl.ok(dir, &["key", "add", "--server", url, "--title", "desk"]);
     assert_eq!(mock.keys()[1].title, "desk");
-    assert_eq!(mock.keys()[1].public_key, OTHER_KEY);
+    assert_eq!(mock.keys()[1].fingerprint, desk);
+
+    // Someone else's public key, whose private half isn't here.
+    make_key(&dir.join("other"), "bob@desk");
+    std::fs::remove_file(dir.join("other")).unwrap();
+    let other = dir.join("other.pub");
+    let stderr = shl.fails(
+        dir,
+        &["key", "add", other.to_str().unwrap(), "--server", url],
+    );
+    assert!(stderr.contains("could not sign"), "{stderr}");
+    assert_eq!(mock.keys().len(), 2);
 
     let (stdout, _) = shl.ok(dir, &["key", "list", "--server", url]);
     let lines: Vec<&str> = stdout.lines().collect();
@@ -292,7 +378,7 @@ fn key_add_list_remove() {
     );
     assert!(lines[2].contains("desk"), "{stdout}");
 
-    let fingerprint = mock.keys()[0].fingerprint();
+    let fingerprint = mock.keys()[0].fingerprint.clone();
     shl.ok(dir, &["key", "remove", &fingerprint, "--server", url]);
     assert_eq!(mock.keys().len(), 1);
     shl.ok(dir, &["key", "remove", "sigkey_2", "--server", url]);

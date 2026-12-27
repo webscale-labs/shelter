@@ -7,7 +7,9 @@
 //! (`shlj_...`):
 //! - `GET  /source` and `GET /trees/{index}`: the checkout and the pinned trees it needs
 //! - `POST /plan`: what to build, once the manifest is known
-//! - `POST /heartbeat` and `POST /progress`: extend the lease; either may answer `cancelled`
+//! - `POST /heartbeat` and `POST /progress`: extend the lease; either may answer `cancelled`. The first
+//!   heartbeat also says that the runner has the job, and it does nothing before that has an answer: the
+//!   answer to the poll may have got lost, and only a job that nobody started may start again.
 //! - `POST /artifacts`: NARs of a trunk build for the project's binary cache
 //! - `PUT  /files/{kind}/{name}` and `GET /files/{kind}/{name}`: see [`RunnerFileKind`]
 //! - `POST /ssh-cert`: the deploy certificate of an effect
@@ -31,7 +33,7 @@ pub const RUNNER_API_PREFIX: &str = "/api/v1/runner";
 /// The version of this protocol. A server refuses the polls of a runner with another one, with
 /// `426 runner_outdated` and a message that says which of the two to update. Raise it with every change
 /// that one side can't ignore.
-pub const RUNNER_PROTOCOL: u32 = 2;
+pub const RUNNER_PROTOCOL: u32 = 3;
 
 /// Default lease lifetime in seconds before the server reaps a silent runner.
 pub const DEFAULT_LEASE_TTL_SECS: u64 = 60;
@@ -377,6 +379,8 @@ pub struct EffectSshKeyRef {
     pub secret_id: String,
     pub name: String,
     pub private_key: String,
+    /// The only hosts for which the agent signs with it, `host[:port]`. Without any, all.
+    pub allowed_hosts: Vec<String>,
 }
 
 impl std::fmt::Debug for EffectSshKeyRef {
@@ -385,6 +389,7 @@ impl std::fmt::Debug for EffectSshKeyRef {
             .field("secret_id", &self.secret_id)
             .field("name", &self.name)
             .field("private_key", &"<redacted>")
+            .field("allowed_hosts", &self.allowed_hosts)
             .finish()
     }
 }

@@ -24,6 +24,7 @@ use sea_orm::{
     QueryFilter as _,
 };
 use sha2::{Digest as _, Sha256};
+use shelter_proto::host_pattern;
 use shelter_proto::pins::{self as shared_pins, ExtraFetchHost, ShelterPin, SourcePins};
 use tokio::sync::Semaphore;
 
@@ -327,18 +328,21 @@ async fn parse_locks(
     Ok(parsed.map_err(|error| format!("{error:#}")))
 }
 
-/// Extracts Shelter-hosted pins directly from a commit's lockfiles without a full tree export.
-pub(crate) async fn extract_shelter_pins_from_commit(
+/// The projects on this server that the locks of `commit` pin: none if no job can use the locks.
+pub(crate) async fn usable_shelter_pins(
     state: &AppState,
-    project_id: &ProjectId,
-    commit_hex: &str,
-) -> anyhow::Result<Vec<ShelterPin>> {
-    let commit = CommitId::try_from_hex(commit_hex).context("Invalid commit ID")?;
-    let snapshot = snapshot_of(state, project_id).await?;
-    let hosts = fetch_hosts::list_for_project(&state.db, project_id).await?;
-    Ok(commit_pins(state, &snapshot, &commit, &hosts)
-        .await?
-        .shelter)
+    project: &ProjectId,
+    commit: &str,
+) -> ApiResult<Vec<ShelterPin>> {
+    let commit = CommitId::try_from_hex(commit)
+        .ok_or_else(|| ApiError::bad_request("bad_commit_id", "Invalid commit ID"))?;
+    let snapshot = snapshot_of(state, project).await?;
+    let hosts = fetch_hosts::list_for_project(&state.db, project).await?;
+    match commit_pins(state, &snapshot, &commit, &hosts).await {
+        Ok(pins) => Ok(pins.shelter),
+        Err(LockError::Unusable(_)) => Ok(Vec::new()),
+        Err(LockError::Internal(error)) => Err(error),
+    }
 }
 
 async fn snapshot_of(state: &AppState, project: &ProjectId) -> ApiResult<Snapshot> {
@@ -658,7 +662,7 @@ fn covered_pins<'a>(pins: &SourcePins, patterns: impl Iterator<Item = &'a str>) 
                 vec![host.as_str()]
             };
             let covers = |name| {
-                let covers = |pattern: &&str| secrets::pattern_covers(pattern, name, port);
+                let covers = |pattern: &&str| host_pattern::covers(pattern, name, port);
                 patterns.iter().any(covers)
             };
             names.into_iter().any(covers)
@@ -985,6 +989,42 @@ mod tests {
             assert!(pins(&ids[1]).await.unwrap_err().contains("flake.lock"));
             assert!(ids.iter().all(kept));
         }
+    }
+
+    /// An input that checks can't fetch is named to the job, and hides its output from nobody.
+    #[tokio::test]
+    async fn an_input_on_another_host_stops_no_job_and_hides_no_output() {
+        let f = ProjectFixture::new("alice/hosts").await;
+        let id = rows::project_id(&*f.project().await);
+        let lock = serde_json::json!({
+            "version": 7, "root": "root",
+            "nodes": {
+                "root": { "inputs": { "compat": "compat" } },
+                "compat": { "locked": {
+                    "type": "tarball", "narHash": HASH_A,
+                    "url": "https://api.flakehub.com/f/pinned/edolstra/flake-compat/1.1.0/x/source.tar.gz",
+                } },
+            },
+        });
+        let mut objects = Objects::new();
+        let commit = objects.commit_files(1, &[], "c", &[("flake.lock", &lock.to_string())]);
+        f.push(objects, vec![update("main", None, Some(&commit))])
+            .await;
+        let commit = hex::encode(&commit);
+        let inputs = job_inputs(&f.state, &id, &commit).await.unwrap();
+        assert!(inputs.pins.tarballs.is_empty());
+        let [named] = &inputs.pins.unsupported[..] else {
+            panic!("{:?}", inputs.pins)
+        };
+        for part in ["\"compat\"", "api.flakehub.com", "Extra source fetch hosts"] {
+            assert!(named.contains(part), "{named}");
+        }
+        let audience = OutputAudience::of(&f.state, &id, &commit).await.unwrap();
+        let refusal = audience
+            .refusal(&f.state.db, Some(&f.bob.id))
+            .await
+            .unwrap();
+        assert_eq!(refusal, None);
     }
 
     #[tokio::test]

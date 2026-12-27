@@ -17,6 +17,7 @@ const SERVER_OPTIONS = {
   "--clone-cache-mib": "SHELTER_CLONE_CACHE_MIB",
   "--project-idle-secs": "SHELTER_PROJECT_IDLE_SECS",
   "--compact-min-packs": "SHELTER_COMPACT_MIN_PACKS",
+  "--shutdown-secs": "SHELTER_SHUTDOWN_SECS",
   "--cache-mib": "SHELTER_CACHE_MIB",
   "--ci-vmm": "SHELTER_CI_VMM",
   "--ci-image": "SHELTER_CI_IMAGE",
@@ -39,6 +40,7 @@ const SERVER_OPTIONS = {
   "--github-client-id": "GITHUB_CLIENT_ID",
   "--github-client-secret": "GITHUB_CLIENT_SECRET",
   "--admin-github-logins": "SHELTER_ADMIN_GITHUB_LOGINS",
+  "--trusted-proxies": "SHELTER_TRUSTED_PROXIES",
 };
 
 /** Splits the server options, as `--name value` or `--name=value`, from the `treat dev` options. */
@@ -87,12 +89,9 @@ function loadDotEnv(baseEnv) {
       const quote = value[0];
       value = value.slice(1, -1);
       if (quote === '"') {
-        value = value
-          .replaceAll("\\n", "\n")
-          .replaceAll("\\r", "\r")
-          .replaceAll("\\t", "\t")
-          .replaceAll('\\"', '"')
-          .replaceAll("\\\\", "\\");
+        // In one pass: an escaped backslash may stand before one of the letters.
+        const escapes = { n: "\n", r: "\r", t: "\t", '"': '"', "\\": "\\" };
+        value = value.replace(/\\([nrt"\\])/g, (_, char) => escapes[char]);
       }
     }
     loaded[key] = value;
@@ -109,7 +108,7 @@ try {
   }
   const config = json(join(local, "config.json"));
   if (!inside) {
-    inShell(config.source, "treat.mjs", args);
+    await inShell(config.source, "treat.mjs", args);
   } else {
     const dotEnv = args[0] === "dev" || args[0] === "start" ? loadDotEnv(process.env) : {};
     const env = {
@@ -121,16 +120,16 @@ try {
     };
     const cli = join(local, "bin/treat");
     if (args[0] === "check") {
-      run(cli, ["gen"], { env });
-      run("bun", ["x", "--bun", "tsc", "--noEmit"], { env });
+      await run(cli, ["gen"], { env });
+      await run("bun", ["x", "--bun", "tsc", "--noEmit"], { env });
     } else if (args[0] === "start") {
-      run(join(project, "target/release/shelter-server"), args.slice(1), { env });
+      await run(join(project, "target/release/shelter-server"), args.slice(1), { env });
     } else if (args[0] === "dev") {
       // Server options given on the command line win over the environment and `.env`.
       const server = splitServerOptions(args.slice(1));
-      run(cli, ["dev", ...server.treat], { env: { ...env, ...server.env } });
+      await run(cli, ["dev", ...server.treat], { env: { ...env, ...server.env } });
     } else {
-      run(cli, args, { env });
+      await run(cli, args, { env });
     }
   }
 } catch (error) {

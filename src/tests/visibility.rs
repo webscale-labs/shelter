@@ -64,7 +64,7 @@ use crate::server::settings::{
     self, ProjectDeletionForm, ProjectVisibilityForm, RenameProjectForm,
 };
 use crate::server::settings_wiki::{self, SaveWikiSettings};
-use crate::server::ssh_ca::UpdateProjectDeploySettings;
+use crate::server::ssh_ca::{ProjectDeploySettingsView, UpdateProjectDeploySettings};
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::{IssueId, ProjectCollaboratorId, ProjectId, UserId, WorkItemId};
 use crate::server::viewer::shell_viewer;
@@ -389,7 +389,7 @@ async fn visitors_open_the_pages_of_public_projects() {
                 reads::project_readme(path());
                 reads::revision_diff(path(), id.clone());
                 reads::flake_info(path(), None);
-                releases::project_releases(path());
+                releases::project_releases(path(), String::new(), 0);
                 releases::latest_release(path());
                 releases::project_release(path(), "v1".into());
                 releases::release_wiki_bookmarks(path());
@@ -484,13 +484,13 @@ async fn visitors_open_the_pages_of_public_projects() {
         assert_eq!(issues(endless).await.err().unwrap().code, "unauthorized");
     }
     let number = page.issues[0].number;
-    let detail = issues::issue_detail(state, visitor().await, SECRET.into(), number).await;
+    let detail = issues::issue_detail(state, visitor().await, SECRET.into(), number, None).await;
     let detail = detail.unwrap().unwrap();
     assert!(!detail.can_change_state && detail.viewer.is_none() && detail.people.is_empty());
     set_visibility(state, SECRET, ProjectVisibility::Members).await;
     let hidden = issues(query("", &[], "")).await.err().unwrap().code;
     assert_eq!(hidden, "unauthorized");
-    let hidden = issues::issue_detail(state, visitor().await, SECRET.into(), number).await;
+    let hidden = issues::issue_detail(state, visitor().await, SECRET.into(), number, None).await;
     assert_eq!(hidden.err().unwrap().code, "unauthorized");
     set_visibility(state, SECRET, ProjectVisibility::Public).await;
 
@@ -614,7 +614,7 @@ async fn visitors_read_the_proposals_of_public_projects() {
             locate_proposal(path(), 1);
             proposal_detail(path(), 1);
             proposal_links(path(), 1);
-            proposal_timeline(path(), 1);
+            proposal_timeline(path(), 1, None);
             proposal_review_progress(path(), 1);
             proposal_threads(path(), 1, None);
             proposal_range_threads(path(), 1, trunk.clone(), head.clone());
@@ -935,9 +935,9 @@ async fn rpcs_hide_a_private_project() {
             ci_automation::evaluate_flake(path(), ID.into());
             nix_eval::inspect_flake_attr(path(), None, "packages".into());
             live::project_live_stamp(path());
-            issues::issue_detail(path(), 1);
+            issues::issue_detail(path(), 1, None);
             issues::related_issues(path(), "Something broke".into());
-            releases::project_releases(path());
+            releases::project_releases(path(), String::new(), 0);
             releases::latest_release(path());
             releases::project_release(path(), "v1".into());
             releases::release_builds(path(), main());
@@ -960,7 +960,7 @@ async fn rpcs_hide_a_private_project() {
             rpc::merge_set(path(), 1, Vec::new());
             rpc::proposal_reviews(path(), 1);
             rpc::proposal_review_progress(path(), 1);
-            rpc::proposal_timeline(path(), 1);
+            rpc::proposal_timeline(path(), 1, None);
             rpc::proposal_evolution(path(), 1);
             rpc::proposal_interdiff(path(), 1, None, None, false);
             rpc::proposal_threads(path(), 1, None);
@@ -1069,6 +1069,7 @@ async fn rpcs_hide_a_private_project() {
             settings_wiki::save_wiki_settings(SaveWikiSettings {
                 path: path(),
                 project_id: bogus(),
+                opened: String::new(),
                 description: String::new(),
                 default_bookmark: main(),
             });
@@ -1088,6 +1089,9 @@ async fn rpcs_hide_a_private_project() {
                 title: "Feature".into(),
                 body: String::new(),
                 closes: Vec::new(),
+                opened_title: "Feature".into(),
+                opened_body: String::new(),
+                opened_closes: Vec::new(),
             });
             rpc::submit_proposal_review(ProposalReviewForm {
                 path: path(),
@@ -1095,6 +1099,7 @@ async fn rpcs_hide_a_private_project() {
                 review_state: ProposalReviewState::Commented,
                 body: "Hello".into(),
                 group_id: String::new(),
+                commit_ids: Vec::new(),
                 head_commit_id: ID.into(),
             });
             rpc::comment_on_proposal(ProposalCommentForm {
@@ -1271,13 +1276,24 @@ async fn every_other_rpc_hides_a_private_project() {
             ssh_ca::revoke_project_ssh_ca(path(), none());
             ssh_ca::project_deploy_settings(path());
             ssh_ca::update_project_deploy_settings(path(), UpdateProjectDeploySettings {
+                opened: ProjectDeploySettingsView {
+                    deploy_bookmarks: Vec::new(),
+                    ssh_principals: Vec::new(),
+                    known_hosts: String::new(),
+                    allowed_deploy_hosts: Vec::new(),
+                    effect_timeout_secs: 600,
+                    dry_run_ssh_enabled: false,
+                    dry_run_ssh_principals: Vec::new(),
+                    can_allow_private: false,
+                },
                 deploy_bookmarks: Vec::new(),
                 ssh_principals: Vec::new(),
                 known_hosts: String::new(),
                 allowed_deploy_hosts: Vec::new(),
-                effect_timeout_secs: None,
-                dry_run_ssh_enabled: None,
-                dry_run_ssh_principals: None,
+                effect_timeout_secs: 600,
+                dry_run_ssh_enabled: false,
+                dry_run_ssh_principals: Vec::new(),
+                accept_unreviewed: false,
             });
         }
         macro_rules! check_forms {
@@ -1397,7 +1413,8 @@ async fn lists_leave_out_private_projects() {
             let reply = rest(&app, by, "POST", path, "proposals", &[], Some(body)).await;
             assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.body);
         }
-        let review = json!({ "state": "approved" });
+        let head = hex::encode(&other);
+        let review = json!({ "state": "approved", "head_commit_id": head });
         let reply = rest(
             &app,
             &author,

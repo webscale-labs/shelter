@@ -1,7 +1,7 @@
 //! End-to-end tests for Shelter's SeaORM entities, Jetify TypeID codecs, composite primary keys,
 //! native active enums, SQL foreign-key/unique constraints, and relation traversal.
 
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use http_body_util::BodyExt as _;
 use prost::Message as _;
 use sea_orm::{
@@ -23,8 +23,8 @@ use crate::server::entities::{
     issue, issue_assignee, issue_type, issue_type_form_field, issue_type_label, issue_upvote,
     label, project, project_collaborator, proposal, proposal_change_review, proposal_diff_comment,
     proposal_diff_thread, proposal_event, proposal_file_view, proposal_issue, proposal_merge_group,
-    proposal_review, proposal_review_commit, proposal_revision, thread_comment,
-    thread_comment_revision, user, work_item, work_item_label,
+    proposal_review, proposal_review_commit, proposal_revision, thread_comment, user, work_item,
+    work_item_label,
 };
 use crate::server::enums::{
     DiffSide, FormFieldType, IssueState, ProjectRole, ProjectVisibility, ProposalEventKind,
@@ -32,11 +32,11 @@ use crate::server::enums::{
     ProposalSourceKind, ProposalState, WorkItemKind,
 };
 use crate::server::project::Limits;
-use crate::server::storage::ProjectId as StorageProjectId;
+use crate::server::storage::{ProjectId as StorageProjectId, ProjectPath};
 use crate::server::typeid::{
     self, IssueId, IssueTypeId, LabelId, ProjectCollaboratorId, ProjectId, ProposalDiffCommentId,
     ProposalDiffThreadId, ProposalEventId, ProposalId, ProposalMergeGroupId, ProposalReviewId,
-    ProposalRevisionId, ThreadCommentId, ThreadCommentRevisionId, TypeIdError, UserId, WorkItemId,
+    ProposalRevisionId, ThreadCommentId, TypeIdError, UserId, WorkItemId,
 };
 use crate::server::{db, projects, viewer};
 
@@ -190,7 +190,6 @@ fn typeid_spec_vector_and_typed_wrappers() {
     check_typeid_wrapper!(ProposalDiffThreadId, "proposal_diff_thread");
     check_typeid_wrapper!(ProposalDiffCommentId, "proposal_diff_comment");
     check_typeid_wrapper!(ThreadCommentId, "thread_comment");
-    check_typeid_wrapper!(ThreadCommentRevisionId, "thread_comment_revision");
     check_typeid_wrapper!(IssueTypeId, "issue_type");
 
     let id = UserId::new();
@@ -892,9 +891,8 @@ async fn work_items_composite_pks_constraints_and_relations() {
         .is_err()
     );
 
-    // ThreadComment + ThreadCommentRevision.
     let comment_id = ThreadCommentId::new();
-    let comment = thread_comment::ActiveModel {
+    thread_comment::ActiveModel {
         id: Set(comment_id.clone()),
         work_item_id: Set(wi_a1.clone()),
         author_id: Set(alice_id.clone()),
@@ -905,31 +903,6 @@ async fn work_items_composite_pks_constraints_and_relations() {
     .insert(&state.db)
     .await
     .unwrap();
-
-    let revision_id = ThreadCommentRevisionId::new();
-    thread_comment_revision::ActiveModel {
-        id: Set(revision_id.clone()),
-        thread_comment_id: Set(comment_id.clone()),
-        previous_content: Set("Initial comment".to_owned()),
-        created_at: Set(now),
-    }
-    .insert(&state.db)
-    .await
-    .unwrap();
-
-    let mut comment_active = comment.clone().into_active_model();
-    comment_active.content = Set("Edited comment".to_owned());
-    comment_active.updated_at = Set(now + Duration::seconds(5));
-    let comment = comment_active.update(&state.db).await.unwrap();
-    assert_eq!(comment.content, "Edited comment");
-
-    let revisions = comment
-        .find_related(thread_comment_revision::Entity)
-        .all(&state.db)
-        .await
-        .unwrap();
-    assert_eq!(revisions.len(), 1);
-    assert_eq!(revisions[0].previous_content, "Initial comment");
 
     // Proposal + ProposalReview + Composite PK 6: ProposalIssue (proposal_id, issue_id).
     let proposal_id = ProposalId::new();
@@ -1161,7 +1134,7 @@ async fn work_items_composite_pks_constraints_and_relations() {
             .is_none()
     );
     assert!(
-        thread_comment_revision::Entity::find_by_id(revision_id)
+        thread_comment::Entity::find_by_id(comment_id)
             .one(&state.db)
             .await
             .unwrap()
@@ -1604,7 +1577,7 @@ async fn proposal_tables_constraints_cascades_and_set_null() {
         trigger: Set(if version == 1 {
             ProposalRevisionTrigger::Opened
         } else {
-            ProposalRevisionTrigger::AutoRebased
+            ProposalRevisionTrigger::Pushed
         }),
         actor_id: Set(Some(bob.id.clone())),
         created_at: Set(now),
@@ -1700,4 +1673,82 @@ async fn proposal_tables_constraints_cascades_and_set_null() {
     }
     assert_eq!(count_rows(&state, "proposal_revisions").await, 1);
     assert_eq!(count_rows(&state, "proposals").await, 2);
+}
+
+/// A delete looks up the rows that refer to each deleted one. Without an index it scans their whole
+/// table each time, while nobody else can write.
+#[tokio::test]
+async fn every_foreign_key_has_an_index() {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let missing: Vec<String> = treat::assets::sqlx::query_scalar(
+        "SELECT t.name || '.' || f.\"from\" FROM sqlite_master t
+         JOIN pragma_foreign_key_list(t.name) f ON f.seq = 0
+         WHERE t.type = 'table' AND NOT EXISTS (
+             SELECT 1 FROM pragma_table_info(t.name) c WHERE c.name = f.\"from\" AND c.pk = 1
+         ) AND NOT EXISTS (
+             SELECT 1 FROM pragma_index_list(t.name) i JOIN pragma_index_info(i.name) c
+             WHERE NOT i.partial AND c.seqno = 0 AND c.name = f.\"from\"
+         ) ORDER BY 1",
+    )
+    .fetch_all(state.registry.storage().pool())
+    .await
+    .unwrap();
+    assert!(missing.is_empty(), "{missing:#?}");
+}
+
+#[tokio::test]
+async fn a_project_with_many_replies_deletes_in_no_time() {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let alice = active_user(UserId::new(), "alice", "Alice", "alice@example.com", None)
+        .insert(&state.db)
+        .await
+        .unwrap();
+    let doomed = ProjectId::new();
+    let kept = ProjectId::new();
+    for (id, path) in [(&doomed, "alice/doomed"), (&kept, "alice/kept")] {
+        active_project(id.clone(), Some(alice.id.clone()), path, path)
+            .insert(&state.db)
+            .await
+            .unwrap();
+    }
+    // `replies` for each issue.
+    for (project, issues, replies) in [(&doomed, 1_000, 10), (&kept, 5_000, 0)] {
+        for sql in [
+            "INSERT INTO work_items (id, project_id, scoped_id, kind, created_at)
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+             SELECT 'work_item_' || ?1 || i, ?1, i, 'issue', '2026-01-01T00:00:00Z' FROM n
+             WHERE ?3 >= 0 AND ?4 <> ''",
+            "INSERT INTO issues (id, work_item_id, author_id, name, body, state, created_at, updated_at)
+             SELECT 'issue_' || id, id, ?4, 'An issue', '', 'open', created_at, created_at
+             FROM work_items WHERE project_id = ?1 AND ?2 >= 0 AND ?3 >= 0",
+            "INSERT INTO thread_comments (id, work_item_id, author_id, content, created_at, updated_at)
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?3)
+             SELECT 'thread_comment_' || id || '_' || i, id, ?4, 'A reply', created_at, created_at
+             FROM work_items, n WHERE project_id = ?1 AND ?2 >= 0 AND ?3 > 0",
+        ] {
+            treat::assets::sqlx::query(sql)
+                .bind(project.as_str())
+                .bind(issues)
+                .bind(replies)
+                .bind(alice.id.as_str())
+                .execute(state.registry.storage().pool())
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(count_rows(&state, "thread_comments").await, 10_000);
+    let deleted = [(
+        StorageProjectId::from_bytes(doomed.uuid().as_bytes()).unwrap(),
+        ProjectPath::parse("alice/doomed").unwrap(),
+    )];
+    let start = std::time::Instant::now();
+    projects::remove(&state, &deleted).await;
+    let took = start.elapsed();
+    println!("deleted 10,000 replies in {took:?}");
+    assert_eq!(count_rows(&state, "thread_comments").await, 0);
+    assert_eq!(count_rows(&state, "issues").await, 5_000);
+    // It takes a tenth of a second, but other tests can hold the machine.
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
 }

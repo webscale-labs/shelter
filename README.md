@@ -209,7 +209,8 @@ For private caches, authenticate with a Shelter API token through Nix's `netrc-f
 | `--auth-key` | `SHELTER_AUTH_KEY` | `<data>/auth.key` | 64-hex-char (32-byte) auth master key; generated if omitted |
 | `--github-client-id` | `GITHUB_CLIENT_ID` | *(unset)* | GitHub OAuth App client ID |
 | `--github-client-secret` | `GITHUB_CLIENT_SECRET` | *(unset)* | GitHub OAuth App client secret |
-| `--admin-github-logins` | `SHELTER_ADMIN_GITHUB_LOGINS` | `""` | Comma-separated GitHub logins granted initial admin access |
+| `--admin-github-logins` | `SHELTER_ADMIN_GITHUB_LOGINS` | `""` | Comma-separated GitHub logins; the first account that signs in with each becomes an admin |
+| `--trusted-proxies` | `SHELTER_TRUSTED_PROXIES` | `127.0.0.0/8,::1` | Reverse proxies whose `X-Forwarded-For` names the client, for the [sign-in limits](docs/operations.md#sign-in-limits) |
 | `--s3-bucket`, `--s3-endpoint`, `--s3-region` | `SHELTER_S3_BUCKET`, `SHELTER_S3_ENDPOINT`, `SHELTER_S3_REGION` | *(unset)*, *(unset)*, `us-east-1` | Store pack files and clone snapshots in S3 (uses `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) |
 | `--ci-vmm`, `--ci-image` | `SHELTER_CI_VMM`, `SHELTER_CI_IMAGE` | *(unset)* | Paths to the Playpen VMM binary and CI guest image |
 | `--ci-cpus`, `--ci-memory-mib` | `SHELTER_CI_CPUS`, `SHELTER_CI_MEMORY_MIB` | `2`, `4096` | Virtual CPUs (1 to 16) and memory in MiB (at least 512) of each CI virtual machine |
@@ -220,8 +221,11 @@ For private caches, authenticate with a Shelter API token through Nix's `netrc-f
 | `--ci-debug-idle-secs`, `--ci-debug-session-secs` | `SHELTER_CI_DEBUG_IDLE_SECS`, `SHELTER_CI_DEBUG_SESSION_SECS` | `900`, `7200` | When a debug virtual machine stops: unused for this long, and in any case |
 | `--ci-debug-snapshot-mib`, `--ci-debug-snapshot-secs` | `SHELTER_CI_DEBUG_SNAPSHOT_MIB`, `SHELTER_CI_DEBUG_SNAPSHOT_SECS` | `16384`, `7200` | Disk budget in MiB for the state of failed builds, and how long it is kept; `0` MiB keeps none |
 | `--max-pack-mib`, `--max-inline-pack-mib` | `SHELTER_MAX_PACK_MIB`, `SHELTER_MAX_INLINE_PACK_MIB` | `1024`, `8` | Pack size limits in MiB |
+| `--upload-quota-gib` | `SHELTER_UPLOAD_QUOTA_GIB` | `128` | What one user may have uploaded that no push published yet, in GiB |
+| `--max-index-mib` | `SHELTER_MAX_INDEX_MIB` | a fifth of the memory after the caches | Limit in MiB of the memory for the commits and the object list of one project, which the server [keeps in memory](docs/operations.md#limits-of-a-push) |
 | `--clone-cache-mib`, `--cache-mib` | `SHELTER_CLONE_CACHE_MIB`, `SHELTER_CACHE_MIB` | `256`, `512` | Full-clone cache and shared object cache budgets in MiB |
 | `--project-idle-secs`, `--compact-min-packs` | `SHELTER_PROJECT_IDLE_SECS`, `SHELTER_COMPACT_MIN_PACKS` | `600`, `32` | Idle unload timeout and automatic pack compaction threshold |
+| `--shutdown-secs` | `SHELTER_SHUTDOWN_SECS` | `30` | How long the server may take to stop after SIGTERM ([docs](docs/operations.md#stopping-and-restarting)) |
 
 ### Maintenance subcommands
 
@@ -231,6 +235,7 @@ For private caches, authenticate with a Shelter API token through Nix's `netrc-f
 shelter-server prune <owner/name>                       # remove unreachable objects
 shelter-server unpin --project <owner/name> <commit>... # release pinned commits before prune
 shelter-server clear-build-cache <owner/name>           # drop what trunk CI jobs saved for later jobs
+shelter-server adopt-store                              # tie the stored files to this database (docs/storage.md)
 shelter-server token create --user <github-login>       # mint an API token
 shelter-server token list --user <github-login>
 shelter-server token revoke --user <github-login> <key>

@@ -256,7 +256,6 @@ async fn a_stored_merge_of_more_parents_stays_readable() {
     let pack = ingest_pack(&project, objects.finish(), &[])
         .await
         .unwrap()
-        .response
         .pack_id;
     // The same commit again, in another pack that is uploaded before the first is published.
     let mut again = Objects::new();

@@ -154,7 +154,8 @@ fn start_mock_shelter_server() -> MockServer {
         if !request.authorized {
             return Some(common::unauthorized());
         }
-        Some(match (request.method.as_str(), request.target.as_str()) {
+        let path = request.target.split('?').next().unwrap();
+        Some(match (request.method.as_str(), path) {
             ("GET", "/api/shelter/v1/info") => ("200 OK", PROTOBUF, server_info.clone()),
             ("GET", "/api/shelter/v1/projects/alice/demo") => {
                 ("200 OK", PROTOBUF, demo_info.clone())

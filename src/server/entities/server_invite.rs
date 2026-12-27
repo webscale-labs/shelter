@@ -14,7 +14,9 @@ pub struct Model {
     pub id: ServerInviteId,
     #[sea_orm(unique)]
     pub github_login: String,
+    #[sea_orm(indexed)]
     pub invited_by_user_id: Option<UserId>,
+    #[sea_orm(indexed)]
     pub accepted_user_id: Option<UserId>,
     pub created_at: DateTimeUtc,
     pub accepted_at: Option<DateTimeUtc>,

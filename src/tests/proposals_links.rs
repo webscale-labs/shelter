@@ -251,7 +251,7 @@ impl Fixture {
         let (status, timeline) = self.at(path, &self.carol, "GET", &resource, None).await;
         assert_eq!(status, StatusCode::OK, "{timeline}");
         let text = |value: &Value| value.as_str().unwrap().to_owned();
-        (timeline.as_array().unwrap().iter())
+        (timeline["items"].as_array().unwrap().iter())
             .filter(|item| item["kind"] == "event")
             .filter(|item| text(&item["event"]["kind"]).starts_with("link_"))
             .map(|item| {
@@ -535,7 +535,7 @@ async fn links_into_a_private_project_reveal_nothing_of_it() {
     let (_, timeline) = f
         .at(WEB, &f.dave, "GET", "proposals/1/timeline", None)
         .await;
-    let removed = (timeline.as_array().unwrap().iter())
+    let removed = (timeline["items"].as_array().unwrap().iter())
         .find(|item| item["event"]["kind"] == "link_removed")
         .unwrap();
     let payload: Value =
@@ -867,10 +867,10 @@ async fn a_database_from_before_the_links_gets_their_table() {
         .into_iter()
         .map(|row| row.try_get("", "name").unwrap())
         .collect::<BTreeSet<String>>();
-    // Both directions are looked up by an index, which deletions need too.
+    // Both directions are looked up by an index, which deletions need too, also of a user.
     assert_eq!(
         indexed,
-        ["from_proposal_id", "to_proposal_id"]
+        ["created_by_id", "from_proposal_id", "to_proposal_id"]
             .map(str::to_owned)
             .into()
     );

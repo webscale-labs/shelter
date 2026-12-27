@@ -9,7 +9,7 @@ export default async function EditIssuePage({ request, response }: PageProps) {
   const path = projectPath(request.params);
   const number = scopedNumber(request.params.number);
   if (number === null) return response.notFound();
-  const detail = await issueDetail(path, number);
+  const detail = await issueDetail(path, number, null);
   if (!detail?.canChangeState) return response.notFound();
   const href = projectHref(path, "/issues/[number]", { number });
   return (

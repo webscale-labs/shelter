@@ -14,8 +14,8 @@
 //! * `change_id`: the reverse-hex `change-id` header, else
 //!   [`synthetic_change_id`].
 //! * `description`: the message, lossily decoded as UTF-8.
-//! * `author`/`committer`: `JJ_EMPTY_STRING` stands for an empty name or
-//!   email.
+//! * `author`/`committer`: names and emails without the white space around
+//!   them; `JJ_EMPTY_STRING` stands for an empty one.
 //! * `signed`: a `gpgsig` or `gpgsig-sha256` header is present.
 //!
 //! Unknown headers are ignored; they survive transfer because payloads are
@@ -28,6 +28,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::str::Utf8Chunk;
 
 use bytes::Bytes;
 use sha1::Digest as _;
@@ -40,6 +41,16 @@ use crate::pb::tree_entry::Value;
 
 /// Name of the object format implemented by this module.
 pub const FORMAT_NAME: &str = "git";
+
+/// The largest commit that a server accepts. It keeps every commit decoded in memory.
+pub const MAX_COMMIT_SIZE: u64 = 4 << 20;
+
+/// The largest tree that a server accepts: a folder of about 800,000 files. It decodes a tree as a
+/// whole, which takes a few times its size.
+pub const MAX_TREE_SIZE: u64 = 32 << 20;
+
+/// The largest symlink target that a server accepts.
+pub const MAX_SYMLINK_SIZE: u64 = 1 << 20;
 
 const JJ_TREES_HEADER: &[u8] = b"jj:trees";
 const JJ_CONFLICT_LABELS_HEADER: &[u8] = b"jj:conflict-labels";
@@ -110,6 +121,8 @@ pub enum DecodeCommitError {
     ChangeIdTooLong { change_id_len: usize, id_len: usize },
     #[error("truncated commit header")]
     TruncatedHeader,
+    #[error("no empty line after the commit headers")]
+    MissingSeparator,
     #[error("malformed commit header line {0:?}")]
     MalformedHeaderLine(String),
     #[error("expected {expected:?} header, found {found:?}")]
@@ -123,6 +136,10 @@ pub enum DecodeCommitError {
     MalformedTree,
     #[error("malformed parent header")]
     MalformedParent,
+    #[error("the encoding header has several lines")]
+    MalformedEncoding,
+    #[error("the root commit is named as a parent")]
+    RootParent,
     #[error("malformed signature {value:?}: {reason}")]
     MalformedSignature { value: String, reason: &'static str },
     #[error("signature {0:?} has a timestamp out of range")]
@@ -191,10 +208,29 @@ pub fn object_id(
     if id_len != 20 {
         return Err(UnsupportedIdLength(id_len));
     }
-    let mut hasher = sha1::Sha1::new();
-    hasher.update(format!("{} {}\0", git_type(kind), payload.len()).as_bytes());
+    let mut hasher = ObjectHasher::new(kind, payload.len() as u64);
     hasher.update(payload);
-    Ok(hasher.finalize().to_vec())
+    Ok(hasher.finish().to_vec())
+}
+
+/// Computes the Git object ID of a payload that arrives in pieces.
+pub struct ObjectHasher(sha1::Sha1);
+
+impl ObjectHasher {
+    /// For a payload of `size` bytes stored as `kind`.
+    pub fn new(kind: ObjectKind, size: u64) -> Self {
+        let mut hasher = sha1::Sha1::new();
+        hasher.update(format!("{} {size}\0", git_type(kind)).as_bytes());
+        Self(hasher)
+    }
+
+    pub fn update(&mut self, piece: &[u8]) {
+        self.0.update(piece);
+    }
+
+    pub fn finish(self) -> [u8; 20] {
+        self.0.finalize().into()
+    }
 }
 
 /// Compares two tree entry names in Git order: byte-wise, with tree names
@@ -305,16 +341,16 @@ struct Header<'a> {
     range: std::ops::Range<usize>,
 }
 
-/// Splits a raw commit into headers and message.
-fn split_commit(payload: &[u8]) -> Result<(Vec<Header<'_>>, &[u8]), DecodeCommitError> {
+/// Splits a raw commit into headers and message; no message if there is no empty line before it.
+fn split_commit(payload: &[u8]) -> Result<(Vec<Header<'_>>, Option<&[u8]>), DecodeCommitError> {
     let mut headers = Vec::new();
     let mut pos = 0;
     loop {
         if pos == payload.len() {
-            return Ok((headers, &[]));
+            return Ok((headers, None));
         }
         if payload[pos] == b'\n' {
-            return Ok((headers, &payload[pos + 1..]));
+            return Ok((headers, Some(&payload[pos + 1..])));
         }
         let line_end = |from: usize| {
             payload[from..]
@@ -367,7 +403,14 @@ pub fn decode_object_id(hex: &[u8], id_len: usize) -> Option<Bytes> {
     if hex.len() != 2 * id_len || hex.iter().any(|b| b.is_ascii_uppercase()) {
         return None;
     }
-    hex::decode(hex).ok().map(Bytes::from)
+    decode_hex(hex)
+}
+
+/// Decodes hex into exactly as many bytes as there are: a `Vec` that grew takes twice the memory.
+fn decode_hex(hex: &[u8]) -> Option<Bytes> {
+    let mut bytes = vec![0; hex.len() / 2];
+    hex::decode_to_slice(hex, &mut bytes).ok()?;
+    Some(bytes.into())
 }
 
 /// Decodes jj's "reverse hex" (digits `z` to `k` for 0 to 15, either case),
@@ -445,8 +488,22 @@ fn parse_time(time: &str) -> Option<(i64, i32)> {
     Some((seconds, offset))
 }
 
+/// `text` without the Unicode white space around it. Bytes that aren't UTF-8 are no white space.
+fn trim(text: &[u8]) -> &[u8] {
+    let blank = |chunk: Option<Utf8Chunk<'_>>, kept: fn(&str) -> &str| {
+        chunk.map_or(0, |chunk| chunk.valid().len() - kept(chunk.valid()).len())
+    };
+    let text = &text[blank(text.utf8_chunks().next(), str::trim_start)..];
+    let last = text
+        .utf8_chunks()
+        .last()
+        .filter(|chunk| chunk.invalid().is_empty());
+    &text[..text.len() - blank(last, str::trim_end)]
+}
+
 /// Decodes an `author`/`committer` value (`name <email> seconds ±hhmm`).
-/// An unparsable time decodes as the epoch in UTC, like jj does.
+/// An unparsable time decodes as the epoch in UTC, like jj does. Other bytes after the email than
+/// those of times are an error.
 fn decode_signature(value: &[u8]) -> Result<pb::Signature, DecodeCommitError> {
     let lossy = || String::from_utf8_lossy(value).into_owned();
     let bad = |reason| DecodeCommitError::MalformedSignature {
@@ -482,6 +539,9 @@ fn decode_signature(value: &[u8]) -> Result<pb::Signature, DecodeCommitError> {
         .iter()
         .position(|&b| !matches!(b, b'+' | b'-' | b'0'..=b'9' | b' ' | b'\t'))
         .unwrap_or(rest.len());
+    if time_len < rest.len() {
+        return Err(bad("unexpected bytes after the time"));
+    }
     // Only ASCII bytes pass the filter above.
     let time = std::str::from_utf8(&rest[..time_len]).unwrap_or_default();
     let (seconds, offset) = parse_time(time).unwrap_or((0, 0));
@@ -490,10 +550,13 @@ fn decode_signature(value: &[u8]) -> Result<pb::Signature, DecodeCommitError> {
         .ok_or_else(|| DecodeCommitError::TimestampOutOfRange(lossy()))?;
 
     let text = |bytes: &[u8]| {
+        let bytes = trim(bytes);
         if bytes == EMPTY_STRING_PLACEHOLDER {
             String::new()
         } else {
-            String::from_utf8_lossy(bytes).into_owned()
+            let mut text = String::from_utf8_lossy(bytes).into_owned();
+            text.shrink_to_fit();
+            text
         }
     };
     Ok(pb::Signature {
@@ -509,7 +572,8 @@ fn decode_signature(value: &[u8]) -> Result<pb::Signature, DecodeCommitError> {
 /// `id` is the commit's object ID (used for the synthetic change ID); it is
 /// not verified here. Commits jj could not read (bad `jj:trees` or
 /// `jj:conflict-labels` headers, missing or misordered `tree`, `author` and
-/// `committer` headers) are rejected.
+/// `committer` headers, no empty line after the headers) are rejected, and so are
+/// those that name the root commit as a parent, which Git can't read.
 pub fn decode_commit(
     id: &[u8],
     payload: &[u8],
@@ -542,8 +606,19 @@ pub fn decode_commit(
             decode_object_id(&header.value, id_len).ok_or(DecodeCommitError::MalformedParent)?,
         );
     }
+    if parents.contains(&format.root_commit_id) {
+        return Err(DecodeCommitError::RootParent);
+    }
     let author = decode_signature(&expect_header(&mut headers, "author")?)?;
     let committer = decode_signature(&expect_header(&mut headers, "committer")?)?;
+    let message = message.ok_or(DecodeCommitError::MissingSeparator)?;
+    // gitoxide reads an `encoding` here as one line, and nowhere else.
+    if headers
+        .peek()
+        .is_some_and(|header| header.name == b"encoding" && header.multi_line)
+    {
+        return Err(DecodeCommitError::MalformedEncoding);
+    }
     let extra: Vec<Header<'_>> = headers.collect();
     let find = |name: &[u8]| {
         extra
@@ -555,24 +630,21 @@ pub fn decode_commit(
     if parents.is_empty() {
         parents.push(format.root_commit_id.clone());
     }
+    parents.shrink_to_fit();
 
     let (root_tree, extra_trees) = match find(JJ_TREES_HEADER) {
         None => (vec![tree], Vec::new()),
         Some(value) => {
-            let terms = value
+            let mut terms = value
                 .split(|&b| b == b' ')
-                .map(|hex| {
-                    hex::decode(hex)
-                        .ok()
-                        .filter(|id| id.len() == id_len)
-                        .map(Bytes::from)
-                })
+                .map(|hex| decode_hex(hex).filter(|id| id.len() == id_len))
                 .collect::<Option<Vec<_>>>()
                 .ok_or(DecodeCommitError::InvalidJjTrees)?;
             // A single term is a resolved tree, which jj writes as a plain `tree` header.
             if terms.len() == 1 || !is_valid_term_count(terms.len()) {
                 return Err(DecodeCommitError::JjTreesTermCount(terms.len()));
             }
+            terms.shrink_to_fit();
             let extra_trees = if terms.contains(&tree) {
                 Vec::new()
             } else {
@@ -587,7 +659,8 @@ pub fn decode_commit(
         Some(value) => {
             let value =
                 std::str::from_utf8(value).map_err(|_| DecodeCommitError::ConflictLabelsNotUtf8)?;
-            let labels: Vec<String> = value.split_terminator('\n').map(str::to_owned).collect();
+            let mut labels: Vec<String> = value.split_terminator('\n').map(str::to_owned).collect();
+            labels.shrink_to_fit();
             if !is_valid_term_count(labels.len()) {
                 return Err(DecodeCommitError::ConflictLabelsEvenCount(labels.len()));
             }
@@ -611,13 +684,16 @@ pub fn decode_commit(
         .iter()
         .any(|header| header.name == b"gpgsig" || header.name == b"gpgsig-sha256");
 
+    let mut description = String::from_utf8_lossy(message).into_owned();
+    description.shrink_to_fit();
+
     Ok(pb::Commit {
         parents,
         root_tree,
         extra_trees,
         conflict_labels,
         change_id: Bytes::from(change_id),
-        description: String::from_utf8_lossy(message).into_owned(),
+        description,
         author: Some(author),
         committer: Some(committer),
         signed,
@@ -1400,20 +1476,22 @@ pub(crate) mod tests {
         let commit = decode(
             b"tree ade4496f7829947054a03060127e2eeb3e4286a4\n\
               author A <a@b> 1 +0000\n\
-              committer A <a@b> 1 +0000\n",
+              committer A <a@b> 1 +0000\n\n",
         )
         .unwrap();
         assert_eq!(commit.description, "");
 
         // Unparsable times decode as the epoch, like jj.
         let commit = decode(
-            b"tree ade4496f7829947054a03060127e2eeb3e4286a4\n\
-              author A <a@b> soon\n\
-              committer A <a@b> 12 +0x00\n\n",
+            "tree ade4496f7829947054a03060127e2eeb3e4286a4\n\
+              author  \u{a0}A  < a@b\t> + -\n\
+              committer A <a@b> 12 +-100\n\n"
+                .as_bytes(),
         )
         .unwrap();
         let author = commit.author.unwrap();
         assert_eq!((author.timestamp_millis, author.tz_offset_minutes), (0, 0));
+        assert_eq!((&*author.name, &*author.email), ("A", "a@b"));
         let committer = commit.committer.unwrap();
         assert_eq!(
             (committer.timestamp_millis, committer.tz_offset_minutes),
@@ -1426,7 +1504,7 @@ pub(crate) mod tests {
         let commit_id = [1; 20];
         let decode = |payload: &[u8]| decode_commit(&commit_id, payload, &format());
         let tree = "tree ade4496f7829947054a03060127e2eeb3e4286a4\n";
-        let sig = "author A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n";
+        let sig = "author A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\n";
         // Missing or misordered headers.
         assert!(decode(sig.as_bytes()).is_err());
         assert!(decode(tree.as_bytes()).is_err());
@@ -1449,8 +1527,25 @@ pub(crate) mod tests {
                 .is_err()
         );
         // Truncated header line and header without a value separator.
-        assert!(decode(format!("{tree}{sig}foo bar").as_bytes()).is_err());
-        assert!(decode(format!("{tree}{sig}foo\n\nmsg").as_bytes()).is_err());
+        let headers = sig.trim_end();
+        assert!(decode(format!("{tree}{headers}\nfoo bar").as_bytes()).is_err());
+        assert!(decode(format!("{tree}{headers}\nfoo\n\nmsg").as_bytes()).is_err());
+        // jj reads neither headers without an end nor bytes after a time, and Git no parent zero.
+        assert!(decode(format!("{tree}{sig}").as_bytes()).is_ok());
+        assert_eq!(
+            decode(format!("{tree}{headers}\n").as_bytes()),
+            Err(DecodeCommitError::MissingSeparator)
+        );
+        let late = sig.replacen("+0000", "+0000 soon", 1);
+        assert!(matches!(
+            decode(format!("{tree}{late}").as_bytes()),
+            Err(DecodeCommitError::MalformedSignature { .. })
+        ));
+        let zero = "0".repeat(40);
+        assert_eq!(
+            decode(format!("{tree}parent {zero}\n{sig}").as_bytes()),
+            Err(DecodeCommitError::RootParent)
+        );
         // Wrong commit id length.
         assert!(decode_commit(&[1; 19], COMMIT_ROOT, &format()).is_err());
         // Truncated real commits never panic.

@@ -8,7 +8,7 @@ use crate::server::typeid::{IssueId, UserId};
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub issue_id: IssueId,
-    #[sea_orm(primary_key, auto_increment = false)]
+    #[sea_orm(primary_key, auto_increment = false, indexed)]
     pub user_id: UserId,
     /// The user who made this assignment, when known.
     pub assigned_by: Option<UserId>,

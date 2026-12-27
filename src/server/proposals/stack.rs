@@ -11,17 +11,18 @@
 //!   [`MAX_STACK_COMMITS`]. [`Stack::new`] builds one from commits already in that order.
 //!   Commits that a merge landed on the target under other commit IDs are no part of the stack
 //!   ([`landed`]), just as if they had landed as they are.
-//! - [`Stack::is_choke_point`] / [`Stack::choke_points`] / [`Stack::cut_index`]: where a cut
-//!   may go, and why a change cannot be one ([`CutProblem`]).
+//! - [`Stack::choke_points`] / [`Stack::cut_index`]: where a cut may go, and why a change cannot
+//!   be one ([`CutProblem`]).
 //! - [`Stack::partition`] → [`Partition`]: the ordered unmerged [`Group`]s of a list of cuts
 //!   (boundary change IDs), the tail group last, plus the cuts that do not apply
 //!   ([`CutIssue`]).
-//! - [`reconcile`] → [`Reconciliation`]: after a push, snaps each broken cut to the nearest
-//!   surviving choke point among its ancestors in the previous stack, or drops it; each
-//!   [`CutDecision`] is one `cut_reconciled` event.
-//! - [`approvals`]: per group, the users whose latest reviews approve exactly its commits
-//!   ([`Review`]). Which of them count toward the gate (maintainers, the author excluded) is
-//!   the caller's [`GroupStatus`].
+//! - [`reconcile`]: after a push, snaps each broken cut to the nearest surviving choke point among
+//!   its ancestors in the previous stack, or drops it; each [`CutDecision`] is one
+//!   `cut_reconciled` event.
+//! - [`Stack::draft_changes`] and [`Stack::holds`]: which changes are part of a draft, so that they
+//!   stay one in whatever group a moved cut puts them.
+//! - [`approvals`]: per group, the users who approve each of its commits. Which of them count
+//!   toward the gate (maintainers, the author excluded) is the caller's [`GroupStatus`].
 //! - [`gates`] → [`MergeGates`] per group: role, approvals, checks ([`ChecksGate`]: passed,
 //!   failed, pending, or missing for the exact candidate; enforced when required and CI exists),
 //!   conflicts, verified signatures (after
@@ -63,12 +64,10 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 use jj_lib::revset::ResolvedRevsetExpression;
 use sea_orm::ConnectionTrait;
-use sea_orm::DbErr;
 use sea_orm::FromQueryResult;
 use treat::axum::http::StatusCode;
 
 use crate::server::enums::ProjectRole;
-use crate::server::enums::ProposalReviewState;
 use crate::server::enums::ProposalState;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
@@ -80,7 +79,7 @@ use crate::server::repo::jj_repo::jj_err;
 use crate::server::repo::job;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::server_signing;
-use crate::server::signing::{CommitSignature, KeyRing};
+use crate::server::signing::{self, CommitSignature, KeyRing};
 use crate::server::typeid::ProjectId;
 
 /// Most commits a stack may hold; [`load`] refuses a larger one with `stack_too_large`. Those that
@@ -226,6 +225,20 @@ impl Stack {
         &self.landed
     }
 
+    /// Whether landing the whole stack with the `rebase` strategy keeps every commit: each one has a
+    /// parent in the stack or sits on its base, and none on a commit that landed as another one. If
+    /// not, a merge rewrites commits of the first group already, with either strategy.
+    pub fn keeps_commits(&self) -> bool {
+        self.is_landed()
+            || self.commits.iter().all(|commit| {
+                let mut parents = commit.parents.iter();
+                parents
+                    .clone()
+                    .any(|parent| *parent == self.base || self.by_commit.contains_key(parent))
+                    && !parents.any(|parent| self.landed.contains_key(parent))
+            })
+    }
+
     /// Whether every commit landed before. The stack then still holds the head, for a merge to
     /// record that.
     pub fn is_landed(&self) -> bool {
@@ -254,7 +267,7 @@ impl Stack {
         db: &C,
         keys: &KeyRing,
         project_id: &ProjectId,
-    ) -> Result<(), DbErr> {
+    ) -> ApiResult<()> {
         verify_signatures(db, keys, project_id, &mut self.commits).await
     }
 
@@ -298,11 +311,6 @@ impl Stack {
     /// The last commit of a group, which checks and merges target; `None` for an empty group.
     pub fn tip(&self, group: &Group) -> Option<&StackCommit> {
         self.group_commits(group).last()
-    }
-
-    /// Whether a cut may follow `commits[index]` (never the head).
-    pub fn is_choke_point(&self, index: usize) -> bool {
-        self.choke_points.get(index).copied().unwrap_or(false)
     }
 
     /// The indices that may take a cut, in order.
@@ -359,6 +367,48 @@ impl Stack {
         Partition { groups, issues }
     }
 
+    /// The changes of the groups of `partition` that `drafts` names by their boundary (`None`: the
+    /// tail group). Of a cut that doesn't apply to the stack, only the change itself is known.
+    pub fn draft_changes(
+        &self,
+        partition: &Partition,
+        drafts: &HashSet<Option<ChangeId>>,
+    ) -> HashSet<ChangeId> {
+        let groups = partition.groups.iter();
+        groups
+            .filter(|group| drafts.contains(&group.boundary))
+            .flat_map(|group| self.group_commits(group))
+            .map(|commit| &commit.change_id)
+            .chain(drafts.iter().flatten())
+            .cloned()
+            .collect()
+    }
+
+    /// Whether `group` has one of `changes`.
+    pub fn holds(&self, group: &Group, changes: &HashSet<ChangeId>) -> bool {
+        let mut commits = self.group_commits(group).iter();
+        commits.any(|commit| changes.contains(&commit.change_id))
+    }
+
+    /// The changes with a commit below one of `changes` that `after` no longer has, whose own commit
+    /// it has no longer either: `after` may hold there what the missing change had.
+    pub fn rewritten_below(&self, after: &Stack, changes: &HashSet<ChangeId>) -> Vec<ChangeId> {
+        let mut below: HashSet<&CommitId> = HashSet::new();
+        let mut rewritten = Vec::new();
+        for commit in self.commits.iter().rev() {
+            let is_below = below.contains(&commit.commit_id);
+            if is_below && !after.by_commit.contains_key(&commit.commit_id) {
+                rewritten.push(commit.change_id.clone());
+            }
+            let gone = changes.contains(&commit.change_id)
+                && !after.by_change.contains_key(&commit.change_id);
+            if is_below || gone {
+                below.extend(&commit.parents);
+            }
+        }
+        rewritten
+    }
+
     /// The index of the one commit of `change_id`; `None` when absent or divergent.
     fn single_index(&self, change_id: &ChangeId) -> Option<usize> {
         match self.by_change.get(change_id).map(Vec::as_slice) {
@@ -375,14 +425,17 @@ pub async fn verify_signatures<C: ConnectionTrait>(
     keys: &KeyRing,
     project_id: &ProjectId,
     commits: &mut [StackCommit],
-) -> Result<(), DbErr> {
-    for commit in commits.iter_mut() {
-        commit.signature = keys.verify_secure_sig(commit.secure_sig.as_ref());
+) -> ApiResult<()> {
+    let made = commits.iter().map(|commit| commit.secure_sig.as_ref());
+    let made = signing::verify_commits(keys, made).await?;
+    for (commit, signature) in commits.iter_mut().zip(made) {
+        commit.signature = signature;
     }
     let signatures = commits
         .iter_mut()
         .map(|commit| (commit.commit_id.hex(), &mut commit.signature));
-    server_signing::settle(db, keys, project_id, signatures).await
+    server_signing::settle(db, keys, project_id, signatures).await?;
+    Ok(())
 }
 
 /// A stack over [`MAX_STACK_COMMITS`] commits.
@@ -511,6 +564,30 @@ pub(super) fn unlanded(
     Ok(ids)
 }
 
+/// The commits among `ids`, in any order, that the target at `base` has, as they are or under other
+/// commit IDs ([`landed`]).
+pub(super) async fn on_target(
+    project: &Project,
+    base: &CommitId,
+    mut ids: Vec<CommitId>,
+) -> ApiResult<HashSet<CommitId>> {
+    let mut found: HashSet<CommitId> = project.with_graph(|graph| {
+        // A commit is added to the graph after its parents.
+        ids.sort_by_key(|id| graph.lookup(id.as_bytes()));
+        let inside = graph.ancestors(graph.lookup(base.as_bytes()));
+        ids.iter()
+            .filter(|id| {
+                let node = graph.lookup(id.as_bytes());
+                node.is_some_and(|node| inside[node as usize])
+            })
+            .cloned()
+            .collect()
+    });
+    ids.retain(|id| !found.contains(id));
+    found.extend(landed(project, base, &ids).await?.into_keys());
+    Ok(found)
+}
+
 /// Whether [`load`] failed because the stack cannot be read: a pruned commit, or too many.
 pub fn unreadable(err: &ApiError) -> bool {
     matches!(err.code, "object_not_found" | "stack_too_large")
@@ -521,10 +598,33 @@ pub fn unreadable(err: &ApiError) -> bool {
 /// `base` or `head` is `object_not_found`; more than [`MAX_STACK_COMMITS`] commits is
 /// `stack_too_large`. Commits that [`landed`] before are left out.
 pub async fn load(snapshot: &Snapshot, base: &CommitId, head: &CommitId) -> ApiResult<Stack> {
-    let project = snapshot.project().clone();
     let ids = walk(snapshot, base, head).await?;
-    let landed = landed(&project, base, &ids).await?;
+    let landed = landed(snapshot.project(), base, &ids).await?;
     let ids = unlanded(ids, &landed)?;
+    read(snapshot, base, head, ids, landed).await
+}
+
+/// The stack of a proposal whose `head` the target at `base` has as it is, such as after a
+/// fast-forward of another proposal with the same commits: the head alone, landed as itself, as
+/// [`load`] gives a stack that landed under other commit IDs.
+pub(super) async fn load_landed(
+    snapshot: &Snapshot,
+    base: &CommitId,
+    head: &CommitId,
+) -> ApiResult<Stack> {
+    let landed = HashMap::from([(head.clone(), head.clone())]);
+    read(snapshot, base, head, vec![head.clone()], landed).await
+}
+
+/// The stack of the commits `ids`, as a job.
+async fn read(
+    snapshot: &Snapshot,
+    base: &CommitId,
+    head: &CommitId,
+    ids: Vec<CommitId>,
+    landed: HashMap<CommitId, CommitId>,
+) -> ApiResult<Stack> {
+    let project = snapshot.project().clone();
     let repo = snapshot.repo().clone();
     let (base, head) = (base.clone(), head.clone());
     let timeout = project.limits().revset_timeout;
@@ -601,23 +701,16 @@ pub struct CutDecision {
     pub new: Option<ChangeId>,
 }
 
-/// The cuts after [`reconcile`], in topological order of the current stack, and what happened
-/// to the broken ones, in the order they were handled.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Reconciliation {
-    pub cuts: Vec<ChangeId>,
-    pub decisions: Vec<CutDecision>,
-}
-
 /// Fits the `cuts` of `previous` to `current` (Section 4, step 4). A cut that is still valid
 /// stays. A broken one (abandoned, squashed, now inside a fork, now the head, or divergent)
 /// walks its ancestors in `previous`, nearest first, to the first whose change is a valid cut
 /// of `current`, and moves there, unless another cut holds that place, which drops it, as does
 /// finding none. Broken cuts are handled from the oldest, so a lower cut keeps its place over
-/// a higher one snapping onto it. Repeated cuts count once.
-pub fn reconcile(previous: &Stack, current: &Stack, cuts: &[ChangeId]) -> Reconciliation {
+/// a higher one snapping onto it. Repeated cuts count once. Gives what happened to the broken cuts,
+/// in the order they were handled.
+pub fn reconcile(previous: &Stack, current: &Stack, cuts: &[ChangeId]) -> Vec<CutDecision> {
     let mut seen = HashSet::new();
-    let mut held: BTreeMap<usize, ChangeId> = BTreeMap::new();
+    let mut held: HashSet<usize> = HashSet::new();
     let mut broken = Vec::new();
     for cut in cuts {
         if !seen.insert(cut) {
@@ -625,7 +718,7 @@ pub fn reconcile(previous: &Stack, current: &Stack, cuts: &[ChangeId]) -> Reconc
         }
         match current.cut_index(cut) {
             Ok(index) => {
-                held.insert(index, cut.clone());
+                held.insert(index);
             }
             Err(_) => broken.push((previous.single_index(cut), cut)),
         }
@@ -636,20 +729,14 @@ pub fn reconcile(previous: &Stack, current: &Stack, cuts: &[ChangeId]) -> Reconc
     for (start, cut) in broken {
         let new = start
             .and_then(|start| snap(previous, current, start))
-            .filter(|(index, _)| !held.contains_key(index))
-            .map(|(index, change)| {
-                held.insert(index, change.clone());
-                change
-            });
+            .filter(|(index, _)| held.insert(*index))
+            .map(|(_, change)| change);
         decisions.push(CutDecision {
             old: cut.clone(),
             new,
         });
     }
-    Reconciliation {
-        cuts: held.into_values().collect(),
-        decisions,
-    }
+    decisions
 }
 
 /// The nearest proper ancestor of `previous.commits[start]` in `previous` whose change is a
@@ -677,60 +764,29 @@ fn snap(previous: &Stack, current: &Stack, start: usize) -> Option<(usize, Chang
     None
 }
 
-/// A submitted review, as the approval rule needs it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Review<U, K> {
-    pub user: U,
-    /// Orders a user's reviews; the greatest is the latest.
-    pub order: K,
-    pub state: ProposalReviewState,
-    /// The commit reviewed for each change the review covers.
-    pub commits: HashMap<ChangeId, CommitId>,
-}
-
 /// For each group, the users who approve it, sorted (Section 4, step 5): `U` approves a group
-/// iff for each of its commits, `U`'s latest non-comment review covering the commit's change
-/// is `approved` and reviewed exactly that commit. An empty group has no approvers. Whether
-/// an approver counts (the author does not) is the caller's to decide.
-pub fn approvals<U: Ord + Clone, K: Ord>(
+/// iff `approved` has each of its commits, which are those that `U`'s latest verdict on their change
+/// approves. An empty group has no approvers. Whether an approver counts (the author does not) is
+/// the caller's to decide.
+pub fn approvals<U: Ord + Clone>(
     stack: &Stack,
     groups: &[Group],
-    reviews: &[Review<U, K>],
+    approved: &BTreeMap<U, HashSet<CommitId>>,
 ) -> Vec<Vec<U>> {
-    let mut ordered: Vec<&Review<U, K>> = reviews
-        .iter()
-        .filter(|review| review.state != ProposalReviewState::Commented)
-        .collect();
-    ordered.sort_by(|a, b| a.order.cmp(&b.order));
-    let mut latest: BTreeMap<&U, HashMap<&ChangeId, (ProposalReviewState, &CommitId)>> =
-        BTreeMap::new();
-    for review in ordered {
-        let user = latest.entry(&review.user).or_default();
-        for (change, commit) in &review.commits {
-            user.insert(change, (review.state, commit));
-        }
-    }
-    groups
-        .iter()
-        .map(|group| {
-            let commits = stack.group_commits(group);
-            if commits.is_empty() {
-                return Vec::new();
-            }
-            latest
+    let approvers = |group| {
+        let commits = stack.group_commits(group);
+        let mut users = Vec::new();
+        for (user, approved) in approved.iter().filter(|_| !commits.is_empty()) {
+            if commits
                 .iter()
-                .filter(|(_, reviewed)| {
-                    commits.iter().all(|commit| {
-                        matches!(
-                            reviewed.get(&commit.change_id),
-                            Some(&(ProposalReviewState::Approved, id)) if *id == commit.commit_id
-                        )
-                    })
-                })
-                .map(|(&user, _)| user.clone())
-                .collect()
-        })
-        .collect()
+                .all(|commit| approved.contains(&commit.commit_id))
+            {
+                users.push(user.clone());
+            }
+        }
+        users
+    };
+    groups.iter().map(approvers).collect()
 }
 
 /// What the database knows of a group, for [`gates`].
@@ -852,6 +908,9 @@ pub struct SignatureGate {
     /// unsigned, or signed by a key no active user registered, or not validly, or by this server
     /// without counting ([`server_signing::settle`]) or when the project accepts only users' keys.
     pub unverified_change_ids: Vec<String>,
+    /// The project takes only users' keys, and a merge would rewrite the changes, as they don't sit
+    /// on the target. Someone has to rebase and sign them first.
+    pub needs_rebase: bool,
     pub satisfied: bool,
 }
 
@@ -974,6 +1033,7 @@ pub fn gates(
     } else {
         ChecksGate::not_required()
     };
+    let needs_rebase = !settings.web_commits() && !stack.keeps_commits();
     let mut draft_above = false;
     let mut blocked_above = false;
     let mut reports = Vec::with_capacity(groups.len());
@@ -1003,8 +1063,10 @@ pub fn gates(
         let unverified_change_ids = changes(&|commit| !commit.is_verified(settings.server_signed));
         let signatures = SignatureGate {
             required: settings.changes_signed,
-            satisfied: !settings.changes_signed || unverified_change_ids.is_empty(),
+            satisfied: !settings.changes_signed
+                || (unverified_change_ids.is_empty() && !needs_rebase),
             unverified_change_ids,
+            needs_rebase,
         };
         let ready =
             approvals.satisfied && checks.satisfied && conflicts.satisfied && signatures.satisfied;
@@ -1208,9 +1270,8 @@ mod tests {
         // Change 3 abandoned; 4 rebased onto 2 as commit 14.
         let current = stack_of(&[(1, 1, &[0]), (2, 2, &[1]), (14, 4, &[2])]);
         let result = reconcile(&previous, &current, &[change(1), change(3)]);
-        assert_eq!(result.cuts, [change(1), change(2)]);
         assert_eq!(
-            result.decisions,
+            result,
             [CutDecision {
                 old: change(3),
                 new: Some(change(2)),
@@ -1224,9 +1285,8 @@ mod tests {
         // Change 2 squashed into 1 (commit 11); 3 and 4 rebased.
         let current = stack_of(&[(11, 1, &[0]), (13, 3, &[11]), (14, 4, &[13])]);
         let result = reconcile(&previous, &current, &[change(2)]);
-        assert_eq!(result.cuts, [change(1)]);
         assert_eq!(
-            result.decisions,
+            result,
             [CutDecision {
                 old: change(2),
                 new: Some(change(1)),
@@ -1240,9 +1300,8 @@ mod tests {
         // Changes 1 and 2 abandoned.
         let current = stack_of(&[(13, 3, &[0]), (14, 4, &[13])]);
         let result = reconcile(&previous, &current, &[change(2), change(3)]);
-        assert_eq!(result.cuts, [change(3)]);
         assert_eq!(
-            result.decisions,
+            result,
             [CutDecision {
                 old: change(2),
                 new: None,
@@ -1252,9 +1311,8 @@ mod tests {
         // Change 3 abandoned; its cut would land on the cut at 2.
         let current = stack_of(&[(1, 1, &[0]), (2, 2, &[1]), (14, 4, &[2])]);
         let result = reconcile(&previous, &current, &[change(3), change(2)]);
-        assert_eq!(result.cuts, [change(2)]);
         assert_eq!(
-            result.decisions,
+            result,
             [CutDecision {
                 old: change(3),
                 new: None,
@@ -1263,9 +1321,8 @@ mod tests {
 
         // Not in the previous stack and not valid now.
         let result = reconcile(&previous, &current, &[change(9)]);
-        assert!(result.cuts.is_empty());
         assert_eq!(
-            result.decisions,
+            result,
             [CutDecision {
                 old: change(9),
                 new: None,
@@ -1279,9 +1336,8 @@ mod tests {
         // 2 now has a sibling 5; 3 merges both.
         let current = simple(&[(1, &[0]), (2, &[1]), (5, &[1]), (3, &[2, 5]), (4, &[3])]);
         let result = reconcile(&previous, &current, &[change(2), change(3)]);
-        assert_eq!(result.cuts, [change(1), change(3)]);
         assert_eq!(
-            result.decisions,
+            result,
             [CutDecision {
                 old: change(2),
                 new: Some(change(1)),
@@ -1294,67 +1350,68 @@ mod tests {
         let previous = linear();
         let current = simple(&[(1, &[0]), (2, &[1]), (3, &[2])]);
         let result = reconcile(&previous, &current, &[change(3)]);
-        assert_eq!(result.cuts, [change(2)]);
-    }
-
-    fn review(
-        user: &'static str,
-        order: u32,
-        state: ProposalReviewState,
-        commits: &[u8],
-    ) -> Review<&'static str, u32> {
-        Review {
-            user,
-            order,
-            state,
-            commits: commits.iter().map(|&n| (change(n), commit(n))).collect(),
-        }
+        assert_eq!(result[0].new, Some(change(2)));
     }
 
     #[test]
-    fn approvals_follow_the_latest_review_of_each_change() {
-        use ProposalReviewState::*;
+    fn approvals_need_every_commit_of_a_group() {
         let stack = simple(&[(1, &[0]), (2, &[1]), (3, &[2])]);
-        let mut stale = review("dave", 1, Approved, &[1]);
-        stale.commits.insert(change(2), commit(7));
-        let reviews = [
-            review("alice", 1, Approved, &[1, 2, 3]),
-            review("bob", 1, Approved, &[1]),
-            review("carol", 2, ChangesRequested, &[3]),
-            review("carol", 1, Approved, &[1, 2, 3]),
-            stale,
-            review("erin", 1, Approved, &[1, 2, 3]),
-            review("erin", 2, Commented, &[3]),
-        ];
+        let approved: BTreeMap<_, HashSet<CommitId>> = [
+            ("alice", &[1, 2, 3][..]),
+            ("bob", &[1]),
+            ("carol", &[1, 2]),
+            // An older version of change 2.
+            ("dave", &[1, 7, 3]),
+        ]
+        .into_iter()
+        .map(|(user, commits)| (user, commits.iter().map(|&n| commit(n)).collect()))
+        .collect();
         let approvers =
-            |cuts: &[ChangeId]| approvals(&stack, &stack.partition(cuts).groups, &reviews);
-
+            |cuts: &[ChangeId]| approvals(&stack, &stack.partition(cuts).groups, &approved);
         assert_eq!(
             approvers(&[change(1)]),
-            [
-                vec!["alice", "bob", "carol", "dave", "erin"],
-                vec!["alice", "erin"],
-            ]
+            [vec!["alice", "bob", "carol", "dave"], vec!["alice"]]
         );
         // Moving the cut down shrinks the second group: carol's approval of 1 and 2 holds.
         assert_eq!(
             approvers(&[change(2)]),
-            [vec!["alice", "carol", "erin"], vec!["alice", "erin"]]
+            [vec!["alice", "carol"], vec!["alice", "dave"]]
         );
-        // One group: bob's partial and dave's stale review do not carry it.
-        assert_eq!(approvers(&[]), [vec!["alice", "erin"]]);
-        // A rewritten commit loses every approval of its group.
-        let rewritten = stack_of(&[(1, 1, &[0]), (12, 2, &[1]), (3, 3, &[12])]);
+        assert_eq!(approvers(&[]), [vec!["alice"]]);
+        // Both commits of a divergent change count.
+        let divergent = stack_of(&[(1, 1, &[0]), (2, 1, &[1]), (3, 3, &[2])]);
+        let groups = divergent.partition(&[]).groups;
+        assert_eq!(approvals(&divergent, &groups, &approved), [vec!["alice"]]);
+    }
+
+    #[test]
+    fn draft_changes_stay_draft_wherever_the_cuts_go() {
+        let stack = linear();
+        let drafts = |cuts: &[ChangeId], drafts: &[Option<ChangeId>], now: &[ChangeId]| {
+            let drafts = drafts.iter().cloned().collect();
+            let changes = stack.draft_changes(&stack.partition(cuts), &drafts);
+            let groups = stack.partition(now).groups;
+            let held = groups.iter().map(|group| stack.holds(group, &changes));
+            held.collect::<Vec<_>>()
+        };
+        // Its cut is gone, so the tail has the changes.
+        assert_eq!(drafts(&[change(2)], &[Some(change(2))], &[]), [true]);
+        // A new cut splits the draft.
+        let split = [change(1), change(2)];
         assert_eq!(
-            approvals(
-                &rewritten,
-                &rewritten.partition(&[change(1)]).groups,
-                &reviews
-            ),
-            [
-                vec!["alice", "bob", "carol", "dave", "erin"],
-                Vec::<&str>::new(),
-            ]
+            drafts(&[change(2)], &[Some(change(2))], &split),
+            [true, true, false]
+        );
+        // The cut moves down, so change 2 goes to the tail.
+        assert_eq!(
+            drafts(&[change(2)], &[Some(change(2))], &[change(1)]),
+            [true, true]
+        );
+        assert_eq!(drafts(&[change(2)], &[None], &[change(1)]), [false, true]);
+        // A cut at the head doesn't apply, but its change is there.
+        assert_eq!(
+            drafts(&[change(4)], &[Some(change(4))], &[change(1)]),
+            [false, true]
         );
     }
 
@@ -1504,5 +1561,43 @@ mod tests {
             &ComplexityGate::default(),
         );
         assert!(maintainer[0].mergeable);
+    }
+
+    /// The target moved on, so the server would have to sign.
+    #[test]
+    fn a_stack_that_a_merge_rewrites_needs_a_rebase_where_only_users_sign() {
+        let on_target = linear();
+        let commits = on_target.commits.clone();
+        let behind = Stack::new(commit(99), commit(4), commits);
+        for (stack, server_signed, mergeable) in [
+            (&on_target, false, true),
+            (&behind, false, false),
+            (&behind, true, true),
+        ] {
+            let groups = stack.partition(&[]).groups;
+            let status = GroupStatus {
+                draft: false,
+                approvals: 1,
+                total_approvals: 1,
+            };
+            let settings = MergeRules {
+                changes_signed: true,
+                server_signed,
+                checks_pass: false,
+                ..settings()
+            };
+            let reports = gates(
+                stack,
+                &groups,
+                &[status],
+                &settings,
+                Some(ProjectRole::Admin),
+                &[],
+                &DependencyGate::default(),
+                &ComplexityGate::default(),
+            );
+            assert_eq!(reports[0].mergeable, mergeable);
+            assert_eq!(reports[0].signatures.needs_rebase, !mergeable);
+        }
     }
 }

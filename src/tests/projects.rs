@@ -1,6 +1,8 @@
 //! The SeaORM `projects` table follows creates, pushes, edits, moves and deletes, and reconciles
 //! with the records at start.
 
+use std::time::Duration;
+
 use prost::Message as _;
 use sea_orm::{EntityTrait, QueryOrder};
 use shelter_proto::pb;
@@ -232,4 +234,57 @@ async fn pages_refresh_when_their_project_moves_or_goes() {
     assert!(moved[0] > before[0] && moved[1] > before[1]);
     super::delete_project(&state, "alice/moved").await;
     assert!(stamps()[1] > moved[1]);
+}
+
+/// A project whose pack index doesn't come from the store, such as from a slow S3 server, keeps nobody
+/// from the others, and its load goes on when those who wanted it leave.
+#[tokio::test]
+async fn a_slow_load_holds_only_its_own_project_up() {
+    const LONG: Duration = Duration::from_secs(20);
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let app = super::router(state.clone());
+    for path in [PATH, "alice/other"] {
+        create_project(&app, path).await;
+        let (pack, commit) = git_commit("first", &[], &[("a.txt", path.as_bytes(), None)]);
+        push_pack(&app, path, pack, vec![update("main", None, Some(&commit))]).await;
+    }
+    let slow = ProjectPath::parse(PATH).unwrap();
+    let other = ProjectPath::parse("alice/other").unwrap();
+    let id = state.registry.get(&slow).await.unwrap().id;
+    let file = store.asset_file(&store.pack_ids(id).await[0]);
+
+    // Nobody writes to the pipe, so whoever opens it waits.
+    let content = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&file).status();
+    assert!(made.unwrap().success());
+    let state = store.state(Limits::default()).await;
+    let load = || {
+        let (state, slow) = (state.clone(), slow.clone());
+        tokio::spawn(async move { state.registry.get(&slow).await.map(drop) })
+    };
+    let first = load();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let second = load();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let others = async {
+        state.registry.get(&other).await.unwrap();
+        state.registry.snapshot(&other).await.unwrap();
+        create_project(&super::router(state.clone()), "alice/new").await;
+    };
+    tokio::time::timeout(LONG, others)
+        .await
+        .expect("another project waits");
+    assert!(!first.is_finished() && !second.is_finished());
+    first.abort();
+
+    // The pipe ends without a byte, which is an error, and the next load finds the file.
+    let pipe = file.with_extension("pipe");
+    std::fs::rename(&file, &pipe).unwrap();
+    std::fs::write(&file, content).unwrap();
+    drop(std::fs::OpenOptions::new().write(true).open(&pipe).unwrap());
+    let second = tokio::time::timeout(LONG, second).await.unwrap().unwrap();
+    second.expect("whoever still waits loads it again");
+    assert_eq!(state.registry.loaded_count().await, 3);
 }

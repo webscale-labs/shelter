@@ -46,6 +46,7 @@ use crate::server::reads::{self, FlakeFile, project_path};
 use crate::server::repo::files::{EntryKind, PathRead};
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::scip_index::{self, ScipResult};
+use crate::server::secrets::{self, SecretUse};
 use crate::server::storage::{
     BuildArtifact, CacheCleanup, CacheRoots, ProjectId as StorageProjectId, ProjectPath, Storage,
     now_millis,
@@ -69,6 +70,17 @@ const MAX_DRV_OUTPUTS: usize = 64;
 const MAX_EXPORT_ERROR_BYTES: usize = 2048;
 /// The derivations that one cache job adds. Another job takes the rest.
 const MAX_CACHE_JOB: usize = 64;
+/// How many cache jobs in a row may come to nothing before no other follows them.
+const MAX_CACHE_FAILURES: i64 = 3;
+/// How often the server looks for packages of trunk that no job is about to add to the binary cache.
+const CACHE_SCAN_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How often a job's end is stored as it is, before the job may end as an error instead.
+const STORE_TRIES: u32 = 6;
+/// The first pause between two tries, and the longest one.
+const STORE_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 1000 });
+const MAX_STORE_PAUSE: Duration = Duration::from_secs(30);
+/// How often a job of this server looks whether its project is still there.
+const GONE_INTERVAL: Duration = Duration::from_secs(2);
 /// The JSON of all derivation diffs of one [`compare`].
 const MAX_DRV_DIFF_BYTES: usize = 1 << 20;
 
@@ -124,6 +136,9 @@ const SANDBOX_JOBS_DDL: &str = "CREATE TABLE IF NOT EXISTS sandbox_jobs (
      effect_derivation TEXT,
      effects_ready INTEGER NOT NULL DEFAULT 0,
      finished_at INTEGER,
+     lease_confirmed INTEGER NOT NULL DEFAULT 0,
+     effect_cert_key TEXT,
+     cache_failures INTEGER NOT NULL DEFAULT 0,
      UNIQUE (project_id, kind, job_key)
  )";
 
@@ -162,6 +177,12 @@ const JOB_COLUMNS: &[&str] = &[
     "effect_derivation",
     "effects_ready",
     "finished_at",
+    // Whether the runner said that it has the job. Before that, it did nothing with it.
+    "lease_confirmed",
+    // The public key that has the certificate of `effect_cert_issued_attempt`.
+    "effect_cert_key",
+    // The additions to the binary cache in a row that came to nothing, with this one once it is over.
+    "cache_failures",
 ];
 
 pub(super) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
@@ -239,7 +260,7 @@ pub(super) async fn recover(db: &DatabaseConnection) -> Result<(), DbErr> {
     // be what causes them.
     db.execute_raw(statement(
         "UPDATE sandbox_jobs
-         SET status = 'error', finished_at = ?,
+         SET status = 'error', finished_at = ?, cache_failures = cache_failures + (kind = 'cache'),
              log = CASE kind WHEN 'effect'
                  THEN COALESCE(log, '') || '\nInterrupted by a server restart. Effects are not run again by themselves.'
                  ELSE 'The server stopped twice while this job ran; not retried.' END
@@ -788,6 +809,15 @@ pub struct FlakeEvaluation {
     pub output_hidden: bool,
     /// The viewer may start the checks again, as this is trunk ([`run_trunk_checks`]).
     pub can_run_checks: bool,
+    /// The jobs that were to add the rest of the packages to the binary cache, and came to nothing.
+    pub cache_failures: Vec<CacheJobFailure>,
+}
+
+/// A job that added nothing to the binary cache.
+#[treat::schema]
+pub struct CacheJobFailure {
+    pub system: String,
+    pub log: String,
 }
 
 impl FlakeEvaluation {
@@ -803,6 +833,7 @@ impl FlakeEvaluation {
             system_runs: Vec::new(),
             output_hidden: false,
             can_run_checks: false,
+            cache_failures: Vec::new(),
         }
     }
 }
@@ -1031,7 +1062,33 @@ impl Revision {
             system_runs,
             output_hidden: false,
             can_run_checks: false,
+            cache_failures: self.cache_failures(state).await?,
         }))
+    }
+
+    /// What the last job for the binary cache said on each system, if that added nothing and no other follows.
+    async fn cache_failures(&self, state: &AppState) -> Result<Vec<CacheJobFailure>, DbErr> {
+        let rows = state
+            .db
+            .query_all_raw(statement(
+                "SELECT target_system, coalesce(log, '') FROM sandbox_jobs j
+                 WHERE project_id = ?1 AND kind = 'cache' AND commit_id = ?2 AND cache_failures > 0
+                   AND status NOT IN ('queued', 'running')
+                 ORDER BY target_system",
+                [self.project_id.as_str().into(), self.commit.as_str().into()],
+            ))
+            .await?;
+        rows.into_iter()
+            .map(|row| {
+                let log: String = row.try_get_by_index(1)?;
+                // The end of a log says most.
+                let start = log.len().saturating_sub(MAX_EXPORT_ERROR_BYTES);
+                Ok(CacheJobFailure {
+                    system: row.try_get_by_index(0)?,
+                    log: log[log.ceil_char_boundary(start)..].trim().to_owned(),
+                })
+            })
+            .collect()
     }
 
     async fn system_runs(&self, state: &AppState) -> Result<Vec<SystemRunStatus>, DbErr> {
@@ -2228,22 +2285,34 @@ impl Job {
 }
 
 pub(crate) fn spawn(state: &AppState) {
+    let state = state.clone();
+    state.background.every(CACHE_SCAN_INTERVAL, {
+        let state = state.clone();
+        move || {
+            let state = state.clone();
+            async move {
+                if let Err(error) = queue_missing_cache_jobs(&state).await {
+                    tracing::warn!("could not look for packages that binary caches lack: {error}");
+                }
+            }
+        }
+    });
     let Some(runner) = state.ci.clone() else {
         return;
     };
-    let state = state.clone();
-    tokio::spawn(async move {
+    state.background.clone().spawn(async move {
         // Another image, lower limits or a deleted project may have left caches to remove.
         if let Ok(_permit) = runner.slot.acquire().await {
             ci::collect_caches(&state, &runner).await;
         }
-        loop {
+        while !state.background.is_stopping() {
             match run_next(&state, &runner).await {
                 Ok(true) => continue,
                 Ok(false) => (),
                 Err(error) => tracing::error!(%error, "sandbox job queue failed"),
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            let pause = tokio::time::sleep(Duration::from_millis(500));
+            state.background.until_stop(pause).await;
         }
     });
 }
@@ -2275,44 +2344,156 @@ pub(crate) async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<b
     if state.db.query_one_raw(waiting).await?.is_none() {
         return Ok(false);
     }
-    // What is most urgent once there is room runs next.
-    let Ok(_permit) = runner.slot.acquire().await else {
+    // What is most urgent once there is room runs next, unless the server stops: that would only cut
+    // the job off.
+    let Some(Ok(_permit)) = state.background.until_stop(runner.slot.acquire()).await else {
         return Ok(false);
     };
     let Some(job) = claim_next(&state.db).await? else {
         return Ok(false);
     };
-    // On a task of its own: a panic must end the job, and not the queue.
-    let running = tokio::spawn({
+    let run = {
         let (state, runner, job) = (state.clone(), runner.clone(), job.clone());
         async move { execute(&state, &runner, &job).await }
-    });
-    let result = running.await.map_err(anyhow::Error::from);
-    let outcome = result.flatten().unwrap_or_else(|error| {
+    };
+    let Some(result) = run_while_wanted(&state.db, job.id, run).await else {
+        ci::collect_caches(state, runner).await;
+        return Ok(true);
+    };
+    let outcome = result.unwrap_or_else(|error| {
         tracing::warn!(job = job.id, project = job.project_id.as_str(), commit = %job.commit_id, error = format_args!("{error:#}"), "sandbox job failed");
         Outcome::without_manifest(CheckStatus::Error, format!("{error:#}"))
     });
+    if outcome.status == CheckStatus::Error && state.background.is_stopping() {
+        // What stops the server may have ended the VM too. Still `running`, it runs again after the start.
+        tracing::info!(
+            job = job.id,
+            "a job failed while the server stops; it runs again after the start"
+        );
+        return Ok(true);
+    }
     // The image a manifest came from; the other columns do not depend on it.
     let image = outcome
         .manifest
         .is_some()
         .then(|| runner.machine.image_id().to_owned());
-    store_outcome(state, &job, None, outcome, image).await?;
+    let stored = store_outcome(state, &job, None, outcome, image).await;
     ci::collect_caches(state, runner).await;
-    finished(state, &job).await;
+    if stored {
+        finished(state, &job).await;
+    }
     Ok(true)
 }
 
+/// Runs `run` for the job `id` of this server, on a task of its own: a panic must end the job, and not its
+/// queue. `None` if the job no longer runs, as its project was deleted. Then `run` stops, with its VM, as it
+/// does when this future is dropped.
+pub(super) async fn run_while_wanted<T: Send + 'static>(
+    db: &DatabaseConnection,
+    id: i64,
+    run: impl Future<Output = anyhow::Result<T>> + Send + 'static,
+) -> Option<anyhow::Result<T>> {
+    let mut task = tokio::task::JoinSet::new();
+    task.spawn(run);
+    let gone = async {
+        loop {
+            tokio::time::sleep(GONE_INTERVAL).await;
+            let running = "SELECT 1 FROM sandbox_jobs WHERE id = ? AND status = 'running'";
+            // Without an answer the job goes on.
+            if let Ok(None) = db.query_one_raw(statement(running, [id.into()])).await {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        Some(ended) = task.join_next() => Some(ended.map_err(anyhow::Error::from).flatten()),
+        () = gone => {
+            tracing::info!(job = id, "stopping a job that no longer exists");
+            // The slot is free once the VM is gone.
+            task.shutdown().await;
+            None
+        }
+    }
+}
+
+/// Tries to store the end of a job until the database takes it: one that stays `running` holds up others,
+/// and nothing else would end it.
+pub(super) struct EndStore {
+    job: i64,
+    tries: u32,
+    pause: Duration,
+}
+
+impl EndStore {
+    pub(super) fn new(job: i64) -> Self {
+        Self {
+            job,
+            tries: 0,
+            pause: STORE_PAUSE,
+        }
+    }
+
+    /// Notes that the database refused the end with `error`. Gives whether it did so [`STORE_TRIES`] times:
+    /// then the job may end as an error instead.
+    pub(super) fn refused(&mut self, error: &DbErr) -> bool {
+        self.tries += 1;
+        tracing::error!(
+            job = self.job,
+            tries = self.tries,
+            "could not store the end of a CI job: {error}"
+        );
+        self.tries >= STORE_TRIES
+    }
+
+    /// Waits before the next try.
+    pub(super) async fn wait(&mut self) {
+        tokio::time::sleep(self.pause).await;
+        self.pause = (self.pause * 2).min(MAX_STORE_PAUSE);
+    }
+}
+
 /// Ends `job` with `outcome`, if it still runs under `lease`, the hash of a remote runner's lease token.
-/// Gives whether it did.
+/// Gives whether it did. Waits for a database that doesn't take it, see [`EndStore`].
 pub(super) async fn store_outcome(
     state: &AppState,
     job: &Job,
     lease: Option<&str>,
     mut outcome: Outcome,
     image: Option<String>,
-) -> Result<bool, DbErr> {
+) -> bool {
     ci::limit_log(&mut outcome.log);
+    let mut store = EndStore::new(job.id);
+    loop {
+        let whole = try_store_outcome(state, job, lease, outcome.clone(), image.clone());
+        let error = match whole.await {
+            Ok(stored) => return stored,
+            Err(error) => error,
+        };
+        if store.refused(&error) {
+            let lost = Outcome {
+                result: outcome.result.clone(),
+                elapsed_ms: outcome.elapsed_ms,
+                uses: outcome.uses.clone(),
+                ..Outcome::without_manifest(
+                    CheckStatus::Error,
+                    format!("The database did not take the result of this job: {error}"),
+                )
+            };
+            if let Ok(stored) = try_store_outcome(state, job, lease, lost, None).await {
+                return stored;
+            }
+        }
+        store.wait().await;
+    }
+}
+
+async fn try_store_outcome(
+    state: &AppState,
+    job: &Job,
+    lease: Option<&str>,
+    outcome: Outcome,
+    image: Option<String>,
+) -> Result<bool, DbErr> {
     let passed = outcome.status == CheckStatus::Passed;
     // Whoever sees that a proposal's checks are over finds their output too.
     let txn = state.db.begin_with_options(immediate()).await?;
@@ -2321,7 +2502,8 @@ pub(super) async fn store_outcome(
             "UPDATE sandbox_jobs
              SET status = ?, manifest = ?, changes = ?, log = ?, image_id = ?, build_graph = ?,
                  eval_stats = ?, result_json = COALESCE(?, result_json), finished_at = ?,
-                 lease_expires_at = NULL
+                 lease_expires_at = NULL,
+                 cache_failures = CASE WHEN kind <> 'cache' OR ? THEN 0 ELSE cache_failures + 1 END
              WHERE id = ? AND status = 'running' AND lease_token_hash IS ?",
             [
                 sea_orm::ActiveEnum::to_value(&outcome.status).into(),
@@ -2333,6 +2515,7 @@ pub(super) async fn store_outcome(
                 outcome.eval_stats.into(),
                 outcome.result.into(),
                 now_millis().into(),
+                outcome.progress.into(),
                 job.id.into(),
                 lease.into(),
             ],
@@ -2341,6 +2524,9 @@ pub(super) async fn store_outcome(
     let stored = stored.rows_affected() > 0;
     if stored && job.kind == JobKind::Proposal {
         ci::show_checks(&txn, job, passed, outcome.report, outcome.elapsed_ms).await?;
+    }
+    if stored {
+        secrets::record_uses(&txn, Some(job.id), &job.project_id, &outcome.uses).await?;
     }
     txn.commit().await?;
     Ok(stored)
@@ -2359,11 +2545,22 @@ pub(super) async fn finished(state: &AppState, job: &Job) {
         )
         .await;
     }
-    if job.kind == JobKind::Trunk {
-        queue_cache_jobs(state, &job.project_id, job.id).await;
+    let queued = match job.kind {
+        JobKind::Trunk => queue_cache_jobs(state, &job.project_id, job.id, true).await,
+        JobKind::Cache => queue_next_cache_job(state, &job.project_id).await,
+        _ => return,
+    };
+    // The job is over, whatever becomes of this. The next look finds what is missing.
+    if let Err(error) = queued {
+        tracing::warn!(
+            project = job.project_id.as_str(),
+            job = job.id,
+            "could not look for packages that the binary cache lacks: {error:#}"
+        );
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Outcome {
     pub(super) status: CheckStatus,
     pub(super) manifest: Option<String>,
@@ -2376,6 +2573,10 @@ pub(super) struct Outcome {
     /// The test results of a proposal's checks.
     pub(super) report: Option<String>,
     pub(super) elapsed_ms: Option<i32>,
+    /// Whether a cache job added a derivation, or tried one that counts.
+    pub(super) progress: bool,
+    /// What the job used of the project's secrets, for the audit log.
+    pub(super) uses: Vec<SecretUse>,
 }
 
 impl Outcome {
@@ -2390,6 +2591,8 @@ impl Outcome {
             result: None,
             report: None,
             elapsed_ms: None,
+            progress: false,
+            uses: Vec::new(),
         }
     }
 
@@ -2498,7 +2701,7 @@ async fn rebuild_outputs(
             );
             break;
         }
-        if index > 0 && urgent_job_waits(&state.db).await? {
+        if index > 0 && must_make_room(state, runner, job).await {
             let _ = writeln!(
                 log,
                 "Other jobs wait; {left} derivation(s) are left for the next run."
@@ -2571,32 +2774,50 @@ pub(super) async fn record_rebuild(
         kind,
         names: &names,
     };
-    ci_repro::record(state, &rebuilt, outcome, nars).await?;
-    let result = match outcome.status {
+    // The hashes decide, not what a runner makes of them.
+    let status = ci_repro::record(state, &rebuilt, outcome, nars).await?;
+    let result = match status {
         ReproStatus::Reproducible => "the same",
         ReproStatus::Differs => "different",
         ReproStatus::Failed => "failed",
     };
     let mut line = format!("Rebuilt {kind}.{}: {result}\n", names.join(", "));
-    if outcome.status == ReproStatus::Failed {
+    if status == ReproStatus::Failed {
         line.push_str(&outcome.log);
         line.push('\n');
     }
-    Ok((outcome.status, line))
+    Ok((status, line))
 }
 
 /// The condition that people wait for the job `j`, so that rebuilds and additions to the binary cache make
 /// room for it.
 pub(super) const URGENT: &str = "j.kind IN ('trunk', 'deploy', 'proposal', 'scratch', 'effect')";
 
-/// Whether a build or a check waits for this server's own runner.
-async fn urgent_job_waits(db: &DatabaseConnection) -> Result<bool, DbErr> {
-    let sql = format!(
-        "SELECT 1 FROM sandbox_jobs j WHERE {} AND {URGENT} LIMIT 1",
-        local_job()
-    );
-    let waiting = db.query_one_raw(statement(sql, [local_system().into()]));
-    Ok(waiting.await?.is_some())
+/// Whether `job`, which nobody waits for, has to end before its next package: a build, a check or a
+/// deployment waits for this server's own runner, someone clears the build cache, or the server stops.
+async fn must_make_room(state: &AppState, runner: &Runner, job: &Job) -> bool {
+    let waits = async {
+        if runner.is_wanted()
+            || state.background.is_stopping()
+            || (job.kind == JobKind::Cache
+                && super::ci_runners::cache_jobs_held(&state.db, &job.project_id).await?)
+        {
+            return Ok(true);
+        }
+        let sql = format!(
+            "SELECT 1 FROM sandbox_jobs j WHERE {} AND {URGENT} LIMIT 1",
+            local_job()
+        );
+        let waiting = state
+            .db
+            .query_one_raw(statement(sql, [local_system().into()]));
+        Ok::<_, DbErr>(waiting.await?.is_some())
+    };
+    waits.await.unwrap_or_else(|error| {
+        // What the job did so far must not be lost with it.
+        tracing::warn!(job = job.id, "could not look for waiting jobs: {error}");
+        true
+    })
 }
 
 /// Whether evaluating an output of `system`, or of all systems, failed. That fails a job, except for a
@@ -2702,9 +2923,19 @@ pub(super) async fn plan_builds(
                 plan.note = format!("The flake has no {kind} for {system}.\n");
             }
         }
+        // Also before the first package: whoever clears the build cache was promised that no other
+        // one starts.
+        JobKind::Cache
+            if super::ci_runners::cache_jobs_held(&state.db, &job.project_id).await? =>
+        {
+            plan.note =
+                "The build cache is about to be cleared. The next build of trunk adds the rest.\n"
+                    .to_owned();
+        }
         JobKind::Cache => {
             let mut missing =
-                missing_from_cache(state, project, &job.project_id, system, manifest).await?;
+                missing_from_cache(state, (&project.storage, project.id), job.into(), manifest)
+                    .await?;
             if let Some(first) = missing.first() {
                 // Should it take the job down, the next one starts with another.
                 let storage = &project.storage;
@@ -2763,7 +2994,9 @@ pub(super) async fn finish_trunk_job(
     }
     if job.kind == JobKind::Trunk {
         // A release of this commit can pin what is recorded here as package downloads.
-        let recorded = record_exports(project, job, manifest, &[], &artifacts.published);
+        let commit = &job.commit_id;
+        let held = (&*project.storage, project.id);
+        let recorded = record_exports(held, commit, manifest, &[], &artifacts.published);
         if let Err(error) = recorded.await {
             let _ = writeln!(
                 log,
@@ -3011,6 +3244,22 @@ pub(super) struct Published {
     pub(super) references: Vec<String>,
 }
 
+impl Published {
+    /// What the binary cache has with the unsigned `narinfo`, whose NAR is the asset `nar`.
+    fn held(narinfo: &str, nar: String) -> anyhow::Result<Self> {
+        let export = nix_cache::Export::from_narinfo(narinfo)?;
+        Ok(Self {
+            store_path: export.store_path,
+            nar_hash: export.nar_hash,
+            // An asset is named by the SHA-256 of its bytes.
+            nar_sha256: nar,
+            nar_size: saturating_i64(export.nar_size),
+            deriver: export.deriver,
+            references: export.references,
+        })
+    }
+}
+
 /// Exports the built packages and their runtime closures from the guest and publishes them to
 /// the project's Nix binary cache. The host validates the whole export (hashes, sizes,
 /// references) before it stores any of it, then publishes one NAR at a time; a failure is reported
@@ -3109,7 +3358,7 @@ fn is_main_output(drv: &str, path: &str) -> bool {
 /// manifest output's derivation, so runtime-closure entries (which share no such deriver) are
 /// skipped.
 pub(super) async fn record_published(
-    project: &Project,
+    (storage, project): (&Storage, StorageProjectId),
     commit: &str,
     manifest: &Manifest,
     published: &[Published],
@@ -3147,9 +3396,8 @@ pub(super) async fn record_published(
         return Ok(());
     }
     let now = now_millis();
-    project
-        .storage
-        .record_builds(project.id, commit, &builds, now)
+    storage
+        .record_builds(project, commit, &builds, now)
         .await
         .context("record the build's outputs")?;
     let graph: std::collections::HashMap<&str, (u64, &[String])> = published
@@ -3176,25 +3424,24 @@ pub(super) async fn record_published(
         })
         .collect();
     if !snapshots.is_empty() {
-        project
-            .storage
-            .record_closure_snapshots(project.id, commit, &snapshots, now)
+        storage
+            .record_closure_snapshots(project, commit, &snapshots, now)
             .await
             .context("record the build's closure snapshots")?;
     }
     Ok(())
 }
 
-/// Records what `job` published, and which derivations are in the binary cache with all their outputs now.
-/// Those of `attempted` that are not have failed once more.
+/// Records what a job of `commit` published, and which derivations are in the binary cache with all their
+/// outputs now. Those of `attempted` that are not have failed once more. Gives whether there was any.
 async fn record_exports(
-    project: &Project,
-    job: &Job,
+    (storage, project): (&Storage, StorageProjectId),
+    commit: &str,
     manifest: &Manifest,
     attempted: &[CacheAttempt],
     published: &[Published],
-) -> anyhow::Result<()> {
-    record_published(project, &job.commit_id, manifest, published).await?;
+) -> anyhow::Result<bool> {
+    record_published((storage, project), commit, manifest, published).await?;
     let held: HashSet<&str> = published
         .iter()
         .map(|entry| entry.store_path.as_str())
@@ -3229,154 +3476,222 @@ async fn record_exports(
             (attempt.derivation.as_str(), error)
         })
         .collect();
-    let storage = &project.storage;
     storage
-        .record_exports(project.id, &complete, &failed, now_millis())
+        .record_exports(project, &complete, &failed, now_millis())
         .await?;
-    Ok(())
+    Ok(!complete.is_empty() || !failed.is_empty())
 }
 
-/// The packages for `system`, and the dev shell if the project caches it, that the binary
-/// cache lacks, in the order to add them.
+/// The packages for the system of `of`, and the dev shell if the project caches it, that the binary cache
+/// lacks, in the order to add them. Records those of the commit that it has and no job recorded.
 async fn missing_from_cache(
     state: &AppState,
-    project: &Project,
-    project_id: &ProjectId,
-    system: &str,
+    (storage, project): (&Storage, StorageProjectId),
+    of: CacheTarget<'_>,
     manifest: &Manifest,
 ) -> anyhow::Result<Vec<String>> {
-    let shells = project_caches_dev_shells(&state.db, project_id).await?;
-    let wanted = packages_to_build(manifest, None, system, shells)
+    let shells = project_caches_dev_shells(&state.db, of.project_id).await?;
+    let wanted = packages_to_build(manifest, None, of.system, shells)
         .into_iter()
         .map(|drv| (drv.to_owned(), manifest.outputs_of(drv)))
         .collect();
-    Ok(project.storage.missing_exports(project.id, &wanted).await?)
+    let (missing, unrecorded) = storage.missing_exports(project, &wanted).await?;
+    if !unrecorded.is_empty() {
+        let mut held = Vec::new();
+        for (narinfo, nar) in unrecorded.into_iter().flat_map(|(_, paths)| paths) {
+            held.push(Published::held(&narinfo, nar)?);
+        }
+        record_exports((storage, project), of.commit, manifest, &[], &held).await?;
+    }
+    Ok(missing)
+}
+
+/// Queues what [`queue_cache_jobs`] does for trunk's newest push of every project, for what no job is about to
+/// add: a server that stopped between two jobs left that.
+pub(crate) async fn queue_missing_cache_jobs(state: &AppState) -> Result<(), DbErr> {
+    let pushes = state
+        .db
+        .query_all_raw(statement(
+            "SELECT project_id, max(id) FROM sandbox_jobs WHERE kind = 'trunk' GROUP BY project_id",
+            [],
+        ))
+        .await?;
+    for push in pushes {
+        let (project, id): (ProjectId, i64) =
+            (push.try_get_by_index(0)?, push.try_get_by_index(1)?);
+        if let Err(error) = queue_cache_jobs(state, &project, id, false).await {
+            tracing::warn!(
+                project = project.as_str(),
+                "could not look for packages that the binary cache lacks: {error:#}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Queues the job after a cache job of `project` that is over, if trunk's newest push still lacks something.
+async fn queue_next_cache_job(state: &AppState, project: &ProjectId) -> anyhow::Result<()> {
+    let newest = "SELECT max(id) FROM sandbox_jobs WHERE project_id = ? AND kind = 'trunk'";
+    let newest = state
+        .db
+        .query_one_raw(statement(newest, [project.as_str().into()]));
+    let newest = newest
+        .await?
+        .map(|row| row.try_get_by_index::<Option<i64>>(0));
+    match newest.transpose()?.flatten() {
+        Some(id) => queue_cache_jobs(state, project, id, false).await,
+        None => Ok(()),
+    }
 }
 
 /// Queues jobs that add what the binary cache lacks of trunk, once the push that the trunk job `id` is of has
-/// no job left that waits or runs. Its effects are queued then, so they come first.
-pub(super) async fn queue_cache_jobs(state: &AppState, project: &ProjectId, id: i64) {
+/// no job left that waits or runs. Its effects are queued then, so they come first. `built` says that it was
+/// just built: then those that came to nothing before don't count.
+pub(super) async fn queue_cache_jobs(
+    state: &AppState,
+    project: &ProjectId,
+    id: i64,
+    built: bool,
+) -> anyhow::Result<()> {
     #[derive(FromQueryResult)]
     struct Build {
-        id: i64,
-        attempt: i64,
         commit_id: String,
         target_system: String,
         status: CheckStatus,
         pending: bool,
         manifest: Option<String>,
     }
-    let queue = async {
-        let builds = Build::find_by_statement(statement(
-            format!(
-                "SELECT j.id, j.attempt, j.commit_id, j.target_system, j.status, j.manifest,
-                        j.status = 'running' OR (j.status = 'queued' AND NOT {}) AS pending
-                 FROM sandbox_jobs own JOIN sandbox_jobs j
-                     ON j.project_id = own.project_id AND j.kind = own.kind
-                     AND CAST(j.job_key AS INTEGER) = CAST(own.job_key AS INTEGER)
-                 WHERE own.id = ? AND own.kind = 'trunk'",
-                super::ci_runners::abandoned(state.ci.is_some())
-            ),
-            [id.into()],
-        ))
-        .all(&state.db)
-        .await?;
-        if builds.iter().any(|build| build.pending) {
-            return Ok(());
+    let builds = Build::find_by_statement(statement(
+        format!(
+            "SELECT j.commit_id, j.target_system, j.status, j.manifest,
+                    j.status = 'running' OR (j.status = 'queued' AND NOT {}) AS pending
+             FROM sandbox_jobs own JOIN sandbox_jobs j
+                 ON j.project_id = own.project_id AND j.kind = own.kind
+                 AND CAST(j.job_key AS INTEGER) = CAST(own.job_key AS INTEGER)
+             WHERE own.id = ? AND own.kind = 'trunk'",
+            super::ci_runners::abandoned(state.ci.is_some())
+        ),
+        [id.into()],
+    ))
+    .all(&state.db)
+    .await?;
+    if builds.iter().any(|build| build.pending) {
+        return Ok(());
+    }
+    for build in builds {
+        let of = CacheTarget {
+            project_id: project,
+            commit: &build.commit_id,
+            system: &build.target_system,
+        };
+        let Some(manifest) = build
+            .manifest
+            .filter(|_| build.status == CheckStatus::Passed)
+        else {
+            continue;
+        };
+        // Without opening the project: this looks at those that nobody uses too.
+        if !wants_cache_job(&state.db, of, built).await? {
+            continue;
         }
         let storage_id = StorageProjectId::new(*project.uuid().as_bytes());
-        let snapshot = state.registry.snapshot_by_id(storage_id).await?;
-        for build in builds {
-            let Some(manifest) = build.manifest else {
-                continue;
-            };
-            if build.status != CheckStatus::Passed {
-                continue;
-            }
-            let of = CacheJob {
-                project_id: project,
-                commit: &build.commit_id,
-                system: &build.target_system,
-                after: (build.id, build.attempt),
-            };
-            let manifest = decode_stored_manifest(&manifest)?;
-            queue_cache_job(state, snapshot.project(), of, &manifest).await?;
-        }
-        anyhow::Ok(())
-    };
-    // The builds are over, whatever becomes of this.
-    if let Err(error) = queue.await {
-        tracing::warn!(
-            project = project.as_str(),
-            job = id,
-            "could not look for packages that the binary cache lacks: {error:#}"
-        );
+        let held = (state.registry.storage(), storage_id);
+        let manifest = decode_stored_manifest(&manifest)?;
+        queue_cache_job(state, held, of, built, &manifest).await?;
     }
+    Ok(())
 }
 
-/// What a cache job is for.
-struct CacheJob<'a> {
+/// The flake whose packages belong in the binary cache.
+#[derive(Clone, Copy)]
+struct CacheTarget<'a> {
     project_id: &'a ProjectId,
     commit: &'a str,
     system: &'a str,
-    /// The job that it follows, and which attempt of that.
-    after: (i64, i64),
 }
 
-/// Queues a job that adds what the binary cache lacks of the flake `manifest`, if it is still trunk's, no
-/// other job does so now, and nobody clears the build cache
-/// ([`hold_cache_jobs`](super::ci_runners::hold_cache_jobs)). It takes the place of those that wait.
-async fn queue_cache_job(
-    state: &AppState,
-    project: &Project,
-    of: CacheJob<'_>,
-    manifest: &Manifest,
-) -> anyhow::Result<()> {
-    if missing_from_cache(state, project, of.project_id, of.system, manifest)
-        .await?
-        .is_empty()
-    {
-        return Ok(());
+impl<'a> From<&'a Job> for CacheTarget<'a> {
+    fn from(job: &'a Job) -> Self {
+        Self {
+            project_id: &job.project_id,
+            commit: &job.commit_id,
+            system: &job.target_system,
+        }
     }
-    let values = || {
-        [
-            of.project_id.as_str().into(),
-            of.system.into(),
-            of.commit.into(),
-            of.after.0.into(),
-        ]
-    };
-    let txn = state.db.begin_with_options(immediate()).await?;
-    // An older commit must not take the place of a newer one's job.
+}
+
+/// Whether a job may add to the binary cache what it lacks of the flake `of`: it is still trunk's, no other
+/// job does so now, and nobody clears the build cache
+/// ([`hold_cache_jobs`](super::ci_runners::hold_cache_jobs)). Unless trunk was just `built`, none may wait
+/// either, and the last [`MAX_CACHE_FAILURES`] must not all have come to nothing.
+async fn wants_cache_job(
+    db: &impl ConnectionTrait,
+    of: CacheTarget<'_>,
+    built: bool,
+) -> Result<bool, DbErr> {
     let wanted = statement(
         "SELECT 1 WHERE ?3 = (SELECT commit_id FROM sandbox_jobs
                               WHERE project_id = ?1 AND kind = 'trunk' AND target_system = ?2
                               ORDER BY id DESC LIMIT 1)
              AND NOT EXISTS (SELECT 1 FROM sandbox_jobs
                              WHERE project_id = ?1 AND kind = 'cache' AND target_system = ?2
-                                 AND commit_id = ?3 AND status = 'running' AND id <> ?4)
+                                 AND commit_id = ?3 AND (status = 'running'
+                                     OR (NOT ?4 AND (status = 'queued' OR cache_failures >= ?5))))
              AND NOT EXISTS (SELECT 1 FROM ci_projects WHERE project_id = ?1 AND cache_held = 1)",
-        values(),
+        [
+            of.project_id.as_str().into(),
+            of.system.into(),
+            of.commit.into(),
+            built.into(),
+            MAX_CACHE_FAILURES.into(),
+        ],
     );
-    if txn.query_one_raw(wanted).await?.is_none() {
+    Ok(db.query_one_raw(wanted).await?.is_some())
+}
+
+/// Queues a job that adds what the binary cache lacks of the flake `manifest`, if it [may](wants_cache_job).
+/// It takes the place of those before it.
+async fn queue_cache_job(
+    state: &AppState,
+    (storage, project): (&Storage, StorageProjectId),
+    of: CacheTarget<'_>,
+    built: bool,
+    manifest: &Manifest,
+) -> anyhow::Result<()> {
+    if missing_from_cache(state, (storage, project), of, manifest)
+        .await?
+        .is_empty()
+    {
         return Ok(());
     }
-    let [project_id, system, commit, _] = values();
+    let txn = state.db.begin_with_options(immediate()).await?;
+    if !wants_cache_job(&txn, of, built).await? {
+        return Ok(());
+    }
+    let values = [
+        of.project_id.as_str().into(),
+        of.system.into(),
+        of.commit.into(),
+        built.into(),
+    ];
+    // The number after the last job makes the key unique.
     txn.execute_raw(statement(
-        "DELETE FROM sandbox_jobs
-         WHERE project_id = ? AND kind = 'cache' AND target_system = ? AND status <> 'running'",
-        [project_id.clone(), system.clone()],
+        "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system, cache_failures)
+         SELECT ?1, 'cache', (SELECT max(id) + 1 FROM sandbox_jobs) || ':' || ?2, ?3, ?2,
+                CASE WHEN ?4 THEN 0 ELSE coalesce((
+                    SELECT max(cache_failures) FROM sandbox_jobs
+                    WHERE project_id = ?1 AND kind = 'cache' AND target_system = ?2
+                        AND commit_id = ?3), 0) END",
+        values.clone(),
     ))
     .await?;
+    let [project_id, system, ..] = values;
     txn.execute_raw(statement(
-        "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system)
-         VALUES (?, 'cache', ?, ?, ?)",
-        [
-            project_id,
-            format!("{}-{}:{}", of.after.0, of.after.1, of.system).into(),
-            commit,
-            system,
-        ],
+        "DELETE FROM sandbox_jobs
+         WHERE project_id = ?1 AND kind = 'cache' AND target_system = ?2 AND status <> 'running'
+             AND id < (SELECT max(id) FROM sandbox_jobs WHERE project_id = ?1 AND kind = 'cache'
+                       AND target_system = ?2)",
+        [project_id, system],
     ))
     .await?;
     txn.commit().await?;
@@ -3384,30 +3699,21 @@ async fn queue_cache_job(
     Ok(())
 }
 
-/// What follows a cache job that `attempted` some derivations, on whichever runner: records what is
-/// there now, and queues another job for the rest. That ends, as every job attempts at least one, and
-/// each only a few times.
+/// Records what a cache job that `attempted` some derivations left in the binary cache. Gives whether any of
+/// them counts. Another job follows for the rest once this one is over. That ends, as a derivation counts only
+/// a few times, and so do jobs in which none does.
 pub(super) async fn finish_cache_job(
-    state: &AppState,
     project: &Project,
     job: &Job,
     manifest: &Manifest,
     attempted: &[CacheAttempt],
     published: &[Published],
     log: &mut String,
-) -> anyhow::Result<()> {
-    record_exports(project, job, manifest, attempted, published).await?;
+) -> anyhow::Result<bool> {
+    let held = (&*project.storage, project.id);
+    let progress = record_exports(held, &job.commit_id, manifest, attempted, published).await?;
     let _ = writeln!(log, "Tried {} derivation(s).", attempted.len());
-    if !attempted.is_empty() {
-        let of = CacheJob {
-            project_id: &job.project_id,
-            commit: &job.commit_id,
-            system: &job.target_system,
-            after: (job.id, job.attempt),
-        };
-        queue_cache_job(state, project, of, manifest).await?;
-    }
-    Ok(())
+    Ok(progress)
 }
 
 async fn run_cache_job(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Result<Outcome> {
@@ -3456,9 +3762,7 @@ async fn fill_cache(
         let stop = if started.elapsed() >= Duration::from_secs(limits.cache_total_secs) {
             Some("The time is up")
         } else {
-            let stop = index > 0
-                && (urgent_job_waits(&state.db).await?
-                    || super::ci_runners::cache_jobs_held(&state.db, &job.project_id).await?);
+            let stop = index > 0 && must_make_room(state, runner, job).await;
             stop.then_some("Other work goes first")
         };
         if let Some(reason) = stop {
@@ -3493,11 +3797,12 @@ async fn fill_cache(
             error,
         });
     }
-    finish_cache_job(
-        state, project, job, &manifest, &attempted, &published, &mut log,
-    )
-    .await?;
-    Ok(Outcome::without_manifest(CheckStatus::Passed, log))
+    let progress =
+        finish_cache_job(project, job, &manifest, &attempted, &published, &mut log).await?;
+    Ok(Outcome {
+        progress,
+        ..Outcome::without_manifest(CheckStatus::Passed, log)
+    })
 }
 
 /// Maximum changed packages built during a proposal check for closure & CVE diffing (§9),
@@ -4501,9 +4806,14 @@ mod tests {
 
             let (log, published) =
                 publish_bundle(&checkout.project, bundle(&store_path, &derivation)).await;
-            record_published(&checkout.project, &commit, &manifest, &published)
-                .await
-                .unwrap();
+            record_published(
+                (&checkout.project.storage, checkout.project.id),
+                &commit,
+                &manifest,
+                &published,
+            )
+            .await
+            .unwrap();
             let held = async |project: &Project| {
                 let narinfo = project.storage.read_narinfo(project.id, HASH).await;
                 let builds = project.storage.read_builds(project.id, &commit).await;
@@ -4691,9 +5001,14 @@ mod tests {
         let manifest = manifest(&packages);
         let (log, published) = publish_bundle(project, export(paths)).await;
         assert_eq!(published.len(), paths.len(), "{log}");
-        record_published(project, &format!("{n:040x}"), &manifest, &published)
-            .await
-            .unwrap();
+        record_published(
+            (&project.storage, project.id),
+            &format!("{n:040x}"),
+            &manifest,
+            &published,
+        )
+        .await
+        .unwrap();
         db.execute_raw(statement(
             "UPDATE sandbox_jobs SET status = 'passed', manifest = ? WHERE id = ?",
             [serde_json::to_string(&manifest).unwrap().into(), job.into()],
@@ -4879,9 +5194,19 @@ mod tests {
             earlier_attempts: 0,
         };
         let missing = async || {
-            missing_from_cache(&f.state, &project, &job.project_id, BUILD_SYSTEM, &flake)
-                .await
-                .unwrap()
+            missing_from_cache(
+                &f.state,
+                (&project.storage, project.id),
+                (&job).into(),
+                &flake,
+            )
+            .await
+            .unwrap()
+        };
+        let built = async || {
+            let builds = project.storage.read_builds(project.id, "01").await.unwrap();
+            let names = builds.into_iter().map(|build| build.attr);
+            names.collect::<Vec<_>>()
         };
         assert_eq!(missing().await.len(), 2);
         // Only the export of `app` worked. It needs an output of `lib`.
@@ -4890,15 +5215,20 @@ mod tests {
             ("lib-dev", "lib-dev", &[], "lib.drv"),
         ];
         let (_, published) = publish_bundle(&project, export(&paths)).await;
-        record_exports(&project, &job, &flake, &[], &published)
-            .await
-            .unwrap();
-        let builds = project.storage.read_builds(project.id, "01").await.unwrap();
-        let built: Vec<_> = builds.iter().map(|build| build.attr.as_str()).collect();
-        assert_eq!(built, ["app"], "`dev` is not the package");
+        record_exports(
+            (&project.storage, project.id),
+            "01",
+            &flake,
+            &[],
+            &published,
+        )
+        .await
+        .unwrap();
+        assert_eq!(built().await, ["app"], "`dev` is not the package");
         assert_eq!(missing().await, [lib.clone()]);
 
-        // An older server left no records. The cache has all of `lib` only after this.
+        // A job that was interrupted left no record of what it added. The cache has all of `lib` only
+        // after this.
         let forget = async || {
             let sql = "DELETE FROM shelter_exports";
             f.state.db.execute_unprepared(sql).await.unwrap();
@@ -4911,6 +5241,21 @@ mod tests {
         ];
         publish_bundle(&project, export(&paths)).await;
         forget().await;
+        project
+            .storage
+            .start_export(project.id, &lib, 1)
+            .await
+            .unwrap();
+        assert!(missing().await.is_empty());
+        // It is a build of the commit all the same, for a release to have.
+        assert_eq!(built().await, ["app", "lib"]);
+        // The job of an older commit fails to add it, and comes last.
+        let late = BTreeMap::from([(&*lib, "no")]);
+        project
+            .storage
+            .record_exports(project.id, &BTreeSet::new(), &late, 2)
+            .await
+            .unwrap();
         assert!(missing().await.is_empty());
         // But not without what it needs at run time.
         forget().await;
@@ -4932,7 +5277,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let sql = "UPDATE shelter_exports SET published = 0";
+        let sql = "UPDATE shelter_exports SET published = 0; DELETE FROM shelter_nars";
         f.state.db.execute_unprepared(sql).await.unwrap();
         assert_eq!(missing().await, [app.clone(), lib.clone()]);
         let sql = "UPDATE shelter_exports SET tries = 0, tried_at = 0";

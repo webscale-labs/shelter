@@ -4,9 +4,17 @@
 //! Reads newline-delimited JSON-RPC 2.0 messages from stdin, forwards them to Shelter's hosted
 //! `/api/v1/mcp` endpoint using the user's configured credentials or `SHELTER_DEBUG_TOKEN`
 //! (`--token shld_...`), and writes responses to stdout.
+//!
+//! Every message is a request of its own that starts at once: a tool that boots a VM takes minutes,
+//! in which the client may still ping, call others, or cancel. A cancelled request ends here, and
+//! gets no response.
 
+use std::collections::HashMap;
 use std::io::{BufRead as _, Write as _};
 
+use futures::StreamExt as _;
+use futures::future::{AbortHandle, abortable};
+use futures::stream::FuturesUnordered;
 use jj_cli::cli_util::CommandHelper;
 use jj_cli::command_error::{CommandError, user_error};
 use jj_cli::ui::Ui;
@@ -60,50 +68,104 @@ pub(crate) async fn cmd_mcp(
         client = client.with_bearer_token(tok.to_owned());
     }
 
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|err| user_error(format!("Failed reading MCP stdin: {err}")))?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+    // A read of stdin blocks, and can't be cancelled.
+    let (sender, lines) = tokio::sync::mpsc::channel(32);
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let failed = line.is_err();
+            if sender.blocking_send(line).is_err() || failed {
+                break;
+            }
         }
-        let req: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(err) => {
-                let err_resp = json!({
-                    "jsonrpc": "2.0",
-                    "id": null,
-                    "error": { "code": -32700, "message": format!("Parse error: {err}") }
-                });
-                writeln!(out, "{err_resp}")?;
-                out.flush()?;
+    });
+    net(serve(&client, lines)).await
+}
+
+fn respond(response: &Value) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{response}")?;
+    out.flush()
+}
+
+fn error_response(id: &Value, code: i64, message: String) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+/// The response to `message`, whose request failed with `err`: an error for every request in it, or
+/// `None` if there is none.
+fn failure(message: &Value, err: &anyhow::Error) -> Option<Value> {
+    let error = |message: &Value| {
+        let id = message.get("id")?;
+        Some(error_response(id, -32000, format!("{err:#}")))
+    };
+    match message {
+        Value::Array(batch) => {
+            let errors: Vec<Value> = batch.iter().filter_map(error).collect();
+            (!errors.is_empty()).then_some(Value::Array(errors))
+        }
+        message => error(message),
+    }
+}
+
+/// Forwards the messages of `lines`, all at the same time, until there are no more and each one has
+/// its response. Runs inside [`net`].
+async fn serve(
+    client: &Client,
+    mut lines: tokio::sync::mpsc::Receiver<std::io::Result<String>>,
+) -> Result<(), CommandError> {
+    let mut running = FuturesUnordered::new();
+    // By request ID, as JSON.
+    let mut cancels: HashMap<String, AbortHandle> = HashMap::new();
+    let mut open = true;
+    while open || !running.is_empty() {
+        let line = tokio::select! {
+            line = lines.recv(), if open => line,
+            Some((id, response)) = running.next() => {
+                if let Some(id) = id {
+                    cancels.remove(&id);
+                }
+                if let Ok(Some(response)) = response {
+                    respond(&response)?;
+                }
                 continue;
             }
         };
-        let id = req.get("id").cloned();
-        match net(client.mcp_post(&req)).await {
-            Ok(Some(resp)) => {
-                writeln!(out, "{resp}")?;
-                out.flush()?;
-            }
-            Ok(None) => {
-                // Notification; no response emitted.
-            }
-            Err(err) => {
-                if id.is_some() {
-                    let err_resp = json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": { "code": -32000, "message": format!("{err:#}") }
-                    });
-                    writeln!(out, "{err_resp}")?;
-                    out.flush()?;
-                }
-            }
+        let Some(line) = line else {
+            open = false;
+            continue;
+        };
+        let line = line.map_err(|err| user_error(format!("Failed reading MCP stdin: {err}")))?;
+        if line.trim().is_empty() {
+            continue;
         }
+        let message: Value = match serde_json::from_str(&line) {
+            Ok(message) => message,
+            Err(err) => {
+                respond(&error_response(
+                    &Value::Null,
+                    -32700,
+                    format!("Parse error: {err}"),
+                ))?;
+                continue;
+            }
+        };
+        if message["method"] == "notifications/cancelled" {
+            if let Some(cancel) = cancels.remove(&message["params"]["requestId"].to_string()) {
+                cancel.abort();
+            }
+            continue;
+        }
+        let id = message.get("id").map(Value::to_string);
+        let (request, cancel) = abortable(async move {
+            match client.mcp_post(&message).await {
+                Ok(response) => response,
+                Err(err) => failure(&message, &err),
+            }
+        });
+        if let Some(id) = &id {
+            cancels.insert(id.clone(), cancel);
+        }
+        running.push(async move { (id, request.await) });
     }
     Ok(())
 }

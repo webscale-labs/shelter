@@ -16,6 +16,7 @@ use treat::axum::Router;
 
 use super::objects::git_format;
 use super::{TestStore, error_code, send};
+use crate::AppState;
 use crate::server::project::Limits;
 
 /// Every case runs against a fresh project at this path.
@@ -306,16 +307,13 @@ async fn run_step(
     }
 }
 
-async fn run_case(case: &Value) -> Result<(), String> {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
+async fn run_case(state: &AppState, app: &Router, case: &Value) -> Result<(), String> {
     let create = pb::CreateProjectRequest {
         object_format: Some(git_format()),
         ..Default::default()
     };
     let uri = super::project_uri(PROJECT_PATH);
-    let (status, body, _) = call(&app, "POST", &uri, create.encode_to_vec()).await;
+    let (status, body, _) = call(app, "POST", &uri, create.encode_to_vec()).await;
     if status != 201 {
         return Err(format!("creating the project failed: {status} {body:?}"));
     }
@@ -326,7 +324,7 @@ async fn run_case(case: &Value) -> Result<(), String> {
         signed: false,
         no_conflicts: false,
     };
-    super::set_trunk_rules(&state, PROJECT_PATH, rules).await;
+    super::set_trunk_rules(state, PROJECT_PATH, rules).await;
     let mut saved = HashMap::new();
     let steps = ["setup", "steps"].into_iter().flat_map(|section| {
         case[section]
@@ -336,7 +334,7 @@ async fn run_case(case: &Value) -> Result<(), String> {
             .map(move |step| (section, step))
     });
     for (index, (section, step)) in steps.enumerate() {
-        run_step(&app, step, &mut saved)
+        run_step(app, step, &mut saved)
             .await
             .map_err(|err| format!("{section} step {index} ({}): {err}", step["op"]))?;
     }
@@ -348,10 +346,15 @@ async fn push() {
     let cases = load("push.json");
     assert!(!cases.is_empty());
     let mut failures = Vec::new();
+    // A new project for each case; to set up a server takes a second.
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let app = super::router(state.clone());
     for case in &cases {
-        if let Err(err) = run_case(case).await {
+        if let Err(err) = run_case(&state, &app, case).await {
             failures.push(format!("{}: {err}", case["name"].as_str().unwrap()));
         }
+        super::delete_project(&state, PROJECT_PATH).await;
     }
     assert!(
         failures.is_empty(),

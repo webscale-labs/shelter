@@ -112,7 +112,7 @@ export function SecretsSettingsSection({
         name: name.trim(),
         kind,
         headerName: headerName.trim() || null,
-        allowedHosts: parsedHosts,
+        allowedHosts: kind === "file" ? [] : parsedHosts,
         availability,
         value: secretValue,
         dryRunValue: kind === "ssh_key" ? null : dryRunValue || null,
@@ -309,15 +309,17 @@ export function SecretsSettingsSection({
                 ))}
               </select>
             </div>
-            <div className="grid gap-1">
-              <Label htmlFor="secret-hosts">Allowed hosts (comma-separated)</Label>
-              <Input
-                id="secret-hosts"
-                value={allowedHosts}
-                onChange={(e) => setAllowedHosts(e.target.value)}
-                placeholder="github.com:443, api.github.com:443"
-              />
-            </div>
+            {kind !== "file" && (
+              <div className="grid gap-1">
+                <Label htmlFor="secret-hosts">Allowed hosts (comma-separated)</Label>
+                <Input
+                  id="secret-hosts"
+                  value={allowedHosts}
+                  onChange={(e) => setAllowedHosts(e.target.value)}
+                  placeholder={kind === "ssh_key" ? "web1.example.com" : "github.com:443, api.github.com:443"}
+                />
+              </div>
+            )}
           </div>
           {availability === "source_fetch" && (
             <p className="text-caption text-muted-foreground">

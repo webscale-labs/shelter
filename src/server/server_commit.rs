@@ -198,7 +198,7 @@ pub(crate) async fn write_entries(
         writer.push_object(*kind, id, payload, None, level)?;
     }
     let pack = Bytes::from(writer.finish_to_vec().0);
-    let pack_id = ingest_pack(&project, pack, &[]).await?.response.pack_id;
+    let pack_id = ingest_pack(&project, pack, &[]).await?.pack_id;
     let mut packs: Vec<String> = Some(pack_id)
         .filter(|id| !id.is_empty())
         .into_iter()

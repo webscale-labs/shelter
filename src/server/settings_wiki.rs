@@ -18,7 +18,7 @@ use crate::server::auth::SignedIn;
 use crate::server::entities::{project, user};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::projects;
-use crate::server::settings::{bookmark_choices, save_details};
+use crate::server::settings::{bookmark_choices, opened, save_form_details};
 use crate::server::settings_deletion::deletion_due;
 use crate::server::subprojects;
 
@@ -33,6 +33,8 @@ pub struct WikiSettings {
     /// The viewer is a project admin, who alone can change the trunk bookmark.
     pub can_edit_trunk: bool,
     pub delete_at: Option<DateTime<Utc>>,
+    /// For [`SaveWikiSettings::opened`].
+    pub opened: String,
 }
 
 /// The wiki of the project at `path`, for a maintainer; `None` for anyone else who may read the
@@ -64,7 +66,8 @@ pub async fn wiki_settings(
     Ok(Some(WikiSettings {
         bookmarks: bookmark_choices(state, &wiki).await?,
         can_edit_trunk: projects::project_admin(&state.db, &wiki.id, viewer).await?,
-        delete_at: deletion_due(state, &wiki).await?,
+        delete_at: deletion_due(&state.db, &wiki.id).await?,
+        opened: opened(&wiki, ())?,
         path: wiki.path,
         project_id: wiki.id.into_string(),
         description: wiki.description,
@@ -78,6 +81,8 @@ pub struct SaveWikiSettings {
     pub path: String,
     /// The ID of the wiki.
     pub project_id: String,
+    /// [`WikiSettings::opened`] of the page with the form.
+    pub opened: String,
     #[check(max_bytes(2048))]
     pub description: String,
     #[check(min_length(1))]
@@ -103,10 +108,11 @@ pub async fn save_wiki_settings(
         )
         .into());
     }
-    let saved = save_details(
+    let saved = save_form_details(
         state,
         viewer,
         &wiki,
+        &form.opened,
         &form.description,
         &form.default_bookmark,
     );

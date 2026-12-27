@@ -39,7 +39,7 @@ use treat::extract::Extract;
 use crate::AppState;
 use crate::server::access;
 use crate::server::api::QueryPairs;
-use crate::server::auth::{self, SignedIn, Visitor};
+use crate::server::auth::{self, Credential, SignedIn, Visitor};
 use crate::server::ci::{CheckStatus, guest};
 use crate::server::ci_automation;
 use crate::server::ci_graph::{BuildGraph, BuildNodeStatus};
@@ -168,28 +168,29 @@ pub struct DebugTokenIdentity {
 /// Caller authenticated either as a normal Shelter user or via a job-scoped `shld_` token.
 #[derive(Clone, Debug)]
 pub enum DebugCaller {
-    User(user::Model),
+    /// A user, with the session or token of the request.
+    User(user::Model, Option<Credential>),
     DebugToken(DebugTokenIdentity),
 }
 
 impl DebugCaller {
     pub fn user(&self) -> &user::Model {
         match self {
-            Self::User(u) => u,
+            Self::User(u, _) => u,
             Self::DebugToken(t) => &t.created_by,
         }
     }
 
     pub fn token_id(&self) -> Option<&str> {
         match self {
-            Self::User(_) => None,
+            Self::User(..) => None,
             Self::DebugToken(t) => Some(&t.token_id),
         }
     }
 
     pub fn can_promote_scratch(&self) -> bool {
         match self {
-            Self::User(_) => true,
+            Self::User(..) => true,
             Self::DebugToken(t) => t.can_promote_scratch,
         }
     }
@@ -293,6 +294,11 @@ pub(super) enum NoSlot {
 }
 
 impl DebugHub {
+    /// Checks at once whether those who use a debug VM still may, as after a revoked token.
+    pub(crate) fn recheck_access(&self) {
+        self.inner.revoked.notify_waiters();
+    }
+
     pub fn new(options: DebugOptions) -> Self {
         Self {
             inner: Arc::new(Hub {
@@ -457,7 +463,7 @@ async fn add_counter(db: &DatabaseConnection, table: &str, column: &str) -> Resu
 /// Ends debug VMs that are idle, too old, or no longer their user's to use, and deletes failure
 /// snapshots that expired, exceed the disk budget, or belong to nothing any more.
 pub fn spawn_janitor(state: AppState) {
-    tokio::spawn(async move {
+    state.background.clone().spawn(async move {
         // The VMs of the server that started these sessions ended with it.
         let interrupted = state
             .db
@@ -470,15 +476,15 @@ pub fn spawn_janitor(state: AppState) {
         if let Err(err) = interrupted {
             tracing::warn!(%err, "could not end the debug sessions of an earlier server");
         }
-        let mut interval = tokio::time::interval(JANITOR_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            interval.tick().await;
-            sessions::reap(&state).await;
-            if let Err(err) = purge_snapshots(&state, now_millis()).await {
-                tracing::warn!(%err, "could not purge the debug snapshots");
+        state.background.clone().every(JANITOR_INTERVAL, move || {
+            let state = state.clone();
+            async move {
+                sessions::reap(&state).await;
+                if let Err(err) = purge_snapshots(&state, now_millis()).await {
+                    tracing::warn!(%err, "could not purge the debug snapshots");
+                }
             }
-        }
+        });
     });
 }
 
@@ -589,7 +595,7 @@ async fn remove_snapshot(db: &DatabaseConnection, job_id: i64, dir: PathBuf) -> 
 pub(super) async fn forget_job(state: &AppState, job_id: i64) -> Result<(), DbErr> {
     let closing = sessions::close_job(state, job_id);
     // Ends what their users still run in them.
-    state.debug_hub.inner.revoked.notify_waiters();
+    state.debug_hub.recheck_access();
     if closing.is_empty() {
         return delete_snapshot(state, job_id).await;
     }
@@ -1140,8 +1146,10 @@ pub(super) async fn recheck(
     project: &ProjectId,
     job_id: i64,
 ) -> ApiResult<()> {
-    if let DebugCaller::DebugToken(token) = caller {
-        check_token(&state.db, &token.token_id).await?;
+    match caller {
+        DebugCaller::User(_, Some(credential)) => credential.check(state).await?,
+        DebugCaller::User(_, None) => {}
+        DebugCaller::DebugToken(token) => check_token(&state.db, &token.token_id).await?,
     }
     let user = auth::active_user(state, &caller.user().id).await?;
     let project = project::Entity::find_by_id(project.clone())
@@ -1150,7 +1158,7 @@ pub(super) async fn recheck(
         .await?
         .ok_or_else(|| job_not_found(job_id))?;
     let caller = match caller {
-        DebugCaller::User(_) => DebugCaller::User(user),
+        DebugCaller::User(..) => DebugCaller::User(user, None),
         DebugCaller::DebugToken(token) => DebugCaller::DebugToken(DebugTokenIdentity {
             created_by: user,
             ..token.clone()
@@ -1575,7 +1583,7 @@ pub async fn revoke_debug_token(
             ],
         ))
         .await?;
-    state.debug_hub.inner.revoked.notify_waiters();
+    state.debug_hub.recheck_access();
     Ok(res.rows_affected() > 0)
 }
 
@@ -1727,7 +1735,7 @@ pub(crate) async fn debug_info(
     project_path: &ProjectPath,
     job_id: i64,
 ) -> ApiResult<JobDebugInfo> {
-    let caller = DebugCaller::User(viewer.clone());
+    let caller = DebugCaller::User(viewer.clone(), None);
     let (project, job) = match authorize_path(state, &caller, project_path, job_id).await {
         Ok(authorized) => authorized,
         Err(refusal) if !refusal.status.is_server_error() => {
@@ -1767,7 +1775,7 @@ pub async fn mint_job_debug_token(
     can_promote_scratch: Option<bool>,
 ) -> ApiResult<CreatedDebugToken> {
     let project_path = access::project_path(state, &viewer.user().id, &path).await?;
-    let caller = DebugCaller::User(viewer.user().clone());
+    let caller = DebugCaller::User(viewer.user().clone(), None);
     mint_debug_token(
         state,
         &caller,
@@ -1792,7 +1800,7 @@ pub async fn revoke_job_debug_token(
     token_id: String,
 ) -> ApiResult<bool> {
     let project_path = access::project_path(state, &viewer.user().id, &path).await?;
-    let caller = DebugCaller::User(viewer.user().clone());
+    let caller = DebugCaller::User(viewer.user().clone(), None);
     revoke_debug_token(state, &caller, &project_path, job_id, &token_id).await
 }
 

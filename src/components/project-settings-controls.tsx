@@ -24,7 +24,7 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
   const [saved, setSaved] = useState(false);
   const form = useForm(saveProjectSettings, {
     initial: {
-      path, projectId: settings.id, description: settings.description, defaultBookmark: settings.defaultBookmark,
+      path, projectId: settings.id, opened: settings.opened, description: settings.description, defaultBookmark: settings.defaultBookmark,
       role: settings.role, approvals: Math.min(10, Math.max(1, settings.approvals)), requireApprovals: settings.approvals > 0,
       checks: settings.checks, signed: settings.signed, serverSigned: settings.serverSigned, noConflicts: settings.noConflicts, adminPush: settings.adminPush,
     }
@@ -39,8 +39,8 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
   const serverSigned = useField(form.fields.serverSigned);
   const noConflicts = useField(form.fields.noConflicts);
   const adminPush = useField(form.fields.adminPush);
-  // Maintainers who are not project admins see the trunk values read-only. The hidden inputs
-  // carry every value, so a description save leaves the trunk values unchanged.
+  // Maintainers who are not project admins see the trunk values read-only. The hidden inputs carry
+  // every value, and `opened` those of the page, so the server saves only what changed here.
   const locked = !settings.canEditTrunk;
   // A subproject has the rules of its parent, for project admins too. Its trunk bookmark is its own.
   const rulesLocked = locked || settings.parent !== null;
@@ -60,7 +60,7 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
       {form.hidden}
       {/* Outside the labels, which would otherwise toggle them instead of the visible checkboxes. */}
       <HiddenFields
-        fields={[form.fields.path, form.fields.projectId, form.fields.defaultBookmark, form.fields.role, form.fields.approvals]}
+        fields={[form.fields.path, form.fields.projectId, form.fields.opened, form.fields.defaultBookmark, form.fields.role, form.fields.approvals]}
         checks={[form.fields.requireApprovals, form.fields.checks, form.fields.signed, form.fields.serverSigned, form.fields.noConflicts, form.fields.adminPush]}
       />
       <SettingsSection id="general" title="General">

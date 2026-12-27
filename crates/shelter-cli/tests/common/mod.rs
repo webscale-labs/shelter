@@ -3,6 +3,8 @@
 
 #![allow(dead_code)]
 
+pub mod shelter;
+
 use std::io::Read as _;
 use std::io::Write as _;
 use std::net::TcpListener;
@@ -13,6 +15,7 @@ use std::process::Command;
 use std::process::Output;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
@@ -88,6 +91,8 @@ impl Shl {
         command
             .current_dir(cwd)
             .env("JJ_CONFIG", &self.config)
+            // Where jj keeps the config of each repository.
+            .env("XDG_CONFIG_HOME", self.dir.join("config"))
             .env("JJ_USER", "Alice")
             .env("JJ_EMAIL", "alice@example.com")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -195,6 +200,7 @@ pub fn server_info(capabilities: &[&str]) -> pb::ServerInfo {
         max_pack_size: 1 << 30,
         max_inline_pack_size: 8 << 20,
         object_formats: vec![git::FORMAT_NAME.into()],
+        ..Default::default()
     }
 }
 
@@ -210,6 +216,29 @@ pub struct Request {
 /// Status line, content type and body.
 pub type Response = (&'static str, &'static str, Vec<u8>);
 
+/// What the server sends.
+pub struct Answer {
+    pub response: Response,
+    /// Closes the connection after this many bytes of the body.
+    pub cut: Option<usize>,
+}
+
+impl From<Response> for Answer {
+    fn from(response: Response) -> Self {
+        Self {
+            response,
+            cut: None,
+        }
+    }
+}
+
+/// How slowly the server reads request bodies: a pause after every so many bytes.
+#[derive(Clone, Copy)]
+pub struct Pace {
+    pub bytes: usize,
+    pub pause: Duration,
+}
+
 /// The answer to a protocol request without the API token.
 pub fn unauthorized() -> Response {
     (
@@ -223,9 +252,10 @@ pub fn unauthorized() -> Response {
     )
 }
 
-/// Serves one request per connection on a thread until dropped.
+/// Serves one request per connection until dropped, each on a thread of its own.
 pub struct MockServer {
     pub url: String,
+    pub pace: Arc<Mutex<Option<Pace>>>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -233,42 +263,60 @@ pub struct MockServer {
 impl MockServer {
     /// Answers each request with `handler(url, request)`; `None` closes the
     /// connection without an answer.
-    pub fn start(handler: impl Fn(&str, &Request) -> Option<Response> + Send + 'static) -> Self {
+    pub fn start<A: Into<Answer>>(
+        handler: impl Fn(&str, &Request) -> Option<A> + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let stop = Arc::new(AtomicBool::new(false));
+        let pace = Arc::new(Mutex::new(None));
         let handle = {
-            let stop = stop.clone();
-            let url = url.clone();
+            let (stop, url, pace) = (stop.clone(), url.clone(), pace.clone());
+            let handler = Arc::new(handler);
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let Ok(mut stream) = stream else { break };
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                    let Some(request) = read_request(&mut stream) else {
-                        continue;
-                    };
-                    let Some((status, content_type, body)) = handler(&url, &request) else {
-                        continue;
-                    };
-                    let header = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: \
-                         {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(header.as_bytes());
-                    let _ = stream.write_all(&body);
+                    let Ok(stream) = stream else { break };
+                    let (url, pace, handler) =
+                        (url.clone(), *pace.lock().unwrap(), handler.clone());
+                    std::thread::spawn(move || {
+                        serve(stream, pace, |request| handler(&url, request))
+                    });
                 }
             })
         };
         Self {
             url,
+            pace,
             stop,
             handle: Some(handle),
         }
     }
+}
+
+fn serve<A: Into<Answer>>(
+    mut stream: TcpStream,
+    pace: Option<Pace>,
+    handler: impl Fn(&Request) -> Option<A>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let Some(request) = read_request(&mut stream, pace) else {
+        return;
+    };
+    let Some(answer) = handler(&request) else {
+        return;
+    };
+    let Answer { response, cut } = answer.into();
+    let (status, content_type, body) = response;
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: \
+         close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(&body[..cut.unwrap_or(body.len())]);
 }
 
 impl Drop for MockServer {
@@ -282,7 +330,7 @@ impl Drop for MockServer {
     }
 }
 
-fn read_request(stream: &mut TcpStream) -> Option<Request> {
+fn read_request(stream: &mut TcpStream, pace: Option<Pace>) -> Option<Request> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 64 * 1024];
     let header_end = loop {
@@ -311,7 +359,14 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
         }
     }
     let mut body = buf[header_end..].to_vec();
+    let mut paced = 0;
     while body.len() < length {
+        if let Some(pace) = pace
+            && body.len() / pace.bytes > paced
+        {
+            paced = body.len() / pace.bytes;
+            std::thread::sleep(pace.pause);
+        }
         let n = stream.read(&mut chunk).ok()?;
         if n == 0 {
             return None;

@@ -12,6 +12,7 @@ import { FieldIssues } from "@/components/field-issues";
 import { LiningFigures } from "@/components/lining-figures";
 import { errorMessage } from "@/components/problem";
 import { Time } from "@/components/time";
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -26,6 +27,7 @@ import { cn, isEditableTarget } from "@/lib/utils";
 import type { DiffThread } from "$/proposals/threads";
 import {
   createProposalThread,
+  deleteProposalThreadComment,
   replyProposalThread,
   resolveProposalThread,
   setProposalChangeReviewed,
@@ -70,6 +72,8 @@ function ThreadCard({
   readOnly: boolean;
 }) {
   const resolve = useAction({ toastErrors: true });
+  const remove = useAction({ toastErrors: true });
+  const [deleting, setDeleting] = React.useState<string | null>(null);
   const outdated = outdatedLabel(thread.outdated, thread.addressed_in);
   const anchorHref = withSearch(
     proposalHref(path, number, "changes"),
@@ -118,7 +122,12 @@ function ThreadCard({
                 {comment.author} · <Time value={comment.created_at} />
               </span>
             )}
-            <p className="whitespace-pre-wrap text-label text-foreground">{comment.body}</p>
+            <div className="flex items-start gap-2">
+              <p className="min-w-0 flex-1 whitespace-pre-wrap wrap-anywhere text-label text-foreground">{comment.body}</p>
+              {comment.can_delete && (
+                <Button size="sm" variant="ghost" className="h-6 shrink-0" aria-label={`Delete the comment by ${comment.author}`} onClick={() => setDeleting(comment.id)}>Delete</Button>
+              )}
+            </div>
           </div>
         ))}
       </div>
@@ -134,6 +143,20 @@ function ThreadCard({
           <ThreadReply path={path} number={number} thread={thread} />
         </WithAccount>
       )}
+      <AlertDialog open={deleting !== null} onOpenChange={(open) => { if (!open && !remove.pending) setDeleting(null); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete this comment?</AlertDialogTitle>
+            <AlertDialogDescription>This cannot be undone.</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={remove.pending}>Cancel</AlertDialogCancel>
+            <AlertDialogAction disabled={remove.pending} onClick={() => {
+              if (deleting) void remove.run(() => deleteProposalThreadComment(path, number, thread.id, deleting), () => setDeleting(null));
+            }}>Delete comment</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </Card>
   );
 }
@@ -260,9 +283,6 @@ function ThreadComposer({
           Comment
         </Button>
       </div>
-      <p className="text-caption text-muted-foreground">
-        Comments are attached to the change that last touched the line, so they follow it through rewrites.
-      </p>
     </Card>
   );
 }

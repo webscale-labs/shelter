@@ -27,6 +27,7 @@ pub struct Model {
     pub dry_run_value: Option<String>,
     /// Monotonically incremented on every secret edit; used to key/invalidate private caches.
     pub version: i32,
+    #[sea_orm(indexed)]
     pub created_by_id: Option<UserId>,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,

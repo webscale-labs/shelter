@@ -51,7 +51,8 @@ The guest never holds the key, and neither does a remote runner, which sends the
 shell on its own if the project caches it, so that a large shell can't cost the packages their export:
 
 - `NixSession::export` of Playpen's `playpen-nix` dumps each output's runtime closure as
-  NARs and writes a tar of `manifest.json` plus `nar/<hash>.nar`.
+  NARs and writes a tar of `manifest.json` plus `nar/<hash>.nar`. The manifest has an entry for each
+  store path, at most 4096. Those with the same contents name the same NAR, which the tar has once.
 - The host writes that tar to a temporary file, at most 2 GiB, never to memory.
 - `nix_cache::Bundle::open` validates the whole file before anything is published: regular files
   with the expected names only, canonical store paths, Nix base32 hashes, sizes, references, and
@@ -60,8 +61,7 @@ shell on its own if the project caches it, so that a large shell can't cost the 
   stores it. So publishing needs the memory of the largest NAR, at most 512 MiB.
 
 An incomplete or mismatched export is rejected whole, whichever entry is bad; nothing is stored
-from a manifest that the NAR bytes do not confirm. An export whose manifest lists the same NAR for
-two store paths is rejected too. Publication failures go to the build log.
+from a manifest that the NAR bytes do not confirm. Publication failures go to the build log.
 
 ## Not the build cache
 
@@ -98,15 +98,22 @@ output from its runtime closure.
 A trunk job adds what its push changed. If the cache then lacks other packages of trunk (or the cached dev
 shell), a job of the kind `cache` follows once no trunk job of the push waits or runs, so that its effects are
 queued first (`queue_cache_jobs`). It adds them one by one, each in an export of its own. Such a job starts
-after everything but reproducibility checks, gives way like those when a build, check or effect waits, and
+after everything but reproducibility checks, gives way like those when a build, check or effect waits, also one
+that runs already and waits for this server's slot (`Runner::urgent_slot`), and
 ends after 30 minutes or 64 derivations; what is left gets another job. It is of a trunk commit, so it may
 publish and write the build cache like a trunk job.
+
+`finished` queues the next one after every cache job that is over, however it ended. `sandbox_jobs.cache_failures`
+counts those in a row that neither added a derivation nor counted as a try of one; at three, only a new build of
+trunk goes on. `queue_missing_cache_jobs` does the same at the start of the server and every hour, for what a server
+that stopped between two steps left. While someone clears the build cache, no job gets anything to add.
 
 `shelter_exports(project_id, derivation, published, tries, tried_at)` says what is there
 (`Storage::missing_exports`): a derivation counts as there once a job published it with all its outputs, until
 a cleanup removes one of them. The manifest's `drv_outputs` has the store paths of all outputs; a derivation
-missing there, such as from an older image, never counts as complete. A derivation without a row, such as what
-an older server published, gets one if the cache has all its outputs with their closures. Those with the
+missing there, such as from an older image, never counts as complete. A job records what it added at its end. If
+it was interrupted, the next look finds the derivations that the cache has with all outputs and their closures,
+and records them, also as builds of the commit (`missing_from_cache`). A failure never undoes that. Those with the
 fewest failed tries come first, and of these the ones that waited longest. Only what a job really attempted
 counts as a try. A failure after the job's first derivation ends the job and doesn't count, as the VM may be
 at fault; the next job starts with that derivation. `error` keeps the reason for the Flake page. After three,

@@ -591,6 +591,6 @@ pub async fn trunk_cve_report(
     visitor: Extract<Visitor>,
     path: String,
 ) -> ApiResult<TrunkCveReport> {
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
-    trunk_cves(state, visitor.id(), &path).await
+    let (path, permit) = visitors::page_read(state, &visitor, &path).await?;
+    visitors::within(&permit, trunk_cves(state, visitor.id(), &path)).await
 }

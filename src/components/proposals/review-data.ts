@@ -132,7 +132,7 @@ export function conflictsLabel({ conflicts }: MergeGates): string {
 
 export function signaturesLabel({ signatures }: MergeGates): string {
   const count = signatures.unverified_change_ids.length;
-  if (count === 0) return "All changes have accepted signatures";
+  if (count === 0) return signatures.needs_rebase ? "Rebase and sign the changes: a merge here would drop their signatures" : "All changes have accepted signatures";
   return `${count} ${plural(count, "change")} without an accepted signature${signatures.required ? " (signatures required)" : " (signatures optional)"}`;
 }
 
@@ -216,6 +216,13 @@ export function unmergedGroups(detail: ProposalDetail): ProposalGroup[] {
 
 export function mergedGroups(detail: ProposalDetail): ProposalGroup[] {
   return detail.groups.filter((group) => group.state === "merged");
+}
+
+/** The commits of an unmerged group, oldest first. */
+export function groupCommits(detail: ProposalDetail, group: ProposalGroup) {
+  const groups = unmergedGroups(detail);
+  const start = groups.slice(0, groups.indexOf(group)).reduce((sum, earlier) => sum + earlier.change_ids.length, 0);
+  return detail.commits.slice(start, start + group.change_ids.length);
 }
 
 /** The 1-based ordinal of a group among all groups, as the proposal numbers them. */

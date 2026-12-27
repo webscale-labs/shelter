@@ -15,6 +15,7 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false, indexed)]
     pub to_proposal_id: ProposalId,
     pub kind: ProposalLinkKind,
+    #[sea_orm(indexed)]
     pub created_by_id: Option<UserId>,
     pub created_at: DateTimeUtc,
     #[sea_orm(

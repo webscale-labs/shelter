@@ -24,7 +24,7 @@ use crate::server::enums::ProjectRole;
 use crate::server::project::{Limits, Project};
 use crate::server::projects;
 use crate::server::proposals::rows;
-use crate::server::storage::ProjectPath;
+use crate::server::storage::{ProjectPath, next_op};
 use crate::server::typeid::ProjectCollaboratorId;
 
 /// The project at `path`, owned by alice, so her pushes may move its default bookmark.
@@ -170,6 +170,21 @@ impl ProjectFixture {
         rows::view_target(&project.current_view(), kind, name)
             .and_then(pb::RefTarget::as_normal)
             .cloned()
+    }
+
+    /// Names a tag, which no push may create, after the full ID of `commit`, and points it at
+    /// `target`.
+    pub async fn decoy_tag(&self, commit: &Bytes, target: &Bytes) {
+        let project = self.project().await;
+        let latest = project.storage.latest_op(project.id).await.unwrap();
+        let mut op = next_op(&latest.unwrap(), "decoy".into(), "test".into());
+        let tags = &mut op.view.get_or_insert_default().tags;
+        tags.push(pb::Ref {
+            name: hex::encode(commit),
+            target: Some(pb::RefTarget::normal(target.clone())),
+        });
+        tags.sort_by(|a, b| a.name.cmp(&b.name));
+        assert!(project.storage.publish_op(project.id, &op).await.unwrap());
     }
 
     /// A REST request by `caller` for `resource` of the project.

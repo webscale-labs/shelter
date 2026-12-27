@@ -20,10 +20,12 @@ use super::merge::{MergeOptions, MergeResult};
 use super::ranges;
 use super::reviews;
 use super::reviews::{
-    ProposalReviewProgress, ProposalReviewView, ProposalTimelineItem, ReviewScope, SubmitReview,
+    ProposalReviewProgress, ProposalReviewView, ProposalTimeline, ReviewScope, SubmitReview,
 };
 use super::service;
-use super::service::{CreateProposal, ProposalFilter, ProposalPatch, ProposalSort, ProposalSource};
+use super::service::{
+    CreateProposal, OpenedProposal, ProposalFilter, ProposalPatch, ProposalSort, ProposalSource,
+};
 use super::threads;
 use super::threads::{DeletedComment, DiffThread, DiffThreads, RangeThreads, ThreadDraft};
 use super::web_index;
@@ -86,8 +88,8 @@ pub async fn project_proposals(
         offset: offset.unwrap_or(0),
         limit,
     };
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
-    service::list(state, visitor.user(), &path, filter).await
+    let (path, permit) = visitors::page_read(state, &visitor, &path).await?;
+    visitors::within(&permit, service::list(state, visitor.user(), &path, filter)).await
 }
 
 /// The counts, authors, and recently merged proposals of the project at `path` and its
@@ -99,8 +101,12 @@ pub async fn proposal_index(
     path: String,
     repo: Option<ProposalRepo>,
 ) -> ApiResult<ProposalIndexData> {
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
-    web_index::index(state, visitor.user(), &path, repo).await
+    let (path, permit) = visitors::page_read(state, &visitor, &path).await?;
+    visitors::within(
+        &permit,
+        web_index::index(state, visitor.user(), &path, repo),
+    )
+    .await
 }
 
 /// The path of the repository that holds proposal `#number` of the project at `path`: the project
@@ -143,8 +149,12 @@ pub async fn proposal_detail(
     path: String,
     number: i32,
 ) -> ApiResult<ProposalDetail> {
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
-    service::detail(state, visitor.user(), &path, number).await
+    let (path, permit) = visitors::page_read(state, &visitor, &path).await?;
+    visitors::within(
+        &permit,
+        service::detail(state, visitor.user(), &path, number),
+    )
+    .await
 }
 
 /// The form that proposes the changes of `bookmark` to `to_bookmark`.
@@ -155,7 +165,7 @@ pub struct NewProposalForm {
     pub to_bookmark: String,
     #[check(max_length(200))]
     pub title: String,
-    #[check(max_length(20000))]
+    #[check(max_bytes(65536))]
     pub body: String,
     pub draft: bool,
     /// Change IDs (reverse hex) of the cut points.
@@ -186,6 +196,7 @@ pub async fn create_proposal(
         .await
         .map_err(|err| match err.code {
             "bad_title" => issue_at(err, treat::field!(NewProposalForm.title)),
+            "bad_body" => issue_at(err, treat::field!(NewProposalForm.body)),
             "bad_cut" => issue_at(err, treat::field!(NewProposalForm.cuts)),
             "issue_not_found" => issue_at(err, treat::field!(NewProposalForm.closes)),
             _ => err.into(),
@@ -209,13 +220,18 @@ pub struct EditProposalForm {
     pub number: i32,
     #[check(max_length(200))]
     pub title: String,
-    #[check(max_length(20000))]
+    #[check(max_bytes(65536))]
     pub body: String,
     /// Numbers of issues of the project the proposal closes, replacing its current links.
     pub closes: Vec<i64>,
+    /// The values that the form was opened with. Only what differs from them is changed.
+    pub opened_title: String,
+    pub opened_body: String,
+    pub opened_closes: Vec<i64>,
 }
 
-/// Edits the title, description, and closed issues of proposal `#number`.
+/// Edits the title, description, and closed issues of proposal `#number`. It fails with
+/// `stale_state` if someone else changed the same one since the form was opened.
 #[treat::rpc(browser)]
 pub async fn edit_proposal(
     state: &AppState,
@@ -228,17 +244,38 @@ pub async fn edit_proposal(
         title: Some(form.title),
         body: Some(form.body),
         state: None,
+        reopen: false,
         closes: Some(form.closes),
+        opened: Some(OpenedProposal {
+            title: form.opened_title,
+            body: form.opened_body,
+            closes: form.opened_closes,
+        }),
     };
     service::update(state, signed_in.user(), &path, form.number, patch)
         .await
         .map_err(|err| match err.code {
             "bad_title" => issue_at(err, treat::field!(EditProposalForm.title)),
+            "bad_body" => issue_at(err, treat::field!(EditProposalForm.body)),
             "issue_not_found" => issue_at(err, treat::field!(EditProposalForm.closes)),
             _ => err.into(),
         })?;
     state.live.touch(path.as_str()).await;
     Ok(())
+}
+
+/// Opens the closed proposal `#number` again, as a draft if it was one.
+#[treat::rpc(browser)]
+pub async fn reopen_proposal(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+    path: String,
+    number: i32,
+) -> ApiResult<ProposalDetail> {
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
+    let detail = service::reopen(state, signed_in.user(), &path, number).await?;
+    state.live.touch(path.as_str()).await;
+    Ok(detail)
 }
 
 /// Moves proposal `#number` to `draft`, `open` (also reopening it), or `closed`.
@@ -330,8 +367,8 @@ pub async fn proposal_links(
     path: String,
     number: i32,
 ) -> ApiResult<ProposalLinks> {
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
-    links::list(state, visitor.user(), &path, number).await
+    let (path, permit) = visitors::page_read(state, &visitor, &path).await?;
+    visitors::within(&permit, links::list(state, visitor.user(), &path, number)).await
 }
 
 /// Links proposal `#number` to `to`, which is `owner/name#N`, or `#N` in the same project and its
@@ -388,13 +425,16 @@ pub struct ProposalReviewForm {
     pub body: String,
     /// The unmerged group reviewed; empty for the whole unmerged stack.
     pub group_id: String,
+    /// The commits of that group that the reviewer saw, oldest first.
+    pub commit_ids: Vec<String>,
     /// The head the reviewer saw.
     pub head_commit_id: String,
 }
 
 /// Submits a review of proposal `#number`: `approved`, `changes_requested`, or `commented`, of
 /// the unmerged group `group_id` or of the whole unmerged stack. It submits the caller's pending
-/// diff comments, and fails `stale_state` when the proposal's head moved since `head_commit_id`.
+/// diff comments, and fails `stale_state` when the proposal's head moved since `head_commit_id`, or
+/// the group has other commits than `commit_ids`.
 #[treat::rpc(browser)]
 pub async fn submit_proposal_review(
     state: &AppState,
@@ -408,6 +448,7 @@ pub async fn submit_proposal_review(
         body: Some(form.body),
         scope: (!form.group_id.is_empty()).then_some(ReviewScope {
             group_id: form.group_id,
+            commit_ids: form.commit_ids,
         }),
         head_commit_id: Some(form.head_commit_id),
     };
@@ -438,8 +479,12 @@ pub async fn proposal_review_progress(
     path: String,
     number: i32,
 ) -> ApiResult<ProposalReviewProgress> {
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
-    reviews::progress(state, visitor.user(), &path, number).await
+    let (path, permit) = visitors::page_read(state, &visitor, &path).await?;
+    visitors::within(
+        &permit,
+        reviews::progress(state, visitor.user(), &path, number),
+    )
+    .await
 }
 
 /// Marks the file `file_path` of proposal `#number` viewed at its current content, or clears
@@ -502,17 +547,22 @@ pub async fn comment_on_proposal(
     Ok(())
 }
 
-/// The activity timeline of proposal `#number`: comments, reviews, events, and revisions,
-/// oldest first.
+/// A page of the activity timeline of proposal `#number`: comments, reviews, events, and revisions,
+/// oldest first. The last page, or the one that ends with the entry `until`.
 #[treat::rpc]
 pub async fn proposal_timeline(
     state: &AppState,
     visitor: Extract<Visitor>,
     path: String,
     number: i32,
-) -> ApiResult<Vec<ProposalTimelineItem>> {
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
-    reviews::timeline(state, visitor.user(), &path, number).await
+    until: Option<String>,
+) -> ApiResult<ProposalTimeline> {
+    let (path, permit) = visitors::page_read(state, &visitor, &path).await?;
+    visitors::within(
+        &permit,
+        reviews::timeline(state, visitor.user(), &path, number, until.as_deref()),
+    )
+    .await
 }
 
 /// The Evolution matrix of proposal `#number`: each change across the revisions.
@@ -557,8 +607,9 @@ pub async fn proposal_threads(
         visitor.fail_page();
         return Err(access::sign_in_required());
     }
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
-    threads::list(state, visitor.user(), &path, number, revision).await
+    let (path, permit) = visitors::page_read(state, &visitor, &path).await?;
+    let list = threads::list(state, visitor.user(), &path, number, revision);
+    visitors::within(&permit, list).await
 }
 
 /// Refuses a visitor the diff between commits that proposal `#number` doesn't name: any two commits
@@ -609,10 +660,13 @@ pub async fn proposal_diff(
     from: String,
     to: String,
 ) -> ApiResult<DiffView> {
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
-    check_range(state, visitor.user(), &path, number, [&from, &to]).await?;
-    let ranges = ranges::of(state, &path, number, &from, &to).await?;
-    reads::combined(state, &path, ranges).await
+    let (path, permit) = visitors::page_read(state, &visitor, &path).await?;
+    let diff = async {
+        check_range(state, visitor.user(), &path, number, [&from, &to]).await?;
+        let ranges = ranges::of(state, &path, number, &from, &to).await?;
+        reads::combined(state, &path, ranges).await
+    };
+    visitors::within(&permit, diff).await
 }
 
 /// Positions visible threads on the old and new sides of a displayed combined diff.
@@ -625,9 +679,12 @@ pub async fn proposal_range_threads(
     from: String,
     to: String,
 ) -> ApiResult<RangeThreads> {
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
-    check_range(state, visitor.user(), &path, number, [&from, &to]).await?;
-    threads::list_range(state, visitor.user(), &path, number, &from, &to).await
+    let (path, permit) = visitors::page_read(state, &visitor, &path).await?;
+    let list = async {
+        check_range(state, visitor.user(), &path, number, [&from, &to]).await?;
+        threads::list_range(state, visitor.user(), &path, number, &from, &to).await
+    };
+    visitors::within(&permit, list).await
 }
 
 /// Opens a diff thread with its first comment.
@@ -719,7 +776,8 @@ pub async fn edit_proposal_thread_comment(
     Ok(())
 }
 
-/// Deletes the caller's comment `comment_id` of diff thread `thread_id`.
+/// Deletes the comment `comment_id` of diff thread `thread_id`: one of the caller, or as a
+/// maintainer that of anyone.
 #[treat::rpc(browser)]
 pub async fn delete_proposal_thread_comment(
     state: &AppState,

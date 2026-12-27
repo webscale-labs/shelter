@@ -2,10 +2,10 @@
 //!
 //! An anonymous proposal `#N` lives on the server as the proposal ref
 //! `pr-N`, which the server only sends to fetches that name it. A repository opts in per
-//! proposal: `shl proposal fetch N` tracks it in
-//! `.jj/repo/shelter/proposals.toml` ([`crate::proposals_file`]), and every
-//! later `shl fetch` updates it. A tracked proposal shows up in `jj log` as
-//! the untracked remote bookmark `pr-N@<remote>`; when the server rebases it,
+//! proposal: `shl proposal fetch N` tracks it, and every later `shl fetch`
+//! updates it. A tracked proposal is the untracked remote bookmark
+//! `pr-N@<remote>` in jj's view, which nothing else records, so `jj undo` and
+//! the like can't leave a second record behind. When the server rebases it,
 //! local descendants follow, and once it is merged or closed (the server
 //! deletes `pr-N`) the next fetch untracks it. `shl` leaves tracked proposal
 //! refs out of `builtin_immutable_heads()` (see `main.rs`), so their commits
@@ -13,7 +13,7 @@
 //!
 //! `shl pr` without a subcommand creates or updates a proposal
 //! ([`cmd_propose`]). Updating one is a compare-and-swap push of `pr-N` from
-//! its last seen commit ([`update_proposal`]); creating one uploads its packs
+//! `pr-N@<remote>`; creating one uploads its packs
 //! ([`crate::push::upload_head`]) and opens it over the REST API
 //! (`POST /api/v1/projects/{owner}/{name}/proposals`), which publishes `pr-N`; the
 //! new proposal is tracked right away. A bookmark proposal (`-b`) pushes its
@@ -25,6 +25,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::fmt;
+use std::future;
 use std::io::Write as _;
 use std::path::Path;
 use std::str::FromStr;
@@ -34,7 +35,6 @@ use itertools::Itertools as _;
 use jj_cli::cli_util::CommandHelper;
 use jj_cli::cli_util::RevisionArg;
 use jj_cli::cli_util::WorkspaceCommandHelper;
-use jj_cli::cli_util::WorkspaceCommandTransaction;
 use jj_cli::cli_util::short_commit_hash;
 use jj_cli::command_error::CommandError;
 use jj_cli::command_error::cli_error;
@@ -44,12 +44,14 @@ use jj_cli::ui::Ui;
 use jj_lib::backend::CommitId;
 use jj_lib::commit::Commit;
 use jj_lib::object_id::ObjectId as _;
+use jj_lib::op_store::RefTarget;
 use jj_lib::ref_name::RefName;
 use jj_lib::ref_name::RefNameBuf;
 use jj_lib::ref_name::RemoteName;
 use jj_lib::repo::Repo;
 use jj_lib::revset::RevsetExpression;
 use jj_lib::revset::RevsetStreamExt as _;
+use jj_lib::view::View;
 use shelter_proto::http::is_valid_project_path;
 use shelter_proto::http::split_subproject_path;
 use shelter_proto::pb;
@@ -81,12 +83,14 @@ use crate::client::is_server_error;
 use crate::fetch;
 use crate::fetch::BookmarkScope;
 use crate::fetch::FetchScope;
+use crate::fetch::OldCommits;
 use crate::load_remote;
 use crate::pending::PendingPacks;
-use crate::proposals_file::ProposalsFile;
 use crate::push;
 use crate::push::PushOptions;
 use crate::push::RefUpdate;
+use crate::push::Selection;
+use crate::refuse_unintegrated;
 use crate::remotes;
 use crate::remotes::RemoteEntry;
 use crate::runtime::net;
@@ -153,10 +157,15 @@ impl fmt::Display for ProposalRef {
 ///    updated to that commit, its new head.
 /// 2. Otherwise a tracked `pr-N@<remote>` whose change is in the stack is
 ///    updated, extending it to the target.
-/// 3. With no tracked proposal found, a new anonymous proposal is opened
+/// 3. Otherwise a tracked `pr-N@<remote>` that shares another change with the
+///    stack is updated to the target if its own change is gone, e.g. after
+///    squashing it into the one below. This goes before rule 2 if the shared
+///    change is above the one that rule 2 finds.
+/// 4. With no tracked proposal found, a new anonymous proposal is opened
 ///    and tracked as `pr-N@<remote>`.
-/// 4. When a rule finds several proposals, `shl pr` refuses: pass the
-///    number (`shl pr NUMBER`) or `--new`, which skips rules 1 and 2.
+/// 5. When a rule finds several proposals, or the change of rule 3 still
+///    exists beside the stack, `shl pr` refuses: pass the number
+///    (`shl pr NUMBER`) or `--new`, which skips rules 1 to 3.
 ///
 /// The title defaults to the first line of the oldest change's description,
 /// the body to the rest of it when the stack is a single change.
@@ -241,9 +250,8 @@ enum ProposalCommand {
     Checkout(CheckoutArgs),
     /// Stop tracking a proposal and remove `pr-N@<remote>`
     ///
-    /// Commits only `pr-N@<remote>` kept visible are abandoned; commits
-    /// other visible heads reach (e.g. your work on top of the proposal)
-    /// stay.
+    /// Commits of others that only `pr-N@<remote>` kept visible are abandoned.
+    /// Your own commits stay, and so does everything below other work.
     Untrack(TrackArgs),
 }
 
@@ -326,84 +334,79 @@ async fn cmd_fetch_proposal(
     command: &CommandHelper,
     args: &TrackArgs,
 ) -> Result<(), CommandError> {
-    let mut workspace_command = command.workspace_helper(ui).await?;
+    refuse_unintegrated(command)?;
+    let workspace_command = command.workspace_helper(ui).await?;
     let (remote_name, entry) = load_remote(&workspace_command, args.remote.name())?;
     require_proposals(&entry.client().map_err(user_error)?, &remote_name).await?;
     track_proposal(
         ui,
-        &mut workspace_command,
+        command,
+        &workspace_command,
         &remote_name,
         &entry,
         args.number,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
-/// Tracks anonymous proposal `#number` and fetches `pr-N`.
+/// Tracks anonymous proposal `#number` and fetches `pr-N`. Returns the
+/// workspace that has it.
 async fn track_proposal(
     ui: &Ui,
-    workspace_command: &mut WorkspaceCommandHelper,
+    command: &CommandHelper,
+    workspace_command: &WorkspaceCommandHelper,
     remote_name: &str,
     entry: &RemoteEntry,
     number: u64,
-) -> Result<(), CommandError> {
+) -> Result<WorkspaceCommandHelper, CommandError> {
     let options = fetch::import_options(ui, workspace_command)?;
     let repo_path = workspace_command.repo_path().to_owned();
-    let was_tracked = ProposalsFile::load(&repo_path)
-        .map_err(user_error)?
-        .get(remote_name, number)
-        .is_some();
     let name = proposal_ref_name(number);
     let scope = FetchScope {
         bookmarks: BookmarkScope::None,
         skip_tags: true,
-        proposals: vec![name.clone()],
+        proposals: vec![number],
+        track_proposals: true,
     };
-    let mut tx = workspace_command.start_transaction();
     let remote = RemoteName::new(remote_name);
-    let fetched = fetch::fetch_into(
-        ui,
-        tx.repo_mut(),
-        &repo_path,
-        remote,
-        entry,
-        &scope,
-        &options,
-    )
-    .await?;
-    let target = fetched.proposals.get(&name).cloned().flatten();
-    let missing = async || {
-        let hint = not_here(entry, number).await.unwrap_or_else(|| {
-            "Only open anonymous proposals have a `pr-N` ref; the branch of a proposal from a \
-             bookmark comes with `shl fetch`."
-                .to_owned()
-        });
-        user_error(format!(
+    let repo = workspace_command.repo().as_ref();
+    let (download, mut workspace_command, lock) =
+        fetch::fetch(ui, command, repo, &repo_path, remote_name, entry, &scope).await?;
+    if !download.has_proposal(number) {
+        drop(lock);
+        let view = workspace_command.repo().view();
+        let hint = if remotes::tracked_proposals(view, remote).contains_key(&number) {
+            "It was merged or closed; `shl fetch` untracks it.".to_owned()
+        } else {
+            not_here(entry, number).await.unwrap_or_else(|| {
+                "Only open anonymous proposals have a `pr-N` ref; the branch of a proposal from a \
+                 bookmark comes with `shl fetch`."
+                    .to_owned()
+            })
+        };
+        return Err(user_error(format!(
             "Shelter remote {remote_name} has no proposal ref {name}"
         ))
-        .hinted(hint)
-    };
-    if target.is_none() && !was_tracked {
-        return Err(missing().await);
+        .hinted(hint));
     }
-    fetch::print_transfer(ui, &fetched.outcome)?;
-    print_git_import_stats(ui, &tx, &fetched.stats)?;
+    let mut tx = workspace_command.start_transaction();
+    let applied = fetch::apply(ui, tx.repo_mut(), remote, &download, &scope, options).await?;
+    fetch::print_transfer(ui, &download.outcome)?;
+    print_git_import_stats(ui, &tx, &applied.stats)?;
     tx.finish(
         ui,
         format!("fetch proposal #{number} from shelter remote {remote_name}"),
     )
     .await?;
-    fetch::record_tracked_proposals(ui, &repo_path, remote_name, &fetched.proposals)?;
-    drop(fetched.lock);
-    if target.is_none() {
-        return Err(missing().await);
-    }
+    remotes::record_op_seq(&repo_path, remote_name, download.op_seq())?;
+    drop(lock);
     writeln!(
         ui.status(),
         "Tracking proposal #{number} as {}.",
         RefName::new(&name).to_remote_symbol(remote)
     )?;
-    Ok(())
+    Ok(workspace_command)
 }
 
 /// What the server says when the project of `entry` has no proposal `#number`.
@@ -419,125 +422,87 @@ async fn cmd_untrack(
     command: &CommandHelper,
     args: &TrackArgs,
 ) -> Result<(), CommandError> {
+    refuse_unintegrated(command)?;
     let number = args.number;
-    let mut workspace_command = command.workspace_helper(ui).await?;
+    let workspace_command = command.workspace_helper(ui).await?;
     let (remote_name, _) = load_remote(&workspace_command, args.remote.name())?;
     let options = fetch::import_options(ui, &workspace_command)?;
     let repo_path = workspace_command.repo_path().to_owned();
-    let name = proposal_ref_name(number);
+    let (mut workspace_command, lock) = remotes::lock_workspace(ui, command, &repo_path).await?;
     let remote = RemoteName::new(&remote_name);
-    let symbol = RefName::new(&name).to_remote_symbol(remote);
-    let lock = remotes::lock_refs(&repo_path)?;
-    let mut file = ProposalsFile::load(&repo_path).map_err(user_error)?;
-    let old_target = workspace_command
-        .repo()
-        .view()
-        .get_remote_bookmark(symbol)
-        .target
-        .clone();
-    if old_target.is_absent() && file.get(&remote_name, number).is_none() {
+    let view = workspace_command.repo().view();
+    let Some(target) = remotes::tracked_proposals(view, remote).remove(&number) else {
         return Err(user_error(format!(
             "Proposal #{number} is not tracked on Shelter remote {remote_name}"
         )));
-    }
-    if old_target.is_present() {
-        let mut tx = workspace_command.start_transaction();
-        let heads = fetch::visible_heads(tx.repo().view());
-        // Unlike a deletion on the server, untracking is a local choice:
-        // whatever other visible heads (e.g. your work on top of the
-        // proposal) reach stays.
-        let kept_heads: Vec<CommitId> = heads
-            .iter()
-            .filter(|head| !old_target.added_ids().any(|id| id == *head))
-            .cloned()
-            .collect();
-        let stats = fetch::import_proposals(
-            tx.repo_mut(),
-            remote,
-            &BTreeMap::from([(name.clone(), None)]),
-            &options,
-            heads,
-            &[],
-            &kept_heads,
-        )
-        .await?;
-        print_git_import_stats(ui, &tx, &stats)?;
-        tx.finish(
-            ui,
-            format!("untrack proposal #{number} of shelter remote {remote_name}"),
-        )
-        .await?;
-    }
-    file.untrack(&remote_name, number);
-    file.save(&repo_path).map_err(user_error)?;
+    };
+    let own = own_commits(&workspace_command, remote, number, &target).await?;
+    let mut tx = workspace_command.start_transaction();
+    let view = tx.repo().view();
+    let heads = fetch::visible_heads(view);
+    // Your own commits, and those below other work.
+    let kept: Vec<CommitId> = itertools::chain!(
+        &own,
+        view.wc_commit_ids().values(),
+        heads.iter().filter(|id| !target.added_ids().contains(id)),
+    )
+    .cloned()
+    .collect();
+    let (stats, _) = fetch::import_proposals(
+        tx.repo_mut(),
+        remote,
+        &BTreeMap::from([(proposal_ref_name(number), None)]),
+        &options,
+        heads,
+        &[],
+        OldCommits {
+            kept_heads: &kept,
+            ..OldCommits::default()
+        },
+    )
+    .await?;
+    print_git_import_stats(ui, &tx, &stats)?;
+    tx.finish(
+        ui,
+        format!("untrack proposal #{number} of shelter remote {remote_name}"),
+    )
+    .await?;
     drop(lock);
-    writeln!(ui.status(), "Stopped tracking proposal #{number}.")?;
+    let stay = if own.is_empty() {
+        ""
+    } else {
+        " Your commits in it stay here."
+    };
+    writeln!(ui.status(), "Stopped tracking proposal #{number}.{stay}")?;
     Ok(())
 }
 
-/// Moves the tracked proposal `#number` on `remote_name` from its last seen
-/// commit to `head`: a compare-and-swap push of `pr-N` after the push safety
-/// checks (`options`). On acceptance `pr-N@<remote>` and the tracking file
-/// point at the pushed head (re-signed per `git.sign-on-push`), which is
-/// returned; `None` after a dry run or when `head` already is the
-/// proposal's head.
-pub async fn update_proposal(
-    ui: &Ui,
-    workspace_command: &mut WorkspaceCommandHelper,
-    remote_name: &str,
-    entry: &mut RemoteEntry,
+/// The commits of proposal `#number`, at `target`, that the user wrote and no
+/// other remote-tracking bookmark has.
+async fn own_commits(
+    workspace_command: &WorkspaceCommandHelper,
+    remote: &RemoteName,
     number: u64,
-    head: CommitId,
-    options: &PushOptions,
-) -> Result<Option<CommitId>, CommandError> {
-    let repo_path = workspace_command.repo_path().to_owned();
-    let file = ProposalsFile::load(&repo_path).map_err(user_error)?;
-    let Some(tracked) = file.get(remote_name, number) else {
-        let hint = not_here(entry, number)
-            .await
-            .unwrap_or_else(|| format!("Run `shl proposal fetch {number}` first."));
-        return Err(user_error(format!(
-            "Proposal #{number} is not tracked on Shelter remote {remote_name}"
-        ))
-        .hinted(hint));
-    };
-    let before = tracked.last_seen_commit_id().map_err(user_error)?;
-    if before == head {
-        writeln!(ui.status(), "Nothing changed.")?;
-        return Ok(None);
-    }
-    let remote = RemoteName::new(remote_name);
-    let tx = workspace_command.start_transaction();
-    push::validate_heads(ui, &tx, remote, std::slice::from_ref(&head), options).await?;
-    let update = RefUpdate {
-        kind: pb::RefKind::Proposal,
-        name: RefNameBuf::from(proposal_ref_name(number)),
-        before: Some(before),
-        after: Some(head),
-    };
-    let description = format!("push proposal #{number} to shelter remote {remote_name}");
-    let Some(accepted) = push::push_refs(
-        ui,
-        tx,
-        remote_name,
-        entry,
-        vec![update],
-        description,
-        options,
-    )
-    .await?
-    else {
-        return Ok(None);
-    };
-    let Some(head) = accepted.into_iter().find_map(|update| update.after) else {
-        return Ok(None);
-    };
-    let lock = remotes::lock_refs(&repo_path)?;
-    let mut file = ProposalsFile::load(&repo_path).map_err(user_error)?;
-    file.track(remote_name, number, &head);
-    file.save(&repo_path).map_err(user_error)?;
-    drop(lock);
-    Ok(Some(head))
+    target: &RefTarget,
+) -> Result<Vec<CommitId>, CommandError> {
+    let repo = workspace_command.repo();
+    let name = proposal_ref_name(number);
+    let symbol = RefName::new(&name).to_remote_symbol(remote);
+    let others: Vec<CommitId> = (repo.view().all_remote_bookmarks())
+        .filter(|(other, _)| *other != symbol)
+        .flat_map(|(_, remote_ref)| remote_ref.target.added_ids().cloned())
+        .collect();
+    let heads: Vec<CommitId> = target.added_ids().cloned().collect();
+    let email = workspace_command.settings().user_email();
+    Ok(RevsetExpression::commits(others)
+        .range(&RevsetExpression::commits(heads))
+        .evaluate(repo.as_ref())?
+        .stream()
+        .commits(repo.store())
+        .try_filter(|commit| future::ready(commit.author().email == email))
+        .map_ok(|commit| commit.id().clone())
+        .try_collect()
+        .await?)
 }
 
 async fn cmd_propose(
@@ -554,6 +519,8 @@ async fn cmd_propose(
     let (remote_name, mut entry) = load_remote(&workspace_command, args.remote.name())?;
     let client = entry.client().map_err(user_error)?;
     require_proposals(&client, &remote_name).await?;
+    let repo_path = workspace_command.repo_path().to_owned();
+    remotes::refresh_entry(ui, command, &repo_path, &remote_name, &mut entry).await?;
     let options = PushOptions {
         dry_run: args.dry_run,
         ..PushOptions::default()
@@ -561,6 +528,7 @@ async fn cmd_propose(
     let cuts = cut_change_ids(ui, &workspace_command, &args.cut).await?;
     let mut proposer = Proposer {
         ui,
+        command,
         remote_name: &remote_name,
         entry: &mut entry,
         client: &client,
@@ -580,7 +548,7 @@ async fn cmd_propose(
         None => {
             let base = stack_base(&workspace_command, &remote_name, proposer.to_bookmark())?;
             let stack = stack_commits(&workspace_command, &base, target.id()).await?;
-            resolve_tracked(&workspace_command, &remote_name, &target, &stack).await?
+            resolve_tracked(&workspace_command, &remote_name, &target, &base, &stack).await?
         }
     };
     match found {
@@ -605,6 +573,7 @@ async fn cmd_propose(
 
 struct Proposer<'a> {
     ui: &'a Ui,
+    command: &'a CommandHelper,
     remote_name: &'a str,
     entry: &'a mut RemoteEntry,
     client: &'a Client,
@@ -683,10 +652,9 @@ impl Proposer<'_> {
         let (title, body) = self.title_and_body(&stack)?;
         let repo_path = workspace_command.repo_path().to_owned();
         let remote = RemoteName::new(self.remote_name);
-        let mut tx = workspace_command.start_transaction();
         push::validate_heads(
             self.ui,
-            &tx,
+            workspace_command,
             remote,
             std::slice::from_ref(target.id()),
             &self.options,
@@ -694,39 +662,45 @@ impl Proposer<'_> {
         .await?;
         // The create allocates the number; `pr-new` names the update in the
         // push summary.
-        let update = RefUpdate {
-            kind: pb::RefKind::Proposal,
-            name: RefNameBuf::from("pr-new"),
-            before: None,
-            after: Some(target.id().clone()),
+        let mut selection = Selection {
+            updates: vec![RefUpdate {
+                kind: pb::RefKind::Proposal,
+                name: RefNameBuf::from("pr-new"),
+                before: None,
+                after: Some(target.id().clone()),
+            }],
+            created: vec![],
+            description: String::new(),
         };
-        let updates = push::prepare_updates(
+        push::prepare(
             self.ui,
-            &mut tx,
-            remote,
+            workspace_command,
+            self.remote_name,
             self.entry,
-            vec![update],
+            &mut selection,
             &self.options,
         )
         .await?;
-        let head = updates
+        let head = selection
+            .updates
             .into_iter()
             .find_map(|update| update.after)
             .expect("the proposal update has a head");
+        let repo = workspace_command.repo().clone();
         if !self.options.dry_run
             && !self.args.new
-            && let Some(number) = self.find_created(&repo_path, &head).await?
+            && let Some(number) = self.find_created(repo.view(), &head).await?
         {
             writeln!(
                 self.ui.status(),
                 "Proposal #{number} already has head {} (opened by an earlier `shl pr`).",
                 short_commit_hash(&head)
             )?;
-            return self.track_created(tx, &repo_path, number, &head).await;
+            return self.track_created(&repo_path, number, &head, &[]).await;
         }
         let Some(packs) = push::upload_head(
             self.ui,
-            tx.repo(),
+            repo.as_ref(),
             &repo_path,
             self.remote_name,
             self.entry,
@@ -746,7 +720,7 @@ impl Proposer<'_> {
         let request = CreateProposal {
             title,
             body,
-            to_bookmark: self.args.to.clone(),
+            to_bookmark: Some(self.to_bookmark().to_owned()),
             draft: self.args.draft,
             cuts: self.cuts.clone(),
             source: ProposalSource::Anonymous {
@@ -754,10 +728,10 @@ impl Proposer<'_> {
                 packs,
             },
         };
-        let err = match self
-            .create_with_resend(tx.repo(), &repo_path, &head, request)
-            .await?
-        {
+        let (created, packs) = self
+            .create_with_resend(repo.as_ref(), &repo_path, &head, request)
+            .await?;
+        let err = match created {
             Ok(detail) => {
                 let number = detail.proposal.number;
                 writeln!(
@@ -765,7 +739,7 @@ impl Proposer<'_> {
                     "Created proposal #{number}: {}.",
                     detail.proposal.title
                 )?;
-                return self.track_created(tx, &repo_path, number, &head).await;
+                return self.track_created(&repo_path, number, &head, &packs).await;
             }
             Err(err) => err,
         };
@@ -774,12 +748,12 @@ impl Proposer<'_> {
         }
         // No answer (a timeout, a dropped connection, a garbled response): the
         // server may have opened the proposal anyway.
-        if let Ok(Some(number)) = self.find_created(&repo_path, &head).await {
+        if let Ok(Some(number)) = self.find_created(repo.view(), &head).await {
             writeln!(
                 self.ui.warning_default(),
                 "The server's answer was lost, but it opened proposal #{number}."
             )?;
-            return self.track_created(tx, &repo_path, number, &head).await;
+            return self.track_created(&repo_path, number, &head, &packs).await;
         }
         Err(user_error(err).hinted(
             "The server may still open the proposal. Run `shl pr` again: it tracks a proposal of \
@@ -789,46 +763,47 @@ impl Proposer<'_> {
 
     /// Sends `request`. Like `shl push`, when the server lost (or never had)
     /// packs an earlier upload left pending, uploads them again and resends
-    /// it, once. The inner result is the server's answer.
+    /// it, once. Returns the server's answer, and the packs last named.
     async fn create_with_resend(
         &mut self,
         repo: &dyn Repo,
         repo_path: &Path,
         head: &CommitId,
         mut request: CreateProposal,
-    ) -> Result<anyhow::Result<ProposalDetail>, CommandError> {
-        let err = match net(self.client.create_proposal(&request)).await {
-            Ok(detail) => return Ok(Ok(detail)),
-            Err(err) => err,
-        };
-        match &mut request.source {
-            ProposalSource::Anonymous { packs, .. }
-                if !packs.is_empty() && is_lost_pack_error(&err) =>
-            {
-                *packs = push::reupload_head(
-                    self.ui,
-                    repo,
-                    repo_path,
-                    self.remote_name,
-                    self.entry,
-                    head,
-                    packs,
-                )
-                .await?;
-                Ok(net(self.client.create_proposal(&request)).await)
-            }
-            _ => Ok(Err(err)),
+    ) -> Result<(anyhow::Result<ProposalDetail>, Vec<String>), CommandError> {
+        let mut created = net(self.client.create_proposal(&request)).await;
+        if let Err(err) = &created
+            && is_lost_pack_error(err)
+            && let ProposalSource::Anonymous { packs, .. } = &mut request.source
+            && !packs.is_empty()
+        {
+            *packs = push::reupload_head(
+                self.ui,
+                repo,
+                repo_path,
+                self.remote_name,
+                self.entry,
+                head,
+                packs,
+            )
+            .await?;
+            created = net(self.client.create_proposal(&request)).await;
         }
+        let packs = match request.source {
+            ProposalSource::Anonymous { packs, .. } => packs,
+            ProposalSource::Bookmark(_) => vec![],
+        };
+        Ok((created, packs))
     }
 
     /// The number of an open or draft anonymous proposal of the caller into
     /// the target bookmark whose head is `head`, unless it is tracked here.
     async fn find_created(
         &self,
-        repo_path: &Path,
+        view: &View,
         head: &CommitId,
     ) -> Result<Option<u64>, CommandError> {
-        let tracked = ProposalsFile::load(repo_path).map_err(user_error)?;
+        let tracked = remotes::tracked_proposals(view, RemoteName::new(self.remote_name));
         let head = head.hex();
         for state in [ProposalState::Open, ProposalState::Draft] {
             let query = ProposalQuery {
@@ -843,7 +818,7 @@ impl Proposer<'_> {
                 proposal.source_kind == ProposalSourceKind::Anonymous
                     && proposal.head_commit_id.as_deref() == Some(head.as_str())
                     && *proposal.to_bookmark == *self.to_bookmark()
-                    && tracked.get(self.remote_name, proposal.number).is_none()
+                    && !tracked.contains_key(&proposal.number)
             });
             if let Some(proposal) = found {
                 return Ok(Some(proposal.number));
@@ -853,24 +828,26 @@ impl Proposer<'_> {
     }
 
     /// Tracks proposal `#number`, which the server opened at `head`, as
-    /// `pr-N@<remote>` (committing `tx`, which holds the signed commits),
-    /// forgets the published pending packs, and adds the links. When tracking
-    /// fails, the links are still added, and the error says that the proposal
-    /// exists and how to track it.
+    /// `pr-N@<remote>`, forgets the pending packs `packs` that it published,
+    /// and adds the links. When tracking fails, the links are still added, and
+    /// the error says that the proposal exists and how to track it.
     async fn track_created(
         &self,
-        tx: WorkspaceCommandTransaction<'_>,
         repo_path: &Path,
         number: u64,
         head: &CommitId,
+        packs: &[String],
     ) -> Result<(), CommandError> {
-        if let Err(err) = self.record_created(tx, repo_path, number, head).await {
+        if let Err(err) = self.record_created(repo_path, number, head).await {
             self.add_links(number).await?;
             return Err(err.hinted(format!(
                 "Proposal #{number} exists on the server, but isn't tracked here. Run `shl pr \
                  fetch {number}` to track it."
             )));
         }
+        PendingPacks::load(repo_path, self.remote_name)
+            .and_then(|mut pending| pending.forget(packs))
+            .map_err(user_error)?;
         writeln!(
             self.ui.status(),
             "Tracking proposal #{number} as {}.",
@@ -880,32 +857,34 @@ impl Proposer<'_> {
         self.finish(number).await
     }
 
-    /// The local steps of [`Self::track_created`]: `pr-N@<remote>` and its
-    /// Git ref, the tracking file, and the pending packs, which the server
-    /// published with `pr-N`.
+    /// Records `pr-N@<remote>` and its Git ref in the repository as it is by
+    /// now.
     async fn record_created(
         &self,
-        mut tx: WorkspaceCommandTransaction<'_>,
         repo_path: &Path,
         number: u64,
         head: &CommitId,
     ) -> Result<(), CommandError> {
         let name = proposal_ref_name(number);
         let remote = RemoteName::new(self.remote_name);
-        let lock = remotes::lock_refs(repo_path)?;
-        push::record_remote_refs(
-            tx.repo_mut(),
-            remote,
-            &[RefUpdate {
-                kind: pb::RefKind::Proposal,
-                name: RefNameBuf::from(name.as_str()),
-                before: None,
-                after: Some(head.clone()),
-            }],
-        );
+        let (mut workspace_command, _lock) =
+            remotes::lock_workspace(self.ui, self.command, repo_path).await?;
+        remotes::current_entry(repo_path, self.remote_name, self.entry)?;
+        let mut tx = workspace_command.start_transaction();
+        let update = RefUpdate {
+            kind: pb::RefKind::Proposal,
+            name: RefNameBuf::from(name.as_str()),
+            before: None,
+            after: Some(head.clone()),
+        };
+        // `shl pr fetch` may have seen a later state already.
+        push::record_remote_refs(tx.repo_mut(), remote, &[update], true).await?;
         remotes::export_remote_bookmarks(tx.repo_mut(), remote, |ref_name| {
             ref_name.as_str() == name
         })?;
+        if !tx.repo().has_changes() {
+            return Ok(());
+        }
         tx.finish(
             self.ui,
             format!(
@@ -913,14 +892,68 @@ impl Proposer<'_> {
                 self.remote_name
             ),
         )
+        .await
+    }
+
+    /// Moves the tracked proposal `#number` from `pr-N@<remote>`, where it was
+    /// last seen, to `head`: a compare-and-swap push of `pr-N` after the push
+    /// safety checks. On acceptance `pr-N@<remote>` is at the pushed head
+    /// (re-signed per `git.sign-on-push`). Returns whether it moved: not on a
+    /// dry run, nor when `head` already is the proposal's head.
+    async fn push_head(
+        &mut self,
+        workspace_command: &mut WorkspaceCommandHelper,
+        number: u64,
+        head: CommitId,
+    ) -> Result<bool, CommandError> {
+        let remote = RemoteName::new(self.remote_name);
+        let view = workspace_command.repo().view();
+        let Some(target) = remotes::tracked_proposals(view, remote).remove(&number) else {
+            let hint = not_here(self.entry, number)
+                .await
+                .unwrap_or_else(|| format!("Run `shl proposal fetch {number}` first."));
+            return Err(user_error(format!(
+                "Proposal #{number} is not tracked on Shelter remote {}",
+                self.remote_name
+            ))
+            .hinted(hint));
+        };
+        let Some(before) = target.as_normal().cloned() else {
+            return Err(user_error(format!(
+                "Two commands at once moved proposal #{number} here"
+            ))
+            .hinted(format!("Run `shl proposal fetch {number}` first.")));
+        };
+        if before == head {
+            writeln!(self.ui.status(), "Nothing changed.")?;
+            return Ok(false);
+        }
+        let heads = std::slice::from_ref(&head);
+        push::validate_heads(self.ui, workspace_command, remote, heads, &self.options).await?;
+        let selection = Selection {
+            updates: vec![RefUpdate {
+                kind: pb::RefKind::Proposal,
+                name: RefNameBuf::from(proposal_ref_name(number)),
+                before: Some(before),
+                after: Some(head),
+            }],
+            created: vec![],
+            description: format!(
+                "push proposal #{number} to shelter remote {}",
+                self.remote_name
+            ),
+        };
+        let accepted = push::push_refs(
+            self.ui,
+            self.command,
+            workspace_command,
+            self.remote_name,
+            self.entry,
+            selection,
+            &self.options,
+        )
         .await?;
-        let mut file = ProposalsFile::load(repo_path).map_err(user_error)?;
-        file.track(self.remote_name, number, head);
-        file.save(repo_path).map_err(user_error)?;
-        drop(lock);
-        PendingPacks::load(repo_path, self.remote_name)
-            .and_then(|mut pending| pending.clear())
-            .map_err(user_error)
+        Ok(accepted.is_some())
     }
 
     /// Moves tracked proposal `#number` to `head`, then applies `-t`, `-m`,
@@ -931,24 +964,21 @@ impl Proposer<'_> {
         number: u64,
         head: CommitId,
     ) -> Result<(), CommandError> {
-        if self.args.to.is_some() {
-            return Err(
-                user_error("The target bookmark of an existing proposal can't be changed")
-                    .hinted("Pass `--new` to open another proposal."),
-            );
+        if let Some(to) = &self.args.to {
+            let detail = net(self.client.proposal(number))
+                .await
+                .map_err(user_error)?;
+            if *detail.proposal.to_bookmark != **to {
+                return Err(user_error(format!(
+                    "The target bookmark of proposal #{number}, {}, can't be changed",
+                    detail.proposal.to_bookmark
+                ))
+                .hinted("Pass `--new` to open another proposal."));
+            }
         }
         writeln!(self.ui.status(), "Updating proposal #{number}.")?;
-        let pushed = update_proposal(
-            self.ui,
-            workspace_command,
-            self.remote_name,
-            self.entry,
-            number,
-            head,
-            &self.options,
-        )
-        .await?;
-        self.finish_update(number, pushed.is_some()).await
+        let pushed = self.push_head(workspace_command, number, head).await?;
+        self.finish_update(number, pushed).await
     }
 
     /// After the push of an existing proposal `#number`: applies the edits
@@ -1128,10 +1158,15 @@ impl Proposer<'_> {
             .find(|proposal| {
                 proposal.source_kind == ProposalSourceKind::Bookmark && proposal.state.is_active()
             });
-        if let (Some(_), Some(to)) = (&existing, &self.args.to) {
+        if let (Some(existing), Some(to)) = (&existing, &self.args.to)
+            && *existing.to_bookmark != **to
+        {
             return Err(user_error(format!(
-                "Bookmark {} already has an open proposal; its target can't change to {to}",
-                name.as_symbol()
+                "Bookmark {} already has the open proposal #{} into {}; its target can't change \
+                 to {to}",
+                name.as_symbol(),
+                existing.number,
+                existing.to_bookmark
             )));
         }
         let new_proposal = match &existing {
@@ -1144,10 +1179,9 @@ impl Proposer<'_> {
 
         let mut pushed = false;
         if let Some(update) = update {
-            let tx = workspace_command.start_transaction();
             push::validate_heads(
                 self.ui,
-                &tx,
+                workspace_command,
                 remote,
                 std::slice::from_ref(&local),
                 &self.options,
@@ -1159,18 +1193,22 @@ impl Proposer<'_> {
                 before: update.before,
                 after: update.after,
             };
-            let description = format!(
-                "push bookmark {} to shelter remote {}",
-                name.as_symbol(),
-                self.remote_name
-            );
+            let selection = Selection {
+                updates: vec![update],
+                created: vec![],
+                description: format!(
+                    "push bookmark {} to shelter remote {}",
+                    name.as_symbol(),
+                    self.remote_name
+                ),
+            };
             pushed = push::push_refs(
                 self.ui,
-                tx,
+                self.command,
+                workspace_command,
                 self.remote_name,
                 self.entry,
-                vec![update],
-                description,
+                selection,
                 &self.options,
             )
             .await?
@@ -1200,7 +1238,7 @@ impl Proposer<'_> {
         let request = CreateProposal {
             title,
             body,
-            to_bookmark: self.args.to.clone(),
+            to_bookmark: Some(self.to_bookmark().to_owned()),
             draft: self.args.draft,
             cuts: self.cuts.clone(),
             source: ProposalSource::Bookmark(bookmark.to_owned()),
@@ -1329,40 +1367,41 @@ async fn cut_change_ids(
     Ok(change_ids)
 }
 
+/// The heads of the proposals tracked on `remote_name`, `pr-N@<remote>`.
 async fn tracked_heads(
     workspace_command: &WorkspaceCommandHelper,
     remote_name: &str,
 ) -> Result<Vec<(u64, Commit)>, CommandError> {
     let repo = workspace_command.repo();
-    let remote = RemoteName::new(remote_name);
-    let file = ProposalsFile::load(workspace_command.repo_path()).map_err(user_error)?;
     let mut heads = vec![];
-    for tracked in file.tracked(remote_name) {
-        let name = tracked.ref_name();
-        let symbol = RefName::new(&name).to_remote_symbol(remote);
-        let Some(id) = repo.view().get_remote_bookmark(symbol).target.as_normal() else {
-            continue;
-        };
-        heads.push((tracked.number, repo.store().get_commit_async(id).await?));
+    for (number, target) in remotes::tracked_proposals(repo.view(), RemoteName::new(remote_name)) {
+        if let Some(id) = target.as_normal() {
+            heads.push((number, repo.store().get_commit_async(id).await?));
+        }
     }
     Ok(heads)
 }
 
 /// Finds the tracked proposal of `target` and the commit to propose
-/// (rules 1, 2 and 4 of `shl pr`), checked in this order:
+/// (rules 1, 2, 3 and 5 of `shl pr`), checked in this order:
 ///
 /// - rule 1: the one whose head's change is `target`'s, at `target`; else
 ///   the one whose head's change has a visible commit among `target`'s
 ///   descendants (`target` is inside it), at that commit;
 /// - rule 2: the one whose head's change is in `stack` (`base..target`), at
-///   `target`.
+///   `target`;
+/// - rule 3: the one that has another change of `stack` between `base` and its
+///   head, at `target`, if the change of its head is gone. It goes before rule
+///   2 if it has a change above the ones that rule 2 finds, which are then
+///   lower proposals of the same stack.
 ///
 /// `None` if there is none (or `stack` is empty); an error if a step finds
-/// several (rule 4).
+/// several, or rule 3 one whose head still exists (rule 5).
 async fn resolve_tracked(
     workspace_command: &WorkspaceCommandHelper,
     remote_name: &str,
     target: &Commit,
+    base: &[CommitId],
     stack: &[Commit],
 ) -> Result<Option<(u64, CommitId)>, CommandError> {
     let repo = workspace_command.repo();
@@ -1375,11 +1414,13 @@ async fn resolve_tracked(
     // Every visible commit of a head's change at or after `target`.
     let mut exact = vec![];
     let mut inside = vec![];
+    let mut existing = HashSet::new();
     for (number, head) in &heads {
         let Some(targets) = repo.resolve_change_id(head.change_id())? else {
             continue;
         };
         for (_, id) in targets.visible_with_offsets() {
+            existing.insert(*number);
             if id == target.id() {
                 exact.push((*number, id.clone()));
             } else if repo.index().is_ancestor(target.id(), id).await? {
@@ -1388,32 +1429,76 @@ async fn resolve_tracked(
         }
     }
     let in_stack: HashSet<_> = stack.iter().map(Commit::change_id).collect();
-    let extending = heads
+    let extending: Vec<_> = heads
         .iter()
         .filter(|(_, head)| in_stack.contains(head.change_id()))
         .map(|(number, _)| (*number, target.id().clone()))
         .collect();
-    for found in [exact, inside, extending] {
+    // The changes of the stack that aren't below a head in it.
+    let mut above = HashSet::new();
+    'stack: for commit in stack {
+        for (_, head) in &heads {
+            for version in stack.iter().filter(|c| c.change_id() == head.change_id()) {
+                if repo.index().is_ancestor(commit.id(), version.id()).await? {
+                    continue 'stack;
+                }
+            }
+        }
+        above.insert(commit.change_id());
+    }
+    let mut sharing = vec![];
+    for (number, head) in &heads {
+        let proposed = stack_commits(workspace_command, base, head.id()).await?;
+        if proposed
+            .iter()
+            .any(|commit| above.contains(commit.change_id()))
+        {
+            sharing.push((*number, target.id().clone()));
+        }
+    }
+    let squashed = if extending.is_empty() {
+        vec![]
+    } else {
+        let gone = sharing
+            .iter()
+            .filter(|(number, _)| !existing.contains(number));
+        gone.cloned().collect()
+    };
+    let refuse = |message: String| {
+        user_error(message).hinted(
+            "Pass the proposal to update (`shl pr <NUMBER> -r <REVSET>`), or `shl pr --new` to \
+             open another one.",
+        )
+    };
+    let list = |found: &[(u64, CommitId)]| {
+        found
+            .iter()
+            .map(|(number, _)| format!("#{number}"))
+            .join(", ")
+    };
+    let several = |found: &[(u64, CommitId)]| {
+        refuse(format!(
+            "Several tracked proposals are in the stack of {}: {}",
+            short_commit_hash(target.id()),
+            list(found)
+        ))
+    };
+    for found in [exact, inside, squashed, extending] {
         match found.as_slice() {
             [] => {}
             [single] => return Ok(Some(single.clone())),
-            several => {
-                let list = several
-                    .iter()
-                    .map(|(number, _)| format!("#{number}"))
-                    .join(", ");
-                return Err(user_error(format!(
-                    "Several tracked proposals are in the stack of {}: {list}",
-                    short_commit_hash(target.id())
-                ))
-                .hinted(
-                    "Pass the proposal to update (`shl pr <NUMBER> -r <REVSET>`), or `shl pr \
-                     --new` to open another one.",
-                ));
-            }
+            _ => return Err(several(&found)),
         }
     }
-    Ok(None)
+    match sharing.as_slice() {
+        [] => Ok(None),
+        [(number, _)] if existing.contains(number) => Err(refuse(format!(
+            "The stack of {} has changes of proposal #{number}, but not its last one",
+            short_commit_hash(target.id())
+        ))),
+        [single] => Ok(Some(single.clone())),
+        _ => Err(several(&sharing)),
+    }
 }
 
 async fn cmd_list(
@@ -1422,9 +1507,11 @@ async fn cmd_list(
     args: &ListArgs,
 ) -> Result<(), CommandError> {
     let workspace_command = command.workspace_helper(ui).await?;
-    let (remote_name, entry) = load_remote(&workspace_command, args.remote.name())?;
+    let (remote_name, mut entry) = load_remote(&workspace_command, args.remote.name())?;
     let client = entry.client().map_err(user_error)?;
     require_proposals(&client, &remote_name).await?;
+    let repo_path = workspace_command.repo_path();
+    remotes::refresh_entry(ui, command, repo_path, &remote_name, &mut entry).await?;
     let query = ProposalQuery {
         state: args.state,
         author: args.mine.then(|| AUTHOR_CALLER.to_owned()),
@@ -1457,16 +1544,18 @@ async fn cmd_view(
     args: &ViewArgs,
 ) -> Result<(), CommandError> {
     let workspace_command = command.workspace_helper(ui).await?;
-    let (remote_name, entry) = load_remote(&workspace_command, args.remote.name())?;
+    let (remote_name, mut entry) = load_remote(&workspace_command, args.remote.name())?;
     let client = entry.client().map_err(user_error)?;
     require_proposals(&client, &remote_name).await?;
+    let repo_path = workspace_command.repo_path();
+    remotes::refresh_entry(ui, command, repo_path, &remote_name, &mut entry).await?;
     let number = match args.number {
         Some(number) => number,
         None => {
             let target = target_commit(ui, &workspace_command, None).await?;
             let base = stack_base(&workspace_command, &remote_name, &entry.default_bookmark)?;
             let stack = stack_commits(&workspace_command, &base, target.id()).await?;
-            resolve_tracked(&workspace_command, &remote_name, &target, &stack)
+            resolve_tracked(&workspace_command, &remote_name, &target, &base, &stack)
                 .await?
                 .ok_or_else(|| {
                     user_error("No tracked proposal contains the working copy")
@@ -1708,11 +1797,14 @@ async fn cmd_checkout(
     command: &CommandHelper,
     args: &CheckoutArgs,
 ) -> Result<(), CommandError> {
+    refuse_unintegrated(command)?;
     let number = args.number;
     let mut workspace_command = command.workspace_helper(ui).await?;
-    let (remote_name, entry) = load_remote(&workspace_command, args.remote.name())?;
+    let (remote_name, mut entry) = load_remote(&workspace_command, args.remote.name())?;
     let client = entry.client().map_err(user_error)?;
     require_proposals(&client, &remote_name).await?;
+    let repo_path = workspace_command.repo_path();
+    remotes::refresh_entry(ui, command, repo_path, &remote_name, &mut entry).await?;
     let detail = net(client.proposal(number)).await.map_err(user_error)?;
     let (head, label) = match args.group {
         Some(group_number) => {
@@ -1740,13 +1832,20 @@ async fn cmd_checkout(
         .ok_or_else(|| user_error(format!("The server sent a malformed commit ID {head:?}")))?;
     let anonymous_open = detail.proposal.source_kind == ProposalSourceKind::Anonymous
         && detail.proposal.state.is_active();
-    let tracked = ProposalsFile::load(workspace_command.repo_path())
-        .map_err(user_error)?
-        .get(&remote_name, number)
-        .is_some();
+    let view = workspace_command.repo().view();
+    let tracked = remotes::tracked_proposals(view, RemoteName::new(&remote_name));
+    let tracked = tracked.contains_key(&number);
     let present = workspace_command.repo().index().has_id(&id)?;
     if anonymous_open && (!tracked || !present) {
-        track_proposal(ui, &mut workspace_command, &remote_name, &entry, number).await?;
+        workspace_command = track_proposal(
+            ui,
+            command,
+            &workspace_command,
+            &remote_name,
+            &entry,
+            number,
+        )
+        .await?;
     }
     if !workspace_command.repo().index().has_id(&id)? {
         return Err(user_error(format!(

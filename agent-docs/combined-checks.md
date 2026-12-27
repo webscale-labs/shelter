@@ -120,7 +120,7 @@ The runner code is in Playpen's `playpen-nix` and in `crates/shelter-runner`:
 | Need | Detail |
 | --- | --- |
 | **Pinned trees from the host** | A list of directory and `narHash`. The guest adds each to its store under the name `source` and refuses a hash that doesn't match. Every check, evaluation, trunk build, and baseline gets them. Remote runners fetch the trees on their lease token. |
-| **Clear refusals** | An input that is neither a supported pin nor covered by a pinned tree is named in the first lines of the log, with the reason. The check still runs, since not every output needs every input. |
+| **Clear refusals** | An input that is neither a supported pin nor covered by a pinned tree is named in the first lines of the log, with the reason: a host that isn't allowed (with the setting that allows it), another kind of input, an attribute like `submodules`, or a Git ref with characters like `#`. The check still runs, since not every output needs every input. A lock file that Nix wouldn't write, such as a pin without a hash, fails the job. |
 | **Limits** | On the number, files, and bytes of all trees together, beside the ones per tree. |
 | **One pin module** | `shelter_proto::pins`, which `src/server/ci_lock_pins.rs` and `crates/shelter-runner/src/pins.rs` use. |
 
@@ -175,7 +175,7 @@ Implemented.
 
 - Find the Shelter pins of the lock file, export them, and give them to the runner as pinned trees. This applies to proposal checks, trunk builds, their baseline, and evaluations, on the in-process runner and on remote runners.
 - Do it in one pin module in `shelter-proto` shared with `shelter-runner`.
-- Refuse `submodules`, `lfs`, `exportIgnore`, unknown attributes, missing hashes, and more trees than the limit.
+- Name inputs with `submodules`, `lfs`, `exportIgnore`, or unknown attributes as unsupported. Refuse missing hashes and more trees than the limit.
 
 **Done when** a flake with an input from the same server passes its check and its trunk build in the sandbox, locally and on a remote runner. Tests cover a nested input, a wrong `narHash`, a commit that doesn't exist, a deleted project, another server's URL, a private project with and without the grant, and the limits.
 

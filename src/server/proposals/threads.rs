@@ -5,7 +5,7 @@
 //! - **Anchor.** A thread on the `new` side of commit `C` (revision `R`, stack `base..head`)
 //!   blames the line within `base..C` ([`Snapshot::line_origin`]): it is anchored to the change
 //!   of the commit `X` that last changed it, at the line's number in `X`. A line no commit of the
-//!   stack touched anchors to `C`'s change, as does a line on the `old` side (the merge of `C`'s
+//!   stack touched, also when one that landed before did, anchors to `C`'s change, as does a line on the `old` side (the merge of `C`'s
 //!   parents), a line of a file one of whose versions blame would read is too large, at the
 //!   line as given. The row keeps the change, `X` (`original_commit_id`), `R`
 //!   (`original_revision_version`), and the line.
@@ -21,11 +21,11 @@
 //!   left out when the request's budget ran out before it was found. Rebases that leave the line
 //!   alone keep it current.
 //! - **Comments.** The first comment opens the thread. Anyone who can read the proposal may
-//!   comment; a comment is edited or deleted by its author only, and deleting the last one
-//!   deletes the thread. Replies and deletions of one thread are serialized (each locks the
+//!   comment; a comment is edited by its author only, and deleted by its author or a maintainer.
+//!   Deleting the last one deletes the thread. Replies and deletions of one thread are serialized (each locks the
 //!   thread's row first), and whether the thread is empty is decided after the deletion, so a
 //!   reply is never lost to a concurrent deletion. A pending comment (`is_pending`, no review)
-//!   is part of its author's review in progress: only its author sees it (other users' pending
+//!   is part of its author's review in progress, so a merged or closed proposal takes no new ones: only its author sees it (other users' pending
 //!   comments are never loaded), and a thread none of whose comments the caller sees does not
 //!   exist for them. Submitting a review ([`super::reviews::submit`]) attaches the pending
 //!   comments.
@@ -33,7 +33,9 @@
 //!   a maintainer ([`can_maintain`](crate::server::projects::can_maintain)) resolves and
 //!   unresolves a thread.
 //! - **Bounds.** A proposal has at most [`MAX_THREADS`] threads, and its diff comments' bodies
-//!   total at most [`MAX_COMMENT_BYTES`] (`409 thread_limit` / `comment_limit`). A request's jj
+//!   total at most [`MAX_COMMENT_BYTES`] (`409 thread_limit` / `comment_limit`), without what other
+//!   users hold for a review, which is at most [`MAX_PENDING`] comments and [`MAX_PENDING_BYTES`]
+//!   each. A request's jj
 //!   work shares one deadline ([`Budget`]: [`REQUEST_TIMEOUTS`] times
 //!   [`Limits::revset_timeout`](crate::server::project::Limits::revset_timeout)), loads at most
 //!   [`MAX_REQUEST_STACKS`] revision stacks beside the positioned revision's and the landed
@@ -59,7 +61,7 @@ use jj_lib::repo_path::RepoPathBuf;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, DbErr,
-    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
 };
 use serde::Deserialize;
 use treat::axum::http::StatusCode;
@@ -79,20 +81,28 @@ use crate::server::entities::{
 use crate::server::enums::{DiffSide, ProposalGroupState, ProposalMergeStrategy};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
+use crate::server::projects;
+use crate::server::query::statement;
 use crate::server::repo::annotate::{FileText, LineQuery, Mapped, TextRead, line_count};
 use crate::server::repo::diffs::CommitRange;
 use crate::server::repo::job::{JobError, MERGES_BUSY};
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectPath;
-use crate::server::typeid::{ProposalDiffCommentId, ProposalDiffThreadId, ProposalId, UserId};
+use crate::server::typeid::{
+    ProjectId, ProposalDiffCommentId, ProposalDiffThreadId, ProposalId, UserId,
+};
 
 /// Largest comment body, in bytes.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 /// Most threads of one proposal.
-pub const MAX_THREADS: u64 = 1_000;
+pub const MAX_THREADS: i64 = 1_000;
 /// Most bytes of the bodies of one proposal's diff comments together (as the database counts
 /// text length: characters).
 pub const MAX_COMMENT_BYTES: i64 = 16 << 20;
+/// Most comments of one proposal that a user holds for a review.
+pub const MAX_PENDING: i64 = 200;
+/// Most bytes of the bodies of those.
+pub const MAX_PENDING_BYTES: i64 = 2 << 20;
 /// How long one request for review data (threads, the Evolution matrix, an interdiff) may run
 /// its jj jobs together, in multiples of
 /// [`Limits::revset_timeout`](crate::server::project::Limits::revset_timeout).
@@ -169,6 +179,8 @@ pub struct DiffComment {
     pub pending: bool,
     /// The review that submitted it.
     pub review_id: Option<String>,
+    /// The caller may delete it: they wrote it or maintain the project.
+    pub can_delete: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -374,31 +386,50 @@ pub(super) fn comment_body(text: &str) -> ApiResult<String> {
     Ok(text.to_owned())
 }
 
-/// Fails once the threads or the diff comment bytes of `proposal_id` are over their bounds
-/// ([`MAX_THREADS`], [`MAX_COMMENT_BYTES`]). Runs in the transaction that added to them, after
-/// the addition, so dropping the transaction undoes it.
-async fn check_room<C: ConnectionTrait>(db: &C, proposal_id: &ProposalId) -> ApiResult<()> {
-    let threads: Vec<ProposalDiffThreadId> = proposal_diff_thread::Entity::find()
-        .select_only()
-        .column(proposal_diff_thread::Column::Id)
-        .filter(proposal_diff_thread::Column::ProposalId.eq(proposal_id.clone()))
-        .into_tuple()
-        .all(db)
-        .await?;
-    if u64::try_from(threads.len()).unwrap_or(u64::MAX) > MAX_THREADS {
+/// Fails once the threads or the diff comment bytes of `proposal_id` that `caller` sees are over
+/// their bounds ([`MAX_THREADS`], [`MAX_COMMENT_BYTES`]), or those that they hold for a review
+/// ([`MAX_PENDING`], [`MAX_PENDING_BYTES`]). What others hold is not in the way, as nobody else could
+/// tell or do anything about it. Runs in the transaction that added to them, after the addition, so
+/// dropping the transaction undoes it.
+pub(super) async fn check_room<C: ConnectionTrait>(
+    db: &C,
+    proposal_id: &ProposalId,
+    caller: &UserId,
+) -> ApiResult<()> {
+    #[derive(FromQueryResult)]
+    struct Used {
+        threads: i64,
+        bytes: i64,
+        pending: i64,
+        pending_bytes: i64,
+    }
+    let used = Used::find_by_statement(statement(
+        "SELECT count(DISTINCT c.thread_id) AS threads, coalesce(sum(length(c.body)), 0) AS bytes,
+             coalesce(sum(c.is_pending), 0) AS pending,
+             coalesce(sum(CASE WHEN c.is_pending THEN length(c.body) END), 0) AS pending_bytes
+         FROM proposal_diff_threads t JOIN proposal_diff_comments c ON c.thread_id = t.id
+         WHERE t.proposal_id = ?1 AND (NOT c.is_pending OR c.author_id = ?2)",
+        [proposal_id.as_str().into(), caller.as_str().into()],
+    ))
+    .one(db)
+    .await?
+    .ok_or_else(|| ApiError::internal("a count gave nothing"))?;
+    if used.pending > MAX_PENDING || used.pending_bytes > MAX_PENDING_BYTES {
+        return Err(ApiError::conflict(
+            "comment_limit",
+            format!(
+                "you can hold at most {MAX_PENDING} comments and {MAX_PENDING_BYTES} bytes for a \
+                 review; submit it first"
+            ),
+        ));
+    }
+    if used.threads > MAX_THREADS {
         return Err(ApiError::conflict(
             "thread_limit",
             format!("a proposal has at most {MAX_THREADS} diff threads"),
         ));
     }
-    let bytes: Option<i64> = proposal_diff_comment::Entity::find()
-        .select_only()
-        .column_as(Expr::cust("COALESCE(SUM(LENGTH(body)), 0)"), "bytes")
-        .filter(proposal_diff_comment::Column::ThreadId.is_in(threads))
-        .into_tuple()
-        .one(db)
-        .await?;
-    if bytes.unwrap_or(0) > MAX_COMMENT_BYTES {
+    if used.bytes > MAX_COMMENT_BYTES {
         return Err(ApiError::conflict(
             "comment_limit",
             format!("the diff comments of a proposal total at most {MAX_COMMENT_BYTES} bytes"),
@@ -845,6 +876,7 @@ impl<'a> Positioner<'a> {
 fn comment_view(
     comment: &proposal_diff_comment::Model,
     names: &HashMap<UserId, String>,
+    can_delete: bool,
 ) -> DiffComment {
     DiffComment {
         id: comment.id.to_string(),
@@ -853,17 +885,19 @@ fn comment_view(
         body: comment.body.clone(),
         pending: comment.is_pending,
         review_id: comment.review_id.as_ref().map(ToString::to_string),
+        can_delete,
         created_at: comment.created_at,
         updated_at: comment.updated_at,
     }
 }
 
-/// The threads of `loaded`, positioned at revision `at`.
+/// The threads of `loaded`, positioned at revision `at`, for `viewer`.
 async fn render(
     state: &AppState,
     positioner: &mut Positioner<'_>,
     loaded: Vec<Loaded>,
     at: i32,
+    viewer: &Viewer,
 ) -> ApiResult<Vec<DiffThread>> {
     let loaded: Vec<Loaded> = loaded
         .into_iter()
@@ -874,6 +908,40 @@ async fn render(
         .map(|loaded| Anchor::of(&loaded.thread))
         .collect::<ApiResult<Vec<_>>>()?;
     let placements = positioner.place(&anchors, at).await?;
+    views(state, loaded, placements, at, viewer).await
+}
+
+/// Who sees threads: a user, or a visitor.
+struct Viewer {
+    id: Option<UserId>,
+    maintains: bool,
+}
+
+impl Viewer {
+    async fn of(
+        state: &AppState,
+        project_id: &ProjectId,
+        user: Option<&user::Model>,
+    ) -> ApiResult<Self> {
+        Ok(Self {
+            id: user.map(|user| user.id.clone()),
+            maintains: projects::maintains(&state.db, project_id, user).await?,
+        })
+    }
+
+    fn can_delete(&self, comment: &proposal_diff_comment::Model) -> bool {
+        self.maintains || self.id.as_ref() == Some(&comment.author_id)
+    }
+}
+
+/// The threads of `loaded` with their `placements` at revision `at`.
+async fn views(
+    state: &AppState,
+    loaded: Vec<Loaded>,
+    placements: Vec<Placement>,
+    at: i32,
+    viewer: &Viewer,
+) -> ApiResult<Vec<DiffThread>> {
     let user_ids: Vec<UserId> = loaded
         .iter()
         .flat_map(|loaded| {
@@ -928,7 +996,7 @@ async fn render(
                 comments: loaded
                     .comments
                     .iter()
-                    .map(|comment| comment_view(comment, &names))
+                    .map(|comment| comment_view(comment, &names, viewer.can_delete(comment)))
                     .collect(),
             }
         })
@@ -1002,7 +1070,8 @@ async fn list_positioned(
     };
     let loaded = load(state, &ctx.row, None, caller).await?;
     let mut positioner = Positioner::new(state, &ctx.snapshot, &ctx.row, revisions).await?;
-    let threads = render(state, &mut positioner, loaded, at).await?;
+    let viewer = Viewer::of(state, &ctx.target.row.id, caller).await?;
+    let threads = render(state, &mut positioner, loaded, at, &viewer).await?;
     let lines = match ranges {
         Some(ranges) => project_range_lines(&mut positioner, &threads, ranges).await?,
         None => Vec::new(),
@@ -1111,7 +1180,7 @@ async fn project_range_lines(
 async fn latest_view(
     state: &AppState,
     positioner: &mut Positioner<'_>,
-    row: &Row,
+    ctx: &Context,
     id: &ProposalDiffThreadId,
     caller: &user::Model,
 ) -> ApiResult<DiffThread> {
@@ -1120,8 +1189,9 @@ async fn latest_view(
         .last()
         .map(|revision| revision.version)
         .ok_or_else(|| ApiError::internal("a thread exists on a proposal without revisions"))?;
-    let loaded = load(state, row, Some(id), Some(caller)).await?;
-    render(state, positioner, loaded, at)
+    let loaded = load(state, &ctx.row, Some(id), Some(caller)).await?;
+    let viewer = Viewer::of(state, &ctx.target.row.id, Some(caller)).await?;
+    render(state, positioner, loaded, at, &viewer)
         .await?
         .pop()
         .ok_or_else(|| thread_not_found(&id.to_string()))
@@ -1164,6 +1234,9 @@ pub async fn create(
         .ok_or_else(|| bad_line(format!("line {} is not a line number", input.line)))?;
 
     let ctx = context(state, path, number).await?;
+    if input.pending {
+        service::ensure_mutable(&ctx.row, true)?;
+    }
     let revisions = rows::revisions(&state.db, &ctx.row.proposal.id).await?;
     let versions: Vec<i32> = revisions
         .iter()
@@ -1244,19 +1317,15 @@ pub async fn create(
                 )
                 .await?
             {
-                Some((origin, origin_line)) => {
-                    let origin_index = stack.index_of(&origin).ok_or_else(|| {
-                        ApiError::internal(format!(
-                            "blame found commit {} outside the stack",
-                            origin.hex()
-                        ))
-                    })?;
-                    (
-                        stack.commits()[origin_index].change_id.clone(),
+                // One that landed before is no part of the stack.
+                Some((origin, origin_line)) => match stack.index_of(&origin) {
+                    Some(index) => (
+                        stack.commits()[index].change_id.clone(),
                         origin,
                         origin_line + 1,
-                    )
-                }
+                    ),
+                    None => (change, commit, line),
+                },
                 None => (change, commit, line),
             }
         }
@@ -1267,7 +1336,7 @@ pub async fn create(
 
     let now = Utc::now();
     let thread_id = ProposalDiffThreadId::new();
-    let txn = state.db.begin().await?;
+    let txn = projects::write_txn(state).await?;
     proposal_diff_thread::ActiveModel {
         id: Set(thread_id.clone()),
         proposal_id: Set(ctx.row.proposal.id.clone()),
@@ -1286,7 +1355,7 @@ pub async fn create(
     new_comment(&thread_id, caller, text_body, input.pending, now)
         .insert(&txn)
         .await?;
-    check_room(&txn, &ctx.row.proposal.id).await?;
+    check_room(&txn, &ctx.row.proposal.id, &caller.id).await?;
     txn.commit().await?;
     tracing::info!(
         user = %caller.id,
@@ -1295,7 +1364,25 @@ pub async fn create(
         thread = %thread_id,
         "diff thread opened"
     );
-    latest_view(state, &mut positioner, &ctx.row, &thread_id, caller).await
+    // It has a budget of its own, and an answer without it: the thread is there, and an error would
+    // have its author open it again.
+    positioner.budget = Budget::new(&ctx.snapshot);
+    match latest_view(state, &mut positioner, &ctx, &thread_id, caller).await {
+        Err(err) if timed_out(&err) => {
+            let loaded = load(state, &ctx.row, Some(&thread_id), Some(caller)).await?;
+            let line = usize::try_from(anchor_line - 1).unwrap_or(0);
+            let placed = Placement {
+                status: Status::Current(anchor_commit, line),
+                addressed_in: None,
+            };
+            let viewer = Viewer::of(state, &ctx.target.row.id, Some(caller)).await?;
+            views(state, loaded, vec![placed], version, &viewer)
+                .await?
+                .pop()
+                .ok_or_else(|| thread_not_found(&thread_id.to_string()))
+        }
+        view => view,
+    }
 }
 
 fn new_comment(
@@ -1328,8 +1415,11 @@ pub async fn reply(
 ) -> ApiResult<DiffComment> {
     let text_body = comment_body(&input.body)?;
     let ctx = context(state, path, number).await?;
+    if input.pending {
+        service::ensure_mutable(&ctx.row, true)?;
+    }
     let loaded = find_thread(state, &ctx.row, thread_id, caller).await?;
-    let txn = state.db.begin().await?;
+    let txn = projects::write_txn(state).await?;
     if !lock_thread(&txn, &loaded.thread.id).await? {
         return Err(thread_not_found(thread_id));
     }
@@ -1342,14 +1432,14 @@ pub async fn reply(
     )
     .insert(&txn)
     .await?;
-    check_room(&txn, &ctx.row.proposal.id).await?;
+    check_room(&txn, &ctx.row.proposal.id, &caller.id).await?;
     txn.commit().await?;
     let names = HashMap::from([(caller.id.clone(), caller.username.clone())]);
-    Ok(comment_view(&comment, &names))
+    Ok(comment_view(&comment, &names, true))
 }
 
-/// The comment `comment_id` of thread `thread_id`, which only its author may change.
-async fn own_comment(
+/// The comment `comment_id` of thread `thread_id`, as `caller` sees it.
+async fn find_comment(
     state: &AppState,
     ctx: &Context,
     thread_id: &str,
@@ -1363,9 +1453,6 @@ async fn own_comment(
         .find(|comment| comment.id.to_string() == comment_id)
         .cloned()
         .ok_or_else(|| comment_not_found(comment_id))?;
-    if comment.author_id != caller.id {
-        return Err(not_allowed("only its author may change a comment"));
-    }
     Ok((loaded, comment))
 }
 
@@ -1381,22 +1468,26 @@ pub async fn edit_comment(
 ) -> ApiResult<DiffComment> {
     let text_body = comment_body(&input.body)?;
     let ctx = context(state, path, number).await?;
-    let (_, comment) = own_comment(state, &ctx, thread_id, comment_id, caller).await?;
+    let (_, comment) = find_comment(state, &ctx, thread_id, comment_id, caller).await?;
+    if comment.author_id != caller.id {
+        return Err(not_allowed("only its author may change a comment"));
+    }
     let mut active: proposal_diff_comment::ActiveModel = comment.into();
     active.body = Set(text_body);
     active.updated_at = Set(Utc::now());
-    let txn = state.db.begin().await?;
+    let txn = projects::write_txn(state).await?;
     let comment = active.update(&txn).await.map_err(|err| match err {
         DbErr::RecordNotUpdated => comment_not_found(comment_id),
         err => err.into(),
     })?;
-    check_room(&txn, &ctx.row.proposal.id).await?;
+    check_room(&txn, &ctx.row.proposal.id, &caller.id).await?;
     txn.commit().await?;
     let names = HashMap::from([(caller.id.clone(), caller.username.clone())]);
-    Ok(comment_view(&comment, &names))
+    Ok(comment_view(&comment, &names, true))
 }
 
-/// Deletes the caller's comment, and the thread with its last comment. The thread's row is
+/// Deletes a comment of the caller, or as a maintainer that of anyone, and the thread with its last
+/// comment. The thread's row is
 /// locked first and its emptiness is decided after the deletion, in one transaction.
 pub async fn delete_comment(
     state: &AppState,
@@ -1407,16 +1498,20 @@ pub async fn delete_comment(
     comment_id: &str,
 ) -> ApiResult<DeletedComment> {
     let ctx = context(state, path, number).await?;
-    let (loaded, comment) = own_comment(state, &ctx, thread_id, comment_id, caller).await?;
+    let (loaded, comment) = find_comment(state, &ctx, thread_id, comment_id, caller).await?;
+    if !(Viewer::of(state, &ctx.target.row.id, Some(caller)).await?).can_delete(&comment) {
+        return Err(not_allowed(
+            "only its author or a maintainer may delete a comment",
+        ));
+    }
     let thread = &loaded.thread.id;
-    let txn = state.db.begin().await?;
+    let txn = projects::write_txn(state).await?;
     if !lock_thread(&txn, thread).await? {
         return Err(thread_not_found(thread_id));
     }
     let deleted = proposal_diff_comment::Entity::delete_many()
         .filter(proposal_diff_comment::Column::Id.eq(comment.id))
         .filter(proposal_diff_comment::Column::ThreadId.eq(thread.clone()))
-        .filter(proposal_diff_comment::Column::AuthorId.eq(caller.id.clone()))
         .exec(&txn)
         .await?
         .rows_affected;
@@ -1466,5 +1561,5 @@ pub async fn set_resolved(
     }
     let revisions = rows::revisions(&state.db, &ctx.row.proposal.id).await?;
     let mut positioner = Positioner::new(state, &ctx.snapshot, &ctx.row, revisions).await?;
-    latest_view(state, &mut positioner, &ctx.row, &loaded.thread.id, caller).await
+    latest_view(state, &mut positioner, &ctx, &loaded.thread.id, caller).await
 }

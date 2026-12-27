@@ -20,6 +20,10 @@ use clap::{Args, Subcommand};
 use sea_orm::DatabaseConnection;
 use sha2::Digest as _;
 use shelter_proto::http::DEVICE_SCOPE;
+use shelter_proto::rest::EndedToken;
+use treat::axum::Json;
+use treat::axum::http::HeaderMap;
+use treat::axum::response::{IntoResponse as _, Response};
 use treat::extract::Extract;
 use treat::form::{ActionResult, ValidatedForm};
 use treat::schema::issue as field_issue;
@@ -27,10 +31,12 @@ use treat::{FailureStatus, RequestContext};
 use treat_auth::{ApiToken, ApiTokenKey, AuthStore as _, IssuedApiToken, NewApiToken, SqlStore};
 
 use crate::AppState;
-use crate::server::auth::{ShelterUsers, SignedIn};
+use crate::server::auth::{Credential, ShelterUsers, SignedIn};
 use crate::server::db;
 use crate::server::device::CLIENT_NAME;
 use crate::server::entities::user;
+use crate::server::error::ApiError;
+use crate::server::rest;
 use crate::server::storage::Storage;
 
 /// The lifetime of a token that `token create` issues: `treat-auth`'s default for
@@ -107,14 +113,37 @@ async fn listed_tokens(
     signed_in: &SignedIn,
 ) -> treat::Result<(Vec<ApiTokenSummary>, Vec<ApiTokenSummary>)> {
     let tokens = state.auth.api_tokens().list(signed_in.user()).await?;
-    let (sessions, manual): (Vec<_>, Vec<_>) = tokens.iter().partition(|token| {
-        // Device login grants `api`; manually issued tokens have no scopes even if named Shelter CLI.
-        token.name == CLIENT_NAME && token.scopes == [DEVICE_SCOPE]
-    });
+    let (sessions, manual): (Vec<_>, Vec<_>) =
+        tokens.iter().partition(|token| is_device_sign_in(token));
     let summaries = |tokens: Vec<&ApiToken>| -> Vec<ApiTokenSummary> {
         tokens.into_iter().map(ApiTokenSummary::from).collect()
     };
     Ok((summaries(manual), summaries(sessions)))
+}
+
+/// Whether `shl auth login` made `token`, and not a user or an operator by hand.
+fn is_device_sign_in(token: &ApiToken) -> bool {
+    // Device login grants `api`; manually issued tokens have no scopes even if named Shelter CLI.
+    token.name == CLIENT_NAME && token.scopes == [DEVICE_SCOPE]
+}
+
+/// `DELETE /api/v1/user/token` of `caller`: revokes the bearer token of `headers`, if
+/// [`is_device_sign_in`]. Any other may be in use elsewhere.
+pub async fn rest_end(state: &AppState, caller: &user::Model, headers: &HeaderMap) -> Response {
+    let ended = async {
+        let Credential::Token(key) = Credential::of(headers) else {
+            return Ok(false);
+        };
+        let token = state.auth_runtime.tokens.api_token(&key, now()).await?;
+        if !token.is_some_and(|token| is_device_sign_in(&token)) {
+            return Ok(false);
+        }
+        state.auth.api_tokens().revoke(caller, &key).await
+    };
+    match ended.await {
+        Ok(revoked) => Json(EndedToken { revoked }).into_response(),
+        Err(err) => rest::error_response(ApiError::internal(err)),
+    }
 }
 
 /// The form that creates an API token.

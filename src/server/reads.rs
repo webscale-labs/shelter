@@ -62,6 +62,7 @@ use crate::server::repo::merges;
 use crate::server::repo::snapshot::CommitInfo;
 use crate::server::repo::snapshot::NamedRef;
 use crate::server::repo::snapshot::Snapshot;
+use crate::server::repo::snapshot::depends_on_time;
 use crate::server::storage::ProjectPath;
 use crate::server::symbols;
 use crate::server::tack;
@@ -221,7 +222,8 @@ pub fn project_path(path: &str) -> ApiResult<ProjectPath> {
 /// stored, so the next caller runs it again (an error, such as a timeout, is not deterministic). A
 /// diff that is too complex always is, so that is an answer ([`DiffView::too_complex`]). A read
 /// whose result depends on more than its arguments and the operation must not run through this:
-/// [`flake`] adds the state of the binary cache afterwards.
+/// [`flake`] adds the state of the binary cache afterwards. The one exception is a revset with a date,
+/// which can be relative to now: nothing is stored for it.
 pub(crate) struct Memoized {
     project: Arc<Project>,
     op_seq: u64,
@@ -274,10 +276,14 @@ impl Memoized {
         // caller's body inline, and a page asks several, so without this a test thread carries
         // each body's frame through its own and overflows its stack.
         let read = Box::pin(read);
+        let args = serde_json::to_string(args).map_err(ApiError::internal)?;
+        if depends_on_time(&args) {
+            return read.await.map_err(Into::into);
+        }
         let key = cache::ReadKey {
             project: self.project.id.clone(),
             method,
-            args: serde_json::to_string(args).map_err(ApiError::internal)?,
+            args,
         };
         let lost = |err| ApiError::internal(format!("a memoized read lost its shape: {err}"));
         let answer = self
@@ -723,15 +729,12 @@ pub async fn raw(
     let mut large = None;
     if matches!(&read, PathRead::File(data) if data.truncated) {
         let project = snapshot.project();
-        let stored = snapshot
-            .file_id(&commit_id, &repo_path)
-            .await?
-            .and_then(|id| {
-                Some((
-                    ShelterBackend::stored_blob_kind(project, id.as_bytes())?,
-                    id,
-                ))
-            });
+        let stored = match snapshot.file_id(&commit_id, &repo_path).await? {
+            Some(id) => ShelterBackend::stored_blob_kind(project, id.as_bytes())
+                .await?
+                .map(|kind| (kind, id)),
+            None => None,
+        };
         match stored {
             Some((kind, id)) => large = Some(project.stream_payload(kind, id.as_bytes()).await?),
             // The text of a conflict, whose size is limited.
@@ -1301,7 +1304,7 @@ pub async fn conflict(
 }
 
 /// Most bytes of `flake.nix` or `flake.lock` that a flake read parses.
-pub const MAX_FLAKE_FILE: usize = 1 << 20;
+pub const MAX_FLAKE_FILE: usize = shelter_proto::pins::MAX_LOCK_FILE_BYTES;
 
 /// One recently published trunk build artifact in the project's Nix binary cache.
 #[treat::schema]
@@ -1616,8 +1619,8 @@ pub async fn project_refs(
     visitor: treat::extract::Extract<Visitor>,
     path: String,
 ) -> ApiResult<ProjectRefs> {
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
-    refs(state, &path).await
+    let (path, permit) = visitors::page_read(state, &visitor, &path).await?;
+    visitors::within(&permit, refs(state, &path)).await
 }
 
 /// The one commit that `rev` names in the project at `path`.
@@ -1628,8 +1631,8 @@ pub async fn resolve_revision(
     path: String,
     rev: String,
 ) -> ApiResult<CommitView> {
-    let (path, _permit) = visitors::page_read_at(state, &visitor, &path, Some(&rev)).await?;
-    resolve(state, &path, &rev).await
+    let (path, permit) = visitors::page_read_at(state, &visitor, &path, Some(&rev)).await?;
+    visitors::within(&permit, resolve(state, &path, &rev)).await
 }
 
 /// One page of the commits of `revset` (default: every visible commit) in the project at
@@ -1714,11 +1717,11 @@ pub async fn commit_detail(
     path: String,
     commit_id: String,
 ) -> ApiResult<CommitView> {
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
+    let (path, permit) = visitors::page_read(state, &visitor, &path).await?;
     visitors::check_commit(state, visitor.id(), &path, &commit_id)
         .await
         .inspect_err(|_| visitor.fail_page())?;
-    commit(state, &path, &commit_id).await
+    visitors::within(&permit, commit(state, &path, &commit_id)).await
 }
 
 /// The path `file` (`""` for the root) of the revision `rev` (default: the default bookmark) in
@@ -1732,9 +1735,9 @@ pub async fn browse_files(
     rev: Option<String>,
     file: String,
 ) -> ApiResult<PathView> {
-    let (path, _permit) = visitors::page_read_at(state, &visitor, &path, rev.as_deref()).await?;
+    let (path, permit) = visitors::page_read_at(state, &visitor, &path, rev.as_deref()).await?;
     dev_read_delay().await;
-    browse(state, &path, rev.as_deref(), &file).await
+    visitors::within(&permit, browse(state, &path, rev.as_deref(), &file)).await
 }
 
 /// The README of the default bookmark of the project at `path`, if it has a text one.
@@ -1744,9 +1747,9 @@ pub async fn project_readme(
     visitor: treat::extract::Extract<Visitor>,
     path: String,
 ) -> ApiResult<Option<ReadmeView>> {
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
+    let (path, permit) = visitors::page_read(state, &visitor, &path).await?;
     dev_read_delay().await;
-    readme(state, &path).await
+    visitors::within(&permit, readme(state, &path)).await
 }
 
 /// The changes of the one commit `rev` names in the project at `path`, against the merge of its
@@ -1758,8 +1761,8 @@ pub async fn revision_diff(
     path: String,
     rev: String,
 ) -> ApiResult<DiffView> {
-    let (path, _permit) = visitors::page_read_at(state, &visitor, &path, Some(&rev)).await?;
-    diff(state, &path, &rev).await
+    let (path, permit) = visitors::page_read_at(state, &visitor, &path, Some(&rev)).await?;
+    visitors::within(&permit, diff(state, &path, &rev)).await
 }
 
 /// The changes from `from` to `to` in the project at `path`, as `jj diff --from --to` shows
@@ -1808,8 +1811,8 @@ pub async fn conflict_file(
     rev: String,
     file: String,
 ) -> ApiResult<ConflictDetail> {
-    let (path, _permit) = visitors::page_read_at(state, &visitor, &path, Some(&rev)).await?;
-    conflict(state, &path, &rev, &file).await
+    let (path, permit) = visitors::page_read_at(state, &visitor, &path, Some(&rev)).await?;
+    visitors::within(&permit, conflict(state, &path, &rev, &file)).await
 }
 
 /// The flake of the one commit `rev` names (default: the default bookmark) in the project at
@@ -1822,7 +1825,7 @@ pub async fn flake_info(
     path: String,
     rev: Option<String>,
 ) -> ApiResult<Option<FlakeView>> {
-    let (path, _permit) = visitors::page_read_at(state, &visitor, &path, rev.as_deref()).await?;
+    let (path, permit) = visitors::page_read_at(state, &visitor, &path, rev.as_deref()).await?;
     dev_read_delay().await;
-    flake(state, &path, rev.as_deref()).await
+    visitors::within(&permit, flake(state, &path, rev.as_deref())).await
 }

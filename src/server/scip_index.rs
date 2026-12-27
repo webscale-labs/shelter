@@ -44,7 +44,7 @@ use crate::server::query::statement;
 use crate::server::repo::files::{EntryKind, PathRead};
 use crate::server::repo::lines::Work;
 use crate::server::repo::snapshot::Snapshot;
-use crate::server::scip_store::{self, FileIndex, Location, Span, Symbol, Written};
+use crate::server::scip_store::{self, Columns, FileIndex, Location, Span, Symbol, Written};
 use crate::server::storage::{ProjectId as StorageProjectId, now_millis};
 use crate::server::typeid::{ProjectId, UserId};
 
@@ -57,6 +57,8 @@ const MAX_PROJECT_BYTES: i64 = 2 << 30;
 const MAX_TEXT_BYTES: usize = 2 << 20;
 /// The files of one answer whose positions are carried to another commit.
 const MAX_MOVED_FILES: usize = 32;
+/// The files of one answer that are read to convert the columns of links into them.
+const MAX_CONVERTED_FILES: usize = 128;
 /// The pinned projects that a lookup considers.
 const MAX_PINS: usize = 64;
 
@@ -137,7 +139,8 @@ pub struct ScipReferences {
 pub struct ScipPackageMappingView {
     pub manager: String,
     pub package_name: String,
-    pub target_project_path: String,
+    /// `None` for a project that the viewer can't read.
+    pub target_project_path: Option<String>,
     pub is_override: bool,
 }
 
@@ -666,7 +669,7 @@ async fn index_at(
         .registry
         .snapshot_by_id(storage_id(&project.id))
         .await?;
-    let commit = snapshot.resolve(&symbol_or_id(rev)).await?.hex();
+    let commit = snapshot.resolve(rev).await?.hex();
     let mut source = indexed.iter().find(|row| row.commit_id == commit);
     if source.is_none() {
         let any = indexed
@@ -702,15 +705,6 @@ async fn index_at(
         source,
         dirs: systems.into_iter().map(|row| root.join(row.dir)).collect(),
     }))
-}
-
-/// `rev` as a revset: a full commit ID also names a commit that no ref has.
-fn symbol_or_id(rev: &str) -> String {
-    if rev.len() == 40 && rev.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        format!("commit_id({rev})")
-    } else {
-        rev.to_owned()
-    }
 }
 
 async fn blocking<T: Send + 'static>(
@@ -789,6 +783,45 @@ impl Moved {
     }
 }
 
+/// The text of a file, and where its lines start.
+struct Lines {
+    text: Bytes,
+    starts: Vec<usize>,
+}
+
+impl Lines {
+    fn of(text: Bytes) -> Self {
+        let ends = text.iter().enumerate().filter(|(_, byte)| **byte == b'\n');
+        let starts = std::iter::once(0).chain(ends.map(|(at, _)| at + 1));
+        Self {
+            starts: starts.collect(),
+            text,
+        }
+    }
+
+    /// `span`, whose columns count `columns`, in UTF-16 units; `None` if the file has no such line.
+    fn utf16(&self, span: Span, columns: Columns) -> Option<Span> {
+        let column = |line: i32, at: i32| {
+            let line = usize::try_from(line).ok()?;
+            let start = *self.starts.get(line)?;
+            if columns == Columns::Utf16 {
+                return Some(at);
+            }
+            let end = self.starts.get(line + 1).copied();
+            let line = &self.text[start..end.unwrap_or(self.text.len())];
+            let line = String::from_utf8_lossy(line);
+            Some(scip_store::utf16_column(&line, at, columns))
+        };
+        let Span(line, start, end_line, end) = span;
+        Some(Span(
+            line,
+            column(line, start)?,
+            end_line,
+            column(end_line, end)?,
+        ))
+    }
+}
+
 impl Index {
     /// How the lines of `path` moved from the indexed commit to the asked one, and the file there;
     /// `None` when it is gone or too large.
@@ -824,19 +857,13 @@ impl Index {
             return Ok(None);
         };
         blocking(move || {
-            let text = String::from_utf8_lossy(&text);
-            let lines: Vec<&str> = text.split('\n').collect();
+            let lines = Lines::of(text);
             let columns = index.columns;
             index.occurrences.retain_mut(|occurrence| {
-                let Some(mut span) = moved.span(occurrence.span) else {
+                let span = moved.span(occurrence.span);
+                let Some(span) = span.and_then(|span| lines.utf16(span, columns)) else {
                     return false;
                 };
-                let line = |n: i32| usize::try_from(n).ok().and_then(|n| lines.get(n));
-                let (Some(first), Some(last)) = (line(span.0), line(span.2)) else {
-                    return false;
-                };
-                span.1 = scip_store::utf16_column(first, span.1, columns);
-                span.3 = scip_store::utf16_column(last, span.3, columns);
                 occurrence.span = span;
                 true
             });
@@ -853,20 +880,39 @@ impl Index {
         locations: Vec<Location>,
         origin: Origin,
     ) -> ApiResult<Vec<ScipLocationLink>> {
-        let mut files: HashMap<String, Option<Moved>> = HashMap::new();
+        // The files at the asked commit, and at the indexed one.
+        let mut files: HashMap<String, Option<(Moved, Lines)>> = HashMap::new();
+        let mut sources: HashMap<String, Option<Lines>> = HashMap::new();
         let mut links = Vec::with_capacity(locations.len());
-        for Location { path, span } in locations {
+        for Location {
+            path,
+            span,
+            columns,
+        } in locations
+        {
             if self.inherited() && !files.contains_key(&path) && files.len() < MAX_MOVED_FILES {
-                let moved = self.moved(&path).await?.map(|(moved, _)| moved);
+                let moved = self.moved(&path).await?;
+                let moved = moved.map(|(moved, text)| (moved, Lines::of(text)));
                 files.insert(path.clone(), moved);
             }
             let moved = files
                 .get(&path)
                 .and_then(Option::as_ref)
-                .and_then(|moved| moved.span(span));
+                .and_then(|(moved, lines)| lines.utf16(moved.span(span)?, columns));
             let (commit, Span(line, column, end_line, end_column)) = match moved {
                 Some(span) => (&self.commit, span),
-                None => (&self.source, span),
+                None => {
+                    if columns != Columns::Utf16
+                        && !sources.contains_key(&path)
+                        && sources.len() < MAX_CONVERTED_FILES
+                    {
+                        let text = read_text(&self.snapshot, &self.source, &path).await?;
+                        sources.insert(path.clone(), text.map(Lines::of));
+                    }
+                    let lines = sources.get(&path).and_then(Option::as_ref);
+                    let converted = lines.and_then(|lines| lines.utf16(span, columns));
+                    (&self.source, converted.unwrap_or(span))
+                }
             };
             links.push(ScipLocationLink {
                 project_path: project_path.to_owned(),
@@ -986,6 +1032,7 @@ async fn local(index: &Index, path: Option<&str>, symbol: &str) -> ApiResult<sci
         list.push(Location {
             path: path.to_owned(),
             span: occurrence.span,
+            columns: Columns::Utf16,
         });
     }
     Ok(found)
@@ -995,7 +1042,7 @@ async fn local(index: &Index, path: Option<&str>, symbol: &str) -> ApiResult<sci
 fn local_links(index: &Index, project: &str, locations: Vec<Location>) -> Vec<ScipLocationLink> {
     locations
         .into_iter()
-        .map(|Location { path, span }| ScipLocationLink {
+        .map(|Location { path, span, .. }| ScipLocationLink {
             project_path: project.to_owned(),
             commit_id: index.commit.clone(),
             relative_path: path,
@@ -1052,7 +1099,7 @@ pub(crate) async fn resolve_symbol(
                 .registry
                 .snapshot_by_id(storage_id(&project.id))
                 .await?
-                .resolve(&symbol_or_id(commit))
+                .resolve(commit)
                 .await?
                 .hex(),
         };
@@ -1105,14 +1152,7 @@ async fn providers(
         vec![project.id.as_str().into(), manager.into(), package.into()],
     )
     .await?;
-    let pins = ci_shelter_pins::extract_shelter_pins_from_commit(state, &project.id, commit)
-        .await
-        .map_err(|error| {
-            ApiError::bad_request(
-                "bad_lock_file",
-                format!("could not read its pins: {error:#}"),
-            )
-        })?;
+    let pins = ci_shelter_pins::usable_shelter_pins(state, &project.id, commit).await?;
     let mut revs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for pin in pins.iter().take(MAX_PINS) {
         let revs = revs.entry(&pin.project_path).or_default();
@@ -1240,14 +1280,14 @@ pub(crate) async fn project_status(
     struct PackageRow {
         manager: String,
         package_name: String,
-        path: String,
+        path: Option<String>,
         is_override: bool,
     }
     let packages = PackageRow::find_by_statement(statement(
         format!(
             "SELECT o.manager, o.package_name, p.path, 1 AS is_override
-             FROM shelter_scip_packages o JOIN projects p ON p.id = o.target_project_id
-             WHERE o.project_id = ? AND o.is_override = 1 AND {}
+             FROM shelter_scip_packages o LEFT JOIN projects p ON p.id = o.target_project_id AND {}
+             WHERE o.project_id = ? AND o.is_override = 1
              UNION ALL
              SELECT o.manager, o.package_name, p.path, 0
              FROM shelter_scip_owners o JOIN projects p ON p.id = o.project_id
@@ -1256,8 +1296,8 @@ pub(crate) async fn project_status(
             access::readable_sql("p", "?")
         ),
         [
-            project.id.as_str().into(),
             viewer.as_str().into(),
+            project.id.as_str().into(),
             project.id.as_str().into(),
         ],
     ))
@@ -1430,6 +1470,48 @@ pub async fn scip_project_status(
     project_status(state, &viewer.user().id, &project).await
 }
 
+/// The project at `path`, whose package overrides `viewer` may change.
+async fn overridable(
+    state: &AppState,
+    viewer: &Extract<SignedIn>,
+    path: &str,
+) -> ApiResult<project::Model> {
+    let project = readable(state, viewer, path).await?;
+    if !can_maintain(&state.db, &project.id, viewer.user()).await? {
+        return Err(ApiError::forbidden(
+            "Only project maintainers can configure SCIP package overrides",
+        ));
+    }
+    Ok(project)
+}
+
+/// Lets the pins and the owner of a package's name decide again what it stands for.
+#[treat::rpc(browser)]
+pub async fn remove_scip_package_override(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    manager: String,
+    package_name: String,
+) -> ApiResult<ScipProjectStatusView> {
+    let project = overridable(state, &viewer, &path).await?;
+    remove_override(state, &project.id, &manager, &package_name).await?;
+    project_status(state, &viewer.user().id, &project).await
+}
+
+pub(crate) async fn remove_override(
+    state: &AppState,
+    project: &ProjectId,
+    manager: &str,
+    package: &str,
+) -> Result<(), DbErr> {
+    let sql = "DELETE FROM shelter_scip_packages
+               WHERE project_id = ? AND manager = ? AND package_name = ?";
+    let key = [project.as_str().into(), manager.into(), package.into()];
+    state.db.execute_raw(statement(sql, key)).await?;
+    Ok(())
+}
+
 /// Makes a package stand for a project in the definitions of this project's files.
 #[treat::rpc(browser)]
 pub async fn upsert_scip_package_override(
@@ -1440,12 +1522,7 @@ pub async fn upsert_scip_package_override(
     package_name: String,
     target_project_path: String,
 ) -> ApiResult<ScipProjectStatusView> {
-    let project = readable(state, &viewer, &path).await?;
-    if !can_maintain(&state.db, &project.id, viewer.user()).await? {
-        return Err(ApiError::forbidden(
-            "Only project maintainers can configure SCIP package overrides",
-        ));
-    }
+    let project = overridable(state, &viewer, &path).await?;
     let (manager, package) = (manager.trim(), package_name.trim());
     if manager.is_empty() || package.is_empty() || manager.len() > 64 || package.len() > 256 {
         return Err(ApiError::bad_request(

@@ -1,18 +1,19 @@
 //! Database reads and ref lookups shared by the proposal lifecycle ([`super::service`]), the
 //! operation-log indexer ([`super::indexer`]), and push access ([`super::access`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use jj_lib::backend::{ChangeId, CommitId};
 use jj_lib::object_id::ObjectId as _;
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ActiveValue::Unchanged, ColumnTrait, ConnectionTrait,
-    DatabaseConnection, DbErr, EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect,
-    RelationTrait as _, TransactionTrait,
+    DbErr, EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, RelationTrait as _,
 };
 use shelter_proto::pb;
 
+use super::stack::Stack;
 use crate::server::entities::{
     proposal, proposal_event, proposal_issue, proposal_merge_group, proposal_revision, work_item,
 };
@@ -256,6 +257,80 @@ pub fn cut_rows(
     })
 }
 
+/// The boundaries of the unmerged groups whose rows among `groups` are drafts.
+pub fn drafts(groups: &[proposal_merge_group::Model]) -> HashSet<Option<ChangeId>> {
+    groups
+        .iter()
+        .filter(|group| group.state == ProposalGroupState::Draft)
+        .map(|group| group.boundary_change_id.as_deref().and_then(change_id))
+        .collect()
+}
+
+/// The states of the groups that the `cuts` make of the stack `after`, by their boundary, given the
+/// stack `before` with the rows `groups`, for [`set_drafts`]. Whatever moves the cuts, changes of a
+/// draft group stay in one until someone marks it ready, and a group that only has commits of others
+/// is open. One with new or rewritten commits keeps its state and is left out. When a change of a draft
+/// group is gone, it may have been squashed into any change below it: groups with a rewritten one of
+/// those are drafts too.
+pub fn carried_drafts(
+    groups: &[proposal_merge_group::Model],
+    before: &Stack,
+    after: &Stack,
+    cuts: &[ChangeId],
+) -> Vec<(Option<ChangeId>, ProposalGroupState)> {
+    let drafts = drafts(groups);
+    if drafts.is_empty() {
+        return Vec::new();
+    }
+    let mut changes = before.draft_changes(&before.partition(&cut_ids(groups)), &drafts);
+    changes.extend(before.rewritten_below(after, &changes));
+    let known: HashSet<&CommitId> = (before.commits().iter())
+        .map(|commit| &commit.commit_id)
+        .collect();
+    let mut states = Vec::new();
+    for group in after.partition(cuts).groups {
+        let commits = after.group_commits(&group);
+        if after.holds(&group, &changes) {
+            states.push((group.boundary, ProposalGroupState::Draft));
+        } else if !commits.is_empty() && commits.iter().all(|c| known.contains(&c.commit_id)) {
+            states.push((group.boundary, ProposalGroupState::Open));
+        }
+    }
+    states
+}
+
+/// The boundaries of [`cut_rows`].
+pub fn cut_ids(groups: &[proposal_merge_group::Model]) -> Vec<ChangeId> {
+    cut_rows(groups)
+        .filter_map(|group| change_id(group.boundary_change_id.as_deref()?))
+        .collect()
+}
+
+/// Sets the `states` of the unmerged groups of a proposal, by their boundary.
+pub async fn set_drafts<C: ConnectionTrait>(
+    db: &C,
+    proposal_id: &ProposalId,
+    states: &[(Option<ChangeId>, ProposalGroupState)],
+    now: DateTime<Utc>,
+) -> Result<(), DbErr> {
+    for (boundary, state) in states {
+        let column = proposal_merge_group::Column::BoundaryChangeId;
+        proposal_merge_group::Entity::update_many()
+            .col_expr(proposal_merge_group::Column::State, Expr::value(*state))
+            .col_expr(proposal_merge_group::Column::UpdatedAt, Expr::value(now))
+            .filter(proposal_merge_group::Column::ProposalId.eq(proposal_id.clone()))
+            .filter(proposal_merge_group::Column::State.ne(ProposalGroupState::Merged))
+            .filter(proposal_merge_group::Column::State.ne(*state))
+            .filter(match boundary {
+                Some(boundary) => column.eq(boundary.reverse_hex()),
+                None => column.is_null(),
+            })
+            .exec(db)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Moves a proposal's `updated_at` to `now`.
 pub async fn touch<C: ConnectionTrait>(
     db: &C,
@@ -370,15 +445,10 @@ pub async fn event<C: ConnectionTrait>(
     Ok(())
 }
 
-/// Deletes a proposal with its work item in one transaction; its groups, revisions, events, and
-/// links cascade.
-pub async fn delete(db: &DatabaseConnection, proposal: &proposal::Model) -> Result<(), DbErr> {
-    let txn = db.begin().await?;
-    proposal::Entity::delete_by_id(proposal.id.clone())
-        .exec(&txn)
-        .await?;
+/// Deletes a proposal through its work item; its groups, revisions, events, and links cascade.
+pub async fn delete<C: ConnectionTrait>(db: &C, proposal: &proposal::Model) -> Result<(), DbErr> {
     work_item::Entity::delete_by_id(proposal.work_item_id.clone())
-        .exec(&txn)
+        .exec(db)
         .await?;
-    txn.commit().await
+    Ok(())
 }

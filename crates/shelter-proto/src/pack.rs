@@ -169,6 +169,8 @@ pub enum PayloadError {
     NotOneFrame,
     #[error("decoded more than the declared size")]
     TooLong,
+    #[error("the zstd frame needs a window of more than 2^{MAX_WINDOW_LOG} bytes")]
+    WindowTooLarge,
     #[error("truncated zstd frame")]
     TruncatedFrame,
     #[error("decoded {decoded} bytes, frame declares {declared}")]
@@ -418,6 +420,13 @@ impl PackWriter {
         self.object_count += 1;
     }
 
+    /// Appends the next bytes of one already-encoded frame that is too large to hold in memory.
+    /// `last` ends the frame.
+    pub fn push_frame_part(&mut self, bytes: &[u8], last: bool) {
+        self.buf.extend_from_slice(bytes);
+        self.object_count += u64::from(last);
+    }
+
     /// Encodes `payload` (choosing raw, zstd or zstd-delta) and appends it.
     pub fn push_object(
         &mut self,
@@ -564,7 +573,7 @@ impl<'a> PackReader<'a> {
 }
 
 /// Validates the 8-byte pack header.
-fn check_header(header: &[u8]) -> Result<(), PackError> {
+pub fn check_header(header: &[u8]) -> Result<(), PackError> {
     if &header[..4] != MAGIC {
         return Err(PackError::BadMagic);
     }
@@ -912,21 +921,50 @@ pub fn decode_payload(
     Ok(out)
 }
 
-/// Decompresses exactly one zstd frame of at most `size` bytes, with a
-/// window of at most 2^[`MAX_WINDOW_LOG`] and an optional raw-content
-/// prefix.
-///
-/// zstd applies the window limit only to streaming decompression, so this
-/// uses `ZSTD_decompressStream` even though the whole frame is in memory.
-fn decompress(data: &[u8], size: usize, prefix: Option<&[u8]>) -> Result<Vec<u8>, PayloadError> {
+/// Checks the start of a zstd frame (RFC 8878, section 3.1.1.1), of which 18 bytes are enough: it
+/// is not a skippable frame, and its window has at most 2^[`MAX_WINDOW_LOG`] bytes. zstd applies
+/// that limit only when it decompresses piece by piece, so another reader could fail where this
+/// one doesn't.
+pub fn check_zstd_start(data: &[u8]) -> Result<(), PayloadError> {
     // Skippable frames carry no content: magic 0x184D2A50..=0x184D2A5F.
     if data.len() >= 4 && data[0] & 0xf0 == 0x50 && data[1..4] == [0x2a, 0x4d, 0x18] {
         return Err(PayloadError::SkippableFrame);
     }
+    let Some(&descriptor) = data.get(4) else {
+        return Err(PayloadError::TruncatedFrame);
+    };
+    let single_segment = descriptor & 0x20 != 0;
+    let window = if single_segment {
+        // The window is the whole content, whose size follows the dictionary ID.
+        let start = 5 + [0, 1, 2, 4][usize::from(descriptor & 3)];
+        let len = 1 << (descriptor >> 6);
+        let field = data
+            .get(start..start + len)
+            .ok_or(PayloadError::TruncatedFrame)?;
+        let mut size = [0; 8];
+        size[..len].copy_from_slice(field);
+        // Two bytes count from 256.
+        u64::from_le_bytes(size).saturating_add(if len == 2 { 256 } else { 0 })
+    } else {
+        let window = *data.get(5).ok_or(PayloadError::TruncatedFrame)?;
+        let base = 1u64 << (10 + (window >> 3));
+        base + base / 8 * u64::from(window & 7)
+    };
+    if window > 1 << MAX_WINDOW_LOG {
+        return Err(PayloadError::WindowTooLarge);
+    }
+    Ok(())
+}
+
+/// Decompresses exactly one zstd frame of at most `size` bytes, with a
+/// window of at most 2^[`MAX_WINDOW_LOG`] and an optional raw-content
+/// prefix.
+fn decompress(data: &[u8], size: usize, prefix: Option<&[u8]>) -> Result<Vec<u8>, PayloadError> {
     let frame_len = zstd_safe::find_frame_compressed_size(data).map_err(decompress_err)?;
     if frame_len != data.len() {
         return Err(PayloadError::NotOneFrame);
     }
+    check_zstd_start(data)?;
     let mut dctx = window_limited_dctx()?;
     if let Some(prefix) = prefix {
         dctx.ref_prefix(prefix).map_err(decompress_err)?;
@@ -1006,12 +1044,23 @@ impl ZstdHead {
 
 /// Decodes the payload of a `zstd` frame piece by piece, for a reader that must not hold all of a
 /// large object.
-pub struct ZstdPieces(zstd_safe::DCtx<'static>);
+pub struct ZstdPieces {
+    dctx: zstd_safe::DCtx<'static>,
+    finished: bool,
+}
 
 impl ZstdPieces {
     /// A decoder with the window limit of [`decode_payload`].
     pub fn new() -> Result<Self, PayloadError> {
-        window_limited_dctx().map(Self)
+        Ok(Self {
+            dctx: window_limited_dctx()?,
+            finished: false,
+        })
+    }
+
+    /// Whether the zstd frame has ended. More data is none of it.
+    pub fn is_finished(&self) -> bool {
+        self.finished
     }
 
     /// Decodes on from `data`, the next bytes of the frame, until they end or `size` bytes are
@@ -1022,10 +1071,15 @@ impl ZstdPieces {
         let mut input = zstd_safe::InBuffer::around(data);
         let mut output = zstd_safe::OutBuffer::around(&mut piece);
         loop {
+            if self.finished {
+                break;
+            }
             let before = (input.pos(), output.pos());
-            self.0
+            let left = self
+                .dctx
                 .decompress_stream(&mut output, &mut input)
                 .map_err(decompress_err)?;
+            self.finished = left == 0;
             if output.pos() >= size || (input.pos(), output.pos()) == before {
                 break;
             }

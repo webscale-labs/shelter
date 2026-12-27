@@ -1,9 +1,11 @@
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::Context as _;
 use anyhow::bail;
 use bytes::Bytes;
+use parking_lot::Mutex;
 use percent_encoding::percent_decode_str;
 use prost::Message;
 use reqwest::Method;
@@ -33,6 +35,7 @@ use shelter_proto::rest::ChangeCollaborator;
 use shelter_proto::rest::Collaborator;
 use shelter_proto::rest::Collaborators;
 use shelter_proto::rest::CreateProposal;
+use shelter_proto::rest::EndedToken;
 use shelter_proto::rest::InviteCollaborator;
 use shelter_proto::rest::ProjectInvite;
 use shelter_proto::rest::ProjectRole;
@@ -44,7 +47,9 @@ use shelter_proto::rest::ProposalState;
 use shelter_proto::rest::ProposalSummary;
 use shelter_proto::rest::RestError;
 use shelter_proto::rest::SigningKey;
+use shelter_proto::rest::SigningKeyChallenge;
 use shelter_proto::rest::one_line;
+use tokio::time::Instant;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -55,7 +60,24 @@ use crate::credentials::Credential;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest time a request may go without receiving any data, unless it has a deadline of its own.
+/// `$SHELTER_TIMEOUT` sets another number of seconds.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// An upload may go this many times longer without the server taking any of it. The system buffers
+/// a few MiB, and the server lets uploads of one user wait for each other.
+const UPLOAD_PATIENCE: u32 = 3;
+/// How long the server may take to answer an upload once it has all of it. The server gives up after
+/// 45 minutes itself (`DECODE_TIME` in its `work.rs`), and says so. While it checks the history, it
+/// answers sooner, with [`error_code::PACKS_CHECKING`].
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+/// An upload is handed to the connection in pieces of this size.
+const UPLOAD_PIECE: usize = 64 << 10;
+/// How often a request is tried that the server refuses because others of the user are running,
+/// and the longest wait in between; the first is a second. The server itself waits up to a minute
+/// before it refuses.
+const BUSY_ATTEMPTS: u32 = 60;
+const BUSY_WAIT: Duration = Duration::from_secs(10);
+/// The wait before a request goes to a server again that still checks its packs.
+const CHECKING_WAIT: Duration = Duration::from_secs(2);
 /// The deadline of a request that boots, saves or restores a VM, or waits for the only CI slot.
 const VM_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// How much longer than a command the request that runs it may take.
@@ -81,13 +103,25 @@ pub struct Client {
     patient: OnceLock<reqwest::Client>,
     server: String,
     project_path: String,
+    /// Hex ID that the project must have, if the client is for a remote: another project may have
+    /// taken the path since.
+    project_id: Option<String>,
     credential: Option<Credential>,
+}
+
+/// [`READ_TIMEOUT`], or what `$SHELTER_TIMEOUT` says.
+fn read_timeout() -> Duration {
+    let seconds = std::env::var("SHELTER_TIMEOUT").ok();
+    let seconds = seconds.and_then(|seconds| seconds.trim().parse().ok());
+    seconds
+        .filter(|seconds| *seconds > 0)
+        .map_or(READ_TIMEOUT, Duration::from_secs)
 }
 
 /// The HTTP client of the CLI. It follows no redirect itself: [`Client`]
 /// follows them, so it decides where the credentials go.
 pub fn http_client() -> anyhow::Result<reqwest::Client> {
-    Ok(client_builder().read_timeout(READ_TIMEOUT).build()?)
+    Ok(client_builder().read_timeout(read_timeout()).build()?)
 }
 
 fn client_builder() -> reqwest::ClientBuilder {
@@ -226,11 +260,70 @@ pub fn is_server_error(err: &anyhow::Error, code: &str) -> bool {
         .is_some_and(|server| server.code == code)
 }
 
+/// Whether a server refused the credentials, whose code differs between the protocol and REST.
+pub fn is_unauthorized(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<ServerError>()
+        .is_some_and(|server| server.status == StatusCode::UNAUTHORIZED)
+}
+
 /// Whether a server refused a push or proposal for an uploaded pack it no
 /// longer has (collected, or never uploaded): the packs must be sent again.
 pub fn is_lost_pack_error(err: &anyhow::Error) -> bool {
     is_server_error(err, error_code::UNKNOWN_PACK)
         || is_server_error(err, error_code::MISSING_OBJECT)
+}
+
+/// Sends a request again when the server has no room for it, up to [`BUSY_ATTEMPTS`] times, and for as long as it answers that it still checks them. Those answers
+/// change nothing, and the server ends the check itself after some hours.
+async fn while_busy<T>(send: impl AsyncFn() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let mut said = false;
+    let mut attempts = 1;
+    loop {
+        match send().await {
+            Err(err)
+                if attempts < BUSY_ATTEMPTS
+                    && (is_server_error(&err, error_code::UPLOADS_BUSY)
+                        || is_server_error(&err, error_code::PROJECTS_BUSY)) =>
+            {
+                if attempts == 1 {
+                    eprintln!("The server is busy with other requests; waiting.");
+                }
+                let wait = Duration::from_secs(1 << (attempts - 1).min(4));
+                attempts += 1;
+                tokio::time::sleep(wait.min(BUSY_WAIT)).await;
+            }
+            Err(err) if is_server_error(&err, error_code::PACKS_CHECKING) => {
+                if !said {
+                    eprintln!("The server is checking the uploaded commits; waiting.");
+                    said = true;
+                }
+                tokio::time::sleep(CHECKING_WAIT).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// How far an upload is.
+struct UploadProgress {
+    /// When the connection last took a piece.
+    moved: Instant,
+    /// Whether it took all of them.
+    done: bool,
+}
+
+/// `body` in pieces that move `progress` along.
+fn upload_body(body: &Bytes, progress: &Arc<Mutex<UploadProgress>>) -> reqwest::Body {
+    let (mut rest, progress) = (body.clone(), progress.clone());
+    let pieces = std::iter::from_fn(move || {
+        let mut progress = progress.lock();
+        progress.moved = Instant::now();
+        let piece = rest.split_to(rest.len().min(UPLOAD_PIECE));
+        // Over HTTP/1.1, nobody asks again after the last piece.
+        progress.done = rest.is_empty();
+        (!piece.is_empty()).then_some(piece)
+    });
+    reqwest::Body::wrap_stream(futures::stream::iter(pieces.map(Ok::<_, std::io::Error>)))
 }
 
 /// `url` with the query parameters `query` appended.
@@ -351,6 +444,7 @@ impl Client {
             patient: OnceLock::new(),
             server,
             project_path: project_path.to_owned(),
+            project_id: None,
             credential,
         })
     }
@@ -366,6 +460,13 @@ impl Client {
     /// A client for server-wide endpoints (info, project list).
     pub fn for_server(server: &str) -> anyhow::Result<Self> {
         Self::with_parts(server, "")
+    }
+
+    /// This client for the project with the hex ID `project_id` only: the server refuses its
+    /// protocol requests with `project_id_mismatch` if the path has another project now.
+    pub fn for_project_id(mut self, project_id: &str) -> Self {
+        self.project_id = Some(project_id.to_owned());
+        self
     }
 
     /// Overrides the client's credential with an explicit bearer token (e.g. `shld_...`).
@@ -426,7 +527,7 @@ impl Client {
             .get(header::CONTENT_TYPE)
             .is_some_and(|v| v.as_bytes() == CONTENT_TYPE_PROTOBUF.as_bytes());
         if response.status() == StatusCode::UNAUTHORIZED {
-            return Err(self.auth_hint(server_error(response).await.into()));
+            return Err(self.explain(server_error(response).await.into()));
         }
         if !response.status().is_success() || !is_protobuf {
             return Ok(Probe::Absent);
@@ -447,6 +548,15 @@ impl Client {
         self.authorize(self.http.request(method, url))
     }
 
+    /// The HTTP client without a limit on the time until an answer.
+    fn patient(&self) -> anyhow::Result<&reqwest::Client> {
+        if let Some(http) = self.patient.get() {
+            return Ok(http);
+        }
+        let http = client_builder().build()?;
+        Ok(self.patient.get_or_init(|| http))
+    }
+
     /// A request that the server answers only when it is done, within `deadline`.
     fn slow_request(
         &self,
@@ -454,14 +564,78 @@ impl Client {
         url: &str,
         deadline: Duration,
     ) -> anyhow::Result<RequestBuilder> {
-        let http = match self.patient.get() {
-            Some(http) => http,
-            None => {
-                let http = client_builder().build()?;
-                self.patient.get_or_init(|| http)
-            }
+        let request = self.patient()?.request(method, url);
+        Ok(self.authorize(request).timeout(deadline))
+    }
+
+    /// Posts `body` and decodes the answer. The upload may take as long as it needs while it
+    /// moves, and the server up to [`ANSWER_TIMEOUT`] after it.
+    async fn upload<T: Message + Default>(
+        &self,
+        url: &str,
+        content_type: &str,
+        body: Bytes,
+    ) -> anyhow::Result<T> {
+        while_busy(|| self.try_upload(url, content_type, &body)).await
+    }
+
+    async fn try_upload<T: Message + Default>(
+        &self,
+        url: &str,
+        content_type: &str,
+        body: &Bytes,
+    ) -> anyhow::Result<T> {
+        let http = self.patient()?;
+        let progress = Arc::new(Mutex::new(UploadProgress {
+            moved: Instant::now(),
+            done: false,
+        }));
+        let request = self
+            .authorize(http.post(url))
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CONTENT_LENGTH, body.len())
+            .body(upload_body(body, &progress));
+        let repeat = |request: &reqwest::Request| {
+            let mut again = reqwest::Request::new(request.method().clone(), request.url().clone());
+            *again.headers_mut() = request.headers().clone();
+            *again.body_mut() = request.body().map(|_| upload_body(body, &progress));
+            Some(again)
         };
-        Ok(self.authorize(http.request(method, url)).timeout(deadline))
+        let stalled = read_timeout() * UPLOAD_PATIENCE;
+        let mut answer = std::pin::pin!(async {
+            let response = self.follow(request, repeat, url).await?;
+            let response = check(response).await.map_err(|err| self.explain(err))?;
+            decode(response, url).await
+        });
+        loop {
+            let (moved, limit) = {
+                let progress = progress.lock();
+                let limit = if progress.done {
+                    ANSWER_TIMEOUT
+                } else {
+                    stalled
+                };
+                (progress.moved, limit)
+            };
+            tokio::select! {
+                result = &mut answer => return result,
+                () = tokio::time::sleep_until(moved + limit) => {}
+            }
+            let progress = progress.lock();
+            if progress.moved != moved {
+                continue;
+            }
+            if progress.done {
+                bail!(
+                    "{url} gave no answer within {} s of the upload",
+                    limit.as_secs()
+                );
+            }
+            bail!(
+                "the upload to {url} stalled: it took no data for {} s",
+                limit.as_secs()
+            );
+        }
     }
 
     fn slow_json(
@@ -487,8 +661,18 @@ impl Client {
         }
     }
 
-    fn auth_hint(&self, err: anyhow::Error) -> anyhow::Error {
+    /// `err` with what to do about it, if it is a server error that a command can't explain better.
+    fn explain(&self, err: anyhow::Error) -> anyhow::Error {
         match err.downcast_ref::<ServerError>() {
+            Some(server)
+                if server.code == error_code::PROJECT_ID_MISMATCH && self.project_id.is_some() =>
+            {
+                err.context(format!(
+                    "{} is now a different project than the one the remote was set up with; if \
+                     that is the one you want, run `shl remote set-url`",
+                    self.url()
+                ))
+            }
             Some(server) if server.status == StatusCode::UNAUTHORIZED => {
                 let hint = if self.credential.is_some() {
                     "the stored credentials (or $SHELTER_TOKEN) were rejected; sign in again with"
@@ -510,10 +694,20 @@ impl Client {
         request: RequestBuilder,
         url: &str,
     ) -> anyhow::Result<reqwest::Response> {
+        self.follow(request, reqwest::Request::try_clone, url).await
+    }
+
+    /// [`Self::execute`] for a request that `repeat` copies.
+    async fn follow(
+        &self,
+        request: RequestBuilder,
+        repeat: impl Fn(&reqwest::Request) -> Option<reqwest::Request>,
+        url: &str,
+    ) -> anyhow::Result<reqwest::Response> {
         let (http, request) = request.build_split();
         let mut request = request.with_context(|| format!("invalid request to {url}"))?;
         for _ in 0..=MAX_REDIRECTS {
-            let again = request.try_clone();
+            let again = repeat(&request);
             let response = http
                 .execute(request)
                 .await
@@ -531,7 +725,7 @@ impl Client {
 
     async fn send(&self, request: RequestBuilder, url: &str) -> anyhow::Result<reqwest::Response> {
         let response = self.execute(request, url).await?;
-        check(response).await.map_err(|err| self.auth_hint(err))
+        check(response).await.map_err(|err| self.explain(err))
     }
 
     async fn get<T: Message + Default>(&self, url: &str) -> anyhow::Result<T> {
@@ -544,27 +738,33 @@ impl Client {
         url: &str,
         request: &Req,
     ) -> anyhow::Result<Resp> {
-        let response = self
-            .post_raw(url, CONTENT_TYPE_PROTOBUF, request.encode_to_vec())
-            .await?;
+        let response = self.post_raw(url, request.encode_to_vec()).await?;
         decode(response, url).await
     }
 
-    async fn post_raw(
-        &self,
-        url: &str,
-        content_type: &str,
-        body: Vec<u8>,
-    ) -> anyhow::Result<reqwest::Response> {
+    async fn post_raw(&self, url: &str, body: Vec<u8>) -> anyhow::Result<reqwest::Response> {
         let request = self
             .request(Method::POST, url)
-            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
             .body(body);
         self.send(request, url).await
     }
 
+    /// The URL of a protocol endpoint of the project, guarded with the project ID of
+    /// [`Self::for_project_id`].
     fn project_url(&self, endpoint: &str) -> String {
-        project_api_url(&self.server, &self.project_path, endpoint)
+        let mut url = project_api_url(&self.server, &self.project_path, endpoint);
+        if let Some(id) = &self.project_id {
+            url.push_str("?project_id=");
+            url.push_str(id);
+        }
+        url
+    }
+
+    /// [`Self::project_url`], guarded with `project_id`.
+    fn url_of_project(&self, endpoint: &str, project_id: &[u8]) -> String {
+        let url = project_api_url(&self.server, &self.project_path, endpoint);
+        format!("{url}?project_id={}", hex::encode(project_id))
     }
 
     fn api_url(&self, suffix: &str, query: &[(&str, String)]) -> anyhow::Result<String> {
@@ -633,8 +833,7 @@ impl Client {
     /// Fails with `project_id_mismatch` if the project has another ID than
     /// `project_id`.
     pub async fn delete_project(&self, project_id: &[u8]) -> anyhow::Result<pb::ProjectDeletion> {
-        let query = [("project_id", hex::encode(project_id))];
-        let url = self.project_url_with_query("", &query)?;
+        let url = self.url_of_project("", project_id);
         let response = self.send(self.request(Method::DELETE, &url), &url).await?;
         decode(response, &url).await
     }
@@ -642,8 +841,7 @@ impl Client {
     /// Cancels the scheduled deletion of the project, if any, guarded like
     /// [`Client::delete_project`].
     pub async fn cancel_deletion(&self, project_id: &[u8]) -> anyhow::Result<()> {
-        let query = [("project_id", hex::encode(project_id))];
-        let url = self.project_url_with_query("deletion", &query)?;
+        let url = self.url_of_project("deletion", project_id);
         self.send(self.request(Method::DELETE, &url), &url).await?;
         Ok(())
     }
@@ -691,7 +889,8 @@ impl Client {
             let request = pb::HasRequest {
                 commit_ids: chunk.to_vec(),
             };
-            let response: pb::HasResponse = self.post(&url, &request).await?;
+            let response: pb::HasResponse =
+                while_busy(async || self.post(&url, &request).await).await?;
             if response.bitmap.len() != chunk.len().div_ceil(8) {
                 bail!("malformed `has` response from {url}");
             }
@@ -704,18 +903,19 @@ impl Client {
     /// as delta bases for this one.
     pub async fn upload_pack(
         &self,
-        pack: Vec<u8>,
+        pack: Bytes,
         bases: &[String],
     ) -> anyhow::Result<pb::PackUploadResponse> {
         let query: Vec<_> = bases.iter().map(|id| ("base", id.clone())).collect();
         let url = self.project_url_with_query("packs", &query)?;
-        let response = self.post_raw(&url, CONTENT_TYPE_PACK, pack).await?;
-        decode(response, &url).await
+        self.upload(&url, CONTENT_TYPE_PACK, pack).await
     }
 
     /// Returns the evaluated push, accepted or not.
     pub async fn push(&self, request: &pb::PushRequest) -> anyhow::Result<pb::PushResponse> {
-        self.post(&self.project_url("push"), request).await
+        let url = self.project_url("push");
+        let body = request.encode_to_vec().into();
+        self.upload(&url, CONTENT_TYPE_PROTOBUF, body).await
     }
 
     /// Starts a fetch and returns its body.
@@ -727,13 +927,9 @@ impl Client {
     pub async fn fetch(&self, request: &pb::FetchRequest) -> anyhow::Result<FetchBody> {
         let url = self.project_url("fetch");
         let body = request.encode_to_vec();
-        let response = match self
-            .post_raw(&url, CONTENT_TYPE_PROTOBUF, body.clone())
-            .await
-        {
-            Err(err) if is_server_error(&err, error_code::CLONE_EXPIRED) => {
-                self.post_raw(&url, CONTENT_TYPE_PROTOBUF, body).await?
-            }
+        let send = || while_busy(async || self.post_raw(&url, body.clone()).await);
+        let response = match send().await {
+            Err(err) if is_server_error(&err, error_code::CLONE_EXPIRED) => send().await?,
             result => result?,
         };
         Ok(FetchBody { response })
@@ -808,8 +1004,12 @@ impl Client {
         request: &CreateProposal,
     ) -> anyhow::Result<ProposalDetail> {
         let url = self.rest_url("proposals");
-        self.rest(self.json_request(Method::POST, &url, request)?, &url)
-            .await
+        // The server checks the uploaded commits, like for a push.
+        while_busy(async || {
+            let request = self.slow_json(Method::POST, &url, request, ANSWER_TIMEOUT)?;
+            self.rest(request, &url).await
+        })
+        .await
     }
 
     pub async fn patch_proposal(
@@ -856,7 +1056,7 @@ impl Client {
         let response = self.execute(self.request(Method::GET, &url), &url).await?;
         let status = response.status();
         if !status.is_success() {
-            return Err(self.auth_hint(server_error(response).await.into()));
+            return Err(self.explain(server_error(response).await.into()));
         }
         let body = response
             .text()
@@ -875,8 +1075,11 @@ impl Client {
         payload: &crate::ci::CreateScratchPayload,
     ) -> anyhow::Result<crate::ci::ScratchRunResponse> {
         let url = self.rest_url("scratch-runs");
-        self.rest(self.json_request(Method::POST, &url, payload)?, &url)
-            .await
+        while_busy(async || {
+            let request = self.slow_json(Method::POST, &url, payload, ANSWER_TIMEOUT)?;
+            self.rest(request, &url).await
+        })
+        .await
     }
 
     /// Fetches status and log of scratch run `id` (`GET …/scratch-runs/{id}`).
@@ -1002,20 +1205,26 @@ impl Client {
         self.rest(self.request(Method::GET, &url), &url).await
     }
 
-    /// Registers an OpenSSH public key (`ssh-ed25519 AAAA… comment`) as a
-    /// signing key of the caller.
-    pub async fn add_signing_key(
-        &self,
-        title: &str,
-        public_key: &str,
-    ) -> anyhow::Result<SigningKey> {
+    /// What to sign with a key before [`Self::add_signing_key`].
+    pub async fn signing_key_challenge(&self) -> anyhow::Result<SigningKeyChallenge> {
+        let url = self.user_url(&["signing-keys", "challenge"])?;
+        self.rest(self.request(Method::GET, &url), &url).await
+    }
+
+    /// Registers the key that signed the challenge as a signing key of the
+    /// caller.
+    pub async fn add_signing_key(&self, body: &AddSigningKey) -> anyhow::Result<SigningKey> {
         let url = self.user_url(&["signing-keys"])?;
-        let body = AddSigningKey {
-            title: title.to_owned(),
-            public_key: public_key.to_owned(),
-        };
-        self.rest(self.json_request(Method::POST, &url, &body)?, &url)
+        self.rest(self.json_request(Method::POST, &url, body)?, &url)
             .await
+    }
+
+    /// Revokes the API token of this client, if `shl auth login` made it, and
+    /// tells whether it did.
+    pub async fn end_token(&self) -> anyhow::Result<bool> {
+        let url = self.user_url(&["token"])?;
+        let ended: EndedToken = self.rest(self.request(Method::DELETE, &url), &url).await?;
+        Ok(ended.revoked)
     }
 
     pub async fn remove_signing_key(&self, id: &str) -> anyhow::Result<()> {
@@ -1213,7 +1422,7 @@ impl Client {
             .header(header::SEC_WEBSOCKET_KEY, &key);
         let response = self.execute(request, &url).await?;
         if response.status() != StatusCode::SWITCHING_PROTOCOLS {
-            return Err(self.auth_hint(server_error(response).await.into()));
+            return Err(self.explain(server_error(response).await.into()));
         }
         let accept = response.headers().get(header::SEC_WEBSOCKET_ACCEPT);
         if accept
@@ -1241,7 +1450,7 @@ impl Client {
         // A tool may boot a VM, or run a command in one.
         let request = self.slow_json(Method::POST, &url, body, VM_TIMEOUT)?;
         let response = self.execute(request, &url).await?;
-        let response = check(response).await.map_err(|err| self.auth_hint(err))?;
+        let response = check(response).await.map_err(|err| self.explain(err))?;
         if response.status() == StatusCode::ACCEPTED || response.status() == StatusCode::NO_CONTENT
         {
             return Ok(None);

@@ -644,13 +644,31 @@ pub struct SigningKey {
     pub created_at: Text,
 }
 
-/// The body of `POST …/user/signing-keys`.
+/// What to sign with a key before adding it (`GET …/user/signing-keys/challenge`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SigningKeyChallenge {
+    /// One line. It starts with the origin of the server and a space.
+    pub challenge: String,
+}
+
+/// The body of `POST …/user/signing-keys`. The key is the one that made the signature.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AddSigningKey {
     #[serde(default)]
     pub title: String,
-    /// An OpenSSH public key line (`ssh-ed25519 AAAA… comment`).
-    pub public_key: String,
+    /// The [`SigningKeyChallenge::challenge`] that was signed.
+    pub challenge: String,
+    /// The armored SSH signature (`ssh-keygen -Y sign`) of the challenge, without a line break
+    /// after it, in the namespace [`SIGNING_KEY_NAMESPACE`](crate::http::SIGNING_KEY_NAMESPACE).
+    pub signature: String,
+}
+
+/// The answer of `DELETE …/user/token`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EndedToken {
+    /// Whether the token was one of `shl auth login`, which is revoked now. Any other may be in use
+    /// elsewhere, and stays.
+    pub revoked: bool,
 }
 
 #[cfg(test)]

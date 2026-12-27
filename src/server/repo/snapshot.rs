@@ -5,7 +5,9 @@
 //! prefixes). `trunk()` is the project's default bookmark (the root commit when it does not
 //! exist), and jj-cli's aliases that make sense without a working copy are defined
 //! ([`RevsetContext::new`]). Shortest unique prefixes are computed within the visible commits,
-//! which revisions resolve against first, as jj's `revsets.short-prefixes` does.
+//! which revisions resolve against first, as jj's `revsets.short-prefixes` does. Unlike in jj, a
+//! revision that is a full commit ID always means that commit, as in Git, and never a ref with that
+//! name. Within a longer revset jj's order holds, refs first, so code writes `commit_id(…)` there.
 //!
 //! Visibility is the view's heads, as in jj. Every commit the project stores is known to jj
 //! (see [`jj_repo`]), so a commit that no ref of the operation reaches is a hidden commit: a full
@@ -35,6 +37,8 @@ use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPath;
 use jj_lib::revset;
+use jj_lib::revset::ExpressionKind;
+use jj_lib::revset::ExpressionNode;
 use jj_lib::revset::ResolvedRevsetExpression;
 use jj_lib::revset::RevsetAliasesMap;
 use jj_lib::revset::RevsetDiagnostics;
@@ -45,6 +49,7 @@ use jj_lib::revset::RevsetResolutionError;
 use jj_lib::revset::SymbolResolver;
 use jj_lib::revset::UserRevsetExpression;
 use shelter_proto::pb;
+use shelter_proto::refs::is_commit_id_name;
 
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
@@ -685,10 +690,30 @@ const MAX_REVSET_DEPTH: usize = 100;
 /// interrupted. This allows a revset of 16 KiB two levels deep, or one nested nine levels.
 const MAX_REVSET_COST: u64 = 250_000;
 
+/// Deepest nesting of `{…}` in a glob, and of groups in a regex, that a query compiles. globset
+/// stores, clones and drops nested alternates recursively, and jj panics at a glob whose regex nests
+/// deeper than the regex crate allows (250).
+const MAX_PATTERN_DEPTH: usize = 50;
+
+/// Most memory of one compiled regex of a query, in bytes. A counted repetition of a few characters
+/// can take any amount.
+const MAX_REGEX_BYTES: usize = 2 << 20;
+
+/// Most regexes of one query.
+const MAX_REGEXES: usize = 8;
+
+/// Whether what `text` yields can change with the time: whether it asks for a date, which can be
+/// relative (`author_date(after:"1 day ago")`). `true` for any text with the name of a function that
+/// does.
+pub(crate) fn depends_on_time(text: &str) -> bool {
+    text.contains("_date(")
+}
+
 /// Parses `text` and resolves its symbols in `repo`. A revset longer than [`MAX_REVSET_LEN`],
 /// deeper than [`MAX_REVSET_DEPTH`], or costlier to parse than [`MAX_REVSET_COST`] is refused
-/// before jj sees it. The filters of the result merge no more than the server allows
-/// ([`merges::guard`]).
+/// before jj sees it, and one with a pattern or function that the server doesn't allow
+/// ([`check_syntax`]) before jj compiles anything. The filters of the result merge no more than the
+/// server allows ([`merges::guard`]).
 pub(super) fn parse(
     repo: &JjRepo,
     text: &str,
@@ -709,6 +734,21 @@ pub(super) fn parse(
             "the revset nests too many parentheses for its length".to_owned(),
         ));
     }
+    // Only a quoted string can hold more than a name with `*`.
+    if text.contains(['"', '\'']) || text.contains("at_operation") {
+        let syntax =
+            revset::parse_program(text).map_err(|err| ResolveError::Parse(error_chain(&err)))?;
+        check_syntax(&syntax).map_err(ResolveError::Parse)?;
+    }
+    if is_commit_id_name(text)
+        && let Some(id) = CommitId::try_from_hex(text)
+    {
+        return if repo.repo.index().has_id(&id).map_err(jj_err)? {
+            Ok(ResolvedRevsetExpression::commit(id))
+        } else {
+            Err(ResolveError::NotFound(text.to_owned()))
+        };
+    }
     let context = &repo.revsets;
     let fileset_aliases = FilesetAliasesMap::new();
     let parse_context = RevsetParseContext {
@@ -728,6 +768,84 @@ pub(super) fn parse(
         .with_id_prefix_context(&context.id_prefix);
     let expression = expression.resolve_user_expression(repo.repo.as_ref(), &resolver)?;
     Ok(merges::guard(&repo.repo, &expression))
+}
+
+/// Refuses, with a message, a revset that reads another operation than the current one, or that has
+/// a pattern too deep or too large to compile. jj expands neither aliases nor patterns from `syntax`.
+fn check_syntax(syntax: &ExpressionNode) -> Result<(), String> {
+    let mut regexes = 0;
+    let mut nodes = vec![syntax];
+    while let Some(node) = nodes.pop() {
+        match &node.kind {
+            // jj reads a string without a kind as a glob where it takes a pattern.
+            ExpressionKind::String(text) => check_glob(text)?,
+            ExpressionKind::Pattern(pattern) => match (pattern.name, &pattern.value.kind) {
+                ("regex" | "regex-i", ExpressionKind::String(text)) => {
+                    regexes += 1;
+                    if regexes > MAX_REGEXES {
+                        return Err(format!("it has more than {MAX_REGEXES} regexes"));
+                    }
+                    regex::bytes::RegexBuilder::new(text)
+                        .case_insensitive(pattern.name == "regex-i")
+                        .nest_limit(MAX_PATTERN_DEPTH as u32)
+                        .size_limit(MAX_REGEX_BYTES)
+                        .build()
+                        .map_err(|err| err.to_string())?;
+                }
+                ("glob" | "glob-i", ExpressionKind::String(text)) => check_glob(text)?,
+                // jj takes only a string or a name here.
+                _ => {}
+            },
+            ExpressionKind::Unary(_, of) | ExpressionKind::AliasExpanded(_, of) => nodes.push(of),
+            ExpressionKind::Binary(_, a, b) => nodes.extend([&**a, &**b]),
+            ExpressionKind::UnionAll(terms) => nodes.extend(terms),
+            ExpressionKind::FunctionCall(call) => {
+                if call.name == "at_operation" {
+                    return Err("at_operation() is not available on the server".to_owned());
+                }
+                nodes.extend(&call.args);
+                nodes.extend(call.keyword_args.iter().map(|arg| &arg.value));
+            }
+            ExpressionKind::Identifier(_)
+            | ExpressionKind::RemoteSymbol(_)
+            | ExpressionKind::AtWorkspace(_)
+            | ExpressionKind::AtCurrentWorkspace
+            | ExpressionKind::DagRangeAll
+            | ExpressionKind::RangeAll => {}
+        }
+    }
+    Ok(())
+}
+
+/// Refuses the glob `text` if its `{…}` nest too deep. This reads escapes and classes as globset
+/// does, so that a brace which globset takes literally closes nothing.
+fn check_glob(text: &str) -> Result<(), String> {
+    let mut depth = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(char) = chars.next() {
+        match char {
+            '\\' => {
+                chars.next();
+            }
+            '[' => {
+                chars.next_if(|char| matches!(char, '!' | '^'));
+                // A `]` at the start is a member of the class.
+                chars.next();
+                chars.by_ref().find(|&char| char == ']');
+            }
+            '{' => {
+                depth += 1;
+                if depth > MAX_PATTERN_DEPTH {
+                    return Err(format!(
+                        "a glob nests braces deeper than {MAX_PATTERN_DEPTH} levels"
+                    ));
+                }
+            }
+            '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// What [`measure`] tells of a revset.

@@ -11,7 +11,7 @@ import { codeHref, commitRev } from "@/lib/project-route";
  * `mkEnableOption` declarations across `.nix` modules (zero VM boot).
  */
 export function NixModuleOptionsCard({ path, commit }: { path: string; commit: string }) {
-  const [{ options, unread }, setFound] = React.useState<NixModuleOptions>({ options: [], unread: [] });
+  const [{ options, unread, truncated }, setFound] = React.useState<NixModuleOptions>({ options: [], unread: [], truncated: false });
   const [query, setQuery] = React.useState("");
 
   React.useEffect(() => {
@@ -39,7 +39,7 @@ export function NixModuleOptionsCard({ path, commit }: { path: string; commit: s
     );
   }, [options, query]);
 
-  if (options.length === 0 && unread.length === 0) return null;
+  if (options.length === 0 && unread.length === 0 && !truncated) return null;
 
   return (
     <Card className="min-w-0 gap-2.5 p-3.5">
@@ -47,9 +47,10 @@ export function NixModuleOptionsCard({ path, commit }: { path: string; commit: s
         <h2 className="text-label font-bold text-foreground">Module options</h2>
         <Badge tone="outline" size="sm">
           {options.length}
+          {truncated && "+"}
         </Badge>
-        <span className="text-caption text-muted-foreground">parsed statically from .nix modules</span>
       </div>
+      {truncated && <p className="text-caption text-muted-foreground">Not all files or options are listed.</p>}
       {options.length > 6 && (
         <input
           type="search"

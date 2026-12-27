@@ -20,6 +20,7 @@ pub struct Model {
     pub head_commit_id: String,
     pub base_commit_id: String,
     pub trigger: ProposalRevisionTrigger,
+    #[sea_orm(indexed)]
     pub actor_id: Option<UserId>,
     pub created_at: DateTimeUtc,
     #[sea_orm(belongs_to, from = "proposal_id", to = "id", on_delete = "Cascade")]

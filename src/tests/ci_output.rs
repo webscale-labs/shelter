@@ -14,6 +14,7 @@ use crate::AppState;
 use crate::server::auth::SignedIn;
 use crate::server::ci;
 use crate::server::ci_automation;
+use crate::server::ci_repro;
 use crate::server::ci_report::CheckReportHead;
 use crate::server::ci_runners;
 use crate::server::ci_shelter_pins::{self, OutputAudience, job_inputs, may_see_ci_output};
@@ -268,6 +269,13 @@ async fn a_viewer_who_cannot_read_an_input_sees_only_the_status() {
     let path = || "alice/web".to_owned();
     let hidden = Some(ci_shelter_pins::OUTPUT_HIDDEN);
     let report = CheckReportHead::of(REPORT).unwrap().id;
+    let rebuilt = format!(
+        "INSERT INTO shelter_reproducibility_results (project_id, commit_id, system, output_name,
+             drv_path, store_path, status, log, checked_at, expires_at)
+         VALUES ('{web}', '{trunk}', 'x86_64-linux', 'PRIVATE', '/nix/store/a.drv', '/nix/store/a',
+             'failed', 'PRIVATE', 0, 0)"
+    );
+    state.db.execute_unprepared(&rebuilt).await.unwrap();
 
     for reads in [false, true] {
         if reads {
@@ -316,6 +324,13 @@ async fn a_viewer_who_cannot_read_an_input_sees_only_the_status() {
         let impact = Box::pin(call).await.unwrap();
         assert_eq!(impact.output_hidden.is_none(), reads);
         assert_eq!(impact.output_changes.is_some(), reads);
+        let call = ci_repro::project_reproducibility(state, viewer().await, path());
+        let result = Box::pin(call).await.unwrap().results.pop().unwrap();
+        assert_eq!(result.status, "failed");
+        assert_eq!(result.output_hidden.is_none(), reads);
+        assert_eq!(result.drv_path.is_some(), reads);
+        assert_eq!(result.store_path.is_some(), reads);
+        assert_eq!(result.log.is_some(), reads);
         let call = ci_automation::flake_history(state, viewer().await, path(), None);
         let history = Box::pin(call).await.unwrap();
         assert_eq!(

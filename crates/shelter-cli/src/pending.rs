@@ -11,6 +11,9 @@
 //! commits = ["…"]
 //! uploaded-at = 1767225600
 //! ```
+//!
+//! A push publishes every commit of the packs it names, so it only names those
+//! whose commits it would send anyway. The file changes under `pending.lock`.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -18,6 +21,8 @@ use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use anyhow::Context as _;
+use jj_lib::lock::FileLock;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -32,6 +37,17 @@ const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 struct PendingFile {
     #[serde(default)]
     uploads: Vec<PendingUpload>,
+}
+
+impl PendingFile {
+    fn read(path: &Path) -> anyhow::Result<Self> {
+        let mut file: Self = fsutil::read_if_exists(path)?
+            .and_then(|text| toml::from_str(&text).ok())
+            .unwrap_or_default();
+        let cutoff = now().saturating_sub(MAX_AGE.as_secs());
+        file.uploads.retain(|upload| upload.uploaded_at >= cutoff);
+        Ok(file)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -67,11 +83,7 @@ impl PendingPacks {
             .join("shelter")
             .join("pending")
             .join(format!("{remote}.toml"));
-        let mut file: PendingFile = fsutil::read_if_exists(&path)?
-            .and_then(|text| toml::from_str(&text).ok())
-            .unwrap_or_default();
-        let cutoff = now().saturating_sub(MAX_AGE.as_secs());
-        file.uploads.retain(|upload| upload.uploaded_at >= cutoff);
+        let file = PendingFile::read(&path)?;
         Ok(Self { path, file })
     }
 
@@ -79,45 +91,41 @@ impl PendingPacks {
         &self.file.uploads
     }
 
-    fn save(&self) -> anyhow::Result<()> {
+    /// Applies `change` to what the file has now, with the uploads of other
+    /// pushes since [`Self::load`].
+    fn update(&mut self, change: impl FnOnce(&mut Vec<PendingUpload>)) -> anyhow::Result<()> {
+        let dir = self.path.parent().context("path has no parent directory")?;
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create {}", dir.display()))?;
+        let _lock = FileLock::lock(dir.join("pending.lock"))?;
+        self.file = PendingFile::read(&self.path)?;
+        change(&mut self.file.uploads);
         if self.file.uploads.is_empty() {
             return fsutil::remove_if_exists(&self.path);
         }
         fsutil::write_atomic(&self.path, toml::to_string(&self.file)?.as_bytes())
     }
 
-    pub fn record(&mut self, packs: Vec<String>, commits: Vec<String>) -> anyhow::Result<()> {
-        self.file.uploads.push(PendingUpload {
-            packs,
-            commits,
-            uploaded_at: now(),
-        });
-        self.save()
+    /// Records the uploaded pack `pack` with the commits `commits` (hex IDs).
+    pub fn record(&mut self, pack: String, commits: Vec<String>) -> anyhow::Result<()> {
+        self.update(|uploads| {
+            uploads.push(PendingUpload {
+                packs: vec![pack],
+                commits,
+                uploaded_at: now(),
+            });
+        })
     }
 
-    pub fn remove(&mut self, indices: &[usize]) -> anyhow::Result<()> {
-        self.file.uploads = std::mem::take(&mut self.file.uploads)
-            .into_iter()
-            .enumerate()
-            .filter(|(index, _)| !indices.contains(index))
-            .map(|(_, upload)| upload)
-            .collect();
-        self.save()
-    }
-
-    /// Forgets the uploads that hold any of the packs `pack_ids` (after the
-    /// server reported one of them unknown).
-    pub fn forget_packs(&mut self, pack_ids: &[String]) -> anyhow::Result<()> {
-        self.file
-            .uploads
-            .retain(|upload| !upload.packs.iter().any(|pack| pack_ids.contains(pack)));
-        self.save()
-    }
-
-    /// Forgets every upload (after an accepted push published them).
-    pub fn clear(&mut self) -> anyhow::Result<()> {
-        self.file.uploads.clear();
-        self.save()
+    /// Forgets the uploads that hold any of the packs `pack_ids`, which the
+    /// server published or no longer has.
+    pub fn forget(&mut self, pack_ids: &[String]) -> anyhow::Result<()> {
+        if pack_ids.is_empty() {
+            return Ok(());
+        }
+        self.update(|uploads| {
+            uploads.retain(|upload| !upload.packs.iter().any(|pack| pack_ids.contains(pack)));
+        })
     }
 }
 
@@ -127,23 +135,34 @@ mod tests {
 
     #[test]
     fn round_trip_and_expiry() {
-        let dir = std::env::temp_dir().join(format!("shelter-pending-test-{}", std::process::id()));
-        let mut pending = PendingPacks::load(&dir, "origin").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut pending = PendingPacks::load(dir.path(), "origin").unwrap();
+        let mut other = PendingPacks::load(dir.path(), "origin").unwrap();
         assert!(pending.uploads().is_empty());
+        pending.record("p1".into(), vec!["c1".into()]).unwrap();
         pending
-            .record(vec!["p1".into()], vec!["c1".into()])
+            .update(|uploads| {
+                uploads.push(PendingUpload {
+                    packs: vec!["old".into()],
+                    commits: vec![],
+                    uploaded_at: 0,
+                });
+            })
             .unwrap();
-        pending.file.uploads.push(PendingUpload {
-            packs: vec!["old".into()],
-            commits: vec![],
-            uploaded_at: 0,
-        });
-        pending.save().unwrap();
-        let mut loaded = PendingPacks::load(&dir, "origin").unwrap();
-        assert_eq!(loaded.uploads().len(), 1);
-        assert_eq!(loaded.uploads()[0].packs, vec!["p1".to_owned()]);
-        loaded.remove(&[0]).unwrap();
+        // Two pushes at once keep each other's uploads.
+        other.record("p2".into(), vec!["c2".into()]).unwrap();
+        let packs = |pending: &PendingPacks| {
+            let uploads = pending.uploads().iter();
+            uploads
+                .flat_map(|upload| upload.packs.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(packs(&other), ["p1", "p2"]);
+        let mut loaded = PendingPacks::load(dir.path(), "origin").unwrap();
+        assert_eq!(packs(&loaded), ["p1", "p2"]);
+        loaded.forget(&["p1".into()]).unwrap();
+        assert_eq!(packs(&loaded), ["p2"]);
+        loaded.forget(&["p2".into()]).unwrap();
         assert!(!loaded.path.exists());
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -26,9 +26,11 @@ use super::objects::{COMMIT_TIME, Objects, commit_body, object_id};
 use super::{router, update};
 use crate::server::project::Limits;
 use crate::server::reads;
+use crate::server::repo::job::{self, LargeMerge, LargeMerges};
 use crate::server::repo::merges::{self, TooComplex};
-use crate::server::repo::{job, snapshot::Snapshot};
+use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectId;
+use crate::server::visitors::{self, ReadPermit};
 
 const PATH: &str = "alice/wide";
 
@@ -482,7 +484,11 @@ async fn large_merges_wait_for_memory() {
     let snapshot = snapshot(&f, |limits| limits.large_merge_bytes = 50_000).await;
     let all = snapshot.project().caches().large_merges.clone();
     let count = Limits::default().large_merges as u8;
-    let others: Vec<ProjectId> = (0..count).map(|n| ProjectId::new([n; 16])).collect();
+    let of = |n, visitor| LargeMerge {
+        project: ProjectId::new([n; 16]),
+        visitor,
+    };
+    let others: Vec<LargeMerge> = (0..count).map(|n| of(n, false)).collect();
     others.iter().for_each(|&of| all.take(of, || true).unwrap());
     let small = CommitId::from_bytes(&small);
     assert_eq!(snapshot.commit_diff(&small).await.unwrap().files.len(), 1);
@@ -526,6 +532,44 @@ async fn large_merges_wait_for_memory() {
     (1..count).for_each(|_| all.take(others[0], || true).unwrap());
     assert!(all.take(others[0], || true).is_err());
     all.take(others[1], || true).unwrap();
+
+    // Visitors leave one to users, in all and in each project.
+    let all = LargeMerges::new(count.into());
+    all.take(of(0, true), || true).unwrap();
+    assert!(all.take(of(0, true), || true).is_err());
+    all.take(of(1, true), || true).unwrap();
+    assert!(all.take(of(2, true), || true).is_err());
+    all.take(of(0, false), || true).unwrap();
+    all.give_back(of(0, false));
+    all.take(of(2, false), || true).unwrap();
+
+    // The diff of a visitor waits for that of another in the project, and a user's doesn't.
+    let state = f.store.state(Limits {
+        large_merge_bytes: 50_000,
+        ..Limits::default()
+    });
+    let state = state.await;
+    let path = f.project_path();
+    let project = state.registry.get(&path).await.unwrap();
+    let all = &project.caches().large_merges;
+    let other = LargeMerge {
+        project: project.id,
+        visitor: true,
+    };
+    all.take(other, || true).unwrap();
+    let permit = Some(ReadPermit::for_test());
+    let of_visitor = visitors::within(&permit, reads::diff(&state, &path, &id));
+    let mut of_visitor = std::pin::pin!(of_visitor);
+    let waited = tokio::time::timeout(Duration::from_millis(300), &mut of_visitor).await;
+    assert!(
+        waited.is_err(),
+        "the diff of a visitor took the room of users"
+    );
+    let of_user = tokio::time::timeout(Duration::from_secs(4), reads::diff(&state, &path, &id));
+    let of_user = of_user.await.expect("a user waits for visitors").unwrap();
+    assert_eq!(of_user.files.len(), 1);
+    all.give_back(other);
+    assert_eq!(of_visitor.await.unwrap().files.len(), 1);
 }
 
 /// A project with the bookmark `hostile`, a merge of crossing merges, which changes `f` itself, with

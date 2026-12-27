@@ -945,12 +945,14 @@ pub(super) fn wake() {
 
 /// Does the updates that are due, as they come.
 pub fn spawn_updater(state: AppState) {
-    tokio::spawn(async move {
-        loop {
+    let background = state.background.clone();
+    background.clone().spawn(async move {
+        while !background.is_stopping() {
             if let Err(err) = run_due(&state, now_millis()).await {
                 tracing::warn!("updating pins after merges failed: {err}");
             }
-            let _ = tokio::time::timeout(POLL, DUE.notified()).await;
+            let due = tokio::time::timeout(POLL, DUE.notified());
+            background.until_stop(due).await;
         }
     });
 }
@@ -1459,8 +1461,8 @@ pub async fn proposal_pins(
     path: String,
     number: i32,
 ) -> ApiResult<ProposalPinsView> {
-    let (path, _permit) = visitors::page_read(state, &viewer, &path).await?;
-    list_pins(state, viewer.user(), &path, number).await
+    let (path, permit) = visitors::page_read(state, &viewer, &path).await?;
+    visitors::within(&permit, list_pins(state, viewer.user(), &path, number)).await
 }
 
 #[treat::rpc(browser)]

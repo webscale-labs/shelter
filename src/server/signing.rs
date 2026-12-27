@@ -18,16 +18,30 @@
 //! ([`KeyRing::load`]) and then used for any number of commits. Bans live in treat-auth's
 //! `treat_auth_accounts.banned` (not on `users`): the keys of a banned user are left out, so a
 //! ban turns that user's signatures unverified until an unban.
+//!
+//! [`verify_commits`] verifies the commits of a request away from the async threads. Whether a
+//! signature is valid never changes, so the server remembers it; whose key it is, and whether that
+//! counts, is looked up in the ring every time.
 
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
+use futures::{StreamExt as _, TryStreamExt as _};
+use jj_lib::backend::SecureSig;
+use lru::LruCache;
+use parking_lot::Mutex;
 use sea_orm::{
     ColumnTrait as _, ConnectionTrait, DbErr, EntityTrait as _, FromQueryResult, QueryFilter as _,
     QuerySelect as _, Statement,
 };
-use ssh_key::{HashAlg, PublicKey, SshSig};
+use ssh_key::{Fingerprint, HashAlg, PublicKey, SshSig};
+use tokio::sync::Semaphore;
+use treat::axum::http::StatusCode;
 
 use crate::server::entities::server_signing_key;
+use crate::server::error::{ApiError, ApiResult};
 use crate::server::server_signing::{Original, ServerSigned};
 use crate::server::typeid::{SigningKeyId, UserId};
 
@@ -108,7 +122,10 @@ pub struct Signer {
 /// The signing keys of active (not banned) users and of this server, by SHA-256 fingerprint
 /// (`SHA256:...`).
 #[derive(Clone, Debug, Default)]
-pub struct KeyRing {
+pub struct KeyRing(Arc<Keys>);
+
+#[derive(Debug, Default)]
+struct Keys {
     keys: HashMap<String, Signer>,
     server_keys: HashSet<String>,
 }
@@ -158,26 +175,39 @@ impl KeyRing {
             .await?
             .into_iter()
             .collect();
-        Ok(KeyRing { keys, server_keys })
+        Ok(KeyRing(Arc::new(Keys { keys, server_keys })))
     }
 
     /// Whether `fingerprint` is a registered key of the user `user_id`, who is not banned.
     pub fn accepts(&self, fingerprint: &str, user_id: &UserId) -> bool {
-        self.keys
+        self.0
+            .keys
             .get(fingerprint)
             .is_some_and(|signer| signer.user_id == *user_id)
+    }
+
+    /// What a valid signature by the key `fingerprint` proves; `None` if the ring doesn't have it.
+    fn known(&self, fingerprint: &str) -> Option<CommitSignature> {
+        if self.0.server_keys.contains(fingerprint) {
+            return Some(CommitSignature::ServerKey);
+        }
+        let signer = self.0.keys.get(fingerprint)?;
+        Some(CommitSignature::Verified(signer.clone()))
     }
 
     /// Verifies the signature `sig` (the `gpgsig` header's value) over `data` (the commit
     /// without that header), as [`shelter_proto::git::commit_signature`] splits a commit and
     /// jj's `SecureSig` holds them.
+    #[cfg(test)]
     pub fn verify(&self, data: &[u8], sig: &[u8]) -> CommitSignature {
-        self.known_signature(data, sig)
+        self.check(data, sig)
+            .and_then(|checked| checked.signature(self))
             .unwrap_or(CommitSignature::Unverified)
     }
 
-    /// The signature `sig` over `data` if it is valid and a key of the ring made it.
-    fn known_signature(&self, data: &[u8], sig: &[u8]) -> Option<CommitSignature> {
+    /// What the cryptography says of the signature `sig` over `data`; `None` if it is no SSH
+    /// signature of a commit, or by a key that the ring doesn't have, which needs no cryptography.
+    fn check(&self, data: &[u8], sig: &[u8]) -> Option<Checked> {
         let text = std::str::from_utf8(sig).ok()?.trim();
         if !text.starts_with(SSH_ARMOR) {
             return None;
@@ -187,22 +217,20 @@ impl KeyRing {
             return None;
         }
         let key = signature.public_key();
-        // Unknown keys need no cryptography.
-        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-        let known = if self.server_keys.contains(&fingerprint) {
-            CommitSignature::ServerKey
-        } else {
-            CommitSignature::Verified(self.keys.get(&fingerprint)?.clone())
+        let Fingerprint::Sha256(fingerprint) = key.fingerprint(HashAlg::Sha256) else {
+            return None;
         };
-        PublicKey::new(key.clone(), "")
+        self.known(&Fingerprint::Sha256(fingerprint).to_string())?;
+        let valid = PublicKey::new(key.clone(), "")
             .verify(GIT_NAMESPACE, data, &signature)
-            .ok()?;
-        Some(known)
+            .is_ok();
+        Some(Checked { fingerprint, valid })
     }
 
     /// Verifies the signature of the raw Git commit object `payload` (as
     /// `Project::read_payload` gives it). A payload that does not parse is
     /// [`CommitSignature::Unverified`].
+    #[cfg(test)]
     pub fn verify_payload(&self, payload: &[u8]) -> CommitSignature {
         match shelter_proto::git::commit_signature(payload) {
             Ok(None) => CommitSignature::Unsigned,
@@ -210,12 +238,129 @@ impl KeyRing {
             Err(_) => CommitSignature::Unverified,
         }
     }
+}
 
-    /// Verifies jj's optional `SecureSig` of a commit: `None` is [`CommitSignature::Unsigned`].
-    pub fn verify_secure_sig(&self, sig: Option<&jj_lib::backend::SecureSig>) -> CommitSignature {
-        match sig {
-            None => CommitSignature::Unsigned,
-            Some(sig) => self.verify(&sig.data, &sig.sig),
+/// Whether a signature is valid, and the SHA-256 fingerprint of the key that made it.
+#[derive(Clone, Copy)]
+struct Checked {
+    fingerprint: [u8; 32],
+    valid: bool,
+}
+
+impl Checked {
+    fn signature(self, keys: &KeyRing) -> Option<CommitSignature> {
+        if !self.valid {
+            return None;
         }
+        keys.known(&Fingerprint::Sha256(self.fingerprint).to_string())
     }
+}
+
+/// How many signatures the server remembers a [`Checked`] of, at under 200 bytes each.
+const MAX_CHECKED: NonZeroUsize = NonZeroUsize::new(100_000).unwrap();
+
+/// By [`content_key`].
+static CHECKED: LazyLock<Mutex<LruCache<ContentKey, Checked>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(MAX_CHECKED)));
+
+type ContentKey = [u8; 32];
+
+/// The hash of the signed bytes and the signature.
+fn content_key(sig: &SecureSig) -> ContentKey {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(sig.data.len() as u64).to_le_bytes());
+    hasher.update(&sig.data);
+    hasher.update(&sig.sig);
+    hasher.finalize().into()
+}
+
+/// Half of the cores verify signatures at most.
+static VERIFIERS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(verifiers()));
+
+fn verifiers() -> usize {
+    std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).max(1))
+}
+
+/// Signatures that one blocking task verifies: at most 50 ms of work.
+const BATCH: usize = 64;
+
+/// How long one [`verify_commits`] may take. What it verified until then is kept, so that the next
+/// one gets further.
+const VERIFY_LIMIT: Duration = Duration::from_secs(30);
+
+/// Verifies the signatures of commits, jj's optional `SecureSig` of each, in their order. It fails
+/// with `503 timeout` after [`VERIFY_LIMIT`].
+///
+/// [`CommitSignature::ServerKey`] still needs
+/// [`server_signing::settle`](crate::server::server_signing::settle).
+pub(crate) async fn verify_commits<'a>(
+    keys: &KeyRing,
+    commits: impl IntoIterator<Item = Option<&'a SecureSig>>,
+) -> ApiResult<Vec<CommitSignature>> {
+    let mut signatures = Vec::new();
+    let mut unchecked = Vec::new();
+    for sig in commits {
+        let Some(sig) = sig else {
+            signatures.push(CommitSignature::Unsigned);
+            continue;
+        };
+        let content = content_key(sig);
+        let checked = CHECKED.lock().get(&content).copied();
+        let known = checked.and_then(|checked| checked.signature(keys));
+        if checked.is_none() {
+            unchecked.push((signatures.len(), content, sig.clone()));
+        }
+        signatures.push(known.unwrap_or(CommitSignature::Unverified));
+    }
+    if unchecked.is_empty() {
+        return Ok(signatures);
+    }
+    let mut batches = Vec::with_capacity(unchecked.len().div_ceil(BATCH));
+    let mut unchecked = unchecked.into_iter().peekable();
+    while unchecked.peek().is_some() {
+        batches.push(unchecked.by_ref().take(BATCH).collect::<Vec<_>>());
+    }
+    let verified = futures::stream::iter(batches)
+        .map(|batch| verify_batch(keys.clone(), batch))
+        .buffer_unordered(verifiers())
+        .try_concat();
+    let verified = tokio::time::timeout(VERIFY_LIMIT, verified).await;
+    let verified = verified.map_err(|_| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "timeout",
+            "verifying the signatures of the commits took too long; try again",
+        )
+    })??;
+    for (index, signature) in verified {
+        signatures[index] = signature;
+    }
+    Ok(signatures)
+}
+
+/// Verifies `batch` on a blocking thread, and remembers what it finds out.
+async fn verify_batch(
+    keys: KeyRing,
+    batch: Vec<(usize, ContentKey, SecureSig)>,
+) -> ApiResult<Vec<(usize, CommitSignature)>> {
+    let permit = VERIFIERS.acquire().await.map_err(ApiError::internal)?;
+    let verified = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut found = Vec::with_capacity(batch.len());
+        let mut verified = Vec::with_capacity(batch.len());
+        for (index, content, sig) in batch {
+            if let Some(checked) = keys.check(&sig.data, &sig.sig) {
+                if let Some(signature) = checked.signature(&keys) {
+                    verified.push((index, signature));
+                }
+                found.push((content, checked));
+            }
+        }
+        let mut cache = CHECKED.lock();
+        for (content, checked) in found {
+            cache.put(content, checked);
+        }
+        verified
+    });
+    verified.await.map_err(ApiError::internal)
 }

@@ -18,6 +18,8 @@ use sea_orm::{
     ColumnTrait, EntityTrait, QueryFilter,
 };
 use serde_json::json;
+use sha2::Digest as _;
+use shelter_proto::http::DEVICE_SCOPE;
 use shelter_proto::pb;
 use tokio::net::TcpListener;
 use tower::ServiceExt as _;
@@ -30,14 +32,17 @@ use treat::axum::routing::{get, post};
 use treat::axum::{Form, Json, Router};
 use treat::extract::{Extract, FromTreatRequest};
 use treat::form::{ActionError, ValidatedForm};
-use treat_auth::{Callback, NativeResponse, SqlStore};
+use treat_auth::{AuthStore as _, Callback, NativeResponse, SqlStore};
 
 use super::{TestStore, create_project, router, temp_project};
 use crate::AppState;
+use crate::server::accounts::{AccountChange, apply};
 use crate::server::auth::{
-    Admin, AuthConfig, GITHUB_CALLBACK, GITHUB_PROVIDER, GitHubEndpoints, ReadCaller,
-    RestOrDebugReader, SignedIn, github_callback, parse_github_logins, sync_github_profile,
+    Admin, ApiCaller, AuthConfig, CreateInviteForm, Credential, GITHUB_CALLBACK, GITHUB_PROVIDER,
+    GitHubEndpoints, ReadCaller, RestOrDebugReader, SIGN_IN_ATTEMPTS, SignedIn, active_user,
+    create_invite, github_callback, parse_github_logins, sync_github_profile,
 };
+use crate::server::device::CLIENT_NAME;
 use crate::server::entities::{project, project_collaborator, server_invite, user};
 use crate::server::enums::ProjectRole;
 use crate::server::new_project::{self, NewProjectForm};
@@ -46,10 +51,11 @@ use crate::server::project::Limits;
 use crate::server::projects::{can_maintain, read_project_header};
 use crate::server::rest::MAX_JSON_BODY;
 use crate::server::server_commit;
+use crate::server::signing_keys::{self, AddSigningKeyForm};
 use crate::server::storage::Listing;
 use crate::server::tokens::{
     CreateApiTokenForm, RevokeApiTokenForm, api_tokens, create_api_token, find_user, issue,
-    revoke_api_token,
+    rest_end, revoke_api_token, token_key,
 };
 use crate::server::typeid::{ProjectCollaboratorId, ProjectId, ServerInviteId, UserId};
 
@@ -127,9 +133,10 @@ async fn spawn_mock_github(users: Vec<(&str, MockGitHubUser)>) -> String {
                     match state.by_token.get(token) {
                         Some(u) => (
                             StatusCode::OK,
+                            // One without a login is an answer that the server can't use.
                             Json(json!({
                                 "id": u.id,
-                                "login": u.login,
+                                "login": (!u.login.is_empty()).then_some(&u.login),
                                 "name": u.name,
                                 "avatar_url": u.avatar_url,
                                 "bio": u.bio,
@@ -166,7 +173,13 @@ async fn spawn_mock_github(users: Vec<(&str, MockGitHubUser)>) -> String {
         .route(
             "/user/{id}",
             get(
-                |State(state): State<Arc<MockGitHubState>>, Path(id): Path<u64>| async move {
+                |State(state): State<Arc<MockGitHubState>>,
+                 Path(id): Path<u64>,
+                 headers: HeaderMap| async move {
+                    // Anonymous requests have a limit of 60 an hour.
+                    let app = BASE64.encode("gh_client_id:gh_client_secret");
+                    let user = headers.get(header::AUTHORIZATION);
+                    assert_eq!(user.unwrap(), &format!("Basic {app}"));
                     match state.by_id.get(&id) {
                         Some(u) => (
                             StatusCode::OK,
@@ -223,7 +236,11 @@ fn extract_cookies(response: &treat::axum::response::Response) -> Vec<String> {
         .iter()
         .filter_map(|v| v.to_str().ok())
         .filter_map(|raw| raw.split(';').next())
-        .filter(|pair| !pair.ends_with('='))
+        // A removed cookie is empty; the end of a value can be padding.
+        .filter(|pair| {
+            pair.split_once('=')
+                .is_some_and(|(_, value)| !value.is_empty())
+        })
         .map(str::to_owned)
         .collect()
 }
@@ -328,6 +345,7 @@ async fn github_oauth_admin_invites_email_fallback_and_guards() {
                     token_url: format!("{mock_base}/login/oauth/access_token"),
                     api_base: mock_base,
                 },
+                trusted_proxies: Vec::new(),
             },
         )
         .await;
@@ -560,6 +578,7 @@ async fn state_with_leah(store: &TestStore) -> AppState {
                     token_url: format!("{mock_base}/login/oauth/access_token"),
                     api_base: mock_base,
                 },
+                trusted_proxies: Vec::new(),
             },
         )
         .await
@@ -933,4 +952,396 @@ async fn a_slow_github_keeps_no_one_from_signing_in() {
         .await
         .expect("GitHub has a time limit");
     assert!(stuck.iter().all(|reply| !reply.status().is_success()));
+}
+
+fn github_user(id: u64, login: &str) -> MockGitHubUser {
+    MockGitHubUser {
+        id,
+        login: login.to_owned(),
+        name: None,
+        avatar_url: None,
+        bio: None,
+        email: Some(format!("{id}@example.test")),
+        emails: Vec::new(),
+    }
+}
+
+/// A server that lists `leah` as an admin, with these GitHub accounts by sign-in code.
+async fn state_with_accounts(store: &TestStore, users: Vec<(&str, MockGitHubUser)>) -> AppState {
+    let api_base = spawn_mock_github(users).await;
+    let config = AuthConfig {
+        github_client_id: Some("gh_client_id".to_owned()),
+        github_client_secret: Some("gh_client_secret".to_owned()),
+        admin_github_logins: parse_github_logins("leah"),
+        github_endpoints: GitHubEndpoints {
+            authorization_url: format!("{api_base}/login/oauth/authorize"),
+            token_url: format!("{api_base}/login/oauth/access_token"),
+            api_base,
+        },
+        ..super::auth_config()
+    };
+    store.state_with_auth(Limits::default(), config).await
+}
+
+/// What the browser gets at the end of a sign-in with `code`.
+async fn finish_sign_in(state: &AppState, code: &str) -> treat::axum::response::Response {
+    let context = context_with_cookies(state, &[]);
+    let started = NativeResponse::new();
+    let provider = state.auth.provider(GITHUB_PROVIDER).unwrap();
+    let url = provider
+        .start(&context, &started, "/a?b=c", None, &[])
+        .await;
+    let url = url.unwrap();
+    let query = Callback {
+        code: Some(code.to_owned()),
+        state: Some(extract_query_param(&url, "state")),
+        error: None,
+        result: None,
+    };
+    let cookies = extract_cookies(&started.into_response(treat::redirect(url)));
+    github_callback(state, &context_with_cookies(state, &cookies), &query).await
+}
+
+fn location(response: &treat::axum::response::Response) -> &str {
+    response.headers()[header::LOCATION].to_str().unwrap()
+}
+
+/// GitHub gives a login that its owner gave up to anyone. The admin role stays with the account
+/// that had it first, and so does its other data.
+#[tokio::test]
+async fn a_listed_login_belongs_to_its_first_github_account() {
+    let store = TestStore::new().await;
+    let users = vec![
+        ("renamed", github_user(1, "leah2")),
+        // The last one of an ID is what GitHub says of it at a sign-up.
+        ("leah", github_user(1, "Leah")),
+        ("stranger", github_user(9, "leah")),
+    ];
+    let state = state_with_accounts(&store, users).await;
+    let (leah, _) = run_github_oauth_flow(&state, "leah").await.unwrap();
+    assert!(leah.is_admin);
+
+    // She hasn't signed in since she gave the login up.
+    let refused = finish_sign_in(&state, "stranger").await;
+    assert_eq!(location(&refused), "/sign-in?problem=refused");
+    assert_eq!(user::Entity::find().all(&state.db).await.unwrap().len(), 1);
+
+    // An invite lets the stranger in, without her role and next to her account.
+    let invite = |by: &user::Model| server_invite::ActiveModel {
+        id: Set(ServerInviteId::new()),
+        github_login: Set("leah".to_owned()),
+        invited_by_user_id: Set(Some(by.id.clone())),
+        accepted_user_id: Set(None),
+        created_at: Set(Utc::now()),
+        accepted_at: Set(None),
+    };
+    invite(&leah).insert(&state.db).await.unwrap();
+    let (stranger, _) = run_github_oauth_flow(&state, "stranger").await.unwrap();
+    assert_eq!(
+        (stranger.username.as_str(), stranger.is_admin),
+        ("leah", false)
+    );
+    let find = async |id: &UserId| {
+        let found = user::Entity::find_by_id(id.clone()).one(&state.db).await;
+        found.unwrap().unwrap()
+    };
+    let replaced = find(&leah.id).await;
+    assert_eq!(replaced.username, format!("gh_{}", leah.id));
+    assert!(replaced.is_admin);
+    let (renamed, _) = run_github_oauth_flow(&state, "renamed").await.unwrap();
+    assert_eq!(renamed.id, leah.id);
+    assert_eq!(
+        (renamed.username.as_str(), renamed.is_admin),
+        ("leah2", true)
+    );
+
+    // The list makes an admin once: a role that was taken away doesn't come back.
+    apply(&state, &leah, &stranger.id, AccountChange::MakeAdmin)
+        .await
+        .unwrap();
+    apply(&state, &stranger, &leah.id, AccountChange::RemoveAdmin)
+        .await
+        .unwrap();
+    let (again, _) = run_github_oauth_flow(&state, "leah").await.unwrap();
+    assert_eq!((again.username.as_str(), again.is_admin), ("Leah", false));
+}
+
+/// A sign-in that fails ends on the sign-in page, and leaves no session behind.
+#[tokio::test]
+async fn a_failed_sign_in_says_why_and_leaves_no_session() {
+    let store = TestStore::new().await;
+    let users = vec![
+        ("broken", github_user(1, "")),
+        ("leah", github_user(1, "leah")),
+        ("uninvited", github_user(2, "mallory")),
+    ];
+    let state = state_with_accounts(&store, users).await;
+    let signed_in = finish_sign_in(&state, "leah").await;
+    assert_eq!(location(&signed_in), "/a?b=c");
+    let leah = find_user(&state.db, "leah").await.unwrap();
+    let sessions = async || state.auth.sessions(&leah).await.unwrap().len();
+    assert_eq!(sessions().await, 1);
+
+    let broken = finish_sign_in(&state, "broken").await;
+    let back = "/sign-in?problem=failed&next=%2Fa%3Fb%3Dc";
+    assert_eq!(location(&broken), back);
+    assert_eq!(extract_cookies(&broken), Vec::<String>::new());
+    assert_eq!(sessions().await, 1);
+
+    let unknown = finish_sign_in(&state, "no such code").await;
+    assert_eq!(location(&unknown), "/sign-in?problem=failed");
+    let uninvited = finish_sign_in(&state, "uninvited").await;
+    assert_eq!(location(&uninvited), "/sign-in?problem=refused");
+    let admin = leah.clone();
+    let other = super::insert_user(&state, "other", true).await;
+    apply(&state, &other, &admin.id, AccountChange::Ban)
+        .await
+        .unwrap();
+    let banned = finish_sign_in(&state, "leah").await;
+    assert_eq!(location(&banned), "/sign-in?problem=refused");
+}
+
+/// Inviting a login again helps once its invite was used, and keeps a pending one.
+#[tokio::test]
+async fn a_used_invite_can_be_given_again() {
+    let store = TestStore::new().await;
+    let users = vec![
+        ("leah", github_user(1, "leah")),
+        ("first", github_user(2, "octo")),
+        ("second", github_user(3, "octo")),
+    ];
+    let state = state_with_accounts(&store, users).await;
+    let (_, cookies) = run_github_oauth_flow(&state, "leah").await.unwrap();
+    let context = context_with_cookies(&state, &cookies);
+    let invite = async || {
+        let admin = Admin::from_treat_request(&context, &state).await.unwrap();
+        let form = CreateInviteForm {
+            github_login: "@Octo".to_owned(),
+        };
+        let form = ValidatedForm::validate(form, &state, &context)
+            .await
+            .unwrap();
+        // It ends with a redirect.
+        let sent = create_invite(&state, Extract::for_test(admin), form).await;
+        assert!(matches!(sent, Err(ActionError::Error(_))));
+        let rows = server_invite::Entity::find().all(&state.db).await.unwrap();
+        <[_; 1]>::try_from(rows).unwrap()
+    };
+    let [pending] = invite().await;
+    assert_eq!(invite().await, [pending]);
+    let (first, _) = run_github_oauth_flow(&state, "first").await.unwrap();
+    assert!(run_github_oauth_flow(&state, "second").await.is_err());
+    let [again] = invite().await;
+    assert_eq!((again.accepted_at, again.accepted_user_id), (None, None));
+    let (second, _) = run_github_oauth_flow(&state, "second").await.unwrap();
+    assert_ne!(first.id, second.id);
+    assert_eq!(second.username, "octo");
+}
+
+fn bearer(token: &str) -> HeaderMap {
+    let value = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+    HeaderMap::from_iter([(header::AUTHORIZATION, value)])
+}
+
+/// Wrong tokens are limited by the address of the client, which a trusted proxy names, and never
+/// lock out one that works.
+#[tokio::test]
+async fn failed_sign_ins_are_limited_per_client() {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let alice = super::user_with_token(&state, "alice", false).await;
+    let call = async |token: &str| {
+        let context = context_with(&state, &[], bearer(token));
+        ApiCaller::from_treat_request(&context, &state).await
+    };
+    for _ in 0..SIGN_IN_ATTEMPTS {
+        let refused = call("wrong").await.err().unwrap();
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    }
+    let refused = call("wrong").await.err().unwrap();
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(call(&alice.token).await.is_ok());
+}
+
+/// Every way in ends with a ban, and work that goes on sees it. No admin is left out by accident.
+#[tokio::test]
+async fn a_ban_ends_sessions_tokens_and_open_work() {
+    let store = TestStore::new().await;
+    let users = vec![
+        ("leah", github_user(1, "leah")),
+        ("octo", github_user(2, "octo")),
+    ];
+    let state = state_with_accounts(&store, users).await;
+    let (leah, _) = run_github_oauth_flow(&state, "leah").await.unwrap();
+    let octo = super::insert_user(&state, "octo", false).await;
+    let token = super::user_with_token(&state, "octo", false).await.token;
+    let now = Utc::now().timestamp().try_into().unwrap();
+    let id = "ab".repeat(32);
+    let session = treat_auth::AuthSession {
+        key: treat_auth::SessionKey::from_bytes(sha2::Sha256::digest(&id).into()),
+        user: octo.id.to_string(),
+        session_version: treat_auth::SessionVersion::from_bytes([7; 16]),
+        signed_in: now,
+        last_use: now,
+        expires: now + 3600,
+        methods: Vec::new(),
+        user_agent: None,
+        client_address: None,
+    };
+    state
+        .auth_runtime
+        .tokens
+        .add_session(&session)
+        .await
+        .unwrap();
+    let cookie = HeaderValue::from_str(&format!("{}={id}", treat_auth::SESSION_COOKIE)).unwrap();
+    let cookies = HeaderMap::from_iter([(header::COOKIE, cookie)]);
+    // What an open terminal checks.
+    let open = [Credential::of(&cookies), Credential::of(&bearer(&token))];
+    for credential in &open {
+        credential.check(&state).await.unwrap();
+    }
+
+    let refused = apply(&state, &leah, &leah.id, AccountChange::Ban).await;
+    assert_eq!(refused.unwrap_err().code, "own_account");
+    let refused = apply(&state, &leah, &leah.id, AccountChange::RemoveAdmin).await;
+    assert_eq!(refused.unwrap_err().code, "last_admin");
+    let refused = apply(&state, &octo, &leah.id, AccountChange::Ban).await;
+    assert_eq!(refused.unwrap_err().code, "last_admin");
+
+    let invite = async |login: &str, by: &user::Model, accepted: bool| {
+        let row = server_invite::ActiveModel {
+            id: Set(ServerInviteId::new()),
+            github_login: Set(login.to_owned()),
+            invited_by_user_id: Set(Some(by.id.clone())),
+            accepted_user_id: Set(None),
+            created_at: Set(Utc::now()),
+            accepted_at: Set(accepted.then(Utc::now)),
+        };
+        row.insert(&state.db).await.unwrap();
+    };
+    invite("sock", &octo, false).await;
+    invite("friend", &octo, true).await;
+    invite("other", &leah, false).await;
+
+    apply(&state, &leah, &octo.id, AccountChange::Ban)
+        .await
+        .unwrap();
+    // Those who came stay. Nobody else comes on the word of a banned admin.
+    let invites = server_invite::Entity::find().all(&state.db).await.unwrap();
+    let mut invited: Vec<&str> = invites
+        .iter()
+        .map(|row| row.github_login.as_str())
+        .collect();
+    invited.sort_unstable();
+    assert!(!invited.contains(&"sock"), "{invited:?}");
+    assert!(
+        invited.contains(&"friend") && invited.contains(&"other"),
+        "{invited:?}"
+    );
+    for credential in &open {
+        assert_eq!(credential.check(&state).await.unwrap_err().status, 401);
+    }
+    let context = context_with(&state, &[], bearer(&token));
+    assert!(
+        ApiCaller::from_treat_request(&context, &state)
+            .await
+            .is_err()
+    );
+    assert!(active_user(&state, &octo.id).await.is_err());
+    // A banned admin is no other admin.
+    apply(&state, &leah, &octo.id, AccountChange::MakeAdmin)
+        .await
+        .unwrap();
+    let refused = apply(&state, &octo, &leah.id, AccountChange::RemoveAdmin).await;
+    assert_eq!(refused.unwrap_err().code, "last_admin");
+
+    apply(&state, &leah, &octo.id, AccountChange::Unban)
+        .await
+        .unwrap();
+    assert!(active_user(&state, &octo.id).await.is_ok());
+    for credential in &open {
+        assert!(credential.check(&state).await.is_err());
+    }
+}
+
+/// An old session, stolen or forgotten, binds no key to the account, on the web and over REST.
+#[tokio::test]
+async fn an_old_session_adds_no_signing_key() {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let alice = super::insert_user(&state, "alice", false).await;
+    let now: u64 = Utc::now().timestamp().try_into().unwrap();
+    let id = "ef".repeat(32);
+    let session = treat_auth::AuthSession {
+        key: treat_auth::SessionKey::from_bytes(sha2::Sha256::digest(&id).into()),
+        user: alice.id.to_string(),
+        session_version: treat_auth::SessionVersion::from_bytes([7; 16]),
+        signed_in: now - 2 * 3600,
+        last_use: now,
+        expires: now + 3600,
+        methods: Vec::new(),
+        user_agent: None,
+        client_address: None,
+    };
+    let added = state.auth_runtime.tokens.add_session(&session).await;
+    added.unwrap();
+    let context = context_with_cookies(&state, &[format!("{}={id}", treat_auth::SESSION_COOKIE)]);
+    let caller = ApiCaller::from_treat_request(&context, &state).await;
+    let reply = signing_keys::rest_add(&state, &caller.unwrap(), Body::from("{}")).await;
+    assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+    let form = AddSigningKeyForm {
+        title: String::new(),
+        challenge: String::new(),
+        signature: "x".to_owned(),
+    };
+    let form = ValidatedForm::validate(form, &state, &context)
+        .await
+        .unwrap();
+    let signed_in = SignedIn::from_treat_request(&context, &state).await;
+    let signed_in = Extract::for_test(signed_in.unwrap());
+    let refused = signing_keys::add_signing_key(&state, signed_in, form).await;
+    let Err(ActionError::Error(refused)) = refused else {
+        panic!("an old session added a key");
+    };
+    assert_eq!(refused.code(), Some(treat_auth::codes::REAUTH_REQUIRED));
+}
+
+/// Revoking a token ends the work that it started; a logout revokes only what a login made.
+#[tokio::test]
+async fn a_logout_revokes_the_token_of_a_login_only() {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let alice = super::user_with_token(&state, "alice", false).await;
+    let end = async |token: &str| {
+        let reply = rest_end(&state, &alice.user, &bearer(token)).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let body = reply.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["revoked"] == true
+    };
+    assert!(!end(&alice.token).await);
+    let by_hand = Credential::of(&bearer(&alice.token));
+    by_hand.check(&state).await.unwrap();
+
+    let now = Utc::now().timestamp().try_into().unwrap();
+    let token = "cd".repeat(32);
+    let scopes = [DEVICE_SCOPE.to_owned()];
+    let added = state
+        .auth_runtime
+        .tokens
+        .add_api_token(treat_auth::NewApiToken {
+            key: token_key(&token),
+            user: alice.user.id.as_ref(),
+            name: CLIENT_NAME,
+            scopes: &scopes,
+            created: now,
+            expires: now + 3600,
+            signup: None,
+            session_version: treat_auth::SessionVersion::from_bytes([7; 16]),
+        });
+    assert!(added.await.unwrap());
+    let login = Credential::of(&bearer(&token));
+    login.check(&state).await.unwrap();
+    assert!(end(&token).await);
+    assert!(login.check(&state).await.is_err());
 }

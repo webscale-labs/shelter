@@ -16,6 +16,7 @@ pub struct Model {
     /// Admin-approved permission to connect to private/CGNAT/ULA IPs for this host only.
     #[sea_orm(default_value = false)]
     pub allow_private: bool,
+    #[sea_orm(indexed)]
     pub created_by: Option<UserId>,
     pub created_at: DateTimeUtc,
     #[sea_orm(belongs_to, from = "project_id", to = "id", on_delete = "Cascade")]

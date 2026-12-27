@@ -9,12 +9,15 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use futures::{SinkExt as _, StreamExt as _};
+use itertools::Itertools as _;
 use jj_cli::cli_util::{CommandHelper, RevisionArg};
 use jj_cli::command_error::{CommandError, user_error, user_error_with_message};
 use jj_cli::ui::Ui;
+use jj_lib::lock::FileLock;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::ref_name::RemoteName;
 use jj_lib::repo::Repo as _;
@@ -27,7 +30,7 @@ use crate::RemoteArg;
 use crate::apply::{self, Edit, Entry};
 use crate::client::{Client, ServerError, is_lost_pack_error, is_server_error};
 use crate::credentials::config_path;
-use crate::display::{for_stderr, for_stdout};
+use crate::display::{for_stderr, for_stdout, plain};
 use crate::fsutil;
 use crate::load_remote;
 use crate::push::{self, PushOptions};
@@ -118,8 +121,9 @@ pub(crate) struct DeleteArgs {
 
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct DebugTargetArgs {
-    /// Project reference (URL, `ALIAS:owner/name`, or `owner/name`; defaults to current repo remote)
-    #[arg(long = "project", env = "SHELTER_PROJECT")]
+    /// Project reference (URL, `ALIAS:owner/name`, or `owner/name`; defaults to `$SHELTER_PROJECT`,
+    /// else the current repo's remote)
+    #[arg(long = "project", conflicts_with = "remote")]
     project: Option<String>,
     /// Optional job-scoped `shld_` debug token
     #[arg(long = "token", env = "SHELTER_DEBUG_TOKEN", hide_env_values = true)]
@@ -356,12 +360,19 @@ impl DebugSessionCache {
         serde_json::from_str(&text).unwrap_or_default()
     }
 
-    fn save(&self) {
-        if let Ok(path) = Self::path()
-            && let Ok(bytes) = serde_json::to_vec_pretty(self)
-        {
-            let _ = fsutil::write_atomic(&path, &bytes);
-        }
+    /// Applies `change` to what the file has now. The cache only saves typing, so a file that can't
+    /// be written is no error.
+    fn update(change: impl FnOnce(&mut Self)) {
+        let update = || -> anyhow::Result<()> {
+            let path = Self::path()?;
+            let dir = path.parent().context("path has no parent directory")?;
+            std::fs::create_dir_all(dir)?;
+            let _lock = FileLock::lock(path.with_extension("lock"))?;
+            let mut cache = Self::load();
+            change(&mut cache);
+            fsutil::write_atomic(&path, &serde_json::to_vec_pretty(&cache)?)
+        };
+        let _ = update();
     }
 
     /// Keeps the 64 entries remembered last.
@@ -379,28 +390,25 @@ impl DebugSessionCache {
     }
 
     fn remember(session_id: &str, server: &str, project_path: &str, job_id: i64) {
-        let mut cache = Self::load();
-        cache.sessions.insert(
-            session_id.to_owned(),
-            CachedDebugSession {
-                server: server.to_owned(),
-                project_path: project_path.to_owned(),
-                job_id,
-                remembered_at: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-            },
-        );
-        cache.evict();
-        cache.save();
+        let session = CachedDebugSession {
+            server: server.to_owned(),
+            project_path: project_path.to_owned(),
+            job_id,
+            remembered_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        };
+        Self::update(|cache| {
+            cache.sessions.insert(session_id.to_owned(), session);
+            cache.evict();
+        });
     }
 
     fn forget(session_id: &str) {
-        let mut cache = Self::load();
-        if cache.sessions.remove(session_id).is_some() {
-            cache.save();
-        }
+        Self::update(|cache| {
+            cache.sessions.remove(session_id);
+        });
     }
 }
 
@@ -409,8 +417,8 @@ async fn resolve_client_for_target(
     command: &CommandHelper,
     target: &DebugTargetArgs,
 ) -> Result<Client, CommandError> {
-    let mut client = if let Some(ref project_ref) = target.project {
-        let url = servers::project_url(project_ref).map_err(user_error)?;
+    let mut client = if let Some(project) = target.remote.or_project(target.project.as_deref()) {
+        let url = servers::project_url(&project).map_err(user_error)?;
         let (server, path) = crate::client::split_project_url(&url).map_err(user_error)?;
         Client::new(&server, &path).map_err(user_error)?
     } else {
@@ -620,7 +628,7 @@ fn new_output<'a>(printed: &str, log: &'a str) -> &'a str {
 }
 
 async fn cmd_run(ui: &mut Ui, command: &CommandHelper, args: &RunArgs) -> Result<(), CommandError> {
-    let mut workspace_command = command.workspace_helper(ui).await?;
+    let workspace_command = command.workspace_helper(ui).await?;
     let commit = workspace_command
         .resolve_single_rev(ui, &args.revision)
         .await?;
@@ -633,10 +641,10 @@ async fn cmd_run(ui: &mut Ui, command: &CommandHelper, args: &RunArgs) -> Result
         allow_private: args.allow_private,
         ..PushOptions::default()
     };
-    let tx = workspace_command.start_transaction();
     let heads = std::slice::from_ref(&commit_id);
-    push::validate_heads(ui, &tx, RemoteName::new(&remote_name), heads, &options).await?;
-    let repo = tx.repo();
+    let remote = RemoteName::new(&remote_name);
+    push::validate_heads(ui, &workspace_command, remote, heads, &options).await?;
+    let repo = workspace_command.repo().as_ref();
 
     // Upload the commit's pack objects without creating any bookmark or proposal ref.
     let packs = push::upload_head(
@@ -787,6 +795,9 @@ async fn cmd_inspect(
                 text(drv, "phase", "-"),
                 text(drv, "drv_path", ""),
             )?;
+            for line in drv["log_tail"].as_array().into_iter().flatten() {
+                writeln!(out, "      {}", plain(line.as_str().unwrap_or("")))?;
+            }
         }
     }
     if let Some(diags) = ctx["diagnostics"].as_array()
@@ -797,6 +808,13 @@ async fn cmd_inspect(
             if let Some(s) = d.as_str() {
                 writeln!(out, "  {}", one_line(s))?;
             }
+        }
+    }
+    let log = ctx["log_tail"].as_str().unwrap_or("").trim_end();
+    if !log.is_empty() {
+        writeln!(out, "\nEnd of the log:")?;
+        for line in plain(log).lines() {
+            writeln!(out, "  {line}")?;
         }
     }
     if ctx["hint"].is_string() {
@@ -1020,6 +1038,7 @@ async fn cmd_debug(
                     writeln!(ui.stdout(), "{kind:7} {name}{suffix}")?;
                 }
             }
+            warn_truncated(ui, &res, "the list")?;
             Ok(())
         }
         DebugCommand::Rebuild {
@@ -1239,6 +1258,20 @@ impl Session<'_> {
         }))
     }
 
+    /// The type and mode of `path` as `lstat` gives them, or `None` without such a file.
+    async fn mode(&self, path: &str) -> Result<Option<u64>, CommandError> {
+        let body = json!({ "argv": ["stat", "-c", "%f", "--", path] });
+        let read = net(self.client.ci_debug_exec(self.job_id, self.id, &body))
+            .await
+            .map_err(|err| {
+                user_error_with_message(format!("Failed to look at {}", one_line(path)), err)
+            })?;
+        let mode = read["stdout"].as_str().unwrap_or_default().trim();
+        Ok(u64::from_str_radix(mode, 16)
+            .ok()
+            .filter(|_| read["exit_code"].as_i64() == Some(0)))
+    }
+
     /// What the source has at a changed path.
     async fn base_entry(&mut self, change: &Change) -> Result<Option<Entry>, CommandError> {
         if change.kind == "added" {
@@ -1262,12 +1295,24 @@ impl Session<'_> {
             .flatten()
             .find(|entry| entry["name"].as_str() == Some(name));
         let path = format!("/source/{}", change.path);
-        let Some(entry) = entry else {
+        let mode = match entry {
+            Some(entry) => entry["mode"].as_u64(),
+            // The server cuts the list of a large folder.
+            None if self.source[&dir]["truncated"].as_bool() == Some(true) => {
+                self.mode(&path).await?
+            }
+            None => None,
+        };
+        let Some(mode) = mode else {
             return Err(user_error(format!("{} is missing", one_line(&path))));
         };
-        if entry["kind"].as_str() != Some("symlink") {
+        let symlink = match entry {
+            Some(entry) => entry["kind"].as_str() == Some("symlink"),
+            None => mode & 0o170_000 == 0o120_000,
+        };
+        if !symlink {
             return Ok(Some(Entry::File {
-                executable: entry["mode"].as_u64().is_some_and(|mode| mode & 0o111 != 0),
+                executable: mode & 0o111 != 0,
                 contents: self.file(&path).await?,
             }));
         }
@@ -1343,10 +1388,22 @@ async fn cmd_apply(
             new: remote.new_entry(change).await?,
         });
     }
-    let applied = apply::apply(Path::new(&root), &edits).map_err(|err| {
-        let message = crate::display::plain(&format!("{err:#}"));
-        user_error(format!("Nothing was applied: {message}"))
-            .hinted("`shl ci debug diff` shows the edits.")
+    let applied = apply::apply(Path::new(&root), &edits).map_err(|failure| {
+        let message = plain(&format!("{:#}", failure.error));
+        if failure.changed.is_empty() {
+            return user_error(format!("Nothing was applied: {message}"))
+                .hinted("`shl ci debug diff` shows the edits.");
+        }
+        let changed = failure
+            .changed
+            .iter()
+            .map(|path| one_line(path))
+            .join("\n  ");
+        user_error(format!(
+            "The edits were applied in part: {message}\nThese files changed, and could not be \
+             changed back:\n  {changed}"
+        ))
+        .hinted("`jj diff` shows what changed, and `jj undo` brings the files back.")
     })?;
     for change in &changes {
         writeln!(

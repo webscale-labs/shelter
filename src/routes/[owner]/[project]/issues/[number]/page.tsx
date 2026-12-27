@@ -11,7 +11,7 @@ import type { PageProps } from "./$types";
 export default async function IssuePage({ request, response }: PageProps) {
   const path = projectPath(request.params);
   const number = scopedNumber(request.params.number);
-  const detail = number === null ? null : await issueDetail(path, number);
+  const detail = number === null ? null : await issueDetail(path, number, request.searchParams.get("reply"));
   if (detail === null) return response.notFound();
   // A visitor's page doesn't refresh by itself: each one would hold a connection.
   const live = detail.viewer === null ? null : await projectLiveStamp.reactive(path);

@@ -10,21 +10,26 @@ use prost::Message as _;
 use serde_json::{Value, json};
 use shelter_proto::pb;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::sync::Semaphore;
 use treat::axum::body::Body;
+use treat::axum::extract::State;
 use treat::axum::http::{HeaderMap, Request, StatusCode, header};
 use treat::axum::response::Response;
-use treat::extract::Extract;
+use treat::extract::{Context, Extract};
 
 use super::fixture::ProjectFixture;
 use super::objects::{Objects, change};
 use super::subprojects::create_wiki;
 use super::visibility::set_visibility;
 use super::{ANONYMOUS, Reply, TestUser, force, noise, rest, send, send_as, update};
+use crate::AppState;
+use crate::routes::route_94b5b28cffe547bb as device_token;
+use crate::routes::route_cd715d2d468cf4f3 as device_code;
 use crate::server::api::{MAX_QUERY_BODY, MAX_QUERY_ITEMS};
 use crate::server::auth::Visitor;
 use crate::server::enums::ProjectVisibility;
 use crate::server::project::Limits;
-use crate::server::{reads, wiki};
+use crate::server::{reads, visitors, wiki};
 
 const PATH: &str = "alice/open";
 const PROTOCOL: &str = "/api/shelter/v1/projects/alice/open";
@@ -281,6 +286,15 @@ async fn visitors_read_the_commits_of_releases_and_proposals() {
         let body = json!({ "tag": tag, "revision": revision, "title": tag, "publish": publish });
         post("releases", body).await;
     }
+    // A search reads the notes of every release.
+    for (query, status) in [
+        ("", StatusCode::OK),
+        ("?q=", StatusCode::OK),
+        ("?q=v1", StatusCode::UNAUTHORIZED),
+    ] {
+        let reply = visit(&f, &format!("{REST}/releases{query}")).await;
+        assert_eq!(reply.status, status, "{query}");
+    }
     post(
         "proposals",
         json!({ "title": "P", "source": { "bookmark": "p" } }),
@@ -369,6 +383,217 @@ async fn visitors_check_no_links_in_removed_wiki_versions() {
     };
     assert!(links(&new).await.is_ok());
     assert_eq!(links(&old).await.err().unwrap().code, "object_not_found");
+}
+
+/// What visitors hold now of each of their limits.
+fn held(state: &AppState, path: &str) -> Vec<(&'static str, usize)> {
+    let caches = state.registry.caches();
+    let limits = state.registry.limits();
+    let project = reads::project_path(path).unwrap();
+    let used = |all: usize, free: &Semaphore| all - free.available_permits();
+    let held = [
+        (
+            "renders",
+            used(limits.visitor_renders, &caches.visitor_renders),
+        ),
+        (
+            "sign-ins",
+            used(limits.visitor_sign_ins, &caches.visitor_sign_ins),
+        ),
+        ("reads", used(limits.visitor_reads, &caches.visitor_reads)),
+        (
+            "project reads",
+            limits.visitor_project_reads - caches.visitor_projects.free(&project),
+        ),
+        (
+            "transfers",
+            used(limits.visitor_transfers, &caches.visitor_transfers),
+        ),
+        (
+            "page bytes",
+            used(limits.visitor_page_bytes, &caches.visitor_page_bytes),
+        ),
+        (
+            "body bytes",
+            used(limits.visitor_body_bytes, &caches.visitor_body_bytes),
+        ),
+        ("scratch", caches.scratch.used()),
+        ("visitor scratch", caches.visitor_scratch.used()),
+    ];
+    held.into_iter().filter(|(_, used)| *used > 0).collect()
+}
+
+/// Waits until visitors hold nothing any more.
+pub(super) async fn all_given_back(state: &AppState, path: &str, after: &str) {
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while !held(state, path).is_empty() {
+        let late = std::time::Instant::now() > end;
+        assert!(!late, "after {after}: {:?}", held(state, path));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Bodies that arrive, that break off, and that stop after more than a small form.
+pub(super) fn bodies() -> [(&'static str, Body); 3] {
+    let part = || Ok(Bytes::from(vec![b'x'; 100 << 10]));
+    let broken = [part(), Err(std::io::Error::other("broken"))];
+    let start = futures::stream::iter([part()]);
+    [
+        ("a body", Body::from(vec![b'x'; 100 << 10])),
+        (
+            "a broken body",
+            Body::from_stream(futures::stream::iter(broken)),
+        ),
+        (
+            "a stalled body",
+            Body::from_stream(start.chain(futures::stream::pending())),
+        ),
+    ]
+}
+
+/// Every permit and byte that a visitor takes comes back, however the request ends.
+#[tokio::test]
+async fn visitors_give_everything_back() {
+    let f = public_project(Limits {
+        visitor_idle: Duration::from_millis(300),
+        visitor_body_time: Duration::from_millis(300),
+        ..Limits::default()
+    })
+    .await;
+    let state = &f.state;
+    let large = noise(3 << 20, 7);
+    let mut objects = Objects::new();
+    let tree = objects.tree(&[("a.txt", b"a\n"), ("large.bin", &large[..])]);
+    let trunk = objects.commit(1, &[], &tree, "trunk");
+    f.push(objects, vec![update("main", None, Some(&trunk))])
+        .await;
+    let id = hex::encode(&trunk);
+    let resources = [
+        format!("{REST}/raw/main/a.txt"),
+        format!("{REST}/raw/main/large.bin"),
+        format!("{REST}/diff/main"),
+        format!("{REST}/files/main/none"),
+        format!("{REST}/diff/none"),
+        format!("{REST}/releases/v1/none"),
+        format!("{PROTOCOL}/view"),
+        format!("{PROTOCOL}/objects/commit/{id}"),
+        format!("{PROTOCOL}/objects/commit/none"),
+        INFO_REFS.to_owned(),
+    ];
+    for uri in &resources {
+        visit(&f, uri).await;
+        all_given_back(state, PATH, uri).await;
+        // Left at any time before the answer.
+        for millis in [0, 1, 3, 10] {
+            let left = tokio::time::timeout(Duration::from_millis(millis), open(&f, uri)).await;
+            drop(left);
+        }
+        all_given_back(state, PATH, &format!("a client left {uri}")).await;
+        let unread = open(&f, uri).await;
+        all_given_back(state, PATH, &format!("nobody read {uri}")).await;
+        drop(unread);
+    }
+    let unread = git_fetch(&f, None, want(&id));
+    tokio::time::timeout(Duration::from_millis(5), unread)
+        .await
+        .ok();
+    assert_eq!(git_fetch(&f, None, want(&id)).await.status, StatusCode::OK);
+    all_given_back(state, PATH, "a clone").await;
+
+    let uris = [format!("{PROTOCOL}/fetch"), UPLOAD_PACK.to_owned()];
+    for uri in &uris {
+        for (how, body) in bodies() {
+            send_as(&f.app, "POST", uri, None, body).await;
+            all_given_back(state, PATH, &format!("{how} to {uri}")).await;
+        }
+        let [.., (_, stalled)] = bodies();
+        let left = send_as(&f.app, "POST", uri, None, stalled);
+        let left = tokio::time::timeout(Duration::from_millis(100), left).await;
+        assert!(left.is_err());
+        all_given_back(state, PATH, &format!("a client left {uri}")).await;
+    }
+
+    // The CLI of someone who has no token yet.
+    let context = || {
+        let request = Request::post("/api/device/code").body(()).unwrap();
+        let (parts, ()) = request.into_parts();
+        Context::for_test(super::request_head(state, &parts))
+    };
+    let shared = || State(std::sync::Arc::new(state.clone()));
+    for (how, body) in bodies() {
+        let answer = device_code::post::handler(shared(), context(), body).await;
+        let status = match how {
+            "a stalled body" => StatusCode::REQUEST_TIMEOUT,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        assert_eq!(answer.status(), status, "{how}");
+        all_given_back(state, PATH, how).await;
+    }
+    let taken = state.registry.caches().visitor_body_bytes.clone();
+    let taken = taken.try_acquire_many_owned(64 << 20).unwrap();
+    let [(_, body), ..] = bodies();
+    let refused = device_token::post::handler(shared(), context(), body).await;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(taken);
+}
+
+/// With every limit of visitors used up, a user gets each answer at once.
+#[tokio::test]
+async fn users_are_apart_from_the_limits_of_visitors() {
+    let f = public_project(Limits::default()).await;
+    let mut objects = Objects::new();
+    let trunk = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
+    f.push(objects, vec![update("main", None, Some(&trunk))])
+        .await;
+    let (caches, limits) = (f.state.registry.caches(), f.state.registry.limits());
+    let project = f.project_path();
+    let mut reads = Vec::new();
+    for _ in 0..limits.visitor_project_reads {
+        let read = visitors::admit_read(&f.state, None, &project).await;
+        reads.push(read.unwrap());
+    }
+    let taken = [
+        &caches.visitor_renders,
+        &caches.visitor_reads,
+        &caches.visitor_transfers,
+        &caches.visitor_page_bytes,
+        &caches.visitor_body_bytes,
+    ]
+    .map(|limit| {
+        let all = limit.available_permits() as u32;
+        limit.clone().try_acquire_many_owned(all).unwrap()
+    });
+    assert_eq!(held(&f.state, PATH).len(), 6);
+    let (bearer, basic) = (f.bob.bearer(), f.bob.basic());
+    let answers = async {
+        for (uri, caller) in [
+            (format!("{REST}/refs"), &bearer),
+            (format!("{REST}/files/main"), &bearer),
+            (format!("{REST}/diff/main"), &bearer),
+            (format!("{REST}/raw/main/a.txt"), &bearer),
+            (format!("{PROTOCOL}/view"), &bearer),
+            (INFO_REFS.to_owned(), &basic),
+        ] {
+            let reply = send_as(&f.app, "GET", &uri, Some(caller), Vec::new()).await;
+            assert_eq!(reply.status, StatusCode::OK, "{uri}");
+        }
+        let clone = git_fetch(&f, Some(&f.bob), want(&hex::encode(&trunk))).await;
+        assert_eq!(clone.status, StatusCode::OK);
+    };
+    let answered = tokio::time::timeout(Duration::from_secs(2), answers).await;
+    assert!(answered.is_ok(), "a user waits for visitors");
+
+    // A visitor's read that finds no place to send its answer doesn't keep the others waiting.
+    drop((reads, taken));
+    let all = caches.visitor_transfers.clone();
+    let all = all
+        .acquire_many_owned(limits.visitor_transfers as u32)
+        .await;
+    let refs = format!("{REST}/refs");
+    let refused = tokio::time::timeout(Duration::from_secs(1), visit(&f, &refs)).await;
+    let refused = refused.expect("it holds its read while it waits");
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    drop(all);
 }
 
 /// Visitors who read slowly, or not at all, use up only what is theirs, and not for long.
@@ -582,8 +807,9 @@ async fn visitors_leave_jobs_of_each_project_to_users() {
     assert_eq!(user.status, StatusCode::OK);
     // A wiki shares the limit of its project, and other projects have their own.
     let all = &f.state.registry.caches().visitor_projects;
-    let of = |path: &str| all.is_full(&reads::project_path(path).unwrap());
-    assert_eq!([of("alice/open+wiki"), of("alice/other")], [true, false]);
+    let of = |path: &str| all.free(&reads::project_path(path).unwrap());
+    let free = [of("alice/open+wiki"), of("alice/other")];
+    assert_eq!(free, [0, limits.visitor_project_reads]);
     taken.pop();
     assert_eq!(visit(&f, &read).await.status, StatusCode::OK);
 }

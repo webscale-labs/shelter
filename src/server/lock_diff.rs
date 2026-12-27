@@ -269,8 +269,10 @@ impl Inputs {
                 other.inputs.first().map(|root| root.node)
             } else {
                 // An input comes after the one that it is in.
-                found[input.parent]
-                    .and_then(|parent| named[parent].get(input.name.as_str()).copied())
+                let at = found[input.parent]
+                    .and_then(|parent| named[parent].get(input.name.as_str()).copied());
+                // `follows = ""` leaves an input out: it leads to the flake itself.
+                at.filter(|at| other.inputs.first().is_none_or(|root| root.node != *at))
             });
         }
         found
@@ -434,10 +436,7 @@ impl Locked {
             (None, ..) => {
                 self.host = self.url.as_deref().and_then(url_host);
                 match &self.url {
-                    // The rest has the revision, which is shown beside it.
-                    Some(url) if kind == "tarball" => {
-                        url.split('?').next().unwrap_or(url).to_owned()
-                    }
+                    Some(url) if kind == "tarball" => tarball_label(url, self.rev.as_deref()),
                     Some(url) => url.clone(),
                     None => other.unwrap_or_else(|| kind.to_owned()),
                 }
@@ -530,8 +529,12 @@ impl Locked {
         }
         let host = |host: &Option<String>| host.as_ref().map(|host| host.to_ascii_lowercase());
         let host_changed = host(&self.host) != host(&new.host);
+        let nixpkgs =
+            |locked: &Self| locked.kind.as_deref() == Some("tarball") && locked.is_nixpkgs();
+        let same_source =
+            !host_changed && self.label == new.label || nixpkgs(&self) && nixpkgs(&new);
         let compare_url = match (&self.rev, &new.rev) {
-            (Some(from), Some(to)) if from != to && !host_changed && self.label == new.label => {
+            (Some(from), Some(to)) if from != to && same_source => {
                 new.compare_url(from, to, shelter_origin)
             }
             _ => None,
@@ -564,6 +567,17 @@ impl Locked {
         })
     }
 
+    /// Whether the tarball is a release of a NixOS or Nixpkgs channel, whose commits are of
+    /// NixOS/nixpkgs.
+    fn is_nixpkgs(&self) -> bool {
+        let url = self.url.as_deref().unwrap_or_default();
+        release_channel(url).is_some()
+            || ["nixos-", "nixpkgs-"].iter().any(|name| {
+                url.strip_prefix("https://channels.nixos.org/")
+                    .is_some_and(|channel| channel.starts_with(name))
+            })
+    }
+
     fn compare_url(&self, old_rev: &str, new_rev: &str, shelter_origin: &str) -> Option<String> {
         if !is_safe_rev(old_rev) || !is_safe_rev(new_rev) {
             return None;
@@ -575,11 +589,7 @@ impl Locked {
         }
         let kind = self.kind.as_deref()?;
         if kind == "tarball" {
-            // Nixpkgs channels tarballs track NixOS/nixpkgs commits directly.
-            let url = self.url.as_deref()?;
-            let nixpkgs = url.starts_with("https://releases.nixos.org/nixpkgs/")
-                || url.starts_with("https://channels.nixos.org/nixpkgs");
-            return nixpkgs.then(|| {
+            return self.is_nixpkgs().then(|| {
                 format!("https://github.com/NixOS/nixpkgs/compare/{old_rev}...{new_rev}")
             });
         }
@@ -599,6 +609,35 @@ impl Locked {
 }
 
 /// The host of a kind of input that names a repository on one.
+/// The channel of a release at `releases.nixos.org`: its URL without the name of the release, such as
+/// `nixos-26.11pre1113206.f4a03c008967`, and the file.
+fn release_channel(url: &str) -> Option<&str> {
+    let path = url.strip_prefix("https://releases.nixos.org/")?;
+    let (release, _) = path.rsplit_once('/')?;
+    let (channel, release) = release.rsplit_once('/')?;
+    let of = |name: &str| {
+        (channel == name
+            || channel
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with('/')))
+            && release.starts_with("nix")
+    };
+    (of("nixos") || of("nixpkgs")).then(|| &url[..url.len() - path.len() + channel.len()])
+}
+
+/// The URL of a tarball without what each of its revisions changes, which is shown beside it: the
+/// revision itself, the query, and the name of a NixOS release.
+fn tarball_label(url: &str, rev: Option<&str>) -> String {
+    if let Some(channel) = release_channel(url) {
+        return channel.to_owned();
+    }
+    let url = url.split('?').next().unwrap_or(url);
+    match rev.filter(|rev| shelter_proto::pins::valid_rev(rev)) {
+        Some(rev) => url.replace(rev, "…"),
+        None => url.to_owned(),
+    }
+}
+
 fn default_host(kind: &str) -> Option<&'static str> {
     match kind {
         "github" => Some("github.com"),
@@ -787,6 +826,78 @@ url = "github:niri-wm/niri"
         let niri = diff.entries.iter().find(|e| e.name == "niri").unwrap();
         assert_eq!(niri.group.as_deref(), Some("desktop"));
         assert_eq!(niri.new_claimed_signer.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn an_input_that_follows_nothing_is_removed() {
+        let root = || {
+            (
+                "root",
+                serde_json::json!({ "a": "a" }),
+                serde_json::Value::Null,
+            )
+        };
+        let leaf = |key| (key, serde_json::json!({}), serde_json::json!("2"));
+        let with = lock(&[
+            root(),
+            ("a", serde_json::json!({ "x": "x" }), "1".into()),
+            leaf("x"),
+        ]);
+        let without = lock(&[root(), ("a", serde_json::json!({ "x": [] }), "1".into())]);
+        let change = |kind| [("a/x".to_owned(), kind)];
+        assert_eq!(changes(&with, &without), change(LockChangeKind::Removed));
+        assert_eq!(changes(&without, &with), change(LockChangeKind::Added));
+    }
+
+    /// The URL of a locked tarball names its revision, so each update changes it.
+    #[test]
+    fn an_update_of_a_tarball_changes_no_source() {
+        let (one, two) = ("1".repeat(40), "2".repeat(40));
+        let updated = |old: &str, new: &str| {
+            let file = |url: &str, rev: &str| {
+                let locked = serde_json::json!({ "type": "tarball", "url": url, "rev": rev });
+                let root = serde_json::json!({ "a": "a" });
+                lock(&[
+                    ("root", root, serde_json::Value::Null),
+                    ("a", serde_json::json!({}), locked),
+                ])
+            };
+            let diff = diff_flake_lock(&file(old, &one), &file(new, &two), ORIGIN).unwrap();
+            let [entry] = &diff.entries[..] else {
+                panic!("{diff:?}")
+            };
+            (
+                entry.source_label.clone(),
+                entry.detail.clone(),
+                entry.compare_url.clone(),
+            )
+        };
+        let compare = format!("https://github.com/NixOS/nixpkgs/compare/{one}...{two}");
+        let release = |path: &str| format!("https://releases.nixos.org/{path}");
+        let (old, new) = (
+            release("nixos/unstable/nixos-26.11pre1113206.f4a03c008967/nixexprs.tar.zst"),
+            release("nixos/unstable/nixos-27.05pre1143916.23bf3288d87f/nixexprs.tar.xz"),
+        );
+        let unstable = release("nixos/unstable");
+        assert_eq!(
+            updated(&old, &new),
+            (unstable.clone(), None, Some(compare.clone()))
+        );
+        let stable = release("nixos/26.11/nixos-26.11.2936.d33083e70a19/nixexprs.tar.zst");
+        let note = format!("source {unstable} → {}", release("nixos/26.11"));
+        assert_eq!(
+            updated(&old, &stable),
+            (release("nixos/26.11"), Some(note), Some(compare))
+        );
+        let forge = |rev: &str| format!("https://git.example/o/r/archive/{rev}.tar.gz?rev={rev}");
+        assert_eq!(
+            updated(&forge(&one), &forge(&two)),
+            (
+                "https://git.example/o/r/archive/….tar.gz".to_owned(),
+                None,
+                None
+            )
+        );
     }
 
     /// A `flake.lock` whose nodes have the `inputs` of the first and the revision or the attributes of

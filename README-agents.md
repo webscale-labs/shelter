@@ -83,7 +83,7 @@ scripts/e2e.sh           # the CLI, stock jj, and git against a real release ser
 
 Before D is complete, `build`/`start` are local-machine workflows, not distributable deployment artifacts. Move this checkout to another computer by rerunning setup on the destination, not by copying binaries.
 
-`npm start` passes its arguments to the server. Without a subcommand it serves. `prune <project-path>` removes content no bookmark, tag, proposal ref or pinned commit reaches, and `unpin --project <project-path> <commit-id>...` releases commits pinned for proposal history so the next prune can remove them ([docs/storage.md](docs/storage.md#prune)); `clear-build-cache <project-path>` drops what a project's trunk CI jobs saved for later ones ([docs/operations.md](docs/operations.md#after-a-bad-trunk-commit)); none of them needs a Treat runtime, so `cargo run -- prune <project-path>` works too. Upgrade every process on a data directory together ([docs/operations.md](docs/operations.md#upgrades)). Each option also reads its environment variable; a new option also needs its entry in `SERVER_OPTIONS` of `scripts/treat.mjs` for `npm run dev`:
+`npm start` passes its arguments to the server. Without a subcommand it serves. `prune <project-path>` removes content no bookmark, tag, proposal ref or pinned commit reaches, and `unpin --project <project-path> <commit-id>...` releases commits pinned for proposal history so the next prune can remove them ([docs/storage.md](docs/storage.md#prune)); `clear-build-cache <project-path>` drops what a project's trunk CI jobs saved for later ones ([docs/operations.md](docs/operations.md#after-a-bad-trunk-commit)); `adopt-store` ties the stored files to this database after a refused start ([docs/storage.md](docs/storage.md#the-store-id)); none of them needs a Treat runtime, so `cargo run -- prune <project-path>` works too. Upgrade every process on a data directory together ([docs/operations.md](docs/operations.md#upgrades)). Each option also reads its environment variable; a new option also needs its entry in `SERVER_OPTIONS` of `scripts/treat.mjs` for `npm run dev`:
 
 | Option | Variable | Default |
 | --- | --- | --- |
@@ -93,6 +93,7 @@ Before D is complete, `build`/`start` are local-machine workflows, not distribut
 | `--max-pack-mib`, `--max-inline-pack-mib` | `SHELTER_MAX_PACK_MIB`, `SHELTER_MAX_INLINE_PACK_MIB` | `1024`, `8` |
 | `--clone-cache-mib`, `--cache-mib` | `SHELTER_CLONE_CACHE_MIB`, `SHELTER_CACHE_MIB` | `256`, `512` |
 | `--project-idle-secs`, `--compact-min-packs` | `SHELTER_PROJECT_IDLE_SECS`, `SHELTER_COMPACT_MIN_PACKS` | `600`, `32` |
+| `--shutdown-secs` | `SHELTER_SHUTDOWN_SECS` | `30` ([docs/operations.md](docs/operations.md#stopping-and-restarting)) |
 | `--ci-vmm`, `--ci-image` | `SHELTER_CI_VMM`, `SHELTER_CI_IMAGE` | unset: no sandbox CI ([agent-docs/proposals.md](agent-docs/proposals.md#running-sandbox-checks)) |
 | `--ci-cpus`, `--ci-memory-mib`, `--ci-check-timeout-secs` | `SHELTER_CI_CPUS`, `SHELTER_CI_MEMORY_MIB`, `SHELTER_CI_CHECK_TIMEOUT_SECS` | `2`, `4096`, `300` |
 | `--ci-cgroup` | `SHELTER_CI_CGROUP` | `off`; or `self`, or the absolute path of a delegated cgroup ([docs/operations.md](docs/operations.md#cgroups)) |

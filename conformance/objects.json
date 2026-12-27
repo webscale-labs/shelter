@@ -631,34 +631,10 @@
     "type": "commit"
   },
   {
-    "commit": {
-      "author": {
-        "email": "a@b",
-        "name": "A",
-        "timestamp_millis": 1000,
-        "tz_offset_minutes": 0
-      },
-      "change_id": "0c9b2b2521738ab9f196bebc3288addc",
-      "committer": {
-        "email": "a@b",
-        "name": "A",
-        "timestamp_millis": 1000,
-        "tz_offset_minutes": 0
-      },
-      "conflict_labels": [],
-      "description": "",
-      "extra_trees": [],
-      "parents": [
-        "0000000000000000000000000000000000000000"
-      ],
-      "root_tree": [
-        "ade4496f7829947054a03060127e2eeb3e4286a4"
-      ],
-      "signed": false
-    },
-    "description": "no blank line: empty description",
+    "description": "no empty line after the headers: jj and Git refuse it",
+    "error": "missing_commit_separator",
     "id": "c4924b8d3bb5114c3d7d698f9d51ce84a4d4d930",
-    "name": "commit_minimal_no_message",
+    "name": "err_no_empty_line",
     "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a",
     "type": "commit"
   },
@@ -1340,7 +1316,7 @@
         "timestamp_millis": 12000,
         "tz_offset_minutes": 0
       },
-      "change_id": "240a4f93eeb2fc867b6162f5829f3e03",
+      "change_id": "c723f899ee0ffc44d1adec9cb3482e5d",
       "committer": {
         "email": "c@d",
         "name": "C",
@@ -1359,9 +1335,9 @@
       "signed": false
     },
     "description": "a malformed offset decodes as 0 but keeps the seconds",
-    "id": "3c58a587c07cf941af4686de613f4d77c9f25024",
+    "id": "3b3d982aba7412cd3937b58b223ff077991fc4e3",
     "name": "sig_offset_malformed",
-    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e203132202b307830300a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e203132202b2d3130300a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
     "type": "commit"
   },
   {
@@ -1397,32 +1373,8 @@
     "type": "commit"
   },
   {
-    "commit": {
-      "author": {
-        "email": "a@b",
-        "name": "A",
-        "timestamp_millis": 0,
-        "tz_offset_minutes": 0
-      },
-      "change_id": "62fa35b34bb88013faeb924721da0638",
-      "committer": {
-        "email": "c@d",
-        "name": "C",
-        "timestamp_millis": 5000,
-        "tz_offset_minutes": 0
-      },
-      "conflict_labels": [],
-      "description": "m\n",
-      "extra_trees": [],
-      "parents": [
-        "0000000000000000000000000000000000000000"
-      ],
-      "root_tree": [
-        "ade4496f7829947054a03060127e2eeb3e4286a4"
-      ],
-      "signed": false
-    },
-    "description": "no digits at all: epoch, offset 0",
+    "description": "other bytes than those of times after the email",
+    "error": "malformed_signature",
     "id": "a5de33e41c605b84e249d75fc8011dd2cdac5f46",
     "name": "sig_time_unparseable",
     "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e20736f6f6e0a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
@@ -1557,32 +1509,8 @@
     "type": "commit"
   },
   {
-    "commit": {
-      "author": {
-        "email": "a@b",
-        "name": "A",
-        "timestamp_millis": 9000,
-        "tz_offset_minutes": 0
-      },
-      "change_id": "40425fb9c219bfd56833ee6ef064897c",
-      "committer": {
-        "email": "c@d",
-        "name": "C",
-        "timestamp_millis": 5000,
-        "tz_offset_minutes": 0
-      },
-      "conflict_labels": [],
-      "description": "m\n",
-      "extra_trees": [],
-      "parents": [
-        "0000000000000000000000000000000000000000"
-      ],
-      "root_tree": [
-        "ade4496f7829947054a03060127e2eeb3e4286a4"
-      ],
-      "signed": false
-    },
-    "description": "the time text ends at the first byte outside [+-0-9 space tab]",
+    "description": "a letter inside the time",
+    "error": "malformed_signature",
     "id": "4a3630293e91260f7677cc16abfd98439dfa4202",
     "name": "sig_time_stops_at_letter",
     "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e203978202b303130300a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
@@ -1624,11 +1552,11 @@
     "commit": {
       "author": {
         "email": "a@b",
-        "name": "A ",
+        "name": "A",
         "timestamp_millis": 1000,
         "tz_offset_minutes": 0
       },
-      "change_id": "3ffc9e8837c657d0626500fbbb283d33",
+      "change_id": "800e4d95bdf1a1d4c61dfffdb914d42b",
       "committer": {
         "email": "c@d",
         "name": "C",
@@ -1646,10 +1574,10 @@
       ],
       "signed": false
     },
-    "description": "only one trailing space is stripped from the name",
-    "id": "90cf949dccbc14dddf00a6460bea63ec11793ffc",
+    "description": "white space around the name and the email is no part of them",
+    "id": "5b906f38d42b289dbfffb8632b858fbda9b27001",
     "name": "sig_name_spaces",
-    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f72204120203c6140623e2031202b303030300a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722020412009203c20614062203e2031202b303030300a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
     "type": "commit"
   },
   {
@@ -1946,6 +1874,30 @@
     "id": "ec35f28bbdba788e66bb3ecf57e05f3ed046c2ba",
     "name": "err_multiline_parent",
     "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a706172656e7420313131313131313131313131313131313131313131313131313131313131313131313131313131310a20780a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a",
+    "type": "commit"
+  },
+  {
+    "description": "the root commit as an explicit parent, which Git cannot read",
+    "error": "root_parent",
+    "id": "715c99574ae4de37447f268172268d2a90699535",
+    "name": "err_root_parent",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a706172656e7420303030303030303030303030303030303030303030303030303030303030303030303030303030300a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a0a",
+    "type": "commit"
+  },
+  {
+    "description": "the root commit as the second parent",
+    "error": "root_parent",
+    "id": "5480142a71d7d499b86942ef28feb5994129704a",
+    "name": "err_root_parent_of_merge",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a706172656e7420313131313131313131313131313131313131313131313131313131313131313131313131313131310a706172656e7420303030303030303030303030303030303030303030303030303030303030303030303030303030300a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a0a",
+    "type": "commit"
+  },
+  {
+    "description": "an encoding header of several lines right after the committer, which jj cannot read",
+    "error": "malformed_encoding_header",
+    "id": "72db018103be92c829d08e50021ff249e8c23b8d",
+    "name": "err_multiline_encoding",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a656e636f64696e6720610a20620a0a6d0a",
     "type": "commit"
   },
   {

@@ -17,6 +17,7 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::server::api;
 use crate::server::auth::{self, AuthConfig, AuthRuntime, GitHubEndpoints, ShelterUsers};
+use crate::server::background::{Background, Signals};
 use crate::server::ci_options::{self, CgroupChoice, CiOptions};
 use crate::server::db;
 use crate::server::disconnects::Disconnects;
@@ -25,6 +26,7 @@ use crate::server::project::Registry;
 use crate::server::projects;
 use crate::server::storage::Blobs;
 use crate::server::storage::Storage;
+use crate::server::vuln_feed::Feeds;
 
 treat::modules!();
 
@@ -47,6 +49,8 @@ pub struct AppState {
     pub(crate) secrets: Arc<server::secrets::SecretVault>,
     /// Server data directory (`--data` / `SHELTER_DATA`), used for files beside the database.
     pub(crate) data_dir: PathBuf,
+    /// The loops and jobs of this process, and the signal that ends them.
+    pub(crate) background: Background,
     /// The advisories that CVE reports scan closures with.
     pub(crate) vuln_db: Arc<server::vuln_db::VulnStore>,
     pub auth: treat_auth::Auth<ShelterUsers>,
@@ -97,11 +101,16 @@ enum Command {
     Unpin(server::prune::UnpinArgs),
     /// Creates, lists, and revokes a user's API tokens (bearer tokens for `shl`).
     Token(server::tokens::TokenArgs),
+    /// Lists and bans accounts, and says who is a server admin.
+    User(server::accounts::UserArgs),
     /// Lists, replaces, and revokes the key this server signs commits with.
     SigningKey(server::server_signing::SigningKeyArgs),
     /// Clears what a project's trunk CI jobs built and saved for its later jobs, for example after
     /// a bad trunk commit. The server may keep running.
     ClearBuildCache(ci_options::ClearBuildCacheArgs),
+    /// Ties the stored files to this database, after `serve` refused to start because they belong to
+    /// another one. The next start deletes every file that this database doesn't list.
+    AdoptStore,
     /// Registers, lists, pauses, and revokes remote CI runners (`shelter-runner`).
     Runner(server::ci_runners::RunnerArgs),
 }
@@ -144,9 +153,12 @@ struct S3Args {
 }
 
 impl Cli {
-    /// Opens the storage. With `collect`, the asset service removes unreferenced Assets.
-    async fn storage(&self, collect: bool) -> anyhow::Result<Arc<Storage>> {
-        let blobs = match (&self.s3.s3_bucket, &self.s3.s3_endpoint) {
+    fn database(&self) -> PathBuf {
+        self.data.join("shelter.db")
+    }
+
+    fn blobs(&self) -> anyhow::Result<Blobs> {
+        Ok(match (&self.s3.s3_bucket, &self.s3.s3_endpoint) {
             (Some(bucket), Some(endpoint)) => Blobs::S3 {
                 endpoint: endpoint.clone(),
                 bucket: bucket.clone(),
@@ -163,10 +175,13 @@ impl Cli {
                     .context("--s3-bucket needs AWS_SECRET_ACCESS_KEY")?,
             },
             _ => Blobs::Directory(self.data.join("assets")),
-        };
-        Ok(Arc::new(
-            Storage::open(&self.data.join("shelter.db"), blobs, collect).await?,
-        ))
+        })
+    }
+
+    /// Opens the storage. With `collect`, the asset service removes unreferenced Assets.
+    async fn storage(&self, collect: bool) -> anyhow::Result<Arc<Storage>> {
+        let storage = Storage::open(&self.database(), self.blobs()?, collect).await?;
+        Ok(Arc::new(storage))
     }
 }
 
@@ -183,6 +198,18 @@ struct ServeArgs {
     /// Largest pack accepted inline in a push request, in MiB.
     #[arg(long, env = "SHELTER_MAX_INLINE_PACK_MIB", default_value_t = 8)]
     max_inline_pack_mib: u64,
+
+    /// Most that one user may have uploaded and not published with a push, in GiB. The server
+    /// drops it after 24 hours.
+    #[arg(long, env = "SHELTER_UPLOAD_QUOTA_GIB", default_value_t = 128)]
+    upload_quota_gib: u64,
+
+    /// Most memory that the commits and the object list of one project may take, in MiB, by the
+    /// server's estimate: about 1.5 KiB for a commit, twice its text, and 0.4 KiB for an object. The
+    /// same for those of a push. All projects and pushes together take up to four times as much.
+    /// The default is a fifth of the memory that the caches leave, at least 64.
+    #[arg(long, env = "SHELTER_MAX_INDEX_MIB", value_parser = clap::value_parser!(u64).range(1..=1 << 20))]
+    max_index_mib: Option<u64>,
 
     /// Cache full-clone responses up to this size, in MiB (0 disables).
     /// Repeated clones of an unchanged project then cost one sequential
@@ -202,6 +229,12 @@ struct ServeArgs {
     /// Total memory use is roughly this plus the per-project indexes.
     #[arg(long, env = "SHELTER_CACHE_MIB", default_value_t = 512)]
     cache_mib: usize,
+
+    /// Seconds that the server may take to stop after SIGINT or SIGTERM. It first waits for its
+    /// effects, then up to 20 seconds for requests and builds. What takes longer is cut off: a build
+    /// runs again after the start, an effect ends with an error.
+    #[arg(long, env = "SHELTER_SHUTDOWN_SECS", default_value_t = 30)]
+    shutdown_secs: u64,
 
     /// Absolute path to the trusted playpen-vmm executable.
     #[arg(long, env = "SHELTER_CI_VMM", requires = "ci_image")]
@@ -241,9 +274,20 @@ struct AuthArgs {
     #[arg(long, env = "GITHUB_CLIENT_SECRET", hide_env_values = true)]
     github_client_secret: Option<String>,
 
-    /// Comma-separated GitHub usernames granted initial server admin access.
+    /// Comma-separated GitHub usernames. The first account that signs in with each becomes a
+    /// server admin.
     #[arg(long, env = "SHELTER_ADMIN_GITHUB_LOGINS", default_value = "")]
     admin_github_logins: String,
+
+    /// Comma-separated addresses and networks of the reverse proxies in front of this server.
+    /// Their `X-Forwarded-For` names the client whose failed sign-ins count.
+    #[arg(
+        long,
+        env = "SHELTER_TRUSTED_PROXIES",
+        value_delimiter = ',',
+        default_value = "127.0.0.0/8,::1"
+    )]
+    trusted_proxies: Vec<String>,
 }
 
 /// Leaves out the master key and the OAuth client secret.
@@ -253,6 +297,7 @@ impl std::fmt::Debug for AuthArgs {
             .field("origin", &self.origin)
             .field("github_client_id", &self.github_client_id)
             .field("admin_github_logins", &self.admin_github_logins)
+            .field("trusted_proxies", &self.trusted_proxies)
             .finish_non_exhaustive()
     }
 }
@@ -282,14 +327,20 @@ fn load_or_create_auth_key(data_dir: &Path, explicit: Option<&str>) -> anyhow::R
     Ok(file.key.to_vec())
 }
 
+/// How long the threads of a stopped process may take to end what they do, such as a write to disk.
+const THREADS_END: Duration = Duration::from_secs(2);
+
 fn main() -> anyhow::Result<()> {
     if server::parse_worker::run_if_worker()? {
         return Ok(());
     }
-    run()
+    let runtime = tokio::runtime::Runtime::new()?;
+    let ended = runtime.block_on(run());
+    // Dropping the runtime would wait for a thread that hangs.
+    runtime.shutdown_timeout(THREADS_END);
+    ended
 }
 
-#[tokio::main]
 async fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -301,15 +352,27 @@ async fn run() -> anyhow::Result<()> {
         .with(Disconnects)
         .init();
     let cli = Cli::parse();
-    if let Some(Command::SigningKey(_) | Command::ClearBuildCache(_)) = &cli.command {
-        // Opening the storage would create an empty one, and the keys and caches of that say
-        // nothing about the server's.
+    if cli.command.is_some() {
+        // Opening the storage would create an empty one, which is not the server's.
         anyhow::ensure!(
-            cli.data.join("shelter.db").is_file(),
+            cli.database().is_file(),
             "{} is not the data directory of a server; name it with --data or SHELTER_DATA",
             std::path::absolute(&cli.data)?.display()
         );
     }
+    if let Some(Command::AdoptStore) = cli.command {
+        Storage::adopt(&cli.database(), cli.blobs()?).await?;
+        println!(
+            "The stored files belong to {} now. The next start deletes those that it doesn't list.",
+            cli.database().display()
+        );
+        return Ok(());
+    }
+    // Held until the process ends, and taken before anything below changes the data.
+    let _lock = match cli.command {
+        None => server::data_lock::take(&cli.data)?,
+        Some(_) => None,
+    };
     // Only the serving process removes unreferenced Assets.
     let storage = cli.storage(cli.command.is_none()).await?;
     match cli.command {
@@ -317,6 +380,7 @@ async fn run() -> anyhow::Result<()> {
         Some(Command::Prune(args)) => server::prune::run(storage, args).await,
         Some(Command::Unpin(args)) => server::prune::run_unpin(storage, args).await,
         Some(Command::Token(args)) => server::tokens::run(storage, args).await,
+        Some(Command::User(args)) => server::accounts::run(storage, args).await,
         Some(Command::SigningKey(args)) => {
             server::server_signing::run(storage, &cli.data, args).await
         }
@@ -324,21 +388,50 @@ async fn run() -> anyhow::Result<()> {
             ci_options::run_clear_build_cache(storage, &cli.data, args).await
         }
         Some(Command::Runner(args)) => server::ci_runners::run_cli(storage, args).await,
+        Some(Command::AdoptStore) => unreachable!("handled before the storage opens"),
     }
+}
+
+/// Bytes of memory that this process may use: that of the machine, or less if its cgroup says so.
+fn machine_memory() -> u64 {
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
+    let machine = read(Path::new("/proc/meminfo"))
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))
+        .and_then(|value| value.trim().strip_suffix(" kB")?.parse::<u64>().ok())
+        .map_or(8 << 30, |kib| kib << 10);
+    let groups = read(Path::new("/proc/self/cgroup"));
+    let group = groups.lines().find_map(|line| line.strip_prefix("0::/"));
+    let group = Path::new("/sys/fs/cgroup").join(group.unwrap_or_default());
+    group
+        .ancestors()
+        .take_while(|dir| dir.starts_with("/sys/fs/cgroup"))
+        .filter_map(|dir| read(&dir.join("memory.max")).trim().parse().ok())
+        .fold(machine, u64::min)
 }
 
 async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyhow::Result<()> {
     let vuln_feeds = args.vuln_feed.feeds()?;
+    let shutdown = Duration::from_secs(args.shutdown_secs);
+    // Before the repairs below: another server may have the port.
+    let listener = treat::bind(args.listen)
+        .await
+        .with_context(|| format!("failed to listen on {}", args.listen))?;
+    let background = Background::default();
+    let defaults = Limits::for_memory(machine_memory(), args.cache_mib << 20);
     let limits = Limits {
         max_pack_size: args.max_pack_mib << 20,
         max_inline_pack_size: args.max_inline_pack_mib << 20,
+        upload_quota: args.upload_quota_gib << 30,
+        max_index: match args.max_index_mib {
+            Some(limit) => limit << 20,
+            None => defaults.max_index,
+        },
         clone_cache_max: args.clone_cache_mib << 20,
-        cache_bytes: args.cache_mib << 20,
         compact_min_packs: args.compact_min_packs,
-        ..Limits::default()
+        ..defaults
     };
     let registry = Arc::new(Registry::new(storage.clone(), limits));
-    registry.spawn_janitor(Duration::from_secs(args.project_idle_secs));
     let db = db::connect_sqlite(storage.pool().clone());
     db::sync_schema(&db).await?;
     let work_item_search = server::work_item_search::WorkItemSearch::open(storage.pool()).await?;
@@ -366,6 +459,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         github_client_id,
         github_client_secret,
         admin_github_logins,
+        trusted_proxies,
     } = args.auth;
     let auth_config = AuthConfig {
         origin,
@@ -374,6 +468,10 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         github_client_secret,
         admin_github_logins: auth::parse_github_logins(&admin_github_logins),
         github_endpoints: GitHubEndpoints::from_env(),
+        trusted_proxies: trusted_proxies
+            .into_iter()
+            .filter(|proxy| !proxy.trim().is_empty())
+            .collect(),
     };
     let (auth_service, auth_runtime) =
         auth::build_auth(db.clone(), storage.pool().clone(), auth_config)
@@ -404,6 +502,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         signer,
         secrets,
         data_dir: data_dir.to_path_buf(),
+        background: background.clone(),
         vuln_db: server::vuln_db::VulnStore::new(data_dir),
         auth: auth_service,
         auth_runtime,
@@ -417,20 +516,6 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     if let Err(error) = server::project_data::sweep(&state).await {
         tracing::warn!("could not look for the files of deleted projects: {error:#}");
     }
-    server::ci_automation::spawn(&state);
-    server::ci_effects::spawn_local_pool(state.clone());
-    server::ci_schedules::spawn_scheduler(state.clone());
-    server::ci_scratch::spawn_expiry_janitor(state.clone());
-    server::ci_debug::spawn_janitor(state.clone());
-    server::ci_runner_api::spawn_lease_reaper(state.clone());
-    server::ci_repro::spawn_janitor(state.clone());
-    server::settings_deletion::spawn_due_janitor(state.clone());
-    server::lock_update::spawn_scheduler(state.clone());
-    server::proposals::pins::spawn_updater(state.clone());
-    server::nix_ecosystem::spawn_backfill(state.clone());
-    if let Some(feeds) = vuln_feeds {
-        server::vuln_feed::spawn_daily_refresh(state.vuln_db.clone(), feeds);
-    }
 
     // `npm run` builds the artifact and exports its path and fingerprint.
     let path = std::env::var("TREAT_TEST_BUN_ARTIFACT")
@@ -441,9 +526,8 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     // SAFETY: setup copies the trusted checkout's published artifact and its fingerprint.
     let artifact = unsafe { treat::Artifact::load(Path::new(&path), fingerprint) }?;
     let auth = state.auth.clone();
-    let live = state.live.clone();
     let page_state = state.clone();
-    let tracker = treat::Tracker::new(auth.clone());
+    let tracker = treat::Tracker::new(server::accounts::Watched::new(&state));
     // A fresh key per start: one process, and a restart already drops every older grant.
     let mut reactive_key = [0u8; 32];
     getrandom::fill(&mut reactive_key)
@@ -452,15 +536,16 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         .tracker(&tracker)
         .key(reactive_key)
         .build()?;
-    let (router, app) = App::builder(state)
+    let (router, app) = App::builder(state.clone())
         .artifact(artifact)
         .tracker(&tracker)
         .reactive(&reactive)
         .workers(NonZeroUsize::MIN)
         .assets(storage.assets())
+        .shutdown_wait(shutdown)
         .start()
         .await?;
-    live.set_cache(app.cache());
+    state.live.set_cache(app.cache());
     let router = router
         .layer(treat::axum::middleware::from_fn_with_state(
             page_state,
@@ -474,16 +559,45 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         .layer(treat::axum::middleware::from_fn(api::private_answers))
         .layer(treat::axum::middleware::from_fn(deny_framing))
         .layer(TraceLayer::new_for_http());
-    let listener = treat::bind(args.listen)
-        .await
-        .with_context(|| format!("failed to listen on {}", args.listen))?;
+    // Until here, a signal ends the process at once.
+    let signals = Signals::new().context("failed to install the handlers of SIGINT and SIGTERM")?;
+    // Last, so that a start that fails has claimed no job.
+    start_loops(
+        state,
+        Duration::from_secs(args.project_idle_secs),
+        vuln_feeds,
+    );
     tracing::info!(
         "shelter-server listening on http://{} (store: {})",
         listener.local_addr()?,
         storage.description()
     );
-    treat::serve(listener, router, app).await?;
+    let server = treat::serve(listener, router, app).with_graceful_shutdown(background.closed());
+    background
+        .serve(server.into_future(), signals, shutdown)
+        .await?;
     Ok(())
+}
+
+/// Starts the loops of the serving process, which end with `state.background`.
+fn start_loops(state: AppState, project_idle: Duration, vuln_feeds: Option<Feeds>) {
+    let background = state.background.clone();
+    state.registry.spawn_janitor(&background, project_idle);
+    server::accounts::spawn_watcher(state.clone());
+    server::ci_automation::spawn(&state);
+    server::ci_effects::spawn_local_pool(state.clone());
+    server::ci_schedules::spawn_scheduler(state.clone());
+    server::ci_scratch::spawn_expiry_janitor(state.clone());
+    server::ci_debug::spawn_janitor(state.clone());
+    server::ci_runner_api::spawn_lease_reaper(state.clone());
+    server::ci_repro::spawn_janitor(state.clone());
+    server::settings_deletion::spawn_due_janitor(state.clone());
+    server::lock_update::spawn_scheduler(state.clone());
+    server::proposals::pins::spawn_updater(state.clone());
+    server::nix_ecosystem::spawn_backfill(state.clone());
+    if let Some(feeds) = vuln_feeds {
+        server::vuln_feed::spawn_daily_refresh(&background, state.vuln_db, feeds);
+    }
 }
 
 /// Keeps other sites from framing Shelter's pages (`X-Frame-Options: SAMEORIGIN`), so no page can

@@ -1,22 +1,25 @@
-//! Invite-only GitHub sign-in on `treat-auth`, Shelter's guards, and API token callers.
+//! Invite-only GitHub sign-in on `treat-auth`, Shelter's guards, and API token callers. Bans and
+//! server admins are in [`accounts`](crate::server::accounts).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use chrono::{DateTime, Utc};
-use sea_orm::sea_query::Expr;
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use sea_orm::sea_query::{Expr, ExprTrait as _, OnConflict, SimpleExpr};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait,
-    FromQueryResult, IntoActiveModel, JoinType, QueryFilter, QueryOrder, QuerySelect,
-    RelationTrait, TransactionTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, DatabaseTransaction,
+    DbErr, EntityTrait, FromQueryResult, IntoActiveModel, JoinType, QueryFilter, QueryOrder,
+    QuerySelect, RelationTrait,
 };
 use serde::Deserialize;
 use sha2::Digest as _;
 use treat::IntoError as _;
-use treat::axum::http::{HeaderMap, header};
+use treat::axum::http::{HeaderMap, StatusCode, header};
 use treat::axum::response::Response;
 use treat::extract::{Extract, FromRequestContext, FromTreatRequest, Guard, Run};
 use treat::form::{ActionResult, ValidatedForm};
@@ -24,15 +27,18 @@ use treat::schema::issue as field_issue;
 use treat::{FailureStatus, RequestContext, ResponseHeaders};
 use treat_auth::reqwest;
 use treat_auth::{
-    Action, Auth, AuthStore as _, Bearer, BuildError, Callback, Caller, ClientAddress, Decision,
-    Event, Identity, Mail, Mailer, MaybeSignedIn, NativeResponse, NewUser, Provider,
-    SESSION_COOKIE, ServerSessions, Session, SessionKey, SignedOut, SqlStore, Users, codes,
+    Action, ApiTokenKey, Auth, AuthStore as _, Bearer, BuildError, Callback, Caller, ClientAddress,
+    Decision, Event, Identity, Mail, Mailer, MaybeSignedIn, NativeResponse, NewUser, Provider,
+    SESSION_COOKIE, ServerSessions, Session, SessionKey, SignedOut, SqlStore, Throttle, Users,
+    codes,
 };
 
 use crate::AppState;
-use crate::server::entities::{server_invite, user};
+use crate::server::accounts::Streams;
+use crate::server::entities::{listed_admin, server_invite, user};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::page_cache::Fill;
+use crate::server::projects;
 use crate::server::tokens;
 use crate::server::typeid::{ServerInviteId, UserId};
 
@@ -85,6 +91,8 @@ pub struct AuthConfig {
     pub github_client_secret: Option<String>,
     pub admin_github_logins: BTreeSet<String>,
     pub github_endpoints: GitHubEndpoints,
+    /// Addresses and networks of reverse proxies, whose `X-Forwarded-For` names the client.
+    pub trusted_proxies: Vec<String>,
 }
 
 /// Normalizes a GitHub username (`login`): trims whitespace, strips a leading `@`, and lowercases.
@@ -109,6 +117,9 @@ pub(crate) fn non_blank(value: Option<&str>) -> Option<&str> {
 struct GitHub {
     http: reqwest::Client,
     api_base: String,
+    /// The OAuth app's client ID and secret, which raise GitHub's limit from 60 requests an hour
+    /// for each address to 5,000 for the app.
+    app: Option<(String, String)>,
     admin_logins: BTreeSet<String>,
 }
 
@@ -120,16 +131,16 @@ impl GitHub {
     }
 
     async fn login_by_id(&self, subject: &str) -> treat::Result<Option<String>> {
-        let response = self
-            .get(&format!("/user/{subject}"))
-            .send()
-            .await
-            .map_err(|err| {
-                treat::Error::internal(format!(
-                    "failed to query GitHub user by id: {}",
-                    err.without_url()
-                ))
-            })?;
+        let mut request = self.get(&format!("/user/{subject}"));
+        if let Some((id, secret)) = &self.app {
+            request = request.basic_auth(id, Some(secret));
+        }
+        let response = request.send().await.map_err(|err| {
+            treat::Error::internal(format!(
+                "failed to query GitHub user by id: {}",
+                err.without_url()
+            ))
+        })?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -164,16 +175,12 @@ impl Users for ShelterUsers {
 
     async fn create(&self, new: NewUser<'_>) -> treat::Result<user::Model> {
         let id = UserId::new();
-        let placeholder_username = format!("gh_{id}");
-        let placeholder_email = new
-            .email
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("{id}@users.noreply.github.com"));
+        let email = new.email.map(str::to_owned);
         let model = user::ActiveModel {
+            username: Set(placeholder_username(&id)),
+            email: Set(email.unwrap_or_else(|| placeholder_email(&id))),
             id: Set(id),
             display_name: Set("GitHub User".to_owned()),
-            username: Set(placeholder_username),
-            email: Set(placeholder_email),
             bio: Set(String::new()),
             avatar_url: Set(None),
             is_admin: Set(false),
@@ -207,7 +214,17 @@ impl Users for ShelterUsers {
                     return Ok(Decision::Refuse);
                 };
                 if self.github.admin_logins.contains(&login) {
-                    return Ok(Decision::Allow);
+                    let holder = listed_admin::Entity::find_by_id(&login)
+                        .one(&self.db)
+                        .await?;
+                    if holder.is_none_or(|holder| holder.github_id == subject) {
+                        return Ok(Decision::Allow);
+                    }
+                    tracing::warn!(
+                        github_login = %login,
+                        github_id = %subject,
+                        "a login of the admin list belongs to another GitHub account now"
+                    );
                 }
                 let invited = server_invite::Entity::find()
                     .filter(server_invite::Column::GithubLogin.eq(&login))
@@ -224,6 +241,17 @@ impl Users for ShelterUsers {
             _ => Ok(Decision::Allow),
         }
     }
+}
+
+/// The username of an account until its sign-in reads that of GitHub, and of one whose login
+/// another account took over.
+fn placeholder_username(id: &UserId) -> String {
+    format!("gh_{id}")
+}
+
+/// Like [`placeholder_username`].
+fn placeholder_email(id: &UserId) -> String {
+    format!("{id}@users.noreply.github.com")
 }
 
 /// Logs `treat-auth` security notices instead of sending them.
@@ -247,10 +275,21 @@ pub struct AuthRuntime {
     /// The auth store of `treat-auth`, read by [`token_user`] for the API tokens that reach the
     /// server outside a Treat request context (HTTP Basic passwords, Git Smart HTTP).
     pub tokens: SqlStore,
+    /// The open live streams, which a ban closes.
+    pub streams: Streams,
+    /// Signs the challenges of [`signing_keys`](crate::server::signing_keys).
+    pub(crate) challenge_key: [u8; 32],
 }
 
 /// How long GitHub may take for one answer.
-const GITHUB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const GITHUB_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a browser session lives from its sign-in.
+pub(crate) const SESSION_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// How often one client address may fail each step of signing in (a callback from GitHub, a bearer
+/// token, the user code of a device) in a minute.
+pub(crate) const SIGN_IN_ATTEMPTS: u64 = 30;
 
 pub fn build_auth(
     db: DatabaseConnection,
@@ -269,9 +308,13 @@ pub fn build_auth(
         .to_owned();
     let provider = github_provider(&config, &api_base);
     let github_enabled = provider.is_some();
+    let app = non_blank(config.github_client_id.as_deref())
+        .zip(non_blank(config.github_client_secret.as_deref()))
+        .map(|(id, secret)| (id.to_owned(), secret.to_owned()));
     let github = Arc::new(GitHub {
         http: http.clone(),
         api_base,
+        app,
         admin_logins: config.admin_github_logins,
     });
     let users = ShelterUsers {
@@ -282,9 +325,10 @@ pub fn build_auth(
         .origin(&config.origin)
         .key(&config.auth_key)
         .mailer(LoggingMailer)
-        .sessions(ServerSessions::new())
+        .sessions(ServerSessions::new().lifetime(SESSION_LIFETIME))
         .on_signed_out(SignedOut::Redirect(treat::href!("/sign-in").into()))
-        .client_address(ClientAddress::peer())
+        .client_address(ClientAddress::forwarded(config.trusted_proxies))
+        .throttle(Throttle::recommended().attempts(SIGN_IN_ATTEMPTS, Duration::from_secs(60)))
         .http_client(http)
         .device_client(crate::server::device::client())
         .device_verification(crate::server::device::verification_path());
@@ -298,6 +342,11 @@ pub fn build_auth(
         github_enabled,
         origin,
         tokens: SqlStore::new(pool),
+        streams: Streams::default(),
+        challenge_key: blake3::derive_key(
+            "shelter 2026-12-27 signing key challenge",
+            &config.auth_key,
+        ),
     };
     Ok((auth, runtime))
 }
@@ -361,6 +410,13 @@ impl Visitor {
         self.session.0.as_ref()
     }
 
+    /// Whether the reads of the request are within the limits of visitors
+    /// ([`visitors`](crate::server::visitors)). Those of a shared page that renders for a user are
+    /// not.
+    pub fn is_limited(&self) -> bool {
+        self.user().is_none() && !self.fill.as_ref().is_some_and(Fill::is_of_user)
+    }
+
     /// Keeps the page that the request renders out of the cache.
     pub fn fail_page(&self) {
         if let Some(fill) = &self.fill {
@@ -385,13 +441,7 @@ impl Visitor {
 /// It keeps nothing, and a cookie that names no session costs one lookup by key, or none without
 /// the form of an ID. If the lookup fails, the request counts as a visitor's.
 pub async fn has_user(state: &AppState, headers: &HeaderMap) -> bool {
-    // Treat reads the one without the prefix in a development build, and the other in all others.
-    // A browser can have both, as cookies don't differ by port.
-    let unprefixed = SESSION_COOKIE.trim_start_matches("__Host-");
-    for name in [SESSION_COOKIE, unprefixed] {
-        let Some(key) = session_key(headers, name) else {
-            continue;
-        };
+    for key in session_keys(headers) {
         match is_live(&state.auth_runtime.tokens, &key).await {
             Ok(true) => return true,
             Ok(false) => {}
@@ -414,6 +464,20 @@ async fn is_live(store: &SqlStore, key: &SessionKey) -> treat::Result<bool> {
     Ok(store.session_version(&session.user).await? == Some(session.session_version))
 }
 
+/// The keys of the sessions that the cookies of `headers` name.
+///
+/// Treat reads the cookie without the prefix in a development build, and the other in all others. A
+/// browser can have both, as cookies don't differ by port.
+fn session_keys(headers: &HeaderMap) -> impl Iterator<Item = SessionKey> {
+    session_cookies()
+        .into_iter()
+        .filter_map(|name| session_key(headers, name))
+}
+
+fn session_cookies() -> [&'static str; 2] {
+    [SESSION_COOKIE, SESSION_COOKIE.trim_start_matches("__Host-")]
+}
+
 /// The key of the session that the first cookie `name` of `headers` names, as Treat reads it.
 fn session_key(headers: &HeaderMap, name: &str) -> Option<SessionKey> {
     let id = headers
@@ -423,8 +487,58 @@ fn session_key(headers: &HeaderMap, name: &str) -> Option<SessionKey> {
         .flat_map(|cookies| cookies.split(';'))
         .filter_map(|cookie| cookie.split_once('='))
         .find_map(|(key, id)| (key.trim() == name).then(|| id.trim()))?;
+    session_key_of(id)
+}
+
+/// The key of the session with the ID `id`, if that has the form of one.
+fn session_key_of(id: &str) -> Option<SessionKey> {
     let form = id.len() == 64 && shelter_proto::ids::is_lower_hex(id);
     form.then(|| SessionKey::from_bytes(sha2::Sha256::digest(id).into()))
+}
+
+/// What a request signed in with, for work that goes on after it: signing out or revoking the
+/// token ends that too.
+#[derive(Clone, Debug)]
+pub enum Credential {
+    /// The sessions that the cookies name, of which one was read.
+    Sessions(Vec<SessionKey>),
+    Token(ApiTokenKey),
+}
+
+impl Credential {
+    pub(crate) fn of(headers: &HeaderMap) -> Self {
+        match protocol_credential(headers) {
+            Some(ProtocolCredential::Bearer(token)) => Self::Token(tokens::token_key(token)),
+            Some(ProtocolCredential::Basic(token)) => Self::Token(tokens::token_key(&token)),
+            None => Self::Sessions(session_keys(headers).collect()),
+        }
+    }
+
+    /// Fails with `401 unauthorized` once the session or the token has ended.
+    pub(crate) async fn check(&self, state: &AppState) -> ApiResult<()> {
+        let store = &state.auth_runtime.tokens;
+        let live = match self {
+            Self::Sessions(keys) => {
+                let mut live = false;
+                for key in keys {
+                    live = live || is_live(store, key).await.map_err(ApiError::internal)?;
+                }
+                live
+            }
+            Self::Token(key) => {
+                let found = store.api_token(key, tokens::now()).await;
+                found.map_err(ApiError::internal)?.is_some()
+            }
+        };
+        if live {
+            return Ok(());
+        }
+        Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "you signed out, or the API token was revoked",
+        ))
+    }
 }
 
 /// A native-route caller: a cookie session or a bearer API token.
@@ -577,6 +691,7 @@ impl FromTreatRequest<AppState> for RestOrDebugCaller {
         let caller = ApiCaller::from_treat_request(context, state).await?;
         Ok(Self(crate::server::ci_debug::DebugCaller::User(
             caller.0.into_user(),
+            Some(Credential::of(context.headers())),
         )))
     }
 }
@@ -613,7 +728,10 @@ impl FromTreatRequest<AppState> for RestOrDebugReader {
             may_upgrade: context.headers().contains_key(header::AUTHORIZATION)
                 || reader.0.is_none()
                 || context.same_origin(),
-            caller: reader.0.map(crate::server::ci_debug::DebugCaller::User),
+            caller: reader.0.map(|user| {
+                let credential = Some(Credential::of(context.headers()));
+                crate::server::ci_debug::DebugCaller::User(user, credential)
+            }),
         })
     }
 }
@@ -699,6 +817,14 @@ pub(crate) async fn active_user(state: &AppState, id: &UserId) -> ApiResult<user
         .ok_or_else(|| ApiError::forbidden("your account is banned or no longer exists"))
 }
 
+/// An SQL condition on the rows of `users`: accounts without a ban. For the users that something
+/// stored names; those of a request signed in, which a banned one can't.
+pub(crate) fn not_banned() -> SimpleExpr {
+    Expr::cust(
+        "NOT EXISTS (SELECT 1 FROM treat_auth_accounts ban WHERE ban.user_id = users.id AND ban.banned)",
+    )
+}
+
 /// A signed-in server administrator (`user.is_admin`).
 #[derive(Clone, Debug)]
 pub struct Admin(pub Session<ShelterUsers>);
@@ -753,7 +879,7 @@ struct GitHubUserEmail {
 }
 
 /// Syncs GitHub identity fields and, until customized in Shelter, the display name and bio.
-/// Also grants bootstrap admins their role and marks any matching invite as accepted.
+/// Also makes the first account of a listed login an admin and marks any matching invite as accepted.
 pub async fn sync_github_profile(
     state: &AppState,
     existing: &user::Model,
@@ -779,15 +905,50 @@ pub async fn sync_github_profile(
 
     let login_lower = normalize_github_login(&profile.login);
     let email = resolve_github_email(github, token.access_token(), &profile, &login_lower).await;
-    let is_admin = existing.is_admin || github.admin_logins.contains(&login_lower);
 
-    // Take the write lock before checking the customization flag so sign-in cannot undo an edit.
-    let txn = state.db.begin().await?;
-    let mut active = existing.clone().into_active_model();
-    active.username = Set(profile.login.clone());
-    active.email = Set(email);
-    active.avatar_url = Set(profile.avatar_url.filter(|url| !url.trim().is_empty()));
-    active.is_admin = Set(is_admin);
+    // With the write lock from the start, so that a sign-in can't undo a profile edit.
+    let txn = projects::write_txn(state).await?;
+    let id = &existing.id;
+    // GitHub gave the login or the address to this account, so another one that still has it here
+    // hasn't signed in since it lost it.
+    let same_login = Expr::cust_with_values("lower(username) = ?", [login_lower.clone()]);
+    for (stale, column, placeholder) in [
+        (
+            same_login,
+            user::Column::Username,
+            placeholder_username as fn(&UserId) -> String,
+        ),
+        (
+            user::Column::Email.eq(&email),
+            user::Column::Email,
+            placeholder_email,
+        ),
+    ] {
+        let others = user::Entity::find()
+            .filter(stale)
+            .filter(user::Column::Id.ne(id.clone()))
+            .all(&txn)
+            .await?;
+        for other in others {
+            user::Entity::update_many()
+                .col_expr(column, Expr::value(placeholder(&other.id)))
+                .filter(user::Column::Id.eq(other.id))
+                .exec(&txn)
+                .await?;
+        }
+    }
+    let listed = github.admin_logins.contains(&login_lower)
+        && claim_listed_admin(&txn, &login_lower, &profile.id.to_string(), id).await?;
+    let mut active = user::ActiveModel {
+        id: Set(id.clone()),
+        username: Set(profile.login.clone()),
+        email: Set(email),
+        avatar_url: Set(profile.avatar_url.filter(|url| !url.trim().is_empty())),
+        ..Default::default()
+    };
+    if listed {
+        active.is_admin = Set(true);
+    }
     let mut updated = active.update(&txn).await?;
     if !updated.profile_customized {
         let mut active = updated.into_active_model();
@@ -797,8 +958,6 @@ pub async fn sync_github_profile(
         active.bio = Set(profile.bio.unwrap_or_default());
         updated = active.update(&txn).await?;
     }
-    txn.commit().await?;
-
     server_invite::Entity::update_many()
         .col_expr(
             server_invite::Column::AcceptedUserId,
@@ -807,10 +966,39 @@ pub async fn sync_github_profile(
         .col_expr(server_invite::Column::AcceptedAt, Expr::value(Utc::now()))
         .filter(server_invite::Column::GithubLogin.eq(&login_lower))
         .filter(server_invite::Column::AcceptedAt.is_null())
-        .exec(&state.db)
+        .exec(&txn)
         .await?;
+    txn.commit().await?;
 
     Ok(updated)
+}
+
+/// Binds `login` of the admin list to the GitHub account `github_id`, and tells whether that makes
+/// its user `user` an admin: only once, so that the role can be taken away again.
+async fn claim_listed_admin(
+    txn: &DatabaseTransaction,
+    login: &str,
+    github_id: &str,
+    user: &UserId,
+) -> Result<bool, DbErr> {
+    let claim = listed_admin::ActiveModel {
+        github_login: Set(login.to_owned()),
+        github_id: Set(github_id.to_owned()),
+        user_id: Set(Some(user.clone())),
+        created_at: Set(Utc::now()),
+    };
+    // A row without a user is of an account that was deleted.
+    let again = OnConflict::column(listed_admin::Column::GithubLogin)
+        .update_column(listed_admin::Column::UserId)
+        .action_and_where(Expr::cust(
+            "listed_admins.github_id = excluded.github_id AND listed_admins.user_id IS NULL",
+        ))
+        .to_owned();
+    let claimed = listed_admin::Entity::insert(claim)
+        .on_conflict(again)
+        .exec_without_returning(txn)
+        .await?;
+    Ok(claimed > 0)
 }
 
 /// The email of `profile`: its public one, else the primary verified address, else another
@@ -863,24 +1051,105 @@ async fn resolve_github_email(
 /// The route of [`github_callback`].
 pub const GITHUB_CALLBACK: &str = "/sign-in/github/callback";
 
-/// Ends a sign-in with GitHub. It renders nothing, and waits for GitHub.
+/// Ends a sign-in with GitHub. It renders nothing, and waits for GitHub. A sign-in that fails goes
+/// back to `/sign-in`, which says why ([`SignInProblem`]).
 pub async fn github_callback(
     state: &AppState,
     context: &RequestContext,
     query: &Callback,
 ) -> Response {
     let response = NativeResponse::new();
-    let result = async {
-        let signed_in = state
-            .auth
-            .provider(GITHUB_PROVIDER)?
-            .callback(context, &response, query)
-            .await?;
-        sync_github_profile(state, &signed_in.user).await?;
-        Ok::<_, treat::Error>(treat::redirect_local(signed_in.next))
+    let provider = match state.auth.provider(GITHUB_PROVIDER) {
+        Ok(provider) => provider,
+        Err(error) => return response.into_response(error),
+    };
+    let signed_in = match provider.callback(context, &response, query).await {
+        Ok(signed_in) => signed_in,
+        Err(error) => return response.into_response(sign_in_again(&error, None)),
+    };
+    let Err(error) = sync_github_profile(state, &signed_in.user).await else {
+        return response.into_response(treat::redirect_local(signed_in.next));
+    };
+    // Without its profile the account may lack its name and its role. The next sign-in tries again.
+    let mut answer = response.into_response(sign_in_again(&error, Some(&signed_in.next)));
+    if let Err(error) = end_new_session(state, &signed_in.user, &mut answer).await {
+        return response_of(error);
     }
-    .await;
-    response.into_response(result.unwrap_or_else(|error| error))
+    answer
+}
+
+fn response_of(error: treat::Error) -> Response {
+    NativeResponse::new().into_response(error)
+}
+
+/// Ends the session of `user` whose cookie `answer` sets, and takes the cookie out.
+async fn end_new_session(
+    state: &AppState,
+    user: &user::Model,
+    answer: &mut Response,
+) -> treat::Result<()> {
+    let cookies: Vec<_> = answer
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .cloned()
+        .collect();
+    answer.headers_mut().remove(header::SET_COOKIE);
+    for cookie in cookies {
+        let session = cookie.to_str().ok().and_then(|cookie| {
+            let (name, id) = cookie.split(';').next()?.split_once('=')?;
+            let ours = session_cookies().contains(&name.trim());
+            ours.then(|| session_key_of(id.trim()))?
+        });
+        match session {
+            Some(key) => {
+                state.auth.revoke(user, &key).await?;
+            }
+            None => {
+                answer.headers_mut().append(header::SET_COOKIE, cookie);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Why a sign-in failed, as `/sign-in?problem=…` says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignInProblem {
+    /// The account is not invited, or banned.
+    Refused,
+    TooManyAttempts,
+    /// Cancelled at GitHub, too old, or GitHub did not answer.
+    Failed,
+}
+
+impl SignInProblem {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Refused => "refused",
+            Self::TooManyAttempts => "too_many_attempts",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Goes back to `/sign-in`, which shows the problem that `error` is, and then to `next`.
+fn sign_in_again(error: &treat::Error, next: Option<&str>) -> treat::Error {
+    let problem = match error.code() {
+        Some(codes::REFUSED) => SignInProblem::Refused,
+        Some(codes::RATE_LIMITED) => SignInProblem::TooManyAttempts,
+        _ => SignInProblem::Failed,
+    };
+    if problem == SignInProblem::Failed {
+        tracing::warn!(%error, "a sign-in with GitHub failed");
+    }
+    let page = treat::href!("/sign-in");
+    let mut location = format!("{}?problem={}", page.as_str(), problem.as_str());
+    if let Some(next) = next {
+        let next = utf8_percent_encode(next, NON_ALPHANUMERIC);
+        location.push_str(&format!("&next={next}"));
+    }
+    treat::redirect_local(location)
 }
 
 /// Private account summary for the current viewer.
@@ -987,10 +1256,15 @@ pub struct ServerInviteSummary {
 #[treat::schema]
 #[derive(FromQueryResult)]
 pub struct ContributorSummary {
+    #[schema(as = String)]
+    pub id: UserId,
     pub username: String,
     pub display_name: String,
     pub avatar_url: Option<String>,
     pub is_admin: bool,
+    pub banned: bool,
+    /// The viewer, who can't ban themselves.
+    pub you: bool,
     pub created_at: DateTime<Utc>,
 }
 
@@ -1018,7 +1292,7 @@ pub struct RevokeInviteForm {
 #[treat::rpc]
 pub async fn contributor_admin(
     state: &AppState,
-    _admin: Extract<Admin>,
+    admin: Extract<Admin>,
 ) -> treat::Result<ContributorAdmin> {
     let invites = server_invite::Entity::find()
         .filter(server_invite::Column::AcceptedAt.is_null())
@@ -1037,12 +1311,15 @@ pub async fn contributor_admin(
     let people = user::Entity::find()
         .select_only()
         .columns([
+            user::Column::Id,
             user::Column::Username,
             user::Column::DisplayName,
             user::Column::AvatarUrl,
             user::Column::IsAdmin,
             user::Column::CreatedAt,
         ])
+        .expr_as(not_banned().not(), "banned")
+        .expr_as(user::Column::Id.eq(admin.user().id.clone()), "you")
         .order_by_desc(user::Column::IsAdmin)
         .order_by_asc(user::Column::CreatedAt)
         .order_by_asc(user::Column::Username)
@@ -1055,8 +1332,9 @@ pub async fn contributor_admin(
     })
 }
 
-/// Invites a GitHub username (admin only), then shows `/admin/invites`. Inviting a username
-/// twice keeps the first invite.
+/// Invites a GitHub username (admin only), then shows `/admin/invites`. A pending invite of the
+/// username stays as it is. One that was accepted is pending again, because the login may belong to
+/// another GitHub account now.
 #[treat::rpc(browser)]
 pub async fn create_invite(
     state: &AppState,
@@ -1077,8 +1355,18 @@ pub async fn create_invite(
         created_at: Set(Utc::now()),
         accepted_at: Set(None),
     })
-    .on_conflict_do_nothing_on([server_invite::Column::GithubLogin])
-    .exec(&state.db)
+    .on_conflict(
+        OnConflict::column(server_invite::Column::GithubLogin)
+            .update_columns([
+                server_invite::Column::InvitedByUserId,
+                server_invite::Column::AcceptedUserId,
+                server_invite::Column::CreatedAt,
+                server_invite::Column::AcceptedAt,
+            ])
+            .action_and_where(Expr::cust("server_invites.accepted_at IS NOT NULL"))
+            .to_owned(),
+    )
+    .exec_without_returning(&state.db)
     .await
     .map_err(treat::Error::from)?;
     Err(treat::redirect_local(treat::href!("/admin/invites")).into())

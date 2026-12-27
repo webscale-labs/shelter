@@ -18,6 +18,7 @@ import { SignInCard, WithAccount } from "@/components/shell/visiting";
 import { BackLink } from "@/components/text-links";
 import { Time } from "@/components/time";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Snippet } from "@/components/ui/snippet";
 import { shellWord } from "@/lib/commands";
@@ -35,7 +36,7 @@ import { LinkedProposals } from "./linked-proposals";
 import { MergeSetControls } from "./merge-set";
 import { PersonAvatar } from "./person-avatar";
 import { RepoTag } from "./repo-tag";
-import { CHECKS, COMPLEXITY, conflictsLabel, groupNumber, hiddenProposals, isActiveState, pendingCommentCount, proposalRef, signaturesLabel, unmergedGroups } from "./review-data";
+import { CHECKS, COMPLEXITY, conflictsLabel, groupCommits, groupNumber, hiddenProposals, isActiveState, pendingCommentCount, proposalRef, signaturesLabel, unmergedGroups } from "./review-data";
 import { ProposalChanges, ProposalEvolution, ProposalFiles } from "./review-tabs";
 import { CommitSignature } from "./signature";
 
@@ -47,7 +48,7 @@ const eventLabels = {
   cut_reconciled: "reconciled the cut points", group_updated: "updated a merge group", group_merged: "merged a group", state_changed: "changed the proposal state",
   link_added: "linked another proposal", link_removed: "removed a link to another proposal",
 };
-const revisionLabels = { opened: "opened revision", pushed: "pushed revision", auto_rebased: "auto-rebased the stack in revision", group_merged: "recorded a merge in revision" };
+const revisionLabels = { opened: "opened revision", pushed: "pushed revision", group_merged: "recorded a merge in revision" };
 const cutProblems = { not_in_stack: "no longer in the stack", head: "now at the head", not_choke_point: "no longer separates the stack", divergent: "has divergent commits", duplicate: "is a duplicate" };
 const gateErrors = { source_missing: "The proposal’s source ref is missing or conflicted", target_missing: "The target bookmark is missing or conflicted", stack_unavailable: "The stack could not be read" };
 const sideLayout = "grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_300px]";
@@ -118,7 +119,7 @@ export async function ProjectProposal({ path: project, number: id, tab: active, 
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <ProposalCheckout path={path} detail={detail} />
-            <ProposalMenu key={item.updated_at} path={path} detail={detail} />
+            <ProposalMenu path={path} detail={detail} />
           </div>
         </div>
       </header>
@@ -141,7 +142,7 @@ export async function ProjectProposal({ path: project, number: id, tab: active, 
         : active === "changes" ? <ProposalChanges {...props} />
           : active === "evolution" ? <ProposalEvolution {...props} />
             : active === "checks" ? <Checks path={path} number={item.number} detail={detail} hrefs={hrefs} groupId={searchParams.get("group")} />
-              : <Conversation path={path} detail={detail} progress={progress} hrefs={hrefs} next={next} visiting={visiting} />}
+              : <Conversation path={path} detail={detail} progress={progress} hrefs={hrefs} next={next} visiting={visiting} until={searchParams.get("until")} />}
     </section>
   );
 }
@@ -169,20 +170,18 @@ function ConflictNotice({ path, detail, changeHref }: { path: string; detail: Pr
   );
 }
 
-async function Conversation({ path, detail, progress, hrefs, next, visiting }: {
-  path: string; detail: ProposalDetail; progress: ProposalReviewProgress; hrefs: TabHrefs; next?: ProposalGroup; visiting: boolean;
+async function Conversation({ path, detail, progress, hrefs, next, visiting, until }: {
+  path: string; detail: ProposalDetail; progress: ProposalReviewProgress; hrefs: TabHrefs; next?: ProposalGroup; visiting: boolean; until: string | null;
 }) {
   const item = detail.proposal;
   const active = isActiveState(item.state);
-  const [timeline, links, threads] = await Promise.all([
-    proposalTimeline(path, item.number),
+  const [{ items: timeline, earlier, later, reviewers }, links, threads] = await Promise.all([
+    proposalTimeline(path, item.number, until),
     proposalLinks(path, item.number),
-    active && !visiting ? proposalThreads(path, item.number, null) : null,
+    visiting ? null : proposalThreads(path, item.number, null),
   ]);
   const pendingCount = pendingCommentCount(threads);
-  const reviews = new Map<string, NonNullable<ProposalTimelineItem["review"]>>();
-  for (const { review } of timeline) if (review) reviews.set(`${review.author}\0${review.group_id ?? ""}`, review);
-  const people = new Set([item.author, ...timeline.flatMap((entry) => [entry.actor, entry.review?.author].filter((name) => name != null))]);
+  const people = new Set([item.author, ...timeline.flatMap((entry) => entry.actor ?? []), ...reviewers.map((reviewer) => reviewer.username)]);
   const avatars = new Map((await userAvatars([...people])).map((person) => [person.username, person.avatarUrl]));
   return (
     <div className={sideLayout}>
@@ -192,7 +191,11 @@ async function Conversation({ path, detail, progress, hrefs, next, visiting }: {
           {detail.body ? <ProposalMarkdown path={path} head={item.head_commit_id} text={detail.body} /> : <p className={caption}>No description provided.</p>}
         </Card>
         <MergeStack path={path} detail={detail} hrefs={hrefs} />
-        {timeline.map((entry, index) => <Activity key={`${entry.created_at}:${index}`} path={path} entry={entry} detail={detail} hrefs={hrefs} avatars={avatars} />)}
+        <div id="activity" className="flex min-w-0 scroll-m-20 flex-col gap-3.5">
+          {earlier !== null && <Button size="sm" variant="secondary" className="self-start" render={<a href={`${withSearch(hrefs.conversation, new URLSearchParams({ until: earlier }))}#activity`} />}>Earlier activity</Button>}
+          {timeline.map((entry, index) => <Activity key={`${entry.created_at}:${index}`} path={path} entry={entry} detail={detail} hrefs={hrefs} avatars={avatars} />)}
+          {later && <Button size="sm" variant="secondary" className="self-start" render={<a href={`${hrefs.conversation}#activity`} />}>Latest activity</Button>}
+        </div>
         <WithAccount otherwise={<SignInCard>Sign in to comment or review.</SignInCard>}>
           <Card className="p-4"><ProposalComposer path={path} detail={detail} progress={progress} pendingCount={pendingCount} /></Card>
         </WithAccount>
@@ -201,9 +204,9 @@ async function Conversation({ path, detail, progress, hrefs, next, visiting }: {
         <MergeStatus detail={detail} path={path} next={next} links={links} hrefs={hrefs} visiting={visiting} />
         <Card className={sidebar}>
           <h2 className="font-semibold">Reviewers</h2>
-          {reviews.size === 0 ? <p className={caption}>No reviews yet.</p> : [...reviews.values()].map((review) => {
+          {reviewers.length === 0 ? <p className={caption}>No reviews yet.</p> : reviewers.map((review) => {
             const group = detail.groups.find((entry) => entry.id === review.group_id);
-            return <div key={review.id} className="flex flex-wrap items-center justify-between gap-1.5"><Actor name={review.author} avatarUrl={avatars.get(review.author)} /><span className={caption}>{verdictLabels[review.state]}{group && <LiningFigures>{` · Group ${groupNumber(detail, group)}`}</LiningFigures>}</span></div>;
+            return <div key={`${review.username}:${review.group_id ?? ""}`} className="flex flex-wrap items-center justify-between gap-1.5"><Actor name={review.username} avatarUrl={avatars.get(review.username)} /><span className={caption}>{verdictLabels[review.state]}{group && <LiningFigures>{` · Group ${groupNumber(detail, group)}`}</LiningFigures>}</span></div>;
           })}
         </Card>
         {detail.issues.length > 0 && <Card className={sidebar}>
@@ -224,7 +227,6 @@ function MergeStack({ path, detail, hrefs }: { path: string; detail: ProposalDet
   const cuts = new Set(unmergedGroups(detail).map((group) => group.boundary_change_id));
   const addable = detail.valid_cuts.filter((change) => !cuts.has(change));
   const addableSet = new Set(addable);
-  let offset = 0;
   return (
     <Card className="gap-0 overflow-hidden p-0">
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-3">
@@ -240,11 +242,10 @@ function MergeStack({ path, detail, hrefs }: { path: string; detail: ProposalDet
             <span className={`ml-auto ${caption}`}>{group.change_ids.length} {plural(group.change_ids.length, "change")} landed{group.merged_by && ` by ${group.merged_by}`} · View diff ›</span>
           </a>
         );
-        const commits = detail.commits.slice(offset, offset + group.change_ids.length);
-        offset += group.change_ids.length;
+        const commits = groupCommits(detail, group);
         return (
           <div key={group.id || index}>
-            {grouped && <div className="flex flex-wrap items-center gap-2 border-t bg-secondary/60 px-4 py-2">
+            {(grouped || group.state === "draft") && <div className="flex flex-wrap items-center gap-2 border-t bg-secondary/60 px-4 py-2">
               {group.state === "draft" || group.gates?.draft ? <Badge size="sm" tone="warning">Draft</Badge> : group.gates?.is_next && <Badge size="sm" tone="success">Next to merge</Badge>}
               <h3 className="font-semibold"><LiningFigures>{label}</LiningFigures></h3>
               <span className={`ml-auto ${caption}`}>{group.approved_by.length > 0 && `Approved by ${group.approved_by.join(", ")} · `}{group.change_ids.length} {plural(group.change_ids.length, "change")}</span>
@@ -345,10 +346,11 @@ function MergeStatus({ detail, path, next, links, hrefs, visiting }: { detail: P
       <h2 id={MERGE_HEADING} tabIndex={-1} className="font-semibold outline-none">{item.state === "closed" ? "Proposal closed" : item.state === "draft" ? "Draft proposal" : gates?.mergeable ? "Ready to merge" : "Merge status"}{grouped && nextNumber && <LiningFigures>{` · Group ${nextNumber}`}</LiningFigures>}</h2>
       {gates ? (
         <ul className="grid gap-1.5 text-caption">
+          {next.state === "draft" && <Gate pass={false}><LiningFigures>{`Group ${nextNumber} is a draft`}</LiningFigures></Gate>}
           <Gate pass={gates.checks.satisfied}>{CHECKS[gates.checks.status].label}</Gate>
           <Gate pass={gates.approvals.satisfied}>{gates.approvals.count}/{gates.approvals.required} required approvals{next.approved_by.length > 0 && ` · ${next.approved_by.join(", ")}`}</Gate>
           <Gate pass={gates.conflicts.conflicted_change_ids.length === 0}>{conflictsLabel(gates)}</Gate>
-          <Gate pass={gates.signatures.unverified_change_ids.length === 0}><Signatures gates={gates} hrefs={hrefs} /></Gate>
+          <Gate pass={gates.signatures.unverified_change_ids.length === 0 && !gates.signatures.needs_rebase}><Signatures gates={gates} hrefs={hrefs} /></Gate>
           {!gates.complexity.satisfied && <Gate pass={false}>{COMPLEXITY}</Gate>}
           {!gates.dependencies.satisfied
             ? <Gate pass={false}><Blocking path={path} gate={gates.dependencies} canEdit={detail.can_edit} /></Gate>

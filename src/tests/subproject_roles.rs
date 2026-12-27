@@ -245,10 +245,10 @@ impl Contested {
         let mut objects = Objects::new();
         let p1 = objects.commit_files(10, &[&t1], "docs", &[("a.md", "a\n"), ("c.md", "c\n")]);
         let p2 = objects.commit_files(11, &[&p1], "docs 2", &[("a.md", "a\n"), ("c.md", "d\n")]);
-        let pack = f.upload(objects).await;
+        f.push(objects, vec![update("next", None, Some(&p2))]).await;
         let author = f.user("author").await;
-        let source = |head: &Bytes| json!({ "anonymous": { "head_commit_id": hex::encode(head), "packs": [pack] } });
-        f.propose(&author, source(&p1)).await;
+        let source = json!({ "anonymous": { "head_commit_id": hex::encode(&p1), "packs": [] } });
+        f.propose(&author, source).await;
         f.configure_parent(|row| {
             row.trunk_merge_role = Set(ProjectRole::Maintainer);
             row.trunk_merge_approvals_required = Set(0);
@@ -489,7 +489,9 @@ async fn merges_and_pushes_follow_the_rules_of_the_parent() {
     })
     .await;
     let approve = async |user: &TestUser, counts: bool| {
-        let body = Some(json!({ "state": "approved" }));
+        let (_, detail) = f.rest(user, "GET", "proposals/1", &[], None).await;
+        let head = &detail["proposal"]["head_commit_id"];
+        let body = Some(json!({ "state": "approved", "head_commit_id": head }));
         let (status, review) = f.rest(user, "POST", "proposals/1/reviews", &[], body).await;
         assert_eq!(status, StatusCode::CREATED, "{review}");
         assert_eq!(review["counts"], counts, "{review}");
@@ -545,7 +547,7 @@ async fn merges_and_pushes_follow_the_rules_of_the_parent() {
     f.plans(&maintainer, 1).await;
     f.configure_parent(|row| row.trunk_merge_server_signed = Set(false))
         .await;
-    assert_eq!(f.blocked(&maintainer, 1).await.0, "signature_required");
+    assert_eq!(f.blocked(&maintainer, 1).await.0, "not_mergeable");
     f.configure_parent(|row| {
         row.trunk_merge_changes_signed = Set(false);
         row.trunk_merge_server_signed = Set(true);
@@ -662,6 +664,7 @@ fn form(path: &str, settings: &GeneralSettings) -> SaveProjectSettings {
     SaveProjectSettings {
         path: path.into(),
         project_id: settings.id.clone(),
+        opened: settings.opened.clone(),
         description: settings.description.clone(),
         default_bookmark: settings.default_bookmark.clone(),
         role: settings.role,

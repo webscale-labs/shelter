@@ -3,7 +3,9 @@ import { visitingViewer } from "$/viewer";
 import { RepoTag, repoOf } from "@/components/proposals/repo-tag";
 import { signInHref } from "@/components/shell/links";
 import { ProjectShell } from "@/components/shell/project-shell";
-import { type ProjectRoute, projectPath, projectSection, wikiHref } from "@/lib/project-route";
+import { Time } from "@/components/time";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { type ProjectRoute, projectHref, projectPath, projectSection, wikiHref } from "@/lib/project-route";
 
 import type { LayoutProps } from "./$types";
 
@@ -39,9 +41,11 @@ const OPEN_ROUTES = new Set<string>([
 export default async function ProjectLayout({ request, response, children }: LayoutProps) {
   const path = projectPath(request.params);
   const [project, viewer] = await Promise.all([projectHeader(path), visitingViewer()]);
+  const params = request.searchParams;
+  // The server searches only for users.
+  const searching = ["q", "author"].some((name) => params.get(name)?.trim()) || params.getAll("label").length > 1;
   // A visitor gets the same answer for a missing project, so it doesn't say whether there is one.
-  const editing = request.searchParams.has("edit");
-  if (viewer === null && (project === null || editing || !OPEN_ROUTES.has(request.routeId?.slice("/[owner]/[project]".length) ?? "none"))) {
+  if (viewer === null && (project === null || params.has("edit") || searching || !OPEN_ROUTES.has(request.routeId?.slice("/[owner]/[project]".length) ?? "none"))) {
     return response.redirectLocal(signInHref(request.pathname, request.searchParams));
   }
   if (project === null) return response.notFound();
@@ -51,6 +55,12 @@ export default async function ProjectLayout({ request, response, children }: Lay
 
   return (
     <ProjectShell project={project} section={section} clonePath={section === "wiki" && project.hasWiki ? wiki : project.path} viewer={viewer}>
+      {project.deleteAt !== null && (
+        <Alert tone="danger">
+          <AlertTitle>This project will be deleted on <Time value={project.deleteAt} format="dateTime" /></AlertTitle>
+          <AlertDescription>You can cancel this in the <a href={`${projectHref(project.path, "/settings")}#danger-zone`}>project settings</a>.</AlertDescription>
+        </Alert>
+      )}
       {!own && (
         <p className="flex min-w-0 items-center gap-2 text-caption text-muted-foreground">
           <RepoTag repo={repoOf(path)} />

@@ -591,9 +591,10 @@ pub async fn wiki_page(
     version: Option<String>,
     page: String,
 ) -> ApiResult<WikiView> {
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
+    let (path, permit) = visitors::page_read(state, &visitor, &path).await?;
     let version = version.unwrap_or_default();
-    view(state, visitor.user(), path.as_str(), &version, &page)
+    let view = view(state, visitor.user(), path.as_str(), &version, &page);
+    visitors::within(&permit, view)
         .await
         // A user may read the version that a visitor may not.
         .inspect_err(|err| {
@@ -701,7 +702,7 @@ pub async fn wiki_links(
     file: String,
     targets: Vec<String>,
 ) -> ApiResult<Vec<WikiLink>> {
-    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
+    let (path, permit) = visitors::page_read(state, &visitor, &path).await?;
     let project = project_of(state, visitor.user(), path.as_str()).await?;
     let mut texts = targets.iter().chain([&file]);
     if targets.len() > MAX_LINKS || texts.any(|text| text.len() > MAX_LINK_BYTES) {
@@ -719,7 +720,7 @@ pub async fn wiki_links(
         &commit_id,
     )
     .await?;
-    wiki.links(state, &commit, &file, &targets).await
+    visitors::within(&permit, wiki.links(state, &commit, &file, &targets)).await
 }
 
 impl Wiki {

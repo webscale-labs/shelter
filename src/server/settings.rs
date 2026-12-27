@@ -1,9 +1,14 @@
 //! Maintainer-only project settings.
+//!
+//! A form saves only what its user changed, so that a page that was open for a while doesn't undo
+//! what someone else changed meanwhile. It sends back what it was opened with ([`Opened`]), and
+//! [`changed`] finds the changes and refuses those of a value that has moved (`409 stale_state`).
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
+use serde::{Deserialize, Serialize};
 use shelter_proto::http::{error_code, is_valid_project_segment, split_subproject_path};
 use shelter_proto::pb;
 use treat::FailureStatus;
@@ -23,6 +28,7 @@ use crate::server::proposals::links;
 use crate::server::settings_deletion::{cancel_deletion, deletion_due, schedule_deletion};
 use crate::server::settings_issue_types::{self, IssueFieldInput, SettingsIssueType};
 use crate::server::subprojects;
+use crate::server::typeid::ProjectId;
 
 #[treat::schema]
 pub struct GeneralSettings {
@@ -45,6 +51,57 @@ pub struct GeneralSettings {
     /// Whether the viewer is a project admin, who alone can change the trunk bookmark and the
     /// trunk rules.
     pub can_edit_trunk: bool,
+    /// For [`SaveProjectSettings::opened`].
+    pub opened: String,
+}
+
+/// The values that a settings form was opened with.
+#[derive(Serialize, Deserialize)]
+struct Opened<Rules> {
+    description: String,
+    default_bookmark: String,
+    rules: Rules,
+}
+
+/// The `opened` value of a form for `project`, whose merge rules are `rules` if it has them.
+pub(crate) fn opened<Rules: Serialize>(
+    project: &project::Model,
+    rules: Rules,
+) -> ApiResult<String> {
+    serde_json::to_string(&Opened {
+        description: project.description.clone(),
+        default_bookmark: project.default_bookmark.clone(),
+        rules,
+    })
+    .map_err(ApiError::internal)
+}
+
+fn read_opened<Rules: serde::de::DeserializeOwned>(text: &str) -> ApiResult<Opened<Rules>> {
+    serde_json::from_str(text)
+        .map_err(|_| ApiError::bad_request("bad_form", "This page is too old. Reload it."))
+}
+
+/// The value to save for a setting that a form has as `wanted`: `None` if its user left it as it
+/// was `opened`, or it is so already. If someone else changed `current` meanwhile, it fails with
+/// `409 stale_state`, which names the setting as `what`.
+pub(crate) fn changed<T: PartialEq>(
+    what: &str,
+    opened: &T,
+    wanted: T,
+    current: &T,
+) -> ApiResult<Option<T>> {
+    if wanted == *opened || wanted == *current {
+        return Ok(None);
+    }
+    if current != opened {
+        return Err(ApiError::conflict(
+            "stale_state",
+            format!(
+                "Someone else changed {what} meanwhile. Reload the page, then change it again."
+            ),
+        ));
+    }
+    Ok(Some(wanted))
 }
 
 #[treat::schema]
@@ -122,7 +179,9 @@ pub async fn general_settings(
     let bookmarks = bookmark_choices(state, &project)
         .await
         .map_err(ApiError::into_error)?;
+    let opened = opened(&project, shown(rules)).map_err(ApiError::into_error)?;
     Ok(Some(GeneralSettings {
+        opened,
         id: project.id.into_string(),
         parent: path.parent().map(str::to_owned),
         description: project.description,
@@ -138,6 +197,14 @@ pub async fn general_settings(
         pin_updates_manual_only: project.pin_updates_manual_only,
         can_edit_trunk,
     }))
+}
+
+/// `rules` as the form shows them.
+fn shown(rules: MergeRules) -> MergeRules {
+    MergeRules {
+        approvals_required: rules.approvals_required.clamp(0, 10),
+        ..rules
+    }
 }
 
 /// The bookmarks that can be the trunk of `project`: those without a conflict, and the current one,
@@ -164,6 +231,8 @@ pub(crate) async fn bookmark_choices(
 pub struct SaveProjectSettings {
     pub path: String,
     pub project_id: String,
+    /// [`GeneralSettings::opened`] of the page with the form.
+    pub opened: String,
     #[check(max_bytes(2048))]
     pub description: String,
     #[check(min_length(1))]
@@ -220,9 +289,9 @@ pub async fn set_pin_updates_manual_only(
     Ok(manual_only)
 }
 
-/// Saves `form` over `project`. A maintainer may save the description; changing the trunk
-/// bookmark or a trunk rule (compared with [`projects::merge_rules`]) needs a project admin. The
-/// rules of a subproject can't change, because they are its parent's.
+/// Saves what the user of `form` changed in `project`. A maintainer may change the description; the
+/// trunk bookmark and the trunk rules need a project admin. The rules of a subproject can't change,
+/// because they are its parent's.
 async fn apply_settings(
     state: &AppState,
     viewer: &user::Model,
@@ -230,7 +299,8 @@ async fn apply_settings(
     form: SaveProjectSettings,
 ) -> ActionResult<()> {
     let path = projects::storage_path(&project)?;
-    let rules = MergeRules {
+    let opened: Opened<MergeRules> = read_opened(&form.opened)?;
+    let wanted = MergeRules {
         role: form.role,
         approvals_required: if form.require_approvals {
             form.approvals
@@ -243,33 +313,30 @@ async fn apply_settings(
         no_conflicts: form.no_conflicts,
         admin_push: form.admin_push,
     };
-    let current = projects::merge_rules(&state.db, &project)
-        .await
-        .map_err(treat::Error::from)?;
-    let rules_changed = rules != current;
-    if rules_changed && let Some(parent) = path.parent() {
-        return Err(treat::Error::public(format!(
-            "{path} has the trunk rules of {parent}. Change them in the settings of {parent}."
-        ))
-        .with_status(FailureStatus::BAD_REQUEST)
-        .into());
-    }
-    if rules_changed
-        && !projects::project_admin(&state.db, &project.id, viewer)
+    if wanted != opened.rules {
+        if let Some(parent) = path.parent() {
+            return Err(treat::Error::public(format!(
+                "{path} has the trunk rules of {parent}. Change them in the settings of {parent}."
+            ))
+            .with_status(FailureStatus::BAD_REQUEST)
+            .into());
+        }
+        if !projects::project_admin(&state.db, &project.id, viewer)
             .await
-            .map_err(treat::Error::from)?
-    {
-        return Err(admins_only().into());
+            .map_err(ApiError::from)?
+        {
+            return Err(admins_only().into());
+        }
     }
-    save_details(
+    let details = plan_details(
         state,
         viewer,
         &project,
+        &opened,
         &form.description,
         &form.default_bookmark,
-    )
-    .await
-    .map_err(|err| {
+    );
+    let details = details.await.map_err(|err| {
         if err.code != "unknown_bookmark" {
             return err.into();
         }
@@ -278,54 +345,93 @@ async fn apply_settings(
                 .at(treat::field!(SaveProjectSettings.default_bookmark)),
         )
     })?;
-    if !rules_changed {
-        return Ok(());
+    if wanted != opened.rules && save_rules(state, &project.id, &opened.rules, wanted).await? {
+        // An open proposal shows other gates, and an open wiki editor may have to close.
+        state.live.touch(path.as_str()).await;
     }
-    // The registry owns the description and bookmark; update only the policy columns here.
-    project::ActiveModel {
-        id: Set(project.id),
-        trunk_merge_role: Set(rules.role),
-        trunk_merge_approvals_required: Set(rules.approvals_required),
-        trunk_merge_checks_pass: Set(rules.checks_pass),
-        trunk_merge_changes_signed: Set(rules.changes_signed),
-        trunk_merge_server_signed: Set(rules.server_signed),
-        trunk_merge_no_conflicts: Set(rules.no_conflicts),
-        trunk_moved_by_admin_push: Set(rules.admin_push),
-        ..Default::default()
-    }
-    .update(&state.db)
-    .await
-    .map_err(treat::Error::from)?;
-    // An open proposal shows other gates, and an open wiki editor may have to close.
-    state.live.touch(path.as_str()).await;
+    save_details(state, &project, details).await?;
     Ok(())
+}
+
+/// Changes the merge rules of `project` where `wanted` differs from what the form was `opened`
+/// with, and tells whether that changed any.
+async fn save_rules(
+    state: &AppState,
+    project: &ProjectId,
+    opened: &MergeRules,
+    wanted: MergeRules,
+) -> ApiResult<bool> {
+    let txn = projects::write_txn(state).await?;
+    let row = project::Entity::find_by_id(project.clone())
+        .one(&txn)
+        .await?;
+    let row = row.ok_or_else(|| ApiError::project_not_found(project))?;
+    let current = shown(projects::merge_rules(&txn, &row).await?);
+    let mut active = project::ActiveModel {
+        id: Set(project.clone()),
+        ..Default::default()
+    };
+    macro_rules! change {
+        ($($rule:ident => $column:ident, $what:literal;)*) => {$(
+            if let Some(value) = changed($what, &opened.$rule, wanted.$rule, &current.$rule)? {
+                active.$column = Set(value);
+            }
+        )*};
+    }
+    change! {
+        role => trunk_merge_role, "who can merge into trunk";
+        approvals_required => trunk_merge_approvals_required, "the approvals that trunk needs";
+        checks_pass => trunk_merge_checks_pass, "the trunk rule about checks";
+        changes_signed => trunk_merge_changes_signed, "the trunk rule about signatures";
+        server_signed => trunk_merge_server_signed, "the trunk rule about Shelter’s signature";
+        no_conflicts => trunk_merge_no_conflicts, "the trunk rule about conflicts";
+        admin_push => trunk_moved_by_admin_push, "whether admins can push to trunk";
+    }
+    if !active.is_changed() {
+        return Ok(false);
+    }
+    active.update(&txn).await?;
+    txn.commit().await?;
+    Ok(true)
 }
 
 fn admins_only() -> ApiError {
     ApiError::forbidden("Only project admins can change trunk rules and the trunk bookmark")
 }
 
-/// Saves the description and the trunk bookmark of `project`, which `viewer` maintains. Another
-/// bookmark needs a project admin (`forbidden`), and must exist without a conflict
-/// (`unknown_bookmark`).
-pub(crate) async fn save_details(
+/// What to change of the description and the trunk bookmark of `project`, which `viewer` maintains,
+/// for a form with the values `opened`. Another bookmark needs a project admin (`forbidden`), and
+/// must exist without a conflict (`unknown_bookmark`).
+async fn plan_details<Rules>(
     state: &AppState,
     viewer: &user::Model,
     project: &project::Model,
+    opened: &Opened<Rules>,
     description: &str,
     default_bookmark: &str,
-) -> ApiResult<()> {
-    let path = projects::storage_path(project).map_err(ApiError::internal)?;
-    let moved = default_bookmark != project.default_bookmark;
-    if moved {
+) -> ApiResult<pb::UpdateProjectRequest> {
+    let description = changed(
+        "the description",
+        &opened.description.trim(),
+        description.trim(),
+        &project.description.trim(),
+    )?;
+    let default_bookmark = changed(
+        "the trunk bookmark",
+        &opened.default_bookmark.as_str(),
+        default_bookmark,
+        &project.default_bookmark.as_str(),
+    )?;
+    if let Some(bookmark) = default_bookmark {
         if !projects::project_admin(&state.db, &project.id, viewer).await? {
             return Err(admins_only());
         }
+        let path = projects::storage_path(project).map_err(ApiError::internal)?;
         let refs = crate::server::reads::refs(state, &path).await?;
         if !refs
             .bookmarks
             .iter()
-            .any(|r| r.name == default_bookmark && !r.conflicted)
+            .any(|r| r.name == bookmark && !r.conflicted)
         {
             return Err(ApiError::bad_request(
                 "unknown_bookmark",
@@ -333,15 +439,47 @@ pub(crate) async fn save_details(
             ));
         }
     }
-    let request = pb::UpdateProjectRequest {
-        description: Some(description.trim().to_owned()),
-        // An unchanged bookmark stays out of the update, so it cannot undo a concurrent change.
-        default_bookmark: moved.then(|| default_bookmark.to_owned()),
+    Ok(pb::UpdateProjectRequest {
+        description: description.map(str::to_owned),
+        default_bookmark: default_bookmark.map(str::to_owned),
         ..Default::default()
-    };
+    })
+}
+
+async fn save_details(
+    state: &AppState,
+    project: &project::Model,
+    details: pb::UpdateProjectRequest,
+) -> ApiResult<()> {
+    if details.description.is_none() && details.default_bookmark.is_none() {
+        return Ok(());
+    }
+    let path = projects::storage_path(project).map_err(ApiError::internal)?;
     let id = Ok(Some(projects::storage_id(project)));
-    projects::update(state, &path, id, request).await?;
+    projects::update(state, &path, id, details).await?;
     Ok(())
+}
+
+/// Saves what the user of a form changed of the description and the trunk bookmark of `project`,
+/// which has no merge rules of its own. `opened` is that of [`opened`].
+pub(crate) async fn save_form_details(
+    state: &AppState,
+    viewer: &user::Model,
+    project: &project::Model,
+    opened: &str,
+    description: &str,
+    default_bookmark: &str,
+) -> ApiResult<()> {
+    let opened: Opened<()> = read_opened(opened)?;
+    let details = plan_details(
+        state,
+        viewer,
+        project,
+        &opened,
+        description,
+        default_bookmark,
+    );
+    save_details(state, project, details.await?).await
 }
 
 #[treat::rpc]
@@ -428,9 +566,7 @@ pub async fn danger_settings(
         visibility: project.visibility,
         can_change_visibility,
         wiki: wiki.map(|wiki| wiki.path),
-        delete_at: deletion_due(state, &project)
-            .await
-            .map_err(ApiError::into_error)?,
+        delete_at: deletion_due(&state.db, &project.id).await?,
         project_id: project.id.into_string(),
     }))
 }
@@ -565,7 +701,7 @@ pub async fn change_project_deletion(
     let form = form.into_inner();
     let project = writable_project(state, viewer.user(), &form.path, &form.project_id).await?;
     if form.cancel {
-        cancel_deletion(state, projects::storage_id(&project)).await?;
+        cancel_deletion(state, projects::storage_id(&project), &viewer.user().id).await?;
     } else if form.confirmation != project.path {
         return Err(field_issue(
             "confirmation_mismatch",
@@ -574,7 +710,7 @@ pub async fn change_project_deletion(
         .at(treat::field!(ProjectDeletionForm.confirmation))
         .into());
     } else {
-        schedule_deletion(state, projects::storage_id(&project)).await?;
+        schedule_deletion(state, projects::storage_id(&project), &viewer.user().id).await?;
     }
     Err(treat::redirect_local(settings_href(&project, "danger-zone")?).into())
 }
@@ -617,6 +753,12 @@ mod tests {
         projects::reconcile(state).await.unwrap();
     }
 
+    /// The `opened` value of the form on the settings page of `row`.
+    async fn opened_with(state: &AppState, row: &project::Model) -> String {
+        let rules = projects::merge_rules(&state.db, row).await.unwrap();
+        super::opened(row, shown(rules)).unwrap()
+    }
+
     #[tokio::test]
     async fn settings_require_maintenance_and_keep_the_mirror_in_sync() {
         let store = TestStore::new().await;
@@ -651,6 +793,7 @@ mod tests {
                 .is_err()
         );
         let project_id = project.id.to_string();
+        let opened = opened_with(&state, &project).await;
         apply_settings(
             &state,
             &contributor,
@@ -658,6 +801,7 @@ mod tests {
             SaveProjectSettings {
                 path: path.into(),
                 project_id,
+                opened,
                 description: "Updated description".into(),
                 default_bookmark: "main".into(),
                 role: ProjectRole::Maintainer,
@@ -683,6 +827,7 @@ mod tests {
         assert!(updated.trunk_merge_changes_signed);
         assert!(!updated.trunk_merge_server_signed);
         let project_id = updated.id.to_string();
+        let opened = opened_with(&restarted, &updated).await;
         apply_settings(
             &restarted,
             &contributor,
@@ -690,6 +835,7 @@ mod tests {
             SaveProjectSettings {
                 path: path.into(),
                 project_id,
+                opened,
                 description: "Updated description".into(),
                 default_bookmark: "main".into(),
                 role: ProjectRole::Admin,
@@ -762,9 +908,19 @@ mod tests {
         let [maintainer, admin] = &users[..] else {
             unreachable!()
         };
+        let stored_rules = |row: &project::Model| MergeRules {
+            role: row.trunk_merge_role,
+            approvals_required: row.trunk_merge_approvals_required,
+            checks_pass: row.trunk_merge_checks_pass,
+            changes_signed: row.trunk_merge_changes_signed,
+            server_signed: row.trunk_merge_server_signed,
+            no_conflicts: row.trunk_merge_no_conflicts,
+            admin_push: row.trunk_moved_by_admin_push,
+        };
         let stored = |row: &project::Model, description: &str| SaveProjectSettings {
             path: path.into(),
             project_id: row.id.to_string(),
+            opened: super::opened(row, stored_rules(row)).unwrap(),
             description: description.into(),
             default_bookmark: row.default_bookmark.clone(),
             role: row.trunk_merge_role,
@@ -809,5 +965,49 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reload().await.trunk_merge_changes_signed, signed);
+
+        // Pages from before someone else's changes: what their users didn't touch stays, and what
+        // both changed is refused, also when only a part of the form is stale.
+        let old = reload().await;
+        let mut theirs = stored(&old, "Maintained");
+        theirs.signed = !old.trunk_merge_changes_signed;
+        theirs.no_conflicts = !old.trunk_merge_no_conflicts;
+        apply_settings(&state, admin, old.clone(), theirs)
+            .await
+            .unwrap();
+        let mine = stored(&old, "Mine");
+        apply_settings(&state, maintainer, reload().await, mine)
+            .await
+            .unwrap();
+        let now = reload().await;
+        assert_eq!(now.description, "Mine");
+        assert_ne!(
+            now.trunk_merge_changes_signed,
+            old.trunk_merge_changes_signed
+        );
+        assert_ne!(now.trunk_merge_no_conflicts, old.trunk_merge_no_conflicts);
+        let mut mixed = stored(&old, "Maintained");
+        mixed.checks = !old.trunk_merge_checks_pass;
+        apply_settings(&state, admin, now.clone(), mixed)
+            .await
+            .unwrap();
+        let now = reload().await;
+        assert_ne!(now.trunk_merge_checks_pass, old.trunk_merge_checks_pass);
+        let mut stale = stored(&old, "Not mine");
+        stale.approvals = 7;
+        stale.require_approvals = true;
+        let ActionError::Error(error) = apply_settings(&state, admin, now.clone(), stale)
+            .await
+            .unwrap_err()
+        else {
+            panic!("expected an error");
+        };
+        assert_eq!(error.status(), treat::axum::http::StatusCode::CONFLICT);
+        let unchanged = reload().await;
+        assert_eq!(unchanged.description, now.description);
+        assert_eq!(
+            unchanged.trunk_merge_approvals_required,
+            old.trunk_merge_approvals_required
+        );
     }
 }

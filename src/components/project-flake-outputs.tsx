@@ -589,6 +589,22 @@ export function FlakeOutputs({
           </details>
         )}
 
+        {evaluation !== null && evaluation.cacheFailures.length > 0 && (
+          <details className="text-caption">
+            <summary className="cursor-pointer text-muted-foreground">Adding to the binary cache failed</summary>
+            <ul className="mt-1.5 flex flex-col gap-1.5 rounded-md border bg-card-muted px-3 py-2">
+              {evaluation.cacheFailures.map((failure) => (
+                <li key={failure.system} className="flex min-w-0 flex-col gap-0.5">
+                  <span className="font-mono font-bold text-foreground">{failure.system}</span>
+                  <span className="font-mono text-[12px]/[18px] break-words whitespace-pre-wrap text-muted-foreground">
+                    {failure.log}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
+
         {erroredOutputs.length > 0 && (
           <details open className="text-caption">
             <summary className="cursor-pointer font-medium text-destructive">

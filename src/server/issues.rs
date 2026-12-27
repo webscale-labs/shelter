@@ -1,6 +1,6 @@
 //! Project issue lists, guided creation, and discussion.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 use sea_orm::sea_query::Expr;
@@ -181,13 +181,21 @@ pub struct IssueDetail {
     pub state: IssueState,
     pub body: String,
     pub answers: Vec<IssueAnswer>,
+    /// A page of the replies, oldest first ([`replies`]).
     pub comments: Vec<IssueComment>,
+    /// The last reply of the page before this one, if there is one.
+    pub earlier: Option<String>,
+    /// There are replies after this page.
+    pub later: bool,
+    /// Who wrote the issue and its replies, in the order of their first one.
+    pub participants: Vec<IssuePerson>,
     pub can_change_state: bool,
     pub article_kind: ArticleKind,
     /// The project-defined issue type name, when the issue was created from one.
     pub type_name: Option<String>,
     pub author_avatar: Option<String>,
-    /// The people [`ASSIGNABLE_IDS`] names; none for a visitor, who can't assign anyone.
+    /// Whom the viewer can assign: a maintainer the people [`ASSIGNABLE_IDS`] names, anyone else
+    /// themselves, if they are one of them.
     pub people: Vec<IssuePerson>,
     pub assignees: Vec<IssuePerson>,
     pub project_labels: Vec<IssueDetailLabel>,
@@ -201,7 +209,8 @@ pub struct IssueDetail {
     /// A closed issue keeps the place its votes would take.
     pub rank: Option<i64>,
     pub open_count: i64,
-    pub answer_id: Option<String>,
+    /// The reply that answers the question, also when it is on another page.
+    pub answer: Option<IssueComment>,
 }
 
 #[derive(FromQueryResult)]
@@ -579,7 +588,7 @@ pub async fn project_issues(
 
 /// The default color of a label that issue creation adds: red for `bug`, purple for `feature`,
 /// blue otherwise.
-pub(crate) fn label_color(name: &str) -> &'static str {
+fn label_color(name: &str) -> &'static str {
     match name.to_ascii_lowercase().as_str() {
         "bug" => "#ba535b",
         "feature" => "#7861ad",
@@ -797,6 +806,64 @@ struct CommentRow {
     created_at: DateTime<Utc>,
 }
 
+impl CommentRow {
+    fn into_comment(self, maintainers: &HashSet<UserId>) -> IssueComment {
+        IssueComment {
+            is_maintainer: maintainers.contains(&self.author_id),
+            id: self.id,
+            author: self.author,
+            avatar_url: self.avatar_url,
+            body: self.body,
+            created_at: self.created_at,
+        }
+    }
+}
+
+const COMMENT_COLUMNS: &str = "SELECT c.id, u.username AS author, c.author_id, u.avatar_url,
+    c.content AS body, c.created_at FROM thread_comments c JOIN users u ON u.id = c.author_id";
+
+/// A page has at most [`PAGE_SIZE`] replies, and fewer when their text is longer than that together:
+/// every page of the server waits while one is rendered.
+const MAX_REPLY_BYTES: usize = 128 << 10;
+
+/// How many of the texts with these `lengths` a page takes, at least one: [`PAGE_SIZE`], or as many as
+/// fit in [`MAX_REPLY_BYTES`].
+pub(crate) fn page_length(lengths: impl Iterator<Item = usize>) -> usize {
+    let mut bytes = 0;
+    let fitting = lengths.take(PAGE_SIZE as usize).take_while(|length| {
+        bytes += length;
+        bytes <= MAX_REPLY_BYTES
+    });
+    fitting.count().max(1)
+}
+
+/// The last replies of the work item `item` up to the one with the ID `until`, newest first, and the
+/// ID of the one before them.
+async fn replies(
+    db: &impl ConnectionTrait,
+    item: &WorkItemId,
+    until: Option<&str>,
+) -> Result<(Vec<CommentRow>, Option<String>), DbErr> {
+    let mut rows = CommentRow::find_by_statement(statement(
+        format!(
+            "{COMMENT_COLUMNS} WHERE c.work_item_id = ?1 AND (?2 IS NULL OR (c.created_at, c.id) <= (
+                 SELECT created_at, id FROM thread_comments WHERE id = ?2 AND work_item_id = ?1))
+             ORDER BY c.created_at DESC, c.id DESC LIMIT ?3"
+        ),
+        [
+            item.as_str().into(),
+            until.map(str::to_owned).into(),
+            (PAGE_SIZE + 1).into(),
+        ],
+    ))
+    .all(db)
+    .await?;
+    let shown = page_length(rows.iter().map(|row| row.body.len()));
+    let earlier = rows.get(shown).map(|row| row.id.clone());
+    rows.truncate(shown);
+    Ok((rows, earlier))
+}
+
 #[derive(FromQueryResult)]
 struct CountRow {
     count: i64,
@@ -832,12 +899,15 @@ async fn issue_type_name(
         .map(|model| model.name))
 }
 
+/// The issue `number` with its last replies, or with the page that ends with the reply `reply`, if
+/// that isn't one of the last.
 #[treat::rpc]
 pub async fn issue_detail(
     state: &AppState,
     visitor: Extract<Visitor>,
     path: String,
     number: i32,
+    reply: Option<String>,
 ) -> ApiResult<Option<IssueDetail>> {
     let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     let db = &state.db;
@@ -862,30 +932,49 @@ pub async fn issue_detail(
     .into_summary(None)?;
 
     let maintainers = maintainer_ids(db, &project).await?;
-    let comments = CommentRow::find_by_statement(statement(
-        "SELECT c.id, u.username AS author, c.author_id, u.avatar_url, c.content AS body,
-         c.created_at FROM thread_comments c JOIN users u ON u.id = c.author_id
-         WHERE c.work_item_id = ? ORDER BY c.created_at, c.id",
-        [issue.work_item_id.as_str().into()],
+    let item = &issue.work_item_id;
+    let (mut page, mut earlier) = replies(db, item, None).await?;
+    let mut later = false;
+    if let Some(reply) = reply
+        && earlier.is_some()
+        && page.iter().all(|row| row.id != reply)
+    {
+        let (older, before) = replies(db, item, Some(&reply)).await?;
+        if !older.is_empty() {
+            (page, earlier, later) = (older, before, true);
+        }
+    }
+    let comments: Vec<_> = page
+        .into_iter()
+        .rev()
+        .map(|row| row.into_comment(&maintainers))
+        .collect();
+    let answer = match &issue.answer_comment_id {
+        Some(id) => CommentRow::find_by_statement(statement(
+            format!("{COMMENT_COLUMNS} WHERE c.id = ?"),
+            [id.as_str().into()],
+        ))
+        .one(db)
+        .await?
+        .map(|row| row.into_comment(&maintainers)),
+        None => None,
+    };
+    let participants = IssuePerson::find_by_statement(statement(
+        "SELECT u.username, u.avatar_url, NULL AS assigned_by FROM (
+             SELECT ?1 AS id, '' AS at
+             UNION ALL SELECT author_id, min(created_at) FROM thread_comments
+                 WHERE work_item_id = ?2 AND author_id <> ?1 GROUP BY author_id
+         ) p JOIN users u ON u.id = p.id ORDER BY p.at, u.username",
+        [issue.author_id.as_str().into(), item.as_str().into()],
     ))
     .all(db)
-    .await?
-    .into_iter()
-    .map(|c| IssueComment {
-        is_maintainer: maintainers.contains(&c.author_id),
-        id: c.id,
-        author: c.author,
-        avatar_url: c.avatar_url,
-        body: c.body,
-        created_at: c.created_at,
-    })
-    .collect();
+    .await?;
     let viewer_maintains = viewer.is_some_and(|viewer| maintainers.contains(&viewer.id));
     let people = match viewer {
         Some(viewer) => {
             let sql = format!(
                 "SELECT u.username, u.avatar_url, NULL AS assigned_by FROM users u
-                 WHERE u.id IN ({ASSIGNABLE_IDS}) ORDER BY u.username"
+                 WHERE u.id IN ({ASSIGNABLE_IDS}) AND (?4 OR u.id = ?3) ORDER BY u.username"
             );
             let values = assignable_values(&project, &issue.id, &viewer.id, viewer_maintains);
             IssuePerson::find_by_statement(statement(sql, values))
@@ -974,6 +1063,9 @@ pub async fn issue_detail(
         body: issue.body,
         answers,
         comments,
+        earlier,
+        later,
+        participants,
         can_change_state,
         people,
         assignees,
@@ -983,7 +1075,7 @@ pub async fn issue_detail(
         week_votes,
         rank,
         open_count,
-        answer_id: issue.answer_comment_id.map(|id| id.into_string()),
+        answer,
     }))
 }
 
@@ -1043,11 +1135,11 @@ pub async fn related_issues(
     .await?)
 }
 
-/// The answer to the field of the order `order` of an issue type's form: `text` for a text or
-/// select field, `checked` for a checkbox.
+/// The answer to the field with the label `label` of an issue type's form: `text` for a text or
+/// select field, `checked` for a checkbox. No two fields of a form have the same label.
 #[treat::schema]
 pub struct IssueAnswerInput {
-    pub order: i32,
+    pub label: String,
     #[check(max_bytes(32000))]
     pub text: String,
     pub checked: bool,
@@ -1067,22 +1159,28 @@ pub struct CreateIssueForm {
 }
 
 /// The `(label, value)` pairs of the answers to `template`'s fields, or the message of the first
-/// wrong answer.
+/// wrong answer. The form may have changed since the answers were written.
 fn validate_answers(
     template: &EffectiveTemplate,
     answers: &[IssueAnswerInput],
 ) -> Result<Vec<(String, String)>, String> {
     let changed = || "Issue fields changed; reopen the form".to_owned();
-    let mut given: HashMap<i32, &IssueAnswerInput> = HashMap::with_capacity(answers.len());
+    let mut given: HashMap<&str, &IssueAnswerInput> = HashMap::with_capacity(answers.len());
     for answer in answers {
-        if given.insert(answer.order, answer).is_some() {
+        if given.insert(&answer.label, answer).is_some() {
             return Err(changed());
         }
     }
     let mut result = Vec::new();
     for f in &template.fields {
-        let value = match (f.kind, given.remove(&f.order)) {
+        let value = match (f.kind, given.remove(f.label.as_str())) {
             (_, None) => String::new(),
+            (kind, Some(answer))
+                if answer.checked && kind != FormFieldType::Checkbox
+                    || !answer.text.is_empty() && kind == FormFieldType::Checkbox =>
+            {
+                return Err(changed());
+            }
             (FormFieldType::Checkbox, Some(answer)) => {
                 if answer.checked { "Yes" } else { "" }.to_owned()
             }
@@ -1177,6 +1275,39 @@ async fn insert_issue(
     .await?)
 }
 
+/// The labels `names` of `project`, which differ in more than case. Those that it has in no case are
+/// created. `tx` holds the write lock.
+pub(crate) async fn label_ids(
+    tx: &impl ConnectionTrait,
+    project: &ProjectId,
+    names: &[String],
+) -> Result<Vec<LabelId>, DbErr> {
+    let known: HashMap<String, LabelId> = label::Entity::find()
+        .filter(label::Column::ProjectId.eq(project.clone()))
+        .all(tx)
+        .await?
+        .into_iter()
+        .map(|row| (row.name.to_lowercase(), row.id))
+        .collect();
+    let mut ids = Vec::with_capacity(names.len());
+    for name in names {
+        if let Some(id) = known.get(&name.to_lowercase()) {
+            ids.push(id.clone());
+            continue;
+        }
+        let created = label::ActiveModel {
+            id: Set(LabelId::new()),
+            project_id: Set(project.clone()),
+            name: Set(name.clone()),
+            description: Set(String::new()),
+            color: Set(label_color(name).into()),
+            created_at: Set(Utc::now()),
+        };
+        ids.push(created.insert(tx).await?.id);
+    }
+    Ok(ids)
+}
+
 async fn write_issue(
     db: &(impl ConnectionTrait + TransactionTrait),
     viewer: &UserId,
@@ -1216,30 +1347,16 @@ async fn write_issue(
     .await?;
     // A default template that was never edited has no saved label yet, so its single label is
     // created on first use; a customized type supplies its own default labels.
-    for name in &template.labels {
-        label::Entity::insert(label::ActiveModel {
-            id: Set(LabelId::new()),
-            project_id: Set(project.id.clone()),
-            name: Set(name.clone()),
-            description: Set(String::new()),
-            color: Set(label_color(name).into()),
-            created_at: Set(now),
-        })
-        .on_conflict_do_nothing_on([label::Column::ProjectId, label::Column::Name])
+    let labels = label_ids(&tx, &project.id, &template.labels).await?;
+    if !labels.is_empty() {
+        work_item_label::Entity::insert_many(labels.into_iter().map(|label| {
+            work_item_label::ActiveModel {
+                work_item_id: Set(work_item_id.clone()),
+                label_id: Set(label),
+                created_at: Set(now),
+            }
+        }))
         .exec(&tx)
-        .await?;
-        let label = label::Entity::find()
-            .filter(label::Column::ProjectId.eq(project.id.clone()))
-            .filter(label::Column::Name.eq(name.clone()))
-            .one(&tx)
-            .await?
-            .ok_or_else(|| ApiError::internal("Issue label not found"))?;
-        work_item_label::ActiveModel {
-            work_item_id: Set(work_item_id.clone()),
-            label_id: Set(label.id),
-            created_at: Set(now),
-        }
-        .insert(&tx)
         .await?;
     }
     tx.commit().await?;
@@ -1482,7 +1599,7 @@ pub async fn update_issue_detail(
         IssueChange::Assignee => {
             // In one transaction, as whoever is assigned can lose their role in between.
             let txn = projects::write_txn(state).await?;
-            update_assignee(&txn, viewer, &project, &issue, target, enabled, manager).await?;
+            update_assignee(&txn, viewer, &project, &issue, target, enabled).await?;
             Ok(txn.commit().await?)
         }
         IssueChange::Label => update_label(db, &project, &issue, target, enabled).await,
@@ -1499,8 +1616,8 @@ struct Found {
     found: bool,
 }
 
-/// Assigns or unassigns `target` as `viewer`. Only a `manager` (the author or a maintainer) may
-/// assign someone other than themselves, and only people [`ASSIGNABLE_IDS`] names.
+/// Assigns or unassigns `target` as `viewer`. Only a maintainer may assign someone other than
+/// themselves, and only people [`ASSIGNABLE_IDS`] names.
 async fn update_assignee(
     db: &impl ConnectionTrait,
     viewer: &user::Model,
@@ -1508,19 +1625,18 @@ async fn update_assignee(
     issue: &issue::Model,
     target: &str,
     enabled: bool,
-    manager: bool,
 ) -> ApiResult<()> {
     let assignee = user::Entity::find()
         .filter(user::Column::Username.eq(target.trim_start_matches('@')))
         .one(db)
         .await?
         .ok_or_else(|| ApiError::not_found("user_not_found", "No such user"))?;
-    if !manager && assignee.id != viewer.id {
+    let viewer_maintains = can_maintain(db, &project.id, viewer).await?;
+    if !viewer_maintains && assignee.id != viewer.id {
         return Err(ApiError::forbidden(
             "Only a project maintainer can assign other people",
         ));
     }
-    let viewer_maintains = can_maintain(db, &project.id, viewer).await?;
     let mut values = assignable_values(project, &issue.id, &viewer.id, viewer_maintains).to_vec();
     values.push(assignee.id.as_str().into());
     let assignable = Found::find_by_statement(statement(
@@ -1698,10 +1814,18 @@ async fn update_answer(
         .one(db)
         .await?
         .ok_or_else(|| ApiError::not_found("comment_not_found", "No such reply"))?;
-    let mut active: issue::ActiveModel = issue.clone().into();
-    active.answer_comment_id = Set(enabled.then_some(comment.id));
-    active.updated_at = Set(Utc::now());
-    active.update(db).await?;
+    let mut update = issue::Entity::update_many()
+        .set(issue::ActiveModel {
+            answer_comment_id: Set(enabled.then(|| comment.id.clone())),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        })
+        .filter(issue::Column::Id.eq(issue.id.clone()));
+    if !enabled {
+        // Another reply may be the answer by now.
+        update = update.filter(issue::Column::AnswerCommentId.eq(comment.id));
+    }
+    update.exec(db).await?;
     Ok(())
 }
 
@@ -1730,13 +1854,17 @@ mod tests {
     use super::*;
     use crate::server::enums::ProjectRole;
     use crate::server::project::Limits;
-    use crate::tests::TestStore;
+    use crate::tests::{TestStore, insert_user};
 
-    fn answers(texts: &[&str]) -> Vec<IssueAnswerInput> {
-        (0..)
+    /// The answers to the fields of a bug, in another order than the form has.
+    fn answers(texts: &[&str; 3]) -> Vec<IssueAnswerInput> {
+        let labels = ["Steps to reproduce", "Expected behavior", "Actual behavior"];
+        labels
+            .iter()
             .zip(texts)
-            .map(|(order, text)| IssueAnswerInput {
-                order,
+            .rev()
+            .map(|(label, text)| IssueAnswerInput {
+                label: (*label).into(),
                 text: (*text).into(),
                 checked: false,
             })
@@ -2002,6 +2130,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replies_come_in_pages_that_end_with_the_last_one() {
+        let store = TestStore::new().await;
+        let state = store.state(Limits::default()).await;
+        let owner = insert_user(&state, "owner", false).await;
+        let now = Utc::now();
+        let project = ProjectId::new();
+        project::ActiveModel {
+            id: Set(project.clone()),
+            owner_id: Set(Some(owner.id.clone())),
+            name: Set("home".into()),
+            path: Set("owner/home".into()),
+            trunk_merge_role: Set(ProjectRole::Maintainer),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+        let form = CreateIssueForm {
+            path: "owner/home".into(),
+            template: "question".into(),
+            title: "Can I?".into(),
+            body: String::new(),
+            answers: Vec::new(),
+        };
+        insert_issue(&state.db, &owner.id, &form).await.unwrap();
+        let issue = find_issue(&state.db, &project, 1).await.unwrap().unwrap();
+        let add = async |seconds: i64, text: String| {
+            let id = ThreadCommentId::new();
+            thread_comment::ActiveModel {
+                id: Set(id.clone()),
+                work_item_id: Set(issue.work_item_id.clone()),
+                author_id: Set(owner.id.clone()),
+                content: Set(text),
+                created_at: Set(now + Duration::seconds(seconds)),
+                updated_at: Set(now),
+            }
+            .insert(&state.db)
+            .await
+            .unwrap();
+            id.into_string()
+        };
+        // Long ones come fewer at a time.
+        let mut ids = Vec::new();
+        for index in 0..70 {
+            let text = if index < 60 {
+                "Yes.".into()
+            } else {
+                "x".repeat(32_000)
+            };
+            ids.push(add(index, text).await);
+        }
+        let page = async |until: Option<&str>| {
+            let (rows, earlier) = replies(&state.db, &issue.work_item_id, until)
+                .await
+                .unwrap();
+            (
+                rows.into_iter().map(|row| row.id).collect::<Vec<_>>(),
+                earlier,
+            )
+        };
+        let newest_first = |range: std::ops::Range<usize>| -> Vec<String> {
+            ids[range].iter().rev().cloned().collect()
+        };
+        assert_eq!(
+            page(None).await,
+            (newest_first(66..70), Some(ids[65].clone()))
+        );
+        assert_eq!(
+            page(Some(&ids[59])).await,
+            (newest_first(35..60), Some(ids[34].clone()))
+        );
+        assert_eq!(
+            page(Some(&ids[34])).await,
+            (newest_first(10..35), Some(ids[9].clone()))
+        );
+        assert_eq!(page(Some(&ids[9])).await, (newest_first(0..10), None));
+        assert_eq!(page(Some("nothing")).await, (Vec::new(), None));
+    }
+
+    #[tokio::test]
+    async fn a_new_issue_takes_a_label_that_differs_only_in_case() {
+        let store = TestStore::new().await;
+        let state = store.state(Limits::default()).await;
+        let project = ProjectId::new();
+        project::ActiveModel {
+            id: Set(project.clone()),
+            name: Set("home".into()),
+            path: Set("owner/home".into()),
+            trunk_merge_role: Set(ProjectRole::Maintainer),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+        let first = label_ids(&state.db, &project, &["Bug".into()])
+            .await
+            .unwrap();
+        let again = label_ids(&state.db, &project, &["bug".into()])
+            .await
+            .unwrap();
+        assert_eq!(first, again);
+    }
+
+    #[test]
+    fn answers_find_their_question_or_are_refused() {
+        let bug = builtin_template("bug");
+        let given = answers(&["steps", "expected", "actual"]);
+        let pairs = validate_answers(&bug, &given).unwrap();
+        let expected = [
+            ("Steps to reproduce", "steps"),
+            ("Expected behavior", "expected"),
+            ("Actual behavior", "actual"),
+        ];
+        assert_eq!(
+            pairs,
+            expected.map(|(label, value)| (label.to_owned(), value.to_owned()))
+        );
+        let feature = builtin_template("feature");
+        assert!(validate_answers(&feature, &given).is_err());
+    }
+
+    #[tokio::test]
     async fn detail_changes_stay_in_the_project_and_only_questions_take_answers() {
         let store = TestStore::new().await;
         let state = store.state(Limits::default()).await;
@@ -2129,19 +2383,11 @@ mod tests {
 
         // Only the project owner or an accepted collaborator can be assigned.
         assert!(
-            update_assignee(
-                db,
-                &owner,
-                &project,
-                &question,
-                &outsider.username,
-                true,
-                true
-            )
-            .await
-            .is_err()
+            update_assignee(db, &owner, &project, &question, &outsider.username, true)
+                .await
+                .is_err()
         );
-        update_assignee(db, &owner, &project, &question, "owner", true, true)
+        update_assignee(db, &owner, &project, &question, "owner", true)
             .await
             .unwrap();
         let assignee = issue_assignee::Entity::find_by_id((question.id.clone(), owner.id.clone()))
@@ -2167,7 +2413,7 @@ mod tests {
         .await
         .unwrap();
         for (target, assignable) in [("owner", true), ("outsider", false)] {
-            let assigned = update_assignee(db, &owner, &wiki, &bug, target, true, true).await;
+            let assigned = update_assignee(db, &owner, &wiki, &bug, target, true).await;
             assert_eq!(assigned.is_ok(), assignable, "{target}");
         }
 
@@ -2209,6 +2455,32 @@ mod tests {
                 .unwrap()
                 .answer_comment_id,
             None
+        );
+        // Unmarking the answer that an old page shows leaves the one that somebody chose since.
+        let newer = thread_comment::ActiveModel {
+            id: Set(ThreadCommentId::new()),
+            work_item_id: Set(question.work_item_id.clone()),
+            author_id: Set(owner.id.clone()),
+            content: Set("No.".into()),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        update_answer(db, &question, newer.id.as_str(), true)
+            .await
+            .unwrap();
+        update_answer(db, &question, comment.id.as_str(), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            find_issue(db, &project.id, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .answer_comment_id,
+            Some(newer.id.clone())
         );
         assert_eq!(
             article_kind(

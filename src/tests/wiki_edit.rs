@@ -661,7 +661,7 @@ async fn approved_groups(f: &Edits, base: &Bytes, anonymous: bool) -> i32 {
     let (status, detail) = f.wiki_rest(&f.bob, "POST", "proposals", Some(body)).await;
     assert_eq!(status, StatusCode::CREATED, "{detail}");
     let number = detail["proposal"]["number"].as_i64().unwrap();
-    let body = json!({ "state": "approved" });
+    let body = json!({ "state": "approved", "head_commit_id": hex::encode(&b) });
     let resource = format!("proposals/{number}/reviews");
     let (status, review) = f
         .wiki_rest(&f.maintainer, "POST", &resource, Some(body))

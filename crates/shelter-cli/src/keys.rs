@@ -3,12 +3,16 @@
 //! The server counts a signed commit as verified when its SSH signature is
 //! valid and made by a key registered to an active user. These commands
 //! manage the caller's keys over the REST API
-//! (`/api/v1/user/signing-keys`).
+//! (`/api/v1/user/signing-keys`). Whoever adds a key signs a challenge of the
+//! server with it, for which `shl` runs `ssh-keygen` like jj does.
 
 use std::fs;
 use std::io::Write as _;
+use std::net::IpAddr;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
+use std::process::Stdio;
 
 use anyhow::Context as _;
 use anyhow::bail;
@@ -18,7 +22,10 @@ use jj_cli::command_error::CommandError;
 use jj_cli::command_error::user_error;
 use jj_cli::ui::Ui;
 use jj_lib::config::ConfigGetResultExt as _;
+use reqwest::Url;
+use shelter_proto::http::SIGNING_KEY_NAMESPACE;
 use shelter_proto::http::error_code;
+use shelter_proto::rest::AddSigningKey;
 use shelter_proto::rest::SigningKey;
 
 use crate::client::Client;
@@ -43,17 +50,18 @@ pub struct ServerArgs {
 
 #[derive(clap::Subcommand, Clone, Debug)]
 pub enum KeyCommand {
-    /// Register an SSH public key for signing commits
+    /// Register an SSH key for signing commits
     ///
     /// Without PATH, uses jj's signing key: `signing.key` when
-    /// `signing.backend` is `ssh` (a public key, a path to one, or a path to
-    /// a private key whose `.pub` file is read).
+    /// `signing.backend` is `ssh` (a public key, or a path to a key file).
+    /// Signs a challenge of the server with the key, through `ssh-keygen`:
+    /// it needs the private key in its file or in the SSH agent.
     Add {
-        /// An OpenSSH public key file, or a private key file next to its
-        /// `.pub` file
+        /// A private key file, or a public key file whose private key is
+        /// next to it or in the SSH agent
         #[arg(value_hint = clap::ValueHint::FilePath)]
         path: Option<PathBuf>,
-        /// A title for the key (default: the key's comment)
+        /// A title for the key (default: the key's comment, or its type)
         #[arg(long)]
         title: Option<String>,
         #[command(flatten)]
@@ -130,48 +138,96 @@ fn pub_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Reads the public key in `path`; when `path` holds no public key (a
-/// private key), reads `<path>.pub`.
-fn read_public_key(path: &Path) -> anyhow::Result<String> {
-    let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
-    if let Some(line) = public_key_line(&String::from_utf8_lossy(&bytes)) {
-        return Ok(line.to_owned());
-    }
-    let public = pub_path(path);
-    let text = fs::read_to_string(&public).with_context(|| {
-        format!(
-            "{} is not an OpenSSH public key, and its public key {} can't be read",
-            path.display(),
-            public.display()
-        )
-    })?;
-    public_key_line(&text)
-        .map(str::to_owned)
-        .with_context(|| format!("{} holds no OpenSSH public key", public.display()))
+/// The longest title of a key that the server takes.
+const MAX_TITLE_CHARS: usize = 100;
+
+/// The title of the key of `spec` that the server gets without `--title`: its
+/// comment, or an empty one, which the server fills in.
+fn default_title(spec: &KeySpec) -> String {
+    let text = match spec {
+        KeySpec::Inline(key) => key.clone(),
+        KeySpec::File(path) => {
+            // A private key file has no readable comment.
+            let texts = [path.clone(), pub_path(path)]
+                .map(|path| fs::read(path).unwrap_or_default())
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+            let [own, public] = texts;
+            if public_key_line(&own).is_some() {
+                own
+            } else {
+                public
+            }
+        }
+    };
+    let comment = public_key_line(&text)
+        .unwrap_or_default()
+        .split_whitespace()
+        .skip(2)
+        .join(" ");
+    comment.chars().take(MAX_TITLE_CHARS).collect()
 }
 
-fn load_key(spec: KeySpec) -> anyhow::Result<String> {
+/// Signs `text` with the key of `spec` through `program` (`ssh-keygen`), which
+/// finds the private key and asks for its passphrase.
+fn sign(program: &str, spec: &KeySpec, text: &str) -> anyhow::Result<String> {
+    let mut command = Command::new(program);
+    command.args(["-Y", "sign", "-n", SIGNING_KEY_NAMESPACE, "-f"]);
+    let mut inline = None;
     match spec {
-        KeySpec::File(path) => read_public_key(&path),
-        KeySpec::Inline(key) => match public_key_line(&key) {
-            Some(line) => Ok(line.to_owned()),
-            None => bail!(
-                "jj's `signing.key` is neither an absolute path nor an OpenSSH public key: {key:?}"
-            ),
-        },
+        KeySpec::File(path) => {
+            fs::metadata(path).with_context(|| format!("failed to read {}", path.display()))?;
+            command.arg(path);
+        }
+        KeySpec::Inline(key) => {
+            let Some(key) = public_key_line(key) else {
+                bail!(
+                    "jj's `signing.key` is neither an absolute path nor an OpenSSH public key: \
+                     {key:?}"
+                );
+            };
+            let file = inline.insert(tempfile::NamedTempFile::new()?);
+            writeln!(file, "{key}")?;
+            // The key is in the SSH agent.
+            command.arg(file.path()).arg("-U");
+        }
     }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to run {program}"))?;
+    let mut stdin = child.stdin.take().context("no input of ssh-keygen")?;
+    // If it stopped early, its status says so.
+    let _ = stdin.write_all(text.as_bytes());
+    drop(stdin);
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!("{program} could not sign with the key ({})", output.status);
+    }
+    Ok(String::from_utf8(output.stdout)?)
 }
 
-/// The default title: the key's comment, else its type.
-fn default_title(public_key: &str) -> String {
-    let mut parts = public_key.split_whitespace();
-    let kind = parts.next().unwrap_or_default();
-    let comment = parts.skip(1).join(" ");
-    if comment.is_empty() {
-        kind.to_owned()
-    } else {
-        comment
+/// Fails if `challenge` is of another server than the one at `server`: a
+/// server could pass on what another one asked, and register the key there for
+/// someone else. A server on this machine may go by any name.
+fn check_challenge(server: &str, challenge: &str) -> anyhow::Result<()> {
+    let ours = Url::parse(server).with_context(|| format!("invalid server URL {server}"))?;
+    let host = ours.host_str().unwrap_or_default();
+    let local = host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    let named = challenge.split(' ').next().unwrap_or_default();
+    let same = Url::parse(named).is_ok_and(|named| named.origin() == ours.origin());
+    if local || same {
+        return Ok(());
     }
+    bail!(
+        "the server at {server} says that it is {:?}; add the key under that URL",
+        shelter_proto::rest::one_line(named)
+    )
 }
 
 /// A client for the server that `args` choose.
@@ -237,10 +293,23 @@ pub async fn cmd_key(
                     configured_key(backend.as_deref(), key.as_deref()).map_err(user_error)?
                 }
             };
-            let public_key = load_key(spec).map_err(user_error)?;
-            let title = title.unwrap_or_else(|| default_title(&public_key));
+            let program = command
+                .settings()
+                .get_string("signing.backends.ssh.program")
+                .optional()?;
             let client = server_client(ui, command, &server).await?;
-            let key = match net(client.add_signing_key(&title, &public_key)).await {
+            let challenge = net(client.signing_key_challenge())
+                .await
+                .map_err(user_error)?
+                .challenge;
+            check_challenge(client.server(), &challenge).map_err(user_error)?;
+            let program = program.as_deref().unwrap_or("ssh-keygen");
+            let added = AddSigningKey {
+                title: title.unwrap_or_else(|| default_title(&spec)),
+                signature: sign(program, &spec, &challenge).map_err(user_error)?,
+                challenge,
+            };
+            let key = match net(client.add_signing_key(&added)).await {
                 Ok(key) => key,
                 Err(err) if is_server_error(&err, error_code::KEY_EXISTS) => {
                     return Err(user_error(err).hinted(
@@ -343,33 +412,39 @@ mod tests {
         assert!(!is_public_key("-----BEGIN OPENSSH PRIVATE KEY-----"));
         assert!(!is_public_key("ssh-ed25519"));
         assert!(!is_public_key("ABCDEF0123456789"));
-        assert_eq!(load_key(KeySpec::Inline(KEY.to_owned())).unwrap(), KEY);
-        assert!(load_key(KeySpec::Inline("id_ed25519.pub".to_owned())).is_err());
-        assert_eq!(default_title(KEY), "alice@laptop");
-        assert_eq!(default_title("ssh-ed25519 AAAAC3"), "ssh-ed25519");
+        let title = |key: &str| default_title(&KeySpec::Inline(key.to_owned()));
+        assert_eq!(title(KEY), "alice@laptop");
+        assert_eq!(title("ssh-ed25519 AAAAC3"), "");
+        assert_eq!(title(&format!("{KEY} {}", "x".repeat(200))).len(), 100);
     }
 
     #[test]
-    fn reads_public_key_files_and_private_key_neighbors() {
+    fn a_key_file_has_the_title_of_its_public_key() {
         let dir = temp_dir("files");
+        let private = dir.join("id_ed25519");
+        fs::write(&private, "-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
+        let title = |path: &Path| default_title(&KeySpec::File(path.to_owned()));
+        assert_eq!(title(&private), "");
         let public = dir.join("id_ed25519.pub");
         fs::write(&public, format!("{KEY}\n")).unwrap();
-        assert_eq!(read_public_key(&public).unwrap(), KEY);
-
-        let private = dir.join("id_ed25519");
-        fs::write(
-            &private,
-            "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n",
-        )
-        .unwrap();
-        assert_eq!(read_public_key(&private).unwrap(), KEY);
-        assert_eq!(load_key(KeySpec::File(private)).unwrap(), KEY);
-
-        let lonely = dir.join("id_lonely");
-        fs::write(&lonely, "-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
-        let err = read_public_key(&lonely).unwrap_err().to_string();
-        assert!(err.contains("id_lonely.pub"), "{err}");
-        assert!(read_public_key(&dir.join("missing.pub")).is_err());
+        assert_eq!(title(&public), "alice@laptop");
+        assert_eq!(title(&private), "alice@laptop");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_challenge_names_the_server_it_is_for() {
+        let server = "https://shelter.example.com/prefix";
+        let of = |origin: &str| format!("{origin} alice 1 00");
+        check_challenge(server, &of("https://shelter.example.com")).unwrap();
+        check_challenge("http://127.0.0.1:7070", &of("https://shelter.example.com")).unwrap();
+        for other in [
+            "https://other.example.com",
+            "http://shelter.example.com",
+            "https://shelter.example.com:8443",
+            "",
+        ] {
+            assert!(check_challenge(server, &of(other)).is_err(), "{other}");
+        }
     }
 }

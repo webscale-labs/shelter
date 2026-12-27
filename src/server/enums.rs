@@ -236,7 +236,6 @@ pub enum ProposalMergeStrategy {
 pub enum ProposalRevisionTrigger {
     Opened,
     Pushed,
-    AutoRebased,
     GroupMerged,
 }
 

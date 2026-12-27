@@ -10,6 +10,7 @@ mod ci_debug;
 mod ci_history;
 mod ci_options;
 mod ci_output;
+mod ci_queue;
 mod collaborators;
 mod conformance;
 mod crud;
@@ -18,6 +19,7 @@ mod effects_vm;
 mod entities;
 pub(crate) mod fixture;
 mod git_http;
+mod index_memory;
 mod markdown;
 mod merge_limits;
 mod nix_cache;
@@ -49,6 +51,7 @@ mod subproject_proposals;
 mod subproject_roles;
 mod subprojects;
 mod tree_limits;
+mod upload_limits;
 mod visibility;
 mod visitors;
 mod wiki;
@@ -193,6 +196,7 @@ impl TestStore {
             signer: Arc::new(signer),
             secrets: Arc::new(crate::server::secrets::SecretVault::from_seed([7u8; 32])),
             data_dir: self.dir.path().to_path_buf(),
+            background: crate::server::background::Background::default(),
             vuln_db: crate::server::vuln_db::VulnStore::new(self.dir.path()),
             auth,
             auth_runtime,
@@ -252,6 +256,7 @@ pub(crate) fn auth_config() -> AuthConfig {
         github_client_secret: None,
         admin_github_logins: BTreeSet::new(),
         github_endpoints: GitHubEndpoints::default(),
+        trusted_proxies: Vec::new(),
     }
 }
 
@@ -883,7 +888,7 @@ pub(crate) async fn delete_project(state: &AppState, path: &str) {
     let id = ProjectId::from_bytes(&config.project_id).unwrap();
     let now = now_millis();
     storage.cancel_deletion(id).await.unwrap();
-    storage.schedule_deletion(id, now).await.unwrap();
+    storage.schedule_deletion(id, now, None).await.unwrap();
     let deleted = crate::server::projects::delete_due(state, id, now)
         .await
         .unwrap();

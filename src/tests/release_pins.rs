@@ -924,7 +924,10 @@ async fn a_proposal_changes_a_pinned_bookmark_through_the_usual_gates() {
         false
     );
     let resource = format!("proposals/{number}/reviews");
-    let approve = Some(json!({ "state": "approved" }));
+    let proposal = format!("proposals/{number}");
+    let detail = rest(&f.app, &f.maintainer, "GET", WIKI, &proposal, &[], None).await;
+    let head = detail.json()["proposal"]["head_commit_id"].clone();
+    let approve = Some(json!({ "state": "approved", "head_commit_id": head }));
     let reply = rest(&f.app, &f.maintainer, "POST", WIKI, &resource, &[], approve).await;
     assert_eq!(reply.status, StatusCode::CREATED);
     assert_eq!(blocked(&f.contributor).await["role"]["satisfied"], false);
@@ -1592,7 +1595,7 @@ async fn a_wiki_has_no_releases_of_its_own() {
     assert!(written.iter().all(|release| release.project_id != wiki));
     assert!(view(&f.app, WIKI).await.tags.is_empty());
     let list = rest(&f.app, &f.alice, "GET", WIKI, "releases", &[], None).await;
-    let empty = json!({ "releases": [], "total": 0, "drafts": [], "canMaintain": false });
+    let empty = json!({ "releases": [], "more": false, "total": 0, "latest": null, "drafts": [], "canMaintain": false });
     assert_eq!((list.status, list.json()), (StatusCode::OK, empty));
     let missing = rest(&f.app, &f.alice, "GET", WIKI, "releases/v1", &[], None).await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);

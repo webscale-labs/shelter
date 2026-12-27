@@ -47,6 +47,9 @@ pub struct NixModuleOptions {
     pub options: Vec<NixModuleOption>,
     /// Files that may declare more, but are too large, or can't be parsed within the limits.
     pub unread: Vec<String>,
+    /// There are more than [`MAX_NIX_FILES`] files or [`MAX_OPTIONS`] options, and the rest is in
+    /// neither list.
+    pub truncated: bool,
 }
 
 #[treat::schema]
@@ -85,15 +88,19 @@ pub(crate) async fn scan_commit_options(
     caller: Option<&UserId>,
 ) -> ApiResult<NixModuleOptions> {
     let store = snapshot.repo().store().clone();
-    let (sources, mut unread) = job::run(snapshot.project(), Some(SCAN_TIME), move || {
+    let Sources {
+        texts,
+        too_large: mut unread,
+        mut truncated,
+    } = job::run(snapshot.project(), Some(SCAN_TIME), move || {
         read_sources(&store, &id)
     })
     .await?;
     let deadline = Instant::now() + SCAN_TIME;
     let mut worker = Worker::new(snapshot.project().id, caller);
     let mut options = Vec::new();
-    for (file, source) in sources {
-        if options.len() >= MAX_OPTIONS {
+    for (file, source) in texts {
+        if options.len() > MAX_OPTIONS {
             break;
         }
         let left = deadline.saturating_duration_since(Instant::now());
@@ -101,26 +108,42 @@ pub(crate) async fn scan_commit_options(
             unread.push(file);
             continue;
         }
-        let limit = MAX_OPTIONS - options.len();
+        // One more tells whether there are more.
+        let limit = MAX_OPTIONS + 1 - options.len();
         match worker.nix_options(&file, &source, limit, left).await {
-            Ok(found) => options.extend(found),
+            Ok((found, too_deep)) => {
+                options.extend(found);
+                truncated |= too_deep;
+            }
             Err(Failure::Crashed | Failure::Time) => unread.push(file),
             Err(failure) => return Err(failure.into()),
         }
     }
+    truncated |= options.len() > MAX_OPTIONS;
+    options.truncate(MAX_OPTIONS);
     options.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.file.cmp(&b.file)));
-    Ok(NixModuleOptions { options, unread })
+    Ok(NixModuleOptions {
+        options,
+        unread,
+        truncated,
+    })
 }
 
-/// The path and text of the first `.nix` files of the commit `id` that may declare options, and
-/// the paths of those among them that are too large.
-fn read_sources(
-    store: &Arc<Store>,
-    id: &CommitId,
-) -> ApiResult<(Vec<(String, String)>, Vec<String>)> {
+/// The first `.nix` files of a commit.
+#[derive(Default)]
+struct Sources {
+    /// The path and text of those that may declare options.
+    texts: Vec<(String, String)>,
+    /// The paths of those that are too large.
+    too_large: Vec<String>,
+    /// The commit has more files.
+    truncated: bool,
+}
+
+fn read_sources(store: &Arc<Store>, id: &CommitId) -> ApiResult<Sources> {
     let commit = store.get_commit(id).map_err(backend_err)?;
     let backend = ShelterBackend::of(store);
-    let (mut sources, mut too_large) = (Vec::new(), Vec::new());
+    let mut sources = Sources::default();
     let mut scanned = 0;
     for (repo_path, value) in commit.tree().entries() {
         job::check()?;
@@ -133,11 +156,12 @@ fn read_sources(
             continue;
         };
         if scanned >= MAX_NIX_FILES {
+            sources.truncated = true;
             break;
         }
         let size = pollster::block_on(backend.file_size(file_id)).map_err(backend_err)?;
         if size > MAX_NIX_FILE_BYTES {
-            too_large.push(rel.to_owned());
+            sources.too_large.push(rel.to_owned());
             continue;
         }
         let bytes = pollster::block_on(backend.read_file_bytes(file_id)).map_err(backend_err)?;
@@ -146,10 +170,10 @@ fn read_sources(
         };
         scanned += 1;
         if text.contains("mkOption") || text.contains("mkEnableOption") {
-            sources.push((rel.to_owned(), text.to_owned()));
+            sources.texts.push((rel.to_owned(), text.to_owned()));
         }
     }
-    Ok((sources, too_large))
+    Ok(sources)
 }
 
 /// The option paths of a file, each as its last name and the path above it, so that all nodes
@@ -204,8 +228,13 @@ impl<'a> Paths<'a> {
     }
 }
 
-/// The first `limit` `mkOption` and `mkEnableOption` bindings of one `.nix` file.
-pub fn extract_options_from_nix(file: &str, source: &str, limit: usize) -> Vec<NixModuleOption> {
+/// The first `limit` `mkOption` and `mkEnableOption` bindings of one `.nix` file, and whether it is
+/// nested too deeply to find all of them.
+pub fn extract_options_from_nix(
+    file: &str,
+    source: &str,
+    limit: usize,
+) -> (Vec<NixModuleOption>, bool) {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_nix::LANGUAGE.into())
@@ -214,6 +243,7 @@ pub fn extract_options_from_nix(file: &str, source: &str, limit: usize) -> Vec<N
         .parse(source, None)
         .expect("nothing stops the parser");
     let mut out = Vec::new();
+    let mut too_deep = false;
     let mut paths = Paths { names: Vec::new() };
     let mut stack = vec![(tree.root_node(), OptionPath::default(), 0usize)];
     while let Some((mut node, mut path, depth)) = stack.pop() {
@@ -221,6 +251,7 @@ pub fn extract_options_from_nix(file: &str, source: &str, limit: usize) -> Vec<N
             break;
         }
         if depth > MAX_WALK_DEPTH {
+            too_deep = true;
             continue;
         }
         if node.kind() == "binding"
@@ -245,7 +276,7 @@ pub fn extract_options_from_nix(file: &str, source: &str, limit: usize) -> Vec<N
         stack.extend(children.map(|child| (child, path, depth + 1)));
         stack[first..].reverse();
     }
-    out
+    (out, too_deep)
 }
 
 fn parse_mk_option_call(
@@ -403,7 +434,7 @@ mod tests {
   };
 }
 "#;
-        let out = extract_options_from_nix("nix/runner-module.nix", nix, 50);
+        let (out, _) = extract_options_from_nix("nix/runner-module.nix", nix, 50);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].path, "services.shelter-runner.enable");
         assert_eq!(out[0].option_type.as_deref(), Some("bool"));

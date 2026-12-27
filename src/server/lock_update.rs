@@ -358,12 +358,9 @@ pub(crate) async fn record_proposal(
 
 /// Spawns the periodic background task that runs due lockfile update schedules.
 pub fn spawn_scheduler(state: AppState) {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(SCHEDULER_POLL);
-        // Let startup settle before checking due schedules on the first tick.
-        interval.tick().await;
-        loop {
-            interval.tick().await;
+    state.background.clone().every(SCHEDULER_POLL, move || {
+        let state = state.clone();
+        async move {
             if let Err(err) = run_due_schedules(&state, now_millis()).await {
                 tracing::warn!("scheduled lockfile updates failed: {err}");
             }
@@ -998,8 +995,8 @@ async fn execute_lock_update(
     let (saved, reused) = match existing {
         Some((number, proposal_head)) => {
             let mut proposal_edit = edit.clone();
-            if let Some(head) = proposal_head {
-                proposal_edit.base = head;
+            if let Some(head) = &proposal_head {
+                proposal_edit.base = head.clone();
             }
             let save_res = file_edit::save(
                 state,
@@ -1034,6 +1031,17 @@ async fn execute_lock_update(
                         Some(number),
                     )
                     .await;
+                    // A restart or an error may have kept it from merging when its checks ended.
+                    if let Some(head) = &proposal_head {
+                        let project = &project_row.id;
+                        Box::pin(on_proposal_checks_finished(
+                            state,
+                            project,
+                            None,
+                            &head.hex(),
+                        ))
+                        .await;
+                    }
                     return Ok(LockUpdateRunResult {
                         lock_file: lock_file.to_owned(),
                         updated,
@@ -2571,6 +2579,8 @@ pub(crate) fn upsert_impact_section(body: &str, section: &str) -> String {
 /// Call this whenever a check or an evaluation of the commit `commit_id` ended, whatever its result:
 /// `proposal_id` is the proposal of a check, or `None` for an evaluation.
 ///
+/// A run of the updater that finds nothing new calls it too, for the proposal that is still open.
+///
 /// Once all of them ended, a proposal that Shelter wrote to update or clean up inputs gets a summary
 /// of their impact in its text, and an update is merged if the project wants that (see the module
 /// documentation).
@@ -3875,6 +3885,14 @@ url = "github:o/exact?rev=1111111111111111111111111111111111111111"
         push_tack(&f, (2, Some(&base)), &signed, &lock).await;
         let refused = refusal().await.unwrap();
         assert!(refused.contains("needs a signature of a"), "{refused}");
+        // A tag with the name of the head doesn't stand for it.
+        let trunk = f
+            .target(shelter_proto::pb::RefKind::Bookmark, "main")
+            .await
+            .unwrap();
+        let head = hex::decode(head().await).unwrap().into();
+        f.decoy_tag(&head, &trunk).await;
+        assert_eq!(refusal().await, Some(refused));
     }
 
     #[tokio::test]
@@ -4131,6 +4149,15 @@ url = "github:o/exact?rev=1111111111111111111111111111111111111111"
             body().await
         );
         // There is no vulnerability database here, so a person has to merge it.
+        let schedule = read_schedule(&f.state.db, id.as_str()).await.unwrap();
+        let message = schedule.last_message.unwrap();
+        assert!(message.contains("not scanned"), "{message}");
+        // The next run finds nothing new, and tries the merge once more.
+        let clear = "UPDATE lock_update_schedules SET last_message = NULL";
+        f.state.db.execute_raw(statement(clear, [])).await.unwrap();
+        let run = execute_lock_update(&f.state, &f.alice.user.id, &path, target, "", &resolver);
+        let again = run.await.unwrap();
+        assert!(again.message.contains("already contains"), "{again:?}");
         let schedule = read_schedule(&f.state.db, id.as_str()).await.unwrap();
         let message = schedule.last_message.unwrap();
         assert!(message.contains("not scanned"), "{message}");

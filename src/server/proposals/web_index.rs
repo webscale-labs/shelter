@@ -182,7 +182,7 @@ pub(super) async fn index(
         .filter(|row| row.proposal.source_kind == ProposalSourceKind::Bookmark)
         .map(|row| row.proposal.source_ref.as_str())
         .collect();
-    let mut bookmarks = Vec::new();
+    let mut offered: Vec<(&str, CommitId)> = Vec::new();
     // A visitor proposes nothing.
     for bookmark in view.bookmarks.iter().filter(|_| caller.is_some()) {
         let name = bookmark.name.as_str();
@@ -192,10 +192,20 @@ pub(super) async fn index(
         {
             continue;
         }
-        let Some(head) = bookmark.target.as_ref().and_then(pb::RefTarget::as_normal) else {
-            continue;
-        };
-        let Ok(info) = snapshot.commit(&CommitId::new(head.to_vec())).await else {
+        if let Some(head) = bookmark.target.as_ref().and_then(pb::RefTarget::as_normal) {
+            offered.push((name, CommitId::new(head.to_vec())));
+        }
+    }
+    let trunk = service::bookmark_head(&view, &target.row.default_bookmark);
+    if let (Ok(trunk), false) = (trunk, offered.is_empty()) {
+        let trunk = CommitId::new(trunk.to_vec());
+        let heads: Vec<CommitId> = offered.iter().map(|(_, head)| head.clone()).collect();
+        let merged = stack::on_target(&target.project, &trunk, heads).await?;
+        offered.retain(|(_, head)| !merged.contains(head));
+    }
+    let mut bookmarks = Vec::new();
+    for (name, head) in offered {
+        let Ok(info) = snapshot.commit(&head).await else {
             continue;
         };
         bookmarks.push(ProposalBookmark {

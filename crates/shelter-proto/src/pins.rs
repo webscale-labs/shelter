@@ -4,10 +4,13 @@
 //! extraction enforce identical reachability, `follows`, validation, and limit rules.
 //!
 //! Supported pin kinds:
-//! - Exact GitHub pins (`type = "github"`, 40-char lowercase hex `rev`, SHA-256 SRI `narHash`)
-//! - Allowlisted HTTPS tarball pins (`type = "tarball"` in Tack locks)
+//! - Exact GitHub, GitLab, and SourceHut pins (40-char lowercase hex `rev`, SHA-256 SRI `narHash`)
+//! - Tarballs and Git repositories at HTTPS URLs of allowed hosts
 //! - Shelter-hosted Git pins (`type = "git"` whose URL matches the configured Shelter origin's
-//!   `/{owner}/{name}[.git]`, refusing `submodules`, `lfs`, `exportIgnore`, and unknown attrs)
+//!   `/{owner}/{name}[.git]`)
+//!
+//! Other inputs that Nix can use, such as one on another host or with `submodules`, are named in
+//! [`SourcePins::unsupported`]. A pin that Nix wouldn't write is an error.
 //!
 //! Lock files come from anyone who can push, so everything here takes time near-linear in the file
 //! and recurses on none of it. [`flake_lock_shelter_inputs`] and [`tack_lock_shelter_inputs`] list
@@ -29,10 +32,11 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 use toml::Value as TomlValue;
 
 use crate::follows::{self, Follows, Found};
+use crate::host_pattern::normalize_host;
 use crate::http::is_valid_project_path;
 use crate::ids::is_lower_hex;
 
-/// Maximum lockfile size read from disk (2 MiB, matching `MAX_FLAKE_FILE`).
+/// The largest lock file that anything reads, pages and jobs alike.
 pub const MAX_LOCK_FILE_BYTES: usize = 2 << 20;
 
 /// Most distinct network-fetched source pins (GitHub and tarball together) one checkout may need.
@@ -197,17 +201,17 @@ struct Collected {
 }
 
 impl Collected {
-    /// Records that a check can't fetch the input `name` of `file`, which `what` describes.
+    /// Records that a check can't fetch the input `name` of `file`: `what` says what it is, and why.
     fn unsupported(&mut self, file: &str, name: &str, what: &str) {
         // The names in a Tack lock file have no limit.
         let name: String = name.chars().take(200).collect();
         match self.unsupported.len().cmp(&MAX_NAMED) {
-            std::cmp::Ordering::Less => self.unsupported.push(format!(
-                "{file} input {name:?} is {what}, which checks cannot fetch"
-            )),
+            std::cmp::Ordering::Less => self
+                .unsupported
+                .push(format!("{file} input {name:?} is {what}")),
             std::cmp::Ordering::Equal => self
                 .unsupported
-                .push("more inputs of kinds that checks cannot fetch".to_owned()),
+                .push("there are more inputs that checks cannot fetch".to_owned()),
             std::cmp::Ordering::Greater => {}
         }
     }
@@ -217,7 +221,7 @@ impl Collected {
 ///
 /// When `shelter_origin` is `Some(origin)` (e.g. `"https://shelter.example"`), locked `type = "git"`
 /// inputs targeting `{origin}/{owner}/{name}[.git]` are extracted into [`SourcePins::shelter`]
-/// and strictly validated (refusing `submodules`, `lfs`, `exportIgnore`, and unknown attributes).
+/// and strictly validated.
 pub fn extract_source_pins(
     source: &Path,
     shelter_origin: Option<&str>,
@@ -492,7 +496,8 @@ fn collect_flake_lock(
     Ok(())
 }
 
-/// Adds the pin of the input `name` of `file`, which is `locked` with the type `kind`.
+/// Adds the pin of the input `name` of `file`, which is `locked` with the type `kind`. One that Nix
+/// can use and a check can't fetch is only recorded: not every output needs every input.
 fn collect_pin(
     name: &str,
     kind: &str,
@@ -502,42 +507,148 @@ fn collect_pin(
     file: &str,
     pins: &mut Collected,
 ) -> anyhow::Result<()> {
-    match kind {
-        "github" => {
+    let url = locked.url.as_deref().unwrap_or_default();
+    let of_shelter = (kind == "git")
+        .then(|| shelter_git_url(url, shelter_origin?))
+        .flatten();
+    if let Some(what) = unfetchable(kind, locked, of_shelter.is_some(), extra_hosts) {
+        pins.unsupported(file, name, &what);
+        return Ok(());
+    }
+    match (kind, of_shelter) {
+        ("github", _) => {
             let pin = extract_github_pin(name, locked, file)?;
             insert_github_pin(&mut pins.github, pin, file)
         }
-        "tarball" => {
+        ("tarball", _) => {
             let pin = extract_tarball_pin(name, locked, extra_hosts, file)?;
             insert_tarball_pin(&mut pins.tarballs, pin, file)
         }
-        "git" => {
-            let url = locked.url.as_deref().unwrap_or_default();
-            if let Some(found) = shelter_origin.and_then(|origin| shelter_git_url(url, origin)) {
-                let pin = extract_shelter_pin(name, locked, found, file)?;
-                insert_shelter_pin(&mut pins.shelter, pin, file)
-            } else if allowed_git_url(url, extra_hosts).is_some() {
-                let pin = extract_git_pin(name, locked, extra_hosts, file)?;
-                insert_git_pin(&mut pins.git, pin, file)
-            } else {
-                pins.unsupported(file, name, "a Git input on a host that is not allowed");
-                Ok(())
-            }
+        ("git", Some(found)) => {
+            let pin = extract_shelter_pin(name, locked, found, file)?;
+            insert_shelter_pin(&mut pins.shelter, pin, file)
         }
-        "gitlab" => {
+        ("git", None) => {
+            let pin = extract_git_pin(name, locked, extra_hosts, file)?;
+            insert_git_pin(&mut pins.git, pin, file)
+        }
+        ("gitlab", _) => {
             let pin = extract_gitlab_pin(name, locked, extra_hosts, file)?;
             insert_gitlab_pin(&mut pins.gitlab, pin, file)
         }
-        "sourcehut" => {
+        ("sourcehut", _) => {
             let pin = extract_sourcehut_pin(name, locked, extra_hosts, file)?;
             insert_sourcehut_pin(&mut pins.sourcehut, pin, file)
         }
-        "path" if locked.is_relative_path() => Ok(()),
+        // A directory of the source itself.
+        _ => Ok(()),
+    }
+}
+
+/// What an input of the type `kind` is if checks can't fetch it, and why they can't.
+fn unfetchable(
+    kind: &str,
+    locked: &ParsedLockRef,
+    of_shelter: bool,
+    extra_hosts: &[ExtraFetchHost],
+) -> Option<String> {
+    let cannot = |what: String| Some(format!("{what}, which checks cannot fetch"));
+    let label = match kind {
+        "github" => "a GitHub input",
+        "gitlab" => "a GitLab input",
+        "sourcehut" => "a SourceHut input",
+        "git" => "a Git input",
+        "tarball" => "a tarball",
+        "path" if locked.is_relative_path() => return None,
         kind => {
             let kind: String = kind.chars().take(40).collect();
-            pins.unsupported(file, name, &format!("a {kind:?} input"));
-            Ok(())
+            return cannot(format!("a {kind:?} input"));
         }
+    };
+    let attr = |name: &str| {
+        let mut attrs = locked.attrs.iter();
+        attrs.find(|attr| attr.0 == name).map(|attr| &*attr.1)
+    };
+    let source = match kind {
+        "git" if of_shelter => None,
+        "git" => {
+            let url = locked.url.as_deref().and_then(split_dir_query);
+            let source = url.and_then(|(url, _)| parse_https_url_host_port(url, false));
+            Some((source, ALLOWED_GIT_HOSTS))
+        }
+        "tarball" => {
+            let url = locked.url.as_deref();
+            let source = url.and_then(|url| parse_https_url_host_port(url, true));
+            Some((source, ALLOWED_TARBALL_HOSTS))
+        }
+        "github" => match attr("host") {
+            Some(host) if !host.eq_ignore_ascii_case("github.com") => {
+                let host: String = host.chars().take(100).collect();
+                return cannot(format!("{label} on the host {host:?}"));
+            }
+            _ => None,
+        },
+        "gitlab" => {
+            let host = attr("host").unwrap_or(DEFAULT_GITLAB_HOST);
+            Some((parse_fetch_host_port(host), &[DEFAULT_GITLAB_HOST][..]))
+        }
+        _ => {
+            let host = attr("host").unwrap_or(DEFAULT_SOURCEHUT_HOST);
+            Some((parse_fetch_host_port(host), &[DEFAULT_SOURCEHUT_HOST][..]))
+        }
+    };
+    match source {
+        Some((None, _)) if matches!(kind, "git" | "tarball") => {
+            return cannot(format!("{label} without a plain HTTPS URL"));
+        }
+        Some((None, _)) => return cannot(format!("{label} on an invalid host")),
+        Some((Some((host, port)), usual)) if !host_allowed(&host, port, usual, extra_hosts) => {
+            return Some(format!(
+                "{label} from {}, which is not an allowed host: a maintainer can add it to the \
+                 \"Extra source fetch hosts\" in the project's settings",
+                host_with_port(&host, port)
+            ));
+        }
+        _ => {}
+    }
+    if kind == "git"
+        && !of_shelter
+        && locked
+            .ref_name
+            .as_deref()
+            .is_some_and(|r| !valid_git_ref(r))
+    {
+        let name = locked.ref_name.iter().flat_map(|name| name.chars());
+        let name: String = name.take(100).collect();
+        return cannot(format!("{label} on the ref {name:?}"));
+    }
+    // The tree of a tarball depends on nothing but its URL.
+    let changes_tree = |(name, value): &&(String, String)| match name.as_str() {
+        "dir" | "treeHash" => false,
+        "host" => kind == "git",
+        "revCount" | "shallow" | "allRefs" => kind != "git",
+        "submodules" | "lfs" | "exportIgnore" => kind != "git" || value != "false",
+        _ => true,
+    };
+    let (name, _) = locked
+        .attrs
+        .iter()
+        .filter(|_| kind != "tarball")
+        .find(changes_tree)?;
+    let name: String = name.chars().take(40).collect();
+    cannot(format!("{label} with the attribute {name:?}"))
+}
+
+fn host_allowed(host: &str, port: u16, usual: &[&str], extra_hosts: &[ExtraFetchHost]) -> bool {
+    (port == 443 && usual.contains(&host)) || extra_host_matches(extra_hosts, host, port)
+}
+
+/// `host`, with `port` unless that is the one of HTTPS.
+fn host_with_port(host: &str, port: u16) -> String {
+    if port == 443 {
+        host.to_owned()
+    } else {
+        format!("{host}:{port}")
     }
 }
 
@@ -974,10 +1085,8 @@ fn extract_github_pin(
                 valid_rev(attr_val),
                 "{origin} input {node:?} has an invalid tree hash"
             ),
-            "host" => bail!("{origin} input {node:?} is a GitHub input with a custom host"),
-            other => bail!(
-                "{origin} input {node:?} is a GitHub input with an unsupported attribute {other:?}"
-            ),
+            // [`unfetchable`] has checked the others.
+            _ => {}
         }
     }
     Ok(GithubPin {
@@ -1019,9 +1128,7 @@ fn extract_tarball_pin(
 fn allowed_git_url<'a>(url: &'a str, extra_hosts: &[ExtraFetchHost]) -> Option<&'a str> {
     let (url, _) = split_dir_query(url)?;
     let (host, port) = parse_https_url_host_port(url, false)?;
-    let allowed = (port == 443 && ALLOWED_GIT_HOSTS.contains(&host.as_str()))
-        || extra_host_matches(extra_hosts, &host, port);
-    allowed.then_some(url)
+    host_allowed(&host, port, ALLOWED_GIT_HOSTS, extra_hosts).then_some(url)
 }
 
 fn extract_git_pin(
@@ -1077,13 +1184,8 @@ fn extract_git_pin(
                 matches!(attr_val.as_str(), "true" | "false"),
                 "{origin} input {node:?} has invalid {attr_name}"
             ),
-            "submodules" | "lfs" | "exportIgnore" => ensure!(
-                attr_val == "false",
-                "{origin} input {node:?} uses unsupported attribute {attr_name:?}"
-            ),
-            other => bail!(
-                "{origin} input {node:?} is a git input with an unsupported attribute {other:?}"
-            ),
+            // [`unfetchable`] has checked the others.
+            _ => {}
         }
     }
     Ok(GitPin {
@@ -1112,24 +1214,17 @@ fn extract_gitlab_pin(
                 valid_rev(attr_val),
                 "{origin} input {node:?} has an invalid tree hash"
             ),
-            other => bail!(
-                "{origin} input {node:?} is a GitLab input with an unsupported attribute {other:?}"
-            ),
+            // [`unfetchable`] has checked the others.
+            _ => {}
         }
     }
     let Some((parsed_host, port)) = parse_fetch_host_port(&host) else {
         bail!("{origin} input {node:?} has an invalid GitLab host {host:?}");
     };
     ensure!(
-        (port == 443 && parsed_host == DEFAULT_GITLAB_HOST)
-            || extra_host_matches(extra_hosts, &parsed_host, port),
+        host_allowed(&parsed_host, port, &[DEFAULT_GITLAB_HOST], extra_hosts),
         "{origin} input {node:?} targets unallowlisted GitLab host {host:?}"
     );
-    let canonical_host = if port == 443 {
-        parsed_host
-    } else {
-        format!("{parsed_host}:{port}")
-    };
     let owner = locked
         .owner
         .as_deref()
@@ -1153,7 +1248,7 @@ fn extract_gitlab_pin(
         .filter(|h| valid_sha256_sri(h))
         .with_context(|| format!("{origin} input {node:?} has no SRI SHA-256 narHash"))?;
     Ok(GitlabPin {
-        host: canonical_host,
+        host: host_with_port(&parsed_host, port),
         owner: owner.to_owned(),
         repo: repo.to_owned(),
         rev: rev.to_owned(),
@@ -1179,24 +1274,17 @@ fn extract_sourcehut_pin(
                 valid_rev(attr_val),
                 "{origin} input {node:?} has an invalid tree hash"
             ),
-            other => bail!(
-                "{origin} input {node:?} is a SourceHut input with an unsupported attribute {other:?}"
-            ),
+            // [`unfetchable`] has checked the others.
+            _ => {}
         }
     }
     let Some((parsed_host, port)) = parse_fetch_host_port(&host) else {
         bail!("{origin} input {node:?} has an invalid SourceHut host {host:?}");
     };
     ensure!(
-        (port == 443 && parsed_host == DEFAULT_SOURCEHUT_HOST)
-            || extra_host_matches(extra_hosts, &parsed_host, port),
+        host_allowed(&parsed_host, port, &[DEFAULT_SOURCEHUT_HOST], extra_hosts),
         "{origin} input {node:?} targets unallowlisted SourceHut host {host:?}"
     );
-    let canonical_host = if port == 443 {
-        parsed_host
-    } else {
-        format!("{parsed_host}:{port}")
-    };
     let owner = locked
         .owner
         .as_deref()
@@ -1220,7 +1308,7 @@ fn extract_sourcehut_pin(
         .filter(|h| valid_sha256_sri(h))
         .with_context(|| format!("{origin} input {node:?} has no SRI SHA-256 narHash"))?;
     Ok(SourcehutPin {
-        host: canonical_host,
+        host: host_with_port(&parsed_host, port),
         owner: owner.to_owned(),
         repo: repo.to_owned(),
         rev: rev.to_owned(),
@@ -1272,16 +1360,8 @@ fn extract_shelter_pin(
                     "{origin} Shelter input {node:?} has invalid {attr_name}"
                 );
             }
-            "submodules" | "lfs" | "exportIgnore" => {
-                // Only allowed if explicitly false; true changes the tree compared to export.
-                ensure!(
-                    attr_val == "false",
-                    "{origin} Shelter input {node:?} uses unsupported attribute {attr_name:?}"
-                );
-            }
-            other => {
-                bail!("{origin} Shelter input {node:?} has an unsupported attribute {other:?}")
-            }
+            // [`unfetchable`] has checked the others.
+            _ => {}
         }
     }
     Ok(ShelterPin {
@@ -1681,17 +1761,14 @@ pub fn valid_sha256_sri(value: &str) -> bool {
     })
 }
 
+/// Whether `value` names a directory of the source without `..`. Nix writes it to a lock file as it
+/// got it, such as `./sub/`.
 pub fn valid_dir(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 256
         && !value.starts_with('/')
-        && !value.contains('\\')
-        && value.split('/').all(|part| {
-            !part.is_empty()
-                && part != "."
-                && part != ".."
-                && !part.bytes().any(|byte| byte.is_ascii_control())
-        })
+        && !value.contains(|c: char| c == '\\' || c.is_ascii_control())
+        && value.split('/').all(|part| part != "..")
 }
 
 /// Parses a fetch host spec (`hostname` or `hostname:port`, default port 443).
@@ -1710,20 +1787,15 @@ pub fn parse_fetch_host_port(raw: &str) -> Option<(String, u16)> {
         }
         None => (raw, 443),
     };
-    if host.is_empty()
-        || host.len() > 253
-        || host.starts_with('.')
-        || host.ends_with('.')
-        || host.starts_with('-')
-        || host.ends_with('-')
-        || host.contains("..")
+    if host.starts_with(['-', '['])
+        || host.ends_with(['-', '.'])
         || !host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
     {
         return None;
     }
-    Some((host.to_ascii_lowercase(), port))
+    Some((normalize_host(host)?, port))
 }
 
 fn extra_host_matches(extra_hosts: &[ExtraFetchHost], host: &str, port: u16) -> bool {
@@ -1855,8 +1927,7 @@ pub fn valid_tarball_url_with(url: &str, extra_hosts: &[ExtraFetchHost]) -> bool
     let Some((host, port)) = parse_https_url_host_port(url, true) else {
         return false;
     };
-    (port == 443 && ALLOWED_TARBALL_HOSTS.contains(&host.as_str()))
-        || extra_host_matches(extra_hosts, &host, port)
+    host_allowed(&host, port, ALLOWED_TARBALL_HOSTS, extra_hosts)
 }
 
 #[cfg(test)]
@@ -1969,38 +2040,145 @@ mod tests {
         );
     }
 
+    /// The lock file of a flake with one input, locked as `locked`.
+    fn lock_of(locked: &str) -> String {
+        format!(
+            r#"{{"version": 7, "root": "root", "nodes": {{
+                "root": {{"inputs": {{"it": "it"}}}}, "it": {{"locked": {{{locked}}}}}
+            }}}}"#
+        )
+    }
+
+    /// One input that a check can't fetch fails no job, and the log says which it is and why.
     #[test]
-    fn refuses_shelter_pins_with_submodules_lfs_export_ignore_or_unknown_attrs() {
-        for bad_attr in [
-            r#""submodules": true"#,
-            r#""lfs": true"#,
-            r#""exportIgnore": true"#,
-            r#""mystery": "value""#,
-        ] {
-            let lock = format!(
-                r#"{{
-                  "version": 7,
-                  "root": "root",
-                  "nodes": {{
-                    "root": {{"inputs": {{"api": "api"}}}},
-                    "api": {{
-                      "locked": {{
-                        "type": "git",
-                        "url": "https://shelter.example/nea/api.git",
-                        "rev": "{REV_A}",
-                        "narHash": "{HASH_A}",
-                        {bad_attr}
-                      }}
-                    }}
-                  }}
-                }}"#
-            );
-            let (_t, source) = tree(Some(&lock));
-            assert!(
-                extract_source_pins(&source, Some("https://shelter.example")).is_err(),
-                "{bad_attr} should be refused"
+    fn inputs_that_checks_cannot_fetch_are_named() {
+        let pin = format!(r#""rev": "{REV_A}", "narHash": "{HASH_A}""#);
+        let setting = "which is not an allowed host: a maintainer can add it to the \
+                       \"Extra source fetch hosts\" in the project's settings";
+        let cannot = "which checks cannot fetch";
+        let own = r#""type": "git", "url": "https://shelter.example/nea/api.git""#;
+        let git = r#""type": "git", "url": "https://github.com/o/r""#;
+        let cases = [
+            (
+                r#""type": "tarball", "url": "https://api.flakehub.com/f/x.tar.gz?rev=1&revCount=2""#,
+                format!("a tarball from api.flakehub.com, {setting}"),
+            ),
+            (
+                r#""type": "tarball", "url": "http://releases.nixos.org/x.tar.gz""#,
+                format!("a tarball without a plain HTTPS URL, {cannot}"),
+            ),
+            (
+                r#""type": "git", "url": "https://git.corp.example:8443/x""#,
+                format!("a Git input from git.corp.example:8443, {setting}"),
+            ),
+            (
+                r#""type": "git", "url": "ssh://git@github.com/o/r""#,
+                format!("a Git input without a plain HTTPS URL, {cannot}"),
+            ),
+            (
+                r##""type": "git", "url": "https://github.com/o/r", "ref": "refs/heads/fix/#12""##,
+                format!("a Git input on the ref \"refs/heads/fix/#12\", {cannot}"),
+            ),
+            (
+                r#""type": "gitlab", "owner": "o", "repo": "r", "host": "gitlab.gnome.org""#,
+                format!("a GitLab input from gitlab.gnome.org, {setting}"),
+            ),
+            (
+                r#""type": "sourcehut", "owner": "~o", "repo": "r", "host": "hut.example""#,
+                format!("a SourceHut input from hut.example, {setting}"),
+            ),
+            (
+                r#""type": "github", "owner": "o", "repo": "r", "host": "ghe.example""#,
+                format!("a GitHub input on the host \"ghe.example\", {cannot}"),
+            ),
+            (
+                r#""type": "hg", "url": "https://hg.example/x""#,
+                format!("a \"hg\" input, {cannot}"),
+            ),
+            (
+                r#""type": "path", "path": "/home/o/r""#,
+                format!("a \"path\" input, {cannot}"),
+            ),
+        ];
+        let unsupported = |locked: &str| {
+            let (_t, source) = tree(Some(&lock_of(&format!("{locked}, {pin}"))));
+            let pins = extract_source_pins(&source, Some("https://shelter.example")).unwrap();
+            let [named] = &pins.unsupported[..] else {
+                panic!("{locked}: {pins:?}")
+            };
+            let only = SourcePins {
+                unsupported: pins.unsupported.clone(),
+                ..SourcePins::default()
+            };
+            assert_eq!(pins, only);
+            named.clone()
+        };
+        for (locked, what) in cases {
+            assert_eq!(
+                unsupported(locked),
+                format!("flake.lock input \"it\" is {what}")
             );
         }
+        for source in [own, git] {
+            for (name, value) in [
+                ("submodules", "true"),
+                ("lfs", "true"),
+                ("exportIgnore", "true"),
+                ("mystery", "\"x\""),
+            ] {
+                let named = unsupported(&format!("{source}, \"{name}\": {value}"));
+                let what = format!("a Git input with the attribute \"{name}\", {cannot}");
+                assert_eq!(named, format!("flake.lock input \"it\" is {what}"));
+            }
+        }
+        // What Nix writes for the usual host and without submodules is a pin.
+        for locked in [
+            format!("{git}, \"submodules\": false"),
+            r#""type": "github", "owner": "o", "repo": "r", "host": "github.com""#.to_owned(),
+        ] {
+            let (_t, source) = tree(Some(&lock_of(&format!("{locked}, {pin}"))));
+            let pins = extract_source_pins(&source, None).unwrap();
+            assert_eq!(
+                (pins.github.len() + pins.git.len(), pins.unsupported.len()),
+                (1, 0)
+            );
+        }
+        // Shelter exports the commit of its own projects, whatever the ref. Nix writes `dir` as it is.
+        let accepted = |locked: &str| {
+            let (_t, source) = tree(Some(&lock_of(&format!("{locked}, {pin}"))));
+            let pins = extract_source_pins(&source, Some("https://shelter.example"));
+            pins.map(|pins| {
+                (
+                    pins.git.len() + pins.shelter.len() + pins.github.len(),
+                    pins.unsupported.len(),
+                )
+            })
+        };
+        let forge = r#""type": "github", "owner": "o", "repo": "r""#;
+        assert_eq!(
+            accepted(&format!("{own}, \"ref\": \"refs/heads/fix/#12\"")).unwrap(),
+            (1, 0)
+        );
+        for source in [own, git, forge] {
+            for dir in ["./sub", "sub/", ".", "a//b", "a/./b"] {
+                let locked = format!("{source}, \"dir\": \"{dir}\"");
+                assert_eq!(accepted(&locked).unwrap(), (1, 0), "{locked}");
+            }
+            for dir in ["", "/a", "..", "./../a", "a/../b", "a\\\\b"] {
+                let locked = format!("{source}, \"dir\": \"{dir}\"");
+                assert!(accepted(&locked).is_err(), "{locked}");
+            }
+        }
+        // With its host allowed, too.
+        let extra = [ExtraFetchHost {
+            host: "api.flakehub.com".into(),
+            allow_private: false,
+        }];
+        let (_t, source) = tree(Some(&lock_of(&format!(
+            r#""type": "tarball", "url": "https://api.flakehub.com/f/x.tar.gz", {pin}"#
+        ))));
+        let pins = extract_source_pins_with_options(&source, None, None, &extra).unwrap();
+        assert_eq!((pins.tarballs.len(), pins.unsupported.len()), (1, 0));
     }
 
     #[test]
@@ -2287,27 +2465,6 @@ mod tests {
         let pins = extract_source_pins(&source, Some(origin)).unwrap();
         assert_eq!(pins.shelter[0].project_path, "nea/api");
         assert_eq!(pins.shelter[0].dir.as_deref(), Some("sub"));
-    }
-
-    #[test]
-    fn names_the_inputs_that_checks_cannot_fetch() {
-        let lock = format!(
-            r#"{{"version":7,"root":"root","nodes":{{
-                "root":{{"inputs":{{"hg":"hg","own":"own","corp":"corp"}}}},
-                "hg":{{"locked":{{"type":"hg","url":"https://hg.example/x","rev":"{REV_A}"}}}},
-                "own":{{"locked":{{"type":"path","path":"./own"}}}},
-                "corp":{{"locked":{{"type":"git","url":"https://git.corp.example/x","rev":"{REV_A}","narHash":"{HASH_A}"}}}}
-            }}}}"#
-        );
-        let (_t, source) = tree(Some(&lock));
-        let pins = extract_source_pins(&source, None).unwrap();
-        assert_eq!(
-            pins.unsupported,
-            [
-                "flake.lock input \"corp\" is a Git input on a host that is not allowed, which checks cannot fetch",
-                "flake.lock input \"hg\" is a \"hg\" input, which checks cannot fetch",
-            ]
-        );
     }
 
     #[test]

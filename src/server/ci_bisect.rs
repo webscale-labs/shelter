@@ -1460,6 +1460,15 @@ pub(crate) async fn cancel_bisect_run_inner(
     get_bisect_run_inner(state, caller, project, run_id).await
 }
 
+/// Cancels the runs of the banned `user`.
+pub(crate) async fn stop_runs_of(state: &AppState, user: &UserId) -> ApiResult<()> {
+    let sql = "UPDATE ci_bisect_runs SET status = 'cancelled', finished_at = ?
+               WHERE created_by_user_id = ? AND status IN ('queued', 'running')";
+    let values = [now_millis().into(), user.as_str().into()];
+    state.db.execute_raw(statement(sql, values)).await?;
+    Ok(())
+}
+
 /// Starts an automated Nix bisect run over `[good_rev..bad_rev]`.
 #[treat::rpc(browser)]
 pub async fn start_bisect(

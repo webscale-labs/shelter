@@ -109,6 +109,12 @@ pub fn is_reserved_bookmark_name(name: &str) -> bool {
     is_proposal_ref_name(name.split_once('/').map_or(name, |(first, _)| first))
 }
 
+/// Whether `name` looks like a full commit ID: 40 hex digits. No new bookmark or tag may have such a
+/// name, which jj would read as the ref and not as the commit.
+pub fn is_commit_id_name(name: &str) -> bool {
+    name.len() == 40 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// Looks up a ref by name in a list sorted by name.
 pub fn find_ref<'a>(refs: &'a [pb::Ref], name: &str) -> Option<&'a pb::Ref> {
     refs.binary_search_by(|r| r.name.as_str().cmp(name))
