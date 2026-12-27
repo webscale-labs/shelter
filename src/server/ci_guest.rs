@@ -407,6 +407,21 @@ pub(crate) async fn evaluate(
     }
 }
 
+/// Evaluates a single flake attribute path (`path:/source#<attr_path>`) strictly offline with
+/// IFD disabled, bounded output bytes, and a strict timeout.
+pub(crate) async fn eval_attr(
+    guest: &PreparedGuest,
+    attr_path: &str,
+    timeout: std::time::Duration,
+    max_bytes: u64,
+) -> Result<playpen_nix::AttrEvaluation, (CheckStatus, String)> {
+    guest
+        .session
+        .eval_attr(attr_path, timeout, max_bytes)
+        .await
+        .map_err(|failure| (failure.status.into(), failure.message))
+}
+
 /// Captures dix v1-compatible JSON closure snapshots for each built derivation or store path
 /// inside the offline VM (without publishing to the binary cache).
 pub(crate) async fn snapshots(guest: &PreparedGuest, outputs: &[&str]) -> anyhow::Result<Vec<u8>> {

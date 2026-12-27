@@ -1261,6 +1261,14 @@ pub async fn handle_complete(
         state
             .runner_hub
             .finish_live(proposal_id, &job.commit_id, final_run, parsed_graph);
+        crate::server::lock_update::on_proposal_checks_finished(
+            state,
+            &job.project_id,
+            proposal_id,
+            &job.commit_id,
+            status == CheckStatus::Passed,
+        )
+        .await;
     }
 
     json_ok(&CompleteResponse { accepted: true })

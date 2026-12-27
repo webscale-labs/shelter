@@ -223,6 +223,17 @@ export function ReleaseCard({
             </span>
           </>
         )}
+        {release.reproducibility && (
+          <>
+            <span aria-hidden>·</span>
+            <span
+              className="text-success"
+              title={`Verified reproducible (${release.reproducibility.verifiedCount}/${release.reproducibility.totalCount} outputs) · signed by ${release.reproducibility.keyFingerprint}`}
+            >
+              ✓ reproducible ({release.reproducibility.verifiedCount}/{release.reproducibility.totalCount})
+            </span>
+          </>
+        )}
       </p>
       {release.notes && (
         <div className="text-label">
@@ -255,6 +266,41 @@ export function ReleaseCard({
       )}
       <ReleaseWiki path={path} release={release} bookmarks={wikiBookmarks} />
       {release.downloads.length > 0 && <Downloads path={path} release={release} />}
+      {(release.sbomSpdxName !== null ||
+        release.sbomCyclonedxName !== null ||
+        release.reproducibility !== null) && (
+        <div className="flex flex-wrap items-center gap-2 rounded-md border bg-card-muted px-3 py-2 text-caption">
+          <span className="font-semibold text-foreground">Supply chain</span>
+          {release.sbomSpdxName && (
+            <a
+              href={releaseDownloadHref(path, release.tag, release.sbomSpdxName)}
+              download={release.sbomSpdxName}
+              className="rounded border border-border bg-card px-2 py-0.5 font-mono text-foreground hover:underline"
+            >
+              SPDX 2.3 SBOM
+            </a>
+          )}
+          {release.sbomCyclonedxName && (
+            <a
+              href={releaseDownloadHref(path, release.tag, release.sbomCyclonedxName)}
+              download={release.sbomCyclonedxName}
+              className="rounded border border-border bg-card px-2 py-0.5 font-mono text-foreground hover:underline"
+            >
+              CycloneDX 1.5 SBOM
+            </a>
+          )}
+          {release.reproducibility && (
+            <a
+              href={releaseDownloadHref(path, release.tag, release.reproducibility.attestationName)}
+              download={release.reproducibility.attestationName}
+              className="rounded border border-success/40 bg-card px-2 py-0.5 font-mono text-success hover:underline"
+              title={`Signed by server key ${release.reproducibility.keyFingerprint}`}
+            >
+              Signed reproducibility attestation
+            </a>
+          )}
+        </div>
+      )}
       {(() => {
         const pinnedPackages = release.downloads.filter((file) => file.storePath !== null);
         if (!release.hasFlake && pinnedPackages.length === 0) return null;

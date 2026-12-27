@@ -1664,6 +1664,18 @@ async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr>
         ))
         .await?;
     ci::collect_caches(state, runner).await;
+    if job.kind == JobKind::Proposal
+        && let Some(proposal_id) = job.proposal_id.as_deref()
+    {
+        crate::server::lock_update::on_proposal_checks_finished(
+            state,
+            &job.project_id,
+            proposal_id,
+            &job.commit_id,
+            result.status == CheckStatus::Passed,
+        )
+        .await;
+    }
     Ok(true)
 }
 

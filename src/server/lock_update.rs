@@ -20,7 +20,7 @@ use chrono::DateTime;
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::RepoPathBuf;
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, EntityTrait as _};
 use serde_json::Value as JsonValue;
 use sha2::{Digest as _, Sha256};
 use shelter_proto::ids::is_lower_hex;
@@ -146,6 +146,7 @@ pub struct LockUpdateStatus {
     pub cadence: LockUpdateCadence,
     pub target: LockUpdateTarget,
     pub filter_inputs: String,
+    pub auto_merge: bool,
     pub open_proposal_number: Option<i32>,
     pub last_run_at: Option<i64>,
     pub next_run_at: Option<i64>,
@@ -162,6 +163,7 @@ pub struct SaveLockUpdateSchedule {
     pub cadence: LockUpdateCadence,
     pub target: LockUpdateTarget,
     pub filter_inputs: String,
+    pub auto_merge: bool,
 }
 
 #[treat::schema]
@@ -181,6 +183,8 @@ struct ScheduleRow {
     cadence: LockUpdateCadence,
     target: LockUpdateTarget,
     filter_inputs: String,
+    auto_merge: bool,
+    actor_user_id: Option<String>,
     open_proposal_number: Option<i32>,
     last_run_at: Option<i64>,
     next_run_at: Option<i64>,
@@ -198,6 +202,7 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              cadence TEXT NOT NULL DEFAULT 'weekly',
              target TEXT NOT NULL DEFAULT 'auto',
              filter_inputs TEXT NOT NULL DEFAULT '',
+             auto_merge INTEGER NOT NULL DEFAULT 0,
              actor_user_id TEXT REFERENCES users (id) ON DELETE SET NULL,
              open_proposal_number INTEGER,
              last_run_at INTEGER,
@@ -209,6 +214,23 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         [],
     ))
     .await?;
+    // Additive migration for databases created before `auto_merge` existed.
+    let cols = db
+        .query_all_raw(statement(
+            "SELECT name FROM pragma_table_info('lock_update_schedules')",
+            [],
+        ))
+        .await?;
+    let has_auto_merge = cols
+        .iter()
+        .any(|r| r.try_get_by_index::<String>(0).ok().as_deref() == Some("auto_merge"));
+    if !has_auto_merge {
+        db.execute_raw(statement(
+            "ALTER TABLE lock_update_schedules ADD COLUMN auto_merge INTEGER NOT NULL DEFAULT 0",
+            [],
+        ))
+        .await?;
+    }
     Ok(())
 }
 
@@ -370,7 +392,8 @@ async fn read_schedule(db: &DatabaseConnection, project_id: &str) -> ApiResult<S
     let row = db
         .query_one_raw(statement(
             "SELECT enabled, cadence, target, filter_inputs, open_proposal_number,
-                    last_run_at, next_run_at, last_status, last_message, last_proposal_number
+                    last_run_at, next_run_at, last_status, last_message, last_proposal_number,
+                    auto_merge, actor_user_id
              FROM lock_update_schedules WHERE project_id = ?",
             [project_id.into()],
         ))
@@ -389,6 +412,8 @@ async fn read_schedule(db: &DatabaseConnection, project_id: &str) -> ApiResult<S
                 .unwrap_or_else(|_| "auto".into()),
         ),
         filter_inputs: row.try_get_by_index::<String>(3).unwrap_or_default(),
+        auto_merge: row.try_get_by_index::<i64>(10).unwrap_or(0) != 0,
+        actor_user_id: row.try_get_by_index::<Option<String>>(11).ok().flatten(),
         open_proposal_number: row
             .try_get_by_index::<Option<i64>>(4)
             .ok()
@@ -521,6 +546,7 @@ async fn build_status(
         cadence: sched.cadence,
         target: sched.target,
         filter_inputs: sched.filter_inputs,
+        auto_merge: sched.auto_merge,
         open_proposal_number: open_proposal,
         last_run_at: sched.last_run_at,
         next_run_at: sched.enabled.then_some(sched.next_run_at).flatten(),
@@ -569,13 +595,14 @@ pub async fn save_lock_update_schedule(
         .db
         .execute_raw(statement(
             "INSERT INTO lock_update_schedules
-                 (project_id, enabled, cadence, target, filter_inputs, actor_user_id, next_run_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
+                 (project_id, enabled, cadence, target, filter_inputs, auto_merge, actor_user_id, next_run_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(project_id) DO UPDATE SET
                  enabled = excluded.enabled,
                  cadence = excluded.cadence,
                  target = excluded.target,
                  filter_inputs = excluded.filter_inputs,
+                 auto_merge = excluded.auto_merge,
                  actor_user_id = excluded.actor_user_id,
                  next_run_at = excluded.next_run_at",
             [
@@ -584,6 +611,7 @@ pub async fn save_lock_update_schedule(
                 input.cadence.as_str().into(),
                 input.target.as_str().into(),
                 filter_inputs.into(),
+                i64::from(input.auto_merge).into(),
                 viewer.user().id.as_str().into(),
                 next_run_at.into(),
             ],
@@ -2039,6 +2067,319 @@ fn hash_nar_node(hasher: &mut Sha256, node: &NarNode) {
     nar_str(hasher, b")");
 }
 
+const IMPACT_START_MARKER: &str = "<!-- shelter-lock-impact:start -->";
+const IMPACT_END_MARKER: &str = "<!-- shelter-lock-impact:end -->";
+
+fn format_signed_bytes(delta: i64) -> String {
+    let sign = if delta >= 0 { "+" } else { "-" };
+    let abs = delta.unsigned_abs() as f64;
+    if abs >= (1024.0 * 1024.0) {
+        format!("{sign}{:.1} MiB", abs / (1024.0 * 1024.0))
+    } else if abs >= 1024.0 {
+        format!("{sign}{:.1} KiB", abs / 1024.0)
+    } else {
+        format!("{sign}{} B", delta.unsigned_abs())
+    }
+}
+
+/// Renders a Markdown impact summary from [`ProposalNixImpact`] for automated lockfile update
+/// proposals.
+pub(crate) fn format_impact_markdown(
+    impact: &crate::server::ci_automation::ProposalNixImpact,
+    checks_passed: bool,
+) -> String {
+    let mut out = String::new();
+    out.push_str(IMPACT_START_MARKER);
+    out.push_str("\n### Nix Impact Summary\n\n");
+    out.push_str(&format!(
+        "- **Checks:** {}\n",
+        if checks_passed { "passed" } else { "failed" }
+    ));
+
+    // Closure diffs & package version changes across changed outputs.
+    let mut closure_lines = Vec::new();
+    let mut pkg_changes = Vec::new();
+    if let Some(changes) = &impact.output_changes {
+        let rebuilt = changes.len();
+        out.push_str(&format!("- **Changed outputs:** {rebuilt}\n"));
+        for change in changes {
+            if let Some(diff) = &change.closure_diff {
+                closure_lines.push(format!(
+                    "`{}.{}`: {} ({} paths)",
+                    change.system.as_deref().unwrap_or("any"),
+                    change.name,
+                    format_signed_bytes(diff.size_delta),
+                    if diff.path_count_delta >= 0 {
+                        format!("+{}", diff.path_count_delta)
+                    } else {
+                        diff.path_count_delta.to_string()
+                    }
+                ));
+                for pkg in &diff.changed {
+                    let from = pkg.from_versions.join(", ");
+                    let to = pkg.to_versions.join(", ");
+                    if !from.is_empty() && !to.is_empty() && from != to {
+                        pkg_changes.push(format!("`{}` {from} → {to}", pkg.name));
+                    }
+                }
+            }
+        }
+    }
+    if !closure_lines.is_empty() {
+        out.push_str(&format!(
+            "- **Closure delta:** {}\n",
+            closure_lines
+                .into_iter()
+                .take(6)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    pkg_changes.sort();
+    pkg_changes.dedup();
+    if !pkg_changes.is_empty() {
+        out.push_str(&format!(
+            "- **Upgraded packages:** {}\n",
+            pkg_changes
+                .into_iter()
+                .take(12)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+
+    if let Some(cost) = &impact.eval_cost {
+        let mut parts = Vec::new();
+        if let (Some(b), Some(a)) = (cost.before.duration_ms, cost.after.duration_ms) {
+            parts.push(format!(
+                "time {:.2}s → {:.2}s",
+                b as f64 / 1000.0,
+                a as f64 / 1000.0
+            ));
+        }
+        parts.push(format!(
+            "allocated {} → {}",
+            format_signed_bytes(cost.before.allocated_bytes),
+            format_signed_bytes(cost.after.allocated_bytes)
+        ));
+        out.push_str(&format!("- **Eval cost:** {}\n", parts.join(", ")));
+    }
+
+    let added_cves: usize = impact.cve_diffs.iter().map(|d| d.added.len()).sum();
+    let resolved_cves: usize = impact.cve_diffs.iter().map(|d| d.removed.len()).sum();
+    if added_cves > 0 || resolved_cves > 0 {
+        out.push_str(&format!(
+            "- **CVEs:** +{added_cves} introduced, -{resolved_cves} resolved\n"
+        ));
+    } else if !impact.cve_diffs.is_empty() {
+        out.push_str("- **CVEs:** 0 new vulnerabilities introduced\n");
+    }
+
+    if impact.head_eval_errors > 0 {
+        out.push_str(&format!(
+            "- **Evaluation errors:** {}\n",
+            impact.head_eval_errors
+        ));
+    }
+    if !impact.nixos_diffs.is_empty() {
+        let hosts: Vec<&str> = impact.nixos_diffs.iter().map(|h| h.host.as_str()).collect();
+        out.push_str(&format!(
+            "- **NixOS hosts affected:** {}\n",
+            hosts.join(", ")
+        ));
+    }
+
+    out.push_str(IMPACT_END_MARKER);
+    out
+}
+
+/// Inserts or replaces the generated Nix impact summary block in a proposal body idempotently.
+pub(crate) fn upsert_impact_section(body: &str, section: &str) -> String {
+    if let (Some(start), Some(end)) = (body.find(IMPACT_START_MARKER), body.find(IMPACT_END_MARKER))
+        && end >= start
+    {
+        let before = body[..start].trim_end();
+        let after = body[end + IMPACT_END_MARKER.len()..].trim_start();
+        let mut combined = String::new();
+        if !before.is_empty() {
+            combined.push_str(before);
+            combined.push_str("\n\n");
+        }
+        combined.push_str(section);
+        if !after.is_empty() {
+            combined.push_str("\n\n");
+            combined.push_str(after);
+        }
+        return combined;
+    }
+    let trimmed = body.trim_end();
+    if trimmed.is_empty() {
+        section.to_owned()
+    } else {
+        format!("{trimmed}\n\n{section}")
+    }
+}
+
+/// Called after a proposal CI check finishes. If the proposal is this project's active automated
+/// lockfile update proposal, refreshes its Markdown impact summary and (when opt-in `auto_merge`
+/// is enabled, checks passed, zero eval errors, zero new CVEs, and merge gates allow) lands it
+/// onto trunk automatically.
+pub(crate) async fn on_proposal_checks_finished(
+    state: &AppState,
+    project_id: &ProjectId,
+    proposal_id: &str,
+    commit_id: &str,
+    passed: bool,
+) {
+    let Ok(sched) = read_schedule(&state.db, project_id.as_str()).await else {
+        return;
+    };
+    let Some(open_number) = sched.open_proposal_number else {
+        return;
+    };
+    let Ok(Some(prop_row)) = proposal_rows::by_number(&state.db, project_id, open_number).await
+    else {
+        return;
+    };
+    if prop_row.proposal.id.as_str() != proposal_id
+        || prop_row.proposal.state != ProposalState::Open
+    {
+        return;
+    }
+    let Ok(Some(project_row)) =
+        crate::server::entities::project::Entity::find_by_id(project_id.clone())
+            .one(&state.db)
+            .await
+    else {
+        return;
+    };
+    let Some(project_path) = ProjectPath::parse(&project_row.path) else {
+        return;
+    };
+
+    // Update the proposal body with the computed Nix Impact Summary.
+    let impact = crate::server::ci_automation::proposal_nix_impact_inner(
+        state,
+        &prop_row.proposal.author_id,
+        project_path.as_str(),
+        commit_id,
+    )
+    .await
+    .ok();
+
+    if let Some(impact_view) = &impact {
+        let section = format_impact_markdown(impact_view, passed);
+        let new_body = upsert_impact_section(&prop_row.proposal.body, &section);
+        if new_body != prop_row.proposal.body {
+            let _ = state
+                .db
+                .execute_raw(statement(
+                    "UPDATE proposals SET body = ?, updated_at = ? WHERE id = ?",
+                    [
+                        new_body.into(),
+                        chrono::Utc::now().into(),
+                        prop_row.proposal.id.as_str().into(),
+                    ],
+                ))
+                .await;
+            state.live.touch(project_path.as_str()).await;
+        }
+    }
+
+    if !sched.auto_merge || !passed {
+        return;
+    }
+
+    // Require every latest check job for this proposal commit to have passed (none queued/running/failed).
+    let pending_or_failed: i64 = state
+        .db
+        .query_one_raw(statement(
+            "SELECT COUNT(*) FROM sandbox_jobs
+             WHERE proposal_id = ? AND commit_id = ? AND kind = 'proposal' AND status <> 'passed'",
+            [proposal_id.into(), commit_id.into()],
+        ))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| r.try_get_by_index::<i64>(0).ok())
+        .unwrap_or(1);
+    if pending_or_failed > 0 {
+        return;
+    }
+
+    // Enforce zero unresolved evaluation errors and zero newly introduced CVEs.
+    if let Some(impact_view) = &impact {
+        if impact_view.head_eval_errors > 0 {
+            tracing::info!(
+                project = %project_path,
+                proposal = open_number,
+                eval_errors = impact_view.head_eval_errors,
+                "skipping lock-update auto-merge due to evaluation errors"
+            );
+            return;
+        }
+        let added_cves: usize = impact_view.cve_diffs.iter().map(|d| d.added.len()).sum();
+        if added_cves > 0 {
+            tracing::info!(
+                project = %project_path,
+                proposal = open_number,
+                added_cves,
+                "skipping lock-update auto-merge due to newly introduced CVEs"
+            );
+            return;
+        }
+    }
+
+    let Some(actor_id) = sched
+        .actor_user_id
+        .as_deref()
+        .and_then(|s| s.parse::<UserId>().ok())
+    else {
+        return;
+    };
+    let Ok(actor_user) = crate::server::auth::active_user(state, &actor_id).await else {
+        return;
+    };
+    if !projects::can_maintain(&state.db, project_id, &actor_user)
+        .await
+        .unwrap_or(false)
+    {
+        return;
+    }
+
+    let mut req = crate::server::proposals::merge::MergeRequest::default();
+    req.head_commit_id = commit_id.to_owned();
+    req.groups = Some(1);
+    req.strategy = Some(crate::server::enums::ProposalMergeStrategy::Rebase);
+    req.delete_bookmark = false;
+    req.close_issues = Some(true);
+    match crate::server::proposals::merge::merge(
+        state,
+        &actor_user,
+        &project_path,
+        open_number,
+        req,
+    )
+    .await
+    {
+        Ok(_) => {
+            tracing::info!(
+                project = %project_path,
+                proposal = open_number,
+                "auto-merged lockfile update proposal"
+            );
+        }
+        Err(err) => {
+            tracing::info!(
+                project = %project_path,
+                proposal = open_number,
+                error = %err,
+                "lockfile update auto-merge deferred by merge gates"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2468,5 +2809,24 @@ mod tests {
             reparsed["nodes"]["core"]["locked"]["ref"],
             "refs/heads/main"
         );
+    }
+
+    #[test]
+    fn upserts_impact_section_idempotently() {
+        let base = "Updated `nixpkgs` from `aaa` to `bbb`.";
+        let sec1 = format!(
+            "{IMPACT_START_MARKER}\n### Nix Impact Summary\n\n- **Checks:** failed\n{IMPACT_END_MARKER}"
+        );
+        let once = upsert_impact_section(base, &sec1);
+        assert!(once.contains("Updated `nixpkgs`"));
+        assert!(once.contains("- **Checks:** failed"));
+
+        let sec2 = format!(
+            "{IMPACT_START_MARKER}\n### Nix Impact Summary\n\n- **Checks:** passed\n{IMPACT_END_MARKER}"
+        );
+        let twice = upsert_impact_section(&once, &sec2);
+        assert!(!twice.contains("failed"));
+        assert!(twice.contains("- **Checks:** passed"));
+        assert_eq!(twice.matches(IMPACT_START_MARKER).count(), 1);
     }
 }

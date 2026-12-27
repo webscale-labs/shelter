@@ -90,8 +90,8 @@ enum ShelterCommand {
     Ci(ci::CiCommand),
     /// Enter a project's Nix devShell with Shelter's binary cache and scoped netrc wired in
     Dev(dev::DevArgs),
-    /// Run Nix commands (`develop`, `run`) with Shelter's binary cache and scoped netrc wired in
-    #[command(subcommand)]
+    /// Run Nix commands (`develop`, `run`, `eval`) with Shelter's binary cache and scoped netrc wired in
+    #[command(subcommand, visible_alias = "flake")]
     Nix(dev::NixCommand),
     /// Run a local stdio MCP server connected to Shelter (for coding agents)
     Mcp(mcp::McpArgs),

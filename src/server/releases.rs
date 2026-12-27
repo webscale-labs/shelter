@@ -75,6 +75,7 @@ use crate::server::projects::{self, can_maintain, maintains};
 use crate::server::proposals::service::{publish_server, usernames};
 use crate::server::reads::CommitSummary;
 use crate::server::release_pins::{self, WikiVersion, WikiVersionKind};
+use crate::server::release_sbom::{self, ReleaseReproducibilitySummary, SbomArtifact};
 use crate::server::repo::snapshot::{CommitInfo, Snapshot};
 use crate::server::storage::{ProjectId as StorageProjectId, ProjectPath};
 use crate::server::subprojects;
@@ -143,6 +144,12 @@ pub struct ReleaseView {
     /// Nobody may have reviewed `wiki_commit`: neither the wiki's trunk nor merged proposals have
     /// all of its history.
     pub wiki_unreviewed: bool,
+    /// Filename of the generated SPDX 2.3 JSON SBOM download when closure snapshots exist.
+    pub sbom_spdx_name: Option<String>,
+    /// Filename of the generated CycloneDX 1.5 JSON SBOM download when closure snapshots exist.
+    pub sbom_cyclonedx_name: Option<String>,
+    /// Verified reproducibility summary & signed attestation metadata when passing checks exist.
+    pub reproducibility: Option<ReleaseReproducibilitySummary>,
 }
 
 /// The release before another one, and the changes between them.
@@ -622,27 +629,43 @@ async fn published_views(
             _ => Vec::new(),
         };
         let pinned = artifacts_of(row);
-        let (prev_snaps, cur_snaps) = match (
+        let storage = &snapshot.project().storage;
+        let pid = snapshot.project().id;
+        let cur_snaps = match row.commit_id.as_deref() {
+            Some(new_commit) if !new_commit.is_empty() => storage
+                .read_closure_snapshots(pid, new_commit)
+                .await
+                .unwrap_or_default(),
+            _ => Default::default(),
+        };
+        let prev_snaps = match (
             !pinned.is_empty(),
             previous.as_ref().map(|p| p.commit_id.as_str()),
-            row.commit_id.as_deref(),
         ) {
-            (true, Some(old_commit), Some(new_commit)) if !old_commit.is_empty() => {
-                let storage = &snapshot.project().storage;
-                let pid = snapshot.project().id;
-                (
-                    storage
-                        .read_closure_snapshots(pid, old_commit)
-                        .await
-                        .unwrap_or_default(),
-                    storage
-                        .read_closure_snapshots(pid, new_commit)
-                        .await
-                        .unwrap_or_default(),
-                )
-            }
-            _ => (Default::default(), Default::default()),
+            (true, Some(old_commit)) if !old_commit.is_empty() => storage
+                .read_closure_snapshots(pid, old_commit)
+                .await
+                .unwrap_or_default(),
+            _ => Default::default(),
         };
+        let has_sbom = !cur_snaps.is_empty();
+        let sbom_spdx_name = has_sbom.then(|| release_sbom::spdx_filename(&path, &row.tag));
+        let sbom_cyclonedx_name =
+            has_sbom.then(|| release_sbom::cyclonedx_filename(&path, &row.tag));
+        let repro_rows = match row.commit_id.as_deref() {
+            Some(commit_hex) if !commit_hex.is_empty() => {
+                release_sbom::reproducibility_results_for_commit(state, &project.id, commit_hex)
+                    .await
+            }
+            _ => Vec::new(),
+        };
+        let reproducibility = release_sbom::summarize_reproducibility(
+            &state.signer,
+            &path,
+            &row.tag,
+            &repro_rows,
+            pinned.len(),
+        );
         downloads.extend(pinned.into_iter().map(|artifact| {
             let key = (artifact.system.clone(), artifact.attr.clone());
             let closure_diff = match (prev_snaps.get(&key), cur_snaps.get(&key)) {
@@ -664,6 +687,9 @@ async fn published_views(
             signer,
             previous,
             downloads,
+            sbom_spdx_name,
+            sbom_cyclonedx_name,
+            reproducibility,
             ..base_view(row, &names)
         };
         if let Some(shown) = wiki.remove(&row.id) {
@@ -760,6 +786,9 @@ fn base_view(
         wiki: None,
         wiki_commit: None,
         wiki_unreviewed: false,
+        sbom_spdx_name: None,
+        sbom_cyclonedx_name: None,
+        reproducibility: None,
     }
 }
 
@@ -1251,8 +1280,12 @@ pub async fn download(
         .ok_or_else(|| not_found(tag))?;
     let project = state.registry.get(path).await?;
     let source = archive_name(path, tag);
+    let spdx_name = release_sbom::spdx_filename(path, tag);
+    let cdx_name = release_sbom::cyclonedx_filename(path, tag);
+    let attest_name = release_sbom::attestation_filename(path, tag);
     let missing = || ApiError::not_found("not_found", format!("release {tag} has no file {file}"));
-    // The source archive, or a pinned package artifact (its NAR bytes).
+    // The source archive, a generated SPDX/CycloneDX SBOM, a signed reproducibility attestation,
+    // or a pinned package artifact (its NAR bytes).
     let (mut response, content_type, etag, size) = if file == source {
         let sha256 = found.archive_sha256.as_deref().ok_or_else(missing)?;
         let bytes = project
@@ -1266,6 +1299,89 @@ pub async fn download(
             sha256.to_owned(),
             found.archive_size,
         )
+    } else if file == spdx_name || file == cdx_name {
+        let commit_hex = found.commit_id.as_deref().ok_or_else(missing)?;
+        let snaps = project
+            .storage
+            .read_closure_snapshots(project.id, commit_hex)
+            .await?;
+        if snaps.is_empty() {
+            return Err(missing());
+        }
+        let pinned_map: std::collections::HashMap<(String, String), PinnedArtifact> =
+            artifacts_of(&found)
+                .into_iter()
+                .map(|a| ((a.system.clone(), a.attr.clone()), a))
+                .collect();
+        let mut sbom_artifacts = Vec::new();
+        for ((system, attr), snap_json) in snaps {
+            let Ok(closure) = ClosureSnapshot::parse(&snap_json) else {
+                continue;
+            };
+            let pinned = pinned_map.get(&(system.clone(), attr.clone()));
+            sbom_artifacts.push(SbomArtifact {
+                attr,
+                system,
+                store_path: pinned
+                    .map(|p| p.store_path.clone())
+                    .unwrap_or_else(|| closure.path.clone()),
+                sha256: pinned.map(|p| p.nar_sha256.clone()),
+                closure,
+            });
+        }
+        if sbom_artifacts.is_empty() {
+            return Err(missing());
+        }
+        let created_at = found.published_at.unwrap_or(found.updated_at);
+        let doc = if file == spdx_name {
+            release_sbom::generate_spdx_json(path, tag, commit_hex, created_at, &sbom_artifacts)
+        } else {
+            release_sbom::generate_cyclonedx_json(
+                path,
+                tag,
+                commit_hex,
+                created_at,
+                &sbom_artifacts,
+            )
+        };
+        let bytes = serde_json::to_vec_pretty(&doc)
+            .map_err(|err| ApiError::internal(format!("failed serializing SBOM: {err}")))?;
+        let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+        let len = saturating_i64(bytes.len());
+        let ctype = if file == spdx_name {
+            "application/spdx+json"
+        } else {
+            "application/vnd.cyclonedx+json"
+        };
+        (bytes.into_response(), ctype, digest, Some(len))
+    } else if file == attest_name {
+        let commit_hex = found.commit_id.as_deref().ok_or_else(missing)?;
+        let repro_rows =
+            release_sbom::reproducibility_results_for_commit(state, &row.id, commit_hex).await;
+        if !repro_rows.iter().any(|r| r.status == "reproducible") {
+            return Err(missing());
+        }
+        let mut subjects = Vec::new();
+        if let Some(sha) = &found.archive_sha256 {
+            subjects.push((source, sha.clone()));
+        }
+        for artifact in artifacts_of(&found) {
+            subjects.push((artifact.download(None).name, artifact.nar_sha256));
+        }
+        let envelope = release_sbom::build_signed_repro_attestation(
+            &state.signer,
+            path,
+            tag,
+            commit_hex,
+            &subjects,
+            &repro_rows,
+        )
+        .map_err(|err| ApiError::internal(format!("failed building attestation: {err}")))?;
+        let bytes = serde_json::to_vec_pretty(&envelope)
+            .map_err(|err| ApiError::internal(format!("failed serializing attestation: {err}")))?;
+        let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+        let len = saturating_i64(bytes.len());
+        (bytes.into_response(), "application/json", digest, Some(len))
     } else {
         let artifact = artifacts_of(&found)
             .into_iter()

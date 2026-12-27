@@ -389,6 +389,23 @@ async fn run_nix(
     }
 }
 
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct EvalArgs {
+    /// Flake attribute path to inspect (e.g. `nixosConfigurations.prod.config.services.nginx`)
+    attr_path: String,
+    /// Revision to inspect (defaults to `trunk()`)
+    #[arg(short = 'r', long = "rev")]
+    rev: Option<String>,
+    /// Project reference (URL, `ALIAS:owner/name`, or `owner/name`; defaults to current repo remote)
+    #[arg(long = "project", env = "SHELTER_PROJECT")]
+    project: Option<String>,
+    /// Emit raw JSON metadata wrapper instead of just the evaluated value JSON
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    remote: RemoteArg,
+}
+
 #[derive(clap::Subcommand, Clone, Debug)]
 pub(crate) enum NixCommand {
     /// Enter a project's Nix devShell with Shelter's binary cache and scoped netrc wired in
@@ -396,6 +413,8 @@ pub(crate) enum NixCommand {
     Develop(DevArgs),
     /// Run a project's Nix app or package with Shelter's binary cache and scoped netrc wired in
     Run(RunArgs),
+    /// Evaluate a single flake attribute strictly offline on the Shelter server
+    Eval(EvalArgs),
 }
 
 pub(crate) async fn cmd_nix(
@@ -406,7 +425,52 @@ pub(crate) async fn cmd_nix(
     match subcommand {
         NixCommand::Develop(args) => cmd_dev(ui, command, &args).await,
         NixCommand::Run(args) => cmd_run(ui, command, &args).await,
+        NixCommand::Eval(args) => cmd_eval(ui, command, &args).await,
     }
+}
+
+async fn cmd_eval(
+    ui: &mut Ui,
+    command: &CommandHelper,
+    args: &EvalArgs,
+) -> Result<(), CommandError> {
+    let client = if let Some(ref project_ref) = args.project {
+        let url = servers::project_url(project_ref).map_err(user_error)?;
+        let (server, path) = split_project_url(&url).map_err(user_error)?;
+        Client::new(&server, &path).map_err(user_error)?
+    } else {
+        let ws = command.workspace_helper_no_snapshot(ui).await?;
+        let (_, entry) = RemotesFile::for_workspace(&ws)?
+            .resolve(args.remote.name())
+            .map_err(user_error)?;
+        entry.client().map_err(user_error)?
+    };
+    let payload = serde_json::json!({
+        "attrPath": args.attr_path,
+        "rev": args.rev,
+    });
+    let res = net(client.post_project_json("flake/eval", &payload))
+        .await
+        .map_err(|err| user_error_with_message("Failed to evaluate flake attribute", err))?;
+
+    if args.json {
+        writeln!(
+            ui.stdout(),
+            "{}",
+            serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_owned())
+        )?;
+        return Ok(());
+    }
+    if let Some(val) = res.get("valueJson").and_then(serde_json::Value::as_str) {
+        writeln!(ui.stdout(), "{val}")?;
+    } else {
+        writeln!(
+            ui.stdout(),
+            "{}",
+            serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_owned())
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn cmd_dev(

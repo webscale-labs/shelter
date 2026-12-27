@@ -983,6 +983,21 @@ impl Client {
         self.rest(self.request(Method::GET, &url), &url).await
     }
 
+    pub async fn get_project_json(&self, relative_path: &str) -> anyhow::Result<serde_json::Value> {
+        let url = self.rest_url(relative_path);
+        self.rest(self.request(Method::GET, &url), &url).await
+    }
+
+    pub async fn post_project_json(
+        &self,
+        relative_path: &str,
+        body: &serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        let url = self.rest_url(relative_path);
+        let req = self.json_request(Method::POST, &url, body)?;
+        self.rest(req, &url).await
+    }
+
     pub async fn ci_debug_start(&self, job_id: i64) -> anyhow::Result<serde_json::Value> {
         let url = self.ci_job_url(job_id, &["debug-sessions"])?;
         let req = self.json_request(Method::POST, &url, &serde_json::json!({}))?;

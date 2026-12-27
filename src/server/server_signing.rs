@@ -184,6 +184,34 @@ impl ServerSigner {
             .sign(GIT_NAMESPACE, HashAlg::Sha512, data)?
             .to_pem(LineEnding::LF)
     }
+
+    /// Signs arbitrary bytes under a custom SSHSIG `namespace` (e.g. release attestations).
+    pub fn sign_namespace(&self, namespace: &str, data: &[u8]) -> ssh_key::Result<String> {
+        self.key
+            .sign(namespace, HashAlg::Sha512, data)?
+            .to_pem(LineEnding::LF)
+    }
+
+    /// OpenSSH-formatted public key corresponding to this server signer.
+    pub fn public_key_openssh(&self) -> ssh_key::Result<String> {
+        Ok(self.key.public_key().to_openssh()?.trim().to_owned())
+    }
+}
+
+/// Verifies an armored SSHSIG signature created by [`ServerSigner::sign_namespace`].
+pub fn verify_namespace(
+    public_key_openssh: &str,
+    namespace: &str,
+    data: &[u8],
+    signature_pem: &str,
+) -> bool {
+    let Ok(pubkey) = ssh_key::PublicKey::from_openssh(public_key_openssh) else {
+        return false;
+    };
+    let Ok(sig) = ssh_key::SshSig::from_pem(signature_pem) else {
+        return false;
+    };
+    pubkey.verify(namespace, data, &sig).is_ok()
 }
 
 /// Someone whose work a commit is that the server signed. Rewriting the commit again carries

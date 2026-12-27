@@ -2,8 +2,11 @@
 
 import * as React from "react";
 import type { FlakeLock, LockNode, NixInput } from "$/flake";
+import { type FollowsCleanupResult, openFollowsCleanupProposal } from "$/nix_ecosystem";
+import { errorMessage } from "@/components/problem";
 import { Time } from "@/components/time";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import {
   type DuplicateFlakeInput,
@@ -16,18 +19,21 @@ import {
   upstreamRefUrls,
 } from "@/lib/flake";
 import { plural, shortId } from "@/lib/format";
+import { proposalHref } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
 /**
  * Interactive Flake Inputs sidebar card: flat list or transitive Input Tree view, clickable
  * upstream repo & commit links, and static duplicate-input bloat detection with copyable `follows`
- * / Tack `[all_follow]` suggestions.
+ * / Tack `[all_follow]` suggestions and one-click `follows` cleanup proposals.
  */
 export function FlakeInputsCard({
+  path,
   declared,
   lock,
   title,
 }: {
+  path?: string;
   declared: NixInput[];
   lock: FlakeLock | null;
   title: string;
@@ -73,7 +79,7 @@ export function FlakeInputsCard({
         )}
       </div>
 
-      {duplicates.length > 0 && <DuplicatesNotice duplicates={duplicates} />}
+      {duplicates.length > 0 && <DuplicatesNotice path={path} duplicates={duplicates} />}
 
       {inputs.length === 0 ? (
         <p className="text-caption text-muted-foreground">The flake declares no inputs.</p>
@@ -203,8 +209,30 @@ function TreeEdgeRow({ edge, depth }: { edge: InputTreeEdge; depth: number }) {
   );
 }
 
-function DuplicatesNotice({ duplicates }: { duplicates: DuplicateFlakeInput[] }) {
+function DuplicatesNotice({ path, duplicates }: { path?: string; duplicates: DuplicateFlakeInput[] }) {
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
+  const [opening, setOpening] = React.useState(false);
+  const [proposal, setProposal] = React.useState<FollowsCleanupResult | null>(null);
+  const [proposalErr, setProposalErr] = React.useState<string | null>(null);
+
+  const canPropose = path !== undefined && duplicates.some((d) => d.rootName !== null);
+
+  const handleOpenProposal = () => {
+    if (!path) return;
+    setOpening(true);
+    setProposalErr(null);
+    openFollowsCleanupProposal(path).then(
+      (res) => {
+        setProposal(res);
+        setOpening(false);
+      },
+      (err: unknown) => {
+        setProposalErr(errorMessage(err));
+        setOpening(false);
+      },
+    );
+  };
+
   return (
     <details className="rounded-md border border-warning/40 bg-card-muted px-2.5 py-2 text-caption">
       <summary className="cursor-pointer font-medium text-foreground">
@@ -216,6 +244,32 @@ function DuplicatesNotice({ duplicates }: { duplicates: DuplicateFlakeInput[] })
           .map((d) => `${d.copies.length}× ${d.rootName ?? d.canonical.split("/").at(-1)}`)
           .join(", ")}
       </summary>
+      {canPropose && (
+        <div className="mt-2 flex flex-col gap-1.5 border-b border-border pb-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            disabled={opening}
+            onClick={handleOpenProposal}
+            className="self-start"
+          >
+            {opening ? "Opening proposal…" : "Open follows cleanup proposal"}
+          </Button>
+          {proposal && path && (
+            <p className="text-[11px] text-success">
+              {proposal.summary}{" "}
+              <a
+                href={proposalHref(path, proposal.proposalNumber)}
+                className="font-mono font-semibold underline"
+              >
+                View #{proposal.proposalNumber} →
+              </a>
+            </p>
+          )}
+          {proposalErr && <p className="text-[11px] text-danger">{proposalErr}</p>}
+        </div>
+      )}
       <ul className="mt-2 flex flex-col gap-2">
         {duplicates.map((dup) => {
           const target = dup.rootName ?? dup.canonical.split("/").at(-1) ?? "nixpkgs";

@@ -197,7 +197,7 @@ pub async fn readable_infos<'a, C: ConnectionTrait>(
         .collect())
 }
 
-async fn readable_ids<C: ConnectionTrait>(
+pub(crate) async fn readable_ids<C: ConnectionTrait>(
     db: &C,
     user: Option<&UserId>,
     ids: impl IntoIterator<Item = ProjectId>,

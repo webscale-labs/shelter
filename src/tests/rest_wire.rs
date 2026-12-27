@@ -274,6 +274,9 @@ fn a_release_reads_as_the_client_type() {
         }),
         wiki_unreviewed: wiki.is_some(),
         wiki,
+        sbom_spdx_name: None,
+        sbom_cyclonedx_name: None,
+        reproducibility: None,
     };
     let read: rest::Release = reread(&view(Some(version(WikiVersionKind::Bookmark, "v1"))));
     assert_eq!((&*read.tag, &*read.title), ("v1", "One"));

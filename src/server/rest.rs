@@ -628,6 +628,33 @@ async fn resource(
         ["compare", from, to, "closures"] => Ok(json(
             &ci_automation::compare_closures(state, &path, from, to).await?,
         )),
+        ["ci", "bisect"] => {
+            let caller = user()?;
+            let project_row = access::readable(&state.db, &caller.id, path.as_str()).await?;
+            let runs = Box::pin(crate::server::ci_bisect::list_bisect_runs_inner(
+                state,
+                &project_row.id,
+                &path,
+                20,
+            ))
+            .await?;
+            Ok(json(&runs))
+        }
+        ["ci", "bisect", id] => {
+            let caller = user()?;
+            let run_id: i64 = id.parse().map_err(|_| {
+                ApiError::bad_request("bad_bisect_id", "bisect id must be an integer")
+            })?;
+            let project_row = access::readable(&state.db, &caller.id, path.as_str()).await?;
+            let run = Box::pin(crate::server::ci_bisect::get_bisect_run_inner(
+                state,
+                &project_row.id,
+                &path,
+                run_id,
+            ))
+            .await?;
+            Ok(json(&run))
+        }
         ["flake", rev] => match reads::flake(state, &path, Some(*rev)).await? {
             Some(view) => Ok(json(&view)),
             None => Err(ApiError::not_found(
@@ -960,6 +987,41 @@ async fn apply(
             let progress =
                 reviews::set_change_reviewed(state, caller, path, number, change, mark).await?;
             Ok(json(&progress))
+        }
+        (&Method::POST, ["ci", "bisect"]) => {
+            let req: crate::server::ci_bisect::StartBisectRequest = from_json(body)?;
+            let run = Box::pin(crate::server::ci_bisect::start_bisect_inner(
+                state, caller, path, req,
+            ))
+            .await?;
+            Ok((StatusCode::CREATED, Json(run)).into_response())
+        }
+        (&Method::DELETE, ["ci", "bisect", id]) => {
+            let run_id: i64 = id.parse().map_err(|_| {
+                ApiError::bad_request("bad_bisect_id", "bisect id must be an integer")
+            })?;
+            let project_row = access::readable(&state.db, &caller.id, path.as_str()).await?;
+            let run = Box::pin(crate::server::ci_bisect::cancel_bisect_run_inner(
+                state,
+                &project_row.id,
+                path,
+                run_id,
+            ))
+            .await?;
+            Ok(json(&run))
+        }
+        (&Method::POST, ["flake", "eval"]) => {
+            let req: crate::server::nix_eval::EvalAttrRestBody = from_json(body)?;
+            let project_row = access::readable(&state.db, &caller.id, path.as_str()).await?;
+            let res = Box::pin(crate::server::nix_eval::inspect_flake_attr_inner(
+                state,
+                &project_row.id,
+                path,
+                req.rev.as_deref(),
+                &req.attr_path,
+            ))
+            .await?;
+            Ok(json(&res))
         }
         _ => Err(unknown_resource(method, resource)),
     }

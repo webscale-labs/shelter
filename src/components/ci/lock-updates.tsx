@@ -50,6 +50,7 @@ export function LockUpdatesCard({ path }: { path: string }) {
   const [cadence, setCadence] = React.useState<LockUpdateCadence>("weekly");
   const [target, setTarget] = React.useState<LockUpdateTarget>("auto");
   const [filterInputs, setFilterInputs] = React.useState("");
+  const [autoMerge, setAutoMerge] = React.useState(false);
 
   const applyStatus = React.useCallback((next: LockUpdateStatus) => {
     setStatus(next);
@@ -57,6 +58,7 @@ export function LockUpdatesCard({ path }: { path: string }) {
     setCadence(next.cadence);
     setTarget(next.target);
     setFilterInputs(next.filterInputs);
+    setAutoMerge(next.autoMerge);
   }, []);
 
   React.useEffect(() => {
@@ -101,6 +103,7 @@ export function LockUpdatesCard({ path }: { path: string }) {
       cadence,
       target,
       filterInputs,
+      autoMerge,
     }).then(
       (res) => {
         applyStatus(res);
@@ -244,6 +247,15 @@ export function LockUpdatesCard({ path }: { path: string }) {
                 className="h-7 rounded border border-input bg-background px-2 font-mono text-caption text-foreground"
               />
             </label>
+            <label className="flex items-start gap-2 text-foreground">
+              <input
+                type="checkbox"
+                checked={autoMerge}
+                onChange={(e) => setAutoMerge(e.target.checked)}
+                className="mt-0.5 rounded border-input"
+              />
+              <span>Auto-merge when checks pass &amp; zero new CVEs</span>
+            </label>
             <Button type="submit" size="sm" disabled={saving} className="self-start">
               {saving ? "Saving…" : "Save schedule"}
             </Button>
@@ -263,6 +275,7 @@ export function LockUpdatesSettingsSection({ path }: { path: string }) {
   const [cadence, setCadence] = React.useState<LockUpdateCadence>("weekly");
   const [target, setTarget] = React.useState<LockUpdateTarget>("auto");
   const [filterInputs, setFilterInputs] = React.useState("");
+  const [autoMerge, setAutoMerge] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [running, setRunning] = React.useState(false);
   const [notice, setNotice] = React.useState<string | null>(null);
@@ -275,6 +288,7 @@ export function LockUpdatesSettingsSection({ path }: { path: string }) {
     setCadence(next.cadence);
     setTarget(next.target);
     setFilterInputs(next.filterInputs);
+    setAutoMerge(next.autoMerge);
   }, []);
 
   React.useEffect(() => {
@@ -301,6 +315,7 @@ export function LockUpdatesSettingsSection({ path }: { path: string }) {
       cadence,
       target,
       filterInputs,
+      autoMerge,
     }).then(
       (res) => {
         applyStatus(res);
@@ -424,6 +439,18 @@ export function LockUpdatesSettingsSection({ path }: { path: string }) {
               placeholder="nixpkgs, home-manager, group:core"
               className="h-8 rounded-md border border-input bg-background px-2.5 font-mono text-caption text-foreground"
             />
+          </label>
+          <label className="flex items-start gap-2 text-label text-foreground">
+            <input
+              type="checkbox"
+              checked={autoMerge}
+              onChange={(e) => setAutoMerge(e.target.checked)}
+              className="mt-1 rounded border-input"
+            />
+            <span>
+              Auto-merge lockfile update proposals when all checks pass, zero evaluation errors occur,
+              and zero new CVEs are introduced (still respects trunk merge gates)
+            </span>
           </label>
           {status && (status.openProposalNumber !== null || status.lastRunAt !== null) && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-muted-foreground">

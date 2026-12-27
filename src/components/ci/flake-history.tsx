@@ -2,11 +2,20 @@
 
 import * as React from "react";
 import { type FlakeHistoryEntry, flakeHistory } from "$/ci_automation";
+import {
+  type BisectPredicateKind,
+  type BisectRunView,
+  cancelBisectRun,
+  projectBisectRuns,
+  startBisect,
+} from "$/ci_bisect";
+import { errorMessage } from "@/components/problem";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { formatSize, shortId } from "@/lib/format";
-import { commitRev, projectHref } from "@/lib/project-route";
+import { commitRev, compareHref, projectHref } from "@/lib/project-route";
 import { SANDBOX_STATUS } from "@/lib/sandbox-status";
 
 function formatDeltaBytes(delta: number): string {
@@ -76,12 +85,11 @@ export function FlakeHistory({ path }: { path: string }) {
           <h2 className="text-label font-bold text-foreground">Trunk history</h2>
           <span className="text-caption text-muted-foreground">last {entries.length} trunk builds</span>
           <div className="flex-1" />
-          {closureSeries.length > 0 && (
-            <TabsList variant="segmented" size="default">
-              <TabsTrigger value="matrix">Outputs</TabsTrigger>
-              <TabsTrigger value="closures">Closure sizes</TabsTrigger>
-            </TabsList>
-          )}
+          <TabsList variant="segmented" size="default">
+            <TabsTrigger value="matrix">Outputs</TabsTrigger>
+            {closureSeries.length > 0 && <TabsTrigger value="closures">Closure sizes</TabsTrigger>}
+            <TabsTrigger value="bisect">Bisect</TabsTrigger>
+          </TabsList>
         </div>
 
         <TabsContent value="matrix">
@@ -193,7 +201,234 @@ export function FlakeHistory({ path }: { path: string }) {
             </ul>
           </TabsContent>
         )}
+
+        <TabsContent value="bisect">
+          <BisectPanel path={path} chronological={chronological} />
+        </TabsContent>
       </Tabs>
     </Card>
+  );
+}
+
+function BisectPanel({
+  path,
+  chronological,
+}: {
+  path: string;
+  chronological: FlakeHistoryEntry[];
+}) {
+  const defaultGood = React.useMemo(
+    () => chronological.find((e) => e.status === "passed")?.commitId ?? chronological[0]?.commitId ?? "",
+    [chronological],
+  );
+  const defaultBad = React.useMemo(
+    () =>
+      [...chronological]
+        .reverse()
+        .find((e) => e.status === "failed" || e.status === "error" || e.status === "timed_out")
+        ?.commitId ??
+      chronological[chronological.length - 1]?.commitId ??
+      "",
+    [chronological],
+  );
+
+  const [goodRev, setGoodRev] = React.useState(defaultGood);
+  const [badRev, setBadRev] = React.useState(defaultBad);
+  const [predicateKind, setPredicateKind] = React.useState<BisectPredicateKind>("check");
+  const [predicateValue, setPredicateValue] = React.useState("");
+  const [runs, setRuns] = React.useState<BisectRunView[]>([]);
+  const [starting, setStarting] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    setGoodRev((prev) => prev || defaultGood);
+    setBadRev((prev) => prev || defaultBad);
+  }, [defaultGood, defaultBad]);
+
+  const refresh = React.useCallback(() => {
+    projectBisectRuns(path).then(
+      (list) => setRuns(list),
+      () => {},
+    );
+  }, [path]);
+
+  React.useEffect(() => {
+    refresh();
+  }, [refresh]);
+
+  const hasActive = runs.some((r) => r.status === "queued" || r.status === "running");
+  React.useEffect(() => {
+    if (!hasActive) return;
+    const id = window.setInterval(refresh, 1500);
+    return () => window.clearInterval(id);
+  }, [hasActive, refresh]);
+
+  const handleStart = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!goodRev.trim() || !badRev.trim()) return;
+    setStarting(true);
+    setError(null);
+    startBisect(path, {
+      goodRev: goodRev.trim(),
+      badRev: badRev.trim(),
+      predicateKind,
+      predicateValue: predicateValue.trim(),
+      maxSteps: 12,
+    }).then(
+      (run) => {
+        setRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
+        setStarting(false);
+      },
+      (err: unknown) => {
+        setError(errorMessage(err));
+        setStarting(false);
+      },
+    );
+  };
+
+  return (
+    <div className="flex flex-col gap-3">
+      <form onSubmit={handleStart} className="grid gap-2 rounded-md border bg-card-muted p-3 text-caption sm:grid-cols-2">
+        <label className="flex flex-col gap-1 text-muted-foreground">
+          <span>Known good revision</span>
+          <input
+            type="text"
+            value={goodRev}
+            onChange={(e) => setGoodRev(e.target.value)}
+            placeholder="commit ID or revset"
+            className="h-7 rounded border border-input bg-background px-2 font-mono text-caption text-foreground"
+          />
+        </label>
+        <label className="flex flex-col gap-1 text-muted-foreground">
+          <span>Known bad revision</span>
+          <input
+            type="text"
+            value={badRev}
+            onChange={(e) => setBadRev(e.target.value)}
+            placeholder="trunk() or commit ID"
+            className="h-7 rounded border border-input bg-background px-2 font-mono text-caption text-foreground"
+          />
+        </label>
+        <label className="flex flex-col gap-1 text-muted-foreground">
+          <span>Condition</span>
+          <select
+            value={predicateKind}
+            onChange={(e) => setPredicateKind(e.target.value as BisectPredicateKind)}
+            className="h-7 rounded border border-input bg-background px-2 text-caption text-foreground"
+          >
+            <option value="check">Check failure (optional output name)</option>
+            <option value="closure_delta">Closure growth exceeds MiB</option>
+            <option value="no_cve">Introduced CVE ID</option>
+          </select>
+        </label>
+        <label className="flex flex-col gap-1 text-muted-foreground">
+          <span>
+            {predicateKind === "closure_delta"
+              ? "Max growth (MiB)"
+              : predicateKind === "no_cve"
+                ? "CVE ID (or blank for any)"
+                : "Check / output name (optional)"}
+          </span>
+          <input
+            type="text"
+            value={predicateValue}
+            onChange={(e) => setPredicateValue(e.target.value)}
+            placeholder={
+              predicateKind === "closure_delta"
+                ? "10"
+                : predicateKind === "no_cve"
+                  ? "CVE-2025-..."
+                  : "default"
+            }
+            className="h-7 rounded border border-input bg-background px-2 font-mono text-caption text-foreground"
+          />
+        </label>
+        <div className="flex flex-wrap items-center gap-2 sm:col-span-2">
+          <Button type="submit" size="sm" disabled={starting}>
+            {starting ? "Starting bisect…" : "Find offending commit"}
+          </Button>
+          {error && <span className="text-danger">{error}</span>}
+        </div>
+      </form>
+
+      {runs.length > 0 && (
+        <ul className="flex flex-col gap-2">
+          {runs.map((run) => (
+            <li key={run.id} className="flex flex-col gap-1.5 rounded-md border bg-card p-2.5 text-caption">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono font-bold text-foreground">Bisect #{run.id}</span>
+                <Badge
+                  tone={
+                    run.status === "found"
+                      ? "success"
+                      : run.status === "failed" || run.status === "cancelled"
+                        ? "danger"
+                        : "accent"
+                  }
+                  size="sm"
+                >
+                  {run.status}
+                </Badge>
+                <span className="font-mono text-muted-foreground">
+                  {shortId(run.goodCommit)}..{shortId(run.badCommit)} ({run.totalCommits} commits)
+                </span>
+                <div className="flex-1" />
+                {(run.status === "queued" || run.status === "running") && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => void cancelBisectRun(path, run.id).then(refresh, () => {})}
+                  >
+                    Cancel
+                  </Button>
+                )}
+              </div>
+              {run.summary && <p className="text-foreground">{run.summary}</p>}
+              {run.culpritCommit && run.culpritParent && (
+                <p className="flex flex-wrap items-center gap-2 font-mono">
+                  <span className="text-muted-foreground">Culprit:</span>
+                  <a
+                    href={projectHref(path, "/flake/[...rev]", { rev: [commitRev(run.culpritCommit)] })}
+                    className="font-semibold text-foreground hover:underline"
+                  >
+                    {shortId(run.culpritCommit)}
+                  </a>
+                  <a
+                    href={compareHref(path, {
+                      from: shortId(run.culpritParent),
+                      to: shortId(run.culpritCommit),
+                      fromId: run.culpritParent,
+                      toId: run.culpritCommit,
+                    })}
+                    className="text-accent hover:underline"
+                  >
+                    Compare with parent →
+                  </a>
+                </p>
+              )}
+              {run.steps.length > 0 && (
+                <details className="text-[11px] text-muted-foreground">
+                  <summary className="cursor-pointer hover:text-foreground">
+                    {run.steps.length} probe step{run.steps.length === 1 ? "" : "s"}
+                  </summary>
+                  <ul className="mt-1 flex flex-col gap-0.5 font-mono">
+                    {run.steps.map((s) => (
+                      <li key={s.step}>
+                        #{s.step} {shortId(s.commitId)} →{" "}
+                        <span className={s.outcome === "bad" ? "text-destructive" : s.outcome === "good" ? "text-success" : ""}>
+                          {s.outcome}
+                        </span>
+                        {s.reusedCache ? " [cached]" : ""} · {s.detail}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }

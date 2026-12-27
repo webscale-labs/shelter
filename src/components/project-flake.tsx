@@ -1,7 +1,9 @@
 import type { FlakeLock, NixAttr, NixOutputs, NixValue } from "$/flake";
 import { flakeInfo, projectRefs, resolveRevision } from "$/reads";
 import type { TackConfig, TackView } from "$/tack";
+import { FlakeAttrInspectorCard } from "@/components/ci/flake-attr-inspector";
 import { FlakeCveCard } from "@/components/ci/flake-cves";
+import { FlakeDependentsCard } from "@/components/ci/flake-dependents";
 import { FlakeEffectsCard } from "@/components/ci/flake-effects";
 import { FlakeFleetCard } from "@/components/ci/flake-fleet";
 import { FlakeHistory } from "@/components/ci/flake-history";
@@ -163,7 +165,9 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
             hasFlake={nix !== null}
             staticDescription={description}
           />
+          {nix !== null && <FlakeAttrInspectorCard path={path} rev={view.rev} />}
           <FlakeFleetCard path={path} />
+          <FlakeDependentsCard path={path} rev={rev} />
           <FlakeEffectsCard path={path} />
           <FlakeReproducibilityCard path={path} />
           <FlakeCveCard path={path} />
@@ -185,6 +189,7 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
           {tack !== null && <TackInputsCard tack={tack} title={hasFlake ? "Tack inputs" : "Inputs"} />}
           {hasFlake && (
             <FlakeInputsCard
+              path={path}
               declared={nix?.inputs ?? []}
               lock={view.lock}
               title={tack !== null ? "Flake inputs" : "Inputs"}

@@ -36,6 +36,38 @@ pub(crate) enum CiCommand {
     /// Open and operate an isolated failed-build debug VM
     #[command(subcommand)]
     Debug(DebugCommand),
+    /// Automatically bisect commits between a known-good and known-bad revision
+    Bisect(BisectArgs),
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct BisectArgs {
+    /// Known-good revision (commit ID, bookmark, or revset)
+    #[arg(long)]
+    good: String,
+    /// Known-bad revision (commit ID, bookmark, or revset; defaults to `trunk()`)
+    #[arg(long, default_value = "trunk()")]
+    bad: String,
+    /// Bisect on a CI check failure (optional check/output name)
+    #[arg(long)]
+    check: Option<String>,
+    /// Bisect on runtime closure growth exceeding this many MiB vs. `--good`
+    #[arg(long = "max-closure-delta")]
+    max_closure_delta: Option<f64>,
+    /// Bisect on presence of a CVE ID (e.g. CVE-2025-1234)
+    #[arg(long = "no-cve")]
+    no_cve: Option<String>,
+    /// Maximum binary search probe steps (1..=12)
+    #[arg(long = "max-steps", default_value_t = 12)]
+    max_steps: i32,
+    /// Return immediately after queueing instead of waiting for completion
+    #[arg(long)]
+    detach: bool,
+    /// Emit raw JSON output
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    target: DebugTargetArgs,
 }
 
 #[derive(clap::Args, Clone, Debug)]
@@ -376,7 +408,92 @@ pub(crate) async fn cmd_ci(
         CiCommand::Run(args) => cmd_run(ui, command, &args).await,
         CiCommand::Inspect(args) => cmd_inspect(ui, command, &args).await,
         CiCommand::Debug(debug) => cmd_debug(ui, command, debug).await,
+        CiCommand::Bisect(args) => cmd_bisect(ui, command, &args).await,
     }
+}
+
+async fn cmd_bisect(
+    ui: &mut Ui,
+    command: &CommandHelper,
+    args: &BisectArgs,
+) -> Result<(), CommandError> {
+    let client = resolve_client_for_target(ui, command, &args.target).await?;
+    let (predicate_kind, predicate_value) = if let Some(max_mib) = args.max_closure_delta {
+        ("closure_delta", format!("{max_mib}"))
+    } else if let Some(ref cve) = args.no_cve {
+        ("no_cve", cve.clone())
+    } else {
+        ("check", args.check.clone().unwrap_or_default())
+    };
+
+    let body = json!({
+        "goodRev": args.good,
+        "badRev": args.bad,
+        "predicateKind": predicate_kind,
+        "predicateValue": predicate_value,
+        "maxSteps": args.max_steps,
+    });
+    let mut run: Value = net(client.post_project_json("ci/bisect", &body))
+        .await
+        .map_err(|err| user_error_with_message("Failed to start bisect run", err))?;
+
+    let run_id = run.get("id").and_then(Value::as_i64).unwrap_or(0);
+    if !args.detach {
+        let mut printed_steps = 0usize;
+        loop {
+            if !args.json
+                && let Some(steps) = run.get("steps").and_then(Value::as_array)
+            {
+                for step in steps.iter().skip(printed_steps) {
+                    let num = step.get("step").and_then(Value::as_i64).unwrap_or(0);
+                    let commit = step.get("commitId").and_then(Value::as_str).unwrap_or("");
+                    let short = &commit[..commit.len().min(12)];
+                    let outcome = step.get("outcome").and_then(Value::as_str).unwrap_or("?");
+                    let cached = step
+                        .get("reusedCache")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let detail = step.get("detail").and_then(Value::as_str).unwrap_or("");
+                    writeln!(
+                        ui.status(),
+                        "  step #{num}: {short} -> {outcome}{} ({detail})",
+                        if cached { " [cached]" } else { "" }
+                    )?;
+                }
+                printed_steps = steps.len();
+            }
+            let status = run.get("status").and_then(Value::as_str).unwrap_or("");
+            if matches!(status, "found" | "not_found" | "failed" | "cancelled") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(750)).await;
+            run = net(client.get_project_json(&format!("ci/bisect/{run_id}")))
+                .await
+                .map_err(|err| user_error_with_message("Failed to poll bisect run", err))?;
+        }
+    }
+
+    if args.json {
+        writeln!(
+            ui.stdout(),
+            "{}",
+            serde_json::to_string_pretty(&run).unwrap_or_else(|_| "{}".to_owned())
+        )?;
+        return Ok(());
+    }
+
+    let status = run.get("status").and_then(Value::as_str).unwrap_or("unknown");
+    writeln!(ui.stdout(), "Bisect #{run_id}: {status}")?;
+    if let Some(summary) = run.get("summary").and_then(Value::as_str) {
+        writeln!(ui.stdout(), "  {summary}")?;
+    }
+    if let Some(culprit) = run.get("culpritCommit").and_then(Value::as_str) {
+        writeln!(ui.stdout(), "  culprit: {culprit}")?;
+    }
+    if let Some(parent) = run.get("culpritParent").and_then(Value::as_str) {
+        writeln!(ui.stdout(), "  parent:  {parent}")?;
+    }
+    Ok(())
 }
 
 async fn cmd_run(ui: &mut Ui, command: &CommandHelper, args: &RunArgs) -> Result<(), CommandError> {

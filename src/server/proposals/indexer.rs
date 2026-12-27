@@ -836,6 +836,16 @@ impl Run<'_> {
         }
         advance_cursor(&txn, project_id, seq).await?;
         txn.commit().await?;
+        if let Some(trunk) = &trunk
+            && let Err(err) = crate::server::nix_ecosystem::index_project_dependents(
+                self.state,
+                project_id,
+                &trunk.after,
+            )
+            .await
+        {
+            tracing::warn!(project = %self.project.key, "cannot index flake dependents: {err}");
+        }
         if queued_any {
             self.state.runner_hub.notify_jobs();
         }
