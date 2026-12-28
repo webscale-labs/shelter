@@ -249,3 +249,7 @@ shelter-server token revoke --user <github-login> <key>
 - [docs/operations.md](docs/operations.md): running Shelter in production, access control, tokens, sandbox CI, and upgrades
 - [docs/protocol/specification.md](docs/protocol/specification.md): normative Shelter protocol specification ([conformance vectors](conformance/README.md))
 - [agent-docs/README.md](agent-docs/README.md): internal contributor and agent docs (database schema, auth, proposals, releases, Nix cache)
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE).

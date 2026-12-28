@@ -3,6 +3,7 @@ name = "shelter-macros"
 description = "Attribute macros of the server"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [lib]
 proc-macro = true
