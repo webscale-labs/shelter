@@ -1,16 +1,16 @@
 //! Human-readable structural diffs for Nix `flake.lock` and Tack `.tack/pins.lock.json` files.
 //!
-//! Pure, bounded, Apache-2.0 parsing on top of [`crate::server::flake`] and [`crate::server::tack`].
-//! Surfaces added, updated, and removed pins with revision arrows, timestamp deltas, clickable
-//! upstream/Shelter compare URLs, and integrity warnings when a `narHash` changes on an unchanged
-//! commit revision.
+//! They have the added, updated, and removed pins with revisions, timestamps, compare URLs of the
+//! forge, and a warning when a `narHash` changes on an unchanged commit.
 //!
 //! Whoever proposes a change writes these files, so a diff repeats only what they say: another host is
 //! named, and a signer is one that the file claims.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::server::flake::{self, FlakeLock, LockNode, LockRef};
+use shelter_proto::flake_lock::{FlakeLock, LockNode};
+use shelter_proto::pins::valid_slug;
+
 use crate::server::reads::FlakeFile;
 use crate::server::tack::{self, TackLockEntry};
 
@@ -152,147 +152,82 @@ pub fn diff_flake_lock(
 ) -> Option<LockFileDiff> {
     let mut diff = LockFileDiff::new(LockFileKind::Flake);
     let parsed = parse_both(old, new, "flake.lock", |text| {
-        flake::parse_lock(text).map(|(lock, _)| lock)
+        FlakeLock::parse(text, usize::MAX)
     });
     let (old, new) = match parsed {
-        Ok((old, new)) => (old.map(Inputs::of), new.map(Inputs::of)),
+        Ok((old, new)) => (old.unwrap_or_default(), new.unwrap_or_default()),
         Err(problem) => {
             diff.unreadable = Some(problem);
             return diff.finish();
         }
     };
-    let (old, new) = (old.unwrap_or_default(), new.unwrap_or_default());
     let locked = |node: &LockNode| Locked::of_flake(node, shelter_origin);
     // Nodes that several inputs share are compared once.
     let mut compared = HashSet::new();
-    for (input, before) in new.found_in(&old).into_iter().enumerate().skip(1) {
-        let after = locked(new.node(input));
+    for (input, before) in found_in(&new, &old).into_iter().enumerate().skip(1) {
+        let after = locked(&new.nodes[input]);
         let entry = match before {
             None => Some(after.added()),
             Some(before) => {
-                compared.insert((before, new.inputs[input].node));
+                compared.insert((before, input));
                 locked(&old.nodes[before]).updated(after, shelter_origin)
             }
         };
         if let Some(mut entry) = entry {
-            entry.name = new.path(input);
+            entry.name = path(&new, input);
             diff.push(entry);
         }
     }
-    for (input, after) in old.found_in(&new).into_iter().enumerate().skip(1) {
-        let before = locked(old.node(input));
+    for (input, after) in found_in(&old, &new).into_iter().enumerate().skip(1) {
+        let before = locked(&old.nodes[input]);
         let entry = match after {
             None => Some(before.removed()),
-            Some(after) if compared.insert((old.inputs[input].node, after)) => {
+            Some(after) if compared.insert((input, after)) => {
                 before.updated(locked(&new.nodes[after]), shelter_origin)
             }
             Some(_) => None,
         };
         if let Some(mut entry) = entry {
-            entry.name = old.path(input);
+            entry.name = path(&old, input);
             diff.push(entry);
         }
     }
     diff.finish()
 }
 
-/// The nodes of a `flake.lock`, each as the first input that is it, breadth first. The first one is
-/// the flake itself.
-#[derive(Default)]
-struct Inputs {
-    nodes: Vec<LockNode>,
-    by_key: HashMap<String, usize>,
-    inputs: Vec<Input>,
+/// The node in `other` that each node of `lock`, which is the input at the shortest path to it, is at
+/// the same path, also where that `follows` another.
+fn found_in(lock: &FlakeLock, other: &FlakeLock) -> Vec<Option<usize>> {
+    let named: Vec<HashMap<&str, usize>> = (other.nodes.iter())
+        .map(|node| {
+            let inputs = node.inputs.iter();
+            inputs
+                .filter_map(|input| Some((input.name.as_str(), input.target?)))
+                .collect()
+        })
+        .collect();
+    let mut found: Vec<Option<usize>> = Vec::with_capacity(lock.nodes.len());
+    for node in &lock.nodes {
+        found.push(match &node.above {
+            None => (!named.is_empty()).then_some(0),
+            // An input comes after the one that it is in. `follows = ""` leaves one out: it leads to
+            // the flake itself.
+            Some((above, name)) => found[*above]
+                .and_then(|above| named[above].get(name.as_str()).copied())
+                .filter(|at| *at != 0),
+        });
+    }
+    found
 }
 
-struct Input {
-    node: usize,
-    /// Which of [`Inputs::inputs`] it is an input of, and by what name.
-    parent: usize,
-    name: String,
-}
-
-impl Inputs {
-    fn of(lock: FlakeLock) -> Self {
-        let nodes = lock.nodes;
-        let by_key: HashMap<String, usize> = (nodes.iter().enumerate())
-            .map(|(index, node)| (node.key.clone(), index))
-            .collect();
-        let root = by_key.get(&lock.root).copied().unwrap_or_default();
-        let mut inputs = vec![Input {
-            node: root,
-            parent: 0,
-            name: String::new(),
-        }];
-        let mut seen = HashSet::from([root]);
-        let mut at = 0;
-        while at < inputs.len() {
-            for input in &nodes[inputs[at].node].inputs {
-                let node = input.node.as_ref().and_then(|key| by_key.get(key));
-                if let Some(&node) = node
-                    && seen.insert(node)
-                {
-                    inputs.push(Input {
-                        node,
-                        parent: at,
-                        name: input.name.clone(),
-                    });
-                }
-            }
-            at += 1;
-        }
-        Self {
-            nodes,
-            by_key,
-            inputs,
-        }
+/// The path of an input, such as `home-manager/nixpkgs`, without the middle of a long one.
+fn path(lock: &FlakeLock, input: usize) -> String {
+    let mut names = lock.path(input);
+    if names.len() > MAX_PATH_NAMES {
+        let half = MAX_PATH_NAMES / 2;
+        names.splice(half..names.len() - half, ["…"]);
     }
-
-    fn node(&self, input: usize) -> &LockNode {
-        &self.nodes[self.inputs[input].node]
-    }
-
-    /// The node in `other` that each input is at the same path, also where that `follows` another.
-    fn found_in(&self, other: &Self) -> Vec<Option<usize>> {
-        let named: Vec<HashMap<&str, usize>> = (other.nodes.iter())
-            .map(|node| {
-                let targets = node.inputs.iter().filter_map(|input| {
-                    let target = other.by_key.get(input.target.as_ref()?)?;
-                    Some((input.name.as_str(), *target))
-                });
-                targets.collect()
-            })
-            .collect();
-        let mut found: Vec<Option<usize>> = Vec::with_capacity(self.inputs.len());
-        for (index, input) in self.inputs.iter().enumerate() {
-            found.push(if index == 0 {
-                other.inputs.first().map(|root| root.node)
-            } else {
-                // An input comes after the one that it is in.
-                let at = found[input.parent]
-                    .and_then(|parent| named[parent].get(input.name.as_str()).copied());
-                // `follows = ""` leaves an input out: it leads to the flake itself.
-                at.filter(|at| other.inputs.first().is_none_or(|root| root.node != *at))
-            });
-        }
-        found
-    }
-
-    /// The path of an input, such as `home-manager/nixpkgs`, without the middle of a long one.
-    fn path(&self, input: usize) -> String {
-        let mut names = Vec::new();
-        let mut at = input;
-        while at != 0 {
-            names.push(self.inputs[at].name.as_str());
-            at = self.inputs[at].parent;
-        }
-        names.reverse();
-        if names.len() > MAX_PATH_NAMES {
-            let half = MAX_PATH_NAMES / 2;
-            names.splice(half..names.len() - half, ["…"]);
-        }
-        names.join("/")
-    }
+    names.join("/")
 }
 
 /// Computes a structural diff between two versions of `.tack/pins.lock.json`, optionally enriching
@@ -314,21 +249,18 @@ pub fn diff_tack_lock(
             return diff.finish();
         }
     };
-    let groups: BTreeMap<String, String> = new_pins_toml
-        .and_then(|text| tack::parse_pins_toml(text).ok())
-        .map(|(cfg, _)| {
-            cfg.inputs
-                .into_iter()
-                .filter_map(|input| Some((input.name, input.group?)))
-                .collect()
-        })
-        .unwrap_or_default();
-    let by_name = |entries: &'_ [TackLockEntry]| -> BTreeMap<String, Locked> {
-        let locked = entries.iter();
-        let locked = locked.map(|it| (it.name.clone(), Locked::of_tack(it, shelter_origin)));
-        locked.collect()
+    let config = new_pins_toml.and_then(|text| tack::parse_pins_toml(text).ok());
+    let groups: HashMap<String, String> = (config.into_iter())
+        .flat_map(|(config, _)| config.inputs)
+        .filter_map(|input| Some((input.name, input.group?)))
+        .collect();
+    let by_name = |entries: Vec<TackLockEntry>| -> BTreeMap<String, Locked> {
+        let entries = entries.into_iter();
+        entries
+            .map(|entry| (entry.name.clone(), Locked::of_tack(entry, shelter_origin)))
+            .collect()
     };
-    let (mut old, mut new) = (by_name(&old), by_name(&new));
+    let (mut old, mut new) = (by_name(old), by_name(new));
     let names: BTreeSet<String> = old.keys().chain(new.keys()).cloned().collect();
     for name in names {
         let entry = match (old.remove(&name), new.remove(&name)) {
@@ -371,7 +303,8 @@ impl Locked {
                 ..Self::default()
             };
         };
-        let attr = |name: &str| lock_ref_attr(from, name).map(str::to_owned);
+        let attr = |name: &str| from.attr(name).map(str::to_owned);
+        let locked = node.locked.as_ref();
         let mut this = Self {
             kind: from.kind.clone(),
             host: attr("host"),
@@ -380,38 +313,37 @@ impl Locked {
             url: from.url.clone(),
             ref_name: from.ref_name.clone(),
             dir: attr("dir"),
+            rev: locked.and_then(|locked| locked.rev.clone()),
+            nar_hash: locked.and_then(|locked| locked.nar_hash.clone()),
+            modified: locked.and_then(|locked| locked.last_modified),
             ..Self::default()
         };
-        if let Some(locked) = &node.locked {
-            this.rev = locked.rev.clone();
-            this.nar_hash = locked.nar_hash.clone();
-            this.modified = locked.last_modified;
-        }
         this.describe(shelter_origin, attr("id").or_else(|| attr("path")));
         this
     }
 
-    fn of_tack(entry: &TackLockEntry, shelter_origin: &str) -> Self {
+    fn of_tack(entry: TackLockEntry, shelter_origin: &str) -> Self {
         let attr = |name: &str| {
             let found = entry.attrs.iter().find(|attr| attr.key == name);
             found.map(|attr| attr.value.clone())
         };
+        let other = attr("id").or_else(|| attr("path"));
         let mut this = Self {
-            kind: entry.kind.clone(),
-            host: entry.host.clone(),
-            owner: entry.owner.clone(),
-            repo: entry.repo.clone(),
-            url: entry.url.clone(),
-            ref_name: entry.ref_name.clone(),
             dir: attr("dir"),
-            rev: entry.rev.clone(),
-            nar_hash: entry.nar_hash.clone().or_else(|| entry.sha256.clone()),
+            kind: entry.kind,
+            host: entry.host,
+            owner: entry.owner,
+            repo: entry.repo,
+            url: entry.url,
+            ref_name: entry.ref_name,
+            rev: entry.rev,
+            nar_hash: entry.nar_hash.or(entry.sha256),
             modified: entry.last_modified,
-            signer: entry.claimed_signer.clone(),
+            signer: entry.claimed_signer,
             patched: entry.patched,
-            ..Self::default()
+            label: String::new(),
         };
-        this.describe(shelter_origin, attr("id").or_else(|| attr("path")));
+        this.describe(shelter_origin, other);
         this
     }
 
@@ -608,7 +540,6 @@ impl Locked {
     }
 }
 
-/// The host of a kind of input that names a repository on one.
 /// The channel of a release at `releases.nixos.org`: its URL without the name of the release, such as
 /// `nixos-26.11pre1113206.f4a03c008967`, and the file.
 fn release_channel(url: &str) -> Option<&str> {
@@ -638,6 +569,7 @@ fn tarball_label(url: &str, rev: Option<&str>) -> String {
     }
 }
 
+/// The host of a kind of input that names a repository on one.
 fn default_host(kind: &str) -> Option<&'static str> {
     match kind {
         "github" => Some("github.com"),
@@ -656,13 +588,6 @@ fn url_host(url: &str) -> Option<String> {
     })
 }
 
-fn lock_ref_attr<'a>(r: &'a LockRef, name: &str) -> Option<&'a str> {
-    r.attrs
-        .iter()
-        .find(|attr| attr.name == name)
-        .map(|attr| attr.value.as_str())
-}
-
 fn is_safe_rev(rev: &str) -> bool {
     (7..=64).contains(&rev.len()) && rev.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -673,16 +598,6 @@ fn valid_host(host: &str) -> bool {
         && host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-}
-
-fn valid_slug(slug: &str) -> bool {
-    !slug.is_empty()
-        && slug.len() <= 100
-        && slug != "."
-        && slug != ".."
-        && slug
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 #[cfg(test)]

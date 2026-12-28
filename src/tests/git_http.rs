@@ -19,9 +19,8 @@ use treat::axum::http::StatusCode;
 use super::objects::{COMMIT_TIME, Objects, commit_body, git_commit, git_format};
 use super::subprojects::create_wiki;
 use super::{
-    TestStore, call, create_project, create_project_with, error_code, project_uri, send, update,
+    call, create_project, create_project_with, error_code, project_uri, send, server, update,
 };
-use crate::server::project::Limits;
 
 /// Pushes `pack` inline with `bookmarks` and `tags`; the push must be accepted.
 async fn push_inline(
@@ -76,8 +75,7 @@ pub(super) async fn run_git(cwd: &Path, args: &[&str]) -> String {
 
 #[tokio::test]
 async fn git_http_status_codes_and_api_isolation() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (_store, _, app) = server().await;
     create_project(&app, "alice/demo").await;
     let get = |uri: &'static str| send(&app, "GET", uri, &[], Bytes::new());
 
@@ -119,9 +117,7 @@ async fn git_http_status_codes_and_api_isolation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_git_clones_a_subproject_with_both_spellings_of_the_plus() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
+    let (_store, state, app) = server().await;
     super::create_project(&app, "nea/shelter").await;
     create_wiki(&state, "nea/shelter").await;
     let (pack, commit) = git_commit("first", &[], &[("README.md", b"# Wiki\n", None)]);
@@ -133,7 +129,7 @@ async fn real_git_clones_a_subproject_with_both_spellings_of_the_plus() {
     )
     .await;
     let (base, server) = spawn_server(app).await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = shelter_testing::temp_dir();
     for (project, checkout) in [("shelter+wiki", "plus"), ("shelter%2Bwiki", "escaped")] {
         let url = format!("{base}/nea/{project}.git");
         run_git(dir.path(), &["clone", "-q", &url, checkout]).await;
@@ -145,8 +141,7 @@ async fn real_git_clones_a_subproject_with_both_spellings_of_the_plus() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (_store, _, app) = server().await;
 
     let trunk = pb::CreateProjectRequest {
         default_bookmark: "trunk".into(),
@@ -233,7 +228,7 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
     create_project(&app, "alice/empty").await;
 
     let (base_url, server_handle) = spawn_server(app.clone()).await;
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = shelter_testing::temp_dir();
 
     for (proto, suffix, dir_name) in [
         ("1", ".git", "clone-v1-dotgit"),
@@ -394,8 +389,10 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
 
     // Gzip-encoded `POST /git-upload-pack` request (used by git for large negotiation bodies).
     let ls_refs_body = b"0014command=ls-refs\n0001000csymrefs\n0000";
-    let mut gz_config = zlib_rs::DeflateConfig::default();
-    gz_config.window_bits = 16 + 15; // gzip wrapper
+    let gz_config = zlib_rs::DeflateConfig {
+        window_bits: 16 + 15, // gzip wrapper
+        ..Default::default()
+    };
     let mut gz_buf = vec![0u8; zlib_rs::compress_bound(ls_refs_body.len()) + 64];
     let (gz_slice, code) = zlib_rs::compress_slice(&mut gz_buf, ls_refs_body, gz_config);
     assert_eq!(code, zlib_rs::ReturnCode::Ok);
@@ -486,15 +483,14 @@ fn parse_count(output: &str) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_git_shallow_deltas_and_cached_clones_v1_and_v2() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (_store, _, app) = server().await;
     create_project(&app, "alice/history").await;
     let mut history = History::default();
     history.push(&app, "alice/history", 0, 5).await;
 
     let (base_url, server_handle) = spawn_server(app.clone()).await;
     let url = format!("{base_url}/alice/history.git");
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = shelter_testing::temp_dir();
 
     for proto in ["1", "2"] {
         let version = format!("protocol.version={proto}");
@@ -598,9 +594,7 @@ async fn real_git_shallow_deltas_and_cached_clones_v1_and_v2() {
 /// the password in the URL (sent after the challenge, as with a credential helper) lists the refs.
 #[tokio::test]
 async fn git_authenticates_with_an_api_token_as_basic_password() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
+    let (_store, state, app) = server().await;
     create_project(&app, "alice/demo").await;
     let mut pack = Objects::new();
     let file = pack.raw(ObjectKind::File, b"hello\n");
@@ -620,7 +614,7 @@ async fn git_authenticates_with_an_api_token_as_basic_password() {
     let bob = super::user_with_token(&state, "bob", false).await;
 
     let (base, server) = spawn_server(app).await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = shelter_testing::temp_dir();
     // The test router authenticates header-less requests as its default caller; this header
     // makes them anonymous, as a real server sees them.
     let anonymous = format!("http.extraHeader={}: 1", super::ANONYMOUS);

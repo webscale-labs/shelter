@@ -29,6 +29,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use futures::StreamExt as _;
+use jj_lib::backend::BackendResult;
 use jj_lib::backend::CommitId;
 use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::diff::ContentDiff;
@@ -214,23 +215,28 @@ impl Snapshot {
         .await
     }
 
+    /// The diff between the two trees that `trees` gives.
+    async fn diff_of<F, Fut>(&self, trees: F) -> ApiResult<TreeDiff>
+    where
+        F: FnOnce(Arc<ReadonlyRepo>) -> Fut + Send + 'static,
+        Fut: Future<Output = BackendResult<(MergedTree, MergedTree)>> + 'static,
+    {
+        let limits = self.project.limits().clone();
+        self.job(limits.revset_timeout, move |repo| async move {
+            let limits = DiffLimits::new(&limits);
+            let (from, to) = trees(repo.clone()).await.map_err(backend_err)?;
+            diff_trees(repo.store(), &from, &to, limits).await
+        })
+        .await
+    }
+
     /// The diff of `commit` against the merge of its parents, as `jj diff -r` shows it.
     pub async fn commit_diff(&self, commit: &CommitId) -> ApiResult<TreeDiff> {
         let commit = commit.clone();
-        let limits = self.project.limits().clone();
-        self.job(limits.revset_timeout, move |repo| {
-            let limits = DiffLimits::new(&limits);
-            async move {
-                let commit = repo
-                    .store()
-                    .get_commit_async(&commit)
-                    .await
-                    .map_err(backend_err)?;
-                let base = merges::parent_tree(repo.as_ref(), &commit)
-                    .await
-                    .map_err(backend_err)?;
-                diff_trees(repo.store(), &base, &commit.tree(), limits).await
-            }
+        self.diff_of(move |repo| async move {
+            let commit = repo.store().get_commit_async(&commit).await?;
+            let base = merges::parent_tree(repo.as_ref(), &commit).await?;
+            Ok((base, commit.tree()))
         })
         .await
     }
@@ -238,15 +244,10 @@ impl Snapshot {
     /// The diff from the tree of `from` to the tree of `to`, as `jj diff --from --to` shows it.
     pub async fn compare(&self, from: &CommitId, to: &CommitId) -> ApiResult<TreeDiff> {
         let (from, to) = (from.clone(), to.clone());
-        let limits = self.project.limits().clone();
-        self.job(limits.revset_timeout, move |repo| {
-            let limits = DiffLimits::new(&limits);
-            async move {
-                let store = repo.store();
-                let from = store.get_commit_async(&from).await.map_err(backend_err)?;
-                let to = store.get_commit_async(&to).await.map_err(backend_err)?;
-                diff_trees(store, &from.tree(), &to.tree(), limits).await
-            }
+        self.diff_of(move |repo| async move {
+            let from = repo.store().get_commit_async(&from).await?;
+            let to = repo.store().get_commit_async(&to).await?;
+            Ok((from.tree(), to.tree()))
         })
         .await
     }
@@ -256,18 +257,11 @@ impl Snapshot {
     /// tree of `to`. It is empty when `to` only rebased `from`.
     pub async fn interdiff(&self, from: &CommitId, to: &CommitId) -> ApiResult<TreeDiff> {
         let (from, to) = (from.clone(), to.clone());
-        let limits = self.project.limits().clone();
-        self.job(limits.revset_timeout, move |repo| {
-            let limits = DiffLimits::new(&limits);
-            async move {
-                let store = repo.store();
-                let from = store.get_commit_async(&from).await.map_err(backend_err)?;
-                let to = store.get_commit_async(&to).await.map_err(backend_err)?;
-                let rebased = merges::rebase_to_dest_parent(repo.as_ref(), &from, &to)
-                    .await
-                    .map_err(backend_err)?;
-                diff_trees(store, &rebased, &to.tree(), limits).await
-            }
+        self.diff_of(move |repo| async move {
+            let from = repo.store().get_commit_async(&from).await?;
+            let to = repo.store().get_commit_async(&to).await?;
+            let rebased = merges::rebase_to_dest_parent(repo.as_ref(), &from, &to).await?;
+            Ok((rebased, to.tree()))
         })
         .await
     }
@@ -777,7 +771,7 @@ fn git_header(path: &str, before: Option<&str>, after: Option<&str>) -> String {
 /// as is, or in double quotes with C escapes when it holds a double quote, a backslash, a
 /// control character, or a byte outside ASCII (in octal).
 fn quote_path(prefix: &str, path: &str) -> String {
-    let needs_quotes = |byte: u8| byte < 0x20 || byte >= 0x7f || byte == b'"' || byte == b'\\';
+    let needs_quotes = |byte: u8| !(0x20..0x7f).contains(&byte) || byte == b'"' || byte == b'\\';
     if !path.bytes().any(needs_quotes) {
         return format!("{prefix}{path}");
     }

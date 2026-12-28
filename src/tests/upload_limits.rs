@@ -15,7 +15,6 @@ use shelter_proto::pb;
 use shelter_proto::pb::RefKind;
 use shelter_proto::walk::MAX_PARENTS;
 use tower::ServiceExt as _;
-use treat::assets::sqlx;
 use treat::axum::body::Body;
 use treat::axum::http::{Request, StatusCode};
 
@@ -23,8 +22,8 @@ use super::fixture::ProjectFixture;
 use super::git_http::{run_git, spawn_server};
 use super::objects::{COMMIT_TIME, Objects, commit_body, git_commit, object_id};
 use super::{
-    TestStore, call, call_err, create_project, force, noise, project_uri, push_pack, push_request,
-    send, update,
+    call, call_err, create_project, force, hurried, noise, pass, project_uri, push_pack,
+    push_request, refuse, send, server, update,
 };
 use crate::server::entities::project_collaborator;
 use crate::server::enums::ProjectRole;
@@ -308,14 +307,7 @@ async fn a_pruned_project_without_room_is_loaded_again() {
 #[tokio::test]
 async fn requests_with_packs_share_the_limit_of_a_user() {
     let f = demo(Limits::default()).await;
-    let (pack, commit) = git_commit("first", &[], &[("a", b"a\n", None)]);
-    push_pack(
-        &f.app,
-        PATH,
-        pack,
-        vec![update("main", None, Some(&commit))],
-    )
-    .await;
+    let commit = f.push_files(&[("a", "a\n")]).await;
     let mut objects = Objects::new();
     let tree = objects.tree(&[("b", b"b\n")]);
     let head = objects.commit(9, &[&commit], &tree, "head");
@@ -514,7 +506,7 @@ async fn large_files_are_streamed() {
     }
 
     let (base, server) = spawn_server(f.app.clone()).await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = shelter_testing::temp_dir();
     let url = format!("{base}/{PATH}.git");
     run_git(dir.path(), &["clone", "-q", &url, "clone"]).await;
     let clone = dir.path().join("clone");
@@ -576,14 +568,7 @@ async fn a_clone_does_not_wait_long_for_its_snapshot() {
         ..Limits::default()
     })
     .await;
-    let (pack, commit) = git_commit("first", &[], &[("a", b"a\n", None)]);
-    push_pack(
-        &f.app,
-        PATH,
-        pack,
-        vec![update("main", None, Some(&commit))],
-    )
-    .await;
+    f.push_files(&[("a", "a\n")]).await;
     let uri = format!("{}/fetch", project_uri(PATH));
     let reply = send(
         &f.app,
@@ -599,20 +584,14 @@ async fn a_clone_does_not_wait_long_for_its_snapshot() {
 /// Git clients wait for one build, however long it takes, and hear from the server meanwhile.
 #[tokio::test]
 async fn git_clones_wait_for_the_snapshot_and_are_kept_alive() {
+    const KEPT: Duration = Duration::from_secs(60);
     let f = demo(Limits {
-        clone_build_kept: Duration::from_millis(200),
+        clone_build_kept: KEPT,
         clone_wait: Duration::from_millis(50),
         ..Limits::default()
     })
     .await;
-    let (pack, commit) = git_commit("first", &[], &[("a", b"a\n", None)]);
-    push_pack(
-        &f.app,
-        PATH,
-        pack,
-        vec![update("main", None, Some(&commit))],
-    )
-    .await;
+    let commit = f.push_files(&[("a", "a\n")]).await;
     let project = f.project().await;
     // Nothing can be built.
     let packs = &f.state.registry.caches().work.packs;
@@ -635,7 +614,8 @@ async fn git_clones_wait_for_the_snapshot_and_are_kept_alive() {
     }
     for clone in &mut clones {
         assert_eq!(clone.next().await.unwrap().unwrap(), "0008NAK\n");
-        assert_eq!(clone.next().await.unwrap().unwrap(), "0005\x01");
+        let alive = hurried(clone.next()).await;
+        assert_eq!(alive.unwrap().unwrap(), "0005\x01");
     }
     let running = || project.clones.0.lock().len();
     assert_eq!(running(), 1);
@@ -644,6 +624,7 @@ async fn git_clones_wait_for_the_snapshot_and_are_kept_alive() {
     clones.clear();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(running(), 1);
+    pass(KEPT).await;
     let gone = async {
         while running() > 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -680,14 +661,7 @@ async fn git_clones_wait_for_the_snapshot_and_are_kept_alive() {
 #[tokio::test]
 async fn git_clients_that_leave_give_up_their_pack() {
     let f = demo(Limits::default()).await;
-    let (pack, commit) = git_commit("first", &[], &[("a", b"a\n", None)]);
-    push_pack(
-        &f.app,
-        PATH,
-        pack,
-        vec![update("main", None, Some(&commit))],
-    )
-    .await;
+    let commit = f.push_files(&[("a", "a\n")]).await;
     let project = f.project().await;
     let packs = &f.state.registry.caches().work.packs;
     let all = packs.available_permits() as u32;
@@ -731,14 +705,7 @@ async fn many_clones_of_one_user_all_succeed() {
         ..Limits::default()
     })
     .await;
-    let (pack, commit) = git_commit("first", &[], &[("a", b"a\n", None)]);
-    push_pack(
-        &f.app,
-        PATH,
-        pack,
-        vec![update("main", None, Some(&commit))],
-    )
-    .await;
+    let commit = f.push_files(&[("a", "a\n")]).await;
     let bearer = f.alice.bearer();
     let line = |text: &str| format!("{:04x}{text}", text.len() + 4);
     let git = |rest: &str| {
@@ -802,29 +769,16 @@ async fn many_clones_of_one_user_all_succeed() {
 #[tokio::test]
 async fn a_clone_whose_snapshot_fails_is_streamed() {
     let f = demo(Limits::default()).await;
-    let (pack, commit) = git_commit("first", &[], &[("a", b"a\n", None)]);
-    push_pack(
-        &f.app,
-        PATH,
-        pack,
-        vec![update("main", None, Some(&commit))],
-    )
-    .await;
+    f.push_files(&[("a", "a\n")]).await;
     let id = f.project().await.id;
-    sqlx::raw_sql(
-        "CREATE TRIGGER refuse BEFORE INSERT ON shelter_clones \
-         BEGIN SELECT RAISE(ABORT, 'refused'); END",
-    )
-    .execute(f.store.storage.pool())
-    .await
-    .unwrap();
+    refuse(&f.state.db, "INSERT ON shelter_clones").await;
     let uri = format!("{}/fetch", project_uri(PATH));
     let fetch = pb::FetchRequest::default().encode_to_vec();
     let reply = send(&f.app, "POST", &uri, &[], fetch).await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(super::parse_fetch(&reply.body).1.len(), 3);
     let (url, server) = spawn_server(f.app.clone()).await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = shelter_testing::temp_dir();
     run_git(
         dir.path(),
         &["clone", "-q", &format!("{url}/{PATH}.git"), "clone"],
@@ -914,7 +868,10 @@ async fn a_refused_push_drops_only_the_pack_with_the_refused_commit() {
         };
         let (_, error) = call_err(&f.app, "POST", &uri, request.encode_to_vec()).await;
         assert_eq!(error.code, code, "{}", error.message);
-        assert_eq!(f.store.pack_ids(f.project().await.id).await, [good.clone()]);
+        assert_eq!(
+            f.store.pack_ids(f.project().await.id).await,
+            std::slice::from_ref(&good)
+        );
     }
     let request = pb::PushRequest {
         packs: vec![good],
@@ -926,14 +883,7 @@ async fn a_refused_push_drops_only_the_pack_with_the_refused_commit() {
 #[tokio::test]
 async fn a_push_has_few_updates_and_a_project_few_refs() {
     let f = demo(Limits::default()).await;
-    let (pack, commit) = git_commit("first", &[], &[("a", b"a\n", None)]);
-    push_pack(
-        &f.app,
-        PATH,
-        pack,
-        vec![update("main", None, Some(&commit))],
-    )
-    .await;
+    let commit = f.push_files(&[("a", "a\n")]).await;
     let uri = format!("{}/push", project_uri(PATH));
     let named = |count: usize| -> Vec<_> {
         (0..count)
@@ -1022,8 +972,7 @@ async fn a_role_that_is_lost_during_a_push_counts() {
 
 #[tokio::test]
 async fn every_request_to_a_project_takes_the_guard() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (_store, _, app) = server().await;
     let info = create_project(&app, PATH).await;
     let (pack, commit) = git_commit("first", &[], &[("a", b"a\n", None)]);
     push_pack(&app, PATH, pack, vec![update("main", None, Some(&commit))]).await;
@@ -1113,7 +1062,7 @@ async fn commits_are_read_like_jj_reads_them() {
     ];
     commits.extend(authors.iter().map(|author| whole(author, "\nmessage\n")));
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = shelter_testing::temp_dir();
     let settings = crate::server::repo::jj_repo::settings().unwrap();
     let kind = gix::hash::Kind::Sha1;
     let backend =
@@ -1171,8 +1120,7 @@ async fn commits_are_read_like_jj_reads_them() {
 /// `git fetch --unshallow` completes the history also when the commit that was cloned is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unshallow_completes_a_clone_of_a_rewritten_commit() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (_store, _, app) = server().await;
     create_project(&app, PATH).await;
     let mut objects = Objects::new();
     let tree = objects.tree(&[("a", b"a\n")]);
@@ -1182,7 +1130,7 @@ async fn unshallow_completes_a_clone_of_a_rewritten_commit() {
     let bookmarks = vec![update("main", None, Some(&third))];
     push_pack(&app, PATH, objects.finish(), bookmarks).await;
     let (base, server) = spawn_server(app.clone()).await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = shelter_testing::temp_dir();
     let url = format!("{base}/{PATH}.git");
     for version in ["0", "2"] {
         let protocol = format!("protocol.version={version}");

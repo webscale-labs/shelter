@@ -19,7 +19,7 @@ const swapOut = [
 ]
 
 /* `copied` turns true on `markCopied()` and back to false `timeout` ms after the last one. */
-function useCopied(timeout: number) {
+function useCopied(timeout = 1500) {
   const [copied, setCopied] = React.useState(false)
   const timer = React.useRef<number | undefined>(undefined)
 
@@ -34,7 +34,7 @@ function useCopied(timeout: number) {
 }
 
 /**
- * Copies `value` to the clipboard and confirms with a tick for `timeout` ms.
+ * Copies `value` to the clipboard and confirms with a tick for a moment.
  * `value` may be a function that reads the text when clicked (a fetch); it is
  * written through a `ClipboardItem`, so Safari keeps the click's permission.
  * Without children it is an icon button; with children it is a text button
@@ -43,7 +43,6 @@ function useCopied(timeout: number) {
 function CopyButton({
   value,
   onCopy,
-  timeout = 1500,
   copiedLabel = "Copied",
   variant = "ghost",
   size,
@@ -54,32 +53,26 @@ function CopyButton({
   ...props
 }: Omit<React.ComponentProps<typeof Button>, "value" | "onCopy"> & {
   value: string | (() => Promise<string>)
-  onCopy?: (value: string) => void
-  timeout?: number
+  onCopy?: () => void
   copiedLabel?: string
 }) {
-  const [copied, markCopied] = useCopied(timeout)
+  const [copied, markCopied] = useCopied()
   const hasLabel = children != null
 
   async function handleClick(event: React.MouseEvent<HTMLButtonElement>) {
     onClick?.(event)
     if (event.defaultPrevented) return
-    let text: string
     try {
       if (typeof value === "string") {
-        text = value
-        await navigator.clipboard.writeText(text)
+        await navigator.clipboard.writeText(value)
       } else {
-        const read = value()
-        await navigator.clipboard.write([
-          new ClipboardItem({ "text/plain": read.then((body) => new Blob([body], { type: "text/plain" })) }),
-        ])
-        text = await read
+        const text = value().then((body) => new Blob([body], { type: "text/plain" }))
+        await navigator.clipboard.write([new ClipboardItem({ "text/plain": text })])
       }
     } catch {
       return
     }
-    onCopy?.(text)
+    onCopy?.()
     markCopied()
   }
 
@@ -116,4 +109,19 @@ function CopyButton({
   )
 }
 
-export { CopyButton, useCopied }
+/** A plain button that copies `value` and says `copiedLabel` for a moment. `className` gives it its look. */
+function CopyTextButton({
+  value,
+  copiedLabel = "copied ✓",
+  children,
+  ...props
+}: Omit<React.ComponentProps<"button">, "value" | "onClick"> & { value: string; copiedLabel?: string }) {
+  const [copied, markCopied] = useCopied(1600)
+  return (
+    <button type="button" onClick={() => void navigator.clipboard.writeText(value).then(markCopied)} {...props}>
+      {copied ? copiedLabel : children}
+    </button>
+  )
+}
+
+export { CopyButton, CopyTextButton, useCopied }

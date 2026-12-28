@@ -12,7 +12,7 @@
 //!   synthesized `.jjconflict-*` tree) is reported in `extra_trees`.
 //! * `conflict_labels`: the `jj:conflict-labels` header split into lines.
 //! * `change_id`: the reverse-hex `change-id` header, else
-//!   [`synthetic_change_id`].
+//!   `synthetic_change_id`.
 //! * `description`: the message, lossily decoded as UTF-8.
 //! * `author`/`committer`: names and emails without the white space around
 //!   them; `JJ_EMPTY_STRING` stands for an empty one.
@@ -416,7 +416,7 @@ fn decode_hex(hex: &[u8]) -> Option<Bytes> {
 /// Decodes jj's "reverse hex" (digits `z` to `k` for 0 to 15, either case),
 /// as used by the `change-id` header. Returns `None` for odd lengths and
 /// invalid digits.
-pub(crate) fn decode_reverse_hex(text: &[u8]) -> Option<Vec<u8>> {
+fn decode_reverse_hex(text: &[u8]) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return None;
     }
@@ -433,7 +433,7 @@ pub(crate) fn decode_reverse_hex(text: &[u8]) -> Option<Vec<u8>> {
 /// The change ID jj assigns to a Git commit without a `change-id` header:
 /// the last `change_id_len` bytes of the commit ID in reverse order, each
 /// with its bits reversed. Uses the whole ID if it is shorter.
-pub fn synthetic_change_id(commit_id: &[u8], change_id_len: usize) -> Vec<u8> {
+fn synthetic_change_id(commit_id: &[u8], change_id_len: usize) -> Vec<u8> {
     commit_id[commit_id.len().saturating_sub(change_id_len)..]
         .iter()
         .rev()

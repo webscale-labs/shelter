@@ -161,6 +161,8 @@ use serde::de::DeserializeOwned;
 use shelter_proto::rest::AUTHOR_CALLER;
 use treat::axum::Json;
 use treat::axum::body::{Body, Bytes};
+use treat::axum::extract::ws::WebSocketUpgrade;
+use treat::axum::http::HeaderMap;
 use treat::axum::http::HeaderValue;
 use treat::axum::http::Method;
 use treat::axum::http::StatusCode;
@@ -172,11 +174,15 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::api;
 use crate::server::api::{IMMUTABLE_PRIVATE, QueryPairs, attachment, param};
-use crate::server::ci_automation;
 use crate::server::ci_bisect;
 use crate::server::ci_cve;
+use crate::server::ci_debug::{self, DebugCaller};
+use crate::server::ci_effects;
+use crate::server::ci_evaluations;
 use crate::server::ci_repro;
-use crate::server::ci_runner_api::file_body;
+use crate::server::ci_runner_files::file_body;
+use crate::server::ci_schedules;
+use crate::server::ci_scratch::{self, CreateScratchRunRequest, RerunScratchRequest};
 use crate::server::collaborators;
 use crate::server::compare;
 use crate::server::entities::user;
@@ -185,6 +191,8 @@ use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::fetch_hosts::{self, UpsertProjectFetchHost};
 use crate::server::nix_cache;
+use crate::server::nix_eval;
+use crate::server::projects;
 use crate::server::proposals::dto::ProposalRepo;
 use crate::server::proposals::evolution;
 use crate::server::proposals::links;
@@ -208,6 +216,7 @@ use crate::server::repo::job::MERGES_BUSY;
 use crate::server::repo::merges;
 use crate::server::scip_index;
 use crate::server::secrets::{self, UpsertProjectSecret};
+use crate::server::ssh_ca;
 use crate::server::storage::ProjectPath;
 use crate::server::visitors;
 use shelter_proto::http::error_code::{PACKS_CHECKING, UPLOADS_BUSY};
@@ -242,8 +251,13 @@ pub fn error_response(err: ApiError) -> Response {
     response
 }
 
-fn json<T: Serialize>(value: &T) -> Response {
-    Json(value).into_response()
+/// The JSON of a read, or of what a write made.
+fn answer<T: Serialize>(result: Result<T, impl Into<ApiError>>) -> ApiResult<Response> {
+    Ok(Json(result.map_err(Into::into)?).into_response())
+}
+
+fn created<T: Serialize>(result: ApiResult<T>) -> ApiResult<Response> {
+    Ok((StatusCode::CREATED, answer(result)?).into_response())
 }
 
 /// A `text/plain` response, for the Nix binary cache protocol's metadata reads.
@@ -256,193 +270,96 @@ fn plain(text: impl Into<String>) -> Response {
     response
 }
 
-/// `GET /api/v1/projects/{segments…}` supporting job-scoped `shld_` debug tokens and WebSocket
-/// TTY upgrades strictly on `ci/jobs/{job_id}/...`.
+/// The project path, the job ID, and the rest of a path below `ci/jobs/{job_id}`: the only one that
+/// takes a job's debug token (`shld_`).
+fn debug_job(segments: &[String]) -> Option<(String, &str, Vec<&str>)> {
+    let (path, resource) = split_resource(segments);
+    match resource {
+        [ci, jobs, job, tail @ ..] if ci == "ci" && jobs == "jobs" => {
+            let tail = tail.iter().map(String::as_str).collect();
+            Some((path.join("/"), job, tail))
+        }
+        _ => None,
+    }
+}
+
+/// The refusal of a debug token outside [`debug_job`].
+fn debug_token_scope() -> Response {
+    error_response(ApiError::new(
+        StatusCode::UNAUTHORIZED,
+        "debug_token_scope",
+        "Job-scoped debug tokens are only accepted on their assigned CI job debug endpoints",
+    ))
+}
+
+/// [`project_get`] for a caller who may have a debug token, also to open a terminal with `ws`.
 pub async fn project_get_with_debug(
     state: &AppState,
-    caller: Option<&crate::server::ci_debug::DebugCaller>,
+    caller: Option<&DebugCaller>,
     segments: &[String],
     query: &QueryPairs,
-    headers: &treat::axum::http::HeaderMap,
-    ws: Option<treat::axum::extract::ws::WebSocketUpgrade>,
+    headers: &HeaderMap,
+    ws: Option<WebSocketUpgrade>,
 ) -> Response {
-    let (path_segs, resource_segs) = split_resource(segments);
-    let parts: Vec<&str> = resource_segs.iter().map(String::as_str).collect();
-    if let ["ci", "jobs", job_id, tail @ ..] = parts.as_slice() {
-        let answer = async {
-            let resolved_caller: crate::server::ci_debug::DebugCaller = match caller {
-                Some(c) => c.clone(),
-                None => {
-                    // Allow `?token=shld_...` only on WebSocket TTY upgrade requests where
-                    // browsers cannot pass a custom Authorization header.
-                    if ws.is_some()
-                        && let Some(raw) = param(query, "token")
-                    {
-                        let ident = crate::server::ci_debug::verify_debug_token(state, raw).await?;
-                        crate::server::ci_debug::DebugCaller::DebugToken(ident)
-                    } else {
-                        return Err(access::sign_in_required());
-                    }
-                }
-            };
-            let path = reads::project_path(&path_segs.join("/"))?;
-            Box::pin(crate::server::ci_debug::handle_rest(
-                state,
-                &resolved_caller,
-                &path,
-                &Method::GET,
-                job_id,
-                tail,
-                query,
-                headers,
-                ws,
-                &[],
-            ))
-            .await
+    let Some((path, job, tail)) = debug_job(segments) else {
+        return match caller {
+            Some(DebugCaller::DebugToken(_)) => debug_token_scope(),
+            Some(DebugCaller::User(user, _)) => {
+                project_get(state, Some(user), segments, query).await
+            }
+            None => project_get(state, None, segments, query).await,
         };
-        return answer.await.unwrap_or_else(error_response);
-    }
-
-    match caller {
-        Some(crate::server::ci_debug::DebugCaller::DebugToken(_)) => error_response(ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "debug_token_scope",
-            "Job-scoped debug tokens are only accepted on their assigned CI job debug endpoints",
-        )),
-        Some(crate::server::ci_debug::DebugCaller::User(user, _)) => {
-            project_get(state, Some(user), segments, query).await
-        }
-        None => project_get(state, None, segments, query).await,
-    }
-}
-
-/// `POST /api/v1/projects/{segments…}` supporting `shld_` debug tokens strictly on `ci/jobs/{job_id}/...`.
-pub async fn project_post_with_debug(
-    state: &AppState,
-    caller: &crate::server::ci_debug::DebugCaller,
-    segments: &[String],
-    query: &QueryPairs,
-    headers: &treat::axum::http::HeaderMap,
-    body: Body,
-) -> Response {
-    let (path_segs, resource_segs) = split_resource(segments);
-    let parts: Vec<&str> = resource_segs.iter().map(String::as_str).collect();
-    if let ["ci", "jobs", job_id, tail @ ..] = parts.as_slice() {
-        return debug_write(
-            state,
-            caller,
-            path_segs,
-            Method::POST,
-            job_id,
-            tail,
-            query,
-            headers,
-            body,
-        )
-        .await;
-    }
-    match caller {
-        crate::server::ci_debug::DebugCaller::User(user, _) => {
-            project_post(state, user, segments, query, body).await
-        }
-        crate::server::ci_debug::DebugCaller::DebugToken(_) => error_response(ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "debug_token_scope",
-            "Job-scoped debug tokens are only accepted on their assigned CI job debug endpoints",
-        )),
-    }
-}
-
-/// `PUT /api/v1/projects/{segments…}` supporting `shld_` debug tokens strictly on `ci/jobs/{job_id}/...`.
-pub async fn project_put_with_debug(
-    state: &AppState,
-    caller: &crate::server::ci_debug::DebugCaller,
-    segments: &[String],
-    query: &QueryPairs,
-    headers: &treat::axum::http::HeaderMap,
-    body: Body,
-) -> Response {
-    let (path_segs, resource_segs) = split_resource(segments);
-    let parts: Vec<&str> = resource_segs.iter().map(String::as_str).collect();
-    if let ["ci", "jobs", job_id, tail @ ..] = parts.as_slice() {
-        return debug_write(
-            state,
-            caller,
-            path_segs,
-            Method::PUT,
-            job_id,
-            tail,
-            query,
-            headers,
-            body,
-        )
-        .await;
-    }
-    match caller {
-        crate::server::ci_debug::DebugCaller::User(user, _) => {
-            project_put(state, user, segments, body).await
-        }
-        crate::server::ci_debug::DebugCaller::DebugToken(_) => error_response(ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "debug_token_scope",
-            "Job-scoped debug tokens are only accepted on their assigned CI job debug endpoints",
-        )),
-    }
-}
-
-/// `DELETE /api/v1/projects/{segments…}` supporting `shld_` debug tokens strictly on `ci/jobs/{job_id}/...`.
-pub async fn project_delete_with_debug(
-    state: &AppState,
-    caller: &crate::server::ci_debug::DebugCaller,
-    segments: &[String],
-    query: &QueryPairs,
-    headers: &treat::axum::http::HeaderMap,
-) -> Response {
-    let (path_segs, resource_segs) = split_resource(segments);
-    let parts: Vec<&str> = resource_segs.iter().map(String::as_str).collect();
-    if let ["ci", "jobs", job_id, tail @ ..] = parts.as_slice() {
-        return debug_write(
-            state,
-            caller,
-            path_segs,
-            Method::DELETE,
-            job_id,
-            tail,
-            query,
-            headers,
-            Body::empty(),
-        )
-        .await;
-    }
-    match caller {
-        crate::server::ci_debug::DebugCaller::User(user, _) => {
-            project_delete(state, user, segments, query).await
-        }
-        crate::server::ci_debug::DebugCaller::DebugToken(_) => error_response(ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "debug_token_scope",
-            "Job-scoped debug tokens are only accepted on their assigned CI job debug endpoints",
-        )),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn debug_write(
-    state: &AppState,
-    caller: &crate::server::ci_debug::DebugCaller,
-    path_segs: &[String],
-    method: Method,
-    job_id: &str,
-    tail: &[&str],
-    query: &QueryPairs,
-    headers: &treat::axum::http::HeaderMap,
-    body: Body,
-) -> Response {
+    };
     let answer = async {
-        let bytes = api::read_body(body, MAX_DEBUG_JSON_BODY).await?;
-        let path = reads::project_path(&path_segs.join("/"))?;
-        Box::pin(crate::server::ci_debug::handle_rest(
-            state, caller, &path, &method, job_id, tail, query, headers, None, &bytes,
+        // Browsers can't send an `Authorization` header with a WebSocket.
+        let caller = match (caller, param(query, "token")) {
+            (Some(caller), _) => caller.clone(),
+            (None, Some(token)) if ws.is_some() => {
+                DebugCaller::DebugToken(ci_debug::verify_debug_token(state, token).await?)
+            }
+            _ => return Err(access::sign_in_required()),
+        };
+        let path = reads::project_path(&path)?;
+        Box::pin(ci_debug::handle_rest(
+            state,
+            &caller,
+            &path,
+            &Method::GET,
+            job,
+            &tail,
+            query,
+            headers,
+            ws,
+            &[],
+        ))
+        .await
+    };
+    answer.await.unwrap_or_else(error_response)
+}
+
+/// [`project_write`] for a caller who may have a debug token.
+pub async fn project_write_with_debug(
+    state: &AppState,
+    caller: &DebugCaller,
+    method: Method,
+    segments: &[String],
+    query: &QueryPairs,
+    headers: &HeaderMap,
+    body: Body,
+) -> Response {
+    let Some((path, job, tail)) = debug_job(segments) else {
+        return match caller {
+            DebugCaller::User(user, _) => {
+                project_write(state, user, method, segments, query, body).await
+            }
+            DebugCaller::DebugToken(_) => debug_token_scope(),
+        };
+    };
+    let answer = async {
+        let body = api::read_body(body, MAX_DEBUG_JSON_BODY).await?;
+        let path = reads::project_path(&path)?;
+        Box::pin(ci_debug::handle_rest(
+            state, caller, &path, &method, job, &tail, query, headers, None, &body,
         ))
         .await
     };
@@ -514,55 +431,41 @@ async fn resource(
                 ..ProposalFilter::default()
             };
             let caller = user()?;
-            Ok(json(
-                &boxed(|| service::list(state, caller, &path, filter)).await?,
-            ))
+            answer(boxed(|| service::list(state, caller, &path, filter)).await)
         }
         ["proposals", n] => {
             let number = proposal_number(n)?;
             let caller = user()?;
-            Ok(json(
-                &boxed(|| service::detail(state, caller, &path, number)).await?,
-            ))
+            answer(boxed(|| service::detail(state, caller, &path, number)).await)
         }
         ["proposals", n, "links"] => {
             let number = proposal_number(n)?;
-            Ok(json(&links::list(state, user()?, &path, number).await?))
+            answer(links::list(state, user()?, &path, number).await)
         }
         ["proposals", n, "pins"] => {
             let number = proposal_number(n)?;
-            Ok(json(
-                &boxed(|| pins::list_pins(state, caller, &path, number)).await?,
-            ))
+            answer(boxed(|| pins::list_pins(state, caller, &path, number)).await)
         }
         ["proposals", n, "threads"] => {
             let revision = number(query, "revision")?.map(|version| version as i64);
             let number = proposal_number(n)?;
-            Ok(json(
-                &threads::list(state, user()?, &path, number, revision).await?,
-            ))
+            answer(threads::list(state, user()?, &path, number, revision).await)
         }
         ["proposals", n, "reviews"] => {
             let number = proposal_number(n)?;
-            Ok(json(&reviews::list(state, &path, number).await?))
+            answer(reviews::list(state, &path, number).await)
         }
         ["proposals", n, "progress"] => {
             let number = proposal_number(n)?;
-            Ok(json(
-                &reviews::progress(state, user()?, &path, number).await?,
-            ))
+            answer(reviews::progress(state, user()?, &path, number).await)
         }
         ["proposals", n, "timeline"] => {
             let number = proposal_number(n)?;
-            Ok(json(
-                &reviews::timeline(state, user()?, &path, number, param(query, "until")).await?,
-            ))
+            answer(reviews::timeline(state, user()?, &path, number, param(query, "until")).await)
         }
         ["proposals", n, "evolution"] => {
             let (caller, number) = (user()?, proposal_number(n)?);
-            Ok(json(
-                &boxed(|| evolution::evolution(state, caller, &path, number)).await?,
-            ))
+            answer(boxed(|| evolution::evolution(state, caller, &path, number)).await)
         }
         ["proposals", n, "interdiff"] => {
             let number = proposal_number(n)?;
@@ -571,31 +474,27 @@ async fn resource(
             };
             let hide = flag(query, "hide_rebase_only")?;
             let (from, to) = (version("from")?, version("to")?);
-            let interdiff =
-                boxed(|| evolution::interdiff(state, &path, number, from, to, hide)).await?;
-            Ok(json(&interdiff))
+            answer(boxed(|| evolution::interdiff(state, &path, number, from, to, hide)).await)
         }
         ["collaborators"] => {
             let guard = api::query_guard(query)?;
             let list = Box::pin(collaborators::list(state, user()?, path.as_str(), guard));
-            Ok(json(&list.await?))
+            answer(list.await)
         }
-        ["secrets"] => Ok(json(&secrets::list(state, user()?, &path).await?)),
+        ["secrets"] => answer(secrets::list(state, user()?, path.as_str()).await),
         ["secrets", "audit"] => {
             let limit = number(query, "limit")?.map_or(50, |n| n as u64);
-            Ok(json(
-                &secrets::list_audit(state, user()?, &path, limit).await?,
-            ))
+            answer(secrets::list_audit(state, user()?, path.as_str(), limit).await)
         }
-        ["fetch-hosts"] => Ok(json(
-            &fetch_hosts::list_fetch_hosts_inner(state, user()?, path.as_str()).await?,
-        )),
-        ["input-grants"] => Ok(json(
-            &fetch_hosts::list_input_grants_inner(state, user()?, path.as_str()).await?,
-        )),
-        ["trunk", "cves"] => Ok(json(
-            &boxed(|| ci_cve::trunk_cves(state, caller.map(|user| &user.id), &path)).await?,
-        )),
+        ["fetch-hosts"] => {
+            answer(fetch_hosts::list_fetch_hosts_inner(state, user()?, path.as_str()).await)
+        }
+        ["input-grants"] => {
+            answer(fetch_hosts::list_input_grants_inner(state, user()?, path.as_str()).await)
+        }
+        ["trunk", "cves"] => {
+            answer(boxed(|| ci_cve::trunk_cves(state, caller.map(|user| &user.id), &path)).await)
+        }
         ["ssh-ca"]
         | ["effects"]
         | ["ci-schedules"]
@@ -615,9 +514,7 @@ async fn resource(
                 limit: signed(number(query, "limit")?).unwrap_or(MAX_RELEASES as i64),
                 compare_first: false,
             };
-            Ok(json(
-                &boxed(|| releases::list(state, caller, &path, list)).await?,
-            ))
+            answer(boxed(|| releases::list(state, caller, &path, list)).await)
         }
         ["nix-cache"] | ["nix-cache", "nix-cache-info"] => {
             Ok(plain(nix_cache::info(state, path.as_str()).await?))
@@ -639,52 +536,49 @@ async fn resource(
                 .ok_or_else(|| ApiError::not_found("nar_not_found", "no such NAR in this cache"))?;
             Ok(boxed(|| nix_cache::nar_response(state, path.as_str(), hash)).await?)
         }
-        ["releases", tag] => Ok(json(
-            &boxed(|| releases::detail(state, caller, &path, tag)).await?,
-        )),
+        ["releases", tag] => answer(boxed(|| releases::detail(state, caller, &path, tag)).await),
         ["releases", tag, file] => boxed(|| releases::download(state, &path, tag, file)).await,
-        ["refs"] => Ok(json(&reads::refs(state, &path).await?)),
+        ["refs"] => answer(reads::refs(state, &path).await),
         ["log"] => {
             let revset = param(query, "revset");
             let offset = number(query, "offset")?.unwrap_or(0);
             let limit = number(query, "limit")?;
-            Ok(json(
-                &reads::log(state, &path, revset, offset, limit).await?,
-            ))
+            answer(reads::log(state, &path, revset, offset, limit).await)
         }
         ["revisions", rev @ ..] if !rev.is_empty() => {
-            Ok(json(&reads::resolve(state, &path, &rev.join("/")).await?))
+            answer(reads::resolve(state, &path, &rev.join("/")).await)
         }
-        ["commits", id] => Ok(json(&reads::commit(state, &path, id).await?)),
-        ["diff", rev @ ..] if !rev.is_empty() => Ok(json(&comparison(
-            boxed(async || reads::diff(state, &path, &rev.join("/")).await).await?,
-        )?)),
-        ["conflicts", rev] => Ok(json(&reads::conflicts(state, &path, rev).await?)),
+        ["commits", id] => answer(reads::commit(state, &path, id).await),
+        ["diff", rev @ ..] if !rev.is_empty() => {
+            let diff = boxed(async || reads::diff(state, &path, &rev.join("/")).await).await?;
+            answer(comparison(diff))
+        }
+        ["conflicts", rev] => answer(reads::conflicts(state, &path, rev).await),
         ["conflicts", rev, file @ ..] => {
-            let detail =
-                boxed(async || reads::conflict(state, &path, rev, &file.join("/")).await).await?;
-            Ok(json(&detail))
+            answer(boxed(async || reads::conflict(state, &path, rev, &file.join("/")).await).await)
         }
-        ["compare", from, to] => Ok(json(&comparison(
-            boxed(|| reads::compare(state, &path, from, to)).await?,
-        )?)),
-        ["compare", from, to, "changes"] => Ok(json(
-            &boxed(|| compare::changes(state, &path, from, to)).await?,
-        )),
-        ["compare", from, to, "closures"] => Ok(json(
-            &ci_automation::compare_closures(state, &user()?.id, &path, from, to).await?,
-        )),
+        ["compare", from, to] => {
+            let diff = boxed(|| reads::compare(state, &path, from, to)).await?;
+            answer(comparison(diff))
+        }
+        ["compare", from, to, "changes"] => {
+            answer(boxed(|| compare::changes(state, &path, from, to)).await)
+        }
+        ["compare", from, to, "closures"] => {
+            answer(ci_evaluations::compare_closures(state, &user()?.id, &path, from, to).await)
+        }
         ["ci", "bisect"] => {
             let caller = user()?;
             let project_row = access::readable(&state.db, &caller.id, path.as_str()).await?;
-            let runs = Box::pin(ci_bisect::list_bisect_runs_inner(
-                state,
-                caller,
-                &project_row,
-                20,
-            ))
-            .await?;
-            Ok(json(&runs))
+            answer(
+                Box::pin(ci_bisect::list_bisect_runs_inner(
+                    state,
+                    caller,
+                    &project_row,
+                    20,
+                ))
+                .await,
+            )
         }
         ["ci", "bisect", id] => {
             let caller = user()?;
@@ -692,25 +586,25 @@ async fn resource(
                 ApiError::bad_request("bad_bisect_id", "bisect id must be an integer")
             })?;
             let project_row = access::readable(&state.db, &caller.id, path.as_str()).await?;
-            let run = Box::pin(ci_bisect::get_bisect_run_inner(
-                state,
-                caller,
-                &project_row,
-                run_id,
-            ))
-            .await?;
-            Ok(json(&run))
+            answer(
+                Box::pin(ci_bisect::get_bisect_run_inner(
+                    state,
+                    caller,
+                    &project_row,
+                    run_id,
+                ))
+                .await,
+            )
         }
         ["flake", rev] => match reads::flake(state, &path, Some(*rev)).await? {
-            Some(view) => Ok(json(&view)),
+            Some(view) => answer(Ok::<_, ApiError>(view)),
             None => Err(ApiError::not_found(
                 "no_flake",
                 format!("{rev} has neither flake.nix nor flake.lock"),
             )),
         },
         ["files", rev, file @ ..] => {
-            let view = reads::browse(state, &path, Some(rev), &file.join("/")).await?;
-            Ok(json(&view))
+            answer(reads::browse(state, &path, Some(rev), &file.join("/")).await)
         }
         ["raw", rev, file @ ..] if !file.is_empty() => {
             let file_path = file.join("/");
@@ -755,78 +649,33 @@ fn comparison(diff: DiffView) -> ApiResult<DiffView> {
     Ok(diff)
 }
 
-/// The REST writes (`POST`, `PATCH`, `PUT`, `DELETE`) by `caller`, which the method files of
-/// `src/routes/api/v1/projects/[...rest]` call; a `PUT` takes no query parameters.
-pub async fn project_post(
+/// A `POST`, `PATCH`, `PUT`, or `DELETE` of `/api/v1/projects/{segments…}` by `caller`.
+pub async fn project_write(
     state: &AppState,
     caller: &user::Model,
+    method: Method,
     segments: &[String],
     query: &QueryPairs,
     body: Body,
 ) -> Response {
-    write(state, caller, Method::POST, segments, query, Some(body))
-        .await
-        .unwrap_or_else(error_response)
-}
-
-pub async fn project_patch(
-    state: &AppState,
-    caller: &user::Model,
-    segments: &[String],
-    query: &QueryPairs,
-    body: Body,
-) -> Response {
-    write(state, caller, Method::PATCH, segments, query, Some(body))
-        .await
-        .unwrap_or_else(error_response)
-}
-
-pub async fn project_put(
-    state: &AppState,
-    caller: &user::Model,
-    segments: &[String],
-    body: Body,
-) -> Response {
-    write(
-        state,
-        caller,
-        Method::PUT,
-        segments,
-        &QueryPairs::new(),
-        Some(body),
-    )
-    .await
-    .unwrap_or_else(error_response)
-}
-
-pub async fn project_delete(
-    state: &AppState,
-    caller: &user::Model,
-    segments: &[String],
-    query: &QueryPairs,
-) -> Response {
-    write(state, caller, Method::DELETE, segments, query, None)
-        .await
-        .unwrap_or_else(error_response)
+    let written = write(state, caller, method, segments, query, body).await;
+    written.unwrap_or_else(error_response)
 }
 
 /// A write by `caller` to the project resource that `segments` name. It checks the project path,
-/// reads the body (none for `DELETE`), and finds the project before it dispatches on the
-/// resource, which decodes the body.
+/// reads the body, and finds the project before it dispatches on the resource, which decodes the
+/// body.
 async fn write(
     state: &AppState,
     caller: &user::Model,
     method: Method,
     segments: &[String],
     query: &QueryPairs,
-    body: Option<Body>,
+    body: Body,
 ) -> ApiResult<Response> {
     let (path, resource) = split_resource(segments);
     let path = reads::project_path(&path.join("/"))?;
-    let body = match body {
-        Some(body) => api::read_body(body, MAX_JSON_BODY).await?,
-        None => Bytes::new(),
-    };
+    let body = api::read_body(body, MAX_JSON_BODY).await?;
     // Malformed JSON is `bad_json` whatever the resource; each resource decodes its own type.
     if !body.is_empty() {
         serde_json::from_slice::<serde::de::IgnoredAny>(&body).map_err(|err| {
@@ -841,6 +690,9 @@ async fn write(
         resource = resource.join("/"),
         "REST write"
     );
+    // No `PUT` has query parameters.
+    let none = QueryPairs::new();
+    let query = if method == Method::PUT { &none } else { query };
     // Boxed, as the futures of all writes together would take much of a thread's stack.
     let response = Box::pin(apply(
         state,
@@ -876,14 +728,11 @@ async fn apply(
     match (method, parts.as_slice()) {
         (&Method::POST, ["releases"]) => {
             let body: ReleaseBody = from_json(body)?;
-            let view = boxed(|| releases::create(state, caller, path, body)).await?;
-            Ok((StatusCode::CREATED, Json(view)).into_response())
+            created(boxed(|| releases::create(state, caller, path, body)).await)
         }
         (&Method::PATCH, ["releases", tag]) => {
             let patch: ReleasePatch = from_json(body)?;
-            Ok(json(
-                &boxed(|| releases::update(state, caller, path, tag, patch)).await?,
-            ))
+            answer(boxed(|| releases::update(state, caller, path, tag, patch)).await)
         }
         (&Method::DELETE, ["releases", tag]) => {
             releases::delete(state, caller, path, tag).await?;
@@ -910,50 +759,39 @@ async fn apply(
         }
         (&Method::POST, ["proposals"]) => {
             let input: CreateProposal = from_json(body)?;
-            let detail = boxed(|| service::create(state, caller, path, input)).await?;
-            Ok((StatusCode::CREATED, Json(detail)).into_response())
+            created(boxed(|| service::create(state, caller, path, input)).await)
         }
         (&Method::PATCH, ["proposals", n]) => {
             let patch: ProposalPatch = from_json(body)?;
             let number = proposal_number(n)?;
-            Ok(json(
-                &boxed(|| service::update(state, caller, path, number, patch)).await?,
-            ))
+            answer(boxed(|| service::update(state, caller, path, number, patch)).await)
         }
         (&Method::PUT, ["proposals", n, "cuts", change]) => {
             let body: CutBody = from_json(body)?;
             let number = proposal_number(n)?;
             let replaces = body.replaces.as_deref();
-            let detail = service::set_cut(state, caller, path, number, change, replaces).await?;
-            Ok(json(&detail))
+            answer(service::set_cut(state, caller, path, number, change, replaces).await)
         }
         (&Method::DELETE, ["proposals", n, "cuts", change]) => {
             let number = proposal_number(n)?;
-            Ok(json(
-                &service::remove_cut(state, caller, path, number, change).await?,
-            ))
+            answer(service::remove_cut(state, caller, path, number, change).await)
         }
         (&Method::POST, ["proposals", n, "links"]) => {
             let input: AddProposalLink = from_json(body)?;
             let number = proposal_number(n)?;
-            let links = links::add(state, caller, path, number, input).await?;
-            Ok((StatusCode::CREATED, Json(links)).into_response())
+            created(links::add(state, caller, path, number, input).await)
         }
         (&Method::POST, ["proposals", n, "pins", "update"]) => {
             let input: UpdateProposalPinBody = from_json(body)?;
             let number = proposal_number(n)?;
-            let result =
-                Box::pin(pins::update_pin(state, caller, path, number, &input.input)).await?;
-            Ok(json(&result))
+            answer(Box::pin(pins::update_pin(state, caller, path, number, &input.input)).await)
         }
         (&Method::DELETE, ["proposals", n, "links", "hidden", kind]) => {
             let number = proposal_number(n)?;
             let kind = kind.parse::<ProposalLinkKind>().map_err(|_| {
                 ApiError::bad_request("bad_link_kind", format!("{kind:?} is no kind of link"))
             })?;
-            Ok(json(
-                &links::remove_hidden(state, caller, path, number, kind).await?,
-            ))
+            answer(links::remove_hidden(state, caller, path, number, kind).await)
         }
         (&Method::DELETE, ["proposals", n, "links", owner, name, linked]) => {
             let number = proposal_number(n)?;
@@ -961,69 +799,52 @@ async fn apply(
                 path: reads::project_path(&format!("{owner}/{name}"))?,
                 number: proposal_number(linked)?,
             };
-            Ok(json(
-                &links::remove(state, caller, path, number, &to).await?,
-            ))
+            answer(links::remove(state, caller, path, number, &to).await)
         }
         (&Method::POST, ["proposals", n, "merge"]) => {
             let request: MergeRequest = from_json(body)?;
             let number = proposal_number(n)?;
-            let result = if flag(query, "dry_run")? {
-                boxed(|| merge::preview(state, caller, path, number, request)).await?
-            } else {
-                boxed(|| merge::merge(state, caller, path, number, request)).await?
-            };
-            Ok(json(&result))
+            answer(match flag(query, "dry_run")? {
+                true => boxed(|| merge::preview(state, caller, path, number, request)).await,
+                false => boxed(|| merge::merge(state, caller, path, number, request)).await,
+            })
         }
         (&Method::POST, ["proposals", n, "merge-set"]) => {
             let number = proposal_number(n)?;
             if flag(query, "dry_run")? {
-                return Ok(json(
-                    &boxed(|| links::plan(state, caller, path, number)).await?,
-                ));
+                return answer(boxed(|| links::plan(state, caller, path, number)).await);
             }
             let request: MergeSetRequest = from_json(body)?;
-            Ok(json(
-                &boxed(|| links::merge_set(state, caller, path, number, request.proposals)).await?,
-            ))
+            answer(boxed(|| links::merge_set(state, caller, path, number, request.proposals)).await)
         }
         (&Method::POST, ["proposals", n, "threads"]) => {
             let input: threads::NewThread = from_json(body)?;
             let number = proposal_number(n)?;
-            let thread = threads::create(state, caller, path, number, input).await?;
-            Ok((StatusCode::CREATED, Json(thread)).into_response())
+            created(threads::create(state, caller, path, number, input).await)
         }
         (&Method::POST, ["proposals", n, "threads", thread, "comments"]) => {
             let input: threads::NewComment = from_json(body)?;
             let number = proposal_number(n)?;
-            let comment = threads::reply(state, caller, path, number, thread, input).await?;
-            Ok((StatusCode::CREATED, Json(comment)).into_response())
+            created(threads::reply(state, caller, path, number, thread, input).await)
         }
         (&Method::PATCH, ["proposals", n, "threads", thread, "comments", comment]) => {
             let input: threads::CommentEdit = from_json(body)?;
             let number = proposal_number(n)?;
-            Ok(json(
-                &threads::edit_comment(state, caller, path, number, thread, comment, input).await?,
-            ))
+            answer(threads::edit_comment(state, caller, path, number, thread, comment, input).await)
         }
         (&Method::DELETE, ["proposals", n, "threads", thread, "comments", comment]) => {
             let number = proposal_number(n)?;
-            Ok(json(
-                &threads::delete_comment(state, caller, path, number, thread, comment).await?,
-            ))
+            answer(threads::delete_comment(state, caller, path, number, thread, comment).await)
         }
         (&Method::PUT | &Method::DELETE, ["proposals", n, "threads", thread, "resolved"]) => {
             let number = proposal_number(n)?;
             let resolved = method == Method::PUT;
-            Ok(json(
-                &threads::set_resolved(state, caller, path, number, thread, resolved).await?,
-            ))
+            answer(threads::set_resolved(state, caller, path, number, thread, resolved).await)
         }
         (&Method::POST, ["proposals", n, "reviews"]) => {
             let input: SubmitReview = from_json(body)?;
             let number = proposal_number(n)?;
-            let review = reviews::submit(state, caller, path, number, input).await?;
-            Ok((StatusCode::CREATED, Json(review)).into_response())
+            created(reviews::submit(state, caller, path, number, input).await)
         }
         (&Method::PUT | &Method::DELETE, ["proposals", n, "files", "viewed", file @ ..])
             if !file.is_empty() =>
@@ -1031,55 +852,54 @@ async fn apply(
             let number = proposal_number(n)?;
             let mark = method == Method::PUT;
             let file = file.join("/");
-            let progress =
-                reviews::set_file_viewed(state, caller, path, number, &file, mark).await?;
-            Ok(json(&progress))
+            answer(reviews::set_file_viewed(state, caller, path, number, &file, mark).await)
         }
         (&Method::PUT | &Method::DELETE, ["proposals", n, "changes", change, "reviewed"]) => {
             let number = proposal_number(n)?;
             let mark = method == Method::PUT;
-            let progress =
-                reviews::set_change_reviewed(state, caller, path, number, change, mark).await?;
-            Ok(json(&progress))
+            answer(reviews::set_change_reviewed(state, caller, path, number, change, mark).await)
         }
         (&Method::POST, ["ci", "bisect"]) => {
             let body: ci_bisect::StartBisectBody = from_json(body)?;
-            let run = Box::pin(ci_bisect::start_bisect_inner(
-                state,
-                caller,
-                path,
-                body.into(),
-            ))
-            .await?;
-            Ok((StatusCode::CREATED, Json(run)).into_response())
+            created(
+                Box::pin(ci_bisect::start_bisect_inner(
+                    state,
+                    caller,
+                    path,
+                    body.into(),
+                ))
+                .await,
+            )
         }
         (&Method::DELETE, ["ci", "bisect", id]) => {
             let run_id: i64 = id.parse().map_err(|_| {
                 ApiError::bad_request("bad_bisect_id", "bisect id must be an integer")
             })?;
             let project_row = access::readable(&state.db, &caller.id, path.as_str()).await?;
-            let run = Box::pin(ci_bisect::cancel_bisect_run_inner(
-                state,
-                caller,
-                &project_row,
-                run_id,
-            ))
-            .await?;
-            Ok(json(&run))
+            answer(
+                Box::pin(ci_bisect::cancel_bisect_run_inner(
+                    state,
+                    caller,
+                    &project_row,
+                    run_id,
+                ))
+                .await,
+            )
         }
         (&Method::POST, ["flake", "eval"]) => {
-            let req: crate::server::nix_eval::EvalAttrRestBody = from_json(body)?;
+            let req: nix_eval::EvalAttrRestBody = from_json(body)?;
             let project_row = access::readable(&state.db, &caller.id, path.as_str()).await?;
-            let res = Box::pin(crate::server::nix_eval::inspect_flake_attr_inner(
-                state,
-                &caller.id,
-                &project_row.id,
-                path,
-                req.rev.as_deref(),
-                &req.attr_path,
-            ))
-            .await?;
-            Ok(json(&res))
+            answer(
+                Box::pin(nix_eval::inspect_flake_attr_inner(
+                    state,
+                    &caller.id,
+                    &project_row.id,
+                    path,
+                    req.rev.as_deref(),
+                    &req.attr_path,
+                ))
+                .await,
+            )
         }
         _ => Err(unknown_resource(method, resource)),
     }
@@ -1233,46 +1053,31 @@ async fn project_get_nix_forge(
 ) -> ApiResult<Response> {
     let proj = access::readable(&state.db, &caller.id, path.as_str()).await?;
     match resource {
-        ["ssh-ca"] => Ok(json(
-            &crate::server::ssh_ca::rest_project_ssh_ca(state, caller, &proj).await?,
-        )),
+        ["ssh-ca"] => answer(ssh_ca::view_ca(state, caller, &proj.path).await),
         ["effects"] => {
-            let bm = api::param(query, "bookmark");
-            let commit = api::param(query, "commit");
+            let bm = param(query, "bookmark");
+            let commit = param(query, "commit");
             let limit = number(query, "limit")?.map_or(30, |n| n as u64);
-            let maintainer =
-                crate::server::projects::can_maintain(&state.db, &proj.id, caller).await?;
-            Ok(json(
-                &crate::server::ci_effects::list_effects_for_project(
+            let maintainer = projects::can_maintain(&state.db, &proj.id, caller).await?;
+            answer(
+                ci_effects::list_effects_for_project(
                     &state.db, &proj.id, maintainer, bm, commit, limit,
                 )
-                .await?,
-            ))
+                .await,
+            )
         }
-        ["ci-schedules"] => Ok(json(
-            &crate::server::ci_schedules::list_for_project(&state.db, &proj.id).await?,
-        )),
+        ["ci-schedules"] => answer(ci_schedules::list_for_project(&state.db, &proj.id).await),
         ["scratch-runs"] => {
             let limit = number(query, "limit")?.map_or(20, |n| n as u64);
-            Ok(json(
-                &crate::server::ci_scratch::list_scratch_runs_inner(
-                    state, &caller.id, &proj.id, &proj.path, limit,
-                )
-                .await?,
-            ))
+            answer(ci_scratch::list_scratch_runs_inner(state, &caller.id, &proj, limit).await)
         }
         ["scratch-runs", id] => {
             let scratch_id = scratch_run_id(id)?;
-            Ok(json(
-                &crate::server::ci_scratch::get_scratch_run_inner(
-                    state, &caller.id, &proj.id, &proj.path, scratch_id,
-                )
-                .await?,
-            ))
+            answer(ci_scratch::get_scratch_run_inner(state, &caller.id, &proj, scratch_id).await)
         }
-        ["reproducibility"] => Ok(json(
-            &ci_repro::get_reproducibility_inner(state, &caller.id, &proj.id, &proj.path).await?,
-        )),
+        ["reproducibility"] => answer(
+            ci_repro::get_reproducibility_inner(state, &caller.id, &proj.id, &proj.path).await,
+        ),
         [
             "reproducibility",
             id,
@@ -1299,15 +1104,13 @@ async fn project_get_nix_forge(
             }
             Ok(response)
         }
-        ["scip", "status"] => Ok(json(
-            &scip_index::project_status(state, &caller.id, &proj).await?,
-        )),
+        ["scip", "status"] => answer(scip_index::project_status(state, &caller.id, &proj).await),
         [
             "scip",
             lookup @ ("occurrences" | "definition" | "references"),
         ] => {
             let required = |name: &str| {
-                api::param(query, name).ok_or_else(|| {
+                param(query, name).ok_or_else(|| {
                     ApiError::bad_request("missing_parameter", format!("{name} is required"))
                 })
             };
@@ -1316,19 +1119,19 @@ async fn project_get_nix_forge(
                 let file = required("path")?;
                 let found =
                     scip_index::read_file_occurrences(state, &caller.id, &proj, commit, file);
-                return Ok(json(&found.await?));
+                return answer(found.await);
             }
             // The file that a `local` symbol is in.
-            let file = api::param(query, "path");
+            let file = param(query, "path");
             let symbol = required("symbol")?;
             if *lookup == "definition" {
                 let found =
                     scip_index::resolve_symbol(state, &caller.id, &proj, commit, symbol, file);
-                Ok(json(&found.await?))
+                answer(found.await)
             } else {
                 let found =
                     scip_index::resolve_references(state, &caller.id, &proj, commit, symbol, file);
-                Ok(json(&found.await?))
+                answer(found.await)
             }
         }
         _ => Err(ApiError::not_found(
@@ -1354,11 +1157,10 @@ async fn project_write_nix_forge(
     match (method, resource) {
         (&Method::POST, ["secrets"]) => {
             let input: UpsertProjectSecret = from_json(body)?;
-            let summary = secrets::upsert(state, caller, path, input).await?;
-            Ok((StatusCode::CREATED, Json(summary)).into_response())
+            created(secrets::upsert(state, caller, path.as_str(), input).await)
         }
         (&Method::DELETE, ["secrets", name]) => {
-            if !secrets::delete(state, caller, path, name).await? {
+            if !secrets::delete(state, caller, path.as_str(), name).await? {
                 return Err(ApiError::not_found(
                     "secret_not_found",
                     format!("no secret named {name:?}"),
@@ -1368,9 +1170,7 @@ async fn project_write_nix_forge(
         }
         (&Method::POST, ["fetch-hosts"]) => {
             let input: UpsertProjectFetchHost = from_json(body)?;
-            let summary =
-                fetch_hosts::upsert_fetch_host_inner(state, caller, path.as_str(), input).await?;
-            Ok((StatusCode::CREATED, Json(summary)).into_response())
+            created(fetch_hosts::upsert_fetch_host_inner(state, caller, path.as_str(), input).await)
         }
         (&Method::DELETE, ["fetch-hosts", host]) => {
             if !fetch_hosts::delete_fetch_host_inner(state, caller, path.as_str(), host).await? {
@@ -1388,10 +1188,10 @@ async fn project_write_nix_forge(
                 consumer: String,
             }
             let input: GrantBody = from_json(body)?;
-            let summary =
+            created(
                 fetch_hosts::add_input_grant_inner(state, caller, path.as_str(), &input.consumer)
-                    .await?;
-            Ok((StatusCode::CREATED, Json(summary)).into_response())
+                    .await,
+            )
         }
         (&Method::DELETE, ["input-grants", consumer @ ..]) if matches!(consumer.len(), 1 | 2) => {
             let consumer = consumer.join("/");
@@ -1406,23 +1206,18 @@ async fn project_write_nix_forge(
             Ok(StatusCode::NO_CONTENT.into_response())
         }
         (&Method::POST, ["scratch-runs"]) => {
-            let input: crate::server::ci_scratch::CreateScratchRunRequest = from_json(body)?;
-            let view =
-                crate::server::ci_scratch::create_scratch_run(state, caller, path, input).await?;
-            Ok((StatusCode::CREATED, Json(view)).into_response())
+            let input: CreateScratchRunRequest = from_json(body)?;
+            created(ci_scratch::create_scratch_run(state, caller, path, input).await)
         }
         (&Method::DELETE, ["scratch-runs", id]) => {
             let scratch_id = scratch_run_id(id)?;
-            crate::server::ci_scratch::delete_run(state, caller, path, scratch_id).await?;
+            ci_scratch::delete_run(state, caller, path, scratch_id).await?;
             Ok(StatusCode::NO_CONTENT.into_response())
         }
         (&Method::POST, ["scratch-runs", id, "rerun"]) => {
             let scratch_id = scratch_run_id(id)?;
-            let input: crate::server::ci_scratch::RerunScratchRequest = from_json(body)?;
-            let view =
-                crate::server::ci_scratch::rerun_inner(state, caller, path, scratch_id, input)
-                    .await?;
-            Ok((StatusCode::CREATED, Json(view)).into_response())
+            let input: RerunScratchRequest = from_json(body)?;
+            created(ci_scratch::rerun_inner(state, caller, path, scratch_id, input).await)
         }
         _ => Err(unknown_resource(
             method,

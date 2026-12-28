@@ -163,14 +163,14 @@ pub async fn add_signing_key(
         let key = proven_key(state, user, &form.challenge, &form.signature)?;
         add(&state.db, user, &form.title, &key).await
     };
-    Ok(added.await.map_err(|err| {
+    added.await.map_err(|err| {
         let field = match err.code {
             "bad_proof" | "bad_key" => treat::field!(AddSigningKeyForm.signature),
             "bad_title" => treat::field!(AddSigningKeyForm.title),
             _ => return treat::form::ActionError::from(err),
         };
         field_issue(err.code, err.message).at(field).into()
-    })?)
+    })
 }
 
 /// A stale or hijacked session must not bind a key to the account.
@@ -221,9 +221,7 @@ pub async fn rest_add(state: &AppState, caller: &ApiCaller, body: Body) -> Respo
             return Err(stale_session());
         }
         let bytes = api::read_body(body, rest::MAX_JSON_BODY).await?;
-        let body: AddSigningKey = serde_json::from_slice(&bytes).map_err(|err| {
-            ApiError::bad_request("bad_json", format!("invalid request body: {err}"))
-        })?;
+        let body: AddSigningKey = rest::from_json(&bytes)?;
         let user = caller.user();
         let key = proven_key(state, user, &body.challenge, &body.signature)?;
         add(&state.db, user, &body.title, &key).await
@@ -322,15 +320,6 @@ pub(crate) async fn add(
         .map_err(|message| ApiError::bad_request("bad_key", message))?;
     let title =
         key_title(title, &key).map_err(|message| ApiError::bad_request("bad_title", message))?;
-    insert(db, user, title, key).await
-}
-
-async fn insert(
-    db: &DatabaseConnection,
-    user: &user::Model,
-    title: String,
-    key: ParsedKey,
-) -> ApiResult<SigningKeySummary> {
     let count = signing_key::Entity::find()
         .filter(signing_key::Column::UserId.eq(user.id.clone()))
         .count(db)

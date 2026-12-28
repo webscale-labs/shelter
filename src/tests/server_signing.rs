@@ -23,11 +23,10 @@ use super::fixture::ProjectFixture;
 use super::objects::{COMMIT_TIME, Objects, change, commit_body, object_id};
 use super::signing::{key, public_line, sign};
 use super::{
-    Reply, TestStore, TestUser, code, error_code, project_uri, push_request, send_as, update,
+    Reply, TestUser, code, error_code, project_uri, push_request, send_as, server, update,
 };
 use crate::AppState;
 use crate::server::entities::{server_signature, server_signing_key, signing_key, user};
-use crate::server::project::Limits;
 use crate::server::proposals::merge::hooks;
 use crate::server::proposals::rows;
 use crate::server::server_signing::{self, ServerSigner, Signed};
@@ -106,13 +105,7 @@ impl Fixture {
             head = objects.raw(ObjectKind::Commit, &body);
         }
         self.f
-            .push(
-                objects,
-                vec![
-                    update("main", None, Some(&t2)),
-                    update("feature", None, Some(&head)),
-                ],
-            )
+            .push_new(objects, &[("main", &t2), ("feature", &head)])
             .await;
         let cuts: Vec<String> = cuts.iter().map(|seed| change(*seed)).collect();
         let body = json!({ "title": "Feature", "source": { "bookmark": "feature" }, "cuts": cuts });
@@ -258,7 +251,7 @@ pub(super) async fn signature(state: &AppState, path: &str, commit_id: &str) -> 
 
 async fn project_id(state: &AppState, path: &str) -> ProjectId {
     let path = ProjectPath::parse(path).unwrap();
-    rows::project_id(&*state.registry.get(&path).await.unwrap())
+    rows::project_id(&state.registry.get(&path).await.unwrap())
 }
 
 /// The key of the test server ([`TestStore::state`]), which signs like it.
@@ -268,7 +261,7 @@ fn server_key() -> PrivateKey {
 
 /// Checks the commit `payload` with the real `git verify-commit`, trusting `allowed_signers`.
 pub(super) fn git_verifies(payload: &[u8], commit_id: &str, allowed_signers: &str) -> bool {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = shelter_testing::temp_dir();
     let git = |args: &[&str]| {
         let mut command = Command::new("git");
         command
@@ -701,18 +694,6 @@ async fn a_signature_counts_only_with_records_that_hold() {
             .eq(project.clone())
             .and(server_signature::Column::CommitId.eq(rest.clone()))
     };
-    // The first version recorded usernames, which prove nothing.
-    let mut old = server_signature::Entity::find()
-        .filter(of(&own))
-        .one(&state.db)
-        .await
-        .unwrap()
-        .unwrap()
-        .into_active_model();
-    old.original_signers = Set(json!(["bob"]));
-    old.update(&state.db).await.unwrap();
-    assert!(!t.counts(&rest).await);
-
     let forget = async |project: &ProjectId| {
         server_signature::Entity::delete_many()
             .filter(of(project))
@@ -894,8 +875,7 @@ async fn an_old_database_gets_the_index_and_the_default() {
 
 #[tokio::test]
 async fn new_projects_accept_the_servers_signature() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
+    let (_store, state, _) = server().await;
     super::create_project(&super::router(state.clone()), "alice/new").await;
     let row = super::project_row(&state, "alice/new").await;
     assert!(row.trunk_merge_server_signed.unwrap());
@@ -990,9 +970,8 @@ async fn the_public_keys_have_an_endpoint() {
 
 #[tokio::test]
 async fn replaced_keys_verify_until_they_are_revoked() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let dir = tempfile::tempdir().unwrap();
+    let (_store, state, _) = server().await;
+    let dir = shelter_testing::temp_dir();
     let old = ServerSigner::open(dir.path(), &state.db).await.unwrap();
     let old_key = key_file::load_or_create(&dir.path().join("commit-signing.key"))
         .unwrap()
@@ -1057,9 +1036,8 @@ async fn current_keys(state: &AppState) -> Vec<String> {
 
 #[tokio::test]
 async fn a_lost_key_can_be_revoked_by_itself() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let dir = tempfile::tempdir().unwrap();
+    let (_store, state, _) = server().await;
+    let dir = shelter_testing::temp_dir();
     let lost = ServerSigner::open(dir.path(), &state.db)
         .await
         .unwrap()
@@ -1069,36 +1047,24 @@ async fn a_lost_key_can_be_revoked_by_itself() {
         .await
         .unwrap()
         .fingerprint();
-    assert_eq!(current_keys(&state).await, [new.clone()]);
+    assert_eq!(current_keys(&state).await, std::slice::from_ref(&new));
     server_signing::revoke_key(&state.db, &lost).await.unwrap();
     assert_eq!(current_keys(&state).await, [new]);
 }
 
 #[tokio::test]
 async fn an_interrupted_rotate_does_not_leave_the_old_key_current() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let dir = tempfile::tempdir().unwrap();
+    let (_store, state, _) = server().await;
+    let dir = shelter_testing::temp_dir();
     // The file is replaced, but not the rows, and nothing of them.
     let interrupt = async || {
-        state
-            .db
-            .execute_unprepared(
-                "CREATE TRIGGER fail BEFORE UPDATE ON server_signing_keys
-                 BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
-            )
-            .await
-            .unwrap();
+        super::refuse(&state.db, "UPDATE ON server_signing_keys").await;
         assert!(
             server_signing::rotate(dir.path(), &state.db, true)
                 .await
                 .is_err()
         );
-        state
-            .db
-            .execute_unprepared("DROP TRIGGER fail")
-            .await
-            .unwrap();
+        super::accept(&state.db).await;
     };
     let trusted = async |fingerprint: &str| {
         let key = server_signing_key::Entity::find_by_id(fingerprint.to_owned())
@@ -1114,11 +1080,11 @@ async fn an_interrupted_rotate_does_not_leave_the_old_key_current() {
         .unwrap()
         .fingerprint();
     interrupt().await;
-    assert_eq!(current_keys(&state).await, [first.clone()]);
+    assert_eq!(current_keys(&state).await, std::slice::from_ref(&first));
     let rotated = server_signing::rotate(dir.path(), &state.db, true)
         .await
         .unwrap();
-    assert_eq!(rotated.replaced, [first.clone()]);
+    assert_eq!(rotated.replaced, std::slice::from_ref(&first));
     assert!(!trusted(&first).await);
 
     // A server started in between retires the old key, which is then revoked by itself.
@@ -1128,7 +1094,7 @@ async fn an_interrupted_rotate_does_not_leave_the_old_key_current() {
         .await
         .unwrap()
         .fingerprint();
-    assert_eq!(current_keys(&state).await, [third.clone()]);
+    assert_eq!(current_keys(&state).await, std::slice::from_ref(&third));
     assert!(trusted(&second).await);
     server_signing::revoke_key(&state.db, &second)
         .await
@@ -1139,13 +1105,12 @@ async fn an_interrupted_rotate_does_not_leave_the_old_key_current() {
 
 #[tokio::test]
 async fn revoking_needs_a_key_to_revoke() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
+    let (_store, state, _) = server().await;
     server_signing_key::Entity::delete_many()
         .exec(&state.db)
         .await
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = shelter_testing::temp_dir();
     assert!(
         server_signing::rotate(dir.path(), &state.db, true)
             .await
@@ -1160,9 +1125,8 @@ async fn revoking_needs_a_key_to_revoke() {
 
 #[tokio::test]
 async fn a_rotate_never_takes_a_key_that_lay_around() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let dir = tempfile::tempdir().unwrap();
+    let (_store, state, _) = server().await;
+    let dir = shelter_testing::temp_dir();
     let leftover = dir.path().join("commit-signing.key.new");
     std::fs::write(&leftover, hex::encode([5; 32])).unwrap();
     let rotated = server_signing::rotate(dir.path(), &state.db, false)
@@ -1177,14 +1141,13 @@ async fn a_rotate_never_takes_a_key_that_lay_around() {
 
 #[tokio::test]
 async fn the_server_refuses_the_key_of_a_user() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
+    let (_store, state, _) = server().await;
     let alice = super::insert_user(&state, "alice", false).await;
     signing_keys::add(&state.db, &alice, "", &public_line_of(&[5; 32]))
         .await
         .unwrap();
     let before = current_keys(&state).await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = shelter_testing::temp_dir();
     write_key(dir.path(), &[5; 32]);
     assert!(ServerSigner::open(dir.path(), &state.db).await.is_err());
     assert_eq!(current_keys(&state).await, before);
@@ -1199,7 +1162,7 @@ async fn a_server_that_runs_with_a_replaced_key_does_not_merge() {
     for revoke in [false, true] {
         let t = Fixture::new("alice/replaced").await;
         t.propose(&[Some(&t.alice_key)], &[]).await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = shelter_testing::temp_dir();
         server_signing::rotate(dir.path(), &t.f.state.db, revoke)
             .await
             .unwrap();
@@ -1217,8 +1180,7 @@ async fn a_server_that_runs_with_a_replaced_key_does_not_merge() {
 
 #[tokio::test]
 async fn nobody_registers_the_servers_key() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
+    let (_store, state, _) = server().await;
     let alice = super::insert_user(&state, "alice", false).await;
     let error = signing_keys::add(&state.db, &alice, "", &public_line_of(&[8; 32]))
         .await

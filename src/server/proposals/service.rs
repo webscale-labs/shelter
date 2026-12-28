@@ -2,42 +2,25 @@
 //! behind the list and the detail. The REST API ([`crate::server::rest`]) and the Treat RPCs
 //! ([`super::rpc`]) call these.
 //!
-//! - Create, under the project's [`indexer::lock`]: a bookmark proposal needs its bookmark on the
-//!   server, and no other draft or open proposal from it (`409 proposal_exists`, checked under
-//!   the lock). An anonymous one names its head and the uploaded packs holding it; its stack is
-//!   read from the packs before they are published. The packs are checked like those of a push,
-//!   before the lock ([`push::check`]), and hold no other new commits (`400 unrelated_commits`).
-//!   The target bookmark defaults to the
-//!   project's default bookmark and must exist. An empty stack (the head is an ancestor of the
-//!   base) is `400 empty_proposal`, an invalid cut `400 bad_cut`, both before anything is
-//!   written. The rows (work item with the next scoped number, skipping any number whose `pr-N`
-//!   is in the view, proposal, tail group, a group per cut, linked issues) commit in one
-//!   transaction; an anonymous proposal then publishes `pr-N` with [`Authority::Server`] (a
-//!   failure deletes the rows, unless `pr-N` did publish), the indexer records revision 1, and
-//!   its head and base are pinned ([`pin_latest`]), whatever pushes raced the create.
-//! - Writes need the author or a maintainer ([`can_maintain`]) (`403 not_allowed`); a merged
-//!   proposal is immutable (`409 proposal_merged`). Closing pins the latest revision's head and
-//!   base and the live ones (D4), deleting an anonymous proposal's `pr-N` in the same operation
-//!   (a bookmark proposal gets a pins-only operation); the row changes after the operation.
-//!   Reopening changes the row first, then recreates an anonymous proposal's `pr-N` at the latest
-//!   revision's head (a failure reverts the row) and pins the recorded head and base. A crash
-//!   between the two leaves an open anonymous proposal without its `pr-N`, which the indexer
-//!   closes ([`indexer`]), so either way the row ends up matching the ref. Reopening a bookmark
-//!   proposal needs its bookmark. Cut edits need a draft or open proposal and are validated
-//!   against the current stack. Each records its event.
-//! - Writes hold the project's [`indexer::lock`], so they never interleave with the indexer's
-//!   cut reconciliation, and first settle leftover merge intents ([`merge::recover`]).
+//! - Every write holds the project's [`indexer::lock`], so it never interleaves with the indexer's
+//!   cut reconciliation, and first settles leftover merge intents ([`merge::recover`]). It needs the
+//!   author or a maintainer (`403 not_allowed`), and a merged proposal is immutable
+//!   (`409 proposal_merged`).
+//! - The rows and the ref of a proposal can't change together. [`create`] writes the rows first, and
+//!   deletes them if an anonymous proposal's `pr-N` can't be published. Closing publishes first, then
+//!   changes the row. Reopening changes the row first, and reverts it if the ref can't be published.
+//!   A crash in between leaves an open anonymous proposal without its `pr-N`, which the indexer
+//!   closes ([`indexer`]), so either way the row ends up matching the ref. Creating and editing go on
+//!   when the client disconnects ([`merge::uninterrupted`]).
+//! - The head and base of the latest revision of a new or closed proposal are pinned, so its history
+//!   stays readable (D4).
 //! - A new title is one line of text without control characters, at most [`MAX_TITLE_CHARS`] long
-//!   (`400 bad_title`), and a description at most [`MAX_BODY_BYTES`] (`400 bad_body`). One that was
-//!   stored before these rules stays until it is edited.
-//! - Creating and editing go on when the client disconnects ([`merge::uninterrupted`]), so no
-//!   proposal is left without its ref.
+//!   (`400 bad_title`), and a description at most [`MAX_BODY_BYTES`] (`400 bad_body`).
 //! - A draft group stays one when the cuts move: whatever group takes its changes becomes a draft
 //!   ([`rows::carried_drafts`]).
 //! - Reads evaluate a proposal on one snapshot and the view of the snapshot's operation
 //!   ([`snapshot_view`]). Only approvals by maintainers ([`can_maintain`]) count toward
-//!   `trunk_merge_approvals_required` (the author's never do); the others are shown. A proposal
-//!   it depends on ([`links`]) blocks every group until it has merged.
+//!   `trunk_merge_approvals_required` (the author's never do); the others are shown.
 //! - A proposal belongs to one repository, the project's own or a subproject's, and every function
 //!   here but [`list`] takes the path of exactly that one: its rows, stack, and merge rules are
 //!   there. [`list`] covers the whole family ([`subprojects::family`]). The issues it closes are
@@ -54,14 +37,15 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 use sea_orm::sea_query::{Expr, ExprTrait, Func, IntoIden, JoinType, Order, TableRef};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ActiveValue::Unchanged, ColumnTrait, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, SqlErr,
+    ActiveModelTrait, ActiveValue::Set, ActiveValue::Unchanged, ColumnTrait, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect, SelectTwo,
 };
 use serde::Deserialize;
 use serde_json::json;
 use shelter_proto::pb;
 use shelter_proto::refs::proposal_ref_name;
 use shelter_proto::rest::breaks_line;
+use tokio::sync::OwnedMutexGuard;
 use treat::axum::http::StatusCode;
 
 use super::dto::{
@@ -86,6 +70,7 @@ use crate::server::auth;
 use crate::server::ci;
 use crate::server::ci_runners;
 use crate::server::db::next_work_item_scoped_id;
+use crate::server::db::write_txn;
 use crate::server::entities::{
     issue, project, proposal, proposal_approval, proposal_event, proposal_issue,
     proposal_merge_group, proposal_revision, user, work_item,
@@ -112,7 +97,6 @@ use crate::server::typeid::{
     IssueId, ProjectId, ProposalId, ProposalMergeGroupId, UserId, WorkItemId,
 };
 use crate::server::work_item_search::{SearchSnippet, ranked_ids};
-use tokio::sync::OwnedMutexGuard;
 
 /// Most proposals a list returns per page, and its default page size.
 pub const MAX_LIST_LIMIT: u64 = 100;
@@ -121,7 +105,7 @@ const DEFAULT_LIST_LIMIT: u64 = 50;
 pub const MAX_TITLE_CHARS: usize = 200;
 /// Longest description.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
-/// Attempts to allocate a scoped number before a create gives up.
+/// How often a create checks its packs again because the project changed since.
 const CREATE_ATTEMPTS: usize = 5;
 
 /// The body of `POST …/proposals`.
@@ -401,11 +385,14 @@ fn bad_cut(change: &ChangeId, problem: CutProblem) -> ApiError {
 }
 
 /// The single commit of a bookmark in `view`.
-pub(crate) fn bookmark_head<'a>(view: &'a pb::View, name: &str) -> ApiResult<&'a Bytes> {
-    let target = rows::view_target(view, pb::RefKind::Bookmark, name).ok_or_else(|| {
-        ApiError::not_found("bookmark_not_found", format!("bookmark {name} not found"))
-    })?;
-    target.as_normal().ok_or_else(|| {
+pub(crate) fn bookmark_head(view: &pb::View, name: &str) -> ApiResult<CommitId> {
+    if rows::view_target(view, pb::RefKind::Bookmark, name).is_none() {
+        return Err(ApiError::not_found(
+            "bookmark_not_found",
+            format!("bookmark {name} not found"),
+        ));
+    }
+    rows::ref_commit(view, pb::RefKind::Bookmark, name).ok_or_else(|| {
         ApiError::conflict(
             "bookmark_conflicted",
             format!("bookmark {name} is conflicted"),
@@ -426,17 +413,19 @@ pub(super) async fn check_bookmark_source(
             format!("bookmark {bookmark} cannot propose changes to itself"),
         ));
     }
-    if let Some(existing) = rows::active(&state.db, &target.row.id)
-        .await?
-        .into_iter()
-        .find(|row| row.proposes_bookmark(bookmark))
-    {
-        return Err(ApiError::conflict(
+    check_unproposed(state, target, bookmark).await
+}
+
+/// Fails if a draft or open proposal is from `bookmark`.
+async fn check_unproposed(state: &AppState, target: &Target, bookmark: &str) -> ApiResult<()> {
+    let active = rows::active(&state.db, &target.row.id).await?;
+    match active.iter().find(|row| row.proposes_bookmark(bookmark)) {
+        Some(existing) => Err(ApiError::conflict(
             "proposal_exists",
             format!("proposal #{} already proposes {bookmark}", existing.number),
-        ));
+        )),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// The error of a write that needs what `error` names as missing.
@@ -461,29 +450,6 @@ pub(super) fn gate_error(error: GateError, row: &Row) -> ApiError {
     }
 }
 
-/// Whether a database error is a unique constraint violation (a scoped number taken
-/// concurrently).
-fn is_unique_violation(err: &DbErr) -> bool {
-    matches!(err.sql_err(), Some(SqlErr::UniqueConstraintViolation(_)))
-}
-
-/// A server change of the proposal ref `name`.
-fn proposal_update(
-    name: &str,
-    expected: Option<pb::RefTarget>,
-    new_target: Option<Bytes>,
-) -> (pb::RefKind, pb::RefUpdate) {
-    (
-        pb::RefKind::Proposal,
-        pb::RefUpdate {
-            name: name.to_owned(),
-            expected,
-            new_target: new_target.map(pb::RefTarget::normal),
-            force: false,
-        },
-    )
-}
-
 /// Publishes `updates` and `pins` with [`Authority::Server`] and moves the `projects` row
 /// forward; gives the new operation's sequence number (the current one when nothing had to be
 /// written). A rejection is `409 stale_state`.
@@ -492,22 +458,20 @@ pub(crate) async fn publish_server(
     project: &Project,
     updates: Vec<(pb::RefKind, pb::RefUpdate)>,
     pins: Vec<Bytes>,
-    packs: Vec<String>,
     description: String,
 ) -> ApiResult<u64> {
-    let proof = Proof::Own;
-    publish_proven(state, project, updates, pins, packs, description, proof).await
+    let packs = (Vec::new(), Proof::Own);
+    publish_packs(state, project, updates, pins, packs, description).await
 }
 
-/// [`publish_server`] of packs that `proof` is for.
-async fn publish_proven(
+/// [`publish_server`] with new packs, and the proof that they are complete.
+async fn publish_packs(
     state: &AppState,
     project: &Project,
     updates: Vec<(pb::RefKind, pb::RefUpdate)>,
     pins: Vec<Bytes>,
-    packs: Vec<String>,
+    (packs, proof): (Vec<String>, Proof<'_>),
     description: String,
-    proof: Proof<'_>,
 ) -> ApiResult<u64> {
     let context = PushContext::default();
     let response = push::publish_with(
@@ -548,7 +512,7 @@ pub(super) fn rejection(response: &pb::PushResponse) -> ApiError {
 
 /// Moves the `projects` row of `project` forward to its current operation; a failure is
 /// logged, since the operation is already published.
-pub(super) async fn advance_projects_row(state: &AppState, project: &Project) {
+pub(crate) async fn advance_projects_row(state: &AppState, project: &Project) {
     let op = project.current_op();
     if let Some(row) = projects::from_info(&project.info(), op.timestamp_millis)
         && let Err(err) = projects::advance(state, row).await
@@ -557,56 +521,36 @@ pub(super) async fn advance_projects_row(state: &AppState, project: &Project) {
     }
 }
 
-/// Publishes `update` of a proposal ref with `pins` and `packs` ([`publish_server`]). A failed
-/// publish may still have written its operation: when the ref is where `update` puts it
-/// anyway, that operation is the result ([`published_anyway`]).
+/// Moves the proposal ref `name` from `expected` to `head` (`None`: deletes it), with `pins` and
+/// `packs`. A failed publish may still have written its operation: when the ref is at `head`
+/// anyway, that operation is the result.
 async fn publish_ref(
     state: &AppState,
     project: &Project,
-    update: (pb::RefKind, pb::RefUpdate),
+    name: &str,
+    expected: Option<pb::RefTarget>,
+    head: Option<&CommitId>,
     pins: Vec<Bytes>,
-    packs: Vec<String>,
+    packs: (Vec<String>, Proof<'_>),
     description: String,
-    proof: Proof<'_>,
 ) -> ApiResult<u64> {
-    let name = update.1.name.clone();
-    let head = update
-        .1
-        .new_target
-        .as_ref()
-        .and_then(pb::RefTarget::as_normal)
-        .cloned();
-    match publish_proven(
-        state,
-        project,
-        vec![update],
-        pins,
-        packs,
-        description,
-        proof,
-    )
-    .await
-    {
+    let update = rows::ref_update(pb::RefKind::Proposal, name, expected, head);
+    match publish_packs(state, project, vec![update], pins, packs, description).await {
         Ok(seq) => Ok(seq),
-        Err(err) => published_anyway(project, &name, head.as_ref())
-            .await
-            .ok_or(err),
+        Err(err) => {
+            if project.refresh().await.is_err() {
+                return Err(err);
+            }
+            let current = project.current_op();
+            let view = current.view.clone().unwrap_or_default();
+            let at = rows::view_target(&view, pb::RefKind::Proposal, name);
+            if at == head.map(rows::normal).as_ref() {
+                Ok(current.seq)
+            } else {
+                Err(err)
+            }
+        }
     }
-}
-
-/// After a failed publish of the proposal ref `name`: the current operation, if the ref is at
-/// `head` (`None`: absent) anyway, since a publish can fail after its operation was written.
-async fn published_anyway(project: &Project, name: &str, head: Option<&Bytes>) -> Option<u64> {
-    project.refresh().await.ok()?;
-    let current = project.current_op();
-    let view = current.view.clone().unwrap_or_default();
-    let actual = rows::view_target(&view, pb::RefKind::Proposal, name);
-    let at = match (actual, head) {
-        (None, None) => true,
-        (Some(actual), Some(head)) => actual.as_normal() == Some(head),
-        _ => false,
-    };
-    at.then_some(current.seq)
 }
 
 /// The commits among the hex IDs `ids` that the project has, once each, as pins.
@@ -652,9 +596,7 @@ pub(super) async fn pin_latest(
         return;
     }
     let description = format!("pin proposal #{number}");
-    if let Err(err) =
-        publish_server(state, project, Vec::new(), pins, Vec::new(), description).await
-    {
+    if let Err(err) = publish_server(state, project, Vec::new(), pins, description).await {
         tracing::warn!(project = %project.key, number, "cannot pin a proposal: {err}");
     }
 }
@@ -698,7 +640,7 @@ pub(crate) async fn snapshot_view(
 fn uploaded_commits(
     graph: &CommitGraph,
     overlay: &Overlay,
-    head: &Bytes,
+    head: &CommitId,
 ) -> ApiResult<(Vec<NodeIndex>, Vec<(Bytes, Arc<pb::Commit>)>)> {
     let unknown = |id: &Bytes| {
         ApiError::bad_request(
@@ -713,7 +655,7 @@ fn uploaded_commits(
     let mut frontier = Vec::new();
     let mut new: Vec<(Bytes, Arc<pb::Commit>)> = Vec::new();
     let mut seen: HashSet<Bytes> = HashSet::new();
-    let mut todo = vec![(head.clone(), false)];
+    let mut todo = vec![(rows::id_bytes(head), false)];
     while let Some((id, expanded)) = todo.pop() {
         if expanded {
             let commit = overlay.commits[&id].clone();
@@ -780,11 +722,9 @@ async fn check_source(
 }
 
 /// The commit ID `hex` of a proposal's uploaded head.
-fn head_id(project: &Project, head: &str) -> ApiResult<Bytes> {
-    hex::decode(head)
-        .ok()
-        .filter(|bytes| bytes.len() == project.id_len())
-        .map(Bytes::from)
+fn head_id(project: &Project, head: &str) -> ApiResult<CommitId> {
+    CommitId::try_from_hex(head)
+        .filter(|id| id.as_bytes().len() == project.id_len())
         .ok_or_else(|| {
             ApiError::bad_request("bad_commit_id", format!("{head:?} is not a full commit ID"))
         })
@@ -796,17 +736,14 @@ fn head_id(project: &Project, head: &str) -> ApiResult<Bytes> {
 async fn overlay_stack(
     project: &Project,
     packs: &[String],
-    base: &Bytes,
-    head: &Bytes,
+    base: &CommitId,
+    head: &CommitId,
 ) -> ApiResult<Stack> {
     let overlay = project.load_overlay(packs).await?;
     push::check_commits(project, &overlay).await?;
     let mut commits = project.with_graph(|graph| {
-        let base_node = graph.lookup(base).ok_or_else(|| {
-            ApiError::internal(format!(
-                "bookmark target {} is not in the graph",
-                hex::encode(base)
-            ))
+        let base_node = graph.lookup(base.as_bytes()).ok_or_else(|| {
+            ApiError::internal(format!("bookmark target {base} is not in the graph"))
         })?;
         let (frontier, new) = uploaded_commits(graph, &overlay, head)?;
         let server = graph.missing(&frontier, &[base_node]);
@@ -839,11 +776,10 @@ async fn overlay_stack(
     let ids: Vec<CommitId> = (commits.iter())
         .map(|commit| commit.commit_id.clone())
         .collect();
-    let base = CommitId::new(base.to_vec());
-    let landed = stack::landed(project, &base, &ids).await?;
+    let landed = stack::landed(project, base, &ids).await?;
     let kept: HashSet<CommitId> = stack::unlanded(ids, &landed)?.into_iter().collect();
     commits.retain(|commit| kept.contains(&commit.commit_id));
-    Ok(Stack::new(base, CommitId::new(head.to_vec()), commits).with_landed(landed))
+    Ok(Stack::new(base.clone(), head.clone(), commits).with_landed(landed))
 }
 
 /// The issue IDs of the issue numbers `closes`; an unknown number is `400 issue_not_found`. A
@@ -875,18 +811,12 @@ pub async fn create(
     path: &ProjectPath,
     input: CreateProposal,
 ) -> ApiResult<ProposalDetail> {
-    let named =
-        matches!(&input.source, ProposalSource::Anonymous(source) if !source.packs.is_empty());
-    let _permit = match named {
-        true => Some(
-            state
-                .registry
-                .caches()
-                .work
-                .admit_upload(&caller.id)
-                .await?,
-        ),
-        false => None,
+    let _permit = match &input.source {
+        ProposalSource::Anonymous(source) if !source.packs.is_empty() => {
+            let work = &state.registry.caches().work;
+            Some(work.admit_upload(&caller.id).await?)
+        }
+        _ => None,
     };
     for _ in 0..CREATE_ATTEMPTS {
         let checked = check_source(state, caller, path, &input.source).await?;
@@ -917,8 +847,7 @@ pub async fn create(
 }
 
 /// [`create`] for a caller that holds the [`indexer::lock`] of `target`, with packs that `proof` is
-/// for; gives the number of the
-/// proposal. An error means that there is none, unless its rows couldn't be deleted either; then
+/// for; gives the number of the proposal. An error means that there is none, unless its rows couldn't be deleted either; then
 /// the next run of the indexer deletes them.
 pub(super) async fn create_locked(
     state: &AppState,
@@ -934,86 +863,55 @@ pub(super) async fn create_locked(
     let view = project.current_view();
     let to_bookmark = input
         .to_bookmark
-        .clone()
         .unwrap_or_else(|| target.row.default_bookmark.clone());
-    let base = bookmark_head(&view, &to_bookmark)?.clone();
+    let base = bookmark_head(&view, &to_bookmark)?;
     let cuts = input
         .cuts
         .iter()
         .map(|cut| change_id(cut))
         .collect::<ApiResult<Vec<_>>>()?;
     let issues = issue_ids(state, target, &input.closes).await?;
-    let (source_kind, bookmark, stack, packs) = match &input.source {
+    let (bookmark, stack, packs) = match input.source {
         ProposalSource::Bookmark(bookmark) => {
-            check_bookmark_source(state, target, bookmark, &to_bookmark).await?;
-            let head = bookmark_head(&view, bookmark)?;
+            check_bookmark_source(state, target, &bookmark, &to_bookmark).await?;
+            let head = bookmark_head(&view, &bookmark)?;
             let snapshot = state.registry.snapshot(&project.key).await?;
-            let stack = stack::load(
-                &snapshot,
-                &CommitId::new(base.to_vec()),
-                &CommitId::new(head.to_vec()),
-            )
-            .await?;
-            (
-                ProposalSourceKind::Bookmark,
-                Some(bookmark.clone()),
-                stack,
-                Vec::new(),
-            )
+            let stack = stack::load(&snapshot, &base, &head).await?;
+            (Some(bookmark), stack, Vec::new())
         }
         ProposalSource::Anonymous(source) => {
             let head = head_id(project, &source.head_commit_id)?;
             let stack = overlay_stack(project, &source.packs, &base, &head).await?;
-            (
-                ProposalSourceKind::Anonymous,
-                None,
-                stack,
-                source.packs.clone(),
-            )
+            (None, stack, source.packs)
         }
     };
-    if stack.is_empty() || stack.is_landed() {
-        return Err(ApiError::bad_request(
-            "empty_proposal",
-            format!("the changes are already in {to_bookmark}"),
-        ));
-    }
+    check_not_landed(&stack, &to_bookmark)?;
     if let Some(issue) = stack.partition(&cuts).issues.first() {
         return Err(bad_cut(&issue.change_id, issue.problem));
     }
 
-    let (proposal, number) = insert(
-        state,
-        caller,
-        target,
-        &view,
-        NewRows {
-            name,
-            body,
-            draft: input.draft,
-            source_kind,
-            bookmark,
-            to_bookmark,
-            cuts,
-            issues,
-        },
-    )
-    .await?;
-    let seq = if source_kind == ProposalSourceKind::Anonymous {
-        let head = Bytes::copy_from_slice(stack.head().as_bytes());
-        let update = proposal_update(&proposal.source_ref, None, Some(head));
-        let description = format!("open proposal #{number}");
-        match publish_ref(
+    let new = NewRows {
+        name,
+        body,
+        draft: input.draft,
+        bookmark,
+        to_bookmark,
+        cuts,
+        issues,
+    };
+    let (proposal, number) = insert(state, caller, target, &view, new).await?;
+    let seq = if proposal.source_kind == ProposalSourceKind::Anonymous {
+        let published = publish_ref(
             state,
             project,
-            update,
+            &proposal.source_ref,
+            None,
+            Some(stack.head()),
             Vec::new(),
-            packs,
-            description,
-            proof,
-        )
-        .await
-        {
+            (packs, proof),
+            format!("open proposal #{number}"),
+        );
+        match published.await {
             Ok(seq) => seq,
             Err(err) => {
                 rows::delete(&state.db, &proposal).await?;
@@ -1033,12 +931,22 @@ pub(super) async fn create_locked(
     Ok(number)
 }
 
+/// Fails with `400 empty_proposal` if `to_bookmark` has all changes of `stack`.
+pub(super) fn check_not_landed(stack: &Stack, to_bookmark: &str) -> ApiResult<()> {
+    if stack.is_empty() || stack.is_landed() {
+        return Err(ApiError::bad_request(
+            "empty_proposal",
+            format!("the changes are already in {to_bookmark}"),
+        ));
+    }
+    Ok(())
+}
+
 /// The rows of a new proposal.
 struct NewRows {
     name: String,
     body: String,
     draft: bool,
-    source_kind: ProposalSourceKind,
     /// The source bookmark; `None` for an anonymous proposal, whose source is `pr-N`.
     bookmark: Option<String>,
     to_bookmark: String,
@@ -1046,9 +954,9 @@ struct NewRows {
     issues: Vec<IssueId>,
 }
 
-/// Inserts the rows of a new proposal in one transaction with the next scoped number, retrying
-/// when another create took it; gives the proposal and its number. A number whose `pr-N` is in
-/// `view` (an orphan of a failed create) is skipped, so a new proposal never inherits its ref.
+/// Inserts the rows of a new proposal in one transaction with the next scoped number; gives the
+/// proposal and its number. A number whose `pr-N` is in `view` (an orphan of a failed create) is
+/// skipped, so a new proposal never inherits its ref.
 async fn insert(
     state: &AppState,
     caller: &user::Model,
@@ -1056,80 +964,59 @@ async fn insert(
     view: &pb::View,
     rows: NewRows,
 ) -> ApiResult<(proposal::Model, i32)> {
-    for attempt in 1..=CREATE_ATTEMPTS {
-        let result: Result<(proposal::Model, i32), DbErr> = async {
-            let now = Utc::now();
-            let txn = projects::write_txn(state).await?;
-            let mut number = next_work_item_scoped_id(&txn, &target.row.id).await?;
-            while super::rows::view_target(
-                view,
-                pb::RefKind::Proposal,
-                &proposal_ref_name(u64::try_from(number).unwrap_or_default()),
-            )
-            .is_some()
-            {
-                number = next_work_item_scoped_id(&txn, &target.row.id).await?;
-            }
-            let work_item_id = WorkItemId::new();
-            work_item::ActiveModel {
-                id: Set(work_item_id.clone()),
-                project_id: Set(target.row.id.clone()),
-                scoped_id: Set(number),
-                kind: Set(WorkItemKind::Proposal),
-                created_at: Set(now),
-            }
-            .insert(&txn)
-            .await?;
-            let proposal_id = ProposalId::new();
-            let source_ref = match &rows.bookmark {
-                Some(bookmark) => bookmark.clone(),
-                None => proposal_ref_name(u64::try_from(number).unwrap_or_default()),
-            };
-            let proposal = proposal::ActiveModel {
-                id: Set(proposal_id.clone()),
-                work_item_id: Set(work_item_id),
-                author_id: Set(caller.id.clone()),
-                name: Set(rows.name.clone()),
-                body: Set(rows.body.clone()),
-                state: Set(if rows.draft {
-                    ProposalState::Draft
-                } else {
-                    ProposalState::Open
-                }),
-                source_kind: Set(rows.source_kind),
-                source_ref: Set(source_ref),
-                to_bookmark: Set(rows.to_bookmark.clone()),
-                last_op_seq: Set(None),
-                pending_merge: Set(None),
-                merged_at: Set(None),
-                closed_at: Set(None),
-                created_at: Set(now),
-                updated_at: Set(now),
-            }
-            .insert(&txn)
-            .await?;
-            for boundary in rows
-                .cuts
-                .iter()
-                .map(|cut| Some(cut.reverse_hex()))
-                .chain([None])
-            {
-                group_row(&proposal_id, boundary, now).insert(&txn).await?;
-            }
-            rows::link_issues(&txn, &proposal_id, &rows.issues, now).await?;
-            txn.commit().await?;
-            Ok((proposal, number))
+    let now = Utc::now();
+    let txn = write_txn(&state.db).await?;
+    let (number, own_ref) = loop {
+        let number = next_work_item_scoped_id(&txn, &target.row.id).await?;
+        let own_ref = proposal_ref_name(u64::try_from(number).unwrap_or_default());
+        if rows::view_target(view, pb::RefKind::Proposal, &own_ref).is_none() {
+            break (number, own_ref);
         }
-        .await;
-        match result {
-            Ok(created) => return Ok(created),
-            Err(err) if is_unique_violation(&err) && attempt < CREATE_ATTEMPTS => {
-                tracing::info!(project = target.row.path, "scoped number taken; retrying");
-            }
-            Err(err) => return Err(err.into()),
-        }
+    };
+    let work_item_id = WorkItemId::new();
+    work_item::ActiveModel {
+        id: Set(work_item_id.clone()),
+        project_id: Set(target.row.id.clone()),
+        scoped_id: Set(number),
+        kind: Set(WorkItemKind::Proposal),
+        created_at: Set(now),
     }
-    unreachable!("the last attempt returns")
+    .insert(&txn)
+    .await?;
+    let (source_kind, source_ref) = match rows.bookmark {
+        Some(bookmark) => (ProposalSourceKind::Bookmark, bookmark),
+        None => (ProposalSourceKind::Anonymous, own_ref),
+    };
+    let proposal = proposal::ActiveModel {
+        id: Set(ProposalId::new()),
+        work_item_id: Set(work_item_id),
+        author_id: Set(caller.id.clone()),
+        name: Set(rows.name),
+        body: Set(rows.body),
+        state: Set(if rows.draft {
+            ProposalState::Draft
+        } else {
+            ProposalState::Open
+        }),
+        source_kind: Set(source_kind),
+        source_ref: Set(source_ref),
+        to_bookmark: Set(rows.to_bookmark),
+        last_op_seq: Set(None),
+        pending_merge: Set(None),
+        merged_at: Set(None),
+        closed_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&txn)
+    .await?;
+    let cuts = rows.cuts.iter().map(|cut| Some(cut.reverse_hex()));
+    for boundary in cuts.chain([None]) {
+        group_row(&proposal.id, boundary, now).insert(&txn).await?;
+    }
+    rows::link_issues(&txn, &proposal.id, &rows.issues, now).await?;
+    txn.commit().await?;
+    Ok((proposal, number))
 }
 
 /// A new unmerged group row ending at `boundary` (`None`: the tail group).
@@ -1141,19 +1028,10 @@ fn group_row(
     proposal_merge_group::ActiveModel {
         id: Set(ProposalMergeGroupId::new()),
         proposal_id: Set(proposal_id.clone()),
-        title: Set(None),
         state: Set(ProposalGroupState::Open),
         boundary_change_id: Set(boundary),
-        merge_order: Set(None),
-        merge_strategy: Set(None),
-        merged_by_id: Set(None),
-        merged_op_seq: Set(None),
-        merged_base_commit_id: Set(None),
-        merged_head_commit_id: Set(None),
-        merged_change_ids: Set(None),
-        merged_at: Set(None),
         created_at: Set(now),
-        updated_at: Set(now),
+        ..Default::default()
     }
 }
 
@@ -1165,13 +1043,11 @@ pub async fn update(
     number: i32,
     patch: ProposalPatch,
 ) -> ApiResult<ProposalDetail> {
-    {
+    let write = {
         let (state, caller, path) = (state.clone(), caller.clone(), path.clone());
-        merge::uninterrupted(
-            async move { write_update(&state, &caller, &path, number, patch).await },
-        )
-        .await?;
-    }
+        async move { write_update(&state, &caller, &path, number, patch).await }
+    };
+    merge::uninterrupted(write).await?;
     detail(state, caller, path, number).await
 }
 
@@ -1217,114 +1093,74 @@ async fn write_update(
     number: i32,
     mut patch: ProposalPatch,
 ) -> ApiResult<()> {
-    {
-        let (target, _guard, row) = lock_writable(state, caller, path, number, false).await?;
-        if patch.reopen {
-            if row.is_active() {
-                return Ok(());
-            }
-            patch.state = Some(state_before_close(state, &row.proposal.id).await?);
+    let (target, _guard, row) = lock_writable(state, caller, path, number, false).await?;
+    if patch.reopen {
+        if row.is_active() {
+            return Ok(());
         }
-        if let Some(opened) = patch.opened.take() {
-            keep_unchanged(state, &row, &opened, &mut patch).await?;
+        patch.state = Some(state_before_close(state, &row.proposal.id).await?);
+    }
+    if let Some(opened) = patch.opened.take() {
+        keep_unchanged(state, &row, &opened, &mut patch).await?;
+    }
+    let closes = match &patch.closes {
+        Some(numbers) => Some(issue_ids(state, &target, numbers).await?),
+        None => None,
+    };
+    let proposal = &row.proposal;
+    let now = Utc::now();
+    let mut edit = proposal::ActiveModel {
+        id: Unchanged(proposal.id.clone()),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+    let new_title = patch.title.filter(|title| *title != proposal.name);
+    if let Some(new_title) = &new_title {
+        edit.name = Set(title(new_title)?);
+    }
+    if let Some(body) = patch.body.filter(|body| *body != proposal.body) {
+        edit.body = Set(description(body)?);
+    }
+    let from = proposal.state;
+    let to = patch.state.unwrap_or(from);
+    let reopened = from == ProposalState::Closed && to != from;
+    let mut seq = None;
+    if to != from {
+        edit.state = Set(to);
+        if to == ProposalState::Merged {
+            return Err(ApiError::bad_request(
+                "bad_state",
+                "a proposal is merged by merging it, not by an edit",
+            ));
+        } else if to == ProposalState::Closed {
+            let closed_by = close_ref(state, &target, &row).await?;
+            edit.closed_at = Set(Some(now));
+            edit.last_op_seq = Set(Some(saturating_i64(closed_by)));
+            seq = Some(closed_by);
+        } else if reopened {
+            edit.closed_at = Set(None);
+            edit.last_op_seq = Set(None);
+            seq = reopen_row(state, &target, &row, edit.clone()).await?;
         }
-        let closes = match &patch.closes {
-            Some(numbers) => Some(issue_ids(state, &target, numbers).await?),
-            None => None,
-        };
-        let proposal = &row.proposal;
-        let now = Utc::now();
-        let mut edit = proposal::ActiveModel {
-            id: Unchanged(proposal.id.clone()),
-            updated_at: Set(now),
-            ..Default::default()
-        };
-        // An edit form sends the title back as it is, also one from before the rules of `title`.
-        let new_title = patch.title.filter(|title| *title != proposal.name);
-        if let Some(new_title) = &new_title {
-            edit.name = Set(title(new_title)?);
-        }
-        if let Some(body) = patch.body.filter(|body| *body != proposal.body) {
-            edit.body = Set(description(body)?);
-        }
-        let mut transition = None;
-        let mut reopened = false;
-        match patch.state {
-            None => {}
-            Some(to) if to == proposal.state => {}
-            Some(ProposalState::Merged) => {
-                return Err(ApiError::bad_request(
-                    "bad_state",
-                    "a proposal is merged by merging it, not by an edit",
-                ));
-            }
-            Some(ProposalState::Closed) => {
-                let seq = close_ref(state, &target, &row).await?;
-                edit.state = Set(ProposalState::Closed);
-                edit.closed_at = Set(Some(now));
-                edit.last_op_seq = Set(Some(saturating_i64(seq)));
-                transition = Some((proposal.state, ProposalState::Closed, Some(seq)));
-            }
-            Some(to) if proposal.state == ProposalState::Closed => {
-                check_reopen(state, &target, &row).await?;
-                edit.state = Set(to);
-                edit.closed_at = Set(None);
-                edit.last_op_seq = Set(None);
-                reopened = true;
-                // The row first: a crash before `pr-N` is back leaves an open anonymous
-                // proposal without it, which the indexer closes again.
-                edit.clone().update(&state.db).await?;
-                let seq = match reopen_ref(state, &target, &row).await {
-                    Ok(seq) => seq,
-                    Err(err) => {
-                        proposal::ActiveModel {
-                            id: Unchanged(proposal.id.clone()),
-                            name: Set(proposal.name.clone()),
-                            body: Set(proposal.body.clone()),
-                            state: Set(proposal.state),
-                            closed_at: Set(proposal.closed_at),
-                            last_op_seq: Set(proposal.last_op_seq),
-                            updated_at: Set(proposal.updated_at),
-                            ..Default::default()
-                        }
-                        .update(&state.db)
-                        .await?;
-                        return Err(err);
-                    }
-                };
-                transition = Some((proposal.state, to, seq));
-            }
-            Some(to) => {
-                edit.state = Set(to);
-                transition = Some((proposal.state, to, None));
-            }
-        }
-        let txn = projects::write_txn(state).await?;
-        if !reopened {
-            edit.update(&txn).await?;
-        }
-        if let Some(closes) = closes {
-            rows::set_linked_issues(&txn, &proposal.id, &closes, now).await?;
-        }
-        if let Some((from, to, seq)) = transition {
-            let payload = json!({ "from": from.as_str(), "to": to.as_str(), "op_seq": seq });
-            rows::event(
-                &txn,
-                &proposal.id,
-                Some(caller.id.clone()),
-                ProposalEventKind::StateChanged,
-                payload,
-            )
-            .await?;
-        }
-        txn.commit().await?;
-        if transition.is_some() || new_title.is_some() {
-            links::touch_linked(state, &proposal.id).await;
-        }
-        if reopened {
-            index(state, &target.project, &target.row.id, None).await;
-            pin_latest(state, &target.project, &proposal.id, number).await;
-        }
+    }
+    let txn = write_txn(&state.db).await?;
+    edit.update(&txn).await?;
+    if let Some(closes) = closes {
+        rows::set_linked_issues(&txn, &proposal.id, &closes, now).await?;
+    }
+    if to != from {
+        let payload = json!({ "from": from.as_str(), "to": to.as_str(), "op_seq": seq });
+        let actor = Some(caller.id.clone());
+        let kind = ProposalEventKind::StateChanged;
+        rows::event(&txn, &proposal.id, actor, kind, payload).await?;
+    }
+    txn.commit().await?;
+    if to != from || new_title.is_some() {
+        links::touch_linked(state, &proposal.id).await;
+    }
+    if reopened {
+        index(state, &target.project, &target.row.id, None).await;
+        pin_latest(state, &target.project, &proposal.id, number).await;
     }
     Ok(())
 }
@@ -1362,7 +1198,7 @@ async fn keep_unchanged(
         patch.closes = None;
     } else if patch.closes.is_some() {
         let id = &proposal.id;
-        let linked = linked_issues(state, vec![id.clone()]).await?.remove(id);
+        let linked = linked_issues(state, [id.clone()]).await?.remove(id);
         let now = linked.iter().flatten().map(|(number, _)| *number);
         if now.collect::<BTreeSet<i64>>() != before {
             return Err(moved("closed issues"));
@@ -1379,75 +1215,56 @@ async fn close_ref(state: &AppState, target: &Target, row: &Row) -> ApiResult<u6
     let proposal = &row.proposal;
     let view = project.current_view();
     let latest = rows::latest_revision(&state.db, &proposal.id).await?;
-    let live = |kind, name: &str| {
-        rows::view_target(&view, kind, name)
-            .and_then(pb::RefTarget::as_normal)
-            .map(|id| hex::encode(id))
-    };
     let mut ids: Vec<String> = latest
-        .iter()
-        .flat_map(|latest| [latest.head_commit_id.clone(), latest.base_commit_id.clone()])
+        .into_iter()
+        .flat_map(|latest| [latest.head_commit_id, latest.base_commit_id])
         .collect();
-    ids.extend(live(rows::source_kind(proposal), &proposal.source_ref));
-    ids.extend(live(pb::RefKind::Bookmark, &proposal.to_bookmark));
+    let (source, target) = (rows::source_kind(proposal), pb::RefKind::Bookmark);
+    for (kind, name) in [
+        (source, &proposal.source_ref),
+        (target, &proposal.to_bookmark),
+    ] {
+        ids.extend(rows::ref_commit(&view, kind, name).map(|id| id.hex()));
+    }
     let pins = known_commits(project, ids.iter().map(String::as_str));
     let description = format!("close proposal #{}", row.number);
     if proposal.source_kind == ProposalSourceKind::Anonymous
-        && let Some(current) = rows::view_target(&view, pb::RefKind::Proposal, &proposal.source_ref)
+        && let Some(current) = rows::view_target(&view, source, &proposal.source_ref)
     {
-        let update = proposal_update(&proposal.source_ref, Some(current.clone()), None);
+        let (name, current) = (&proposal.source_ref, Some(current.clone()));
+        let packs = (Vec::new(), Proof::Own);
         return publish_ref(
             state,
             project,
-            update,
+            name,
+            current,
+            None,
             pins,
-            Vec::new(),
+            packs,
             description,
-            Proof::Own,
         )
         .await;
     }
-    publish_server(state, project, Vec::new(), pins, Vec::new(), description).await
+    publish_server(state, project, Vec::new(), pins, description).await
 }
 
-/// Checks that a closed proposal can reopen: a bookmark proposal needs its bookmark and no other
-/// draft or open proposal from it, an anonymous one a revision to reopen at.
-async fn check_reopen(state: &AppState, target: &Target, row: &Row) -> ApiResult<()> {
-    let proposal = &row.proposal;
-    if proposal.source_kind == ProposalSourceKind::Bookmark {
-        bookmark_head(&target.project.current_view(), &proposal.source_ref)?;
-        let active = rows::active(&state.db, &target.row.id).await?;
-        if let Some(existing) = active
-            .iter()
-            .find(|other| other.proposes_bookmark(&proposal.source_ref))
-        {
-            return Err(ApiError::conflict(
-                "proposal_exists",
-                format!(
-                    "proposal #{} already proposes {}",
-                    existing.number, proposal.source_ref
-                ),
-            ));
-        }
-        return Ok(());
-    }
-    rows::latest_revision(&state.db, &proposal.id)
-        .await?
-        .ok_or_else(|| {
-            ApiError::conflict(
-                "stale_state",
-                format!("proposal #{} has no revision to reopen at", row.number),
-            )
-        })?;
-    Ok(())
-}
-
-/// Recreates an anonymous proposal's `pr-N` at the latest revision's head (pinned when it
-/// closed); gives that operation, if one was written.
-async fn reopen_ref(state: &AppState, target: &Target, row: &Row) -> ApiResult<Option<u64>> {
+/// Reopens the row of a closed proposal with `edit`, then its source ref; gives the operation, if one
+/// was written. A bookmark proposal needs its bookmark and no other draft or open proposal from it.
+/// An anonymous one gets its `pr-N` back at the latest revision's head, which was pinned when it
+/// closed. A failure reverts the row.
+async fn reopen_row(
+    state: &AppState,
+    target: &Target,
+    row: &Row,
+    edit: proposal::ActiveModel,
+) -> ApiResult<Option<u64>> {
     let project = &target.project;
     let proposal = &row.proposal;
+    let view = project.current_view();
     if proposal.source_kind == ProposalSourceKind::Bookmark {
+        bookmark_head(&view, &proposal.source_ref)?;
+        check_unproposed(state, target, &proposal.source_ref).await?;
+        edit.update(&state.db).await?;
         return Ok(None);
     }
     let latest = rows::latest_revision(&state.db, &proposal.id)
@@ -1458,44 +1275,69 @@ async fn reopen_ref(state: &AppState, target: &Target, row: &Row) -> ApiResult<O
                 format!("proposal #{} has no revision to reopen at", row.number),
             )
         })?;
-    let head = Bytes::from(rows::commit_id(&latest.head_commit_id)?.as_bytes().to_vec());
-    let view = project.current_view();
-    let current = rows::view_target(&view, pb::RefKind::Proposal, &proposal.source_ref);
-    if current.and_then(pb::RefTarget::as_normal) == Some(&head) {
+    let head = rows::commit_id(&latest.head_commit_id)?;
+    edit.update(&state.db).await?;
+    let name = &proposal.source_ref;
+    let current = rows::view_target(&view, pb::RefKind::Proposal, name);
+    if current == Some(&rows::normal(&head)) {
         return Ok(None);
     }
-    let update = proposal_update(&proposal.source_ref, current.cloned(), Some(head));
-    let description = format!("reopen proposal #{}", row.number);
-    publish_ref(
+    let published = publish_ref(
         state,
         project,
-        update,
+        name,
+        current.cloned(),
+        Some(&head),
         Vec::new(),
-        Vec::new(),
-        description,
-        Proof::Own,
-    )
-    .await
-    .map(Some)
+        (Vec::new(), Proof::Own),
+        format!("reopen proposal #{}", row.number),
+    );
+    match published.await {
+        Ok(seq) => Ok(Some(seq)),
+        Err(err) => {
+            proposal::ActiveModel {
+                id: Unchanged(proposal.id.clone()),
+                name: Set(proposal.name.clone()),
+                body: Set(proposal.body.clone()),
+                state: Set(proposal.state),
+                closed_at: Set(proposal.closed_at),
+                last_op_seq: Set(proposal.last_op_seq),
+                updated_at: Set(proposal.updated_at),
+                ..Default::default()
+            }
+            .update(&state.db)
+            .await?;
+            Err(err)
+        }
+    }
 }
 
 /// The current stack of a draft or open proposal, for cut edits.
 async fn current_stack(state: &AppState, target: &Target, row: &Row) -> ApiResult<Stack> {
     let proposal = &row.proposal;
     let view = target.project.current_view();
-    let base = rows::view_target(&view, pb::RefKind::Bookmark, &proposal.to_bookmark)
-        .and_then(pb::RefTarget::as_normal)
+    let base = rows::ref_commit(&view, pb::RefKind::Bookmark, &proposal.to_bookmark)
         .ok_or_else(|| gate_error(GateError::TargetMissing, row))?;
-    let head = rows::view_target(&view, rows::source_kind(proposal), &proposal.source_ref)
-        .and_then(pb::RefTarget::as_normal)
+    let head = rows::ref_commit(&view, rows::source_kind(proposal), &proposal.source_ref)
         .ok_or_else(|| gate_error(GateError::SourceMissing, row))?;
     let snapshot = state.registry.snapshot(&target.project.key).await?;
-    stack::load(
-        &snapshot,
-        &CommitId::new(base.to_vec()),
-        &CommitId::new(head.to_vec()),
+    stack::load(&snapshot, &base, &head).await
+}
+
+/// The row of the cut point at `change` among `groups`.
+fn find_cut<'a>(
+    groups: &'a [proposal_merge_group::Model],
+    change: &ChangeId,
+) -> Option<&'a proposal_merge_group::Model> {
+    let hex = change.reverse_hex();
+    rows::cut_rows(groups).find(|group| group.boundary_change_id.as_deref() == Some(&hex))
+}
+
+fn cut_not_found(number: i32, change: &ChangeId) -> ApiError {
+    ApiError::not_found(
+        "cut_not_found",
+        format!("{} is not a cut point of #{number}", change.reverse_hex()),
     )
-    .await
 }
 
 /// Adds a cut point after `change`, or with `replaces` moves the cut point at `replaces` there.
@@ -1510,76 +1352,65 @@ pub async fn set_cut(
 ) -> ApiResult<ProposalDetail> {
     let change = change_id(change)?;
     let replaces = replaces.map(change_id).transpose()?;
-    {
-        let (target, _guard, row) = lock_writable(state, caller, path, number, true).await?;
-        let proposal = &row.proposal;
-        let groups = rows::groups(&state.db, &proposal.id).await?;
-        let cut = |id: &ChangeId| {
-            let hex = id.reverse_hex();
-            rows::cut_rows(&groups).find(|group| group.boundary_change_id.as_deref() == Some(&hex))
-        };
-        let moved = replaces
-            .as_ref()
-            .map(|old| {
-                cut(old).ok_or_else(|| {
-                    ApiError::not_found(
-                        "cut_not_found",
-                        format!("{} is not a cut point of #{number}", old.reverse_hex()),
-                    )
-                })
-            })
-            .transpose()?;
-        let unchanged = match &replaces {
-            Some(old) => *old == change,
-            None => cut(&change).is_some(),
-        };
-        if !unchanged {
-            if cut(&change).is_some() {
-                return Err(bad_cut(&change, CutProblem::Duplicate));
-            }
-            let stack = current_stack(state, &target, &row).await?;
-            stack
-                .cut_index(&change)
-                .map_err(|problem| bad_cut(&change, problem))?;
-            let mut cuts = rows::cut_ids(&groups);
-            cuts.retain(|cut| Some(cut) != replaces.as_ref());
-            cuts.push(change.clone());
-            let drafts = rows::carried_drafts(&groups, &stack, &stack, &cuts);
-            let now = Utc::now();
-            let txn = projects::write_txn(state).await?;
-            let (kind, payload) = match moved {
-                Some(group) => {
-                    proposal_merge_group::ActiveModel {
-                        id: Unchanged(group.id.clone()),
-                        boundary_change_id: Set(Some(change.reverse_hex())),
-                        updated_at: Set(now),
-                        ..Default::default()
-                    }
-                    .update(&txn)
-                    .await?;
-                    let payload = json!({
-                        "from": group.boundary_change_id,
-                        "to": change.reverse_hex(),
-                    });
-                    (ProposalEventKind::CutMoved, payload)
-                }
-                None => {
-                    group_row(&proposal.id, Some(change.reverse_hex()), now)
-                        .insert(&txn)
-                        .await?;
-                    (
-                        ProposalEventKind::CutAdded,
-                        json!({ "change_id": change.reverse_hex() }),
-                    )
-                }
-            };
-            rows::set_drafts(&txn, &proposal.id, &drafts, now).await?;
-            rows::touch(&txn, &proposal.id, now).await?;
-            rows::event(&txn, &proposal.id, Some(caller.id.clone()), kind, payload).await?;
-            txn.commit().await?;
-        }
-    }
+    write_cut(state, caller, path, number, change, replaces).await?;
     detail(state, caller, path, number).await
+}
+
+async fn write_cut(
+    state: &AppState,
+    caller: &user::Model,
+    path: &ProjectPath,
+    number: i32,
+    change: ChangeId,
+    replaces: Option<ChangeId>,
+) -> ApiResult<()> {
+    let (target, _guard, row) = lock_writable(state, caller, path, number, true).await?;
+    let proposal = &row.proposal;
+    let groups = rows::groups(&state.db, &proposal.id).await?;
+    let moved = match &replaces {
+        Some(old) => Some(find_cut(&groups, old).ok_or_else(|| cut_not_found(number, old))?),
+        None => None,
+    };
+    let exists = find_cut(&groups, &change).is_some();
+    if exists && replaces.as_ref().is_none_or(|old| *old == change) {
+        return Ok(());
+    }
+    if exists {
+        return Err(bad_cut(&change, CutProblem::Duplicate));
+    }
+    let stack = current_stack(state, &target, &row).await?;
+    stack
+        .cut_index(&change)
+        .map_err(|problem| bad_cut(&change, problem))?;
+    let mut cuts = rows::cut_ids(&groups);
+    cuts.retain(|cut| Some(cut) != replaces.as_ref());
+    cuts.push(change.clone());
+    let drafts = rows::carried_drafts(&groups, &stack, &stack, &cuts);
+    let now = Utc::now();
+    let hex = change.reverse_hex();
+    let txn = write_txn(&state.db).await?;
+    let (kind, payload) = match moved {
+        Some(group) => {
+            proposal_merge_group::ActiveModel {
+                id: Unchanged(group.id.clone()),
+                boundary_change_id: Set(Some(hex.clone())),
+                ..Default::default()
+            }
+            .update(&txn)
+            .await?;
+            let payload = json!({ "from": group.boundary_change_id, "to": hex });
+            (ProposalEventKind::CutMoved, payload)
+        }
+        None => {
+            let row = group_row(&proposal.id, Some(hex.clone()), now);
+            row.insert(&txn).await?;
+            (ProposalEventKind::CutAdded, json!({ "change_id": hex }))
+        }
+    };
+    rows::set_drafts(&txn, &proposal.id, &drafts).await?;
+    rows::touch(&txn, &proposal.id, now).await?;
+    rows::event(&txn, &proposal.id, Some(caller.id.clone()), kind, payload).await?;
+    Ok(txn.commit().await?)
 }
 
 /// Removes the cut point after `change`.
@@ -1593,17 +1424,9 @@ pub async fn remove_cut(
     let change = change_id(change)?;
     {
         let (target, _guard, row) = lock_writable(state, caller, path, number, true).await?;
-        let proposal = &row.proposal;
-        let groups = rows::groups(&state.db, &proposal.id).await?;
-        let hex = change.reverse_hex();
-        let group = rows::cut_rows(&groups)
-            .find(|group| group.boundary_change_id.as_deref() == Some(&hex))
-            .ok_or_else(|| {
-                ApiError::not_found(
-                    "cut_not_found",
-                    format!("{hex} is not a cut point of #{number}"),
-                )
-            })?;
+        let proposal_id = &row.proposal.id;
+        let groups = rows::groups(&state.db, proposal_id).await?;
+        let group = find_cut(&groups, &change).ok_or_else(|| cut_not_found(number, &change))?;
         // Only a draft needs the stack, to stay one.
         let drafts = if rows::drafts(&groups).is_empty() {
             Vec::new()
@@ -1613,21 +1436,15 @@ pub async fn remove_cut(
             cuts.retain(|cut| *cut != change);
             rows::carried_drafts(&groups, &stack, &stack, &cuts)
         };
-        let now = Utc::now();
-        let txn = projects::write_txn(state).await?;
+        let txn = write_txn(&state.db).await?;
         proposal_merge_group::Entity::delete_by_id(group.id.clone())
             .exec(&txn)
             .await?;
-        rows::set_drafts(&txn, &proposal.id, &drafts, now).await?;
-        rows::touch(&txn, &proposal.id, now).await?;
-        rows::event(
-            &txn,
-            &proposal.id,
-            Some(caller.id.clone()),
-            ProposalEventKind::CutRemoved,
-            json!({ "change_id": hex }),
-        )
-        .await?;
+        rows::set_drafts(&txn, proposal_id, &drafts).await?;
+        rows::touch(&txn, proposal_id, Utc::now()).await?;
+        let payload = json!({ "change_id": change.reverse_hex() });
+        let kind = ProposalEventKind::CutRemoved;
+        rows::event(&txn, proposal_id, Some(caller.id.clone()), kind, payload).await?;
         txn.commit().await?;
     }
     detail(state, caller, path, number).await
@@ -1662,17 +1479,15 @@ pub async fn set_group_draft(
     if group.state == readiness {
         return Ok(());
     }
-    let txn = projects::write_txn(state).await?;
-    let now = Utc::now();
+    let txn = write_txn(&state.db).await?;
     proposal_merge_group::ActiveModel {
         id: Unchanged(group.id),
         state: Set(readiness),
-        updated_at: Set(now),
         ..Default::default()
     }
     .update(&txn)
     .await?;
-    rows::touch(&txn, proposal_id, now).await?;
+    rows::touch(&txn, proposal_id, Utc::now()).await?;
     rows::event(
         &txn,
         proposal_id,
@@ -1702,10 +1517,7 @@ impl Evaluation {
         match &self.partition {
             Some(partition) => partition.groups.len(),
             None if row.proposal.state == ProposalState::Merged => 0,
-            None => groups
-                .iter()
-                .filter(|group| group.state != ProposalGroupState::Merged)
-                .count(),
+            None => groups.len() - rows::merged(groups).len(),
         }
     }
 
@@ -1776,10 +1588,8 @@ pub(super) async fn load(
     inputs: &Inputs,
     row: Row,
 ) -> ApiResult<Loaded> {
-    let dependencies = links::dependency_gates(&state.db, inputs.caller.as_ref(), [&row.proposal])
-        .await?
-        .remove(&row.proposal.id)
-        .unwrap_or_default();
+    let dependencies =
+        links::dependency_gate(&state.db, inputs.caller.as_ref(), &row.proposal).await?;
     load_with(state, target, inputs, row, dependencies).await
 }
 
@@ -1872,14 +1682,10 @@ async fn evaluate(
 ) -> ApiResult<Evaluation> {
     let proposal = &row.proposal;
     let active = row.is_active();
-    let live = |kind, name: &str| {
-        rows::view_target(&inputs.view, kind, name)
-            .and_then(pb::RefTarget::as_normal)
-            .map(|id| hex::encode(id))
-    };
     let mut gate_error = None;
     let (mut head, mut base) = (None, None);
     if active {
+        let live = |kind, name| rows::ref_commit(&inputs.view, kind, name).map(|id| id.hex());
         head = live(rows::source_kind(proposal), &proposal.source_ref);
         base = live(pb::RefKind::Bookmark, &proposal.to_bookmark);
         if base.is_none() {
@@ -1891,61 +1697,32 @@ async fn evaluate(
     head = head.or_else(|| latest.map(|revision| revision.head_commit_id.clone()));
     base = base.or_else(|| latest.map(|revision| revision.base_commit_id.clone()));
     let mut complexity = ComplexityGate::default();
-    let stack = match (&head, &base) {
-        (Some(head), Some(base)) => {
-            let (base, head) = (rows::commit_id(base)?, rows::commit_id(head)?);
-            let loaded = async {
-                let mut stack = stack::load(&inputs.snapshot, &base, &head).await?;
-                // A source that was moved back to the target proposes nothing. The changes of one
-                // that stayed landed, which a merge can record.
-                if active
-                    && stack.is_empty()
-                    && let Some(latest) = latest
-                    && proposed(&inputs.snapshot, latest, &head)?
-                {
-                    stack = stack::load_landed(&inputs.snapshot, &base, &head).await?;
-                }
+    let mut stack = None;
+    if let (Some(head), Some(base)) = (&head, &base) {
+        let (base, head) = (rows::commit_id(base)?, rows::commit_id(head)?);
+        let project_id = &project_row.id;
+        match read_stack(state, inputs, project_id, row, latest, &base, &head).await {
+            Ok(read) => (stack, complexity) = (Some(read.0), read.1),
+            Err(err) if stack::unreadable(&err) || timed_out(&err) => {
+                tracing::info!(number = row.number, "proposal stack unavailable: {err}");
                 if active {
-                    complexity = merge::complexity(&inputs.snapshot, &stack).await?;
+                    gate_error.get_or_insert(GateError::StackUnavailable);
                 }
-                stack
-                    .verify_signatures(&state.db, &inputs.keys, &project_row.id)
-                    .await?;
-                Ok(stack)
-            };
-            match loaded.await {
-                Ok(stack) => Some(stack),
-                Err(err) if stack::unreadable(&err) || timed_out(&err) => {
-                    tracing::info!(number = row.number, "proposal stack unavailable: {err}");
-                    if active {
-                        gate_error.get_or_insert(GateError::StackUnavailable);
-                    }
-                    None
-                }
-                Err(err) => return Err(err),
             }
+            Err(err) => return Err(err),
         }
-        _ => None,
-    };
-    let cuts = rows::cut_ids(groups);
+    }
     // A merged proposal's groups are all frozen: its (empty) final stack has no unmerged group.
     let partition = stack
         .as_ref()
         .filter(|_| proposal.state != ProposalState::Merged)
-        .map(|stack| stack.partition(&cuts));
+        .map(|stack| stack.partition(&rows::cut_ids(groups)));
     let mut approvals = Vec::new();
     let mut gates = Vec::new();
     if let (Some(stack), Some(partition)) = (&stack, &partition) {
-        let approved = approved(state, &proposal.id).await?;
-        approvals = stack::approvals(stack, &partition.groups, &approved)
-            .into_iter()
-            .map(|users| {
-                users
-                    .into_iter()
-                    .filter(|user| *user != proposal.author_id)
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        let mut approved = approved(state, &proposal.id).await?;
+        approved.remove(&proposal.author_id);
+        approvals = stack::approvals(stack, &partition.groups, &approved);
         if active && gate_error.is_none() {
             let maintainers =
                 maintainers(state, &project_row.id, approvals.iter().flatten()).await?;
@@ -1991,6 +1768,37 @@ async fn evaluate(
     })
 }
 
+/// The stack `base..head` of the proposal `row` with verified signatures, and whether a merge can
+/// rebase it, which only counts for a draft or open proposal.
+async fn read_stack(
+    state: &AppState,
+    inputs: &Inputs,
+    project_id: &ProjectId,
+    row: &Row,
+    latest: Option<&proposal_revision::Model>,
+    base: &CommitId,
+    head: &CommitId,
+) -> ApiResult<(Stack, ComplexityGate)> {
+    let snapshot = &inputs.snapshot;
+    let mut stack = stack::load(snapshot, base, head).await?;
+    let mut complexity = ComplexityGate::default();
+    if row.is_active() {
+        // A source that was moved back to the target proposes nothing. The changes of one that
+        // stayed landed, which a merge can record.
+        if stack.is_empty()
+            && let Some(latest) = latest
+            && proposed(snapshot, latest, head)?
+        {
+            stack = stack::load_landed(snapshot, base, head).await?;
+        }
+        complexity = merge::complexity(snapshot, &stack).await?;
+    }
+    stack
+        .verify_signatures(&state.db, &inputs.keys, project_id)
+        .await?;
+    Ok((stack, complexity))
+}
+
 /// The checks gate of each unmerged group, from the recorded run of its tip commit: a passed
 /// run counts only when it was exported on the same base the merge would rebase onto, so a
 /// moved trunk or a pushed source invalidates it.
@@ -2010,8 +1818,7 @@ async fn checks_gates(
         let local = state.ci.is_some();
         let run = ci::recorded_run(&state.db, proposal_id.as_str(), &commit, local);
         let status = match run.await? {
-            // A run without its recorded base (or on another base) does not cover this
-            // candidate: the trunk moved or the run predates identity.
+            // A run on another base does not cover this candidate: the trunk moved.
             Some(run) if run.base_commit_id.as_deref() == Some(stack.base().hex().as_str()) => {
                 checks_status(run.status)
             }
@@ -2022,10 +1829,8 @@ async fn checks_gates(
     Ok(gates)
 }
 
-/// Maps a recorded run's [`CheckStatus`](crate::server::ci::CheckStatus) to the gate's view of
-/// it: still-running runs do not satisfy the gate.
-fn checks_status(status: crate::server::ci::CheckStatus) -> ChecksStatus {
-    use crate::server::ci::CheckStatus as Run;
+fn checks_status(status: ci::CheckStatus) -> ChecksStatus {
+    use ci::CheckStatus as Run;
     match status {
         Run::Passed => ChecksStatus::Passed,
         Run::Failed | Run::Error | Run::TimedOut => ChecksStatus::Failed,
@@ -2079,7 +1884,7 @@ pub(crate) async fn usernames(
 /// The issues each proposal closes, as (proposal, number, issue).
 async fn linked_issues(
     state: &AppState,
-    proposal_ids: Vec<ProposalId>,
+    proposal_ids: impl IntoIterator<Item = ProposalId>,
 ) -> ApiResult<HashMap<ProposalId, Vec<(i64, issue::Model)>>> {
     let links = proposal_issue::Entity::find()
         .filter(proposal_issue::Column::ProposalId.is_in(proposal_ids))
@@ -2112,25 +1917,6 @@ async fn linked_issues(
     Ok(linked)
 }
 
-/// The merged groups among `groups`, in merge order.
-pub(super) fn frozen(groups: &[proposal_merge_group::Model]) -> Vec<&proposal_merge_group::Model> {
-    let mut merged: Vec<&proposal_merge_group::Model> = groups
-        .iter()
-        .filter(|group| group.state == ProposalGroupState::Merged)
-        .collect();
-    merged.sort_by_key(|group| group.merge_order);
-    merged
-}
-
-/// The original change IDs a frozen group landed.
-fn frozen_change_ids(group: &proposal_merge_group::Model) -> Vec<String> {
-    group
-        .merged_change_ids
-        .as_ref()
-        .and_then(|ids| serde_json::from_value(ids.clone()).ok())
-        .unwrap_or_default()
-}
-
 /// The commits the frozen groups of proposal `#number` put on the target
 /// (`merged_base_commit_id..merged_head_commit_id` of each, in merge order); a group whose
 /// range cannot be read is left out (logged).
@@ -2142,7 +1928,7 @@ async fn landed_commits(
     number: i32,
 ) -> ApiResult<Vec<StackCommit>> {
     let mut commits = Vec::new();
-    for group in frozen(groups) {
+    for group in rows::merged(groups) {
         let (Some(base), Some(head)) = (&group.merged_base_commit_id, &group.merged_head_commit_id)
         else {
             continue;
@@ -2183,10 +1969,23 @@ fn summary(
         evaluation,
     } = loaded;
     let proposal = &row.proposal;
-    let merged_groups = groups
-        .iter()
-        .filter(|group| group.state == ProposalGroupState::Merged)
-        .count();
+    let merged = rows::merged(groups);
+    // A merged proposal's changes are the ones its groups landed (its final stack is empty).
+    let (head_change_id, change_count) = if proposal.state == ProposalState::Merged {
+        let changes: Vec<String> = merged
+            .iter()
+            .flat_map(|group| rows::merged_changes(group))
+            .collect();
+        let count = saturating_i64(changes.len());
+        (changes.into_iter().next_back(), Some(count))
+    } else {
+        let stack = evaluation.stack.as_ref();
+        let head = stack.and_then(|stack| stack.commits().last());
+        (
+            head.map(|commit| commit.change_id.reverse_hex()),
+            stack.map(|stack| saturating_i64(stack.len())),
+        )
+    };
     ProposalSummary {
         id: proposal.id.to_string(),
         number: i64::from(row.number),
@@ -2200,33 +1999,10 @@ fn summary(
         head_commit_id: evaluation.head.clone(),
         base_commit_id: evaluation.base.clone(),
         revision: latest.as_ref().map(|revision| i64::from(revision.version)),
-        // A merged proposal's changes are the ones its groups landed (its final stack is empty).
-        head_change_id: if proposal.state == ProposalState::Merged {
-            frozen(groups)
-                .last()
-                .and_then(|group| frozen_change_ids(group).pop())
-        } else {
-            evaluation
-                .stack
-                .as_ref()
-                .and_then(|stack| stack.commits().last())
-                .map(|commit| commit.change_id.reverse_hex())
-        },
-        change_count: if proposal.state == ProposalState::Merged {
-            Some(saturating_i64(
-                frozen(groups)
-                    .into_iter()
-                    .map(|group| frozen_change_ids(group).len())
-                    .sum::<usize>(),
-            ))
-        } else {
-            evaluation
-                .stack
-                .as_ref()
-                .map(|stack| saturating_i64(stack.len()))
-        },
-        group_count: saturating_i64(merged_groups + evaluation.unmerged_groups(row, groups)),
-        merged_groups: saturating_i64(merged_groups),
+        head_change_id,
+        change_count,
+        group_count: saturating_i64(merged.len() + evaluation.unmerged_groups(row, groups)),
+        merged_groups: saturating_i64(merged.len()),
         next_group_mergeable: evaluation.next_mergeable(),
         checks_required: rules.checks_pass,
         gate_error: evaluation.gate_error,
@@ -2238,6 +2014,92 @@ fn summary(
         snippet: None,
     }
 }
+
+/// The proposals of the projects `ids` that `filter` leaves without looking at their stacks, in its
+/// order, and the snippets of those that a text search found, by their ID. `None` if there can't be
+/// any.
+async fn candidates(
+    state: &AppState,
+    ids: &[ProjectId],
+    filter: &ProposalFilter,
+) -> ApiResult<Option<(Candidates, HashMap<String, SearchSnippet>)>> {
+    let mut query = proposal::Entity::find()
+        .find_also_related(work_item::Entity)
+        .filter(work_item::Column::ProjectId.is_in(ids.iter().cloned()));
+    if let Some(proposal_state) = filter.state {
+        query = query.filter(proposal::Column::State.eq(proposal_state));
+    }
+    if let Some(source_ref) = &filter.source_ref {
+        query = query.filter(proposal::Column::SourceRef.eq(source_ref.as_str()));
+    }
+    if let Some(author) = &filter.author {
+        let found = user::Entity::find()
+            .filter(user::Column::Username.eq(author.as_str()))
+            .one(&state.db)
+            .await?;
+        let Some(author) = found else {
+            return Ok(None);
+        };
+        query = query.filter(proposal::Column::AuthorId.eq(author.id));
+    }
+    let mut snippets = HashMap::new();
+    let mut ranked = false;
+    let search = filter.search.as_deref().unwrap_or_default().trim();
+    let number = search
+        .strip_prefix('#')
+        .and_then(|id| id.parse::<i32>().ok());
+    if let Some(number) = number {
+        query = query.filter(work_item::Column::ScopedId.eq(number));
+    } else if !search.is_empty() {
+        if search.len() > 512 {
+            return Err(ApiError::bad_request(
+                "bad_search",
+                "Proposal search is too long",
+            ));
+        }
+        let hits = state
+            .work_item_search
+            .proposals(ids, search)
+            .await
+            .map_err(|err| ApiError::internal(format!("Searching proposals: {err:#}")))?;
+        if hits.is_empty() {
+            return Ok(None);
+        }
+        let ids = ranked_ids(&hits).map_err(ApiError::internal)?;
+        let join =
+            TableRef::FunctionCall(Func::cust("json_each").arg(ids), "search_hit".into_iden());
+        QuerySelect::query(&mut query).join(
+            JoinType::InnerJoin,
+            join,
+            Expr::col((proposal::Entity, proposal::Column::Id)).equals(("search_hit", "value")),
+        );
+        if filter.sort == ProposalSort::Relevance {
+            QuerySelect::query(&mut query).order_by(("search_hit", "key"), Order::Asc);
+            ranked = true;
+        }
+        snippets = hits
+            .into_iter()
+            .map(|mut hit| {
+                let snippet = SearchSnippet::from_hit(&mut hit);
+                (hit.id, snippet)
+            })
+            .collect();
+    }
+    if !ranked {
+        query = if filter.sort == ProposalSort::Oldest {
+            query
+                .order_by_asc(proposal::Column::CreatedAt)
+                .order_by_asc(work_item::Column::ScopedId)
+        } else {
+            query
+                .order_by_desc(proposal::Column::UpdatedAt)
+                .order_by_desc(work_item::Column::ScopedId)
+        };
+    }
+    Ok(Some((query, snippets)))
+}
+
+type Candidates = SelectTwo<proposal::Entity, work_item::Entity>;
 
 /// A page of the proposals of the project at `path` and its subprojects, filtered before
 /// pagination. Each proposal is evaluated in its own repository, with the gates and rules there.
@@ -2254,91 +2116,8 @@ pub async fn list<'a>(
         .limit
         .unwrap_or(DEFAULT_LIST_LIMIT)
         .clamp(1, MAX_LIST_LIMIT);
-    let mut query = proposal::Entity::find()
-        .find_also_related(work_item::Entity)
-        .filter(work_item::Column::ProjectId.is_in(ids.clone()));
-    if let Some(proposal_state) = filter.state {
-        query = query.filter(proposal::Column::State.eq(proposal_state));
-    }
-    if let Some(source_ref) = &filter.source_ref {
-        query = query.filter(proposal::Column::SourceRef.eq(source_ref.as_str()));
-    }
-    if let Some(author) = &filter.author {
-        let found = user::Entity::find()
-            .filter(user::Column::Username.eq(author.as_str()))
-            .one(&state.db)
-            .await?;
-        let Some(author) = found else {
-            return Ok(ProposalPage::default());
-        };
-        query = query.filter(proposal::Column::AuthorId.eq(author.id));
-    }
-    let mut snippets = HashMap::new();
-    let mut ranked = false;
-    if let Some(search) = filter
-        .search
-        .as_deref()
-        .map(str::trim)
-        .filter(|search| !search.is_empty())
-    {
-        if let Some(number) = search
-            .strip_prefix('#')
-            .and_then(|id| id.parse::<i32>().ok())
-        {
-            query = query.filter(work_item::Column::ScopedId.eq(number));
-        } else {
-            if search.len() > 512 {
-                return Err(ApiError::bad_request(
-                    "bad_search",
-                    "Proposal search is too long",
-                ));
-            }
-            let mut hits = state
-                .work_item_search
-                .proposals(&ids, search)
-                .await
-                .map_err(|err| ApiError::internal(format!("Searching proposals: {err:#}")))?;
-            if hits.is_empty() {
-                return Ok(ProposalPage::default());
-            }
-            let ids = ranked_ids(&hits).map_err(|err| ApiError::internal(err.to_string()))?;
-            let join =
-                TableRef::FunctionCall(Func::cust("json_each").arg(ids), "search_hit".into_iden());
-            QuerySelect::query(&mut query).join(
-                JoinType::InnerJoin,
-                join,
-                Expr::col((proposal::Entity, proposal::Column::Id)).equals(("search_hit", "value")),
-            );
-            if matches!(filter.sort, ProposalSort::Relevance) {
-                QuerySelect::query(&mut query).order_by(("search_hit", "key"), Order::Asc);
-                ranked = true;
-            }
-            snippets = hits
-                .drain(..)
-                .map(|mut hit| {
-                    let snippet = SearchSnippet::from_hit(&mut hit);
-                    (hit.id, snippet)
-                })
-                .collect();
-        }
-    }
-    let query = if ranked {
-        query
-    } else if matches!(filter.sort, ProposalSort::Oldest) {
-        query
-            .order_by_asc(proposal::Column::CreatedAt)
-            .order_by_asc(work_item::Column::ScopedId)
-    } else {
-        query
-            .order_by_desc(proposal::Column::UpdatedAt)
-            .order_by_desc(work_item::Column::ScopedId)
-    };
-    // Readiness depends on the stack and caller. Walk bounded candidate pages against one
-    // snapshot and count only ready proposals toward the requested offset and limit.
-    let batch_limit = if filter.ready_only {
-        MAX_LIST_LIMIT
-    } else {
-        limit + 1
+    let Some((query, mut snippets)) = candidates(state, &ids, &filter).await? else {
+        return Ok(ProposalPage::default());
     };
     if i64::try_from(filter.offset).is_err() {
         return Err(ApiError::bad_request(
@@ -2346,26 +2125,21 @@ pub async fn list<'a>(
             "the offset is too large",
         ));
     }
-    let mut offset = if filter.ready_only { 0 } else { filter.offset };
-    let mut skip = if filter.ready_only { filter.offset } else { 0 };
-    let page = async |offset| {
-        query
-            .clone()
-            .offset(offset)
-            .limit(batch_limit)
-            .all(&state.db)
-            .await
+    // Readiness depends on the stack and caller. Walk bounded candidate pages against one
+    // snapshot and count only ready proposals toward the requested offset and limit.
+    let (batch_limit, mut offset, mut skip) = if filter.ready_only {
+        (MAX_LIST_LIMIT, 0, filter.offset)
+    } else {
+        (limit + 1, filter.offset, 0)
     };
-    let mut candidates = page(offset).await?;
-    if candidates.is_empty() {
-        return Ok(ProposalPage::default());
-    }
     // Loaded for the repositories that have a candidate.
     let mut evaluated: HashMap<ProjectId, (Target, Inputs)> = HashMap::new();
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
     let mut found: Vec<(ProjectId, Loaded)> = Vec::with_capacity(limit);
     let mut more = false;
     'pages: loop {
+        let page = query.clone().offset(offset).limit(batch_limit);
+        let candidates = page.all(&state.db).await?;
         let count = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
         let mut dependencies = links::dependency_gates(
             &state.db,
@@ -2416,23 +2190,15 @@ pub async fn list<'a>(
             break;
         }
         offset += count;
-        candidates = page(offset).await?;
     }
-    let authors = usernames(
-        state,
-        found
-            .iter()
-            .map(|(_, loaded)| loaded.row.proposal.author_id.clone()),
-    )
-    .await?;
-    let mut issues = linked_issues(
-        state,
-        found
-            .iter()
-            .map(|(_, loaded)| loaded.row.proposal.id.clone())
-            .collect(),
-    )
-    .await?;
+    let authors = found
+        .iter()
+        .map(|(_, loaded)| loaded.row.proposal.author_id.clone());
+    let authors = usernames(state, authors).await?;
+    let ids = found
+        .iter()
+        .map(|(_, loaded)| loaded.row.proposal.id.clone());
+    let mut issues = linked_issues(state, ids).await?;
     let proposals = found
         .into_iter()
         .map(|(project, loaded)| {
@@ -2490,146 +2256,41 @@ pub async fn detail<'a>(
         evaluation,
     } = &loaded;
     let proposal = &row.proposal;
-    let mut user_ids: Vec<UserId> = vec![proposal.author_id.clone()];
-    user_ids.extend(
-        latest
-            .as_ref()
-            .and_then(|revision| revision.actor_id.clone()),
-    );
-    user_ids.extend(groups.iter().filter_map(|group| group.merged_by_id.clone()));
-    user_ids.extend(evaluation.approvals.iter().flatten().cloned());
+    let user_ids = std::iter::once(proposal.author_id.clone())
+        .chain(
+            latest
+                .iter()
+                .filter_map(|revision| revision.actor_id.clone()),
+        )
+        .chain(groups.iter().filter_map(|group| group.merged_by_id.clone()))
+        .chain(evaluation.approvals.iter().flatten().cloned());
     let names = usernames(state, user_ids).await?;
-    let issues = linked_issues(state, vec![proposal.id.clone()])
+    let issues = linked_issues(state, [proposal.id.clone()])
         .await?
         .remove(&proposal.id)
         .unwrap_or_default();
 
-    // A merged proposal shows the commits its groups put on the target.
+    let stack = evaluation.stack.as_ref();
     let snapshot = &inputs.snapshot;
-    let shown: Vec<StackCommit> = if proposal.state == ProposalState::Merged {
-        landed_commits(state, &target, &inputs, groups, row.number).await?
+    let commits;
+    let fork_commit_id;
+    if proposal.state == ProposalState::Merged {
+        // It shows the commits its groups put on the target.
+        let landed = landed_commits(state, &target, &inputs, groups, number).await?;
+        commits = commit_views(&inputs, &landed).await?;
+        let first = rows::merged(groups).into_iter().next();
+        fork_commit_id = first.and_then(|group| group.merged_base_commit_id.clone());
+    } else if let Some(stack) = stack {
+        commits = commit_views(&inputs, stack.commits()).await?;
+        let range = (stack.start().clone(), stack.head().clone());
+        fork_commit_id = match snapshot.combined_base(vec![range]).await {
+            Err(err) if timed_out(&err) => None,
+            base => base?.map(|id| id.hex()),
+        };
     } else {
-        evaluation
-            .stack
-            .as_ref()
-            .map(|stack| stack.commits().to_vec())
-            .unwrap_or_default()
-    };
-    let ids: Vec<CommitId> = shown
-        .iter()
-        .map(|commit| commit.commit_id.clone())
-        .collect();
-    let descriptions = if ids.is_empty() {
-        Vec::new()
-    } else {
-        snapshot
-            .with_repo(move |repo| {
-                ids.iter()
-                    .map(|id| {
-                        futures::executor::block_on(repo.store().get_commit_async(id))
-                            .map(|commit| first_line(commit.description()))
-                            .unwrap_or_default()
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .await?
-    };
-    let commits: Vec<ProposalCommit> = shown
-        .iter()
-        .zip(descriptions)
-        .map(|(commit, description)| ProposalCommit {
-            commit_id: commit.commit_id.hex(),
-            change_id: commit.change_id.reverse_hex(),
-            change_id_hex: commit.change_id.hex(),
-            description,
-            conflicted: commit.conflicted,
-            signed: commit.signed,
-            verified: commit.is_verified(inputs.rules.server_signed),
-            verified_signer: commit.signature.signer().map(str::to_owned),
-            server_signature: commit
-                .signature
-                .by_server()
-                .map(|signed| signed.names.clone()),
-        })
-        .collect();
-
-    let name_of = |id: &UserId| names.get(id).cloned();
-    let mut group_views: Vec<ProposalGroup> = frozen(groups)
-        .into_iter()
-        .map(|group| ProposalGroup {
-            id: group.id.to_string(),
-            title: group.title.clone(),
-            state: group.state,
-            boundary_change_id: group.boundary_change_id.clone(),
-            change_ids: frozen_change_ids(group),
-            tip_commit_id: group.merged_head_commit_id.clone(),
-            approved_by: Vec::new(),
-            gates: None,
-            merge_order: group.merge_order.map(i64::from),
-            merge_strategy: group.merge_strategy,
-            merged_by: group.merged_by_id.as_ref().and_then(name_of),
-            merged_base_commit_id: group.merged_base_commit_id.clone(),
-            merged_head_commit_id: group.merged_head_commit_id.clone(),
-            merged_at: group.merged_at,
-        })
-        .collect();
-    let mut cut_issues = Vec::new();
-    match (&evaluation.stack, &evaluation.partition) {
-        (Some(stack), Some(partition)) => {
-            for (index, group) in partition.groups.iter().enumerate() {
-                let found = row_of(groups, group);
-                let mut view = ProposalGroup::unmerged(
-                    found.map(|row| row.id.to_string()).unwrap_or_default(),
-                    found.and_then(|row| row.title.clone()),
-                    found.map_or(ProposalGroupState::Open, |row| row.state),
-                    group.boundary.as_ref().map(ChangeId::reverse_hex),
-                );
-                view.change_ids = stack
-                    .group_commits(group)
-                    .iter()
-                    .map(|commit| commit.change_id.reverse_hex())
-                    .collect();
-                view.tip_commit_id = stack.tip(group).map(|commit| commit.commit_id.hex());
-                view.approved_by = evaluation
-                    .approvals
-                    .get(index)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(name_of)
-                    .collect();
-                view.gates = evaluation.gates.get(index).cloned();
-                group_views.push(view);
-            }
-            cut_issues = partition
-                .issues
-                .iter()
-                .map(|issue| ProposalCutIssue {
-                    change_id: issue.change_id.reverse_hex(),
-                    problem: issue.problem,
-                })
-                .collect();
-        }
-        _ if proposal.state != ProposalState::Merged => {
-            let mut rest: Vec<&proposal_merge_group::Model> = groups
-                .iter()
-                .filter(|group| group.state != ProposalGroupState::Merged)
-                .collect();
-            // Cut rows in creation order, then the tail.
-            rest.sort_by_key(|group| group.boundary_change_id.is_none());
-            group_views.extend(rest.into_iter().map(|group| {
-                ProposalGroup::unmerged(
-                    group.id.to_string(),
-                    group.title.clone(),
-                    group.state,
-                    group.boundary_change_id.clone(),
-                )
-            }));
-        }
-        _ => {}
+        (commits, fork_commit_id) = (Vec::new(), None);
     }
-    let valid_cuts = evaluation
-        .stack
-        .as_ref()
+    let valid_cuts = stack
         .filter(|_| can_edit && row.is_active() && evaluation.gate_error.is_none())
         .map(|stack| {
             stack
@@ -2640,21 +2301,7 @@ pub async fn detail<'a>(
                 .collect()
         })
         .unwrap_or_default();
-
-    let fork_commit_id = if proposal.state == ProposalState::Merged {
-        frozen(groups)
-            .first()
-            .and_then(|group| group.merged_base_commit_id.clone())
-    } else if let Some(stack) = &evaluation.stack {
-        let range = (stack.start().clone(), stack.head().clone());
-        match snapshot.combined_base(vec![range]).await {
-            Err(err) if timed_out(&err) => None,
-            base => base?.map(|id| id.hex()),
-        }
-    } else {
-        None
-    };
-
+    let cut_issues = evaluation.partition.iter().flat_map(|found| &found.issues);
     Ok(ProposalDetail {
         proposal: summary(&target.row.path, &inputs.rules, &loaded, &names, &issues),
         fork_commit_id,
@@ -2671,12 +2318,102 @@ pub async fn detail<'a>(
             .as_ref()
             .map(|revision| ProposalRevisionView::of(revision, &names)),
         commits,
-        groups: group_views,
-        cut_issues,
+        groups: group_views(&loaded, &names),
+        cut_issues: cut_issues
+            .map(|issue| ProposalCutIssue {
+                change_id: issue.change_id.reverse_hex(),
+                problem: issue.problem,
+            })
+            .collect(),
         valid_cuts,
         can_edit,
         viewer_is_author: caller.is_some_and(|caller| proposal.author_id == caller.id),
     })
+}
+
+async fn commit_views(inputs: &Inputs, commits: &[StackCommit]) -> ApiResult<Vec<ProposalCommit>> {
+    if commits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<CommitId> = commits
+        .iter()
+        .map(|commit| commit.commit_id.clone())
+        .collect();
+    let read = inputs.snapshot.with_repo(move |repo| {
+        ids.iter()
+            .map(|id| {
+                futures::executor::block_on(repo.store().get_commit_async(id))
+                    .map(|commit| first_line(commit.description()))
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>()
+    });
+    let views = commits.iter().zip(read.await?);
+    Ok(views
+        .map(|(commit, description)| ProposalCommit {
+            commit_id: commit.commit_id.hex(),
+            change_id: commit.change_id.reverse_hex(),
+            change_id_hex: commit.change_id.hex(),
+            description,
+            conflicted: commit.conflicted,
+            signed: commit.signed,
+            verified: commit.is_verified(inputs.rules.server_signed),
+            verified_signer: commit.signature.signer().map(str::to_owned),
+            server_signature: commit
+                .signature
+                .by_server()
+                .map(|signed| signed.names.clone()),
+        })
+        .collect())
+}
+
+/// The merged groups of a proposal in merge order, then the unmerged ones.
+fn group_views(loaded: &Loaded, names: &HashMap<UserId, String>) -> Vec<ProposalGroup> {
+    let Loaded {
+        row,
+        groups,
+        evaluation,
+        ..
+    } = loaded;
+    let name_of = |id: &UserId| names.get(id).cloned();
+    let mut views: Vec<ProposalGroup> = rows::merged(groups)
+        .into_iter()
+        .map(|group| ProposalGroup {
+            change_ids: rows::merged_changes(group),
+            tip_commit_id: group.merged_head_commit_id.clone(),
+            merge_order: group.merge_order.map(i64::from),
+            merge_strategy: group.merge_strategy,
+            merged_by: group.merged_by_id.as_ref().and_then(name_of),
+            merged_base_commit_id: group.merged_base_commit_id.clone(),
+            merged_head_commit_id: group.merged_head_commit_id.clone(),
+            merged_at: group.merged_at,
+            ..ProposalGroup::of(group)
+        })
+        .collect();
+    if let (Some(stack), Some(partition)) = (&evaluation.stack, &evaluation.partition) {
+        for (index, group) in partition.groups.iter().enumerate() {
+            let Some(row) = row_of(groups, group) else {
+                continue;
+            };
+            let approvers = evaluation.approvals.get(index).into_iter().flatten();
+            views.push(ProposalGroup {
+                change_ids: stack.change_ids(group),
+                tip_commit_id: stack.tip(group).map(|commit| commit.commit_id.hex()),
+                approved_by: approvers.filter_map(name_of).collect(),
+                gates: evaluation.gates.get(index).cloned(),
+                ..ProposalGroup::of(row)
+            });
+        }
+    } else if row.proposal.state != ProposalState::Merged {
+        let mut rest: Vec<&proposal_merge_group::Model> = groups
+            .iter()
+            .filter(|group| group.state != ProposalGroupState::Merged)
+            .collect();
+        // Cut rows in creation order, then the tail.
+        rest.sort_by_key(|group| group.boundary_change_id.is_none());
+        views.extend(rest.into_iter().map(ProposalGroup::of));
+    }
+    views
 }
 
 /// Proposal `#number` with its stack as the current view sees it, for the review data

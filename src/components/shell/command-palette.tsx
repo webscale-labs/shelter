@@ -9,8 +9,8 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import { navigate } from "@treatjs/client";
 import { Command as CommandPrimitive, defaultFilter } from "cmdk";
 import { useRequest } from "$routes";
-import { projectPaletteMatches, type PaletteMatch } from "$/work_item_search";
-import { scipSearchSymbols, type ScipSymbolSearchMatch } from "$/scip_index";
+import { projectPaletteMatches } from "$/work_item_search";
+import { scipSearchSymbols } from "$/scip_index";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -87,69 +87,44 @@ function listFilter(value: string, input: string, keywords?: string[]) {
   return score > 0 ? 0.02 + score * 0.97 : 0;
 }
 
-type Lookup = { path: string; text: string; matches: PaletteMatch[] | null };
-type ScipLookup = { path: string; text: string; matches: ScipSymbolSearchMatch[] };
+/** How long typing rests before a search starts, in milliseconds. */
+const SEARCH_DELAY = 160;
 
-function useScipSymbolMatches(projectPath: string | undefined, input: string, active: boolean) {
-  const [lookup, setLookup] = React.useState<ScipLookup | null>(null);
-  const trimmed = input.trim();
-  const isSymbolQuery = trimmed.startsWith("#");
-  const query = isSymbolQuery ? trimmed.slice(1).trim() : "";
-  const enabled = active && projectPath !== undefined && isSymbolQuery && query.length >= 2;
+/** Searches the project at `path` for `text`, if that has two letters. `matches` is `null` when the search failed. */
+function useMatches<T>(
+  search: (path: string, text: string) => Promise<T[]>,
+  path: string | undefined,
+  text: string,
+): { searching: boolean; matches: T[] | null } {
+  const [lookup, setLookup] = React.useState<{ path: string; text: string; matches: T[] | null } | null>(null);
+  const enabled = path !== undefined && text.length >= 2;
 
   React.useEffect(() => {
     if (!enabled) return;
     let live = true;
     const timer = window.setTimeout(() => {
-      void scipSearchSymbols(projectPath, query, 12).then(
-        (matches) => {
-          if (live) setLookup({ path: projectPath, text: query, matches });
-        },
-        () => {
-          if (live) setLookup({ path: projectPath, text: query, matches: [] });
-        },
+      void search(path, text).then(
+        (matches) => { if (live) setLookup({ path, text, matches }); },
+        () => { if (live) setLookup({ path, text, matches: null }); },
       );
-    }, 160);
+    }, SEARCH_DELAY);
     return () => {
       live = false;
       window.clearTimeout(timer);
     };
-  }, [enabled, projectPath, query]);
+  }, [search, enabled, path, text]);
 
-  return enabled && lookup && lookup.path === projectPath && lookup.text === query
+  return enabled && lookup && lookup.path === path && lookup.text === text
     ? { searching: false, matches: lookup.matches }
     : { searching: enabled, matches: [] };
 }
+
+const searchSymbols = (path: string, text: string) => scipSearchSymbols(path, text, 12);
 
 function usePalette() {
   const context = React.useContext(PaletteContext);
   if (context === null) throw new Error("the search controls render inside a CommandPaletteProvider");
   return context;
-}
-
-function useProjectMatches(projectPath: string | undefined, input: string, active: boolean) {
-  const [lookup, setLookup] = React.useState<Lookup | null>(null);
-  const text = input.trim();
-  const enabled = active && projectPath !== undefined && text.length >= 2;
-
-  React.useEffect(() => {
-    if (!enabled) return;
-    let live = true;
-    const timer = window.setTimeout(() => {
-      void projectPaletteMatches(projectPath, text).then(
-        (matches) => { if (live) setLookup({ path: projectPath, text, matches }); },
-        () => { if (live) setLookup({ path: projectPath, text, matches: null }); },
-      );
-    }, 160);
-    return () => {
-      live = false;
-      window.clearTimeout(timer);
-    };
-  }, [enabled, projectPath, text]);
-
-  return enabled && lookup && lookup.path === projectPath && lookup.text === text
-    ? { searching: false, matches: lookup.matches }
-    : { searching: enabled, matches: [] };
 }
 
 /** Most wiki pages that the palette lists. */
@@ -165,7 +140,7 @@ function useWikiMatches(projectPath: string | undefined, hasWiki: boolean, input
   const version = reading && typeof request.params.version === "string" ? request.params.version : LATEST_WIKI;
   const trimmed = input.trim();
   const text = active && hasWiki && projectPath !== undefined && trimmed.length >= 2 ? trimmed : "";
-  const { last, searching } = useWikiSearch({ path: projectPath ?? "", version, text, limit: WIKI_ROWS, delay: 160 });
+  const { last, searching } = useWikiSearch({ path: projectPath ?? "", version, text, limit: WIKI_ROWS, delay: SEARCH_DELAY });
   const failed = !searching && last !== null && "failed" in last;
   return { version, searching, failed, answer: !searching && last !== null && "answer" in last ? last.answer : null };
 }
@@ -178,9 +153,10 @@ function PaletteResults({ input, active, onRun }: { input: string; active: boole
     onRun?.();
     palette.run(item);
   };
-  const { searching, matches } = useProjectMatches(projectPath, input, active);
+  const text = active ? input.trim() : "";
+  const { searching, matches } = useMatches(projectPaletteMatches, projectPath, text);
   const wiki = useWikiMatches(projectPath, hasWiki, input, active);
-  const scip = useScipSymbolMatches(projectPath, input, active);
+  const scip = useMatches(searchSymbols, projectPath, text.startsWith("#") ? text.slice(1).trim() : "");
 
   return (
     <>
@@ -195,7 +171,7 @@ function PaletteResults({ input, active, onRun }: { input: string; active: boole
                 ? "Project search unavailable."
                 : "Nothing matches."}
       </CommandEmpty>
-      {projectPath !== undefined && scip.matches.length > 0 && (
+      {projectPath !== undefined && scip.matches && scip.matches.length > 0 && (
         <CommandGroup heading="Code symbols (SCIP)">
           {scip.matches.filter((hit) => hasUrl(hit.relativePath)).map((hit) => {
             const id = `${SCIP_PREFIX}${hit.symbol}:${hit.relativePath}:${hit.line}`;

@@ -39,7 +39,7 @@ struct Repo {
 
 impl Repo {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = shelter_testing::temp_dir();
         let settings = UserSettings::from_config(StackedConfig::with_defaults()).unwrap();
         let backend =
             GitBackend::init_internal(&settings, dir.path(), gix::hash::Kind::Sha1).unwrap();

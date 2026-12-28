@@ -1,4 +1,4 @@
-//! `shl dev` and `shl nix`: zero-config Nix onboarding (`agent-docs/nix-forge-ux-plan.md` §7.4).
+//! `shl dev` and `shl nix`: Nix with the binary cache and the credentials of a Shelter project.
 //!
 //! Resolves a local workspace or remote Shelter project, wires the project's signed binary cache
 //! (`--extra-substituters` and `--extra-trusted-public-keys`) and the user's `shl` credentials, and
@@ -27,15 +27,16 @@ use reqwest::Url;
 use shelter_proto::rest::one_line;
 
 use crate::RemoteArg;
-use crate::client::{Client, split_project_url};
-use crate::credentials::Credential;
-use crate::display::{for_stderr, for_stdout};
+use crate::client::Client;
+use crate::credentials::{Credential, private_file_options};
+use crate::display::{for_stderr, for_stdout, print_json, warn_truncated};
+use crate::project::project_client;
 use crate::remotes::RemotesFile;
 use crate::runtime::{net, set_exit_code};
-use crate::servers;
 
+/// The flake that `nix` runs on.
 #[derive(clap::Args, Clone, Debug)]
-pub(crate) struct DevArgs {
+struct FlakeArgs {
     /// Local flake path (`.`, `.#attr`) or Shelter project (`owner/name[#attr]`, `ALIAS:owner/name`, URL)
     target: Option<String>,
     /// Pin a Shelter project to a revision: a commit or change ID, a bookmark, or a tag
@@ -46,6 +47,12 @@ pub(crate) struct DevArgs {
     no_cache: bool,
     #[command(flatten)]
     remote: RemoteArg,
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct DevArgs {
+    #[command(flatten)]
+    flake: FlakeArgs,
     /// Optional command to run inside the devShell (after `--`)
     #[arg(last = true)]
     command: Vec<String>,
@@ -53,16 +60,8 @@ pub(crate) struct DevArgs {
 
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct RunArgs {
-    /// Local flake path (`.`, `.#attr`) or Shelter project (`owner/name[#attr]`, `ALIAS:owner/name`, URL)
-    target: Option<String>,
-    /// Pin a Shelter project to a revision: a commit or change ID, a bookmark, or a tag
-    #[arg(long)]
-    rev: Option<String>,
-    /// Skip injecting Shelter's project binary cache
-    #[arg(long)]
-    no_cache: bool,
     #[command(flatten)]
-    remote: RemoteArg,
+    flake: FlakeArgs,
     /// Arguments passed through to the executed program (after `--`)
     #[arg(last = true)]
     args: Vec<String>,
@@ -74,20 +73,10 @@ enum NixSubcommand {
     Run,
 }
 
-impl NixSubcommand {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Develop => "develop",
-            Self::Run => "run",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ResolvedInvocation {
+struct Invocation {
     flake_ref: String,
-    cache_url: Option<String>,
-    cache_public_key: Option<String>,
+    /// The URL and the public key of the project's binary cache.
+    cache: Option<(String, String)>,
     /// The Shelter server and the user's credentials for it.
     login: Option<(String, Credential)>,
 }
@@ -126,12 +115,8 @@ fn remote_flake_ref(
     rev: Option<&str>,
     attr: Option<&str>,
 ) -> String {
-    let mut reference = format!(
-        "git+{}/{}.git",
-        server.trim_end_matches('/'),
-        project_path.trim_start_matches('/')
-    );
-    if let Some(rev) = rev.map(str::trim).filter(|r| !r.is_empty()) {
+    let mut reference = format!("git+{server}/{project_path}.git");
+    if let Some(rev) = rev {
         reference.push_str("?rev=");
         reference.push_str(rev);
     }
@@ -154,29 +139,22 @@ fn local_flake_ref(base: &str, attr: Option<&str>) -> String {
 }
 
 fn format_netrc_entry(host: &str, credential: &Credential) -> anyhow::Result<String> {
-    if host.is_empty() || host.chars().any(char::is_whitespace) {
-        bail!("invalid host for netrc entry: {host:?}");
-    }
-    match credential {
-        Credential::Bearer { token } => {
-            if token.chars().any(char::is_whitespace) {
-                bail!("credential token contains whitespace and cannot be written to a netrc file");
-            }
-            Ok(format!(
-                "machine {host}\n  login token\n  password {token}\n"
-            ))
-        }
+    let (login, password, contains) = match credential {
+        Credential::Bearer { token } => ("token", token, "credential token contains"),
         Credential::Basic { username, password } => {
-            if username.chars().any(char::is_whitespace)
-                || password.chars().any(char::is_whitespace)
-            {
-                bail!("basic credentials contain whitespace and cannot be written to a netrc file");
-            }
-            Ok(format!(
-                "machine {host}\n  login {username}\n  password {password}\n"
-            ))
+            (username.as_str(), password, "basic credentials contain")
         }
+    };
+    if login
+        .chars()
+        .chain(password.chars())
+        .any(char::is_whitespace)
+    {
+        bail!("{contains} whitespace and cannot be written to a netrc file");
     }
+    Ok(format!(
+        "machine {host}\n  login {login}\n  password {password}\n"
+    ))
 }
 
 /// The Git config that sends `credential` with each request to `server`, and to nothing else.
@@ -284,14 +262,7 @@ impl LoginFiles {
         };
         let write = |name: &str, text: &str| -> anyhow::Result<PathBuf> {
             let path = dir.join(name);
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                options.mode(0o600);
-            }
-            let written = options
+            let written = private_file_options()
                 .open(&path)
                 .and_then(|mut file| file.write_all(text.as_bytes()));
             written.with_context(|| format!("failed to write {}", path.display()))?;
@@ -324,37 +295,26 @@ impl LoginFiles {
 
 fn build_nix_args(
     subcommand: NixSubcommand,
-    invocation: &ResolvedInvocation,
-    netrc_path: Option<&Path>,
+    invocation: &Invocation,
+    netrc: Option<&Path>,
     passthrough: &[String],
-) -> Vec<String> {
-    let mut args = vec![subcommand.as_str().to_owned()];
-    if let (Some(cache_url), Some(pubkey)) = (
-        invocation.cache_url.as_deref(),
-        invocation.cache_public_key.as_deref(),
-    ) {
-        args.push("--extra-substituters".to_owned());
-        args.push(cache_url.to_owned());
-        args.push("--extra-trusted-public-keys".to_owned());
-        args.push(pubkey.to_owned());
+) -> Vec<OsString> {
+    let (name, separator) = match subcommand {
+        NixSubcommand::Develop => ("develop", "--command"),
+        NixSubcommand::Run => ("run", "--"),
+    };
+    let mut args: Vec<OsString> = vec![name.into()];
+    if let Some((url, public_key)) = &invocation.cache {
+        args.extend(["--extra-substituters".into(), url.into()]);
+        args.extend(["--extra-trusted-public-keys".into(), public_key.into()]);
     }
-    if let Some(netrc) = netrc_path {
-        args.push("--option".to_owned());
-        args.push("netrc-file".to_owned());
-        args.push(netrc.display().to_string());
+    if let Some(netrc) = netrc {
+        args.extend(["--option".into(), "netrc-file".into(), netrc.into()]);
     }
-    args.push(invocation.flake_ref.clone());
+    args.push((&invocation.flake_ref).into());
     if !passthrough.is_empty() {
-        match subcommand {
-            NixSubcommand::Develop => {
-                args.push("--command".to_owned());
-                args.extend(passthrough.iter().cloned());
-            }
-            NixSubcommand::Run => {
-                args.push("--".to_owned());
-                args.extend(passthrough.iter().cloned());
-            }
-        }
+        args.push(separator.into());
+        args.extend(passthrough.iter().map(OsString::from));
     }
     args
 }
@@ -396,13 +356,11 @@ async fn resolve_rev(client: &Client, rev: &str) -> Result<String, CommandError>
 async fn resolve_invocation(
     ui: &mut Ui,
     command: &CommandHelper,
-    target: Option<&str>,
-    rev: Option<&str>,
-    no_cache: bool,
-    remote: &RemoteArg,
-) -> Result<ResolvedInvocation, CommandError> {
-    let (base, attr) = split_target_and_attr(target.unwrap_or("."));
-    let rev = rev.map(str::trim).filter(|rev| !rev.is_empty());
+    flake: &FlakeArgs,
+) -> Result<Invocation, CommandError> {
+    let (base, attr) = split_target_and_attr(flake.target.as_deref().unwrap_or("."));
+    let rev = flake.rev.as_deref().map(str::trim);
+    let rev = rev.filter(|rev| !rev.is_empty());
     let (flake_ref, client) = if is_local_target(base) {
         if rev.is_some() {
             return Err(
@@ -410,23 +368,21 @@ async fn resolve_invocation(
                     .hinted("Run `jj new <revision>` to work on another revision here."),
             );
         }
-        let client = workspace_shelter_client(ui, command, remote.name()).await?;
+        let client = workspace_shelter_client(ui, command, flake.remote.name()).await?;
         (local_flake_ref(base, attr), client)
     } else {
-        let url = servers::project_url(base).map_err(user_error)?;
-        let (server, path) = split_project_url(&url).map_err(user_error)?;
-        let client = Client::new(&server, &path).map_err(user_error)?;
+        let client = Client::for_reference(base).map_err(user_error)?;
         let rev = match rev {
             Some(rev) => Some(resolve_rev(&client, rev).await?),
             None => None,
         };
-        let reference = remote_flake_ref(&server, &path, rev.as_deref(), attr);
+        let (server, path) = (client.server(), client.project_path());
+        let reference = remote_flake_ref(server, path, rev.as_deref(), attr);
         (reference, Some(client))
     };
-    let mut invocation = ResolvedInvocation {
+    let mut invocation = Invocation {
         flake_ref,
-        cache_url: None,
-        cache_public_key: None,
+        cache: None,
         login: None,
     };
     let Some(client) = client else {
@@ -434,12 +390,9 @@ async fn resolve_invocation(
     };
     let credential = client.credential().cloned();
     invocation.login = credential.map(|credential| (client.server().to_owned(), credential));
-    if !no_cache {
+    if !flake.no_cache {
         match net(client.nix_cache_public_key()).await {
-            Ok(key) => {
-                invocation.cache_url = Some(client.nix_cache_url());
-                invocation.cache_public_key = Some(key);
-            }
+            Ok(key) => invocation.cache = Some((client.nix_cache_url(), key)),
             Err(err) => writeln!(
                 ui.warning_default(),
                 "Could not fetch Shelter binary cache key (continuing without project cache): {err:#}"
@@ -479,18 +432,14 @@ fn shell_code(status: ExitStatus) -> u8 {
     code.unwrap_or(1)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_nix(
     ui: &mut Ui,
     command: &CommandHelper,
     subcommand: NixSubcommand,
-    target: Option<&str>,
-    rev: Option<&str>,
-    no_cache: bool,
-    remote: &RemoteArg,
+    flake: &FlakeArgs,
     passthrough: &[String],
 ) -> Result<(), CommandError> {
-    let invocation = resolve_invocation(ui, command, target, rev, no_cache, remote).await?;
+    let invocation = resolve_invocation(ui, command, flake).await?;
     let login = match &invocation.login {
         Some((server, credential)) => {
             let files = LoginFiles::create(ui, server, credential);
@@ -500,10 +449,10 @@ async fn run_nix(
         }
         None => None,
     };
-    if let Some(cache_url) = invocation.cache_url.as_deref() {
+    if let Some((url, _)) = &invocation.cache {
         writeln!(
             ui.status(),
-            "Offering Nix the project's binary cache: {cache_url}"
+            "Offering Nix the project's binary cache: {url}"
         )?;
     }
 
@@ -560,7 +509,9 @@ pub(crate) async fn cmd_nix(
 ) -> Result<(), CommandError> {
     match subcommand {
         NixCommand::Develop(args) => cmd_dev(ui, command, &args).await,
-        NixCommand::Run(args) => cmd_run(ui, command, &args).await,
+        NixCommand::Run(args) => {
+            run_nix(ui, command, NixSubcommand::Run, &args.flake, &args.args).await
+        }
         NixCommand::Eval(args) => cmd_eval(ui, command, &args).await,
     }
 }
@@ -570,17 +521,7 @@ async fn cmd_eval(
     command: &CommandHelper,
     args: &EvalArgs,
 ) -> Result<(), CommandError> {
-    let client = if let Some(project) = args.remote.or_project(args.project.as_deref()) {
-        let url = servers::project_url(&project).map_err(user_error)?;
-        let (server, path) = split_project_url(&url).map_err(user_error)?;
-        Client::new(&server, &path).map_err(user_error)?
-    } else {
-        let ws = command.workspace_helper_no_snapshot(ui).await?;
-        let (_, entry) = RemotesFile::for_workspace(&ws)?
-            .resolve(args.remote.name())
-            .map_err(user_error)?;
-        entry.client().map_err(user_error)?
-    };
+    let client = project_client(ui, command, args.project.as_deref(), &args.remote).await?;
     let payload = serde_json::json!({
         "attrPath": args.attr_path,
         "rev": args.rev,
@@ -590,9 +531,7 @@ async fn cmd_eval(
         .map_err(|err| user_error_with_message("Failed to evaluate flake attribute", err))?;
 
     if args.json {
-        let text = serde_json::to_string_pretty(&res).map_err(user_error)?;
-        writeln!(ui.stdout(), "{}", for_stdout(&text))?;
-        return Ok(());
+        return print_json(ui, &res);
     }
     if let Some(diagnostics) = res["diagnostics"].as_str()
         && !diagnostics.trim().is_empty()
@@ -603,13 +542,8 @@ async fn cmd_eval(
         .as_str()
         .ok_or_else(|| user_error("The server sent no value"))?;
     writeln!(ui.stdout(), "{}", for_stdout(value))?;
-    if res["truncated"].as_bool().unwrap_or(false) {
-        writeln!(
-            ui.warning_default(),
-            "The server cut the value of {}, which is too long.",
-            one_line(&args.attr_path)
-        )?;
-    }
+    let what = format!("the value of {}", one_line(&args.attr_path));
+    warn_truncated(ui, &res, &what)?;
     Ok(())
 }
 
@@ -622,29 +556,8 @@ pub(crate) async fn cmd_dev(
         ui,
         command,
         NixSubcommand::Develop,
-        args.target.as_deref(),
-        args.rev.as_deref(),
-        args.no_cache,
-        &args.remote,
+        &args.flake,
         &args.command,
-    )
-    .await
-}
-
-pub(crate) async fn cmd_run(
-    ui: &mut Ui,
-    command: &CommandHelper,
-    args: &RunArgs,
-) -> Result<(), CommandError> {
-    run_nix(
-        ui,
-        command,
-        NixSubcommand::Run,
-        args.target.as_deref(),
-        args.rev.as_deref(),
-        args.no_cache,
-        &args.remote,
-        &args.args,
     )
     .await
 }
@@ -674,7 +587,7 @@ mod tests {
     #[test]
     fn formats_remote_and_local_flake_refs() {
         assert_eq!(
-            remote_flake_ref("https://shelter.example/", "alice/app", None, None),
+            remote_flake_ref("https://shelter.example", "alice/app", None, None),
             "git+https://shelter.example/alice/app.git"
         );
         assert_eq!(
@@ -701,12 +614,12 @@ mod tests {
 
     #[test]
     fn builds_nix_develop_and_nix_run_args_with_cache_and_netrc() {
-        let invocation = ResolvedInvocation {
+        let invocation = Invocation {
             flake_ref: "git+https://shelter.example/alice/app.git".to_owned(),
-            cache_url: Some(
+            cache: Some((
                 "https://shelter.example/api/v1/projects/alice/app/nix-cache".to_owned(),
-            ),
-            cache_public_key: Some("shelter-cache:AAAA==".to_owned()),
+                "shelter-cache:AAAA==".to_owned(),
+            )),
             login: None,
         };
         let dev_args = build_nix_args(

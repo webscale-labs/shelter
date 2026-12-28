@@ -323,8 +323,8 @@ mod tests {
 
     #[test]
     fn servers_file_round_trip() {
-        let dir = std::env::temp_dir().join(format!("shelter-servers-test-{}", std::process::id()));
-        let path = dir.join("servers.toml");
+        let dir = shelter_testing::temp_dir();
+        let path = dir.path().join("servers.toml");
         assert_eq!(
             ServersFile::load_from(&path).unwrap(),
             ServersFile::default()
@@ -339,7 +339,6 @@ mod tests {
             "{text}"
         );
         assert_eq!(ServersFile::load_from(&path).unwrap(), file);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

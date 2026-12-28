@@ -19,7 +19,6 @@ import {
   DOGWOMAN_SHIKI_THEME_NAME,
   enhanceExpandButtons,
   flashElements,
-  stickyTopStyle,
   useHighlighterReady,
 } from "@/lib/diffs"
 import { cn, durationMs, EASE_OUT, isEditableTarget, prefersReducedMotion } from "@/lib/utils"
@@ -32,7 +31,6 @@ import { useMediaQuery } from "@/lib/use-media-query"
  */
 type DiffFileData = {
   path: string
-  oldPath?: string
   status: DiffFileStatus
   patch?: string
   oldContents?: string
@@ -57,12 +55,12 @@ type DiffSelection = { path: string; side: DiffSide; startLine: number; endLine:
 
 type DiffLayout = "stacked" | "split"
 
-type DiffLineDiffType = "word-alt" | "word" | "char" | "none"
-
 type PierreOptions = FileDiffOptions<DiffAnnotation<unknown>, undefined>
-type TokenHandler = NonNullable<PierreOptions["onTokenEnter"]>
 
 const WIDE_QUERY = "(min-width: 1024px)"
+
+/** A file with more changed lines shows a "Load diff" button instead of them. */
+const LARGE_DIFF_LINES = 2000
 
 function parseFile(file: DiffFileData): FileDiffMetadata | null {
   if (file.status === "binary") return null
@@ -75,7 +73,7 @@ function parseFile(file: DiffFileData): FileDiffMetadata | null {
   }
   if (file.oldContents == null && file.newContents == null) return null
   return parseDiffFromFile(
-    file.oldContents == null ? null : { name: file.oldPath ?? file.path, contents: file.oldContents },
+    file.oldContents == null ? null : { name: file.path, contents: file.oldContents },
     file.newContents == null ? null : { name: file.path, contents: file.newContents }
   )
 }
@@ -112,7 +110,6 @@ function hunkTargets(diff: FileDiffMetadata | null) {
     .join(" ")
 }
 
-/* The latest callback behind a stable identity, so Pierre's options object stays the same. */
 /** Whether the reader has scrolled, and `file` is on the screen. */
 function beingRead(file: HTMLElement | null): boolean {
   if (file === null || window.scrollY === 0) return false
@@ -120,6 +117,7 @@ function beingRead(file: HTMLElement | null): boolean {
   return bottom > 0 && top < window.innerHeight
 }
 
+/* The latest callback behind a stable identity, so Pierre's options object stays the same. */
 function useLatest<T>(value: T) {
   const ref = React.useRef(value)
   React.useLayoutEffect(() => {
@@ -277,11 +275,10 @@ function useHeightGlide(
   return { collapse, expand }
 }
 
-type DiffFileProps<T> = Omit<React.ComponentProps<"section">, "children"> & {
+type DiffFileProps<T> = {
   file: DiffFileData
-  layout?: DiffLayout
-  lineDiffType?: DiffLineDiffType
-  wrap?: boolean
+  layout: DiffLayout
+  wrap: boolean
   annotations?: readonly DiffAnnotation<T>[]
   renderAnnotation?: (annotation: DiffAnnotation<T>, file: DiffFileData) => React.ReactNode
   /** The selected line range. A selection in another file is ignored. */
@@ -289,44 +286,23 @@ type DiffFileProps<T> = Omit<React.ComponentProps<"section">, "children"> & {
   onSelectionChange?: (selection: DiffSelection | null) => void
   viewed?: boolean
   onViewedChange?: (viewed: boolean) => void
-  collapsed?: boolean
-  defaultCollapsed?: boolean
-  onCollapsedChange?: (collapsed: boolean) => void
-  /** Above this many changed lines the file shows a "Load diff" button instead of rendering. */
-  largeDiffLines?: number
-  onTokenEnter?: TokenHandler
-  onTokenLeave?: TokenHandler
-  /** Height of anything fixed above the page's scroll, such as an app bar. File headers stick below it. */
-  stickyTop?: number | string
 }
 
 /**
  * One reviewable file, rendered by @pierre/diffs with Dogwoman's tokens and Shiki theme. Marking
  * it viewed folds it to its header with Collapsible's glide; unmarking opens it again. Binary
- * files show a one-line placeholder, and files above `largeDiffLines` wait behind "Load diff".
+ * files show a one-line placeholder.
  */
 function DiffFile<T = unknown>({
   file,
-  layout = "stacked",
-  lineDiffType = "word-alt",
-  wrap = false,
+  layout,
+  wrap,
   annotations,
   renderAnnotation,
   selection,
   onSelectionChange,
   viewed,
   onViewedChange,
-  collapsed: collapsedProp,
-  defaultCollapsed = false,
-  onCollapsedChange,
-  largeDiffLines = 2000,
-  onTokenEnter,
-  onTokenLeave,
-  stickyTop,
-  className,
-  style,
-  onKeyDown,
-  ...props
 }: DiffFileProps<T>) {
   const outerRef = React.useRef<HTMLElement>(null)
   const innerRef = React.useRef<HTMLDivElement>(null)
@@ -335,24 +311,21 @@ function DiffFile<T = unknown>({
   const diff = React.useMemo(
     () => parseFile(file),
     // Only the inputs that change the parse; a new `meta` node shouldn't re-parse the patch.
-    [file.status, file.patch, file.oldContents, file.newContents, file.path, file.oldPath]
+    [file.status, file.patch, file.oldContents, file.newContents, file.path]
   )
   const { additions, deletions } = React.useMemo(() => countChanges(diff), [diff])
   const targets = React.useMemo(() => hunkTargets(diff), [diff])
   // On a cold page Pierre can leave a diff empty if it mounts before its highlighter loads, so the
   // file shows just its header for that first moment.
   const highlighterReady = useHighlighterReady(file.path)
-  const wide = useMediaQuery(WIDE_QUERY)
-  const effectiveLayout = wide ? layout : "stacked"
 
   // A file that arrives already viewed starts folded, as if it had just been marked.
-  const [uncontrolledCollapsed, setUncontrolledCollapsed] = React.useState(defaultCollapsed || viewed === true)
-  const collapsed = collapsedProp ?? uncontrolledCollapsed
+  const [collapsed, setCollapsed] = React.useState(viewed === true)
   // What is rendered. It trails `collapsed` while the file folds, so the body stays visible.
   const [bodyHidden, setBodyHidden] = React.useState(collapsed)
   const [loaded, setLoaded] = React.useState(false)
   const [loading, setLoading] = React.useState(false)
-  const gated = diff != null && additions + deletions > largeDiffLines && !loaded
+  const gated = diff != null && additions + deletions > LARGE_DIFF_LINES && !loaded
 
   const previousCollapsed = React.useRef(collapsed)
   React.useLayoutEffect(() => {
@@ -362,15 +335,7 @@ function DiffFile<T = unknown>({
     else glide.expand(() => setBodyHidden(false))
   }, [collapsed, glide])
 
-  const setCollapsed = (next: boolean) => {
-    onCollapsedChange?.(next)
-    if (collapsedProp === undefined) setUncontrolledCollapsed(next)
-  }
-
   // Viewed is controlled: the file folds when the parent accepts the change, not when it's asked.
-  const followViewed = React.useEffectEvent((next: boolean) => {
-    if (next !== collapsed) setCollapsed(next)
-  })
   const previousViewed = React.useRef(viewed)
   React.useEffect(() => {
     if (previousViewed.current === viewed) return
@@ -378,7 +343,7 @@ function DiffFile<T = unknown>({
     previousViewed.current = viewed
     // Marks that arrive after the page never fold the file that someone is reading.
     if (viewed === undefined || (arrived && viewed && beingRead(outerRef.current))) return
-    followViewed(viewed)
+    setCollapsed(viewed)
   }, [viewed])
 
   // Rendering thousands of lines blocks the page for a moment, so the spinner paints first. The
@@ -395,13 +360,12 @@ function DiffFile<T = unknown>({
     outerRef.current?.querySelector<HTMLElement>('[data-slot="diff-file-toggle"]')?.focus({ preventScroll: true })
   }, [loaded])
 
-  const conflictView = useConflictView({ file: file.conflict ?? null, changeId: file.changeId })
+  const conflictView = useConflictView(file.conflict ?? null, file.changeId)
 
   const header = (
     <DiffFileHeader
       status={conflictView ? "conflict" : file.status}
       path={file.path}
-      oldPath={file.oldPath}
       additions={diff && !conflictView ? additions : undefined}
       deletions={diff && !conflictView ? deletions : undefined}
       viewed={viewed}
@@ -422,13 +386,13 @@ function DiffFile<T = unknown>({
     />
   )
 
-  const latest = useLatest({ onSelectionChange, onTokenEnter, onTokenLeave, path: file.path })
+  const latest = useLatest({ onSelectionChange, path: file.path })
   const options = React.useMemo<PierreOptions>(
     () => ({
       theme: DOGWOMAN_SHIKI_THEME_NAME,
       themeType: "light",
-      diffStyle: effectiveLayout === "split" ? "split" : "unified",
-      lineDiffType,
+      diffStyle: layout === "split" ? "split" : "unified",
+      lineDiffType: "word-alt",
       overflow: wrap ? "wrap" : "scroll",
       hunkSeparators: "line-info",
       diffIndicators: "bars",
@@ -437,14 +401,12 @@ function DiffFile<T = unknown>({
       unsafeCSS: DIFF_CSS,
       enableLineSelection: true,
       onLineSelected: (range) => latest.current.onSelectionChange?.(toSelection(latest.current.path, range)),
-      onTokenEnter: (token, event) => latest.current.onTokenEnter?.(token, event),
-      onTokenLeave: (token, event) => latest.current.onTokenLeave?.(token, event),
       onPostRender: (node) => {
         setLoading(false)
         enhanceExpandButtons(node.shadowRoot ?? node)
       },
     }),
-    [effectiveLayout, lineDiffType, wrap, bodyHidden, latest]
+    [layout, wrap, bodyHidden, latest]
   )
 
   // Without a list, the diff would keep the annotations that it has.
@@ -505,13 +467,8 @@ function DiffFile<T = unknown>({
       // A group, not a region: a long change would otherwise fill the landmark list.
       role="group"
       aria-label={file.path}
-      className={cn("scroll-mt-[calc(var(--diff-sticky-top,0px)+0.75rem)] overflow-clip rounded-md border bg-card", className)}
-      style={stickyTopStyle(stickyTop, style)}
-      onKeyDown={(event) => {
-        onKeyDown?.(event)
-        conflictView?.onKeyDown(event)
-      }}
-      {...props}
+      className="scroll-mt-[calc(var(--diff-sticky-top,0px)+0.75rem)] overflow-clip rounded-md border bg-card"
+      onKeyDown={conflictView?.onKeyDown}
     >
       <div ref={innerRef} data-slot="diff-file-inner">
         {usePierre ? (
@@ -574,24 +531,21 @@ function toSelection(path: string, range: SelectedLineRange | null): DiffSelecti
   }
 }
 
-function DiffFilePlaceholder({ className, ...props }: React.ComponentProps<"div">) {
+function DiffFilePlaceholder({ children }: { children: React.ReactNode }) {
   return (
     <div
       data-slot="diff-file-placeholder"
-      className={cn(
-        "flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t bg-diff-gutter px-4 py-2.5 text-label text-muted-foreground",
-        className
-      )}
-      {...props}
-    />
+      className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t bg-diff-gutter px-4 py-2.5 text-label text-muted-foreground"
+    >
+      {children}
+    </div>
   )
 }
 
-type DiffViewProps<T> = Omit<React.ComponentProps<"div">, "children"> & {
+type DiffViewProps<T> = {
   files: readonly DiffFileData[]
   /** `split` needs a window at least 1024px wide; narrower windows stack. */
   layout?: DiffLayout
-  lineDiffType?: DiffLineDiffType
   wrap?: boolean
   /** Annotations keyed by file path. */
   annotations?: Readonly<Record<string, readonly DiffAnnotation<T>[]>>
@@ -601,15 +555,7 @@ type DiffViewProps<T> = Omit<React.ComponentProps<"div">, "children"> & {
   /** Paths marked viewed. */
   viewed?: readonly string[]
   onViewedChange?: (path: string, viewed: boolean) => void
-  /** Paths collapsed. Leave undefined to let each file hold its own state. */
-  collapsed?: readonly string[]
-  onCollapsedChange?: (path: string, collapsed: boolean) => void
-  /** Files that start collapsed when `collapsed` isn't given, such as generated lockfiles. */
-  defaultCollapsed?: (file: DiffFileData) => boolean
-  largeDiffLines?: number
-  onTokenEnter?: TokenHandler
-  onTokenLeave?: TokenHandler
-  stickyTop?: number | string
+  "aria-label"?: string
 }
 
 /* Tints a line and its gutter cell with Snippet's copy flash, so a jump shows where it landed. */
@@ -622,30 +568,19 @@ function flashLine(line: HTMLElement) {
 /**
  * A list of reviewable files. With focus anywhere inside, n / p jump between files and ] / [
  * between hunks; each jump scrolls, moves focus to the file's header, flashes the landing line
- * and is announced. Everything else passes through to `DiffFile`.
+ * and is announced.
  */
 function DiffView<T = unknown>({
   files,
   layout = "stacked",
-  lineDiffType,
-  wrap,
+  wrap = false,
   annotations,
   renderAnnotation,
   selection,
   onSelectionChange,
   viewed,
   onViewedChange,
-  collapsed,
-  onCollapsedChange,
-  defaultCollapsed,
-  largeDiffLines,
-  onTokenEnter,
-  onTokenLeave,
-  stickyTop,
-  className,
-  onKeyDown,
   "aria-label": ariaLabel = "Changes",
-  ...props
 }: DiffViewProps<T>) {
   const rootRef = React.useRef<HTMLDivElement>(null)
   const wide = useMediaQuery(WIDE_QUERY)
@@ -654,7 +589,6 @@ function DiffView<T = unknown>({
   const lastJump = React.useRef<Element | null>(null)
 
   const viewedSet = React.useMemo(() => (viewed ? new Set(viewed) : null), [viewed])
-  const collapsedSet = React.useMemo(() => (collapsed ? new Set(collapsed) : null), [collapsed])
 
   function jump(kind: "file" | "hunk", direction: 1 | -1) {
     const root = rootRef.current
@@ -720,7 +654,6 @@ function DiffView<T = unknown>({
   }
 
   function handleKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
-    onKeyDown?.(event)
     if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return
     if (isEditableTarget(event.nativeEvent.composedPath()[0])) return
     const moves: Record<string, ["file" | "hunk", 1 | -1]> = {
@@ -744,16 +677,14 @@ function DiffView<T = unknown>({
       aria-label={ariaLabel}
       aria-keyshortcuts="n p ] ["
       tabIndex={-1}
-      className={cn("flex min-w-0 flex-col gap-3 outline-none", className)}
+      className="flex min-w-0 flex-col gap-3 outline-none"
       onKeyDown={handleKeyDown}
-      {...props}
     >
       {files.map((file) => (
         <DiffFile<T>
           key={file.path}
           file={file}
           layout={effectiveLayout}
-          lineDiffType={lineDiffType}
           wrap={wrap}
           annotations={annotations?.[file.path]}
           renderAnnotation={renderAnnotation}
@@ -761,13 +692,6 @@ function DiffView<T = unknown>({
           onSelectionChange={onSelectionChange}
           viewed={viewedSet ? viewedSet.has(file.path) : onViewedChange ? false : undefined}
           onViewedChange={onViewedChange ? (next) => onViewedChange(file.path, next) : undefined}
-          collapsed={collapsedSet ? collapsedSet.has(file.path) : undefined}
-          defaultCollapsed={defaultCollapsed?.(file) ?? false}
-          onCollapsedChange={onCollapsedChange ? (next) => onCollapsedChange(file.path, next) : undefined}
-          largeDiffLines={largeDiffLines}
-          onTokenEnter={onTokenEnter}
-          onTokenLeave={onTokenLeave}
-          stickyTop={stickyTop}
         />
       ))}
       <div aria-live="polite" className="sr-only">
@@ -779,16 +703,9 @@ function DiffView<T = unknown>({
 
 export {
   DiffView,
-  DiffFile,
-  DiffFileHeader,
   type DiffAnnotation,
   type DiffFileData,
-  type DiffFileProps,
-  type DiffFileStatus,
   type DiffLayout,
-  type DiffLineDiffType,
   type DiffSelection,
   type DiffSide,
-  type DiffViewProps,
 }
-export type { DiffFileHeaderProps, DiffFileHeaderStatus } from "@/components/ui/diff-file-header"

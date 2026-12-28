@@ -1,18 +1,13 @@
 "use client";
 
 import * as React from "react";
-import {
-  type DownstreamDryRunResult,
-  type ProjectDependentsView,
-  projectDependents,
-  runDownstreamDryRun,
-} from "$/nix_ecosystem";
-import { errorMessage } from "@/components/problem";
+import { type DownstreamDryRunResult, projectDependents, runDownstreamDryRun } from "$/nix_ecosystem";
+import { useLoad, useTask } from "@/components/requests";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { plural, shortId } from "@/lib/format";
-import { commitRev, projectHref } from "@/lib/project-route";
+import { commitRev, projectHref, scratchHref } from "@/lib/project-route";
 
 /** What a dry run pins: the commit of `rev`, a hex ID or a revset, or trunk. */
 function targetLabel(rev: string | null): string {
@@ -27,50 +22,25 @@ function targetLabel(rev: string | null): string {
  * of both, as its state belongs to them.
  */
 export function FlakeDependentsCard({ path, rev }: { path: string; rev: string | null }) {
-  const [data, setData] = React.useState<ProjectDependentsView | null>(null);
-  const [runningPath, setRunningPath] = React.useState<string | null>(null);
+  const { data, error: loadError } = useLoad(() => projectDependents(path), [path]);
+  const { busy, running, error, run } = useTask();
   const [results, setResults] = React.useState<Record<string, DownstreamDryRunResult>>({});
-  const [error, setError] = React.useState<string | null>(null);
-
-  React.useEffect(() => {
-    let active = true;
-    projectDependents(path).then(
-      (res) => {
-        if (active) setData(res);
-      },
-      (err: unknown) => {
-        if (active) setError(errorMessage(err));
-      },
-    );
-    return () => {
-      active = false;
-    };
-  }, [path]);
 
   if (!data) {
-    return error && (
+    return loadError && (
       <Card className="min-w-0 gap-2.5 p-3.5">
         <h2 className="text-label font-bold text-foreground">Used by</h2>
-        <p role="alert" className="text-caption text-destructive">The dependents could not be loaded: {error}</p>
+        <p role="alert" className="text-caption text-destructive">The dependents could not be loaded: {loadError}</p>
       </Card>
     );
   }
   if (data.dependents.length === 0) return null;
 
-  const handleDryRun = (dependentPath: string) => {
-    setRunningPath(dependentPath);
-    setError(null);
-    runDownstreamDryRun(path, dependentPath, rev).then(
-      (res) => {
-        setResults((prev) => ({ ...prev, [dependentPath]: res }));
-        setRunningPath(null);
-      },
-      (err: unknown) => {
-        setError(errorMessage(err));
-        setRunningPath(null);
-      },
-    );
-  };
+  const dryRun = (dependent: string) =>
+    run(async () => {
+      const result = await runDownstreamDryRun(path, dependent, rev);
+      setResults((all) => ({ ...all, [dependent]: result }));
+    }, dependent);
 
   return (
     <Card className="min-w-0 gap-2.5 p-3.5">
@@ -87,7 +57,7 @@ export function FlakeDependentsCard({ path, rev }: { path: string; rev: string |
 
       <ul className="flex flex-col divide-y divide-border rounded-md border">
         {data.dependents.map((dep) => {
-          const dryRun = results[dep.projectPath];
+          const result = results[dep.projectPath];
           return (
             <li
               key={`${dep.projectPath}:${dep.inputName}`}
@@ -129,12 +99,12 @@ export function FlakeDependentsCard({ path, rev }: { path: string; rev: string |
               </div>
 
               <div className="flex shrink-0 items-center gap-2">
-                {dryRun && (
+                {result && (
                   <a
-                    href={projectHref(dryRun.dependentPath, "/scratch/[id]", { id: String(dryRun.scratchRunId) })}
+                    href={scratchHref(result.dependentPath, result.scratchRunId)}
                     className="font-mono text-accent hover:underline"
                   >
-                    Scratch #{dryRun.scratchRunId} →
+                    Scratch #{result.scratchRunId} →
                   </a>
                 )}
                 {dep.canDryRun && (
@@ -142,10 +112,10 @@ export function FlakeDependentsCard({ path, rev }: { path: string; rev: string |
                     type="button"
                     size="sm"
                     variant="secondary"
-                    disabled={runningPath !== null}
-                    onClick={() => handleDryRun(dep.projectPath)}
+                    disabled={busy}
+                    onClick={() => void dryRun(dep.projectPath)}
                   >
-                    {runningPath === dep.projectPath ? "Queueing…" : `Dry-run against ${targetLabel(rev)}`}
+                    {running.has(dep.projectPath) ? "Queueing…" : `Dry-run against ${targetLabel(rev)}`}
                   </Button>
                 )}
               </div>

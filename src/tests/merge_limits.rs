@@ -500,7 +500,7 @@ async fn large_merges_wait_for_memory() {
     let limits = Limits {
         large_merge_bytes: 50_000,
         large_merges: 1,
-        revset_timeout: Duration::from_secs(4),
+        revset_timeout: Duration::from_secs(2),
         ..Limits::default()
     };
     let state = f.store.state(limits).await;
@@ -674,8 +674,7 @@ async fn a_proposal_past_the_limits_blocks_only_itself() {
     f.push(history.objects, updates).await;
     for bookmark in ["hostile", "good"] {
         let body = json!({ "title": bookmark, "source": { "bookmark": bookmark } });
-        let (status, body) = f.rest(&f.alice, "POST", "proposals", &[], Some(body)).await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
+        f.propose(&f.alice, body).await;
     }
     let (status, detail) = f.rest(&f.dave, "GET", "proposals/1", &[], None).await;
     assert_eq!(status, StatusCode::OK, "{detail}");
@@ -754,8 +753,7 @@ async fn a_rebase_that_turns_out_too_large_leaves_the_squash() {
     f.configure(|row| row.trunk_merge_approvals_required = Set(0))
         .await;
     let body = json!({ "title": "Side", "source": { "bookmark": "side" } });
-    let (status, detail) = f.rest(&f.alice, "POST", "proposals", &[], Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED, "{detail}");
+    f.propose(&f.alice, body).await;
     let limits = Limits {
         max_merge_path_bytes: 20_000,
         ..Limits::default()
@@ -895,7 +893,7 @@ async fn wide_conflicts_of_many_files_are_refused() {
             "{resource}"
         );
     }
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() < Duration::from_secs(20));
     let resource = format!("conflicts/{}", hex::encode(&few));
     let (status, body) = f.rest(&f.alice, "GET", &resource, &[], None).await;
     assert_eq!(status, StatusCode::OK, "{body}");

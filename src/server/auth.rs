@@ -35,10 +35,10 @@ use treat_auth::{
 
 use crate::AppState;
 use crate::server::accounts::Streams;
+use crate::server::db::write_txn;
 use crate::server::entities::{listed_admin, server_invite, user};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::page_cache::Fill;
-use crate::server::projects;
 use crate::server::tokens;
 use crate::server::typeid::{ServerInviteId, UserId};
 
@@ -639,7 +639,7 @@ impl FromTreatRequest<AppState> for ReadCaller {
 /// The reader of the REST API: a [`ReadCaller`] for a request with an `Authorization` header, else
 /// the user of the browser session, or a visitor (`None`) without one.
 #[derive(Clone)]
-pub struct RestReader(pub Option<user::Model>);
+struct RestReader(pub Option<user::Model>);
 
 impl Guard for RestReader {}
 
@@ -907,7 +907,7 @@ pub async fn sync_github_profile(
     let email = resolve_github_email(github, token.access_token(), &profile, &login_lower).await;
 
     // With the write lock from the start, so that a sign-in can't undo a profile edit.
-    let txn = projects::write_txn(state).await?;
+    let txn = write_txn(&state.db).await?;
     let id = &existing.id;
     // GitHub gave the login or the address to this account, so another one that still has it here
     // hasn't signed in since it lost it.
@@ -1073,13 +1073,9 @@ pub async fn github_callback(
     // Without its profile the account may lack its name and its role. The next sign-in tries again.
     let mut answer = response.into_response(sign_in_again(&error, Some(&signed_in.next)));
     if let Err(error) = end_new_session(state, &signed_in.user, &mut answer).await {
-        return response_of(error);
+        return NativeResponse::new().into_response(error);
     }
     answer
-}
-
-fn response_of(error: treat::Error) -> Response {
-    NativeResponse::new().into_response(error)
 }
 
 /// Ends the session of `user` whose cookie `answer` sets, and takes the cookie out.

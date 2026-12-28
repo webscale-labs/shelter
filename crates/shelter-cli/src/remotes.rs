@@ -306,17 +306,6 @@ pub fn tracked_proposals(view: &View, remote: &RemoteName) -> BTreeMap<u64, RefT
         .collect()
 }
 
-/// Writes `remote`'s remote-tracking bookmarks (proposal refs `pr-N@remote`
-/// included, which jj's view holds as remote bookmarks) to the Git refs
-/// `refs/remotes/<remote>/*`, like jj does after each transaction in a
-/// colocated workspace.
-pub fn export_bookmarks(
-    mut_repo: &mut MutableRepo,
-    remote: &RemoteName,
-) -> Result<(), CommandError> {
-    export_remote_bookmarks(mut_repo, remote, |_| true)
-}
-
 /// Makes jj's record of the Git refs `refs/remotes/<remote>/*` that `filter`
 /// accepts match the refs. A command that was killed between writing a ref
 /// and committing its transaction leaves them different, and jj doesn't
@@ -356,7 +345,10 @@ fn read_git_refs(
     Ok(())
 }
 
-/// [`export_bookmarks`] restricted to the names `filter` accepts.
+/// Writes those of `remote`'s remote-tracking bookmarks that `filter` accepts
+/// (jj's view also holds proposal refs `pr-N@remote` as such) to the Git refs
+/// `refs/remotes/<remote>/*`, like jj does after each transaction in a
+/// colocated workspace.
 pub fn export_remote_bookmarks(
     mut_repo: &mut MutableRepo,
     remote: &RemoteName,
@@ -431,9 +423,21 @@ impl RemotesFile {
     }
 }
 
+/// Remote `name` of the current workspace, or its default one.
+pub async fn workspace_remote(
+    ui: &Ui,
+    command: &CommandHelper,
+    name: Option<&str>,
+) -> Result<(String, RemoteEntry), CommandError> {
+    let workspace_command = command.workspace_helper_no_snapshot(ui).await?;
+    RemotesFile::for_workspace(&workspace_command)?
+        .resolve(name)
+        .map_err(user_error)
+}
+
 /// Whether `name` works as a remote: also in the Git refs
 /// `refs/remotes/<name>/…`, and as a file name.
-pub fn is_valid_remote_name(name: &str) -> bool {
+fn is_valid_remote_name(name: &str) -> bool {
     name != "git"
         && is_valid_ref_name(name)
         && name
@@ -509,43 +513,24 @@ pub fn check_format_matches(
     local: &pb::ObjectFormat,
     remote: &pb::ObjectFormat,
 ) -> anyhow::Result<()> {
-    let mut differences = Vec::new();
-    if local.name != remote.name {
-        differences.push(format!("name {:?} vs {:?}", local.name, remote.name));
-    }
-    if local.object_id_length != remote.object_id_length {
-        differences.push(format!(
-            "object id length {} vs {}",
-            local.object_id_length, remote.object_id_length
-        ));
-    }
-    if local.change_id_length != remote.change_id_length {
-        differences.push(format!(
-            "change id length {} vs {}",
-            local.change_id_length, remote.change_id_length
-        ));
-    }
-    for (field, a, b) in [
-        (
-            "root commit id",
-            &local.root_commit_id,
-            &remote.root_commit_id,
-        ),
-        (
-            "root change id",
-            &local.root_change_id,
-            &remote.root_change_id,
-        ),
-        ("empty tree id", &local.empty_tree_id, &remote.empty_tree_id),
-    ] {
-        if a != b {
-            differences.push(format!("{field} {} vs {}", hex::encode(a), hex::encode(b)));
-        }
-    }
+    let fields = |format: &pb::ObjectFormat| {
+        [
+            ("name", format!("{:?}", format.name)),
+            ("object id length", format.object_id_length.to_string()),
+            ("change id length", format.change_id_length.to_string()),
+            ("root commit id", hex::encode(&format.root_commit_id)),
+            ("root change id", hex::encode(&format.root_change_id)),
+            ("empty tree id", hex::encode(&format.empty_tree_id)),
+        ]
+    };
+    let differences = std::iter::zip(fields(local), fields(remote))
+        .filter(|(local, remote)| local != remote)
+        .map(|((field, local), (_, remote))| format!("{field} {local} vs {remote}"))
+        .join(", ");
     if !differences.is_empty() {
         bail!(
-            "the local repository's object format doesn't match the remote's (local vs remote: {})",
-            differences.join(", ")
+            "the local repository's object format doesn't match the remote's (local vs remote: \
+             {differences})"
         );
     }
     Ok(())
@@ -555,18 +540,10 @@ pub fn check_object_format(store: &Store, entry: &RemoteEntry) -> anyhow::Result
     check_format_matches(&local_format(store), &entry.object_format.to_pb()?)
 }
 
-/// Resolves the project reference `reference`, discovers the project and
-/// returns a client for it plus a remote entry describing it. Fails if the
+/// Asks the server for the project of `reference` ([`servers::project_url`]).
+/// Returns a remote entry for it, and what the server said. Fails if the
 /// project doesn't exist.
-pub async fn discover_project(reference: &str) -> anyhow::Result<(Client, RemoteEntry)> {
-    let (client, entry, _) = discover_project_info(reference).await?;
-    Ok((client, entry))
-}
-
-/// [`discover_project`], with what the server said of the project.
-pub async fn discover_project_info(
-    reference: &str,
-) -> anyhow::Result<(Client, RemoteEntry, pb::ProjectInfo)> {
+pub async fn discover_project(reference: &str) -> anyhow::Result<(RemoteEntry, pb::ProjectInfo)> {
     let url = servers::project_url(reference)?;
     let (client, server) = net(Client::discover(&url)).await?;
     let project = net(client.project_info()).await?.with_context(|| {
@@ -577,7 +554,7 @@ pub async fn discover_project_info(
         )
     })?;
     let entry = RemoteEntry::new(&client, &server, &project)?;
-    Ok((client, entry, project))
+    Ok((entry, project))
 }
 
 #[derive(clap::Subcommand, Clone, Debug)]
@@ -619,9 +596,8 @@ pub async fn cmd_remote(
             let remotes = RemotesFile::for_workspace(&workspace_command)?;
             check_new_remote_name(workspace_command.repo().store(), &remotes, &name)
                 .map_err(user_error)?;
-            let (_, entry) = discover_project(&project).await.map_err(user_error)?;
-            let repo_path = workspace_command.repo_path().to_owned();
-            add_remote(ui, command, &repo_path, &name, entry).await?;
+            let (entry, _) = discover_project(&project).await.map_err(user_error)?;
+            add_remote(ui, command, workspace_command.repo_path(), &name, entry).await?;
         }
         RemoteCommand::SetUrl { name, project } => {
             let workspace_command = command.workspace_helper(ui).await?;
@@ -630,7 +606,7 @@ pub async fn cmd_remote(
             if !(RemotesFile::for_workspace(&workspace_command)?.remotes).contains_key(&name) {
                 return Err(no_remote());
             }
-            let (_, mut entry) = discover_project(&project).await.map_err(user_error)?;
+            let (mut entry, _) = discover_project(&project).await.map_err(user_error)?;
             let (mut workspace_command, lock) = lock_workspace(ui, command, &repo_path).await?;
             let mut remotes = RemotesFile::for_workspace(&workspace_command)?;
             let old = remotes.remotes.get(&name).ok_or_else(no_remote)?.clone();
@@ -652,10 +628,9 @@ pub async fn cmd_remote(
             remotes.remotes.insert(name.clone(), entry);
             remotes.save(&repo_path).map_err(user_error)?;
             drop(lock);
-            let config_env = command.config_env();
             trunk::replace(
                 ui,
-                config_env,
+                command.config_env(),
                 &name,
                 &old.default_bookmark,
                 Some(&new_default),
@@ -718,7 +693,7 @@ async fn forget_remote(
     } else {
         format!("remove shelter remote {name}")
     };
-    export_bookmarks(tx.repo_mut(), remote)?;
+    export_remote_bookmarks(tx.repo_mut(), remote, |_| true)?;
     tx.finish(ui, description).await?;
     Ok(true)
 }
@@ -771,16 +746,16 @@ mod tests {
 
     #[test]
     fn remotes_file_round_trip() {
-        let dir = std::env::temp_dir().join(format!("shelter-remotes-test-{}", std::process::id()));
+        let dir = shelter_testing::temp_dir();
+        let dir = dir.path();
+        assert_eq!(RemotesFile::load(dir).unwrap(), RemotesFile::default());
         let mut file = RemotesFile::default();
         file.remotes.insert("origin".into(), entry());
-        file.save(&dir).unwrap();
-        let text = std::fs::read_to_string(remotes_path(&dir)).unwrap();
+        file.save(dir).unwrap();
+        let text = std::fs::read_to_string(remotes_path(dir)).unwrap();
         assert!(text.contains("[remotes.origin.object-format]"), "{text}");
         assert!(text.contains("default-bookmark = \"main\""), "{text}");
-        assert_eq!(RemotesFile::load(&dir).unwrap(), file);
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(RemotesFile::load(&dir).unwrap(), RemotesFile::default());
+        assert_eq!(RemotesFile::load(dir).unwrap(), file);
     }
 
     #[test]

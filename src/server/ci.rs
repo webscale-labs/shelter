@@ -1,7 +1,6 @@
 //! An advisory CI slot in shelter-server. Playpen runs each check in a disposable VM.
 
-use super::ci_automation as automation;
-use super::ci_automation::local_system;
+use super::ci_automation::{self as automation, Job, JobVm};
 pub(crate) use super::ci_automation::{queue_proposal, queue_trunk};
 use super::ci_graph::{BuildGraph, BuildGraphDelta, BuildGraphHead};
 use super::ci_options::CiOptions;
@@ -22,14 +21,17 @@ use anyhow::{Context as _, bail, ensure};
 use jj_lib::backend::{CommitId, TreeValue};
 use jj_lib::repo::Repo as _;
 use sea_orm::sea_query::StringLen;
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult, TransactionTrait as _};
-use shelter_proto::runner::{BuildPlan, JobLimits};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
+use shelter_effects::checkout;
+use shelter_proto::runner::{BuildPlan, JobLimits, RunnerJobStatus};
 use treat::extract::Extract;
 use treat::form::{ActionResult, ValidatedForm};
 
 use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
+use crate::server::db::write_txn;
+use crate::server::entities::user;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::project::Project;
 use crate::server::projects::read_project_header;
@@ -52,8 +54,6 @@ const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_SOURCE_BYTES: usize = 64 << 20;
 const MAX_SOURCE_ENTRIES: usize = 20_000;
 pub(super) const MAX_LOG_BYTES: usize = 64 << 10;
-/// The log of a job for a commit without a flake or Tack entrypoint.
-pub(super) const NO_FLAKE: &str = "No flake.nix or Tack entrypoint (.tack/pins.toml with ci.nix or default.nix) at this revision; no packages or checks to run.";
 /// Why neither this server nor a remote runner builds a commit with submodules.
 pub(super) const NO_SUBMODULES: &str = "Sandbox CI does not fetch submodules";
 /// The line that starts a log whose beginning was dropped.
@@ -124,7 +124,7 @@ pub(super) mod guest {
 
     use shelter_proto::runner::{ReproOutcome, ScipBuild};
 
-    use super::{CacheAccess, CheckStatus, CiOptions, RunUpdates, Runner};
+    use super::{CacheAccess, CheckStatus, Checked, CiOptions, RunUpdates, Runner};
 
     pub(crate) enum Machine {}
 
@@ -189,17 +189,10 @@ pub(super) mod guest {
     pub(crate) async fn check(
         guest: &PreparedGuest,
         _: &[&str],
-        _: Option<&RunUpdates>,
-    ) -> (CheckStatus, String, Option<String>, Option<String>) {
-        match *guest {}
-    }
-
-    pub(crate) async fn check_with_options(
-        guest: &PreparedGuest,
-        _: &[&str],
         _: bool,
+        _: Option<Duration>,
         _: Option<&RunUpdates>,
-    ) -> (CheckStatus, String, Option<String>, Option<String>) {
+    ) -> Checked {
         match *guest {}
     }
 
@@ -207,16 +200,6 @@ pub(super) mod guest {
         pub build_dirs: Vec<String>,
         pub size_bytes: u64,
         pub image_id: String,
-    }
-
-    pub(crate) async fn check_and_build(
-        guest: &PreparedGuest,
-        _: &[&str],
-        _: Duration,
-        _: bool,
-        _: &RunUpdates,
-    ) -> (CheckStatus, String, Option<String>, Option<String>) {
-        match *guest {}
     }
 
     pub(crate) async fn snapshots(guest: &PreparedGuest, _: &[&str]) -> anyhow::Result<Vec<u8>> {
@@ -231,7 +214,6 @@ pub(super) mod guest {
         guest: &PreparedGuest,
         _: &ScipBuild,
         _: &Path,
-        _: u64,
     ) -> anyhow::Result<()> {
         match *guest {}
     }
@@ -277,7 +259,7 @@ pub(super) mod guest {
     pub(crate) async fn eval_attr(
         guest: &PreparedGuest,
         _: &str,
-        _: std::time::Duration,
+        _: Duration,
         _: u64,
     ) -> Result<AttrEvaluation, (CheckStatus, String)> {
         match *guest {}
@@ -298,90 +280,22 @@ pub(crate) struct LiveRunState {
     pub(super) graph: Option<BuildGraph>,
 }
 
+/// What the flake checks and builds of a VM gave.
+pub(crate) struct Checked {
+    pub(crate) status: CheckStatus,
+    pub(crate) log: String,
+    /// The JSON of a [`CheckReport`].
+    pub(crate) report: Option<String>,
+    /// The JSON of a [`BuildGraph`].
+    pub(crate) graph: Option<String>,
+}
+
 pub(super) type RunUpdates = tokio::sync::watch::Sender<Arc<LiveRunState>>;
 
 struct LiveCheck {
     proposal: String,
     commit: String,
     updates: tokio::sync::watch::Receiver<Arc<LiveRunState>>,
-}
-
-/// Adds the `columns` that `table` of an older database lacks, as nullable text.
-pub(super) async fn add_missing_columns(
-    db: &DatabaseConnection,
-    table: &str,
-    columns: &[&str],
-) -> Result<(), DbErr> {
-    #[derive(FromQueryResult)]
-    struct Column {
-        name: String,
-    }
-    let present = Column::find_by_statement(statement(
-        "SELECT name FROM pragma_table_info(?)",
-        [table.into()],
-    ))
-    .all(db)
-    .await?;
-    for column in columns {
-        if !present.iter().any(|present| present.name == *column) {
-            db.execute_raw(statement(
-                &format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"),
-                [],
-            ))
-            .await?;
-        }
-    }
-    Ok(())
-}
-
-pub(crate) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    db.execute_raw(statement(
-        "CREATE TABLE IF NOT EXISTS proposal_ci_runs (
-             proposal_id TEXT NOT NULL REFERENCES proposals (id) ON DELETE CASCADE,
-             commit_id TEXT NOT NULL,
-             status TEXT NOT NULL CHECK (status IN ('running', 'passed', 'failed', 'timed_out', 'error')),
-             log TEXT NOT NULL DEFAULT '',
-             elapsed_ms INTEGER,
-             base_commit_id TEXT,
-             report TEXT,
-             build_graph TEXT,
-             PRIMARY KEY (proposal_id, commit_id)
-         ) WITHOUT ROWID",
-        [],
-    ))
-    .await?;
-    // Runs recorded before candidate identity, structured reports, build graphs, and remote
-    // runners existed stay compatible; missing columns are added non-destructively.
-    add_missing_columns(
-        db,
-        "proposal_ci_runs",
-        &[
-            "base_commit_id",
-            "report",
-            "build_graph",
-            "target_system",
-            "runner_id",
-        ],
-    )
-    .await?;
-    // Older servers claimed their only slot with these. Now the jobs say what runs.
-    for index in ["proposal_ci_one_active", "proposal_ci_one_local_active"] {
-        db.execute_raw(statement(format!("DROP INDEX IF EXISTS {index}"), []))
-            .await?;
-    }
-    ci_shelter_pins::sync_schema(db).await?;
-    automation::sync_schema(db).await
-}
-
-pub(crate) async fn mark_interrupted(db: &DatabaseConnection) -> Result<(), DbErr> {
-    // Only older servers left such rows.
-    db.execute_raw(statement(
-        "UPDATE proposal_ci_runs SET status = 'error', log = 'The server stopped before this run completed.'
-         WHERE status = 'running'",
-        [],
-    ))
-    .await?;
-    automation::recover(db).await
 }
 
 #[treat::schema(rename_all = "snake_case")]
@@ -398,6 +312,17 @@ pub enum CheckStatus {
     Failed,
     TimedOut,
     Error,
+}
+
+impl From<RunnerJobStatus> for CheckStatus {
+    fn from(status: RunnerJobStatus) -> Self {
+        match status {
+            RunnerJobStatus::Passed => Self::Passed,
+            RunnerJobStatus::Failed => Self::Failed,
+            RunnerJobStatus::TimedOut => Self::TimedOut,
+            RunnerJobStatus::Error | RunnerJobStatus::Cancelled => Self::Error,
+        }
+    }
 }
 
 #[treat::schema]
@@ -428,6 +353,18 @@ pub struct CheckStreamEvent {
     pub log_reset: Option<String>,
     /// Changed build graph nodes and new diagnostics since the previous event.
     pub graph_delta: Option<BuildGraphDelta>,
+}
+
+impl CheckStreamEvent {
+    fn snapshot(run: CheckRun, graph: Option<BuildGraph>) -> Self {
+        Self {
+            snapshot: Some(run),
+            snapshot_graph: graph,
+            log_append: None,
+            log_reset: None,
+            graph_delta: None,
+        }
+    }
 }
 
 impl CheckRun {
@@ -485,6 +422,14 @@ struct StoredRun {
     target_system: Option<String>,
     runner_name: Option<String>,
     job_id: Option<i64>,
+}
+
+impl StoredRun {
+    fn with_graph(self) -> (CheckRun, Option<BuildGraph>) {
+        let graph = self.build_graph.as_deref();
+        let graph = graph.and_then(|json| BuildGraph::parse(json).ok());
+        (self.into(), graph)
+    }
 }
 
 impl From<StoredRun> for CheckRun {
@@ -561,8 +506,8 @@ pub struct PrivateInputs {
     pub approved_by: Option<String>,
 }
 
-async fn can_maintain(state: &AppState, viewer: &SignedIn, path: &str) -> ApiResult<bool> {
-    Ok(read_project_header(&state.db, viewer.user(), path)
+async fn can_maintain(state: &AppState, user: &user::Model, path: &str) -> ApiResult<bool> {
+    Ok(read_project_header(&state.db, user, path)
         .await?
         .is_some_and(|header| header.can_maintain))
 }
@@ -586,7 +531,7 @@ pub async fn proposal_check(
     } else {
         super::ci_runners::missing_runner(&state.db, &project.id, local).await?
     };
-    let can_run = enabled && can_maintain(state, &viewer.0, &path).await?;
+    let can_run = enabled && can_maintain(state, viewer.user(), &path).await?;
     let private_inputs = if can_run {
         let withheld = withheld_inputs(state, &project.id, &commit).await?.names;
         let approved_by =
@@ -634,15 +579,13 @@ pub async fn proposal_check_report(
     commit: String,
     id: String,
 ) -> ApiResult<CheckReport> {
-    let project = access::readable(&state.db, &viewer.user().id, &path).await?;
-    require_ci_output(state, Some(&viewer.user().id), &project.id, &commit).await?;
-    let report = match proposal_id(&state.db, &project.id, number).await? {
-        Some(proposal) => stored_report(&state.db, proposal.as_str(), &commit, &id).await?,
-        None => None,
-    };
-    report.ok_or_else(|| {
-        ApiError::not_found("report_not_found", "This run was replaced by a newer one")
-    })
+    let has_id = |json: &str| CheckReportHead::of(json).is_some_and(|head| head.id == id);
+    stored_output(state, &viewer, &path, number, &commit, "report", has_id)
+        .await?
+        .and_then(|json| CheckReport::parse(&json).ok())
+        .ok_or_else(|| {
+            ApiError::not_found("report_not_found", "This run was replaced by a newer one")
+        })
 }
 
 /// The structured build graph of the run of proposal `#number` at `commit`, whose
@@ -656,57 +599,55 @@ pub async fn proposal_check_graph(
     commit: String,
     id: String,
 ) -> ApiResult<BuildGraph> {
-    let project = access::readable(&state.db, &viewer.user().id, &path).await?;
-    require_ci_output(state, Some(&viewer.user().id), &project.id, &commit).await?;
-    let graph = match proposal_id(&state.db, &project.id, number).await? {
-        Some(proposal) => stored_graph(&state.db, proposal.as_str(), &commit, &id).await?,
-        None => None,
+    let has_id = |json: &str| BuildGraphHead::of(json).is_some_and(|head| head.id == id);
+    stored_output(
+        state,
+        &viewer,
+        &path,
+        number,
+        &commit,
+        "build_graph",
+        has_id,
+    )
+    .await?
+    .and_then(|json| BuildGraph::parse(&json).ok())
+    .ok_or_else(|| ApiError::not_found("graph_not_found", "This run was replaced by a newer one"))
+}
+
+/// The JSON in `column` of a check of proposal `#number` at `commit` that `wanted` accepts.
+async fn stored_output(
+    state: &AppState,
+    viewer: &SignedIn,
+    path: &str,
+    number: i64,
+    commit: &str,
+    column: &str,
+    wanted: impl Fn(&str) -> bool,
+) -> ApiResult<Option<String>> {
+    let user = &viewer.user().id;
+    let project = access::readable(&state.db, user, path).await?;
+    require_ci_output(state, Some(user), &project.id, commit).await?;
+    let Some(proposal) = proposal_id(&state.db, &project.id, number).await? else {
+        return Ok(None);
     };
-    graph.ok_or_else(|| {
-        ApiError::not_found("graph_not_found", "This run was replaced by a newer one")
-    })
-}
-
-async fn stored_graph(
-    db: &DatabaseConnection,
-    proposal: &str,
-    commit: &str,
-    id: &str,
-) -> Result<Option<BuildGraph>, DbErr> {
-    let row = db
-        .query_one_raw(statement(
-            "SELECT build_graph FROM proposal_ci_runs
-             WHERE proposal_id = ? AND commit_id = ? AND build_graph IS NOT NULL",
-            [proposal.into(), commit.into()],
-        ))
-        .await?;
-    let Some(row) = row else { return Ok(None) };
-    let json: String = row.try_get_by_index(0)?;
-    if BuildGraphHead::of(&json).is_none_or(|head| head.id != id) {
-        return Ok(None);
+    // One at a time: a commit can have many runs, and each of these is up to 256 KiB.
+    let sql = format!(
+        "SELECT id, {column} FROM sandbox_jobs
+         WHERE kind = 'proposal' AND proposal_id = ? AND commit_id = ? AND id < ? AND {column} IS NOT NULL
+         ORDER BY id DESC LIMIT 1"
+    );
+    let mut before = i64::MAX;
+    loop {
+        let values = [proposal.as_str().into(), commit.into(), before.into()];
+        let Some(row) = state.db.query_one_raw(statement(&sql, values)).await? else {
+            return Ok(None);
+        };
+        let json: String = row.try_get_by_index(1)?;
+        if wanted(&json) {
+            return Ok(Some(json));
+        }
+        before = row.try_get_by_index(0)?;
     }
-    Ok(BuildGraph::parse(&json).ok())
-}
-
-async fn stored_report(
-    db: &DatabaseConnection,
-    proposal: &str,
-    commit: &str,
-    id: &str,
-) -> Result<Option<CheckReport>, DbErr> {
-    let row = db
-        .query_one_raw(statement(
-            "SELECT report FROM proposal_ci_runs
-             WHERE proposal_id = ? AND commit_id = ? AND report IS NOT NULL",
-            [proposal.into(), commit.into()],
-        ))
-        .await?;
-    let Some(row) = row else { return Ok(None) };
-    let json: String = row.try_get_by_index(0)?;
-    if CheckReportHead::of(&json).is_none_or(|head| head.id != id) {
-        return Ok(None);
-    }
-    Ok(CheckReport::parse(&json).ok())
 }
 
 async fn proposal_id(
@@ -734,12 +675,13 @@ async fn read_proposal_system_runs(
         no_runner: bool,
     }
     let rows = Row::find_by_statement(statement(
-        "SELECT j.target_system, j.status, j.effects_ready AS no_runner,
-                COALESCE(r.name, CASE WHEN j.runner_id IS NULL AND j.status != 'queued' AND j.attempt > 0 THEN 'local' ELSE NULL END) AS runner_name
-         FROM sandbox_jobs j
-         LEFT JOIN ci_runners r ON r.id = j.runner_id
-         WHERE j.proposal_id = ? AND j.commit_id = ? AND j.kind = 'proposal'
-         ORDER BY j.id DESC",
+        format!(
+            "SELECT j.target_system, j.status, j.effects_ready AS no_runner,
+                    {RUNNER_NAME} AS runner_name
+             FROM sandbox_jobs j LEFT JOIN ci_runners r ON r.id = j.runner_id
+             WHERE j.proposal_id = ? AND j.commit_id = ? AND j.kind = 'proposal'
+             ORDER BY j.id DESC"
+        ),
         [proposal.as_str().into(), commit.into()],
     ))
     .all(db)
@@ -760,8 +702,12 @@ async fn read_proposal_system_runs(
     Ok(out)
 }
 
-/// The checks of `commit` on all systems together. Once they are over, it has the output of a system
-/// where they failed, if there is one.
+/// SQL for the name of the runner `r` of the job `j`, if it started.
+const RUNNER_NAME: &str = "coalesce(r.name, CASE WHEN j.runner_id IS NULL AND j.status <> 'queued'
+         AND j.attempt > 0 THEN 'local' END)";
+
+/// The checks of `commit` on all systems together: until they are over, one that runs or waits, whose live
+/// output comes from elsewhere. Then the last one that failed, or without that the last one.
 async fn read_run_with_graph(
     state: &AppState,
     proposal: &ProposalId,
@@ -773,53 +719,30 @@ async fn read_run_with_graph(
         return Ok(None);
     };
     let pending = matches!(status, CheckStatus::Queued | CheckStatus::Running);
-    let mut row = None;
-    if !pending {
-        row = StoredRun::find_by_statement(statement(
-            "SELECT p.status, p.log, p.elapsed_ms, p.report, p.build_graph,
-                    COALESCE(p.target_system, 'x86_64-linux') AS target_system,
-                    COALESCE(r.name, CASE WHEN p.runner_id IS NULL AND coalesce(j.attempt, 1) > 0 THEN 'local' END) AS runner_name,
-                    j.id AS job_id
-             FROM proposal_ci_runs p
-             LEFT JOIN ci_runners r ON r.id = p.runner_id
-             LEFT JOIN sandbox_jobs j ON j.id = (
-                 SELECT MAX(j2.id) FROM sandbox_jobs j2 WHERE j2.proposal_id = p.proposal_id AND j2.commit_id = p.commit_id
-                     AND j2.target_system = COALESCE(p.target_system, 'x86_64-linux'))
-             WHERE p.proposal_id = ? AND p.commit_id = ?",
-            [proposal.as_str().into(), commit.into()],
-        ))
-        .one(&state.db)
-        .await?;
-    }
-    if row.is_none() {
-        // The live output of a pending one comes from elsewhere.
-        row = StoredRun::find_by_statement(statement(
+    let row = StoredRun::find_by_statement(statement(
+        format!(
             "SELECT j.status, CASE WHEN ?4 THEN '' ELSE coalesce(j.log, '') END AS log,
-                    NULL AS elapsed_ms, NULL AS report,
-                    CASE WHEN NOT ?4 THEN j.build_graph END AS build_graph, j.target_system,
-                    COALESCE(r.name, CASE WHEN j.runner_id IS NULL AND j.status != 'queued' AND j.attempt > 0 THEN 'local' END) AS runner_name,
-                    j.id AS job_id
-             FROM sandbox_jobs j
-             LEFT JOIN ci_runners r ON r.id = j.runner_id
-             WHERE j.kind = 'proposal' AND j.proposal_id = ?1 AND j.commit_id = ?2 AND j.status = ?3
-             ORDER BY j.id DESC LIMIT 1",
-            [
-                proposal.as_str().into(),
-                commit.into(),
-                sea_orm::ActiveEnum::to_value(&status).into(),
-                pending.into(),
-            ],
-        ))
-        .one(&state.db)
-        .await?;
-    }
+                    iif(?4, NULL, j.elapsed_ms) AS elapsed_ms, iif(?4, NULL, j.report) AS report,
+                    iif(?4, NULL, j.build_graph) AS build_graph, j.target_system,
+                    {RUNNER_NAME} AS runner_name, j.id AS job_id
+             FROM (SELECT j.* {}) j LEFT JOIN ci_runners r ON r.id = j.runner_id
+             ORDER BY j.effects_ready,
+                 CASE j.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'passed' THEN 3 ELSE 2 END,
+                 j.finished_at DESC, j.id DESC LIMIT 1",
+            counted_checks("?1", "?2", "?3")
+        ),
+        [
+            proposal.as_str().into(),
+            commit.into(),
+            local.into(),
+            pending.into(),
+        ],
+    ))
+    .one(&state.db)
+    .await?;
     Ok(row.map(|mut stored| {
         stored.status = status;
-        let graph = stored
-            .build_graph
-            .as_deref()
-            .and_then(|json| BuildGraph::parse(json).ok());
-        (CheckRun::from(stored), graph)
+        stored.with_graph()
     }))
 }
 
@@ -840,24 +763,20 @@ async fn read_scratch_run(
     job: i64,
 ) -> Result<Option<(CheckRun, Option<BuildGraph>)>, DbErr> {
     let row = StoredRun::find_by_statement(statement(
-        "SELECT CASE j.status WHEN 'superseded' THEN 'error' ELSE j.status END AS status,
-                CASE j.status WHEN 'superseded' THEN 'A newer run replaced this one before it started.'
-                              ELSE coalesce(j.log, '') END AS log,
-                NULL AS elapsed_ms, NULL AS report, j.build_graph, j.target_system,
-                COALESCE(r.name, CASE WHEN j.runner_id IS NULL AND j.status != 'queued' AND j.attempt > 0 THEN 'local' END) AS runner_name,
-                j.id AS job_id
-         FROM sandbox_jobs j
-         LEFT JOIN ci_runners r ON r.id = j.runner_id
-         WHERE j.id = ? AND j.project_id = ? AND j.kind = 'scratch'",
+        format!(
+            "SELECT iif(j.status = 'superseded', 'error', j.status) AS status,
+                    CASE j.status WHEN 'superseded' THEN 'A newer run replaced this one before it started.'
+                                  ELSE coalesce(j.log, '') END AS log,
+                    NULL AS elapsed_ms, NULL AS report, j.build_graph, j.target_system,
+                    {RUNNER_NAME} AS runner_name, j.id AS job_id
+             FROM sandbox_jobs j LEFT JOIN ci_runners r ON r.id = j.runner_id
+             WHERE j.id = ? AND j.project_id = ? AND j.kind = 'scratch'"
+        ),
         [job.into(), project.as_str().into()],
     ))
     .one(db)
     .await?;
-    Ok(row.map(|stored| {
-        let graph = stored.build_graph.as_deref();
-        let graph = graph.and_then(|json| BuildGraph::parse(json).ok());
-        (CheckRun::from(stored), graph)
-    }))
+    Ok(row.map(StoredRun::with_graph))
 }
 
 /// The rows of `sandbox_jobs`, as `j`, that decide about a proposal's commit: the newest check for
@@ -878,19 +797,17 @@ fn counted_checks(proposal: &str, commit: &str, local: &str) -> String {
 
 /// An SQL expression: the [`CheckStatus`] of a proposal's commit on all systems together, or `NULL`
 /// if it was never checked. It is pending until every system's check is over, and passed only if
-/// each passed. A system whose last runner is gone only counts if there is no other. The page, the merge gate and the merge of lockfile updates all go by this. The
-/// arguments are those of [`counted_checks`].
+/// each passed. A system whose last runner is gone only counts if there is no other. The page, the merge
+/// gate and the merge of lockfile updates all go by this. The arguments are those of [`counted_checks`].
 ///
 /// `effects_ready` marks a job that ended because its last runner was gone.
 pub(crate) fn run_status_sql(proposal: &str, commit: &str, local: &str) -> String {
     let checks = counted_checks(proposal, commit, local);
     format!(
-        "coalesce(
-             (SELECT j.status {checks}
-              ORDER BY j.effects_ready, CASE j.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'failed' THEN 2
-                                     WHEN 'timed_out' THEN 3 WHEN 'passed' THEN 5 ELSE 4 END
-              LIMIT 1),
-             (SELECT status FROM proposal_ci_runs WHERE proposal_id = {proposal} AND commit_id = {commit}))"
+        "(SELECT j.status {checks}
+          ORDER BY j.effects_ready, CASE j.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'failed' THEN 2
+                                 WHEN 'timed_out' THEN 3 WHEN 'passed' THEN 5 ELSE 4 END
+          LIMIT 1)"
     )
 }
 
@@ -905,11 +822,8 @@ pub(crate) async fn recorded_run(
     let sql = format!(
         "SELECT status, base_commit_id FROM (
              SELECT {} AS status,
-                    CASE WHEN EXISTS (SELECT 1 {checks})
-                         THEN (SELECT CASE WHEN count(DISTINCT coalesce(j.before_commit, '')) = 1
-                                           THEN max(j.before_commit) END {checks} AND j.effects_ready = 0)
-                         ELSE (SELECT base_commit_id FROM proposal_ci_runs
-                               WHERE proposal_id = ?1 AND commit_id = ?2) END AS base_commit_id
+                    (SELECT CASE WHEN count(DISTINCT coalesce(j.before_commit, '')) = 1
+                                 THEN max(j.before_commit) END {checks} AND j.effects_ready = 0) AS base_commit_id
          ) WHERE status IS NOT NULL",
         run_status_sql("?1", "?2", "?3"),
         checks = counted_checks("?1", "?2", "?3"),
@@ -1021,13 +935,7 @@ pub(crate) async fn follow_run(
     let pending = initial.pending();
     let prev_log = initial.log.clone();
     let prev_graph = initial_graph.clone();
-    let first = CheckStreamEvent {
-        snapshot: Some(initial),
-        snapshot_graph: initial_graph,
-        log_append: None,
-        log_reset: None,
-        graph_delta: None,
-    };
+    let first = CheckStreamEvent::snapshot(initial, initial_graph);
     let target = (
         state.clone(),
         user.clone(),
@@ -1085,13 +993,7 @@ pub(crate) async fn follow_run(
             let event = if !run.pending() || changed {
                 prev_log = run.log.clone();
                 prev_graph = graph.clone();
-                CheckStreamEvent {
-                    snapshot: Some(run.clone()),
-                    snapshot_graph: graph.clone(),
-                    log_append: None,
-                    log_reset: None,
-                    graph_delta: None,
-                }
+                CheckStreamEvent::snapshot(run.clone(), graph)
             } else {
                 let (log_append, log_reset) = if run.log == prev_log {
                     (None, None)
@@ -1141,26 +1043,35 @@ pub async fn run_proposal_check(
     viewer: Extract<SignedIn>,
     form: ValidatedForm<RunProposalCheckForm>,
 ) -> ActionResult<()> {
-    let form = form.into_inner();
-    let path = access::project_path(state, &viewer.user().id, &form.path).await?;
+    Ok(start_proposal_check(state, viewer.user(), &form.into_inner()).await?)
+}
+
+async fn start_proposal_check(
+    state: &AppState,
+    user: &user::Model,
+    form: &RunProposalCheckForm,
+) -> ApiResult<()> {
+    let path = access::project_path(state, &user.id, &form.path).await?;
     if is_wiki(path.as_str()) {
-        return Err(ApiError::bad_request("ci_disabled", "A wiki has no sandbox checks").into());
+        return Err(ApiError::bad_request(
+            "ci_disabled",
+            "A wiki has no sandbox checks",
+        ));
     }
-    if !can_maintain(state, &viewer.0, &form.path).await? {
-        return Err(ApiError::forbidden("Only project maintainers can run checks").into());
+    if !can_maintain(state, user, &form.path).await? {
+        return Err(ApiError::forbidden(
+            "Only project maintainers can run checks",
+        ));
     }
-    let user = viewer.user();
-    let project_row = access::readable(&state.db, &viewer.user().id, &form.path).await?;
-    let project_id = project_row.id;
+    let project_id = access::readable(&state.db, &user.id, &form.path).await?.id;
     let detail = crate::server::proposals::service::detail(state, user, &path, form.number).await?;
     let local = state.ci.is_some();
-    let systems = super::ci_runners::check_systems(&state.db, &project_id, local)
-        .await
-        .map_err(ApiError::from)?;
+    let systems = super::ci_runners::check_systems(&state.db, &project_id, local).await?;
     if systems.is_empty() {
-        return Err(
-            ApiError::bad_request("ci_disabled", "No CI runner takes this project's jobs").into(),
-        );
+        return Err(ApiError::bad_request(
+            "ci_disabled",
+            "No CI runner takes this project's jobs",
+        ));
     }
     let is_current = detail.groups.iter().any(|group| {
         group.id == form.group
@@ -1171,8 +1082,7 @@ pub async fn run_proposal_check(
         return Err(ApiError::conflict(
             "stale_state",
             "The check target changed. Refresh the proposal and try again.",
-        )
-        .into());
+        ));
     }
     require_ci_output(state, Some(&user.id), &project_id, &form.commit).await?;
     let withheld = withheld_inputs(state, &project_id, &form.commit).await?;
@@ -1182,8 +1092,7 @@ pub async fn run_proposal_check(
             "stale_state",
             "The private inputs that this check would allow changed. Refresh the proposal and look at \
              them again.",
-        )
-        .into());
+        ));
     }
     let base = detail.proposal.base_commit_id.clone().ok_or_else(|| {
         ApiError::conflict(
@@ -1193,20 +1102,13 @@ pub async fn run_proposal_check(
     })?;
     let proposal = &detail.proposal.id;
     // Two at once must not both find that nothing runs.
-    let txn = state
-        .db
-        .begin_with_options(super::ci_effects::immediate())
-        .await
-        .map_err(ApiError::from)?;
-    let run = recorded_run(&txn, proposal, &form.commit, local)
-        .await
-        .map_err(ApiError::from)?;
+    let txn = write_txn(&state.db).await?;
+    let run = recorded_run(&txn, proposal, &form.commit, local).await?;
     if run.is_some_and(|run| matches!(run.status, CheckStatus::Queued | CheckStatus::Running)) {
         return Err(ApiError::conflict(
             "ci_busy",
             "The checks of this commit are queued or running already",
-        )
-        .into());
+        ));
     }
     let run = automation::ProposalRun {
         project: &project_id,
@@ -1219,14 +1121,10 @@ pub async fn run_proposal_check(
     if !withheld.names.is_empty() {
         ci_shelter_pins::approve_inputs(&txn, &project_id, &form.commit, &user.id, &withheld)
             .await?;
-        automation::evaluate_again(&txn, &project_id, &form.commit, form.number, local)
-            .await
-            .map_err(ApiError::from)?;
+        automation::evaluate_again(&txn, &project_id, &form.commit, form.number, local).await?;
     }
-    automation::queue_checks(&txn, &run, local)
-        .await
-        .map_err(ApiError::from)?;
-    txn.commit().await.map_err(ApiError::from)?;
+    automation::queue_checks(&txn, &run, local).await?;
+    txn.commit().await?;
     state.runner_hub.notify_jobs();
     Ok(())
 }
@@ -1275,7 +1173,7 @@ pub(super) fn live_updates(runner: &Runner, proposal: String, commit: &str) -> R
 pub(super) async fn run(
     state: &AppState,
     runner: &Runner,
-    job: &automation::Job,
+    job: &Job,
 ) -> anyhow::Result<automation::Outcome> {
     let start = Instant::now();
     let proposal = job
@@ -1283,21 +1181,20 @@ pub(super) async fn run(
         .as_deref()
         .context("Missing proposal of a check")?;
     let updates = live_updates(runner, proposal.to_owned(), &job.commit_id);
+    let (commit, access) = (&job.commit_id, CacheAccess::Read);
+    let started = JobVm::start(state, runner, job, commit, access, Some(&updates)).await;
+    let result = match started {
+        Ok(Some(vm)) => {
+            let result = check_proposal(state, &vm, job, &updates).await;
+            vm.close().await;
+            result
+        }
+        Ok(None) => Ok(automation::Outcome::no_flake()),
+        Err(error) => Err(error),
+    };
     // Without the updates' sender, who follows the run waits for what is stored.
-    let result = run_isolated(
-        state,
-        runner,
-        proposal,
-        &job.commit_id,
-        Some(job.id),
-        &updates,
-    )
-    .await;
     *runner.live.lock() = None;
-    let (status, log, report, build_graph) = result?;
-    let mut outcome = automation::Outcome::without_manifest(status, log);
-    outcome.build_graph = build_graph;
-    outcome.report = report;
+    let mut outcome = result?;
     outcome.elapsed_ms = i32::try_from(start.elapsed().as_millis()).ok();
     Ok(outcome)
 }
@@ -1308,7 +1205,7 @@ pub(crate) async fn reported_commits(
     proposal: &ProposalId,
 ) -> Result<Vec<String>, DbErr> {
     db.query_all_raw(statement(
-        "SELECT commit_id FROM proposal_ci_runs WHERE proposal_id = ? AND report IS NOT NULL",
+        "SELECT DISTINCT commit_id FROM sandbox_jobs WHERE proposal_id = ? AND report IS NOT NULL",
         [proposal.as_str().into()],
     ))
     .await?
@@ -1325,7 +1222,7 @@ pub(crate) async fn clear_reports(
 ) -> Result<(), DbErr> {
     for commit in commits {
         db.execute_raw(statement(
-            "UPDATE proposal_ci_runs SET report = NULL WHERE proposal_id = ? AND commit_id = ?",
+            "UPDATE sandbox_jobs SET report = NULL WHERE proposal_id = ? AND commit_id = ?",
             [proposal.as_str().into(), commit.as_str().into()],
         ))
         .await?;
@@ -1333,190 +1230,59 @@ pub(crate) async fn clear_reports(
     Ok(())
 }
 
-/// Shows the output of the proposal job `job`, which has just ended, as that of its commit. What
-/// passed doesn't replace the output of another system where the checks failed.
-pub(super) async fn show_checks(
-    db: &impl ConnectionTrait,
-    job: &automation::Job,
-    passed: bool,
-    report: Option<String>,
-    elapsed_ms: Option<i32>,
-) -> Result<(), DbErr> {
-    #[derive(FromQueryResult)]
-    struct Failed {
-        id: i64,
-        shown: bool,
-    }
-    let proposal = job.proposal_id.as_deref().unwrap_or_default();
-    let mut failed = None;
-    if passed {
-        failed = Failed::find_by_statement(statement(
-            "SELECT j.id, EXISTS (
-                 SELECT 1 FROM proposal_ci_runs p
-                 WHERE p.proposal_id = j.proposal_id AND p.commit_id = j.commit_id
-                   AND p.target_system = j.target_system AND p.status = j.status) AS shown
-             FROM sandbox_jobs j
-             WHERE j.kind = 'proposal' AND j.proposal_id = ?1 AND j.commit_id = ?2
-               AND j.target_system <> ?3 AND j.effects_ready = 0 AND j.status IN ('failed', 'timed_out', 'error')
-               AND j.id = (SELECT max(o.id) FROM sandbox_jobs o
-                           WHERE o.kind = 'proposal' AND o.proposal_id = ?1 AND o.commit_id = ?2
-                             AND o.target_system = j.target_system)
-             ORDER BY shown DESC, j.id LIMIT 1",
-            [
-                proposal.into(),
-                job.commit_id.as_str().into(),
-                job.target_system.as_str().into(),
-            ],
-        ))
-        .one(db)
-        .await?;
-    }
-    let (id, report, elapsed_ms) = match failed {
-        Some(failed) if failed.shown => return Ok(()),
-        Some(failed) => (failed.id, None, None),
-        None => (job.id, report, elapsed_ms),
-    };
-    db.execute_raw(statement(
-        "INSERT INTO proposal_ci_runs
-             (proposal_id, commit_id, base_commit_id, target_system, runner_id, status, log,
-              build_graph, report, elapsed_ms)
-         SELECT proposal_id, commit_id, before_commit, target_system, runner_id, status,
-                coalesce(log, ''), build_graph, ?, ?
-         FROM sandbox_jobs WHERE id = ?
-         ON CONFLICT (proposal_id, commit_id) DO UPDATE SET
-             base_commit_id = excluded.base_commit_id, target_system = excluded.target_system,
-             runner_id = excluded.runner_id, status = excluded.status, log = excluded.log,
-             build_graph = excluded.build_graph, report = excluded.report,
-             elapsed_ms = excluded.elapsed_ms",
-        [report.into(), elapsed_ms.into(), id.into()],
-    ))
-    .await?;
-    Ok(())
-}
-
-/// Shows why the proposal job `job` ended without a runner, unless another system has something to say.
-pub(super) async fn show_abandoned(
-    db: &impl ConnectionTrait,
-    job: &automation::Job,
-    local: bool,
-) -> Result<(), DbErr> {
-    let others = format!(
-        "SELECT 1 {} AND j.effects_ready = 0 LIMIT 1",
-        counted_checks("?1", "?2", "?3")
-    );
-    let proposal = job.proposal_id.as_deref().unwrap_or_default();
-    let values = [proposal.into(), job.commit_id.as_str().into(), local.into()];
-    if db.query_one_raw(statement(others, values)).await?.is_none() {
-        show_checks(db, job, false, None, None).await?;
-    }
-    Ok(())
-}
-
-async fn run_isolated(
-    state: &AppState,
-    runner: &Runner,
-    proposal: &str,
-    commit: &str,
-    job_id: Option<i64>,
-    updates: &RunUpdates,
-) -> anyhow::Result<(CheckStatus, String, Option<String>, Option<String>)> {
-    let checkout = export_proposal(state, proposal, commit).await?;
-    if !checkout.has_nix_entrypoint()? {
-        return Ok((CheckStatus::Passed, NO_FLAKE.into(), None, None));
-    }
-    updates.send_replace(Arc::new(LiveRunState {
-        run: CheckRun::running("Preparing locked dependencies…".into()),
-        graph: None,
-    }));
-    let guest = guest::start(state, runner, &checkout, job_id, None, CacheAccess::Read).await?;
-    let result = check_proposal(state, &guest, &checkout, job_id, updates).await;
-    guest.close().await;
-    result
-}
-
 /// Runs the checks, and builds the packages that the proposal changes to compare their closures
 /// with trunk's.
 async fn check_proposal(
     state: &AppState,
-    guest: &guest::PreparedGuest,
-    checkout: &Checkout,
-    job_id: Option<i64>,
+    vm: &JobVm,
+    job: &Job,
     updates: &RunUpdates,
-) -> anyhow::Result<(CheckStatus, String, Option<String>, Option<String>)> {
-    let project_id = checkout.project_id();
-    let (manifest, failure) = match automation::evaluate(guest).await {
-        Ok((manifest, _)) => (Some(manifest), None),
-        Err(failure) => (None, Some(failure)),
-    };
-    let plan = match &manifest {
-        Some(manifest) => {
-            automation::plan_proposal(
-                state,
-                &checkout.project,
-                &project_id,
-                &checkout.commit,
-                manifest,
-                local_system(),
-            )
-            .await
+) -> anyhow::Result<automation::Outcome> {
+    let (guest, project) = (&vm.guest, &vm.checkout.project);
+    let (project_id, commit, system) = (&job.project_id, &job.commit_id, &*job.target_system);
+    let evaluated = automation::evaluate(guest).await;
+    let plan = match &evaluated {
+        Ok((manifest, _)) => {
+            automation::plan_proposal(state, project, project_id, commit, manifest, system).await
         }
-        None => BuildPlan::default(),
+        Err(_) => BuildPlan::default(),
     };
     let packages: Vec<&str> = plan.packages.iter().map(String::as_str).collect();
     let limit = Duration::from_secs(JobLimits::default().proposal_build_secs);
-    let mut result =
-        guest::check_and_build(guest, &packages, limit, job_id.is_some(), updates).await;
-    let (status, log) = (result.0, &mut result.1);
+    let mut checked = guest::check(guest, &packages, true, Some(limit), Some(updates)).await;
     if !plan.note.is_empty() {
-        let _ = write!(log, "\n\n{}", plan.note);
+        let _ = write!(checked.log, "\n\n{}", plan.note);
     }
-    if let Some(manifest) = &manifest
+    if let Ok((manifest, _)) = &evaluated
         && !packages.is_empty()
-        && matches!(status, CheckStatus::Passed | CheckStatus::Failed)
+        && matches!(checked.status, CheckStatus::Passed | CheckStatus::Failed)
     {
         let recorded = async {
             let snapshots = guest::snapshots(guest, &packages).await?;
-            automation::record_proposal_snapshots(
-                &checkout.project,
-                &checkout.commit,
-                &manifest.packages(),
-                &snapshots,
-            )
-            .await
+            let packages = manifest.packages();
+            automation::record_proposal_snapshots(project, commit, &packages, &snapshots).await
         };
         if let Err(error) = recorded.await {
             let _ = write!(
-                log,
+                checked.log,
                 "\n\nThe packages' closures are not compared: {error:#}"
             );
         }
     }
-    if matches!(status, CheckStatus::Failed | CheckStatus::TimedOut)
-        && let Some(job_id) = job_id
-    {
-        super::ci_debug::capture_failure_snapshot(
-            state,
-            job_id,
-            &project_id,
-            &checkout.commit,
-            local_system(),
-            guest,
-            result.3.as_deref(),
-        )
-        .await;
-    }
-    match (&manifest, failure) {
-        (Some(manifest), _) => {
-            automation::fail_on_eval_errors(manifest, local_system(), &mut result.0, &mut result.1);
+    super::ci_debug::capture_if_failed(state, job, guest, &checked).await;
+    let log = &mut checked.log;
+    match evaluated {
+        Ok((manifest, _)) => {
+            automation::fail_on_eval_errors(&manifest, system, &mut checked.status, log);
         }
         // Nobody knows then whether trunk could be built.
-        (None, Some((status, message))) if result.0 == CheckStatus::Passed => {
-            result.0 = status;
-            let _ = write!(result.1, "\n\nThe checks passed, but: {message}");
+        Err((status, message)) if checked.status == CheckStatus::Passed => {
+            checked.status = status;
+            let _ = write!(log, "\n\nThe checks passed, but: {message}");
         }
-        _ => {}
+        Err(_) => {}
     }
-    Ok(result)
+    Ok(checked.into())
 }
 
 /// Drops what exceeds [`MAX_LOG_BYTES`] from the start of `log`, before it is stored.
@@ -1528,30 +1294,6 @@ pub(super) fn limit_log(log: &mut String) {
     if log.len() > MAX_LOG_BYTES {
         prefix_tail(log, TRUNCATED);
     }
-}
-
-/// Exports `commit` of the proposal's project.
-async fn export_proposal(
-    state: &AppState,
-    proposal: &str,
-    commit: &str,
-) -> anyhow::Result<Checkout> {
-    let project = proposal_project(&state.db, proposal).await?;
-    export_source(state, &project, commit).await
-}
-
-/// The project of `proposal`.
-async fn proposal_project(db: &DatabaseConnection, proposal: &str) -> anyhow::Result<ProjectId> {
-    let project = db
-        .query_one_raw(statement(
-            "SELECT w.project_id FROM proposals p JOIN work_items w ON w.id = p.work_item_id
-             WHERE p.id = ?",
-            [proposal.into()],
-        ))
-        .await?
-        .context("The proposal no longer exists")?
-        .try_get_by_index(0)?;
-    Ok(project)
 }
 
 /// The files of a commit in a temporary directory.
@@ -1574,45 +1316,11 @@ impl Checkout {
 
     /// Whether the commit has a flake at its root.
     pub(super) fn has_flake(&self) -> anyhow::Result<bool> {
-        match self.source().join("flake.nix").symlink_metadata() {
-            Ok(meta) => {
-                ensure!(meta.is_file(), "The root flake.nix is not a regular file");
-                Ok(true)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error.into()),
-        }
+        checkout::has_flake(&self.source())
     }
 
-    /// Whether the commit has an evaluable Nix entrypoint at its root: either a regular
-    /// `flake.nix`, or a regular `.tack/pins.toml` paired with a regular root `ci.nix` or
-    /// `default.nix`. Without one, a job has nothing to run and passes with [`NO_FLAKE`].
     pub(super) fn has_nix_entrypoint(&self) -> anyhow::Result<bool> {
-        if self.has_flake()? {
-            return Ok(true);
-        }
-        let tack_dir = self.source().join(".tack");
-        match tack_dir.symlink_metadata() {
-            Ok(meta) => ensure!(meta.is_dir(), "The root .tack entry is not a directory"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
-        }
-        match tack_dir.join("pins.toml").symlink_metadata() {
-            Ok(meta) => ensure!(meta.is_file(), ".tack/pins.toml is not a regular file"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
-        }
-        for name in ["ci.nix", "default.nix"] {
-            match self.source().join(name).symlink_metadata() {
-                Ok(meta) => {
-                    ensure!(meta.is_file(), "The root {name} is not a regular file");
-                    return Ok(true);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(false)
+        checkout::has_nix_entrypoint(&self.source())
     }
 }
 
@@ -1713,7 +1421,7 @@ async fn export(
                         _ => bail!("The selected commit has an unsupported tree entry"),
                     }
                 }
-                set_mtimes(&source, commit_mtime(&commit))?;
+                checkout::set_mtimes(&source, commit_mtime(&commit))?;
                 anyhow::Ok(())
             })
         })
@@ -1722,59 +1430,9 @@ async fn export(
     Ok(snapshot.project().clone())
 }
 
-/// Gives `path` and everything below it the time `mtime`. A flake can read the newest one of its
-/// source (`self.lastModified`), so without this its outputs would depend on when they were
-/// evaluated and not only on the commit.
-fn set_mtimes(path: &Path, mtime: u64) -> std::io::Result<()> {
-    if path.symlink_metadata()?.is_dir() {
-        for entry in std::fs::read_dir(path)? {
-            set_mtimes(&entry?.path(), mtime)?;
-        }
-    }
-    let time = filetime::FileTime::from_unix_time(mtime.cast_signed(), 0);
-    filetime::set_symlink_file_times(path, time, time)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn a_proposal_check_follows_its_project_to_another_path() {
-        use crate::tests::fixture::ProjectFixture;
-        use crate::tests::objects::Objects;
-        use crate::tests::{create_project, update};
-
-        let f = ProjectFixture::new("alice/props").await;
-        let mut objects = Objects::new();
-        let base = objects.commit_files(1, &[], "base", &[("a.txt", "a\n")]);
-        let tip = objects.commit_files(2, &[&base], "tip", &[("a.txt", "b\n")]);
-        let bookmarks = vec![
-            update("main", None, Some(&base)),
-            update("feature", None, Some(&tip)),
-        ];
-        f.push(objects, bookmarks).await;
-        let tip = hex::encode(tip);
-        let source = serde_json::json!({ "title": "t", "body": "", "cuts": [],
-            "source": { "bookmark": "feature" } });
-        let (status, detail) = f
-            .rest(&f.alice, "POST", "proposals", &[], Some(source))
-            .await;
-        assert_eq!(status, 201, "{detail}");
-        let proposal = f.row(1).await.unwrap().proposal.id;
-        let id = f.project().await.id;
-        let export = async || export_proposal(&f.state, proposal.as_str(), &tip).await;
-        for moved in [false, true] {
-            if moved {
-                f.relocate("alice/old").await;
-                create_project(&f.app, f.path).await;
-            }
-            let checkout = export().await.unwrap();
-            assert_eq!(checkout.project.id, id, "{moved}");
-            let read = std::fs::read_to_string(checkout.source().join("a.txt")).unwrap();
-            assert_eq!(read, "b\n", "{moved}");
-        }
-    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -1948,18 +1606,12 @@ mod tests {
         f.push(objects, bookmarks).await;
         let body = serde_json::json!({ "title": "t", "cuts": [change(2)],
             "source": { "bookmark": "feature" } });
-        let (status, detail) = f.rest(&f.alice, "POST", "proposals", &[], Some(body)).await;
-        assert_eq!(status, 201, "{detail}");
+        f.propose(&f.alice, body).await;
         let proposal = f.row(1).await.unwrap().proposal.id;
         let report = async |commit: &[u8]| {
-            let sql = "INSERT INTO proposal_ci_runs (proposal_id, commit_id, status, report)
-                 VALUES (?, ?, 'passed', '{}')";
-            let values = [proposal.as_str().into(), hex::encode(commit).into()];
-            f.state
-                .db
-                .execute_raw(statement(sql, values))
-                .await
-                .unwrap();
+            let commit = hex::encode(commit);
+            f.add_check(proposal.as_str(), &commit, None, "passed", Some("{}"))
+                .await;
         };
         let reported = async || {
             let mut commits = reported_commits(&f.state.db, &proposal).await.unwrap();
@@ -1995,37 +1647,6 @@ mod tests {
         let moved = vec![update("feature", Some(&amended), Some(&last))];
         f.push(objects, moved).await;
         assert_eq!(reported().await, ids(&[&first]));
-    }
-
-    #[tokio::test]
-    async fn a_stored_report_is_read_back_until_the_next_run() {
-        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
-        db.execute_unprepared("CREATE TABLE proposals (id TEXT PRIMARY KEY); INSERT INTO proposals VALUES ('proposal')")
-            .await.unwrap();
-        sync_schema(&db).await.unwrap();
-        let json = r#"{"summary":{"passed":5000,"failed":0,"skipped":0,"error":0,"flaky":0},
-            "results":[{"check":"unit","name":"a","status":"passed"}]}"#;
-        let report = CheckReport::parse(json).unwrap();
-        let old = r#"{"results":[{"check":"unit","name":"a","status":"passed"}]}"#;
-        let id = CheckReportHead::of(json).unwrap().id;
-        for (stored, expected) in [(Some(json), Some(&report)), (Some(old), None), (None, None)] {
-            db.execute_raw(statement(
-                "INSERT OR REPLACE INTO proposal_ci_runs (proposal_id, commit_id, status, report)
-                 VALUES ('proposal', 'tip', 'failed', ?)",
-                [stored.into()],
-            ))
-            .await
-            .unwrap();
-            let read = stored_report(&db, "proposal", "tip", &id).await.unwrap();
-            assert_eq!(read.as_ref(), expected, "{stored:?}");
-            let other = stored_report(&db, "proposal", "tip", "another run").await;
-            assert_eq!(other.unwrap(), None, "{stored:?}");
-            let head = stored.and_then(CheckReportHead::of);
-            assert_eq!(
-                head.map(|head| head.summary),
-                expected.map(|report| report.summary)
-            );
-        }
     }
 
     #[test]

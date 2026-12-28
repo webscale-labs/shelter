@@ -76,54 +76,8 @@ function CardDescription({ className, ...props }: React.ComponentProps<"div">) {
   )
 }
 
-function CardAction({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="card-action"
-      className={cn(
-        "col-start-2 row-span-2 row-start-1 flex items-center gap-1 self-start justify-self-end",
-        className
-      )}
-      {...props}
-    />
-  )
-}
-
 function CardContent({ className, ...props }: React.ComponentProps<"div">) {
   return <div data-slot="card-content" className={cn("min-w-0", className)} {...props} />
 }
 
-function CardFooter({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="card-footer"
-      className={cn("flex items-center gap-2", className)}
-      {...props}
-    />
-  )
-}
-
-/* Bleeds to the card edges so the hairline reads as a section break. */
-function CardSeparator({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="card-separator"
-      role="separator"
-      aria-orientation="horizontal"
-      className={cn("-mx-3.5 h-px shrink-0 bg-border", className)}
-      {...props}
-    />
-  )
-}
-
-export {
-  Card,
-  CardHeader,
-  CardTitle,
-  CardDescription,
-  CardAction,
-  CardContent,
-  CardFooter,
-  CardSeparator,
-  cardVariants,
-}
+export { Card, CardHeader, CardTitle, CardDescription, CardContent }

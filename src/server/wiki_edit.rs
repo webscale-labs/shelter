@@ -15,7 +15,6 @@
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::RepoPathBuf;
-use shelter_proto::pb::RefTarget;
 use treat::extract::Extract;
 
 use crate::AppState;
@@ -279,7 +278,7 @@ pub async fn page_source(
     let wiki = Wiki::require(state, &project).await?;
     let (snapshot, view) = snapshot_view(state, wiki.snapshot.project()).await?;
     let head = match proposal {
-        None => bookmark_head(&view, bookmark)?.clone(),
+        None => bookmark_head(&view, bookmark)?,
         Some(number) => {
             let missing = || {
                 let message = format!("proposal #{number} is no open proposal of the wiki");
@@ -290,13 +289,11 @@ pub async fn page_source(
                 .filter(rows::Row::is_active)
                 .ok_or_else(missing)?
                 .proposal;
-            rows::view_target(&view, rows::source_kind(&proposal), &proposal.source_ref)
-                .and_then(RefTarget::as_normal)
-                .cloned()
+            rows::ref_commit(&view, rows::source_kind(&proposal), &proposal.source_ref)
                 .ok_or_else(missing)?
         }
     };
-    source(&snapshot, &CommitId::new(head.to_vec()), file).await
+    source(&snapshot, &head, file).await
 }
 
 /// Saves `edit` to `to`. The error `stale_state` means that someone else changed the page

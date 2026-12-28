@@ -52,10 +52,6 @@ function Select<Value, Multiple extends boolean | undefined = false>(
   )
 }
 
-function SelectGroup({ ...props }: React.ComponentProps<typeof SelectPrimitive.Group>) {
-  return <SelectPrimitive.Group data-slot="select-group" {...props} />
-}
-
 function valueKey(value: unknown) {
   try {
     return JSON.stringify(value) ?? String(value)
@@ -339,20 +335,6 @@ function SelectContent({
   )
 }
 
-/* Labels its parent `SelectGroup`; render it inside one. */
-function SelectLabel({
-  className,
-  ...props
-}: WithClassName<React.ComponentProps<typeof SelectPrimitive.GroupLabel>>) {
-  return (
-    <SelectPrimitive.GroupLabel
-      data-slot="select-label"
-      className={cn("px-2 py-1 text-caption tracking-wide text-muted-foreground uppercase", className)}
-      {...props}
-    />
-  )
-}
-
 /* A pick in a single select blinks its row before the popup closes, as menu picks do. */
 function SelectItem({
   className,
@@ -395,26 +377,4 @@ function SelectItem({
   )
 }
 
-function SelectSeparator({
-  className,
-  ...props
-}: WithClassName<React.ComponentProps<typeof SelectPrimitive.Separator>>) {
-  return (
-    <SelectPrimitive.Separator
-      data-slot="select-separator"
-      className={cn("pointer-events-none -mx-1 my-1 h-px bg-border", className)}
-      {...props}
-    />
-  )
-}
-
-export {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectLabel,
-  SelectSeparator,
-  SelectTrigger,
-  SelectValue,
-}
+export { Select, SelectContent, SelectItem, SelectTrigger, SelectValue }

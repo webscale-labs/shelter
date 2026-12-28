@@ -297,9 +297,9 @@ export function ReviewDiff({
   toCommit,
   commitDiff,
   viewed,
-  viewedEditable = false,
+  viewedEditable,
   layout,
-  commentable = true,
+  commentable,
 }: {
   path: string;
   number: number;
@@ -317,10 +317,10 @@ export function ReviewDiff({
   /** Viewed paths; omit to hide the marks. */
   viewed?: readonly string[];
   /** Whether the Viewed checkbox may write. */
-  viewedEditable?: boolean;
+  viewedEditable: boolean;
   layout: DiffLayout;
   /** Users may comment here. A visitor never can. */
-  commentable?: boolean;
+  commentable: boolean;
 }) {
   const visiting = useVisiting();
   const anchor = React.useMemo(() => diffAnchor(toCommit, commitDiff), [commitDiff, toCommit]);

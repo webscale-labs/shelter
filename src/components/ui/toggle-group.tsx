@@ -10,29 +10,17 @@ import { cn, duration } from "@/lib/utils"
 
 type ToggleGroupSize = "default" | "sm"
 
-type ToggleGroupSharedProps = Omit<
+type ToggleGroupProps = Omit<
   ToggleGroupPrimitive.Props,
   "className" | "value" | "defaultValue" | "onValueChange" | "multiple"
 > & {
   className?: string
-  size?: ToggleGroupSize | null
-}
-
-type ToggleGroupSingleProps = ToggleGroupSharedProps & {
-  type: "single"
-  value?: string
-  defaultValue?: string
-  onValueChange?: (value: string, eventDetails: ToggleGroupPrimitive.ChangeEventDetails) => void
-}
-
-type ToggleGroupMultipleProps = ToggleGroupSharedProps & {
-  type: "multiple"
-  value?: string[]
-  defaultValue?: string[]
-  onValueChange?: (value: string[], eventDetails: ToggleGroupPrimitive.ChangeEventDetails) => void
-}
-
-type ToggleGroupProps = ToggleGroupSingleProps | ToggleGroupMultipleProps
+  size?: ToggleGroupSize
+} & (
+    | { type: "single"; value: string; onValueChange: (value: string) => void }
+    // The items' own clicks change it.
+    | { type: "multiple"; value: string[]; onValueChange?: undefined }
+  )
 
 const ToggleGroupContext = React.createContext<{
   type: "single" | "multiple"
@@ -75,57 +63,25 @@ const toggleGroupItemVariants = cva(
   }
 )
 
-function ToggleGroup(props: ToggleGroupProps) {
+function ToggleGroup({ type, value, onValueChange, size = "default", className, ...props }: ToggleGroupProps) {
   const pillId = React.useId()
-  const resolvedSize = props.size ?? "default"
-  const [uncontrolledValue, setUncontrolledValue] = React.useState(
-    props.type === "single" ? (props.defaultValue ?? "") : ""
-  )
-  const value = props.type === "single" ? (props.value ?? uncontrolledValue) : ""
-  const context = React.useMemo(
-    () => ({ type: props.type, value, size: resolvedSize, pillId }),
-    [props.type, value, resolvedSize, pillId]
-  )
+  // The sliding pill lands on the picked item.
+  const picked = type === "single" ? value : ""
+  const context = React.useMemo(() => ({ type, value: picked, size, pillId }), [type, picked, size, pillId])
 
-  const shared = {
-    "data-slot": "toggle-group",
-    "data-size": resolvedSize,
-    className: cn(
-      "isolate inline-flex w-fit items-center gap-0.5 rounded-md bg-secondary p-0.5",
-      props.className
-    ),
-  }
-
-  // Single select owns its value as a string so the sliding pill knows where to land.
-  let root: React.ReactNode
-  if (props.type === "single") {
-    const {
-      type: _type,
-      size: _size,
-      className: _className,
-      defaultValue: _defaultValue,
-      value: valueProp,
-      onValueChange,
-      ...rest
-    } = props
-    root = (
+  return (
+    <ToggleGroupContext value={context}>
       <ToggleGroupPrimitive
-        {...rest}
-        {...shared}
-        value={value ? [value] : []}
-        onValueChange={(groupValue, eventDetails) => {
-          const next = groupValue[0] ?? ""
-          if (valueProp === undefined) setUncontrolledValue(next)
-          onValueChange?.(next, eventDetails)
-        }}
+        {...props}
+        data-slot="toggle-group"
+        data-size={size}
+        className={cn("isolate inline-flex w-fit items-center gap-0.5 rounded-md bg-secondary p-0.5", className)}
+        multiple={type === "multiple"}
+        value={type === "multiple" ? value : value ? [value] : []}
+        onValueChange={(next) => onValueChange?.(next[0] ?? "")}
       />
-    )
-  } else {
-    const { type: _type, size: _size, className: _className, ...rest } = props
-    root = <ToggleGroupPrimitive {...rest} {...shared} multiple />
-  }
-
-  return <ToggleGroupContext value={context}>{root}</ToggleGroupContext>
+    </ToggleGroupContext>
+  )
 }
 
 function ToggleGroupItem({

@@ -4,7 +4,7 @@
 let
   root = ../.;
   manifest = lib.importTOML ../Cargo.toml;
-  crates = [ "shelter-proto" "shelter-effects" "shelter-runner" ];
+  crates = [ "shelter-proto" "shelter-effects" "shelter-runner" "shelter-testing" ];
   # The whole workspace has the server too, which needs a checkout of Treat.
   workspace = (formats.toml { }).generate "Cargo.toml" {
     workspace = removeAttrs manifest.workspace [ "exclude" ] // {

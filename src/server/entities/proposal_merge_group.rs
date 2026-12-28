@@ -15,7 +15,6 @@ pub struct Model {
     pub id: ProposalMergeGroupId,
     #[sea_orm(indexed)]
     pub proposal_id: ProposalId,
-    pub title: Option<String>,
     pub state: ProposalGroupState,
     /// Change ID (reverse hex) of the cut point closing this group; `None` for the tail group.
     pub boundary_change_id: Option<String>,
@@ -31,15 +30,10 @@ pub struct Model {
     pub merged_change_ids: Option<Json>,
     pub merged_at: Option<DateTimeUtc>,
     pub created_at: DateTimeUtc,
-    pub updated_at: DateTimeUtc,
     #[sea_orm(belongs_to, from = "proposal_id", to = "id", on_delete = "Cascade")]
     pub proposal: BelongsTo<super::proposal::Entity>,
     #[sea_orm(belongs_to, from = "merged_by_id", to = "id", on_delete = "SetNull")]
     pub merged_by: BelongsTo<Option<super::user::Entity>>,
-    #[sea_orm(has_many)]
-    pub reviews: HasMany<super::proposal_review::Entity>,
-    #[sea_orm(has_many)]
-    pub landed_commits: HasMany<super::proposal_landed_commit::Entity>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

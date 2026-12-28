@@ -1,0 +1,8 @@
+[env]
+# `libsqlite3-sys` builds SQLite with one page cache lock for all connections of the process, and
+# SQLite counts its memory under another. Nothing here uses either, and connections would wait for
+# each other on every page they read.
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DEFAULT_MEMSTATUS=0"
+# kache, for those who use it, caches whole crates. An edit of the server then compiles all of it
+# again (90 s) instead of what changed (25 s).
+KACHE_INCREMENTAL_CRATES = "shelter_server"

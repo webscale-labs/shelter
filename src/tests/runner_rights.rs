@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use sea_orm::{ActiveModelTrait as _, ConnectionTrait as _, Set, Unchanged};
+use sea_orm::{ActiveModelTrait as _, ConnectionTrait as _, EntityTrait as _, Set, Unchanged};
 use serde_json::json;
 use shelter_proto::runner::{
     ClaimedJob, CompleteRequest, HeartbeatRequest, PollAnswer, PollRequest, ProgressRequest,
@@ -16,6 +16,7 @@ use shelter_runner::client::{RunnerClient, refused_status};
 use shelter_runner::worker::{WorkerConfig, WorkerPool, execute_job};
 use treat::axum::body::{Body, Bytes, to_bytes};
 use treat::axum::http::{HeaderMap, StatusCode, header};
+use treat::axum::response::IntoResponse as _;
 use treat::form::ValidatedForm;
 
 use super::git_http::spawn_server;
@@ -24,9 +25,10 @@ use super::runner::{FakeVm, Runners, SYSTEM, Script, bundle, drv, manifest};
 use super::visibility::signed_in_member;
 use super::{TestUser, guard, update};
 use crate::server::ci::{self, CheckStatus, Followed};
-use crate::server::ci_automation;
+use crate::server::ci_evaluations;
 use crate::server::ci_options::clear_build_cache;
 use crate::server::ci_runner_api::{self, reap_expired_leases};
+use crate::server::ci_runner_files;
 use crate::server::ci_runners::{self, CreatedCiRunner, RunnerStop};
 use crate::server::entities::user;
 use crate::server::enums::ProjectRole;
@@ -65,7 +67,7 @@ async fn assert_cut_off(r: &Runners, client: &RunnerClient, job: &ClaimedJob) {
     let (id, token) = (&job.job_id, &job.lease_token);
     assert_eq!(refused(client.download_source(job).await), Some(409));
     assert_eq!(refused(client.plan(job, "{}").await), Some(409));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = shelter_testing::temp_dir();
     let file = dir.path().join("export.tar");
     std::fs::write(&file, bundle(&[&drv("app")])).unwrap();
     assert_eq!(
@@ -171,6 +173,14 @@ async fn a_runner_stops_with_the_rights_of_who_registered_it() {
     let lease = job(&shared).await;
     f.state.auth.ban(&f.dave.user.id).await.unwrap();
     after(&shared, &lease, false, RunnerStop::Banned).await;
+    f.state.auth.unban(&f.dave.user.id).await.unwrap();
+
+    let lease = job(&shared).await;
+    user::Entity::delete_by_id(f.dave.user.id.clone())
+        .exec(db)
+        .await
+        .unwrap();
+    after(&shared, &lease, false, RunnerStop::AccountGone).await;
 }
 
 /// The rights end while the upload is on its way.
@@ -208,7 +218,8 @@ async fn an_upload_that_ends_after_the_rights_publishes_nothing() {
                 Some((std::io::Result::Ok(chunk), next))
             },
         ));
-        let reply = ci_runner_api::handle_artifacts(&f.state, headers, &job.job_id, body).await;
+        let reply = ci_runner_files::handle_artifacts(&f.state, headers, &job.job_id, body).await;
+        let reply = reply.into_response();
         let status = reply.status();
         let body = to_bytes(reply.into_body(), 1 << 20).await.unwrap();
         (status, String::from_utf8(body.to_vec()).unwrap())
@@ -286,13 +297,14 @@ async fn poll_with(r: &Runners, token: &str, body: Body) -> (u16, String) {
     let token = format!("Bearer {token}").parse().unwrap();
     headers.insert(header::AUTHORIZATION, token);
     let reply = ci_runner_api::handle_poll(&r.f.state, headers, body).await;
+    let reply = reply.into_response();
     let status = reply.status().as_u16();
     let body = to_bytes(reply.into_body(), 1 << 20).await.unwrap();
     (status, String::from_utf8(body.to_vec()).unwrap())
 }
 
 /// Whoever has the old machine may have a poll open while the runner is taken over.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn an_open_poll_ends_with_its_token() {
     let r = Runners::new("alice/open").await;
     let f = &r.f;
@@ -304,16 +316,17 @@ async fn an_open_poll_ends_with_its_token() {
     let job = r.queue("trunk", &commit, None, None).await;
     let lease = r.claim(&runner).await.unwrap();
     let request = PollRequest {
-        wait_secs: Some(3),
+        wait_secs: Some(20),
         max_jobs: 2,
         ..PollRequest::new(vec![SYSTEM.into()])
     };
     let old = r.client(&runner);
     let (answer, taken) = tokio::join!(old.poll(&request), async {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        ci_runners::take_over_runner(&f.state, id, Some(&r.project), alice)
-            .await
-            .unwrap()
+        let taken = ci_runners::take_over_runner(&f.state, id, Some(&r.project), alice).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        super::pass(Duration::from_secs(20)).await;
+        taken.unwrap()
     });
     assert_eq!(answer.unwrap(), None, "the job of its lease waits again");
     assert_eq!(r.status(job).await, "queued");
@@ -381,7 +394,7 @@ async fn a_late_request_of_an_old_lease_gets_no_certificate() {
     let token = format!("Bearer {}", lease.lease_token).parse().unwrap();
     headers.insert(header::AUTHORIZATION, token);
     let reply = ci_runner_api::handle_ssh_cert(&f.state, headers, &lease.job_id, body).await;
-    assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(reply.into_response().status(), StatusCode::UNAUTHORIZED);
 }
 
 /// Three large uploads for a project hold all its places, but not that of a state file.
@@ -397,7 +410,7 @@ async fn state_files_of_effects_do_not_wait_for_bundles() {
         let state = f.state.clone();
         tokio::spawn(async move {
             let body = Body::from_stream(futures::stream::pending::<std::io::Result<Bytes>>());
-            ci_runner_api::handle_artifacts(&state, headers, &lease.job_id, body).await
+            ci_runner_files::handle_artifacts(&state, headers, &lease.job_id, body).await
         })
     };
     let mut uploads = Vec::new();
@@ -410,7 +423,7 @@ async fn state_files_of_effects_do_not_wait_for_bundles() {
     r.queue("effect", &commit, None, Some("deploy")).await;
     let effect = r.claim(&runner).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = shelter_testing::temp_dir();
     let file = dir.path().join("state");
     std::fs::write(&file, "{}").unwrap();
     let client = r.client(&runner);
@@ -476,7 +489,7 @@ async fn a_label_that_no_runner_has_says_why_nothing_runs() {
     let form = ValidatedForm::validate(form, &web, &context).await.unwrap();
     let run = ci::run_proposal_check(&web, viewer().await, form).await;
     assert!(run.is_err(), "it would queue nothing");
-    let page = ci_automation::evaluate_flake(&web, viewer().await, path(), tip).await;
+    let page = ci_evaluations::evaluate_flake(&web, viewer().await, path(), tip).await;
     let page = page.unwrap();
     assert_eq!(format!("{:?}", page.status), "Disabled");
     assert!(page.log.unwrap().contains("labels"));
@@ -567,8 +580,9 @@ async fn clearing_a_build_cache_reaches_a_runner_that_is_offline() {
     pool.await.unwrap();
     assert!(vm.calls().contains(&"clear before 1".to_owned()));
 
-    // A runner that never deletes anything doesn't get the old cache either.
-    let resumed = "UPDATE ci_runners SET enabled = 1";
+    // A runner that never deletes anything doesn't get the old cache either. The server may not have
+    // noticed yet that the last poll of the other one is over, which would take the job.
+    let resumed = "UPDATE ci_runners SET enabled = (name = 'arm')";
     db.execute_unprepared(resumed).await.unwrap();
     r.queue("trunk", &commit, None, None).await;
     let client = r.client(&online);
@@ -598,10 +612,7 @@ async fn propose(r: &Runners, base: &str) -> String {
         .await;
     let input =
         json!({ "title": "t", "body": "", "cuts": [], "source": { "bookmark": "feature" } });
-    let (status, detail) =
-        r.f.rest(&r.f.alice, "POST", "proposals", &[], Some(input))
-            .await;
-    assert_eq!(status, 201, "{detail}");
+    r.f.propose(&r.f.alice, input).await;
     hex::encode(tip)
 }
 
@@ -674,9 +685,6 @@ async fn required_checks_stay_required_without_a_runner_that_works() {
     db.execute_unprepared("DELETE FROM sandbox_jobs")
         .await
         .unwrap();
-    db.execute_unprepared("DELETE FROM proposal_ci_runs")
-        .await
-        .unwrap();
     assert_eq!(gate().await, ("missing".to_owned(), 409));
     let (enabled, why) = notice().await;
     assert!(
@@ -708,19 +716,16 @@ async fn a_paused_runner_waits_with_the_server_and_an_old_one_is_told_to_update(
     assert_eq!(r.client(&runner).poll(&poll).await.unwrap(), None);
     assert!(started.elapsed() >= Duration::from_secs(1));
 
-    // Runners from before the protocol had a version.
-    let old = json!({ "systems": [SYSTEM], "version": "0.1.0", "wait_secs": 0 });
     let commit = r.commit(1, "flake", None).await;
     let job = r.queue("trunk", &commit, None, None).await;
     enable(true).await;
-    let mut headers = HeaderMap::new();
-    let token = format!("Bearer {}", runner.token).parse().unwrap();
-    headers.insert(header::AUTHORIZATION, token);
-    let reply = ci_runner_api::handle_poll(&r.f.state, headers, Body::from(old.to_string())).await;
-    assert_eq!(reply.status(), StatusCode::UPGRADE_REQUIRED);
-    let body = to_bytes(reply.into_body(), 1 << 20).await.unwrap();
-    let body = String::from_utf8(body.to_vec()).unwrap();
-    assert!(body.contains("Update shelter-runner"), "{body}");
+    // The first runners sent no version. Those of version 3 leave out what is empty in their results.
+    for protocol in [0, 3] {
+        let old = json!({ "protocol": protocol, "systems": [SYSTEM], "wait_secs": 0 });
+        let (status, body) = poll_with(&r, &runner.token, Body::from(old.to_string())).await;
+        assert_eq!(status, StatusCode::UPGRADE_REQUIRED.as_u16(), "{protocol}");
+        assert!(body.contains("Update shelter-runner"), "{body}");
+    }
     assert_eq!(r.status(job).await, "queued");
     let listed = ci_runners::list_runners(db, Some(&r.project))
         .await

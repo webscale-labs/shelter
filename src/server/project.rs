@@ -21,6 +21,7 @@ use std::sync::Weak;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -46,11 +47,9 @@ use shelter_proto::pack::parse_single_frame;
 use shelter_proto::pb;
 use shelter_proto::walk::ObjectSource;
 use shelter_proto::walk::WalkError;
-use tokio::sync::OwnedSemaphorePermit;
-use tracing::Instrument as _;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use treat::axum::http::StatusCode;
 
-use crate::server::background::Background;
 use crate::server::cache::ByteLru;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
@@ -60,21 +59,21 @@ use crate::server::pack_file;
 use crate::server::pack_file::IndexHead;
 use crate::server::pack_file::IndexPart;
 use crate::server::pack_file::PackBuilder;
+use crate::server::pack_file::PackFile;
 use crate::server::pack_file::StoredIndex;
+use crate::server::permits::{Keyed, MemoryBudget, MemoryShare};
 use crate::server::push::Checks;
-use crate::server::repo::jj_repo;
+use crate::server::registry::Loaded;
 use crate::server::repo::jj_repo::JjCache;
 use crate::server::repo::job;
 use crate::server::repo::job::LargeMerges;
-use crate::server::repo::job::ScratchBudget;
 use crate::server::repo::merges::TooComplex;
-use crate::server::storage::Listing;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
 use crate::server::storage::Storage;
+use crate::server::storage::next_op;
 use crate::server::storage::now_millis;
 use crate::server::storage::unknown_pack;
-use crate::server::visitors::ProjectReads;
 use crate::server::work::{STARTED, Work};
 
 /// Server-wide limits and tuning knobs.
@@ -109,7 +108,7 @@ pub struct Limits {
     /// Bytes of objects that jj writes while it merges or rebases (see
     /// `crate::server::repo::job`), for all jobs of the process together. They are never
     /// published, and each job's objects are freed when it ends.
-    pub jj_scratch_bytes: usize,
+    pub jj_scratch_bytes: u64,
     /// jj repositories kept loaded per project, one per operation.
     pub jj_loaded_ops: usize,
     /// jj jobs (blocking threads) running at once in the process.
@@ -133,11 +132,11 @@ pub struct Limits {
     /// response is sent.
     pub visitor_transfers: usize,
     /// How long such a response waits for a client that takes nothing of it. A slow one takes some.
-    pub visitor_idle: std::time::Duration,
+    pub visitor_idle: Duration,
     /// Bytes of all bodies of visitors' requests together.
     pub visitor_body_bytes: usize,
     /// How long the body of a visitor's request may take to arrive.
-    pub visitor_body_time: std::time::Duration,
+    pub visitor_body_time: Duration,
     /// Terms of one merge of trees that jj does for the server (`crate::server::repo::merges`).
     pub max_merge_terms: usize,
     /// Commits that finding those terms may look at in the history, some of them many times.
@@ -160,7 +159,7 @@ pub struct Limits {
     /// Largest page of a revset evaluation.
     pub revset_page_rows: usize,
     /// How long a revset resolution or evaluation may run, and a diff or a conflict read.
-    pub revset_timeout: std::time::Duration,
+    pub revset_timeout: Duration,
     /// Bytes of a file's content that a files view or a README carries. Only that much of a
     /// longer file is decoded.
     pub max_file_text: usize,
@@ -185,7 +184,9 @@ pub struct Limits {
     /// most `max_file_text`, which is what a page shows.
     pub wiki_search_bytes: u64,
     /// How long a search reads the pages of a wiki before it answers with what it has.
-    pub wiki_search_time: std::time::Duration,
+    pub wiki_search_time: Duration,
+    /// How long it may take to parse one of them.
+    pub wiki_page_time: Duration,
     /// Memory of the texts of wikis that are kept for the next search, for all projects together.
     pub wiki_text_cache_bytes: usize,
     /// Bytes that the objects of one uploaded pack may have together, decoded.
@@ -197,7 +198,7 @@ pub struct Limits {
     /// Bytes of memory for the pack indexes of one project, for those of the unpublished packs that
     /// one request names, and for that of an upload with its base packs, by the estimate of
     /// [`index_memory`](crate::server::index_memory). All loaded projects together may have one and a
-    /// half times as much ([`IndexRoom`]), and all unpublished packs one and a quarter
+    /// half times as much ([`Caches::make_room`]), and all unpublished packs one and a quarter
     /// ([`Work::admit_index`]). Up to four times the limit is in use at any time, as a push takes
     /// the same once more while it is checked and published.
     pub max_index: u64,
@@ -217,10 +218,10 @@ pub struct Limits {
     /// bytes of the data directory. Past it, clones are streamed.
     pub clone_builds: usize,
     /// How long a build goes on after its last client left, for one that comes back.
-    pub clone_build_kept: std::time::Duration,
+    pub clone_build_kept: Duration,
     /// How long a client waits for a clone snapshot before the clone is streamed to it instead.
     /// `shl` leaves when it gets nothing for a minute.
-    pub clone_wait: std::time::Duration,
+    pub clone_wait: Duration,
 }
 
 impl Default for Limits {
@@ -248,9 +249,9 @@ impl Default for Limits {
             visitor_project_reads: 2,
             visitor_page_bytes: 128 << 20,
             visitor_transfers: 16,
-            visitor_idle: std::time::Duration::from_secs(120),
+            visitor_idle: Duration::from_secs(120),
             visitor_body_bytes: 64 << 20,
-            visitor_body_time: std::time::Duration::from_secs(60),
+            visitor_body_time: Duration::from_secs(60),
             max_merge_terms: 4_000,
             max_merge_steps: 10_000_000,
             max_merge_path_bytes: 64 << 20,
@@ -259,7 +260,7 @@ impl Default for Limits {
             large_merge_bytes: 32 << 20,
             large_merges: 3,
             revset_page_rows: 1000,
-            revset_timeout: std::time::Duration::from_secs(10),
+            revset_timeout: Duration::from_secs(10),
             max_file_text: 1 << 20,
             max_dir_entries: 10_000,
             max_conflicted_paths: 1_000,
@@ -269,7 +270,8 @@ impl Default for Limits {
             max_diff_side_bytes: 8 << 20,
             max_conflict_lines: 20_000,
             wiki_search_bytes: 16 << 20,
-            wiki_search_time: std::time::Duration::from_secs(5),
+            wiki_search_time: Duration::from_secs(5),
+            wiki_page_time: Duration::from_secs(3),
             wiki_text_cache_bytes: 128 << 20,
             max_pack_decoded: 16 << 30,
             max_pack_objects: 1_000_000,
@@ -281,8 +283,8 @@ impl Default for Limits {
             ingest_jobs: (cores / 4).clamp(1, 4),
             pack_jobs: (cores / 2).max(1),
             clone_builds: 8,
-            clone_build_kept: std::time::Duration::from_secs(5 * 60),
-            clone_wait: std::time::Duration::from_secs(15),
+            clone_build_kept: Duration::from_secs(5 * 60),
+            clone_wait: Duration::from_secs(15),
         }
     }
 }
@@ -382,30 +384,30 @@ pub struct Caches {
     /// The memoized reads of [`crate::server::reads`], keyed by project operation.
     pub(crate) reads: crate::server::cache::ReadCache,
     /// The budget of the jj scratch sessions.
-    pub(crate) scratch: Arc<ScratchBudget>,
+    pub(crate) scratch: Arc<MemoryBudget>,
     /// The half of it that visitors may use.
-    pub(crate) visitor_scratch: Arc<ScratchBudget>,
+    pub(crate) visitor_scratch: Arc<MemoryBudget>,
     /// Permits of the jj jobs of the process.
-    pub(crate) jj_jobs: Arc<tokio::sync::Semaphore>,
+    pub(crate) jj_jobs: Arc<Semaphore>,
     /// Permits of the merges and diffs that hold much in memory ([`Limits::large_merges`]).
     pub(crate) large_merges: Arc<LargeMerges>,
     /// The stacks whose rebase turned out too complex, by target, head, and number of commits, which
     /// tells whether some landed before: that depends on nothing else.
     pub(crate) refused_rebases: Mutex<LruCache<(CommitId, CommitId, usize), TooComplex>>,
     /// The limits of visitors ([`crate::server::visitors`]): the renders of their pages,
-    pub(crate) visitor_renders: Arc<tokio::sync::Semaphore>,
+    pub(crate) visitor_renders: Arc<Semaphore>,
     /// those of the pages to sign in,
-    pub(crate) visitor_sign_ins: Arc<tokio::sync::Semaphore>,
+    pub(crate) visitor_sign_ins: Arc<Semaphore>,
     /// their reads,
-    pub(crate) visitor_reads: Arc<tokio::sync::Semaphore>,
+    pub(crate) visitor_reads: Arc<Semaphore>,
     /// those of each project,
-    pub(crate) visitor_projects: ProjectReads,
+    pub(crate) visitor_projects: Keyed<ProjectPath>,
     /// their protocol, Git, and REST requests,
-    pub(crate) visitor_transfers: Arc<tokio::sync::Semaphore>,
+    pub(crate) visitor_transfers: Arc<Semaphore>,
     /// the bytes of their pages that wait to be read,
-    pub(crate) visitor_page_bytes: Arc<tokio::sync::Semaphore>,
+    pub(crate) visitor_page_bytes: Arc<Semaphore>,
     /// and the bytes of the bodies of these.
-    pub(crate) visitor_body_bytes: Arc<tokio::sync::Semaphore>,
+    pub(crate) visitor_body_bytes: Arc<Semaphore>,
     /// The pages of visitors.
     pub(crate) pages: crate::server::page_cache::PageCache,
     /// The texts of wikis, for their search.
@@ -414,73 +416,27 @@ pub struct Caches {
     pub(crate) work: Work,
     /// The checks of pushed packs. A project may be unloaded before the client asks again.
     pub(crate) checks: Checks,
-    /// The room of the indexes of loaded projects.
-    indexes: Arc<IndexRoom>,
+    /// The memory of the pack indexes of all loaded projects ([`PackMeta::memory`]), those of their
+    /// hidden refs included. Whatever adds to them takes room first: a load, a hidden ref, a push
+    /// before it is published, and a refresh.
+    indexes: Arc<MemoryBudget>,
     /// The loaded projects, of which [`Caches::make_room`] unloads some. The registry has them.
     projects: Weak<tokio::sync::Mutex<Loaded>>,
 }
 
 /// How long the load of a project waits for others to be out of use.
-const LOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Counts the memory of the pack indexes of all loaded projects ([`PackMeta::memory`]), those of
-/// their hidden refs included. Whatever adds to them takes room first: a load, a hidden ref, a push
-/// before it is published, and a refresh.
-struct IndexRoom {
-    used: AtomicU64,
-    most: u64,
-}
-
-/// What something takes of an [`IndexRoom`].
-pub(crate) struct IndexShare {
-    room: Arc<IndexRoom>,
-    bytes: AtomicU64,
-}
-
-impl IndexShare {
-    fn new(room: &Arc<IndexRoom>) -> Self {
-        Self {
-            room: room.clone(),
-            bytes: AtomicU64::new(0),
-        }
-    }
-
-    /// Takes `bytes` more, if there is room.
-    fn try_add(&self, bytes: u64) -> bool {
-        let more = |used: u64| used.checked_add(bytes).filter(|sum| *sum <= self.room.most);
-        let added = (self.room.used)
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, more)
-            .is_ok();
-        if added {
-            self.bytes.fetch_add(bytes, Ordering::Relaxed);
-        }
-        added
-    }
-
-    /// Takes `bytes` in all, even if there is no room.
-    fn set(&self, bytes: u64) {
-        self.room.used.fetch_add(bytes, Ordering::Relaxed);
-        let old = self.bytes.swap(bytes, Ordering::Relaxed);
-        self.room.used.fetch_sub(old, Ordering::Relaxed);
-    }
-}
-
-impl Drop for IndexShare {
-    fn drop(&mut self) {
-        self.set(0);
-    }
-}
+const LOAD_WAIT: Duration = Duration::from_secs(60);
 
 /// How the caches of project data share [`Limits::cache_bytes`].
-struct CacheShares {
-    packs: usize,
+pub(super) struct CacheShares {
+    pub(super) packs: usize,
     payloads: usize,
     trees: usize,
     reads: usize,
 }
 
 impl CacheShares {
-    fn of(budget: usize) -> Self {
+    pub(super) fn of(budget: usize) -> Self {
         let sixteenth = budget / 16;
         Self {
             packs: 6 * sixteenth,
@@ -492,41 +448,38 @@ impl CacheShares {
 }
 
 impl Caches {
-    fn new(limits: &Limits, projects: &Arc<tokio::sync::Mutex<Loaded>>) -> Self {
+    pub(super) fn new(limits: &Limits, projects: &Arc<tokio::sync::Mutex<Loaded>>) -> Self {
         let shares = CacheShares::of(limits.cache_bytes);
-        let permits = |count| Arc::new(tokio::sync::Semaphore::new(count));
+        let permits = |count| Arc::new(Semaphore::new(count));
         Self {
             payloads: ByteLru::new(shares.payloads),
             pack_bytes: ByteLru::new(shares.packs),
             trees: ByteLru::new(shares.trees),
             reads: crate::server::cache::ReadCache::new(shares.reads),
-            scratch: Arc::new(ScratchBudget::new(limits.jj_scratch_bytes)),
-            visitor_scratch: Arc::new(ScratchBudget::new(limits.jj_scratch_bytes / 2)),
+            scratch: Arc::new(MemoryBudget::new(limits.jj_scratch_bytes)),
+            visitor_scratch: Arc::new(MemoryBudget::new(limits.jj_scratch_bytes / 2)),
             jj_jobs: permits(limits.jj_jobs.max(1)),
             large_merges: Arc::new(LargeMerges::new(limits.large_merges.max(1))),
             refused_rebases: Mutex::new(LruCache::new(REFUSED_REBASES)),
             visitor_renders: permits(limits.visitor_renders),
             visitor_sign_ins: permits(limits.visitor_sign_ins),
             visitor_reads: permits(limits.visitor_reads),
-            visitor_projects: ProjectReads::new(limits.visitor_project_reads),
+            visitor_projects: Keyed::new(limits.visitor_project_reads),
             visitor_page_bytes: permits(limits.visitor_page_bytes),
             visitor_transfers: permits(limits.visitor_transfers),
             visitor_body_bytes: permits(limits.visitor_body_bytes),
-            pages: crate::server::page_cache::PageCache::new(),
+            pages: crate::server::page_cache::PageCache::default(),
             wiki_texts: crate::server::wiki_search::WikiTexts::new(limits.wiki_text_cache_bytes),
             work: Work::new(limits),
             checks: Checks::default(),
-            indexes: Arc::new(IndexRoom {
-                used: AtomicU64::new(0),
-                most: limits.max_index + limits.max_index / 2,
-            }),
+            indexes: Arc::new(MemoryBudget::new(limits.max_index + limits.max_index / 2)),
             projects: Arc::downgrade(projects),
         }
     }
 
     /// Takes `bytes` more for `share`, from hidden refs and projects that nobody uses if there is no
     /// room. `false` if that is not enough.
-    async fn make_room(&self, share: &IndexShare, bytes: u64) -> bool {
+    async fn make_room(&self, share: &MemoryShare, bytes: u64) -> bool {
         while !share.try_add(bytes) {
             let Some(projects) = self.projects.upgrade() else {
                 return false;
@@ -555,14 +508,14 @@ impl Caches {
     }
 
     /// [`Caches::make_room`] that waits for others to be out of use, at most [`LOAD_WAIT`].
-    async fn wait_for_room(&self, bytes: u64) -> ApiResult<IndexShare> {
-        let share = IndexShare::new(&self.indexes);
+    async fn wait_for_room(&self, bytes: u64) -> ApiResult<MemoryShare> {
+        let share = MemoryShare::new(&self.indexes);
         let start = std::time::Instant::now();
         while !self.make_room(&share, bytes).await {
             if start.elapsed() >= LOAD_WAIT {
                 return Err(projects_busy());
             }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
         Ok(share)
     }
@@ -578,7 +531,7 @@ pub struct Overlay {
     /// Its room ([`Work::admit_index`]).
     room: Option<OwnedSemaphorePermit>,
     /// The share of the packs of hidden refs, which stay loaded.
-    share: Option<IndexShare>,
+    share: Option<MemoryShare>,
 }
 
 impl Overlay {
@@ -620,7 +573,7 @@ struct PackSet {
     graph: CommitGraph,
     packs: HashMap<String, Arc<PackMeta>>,
     /// Its room until a project has it.
-    share: IndexShare,
+    share: MemoryShare,
 }
 
 /// The pack that a compaction makes of others, whose frames it copies.
@@ -699,10 +652,11 @@ pub struct Project {
     /// Live packs by ID.
     packs: RwLock<HashMap<String, Arc<PackMeta>>>,
     /// The room of their indexes.
-    share: IndexShare,
+    share: MemoryShare,
     /// The packs of hidden refs, each loaded when a read asks for one of its objects
-    /// ([`Project::hidden_packs`]), and dropped when another needs the room. Reads by ID find their objects, but nothing else does: they
-    /// count as unpublished for uploads, pushes, `has`, revsets and clones.
+    /// ([`Project::hidden_packs`]), and dropped when another needs the room. Reads by ID find their
+    /// objects, but nothing else does: they count as unpublished for uploads, pushes, `has`, revsets
+    /// and clones.
     hidden: RwLock<Vec<Arc<Overlay>>>,
     /// When this project was last used (ms since the epoch), for idle
     /// eviction by the registry.
@@ -721,7 +675,7 @@ fn next_cache_id() -> u64 {
 }
 
 /// Validates an object format sent by a client when creating a project.
-pub fn validate_object_format(format: &pb::ObjectFormat) -> ApiResult<()> {
+fn validate_object_format(format: &pb::ObjectFormat) -> ApiResult<()> {
     let bad = |message: String| Err(ApiError::bad_request("bad_object_format", message));
     if format.name != shelter_proto::git::FORMAT_NAME {
         return bad(format!("unsupported object format {:?}", format.name));
@@ -748,7 +702,7 @@ pub fn validate_object_format(format: &pb::ObjectFormat) -> ApiResult<()> {
 }
 
 /// Validates a pack ID (lower-case hex SHA-256 of the stored pack).
-pub fn validate_pack_id(pack_id: &str) -> ApiResult<()> {
+fn validate_pack_id(pack_id: &str) -> ApiResult<()> {
     if pack_id.len() != 64 || !is_lower_hex(pack_id) {
         return Err(ApiError::bad_request(
             "bad_pack_id",
@@ -819,7 +773,7 @@ impl Project {
             clones: CloneBuilds::default(),
             compacting: tokio::sync::Mutex::new(()),
             cache_id: AtomicU64::new(next_cache_id()),
-            share: IndexShare::new(&caches.indexes),
+            share: MemoryShare::new(&caches.indexes),
             caches,
             packs: RwLock::new(HashMap::new()),
             hidden: RwLock::default(),
@@ -831,7 +785,7 @@ impl Project {
     }
 
     /// Loads a project from storage. Returns `None` if it doesn't exist.
-    async fn load(
+    pub(super) async fn load(
         storage: Arc<Storage>,
         key: ProjectPath,
         limits: Arc<Limits>,
@@ -857,8 +811,8 @@ impl Project {
         let project = Self::new(key, id, config, state, storage, limits, caches);
         let packs = project.current_op().packs.clone();
         let heads = project.open_indexes(&packs).await?;
-        let memory = heads.iter().map(IndexHead::memory).sum::<u64>();
-        let most = project.caches.indexes.most;
+        let memory = memory_of(&heads);
+        let most = project.caches.indexes.most();
         if memory > most {
             // Before anything makes room, as it would never be enough.
             return Err(ApiError::internal(format!(
@@ -1142,21 +1096,18 @@ impl Project {
         self.packs.read().values().map(|meta| meta.memory).sum()
     }
 
-    /// Refuses to publish `overlay` if the project could then grow too large to load.
-    pub(crate) fn check_index(&self, overlay: &Overlay) -> ApiResult<()> {
+    /// Refuses to publish packs whose indexes take `memory` bytes if the project could then grow too
+    /// large to load.
+    pub(crate) fn check_index(&self, memory: u64) -> ApiResult<()> {
         let most = self.limits.max_index;
-        if !overlay.packs.is_empty() && self.index_memory() + overlay.index_memory() > most {
-            return Err(self.too_much_index());
+        if memory == 0 || self.index_memory() + memory <= most {
+            return Ok(());
         }
-        Ok(())
-    }
-
-    fn too_much_index(&self) -> ApiError {
-        ApiError::too_large(format!(
+        Err(ApiError::too_large(format!(
             "the commits and object lists of the project would need more than {} MiB of memory, the \
              limit of this server (--max-index-mib)",
-            self.limits.max_index >> 20
-        ))
+            most >> 20
+        )))
     }
 
     /// Gives `err`, the error of a read that found nothing, or `project_not_found` if the
@@ -1183,11 +1134,12 @@ impl Project {
     /// Room for `heads` beside what the project has, without a wait, as pushes wait for the caller.
     /// If there is none, the project is unloaded: the next request loads it once this state is out
     /// of use.
-    async fn room_or_unload(&self, heads: &[IndexHead]) -> ApiResult<IndexShare> {
-        let memory = heads.iter().map(IndexHead::memory).sum::<u64>();
-        let share = IndexShare::new(&self.caches.indexes);
-        let own = self.share.bytes.load(Ordering::Relaxed);
-        if own + memory <= self.caches.indexes.most && self.caches.make_room(&share, memory).await {
+    async fn room_or_unload(&self, heads: &[IndexHead]) -> ApiResult<MemoryShare> {
+        let memory = memory_of(heads);
+        let share = MemoryShare::new(&self.caches.indexes);
+        let own = self.share.bytes();
+        if own + memory <= self.caches.indexes.most() && self.caches.make_room(&share, memory).await
+        {
             return Ok(share);
         }
         if let Some(projects) = self.caches.projects.upgrade() {
@@ -1202,7 +1154,7 @@ impl Project {
     }
 
     /// Indexes the packs `heads` from scratch, in the room `share`.
-    async fn load_pack_set(&self, heads: Vec<IndexHead>, share: IndexShare) -> ApiResult<PackSet> {
+    async fn load_pack_set(&self, heads: Vec<IndexHead>, share: MemoryShare) -> ApiResult<PackSet> {
         let format = self.format();
         let mut set = PackSet {
             objects: HashMap::new(),
@@ -1311,47 +1263,15 @@ impl Project {
         }
         let permit = self.caches.work.compactions.acquire().await;
         let _permit = permit.map_err(ApiError::internal)?;
-        let metas: Vec<Arc<PackMeta>> = {
-            let packs = self.packs.read();
-            current
-                .packs
-                .iter()
-                .filter_map(|id| packs.get(id).cloned())
-                .collect()
-        };
-        let mut candidates: Vec<Arc<PackMeta>> = metas
-            .into_iter()
-            .filter(|meta| meta.data_offset + meta.size < limits.compact_max_pack_size)
-            .collect();
-        candidates.sort_by_key(|meta| meta.data_offset + meta.size);
-        let (mut total, mut memory) = (0, 0);
-        candidates.retain(|meta| {
-            total += meta.data_offset + meta.size;
-            memory += meta.memory;
-            total <= limits.compact_max_total && memory <= limits.max_index / 4
-        });
-        if candidates.len() < 2 {
+        let small = self.small_packs(&current.packs);
+        if small.len() < 2 {
             return Ok(None);
         }
 
         // The merged index is in memory as a whole, and once more while its lists grow.
-        let memory: u64 = candidates.iter().map(|meta| meta.memory).sum();
+        let memory: u64 = small.iter().map(|meta| meta.memory).sum();
         let _room = self.caches.work.admit_index(2 * memory).await?;
-
-        let blocking = |err: tokio::task::JoinError| ApiError::internal(err);
-        let mut merged = MergedPack::new(self.storage.local_dir())?;
-        for meta in &candidates {
-            let Some((file, _)) = self.storage.read_pack(self.id, &meta.id, None).await? else {
-                return Err(self.unless_deleted(missing_pack(&meta.id)).await);
-            };
-            let id = meta.id.clone();
-            let add = move || merged.add(&id, file);
-            merged = tokio::task::spawn_blocking(add).await.map_err(blocking)??;
-        }
-        let (file, index) =
-            tokio::task::spawn_blocking(move || merged.pack.finish(merged.entries, merged.commits))
-                .await
-                .map_err(blocking)??;
+        let (file, index) = self.merge_packs(&small).await?;
         let meta = Arc::new(self.storage.put_pack(self.id, &file, None).await?);
         let pack_id = meta.id.clone();
 
@@ -1359,7 +1279,7 @@ impl Project {
         let _guard = self.write_lock.lock().await;
         self.refresh_locked().await?;
         let current = self.current_op();
-        let merged: HashSet<&str> = candidates.iter().map(|m| m.id.as_str()).collect();
+        let merged: HashSet<&str> = small.iter().map(|m| m.id.as_str()).collect();
         let live = |id: &&str| current.packs.iter().any(|pack| pack == *id);
         if !merged.iter().all(live) {
             // A prune replaced the packs: the merged one may have what it removed.
@@ -1367,28 +1287,12 @@ impl Project {
             self.storage.release_uploads(self.id, uploads).await?;
             return Ok(None);
         }
-        let mut packs: Vec<String> = current
-            .packs
-            .iter()
-            .filter(|id| !merged.contains(id.as_str()))
-            .cloned()
-            .collect();
-        packs.push(pack_id.clone());
-        let seq = current.seq + 1;
-        let op = pb::StoredOperation {
-            seq,
-            timestamp_millis: now_millis(),
-            description: format!("compact {} packs", candidates.len()),
-            client: SERVER_CLIENT.into(),
-            view: current.view.clone().map(|view| pb::View {
-                op_seq: seq,
-                ..view
-            }),
-            packs,
-            changes: Vec::new(),
-            added_packs: vec![pack_id.clone()],
-            ..Default::default()
-        };
+        let description = format!("compact {} packs", small.len());
+        let mut op = next_op(&current, description, SERVER_CLIENT.into());
+        op.packs.retain(|id| !merged.contains(id.as_str()));
+        op.packs.push(pack_id.clone());
+        op.added_packs = vec![pack_id.clone()];
+        let seq = op.seq;
         if !self.storage.publish_op(self.id, &op).await? {
             // Another server process wrote an operation; try again later.
             return Ok(None);
@@ -1411,8 +1315,46 @@ impl Project {
         }
         self.share.set(self.index_memory());
         self.set_op(op);
-        tracing::info!(project = %self.key, seq, merged = candidates.len(), pack = %pack_id, "compacted packs");
+        tracing::info!(project = %self.key, seq, merged = small.len(), pack = %pack_id, "compacted packs");
         Ok(Some(seq))
+    }
+
+    /// The smallest of the live packs `ids`, as many as a compaction may merge.
+    fn small_packs(&self, ids: &[String]) -> Vec<Arc<PackMeta>> {
+        let limits = &self.limits;
+        let file_size = |meta: &PackMeta| meta.data_offset + meta.size;
+        let packs = self.packs.read();
+        let mut small: Vec<Arc<PackMeta>> = ids
+            .iter()
+            .filter_map(|id| packs.get(id))
+            .filter(|meta| file_size(meta) < limits.compact_max_pack_size)
+            .cloned()
+            .collect();
+        small.sort_by_key(|meta| file_size(meta));
+        let (mut total, mut memory) = (0, 0);
+        small.retain(|meta| {
+            total += file_size(meta);
+            memory += meta.memory;
+            total <= limits.compact_max_total && memory <= limits.max_index / 4
+        });
+        small
+    }
+
+    /// The pack file with the objects of the packs `metas`, and its index.
+    async fn merge_packs(&self, metas: &[Arc<PackMeta>]) -> ApiResult<(PackFile, pb::PackIndex)> {
+        let mut merged = MergedPack::new(self.storage.local_dir())?;
+        for meta in metas {
+            let Some((file, _)) = self.storage.read_pack(self.id, &meta.id, None).await? else {
+                return Err(self.unless_deleted(missing_pack(&meta.id)).await);
+            };
+            let id = meta.id.clone();
+            merged = tokio::task::spawn_blocking(move || merged.add(&id, file))
+                .await
+                .map_err(ApiError::internal)??;
+        }
+        tokio::task::spawn_blocking(move || merged.pack.finish(merged.entries, merged.commits))
+            .await
+            .map_err(ApiError::internal)?
     }
 
     /// The unpublished ones of the packs that a request names, with room for them: published packs
@@ -1448,12 +1390,10 @@ impl Project {
     pub(crate) async fn admit_publish(
         &self,
         pack_ids: &[String],
-    ) -> ApiResult<(IndexShare, Option<OwnedSemaphorePermit>)> {
+    ) -> ApiResult<(MemoryShare, Option<OwnedSemaphorePermit>)> {
         let heads = self.open_unpublished(pack_ids).await?;
-        let memory = heads.iter().map(IndexHead::memory).sum::<u64>();
-        if memory + self.index_memory() > self.limits.max_index && memory > 0 {
-            return Err(self.too_much_index());
-        }
+        let memory = memory_of(&heads);
+        self.check_index(memory)?;
         let share = self.caches.wait_for_room(memory).await?;
         Ok((share, self.admit(&heads, 0).await?))
     }
@@ -1485,7 +1425,7 @@ impl Project {
         more: u64,
     ) -> ApiResult<Option<OwnedSemaphorePermit>> {
         let most = self.limits.max_index;
-        let memory = heads.iter().map(IndexHead::memory).sum::<u64>();
+        let memory = memory_of(heads);
         if memory > most {
             return Err(ApiError::too_large(format!(
                 "the commits and object lists of the uploaded packs need more than {} MiB of memory; \
@@ -1575,7 +1515,7 @@ impl Project {
             return Ok(loaded.clone());
         }
         let heads = self.open_unpublished(&packs).await?;
-        let memory = heads.iter().map(IndexHead::memory).sum::<u64>();
+        let memory = memory_of(&heads);
         let most = self.limits.max_index;
         if memory > most {
             return Err(ApiError::too_large(format!(
@@ -1987,11 +1927,7 @@ impl Project {
             .await?;
         let header = parse_frame_header(&bytes).map_err(ApiError::internal)?;
         if header.kind != kind || header.id != id || header.base.is_some() {
-            return Err(ApiError::internal(format!(
-                "pack {} has a bad index entry for {kind} {}",
-                loc.pack.id,
-                short_hex(id)
-            )));
+            return Err(bad_index_entry(loc, kind, id));
         }
         Ok(Header {
             encoding: header.encoding,
@@ -2093,11 +2029,7 @@ impl Project {
     ) -> ApiResult<Bytes> {
         let frame = parse_single_frame(frame_bytes).map_err(ApiError::internal)?;
         if frame.kind != kind || frame.id != id || frame.base.is_some() {
-            return Err(ApiError::internal(format!(
-                "pack {} has a bad index entry for {kind} {}",
-                loc.pack.id,
-                short_hex(id)
-            )));
+            return Err(bad_index_entry(loc, kind, id));
         }
         let payload = frame
             .decode(None, self.limits.max_object_size)
@@ -2140,8 +2072,20 @@ impl Project {
     }
 }
 
+fn memory_of(heads: &[IndexHead]) -> u64 {
+    heads.iter().map(IndexHead::memory).sum()
+}
+
 fn missing_pack(pack_id: &str) -> ApiError {
     ApiError::internal(format!("pack {pack_id} is missing"))
+}
+
+fn bad_index_entry(loc: &ObjLoc, kind: ObjectKind, id: &[u8]) -> ApiError {
+    ApiError::internal(format!(
+        "pack {} has a bad index entry for {kind} {}",
+        loc.pack.id,
+        short_hex(id)
+    ))
 }
 
 fn object_not_found(kind: ObjectKind, id: &[u8]) -> ApiError {
@@ -2177,37 +2121,26 @@ fn apply_pins(pins: &mut BTreeSet<Bytes>, op: &pb::StoredOperation) {
 
 /// Validates the bookmark that clones check out; `""` means `main`. A name reserved for
 /// proposals (`pr-N`, `pr-N/…`) is refused: no push could create that bookmark.
-fn validate_default_bookmark(name: String) -> ApiResult<String> {
-    let name = if name.is_empty() {
-        "main".to_owned()
+pub(super) fn validate_default_bookmark(name: String) -> ApiResult<String> {
+    if name.is_empty() {
+        return Ok("main".into());
+    }
+    let refusal = if !shelter_proto::http::is_valid_ref_name(&name) {
+        format!("invalid default bookmark {name:?}")
+    } else if shelter_proto::refs::is_reserved_bookmark_name(&name) {
+        format!("default bookmark {name:?} is reserved for proposal refs")
+    } else if shelter_proto::refs::is_commit_id_name(&name) {
+        format!("default bookmark {name:?} looks like a commit ID")
     } else {
-        name
+        return Ok(name);
     };
-    if !shelter_proto::http::is_valid_ref_name(&name) {
-        return Err(ApiError::bad_request(
-            "bad_ref_name",
-            format!("invalid default bookmark {name:?}"),
-        ));
-    }
-    if shelter_proto::refs::is_reserved_bookmark_name(&name) {
-        return Err(ApiError::bad_request(
-            "bad_ref_name",
-            format!("default bookmark {name:?} is reserved for proposal refs"),
-        ));
-    }
-    if shelter_proto::refs::is_commit_id_name(&name) {
-        return Err(ApiError::bad_request(
-            "bad_ref_name",
-            format!("default bookmark {name:?} looks like a commit ID"),
-        ));
-    }
-    Ok(name)
+    Err(ApiError::bad_request("bad_ref_name", refusal))
 }
 
 /// Most bytes of the description of a project, as in the forms. The home page shows them all.
 const MAX_DESCRIPTION: usize = 2_048;
 
-fn validate_description(description: &str) -> ApiResult<()> {
+pub(super) fn validate_description(description: &str) -> ApiResult<()> {
     if description.len() <= MAX_DESCRIPTION {
         return Ok(());
     }
@@ -2217,7 +2150,11 @@ fn validate_description(description: &str) -> ApiResult<()> {
     ))
 }
 
-fn project_info(key: &ProjectPath, config: &pb::ProjectConfig, op_seq: u64) -> pb::ProjectInfo {
+pub(super) fn project_info(
+    key: &ProjectPath,
+    config: &pb::ProjectConfig,
+    op_seq: u64,
+) -> pb::ProjectInfo {
     pb::ProjectInfo {
         path: key.to_string(),
         project_id: config.project_id.clone(),
@@ -2264,434 +2201,5 @@ impl ObjectSource for ProjectSource<'_> {
     /// Published commits have all their objects, so only an overlay is looked up.
     fn has_blob(&self, kind: ObjectKind, id: &Bytes) -> bool {
         self.overlay.is_none() || self.project.has_object_in(self.overlay, kind, id)
-    }
-}
-
-/// All projects known to this server process.
-pub struct Registry {
-    storage: Arc<Storage>,
-    limits: Arc<Limits>,
-    caches: Arc<Caches>,
-    /// The loaded projects. Whoever creates, edits, moves or deletes a project holds the lock until its
-    /// rows are written, so nothing slow may run under it, such as a load.
-    projects: Arc<tokio::sync::Mutex<Loaded>>,
-    /// The turns to load a project ([`Registry::get`]).
-    loads: Mutex<HashMap<ProjectPath, Weak<tokio::sync::Mutex<()>>>>,
-}
-
-type Loaded = HashMap<ProjectPath, Arc<Project>>;
-
-/// Checks the `project_id` guard of a request for the project `id` at `key`: it must be
-/// well-formed and name that project, if it is set.
-pub fn check_guard(
-    key: &ProjectPath,
-    id: ProjectId,
-    guard: ApiResult<Option<ProjectId>>,
-) -> ApiResult<()> {
-    if guard?.is_none_or(|guard| guard == id) {
-        return Ok(());
-    }
-    Err(ApiError::conflict(
-        error_code::PROJECT_ID_MISMATCH,
-        format!("project {key} has another project_id"),
-    ))
-}
-
-impl Registry {
-    pub fn new(storage: Arc<Storage>, mut limits: Limits) -> Self {
-        // A pack that the cache doesn't take would be read whole for each of its objects.
-        let largest = ByteLru::<()>::largest(CacheShares::of(limits.cache_bytes).packs) as u64;
-        limits.whole_pack_cache_limit = limits.whole_pack_cache_limit.min(largest);
-        let projects = Arc::default();
-        Self {
-            storage,
-            caches: Arc::new(Caches::new(&limits, &projects)),
-            limits: Arc::new(limits),
-            projects,
-            loads: Mutex::default(),
-        }
-    }
-
-    /// The caches and limits shared by every project of the process.
-    pub(crate) fn caches(&self) -> &Caches {
-        &self.caches
-    }
-
-    pub fn limits(&self) -> &Limits {
-        &self.limits
-    }
-
-    pub fn storage(&self) -> &Storage {
-        &self.storage
-    }
-
-    /// The project at `key`. A loaded one that storage has replaced by another project is dropped:
-    /// another server process deleted or moved it, and created the project that has the path now.
-    ///
-    /// Only those who want the same project wait for its load, which goes on if they leave.
-    pub async fn get(&self, key: &ProjectPath) -> ApiResult<Arc<Project>> {
-        let (id, _) = self.stored(key, Ok(None)).await?;
-        if let Some(project) = self.loaded_at(key, id).await {
-            return Ok(project);
-        }
-        let turn = self.load_turn(key).lock_owned().await;
-        if let Some(project) = self.loaded_at(key, id).await {
-            return Ok(project);
-        }
-        let (projects, storage) = (self.projects.clone(), self.storage.clone());
-        let (limits, caches) = (self.limits.clone(), self.caches.clone());
-        let key = key.clone();
-        let load = async move {
-            let _turn = turn;
-            loop {
-                let project =
-                    Project::load(storage.clone(), key.clone(), limits.clone(), caches.clone());
-                let Some(project) = project.await? else {
-                    return Err(ApiError::project_not_found(&key));
-                };
-                let mut projects = projects.lock().await;
-                // It may have been edited, moved or deleted since, which took what is loaded off the
-                // list.
-                if storage.project(&key).await?.as_ref() != Some(&project.config) {
-                    continue;
-                }
-                let project = Arc::new(project);
-                projects.insert(key, project.clone());
-                return Ok(project);
-            }
-        };
-        let loaded = tokio::spawn(load.in_current_span()).await;
-        loaded.map_err(ApiError::internal)?
-    }
-
-    /// The project at `key`, if it is loaded and still has the ID `id`.
-    async fn loaded_at(&self, key: &ProjectPath, id: ProjectId) -> Option<Arc<Project>> {
-        let projects = self.projects.lock().await;
-        let project = projects.get(key).filter(|project| project.id == id)?;
-        project.touch();
-        Some(project.clone())
-    }
-
-    /// The lock of whoever loads the project at `key`.
-    fn load_turn(&self, key: &ProjectPath) -> Arc<tokio::sync::Mutex<()>> {
-        let mut loads = self.loads.lock();
-        if let Some(turn) = loads.get(key).and_then(Weak::upgrade) {
-            return turn;
-        }
-        loads.retain(|_, turn| turn.strong_count() > 0);
-        let turn = Arc::default();
-        loads.insert(key.clone(), Arc::downgrade(&turn));
-        turn
-    }
-
-    /// Creates an ordinary project, with the row that `mirror` writes ([`Registry::store_new`]).
-    /// A subproject path is refused with `bad_project_path`.
-    pub async fn create(
-        &self,
-        key: &ProjectPath,
-        request: pb::CreateProjectRequest,
-        mirror: impl AsyncFnOnce(&Project) -> ApiResult<()>,
-        undo: impl AsyncFnOnce(&[(ProjectId, ProjectPath)]),
-    ) -> ApiResult<Arc<Project>> {
-        if let Some(parent) = key.parent() {
-            return Err(ApiError::bad_request(
-                "bad_project_path",
-                format!("{key} is a subproject path of {parent}; no project can be created there"),
-            ));
-        }
-        let projects = self.projects.lock().await;
-        self.store_new(projects, key, request, mirror, undo).await
-    }
-
-    /// Creates the empty subproject `slug` of `parent`, in the parent's object format, with the
-    /// row that `mirror` writes ([`Registry::store_new`]). Fails with `project_not_found` or
-    /// `project_id_mismatch` if `parent` was moved or deleted since the caller loaded it.
-    pub async fn create_subproject(
-        &self,
-        parent: &Project,
-        slug: &str,
-        mirror: impl AsyncFnOnce(&Project) -> ApiResult<()>,
-        undo: impl AsyncFnOnce(&[(ProjectId, ProjectPath)]),
-    ) -> ApiResult<Arc<Project>> {
-        let key = parent.key.subproject(slug).ok_or_else(|| {
-            ApiError::bad_request(
-                "bad_project_path",
-                format!("{} can't have a subproject {slug:?}", parent.key),
-            )
-        })?;
-        let projects = self.projects.lock().await;
-        self.stored(&parent.key, Ok(Some(parent.id))).await?;
-        let request = pb::CreateProjectRequest {
-            object_format: parent.config.object_format.clone(),
-            ..Default::default()
-        };
-        self.store_new(projects, &key, request, mirror, undo).await
-    }
-
-    /// Stores a new project at `key`, and has `mirror` write its live row. Like
-    /// [`Registry::update`], the registry stays locked until then, so neither the project nor its
-    /// parent can go in between. If `mirror` fails, the project is deleted again, so that the
-    /// caller can try once more, and `undo` removes what there is of its row.
-    async fn store_new(
-        &self,
-        mut projects: tokio::sync::MutexGuard<'_, Loaded>,
-        key: &ProjectPath,
-        request: pb::CreateProjectRequest,
-        mirror: impl AsyncFnOnce(&Project) -> ApiResult<()>,
-        undo: impl AsyncFnOnce(&[(ProjectId, ProjectPath)]),
-    ) -> ApiResult<Arc<Project>> {
-        let project = Project::create(
-            self.storage.clone(),
-            key.clone(),
-            request,
-            self.limits.clone(),
-            self.caches.clone(),
-        )
-        .await?;
-        if let Err(err) = mirror(&project).await {
-            match self.storage.delete_project(project.id).await {
-                Ok(deleted) => self.forget(projects, &deleted, undo).await,
-                Err(kept) => {
-                    tracing::error!(project = %key, "a project without a row stays: {}", kept.message);
-                }
-            }
-            return Err(err);
-        }
-        let project = Arc::new(project);
-        projects.insert(key.clone(), project.clone());
-        Ok(project)
-    }
-
-    /// Edits the project at `key` and moves it to `request.path`, if set, and returns its new
-    /// info. `guard` is the parsed `project_id` guard; its error, and a mismatch, count only
-    /// once the project is known to exist (§5.13.1). Unset fields keep their value; a request
-    /// without any change writes nothing. A change is recorded as an operation: `move project
-    /// from {key}` for a move (with or without edits), `edit project` otherwise. The subprojects
-    /// of a moved project move along, or nothing moves. Neither a move of a subproject by itself
-    /// nor a move to a subproject path is allowed (`bad_project_path`).
-    ///
-    /// The registry stays locked until `mirror` has written the live rows (with the info and the
-    /// operation's timestamp of the project, then of each subproject that moved along), so edits,
-    /// moves, deletes and creates of this process apply in one order. The in-memory state of
-    /// these projects is evicted; requests in flight keep using it, which stays correct because
-    /// storage is keyed by `project_id`, and a push through it after a move fails (see
-    /// [`Project::refresh_locked`]).
-    ///
-    /// If the process stops between the storage write and `mirror`, the rows of all of them keep
-    /// the old paths and fields; `projects::reconcile` brings them up to date at the next start.
-    pub async fn update(
-        &self,
-        key: &ProjectPath,
-        guard: ApiResult<Option<ProjectId>>,
-        request: pb::UpdateProjectRequest,
-        mirror: impl AsyncFnOnce(&[(pb::ProjectInfo, i64)]),
-    ) -> ApiResult<pb::ProjectInfo> {
-        let mut projects = self.projects.lock().await;
-        // The stored configuration, not the loaded one: another process may have edited it.
-        let (id, mut config) = self.stored(key, guard).await?;
-        let target = match &request.path {
-            Some(path) => ProjectPath::parse(path).ok_or_else(|| {
-                ApiError::bad_request("bad_project_path", format!("invalid project path {path:?}"))
-            })?,
-            None => key.clone(),
-        };
-        let moved = target != *key;
-        if moved {
-            let refusal = if let Some(parent) = key.parent() {
-                Some(format!(
-                    "{key} is a subproject of {parent} and can't be moved by itself"
-                ))
-            } else {
-                target.parent().map(|parent| {
-                    format!("{key} can't be moved to {target}, a subproject path of {parent}")
-                })
-            };
-            if let Some(message) = refusal {
-                return Err(ApiError::bad_request("bad_project_path", message));
-            }
-        }
-        let mut edited = false;
-        if let Some(bookmark) = request.default_bookmark {
-            let bookmark = validate_default_bookmark(bookmark)?;
-            edited |= bookmark != config.default_bookmark;
-            config.default_bookmark = bookmark;
-        }
-        if let Some(description) = request.description {
-            // One from before the limit can stay.
-            if description != config.description {
-                validate_description(&description)?;
-                edited = true;
-                config.description = description;
-            }
-        }
-        if !moved && !edited {
-            let op_seq = self.storage.latest_seq(id).await?.unwrap_or_default();
-            return Ok(project_info(key, &config, op_seq));
-        }
-        let updated = self.storage.update_project(id, &target, &config).await?;
-        for project in &updated {
-            let (from, to, op) = (&project.from, &project.path, project.op.seq);
-            projects.remove(from);
-            projects.remove(to);
-            if moved {
-                tracing::info!(project = %from, %to, op, "moved project");
-            } else {
-                tracing::info!(project = %from, op, "updated project");
-            }
-        }
-        let mut infos: Vec<_> = updated
-            .iter()
-            .map(|project| {
-                let info = project_info(&project.path, &project.config, project.op.seq);
-                (info, project.op.timestamp_millis)
-            })
-            .collect();
-        mirror(&infos).await;
-        Ok(infos.swap_remove(0).0)
-    }
-
-    /// Deletes the project `id` and its subprojects, with their operations, packs and clone
-    /// snapshots, if its scheduled permanent deletion is due at `now`, and returns the IDs and
-    /// paths of what it deleted. The schedule is claimed in the same transaction, so a concurrent
-    /// cancel keeps the project when it wins and changes nothing when it loses. Like
-    /// [`Registry::update`], the registry stays locked until `mirror` has removed the live rows of
-    /// the deleted projects, whose IDs and paths it gets. If the process stops before that,
-    /// `projects::reconcile` removes them at the next start.
-    ///
-    /// Requests in flight on a deleted project keep their [`Project`]: their writes fail with
-    /// `project_not_found` (foreign keys), and so do their reads of a released pack.
-    pub async fn delete_due(
-        &self,
-        id: ProjectId,
-        now: i64,
-        mirror: impl AsyncFnOnce(&[(ProjectId, ProjectPath)]),
-    ) -> ApiResult<Vec<(ProjectId, ProjectPath)>> {
-        // Hold the registry across the delete, so a request that
-        // loads the project cannot slip a stale copy in after it is gone.
-        let projects = self.projects.lock().await;
-        let deleted = self.storage.delete_due(id, now).await?;
-        if !deleted.is_empty() {
-            self.forget(projects, &deleted, mirror).await;
-        }
-        Ok(deleted)
-    }
-
-    /// Clears what the process and the local disk keep of the projects that storage just
-    /// `deleted`: their entries in `projects`, their live rows (with `mirror`), and their jj
-    /// caches.
-    async fn forget(
-        &self,
-        mut projects: tokio::sync::MutexGuard<'_, Loaded>,
-        deleted: &[(ProjectId, ProjectPath)],
-        mirror: impl AsyncFnOnce(&[(ProjectId, ProjectPath)]),
-    ) {
-        projects.retain(|path, project| {
-            deleted
-                .iter()
-                .all(|(id, gone)| project.id != *id && path != gone)
-        });
-        for (_, path) in deleted {
-            tracing::info!(project = %path, "deleted project");
-        }
-        mirror(deleted).await;
-        drop(projects);
-        // After the registry is unlocked: the jj cache is derived data, and in-flight reads of
-        // the project may still hold its lock.
-        for (id, _) in deleted {
-            jj_repo::delete_cache(self.storage.jj_dir(*id)).await;
-        }
-    }
-
-    /// The ID and stored configuration of the project at `key`, which must exist, then have a
-    /// well-formed `guard` naming it, if set.
-    async fn stored(
-        &self,
-        key: &ProjectPath,
-        guard: ApiResult<Option<ProjectId>>,
-    ) -> ApiResult<(ProjectId, pb::ProjectConfig)> {
-        let config = self
-            .storage
-            .project(key)
-            .await?
-            .ok_or_else(|| ApiError::project_not_found(key))?;
-        let id = ProjectId::from_bytes(&config.project_id)
-            .ok_or_else(|| ApiError::internal(format!("project {key} has a bad project_id")))?;
-        check_guard(key, id, guard)?;
-        Ok((id, config))
-    }
-
-    /// Every minute: unloads projects that haven't been used for
-    /// `idle`, so memory tracks the set of *active* projects (unloading
-    /// is cheap: a project is reloaded from storage on its next request),
-    /// and releases the packs and clone snapshots whose grace period ended
-    /// (see [`Storage::release_expired`]).
-    pub fn spawn_janitor(self: &Arc<Self>, background: &Background, idle: std::time::Duration) {
-        let registry = self.clone();
-        background.every(std::time::Duration::from_secs(60), move || {
-            let registry = registry.clone();
-            async move { registry.clean(idle).await }
-        });
-    }
-
-    /// One pass of [`Registry::spawn_janitor`].
-    pub(crate) async fn clean(&self, idle: std::time::Duration) {
-        self.projects.lock().await.retain(|key, project| {
-            let keep =
-                Arc::strong_count(project) > 1 || project.idle_millis() < idle.as_millis() as i64;
-            if !keep {
-                tracing::info!(project = %key, "unloading idle project");
-            }
-            keep
-        });
-        match self.storage.release_expired(now_millis()).await {
-            Ok(released) if released != Default::default() => tracing::info!(
-                packs = released.packs,
-                clones = released.clones,
-                "released expired packs and clone snapshots"
-            ),
-            Ok(_) => {}
-            Err(err) => tracing::warn!("releasing expired packs failed: {err}"),
-        }
-    }
-
-    /// Lists up to `limit` of the projects that `listing` selects, whose path starts with
-    /// `prefix`, after `after` (see [`Storage::list_projects`] for the order). Returns
-    /// the page and the cursor of the next one ("" when done). Listing never
-    /// loads a project.
-    pub async fn list(
-        &self,
-        listing: Listing,
-        prefix: &str,
-        after: &str,
-        limit: usize,
-    ) -> ApiResult<(Vec<pb::ProjectInfo>, String)> {
-        let mut projects = self
-            .storage
-            .list_projects(listing, prefix, after, limit + 1)
-            .await?;
-        let next_after = if projects.len() > limit {
-            projects.truncate(limit);
-            projects
-                .last()
-                .map(|(path, ..)| path.to_string())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let infos = projects
-            .iter()
-            .map(|(path, config, op_seq)| project_info(path, config, *op_seq))
-            .collect();
-        Ok((infos, next_after))
-    }
-
-    /// The project `id`, if it is loaded.
-    pub(crate) async fn loaded(&self, id: ProjectId) -> Option<Arc<Project>> {
-        let projects = self.projects.lock().await;
-        projects.values().find(|project| project.id == id).cloned()
-    }
-
-    pub async fn loaded_count(&self) -> usize {
-        self.projects.lock().await.len()
     }
 }

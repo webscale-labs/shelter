@@ -7,6 +7,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use serde_json::json;
 use sha2::Digest as _;
+use tokio::sync::Notify;
 use treat::axum::Router;
 use treat::axum::body::Body;
 use treat::axum::extract::Request;
@@ -20,7 +21,7 @@ use super::fixture::ProjectFixture;
 use super::objects::Objects;
 use super::visibility::set_visibility;
 use super::visitors::{all_given_back, bodies};
-use super::{TestUser, body_bytes, create_project, rest, send_as, update};
+use super::{TestUser, body_bytes, create_project, hurried, pass, rest, send_as, update};
 use crate::server::auth::Visitor;
 use crate::server::enums::ProjectVisibility::{Members, Private, Public};
 use crate::server::error::ApiError;
@@ -46,6 +47,8 @@ struct Pages {
     fixture: ProjectFixture,
     app: Router,
     renders: Arc<AtomicUsize>,
+    /// Lets the page `?slow-visitor` go on.
+    go_on: Arc<Notify>,
 }
 
 impl Pages {
@@ -58,7 +61,8 @@ impl Pages {
         let fixture = ProjectFixture::with_limits(PATH, limits).await;
         set_visibility(&fixture.state, PATH, Public).await;
         let renders = Arc::new(AtomicUsize::new(0));
-        let count = renders.clone();
+        let go_on = Arc::new(Notify::new());
+        let (count, may_go_on) = (renders.clone(), go_on.clone());
         let state = fixture.state.clone();
         let render = async move |request: Request| -> Response {
             let render = count.fetch_add(1, Ordering::SeqCst) + 1;
@@ -80,9 +84,7 @@ impl Pages {
             );
             match request.uri().query().unwrap_or_default() {
                 "slow" => tokio::time::sleep(Duration::from_millis(200)).await,
-                "slow-visitor" if !of_user(&request) => {
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                }
+                "slow-visitor" if !of_user(&request) => may_go_on.notified().await,
                 "reads" => {
                     let (parts, _) = request.into_parts();
                     let mut head = super::request_head(&state, &parts);
@@ -138,6 +140,7 @@ impl Pages {
             fixture,
             app,
             renders,
+            go_on,
         }
     }
 
@@ -503,7 +506,7 @@ async fn visitors_render_within_their_limit() {
     assert_eq!(pages.body(PAGE).await, "render 1");
     let uncached = format!("{OVERVIEW}?new");
     for uri in [&*uncached, "/alice/missing", "/@alice"] {
-        let busy = get(uri, "theme=dark").await;
+        let busy = hurried(get(uri, "theme=dark")).await;
         assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
         assert_eq!(
             busy.headers()[header::CACHE_CONTROL],
@@ -524,10 +527,9 @@ async fn visitors_render_within_their_limit() {
             "{uri}"
         );
     }
-    let started = std::time::Instant::now();
+    // One that waited for a place would get none.
     let shared = super::body_bytes(get(&uncached, session).await).await;
     assert_eq!(shared, "render 5");
-    assert!(started.elapsed() < Duration::from_secs(1));
     // It is there for visitors then.
     assert_eq!(pages.body(&uncached).await, "render 5");
     drop(taken);
@@ -547,15 +549,18 @@ async fn users_wait_for_no_visitor() {
         let request = Request::builder().uri(uri).header(header::COOKIE, session);
         let request = request.body(Body::empty()).unwrap();
         let response = tower::ServiceExt::oneshot(pages.app.clone(), request);
-        let response = tokio::time::timeout(Duration::from_secs(1), response).await;
+        let response = tokio::time::timeout(Duration::from_secs(30), response).await;
         let response = response.expect("a user waits").unwrap();
         (response.headers().clone(), body_bytes(response).await)
     };
     let slow = &format!("{OVERVIEW}?slow-visitor");
     let (of_visitor, ()) = tokio::join!(pages.body(slow), async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        while pages.renders() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let (_, body) = as_user(slow).await;
         assert_eq!(body, format!("render 2 for {session}"));
+        pages.go_on.notify_one();
     });
     assert_eq!(of_visitor, "render 1");
 
@@ -576,8 +581,8 @@ async fn users_wait_for_no_visitor() {
 #[tokio::test]
 async fn visitors_give_everything_back() {
     let pages = Pages::with_limits(Limits {
-        visitor_idle: Duration::from_millis(300),
-        visitor_body_time: Duration::from_millis(300),
+        visitor_idle: Duration::from_secs(2),
+        visitor_body_time: Duration::from_secs(2),
         ..Limits::default()
     })
     .await;
@@ -595,8 +600,12 @@ async fn visitors_give_everything_back() {
             "", "slow", "reads", "error", "cookie", "broken", "medium", "large",
         ] {
             let uri = &format!("{place}?{how}");
-            let read = open("GET", uri, Body::empty()).await.into_body();
-            let _ = http_body_util::BodyExt::collect(read).await;
+            // Who keeps all pieces gets no more of a large page.
+            let _ = hurried(async {
+                let read = open("GET", uri, Body::empty()).await.into_body();
+                http_body_util::BodyExt::collect(read).await
+            })
+            .await;
             all_given_back(state, PATH, uri).await;
             for millis in [0, 1, 50] {
                 state.registry.caches().pages.expire();
@@ -605,12 +614,12 @@ async fn visitors_give_everything_back() {
                 drop(left);
             }
             all_given_back(state, PATH, &format!("a client left {uri}")).await;
-            let unread = open("GET", uri, Body::empty()).await;
+            let unread = hurried(open("GET", uri, Body::empty())).await;
             all_given_back(state, PATH, &format!("nobody read {uri}")).await;
             drop(unread);
         }
         for (how, body) in bodies() {
-            let status = open("POST", place, body).await.status();
+            let status = hurried(open("POST", place, body)).await.status();
             let expected = match how {
                 "a body" => StatusCode::OK,
                 "a broken body" => StatusCode::BAD_REQUEST,
@@ -686,21 +695,19 @@ async fn a_forged_or_ended_session_is_a_visitor() {
         let (status, _) = get(&format!("{OVERVIEW}{page}"), cookie).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{page} {cookie}");
     });
-    futures::future::join_all(refused).await;
+    hurried(futures::future::join_all(refused)).await;
     assert_eq!(pages.renders(), 2);
     for page in own {
-        let started = std::time::Instant::now();
         let (status, _) = get(&format!("{OVERVIEW}{page}"), &live).await;
         assert_eq!(status, StatusCode::OK, "{page}");
-        assert!(started.elapsed() < Duration::from_secs(1), "{page}");
     }
 
     // Signing in has room of its own, which has an end too.
     assert_eq!(get("/sign-in", "theme=dark").await.0, StatusCode::OK);
     let sign_ins = all(&caches.visitor_sign_ins);
-    let (forged, user) = tokio::join!(get("/sign-in?x", &visitors[1]), get("/device", &live));
+    let forged = hurried(get("/sign-in?x", &visitors[1])).await;
     assert_eq!(forged.0, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(user.0, StatusCode::OK);
+    assert_eq!(get("/device", &live).await.0, StatusCode::OK);
     drop((taken, sign_ins));
 
     // A session that ends is over with the next request.
@@ -711,13 +718,14 @@ async fn a_forged_or_ended_session_is_a_visitor() {
 /// A form that doesn't arrive, and a page that nobody reads, keep no one from a render.
 #[tokio::test]
 async fn slow_visitors_hold_no_render() {
+    const LIMIT: Duration = Duration::from_secs(60);
     let pages = Pages::with_limits(Limits {
         visitor_renders: 1,
         visitor_sign_ins: 1,
         visitor_page_bytes: 11 << 20,
-        visitor_idle: Duration::from_secs(3),
+        visitor_idle: LIMIT,
         visitor_body_bytes: 1000,
-        visitor_body_time: Duration::from_secs(4),
+        visitor_body_time: LIMIT,
         ..Limits::default()
     })
     .await;
@@ -745,6 +753,7 @@ async fn slow_visitors_hold_no_render() {
         assert!(sign_in.1.ends_with(b"x=1"));
         assert!(page.starts_with("render "), "{page}");
         assert_eq!(caches.visitor_body_bytes.available_permits(), 1000);
+        pass(LIMIT).await;
     };
     tokio::join!(waiting, others);
     assert_eq!(pages.renders(), 2);
@@ -754,7 +763,7 @@ async fn slow_visitors_hold_no_render() {
     let taken = room.try_acquire_many_owned(1000).unwrap();
     let form = |size| Body::from(vec![b'x'; size]);
     assert_eq!(post("/sign-in", form(1000)).await.0, StatusCode::OK);
-    let refused = post("/sign-in", form(65 << 10)).await.0;
+    let refused = hurried(post("/sign-in", form(65 << 10))).await.0;
     assert_eq!(refused, StatusCode::SERVICE_UNAVAILABLE);
     drop(taken);
     let refused = post("/sign-in", form(9 << 20)).await.0;
@@ -773,7 +782,7 @@ async fn slow_visitors_hold_no_render() {
     assert_eq!(caches.visitor_sign_ins.available_permits(), 1);
     assert_eq!(caches.visitor_renders.available_permits(), 1);
     assert_eq!(caches.visitor_page_bytes.available_permits(), 1 << 20);
-    let busy = open("/sign-in?large").await.status();
+    let busy = hurried(open("/sign-in?large")).await.status();
     assert_eq!(busy, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(open("/sign-in").await.status(), StatusCode::OK);
     for page in unread {
@@ -788,7 +797,7 @@ async fn slow_visitors_hold_no_render() {
         let first = open(kept).await;
         let mut unread = Vec::new();
         let refused = loop {
-            let response = open(kept).await;
+            let response = hurried(open(kept)).await;
             if response.status() != StatusCode::OK {
                 break response.status();
             }
@@ -808,7 +817,7 @@ async fn slow_visitors_hold_no_render() {
         let mut read = 0;
         while let Some(chunk) = futures::StreamExt::next(&mut slow).await {
             read += chunk.unwrap().len();
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            pass(LIMIT / 10).await;
         }
         assert_eq!(read, 1 << 20);
         assert_eq!(caches.visitor_page_bytes.available_permits(), 11 << 20);

@@ -161,7 +161,8 @@ fn create_private_dir(dir: &Path) -> anyhow::Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))
 }
 
-fn private_file_options() -> fs::OpenOptions {
+/// Options to make a file that only the user can read.
+pub fn private_file_options() -> fs::OpenOptions {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

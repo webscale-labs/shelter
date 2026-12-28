@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, ensure};
-use shelter_proto::pins::ExtraFetchHost;
+use shelter_effects::checkout::{NO_FLAKE, has_nix_entrypoint};
+use shelter_proto::pins::extract_source_pins;
 use shelter_proto::runner::{
     BuildPlan, CacheAttempt, CacheClear, ClaimedJob, CompleteRequest, HeartbeatRequest, PollAnswer,
     PollRequest, ProgressRequest, RUNNER_PROTOCOL, ReproOutput, RunnerFileKind, RunnerJobKind,
@@ -17,14 +18,13 @@ use shelter_proto::runner::{
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::{Mutex, Semaphore, watch};
 
-use crate::archive::{extract_source_tar_gz, has_nix_entrypoint};
+use crate::archive::extract_source_tar_gz;
 use crate::backend::{
-    BackendSessionSpec, CacheMode, CheckOutcome, EvalFailure, PinnedTreeInput, SandboxBackend,
-    SandboxSession, failed_fetch_hits,
+    BackendSessionSpec, CheckOutcome, EvalFailure, PinnedTreeInput, SandboxBackend, SandboxSession,
+    failed_fetch_hits,
 };
 use crate::client::{Retry, RunnerClient, refused_status};
 use crate::effect::{run_dry_effects, run_effect_job};
-use crate::pins::extract_pins;
 
 /// How long before the end of its lease a job stops, for clocks that run apart.
 const LEASE_MARGIN: Duration = Duration::from_secs(5);
@@ -41,7 +41,6 @@ const CLEAR_RETRY: Duration = Duration::from_secs(60);
 const MAX_LOG_BYTES: usize = 256 << 10;
 const MAX_REBUILD_LOG_BYTES: usize = 16 << 10;
 const MAX_SCIP_ERROR_BYTES: usize = 1 << 10;
-const NO_FLAKE_LOG: &str = "No flake.nix or Tack entrypoint (.tack/pins.toml with ci.nix or default.nix) at this revision; no packages or checks to run.";
 
 /// Configuration for [`WorkerPool`].
 #[derive(Clone, Debug)]
@@ -265,20 +264,14 @@ pub async fn execute_job<B: SandboxBackend + 'static>(
 ) {
     let started = Instant::now();
     let job = &job;
-    let request = HeartbeatRequest {
-        active_jobs: active_jobs.load(Ordering::Relaxed),
-        image_id: Some(backend.image_id().to_owned()),
-    };
     // Before anything else: until the server knows that the job arrived, it may give it to another runner,
     // also an effect.
-    match confirm(client, job, &request, started).await {
+    match confirm(client, backend.as_ref(), active_jobs, job, started).await {
         None => {}
         Some(lost) => {
             tracing::info!(job_id = %job.job_id, ?lost, "the job was taken back before it started");
             if lost == Lost::Cancelled {
-                let log = "The server cancelled the job.".to_owned();
-                let request = CompleteRequest::new(RunnerJobStatus::Cancelled, log);
-                submit(client, job, request).await;
+                submit(client, job, cancelled()).await;
             }
             return;
         }
@@ -286,7 +279,7 @@ pub async fn execute_job<B: SandboxBackend + 'static>(
     let (progress, updates) = watch::channel(Progress::default());
     let mut lost = pin!(keep_lease(
         client,
-        backend.image_id(),
+        backend.as_ref(),
         active_jobs,
         job,
         started
@@ -310,16 +303,12 @@ pub async fn execute_job<B: SandboxBackend + 'static>(
         Ok(request) => request,
         Err(Lost::Cancelled) => {
             tracing::info!(job_id = %job.job_id, "the server cancelled the job");
-            let log = "The server cancelled the job.".to_owned();
-            let request = CompleteRequest::new(RunnerJobStatus::Cancelled, log);
-            match used {
-                Some(used) => CompleteRequest {
-                    credential_hits: used.credential_hits,
-                    ssh_signs: used.ssh_signs,
-                    ..request
-                },
-                None => request,
+            let mut request = cancelled();
+            if let Some(used) = used {
+                request.credential_hits = used.credential_hits;
+                request.ssh_signs = used.ssh_signs;
             }
+            request
         }
         Err(Lost::Gone) => {
             tracing::warn!(job_id = %job.job_id, "lost the job's lease; stopped it");
@@ -346,16 +335,30 @@ pub async fn execute_job<B: SandboxBackend + 'static>(
     }
 }
 
+/// The result of a job that the server cancelled.
+fn cancelled() -> CompleteRequest {
+    CompleteRequest::new(RunnerJobStatus::Cancelled, "The server cancelled the job.")
+}
+
+fn heartbeat_of(backend: &dyn SandboxBackend, active_jobs: &AtomicU32) -> HeartbeatRequest {
+    HeartbeatRequest {
+        active_jobs: active_jobs.load(Ordering::Relaxed),
+        image_id: Some(backend.image_id().to_owned()),
+    }
+}
+
 /// Tells the server that the job arrived. Gives why it must not start, if so.
 async fn confirm(
     client: &RunnerClient,
+    backend: &dyn SandboxBackend,
+    active_jobs: &AtomicU32,
     job: &ClaimedJob,
-    request: &HeartbeatRequest,
     claimed: Instant,
 ) -> Option<Lost> {
     let end = claimed + lease_time(job);
+    let request = heartbeat_of(backend, active_jobs);
     loop {
-        let heartbeat = client.heartbeat(&job.job_id, &job.lease_token, request);
+        let heartbeat = client.heartbeat(&job.job_id, &job.lease_token, &request);
         match tokio::time::timeout_at(end.into(), heartbeat).await {
             Ok(Ok(answer)) => return answer.cancelled.then_some(Lost::Cancelled),
             Ok(Err(error)) if is_gone(&error) => return Some(Lost::Gone),
@@ -427,7 +430,7 @@ fn is_gone(error: &anyhow::Error) -> bool {
 /// when it was sent gives the job up in time, before another runner can have it.
 async fn keep_lease(
     client: &RunnerClient,
-    image_id: &str,
+    backend: &dyn SandboxBackend,
     active_jobs: &AtomicU32,
     job: &ClaimedJob,
     claimed: Instant,
@@ -439,10 +442,7 @@ async fn keep_lease(
     loop {
         tokio::time::sleep(wait).await;
         let sent = Instant::now();
-        let request = HeartbeatRequest {
-            active_jobs: active_jobs.load(Ordering::Relaxed),
-            image_id: Some(image_id.to_owned()),
-        };
+        let request = heartbeat_of(backend, active_jobs);
         let heartbeat = client.heartbeat(&job.job_id, &job.lease_token, &request);
         match tokio::time::timeout_at((renewed + ttl).into(), heartbeat).await {
             Ok(Ok(answer)) if answer.cancelled => return Lost::Cancelled,
@@ -471,7 +471,6 @@ async fn send_progress(
         let request = ProgressRequest {
             log_reset: Some(log),
             graph_json,
-            ..ProgressRequest::default()
         };
         let sent = client.progress(&job.job_id, &job.lease_token, &request);
         match sent.await {
@@ -499,24 +498,24 @@ async fn run_job(
     progress: &watch::Sender<Progress>,
     stop: &watch::Receiver<bool>,
 ) -> CompleteRequest {
-    let run = async {
-        if job
-            .effect
-            .as_ref()
-            .is_some_and(|effect| effect.closure_staged)
-            && job.kind == RunnerJobKind::Effect
-        {
-            return run_effect_job(client, backend, job, None, stop).await;
-        }
+    let staged = job
+        .effect
+        .as_ref()
+        .is_some_and(|effect| effect.closure_staged);
+    let ran = if staged && job.kind == RunnerJobKind::Effect {
+        run_effect_job(client, backend, job, None, stop).await
+    } else {
         run_in_session(client, backend, job, progress, stop).await
     };
-    let mut request = run.await.unwrap_or_else(|error| failed(&error));
-    if request.log_tail.len() > MAX_LOG_BYTES {
-        let start = request.log_tail.len() - MAX_LOG_BYTES;
-        request.log_tail =
-            request.log_tail[request.log_tail.ceil_char_boundary(start)..].to_owned();
-    }
+    let mut request = ran.unwrap_or_else(|error| failed(&error));
+    keep_end(&mut request.log_tail, MAX_LOG_BYTES);
     request
+}
+
+/// Shortens `text` to its last `max` bytes: the end of a log says most.
+fn keep_end(text: &mut String, max: usize) {
+    let start = text.ceil_char_boundary(text.len().saturating_sub(max));
+    text.drain(..start);
 }
 
 /// Runs a job that needs a VM with its commit.
@@ -536,25 +535,17 @@ async fn run_in_session(
     extract(archive, &source_dir).await?;
     if !has_nix_entrypoint(&source_dir)? {
         // The server knows what a commit without a manifest means.
-        return Ok(CompleteRequest::new(
-            RunnerJobStatus::Passed,
-            NO_FLAKE_LOG.to_owned(),
-        ));
+        return Ok(CompleteRequest::new(RunnerJobStatus::Passed, NO_FLAKE));
     }
     progress.send_replace(Progress {
         log: "Preparing locked dependencies…".to_owned(),
         graph_json: None,
     });
 
-    let hosts = job.extra_fetch_hosts.iter().map(|host| ExtraFetchHost {
-        host: host.host.clone(),
-        allow_private: host.allow_private,
-    });
-    let extra_fetch_hosts: Vec<ExtraFetchHost> = hosts.collect();
     let pins = tokio::task::spawn_blocking({
-        let (source, hosts) = (source_dir.clone(), extra_fetch_hosts.clone());
+        let (source, hosts) = (source_dir.clone(), job.extra_fetch_hosts.clone());
         let origin = job.shelter_origin.clone();
-        move || extract_pins(&source, origin.as_deref(), &hosts)
+        move || extract_source_pins(&source, origin.as_deref(), &hosts)
     })
     .await??;
     let mut pinned_trees = Vec::with_capacity(job.pinned_trees.len());
@@ -566,24 +557,15 @@ async fn run_in_session(
             nar_hash: tree.nar_hash.clone(),
         });
     }
-    let project = job.project_cache_key.clone();
-    let cache = if job.read_write_build_cache {
-        CacheMode::ReadWrite { project }
-    } else {
-        CacheMode::Read { project }
-    };
     let session = backend
         .start(BackendSessionSpec {
             source: &source_dir,
-            github_pins: &pins.github,
-            tarball_pins: &pins.tarballs,
-            git_pins: &pins.git,
-            gitlab_pins: &pins.gitlab,
-            sourcehut_pins: &pins.sourcehut,
+            pins: &pins,
             pinned_trees: &pinned_trees,
-            extra_fetch_hosts: &extra_fetch_hosts,
+            extra_fetch_hosts: &job.extra_fetch_hosts,
             fetch_credentials: job.fetch_credentials.as_ref(),
-            cache: &cache,
+            cache: &job.project_cache_key,
+            saves_builds: job.read_write_build_cache,
         })
         .await;
     // Nix doesn't say why such an input is missing.
@@ -643,10 +625,10 @@ struct Run<'a> {
     stop: &'a watch::Receiver<bool>,
 }
 
-/// The manifest of the commit, and the request that reports it.
-struct Evaluated {
-    manifest: String,
-    request: CompleteRequest,
+impl From<EvalFailure> for CompleteRequest {
+    fn from(failure: EvalFailure) -> Self {
+        Self::new(failure.status, failure.message)
+    }
 }
 
 impl Run<'_> {
@@ -655,10 +637,10 @@ impl Run<'_> {
             self.session.set_repository(repository).await?;
         }
         match self.job.kind {
-            RunnerJobKind::Eval => match self.evaluate().await? {
-                Ok(evaluated) => Ok(evaluated.request),
-                Err(failure) => Ok(CompleteRequest::new(failure.status, failure.message)),
-            },
+            RunnerJobKind::Eval => {
+                let evaluated = self.evaluate().await?;
+                Ok(evaluated.map_or_else(CompleteRequest::from, |(_, request)| request))
+            }
             RunnerJobKind::Trunk => self.trunk().await,
             RunnerJobKind::ProposalCheck => self.proposal().await,
             RunnerJobKind::Scratch => self.scratch().await,
@@ -684,7 +666,8 @@ impl Run<'_> {
         });
     }
 
-    async fn evaluate(&self) -> anyhow::Result<Result<Evaluated, EvalFailure>> {
+    /// The manifest of the commit, and the request that reports it.
+    async fn evaluate(&self) -> anyhow::Result<Result<(String, CompleteRequest), EvalFailure>> {
         let output = match self.session.evaluate().await {
             Ok(output) => output,
             Err(failure) => return Ok(Err(failure)),
@@ -697,7 +680,17 @@ impl Run<'_> {
             eval_peak_rss_bytes: output.peak_rss_bytes,
             ..CompleteRequest::new(RunnerJobStatus::Passed, output.diagnostics)
         };
-        Ok(Ok(Evaluated { manifest, request }))
+        Ok(Ok((manifest, request)))
+    }
+
+    /// Evaluates the commit and asks the server what to build of it.
+    async fn evaluate_and_plan(
+        &self,
+    ) -> anyhow::Result<Result<(BuildPlan, CompleteRequest), EvalFailure>> {
+        Ok(match self.evaluate().await? {
+            Ok((manifest, request)) => Ok((self.client.plan(self.job, &manifest).await?, request)),
+            Err(failure) => Err(failure),
+        })
     }
 
     /// Builds `packages` and runs the checks, showing their output after `before`.
@@ -721,10 +714,8 @@ impl Run<'_> {
 
     async fn proposal(&self) -> anyhow::Result<CompleteRequest> {
         // The server fails the check for an output in the manifest that doesn't evaluate.
-        let (plan, request, failure) = match self.evaluate().await? {
-            Ok(Evaluated { manifest, request }) => {
-                (self.client.plan(self.job, &manifest).await?, request, None)
-            }
+        let (plan, request, failure) = match self.evaluate_and_plan().await? {
+            Ok((plan, request)) => (plan, request, None),
             Err(failure) => (
                 BuildPlan::default(),
                 CompleteRequest::new(RunnerJobStatus::Error, String::new()),
@@ -805,14 +796,11 @@ impl Run<'_> {
     }
 
     async fn trunk(&self) -> anyhow::Result<CompleteRequest> {
-        let Evaluated {
-            manifest,
-            mut request,
-        } = match self.evaluate().await? {
-            Ok(evaluated) => evaluated,
+        let (plan, mut request) = match self.evaluate_and_plan().await? {
+            Ok(planned) => planned,
             Err(failure) => {
-                let mut request = CompleteRequest::new(failure.status, failure.message);
-                if failure.status != RunnerJobStatus::TimedOut {
+                let mut request = CompleteRequest::from(failure);
+                if request.status != RunnerJobStatus::TimedOut {
                     request.log_tail.push_str("\n\nChecks:\n");
                     let check = self.check(&[], None, &request.log_tail).await;
                     request.log_tail.push_str(&check.log);
@@ -821,7 +809,6 @@ impl Run<'_> {
                 return Ok(request);
             }
         };
-        let plan = self.client.plan(self.job, &manifest).await?;
         let log = &mut request.log_tail;
         log.push_str(&plan.note);
         let _ = writeln!(
@@ -916,50 +903,60 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Shows `log` and `line`, what the job does next. Gives whether jobs that people wait for have no
-    /// other place than this one's.
-    async fn others_wait(&self, log: &str, line: &str) -> bool {
-        let shown = ProgressRequest {
-            log_reset: Some(format!("{log}{line}\n")),
-            ..ProgressRequest::default()
+    /// Whether a cache or reproducibility job ends before the package at `index` of `plan`, which `log`
+    /// then says: its time is up, or jobs that people wait for have no other place than this one's. If not,
+    /// shows that this package is next.
+    async fn ends_before(
+        &self,
+        plan: &BuildPlan,
+        index: usize,
+        started: Instant,
+        log: &mut String,
+    ) -> bool {
+        let limits = &self.job.limits;
+        let (limit, doing, others) = match self.job.kind {
+            RunnerJobKind::Cache => (limits.cache_total_secs, "Adding", "Other work goes first"),
+            _ => (limits.rebuild_total_secs, "Rebuilding", "Other jobs wait"),
         };
-        let (id, token) = (&self.job.job_id, &self.job.lease_token);
-        // Without an answer, the heartbeat decides whether the job goes on.
-        let answer = self.client.progress(id, token, &shown).await;
-        answer.is_ok_and(|answer| answer.urgent_waiting)
+        let packages = &plan.packages;
+        let reason = if started.elapsed() >= Duration::from_secs(limit) {
+            "The time is up"
+        } else {
+            let (number, all, derivation) = (index + 1, packages.len(), &packages[index]);
+            let shown = ProgressRequest {
+                log_reset: Some(format!(
+                    "{log}{doing} derivation {number} of {all}: {derivation}\n"
+                )),
+                ..ProgressRequest::default()
+            };
+            let (id, token) = (&self.job.job_id, &self.job.lease_token);
+            // Without an answer, the heartbeat decides whether the job goes on.
+            let answer = self.client.progress(id, token, &shown).await;
+            if index == 0 || !answer.is_ok_and(|answer| answer.urgent_waiting) {
+                return false;
+            }
+            others
+        };
+        let left = packages.len() - index;
+        let _ = writeln!(
+            log,
+            "{reason}; {left} derivation(s) are left for the next run."
+        );
+        true
     }
 
     /// Adds the packages of the plan to the project's binary cache, one at a time.
     async fn fill_cache(&self) -> anyhow::Result<CompleteRequest> {
-        let Evaluated {
-            manifest,
-            mut request,
-        } = match self.evaluate().await? {
-            Ok(evaluated) => evaluated,
-            Err(failure) => return Ok(CompleteRequest::new(failure.status, failure.message)),
+        let (plan, mut request) = match self.evaluate_and_plan().await? {
+            Ok(planned) => planned,
+            Err(failure) => return Ok(failure.into()),
         };
-        let plan = self.client.plan(self.job, &manifest).await?;
         let log = &mut request.log_tail;
         log.push_str(&plan.note);
         let limits = &self.job.limits;
         let started = Instant::now();
         for (index, derivation) in plan.packages.iter().enumerate() {
-            let line = format!(
-                "Adding derivation {} of {}: {derivation}",
-                index + 1,
-                plan.packages.len()
-            );
-            let stop = if started.elapsed() >= Duration::from_secs(limits.cache_total_secs) {
-                Some("The time is up")
-            } else {
-                (self.others_wait(log, &line).await && index > 0).then_some("Other work goes first")
-            };
-            if let Some(reason) = stop {
-                let left = plan.packages.len() - index;
-                let _ = writeln!(
-                    log,
-                    "{reason}; {left} derivation(s) are left for the next run."
-                );
+            if self.ends_before(&plan, index, started, log).await {
                 break;
             }
             let limit = Duration::from_secs(limits.optional_build_secs);
@@ -986,39 +983,17 @@ impl Run<'_> {
 
     /// Rebuilds the packages of the plan, one at a time.
     async fn reproducibility(&self) -> anyhow::Result<CompleteRequest> {
-        let Evaluated {
-            manifest,
-            mut request,
-        } = match self.evaluate().await? {
-            Ok(evaluated) => evaluated,
-            Err(failure) => return Ok(CompleteRequest::new(failure.status, failure.message)),
+        let (plan, mut request) = match self.evaluate_and_plan().await? {
+            Ok(planned) => planned,
+            Err(failure) => return Ok(failure.into()),
         };
-        let plan = self.client.plan(self.job, &manifest).await?;
         let log = &mut request.log_tail;
         log.push_str(&plan.note);
         let limits = &self.job.limits;
         let started = Instant::now();
         let mut nar_bytes = limits.rebuild_nar_bytes;
         for (index, derivation) in plan.packages.iter().enumerate() {
-            if started.elapsed() >= Duration::from_secs(limits.rebuild_total_secs) {
-                let left = plan.packages.len() - index;
-                let _ = writeln!(
-                    log,
-                    "The time is up; {left} derivation(s) are left for the next run."
-                );
-                break;
-            }
-            let line = format!(
-                "Rebuilding derivation {} of {}: {derivation}",
-                index + 1,
-                plan.packages.len()
-            );
-            if self.others_wait(log, &line).await && index > 0 {
-                let left = plan.packages.len() - index;
-                let _ = writeln!(
-                    log,
-                    "Other jobs wait; {left} derivation(s) are left for the next run."
-                );
+            if self.ends_before(&plan, index, started, log).await {
                 break;
             }
             let nars = tempfile::Builder::new()
@@ -1051,10 +1026,7 @@ impl Run<'_> {
                     nar_bytes -= size;
                 }
             }
-            if outcome.log.len() > MAX_REBUILD_LOG_BYTES {
-                let start = outcome.log.len() - MAX_REBUILD_LOG_BYTES;
-                outcome.log = outcome.log[outcome.log.ceil_char_boundary(start)..].to_owned();
-            }
+            keep_end(&mut outcome.log, MAX_REBUILD_LOG_BYTES);
             request.repro.push(outcome);
         }
         Ok(request)

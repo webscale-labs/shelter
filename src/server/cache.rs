@@ -75,6 +75,13 @@ impl<K: Hash + Eq, V: Clone> ByteLru<K, V> {
             inner.total -= evicted;
         }
     }
+
+    #[cfg(test)]
+    pub fn update(&self, change: impl Fn(&mut V)) {
+        for (_, (value, _)) in self.inner.lock().map.iter_mut() {
+            change(value);
+        }
+    }
 }
 
 /// The memoized reads of a project ([`crate::server::reads`]): their result as the DTO's wire

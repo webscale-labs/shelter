@@ -50,16 +50,12 @@
 //!   `k ∈ ::X`, which gives (A), and `P \ (::X)` is the commits after `i`, whose parents are
 //!   in `X::`, which gives (B).
 
-use std::collections::BTreeMap;
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 use bytes::Bytes;
 use futures::StreamExt as _;
-use jj_lib::backend::ChangeId;
-use jj_lib::backend::CommitId;
-use jj_lib::backend::SecureSig;
+use jj_lib::backend::{ChangeId, CommitId, SecureSig};
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 use jj_lib::revset::ResolvedRevsetExpression;
@@ -67,6 +63,7 @@ use sea_orm::ConnectionTrait;
 use sea_orm::FromQueryResult;
 use treat::axum::http::StatusCode;
 
+use super::rows;
 use crate::server::enums::ProjectRole;
 use crate::server::enums::ProposalState;
 use crate::server::error::ApiError;
@@ -88,7 +85,7 @@ pub const MAX_STACK_COMMITS: usize = 1000;
 
 /// Most commits between the target and the head, with those that landed before: a source bookmark
 /// that stays when it merges keeps them forever. [`load`] reads no more of them than their IDs.
-pub const MAX_WALKED_COMMITS: usize = 20_000;
+const MAX_WALKED_COMMITS: usize = 20_000;
 
 /// One commit of a stack.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -306,6 +303,19 @@ impl Stack {
     /// The commits of a group of this stack.
     pub fn group_commits(&self, group: &Group) -> &[StackCommit] {
         &self.commits[group.commits.clone()]
+    }
+
+    pub fn commit_ids(&self) -> Vec<CommitId> {
+        (self.commits.iter())
+            .map(|commit| commit.commit_id.clone())
+            .collect()
+    }
+
+    /// The change IDs of a group in reverse hex.
+    pub fn change_ids(&self, group: &Group) -> Vec<String> {
+        (self.group_commits(group).iter())
+            .map(|commit| commit.change_id.reverse_hex())
+            .collect()
     }
 
     /// The last commit of a group, which checks and merges target; `None` for an empty group.
@@ -630,10 +640,7 @@ async fn read(
     let timeout = project.limits().revset_timeout;
     job::run(&project.clone(), Some(timeout), move || {
         futures::executor::block_on(async {
-            let raw: Vec<Bytes> = ids
-                .iter()
-                .map(|id| Bytes::copy_from_slice(id.as_bytes()))
-                .collect();
+            let raw: Vec<Bytes> = ids.iter().map(rows::id_bytes).collect();
             job::prefetch_signatures(&project, &raw).await?;
             let mut commits = Vec::with_capacity(ids.len());
             for id in ids {
@@ -1002,17 +1009,10 @@ pub struct MergeGates {
     pub mergeable: bool,
 }
 
-/// Whether `caller` holds `required` or a higher role. A server admin or the project owner is
-/// an `admin`; `None` is no role.
-fn meets(caller: Option<ProjectRole>, required: ProjectRole) -> bool {
-    caller.is_some_and(|caller| caller >= required)
-}
-
 /// The merge gates of each group of `stack` (Section 4, step 6), for a caller with the role
-/// `caller` (see [`meets`]). `statuses` lines up with `groups`, which are in merge order;
+/// `caller` ([`projects::role_of`](crate::server::projects::role_of)). `statuses` lines up with `groups`, which are in merge order;
 /// `checks` does too, holding each group's checks gate when the project's checks run here (empty
 /// otherwise). `dependencies` and `complexity` hold for every group.
-#[expect(clippy::too_many_arguments)]
 pub fn gates(
     stack: &Stack,
     groups: &[Group],
@@ -1026,7 +1026,7 @@ pub fn gates(
     debug_assert_eq!(groups.len(), statuses.len());
     let role = RoleGate {
         required: settings.role,
-        satisfied: meets(caller, settings.role),
+        satisfied: caller >= Some(settings.role),
     };
     let fallback = if settings.checks_pass {
         ChecksGate::not_configured()

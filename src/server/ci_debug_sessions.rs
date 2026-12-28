@@ -47,8 +47,8 @@ use crate::server::ci::{self, CacheAccess, CheckStatus, Runner, guest};
 use crate::server::ci_debug::{
     DebugCaller, DebugHub, DebugSessionSummary, ExecRequestBody, JobRow, NoSlot, PromoteBody,
     RebuildBody, ResetBody, SessionRequest, Slot, SnapshotGuard, StartKey, access_ends,
-    authorize_path, failed_drvs, failed_nodes, job_output, load_snapshot, purge_snapshots, recheck,
-    time, vm_refusal,
+    authorize_path, failed_drvs, failed_nodes, load_snapshot, purge_snapshots, recheck, time,
+    vm_refusal,
 };
 use crate::server::ci_effects;
 use crate::server::ci_graph::BuildGraph;
@@ -442,8 +442,7 @@ async fn start(
         Some(_) => load_snapshot(state, &project.id, &job).await?,
         None => None,
     };
-    let (_, graph) = job_output(&state.db, &job).await?;
-    let failed_drvs = failed_drvs(graph.as_ref(), snapshot.as_ref());
+    let failed_drvs = failed_drvs(job.graph().as_ref(), snapshot.as_ref());
 
     let effect = if job.kind == "effect" {
         let user = &caller.user().id;

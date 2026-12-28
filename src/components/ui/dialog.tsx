@@ -237,8 +237,6 @@ export {
   DialogEyebrow,
   DialogFooter,
   DialogHeader,
-  DialogOverlay,
-  DialogPortal,
   DialogTitle,
   DialogTrigger,
 }

@@ -14,9 +14,7 @@ use jj_lib::object_id::ObjectId as _;
 use sea_orm::{
     ActiveModelTrait as _, ColumnTrait as _, ConnectionTrait, DatabaseConnection, DbErr,
     EntityTrait as _, IntoActiveModel as _, QueryFilter as _, QueryOrder as _, Set,
-    SqliteTransactionMode, TransactionOptions, TransactionTrait as _,
 };
-use serde::{Deserialize, Serialize};
 use shelter_effects::meta::{MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS};
 use shelter_proto::host_pattern::canonical_host_pattern;
 use shelter_proto::http::error_code;
@@ -31,14 +29,15 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::compare;
+use crate::server::db::write_txn;
 use crate::server::entities::{project, project_deploy_setting, project_ssh_ca_key, user};
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::projects::{self, can_maintain};
+use crate::server::projects;
 use crate::server::query::statement;
 use crate::server::release_pins;
 use crate::server::repo::snapshot::CommitInfo;
+use crate::server::secrets::{self, SecretUse};
 use crate::server::settings::changed;
-use crate::server::storage::ProjectPath;
 use crate::server::typeid::ProjectId;
 
 const DEFAULT_EFFECT_TIMEOUT_SECS: i32 = 600;
@@ -126,13 +125,6 @@ pub struct SignedEffectCert {
     pub valid_before: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct StoredDeployHost {
-    host: String,
-    #[serde(default)]
-    allow_private: bool,
-}
-
 /// Effective deploy settings for a project (with defaults applied when no row exists yet).
 #[derive(Clone, Debug)]
 pub(crate) struct EffectiveDeploySettings {
@@ -158,12 +150,6 @@ impl EffectiveDeploySettings {
             can_allow_private: viewer.is_admin,
         }
     }
-}
-
-fn generate_ed25519_seed() -> anyhow::Result<[u8; 32]> {
-    let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed).context("generate random ed25519 seed")?;
-    Ok(seed)
 }
 
 fn private_key_from_seed(seed: [u8; 32]) -> PrivateKey {
@@ -210,7 +196,7 @@ pub(crate) async fn project_ca_snippet(
 }
 
 async fn active_ca_key(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     project: &ProjectId,
 ) -> Result<Option<project_ssh_ca_key::Model>, DbErr> {
     project_ssh_ca_key::Entity::find()
@@ -222,111 +208,71 @@ async fn active_ca_key(
         .await
 }
 
-/// Returns the active CA key row and decrypted 32-byte seed for `project_id`, generating one
-/// lazily if the project does not have an active CA key yet.
-pub(crate) async fn ensure_active_ca_key(
+/// A new CA key of the project: its row, and its seed.
+fn new_ca_key(
     state: &AppState,
     project_id: &ProjectId,
-) -> anyhow::Result<(project_ssh_ca_key::Model, [u8; 32])> {
-    if let Some(existing) = active_ca_key(&state.db, project_id).await? {
-        let raw = state
-            .secrets
-            .decrypt(project_id, &existing.ciphertext)
-            .context("decrypt project SSH CA key")?;
-        let seed: [u8; 32] = raw
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("stored project SSH CA key has invalid length"))?;
-        return Ok((existing, seed));
-    }
-
-    let seed = generate_ed25519_seed()?;
-    let priv_key = private_key_from_seed(seed);
-    let fingerprint = priv_key.fingerprint(HashAlg::Sha256).to_string();
-    let public_key = priv_key
+) -> anyhow::Result<(project_ssh_ca_key::ActiveModel, [u8; 32])> {
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).context("generate random ed25519 seed")?;
+    let key = private_key_from_seed(seed);
+    let public_key = key
         .public_key()
         .to_openssh()
-        .context("encode project SSH CA public key")?
-        .trim()
-        .to_owned();
+        .context("encode project SSH CA public key")?;
     let ciphertext = state
         .secrets
         .encrypt(project_id, &seed)
         .context("encrypt project SSH CA key")?;
-    let now = Utc::now();
-
-    let txn = state
-        .db
-        .begin_with_options(TransactionOptions {
-            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
-            ..Default::default()
-        })
-        .await?;
-
-    // Re-check inside immediate transaction to avoid racing two concurrent first reads.
-    if let Some(existing) = project_ssh_ca_key::Entity::find()
-        .filter(project_ssh_ca_key::Column::ProjectId.eq(project_id.clone()))
-        .filter(project_ssh_ca_key::Column::RetiredAt.is_null())
-        .filter(project_ssh_ca_key::Column::RevokedAt.is_null())
-        .order_by_desc(project_ssh_ca_key::Column::CreatedAt)
-        .one(&txn)
-        .await?
-    {
-        txn.commit().await?;
-        let raw = state
-            .secrets
-            .decrypt(project_id, &existing.ciphertext)
-            .context("decrypt project SSH CA key")?;
-        let seed: [u8; 32] = raw
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("stored project SSH CA key has invalid length"))?;
-        return Ok((existing, seed));
-    }
-
-    let model = project_ssh_ca_key::ActiveModel {
-        fingerprint: Set(fingerprint),
+    let row = project_ssh_ca_key::ActiveModel {
+        fingerprint: Set(key.fingerprint(HashAlg::Sha256).to_string()),
         project_id: Set(project_id.clone()),
-        public_key: Set(public_key),
+        public_key: Set(public_key.trim().to_owned()),
         ciphertext: Set(ciphertext),
-        created_at: Set(now),
+        created_at: Set(Utc::now()),
         retired_at: Set(None),
         revoked_at: Set(None),
-    }
-    .insert(&txn)
-    .await?;
-    txn.commit().await?;
-    Ok((model, seed))
+    };
+    Ok((row, seed))
 }
 
-/// Rotates a project's SSH CA key: creates a fresh ed25519 CA key and retires (and optionally
-/// revokes) previous active keys.
-pub(crate) async fn rotate_ca_key_inner(
+/// The active CA key of the project with its seed. A project without one gets it here.
+async fn ensure_active_ca_key(
+    state: &AppState,
+    project_id: &ProjectId,
+) -> anyhow::Result<(project_ssh_ca_key::Model, [u8; 32])> {
+    let with_seed = |key: project_ssh_ca_key::Model| {
+        let seed = state
+            .secrets
+            .decrypt(project_id, &key.ciphertext)
+            .context("decrypt project SSH CA key")?;
+        let seed = <[u8; 32]>::try_from(seed)
+            .map_err(|_| anyhow::anyhow!("stored project SSH CA key has invalid length"))?;
+        anyhow::Ok((key, seed))
+    };
+    if let Some(key) = active_ca_key(&state.db, project_id).await? {
+        return with_seed(key);
+    }
+    let (row, seed) = new_ca_key(state, project_id)?;
+    let txn = write_txn(&state.db).await?;
+    // Another request may have made one meanwhile.
+    if let Some(key) = active_ca_key(&txn, project_id).await? {
+        return with_seed(key);
+    }
+    let key = row.insert(&txn).await?;
+    txn.commit().await?;
+    Ok((key, seed))
+}
+
+/// Gives the project a new CA key, and retires (and with `revoke_previous` revokes) the active ones.
+async fn rotate_ca_key(
     state: &AppState,
     project_id: &ProjectId,
     revoke_previous: bool,
 ) -> anyhow::Result<project_ssh_ca_key::Model> {
-    let seed = generate_ed25519_seed()?;
-    let priv_key = private_key_from_seed(seed);
-    let fingerprint = priv_key.fingerprint(HashAlg::Sha256).to_string();
-    let public_key = priv_key
-        .public_key()
-        .to_openssh()
-        .context("encode project SSH CA public key")?
-        .trim()
-        .to_owned();
-    let ciphertext = state
-        .secrets
-        .encrypt(project_id, &seed)
-        .context("encrypt project SSH CA key")?;
+    let (row, _) = new_ca_key(state, project_id)?;
     let now = Utc::now();
-
-    let txn = state
-        .db
-        .begin_with_options(TransactionOptions {
-            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
-            ..Default::default()
-        })
-        .await?;
-
+    let txn = write_txn(&state.db).await?;
     let existing = project_ssh_ca_key::Entity::find()
         .filter(project_ssh_ca_key::Column::ProjectId.eq(project_id.clone()))
         .filter(project_ssh_ca_key::Column::RetiredAt.is_null())
@@ -340,18 +286,7 @@ pub(crate) async fn rotate_ca_key_inner(
         }
         active.update(&txn).await?;
     }
-
-    let inserted = project_ssh_ca_key::ActiveModel {
-        fingerprint: Set(fingerprint),
-        project_id: Set(project_id.clone()),
-        public_key: Set(public_key),
-        ciphertext: Set(ciphertext),
-        created_at: Set(now),
-        retired_at: Set(None),
-        revoked_at: Set(None),
-    }
-    .insert(&txn)
-    .await?;
+    let inserted = row.insert(&txn).await?;
     txn.commit().await?;
     Ok(inserted)
 }
@@ -359,7 +294,6 @@ pub(crate) async fn rotate_ca_key_inner(
 /// Signs an OpenSSH user certificate for an ephemeral public key using the project's active SSH CA
 /// key. Omits `force-command` so `deploy-rs` / `nix-copy-closure` can execute, and omits all
 /// forwarding extensions (`permit-agent-forwarding`, `permit-port-forwarding`, `permit-X11-forwarding`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn sign_effect_user_cert(
     state: &AppState,
     project_id: &ProjectId,
@@ -399,7 +333,7 @@ pub(crate) async fn sign_effect_user_cert(
     let short_commit = &commit_id[..commit_id.len().min(12)];
     let key_id = format!("shelter:{project_path}:job-{job_id}:{short_commit}");
 
-    let mut builder = CertBuilder::new(&nonce, subject_pubkey, valid_after, valid_before)
+    let mut builder = CertBuilder::new(nonce, subject_pubkey, valid_after, valid_before)
         .context("initialize OpenSSH certificate builder")?;
     builder
         .serial(u64::try_from(job_id.max(0)).unwrap_or(0))
@@ -458,26 +392,16 @@ pub(crate) async fn effective_deploy_settings(
     if deploy_bookmarks.is_empty() {
         deploy_bookmarks.push(default_bookmark);
     }
-    let ssh_principals: Vec<String> = read(row.ssh_principals)?;
-    let stored_hosts: Vec<StoredDeployHost> = read(row.allowed_deploy_hosts)?;
-    let allowed_deploy_hosts = stored_hosts
-        .into_iter()
-        .map(|h| DeployHostEntry {
-            host: h.host,
-            allow_private: h.allow_private,
-        })
-        .collect();
-    let dry_run_ssh_principals: Vec<String> = read(row.dry_run_ssh_principals)?;
     Ok(EffectiveDeploySettings {
         deploy_bookmarks,
-        ssh_principals,
+        ssh_principals: read(row.ssh_principals)?,
         known_hosts: row.known_hosts,
-        allowed_deploy_hosts,
+        allowed_deploy_hosts: read(row.allowed_deploy_hosts)?,
         effect_timeout_secs: row
             .effect_timeout_secs
             .clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS),
         dry_run_ssh_enabled: row.dry_run_ssh_enabled,
-        dry_run_ssh_principals,
+        dry_run_ssh_principals: read(row.dry_run_ssh_principals)?,
     })
 }
 
@@ -514,29 +438,17 @@ fn valid_bookmark_name(b: &str) -> bool {
         && !b.contains("..")
 }
 
-async fn resolve_maintainer_project(
+async fn maintained(
     state: &AppState,
     viewer: &user::Model,
-    raw_path: &str,
+    path: &str,
 ) -> ApiResult<project::Model> {
-    let project_path = ProjectPath::parse(raw_path)
-        .ok_or_else(|| ApiError::bad_request("bad_path", "Invalid project path"))?;
-    let project = access::readable(&state.db, &viewer.id, project_path.as_str()).await?;
-    if !can_maintain(&state.db, &project.id, viewer)
-        .await
-        .map_err(ApiError::internal)?
-    {
-        return Err(ApiError::forbidden(
-            "Only project maintainers can manage SSH CA and deploy settings",
-        ));
-    }
-    Ok(project)
+    let refusal = "Only project maintainers can manage SSH CA and deploy settings";
+    access::maintained(state, viewer, path, refusal).await
 }
 
-async fn build_ca_view(state: &AppState, project: &project::Model) -> ApiResult<ProjectSshCaView> {
-    let (active, _) = ensure_active_ca_key(state, &project.id)
-        .await
-        .map_err(ApiError::internal)?;
+async fn ca_view(state: &AppState, project: &project::Model) -> ApiResult<ProjectSshCaView> {
+    let (active, _) = ensure_active_ca_key(state, &project.id).await?;
     let rows = project_ssh_ca_key::Entity::find()
         .filter(project_ssh_ca_key::Column::ProjectId.eq(project.id.clone()))
         .order_by_desc(project_ssh_ca_key::Column::CreatedAt)
@@ -572,8 +484,16 @@ pub async fn project_ssh_ca(
     viewer: Extract<SignedIn>,
     path: String,
 ) -> ApiResult<ProjectSshCaView> {
-    let project = resolve_maintainer_project(state, viewer.user(), &path).await?;
-    build_ca_view(state, &project).await
+    view_ca(state, viewer.user(), &path).await
+}
+
+pub(crate) async fn view_ca(
+    state: &AppState,
+    viewer: &user::Model,
+    path: &str,
+) -> ApiResult<ProjectSshCaView> {
+    let project = maintained(state, viewer, path).await?;
+    ca_view(state, &project).await
 }
 
 /// Rotates the project's SSH CA key (maintainers only).
@@ -584,11 +504,9 @@ pub async fn rotate_project_ssh_ca(
     path: String,
     revoke_previous: Option<bool>,
 ) -> ApiResult<ProjectSshCaView> {
-    let project = resolve_maintainer_project(state, viewer.user(), &path).await?;
-    rotate_ca_key_inner(state, &project.id, revoke_previous.unwrap_or(false))
-        .await
-        .map_err(ApiError::internal)?;
-    build_ca_view(state, &project).await
+    let project = maintained(state, viewer.user(), &path).await?;
+    rotate_ca_key(state, &project.id, revoke_previous.unwrap_or(false)).await?;
+    ca_view(state, &project).await
 }
 
 /// Revokes a specific project SSH CA key fingerprint (maintainers only). If it was active, a fresh
@@ -600,7 +518,7 @@ pub async fn revoke_project_ssh_ca(
     path: String,
     fingerprint: String,
 ) -> ApiResult<ProjectSshCaView> {
-    let project = resolve_maintainer_project(state, viewer.user(), &path).await?;
+    let project = maintained(state, viewer.user(), &path).await?;
     let fp = fingerprint.trim().to_owned();
     let row = project_ssh_ca_key::Entity::find_by_id(fp.clone())
         .filter(project_ssh_ca_key::Column::ProjectId.eq(project.id.clone()))
@@ -614,7 +532,7 @@ pub async fn revoke_project_ssh_ca(
     }
     active.revoked_at = Set(Some(now));
     active.update(&state.db).await?;
-    build_ca_view(state, &project).await
+    ca_view(state, &project).await
 }
 
 /// Reads a project's deploy & effect settings (maintainers only).
@@ -624,7 +542,7 @@ pub async fn project_deploy_settings(
     viewer: Extract<SignedIn>,
     path: String,
 ) -> ApiResult<ProjectDeploySettingsView> {
-    let project = resolve_maintainer_project(state, viewer.user(), &path).await?;
+    let project = maintained(state, viewer.user(), &path).await?;
     let settings = effective_deploy_settings(&state.db, &project).await?;
     Ok(settings.view(viewer.user()))
 }
@@ -640,7 +558,7 @@ pub async fn update_project_deploy_settings(
     input: UpdateProjectDeploySettings,
 ) -> ApiResult<ProjectDeploySettingsView> {
     let viewer = viewer.user();
-    let project = resolve_maintainer_project(state, viewer, &path).await?;
+    let project = maintained(state, viewer, &path).await?;
     let wanted = normalized(&project, &input)?;
     for _ in 0..MAX_SAVE_ATTEMPTS {
         if let Some(settings) =
@@ -801,7 +719,7 @@ async fn save_deploy_settings(
         Some(check_new_bookmarks(state, viewer, project, &added, accept).await?)
     };
 
-    let txn = projects::write_txn(state).await?;
+    let txn = write_txn(&state.db).await?;
     let mut settings = effective_deploy_settings(&txn, project).await?;
     if settings.deploy_bookmarks != before {
         return Ok(None);
@@ -853,20 +771,12 @@ async fn save_deploy_settings(
         dry_run_ssh_enabled, "whether dry runs log in";
         dry_run_ssh_principals, "the principals of dry runs";
     }
-    let hosts: Vec<StoredDeployHost> = settings
-        .allowed_deploy_hosts
-        .iter()
-        .map(|entry| StoredDeployHost {
-            host: entry.host.clone(),
-            allow_private: entry.allow_private,
-        })
-        .collect();
     let model = project_deploy_setting::ActiveModel {
         project_id: Set(project.id.clone()),
         deploy_bookmarks: Set(serde_json::json!(settings.deploy_bookmarks)),
         ssh_principals: Set(serde_json::json!(settings.ssh_principals)),
         known_hosts: Set(settings.known_hosts.clone()),
-        allowed_deploy_hosts: Set(serde_json::json!(hosts)),
+        allowed_deploy_hosts: Set(serde_json::json!(settings.allowed_deploy_hosts)),
         effect_timeout_secs: Set(settings.effect_timeout_secs),
         dry_run_ssh_enabled: Set(settings.dry_run_ssh_enabled),
         dry_run_ssh_principals: Set(serde_json::json!(settings.dry_run_ssh_principals)),
@@ -882,7 +792,7 @@ async fn save_deploy_settings(
     }
     txn.commit().await?;
 
-    // Decision #4: log every deploy-bookmark change into the audit trail.
+    // The audit log has every change of the deploy bookmarks.
     if before != settings.deploy_bookmarks {
         tracing::info!(
             project = %project.path,
@@ -892,28 +802,25 @@ async fn save_deploy_settings(
             unreviewed = input.accept_unreviewed,
             "updated project deploy bookmarks"
         );
-        let _ = crate::server::secrets::record_audit_event(
-            &state.db,
-            &project.id,
-            None,
-            "deploy_bookmarks",
-            None,
-            &project.path,
-            0,
-            &format!(
-                "update_deploy_bookmarks({}) {} -> {}{}",
+        let accepted = if input.accept_unreviewed {
+            " (accepted unreviewed commits)"
+        } else {
+            ""
+        };
+        let change = SecretUse {
+            secret_id: None,
+            name: "deploy_bookmarks".to_owned(),
+            host: project.path.clone(),
+            port: 0,
+            action: format!(
+                "update_deploy_bookmarks({}) {} -> {}{accepted}",
                 viewer.username,
                 before.join(","),
                 settings.deploy_bookmarks.join(","),
-                if input.accept_unreviewed {
-                    " (accepted unreviewed commits)"
-                } else {
-                    ""
-                }
             ),
-            1,
-        )
-        .await;
+            hits: 1,
+        };
+        let _ = secrets::record_uses(&state.db, None, &project.id, &[change]).await;
     }
     Ok(Some(settings))
 }
@@ -1042,23 +949,6 @@ fn refuse_new_bookmark<'a>(
     ))
 }
 
-/// REST helper: returns the project's SSH CA view.
-pub(crate) async fn rest_project_ssh_ca(
-    state: &AppState,
-    viewer: &user::Model,
-    project: &project::Model,
-) -> ApiResult<ProjectSshCaView> {
-    if !can_maintain(&state.db, &project.id, viewer)
-        .await
-        .map_err(ApiError::internal)?
-    {
-        return Err(ApiError::forbidden(
-            "Only project maintainers can view SSH CA settings",
-        ));
-    }
-    build_ca_view(state, project).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1116,9 +1006,7 @@ mod tests {
         let project_id = rows::project_id(&project);
 
         let (first, _) = ensure_active_ca_key(&f.state, &project_id).await.unwrap();
-        let second = rotate_ca_key_inner(&f.state, &project_id, false)
-            .await
-            .unwrap();
+        let second = rotate_ca_key(&f.state, &project_id, false).await.unwrap();
         assert_ne!(first.fingerprint, second.fingerprint);
 
         let rows = project_ssh_ca_key::Entity::find()
@@ -1139,6 +1027,7 @@ mod tests {
             .unwrap();
         assert!(cur.retired_at.is_none());
     }
+
     /// What anyone may have pushed to a bookmark doesn't start to deploy unseen.
     #[tokio::test]
     async fn a_new_deploy_bookmark_is_checked_with_what_is_on_it() {
@@ -1209,6 +1098,7 @@ mod tests {
         assert_eq!(code(save(owner, &staging, true).await), "stale_state");
         assert_eq!(save(maintainer, &["main"], false).await.unwrap(), clean);
     }
+
     /// Playpen refuses to start an effect with any host that it can't read, so none is stored.
     #[tokio::test]
     async fn deploy_hosts_are_those_that_playpen_takes() {

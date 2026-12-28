@@ -78,4 +78,4 @@ function BadgeDot({
   )
 }
 
-export { Badge, BadgeDot, badgeVariants }
+export { Badge, BadgeDot }

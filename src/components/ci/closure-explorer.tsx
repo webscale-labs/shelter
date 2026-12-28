@@ -1,12 +1,12 @@
 "use client";
 
 import * as React from "react";
-import { closureSnapshot } from "$/ci_automation";
-import type { ClosureSnapshotView } from "$/nix_diff";
+import { closureSnapshot } from "$/ci_evaluations";
+import { useLoad } from "@/components/requests";
 import { useOrigin } from "@/components/shell/clone";
-import { errorMessage } from "@/components/problem";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { CopyTextButton, useCopied } from "@/components/ui/copy-button";
 import { shellWord } from "@/lib/commands";
 import { closureAttr } from "@/lib/flake";
 import { formatSize, plural } from "@/lib/format";
@@ -21,10 +21,8 @@ function shortStoreLabel(storePath: string): string {
 }
 
 /**
- * Interactive runtime closure breakdown for a cached Nix package output: proportional size bars,
- * live dependency search ("why is X in my closure?"), clickable `nix why-depends` reference
- * chains, and a one-click `nix copy` command. It loads the closure of one output, which needs an
- * account, when it mounts: give it another `key` for another output.
+ * The runtime closure of a cached output: its store paths by size, a filter, why each one is in it,
+ * and a `nix copy` command. Loading it needs an account.
  */
 export function ClosureExplorer({
   path,
@@ -45,33 +43,13 @@ export function ClosureExplorer({
   onClose?: () => void;
 }) {
   const origin = useOrigin();
-  const [snapshot, setSnapshot] = React.useState<ClosureSnapshotView | null>(null);
-  const [loading, setLoading] = React.useState(true);
-  const [error, setError] = React.useState<string | null>(null);
+  const { data: snapshot, error } = useLoad(
+    () => closureSnapshot(path, commit, closureAttr(kind, attr), system),
+    [path, commit, kind, attr, system],
+  );
   const [query, setQuery] = React.useState("");
-  const [copied, setCopied] = React.useState<string | null>(null);
+  const [copied, markCopied] = useCopied(1800);
   const [selectedPath, setSelectedPath] = React.useState<string | null>(null);
-
-  React.useEffect(() => {
-    let active = true;
-    setLoading(true);
-    setError(null);
-    closureSnapshot(path, commit, closureAttr(kind, attr), system).then(
-      (result) => {
-        if (!active) return;
-        setSnapshot(result);
-        setLoading(false);
-      },
-      (err: unknown) => {
-        if (!active) return;
-        setError(errorMessage(err));
-        setLoading(false);
-      },
-    );
-    return () => {
-      active = false;
-    };
-  }, [path, commit, attr, system]);
 
   const effectiveStorePath = snapshot?.root ?? storePath ?? null;
   const copyCmd =
@@ -80,14 +58,9 @@ export function ClosureExplorer({
       : null;
 
   const filtered = React.useMemo(() => {
-    if (!snapshot) return [];
     const needle = query.trim().toLowerCase();
-    if (needle === "") return snapshot.entries;
-    return snapshot.entries.filter(
-      (entry) =>
-        entry.name.toLowerCase().includes(needle) ||
-        (entry.version?.toLowerCase().includes(needle) ?? false) ||
-        entry.path.toLowerCase().includes(needle),
+    return (snapshot?.entries ?? []).filter((entry) =>
+      [entry.name, entry.version, entry.path].some((text) => text?.toLowerCase().includes(needle)),
     );
   }, [snapshot, query]);
 
@@ -110,14 +83,9 @@ export function ClosureExplorer({
             type="button"
             size="sm"
             variant="secondary"
-            onClick={() => {
-              void navigator.clipboard.writeText(copyCmd).then(() => {
-                setCopied("copy");
-                window.setTimeout(() => setCopied(null), 1800);
-              });
-            }}
+            onClick={() => void navigator.clipboard.writeText(copyCmd).then(markCopied)}
           >
-            {copied === "copy" ? "Copied nix copy" : "Copy nix copy"}
+            {copied ? "Copied nix copy" : "Copy nix copy"}
           </Button>
         )}
         {onClose && (
@@ -133,9 +101,11 @@ export function ClosureExplorer({
         </code>
       )}
 
-      {loading && <p className="text-muted-foreground">Loading runtime closure…</p>}
-      {error && <p className="text-destructive">Could not load closure: {error}</p>}
-      {!loading && !error && !snapshot && (
+      {error ? (
+        <p className="text-destructive">Could not load closure: {error}</p>
+      ) : snapshot === undefined ? (
+        <p className="text-muted-foreground">Loading runtime closure…</p>
+      ) : snapshot === null && (
         <p className="text-muted-foreground">No runtime closure snapshot was recorded for this build.</p>
       )}
 
@@ -158,7 +128,6 @@ export function ClosureExplorer({
                   snapshot.totalSize > 0 ? Math.round((entry.narSize / snapshot.totalSize) * 1000) / 10 : 0;
                 const barWidth = Math.max(2, Math.round((entry.narSize / Math.max(maxSize, 1)) * 100));
                 const expanded = selectedPath === entry.path;
-                const hasWhy = entry.whyPath.length > 1;
                 const whyCmd = `nix why-depends ${shellWord(snapshot.root)} ${shellWord(entry.path)}`;
                 return (
                   <li key={entry.path} className="flex flex-col gap-1 px-2.5 py-1.5" title={entry.path}>
@@ -194,7 +163,9 @@ export function ClosureExplorer({
                         <code className="truncate font-mono text-muted-foreground" title={entry.path}>
                           {entry.path}
                         </code>
-                        {hasWhy ? (
+                        {entry.path === snapshot.root ? (
+                          <span className="text-muted-foreground">Root package output.</span>
+                        ) : (
                           <div className="flex flex-wrap items-center gap-1 font-mono">
                             <span className="font-sans font-semibold text-muted-foreground">why-depends:</span>
                             {entry.whyPath.map((hop, index) => (
@@ -211,27 +182,16 @@ export function ClosureExplorer({
                               </React.Fragment>
                             ))}
                           </div>
-                        ) : (
-                          <span className="text-muted-foreground">
-                            {entry.path === snapshot.root
-                              ? "Root package output."
-                              : "Reference graph not recorded for this older snapshot."}
-                          </span>
                         )}
                         {entry.path !== snapshot.root && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              void navigator.clipboard.writeText(whyCmd).then(() => {
-                                setCopied(entry.path);
-                                window.setTimeout(() => setCopied(null), 1600);
-                              });
-                            }}
+                          <CopyTextButton
+                            value={whyCmd}
+                            copiedLabel="Copied nix why-depends ✓"
                             className="self-start font-mono text-accent hover:underline"
                             title={whyCmd}
                           >
-                            {copied === entry.path ? "Copied nix why-depends ✓" : "Copy nix why-depends"}
-                          </button>
+                            Copy nix why-depends
+                          </CopyTextButton>
                         )}
                       </div>
                     )}
@@ -242,7 +202,7 @@ export function ClosureExplorer({
           )}
           {filtered.length > 120 && (
             <p className="text-muted-foreground">
-              Showing top 120 of {filtered.length} matching paths; refine the filter to inspect others.
+              Showing top 120 of {filtered.length} matching paths.
             </p>
           )}
         </>

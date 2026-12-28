@@ -13,8 +13,8 @@ use bytes::Bytes;
 use chrono::{TimeDelta, Utc};
 use prost::Message as _;
 use sea_orm::{
-    ActiveModelTrait as _, ActiveValue::Set, ActiveValue::Unchanged, ConnectionTrait as _,
-    EntityTrait as _, QueryOrder as _,
+    ActiveModelTrait as _, ActiveValue::Set, ActiveValue::Unchanged, EntityTrait as _,
+    QueryOrder as _,
 };
 use shelter_proto::http::split_subproject_path;
 use shelter_proto::pb;
@@ -29,7 +29,7 @@ use super::objects::{git_commit, git_format};
 use super::proposals_merge::{eventually, wait_at};
 use super::{
     TestStore, call, call_err, create_project, delete_project, project_row, project_uri, push_pack,
-    rest, send, set_owner, update, user_with_token, view,
+    rest, send, server, set_owner, update, user_with_token, view,
 };
 use crate::AppState;
 use crate::server::auth::SignedIn;
@@ -53,13 +53,6 @@ const WIKI: &str = "nea/shelter+wiki";
 
 fn path(path: &str) -> ProjectPath {
     ProjectPath::parse(path).unwrap()
-}
-
-async fn server() -> (TestStore, AppState, Router) {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
-    (store, state, app)
 }
 
 async fn restart(store: &TestStore) -> AppState {
@@ -348,8 +341,7 @@ async fn server_and_client_links_reach_the_subproject() {
 
 #[tokio::test]
 async fn requests_cannot_create_a_subproject() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (store, _, app) = server().await;
     create_project(&app, PARENT).await;
     let request = pb::CreateProjectRequest {
         object_format: Some(git_format()),
@@ -390,8 +382,7 @@ async fn requests_cannot_create_a_subproject() {
 
 #[tokio::test]
 async fn projects_cannot_move_to_a_subproject_path() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (_store, _, app) = server().await;
     let parent = create_project(&app, PARENT).await;
     let tools = create_project(&app, "nea/tools").await;
 
@@ -566,9 +557,7 @@ async fn a_wiki_whose_row_fails_is_undone_and_can_be_created_again() {
     create_project(&app, PARENT).await;
     let parent = load(&state, PARENT).await;
     let before = families(&state).await;
-    let fail =
-        "CREATE TRIGGER no_rows BEFORE INSERT ON projects BEGIN SELECT RAISE(ABORT, 'no'); END";
-    state.db.execute_unprepared(fail).await.unwrap();
+    super::refuse(&state.db, "INSERT ON projects").await;
     for _ in 0..2 {
         let failed = subprojects::create(&state, &parent, "wiki")
             .await
@@ -577,11 +566,7 @@ async fn a_wiki_whose_row_fails_is_undone_and_can_be_created_again() {
         assert_eq!(failed.code, "internal");
         assert_eq!(families(&state).await, before);
     }
-    state
-        .db
-        .execute_unprepared("DROP TRIGGER no_rows")
-        .await
-        .unwrap();
+    super::accept(&state.db).await;
     create_wiki(&state, PARENT).await;
     let created = families(&state).await;
     assert_eq!(paths(&created), [PARENT, WIKI]);
@@ -1077,105 +1062,6 @@ async fn reconcile_replaces_the_rows_of_an_earlier_family() {
     let new = families(&restart(&store).await).await;
     assert_eq!(paths(&new), [PARENT, WIKI]);
     assert!(new.iter().all(|row| old.iter().all(|old| old.id != row.id)));
-}
-
-/// Only an older server, which moves a parent alone, leaves such a subproject. The server still
-/// starts, lists no project for it, and keeps the row it has.
-#[tokio::test]
-async fn reconcile_leaves_a_stored_subproject_without_a_parent_alone() {
-    let (store, state, app) = server().await;
-    create_project(&app, PARENT).await;
-    create_wiki(&state, PARENT).await;
-    let before = families(&state).await;
-    sqlx::query(
-        "UPDATE shelter_projects SET path = 'nea/moved', sort_key = 'nea' || char(1) || 'moved' \
-         WHERE path = 'nea/shelter'",
-    )
-    .execute(store.storage.pool())
-    .await
-    .unwrap();
-    let after = rows(&restart(&store).await).await;
-    assert_eq!(paths(&after), ["nea/moved", WIKI]);
-    assert_eq!(after[1], before[1]);
-
-    project::Entity::delete_by_id(before[1].id.clone())
-        .exec(&state.db)
-        .await
-        .unwrap();
-    assert_eq!(paths(&rows(&restart(&store).await).await), ["nea/moved"]);
-}
-
-/// The `projects` table as the version before `parent_id` created it.
-const OLD_PROJECTS: &str = r#"
-CREATE TABLE "projects" (
-    "id" varchar NOT NULL PRIMARY KEY,
-    "owner_id" varchar,
-    "path" varchar NOT NULL UNIQUE,
-    "name" varchar NOT NULL,
-    "description" varchar NOT NULL DEFAULT '',
-    "default_bookmark" varchar NOT NULL DEFAULT 'main',
-    "trunk_merge_role" varchar NOT NULL,
-    "trunk_merge_approvals_required" integer NOT NULL DEFAULT 1,
-    "trunk_merge_checks_pass" boolean NOT NULL DEFAULT TRUE,
-    "trunk_merge_changes_signed" boolean NOT NULL DEFAULT FALSE,
-    "trunk_merge_server_signed" boolean NOT NULL DEFAULT TRUE,
-    "trunk_merge_no_conflicts" boolean NOT NULL DEFAULT TRUE,
-    "trunk_moved_by_admin_push" boolean NOT NULL DEFAULT TRUE,
-    "op_seq" integer NOT NULL DEFAULT 0,
-    "proposals_op_seq" integer NOT NULL DEFAULT 0,
-    "created_at" timestamp_with_timezone_text NOT NULL,
-    "updated_at" timestamp_with_timezone_text NOT NULL,
-    FOREIGN KEY ("owner_id") REFERENCES "users" ("id") ON DELETE SET NULL
-);
-CREATE INDEX "idx-projects-owner_id" ON "projects" ("owner_id");
-"#;
-
-#[tokio::test]
-async fn an_existing_projects_table_gets_parents_without_a_foreign_key() {
-    let store = TestStore::new().await;
-    sqlx::raw_sql(OLD_PROJECTS)
-        .execute(store.storage.pool())
-        .await
-        .unwrap();
-    assert!(
-        insert_stored(&store.storage, PARENT, [8; 16])
-            .await
-            .unwrap()
-    );
-    let state = restart(&store).await;
-    let keys: Vec<String> =
-        sqlx::query_scalar("SELECT \"from\" FROM pragma_foreign_key_list('projects')")
-            .fetch_all(store.storage.pool())
-            .await
-            .unwrap();
-    assert_eq!(keys, ["owner_id"]);
-    let index: Vec<String> = sqlx::query_scalar(
-        "SELECT i.name FROM pragma_index_list('projects') i JOIN pragma_index_info(i.name) c \
-         WHERE c.name = 'parent_id'",
-    )
-    .fetch_all(store.storage.pool())
-    .await
-    .unwrap();
-    assert_eq!(index.len(), 1);
-
-    create_wiki(&state, PARENT).await;
-    let created = families(&state).await;
-    assert_eq!(paths(&created), [PARENT, WIKI]);
-    assert_eq!(families(&restart(&store).await).await, created);
-    // No cascade deletes the wiki's row here.
-    delete_project(&state, PARENT).await;
-    assert!(families(&state).await.is_empty());
-
-    // Nor does a key refuse the row of a wiki whose parent has none.
-    assert!(
-        insert_stored(&store.storage, PARENT, [9; 16])
-            .await
-            .unwrap()
-    );
-    let parent = load(&state, PARENT).await;
-    assert!(subprojects::create(&state, &parent, "wiki").await.is_err());
-    assert!(rows(&state).await.is_empty());
-    assert_eq!(paths(&families(&restart(&store).await).await), [PARENT]);
 }
 
 #[tokio::test]

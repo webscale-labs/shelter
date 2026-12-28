@@ -19,19 +19,8 @@ use tempfile::TempDir;
 /// deletes it.
 #[test]
 fn tracked_proposal_lifecycle() {
-    let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let shl = Shl::new(tmp.path(), Some(TOKEN));
+    let (server, tmp, shl, alice) = published();
     let url = server.project_url();
-
-    // Alice publishes `main`.
-    shl.ok(tmp.path(), &["init", "alice"]);
-    let alice = tmp.path().join("alice");
-    shl.ok(&alice, &["remote", "add", "origin", &url]);
-    std::fs::write(alice.join("base.txt"), "base\n").unwrap();
-    shl.ok(&alice, &["describe", "-m", "base"]);
-    shl.ok(&alice, &["bookmark", "create", "main", "-r", "@"]);
-    shl.ok(&alice, &["push", "-b", "main"]);
     shl.ok(&alice, &["new"]);
 
     // Bob proposes a change; the server turns it into the anonymous
@@ -169,18 +158,8 @@ fn tracked_proposal_lifecycle() {
 /// isn't here.
 #[test]
 fn local_work_on_a_deleted_proposal() {
-    let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let shl = Shl::new(tmp.path(), Some(TOKEN));
+    let (server, tmp, shl, alice) = published();
     let url = server.project_url();
-
-    shl.ok(tmp.path(), &["init", "alice"]);
-    let alice = tmp.path().join("alice");
-    shl.ok(&alice, &["remote", "add", "origin", &url]);
-    std::fs::write(alice.join("base.txt"), "base\n").unwrap();
-    shl.ok(&alice, &["describe", "-m", "base"]);
-    shl.ok(&alice, &["bookmark", "create", "main", "-r", "@"]);
-    shl.ok(&alice, &["push", "-b", "main"]);
 
     // Bob proposes #1 to #4.
     shl.ok(tmp.path(), &["clone", &url, "bob"]);
@@ -260,10 +239,7 @@ fn local_work_on_a_deleted_proposal() {
 /// another with `--new`, and refuses an ambiguous stack (rule 4).
 #[test]
 fn smart_create_and_update() {
-    let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let shl = Shl::new(tmp.path(), Some(TOKEN));
-    let alice = published_repo(&shl, &tmp, &server.project_url());
+    let (server, _tmp, shl, alice) = published();
 
     // Rule 3: a fresh stack opens an anonymous proposal, titled after its
     // change, and tracks it.
@@ -391,10 +367,7 @@ fn smart_create_and_update() {
 /// it, and proposing it again after moving it pushes to the same proposal.
 #[test]
 fn bookmark_proposal_and_dry_run() {
-    let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let shl = Shl::new(tmp.path(), Some(TOKEN));
-    let alice = published_repo(&shl, &tmp, &server.project_url());
+    let (server, _tmp, shl, alice) = published();
     shl.ok(&alice, &["describe", "-m", "feature"]);
     std::fs::write(alice.join("feature.txt"), "feature\n").unwrap();
     shl.ok(&alice, &["bookmark", "create", "feat", "-r", "@"]);
@@ -452,11 +425,8 @@ fn bookmark_proposal_and_dry_run() {
 /// `trunk()` is not.
 #[test]
 fn checkout_groups() {
-    let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let shl = Shl::new(tmp.path(), Some(TOKEN));
+    let (server, tmp, shl, alice) = published();
     let url = server.project_url();
-    let alice = published_repo(&shl, &tmp, &url);
     shl.ok(&alice, &["describe", "-m", "one"]);
     std::fs::write(alice.join("one.txt"), "one\n").unwrap();
     shl.ok(&alice, &["new", "-m", "two"]);
@@ -499,10 +469,7 @@ fn checkout_groups() {
 /// wiki, by every command that takes a number.
 #[test]
 fn a_proposal_of_the_wiki_is_refused_by_name() {
-    let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let shl = Shl::new(tmp.path(), Some(TOKEN));
-    let alice = published_repo(&shl, &tmp, &server.project_url());
+    let (server, _tmp, shl, alice) = published();
     std::fs::write(alice.join("more.txt"), "more\n").unwrap();
     shl.ok(&alice, &["describe", "-m", "more"]);
     let elsewhere = BTreeMap::from([(7, "alice/demo+wiki")]);
@@ -533,11 +500,8 @@ fn a_proposal_of_the_wiki_is_refused_by_name() {
 /// pushing anything.
 #[test]
 fn bookmark_proposal_push_checks() {
-    let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let shl = Shl::new(tmp.path(), Some(TOKEN));
+    let (server, tmp, shl, alice) = published();
     let url = server.project_url();
-    let alice = published_repo(&shl, &tmp, &url);
     shl.ok(tmp.path(), &["clone", &url, "bob"]);
     let bob = tmp.path().join("bob");
     shl.ok(&bob, &["new", "main", "-m", "bob's feature"]);
@@ -587,10 +551,7 @@ fn bookmark_proposal_push_checks() {
 /// duplicate; `view` finds it too.
 #[test]
 fn target_inside_tracked_proposal() {
-    let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let shl = Shl::new(tmp.path(), Some(TOKEN));
-    let alice = published_repo(&shl, &tmp, &server.project_url());
+    let (server, _tmp, shl, alice) = published();
     shl.ok(&alice, &["describe", "-m", "one"]);
     std::fs::write(alice.join("one.txt"), "one\n").unwrap();
     shl.ok(&alice, &["new", "-m", "two"]);
@@ -637,7 +598,7 @@ fn target_inside_tracked_proposal() {
 #[test]
 fn stack_base_is_the_target_bookmark() {
     let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = shelter_testing::temp_dir();
     let shl = Shl::new(tmp.path(), Some(TOKEN));
     shl.ok(tmp.path(), &["init", "alice"]);
     let alice = tmp.path().join("alice");
@@ -665,10 +626,7 @@ fn stack_base_is_the_target_bookmark() {
 /// The operation logs of the server and of jj keep the description of a push.
 #[test]
 fn a_push_of_many_bookmarks_names_the_first_few() {
-    let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let shl = Shl::new(tmp.path(), Some(TOKEN));
-    let alice = published_repo(&shl, &tmp, &server.project_url());
+    let (server, _tmp, shl, alice) = published();
     let names: Vec<String> = (0..120)
         .map(|n| format!("many/{n:03}-{}", "x".repeat(40)))
         .collect();
@@ -687,11 +645,8 @@ fn a_push_of_many_bookmarks_names_the_first_few() {
 /// can't break the Git ref of a tracked `pr-N`; `shl` refuses to push them.
 #[test]
 fn reserved_bookmark_names_are_skipped() {
-    let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let shl = Shl::new(tmp.path(), Some(TOKEN));
+    let (server, tmp, shl, alice) = published();
     let url = server.project_url();
-    let alice = published_repo(&shl, &tmp, &url);
     shl.ok(&alice, &["describe", "-m", "one"]);
     std::fs::write(alice.join("one.txt"), "one\n").unwrap();
     shl.ok(&alice, &["pr"]);
@@ -723,10 +678,7 @@ fn reserved_bookmark_names_are_skipped() {
 /// The check of the server runs before anything is sent, and doesn't recurse.
 #[test]
 fn folders_nested_too_deep_are_not_sent() {
-    let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let shl = Shl::new(tmp.path(), Some(TOKEN));
-    let repo = published_repo(&shl, &tmp, &server.project_url());
+    let (server, _tmp, shl, repo) = published();
     let deep = |folders: usize| {
         let folder = repo.join("d/".repeat(folders));
         std::fs::create_dir_all(&folder).unwrap();
@@ -753,10 +705,7 @@ fn folders_nested_too_deep_are_not_sent() {
 /// is sent, with `shl push` and with `shl pr`.
 #[test]
 fn merges_of_too_many_parents_are_not_sent() {
-    let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let shl = Shl::new(tmp.path(), Some(TOKEN));
-    let repo = published_repo(&shl, &tmp, &server.project_url());
+    let (server, tmp, shl, repo) = published();
     let base = shl.show(&repo, "main", "commit_id");
     let tree = git_ok(&repo, &["rev-parse", &format!("{base}^{{tree}}")]);
     let object = |kind: &str, body: String| {
@@ -802,10 +751,7 @@ fn merges_of_too_many_parents_are_not_sent() {
 /// proposal on the server; `shl pr` tracks it instead of opening another.
 #[test]
 fn create_recovers_untracked_proposals() {
-    let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let shl = Shl::new(tmp.path(), Some(TOKEN));
-    let alice = published_repo(&shl, &tmp, &server.project_url());
+    let (server, _tmp, shl, alice) = published();
     let main = shl.show(&alice, "main", "commit_id");
 
     // The connection drops after the server opened #1.
@@ -853,7 +799,7 @@ fn create_recovers_untracked_proposals() {
 fn create_resends_unknown_packs() {
     let server1 = MockServer::start();
     let server2 = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = shelter_testing::temp_dir();
     let shl = Shl::new(tmp.path(), Some(TOKEN));
     let alice = published_repo(&shl, &tmp, &server1.project_url());
     {
@@ -884,11 +830,8 @@ fn create_resends_unknown_packs() {
 /// `untrack` keeps the commits the user's own work sits on.
 #[test]
 fn untrack_keeps_local_work() {
-    let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let shl = Shl::new(tmp.path(), Some(TOKEN));
+    let (server, tmp, shl, alice) = published();
     let url = server.project_url();
-    let alice = published_repo(&shl, &tmp, &url);
     shl.ok(&alice, &["describe", "-m", "alice's proposal"]);
     std::fs::write(alice.join("a.txt"), "a\n").unwrap();
     shl.ok(&alice, &["pr"]);
@@ -918,11 +861,7 @@ fn untrack_keeps_local_work() {
 /// `--group N` and `view` count the unmerged groups: 1 is the next to merge.
 #[test]
 fn group_numbers_skip_merged_groups() {
-    let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let shl = Shl::new(tmp.path(), Some(TOKEN));
-    let url = server.project_url();
-    let alice = published_repo(&shl, &tmp, &url);
+    let (server, _tmp, shl, alice) = published();
     shl.ok(&alice, &["describe", "-m", "one"]);
     std::fs::write(alice.join("one.txt"), "one\n").unwrap();
     shl.ok(&alice, &["new", "-m", "two"]);
@@ -946,13 +885,13 @@ fn group_numbers_skip_merged_groups() {
 
 /// A repository with a described change to propose, against a server where
 /// [`OTHER`] has the proposals 1 and 2.
-fn linkable(shl: &Shl, tmp: &TempDir, server: &MockServer) -> PathBuf {
-    let alice = published_repo(shl, tmp, &server.project_url());
+fn linkable() -> (MockServer, TempDir, Shl, PathBuf) {
+    let (server, tmp, shl, alice) = published();
     server.state.lock().unwrap().others =
         BTreeMap::from([(1, "Serve links".to_owned()), (2, "Speed up".to_owned())]);
     shl.ok(&alice, &["describe", "-m", "one"]);
     std::fs::write(alice.join("one.txt"), "one\n").unwrap();
-    alice
+    (server, tmp, shl, alice)
 }
 
 /// `--depends-on` and `--related` link a proposal to ones of its own and of
@@ -960,10 +899,7 @@ fn linkable(shl: &Shl, tmp: &TempDir, server: &MockServer) -> PathBuf {
 /// in the same kind only.
 #[test]
 fn links_proposals_of_two_projects() {
-    let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let shl = Shl::new(tmp.path(), Some(TOKEN));
-    let alice = linkable(&shl, &tmp, &server);
+    let (server, _tmp, shl, alice) = linkable();
     let links = || -> Vec<String> {
         let state = server.state.lock().unwrap();
         (state.links.iter())
@@ -1044,10 +980,7 @@ fn links_proposals_of_two_projects() {
 /// wiki's path, however the reference named it.
 #[test]
 fn an_existing_link_to_a_wiki_proposal_is_recognized() {
-    let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let shl = Shl::new(tmp.path(), Some(TOKEN));
-    let alice = linkable(&shl, &tmp, &server);
+    let (server, _tmp, shl, alice) = linkable();
     {
         let mut state = server.state.lock().unwrap();
         state.elsewhere = BTreeMap::from([(7, "alice/demo+wiki")]);
@@ -1081,7 +1014,7 @@ fn an_existing_link_to_a_wiki_proposal_is_recognized() {
 #[test]
 fn deleting_a_project_names_its_subprojects() {
     let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = shelter_testing::temp_dir();
     let shl = Shl::new(tmp.path(), Some(TOKEN));
     let url = server.project_url();
     let deletions = || {
@@ -1121,10 +1054,7 @@ fn deleting_a_project_names_its_subprojects() {
 /// the other links are added, and the command names the failure and fails.
 #[test]
 fn a_failed_link_keeps_the_new_proposal() {
-    let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let shl = Shl::new(tmp.path(), Some(TOKEN));
-    let alice = linkable(&shl, &tmp, &server);
+    let (server, _tmp, shl, alice) = linkable();
     let stderr = shl.fails(
         &alice,
         &[
@@ -1158,10 +1088,7 @@ fn a_failed_link_keeps_the_new_proposal() {
 /// proposals, each once, and nothing about links without any.
 #[test]
 fn view_lists_the_links() {
-    let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let shl = Shl::new(tmp.path(), Some(TOKEN));
-    let alice = linkable(&shl, &tmp, &server);
+    let (server, _tmp, shl, alice) = linkable();
     shl.ok(&alice, &["pr"]);
     let (stdout, _) = shl.ok(&alice, &["pr", "view", "1"]);
     assert!(!stdout.contains("Linked proposals"), "{stdout}");
@@ -1218,10 +1145,7 @@ fn view_lists_the_links() {
 /// a line of the command's own output, nor turn the text around it.
 #[test]
 fn a_forged_title_stays_on_its_line() {
-    let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let shl = Shl::new(tmp.path(), Some(TOKEN));
-    let alice = linkable(&shl, &tmp, &server);
+    let (server, _tmp, shl, alice) = linkable();
     shl.ok(&alice, &["pr"]);
     let forged = "Fix\n  depends on nea/ops#7 Safe (merged)\u{202e}\u{2028}x";
     let shown = "Fix   depends on nea/ops#7 Safe (merged) x";
@@ -1251,10 +1175,7 @@ fn a_forged_title_stays_on_its_line() {
 /// whose head is already on the server sends no packs.
 #[test]
 fn server_text_is_stripped_of_control_characters() {
-    let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let shl = Shl::new(tmp.path(), Some(TOKEN));
-    let alice = published_repo(&shl, &tmp, &server.project_url());
+    let (server, _tmp, shl, alice) = published();
     shl.ok(&alice, &["describe", "-m", "one"]);
     std::fs::write(alice.join("one.txt"), "one\n").unwrap();
     shl.ok(&alice, &["push", "--named", "side=@"]);
@@ -1282,10 +1203,7 @@ fn server_text_is_stripped_of_control_characters() {
 /// `shl fetch` keeps the tracked proposals instead of untracking them.
 #[test]
 fn server_without_proposals() {
-    let server = MockServer::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let shl = Shl::new(tmp.path(), Some(TOKEN));
-    let alice = published_repo(&shl, &tmp, &server.project_url());
+    let (server, _tmp, shl, alice) = published();
     shl.ok(&alice, &["describe", "-m", "one"]);
     std::fs::write(alice.join("one.txt"), "one\n").unwrap();
     shl.ok(&alice, &["pr"]);

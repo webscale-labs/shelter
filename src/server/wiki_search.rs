@@ -334,6 +334,7 @@ pub async fn corpus(
             file: limits.max_file_text,
             total: limits.wiki_search_bytes,
             time: limits.wiki_search_time,
+            page_time: limits.wiki_page_time,
         };
         let (read, limit) = wiki
             .snapshot
@@ -808,9 +809,7 @@ pub async fn search(
     limit: usize,
 ) -> ApiResult<WikiSearch> {
     let project = project_of(state, viewer, path).await?;
-    let wiki = Wiki::open(state, &project).await?.ok_or_else(|| {
-        ApiError::not_found("wiki_not_found", format!("{} has no wiki", project.path))
-    })?;
+    let wiki = Wiki::require(state, &project).await?;
     let query = Query::parse(text)?;
     let version = wiki.version(state, version).await?;
     let commit = version.commit.as_ref();

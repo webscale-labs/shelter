@@ -103,13 +103,12 @@ use super::stack::{DependencyGate, MergeGates, UnmergedDependency};
 use crate::AppState;
 use crate::server::access;
 use crate::server::ci::{self, CheckStatus};
+use crate::server::db::write_txn;
 use crate::server::entities::{project, proposal, proposal_link, user};
-use crate::server::enums::{
-    ProposalEventKind, ProposalGroupState, ProposalLinkKind, ProposalState,
-};
+use crate::server::enums::{ProposalEventKind, ProposalLinkKind, ProposalState};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
-use crate::server::projects;
+use crate::server::projects::{self, MergeRules};
 use crate::server::query::statement;
 use crate::server::reads;
 use crate::server::storage::ProjectPath;
@@ -302,7 +301,7 @@ pub async fn add(
         let (_target, _guard, from) =
             service::lock_writable(state, caller, path, number, true).await?;
         let from_id = from.proposal.id;
-        let txn = projects::write_txn(state).await?;
+        let txn = write_txn(&state.db).await?;
         let (to, to_id) = to.find(&txn, &caller.id).await?;
         if to_id == from_id {
             return Err(ApiError::bad_request(
@@ -345,8 +344,6 @@ pub async fn add(
             from_proposal_id: Set(from_id.clone()),
             to_proposal_id: Set(to_id),
             kind: Set(input.kind),
-            created_by_id: Set(Some(caller.id.clone())),
-            created_at: Set(Utc::now()),
         }
         .insert(&txn)
         .await?;
@@ -379,7 +376,7 @@ pub async fn remove(
         let (_target, _guard, from) =
             service::lock_writable(state, caller, path, number, true).await?;
         let from_id = from.proposal.id;
-        let txn = projects::write_txn(state).await?;
+        let txn = write_txn(&state.db).await?;
         let (to, to_id) = to.find(&txn, &caller.id).await?;
         let id = (from_id.clone(), to_id);
         let link = proposal_link::Entity::find_by_id(id.clone())
@@ -427,7 +424,7 @@ pub async fn remove_hidden(
         let (_target, _guard, from) =
             service::lock_writable(state, caller, path, number, true).await?;
         let from_id = from.proposal.id;
-        let txn = projects::write_txn(state).await?;
+        let txn = write_txn(&state.db).await?;
         let hidden = Hidden::find_by_statement(statement(
             format!(
                 "SELECT q.id, p.path, w.scoped_id AS number
@@ -498,6 +495,16 @@ async fn depends_on<C: ConnectionTrait>(
         ))
         .await?;
     Ok(found.is_some())
+}
+
+/// [`dependency_gates`] of one proposal.
+pub(super) async fn dependency_gate<C: ConnectionTrait>(
+    db: &C,
+    caller: Option<&UserId>,
+    proposal: &proposal::Model,
+) -> Result<DependencyGate, DbErr> {
+    let mut gates = dependency_gates(db, caller, [proposal]).await?;
+    Ok(gates.remove(&proposal.id).unwrap_or_default())
 }
 
 /// The gate of the unmerged proposals that each draft or open one of `proposals` depends on, as
@@ -828,10 +835,7 @@ async fn plan_with_ids(
             }
         };
         let row = service::find(state, target, member.number).await?;
-        let mut gate = dependency_gates(&state.db, Some(&caller.id), [&row.proposal])
-            .await?
-            .remove(&row.proposal.id)
-            .unwrap_or_default();
+        let mut gate = dependency_gate(&state.db, Some(&caller.id), &row.proposal).await?;
         gate.unmerged.retain(|dependency| {
             dependency.state == ProposalState::Closed
                 || !proposals.iter().any(|earlier| {
@@ -850,7 +854,7 @@ async fn plan_with_ids(
         if let Some((dependency, number)) =
             pins::pins_unmerged(state, &path, member.number, &earlier).await?
         {
-            let next = if updates_pins(&target.row, inputs) {
+            let next = if updates_pins(&target.row, &inputs.rules) {
                 "Then the pin is updated."
             } else {
                 "Then update the pin."
@@ -886,8 +890,8 @@ async fn plan_with_ids(
 }
 
 /// Whether the server updates the pins of proposals of `project` by itself.
-fn updates_pins(project: &project::Model, inputs: &service::Inputs) -> bool {
-    !project.pin_updates_manual_only && inputs.rules.web_commits()
+fn updates_pins(project: &project::Model, rules: &MergeRules) -> bool {
+    !project.pin_updates_manual_only && rules.web_commits()
 }
 
 /// What a plan tells of the proposal `loaded` of the project `target`. Everything a set shows of
@@ -906,9 +910,7 @@ async fn planned(
         Err(err) if err.status.is_server_error() => return Err(err),
         Err(err) => Some(err.into()),
     };
-    let merged_groups = (loaded.groups.iter())
-        .filter(|group| group.state == ProposalGroupState::Merged)
-        .count();
+    let merged_groups = rows::merged(&loaded.groups).len();
     let proposal = loaded.row.proposal;
     Ok(PlannedMerge {
         path: target.row.path.clone(),
@@ -1084,10 +1086,10 @@ async fn pin_to_update(
     };
     let target = service::target(state, &to.path).await?;
     let rules = projects::merge_rules(&state.db, &target.row).await?;
-    let next = if target.row.pin_updates_manual_only || !rules.web_commits() {
-        "update the pin, then merge the rest once its check passed"
-    } else {
+    let next = if updates_pins(&target.row, &rules) {
         "Shelter is updating the pin; merge the rest once the check of that passed"
+    } else {
+        "update the pin, then merge the rest once its check passed"
     };
     Ok(Some(ApiError::conflict(
         "pin_update_needed",

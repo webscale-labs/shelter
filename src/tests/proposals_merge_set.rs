@@ -616,8 +616,6 @@ async fn link(f: &Fixture, from: &ProposalId, to: &ProposalId, kind: ProposalLin
         from_proposal_id: Set(from.clone()),
         to_proposal_id: Set(to.clone()),
         kind: Set(kind),
-        created_by_id: Set(None),
-        created_at: Set(Utc::now()),
     }
     .insert(&f.state.db)
     .await
@@ -1109,17 +1107,11 @@ async fn a_user_who_loses_their_rights_merges_no_more_of_the_set() {
 
 /// Records that the check of the head of proposal `#number` passed on the current target.
 async fn passed_check(f: &Fixture, path: &str, number: u8) {
-    let proposal = f.detail(path, number).await["proposal"].clone();
-    let text = |name: &str| proposal[name].as_str().unwrap().into();
-    let sql = "INSERT INTO proposal_ci_runs (proposal_id, commit_id, base_commit_id, status)
-         VALUES (?, ?, ?, 'passed')
-         ON CONFLICT DO UPDATE SET base_commit_id = excluded.base_commit_id";
-    let values = [text("id"), text("head_commit_id"), text("base_commit_id")];
-    f.state
-        .db
-        .execute_raw(statement(sql, values))
-        .await
-        .unwrap();
+    let proposal = &f.detail(path, number).await["proposal"];
+    let text = |name: &str| proposal[name].as_str().unwrap();
+    let base = Some(text("base_commit_id"));
+    f.add_check(text("id"), text("head_commit_id"), base, "passed", None)
+        .await;
 }
 
 #[tokio::test]
@@ -1268,8 +1260,6 @@ async fn proposals_that_need_each_other_are_an_internal_error() {
         from_proposal_id: Set(id_of(&f, API, 1).await),
         to_proposal_id: Set(id_of(&f, WEB, 1).await),
         kind: Set(ProposalLinkKind::DependsOn),
-        created_by_id: Set(None),
-        created_at: Set(Utc::now()),
     }
     .insert(&f.state.db)
     .await

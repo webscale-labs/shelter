@@ -3,6 +3,7 @@ use std::sync::Arc;
 use treat::axum::body::Body;
 use treat::axum::extract::Query;
 use treat::axum::extract::State;
+use treat::axum::http::Method;
 use treat::axum::response::Response;
 use treat::extract::Extract;
 
@@ -19,5 +20,13 @@ pub async fn handler(
     Query(query): Query<QueryPairs>,
     body: Body,
 ) -> Response {
-    rest::project_patch(&state, caller.user(), &params.rest, &query, body).await
+    rest::project_write(
+        &state,
+        caller.user(),
+        Method::PATCH,
+        &params.rest,
+        &query,
+        body,
+    )
+    .await
 }

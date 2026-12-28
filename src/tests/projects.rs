@@ -10,7 +10,7 @@ use treat::axum::Router;
 use treat::axum::http::StatusCode;
 
 use super::objects::git_commit;
-use super::{TestStore, call, create_project, push_pack, storage_id, temp_project, update};
+use super::{call, create_project, push_pack, server, storage_id, temp_project, update};
 use crate::AppState;
 use crate::server::entities::project;
 use crate::server::enums::ProjectVisibility;
@@ -50,9 +50,7 @@ async fn push_first(app: &Router) {
 
 #[tokio::test]
 async fn the_table_follows_creates_and_pushes_and_catches_up_at_start() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
+    let (store, state, app) = server().await;
     assert!(rows(&state).await.is_empty());
 
     let project_id = storage_id(&create_project(&app, PATH).await);
@@ -87,9 +85,7 @@ async fn the_table_follows_creates_and_pushes_and_catches_up_at_start() {
 
 #[tokio::test]
 async fn the_table_follows_edits_moves_and_deletes_and_reconciles_at_start() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
+    let (store, state, app) = server().await;
     let demo = storage_id(&create_project(&app, PATH).await);
     push_first(&app).await;
     let patch = |path: &str, request: pb::UpdateProjectRequest| {
@@ -170,9 +166,7 @@ async fn the_table_follows_edits_moves_and_deletes_and_reconciles_at_start() {
 /// A stop between the record of a new project and its row must not lock its creator out.
 #[tokio::test]
 async fn a_project_that_lost_its_row_belongs_to_the_user_it_is_named_after() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
+    let (store, state, app) = server().await;
     let alice = super::user_with_token(&state, "alice", false).await;
     for path in [PATH, "later/demo"] {
         create_project(&app, path).await;
@@ -212,9 +206,7 @@ async fn a_project_that_lost_its_row_belongs_to_the_user_it_is_named_after() {
 /// Open pages learn that a project moved or is gone, also one without a wiki or linked proposals.
 #[tokio::test]
 async fn pages_refresh_when_their_project_moves_or_goes() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
+    let (_store, state, app) = server().await;
     create_project(&app, PATH).await;
     let stamps = || [PATH, "alice/moved"].map(|path| state.live.stamp(path));
     let before = stamps();
@@ -241,9 +233,7 @@ async fn pages_refresh_when_their_project_moves_or_goes() {
 #[tokio::test]
 async fn a_slow_load_holds_only_its_own_project_up() {
     const LONG: Duration = Duration::from_secs(20);
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
+    let (store, state, app) = server().await;
     for path in [PATH, "alice/other"] {
         create_project(&app, path).await;
         let (pack, commit) = git_commit("first", &[], &[("a.txt", path.as_bytes(), None)]);

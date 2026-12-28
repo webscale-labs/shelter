@@ -195,8 +195,8 @@ fn is_set(node: &Node<'_>) -> bool {
 }
 
 /// The bindings of the attribute set `set` with their names. It leaves out those with a computed
-/// name, which `flake.nix` can't have where it matters.
-fn bindings<'a>(set: Node<'a>, text: &'a str) -> Vec<(Vec<&'a str>, Node<'a>)> {
+/// name.
+pub fn bindings<'a>(set: Node<'a>, text: &'a str) -> Vec<(Vec<&'a str>, Node<'a>)> {
     let mut found = Vec::new();
     let mut cursor = set.walk();
     let sets: Vec<_> = set.named_children(&mut cursor).collect();

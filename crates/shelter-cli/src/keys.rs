@@ -27,6 +27,7 @@ use shelter_proto::http::SIGNING_KEY_NAMESPACE;
 use shelter_proto::http::error_code;
 use shelter_proto::rest::AddSigningKey;
 use shelter_proto::rest::SigningKey;
+use shelter_proto::rest::one_line;
 
 use crate::client::Client;
 use crate::client::is_server_error;
@@ -226,7 +227,7 @@ fn check_challenge(server: &str, challenge: &str) -> anyhow::Result<()> {
     }
     bail!(
         "the server at {server} says that it is {:?}; add the key under that URL",
-        shelter_proto::rest::one_line(named)
+        one_line(named)
     )
 }
 
@@ -236,29 +237,18 @@ pub async fn server_client(
     command: &CommandHelper,
     args: &ServerArgs,
 ) -> Result<Client, CommandError> {
-    let server_url = match (&args.remote, &args.server) {
-        (_, Some(server)) => servers::server_url(Some(server)).map_err(user_error)?,
-        (Some(remote), None) => {
-            let workspace_command = command.workspace_helper_no_snapshot(ui).await?;
-            let remotes = RemotesFile::for_workspace(&workspace_command)?;
-            remotes.resolve(Some(remote)).map_err(user_error)?.1.server
+    if args.remote.is_some() || (args.server.is_none() && has_workspace(command)) {
+        let workspace_command = command.workspace_helper_no_snapshot(ui).await?;
+        let remotes = RemotesFile::for_workspace(&workspace_command)?;
+        if args.remote.is_some() || !remotes.remotes.is_empty() {
+            let (_, entry) = remotes
+                .resolve(args.remote.as_deref())
+                .map_err(user_error)?;
+            return Client::for_server(&entry.server).map_err(user_error);
         }
-        (None, None) => {
-            let mut from_remote = None;
-            if has_workspace(command) {
-                let workspace_command = command.workspace_helper_no_snapshot(ui).await?;
-                let remotes = RemotesFile::for_workspace(&workspace_command)?;
-                if !remotes.remotes.is_empty() {
-                    from_remote = Some(remotes.resolve(None).map_err(user_error)?.1.server);
-                }
-            }
-            match from_remote {
-                Some(server) => server,
-                None => servers::server_url(None).map_err(user_error)?,
-            }
-        }
-    };
-    Client::for_server(&server_url).map_err(user_error)
+    }
+    let server = servers::server_url(args.server.as_deref()).map_err(user_error)?;
+    Client::for_server(&server).map_err(user_error)
 }
 
 fn print_keys(ui: &Ui, keys: &[SigningKey]) -> std::io::Result<()> {
@@ -372,15 +362,6 @@ mod tests {
 
     const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOmc5Bl0Wy2Ty0hiqI1n5MaUgP2ZZbS0cAquJ0F1k4Vd alice@laptop";
 
-    /// A fresh directory under the system temporary directory.
-    fn temp_dir(label: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("shl-keys-test-{}-{label}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     fn signing_key_follows_jj_rules() {
         let absolute = std::env::temp_dir().join("id_ed25519.pub");
@@ -420,16 +401,15 @@ mod tests {
 
     #[test]
     fn a_key_file_has_the_title_of_its_public_key() {
-        let dir = temp_dir("files");
-        let private = dir.join("id_ed25519");
+        let dir = shelter_testing::temp_dir();
+        let private = dir.path().join("id_ed25519");
         fs::write(&private, "-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
         let title = |path: &Path| default_title(&KeySpec::File(path.to_owned()));
         assert_eq!(title(&private), "");
-        let public = dir.join("id_ed25519.pub");
+        let public = dir.path().join("id_ed25519.pub");
         fs::write(&public, format!("{KEY}\n")).unwrap();
         assert_eq!(title(&public), "alice@laptop");
         assert_eq!(title(&private), "alice@laptop");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -12,16 +12,16 @@ use treat::axum::Router;
 use treat::axum::http::StatusCode;
 
 use super::objects::{Objects, git_commit, object_id};
-use super::{TestStore, call, create_project, push_pack, storage_id, update, view};
+use super::{TestStore, call, create_project, push_pack, server, storage_id, update, view};
 use crate::server::pack_file;
 use crate::server::project::Limits;
 use crate::server::project::Project;
-use crate::server::project::Registry;
 use crate::server::prune;
 use crate::server::push;
 use crate::server::push::Authority;
 use crate::server::push::Publish;
 use crate::server::push::PushContext;
+use crate::server::registry::Registry;
 use crate::server::storage::HiddenRef;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
@@ -282,8 +282,7 @@ async fn prune_and_release_remove_unreachable_objects() {
 
 #[tokio::test]
 async fn release_keeps_published_packs() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (store, _, app) = server().await;
     let project = create(&app).await;
     let (pack, commit) = git_commit("first", &[], &[("a.txt", b"a\n", None)]);
     push(&app, pack, None, &commit).await;
@@ -308,7 +307,7 @@ async fn publish(
         project,
         Publish {
             packs: vec![],
-            pack: pack.into(),
+            pack,
             updates: vec![(kind, update)],
             pins: vec![],
             description: String::new(),
@@ -424,7 +423,7 @@ async fn pins_keep_proposal_history_through_pushes_compaction_and_prune() {
     )
     .await;
     assert_eq!(pinned(), sorted(&[&s2]));
-    assert_eq!(added(), [s2.clone()]);
+    assert_eq!(added(), std::slice::from_ref(&s2));
 
     // A non-fast-forward move of a target bookmark pins its old target.
     let (pack, x) = commit("rewritten trunk", None);
@@ -439,7 +438,7 @@ async fn pins_keep_proposal_history_through_pushes_compaction_and_prune() {
     .await;
     assert_eq!(pinned(), sorted(&[&s2, &t2]));
     // Each operation stores only what it pinned, never the whole set.
-    assert_eq!(added(), [t2.clone()]);
+    assert_eq!(added(), std::slice::from_ref(&t2));
 
     // A non-fast-forward move of a proposal ref pins its old target.
     let (pack, p2) = commit("proposal 2", None);
@@ -547,12 +546,12 @@ async fn pins_keep_proposal_history_through_pushes_compaction_and_prune() {
     assert_eq!(storage.latest_seq(project.id).await.unwrap(), seq);
 
     // Unpin, then prune, removes the old proposal head.
-    let unpinned = prune::unpin(storage.clone(), &key, &[p1.clone()])
+    let unpinned = prune::unpin(storage.clone(), &key, std::slice::from_ref(&p1))
         .await
         .unwrap();
     other.refresh().await.unwrap();
     assert_eq!(other.current_op().seq, unpinned);
-    assert_eq!(other.current_op().removed_pins, [p1.clone()]);
+    assert_eq!(other.current_op().removed_pins, std::slice::from_ref(&p1));
     assert_eq!(
         other.pinned_commits().iter().cloned().collect::<Vec<_>>(),
         sorted(&[&s2, &t2])

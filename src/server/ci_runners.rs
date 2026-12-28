@@ -19,11 +19,11 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use clap::{Args, Subcommand};
 use sea_orm::sea_query::StringLen;
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult, TransactionTrait as _};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
 use sha2::Digest as _;
 use shelter_proto::runner::{
-    CacheClear, LEASE_TOKEN_PREFIX, RUNNER_PROTOCOL, RUNNER_TOKEN_PREFIX, normalize_labels,
-    normalize_systems, validate_runner_name,
+    CacheClear, RUNNER_PROTOCOL, RUNNER_TOKEN_PREFIX, normalize_labels, normalize_systems,
+    validate_runner_name,
 };
 use treat::extract::Extract;
 
@@ -31,9 +31,9 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::auth::{ShelterUsers, SignedIn};
 use crate::server::ci_automation::local_system;
-use crate::server::ci_effects::{NO_EFFECT_RUNS, immediate};
+use crate::server::ci_effects::NO_EFFECT_RUNS;
 use crate::server::ci_runner_api;
-use crate::server::db;
+use crate::server::db::{self, write_txn};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::projects::read_project_header;
 use crate::server::query::statement;
@@ -46,36 +46,8 @@ pub(crate) const ONLINE_WINDOW_MS: i64 = 90_000;
 /// Who answers for a runner that was made on the server's command line, in place of a user's ID.
 pub(crate) const SERVER: &str = "server";
 
-/// Adds typed columns to `table` when missing (non-destructive SQLite migration).
-async fn add_missing_typed_columns(
-    db: &DatabaseConnection,
-    table: &str,
-    columns: &[(&str, &str)],
-) -> Result<(), DbErr> {
-    #[derive(FromQueryResult)]
-    struct Col {
-        name: String,
-    }
-    let present = Col::find_by_statement(statement(
-        "SELECT name FROM pragma_table_info(?)",
-        [table.into()],
-    ))
-    .all(db)
-    .await?;
-    for &(name, ddl) in columns {
-        if !present.iter().any(|c| c.name == name) {
-            db.execute_raw(statement(
-                &format!("ALTER TABLE {table} ADD COLUMN {name} {ddl}"),
-                [],
-            ))
-            .await?;
-        }
-    }
-    Ok(())
-}
-
 pub(crate) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    db.execute_raw(statement(
+    for sql in [
         "CREATE TABLE IF NOT EXISTS ci_runners (
              id TEXT PRIMARY KEY,
              name TEXT NOT NULL,
@@ -90,35 +62,12 @@ pub(crate) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              trusted_for_effects INTEGER NOT NULL DEFAULT 0,
              active_jobs INTEGER NOT NULL DEFAULT 0,
              last_seen_at INTEGER,
-             created_by TEXT NOT NULL,
+             -- Who answers for the runner: a user's ID or `server`.
+             owner_id TEXT NOT NULL,
              created_at INTEGER NOT NULL,
-             owner_id TEXT NOT NULL DEFAULT '',
+             -- The version of the runner protocol in its last poll.
              protocol INTEGER
          )",
-        [],
-    ))
-    .await?;
-    add_missing_typed_columns(
-        db,
-        "ci_runners",
-        &[
-            ("trusted_for_effects", "INTEGER NOT NULL DEFAULT 0"),
-            // Who answers for the runner: a user's ID or `SERVER`.
-            ("owner_id", "TEXT NOT NULL DEFAULT ''"),
-            // The version of the runner protocol in its last poll.
-            ("protocol", "INTEGER"),
-        ],
-    )
-    .await?;
-    // Runners from before that column. The command line made up a user for its own.
-    db.execute_raw(statement(
-        "UPDATE ci_runners SET owner_id = CASE
-             WHEN EXISTS (SELECT 1 FROM users u WHERE u.id = created_by) THEN created_by ELSE ? END
-         WHERE owner_id = ''",
-        [SERVER.into()],
-    ))
-    .await?;
-    for table in [
         // What runners need to know of a project. One without a row has the defaults.
         "CREATE TABLE IF NOT EXISTS ci_projects (
              project_id TEXT PRIMARY KEY REFERENCES projects (id) ON DELETE CASCADE,
@@ -139,16 +88,10 @@ pub(crate) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              generation INTEGER NOT NULL,
              PRIMARY KEY (runner_id, project_id)
          ) WITHOUT ROWID",
-    ] {
-        db.execute_raw(statement(table, [])).await?;
-    }
-    let held = [("cache_held", "INTEGER NOT NULL DEFAULT 0")];
-    add_missing_typed_columns(db, "ci_projects", &held).await?;
-    db.execute_raw(statement(
         "CREATE INDEX IF NOT EXISTS ci_runners_scope ON ci_runners (scope_project_id, enabled)",
-        [],
-    ))
-    .await?;
+    ] {
+        db.execute_raw(statement(sql, [])).await?;
+    }
     Ok(())
 }
 
@@ -157,18 +100,11 @@ pub(crate) fn hash_token(token: &str) -> String {
     hex::encode(sha2::Sha256::digest(token.as_bytes()))
 }
 
-fn mint_prefixed_token(prefix: &str) -> anyhow::Result<String> {
+/// A new token that starts with `prefix`.
+pub(crate) fn mint_token(prefix: &str) -> anyhow::Result<String> {
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes).context("generate random runner token")?;
     Ok(format!("{prefix}{}", hex::encode(bytes)))
-}
-
-pub(crate) fn mint_runner_token() -> anyhow::Result<String> {
-    mint_prefixed_token(RUNNER_TOKEN_PREFIX)
-}
-
-pub(crate) fn mint_lease_token() -> anyhow::Result<String> {
-    mint_prefixed_token(LEASE_TOKEN_PREFIX)
 }
 
 /// Why a runner gets no work, sources or secrets: the person who answers for it lost the right to
@@ -381,19 +317,19 @@ pub(crate) async fn create_runner(
     let concurrency = concurrency.clamp(1, 64);
 
     let id = CiRunnerId::new();
-    let token = mint_runner_token().map_err(ApiError::from)?;
+    let token = mint_token(RUNNER_TOKEN_PREFIX).map_err(ApiError::from)?;
     let token_hash = hash_token(&token);
     let systems_json = serde_json::to_string(&systems).map_err(anyhow::Error::from)?;
     let labels_json = serde_json::to_string(&labels).map_err(anyhow::Error::from)?;
     let now = now_millis();
 
     // Nobody would ever see the token of a runner that can't be read back.
-    let txn = db.begin_with_options(immediate()).await?;
+    let txn = write_txn(db).await?;
     txn.execute_raw(statement(
         "INSERT INTO ci_runners
              (id, name, scope_project_id, token_hash, systems, labels, concurrency,
-              enabled, active_jobs, created_by, created_at, owner_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 0, ?8, ?9, ?8)",
+              owner_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             id.as_str().into(),
             name.into(),
@@ -421,8 +357,8 @@ pub(crate) async fn take_over_runner(
     scope_project_id: Option<&ProjectId>,
     owner: &str,
 ) -> ApiResult<CreatedCiRunner> {
-    let token = mint_runner_token().map_err(ApiError::from)?;
-    let txn = state.db.begin_with_options(immediate()).await?;
+    let token = mint_token(RUNNER_TOKEN_PREFIX).map_err(ApiError::from)?;
+    let txn = write_txn(&state.db).await?;
     let changed = txn
         .execute_raw(statement(
             "UPDATE ci_runners SET owner_id = ?, token_hash = ? WHERE id = ? AND scope_project_id IS ?",
@@ -508,7 +444,7 @@ pub(crate) async fn delete_runner(
     scope_project_id: Option<&ProjectId>,
 ) -> Result<bool, DbErr> {
     let scope = scope_project_id.map(|project| project.as_str().to_owned());
-    let txn = db.begin_with_options(immediate()).await?;
+    let txn = write_txn(db).await?;
     let deleted = txn
         .query_one_raw(statement(
             "DELETE FROM ci_runners WHERE id = ? AND scope_project_id IS ?
@@ -662,15 +598,15 @@ pub(crate) async fn missing_runner(
 
 /// The Nix systems that jobs of `project_id` can run on: those of the runners that take them, and with
 /// `local` that of this server.
-pub(crate) async fn eligible_systems_conn<C: ConnectionTrait>(
-    db: &C,
+pub(crate) async fn eligible_systems(
+    db: &impl ConnectionTrait,
     project_id: &ProjectId,
     local: bool,
 ) -> Result<Vec<String>, DbErr> {
     systems_of(db, project_id, local, &serves("?1")).await
 }
 
-/// The Nix systems on which proposals of `project_id` are checked: [`eligible_systems_conn`], and those of
+/// The Nix systems on which proposals of `project_id` are checked: [`eligible_systems`], and those of
 /// paused and stopped runners, whose checks wait.
 pub(crate) async fn check_systems(
     db: &impl ConnectionTrait,
@@ -704,7 +640,7 @@ async fn systems_of(
     Ok(systems.into_iter().collect())
 }
 
-/// Like [`eligible_systems_conn`], for jobs that take secrets, such as dry runs of effects.
+/// Like [`eligible_systems`], for jobs that take secrets, such as dry runs of effects.
 pub(crate) async fn trusted_systems(
     db: &DatabaseConnection,
     project_id: &ProjectId,
@@ -883,14 +819,6 @@ pub(crate) async fn set_required_labels(
     ))
     .await?;
     Ok(labels)
-}
-
-pub(crate) async fn eligible_systems(
-    db: &DatabaseConnection,
-    project_id: &ProjectId,
-    local: bool,
-) -> Result<Vec<String>, DbErr> {
-    eligible_systems_conn(db, project_id, local).await
 }
 
 fn require_admin(viewer: &SignedIn) -> ApiResult<()> {
@@ -1378,34 +1306,5 @@ mod tests {
         assert!(!has_runner(db, &project_id).await.unwrap());
         // Neither ever connected, so no check of the project ever ran.
         assert!(!checks_configured(db, &project_id).await.unwrap());
-    }
-
-    /// A runner of the command line, and one of a user, in a database from before runners had owners.
-    #[tokio::test]
-    async fn an_upgrade_finds_out_who_answers_for_a_runner() {
-        let f = ProjectFixture::new("alice/demo").await;
-        let db = &f.state.db;
-        let project = rows::project_id(&*f.project().await);
-        for (id, creator) in [("cli", "user_unknown"), ("bob", f.bob.user.id.as_str())] {
-            db.execute_raw(statement(
-                "INSERT INTO ci_runners (id, name, scope_project_id, token_hash, created_by, created_at)
-                 VALUES (?1, ?1, ?2, ?1, ?3, 0)",
-                [id.into(), project.as_str().into(), creator.into()],
-            ))
-            .await
-            .unwrap();
-        }
-        let stops = async || {
-            let mut runners = list_runners(db, Some(&project)).await.unwrap();
-            runners.sort_by(|a, b| a.id.cmp(&b.id));
-            runners
-                .into_iter()
-                .map(|runner| runner.stopped)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(stops().await, [Some(RunnerStop::AccountGone); 2]);
-        sync_schema(db).await.unwrap();
-        // bob never worked on the project.
-        assert_eq!(stops().await, [Some(RunnerStop::NotMaintainer), None]);
     }
 }

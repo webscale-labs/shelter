@@ -122,8 +122,7 @@ async fn a_tree_at_the_limit_works_everywhere() {
     f.configure(|row| row.trunk_merge_approvals_required = Set(0))
         .await;
     let body = json!({ "title": "Deep", "source": { "bookmark": "feature" } });
-    let (status, detail) = f.rest(&f.alice, "POST", "proposals", &[], Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED, "{detail}");
+    f.propose(&f.alice, body).await;
     let body = json!({ "head_commit_id": hex::encode(&feature), "strategy": "rebase" });
     let (status, merged) = f
         .rest(&f.dave, "POST", "proposals/1/merge", &[], Some(body))
@@ -168,7 +167,7 @@ async fn a_tree_at_the_limit_works_everywhere() {
         )
         .await;
     assert_eq!(reply.status, StatusCode::OK);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = shelter_testing::temp_dir();
     std::fs::write(dir.path().join("source.tar.gz"), &reply.body).unwrap();
     let mut listed = std::process::Command::new("tar");
     let listed = listed
@@ -302,10 +301,7 @@ async fn a_push_one_folder_too_deep_is_refused_and_leaves_nothing() {
 async fn a_tree_of_tens_of_thousands_of_folders_does_no_harm() {
     const FOLDERS: usize = 50_000;
     let f = ProjectFixture::new(PATH).await;
-    let mut objects = Objects::new();
-    let base = objects.commit_files(1, &[], "base", &[("a.txt", "a")]);
-    f.push(objects, vec![update("main", None, Some(&base))])
-        .await;
+    let base = f.push_files(&[("a.txt", "a")]).await;
 
     let mut objects = Objects::new();
     let tree = deep_tree(&mut objects, FOLDERS, "one", "x\n");
@@ -333,10 +329,7 @@ async fn a_tree_of_tens_of_thousands_of_folders_does_no_harm() {
 async fn a_stored_tree_that_is_too_deep_fails_only_what_reads_it() {
     const FOLDERS: usize = 20_000;
     let f = ProjectFixture::new(PATH).await;
-    let mut objects = Objects::new();
-    let base = objects.commit_files(1, &[], "base", &[("README", "base")]);
-    f.push(objects, vec![update("main", None, Some(&base))])
-        .await;
+    let base = f.push_files(&[("README", "base")]).await;
     let mut objects = Objects::new();
     let deep = deep_tree(&mut objects, FOLDERS, "deep", "x\n");
     let commit = objects.commit(2, &[&base], &deep, "deep");
@@ -391,7 +384,7 @@ async fn a_stored_tree_that_is_too_deep_fails_only_what_reads_it() {
     assert_eq!(report.removed_objects, 0);
     assert!(report.retained_objects > FOLDERS as u64);
     let (base_url, server) = spawn_server(app.clone()).await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = shelter_testing::temp_dir();
     let url = format!("{base_url}/{PATH}.git");
     let clone = git_cmd(dir.path(), &["clone", "-q", "--bare", &url, "copy"]).await;
     server.abort();
@@ -515,10 +508,7 @@ async fn deltas_that_name_each_other_are_decoded() {
 #[tokio::test]
 async fn a_path_that_no_commit_can_have_is_refused() {
     let f = ProjectFixture::new(PATH).await;
-    let mut objects = Objects::new();
-    let commit = objects.commit_files(1, &[], "base", &[("a", "a")]);
-    f.push(objects, vec![update("main", None, Some(&commit))])
-        .await;
+    f.push_files(&[("a", "a")]).await;
     for path in [
         deep_path(500_000, "f"),
         deep_path(LIMIT + 1, "f"),

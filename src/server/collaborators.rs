@@ -37,14 +37,15 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::api::{self, QueryPairs};
 use crate::server::auth::{SignedIn, normalize_github_login};
+use crate::server::db::write_txn;
 use crate::server::entities::project_collaborator::{Column, Entity as Collaborators, Relation};
 use crate::server::entities::{project, project_collaborator, user};
 use crate::server::enums::ProjectRole;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::issues;
-use crate::server::project::check_guard;
 use crate::server::projects;
 use crate::server::proposals::links;
+use crate::server::registry::check_guard;
 use crate::server::rest;
 use crate::server::storage::{ProjectId as StorageProjectId, ProjectPath};
 use crate::server::typeid::{ProjectCollaboratorId, ProjectId};
@@ -240,7 +241,7 @@ async fn remove_person(
     project: &project::Model,
     person: impl IntoCondition,
 ) -> ApiResult<Option<project_collaborator::Model>> {
-    let txn = projects::write_txn(state).await?;
+    let txn = write_txn(&state.db).await?;
     let row = Collaborators::find()
         .filter(Column::ProjectId.eq(project.id.clone()))
         .filter(person)

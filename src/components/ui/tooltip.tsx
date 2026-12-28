@@ -9,10 +9,6 @@ import { cn, EASE_OUT, prefersReducedMotion } from "@/lib/utils"
 const TRAVEL_DURATION = 200
 const TRIGGER_SELECTOR = '[data-slot="tooltip-trigger"]'
 const TEXT_SELECTOR = ':scope > [data-slot="tooltip-text"]'
-const ARROW_SELECTOR = ':scope > [data-slot="tooltip-arrow"]'
-
-/* The arrow is a 10px square; the popup moves this much further out so the arrow sits in the gap. */
-const ARROW_SIZE = 10
 
 /* Triggers closer than this form a group whose gaps count as hovering. */
 const ZONE_REACH = 16
@@ -63,75 +59,46 @@ function sizeHoverZones() {
 const TooltipGroupContext = React.createContext<React.RefObject<HTMLElement | null> | null>(null)
 const TooltipOpenContext = React.createContext(false)
 
-function TooltipProvider({ delay = 400, timeout = 600, ...props }: React.ComponentProps<typeof TooltipPrimitive.Provider>) {
+function TooltipProvider({ children }: { children: React.ReactNode }) {
   const lastOpenRef = React.useRef<HTMLElement | null>(null)
 
   return (
     <TooltipGroupContext value={lastOpenRef}>
-      <TooltipPrimitive.Provider delay={delay} timeout={timeout} {...props} />
+      <TooltipPrimitive.Provider delay={400} timeout={600}>{children}</TooltipPrimitive.Provider>
     </TooltipGroupContext>
   )
 }
 
 /*
- * Joins the nearest TooltipProvider so skip-delay works across siblings; brings its own otherwise.
+ * Joins the app's TooltipProvider so skip-delay works across siblings.
  * Open state is mirrored here so the content knows when it opens, including a reopen mid-exit.
  *
  * Escape closes an open tooltip before anything else hears it. Base UI's own Escape listener
  * sits on the document, after an enclosing dialog's, and a hover-opened tooltip isn't that
  * dialog's child, so the dialog would close first and take the tooltip with it.
  */
-function Tooltip({
-  open: openProp,
-  defaultOpen = false,
-  onOpenChange,
-  disableHoverablePopup = true,
-  actionsRef: actionsRefProp,
-  ...props
-}: React.ComponentProps<typeof TooltipPrimitive.Root>) {
-  const group = React.useContext(TooltipGroupContext)
-  const [uncontrolledOpen, setUncontrolledOpen] = React.useState(defaultOpen)
-  const open = openProp ?? uncontrolledOpen
-  const ownActionsRef = React.useRef<TooltipPrimitive.Root.Actions | null>(null)
-  const actionsRef = actionsRefProp ?? ownActionsRef
-  const canceledRef = React.useRef(false)
-  // A tooltip held open by `open` with nothing to close it lets Escape through.
-  const listening = open && !props.disabled && (openProp === undefined || onOpenChange !== undefined)
-
-  const handleOpenChange = React.useCallback(
-    (next: boolean, eventDetails: TooltipPrimitive.Root.ChangeEventDetails) => {
-      onOpenChange?.(next, eventDetails)
-      canceledRef.current = eventDetails.isCanceled
-      if (!eventDetails.isCanceled) setUncontrolledOpen(next)
-    },
-    [onOpenChange]
-  )
+function Tooltip({ children }: { children: React.ReactNode }) {
+  const [open, setOpen] = React.useState(false)
+  const actionsRef = React.useRef<TooltipPrimitive.Root.Actions | null>(null)
 
   React.useEffect(() => {
-    if (!listening) return
+    if (!open) return
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing) return
-      canceledRef.current = false
       actionsRef.current?.close()
-      if (!canceledRef.current) event.stopPropagation()
+      event.stopPropagation()
     }
     window.addEventListener("keydown", closeOnEscape, true)
     return () => window.removeEventListener("keydown", closeOnEscape, true)
-  }, [listening, actionsRef])
+  }, [open])
 
-  const root = (
+  return (
     <TooltipOpenContext value={open}>
-      <TooltipPrimitive.Root
-        open={open}
-        onOpenChange={handleOpenChange}
-        disableHoverablePopup={disableHoverablePopup}
-        actionsRef={actionsRef}
-        {...props}
-      />
+      <TooltipPrimitive.Root open={open} onOpenChange={setOpen} disableHoverablePopup actionsRef={actionsRef}>
+        {children}
+      </TooltipPrimitive.Root>
     </TooltipOpenContext>
   )
-
-  return group ? root : <TooltipProvider>{root}</TooltipProvider>
 }
 
 function TooltipTrigger({
@@ -160,7 +127,7 @@ function TooltipTrigger({
  * one holds still until the new one is placed, then hides and finishes its exit at once.
  * A plain-text tooltip also morphs from the old box's size to its own during the slide.
  */
-function useTooltipTravel(open: boolean, forwardedRef: React.Ref<HTMLDivElement> | undefined) {
+function useTooltipTravel(open: boolean) {
   const group = React.useContext(TooltipGroupContext)
   const nodeRef = React.useRef<HTMLDivElement | null>(null)
   const openRef = React.useRef(false)
@@ -175,7 +142,6 @@ function useTooltipTravel(open: boolean, forwardedRef: React.Ref<HTMLDivElement>
 
   const travel = React.useCallback((node: HTMLDivElement, previous: HTMLElement) => {
     const from = previous.getBoundingClientRect()
-    const fromArrow = previous.querySelector(ARROW_SELECTOR)?.getBoundingClientRect()
     node.dataset.travel = "pending"
 
     // The old tooltip holds still until the new one takes over, so no frame is left empty.
@@ -206,8 +172,6 @@ function useTooltipTravel(open: boolean, forwardedRef: React.Ref<HTMLDivElement>
       // The Positioner is never transformed, so it shows where the popup comes to rest.
       const to = positioner.getBoundingClientRect()
       const text = node.querySelector<HTMLElement>(TEXT_SELECTOR)
-      const arrow = node.querySelector<HTMLElement>(ARROW_SELECTOR)
-      const arrowRect = arrow?.getBoundingClientRect()
       const timing: KeyframeAnimationOptions = { duration: TRAVEL_DURATION, easing: EASE_OUT, fill: "forwards" }
 
       // A morphing popup moves its top inline-start corner while its size changes; others slide
@@ -253,16 +217,6 @@ function useTooltipTravel(open: boolean, forwardedRef: React.Ref<HTMLDivElement>
         ),
         text.animate({ clipPath: [rtl ? `inset(0 0 ${clipY} ${clipX})` : `inset(0 ${clipX} ${clipY} 0)`, "inset(0)"] }, timing),
       ]
-
-      // The arrow slides along the popup's edge from where the old arrow pointed.
-      // The popup starts at the old box's left edge in either direction, so left edges compare.
-      if (arrow && arrowRect && fromArrow) {
-        const across = node.dataset.side !== "top" && node.dataset.side !== "bottom"
-        const shift = across
-          ? `0px ${fromArrow.top - from.top - (arrowRect.top - to.top)}px`
-          : `${fromArrow.left - from.left - (arrowRect.left - to.left)}px 0px`
-        animations.push(arrow.animate({ translate: [shift, "0px 0px"] }, timing))
-      }
 
       const settle = () => {
         node.style.translate = ""
@@ -315,11 +269,8 @@ function useTooltipTravel(open: boolean, forwardedRef: React.Ref<HTMLDivElement>
     (node: HTMLDivElement | null) => {
       nodeRef.current = node
       if (node && openRef.current) start(node)
-
-      if (typeof forwardedRef === "function") forwardedRef(node)
-      else if (forwardedRef) forwardedRef.current = node
     },
-    [start, forwardedRef]
+    [start]
   )
 }
 
@@ -373,24 +324,9 @@ function useShrinkWrap(text: string | null) {
   }, [])
 }
 
-/* Placement props go to the Positioner; everything else styles the Popup. */
-function TooltipContent({
-  className,
-  side,
-  align,
-  sideOffset = 4,
-  alignOffset,
-  showArrow = false,
-  children,
-  ref,
-  ...props
-}: Omit<React.ComponentProps<typeof TooltipPrimitive.Popup>, "className"> &
-  Pick<TooltipPrimitive.Positioner.Props, "side" | "align" | "sideOffset" | "alignOffset"> & {
-    className?: string
-    showArrow?: boolean
-  }) {
+function TooltipContent({ children }: { children: React.ReactNode }) {
   const open = React.useContext(TooltipOpenContext)
-  const travelRef = useTooltipTravel(open, ref)
+  const travelRef = useTooltipTravel(open)
   const text = plainText(children)
   const fitRef = useShrinkWrap(text)
 
@@ -403,19 +339,12 @@ function TooltipContent({
     [fitRef, travelRef]
   )
 
-  const arrowGap = showArrow ? ARROW_SIZE : 0
-  const offset: TooltipPrimitive.Positioner.Props["sideOffset"] =
-    typeof sideOffset === "function" ? (data) => sideOffset(data) + arrowGap : sideOffset + arrowGap
-
   return (
     <TooltipPrimitive.Portal>
       <TooltipPrimitive.Positioner
         data-slot="tooltip-positioner"
         className="z-50 data-anchor-hidden:pointer-events-none data-anchor-hidden:opacity-0"
-        side={side}
-        align={align}
-        sideOffset={offset}
-        alignOffset={alignOffset}
+        sideOffset={4}
       >
         <TooltipPrimitive.Popup
           ref={popupRef}
@@ -432,18 +361,10 @@ function TooltipContent({
             "data-ending-style:opacity-0",
             // Travel owns translate while open; opacity fades on exit.
             "data-travel:transition-[opacity,var(--theme-color-properties)] data-travel:data-open:transition-(--theme-color-properties) data-[travel=pending]:opacity-0",
-            "data-superseded:data-closed:invisible",
-            className
+            "data-superseded:data-closed:invisible"
           )}
-          {...props}
         >
           {text === null ? children : <span data-slot="tooltip-text" className="block">{children}</span>}
-          {showArrow && (
-            <TooltipPrimitive.Arrow
-              data-slot="tooltip-arrow"
-              className="size-2.5 rotate-45 rounded-[2px] bg-primary data-[side=bottom]:-top-[3px] data-[side=left]:-right-[3px] data-[side=right]:-left-[3px] data-[side=top]:-bottom-[3px] data-[side=inline-start]:-end-[3px] data-[side=inline-end]:-start-[3px]"
-            />
-          )}
         </TooltipPrimitive.Popup>
       </TooltipPrimitive.Positioner>
     </TooltipPrimitive.Portal>

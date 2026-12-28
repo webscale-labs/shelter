@@ -54,7 +54,7 @@ use shelter_proto::refs::is_commit_id_name;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::project::Project;
-use crate::server::project::Registry;
+use crate::server::registry::Registry;
 use crate::server::repo::jj_repo;
 use crate::server::repo::jj_repo::JjRepo;
 use crate::server::repo::jj_repo::USER_EMAIL;
@@ -543,70 +543,28 @@ impl Snapshot {
         commit: &CommitId,
         max: u64,
     ) -> Result<Option<u64>, ResolveError> {
-        let repo = self.repo.clone();
         let revset = format!("::commit_id({}) ~ root()", commit.hex());
-        let timeout = self.timeout();
-        let result = job::run(&self.project, Some(timeout), move || {
-            let evaluated = parse(&repo, &revset)?.evaluate(repo.repo.as_ref())?;
-            futures::executor::block_on(async {
-                let mut stream = evaluated.stream();
-                let mut count: u64 = 0;
-                while let Some(item) = stream.next().await {
-                    job::check()?;
-                    let _ = item?;
-                    count += 1;
-                    if count > max {
-                        return Ok(None);
-                    }
-                }
-                Ok(Some(count))
-            })
-        })
-        .await;
-        match result {
-            Err(ResolveError::Timeout) => Ok(None),
-            other => other,
+        match self.count(&revset, max as usize).await {
+            Ok((_, true)) | Err(ResolveError::Timeout) => Ok(None),
+            Ok((count, false)) => Ok(Some(count as u64)),
+            Err(err) => Err(err),
         }
     }
 
     /// Whether `commit` is reachable from `trunk()` or any local tag in this snapshot.
     pub async fn is_in_trunk_or_tag(&self, commit: &CommitId) -> Result<bool, ResolveError> {
-        let repo = self.repo.clone();
-        let revset = format!("(trunk() | tags()) & commit_id({})::", commit.hex());
-        let timeout = self.timeout();
-        job::run(&self.project, Some(timeout), move || {
-            let evaluated = parse(&repo, &revset)?.evaluate(repo.repo.as_ref())?;
-            futures::executor::block_on(async {
-                match evaluated.stream().next().await {
-                    Some(item) => {
-                        let _ = item?;
-                        Ok(true)
-                    }
-                    None => Ok(false),
-                }
-            })
-        })
-        .await
+        self.is_in("trunk() | tags()", commit).await
     }
 
     /// Whether `commit` is reachable from any local bookmark or tag in this snapshot.
     pub async fn is_in_bookmark_or_tag(&self, commit: &CommitId) -> Result<bool, ResolveError> {
-        let repo = self.repo.clone();
-        let revset = format!("(bookmarks() | tags()) & commit_id({})::", commit.hex());
-        let timeout = self.timeout();
-        job::run(&self.project, Some(timeout), move || {
-            let evaluated = parse(&repo, &revset)?.evaluate(repo.repo.as_ref())?;
-            futures::executor::block_on(async {
-                match evaluated.stream().next().await {
-                    Some(item) => {
-                        let _ = item?;
-                        Ok(true)
-                    }
-                    None => Ok(false),
-                }
-            })
-        })
-        .await
+        self.is_in("bookmarks() | tags()", commit).await
+    }
+
+    /// Whether `commit` is reachable from one of `refs`.
+    async fn is_in(&self, refs: &str, commit: &CommitId) -> Result<bool, ResolveError> {
+        let revset = format!("({refs}) & commit_id({})::", commit.hex());
+        Ok(self.count(&revset, 0).await?.1)
     }
 
     /// The newest commit in the history of `commit` that changed `file`, or a path below it;

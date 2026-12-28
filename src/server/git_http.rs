@@ -347,13 +347,6 @@ async fn load_git_project(
         .await
         .map_err(unreadable)?;
     project.refresh().await.map_err(map_api_error)?;
-    let format = project.format();
-    if format.name != shelter_proto::git::FORMAT_NAME || format.object_id_length != 20 {
-        return Err(bad_request(format!(
-            "project {key} uses unsupported object format {:?} ({}-byte ids)",
-            format.name, format.object_id_length
-        )));
-    }
     Ok(project)
 }
 
@@ -454,21 +447,7 @@ fn handle_info_refs(project: &Project, headers: &HeaderMap) -> Response {
         pkt_line::push_flush(&mut out);
     }
 
-    (
-        StatusCode::OK,
-        [
-            (
-                header::CONTENT_TYPE,
-                HeaderValue::from_static(CONTENT_TYPE_UPLOAD_PACK_ADVERTISEMENT),
-            ),
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, no-cache"),
-            ),
-        ],
-        out,
-    )
-        .into_response()
+    git_response(CONTENT_TYPE_UPLOAD_PACK_ADVERTISEMENT, Body::from(out))
 }
 
 /// `POST /{path}[.git]/git-upload-pack`.
@@ -554,22 +533,16 @@ fn gunzip(input: &[u8], max_bytes: usize) -> Result<Option<Vec<u8>>, &'static st
     }
 }
 
+fn git_response(content_type: &'static str, body: Body) -> Response {
+    let headers = [
+        (header::CONTENT_TYPE, content_type),
+        (header::CACHE_CONTROL, "private, no-cache"),
+    ];
+    (headers, body).into_response()
+}
+
 fn upload_pack_response(body: Body) -> Response {
-    (
-        StatusCode::OK,
-        [
-            (
-                header::CONTENT_TYPE,
-                HeaderValue::from_static(CONTENT_TYPE_UPLOAD_PACK_RESULT),
-            ),
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, no-cache"),
-            ),
-        ],
-        body,
-    )
-        .into_response()
+    git_response(CONTENT_TYPE_UPLOAD_PACK_RESULT, body)
 }
 
 /// A refusal the user should see: an `ERR` packet, which Git prints as
@@ -943,54 +916,36 @@ async fn handle_v1_upload_pack(
         }
     }
 
-    if !args.done {
-        if multi_ack_detailed {
-            for oid in &negotiation.common_haves {
-                pkt_line::push_fmt(&mut out, format_args!("ACK {} common\n", hex::encode(oid)));
-            }
-            if negotiation.ready
-                && let Some(last) = negotiation.common_haves.last()
-            {
-                pkt_line::push_fmt(&mut out, format_args!("ACK {} ready\n", hex::encode(last)));
-            }
-            pkt_line::push_line(&mut out, b"NAK\n");
-            return Ok(Reply::Done(upload_pack_response(Body::from(out))));
-        }
-        if multi_ack {
-            for oid in &negotiation.common_haves {
-                pkt_line::push_fmt(
-                    &mut out,
-                    format_args!("ACK {} continue\n", hex::encode(oid)),
-                );
-            }
-            pkt_line::push_line(&mut out, b"NAK\n");
-            return Ok(Reply::Done(upload_pack_response(Body::from(out))));
-        }
-        // Plain v1 (no multi_ack): NAK ends this round; a common ACK sends the pack right away.
-        let Some(first_common) = negotiation.common_haves.first() else {
-            pkt_line::push_line(&mut out, b"NAK\n");
-            return Ok(Reply::Done(upload_pack_response(Body::from(out))));
+    if !args.done && (multi_ack || multi_ack_detailed) {
+        let status = if multi_ack_detailed {
+            "common"
+        } else {
+            "continue"
         };
-        pkt_line::push_fmt(
-            &mut out,
-            format_args!("ACK {}\n", hex::encode(first_common)),
-        );
-        return Ok(Reply::Pack(PackReply {
-            prefix: out,
-            args,
-            framing,
-            contents: Contents::Negotiated(negotiation),
-        }));
-    }
-
-    match negotiation.common_haves.first() {
-        Some(first_common) => {
-            pkt_line::push_fmt(
-                &mut out,
-                format_args!("ACK {}\n", hex::encode(first_common)),
-            );
+        for oid in &negotiation.common_haves {
+            let oid = hex::encode(oid);
+            pkt_line::push_fmt(&mut out, format_args!("ACK {oid} {status}\n"));
         }
-        None => pkt_line::push_line(&mut out, b"NAK\n"),
+        if multi_ack_detailed
+            && negotiation.ready
+            && let Some(last) = negotiation.common_haves.last()
+        {
+            pkt_line::push_fmt(&mut out, format_args!("ACK {} ready\n", hex::encode(last)));
+        }
+        pkt_line::push_line(&mut out, b"NAK\n");
+        return Ok(Reply::Done(upload_pack_response(Body::from(out))));
+    }
+    match negotiation.common_haves.first() {
+        Some(first) => {
+            pkt_line::push_fmt(&mut out, format_args!("ACK {}\n", hex::encode(first)));
+        }
+        None => {
+            pkt_line::push_line(&mut out, b"NAK\n");
+            if !args.done {
+                // Plain v1 (no multi_ack): that ends this round. A common ACK sends the pack.
+                return Ok(Reply::Done(upload_pack_response(Body::from(out))));
+            }
+        }
     }
     Ok(Reply::Pack(PackReply {
         prefix: out,

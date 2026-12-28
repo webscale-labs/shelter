@@ -1,5 +1,5 @@
-//! Cross-repo Nix ecosystem graph, one-click `follows` cleanup proposals, and downstream dry-run
-//! checks (`agent-docs/nix-forge-ux-plan.md` §8.1).
+//! Which projects of this server use each other as inputs, `follows` cleanup proposals, and checks of
+//! a commit in the projects that use it.
 //!
 //! - `shelter_input_dependents` has the inputs hosted here that each project's trunk pins, in
 //!   `flake.lock` and `.tack/pins.lock.json`. [`follow_trunk`] rewrites a project's rows whenever its
@@ -41,8 +41,10 @@ use crate::server::ci_shelter_pins;
 use crate::server::entities::project;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::flake_edit::{self, Follow};
-use crate::server::flake_lock::{self, LockTree, Reference, TreeInput};
-use crate::server::lock_update::{self, ShelterCommit};
+use crate::server::flake_lock::{self, LockTree, TreeInput};
+use crate::server::lock_update::auto_merge::record_proposal;
+use crate::server::lock_update::inputs::{TACK_LOCK, set_tack_pin};
+use crate::server::lock_update::shelter_commit::{ShelterCommit, overrides};
 use crate::server::parse_worker::Worker;
 use crate::server::projects;
 use crate::server::proposals::file_edit::{self, FileEdit, SaveTo};
@@ -53,8 +55,6 @@ use crate::server::server_commit::{self, NewCommit};
 use crate::server::storage::{ProjectId as StorageProjectId, ProjectPath, now_millis};
 use crate::server::typeid::{ProjectId, UserId};
 use crate::server::visitors;
-
-const TACK_LOCK: &str = ".tack/pins.lock.json";
 
 const MAX_COUNTED_BEHIND: usize = 200;
 
@@ -112,7 +112,6 @@ pub struct DownstreamDryRunResult {
     pub dependency_commit_id: String,
 }
 
-/// Creates the tables of the dependents index if they do not already exist.
 pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
     db.execute_raw(statement(
         "CREATE TABLE IF NOT EXISTS shelter_input_dependents (
@@ -173,8 +172,7 @@ pub(crate) async fn follow_trunk(
     Ok(())
 }
 
-/// Indexes, in the background, the projects whose trunk moved while nothing indexed it: all of them
-/// after an upgrade from a version without the index.
+/// Indexes, in the background, the projects whose trunk moved right before the server stopped.
 pub fn spawn_backfill(state: AppState) {
     let background = state.background.clone();
     background.clone().spawn(async move {
@@ -201,12 +199,12 @@ async fn backfill(state: &AppState) -> anyhow::Result<()> {
 }
 
 /// Replaces the rows of the project `dependent` with the inputs in the lock files of its commit
-/// `commit`, which is empty for a project without a trunk. Returns how many there are.
+/// `commit`, which is empty for a project without a trunk.
 async fn index_project_dependents(
     state: &AppState,
     dependent: &ProjectId,
     commit: &str,
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<()> {
     // The pinned commit of each input, by the paths of the projects and the inputs.
     let mut pins: BTreeMap<(String, String), String> = BTreeMap::new();
     if !commit.is_empty() {
@@ -214,14 +212,11 @@ async fn index_project_dependents(
         let id = StorageProjectId::new(*dependent.uuid().as_bytes());
         let snapshot = state.registry.snapshot_by_id(id).await?;
         // A file that is no lock file pins nothing.
-        let flake = flake_lock::read_text(&snapshot, &commit, "flake.lock")
-            .await
-            .ok()
-            .flatten();
-        let tack = flake_lock::read_text(&snapshot, &commit, TACK_LOCK)
-            .await
-            .ok()
-            .flatten();
+        let read = async |name: &str| {
+            let text = flake_lock::read_text(&snapshot, &commit, name).await;
+            text.ok().flatten()
+        };
+        let (flake, tack) = (read("flake.lock").await, read(TACK_LOCK).await);
         let origin = state.auth_runtime.origin.clone();
         let found = tokio::task::spawn_blocking(move || {
             let flake = flake.and_then(|text| flake_lock_shelter_inputs(&text, &origin).ok());
@@ -246,24 +241,21 @@ async fn index_project_dependents(
         [dependent.as_str().into()],
     ))
     .await?;
-    let mut indexed = 0;
     for ((path, input), rev) in pins {
-        let inserted = txn
-            .execute_raw(statement(
-                "INSERT INTO shelter_input_dependents
-                     (dependency_project_id, dependent_project_id, input_name, pinned_commit_id,
-                      updated_at)
-                 SELECT id, ?2, ?3, ?4, ?5 FROM projects WHERE path = ?1 AND id <> ?2",
-                [
-                    path.into(),
-                    dependent.as_str().into(),
-                    input.into(),
-                    rev.into(),
-                    now.into(),
-                ],
-            ))
-            .await?;
-        indexed += inserted.rows_affected() as usize;
+        txn.execute_raw(statement(
+            "INSERT INTO shelter_input_dependents
+                 (dependency_project_id, dependent_project_id, input_name, pinned_commit_id,
+                  updated_at)
+             SELECT id, ?2, ?3, ?4, ?5 FROM projects WHERE path = ?1 AND id <> ?2",
+            [
+                path.into(),
+                dependent.as_str().into(),
+                input.into(),
+                rev.into(),
+                now.into(),
+            ],
+        ))
+        .await?;
     }
     txn.execute_raw(statement(
         "INSERT INTO shelter_lock_index (project_id, commit_id) VALUES (?, ?)
@@ -272,7 +264,7 @@ async fn index_project_dependents(
     ))
     .await?;
     txn.commit().await?;
-    Ok(indexed)
+    Ok(())
 }
 
 /// Lists Shelter projects that depend on `path` via their trunk lockfile, filtered by the viewer's
@@ -285,15 +277,12 @@ pub async fn project_dependents(
 ) -> ApiResult<ProjectDependentsView> {
     let (project_path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     let Some(dependency) = projects::find_by_path(&state.db, project_path.as_str()).await? else {
-        return Err(ApiError::not_found(
-            shelter_proto::http::error_code::PROJECT_NOT_FOUND,
-            format!("project {project_path} not found"),
-        ));
+        return Err(ApiError::project_not_found(project_path));
     };
     project_dependents_inner(state, visitor.id(), &project_path, &dependency).await
 }
 
-pub(crate) async fn project_dependents_inner(
+async fn project_dependents_inner(
     state: &AppState,
     viewer: Option<&UserId>,
     path: &ProjectPath,
@@ -443,8 +432,8 @@ pub(crate) struct FollowsCleanup {
 }
 
 /// Lets each nested input that is one of the flake's own inputs, too, follow that; `None` if there
-/// is none. It leaves out those of another branch ([`follow_target`]), those that `flake.nix` gives another URL on purpose, and those that would
-/// make two inputs need each other. A hostile `flake.nix` can crash the parser, so the server calls
+/// is none. It leaves out those of another branch ([`follow_target`]), those that `flake.nix` gives
+/// another URL on purpose, and those that would make two inputs need each other. A hostile `flake.nix` can crash the parser, so the server calls
 /// this through [`Worker::clean_follows`].
 pub(crate) fn clean_follows(nix: &str, lock: &str) -> anyhow::Result<Option<FollowsCleanup>> {
     let mut tree = LockTree::parse(lock)?;
@@ -490,7 +479,7 @@ pub(crate) fn clean_follows(nix: &str, lock: &str) -> anyhow::Result<Option<Foll
         for name in &input.path {
             let found = above.and_then(|inputs| inputs.get(name));
             above = found.map(|input| &input.inputs);
-            replaced = found.is_some_and(|input| input.reference != None::<Reference>);
+            replaced = found.is_some_and(|input| input.reference.is_some());
         }
         if replaced
             || !input.path.iter().all(|name| flake_edit::valid_name(name))
@@ -556,7 +545,7 @@ async fn open_follows_cleanup(
     let snapshot = state.registry.snapshot(path).await?;
     let trunk = snapshot.resolve("trunk()").await?;
     let read = async |name: &str| {
-        let text = read_file(&snapshot, &trunk, name).await?;
+        let text = flake_lock::read_file(&snapshot, &trunk, name).await?;
         text.ok_or_else(|| {
             ApiError::bad_request(
                 "missing_lockfile",
@@ -607,10 +596,7 @@ async fn open_follows_cleanup(
     };
     let to = SaveTo::NewProposal(project_row.default_bookmark.clone());
     let saved = file_edit::save(state, user, path, edit, to).await?;
-    lock_update::record_proposal(&state.db, &project_row.id, &saved).await?;
-    let proposal_number = saved
-        .proposal
-        .ok_or_else(|| ApiError::internal("proposal number missing after save"))?;
+    let proposal_number = record_proposal(&state.db, &project_row.id, &saved).await?;
     Ok(FollowsCleanupResult {
         proposal_number,
         deduplicated_edges: edges as i32,
@@ -620,16 +606,6 @@ async fn open_follows_cleanup(
              flake's own and removes {removed} locked inputs."
         ),
     })
-}
-
-/// The text file `name` of `commit`; `None` if there is none.
-async fn read_file(
-    snapshot: &Snapshot,
-    commit: &CommitId,
-    name: &str,
-) -> ApiResult<Option<String>> {
-    let text = flake_lock::read_text(snapshot, commit, name).await;
-    text.map_err(|err| ApiError::bad_request("unreadable_file", format!("{err:#}")))
 }
 
 // ---------- Checking a commit in the projects that use it ----------
@@ -653,7 +629,7 @@ fn repin_tack(
             .as_deref()
             == Some(dependency)
         {
-            lock_update::set_tack_pin(pin, &commit.meta)?;
+            set_tack_pin(pin, &commit.meta)?;
             found = true;
         }
     }
@@ -691,7 +667,7 @@ async fn repin_flake(
     if paths.is_empty() {
         return Ok(None);
     }
-    let overrides = lock_update::overrides(nix).await;
+    let overrides = overrides(nix).await;
     for path in paths {
         commit
             .lock(state, &mut tree, &path, overrides.as_ref(), None)
@@ -813,8 +789,8 @@ async fn repinned(
         files.push((file, Bytes::from(text)));
         Ok(())
     };
-    let flake = read_file(&snapshot, &trunk, "flake.lock").await?;
-    let tack = read_file(&snapshot, &trunk, TACK_LOCK).await?;
+    let flake = flake_lock::read_file(&snapshot, &trunk, "flake.lock").await?;
+    let tack = flake_lock::read_file(&snapshot, &trunk, TACK_LOCK).await?;
     if flake.is_none() && tack.is_none() {
         return Err(ApiError::bad_request(
             "missing_lockfile",
@@ -822,7 +798,7 @@ async fn repinned(
         ));
     }
     if let Some(text) = flake {
-        let nix = read_file(&snapshot, &trunk, "flake.nix").await?;
+        let nix = flake_lock::read_file(&snapshot, &trunk, "flake.nix").await?;
         let repinned = repin_flake(state, nix.as_deref(), &text, dependency.as_str(), &commit);
         if let Some(text) = repinned.await.map_err(failed)? {
             add("flake.lock", text)?;
@@ -870,10 +846,6 @@ mod tests {
         let nix = include_str!("../tests/flake_lock/copies.before.nix");
         let lock = include_str!("../tests/flake_lock/copies.before.lock");
         let cleanup = clean_follows(nix, lock).unwrap().unwrap();
-        if let Ok(dir) = std::env::var("SHELTER_WRITE_FIXTURES") {
-            std::fs::write(format!("{dir}/flake.nix"), &cleanup.nix).unwrap();
-            std::fs::write(format!("{dir}/flake.lock.ours"), &cleanup.lock).unwrap();
-        }
         assert_eq!(
             cleanup.nix,
             include_str!("../tests/flake_lock/copies.after.nix")
@@ -1138,7 +1110,7 @@ mod tests {
         assert_eq!(paths(&after), ["used/tack"]);
         assert_eq!(after.dependents[0].commits_behind, Some(1));
 
-        // A server from before the index has neither table, and a row that nobody checked.
+        // What a server that stopped before it indexed them has.
         for sql in [
             "DELETE FROM shelter_input_dependents",
             "DELETE FROM shelter_lock_index",

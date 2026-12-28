@@ -130,8 +130,7 @@ async fn a_merge_at_the_limit_works_everywhere() {
     f.configure(|row| row.trunk_merge_approvals_required = Set(0))
         .await;
     let body = json!({ "title": "Wide", "source": { "bookmark": "wide" } });
-    let (status, detail) = f.rest(&f.alice, "POST", "proposals", &[], Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED, "{detail}");
+    f.propose(&f.alice, body).await;
     let body = json!({ "head_commit_id": hex::encode(&merge), "strategy": "rebase" });
     let (status, merged) = f
         .rest(&f.dave, "POST", "proposals/1/merge", &[], Some(body))
@@ -150,7 +149,7 @@ async fn a_merge_at_the_limit_works_everywhere() {
         .unwrap();
     let app = router(f.store.state(Limits::default()).await);
     let (base_url, server) = spawn_server(app.clone()).await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = shelter_testing::temp_dir();
     let url = format!("{base_url}/{PATH}.git");
     run_git(dir.path(), &["clone", "-q", "--bare", &url, "copy"]).await;
     let copy = dir.path().join("copy");

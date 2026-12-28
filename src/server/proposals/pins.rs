@@ -5,7 +5,7 @@
 //!   bookmark, or nowhere. A project that the viewer can't read looks like one that doesn't exist.
 //! - [`update_pin`] moves an input to the newest commit of the proposal that it pins, with a commit
 //!   that the server signs ([`file_edit::save`]). The input's whole subtree in the lock file moves
-//!   with it ([`lock_update::ShelterCommit::lock`]).
+//!   with it ([`ShelterCommit::lock`]).
 //! - [`run_due`] does that by itself after a merge, for each open proposal that pins the merged one.
 //! - [`pins_unmerged`] tells whether a proposal of a merge set needs such an update before it can
 //!   merge ([`super::links`]).
@@ -54,15 +54,15 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::auth::{SignedIn, Visitor};
 use crate::server::ci_shelter_pins;
-use crate::server::entities::{project, proposal_link, proposal_merge_group, user};
+use crate::server::entities::{project, proposal_link, user};
 use crate::server::enums::{
-    ProjectVisibility, ProposalGroupState, ProposalLinkKind, ProposalSourceKind, ProposalState,
+    ProjectVisibility, ProposalLinkKind, ProposalSourceKind, ProposalState,
 };
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::flake_edit::valid_name;
 use crate::server::flake_lock::{self, LockTree};
-use crate::server::lock_update::{self, ShelterCommit};
-use crate::server::projects::{self, can_maintain};
+use crate::server::lock_update::shelter_commit::{ShelterCommit, overrides};
+use crate::server::projects;
 use crate::server::query::statement;
 use crate::server::repo::jj_repo::jj_err;
 use crate::server::repo::snapshot::Snapshot;
@@ -198,8 +198,7 @@ async fn read_lock(
 ) -> ApiResult<Option<String>> {
     let snapshot = state.registry.snapshot(path).await?;
     let commit = rows::commit_id(commit)?;
-    let read = flake_lock::read_text(&snapshot, &commit, "flake.lock").await;
-    read.map_err(|err| ApiError::bad_request("unreadable_file", format!("{err:#}")))
+    flake_lock::read_file(&snapshot, &commit, "flake.lock").await
 }
 
 /// The inputs that this server hosts, of the lock file `text`.
@@ -252,16 +251,25 @@ enum Location {
 /// The proposal that a pinned commit belongs to.
 #[derive(Clone, Debug)]
 struct Pinned {
+    proposal: PinnedProposal,
+    status: ProposalPinStatus,
+    /// The commit that replaced the pinned one.
+    newer: Option<String>,
+}
+
+#[derive(Clone, Debug, FromQueryResult)]
+struct PinnedProposal {
     proposal_id: ProposalId,
     number: i32,
     title: String,
     state: ProposalState,
-    status: ProposalPinStatus,
-    /// The commit that replaced the pinned one.
-    newer: Option<String>,
     /// The bookmark that the proposal merges into.
     to_bookmark: String,
 }
+
+/// The columns of a [`PinnedProposal`], of a proposal `q` with the work item `w`.
+const PINNED: &str =
+    "q.id AS proposal_id, w.scoped_id AS number, q.name AS title, q.state, q.to_bookmark";
 
 async fn locate(db: &DatabaseConnection, target: &Target, rev: &str) -> ApiResult<Location> {
     let snapshot = &target.snapshot;
@@ -297,23 +305,21 @@ async fn in_proposal(
 ) -> ApiResult<Option<Pinned>> {
     #[derive(FromQueryResult)]
     struct Landed {
-        proposal_id: ProposalId,
-        number: i32,
-        title: String,
-        state: ProposalState,
-        to_bookmark: String,
+        #[sea_orm(nested)]
+        proposal: PinnedProposal,
         landed: String,
     }
     let rev = id.hex();
     let landed = Landed::find_by_statement(statement(
-        "SELECT q.id AS proposal_id, w.scoped_id AS number, q.name AS title, q.state,
-                q.to_bookmark, g.merged_head_commit_id AS landed
-         FROM proposal_merge_groups g
-         JOIN proposals q ON q.id = g.proposal_id
-         JOIN work_items w ON w.id = q.work_item_id
-         WHERE w.project_id = ?1 AND g.state = 'merged' AND g.merged_head_commit_id IS NOT NULL
-         AND EXISTS (SELECT 1 FROM json_each(g.merged_change_ids) WHERE value = ?2)
-         ORDER BY g.merged_at DESC, g.merge_order DESC LIMIT 1",
+        format!(
+            "SELECT {PINNED}, g.merged_head_commit_id AS landed
+             FROM proposal_merge_groups g
+             JOIN proposals q ON q.id = g.proposal_id
+             JOIN work_items w ON w.id = q.work_item_id
+             WHERE w.project_id = ?1 AND g.state = 'merged' AND g.merged_head_commit_id IS NOT NULL
+             AND EXISTS (SELECT 1 FROM json_each(g.merged_change_ids) WHERE value = ?2)
+             ORDER BY g.merged_at DESC, g.merge_order DESC LIMIT 1"
+        ),
         [target.row.id.as_str().into(), change.into()],
     ))
     .one(db)
@@ -321,21 +327,17 @@ async fn in_proposal(
     if let Some(found) = landed {
         let newer = Some(found.landed).filter(|landed| !landed.eq_ignore_ascii_case(&rev));
         return Ok(Some(Pinned {
-            proposal_id: found.proposal_id,
-            number: found.number,
-            title: found.title,
-            state: found.state,
+            proposal: found.proposal,
             status: match newer {
                 Some(_) => ProposalPinStatus::Merged,
                 None => ProposalPinStatus::Branch,
             },
             newer,
-            to_bookmark: found.to_bookmark,
         }));
     }
     let head = headed_by(db, &target.row.id, &rev).await?;
     if let Some(found) = &head
-        && rows::ACTIVE.contains(&found.state)
+        && rows::ACTIVE.contains(&found.proposal.state)
     {
         return Ok(head);
     }
@@ -351,28 +353,26 @@ async fn headed_by(
 ) -> ApiResult<Option<Pinned>> {
     #[derive(FromQueryResult)]
     struct Headed {
-        proposal_id: ProposalId,
-        number: i32,
-        title: String,
-        state: ProposalState,
-        to_bookmark: String,
+        #[sea_orm(nested)]
+        proposal: PinnedProposal,
         head: String,
         landed: Option<String>,
     }
     let found = Headed::find_by_statement(statement(
-        "SELECT q.id AS proposal_id, w.scoped_id AS number, q.name AS title, q.state,
-                q.to_bookmark, latest.head_commit_id AS head,
-                (SELECT g.merged_head_commit_id FROM proposal_merge_groups g
-                 WHERE g.proposal_id = q.id AND g.state = 'merged'
-                 ORDER BY g.merge_order DESC LIMIT 1) AS landed
-         FROM proposal_revisions r
-         JOIN proposals q ON q.id = r.proposal_id
-         JOIN work_items w ON w.id = q.work_item_id
-         JOIN proposal_revisions latest ON latest.proposal_id = q.id AND latest.version =
-             (SELECT max(version) FROM proposal_revisions WHERE proposal_id = q.id)
-         WHERE w.project_id = ?1 AND r.head_commit_id = ?2
-         ORDER BY CASE q.state WHEN 'closed' THEN 2 WHEN 'merged' THEN 1 ELSE 0 END,
-             w.scoped_id DESC LIMIT 1",
+        format!(
+            "SELECT {PINNED}, latest.head_commit_id AS head,
+                    (SELECT g.merged_head_commit_id FROM proposal_merge_groups g
+                     WHERE g.proposal_id = q.id AND g.state = 'merged'
+                     ORDER BY g.merge_order DESC LIMIT 1) AS landed
+             FROM proposal_revisions r
+             JOIN proposals q ON q.id = r.proposal_id
+             JOIN work_items w ON w.id = q.work_item_id
+             JOIN proposal_revisions latest ON latest.proposal_id = q.id AND latest.version =
+                 (SELECT max(version) FROM proposal_revisions WHERE proposal_id = q.id)
+             WHERE w.project_id = ?1 AND r.head_commit_id = ?2
+             ORDER BY CASE q.state WHEN 'closed' THEN 2 WHEN 'merged' THEN 1 ELSE 0 END,
+                 w.scoped_id DESC LIMIT 1"
+        ),
         [project.as_str().into(), rev.into()],
     ))
     .one(db)
@@ -381,7 +381,7 @@ async fn headed_by(
         return Ok(None);
     };
     let other = |commit: Option<String>| commit.filter(|other| !other.eq_ignore_ascii_case(rev));
-    let (status, newer) = match found.state {
+    let (status, newer) = match found.proposal.state {
         ProposalState::Draft | ProposalState::Open => match other(Some(found.head)) {
             Some(head) => (ProposalPinStatus::Stale, Some(head)),
             None => (ProposalPinStatus::OpenHead, None),
@@ -393,13 +393,9 @@ async fn headed_by(
         ProposalState::Closed => (ProposalPinStatus::ClosedProposal, None),
     };
     Ok(Some(Pinned {
-        proposal_id: found.proposal_id,
-        number: found.number,
-        title: found.title,
-        state: found.state,
+        proposal: found.proposal,
         status,
         newer,
-        to_bookmark: found.to_bookmark,
     }))
 }
 
@@ -413,23 +409,21 @@ async fn in_stack(
 ) -> ApiResult<Option<Pinned>> {
     #[derive(FromQueryResult)]
     struct Stack {
-        proposal_id: ProposalId,
-        number: i32,
-        title: String,
-        state: ProposalState,
-        to_bookmark: String,
+        #[sea_orm(nested)]
+        proposal: PinnedProposal,
         base: String,
         head: String,
     }
     let mut stacks = Stack::find_by_statement(statement(
-        "SELECT q.id AS proposal_id, w.scoped_id AS number, q.name AS title, q.state,
-                q.to_bookmark, r.base_commit_id AS base, r.head_commit_id AS head
-         FROM proposals q
-         JOIN work_items w ON w.id = q.work_item_id
-         JOIN proposal_revisions r ON r.proposal_id = q.id AND r.version =
-             (SELECT max(version) FROM proposal_revisions WHERE proposal_id = q.id)
-         WHERE w.project_id = ? AND q.state IN ('draft', 'open')
-         ORDER BY w.scoped_id DESC",
+        format!(
+            "SELECT {PINNED}, r.base_commit_id AS base, r.head_commit_id AS head
+             FROM proposals q
+             JOIN work_items w ON w.id = q.work_item_id
+             JOIN proposal_revisions r ON r.proposal_id = q.id AND r.version =
+                 (SELECT max(version) FROM proposal_revisions WHERE proposal_id = q.id)
+             WHERE w.project_id = ? AND q.state IN ('draft', 'open')
+             ORDER BY w.scoped_id DESC"
+        ),
         [target.row.id.as_str().into()],
     ))
     .all(db)
@@ -479,16 +473,12 @@ async fn in_stack(
         let stack = stacks.swap_remove(at);
         let newer = Some(version).filter(|version| version != id);
         Pinned {
-            proposal_id: stack.proposal_id,
-            number: stack.number,
-            title: stack.title,
-            state: stack.state,
+            proposal: stack.proposal,
             status: match newer {
                 Some(_) => ProposalPinStatus::Stale,
                 None => ProposalPinStatus::OpenHead,
             },
             newer: newer.map(|version| version.hex()),
-            to_bookmark: stack.to_bookmark,
         }
     }))
 }
@@ -510,10 +500,9 @@ pub async fn list_pins(
     path: &ProjectPath,
     number: i32,
 ) -> ApiResult<ProposalPinsView> {
-    let row = service::find_row(state, path, number).await?;
-    let consumer = projects::find_by_path(&state.db, path.as_str())
-        .await?
-        .ok_or_else(|| ApiError::not_found("project_not_found", "project not found"))?;
+    let consumer = service::target(state, path).await?;
+    let row = service::find(state, &consumer, number).await?;
+    let consumer = consumer.row;
     let mut view = ProposalPinsView {
         pins: Vec::new(),
         warnings: Vec::new(),
@@ -541,9 +530,7 @@ pub async fn list_pins(
     }
 
     let edits = match caller.filter(|_| row.is_active()) {
-        Some(user) => {
-            row.proposal.author_id == user.id || can_maintain(&state.db, &consumer.id, user).await?
-        }
+        Some(user) => service::can_edit(state, &consumer.id, &row, user).await?,
         None => false,
     };
     let rights = Rights {
@@ -633,24 +620,20 @@ async fn classify(
 ) -> ApiResult<ProposalPinEntry> {
     let path = &target.row.path;
     let ordinary = |status| {
-        entry(
-            input,
-            status,
-            format!("Pins {path} at {}", short_sha(&input.rev)),
-        )
+        let summary = format!("Pins {path} at {}", short_sha(&input.rev));
+        entry(input, status, summary)
     };
     let pinned = match locate(&state.db, target, &input.rev).await? {
         Location::Trunk | Location::Bookmark => return Ok(ordinary(ProposalPinStatus::Branch)),
         Location::Nowhere => {
-            let summary = format!("Pins {path} at {}", short_sha(&input.rev));
-            let mut entry = entry(input, ProposalPinStatus::Dangling, summary);
+            let mut entry = ordinary(ProposalPinStatus::Dangling);
             entry.warning =
                 Some("This commit is in no bookmark, tag, or proposal and may disappear".into());
             return Ok(entry);
         }
         Location::Proposal(pinned) => pinned,
     };
-    let reference = format!("{path}#{}", pinned.number);
+    let reference = format!("{path}#{}", pinned.proposal.number);
     let mut entry = ordinary(pinned.status);
     match pinned.status {
         ProposalPinStatus::OpenHead => {
@@ -665,7 +648,7 @@ async fn classify(
             let landed = pinned.newer.as_deref().map_or("?", short_sha);
             entry.summary = format!("{reference} merged as {landed}");
             entry.warning = Some("Update the pin to the merged commit".into());
-            entry.target_ref = Some(format!("refs/heads/{}", pinned.to_bookmark));
+            entry.target_ref = Some(format!("refs/heads/{}", pinned.proposal.to_bookmark));
         }
         ProposalPinStatus::ClosedProposal => {
             entry.summary = format!("Pins {reference} (closed)");
@@ -694,10 +677,10 @@ async fn classify(
             });
         }
     }
-    entry.has_depends_on_link = dependencies.contains(&pinned.proposal_id);
-    entry.proposal_number = Some(i64::from(pinned.number));
-    entry.proposal_title = Some(pinned.title);
-    entry.proposal_state = Some(pinned.state);
+    entry.has_depends_on_link = dependencies.contains(&pinned.proposal.proposal_id);
+    entry.proposal_number = Some(i64::from(pinned.proposal.number));
+    entry.proposal_title = Some(pinned.proposal.title);
+    entry.proposal_state = Some(pinned.proposal.state);
     entry.target_commit_id = pinned.newer;
     Ok(entry)
 }
@@ -724,18 +707,16 @@ pub async fn update_pin(
             "input name cannot be empty",
         ));
     }
-    let row = service::find_row(state, path, number).await?;
+    let consumer = service::target(state, path).await?;
+    let row = service::find(state, &consumer, number).await?;
+    let consumer = consumer.row;
     if !row.is_active() {
         return Err(ApiError::conflict(
             "proposal_not_open",
             format!("proposal #{number} is no longer open"),
         ));
     }
-    let consumer = projects::find_by_path(&state.db, path.as_str())
-        .await?
-        .ok_or_else(|| ApiError::not_found("project_not_found", "project not found"))?;
-    let is_author = row.proposal.author_id == caller.id;
-    if !is_author && !can_maintain(&state.db, &consumer.id, caller).await? {
+    if !service::can_edit(state, &consumer.id, &row, caller).await? {
         return Err(ApiError::forbidden(
             "Only the proposal author or a project maintainer can update its pins",
         ));
@@ -849,15 +830,12 @@ impl Consumer<'_> {
             })?;
         let base = rows::commit_id(&head)?;
         let snapshot = state.registry.snapshot(self.path).await?;
-        let read = async |name: &str| {
-            let text = flake_lock::read_text(&snapshot, &base, name).await;
-            text.map_err(|err| ApiError::bad_request("unreadable_file", format!("{err:#}")))
-        };
+        let read = async |name: &str| flake_lock::read_file(&snapshot, &base, name).await;
         let lock = read("flake.lock").await?;
         let lock = lock.ok_or_else(|| {
             ApiError::not_found("missing_flake_lock", "proposal has no flake.lock")
         })?;
-        let overrides = lock_update::overrides(read("flake.nix").await?.as_deref()).await;
+        let overrides = overrides(read("flake.nix").await?.as_deref()).await;
 
         let target = Target::load(state, target.clone())
             .await?
@@ -1213,20 +1191,14 @@ impl Merged {
         let Some(target) = target else {
             return Ok(None);
         };
-        let mut groups = proposal_merge_group::Entity::find()
-            .filter(proposal_merge_group::Column::ProposalId.eq(id.clone()))
-            .filter(proposal_merge_group::Column::State.eq(ProposalGroupState::Merged))
-            .all(db)
-            .await?;
-        groups.sort_by_key(|group| group.merge_order);
+        let groups = rows::groups(db, id).await?;
         let mut landed = HashMap::new();
         let mut last = None;
-        for group in groups {
-            let Some(head) = group.merged_head_commit_id else {
+        for group in rows::merged(&groups) {
+            let Some(head) = &group.merged_head_commit_id else {
                 continue;
             };
-            let changes = group.merged_change_ids.unwrap_or_default();
-            let changes: Vec<String> = serde_json::from_value(changes).unwrap_or_default();
+            let changes = rows::merged_changes(group);
             landed.extend(changes.into_iter().map(|change| (change, head.clone())));
             last = Some(head);
         }
@@ -1236,7 +1208,7 @@ impl Merged {
                 let heads = revisions
                     .into_iter()
                     .map(|revision| revision.head_commit_id);
-                Some((heads.collect(), last))
+                Some((heads.collect(), last.clone()))
             }
             None => None,
         };
@@ -1438,7 +1410,7 @@ pub(super) async fn pins_unmerged(
         };
         let Some(earlier) = earlier
             .iter()
-            .find(|earlier| earlier.id == found.proposal_id)
+            .find(|earlier| earlier.id == found.proposal.proposal_id)
         else {
             continue;
         };

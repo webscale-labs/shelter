@@ -13,23 +13,27 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use jj_lib::object_id::ObjectId as _;
+use sea_orm::sea_query::StringLen;
 use sea_orm::{ConnectionTrait as _, DatabaseConnection, DbErr, FromQueryResult};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use treat::extract::Extract;
 
 use super::ci::guest::{self, PreparedGuest};
 use super::ci::{self, CacheAccess, CheckStatus, Runner};
-use super::ci_automation::{self, FlakeChange, Manifest};
+use super::ci_automation;
 use super::ci_cve::{self, CveFinding, CveWhitelist};
 use super::ci_graph::{BuildGraph, BuildNodeStatus};
+use super::ci_manifest::{FlakeChange, Manifest};
 use super::ci_shelter_pins;
 use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::built_closures::{self, Closures, Derivations, OutputKey};
+use crate::server::ci_evaluations;
+use crate::server::ci_manifest;
 use crate::server::entities::{project, user};
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::nix_diff::{ClosureDiff, ClosureSnapshot};
+use crate::server::nix_diff::ClosureSnapshot;
 use crate::server::projects;
 use crate::server::query::statement;
 use crate::server::storage::{ProjectPath, now_millis};
@@ -42,7 +46,7 @@ const MAX_BISECT_CHAIN: usize = 256;
 /// Most commits a run tests between its ends.
 const MAX_BISECT_STEPS: i32 = 12;
 
-/// Runs of one user that may be queued or running at once.
+/// Runs of one user that may be running at once.
 const MAX_ACTIVE_RUNS: i64 = 2;
 
 const MAX_PREDICATE_BYTES: usize = 128;
@@ -57,7 +61,12 @@ const MIB: f64 = 1024.0 * 1024.0;
 
 /// What a commit must fulfil to be good.
 #[treat::schema(rename_all = "snake_case")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, sea_orm::EnumIter, sea_orm::DeriveActiveEnum)]
+#[sea_orm(
+    rs_type = "String",
+    db_type = "String(StringLen::None)",
+    rename_all = "snake_case"
+)]
 pub enum BisectPredicateKind {
     /// The check or package `predicate_value` succeeds; every check and package without a value.
     Check,
@@ -66,24 +75,6 @@ pub enum BisectPredicateKind {
     /// No package has the CVE `predicate_value`; without a value, no CVE that the same package
     /// lacks at the good revision.
     NoCve,
-}
-
-impl BisectPredicateKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Check => "check",
-            Self::ClosureDelta => "closure_delta",
-            Self::NoCve => "no_cve",
-        }
-    }
-
-    fn parse(s: &str) -> Self {
-        match s {
-            "closure_delta" => Self::ClosureDelta,
-            "no_cve" => Self::NoCve,
-            _ => Self::Check,
-        }
-    }
 }
 
 /// One tested commit of a run. The first two are the good and the bad end.
@@ -110,7 +101,7 @@ pub struct BisectRunView {
     pub predicate_value: String,
     /// The Nix system whose jobs and outputs count.
     pub system: String,
-    /// `"queued"`, `"running"`, `"found"` (`culprit_commit` is the first bad commit),
+    /// `"running"`, `"found"` (`culprit_commit` is the first bad commit),
     /// `"not_found"` (it is among the commits after `last_good` up to `first_bad`, but too many
     /// could not be tested), `"failed"` (nothing can be said, `summary` has the reason), or
     /// `"cancelled"`.
@@ -173,30 +164,6 @@ impl From<StartBisectBody> for StartBisectRequest {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct StoredBisectStep {
-    step: i32,
-    commit_id: String,
-    outcome: String,
-    reused_cache: bool,
-    detail: String,
-    tested_at_ms: i64,
-}
-
-impl From<StoredBisectStep> for BisectStepView {
-    fn from(s: StoredBisectStep) -> Self {
-        Self {
-            step: s.step,
-            commit_id: s.commit_id,
-            outcome: s.outcome,
-            reused_cache: s.reused_cache,
-            detail: s.detail,
-            tested_at: DateTime::from_timestamp_millis(s.tested_at_ms).unwrap_or_default(),
-        }
-    }
-}
-
-/// Creates the `ci_bisect_runs` table, or adds the columns that an older one lacks.
 pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
     db.execute_raw(statement(
         "CREATE TABLE IF NOT EXISTS ci_bisect_runs (
@@ -207,7 +174,7 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              bad_commit TEXT NOT NULL,
              predicate_kind TEXT NOT NULL CHECK (predicate_kind IN ('check', 'closure_delta', 'no_cve')),
              predicate_value TEXT NOT NULL DEFAULT '',
-             status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'found', 'not_found', 'failed', 'cancelled')),
+             status TEXT NOT NULL CHECK (status IN ('running', 'found', 'not_found', 'failed', 'cancelled')),
              total_commits INTEGER NOT NULL DEFAULT 0,
              max_steps INTEGER NOT NULL DEFAULT 12,
              steps_json TEXT NOT NULL DEFAULT '[]',
@@ -216,19 +183,13 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              summary TEXT,
              created_at INTEGER NOT NULL,
              finished_at INTEGER,
-             target_system TEXT,
+             target_system TEXT NOT NULL,
              last_good TEXT,
              first_bad TEXT,
              culprit_changes TEXT
          )",
         [],
     ))
-    .await?;
-    ci::add_missing_columns(
-        db,
-        "ci_bisect_runs",
-        &["target_system", "last_good", "first_bad", "culprit_changes"],
-    )
     .await?;
     db.execute_raw(statement(
         "CREATE INDEX IF NOT EXISTS idx_ci_bisect_runs_project
@@ -245,7 +206,7 @@ pub async fn mark_interrupted(db: &DatabaseConnection) -> Result<(), DbErr> {
         "UPDATE ci_bisect_runs
          SET status = 'failed', finished_at = ?,
              summary = 'The server restarted before the run ended. Start it again.'
-         WHERE status IN ('queued', 'running')",
+         WHERE status = 'running'",
         [now_millis().into()],
     ))
     .await?;
@@ -315,25 +276,25 @@ struct Verdict {
     detail: String,
 }
 
-fn good(detail: impl Into<String>) -> Verdict {
-    Verdict {
-        outcome: ProbeOutcome::Good,
-        detail: detail.into(),
+impl Verdict {
+    fn new(outcome: ProbeOutcome, detail: impl Into<String>) -> Self {
+        Self {
+            outcome,
+            detail: detail.into(),
+        }
     }
+}
+
+fn good(detail: impl Into<String>) -> Verdict {
+    Verdict::new(ProbeOutcome::Good, detail)
 }
 
 fn bad(detail: impl Into<String>) -> Verdict {
-    Verdict {
-        outcome: ProbeOutcome::Bad,
-        detail: detail.into(),
-    }
+    Verdict::new(ProbeOutcome::Bad, detail)
 }
 
 fn skip(detail: impl Into<String>) -> Verdict {
-    Verdict {
-        outcome: ProbeOutcome::Skip,
-        detail: detail.into(),
-    }
+    Verdict::new(ProbeOutcome::Skip, detail)
 }
 
 /// A checked [`BisectPredicateKind`] and its value.
@@ -381,7 +342,7 @@ fn find_output<'a>(
     manifest: &'a Manifest,
     system: &str,
     name: &str,
-) -> Option<&'a ci_automation::FlakeOutput> {
+) -> Option<&'a ci_manifest::FlakeOutput> {
     ["checks", "packages"].into_iter().find_map(|kind| {
         manifest.outputs.iter().find(|output| {
             output.kind == kind
@@ -422,7 +383,7 @@ struct Bisect {
     baseline: Baseline,
     /// What VMs of this run evaluated.
     evaluated: HashMap<String, Manifest>,
-    steps: Vec<StoredBisectStep>,
+    steps: Vec<BisectStepView>,
 }
 
 /// How a run ended.
@@ -501,13 +462,13 @@ impl Bisect {
         let Some((verdict, reused_cache)) = self.probe(commit).await? else {
             return Ok(None);
         };
-        self.steps.push(StoredBisectStep {
+        self.steps.push(BisectStepView {
             step: i32::try_from(self.steps.len() + 1).unwrap_or(i32::MAX),
             commit_id: commit.to_owned(),
             outcome: verdict.outcome.as_str().to_owned(),
             reused_cache,
             detail: verdict.detail.clone(),
-            tested_at_ms: now_millis(),
+            tested_at: Utc::now(),
         });
         let steps = serde_json::to_string(&self.steps).map_err(ApiError::internal)?;
         self.update("steps_json = ?", [steps.into()]).await?;
@@ -586,14 +547,10 @@ impl Bisect {
     /// commit's checks pass, and a job that timed out or could not run says nothing at all.
     async fn jobs(&self, commit: &str) -> Result<Vec<Job>, DbErr> {
         Job::find_by_statement(statement(
-            "SELECT j.kind, j.status,
-                    coalesce(j.build_graph, r.build_graph) AS build_graph,
-                    coalesce(nullif(j.log, ''), r.log) AS log
-             FROM sandbox_jobs j LEFT JOIN proposal_ci_runs r
-                 ON r.proposal_id = j.proposal_id AND r.commit_id = j.commit_id
-             WHERE j.project_id = ? AND j.commit_id = ? AND j.target_system = ?
-             AND j.kind IN ('trunk', 'proposal') AND j.status IN ('passed', 'failed')
-             ORDER BY j.kind = 'trunk' DESC, j.id DESC LIMIT 8",
+            "SELECT kind, status, build_graph, log FROM sandbox_jobs
+             WHERE project_id = ? AND commit_id = ? AND target_system = ?
+             AND kind IN ('trunk', 'proposal') AND status IN ('passed', 'failed')
+             ORDER BY kind = 'trunk' DESC, id DESC LIMIT 8",
             [
                 self.project.as_str().into(),
                 commit.into(),
@@ -604,14 +561,18 @@ impl Bisect {
         .await
     }
 
+    async fn saved_manifest(&self, commit: &str) -> ApiResult<Option<Manifest>> {
+        let (db, project) = (&self.state.db, self.project.as_str());
+        ci_automation::saved_manifest_for_commit(db, project, commit)
+            .await
+            .map_err(ApiError::internal)
+    }
+
     async fn recorded_output(&self, commit: &str, name: &str) -> ApiResult<Option<Verdict>> {
         let db = &self.state.db;
-        let saved =
-            ci_automation::saved_manifest_for_commit(db, self.project.as_str(), commit).await?;
-        let Some(saved) = saved else {
+        let Some(manifest) = self.saved_manifest(commit).await? else {
             return Ok(None);
         };
-        let manifest = ci_automation::decode_stored_manifest(&saved).map_err(ApiError::internal)?;
         let Some(output) = find_output(&manifest, &self.system, name) else {
             return Ok(Some(skip(format!(
                 "This commit has no check or package `{name}`"
@@ -769,7 +730,7 @@ impl Bisect {
                 }
                 let findings: BTreeMap<OutputKey, Vec<CveFinding>> = scans
                     .into_iter()
-                    .map(|(key, scan)| (key, scan.findings))
+                    .map(|(key, (_, scan))| (key, scan.findings))
                     .collect();
                 let hit = findings.iter().find_map(|(key, found)| {
                     let finding = match &self.predicate {
@@ -858,14 +819,13 @@ impl Bisect {
         };
         let verdict = match self.predicate.clone() {
             Predicate::EveryCheck => {
-                let packages =
-                    ci_automation::packages_to_build(&manifest, None, &self.system, false);
-                let (status, ..) = guest::check(vm, &packages, None).await;
+                let packages = ci_manifest::packages_to_build(&manifest, None, &self.system, false);
+                let checked = guest::check(vm, &packages, false, None, None).await;
                 let broken = manifest.outputs.iter().find(|output| {
                     output.error.is_some()
                         && output.system.as_deref().is_none_or(|at| at == self.system)
                 });
-                match (status, broken) {
+                match (checked.status, broken) {
                     (CheckStatus::Passed, None) => good("Every check and package passed"),
                     (CheckStatus::Passed, Some(output)) => {
                         bad(format!("{}.{} does not evaluate", output.kind, output.name))
@@ -897,10 +857,12 @@ impl Bisect {
         let Some(derivation) = output.derivation.as_deref() else {
             return skip(format!("`{name}` is not a derivation"));
         };
-        let (status, log, ..) = guest::check(vm, &[derivation], None).await;
-        match status {
+        let checked = guest::check(vm, &[derivation], false, None, None).await;
+        match checked.status {
             CheckStatus::Passed => good(format!("`{name}` passed")),
-            _ if marked_failed(&log, &output.kind, &output.name) => bad(format!("`{name}` failed")),
+            _ if marked_failed(&checked.log, &output.kind, &output.name) => {
+                bad(format!("`{name}` failed"))
+            }
             // Another check may have failed instead of this one.
             CheckStatus::Failed => match closure_of(vm, derivation).await {
                 Ok(true) => good(format!("`{name}` passed, others failed")),
@@ -931,8 +893,8 @@ impl Bisect {
             let mut packages: Vec<&str> = missing.iter().map(|(drv, ..)| drv.as_str()).collect();
             packages.sort_unstable();
             packages.dedup();
-            let (status, ..) = guest::check(vm, &packages, None).await;
-            if matches!(status, CheckStatus::Error) {
+            let checked = guest::check(vm, &packages, false, None, None).await;
+            if checked.status == CheckStatus::Error {
                 return Ok(skip("The packages could not be built"));
             }
             // One at a time: a package that failed, or is too large to record, fails its call.
@@ -967,31 +929,19 @@ impl Bisect {
 
     /// The outputs that differ between `parent` and `culprit`, the ones of the run's system first.
     async fn changes(&self, parent: &str, culprit: &str) -> ApiResult<Option<Vec<FlakeChange>>> {
-        let mut stored = Vec::new();
+        let mut saved = Vec::new();
         for commit in [parent, culprit] {
-            if self.evaluated.contains_key(commit) {
-                stored.push(None);
-                continue;
-            }
-            let db = &self.state.db;
-            let saved =
-                ci_automation::saved_manifest_for_commit(db, self.project.as_str(), commit).await?;
-            let Some(saved) = saved else {
-                return Ok(None);
-            };
-            let manifest =
-                ci_automation::decode_stored_manifest(&saved).map_err(ApiError::internal)?;
-            stored.push(Some(manifest));
+            saved.push(match self.evaluated.contains_key(commit) {
+                true => None,
+                false => self.saved_manifest(commit).await?,
+            });
         }
-        let manifest = |index: usize, commit: &str| {
-            stored[index]
-                .as_ref()
-                .or_else(|| self.evaluated.get(commit))
-        };
+        let manifest =
+            |index: usize, commit: &str| saved[index].as_ref().or(self.evaluated.get(commit));
         let (Some(before), Some(after)) = (manifest(0, parent), manifest(1, culprit)) else {
             return Ok(None);
         };
-        let mut changes = ci_automation::compare(before, after);
+        let mut changes = ci_manifest::compare(before, after);
         changes.sort_by_key(|change| {
             Reverse((
                 change.system.as_deref() == Some(self.system.as_str()),
@@ -1001,21 +951,7 @@ impl Bisect {
         changes.truncate(MAX_CULPRIT_CHANGES);
         let (_, old) = self.recorded_closures(parent).await?;
         let (_, new) = self.recorded_closures(culprit).await?;
-        for change in &mut changes {
-            let key = (
-                change.system.clone().unwrap_or_default(),
-                change.name.clone(),
-            );
-            if change.kind == "packages"
-                && let (Some(old), Some(new)) = (old.get(&key), new.get(&key))
-                && let (Ok(old), Ok(new)) = (
-                    ClosureSnapshot::parse(&old.json),
-                    ClosureSnapshot::parse(&new.json),
-                )
-            {
-                change.closure_diff = Some(ClosureDiff::between(&old, &new));
-            }
-        }
+        ci_evaluations::add_closure_diffs(&mut changes, &old, &new);
         Ok(Some(changes))
     }
 
@@ -1169,9 +1105,9 @@ struct BisectRow {
     created_by_user_id: Option<String>,
     good_commit: String,
     bad_commit: String,
-    predicate_kind: String,
+    predicate_kind: BisectPredicateKind,
     predicate_value: String,
-    target_system: Option<String>,
+    target_system: String,
     status: String,
     total_commits: i64,
     max_steps: i64,
@@ -1231,7 +1167,7 @@ impl<'a> Viewer<'a> {
     }
 
     async fn view(&mut self, row: BisectRow, with_changes: bool) -> ApiResult<BisectRunView> {
-        let mut steps: Vec<StoredBisectStep> =
+        let mut steps: Vec<BisectStepView> =
             serde_json::from_str(&row.steps_json).map_err(ApiError::internal)?;
         let mut hidden = false;
         for step in &mut steps {
@@ -1241,22 +1177,20 @@ impl<'a> Viewer<'a> {
             }
         }
         let changes = row.culprit_changes.filter(|_| with_changes && !hidden);
-        let active = matches!(row.status.as_str(), "queued" | "running");
+        let active = row.status == "running";
         let own = row.created_by_user_id.as_deref() == Some(self.user.id.as_str());
         Ok(BisectRunView {
             id: row.id,
             project_path: self.project.path.clone(),
             good_commit: row.good_commit,
             bad_commit: row.bad_commit,
-            predicate_kind: BisectPredicateKind::parse(&row.predicate_kind),
+            predicate_kind: row.predicate_kind,
             predicate_value: row.predicate_value,
-            system: row
-                .target_system
-                .unwrap_or_else(|| ci_automation::local_system().to_owned()),
+            system: row.target_system,
             status: row.status,
             total_commits: row.total_commits as i32,
             max_steps: row.max_steps as i32,
-            steps: steps.into_iter().map(BisectStepView::from).collect(),
+            steps,
             culprit_commit: row.culprit_commit,
             culprit_parent: row.culprit_parent,
             last_good: row.last_good,
@@ -1336,13 +1270,13 @@ pub(crate) async fn start_bisect_inner(
                   predicate_value, target_system, status, total_commits, max_steps, created_at)
              SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'running', ?8, ?9, ?10
              WHERE (SELECT count(*) FROM ci_bisect_runs
-                    WHERE created_by_user_id = ?2 AND status IN ('queued', 'running')) < ?11",
+                    WHERE created_by_user_id = ?2 AND status = 'running') < ?11",
             [
                 project.id.as_str().into(),
                 caller.id.as_str().into(),
                 good.as_str().into(),
                 bad.as_str().into(),
-                req.predicate_kind.as_str().into(),
+                sea_orm::ActiveEnum::to_value(&req.predicate_kind).into(),
                 req.predicate_value.trim().into(),
                 system.as_str().into(),
                 (chain.len() as i64).into(),
@@ -1441,7 +1375,7 @@ pub(crate) async fn cancel_bisect_run_inner(
     run_id: i64,
 ) -> ApiResult<BisectRunView> {
     let run = get_bisect_run_inner(state, caller, project, run_id).await?;
-    if !matches!(run.status.as_str(), "queued" | "running") {
+    if run.status != "running" {
         return Ok(run);
     }
     if !run.can_cancel {
@@ -1453,7 +1387,7 @@ pub(crate) async fn cancel_bisect_run_inner(
         .db
         .execute_raw(statement(
             "UPDATE ci_bisect_runs SET status = 'cancelled', finished_at = ?
-             WHERE id = ? AND status IN ('queued', 'running')",
+             WHERE id = ? AND status = 'running'",
             [now_millis().into(), run_id.into()],
         ))
         .await?;
@@ -1463,7 +1397,7 @@ pub(crate) async fn cancel_bisect_run_inner(
 /// Cancels the runs of the banned `user`.
 pub(crate) async fn stop_runs_of(state: &AppState, user: &UserId) -> ApiResult<()> {
     let sql = "UPDATE ci_bisect_runs SET status = 'cancelled', finished_at = ?
-               WHERE created_by_user_id = ? AND status IN ('queued', 'running')";
+               WHERE created_by_user_id = ? AND status = 'running'";
     let values = [now_millis().into(), user.as_str().into()];
     state.db.execute_raw(statement(sql, values)).await?;
     Ok(())

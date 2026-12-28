@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 const SHARDS: usize = 64;
 
 /// The largest index that is read.
-pub(crate) const MAX_INDEX_BYTES: u64 = 256 << 20;
+const MAX_INDEX_BYTES: u64 = 256 << 20;
 /// The largest message of an index: one document, held in memory.
 const MAX_MESSAGE_BYTES: u64 = 32 << 20;
 const MAX_FILES: usize = 100_000;
@@ -841,7 +841,7 @@ mod tests {
     use crate::tests::scip::{document, index};
 
     fn stored(index: &crate::tests::scip::IndexProto) -> (tempfile::TempDir, Written) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = shelter_testing::temp_dir();
         let file = dir.path().join("index.scip");
         std::fs::write(&file, index.encode_to_vec()).unwrap();
         let written = write(&dir.path().join("index"), &[file]).unwrap();
@@ -932,7 +932,7 @@ mod tests {
             &[(0, 0, 1, "x cargo a 1 f().", true)],
         )])
         .encode_to_vec();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = shelter_testing::temp_dir();
         let file = dir.path().join("index.scip");
         for (n, bytes) in [
             &good[..good.len() - 1],
@@ -947,7 +947,7 @@ mod tests {
         {
             std::fs::write(&file, bytes).unwrap();
             assert!(
-                write(&dir.path().join(n.to_string()), &[file.clone()]).is_err(),
+                write(&dir.path().join(n.to_string()), std::slice::from_ref(&file)).is_err(),
                 "{n}"
             );
         }

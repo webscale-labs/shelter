@@ -16,7 +16,7 @@ const COLOCATE_FALSE: &str = "[git]\ncolocate = false\n";
 
 #[test]
 fn init_honors_git_colocate_setting_and_flags() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = shelter_testing::temp_dir();
     let dir = tmp.path();
     let shl = Shl::new(dir, Some(TOKEN));
 
@@ -67,7 +67,7 @@ fn init_honors_git_colocate_setting_and_flags() {
 
 #[test]
 fn init_with_existing_git_repo() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = shelter_testing::temp_dir();
     let shl = Shl::new(tmp.path(), Some(TOKEN));
 
     let existing = tmp.path().join("existing");
@@ -187,7 +187,7 @@ fn start_mock_shelter_server() -> MockServer {
 #[test]
 fn clone_names_the_wiki_and_puts_it_beside_the_project() {
     let server = start_mock_shelter_server();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = shelter_testing::temp_dir();
     let dir = tmp.path();
     let shl = Shl::new(dir, Some(TOKEN));
     let hint = |stderr: &str| {
@@ -220,7 +220,7 @@ fn clone_names_the_wiki_and_puts_it_beside_the_project() {
 #[test]
 fn clone_honors_git_colocate_setting_flags_and_cleanup() {
     let server = start_mock_shelter_server();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = shelter_testing::temp_dir();
     let dir = tmp.path();
     let shl = Shl::new(dir, Some(TOKEN));
     let no_colocate = shl.with_config("false.toml", COLOCATE_FALSE);

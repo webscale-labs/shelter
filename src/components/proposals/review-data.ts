@@ -230,45 +230,32 @@ export function groupNumber(detail: ProposalDetail, group: ProposalGroup): numbe
   return group.merge_order ?? detail.groups.indexOf(group) + 1;
 }
 
-/** A short label such as `Group 2 · HTTP transport`, with the next group called out. */
+/** A short label such as `Group 2`, with the next group called out. */
 export function groupLabel(detail: ProposalDetail, group: ProposalGroup): string {
   const number = groupNumber(detail, group);
   if (group.state === "merged") return `Group ${number} (merged)`;
   const unmerged = unmergedGroups(detail);
   const next = unmerged[0] === group;
-  const title = group.title ? ` · ${group.title}` : "";
   const prefix = group.state === "draft" ? "Draft · " : "";
-  return `${prefix}Group ${number}${title}${next ? " · Next to merge" : ""}`;
+  return `${prefix}Group ${number}${next ? " · Next to merge" : ""}`;
 }
 
-export function unmergedChanges(
-  detail: ProposalDetail,
-): { group: ProposalGroup; commitId: string; changeId: string }[] {
-  const rows: { group: ProposalGroup; commitId: string; changeId: string }[] = [];
-  for (const group of unmergedGroups(detail)) {
-    for (const changeId of group.change_ids) {
-      const commit = commitOfChange(detail, changeId);
-      if (commit) rows.push({ group, changeId, commitId: commit.commit_id });
-    }
-  }
-  return rows;
+/** The change IDs of the unmerged groups whose commits are known, oldest first. */
+export function unmergedChanges(detail: ProposalDetail): string[] {
+  return unmergedGroups(detail).flatMap((group) => group.change_ids).filter((changeId) => commitOfChange(detail, changeId));
 }
 
 export function changeNeighbours(
   detail: ProposalDetail,
   changeId: string,
 ): { older: string | null; newer: string | null } {
-  const rows = unmergedChanges(detail);
-  const index = rows.findIndex((row) => row.changeId === changeId);
+  const changes = unmergedChanges(detail);
+  const index = changes.indexOf(changeId);
   return {
-    older: index > 0 ? (rows[index - 1]?.changeId ?? null) : null,
-    newer:
-      index >= 0 && index + 1 < rows.length
-        ? (rows[index + 1]?.changeId ?? null)
-        : null,
+    older: index > 0 ? (changes[index - 1] ?? null) : null,
+    newer: index >= 0 ? (changes[index + 1] ?? null) : null,
   };
 }
-
 
 /** The reason a thread has no line, as the tab names it. */
 export function outdatedLabel(

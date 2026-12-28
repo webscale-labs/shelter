@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use shelter_proto::http::{SubprojectKind, split_subproject_path};
 
 use super::stack::{CutProblem, MergeGates};
-use crate::server::entities::proposal_revision;
+use crate::server::entities::{proposal_merge_group, proposal_revision};
 use crate::server::enums::{
     IssueState, ProposalGroupState, ProposalMergeStrategy, ProposalRevisionTrigger,
     ProposalSourceKind, ProposalState,
@@ -178,7 +178,6 @@ pub struct ProposalCommit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProposalGroup {
     pub id: String,
-    pub title: Option<String>,
     pub state: ProposalGroupState,
     /// The cut point that ends the group; none for the tail group.
     pub boundary_change_id: Option<String>,
@@ -199,18 +198,12 @@ pub struct ProposalGroup {
 }
 
 impl ProposalGroup {
-    /// An unmerged group, before its changes, approvals, and gates are known.
-    pub fn unmerged(
-        id: String,
-        title: Option<String>,
-        state: ProposalGroupState,
-        boundary_change_id: Option<String>,
-    ) -> Self {
+    /// What the row of a group says by itself, before its changes, approvals, and gates are known.
+    pub fn of(row: &proposal_merge_group::Model) -> Self {
         Self {
-            id,
-            title,
-            state,
-            boundary_change_id,
+            id: row.id.to_string(),
+            state: row.state,
+            boundary_change_id: row.boundary_change_id.clone(),
             change_ids: Vec::new(),
             tip_commit_id: None,
             approved_by: Vec::new(),

@@ -46,7 +46,7 @@ use super::stack::{Stack, StackCommit};
 use super::threads::{Budget, timed_out};
 use crate::AppState;
 use crate::server::entities::{proposal_revision, user};
-use crate::server::enums::{ProposalGroupState, ProposalReviewState, ProposalRevisionTrigger};
+use crate::server::enums::{ProposalReviewState, ProposalRevisionTrigger};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::reads::{CommitSummary, DiffView, diff_view};
 use crate::server::repo::jj_repo::backend_err;
@@ -57,9 +57,9 @@ use crate::server::storage::ProjectPath;
 
 /// Most cells of a matrix of more than two revisions: 64 revisions of about 300 changes, or 10 of
 /// 2,000.
-pub const MAX_CELLS: usize = 20_000;
+const MAX_CELLS: usize = 20_000;
 /// Most diffs one interdiff computes.
-pub const MAX_INTERDIFF_DIFFS: usize = 100;
+const MAX_INTERDIFF_DIFFS: usize = 100;
 
 /// How a change moved from one revision to the next.
 #[treat::schema(rename_all = "snake_case")]
@@ -351,25 +351,20 @@ fn matrix(columns: &[Column]) -> Matrix {
     }
 }
 
-/// The Evolution matrix of proposal `#number` (see the module documentation).
-pub async fn evolution(
-    state: &AppState,
-    caller: &user::Model,
-    path: &ProjectPath,
-    number: i32,
-) -> ApiResult<ProposalEvolution> {
-    let current = service::current(state, caller, path, number).await?;
-    let proposal = &current.row.proposal;
-    let revisions = rows::revisions(&state.db, &proposal.id).await?;
-    let mut budget = Budget::new(&current.snapshot);
-    // The newest revisions' stacks, as far as the budget and the matrix go.
-    let mut stacks: Vec<Option<Stack>> = Vec::with_capacity(revisions.len());
+/// The stacks of the newest of `revisions`, as far as the budget and the matrix go; `None` for the
+/// others.
+async fn newest_stacks(
+    budget: &mut Budget,
+    snapshot: &Snapshot,
+    revisions: &[proposal_revision::Model],
+) -> ApiResult<Vec<Option<Stack>>> {
+    let mut stacks = Vec::with_capacity(revisions.len());
     let mut known: HashSet<ChangeId> = HashSet::new();
     let mut columns = 0;
     let mut full = false;
     for revision in revisions.iter().rev() {
         let mut stack = if !full && budget.take_stack() {
-            revision_stack(&budget, &current.snapshot, revision).await?
+            revision_stack(budget, snapshot, revision).await?
         } else {
             None
         };
@@ -388,35 +383,45 @@ pub async fn evolution(
         stacks.push(stack);
     }
     stacks.reverse();
+    Ok(stacks)
+}
+
+/// The Evolution matrix of proposal `#number` (see the module documentation).
+pub async fn evolution(
+    state: &AppState,
+    caller: &user::Model,
+    path: &ProjectPath,
+    number: i32,
+) -> ApiResult<ProposalEvolution> {
+    let current = service::current(state, caller, path, number).await?;
+    let proposal = &current.row.proposal;
+    let revisions = rows::revisions(&state.db, &proposal.id).await?;
+    let mut budget = Budget::new(&current.snapshot);
+    let stacks = newest_stacks(&mut budget, &current.snapshot, &revisions).await?;
     let available: Vec<bool> = stacks.iter().map(Option::is_some).collect();
     // The change IDs of each merged group, with the operation that merged it.
-    let merged: Vec<(i64, HashSet<ChangeId>)> = current
-        .groups
-        .iter()
-        .filter(|group| group.state == ProposalGroupState::Merged)
+    let merged: Vec<(i64, HashSet<ChangeId>)> = rows::merged(&current.groups)
+        .into_iter()
         .filter_map(|group| {
-            let ids = serde_json::from_value::<Vec<String>>(group.merged_change_ids.clone()?);
-            let ids = ids.ok()?;
+            let ids = rows::merged_changes(group);
             let ids = ids.iter().filter_map(|id| rows::change_id(id));
             Some((group.merged_op_seq?, ids.collect()))
         })
         .collect();
-    let mut revisions_read: Vec<Column> = Vec::with_capacity(columns);
+    let mut columns: Vec<Column> = Vec::with_capacity(stacks.len());
     for (revision, stack) in revisions.iter().zip(stacks) {
         let Some(stack) = stack else { continue };
         let mut landed: HashSet<ChangeId> = HashSet::new();
         for (_, changes) in merged.iter().filter(|(at, _)| *at <= revision.op_seq) {
             landed.extend(changes.iter().cloned());
         }
-        if let Some(before) = revisions_read.last() {
+        if let Some(before) = columns.last() {
             let gone: Vec<&StackCommit> = (before.stack.commits().iter())
                 .filter(|commit| stack.commit_of(&commit.change_id).is_none())
                 .filter(|commit| !landed.contains(&commit.change_id))
                 .collect();
             if !gone.is_empty() {
-                let ids = (before.stack.commits().iter())
-                    .map(|commit| commit.commit_id.clone())
-                    .collect();
+                let ids = before.stack.commit_ids();
                 let project = current.snapshot.project();
                 let found = budget.run(stack::on_target(project, stack.base(), ids));
                 let found = found.await?;
@@ -424,7 +429,7 @@ pub async fn evolution(
                 landed.extend(elsewhere.map(|commit| commit.change_id.clone()));
             }
         }
-        revisions_read.push(Column {
+        columns.push(Column {
             stack,
             auto: revision.trigger == ProposalRevisionTrigger::GroupMerged,
             landed,
@@ -436,7 +441,7 @@ pub async fn evolution(
         pairs,
         pending,
         latest,
-    } = tokio::task::spawn_blocking(move || matrix(&revisions_read))
+    } = tokio::task::spawn_blocking(move || matrix(&columns))
         .await
         .map_err(ApiError::internal)?;
     let (relations, descriptions) = budget
@@ -453,13 +458,8 @@ pub async fn evolution(
     }
 
     let submitted = reviews::load_reviews(state, proposal, &revisions, None, false).await?;
-    let names = service::usernames(
-        state,
-        revisions
-            .iter()
-            .filter_map(|revision| revision.actor_id.clone()),
-    )
-    .await?;
+    let actors = (revisions.iter()).filter_map(|revision| revision.actor_id.clone());
+    let names = service::usernames(state, actors).await?;
     let columns = revisions
         .iter()
         .zip(available)
@@ -501,33 +501,21 @@ fn revision_not_found(number: i32, version: i32) -> ApiError {
     )
 }
 
-/// One change of an interdiff before its diff.
-enum Entry<'a> {
-    Added(&'a CommitId),
-    Unchanged(&'a CommitId),
-    /// The old and new commit, and the index of the pair in the classified pairs.
-    Both(&'a CommitId, &'a CommitId, usize),
-    Removed(&'a CommitId),
-}
-
-/// The diff of an `added` change.
-async fn added_diff(snapshot: &Snapshot, new: &CommitId) -> ApiResult<DiffView> {
-    let info = snapshot.commit(new).await?;
-    let diff = snapshot.commit_diff(new).await;
-    diff_view(snapshot.op_seq(), None, CommitSummary::from(&info), diff)
-}
-
-/// The interdiff of a `changed` change.
-async fn changed_diff(snapshot: &Snapshot, old: &CommitId, new: &CommitId) -> ApiResult<DiffView> {
-    let old_info = snapshot.commit(old).await?;
-    let new_info = snapshot.commit(new).await?;
-    let diff = snapshot.interdiff(old, new).await;
-    diff_view(
-        snapshot.op_seq(),
-        Some(CommitSummary::from(&old_info)),
-        CommitSummary::from(&new_info),
-        diff,
-    )
+/// The interdiff of a change from its commit `old` to `new`, or the diff of `new` for an added one.
+async fn change_diff(
+    snapshot: &Snapshot,
+    old: Option<&CommitId>,
+    new: &CommitId,
+) -> ApiResult<DiffView> {
+    let (from, diff) = match old {
+        Some(old) => {
+            let from = CommitSummary::from(&snapshot.commit(old).await?);
+            (Some(from), snapshot.interdiff(old, new).await)
+        }
+        None => (None, snapshot.commit_diff(new).await),
+    };
+    let to = CommitSummary::from(&snapshot.commit(new).await?);
+    diff_view(snapshot.op_seq(), from, to, diff)
 }
 
 /// The interdiff of proposal `#number` from revision `from` (default: the one before `to`) to
@@ -573,64 +561,51 @@ pub async fn interdiff(
         .ok_or_else(|| unavailable(to))?;
 
     // The changes of the newer revision in stack order, then those only the older one had.
-    let mut entries: Vec<(&ChangeId, Entry)> = Vec::new();
+    let mut entries: Vec<(&ChangeId, Option<&CommitId>, Option<&CommitId>)> = Vec::new();
     let mut pairs: Vec<(CommitId, CommitId)> = Vec::new();
     let mut seen = HashSet::new();
     for commit in new_stack.commits().iter().chain(old_stack.commits()) {
         let change = &commit.change_id;
-        if !seen.insert(change.clone()) {
+        if !seen.insert(change) {
             continue;
         }
-        let entry = match (old_stack.commit_of(change), new_stack.commit_of(change)) {
-            (None, Some(new_id)) => Entry::Added(new_id),
-            (Some(old_id), Some(new_id)) if old_id == new_id => Entry::Unchanged(new_id),
-            (Some(old_id), Some(new_id)) => {
-                pairs.push((old_id.clone(), new_id.clone()));
-                Entry::Both(old_id, new_id, pairs.len() - 1)
-            }
-            (Some(old_id), None) => Entry::Removed(old_id),
-            (None, None) => continue,
-        };
-        entries.push((change, entry));
+        let (old, new) = (old_stack.commit_of(change), new_stack.commit_of(change));
+        if let (Some(old), Some(new)) = (old, new)
+            && old != new
+        {
+            pairs.push((old.clone(), new.clone()));
+        }
+        entries.push((change, old, new));
     }
     let (relations, _) = budget.run(classify(&snapshot, pairs, Vec::new())).await?;
+    let mut relations = relations.into_iter();
 
     let mut changes = Vec::new();
     let mut diffs = 0;
     let mut bytes = 0;
     let max_bytes = snapshot.project().limits().max_diff_bytes;
     let mut truncated = false;
-    for (change, entry) in entries {
-        let (status, old_commit, new_commit) = match entry {
-            Entry::Added(new_id) => (InterdiffStatus::Added, None, Some(new_id)),
-            Entry::Unchanged(id) => (InterdiffStatus::Unchanged, Some(id), Some(id)),
-            Entry::Both(old_id, new_id, index) if relations[index].same => {
-                (InterdiffStatus::RebaseOnly, Some(old_id), Some(new_id))
+    for (change, old_commit, new_commit) in entries {
+        let status = match (old_commit, new_commit) {
+            (None, _) => InterdiffStatus::Added,
+            (_, None) => InterdiffStatus::Removed,
+            (old, new) if old == new => InterdiffStatus::Unchanged,
+            _ if relations.next().is_some_and(|relation| relation.same) => {
+                InterdiffStatus::RebaseOnly
             }
-            Entry::Both(old_id, new_id, _) => {
-                (InterdiffStatus::Changed, Some(old_id), Some(new_id))
-            }
-            Entry::Removed(old_id) => (InterdiffStatus::Removed, Some(old_id), None),
+            _ => InterdiffStatus::Changed,
         };
         if hide_rebase_only && status == InterdiffStatus::RebaseOnly {
             continue;
         }
-        let wanted = match (status, old_commit, new_commit) {
-            (InterdiffStatus::Added, _, Some(new_id)) => Some((None, new_id)),
-            (InterdiffStatus::Changed, Some(old_id), Some(new_id)) => Some((Some(old_id), new_id)),
-            _ => None,
-        };
         let mut diff = None;
-        if let Some((old_id, new_id)) = wanted {
+        if let (InterdiffStatus::Added | InterdiffStatus::Changed, Some(new)) = (status, new_commit)
+        {
             if truncated || diffs == MAX_INTERDIFF_DIFFS || bytes >= max_bytes {
                 truncated = true;
             } else {
                 diffs += 1;
-                let computed = match old_id {
-                    None => budget.run(added_diff(&snapshot, new_id)).await,
-                    Some(old_id) => budget.run(changed_diff(&snapshot, old_id, new_id)).await,
-                };
-                match computed {
+                match budget.run(change_diff(&snapshot, old_commit, new)).await {
                     Ok(view) => {
                         let patches = view.files.iter().filter_map(|file| file.patch.as_ref());
                         bytes += patches.map(String::len).sum::<usize>();
@@ -649,13 +624,8 @@ pub async fn interdiff(
             diff,
         });
     }
-    let names = service::usernames(
-        state,
-        [old, new]
-            .into_iter()
-            .filter_map(|revision| revision.actor_id.clone()),
-    )
-    .await?;
+    let actors = [old.actor_id.clone(), new.actor_id.clone()];
+    let names = service::usernames(state, actors.into_iter().flatten()).await?;
     Ok(ProposalInterdiff {
         from: ProposalRevisionView::of(old, &names),
         to: ProposalRevisionView::of(new, &names),

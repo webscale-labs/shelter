@@ -20,9 +20,11 @@ use jj_lib::backend::TreeValue;
 use jj_lib::commit::Commit;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
+use zlib_rs::DeflateFlush;
 
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
+use crate::server::git_pack::deflate;
 use crate::server::repo::backend::ShelterBackend;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
@@ -40,8 +42,8 @@ const GZIP_LEVEL: i32 = 6;
 /// zlib's window bits for a gzip wrapper: 15 bits of window, plus 16.
 const GZIP_WINDOW_BITS: i32 = 16 + 15;
 
-/// Output room for each round of compression.
-const GZIP_CHUNK: usize = 64 << 10;
+/// Output room for each round of compression. Another one gives other bytes for the same commit.
+const GZIP_ROOM: usize = 64 << 10;
 
 /// Size of a tar block: a header, or a unit of file content, padded with NUL bytes.
 const BLOCK: usize = 512;
@@ -186,7 +188,7 @@ impl Tar {
     /// PAX record gives the whole one).
     fn header(&self, name: &str, link: &str, mode: u32, kind: u8, size: u64) -> [u8; BLOCK] {
         let mut header = [0u8; BLOCK];
-        let name = cut(name, 100);
+        let name = &name[..name.floor_char_boundary(100)];
         header[..name.len()].copy_from_slice(name.as_bytes());
         octal(&mut header[100..108], u64::from(mode));
         octal(&mut header[108..116], 0);
@@ -194,7 +196,7 @@ impl Tar {
         octal(&mut header[124..136], size);
         octal(&mut header[136..148], self.mtime);
         header[156] = kind;
-        let link = cut(link, 100);
+        let link = &link[..link.floor_char_boundary(100)];
         header[157..157 + link.len()].copy_from_slice(link.as_bytes());
         header[257..263].copy_from_slice(b"ustar\0");
         header[263..265].copy_from_slice(b"00");
@@ -216,18 +218,6 @@ impl Tar {
         self.gzip.write(&[0; 2 * BLOCK])?;
         self.gzip.finish()
     }
-}
-
-/// The longest start of `text` of at most `max` bytes that ends at a character boundary.
-fn cut(text: &str, max: usize) -> &str {
-    if text.len() <= max {
-        return text;
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 /// `value` as zero-padded octal digits filling `field` but its last byte, which stays NUL.
@@ -267,42 +257,23 @@ impl Gzip {
     }
 
     fn write(&mut self, input: &[u8]) -> ApiResult<()> {
-        self.compress(input, zlib_rs::DeflateFlush::NoFlush)
+        self.compress(input, DeflateFlush::NoFlush)
     }
 
     fn finish(mut self) -> ApiResult<Vec<u8>> {
-        self.compress(&[], zlib_rs::DeflateFlush::Finish)?;
+        self.compress(&[], DeflateFlush::Finish)?;
         Ok(self.out)
     }
 
-    fn compress(&mut self, mut input: &[u8], flush: zlib_rs::DeflateFlush) -> ApiResult<()> {
-        loop {
-            let start = self.out.len();
-            self.out.resize(start + GZIP_CHUNK, 0);
-            let (read, written) = (self.deflate.total_in(), self.deflate.total_out());
-            let status = self
-                .deflate
-                .compress(input, &mut self.out[start..], flush)
-                .map_err(|err| {
-                    ApiError::internal(format!("gzip compression failed: {}", err.as_str()))
-                })?;
-            let consumed = (self.deflate.total_in() - read) as usize;
-            let produced = (self.deflate.total_out() - written) as usize;
-            self.out.truncate(start + produced);
-            input = &input[consumed..];
-            let done = match flush {
-                zlib_rs::DeflateFlush::Finish => status == zlib_rs::Status::StreamEnd,
-                _ => input.is_empty() && produced < GZIP_CHUNK,
-            };
-            if done {
-                return Ok(());
-            }
-        }
+    fn compress(&mut self, input: &[u8], flush: DeflateFlush) -> ApiResult<()> {
+        deflate(&mut self.deflate, input, flush, &mut self.out, GZIP_ROOM)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use sha2::{Digest as _, Sha256};
+
     use super::*;
 
     #[test]
@@ -315,6 +286,27 @@ mod tests {
         pax_record(&mut out, "path", &value);
         assert_eq!(out.len(), 105);
         assert!(out.starts_with("105 path="));
+    }
+
+    /// A release that is published again has the archive that it had.
+    #[test]
+    fn archives_keep_their_bytes() {
+        let mut tar = Tar::new(1_700_000_000);
+        let mut random = 1u32;
+        for file in 0..300 {
+            let mut text = String::new();
+            for _ in 0..file {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let _ = writeln!(text, "let value_{} = {};", random >> 24, random >> 20);
+            }
+            tar.file(&format!("p/{file}.rs"), 0o644, text.as_bytes())
+                .unwrap();
+        }
+        let hash = Sha256::digest(tar.finish().unwrap());
+        assert_eq!(
+            hex::encode(hash),
+            "a53a5e6895da1e571d28f7849fe75feaa5f611dde2a7c95ba943171d71a0adef"
+        );
     }
 
     #[test]

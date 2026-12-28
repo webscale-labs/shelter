@@ -18,13 +18,15 @@ use super::fixture::ProjectFixture;
 use super::objects::{Objects, git_format};
 use super::subprojects::create_wiki;
 use super::{
-    TestStore, TestUser, create_project, guard, project_row, project_uri, push_pack, rest, send,
-    send_as, set_owner, update, user_with_token,
+    TestStore, TestUser, accept, create_project, guard, hurried, project_row, project_uri,
+    push_pack, refuse, rest, send, send_as, server, set_owner, update, user_with_token,
 };
 use crate::AppState;
 use crate::server::assigned_issues::{AssignedIssueQuery, AssignedSort, assigned_issues};
 use crate::server::auth::{SignedIn, Visitor};
 use crate::server::ci_bisect::{BisectPredicateKind, StartBisectRequest};
+use crate::server::ci_cache;
+use crate::server::ci_evaluations;
 use crate::server::ci_repro::UpdateReproducibilityConfig;
 use crate::server::ci_scratch::RerunScratchRequest;
 use crate::server::collaborators::{
@@ -44,7 +46,9 @@ use crate::server::issues::{
     self, CreateIssueForm, DeleteIssueForm, EditIssueForm, IssueChange, IssueCommentForm,
     IssueDetailForm, IssueQuery, IssueSort, IssueStateForm, IssueVoteForm,
 };
-use crate::server::lock_update::{LockUpdateCadence, LockUpdateTarget, SaveLockUpdateSchedule};
+use crate::server::lock_update::schedule::{
+    self, LockUpdateCadence, LockUpdateTarget, SaveLockUpdateSchedule,
+};
 use crate::server::personal_proposals::{ProposalWorklistTab, personal_proposals};
 use crate::server::profiles::{ProfileSection, user_profile};
 use crate::server::project::Limits;
@@ -54,7 +58,7 @@ use crate::server::proposals::pins;
 use crate::server::proposals::rows;
 use crate::server::proposals::rpc::{
     self, EditProposalForm, NewProposalForm, ProposalCommentForm, ProposalReviewForm,
-    ThreadCommentEditForm, ThreadReplyForm,
+    ThreadReplyForm,
 };
 use crate::server::proposals::threads::ThreadDraft;
 use crate::server::release_pins::WikiVersion;
@@ -71,10 +75,9 @@ use crate::server::viewer::shell_viewer;
 use crate::server::wiki::{self, SetUpWikiForm};
 use crate::server::wiki_edit::{self, PageEdit, SaveTo};
 use crate::server::{
-    ci, ci_automation, ci_bisect, ci_cve, ci_debug, ci_effects, ci_repro, ci_runners, ci_schedules,
-    ci_scratch, collaborators, compare, fetch_hosts, live, lock_update, nix_ecosystem, nix_eval,
-    nix_nixos_diff, nix_options, reads, releases, scip_index, secrets, ssh_ca, wiki_search,
-    work_item_search,
+    ci, ci_bisect, ci_cve, ci_debug, ci_effects, ci_repro, ci_runners, ci_schedules, ci_scratch,
+    collaborators, compare, fetch_hosts, live, nix_ecosystem, nix_eval, nix_nixos_diff,
+    nix_options, reads, releases, scip_index, secrets, ssh_ca, wiki_search, work_item_search,
 };
 
 const SECRET: &str = "alice/secret";
@@ -110,11 +113,7 @@ async fn answer(
 #[tokio::test]
 async fn a_private_project_answers_like_a_missing_one() {
     let fixture = ProjectFixture::new(SECRET).await;
-    let mut objects = Objects::new();
-    let trunk = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
-    fixture
-        .push(objects, vec![update("main", None, Some(&trunk))])
-        .await;
+    fixture.push_files(&[("a.txt", "a\n")]).await;
     let (state, app) = (&fixture.state, &fixture.app);
     set_visibility(state, SECRET, ProjectVisibility::Private).await;
     // carol's invite is pending, so she is as much an outsider as bob.
@@ -218,11 +217,7 @@ async fn a_private_project_answers_like_a_missing_one() {
 #[tokio::test]
 async fn visitors_read_public_projects_only() {
     let fixture = ProjectFixture::new(SECRET).await;
-    let mut objects = Objects::new();
-    let trunk = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
-    fixture
-        .push(objects, vec![update("main", None, Some(&trunk))])
-        .await;
+    fixture.push_files(&[("a.txt", "a\n")]).await;
     let (state, app) = (&fixture.state, &fixture.app);
     create_wiki(state, SECRET).await;
     let reads: &[(&str, &str)] = &[
@@ -323,7 +318,7 @@ async fn visitors_read_public_projects_only() {
     // Git shows its credentials only after a `401`.
     let refusals = [StatusCode::SERVICE_UNAVAILABLE, StatusCode::UNAUTHORIZED];
     for (request, refusal) in [reads[1], reads[4]].into_iter().zip(refusals) {
-        let busy = send(request, SECRET, None).await;
+        let busy = hurried(send(request, SECRET, None)).await;
         assert_eq!(busy.status, refusal, "{request:?}");
         assert!(busy.headers.contains_key("retry-after"), "{request:?}");
         let status = send(request, SECRET, Some(&bob)).await.status;
@@ -346,11 +341,7 @@ async fn visitors_read_public_projects_only() {
 #[tokio::test]
 async fn visitors_open_the_pages_of_public_projects() {
     let fixture = ProjectFixture::new(SECRET).await;
-    let mut objects = Objects::new();
-    let trunk = objects.commit_files(1, &[], "trunk", &[("README.md", "# Hi\n")]);
-    fixture
-        .push(objects, vec![update("main", None, Some(&trunk))])
-        .await;
+    let trunk = fixture.push_files(&[("README.md", "# Hi\n")]).await;
     let (state, app) = (&fixture.state, &fixture.app);
     let id = hex::encode(&trunk);
     let (parts, ()) = treat::axum::http::Request::builder()
@@ -705,8 +696,8 @@ async fn visitors_neither_see_nor_start_checks() {
         let _ = ci::proposal_check(state, user(), path(), 1, commit()).await;
         let _ = ci::proposal_check_report(state, user(), path(), 1, commit(), String::new()).await;
         let _ = ci::run_proposal_check(state, user(), form).await;
-        let _ = ci_automation::flake_evaluation(state, user(), path(), commit()).await;
-        let _ = ci_automation::evaluate_flake(state, user(), path(), commit()).await;
+        let _ = ci_evaluations::flake_evaluation(state, user(), path(), commit()).await;
+        let _ = ci_evaluations::evaluate_flake(state, user(), path(), commit()).await;
         let _ = nix_eval::inspect_flake_attr(state, user(), path(), None, String::new()).await;
     };
 }
@@ -793,9 +784,7 @@ async fn only_server_admins_reach_a_project_without_a_row() {
 
 #[tokio::test]
 async fn a_new_project_gets_its_owner_whatever_rows_there_are() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
+    let (_store, state, app) = server().await;
     let alice = user_with_token(&state, "alice", false).await;
 
     // A lost deletion left a row at the path.
@@ -839,20 +828,14 @@ async fn a_new_project_gets_its_owner_whatever_rows_there_are() {
     assert!(can_view(&app, &alice, "alice/raced").await);
 
     // Without its row, a project isn't created at all, and its path stays free.
-    let lock =
-        "CREATE TRIGGER no_rows BEFORE INSERT ON projects BEGIN SELECT RAISE(ABORT, 'no'); END";
-    state.db.execute_unprepared(lock).await.unwrap();
+    refuse(&state.db, "INSERT ON projects").await;
     let path = ProjectPath::parse("alice/failed").unwrap();
     assert!(
         projects::create(&state, &path, request(), &alice.id)
             .await
             .is_err()
     );
-    state
-        .db
-        .execute_unprepared("DROP TRIGGER no_rows")
-        .await
-        .unwrap();
+    accept(&state.db).await;
     projects::create(&state, &path, request(), &alice.id)
         .await
         .unwrap();
@@ -931,8 +914,8 @@ async fn rpcs_hide_a_private_project() {
             compare::compare_changes(path(), main(), main());
             ci::proposal_check(path(), 1, ID.into());
             ci::proposal_check_report(path(), 1, ID.into(), String::new());
-            ci_automation::flake_evaluation(path(), ID.into());
-            ci_automation::evaluate_flake(path(), ID.into());
+            ci_evaluations::flake_evaluation(path(), ID.into());
+            ci_evaluations::evaluate_flake(path(), ID.into());
             nix_eval::inspect_flake_attr(path(), None, "packages".into());
             live::project_live_stamp(path());
             issues::issue_detail(path(), 1, None);
@@ -958,7 +941,6 @@ async fn rpcs_hide_a_private_project() {
             rpc::proposal_links(path(), 1);
             rpc::plan_merge_set(path(), 1);
             rpc::merge_set(path(), 1, Vec::new());
-            rpc::proposal_reviews(path(), 1);
             rpc::proposal_review_progress(path(), 1);
             rpc::proposal_timeline(path(), 1, None);
             rpc::proposal_evolution(path(), 1);
@@ -1113,13 +1095,6 @@ async fn rpcs_hide_a_private_project() {
                 thread_id: bogus(),
                 body: "Hello".into(),
             });
-            rpc::edit_proposal_thread_comment(ThreadCommentEditForm {
-                path: path(),
-                number: 1,
-                thread_id: bogus(),
-                comment_id: bogus(),
-                body: "Hello".into(),
-            });
         }
 
         let header = project_header(&state, guard(&context, &state).await, path())
@@ -1176,14 +1151,14 @@ async fn every_other_rpc_hides_a_private_project() {
         }
         check! { |path|
             ci::proposal_check_graph(path(), 1, id(), none());
-            ci_automation::closure_diff(path(), id(), id(), none(), none());
-            ci_automation::closure_snapshot(path(), id(), none(), none());
-            ci_automation::proposal_nix_impact(path(), id());
-            ci_automation::flake_history(path(), None);
-            ci_automation::binary_cache_gc_preview(path(), 10);
-            ci_automation::run_binary_cache_gc(path(), 10, 0);
-            ci_automation::project_dev_shell_cache_setting(path());
-            ci_automation::set_project_dev_shell_cache(path(), true);
+            ci_evaluations::closure_diff(path(), id(), id(), none(), none());
+            ci_evaluations::closure_snapshot(path(), id(), none(), none());
+            ci_evaluations::proposal_nix_impact(path(), id());
+            ci_evaluations::flake_history(path(), None);
+            ci_cache::binary_cache_gc_preview(path(), 10);
+            ci_cache::run_binary_cache_gc(path(), 10, 0);
+            ci_cache::project_dev_shell_cache_setting(path());
+            ci_cache::set_project_dev_shell_cache(path(), true);
             ci_bisect::start_bisect(path(), StartBisectRequest {
                 good_rev: id(),
                 bad_rev: id(),
@@ -1234,8 +1209,8 @@ async fn every_other_rpc_hides_a_private_project() {
             fetch_hosts::project_input_grants(path());
             fetch_hosts::grant_project_input(path(), none());
             fetch_hosts::revoke_project_input(path(), none());
-            lock_update::lock_update_status(path());
-            lock_update::save_lock_update_schedule(SaveLockUpdateSchedule {
+            schedule::lock_update_status(path());
+            schedule::save_lock_update_schedule(SaveLockUpdateSchedule {
                 path: path(),
                 enabled: true,
                 cadence: LockUpdateCadence::Weekly,
@@ -1243,7 +1218,7 @@ async fn every_other_rpc_hides_a_private_project() {
                 filter_inputs: String::new(),
                 auto_merge: false,
             });
-            lock_update::trigger_lock_update(path(), None, None);
+            schedule::trigger_lock_update(path(), None, None);
             nix_ecosystem::project_dependents(path());
             nix_ecosystem::open_follows_cleanup_proposal(path());
             nix_ecosystem::run_downstream_dry_run(path(), "alice/other".into(), None);
@@ -1528,9 +1503,7 @@ fn sorted<'a>(paths: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {
 
 #[tokio::test]
 async fn the_protocol_list_skips_private_projects_without_naming_them() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
+    let (_store, state, app) = server().await;
     let bob = user_with_token(&state, "bob", false).await;
     for (path, visibility) in [
         ("alice/a", ProjectVisibility::Private),
@@ -1586,30 +1559,12 @@ async fn a_subproject_follows_its_parent() {
 }
 
 #[tokio::test]
-async fn an_upgrade_keeps_projects_open_and_a_rebuilt_row_is_private() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
+async fn a_restart_keeps_the_visibility_and_a_lost_row_comes_back_private() {
+    let (store, state, app) = server().await;
     create_project(&app, SECRET).await;
     let bob = user_with_token(&state, "bob", false).await;
     let dave = user_with_token(&state, "dave", true).await;
 
-    // A database from before the column.
-    state
-        .db
-        .execute_unprepared("ALTER TABLE projects DROP COLUMN visibility")
-        .await
-        .unwrap();
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
-    let row = projects::find_by_path(&state.db, SECRET)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.visibility, ProjectVisibility::Members);
-    assert!(can_view(&app, &bob, SECRET).await);
-
-    // A restart keeps the setting; a lost row comes back private.
     set_visibility(&state, SECRET, ProjectVisibility::Public).await;
     let state = store.state(Limits::default()).await;
     let row = projects::find_by_path(&state.db, SECRET)

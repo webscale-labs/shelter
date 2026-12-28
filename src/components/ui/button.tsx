@@ -211,4 +211,4 @@ function Button({
   })
 }
 
-export { Button, buttonVariants, type ButtonStatus }
+export { Button }

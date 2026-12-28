@@ -56,7 +56,7 @@ fn make_key(path: &Path, comment: &str) -> String {
 
 /// The fingerprint of the key that made `signature` over [`CHALLENGE`], as `ssh-keygen` checks it.
 fn checked(signature: &str) -> Option<String> {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = shelter_testing::temp_dir();
     let file = dir.path().join("sig");
     std::fs::write(&file, signature).unwrap();
     let mut child = Command::new("ssh-keygen")
@@ -215,7 +215,7 @@ fn handle(state: &Mutex<State>, url: &str, request: &Request) -> Response {
 #[test]
 fn token_login_and_status() {
     let mock = Mock::start();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = shelter_testing::temp_dir();
     let dir = tmp.path();
     let shl = Shl::new(dir, None);
     let url = mock.server.url.as_str();
@@ -256,7 +256,7 @@ fn token_login_and_status() {
 #[test]
 fn device_login_stores_the_token() {
     let mock = Mock::start();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = shelter_testing::temp_dir();
     let dir = tmp.path();
     let shl = Shl::new(dir, None);
     let url = mock.server.url.as_str();
@@ -292,7 +292,7 @@ fn device_login_stores_the_token() {
 #[test]
 fn device_login_checks_the_credentials_file_first() {
     let mock = Mock::start();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = shelter_testing::temp_dir();
     let dir = tmp.path();
     let shl = Shl::new(dir, None);
     std::fs::write(
@@ -318,7 +318,7 @@ fn device_login_checks_the_credentials_file_first() {
 #[test]
 fn key_add_list_remove() {
     let mock = Mock::start();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = shelter_testing::temp_dir();
     let dir = tmp.path();
     let shl = Shl::new(dir, Some(TOKEN));
     let url = mock.server.url.as_str();

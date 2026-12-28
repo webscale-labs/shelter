@@ -332,7 +332,7 @@ impl Ingest<'_> {
     /// Appends the encoded `frame` to the stored pack, and gives where it is.
     fn store(&mut self, frame: &[u8]) -> ApiResult<Range<u64>> {
         let start = self.stored.push_frame(frame)?;
-        Ok(start..self.stored.len())
+        Ok(start..self.stored.position())
     }
 
     /// Checks a full frame of a large file piece by piece, and appends it to the stored pack if it
@@ -348,7 +348,7 @@ impl Ingest<'_> {
             id: short_hex(&frame.id),
             source,
         };
-        let start = self.stored.len();
+        let start = self.stored.position();
         if new {
             let header = frames.read(frame.range.start..frame.data)?;
             self.stored.push_part(&header, false)?;
@@ -406,7 +406,7 @@ impl Ingest<'_> {
             .into());
         }
         check_id(frame.kind, &frame.id, &hasher.finish())?;
-        Ok(start..self.stored.len())
+        Ok(start..self.stored.position())
     }
 }
 
@@ -730,7 +730,7 @@ async fn decode_pack(
             ingest.decoded.insert(key.clone(), Bytes::from(payload));
             full
         };
-        if ingest.stored.len() > room {
+        if ingest.stored.position() > room {
             return Err(over_quota(limits.upload_quota));
         }
         if new {

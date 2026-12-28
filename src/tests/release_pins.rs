@@ -36,7 +36,7 @@ use crate::server::releases::{
     self, ReleaseForm, ReleaseWikiForm,
     hooks::{self, Step},
 };
-use crate::server::storage::{ProjectPath, next_op};
+use crate::server::storage::{Known, ProjectPath, next_op};
 use crate::server::{prune, push, signing_keys};
 
 const PARENT: &str = "nea/shelter";
@@ -191,13 +191,10 @@ impl Fixture {
         Ok(())
     }
 
-    #[track_caller]
-    fn pushes(&self, caller: &TestUser, bookmarks: Vec<pb::RefUpdate>) -> impl Future<Output = ()> {
-        async move {
-            let name = &caller.username;
-            let pushed = self.try_push(caller, bookmarks).await;
-            assert!(pushed.is_ok(), "{name}: {pushed:?}");
-        }
+    async fn pushes(&self, caller: &TestUser, bookmarks: Vec<pb::RefUpdate>) {
+        let name = &caller.username;
+        let pushed = self.try_push(caller, bookmarks).await;
+        assert!(pushed.is_ok(), "{name}: {pushed:?}");
     }
 
     /// Asserts that the push fails with `code`; gives the message.
@@ -609,8 +606,8 @@ async fn a_push_checks_the_pins_there_are_when_it_is_published() {
         .await
         .unwrap();
     let storage = &wiki.storage;
-    let unpinned = storage.pinned_bookmarks(wiki.id).await.unwrap();
-    assert!(unpinned.is_empty());
+    let unpinned = storage.protected_bookmarks(wiki.id).await.unwrap();
+    assert!(unpinned.pinned.is_empty());
 
     f.publish("v1", Value::Null).await;
     // Facts from before the release don't get a push past its pin.
@@ -619,19 +616,19 @@ async fn a_push_checks_the_pins_there_are_when_it_is_published() {
     assert_eq!(refused.code, "trunk_push_forbidden");
 
     // Nor does an operation that was checked before, by another process, say.
-    let publish = async |pinned| {
+    let publish = async |known| {
         let latest = storage.latest_op(wiki.id).await.unwrap().unwrap();
         let op = next_op(&latest, "raced".into(), "test".into());
         let published = storage
-            .publish_op_under(wiki.id, &op, Some(pinned), None)
+            .publish_checked(wiki.id, &op, Known::Protected(known))
             .await
             .unwrap();
         let seq = storage.latest_seq(wiki.id).await.unwrap().unwrap();
         assert_eq!(seq, if published { op.seq } else { latest.seq });
         published
     };
-    let pinned = storage.pinned_bookmarks(wiki.id).await.unwrap();
-    assert_eq!(pinned["v1"], ["v1"]);
+    let pinned = storage.protected_bookmarks(wiki.id).await.unwrap();
+    assert_eq!(pinned.pinned["v1"], ["v1"]);
     assert!(!publish(&unpinned).await);
     assert!(publish(&pinned).await);
     f.set("v1", none()).await;
@@ -1042,7 +1039,7 @@ async fn a_bookmark_pinned_during_a_merge_is_neither_deleted_nor_moved() {
         // The merge has checked the bookmark, and is about to publish.
         let (app, token) = (f.app.clone(), f.maintainer.bearer());
         let uri = format!("/api/v1/projects/{}/releases/v1", f.path);
-        let hook: merge::hooks::BeforePublish = Box::new(move || {
+        let hook: merge::hooks::Hook<()> = Box::new(move || {
             let (app, token, uri) = (app.clone(), token.clone(), uri.clone());
             Box::pin(async move {
                 let body = json!({ "wiki": bookmark("docs") }).to_string();

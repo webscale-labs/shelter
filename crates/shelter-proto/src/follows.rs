@@ -5,24 +5,21 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value};
 
-/// Most names in a `follows` path: an input is at most that deep
-/// ([`crate::pins::MAX_INPUT_DEPTH`]).
-pub const MAX_PATH: usize = 64;
-
-/// Longest name of an input, in bytes.
-pub const MAX_NAME: usize = 256;
+use crate::flake_lock::{MAX_INPUT_DEPTH, MAX_NAME};
 
 /// Longest key of a node, in bytes: Nix numbers the names of inputs to get it.
 const MAX_KEY: usize = 2 * MAX_NAME;
 
 /// Refuses `nodes` with a name, a key, or an input path that is longer than any that a flake needs.
 /// Readers of a lock file copy these for each input that they reach, and a file can lead to one of
-/// them from everywhere. So each reader has to check this before anything else.
+/// them from everywhere.
 pub fn check_sizes(nodes: &Map<String, Value>) -> Result<(), String> {
     let path = |path: &Value| {
         let names = path.as_array().map_or(&[][..], Vec::as_slice);
-        if names.len() > MAX_PATH {
-            return Err(format!("has an input path of more than {MAX_PATH} names"));
+        if names.len() > MAX_INPUT_DEPTH {
+            return Err(format!(
+                "has an input path of more than {MAX_INPUT_DEPTH} names"
+            ));
         }
         let long = |name: &Value| name.as_str().is_some_and(|name| name.len() > MAX_NAME);
         if names.iter().any(long) {
@@ -113,8 +110,9 @@ enum Step<'a> {
 pub enum Found<'a> {
     /// The node, or `None` when an input on the way is missing.
     At(Option<&'a str>),
-    /// A path walked twice: the paths from its first walk on, when they were checked.
-    Cycle(Option<String>),
+    /// A path walked twice: the IDs of the paths from its first walk on, for [`Follows::cycle`], when
+    /// they were checked.
+    Cycle(Option<Vec<usize>>),
 }
 
 impl<'a> Follows<'a> {
@@ -293,9 +291,8 @@ impl<'a> Follows<'a> {
                         Step::Follows(_) => {
                             let next = self.meets[id][met];
                             if let Some(&first) = first_walk.get(&next) {
-                                return Some(Found::Cycle(Some(
-                                    self.cycle(&walked[first..], next),
-                                )));
+                                walked.push(next);
+                                return Some(Found::Cycle(Some(walked.split_off(first))));
                             }
                             first_walk.insert(next, walked.len());
                             walked.push(next);
@@ -313,11 +310,9 @@ impl<'a> Follows<'a> {
         Some(Found::At(returned))
     }
 
-    /// The cycle of `walked` and `again`, as Nix names it: at most 16 paths, each cut to 200
-    /// characters.
-    fn cycle(&self, walked: &[usize], again: usize) -> String {
-        let ids: Vec<usize> = walked.iter().copied().chain([again]).collect();
-        let name = |id: usize| {
+    /// The cycle of the paths `ids`, as Nix names it: at most 16 paths, each cut to 200 characters.
+    pub fn cycle(&self, ids: &[usize]) -> String {
+        let name = |&id: &usize| {
             let name = self.paths[id].join("/");
             match name.char_indices().nth(200) {
                 Some((cut, _)) => format!("{}…", &name[..cut]),
@@ -328,12 +323,12 @@ impl<'a> Follows<'a> {
             let more = format!("… {} more", ids.len() - 16);
             ids[..8]
                 .iter()
-                .map(|&id| name(id))
+                .map(name)
                 .chain([more])
-                .chain(ids[ids.len() - 8..].iter().map(|&id| name(id)))
+                .chain(ids[ids.len() - 8..].iter().map(name))
                 .collect()
         } else {
-            ids.into_iter().map(name).collect()
+            ids.iter().map(name).collect()
         };
         names.join(" -> ")
     }

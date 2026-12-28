@@ -1190,7 +1190,7 @@ async fn nix_flake_update_writes_the_same_file() {
         assert!(reply.status.is_success());
         commit
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = shelter_testing::temp_dir();
     let locked = async |nix_text: &str, old: Option<&str>, args: &[&str]| {
         let flake = dir.path().join("flake");
         let _ = std::fs::remove_dir_all(&flake);
@@ -1251,7 +1251,7 @@ async fn nix_flake_update_writes_the_same_file() {
 
     let _ = web;
     let path = ProjectPath::parse("nix/web").unwrap();
-    let written = crate::server::lock_update::update_now(&state, &alice.id, &path)
+    let written = crate::server::lock_update::run::update_now(&state, &alice.id, path.as_str())
         .await
         .unwrap();
     let number = written.proposal_number.unwrap();

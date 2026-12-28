@@ -1,4 +1,4 @@
-//! Semantic NixOS / system diffing and Flake Fleet view (`agent-docs/nix-forge-ux-plan.md` §7.3).
+//! What changes between two evaluations of a NixOS host, and the Fleet view of a flake.
 //!
 //! Compares bounded `nixosSummary` slices emitted by `playpen/nix/scripts/lib/manifest.nix` so
 //! reviewers immediately see restarted systemd units, firewall port changes, `/etc` modifications,
@@ -16,7 +16,7 @@ use treat::extract::Extract;
 use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
-use crate::server::ci_automation::{Manifest, decode_stored_manifest};
+use crate::server::ci_manifest::{Manifest, decode_stored_manifest};
 use crate::server::ci_shelter_pins::may_see_ci_output;
 use crate::server::entities::user;
 use crate::server::error::{ApiError, ApiResult};
@@ -75,25 +75,14 @@ pub struct NixosSummary {
     pub kernel_version: Option<String>,
     #[serde(default)]
     pub state_version: Option<String>,
-    /// The lists above that leave entries out, by their names in the manifest. `None` in a manifest
-    /// of an older guest image, which did not say.
+    /// The lists above that leave entries out, by their names in the manifest.
     #[serde(default)]
-    pub truncated: Option<Vec<String>>,
+    pub truncated: Vec<String>,
 }
 
 impl NixosSummary {
     fn is_truncated(&self, list: &str) -> bool {
-        if let Some(truncated) = &self.truncated {
-            return truncated.iter().any(|name| name == list);
-        }
-        // Older images read 256 entries, and of those left out the disabled ones, or 128 ports.
-        match list {
-            "systemdUnits" => self.systemd_units.len() >= 192,
-            "etcFiles" => self.etc_files.len() >= 192,
-            "systemPackages" => self.system_packages.len() >= 192,
-            "allowedTCPPorts" => self.firewall.allowed_tcp_ports.len() >= 128,
-            _ => self.firewall.allowed_udp_ports.len() >= 128,
-        }
+        self.truncated.iter().any(|name| name == list)
     }
 }
 
@@ -441,9 +430,8 @@ type HostSummaries = BTreeMap<String, NixosSummary>;
 /// Counting stops here, and the page shows `100+`.
 const MAX_BEHIND: usize = 100;
 
-/// Returns the Fleet / Nodes view for a project's `nixosConfigurations` on trunk, and for the nodes of
-/// `deploy.nodes` that are none of them. Who may not see
-/// what CI evaluated gets no hosts.
+/// The Fleet view: a project's `nixosConfigurations` on trunk, and the nodes of `deploy.nodes` that are
+/// none of them. Who may not see what CI evaluated gets no hosts.
 #[treat::rpc(browser)]
 pub async fn project_nixos_fleet(
     state: &AppState,
@@ -636,7 +624,7 @@ async fn stored_manifest(row: &QueryResult, column: usize) -> ApiResult<Manifest
 mod tests {
     use super::*;
     use crate::server::proposals::rows;
-    use crate::tests::fixture::ProjectFixture;
+    use crate::tests::fixture::{ProjectFixture, stored_manifest as stored};
     use crate::tests::objects::Objects;
     use crate::tests::update;
 
@@ -668,7 +656,7 @@ mod tests {
             }],
             kernel_version: Some("6.12.1".into()),
             state_version: Some("24.11".into()),
-            truncated: Some(vec![]),
+            ..NixosSummary::default()
         };
         let after = NixosSummary {
             systemd_units: vec![
@@ -696,7 +684,7 @@ mod tests {
             }],
             kernel_version: Some("6.12.4".into()),
             state_version: Some("24.11".into()),
-            truncated: Some(vec![]),
+            ..NixosSummary::default()
         };
 
         let diff =
@@ -717,10 +705,7 @@ mod tests {
 
     #[test]
     fn every_kind_of_change_is_a_difference() {
-        let base = NixosSummary {
-            truncated: Some(vec![]),
-            ..NixosSummary::default()
-        };
+        let base = NixosSummary::default();
         let cases: [(&str, fn(&mut NixosSummary)); 9] = [
             ("adds a.service", |s| {
                 s.systemd_units.push(NixosSystemdUnit {
@@ -769,7 +754,7 @@ mod tests {
     /// An early name pushes the last one out of a list that is cut off.
     #[test]
     fn a_cut_list_claims_no_removals() {
-        let summary = |names: &[&str], truncated: Option<Vec<String>>| NixosSummary {
+        let summary = |names: &[&str], truncated: Vec<String>| NixosSummary {
             systemd_units: names
                 .iter()
                 .map(|name| NixosSystemdUnit {
@@ -780,11 +765,8 @@ mod tests {
             truncated,
             ..NixosSummary::default()
         };
-        let cut = || Some(vec!["systemdUnits".to_owned()]);
-        let (before, after) = (
-            summary(&["b", "c"], Some(vec![])),
-            summary(&["a", "b"], cut()),
-        );
+        let cut = || vec!["systemdUnits".to_owned()];
+        let (before, after) = (summary(&["b", "c"], vec![]), summary(&["a", "b"], cut()));
         let diff = NixosHostDiff::between("web", None, &before, &after).unwrap();
         assert_eq!(
             (diff.added_units, diff.removed_units),
@@ -793,11 +775,6 @@ mod tests {
         assert_eq!(diff.truncated, ["systemd units"]);
         // With both cut off, `a` may have been there too.
         let before = summary(&["b", "c"], cut());
-        assert_eq!(NixosHostDiff::between("web", None, &before, &after), None);
-
-        let many: Vec<String> = (0..256).map(|n| format!("u{n:03}")).collect();
-        let many: Vec<&str> = many.iter().map(String::as_str).collect();
-        let (before, after) = (summary(&many[..255], None), summary(&many[1..], None));
         assert_eq!(NixosHostDiff::between("web", None, &before, &after), None);
     }
 
@@ -815,7 +792,7 @@ mod tests {
             .await;
 
         let manifest = |kernel: &str| {
-            serde_json::json!({
+            stored(&serde_json::json!({
                 "outputs": [
                     { "kind": "nixosConfigurations", "name": "web1", "system": "x86_64-linux",
                       "nixosSummary": { "kernelVersion": kernel, "truncated": ["systemdUnits"],
@@ -827,8 +804,7 @@ mod tests {
                     { "kind": "effects", "name": "deploy-web10", "system": "x86_64-linux",
                       "fingerprint": r#"{"trigger":"push"}"# },
                 ],
-            })
-            .to_string()
+            }))
         };
         let add = async |kind: &str,
                          key: &str,

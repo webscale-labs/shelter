@@ -34,6 +34,7 @@ use sha1::Digest as _;
 use shelter_proto::ObjectKind;
 use shelter_proto::pack::parse_frame_header;
 use tokio::sync::mpsc;
+use zlib_rs::{Deflate, DeflateFlush};
 
 use crate::server::cache::ByteLru;
 use crate::server::error::ApiError;
@@ -434,7 +435,7 @@ struct PackWriter {
     /// Bytes already handed out by [`PackWriter::take`].
     taken: u64,
     hasher: sha1::Sha1,
-    deflate: zlib_rs::Deflate,
+    deflate: Deflate,
 }
 
 impl PackWriter {
@@ -447,7 +448,7 @@ impl PackWriter {
             buf,
             taken: 0,
             hasher: sha1::Sha1::new(),
-            deflate: zlib_rs::Deflate::new(ZLIB_LEVEL, true, 15),
+            deflate: Deflate::new(ZLIB_LEVEL, true, 15),
         }
     }
 
@@ -501,50 +502,17 @@ impl PackWriter {
 
     fn deflate(&mut self, data: &[u8]) -> ApiResult<()> {
         self.deflate.reset();
-        let start = self.buf.len();
-        let bound = zlib_rs::compress_bound(data.len()).max(64);
-        self.buf.resize(start + bound, 0);
-        let status = self
-            .deflate
-            .compress(data, &mut self.buf[start..], zlib_rs::DeflateFlush::Finish)
-            .map_err(|err| {
-                ApiError::internal(format!("zlib compression failed: {}", err.as_str()))
-            })?;
-        if status != zlib_rs::Status::StreamEnd {
-            return Err(ApiError::internal("zlib compression did not finish"));
-        }
-        self.buf.truncate(start + self.deflate.total_out() as usize);
-        Ok(())
+        self.deflate_part(data, true)
     }
 
     /// Compresses the next part of an object's payload; `last` ends it.
-    fn deflate_part(&mut self, mut data: &[u8], last: bool) -> ApiResult<()> {
+    fn deflate_part(&mut self, data: &[u8], last: bool) -> ApiResult<()> {
         let flush = match last {
-            true => zlib_rs::DeflateFlush::Finish,
-            false => zlib_rs::DeflateFlush::NoFlush,
+            true => DeflateFlush::Finish,
+            false => DeflateFlush::NoFlush,
         };
-        loop {
-            let start = self.buf.len();
-            self.buf.resize(start + CHUNK_SIZE, 0);
-            let before = (self.deflate.total_in(), self.deflate.total_out());
-            let status = self
-                .deflate
-                .compress(data, &mut self.buf[start..], flush)
-                .map_err(|err| {
-                    ApiError::internal(format!("zlib compression failed: {}", err.as_str()))
-                })?;
-            data = &data[(self.deflate.total_in() - before.0) as usize..];
-            let written = (self.deflate.total_out() - before.1) as usize;
-            self.buf.truncate(start + written);
-            let done = match last {
-                true => status == zlib_rs::Status::StreamEnd,
-                // Room left means that it took all of the data.
-                false => written < CHUNK_SIZE,
-            };
-            if done {
-                return Ok(());
-            }
-        }
+        let room = zlib_rs::compress_bound(data.len()).clamp(4096, CHUNK_SIZE);
+        deflate(&mut self.deflate, data, flush, &mut self.buf, room)
     }
 
     fn take(&mut self) -> Bytes {
@@ -563,6 +531,38 @@ impl PackWriter {
         self.buf.extend_from_slice(&trailer);
         self.taken += self.buf.len() as u64;
         Bytes::from(std::mem::take(&mut self.buf))
+    }
+}
+
+/// Compresses all of `data` onto `out`, with room for `room` bytes at a time. The room can change
+/// the bytes: zlib-rs loses the match it is looking at when it runs out.
+pub fn deflate(
+    stream: &mut Deflate,
+    mut data: &[u8],
+    flush: DeflateFlush,
+    out: &mut Vec<u8>,
+    room: usize,
+) -> ApiResult<()> {
+    loop {
+        let start = out.len();
+        out.resize(start + room, 0);
+        let before = (stream.total_in(), stream.total_out());
+        let status = stream
+            .compress(data, &mut out[start..], flush)
+            .map_err(|err| {
+                ApiError::internal(format!("zlib compression failed: {}", err.as_str()))
+            })?;
+        data = &data[(stream.total_in() - before.0) as usize..];
+        let written = (stream.total_out() - before.1) as usize;
+        out.truncate(start + written);
+        let done = match flush {
+            DeflateFlush::Finish => status == zlib_rs::Status::StreamEnd,
+            // Room left means that it took all of the data.
+            _ => written < room,
+        };
+        if done {
+            return Ok(());
+        }
     }
 }
 

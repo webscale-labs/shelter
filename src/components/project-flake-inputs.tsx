@@ -3,11 +3,12 @@
 import * as React from "react";
 import type { FlakeLock, LockNode, NixInput } from "$/flake";
 import { type FollowsCleanupResult, openFollowsCleanupProposal } from "$/nix_ecosystem";
-import { errorMessage } from "@/components/problem";
-import { Time } from "@/components/time";
+import { InputRow, UpstreamLink } from "@/components/flake-input-row";
+import { useTask } from "@/components/requests";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { CopyTextButton } from "@/components/ui/copy-button";
 import {
   type DuplicateFlakeInput,
   type FlakeInput,
@@ -18,16 +19,15 @@ import {
   followsFix,
   otherHost,
   refLabel,
-  upstreamRefUrls,
+  upstreamUrls,
 } from "@/lib/flake";
 import { plural, shortId } from "@/lib/format";
 import { proposalHref } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
 /**
- * Interactive Flake Inputs sidebar card: flat list or transitive Input Tree view, clickable
- * upstream repo & commit links, and the inputs that flake.lock has more than once, with `follows`
- * lines to copy and a proposal that adds them to flake.nix and flake.lock.
+ * The inputs of the flake as a list or, with those of its inputs, as a tree, and the ones that
+ * flake.lock has more than once, with `follows` lines to copy and a proposal that adds them.
  */
 export function FlakeInputsCard({
   path,
@@ -35,7 +35,7 @@ export function FlakeInputsCard({
   lock,
   title,
 }: {
-  path?: string;
+  path: string;
   declared: NixInput[];
   lock: FlakeLock | null;
   title: string;
@@ -43,10 +43,7 @@ export function FlakeInputsCard({
   const inputs = React.useMemo(() => flakeInputs(declared, lock), [declared, lock]);
   const tree = React.useMemo(() => flakeInputTree(lock), [lock]);
   const duplicates = React.useMemo(() => duplicateFlakeInputs(lock), [lock]);
-  const hasTransitive = React.useMemo(
-    () => tree.some((edge) => edge.children.length > 0 || edge.followsPath !== null),
-    [tree],
-  );
+  const hasTransitive = tree.some((edge) => edge.children.length > 0 || edge.followsPath !== null);
   const [view, setView] = React.useState<"list" | "tree">("list");
 
   return (
@@ -57,26 +54,20 @@ export function FlakeInputsCard({
         <div className="flex-1" />
         {hasTransitive && (
           <div className="inline-flex rounded-md border border-border bg-card-muted p-0.5 text-[11px]/[14px]">
-            <button
-              type="button"
-              onClick={() => setView("list")}
-              className={cn(
-                "rounded px-1.5 py-0.5 font-medium",
-                view === "list" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              List
-            </button>
-            <button
-              type="button"
-              onClick={() => setView("tree")}
-              className={cn(
-                "rounded px-1.5 py-0.5 font-medium",
-                view === "tree" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              Tree
-            </button>
+            {([["list", "List"], ["tree", "Tree"]] as const).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={view === value}
+                onClick={() => setView(value)}
+                className={cn(
+                  "rounded px-1.5 py-0.5 font-medium",
+                  view === value ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {label}
+              </button>
+            ))}
           </div>
         )}
       </div>
@@ -105,23 +96,19 @@ export function FlakeInputsCard({
 function FlakeInputRow({ input }: { input: FlakeInput }) {
   const { name, declared, node, followed } = input;
   const resolved = node ?? followed;
-  const date = modifiedDate(resolved?.locked?.lastModified ?? null);
-  const { repoUrl, revUrl } = upstreamRefUrls(resolved?.locked);
-  const rev = resolved?.locked?.rev ?? null;
-  const sourceText = sourceLabel(declared, resolved);
-  const host = otherHost(resolved?.locked?.kind ?? null, resolved?.locked?.attrs.find((attr) => attr.name === "host")?.value);
+  const locked = resolved?.locked;
+  const lockedHost = lockHost(resolved);
+  const host = otherHost(locked?.kind ?? null, lockedHost);
 
   return (
-    <div className="flex min-w-0 items-center gap-1.5">
-      <div className="flex min-w-0 flex-col gap-px text-caption leading-4">
-        <span className="flex flex-wrap items-center gap-1 font-mono font-bold text-foreground">
-          {repoUrl ? (
-            <a href={repoUrl} target="_blank" rel="noreferrer" className="hover:underline">
-              {name}
-            </a>
-          ) : (
-            name
-          )}
+    <InputRow
+      name={name}
+      source={sourceLabel(declared, resolved)}
+      rev={locked?.rev ?? null}
+      {...upstreamUrls(locked, lockedHost)}
+      lastModified={locked?.lastModified ?? null}
+      badges={
+        <>
           {(declared?.flake?.boolean === false || resolved?.flake === false) && (
             <Badge tone="outline" size="sm" title="flake = false: its source is used as it is">
               not a flake
@@ -137,41 +124,14 @@ function FlakeInputRow({ input }: { input: FlakeInput }) {
               follows
             </Badge>
           )}
-        </span>
-        <span className="truncate font-mono text-muted-foreground" title={sourceText}>
-          {repoUrl ? (
-            <a href={repoUrl} target="_blank" rel="noreferrer" className="hover:text-foreground hover:underline">
-              {sourceText}
-            </a>
-          ) : (
-            sourceText
-          )}
-          {rev && (
-            <>
-              {" @ "}
-              {revUrl ? (
-                <a href={revUrl} target="_blank" rel="noreferrer" className="hover:text-foreground hover:underline">
-                  {shortId(rev)}
-                </a>
-              ) : (
-                shortId(rev)
-              )}
-            </>
-          )}
-        </span>
-      </div>
-      <div className="flex-1" />
-      {date && (
-        <span className="shrink-0 text-caption text-muted-foreground">
-          <Time value={date.toISOString()} />
-        </span>
-      )}
-    </div>
+        </>
+      }
+    />
   );
 }
 
 function TreeEdgeRow({ edge, depth }: { edge: InputTreeEdge; depth: number }) {
-  const { repoUrl, revUrl } = upstreamRefUrls(edge.node?.locked);
+  const { repoUrl, revUrl } = upstreamUrls(edge.node?.locked, lockHost(edge.node));
   const rev = edge.node?.locked?.rev ?? null;
   return (
     <li className="flex min-w-0 flex-col gap-1" style={depth > 0 ? { paddingLeft: 12 } : undefined}>
@@ -191,13 +151,7 @@ function TreeEdgeRow({ edge, depth }: { edge: InputTreeEdge; depth: number }) {
         ) : (
           rev && (
             <span className="shrink-0 text-[11px] text-muted-foreground">
-              {revUrl ? (
-                <a href={revUrl} target="_blank" rel="noreferrer" className="hover:text-foreground hover:underline">
-                  {shortId(rev)}
-                </a>
-              ) : (
-                shortId(rev)
-              )}
+              <UpstreamLink href={revUrl}>{shortId(rev)}</UpstreamLink>
             </span>
           )
         )}
@@ -217,29 +171,10 @@ function TreeEdgeRow({ edge, depth }: { edge: InputTreeEdge; depth: number }) {
   );
 }
 
-function DuplicatesNotice({ path, duplicates }: { path?: string; duplicates: DuplicateFlakeInput[] }) {
-  const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
-  const [opening, setOpening] = React.useState(false);
+function DuplicatesNotice({ path, duplicates }: { path: string; duplicates: DuplicateFlakeInput[] }) {
+  const { busy, error, run } = useTask();
   const [proposal, setProposal] = React.useState<FollowsCleanupResult | null>(null);
-  const [proposalErr, setProposalErr] = React.useState<string | null>(null);
-
-  const canPropose = path !== undefined && duplicates.some((d) => d.own.length > 0 && followsFix(d) !== "");
-
-  const handleOpenProposal = () => {
-    if (!path) return;
-    setOpening(true);
-    setProposalErr(null);
-    openFollowsCleanupProposal(path).then(
-      (res) => {
-        setProposal(res);
-        setOpening(false);
-      },
-      (err: unknown) => {
-        setProposalErr(errorMessage(err));
-        setOpening(false);
-      },
-    );
-  };
+  const canPropose = duplicates.some((d) => d.own.length > 0 && followsFix(d) !== "");
 
   return (
     <details className="rounded-md border border-warning/40 bg-card-muted px-2.5 py-2 text-caption">
@@ -258,13 +193,13 @@ function DuplicatesNotice({ path, duplicates }: { path?: string; duplicates: Dup
             type="button"
             size="sm"
             variant="secondary"
-            disabled={opening}
-            onClick={handleOpenProposal}
+            disabled={busy}
+            onClick={() => void run(async () => setProposal(await openFollowsCleanupProposal(path)))}
             className="self-start"
           >
-            {opening ? "Opening proposal…" : "Open follows cleanup proposal"}
+            {busy ? "Opening proposal…" : "Open follows cleanup proposal"}
           </Button>
-          {proposal && path && (
+          {proposal && (
             <p className="text-[11px] text-success">
               {proposal.summary}{" "}
               <a
@@ -275,7 +210,7 @@ function DuplicatesNotice({ path, duplicates }: { path?: string; duplicates: Dup
               </a>
             </p>
           )}
-          {proposalErr && <p className="text-[11px] text-destructive">{proposalErr}</p>}
+          {error && <p className="text-[11px] text-destructive">{error}</p>}
         </div>
       )}
       <ul className="mt-2 flex flex-col gap-2">
@@ -299,18 +234,15 @@ function DuplicatesNotice({ path, duplicates }: { path?: string; duplicates: Dup
                   </span>
                 ))}
               </div>
-              {followsSnippet && <button
-                type="button"
-                onClick={() => {
-                  void navigator.clipboard.writeText(followsSnippet).then(() => {
-                    setCopiedKey(dup.canonical);
-                    window.setTimeout(() => setCopiedKey(null), 1600);
-                  });
-                }}
-                className="self-start font-mono text-[11px] text-accent hover:underline"
-              >
-                {copiedKey === dup.canonical ? "Copied follows suggestion ✓" : "Copy follows fix"}
-              </button>}
+              {followsSnippet && (
+                <CopyTextButton
+                  value={followsSnippet}
+                  copiedLabel="Copied follows suggestion ✓"
+                  className="self-start font-mono text-[11px] text-accent hover:underline"
+                >
+                  Copy follows fix
+                </CopyTextButton>
+              )}
             </li>
           );
         })}
@@ -326,8 +258,7 @@ function sourceLabel(declared: NixInput | undefined, node: LockNode | undefined)
   return "—";
 }
 
-function modifiedDate(lastModified: number | null): Date | null {
-  if (lastModified === null || lastModified < 0) return null;
-  const date = new Date(lastModified * 1000);
-  return Number.isNaN(date.getTime()) ? null : date;
+/** The host that the lock entry of `node` names, if it isn't the usual one of its kind. */
+function lockHost(node: LockNode | null | undefined): string | undefined {
+  return node?.locked?.attrs.find((attr) => attr.name === "host")?.value;
 }

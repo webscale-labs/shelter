@@ -64,30 +64,6 @@ function TypographyP({ className, ...props }: React.ComponentProps<"p">) {
   )
 }
 
-function TypographyLead({ className, ...props }: React.ComponentProps<"p">) {
-  return (
-    <p
-      data-slot="typography-lead"
-      className={cn("text-lead text-pretty text-muted-foreground", className)}
-      {...props}
-    />
-  )
-}
-
-function TypographyLarge({ className, ...props }: React.ComponentProps<"div">) {
-  return <div data-slot="typography-large" className={cn("text-tab font-bold text-foreground", className)} {...props} />
-}
-
-function TypographySmall({ className, ...props }: React.ComponentProps<"small">) {
-  return (
-    <small data-slot="typography-small" className={cn("text-label font-bold text-foreground", className)} {...props} />
-  )
-}
-
-function TypographyMuted({ className, ...props }: React.ComponentProps<"p">) {
-  return <p data-slot="typography-muted" className={cn("text-label text-muted-foreground", className)} {...props} />
-}
-
 /* Inika has no italic, so a quote reads through its accent rule and muted color instead. */
 function TypographyBlockquote({ className, ...props }: React.ComponentProps<"blockquote">) {
   return (
@@ -184,10 +160,6 @@ export {
   TypographyH3,
   TypographyH4,
   TypographyP,
-  TypographyLead,
-  TypographyLarge,
-  TypographySmall,
-  TypographyMuted,
   TypographyBlockquote,
   TypographyList,
   TypographyInlineCode,

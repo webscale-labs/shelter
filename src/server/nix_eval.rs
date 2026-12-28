@@ -1,4 +1,4 @@
-//! Sandboxed live flake attribute inspector (`agent-docs/nix-forge-ux-plan.md` §8.4).
+//! The value of a flake attribute, for the inspector of the Flake page.
 //!
 //! Evaluates a single flake attribute path (e.g.
 //! `nixosConfigurations.prod.config.services.nginx.virtualHosts`) strictly offline inside a
@@ -7,7 +7,7 @@
 //! exploring nested NixOS options feels instant.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use jj_lib::object_id::ObjectId as _;
@@ -20,7 +20,8 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::ci::{self, CacheAccess, guest};
-use crate::server::ci_automation::{self, Manifest};
+use crate::server::ci_automation;
+use crate::server::ci_manifest::Manifest;
 use crate::server::ci_shelter_pins::require_ci_output;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::storage::ProjectPath;
@@ -63,7 +64,7 @@ fn count_evaluation(user: &UserId, now: Instant) -> ApiResult<()> {
 
 /// Result of inspecting a single flake attribute path.
 #[treat::schema]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FlakeAttrEvalResult {
     pub commit_id: String,
     pub attr_path: String,
@@ -236,88 +237,93 @@ pub(crate) async fn inspect_flake_attr_inner(
         return Ok(hit);
     }
 
-    // Prefer live strictly-offline Playpen VM evaluation when local CI is configured.
-    if let Some(runner) = &state.ci {
-        // Checks and trunk builds need the slot too, so nobody waits here in front of them.
-        let _permit = runner.slot.try_acquire().map_err(|_| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "eval_busy",
-                "The sandbox runner is busy with another job; try again soon",
+    let evaluated = match &state.ci {
+        Some(runner) => evaluate(state, runner, viewer, project_id, &commit_id, &attr_path).await?,
+        None => from_manifest(state, project_id, &commit_id, &attr_path).await?,
+    };
+    let result = FlakeAttrEvalResult {
+        commit_id,
+        attr_path,
+        ..evaluated
+    };
+    cache_put(cache_key, result.clone());
+    Ok(result)
+}
+
+/// Evaluates `attr_path` in an offline VM.
+async fn evaluate(
+    state: &AppState,
+    runner: &Arc<ci::Runner>,
+    viewer: &UserId,
+    project: &ProjectId,
+    commit: &str,
+    attr_path: &str,
+) -> ApiResult<FlakeAttrEvalResult> {
+    // Checks and trunk builds need the slot too, so nobody waits here in front of them.
+    let _permit = runner.slot.try_acquire().map_err(|_| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "eval_busy",
+            "The sandbox runner is busy with another job; try again soon",
+        )
+    })?;
+    count_evaluation(viewer, Instant::now())?;
+    let checkout = ci::export_source(state, project, commit)
+        .await
+        .map_err(|err| ApiError::internal(format!("could not export commit: {err:#}")))?;
+    if !checkout.has_flake()? {
+        return Err(ApiError::bad_request(
+            "no_flake",
+            "This revision has no flake.nix at its root",
+        ));
+    }
+    let guest = guest::start(state, runner, &checkout, None, None, CacheAccess::Read)
+        .await
+        .map_err(|err| {
+            ApiError::bad_request(
+                "eval_setup_failed",
+                format!("Could not prepare offline evaluation sandbox: {err:#}"),
             )
         })?;
-        count_evaluation(viewer, Instant::now())?;
-        let checkout = ci::export_source(state, project_id, &commit_id)
-            .await
-            .map_err(|err| ApiError::internal(format!("could not export commit: {err:#}")))?;
-        if !checkout.has_flake()? {
-            return Err(ApiError::bad_request(
-                "no_flake",
-                "This revision has no flake.nix at its root",
-            ));
-        }
-        let guest = guest::start(state, runner, &checkout, None, None, CacheAccess::Read)
-            .await
-            .map_err(|err| {
-                ApiError::bad_request(
-                    "eval_setup_failed",
-                    format!("Could not prepare offline evaluation sandbox: {err:#}"),
-                )
-            })?;
-        let eval_res =
-            guest::eval_attr(&guest, &attr_path, EVAL_ATTR_TIMEOUT, MAX_ATTR_OUTPUT_BYTES).await;
-        guest.close().await;
+    let eval = guest::eval_attr(&guest, attr_path, EVAL_ATTR_TIMEOUT, MAX_ATTR_OUTPUT_BYTES).await;
+    guest.close().await;
 
-        let eval = eval_res.map_err(|(_, msg)| ApiError::bad_request("eval_failed", msg))?;
-        let raw_text = String::from_utf8_lossy(&eval.value_json).into_owned();
-        let pretty = serde_json::from_str::<JsonValue>(&raw_text)
-            .ok()
-            .and_then(|v| serde_json::to_string_pretty(&v).ok())
-            .unwrap_or(raw_text);
-        let result = FlakeAttrEvalResult {
-            commit_id,
-            attr_path,
-            value_json: pretty,
-            diagnostics: eval.diagnostics,
-            duration_ms: eval.duration_ms as i64,
-            cached: false,
-            truncated: eval.truncated,
-            source: "sandbox".to_owned(),
-        };
-        cache_put(cache_key, result.clone());
-        return Ok(result);
-    }
+    let eval = eval.map_err(|(_, msg)| ApiError::bad_request("eval_failed", msg))?;
+    let text = String::from_utf8_lossy(&eval.value_json).into_owned();
+    let pretty = serde_json::from_str::<JsonValue>(&text)
+        .and_then(|value| serde_json::to_string_pretty(&value));
+    Ok(FlakeAttrEvalResult {
+        value_json: pretty.unwrap_or(text),
+        diagnostics: eval.diagnostics,
+        duration_ms: eval.duration_ms as i64,
+        truncated: eval.truncated,
+        source: "sandbox".to_owned(),
+        ..FlakeAttrEvalResult::default()
+    })
+}
 
-    // Fallback when no local Playpen runner is configured: answer from recorded evaluation manifest
-    // if one exists for this commit.
-    let saved =
-        ci_automation::saved_manifest_for_commit(&state.db, project_id.as_str(), &commit_id)
-            .await?;
-    let manifest = saved
-        .as_deref()
-        .map(ci_automation::decode_stored_manifest)
-        .transpose()
-        .map_err(|err| ApiError::internal(format!("could not read the saved evaluation: {err}")))?;
-    if let Some(pretty) = manifest.and_then(|manifest| lookup_in_manifest(&manifest, &attr_path)) {
-        let result = FlakeAttrEvalResult {
-            commit_id,
-            attr_path,
-            value_json: pretty,
-            diagnostics: String::new(),
-            duration_ms: 0,
-            cached: false,
-            truncated: false,
-            source: "manifest".to_owned(),
-        };
-        cache_put(cache_key, result.clone());
-        return Ok(result);
-    }
-
-    Err(ApiError::new(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "eval_unavailable",
-        "Live flake attribute evaluation requires a local Playpen sandbox runner (no cached manifest matched this attribute path)",
-    ))
+/// What the recorded evaluation of `commit` says about `attr_path`.
+async fn from_manifest(
+    state: &AppState,
+    project: &ProjectId,
+    commit: &str,
+    attr_path: &str,
+) -> ApiResult<FlakeAttrEvalResult> {
+    let manifest =
+        ci_automation::saved_manifest_for_commit(&state.db, project.as_str(), commit).await?;
+    let value = manifest.and_then(|manifest| lookup_in_manifest(&manifest, attr_path));
+    let value_json = value.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "eval_unavailable",
+            "Live flake attribute evaluation requires a local Playpen sandbox runner (no cached manifest matched this attribute path)",
+        )
+    })?;
+    Ok(FlakeAttrEvalResult {
+        value_json,
+        source: "manifest".to_owned(),
+        ..FlakeAttrEvalResult::default()
+    })
 }
 
 /// Evaluates a single flake attribute path strictly offline for the Flake page inspector. It starts a
@@ -347,6 +353,7 @@ pub async fn inspect_flake_attr(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::ci_manifest;
 
     /// What `playpen-nix-eval` prints, stored and read back as a job does it.
     #[test]
@@ -365,9 +372,9 @@ mod tests {
                   "nixosSummary": { "kernelVersion": "6.12.1" } },
             ],
         });
-        let manifest = ci_automation::parse_manifest(guest.to_string().as_bytes()).unwrap();
+        let manifest = ci_manifest::parse_manifest(guest.to_string().as_bytes()).unwrap();
         let stored = serde_json::to_string(&manifest).unwrap();
-        let manifest = ci_automation::decode_stored_manifest(&stored).unwrap();
+        let manifest = ci_manifest::decode_stored_manifest(&stored).unwrap();
         let look = |path: &str| -> Option<JsonValue> {
             Some(serde_json::from_str(&lookup_in_manifest(&manifest, path)?).unwrap())
         };

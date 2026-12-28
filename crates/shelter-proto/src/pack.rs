@@ -50,16 +50,16 @@ pub const CHECKSUM_LEN: usize = 32;
 const END_MARKER: u8 = 0;
 /// Starts an abort record (fetch responses with the `abort-record`
 /// capability only).
-pub const ABORT_MARKER: u8 = 0xff;
+const ABORT_MARKER: u8 = 0xff;
 /// Largest `Error` message an abort record may carry.
 const MAX_ABORT_LEN: u64 = 1 << 20;
 
 /// Default zstd level for newly encoded frames.
 pub const DEFAULT_COMPRESSION_LEVEL: i32 = 3;
 /// Payloads smaller than this are always sent raw.
-pub const MIN_COMPRESS_SIZE: usize = 64;
+const MIN_COMPRESS_SIZE: usize = 64;
 /// Largest window (log2) a delta frame may use. Receivers MUST support it.
-pub const MAX_WINDOW_LOG: u32 = 27;
+const MAX_WINDOW_LOG: u32 = 27;
 /// Delta compression is only attempted if base + payload fit in the window.
 pub const MAX_DELTA_INPUT: usize = 1 << MAX_WINDOW_LOG;
 /// Deltas of payloads up to this size are also compared with plain zstd.
@@ -224,15 +224,35 @@ impl Frame<'_> {
     /// Decodes this frame's payload. `base_payload` must be the payload of
     /// `self.base` for delta frames.
     pub fn decode(&self, base_payload: Option<&[u8]>, max_size: u64) -> Result<Vec<u8>, PackError> {
-        decode_payload(
-            self.kind,
-            self.id,
-            self.encoding,
-            self.data,
-            self.size,
-            base_payload,
-            max_size,
-        )
+        if self.size > max_size {
+            return Err(PackError::TooLarge {
+                kind: self.kind,
+                id: short_hex(self.id),
+                size: self.size,
+                limit: max_size,
+            });
+        }
+        let decode_err = |source: PayloadError| PackError::Decode {
+            kind: self.kind,
+            id: short_hex(self.id),
+            source,
+        };
+        let size = self.size as usize;
+        let out = match self.encoding {
+            Encoding::Raw => self.data.to_vec(),
+            Encoding::Zstd => decompress(self.data, size, None).map_err(decode_err)?,
+            Encoding::ZstdDelta => {
+                let base = base_payload.ok_or_else(|| decode_err(PayloadError::MissingBase))?;
+                decompress(self.data, size, Some(base)).map_err(decode_err)?
+            }
+        };
+        if out.len() != size {
+            return Err(decode_err(PayloadError::SizeMismatch {
+                decoded: out.len(),
+                declared: size,
+            }));
+        }
+        Ok(out)
     }
 }
 
@@ -864,7 +884,7 @@ fn window_limited_dctx<'a>() -> Result<zstd_safe::DCtx<'a>, PayloadError> {
 }
 
 /// Compresses `payload` using `base` as a raw-content prefix dictionary.
-pub fn compress_delta(payload: &[u8], base: &[u8], level: i32) -> Result<Vec<u8>, PackError> {
+fn compress_delta(payload: &[u8], base: &[u8], level: i32) -> Result<Vec<u8>, PackError> {
     let mut cctx = zstd_safe::CCtx::create();
     cctx.set_parameter(zstd_safe::CParameter::CompressionLevel(level))
         .map_err(compress_err)?;
@@ -877,47 +897,6 @@ pub fn compress_delta(payload: &[u8], base: &[u8], level: i32) -> Result<Vec<u8>
     cctx.ref_prefix(base).map_err(compress_err)?;
     let mut out = Vec::with_capacity(zstd_safe::compress_bound(payload.len()));
     cctx.compress2(&mut out, payload).map_err(compress_err)?;
-    Ok(out)
-}
-
-/// Decodes a frame payload.
-pub fn decode_payload(
-    kind: ObjectKind,
-    id: &[u8],
-    encoding: Encoding,
-    data: &[u8],
-    size: u64,
-    base_payload: Option<&[u8]>,
-    max_size: u64,
-) -> Result<Vec<u8>, PackError> {
-    if size > max_size {
-        return Err(PackError::TooLarge {
-            kind,
-            id: short_hex(id),
-            size,
-            limit: max_size,
-        });
-    }
-    let decode_err = |source: PayloadError| PackError::Decode {
-        kind,
-        id: short_hex(id),
-        source,
-    };
-    let size = size as usize;
-    let out = match encoding {
-        Encoding::Raw => data.to_vec(),
-        Encoding::Zstd => decompress(data, size, None).map_err(decode_err)?,
-        Encoding::ZstdDelta => {
-            let base = base_payload.ok_or_else(|| decode_err(PayloadError::MissingBase))?;
-            decompress(data, size, Some(base)).map_err(decode_err)?
-        }
-    };
-    if out.len() != size {
-        return Err(decode_err(PayloadError::SizeMismatch {
-            decoded: out.len(),
-            declared: size,
-        }));
-    }
     Ok(out)
 }
 
@@ -979,7 +958,7 @@ fn decompress(data: &[u8], size: usize, prefix: Option<&[u8]>) -> Result<Vec<u8>
             .map_err(decompress_err)?
             == 0
         {
-            break;
+            return Ok(out);
         }
         if (input.pos(), output.pos()) == before {
             return Err(if output.pos() >= size {
@@ -989,8 +968,6 @@ fn decompress(data: &[u8], size: usize, prefix: Option<&[u8]>) -> Result<Vec<u8>
             });
         }
     }
-    drop(output);
-    Ok(out)
 }
 
 /// Decodes the first bytes of the payload of a `zstd` frame from its `data` as the data arrives,
@@ -1002,7 +979,7 @@ pub struct ZstdHead {
 }
 
 impl ZstdHead {
-    /// A decoder of at most `limit` bytes, with the window limit of [`decode_payload`].
+    /// A decoder of at most `limit` bytes, with the window limit of [`Frame::decode`].
     pub fn new(limit: usize) -> Result<Self, PayloadError> {
         Ok(Self {
             dctx: window_limited_dctx()?,
@@ -1050,7 +1027,7 @@ pub struct ZstdPieces {
 }
 
 impl ZstdPieces {
-    /// A decoder with the window limit of [`decode_payload`].
+    /// A decoder with the window limit of [`Frame::decode`].
     pub fn new() -> Result<Self, PayloadError> {
         Ok(Self {
             dctx: window_limited_dctx()?,
@@ -1114,20 +1091,17 @@ impl From<&Frame<'_>> for OwnedFrame {
 }
 
 impl OwnedFrame {
-    pub fn as_frame(&self) -> Frame<'_> {
-        Frame {
+    /// Decodes this frame's payload; see [`Frame::decode`].
+    pub fn decode(&self, base_payload: Option<&[u8]>, max_size: u64) -> Result<Vec<u8>, PackError> {
+        let frame = Frame {
             kind: self.kind,
             encoding: self.encoding,
             id: &self.id,
             base: self.base.as_deref(),
             size: self.size,
             data: &self.data,
-        }
-    }
-
-    /// Decodes this frame's payload; see [`Frame::decode`].
-    pub fn decode(&self, base_payload: Option<&[u8]>, max_size: u64) -> Result<Vec<u8>, PackError> {
-        self.as_frame().decode(base_payload, max_size)
+        };
+        frame.decode(base_payload, max_size)
     }
 }
 
@@ -1277,30 +1251,29 @@ mod tests {
         let mut target = base.clone();
         target.extend_from_slice(b"appended line\n");
         let delta = compress_delta(&target, &base, 3).unwrap();
-        let result = decode_payload(
-            ObjectKind::File,
-            &[1; 20],
-            Encoding::ZstdDelta,
-            &delta,
-            target.len() as u64,
-            Some(&other),
-            u64::MAX,
-        );
+        let frame = Frame {
+            kind: ObjectKind::File,
+            encoding: Encoding::ZstdDelta,
+            id: &[1; 20],
+            base: Some(&[2; 20]),
+            size: target.len() as u64,
+            data: &delta,
+        };
+        let result = frame.decode(Some(&other), u64::MAX);
         assert!(result.is_err() || result.unwrap() != target);
     }
 
     #[test]
     fn size_limit_is_enforced() {
-        let err = decode_payload(
-            ObjectKind::File,
-            &[1; 20],
-            Encoding::Raw,
-            b"abc",
-            3,
-            None,
-            2,
-        )
-        .unwrap_err();
+        let frame = Frame {
+            kind: ObjectKind::File,
+            encoding: Encoding::Raw,
+            id: &[1; 20],
+            base: None,
+            size: 3,
+            data: b"abc",
+        };
+        let err = frame.decode(None, 2).unwrap_err();
         assert!(matches!(err, PackError::TooLarge { .. }));
     }
 

@@ -39,22 +39,6 @@ pub struct Model {
     pub work_item: BelongsTo<super::work_item::Entity>,
     #[sea_orm(belongs_to, from = "author_id", to = "id", on_delete = "Cascade")]
     pub author: BelongsTo<super::user::Entity>,
-    #[sea_orm(has_many)]
-    pub merge_groups: HasMany<super::proposal_merge_group::Entity>,
-    #[sea_orm(has_many)]
-    pub reviews: HasMany<super::proposal_review::Entity>,
-    #[sea_orm(has_many)]
-    pub diff_threads: HasMany<super::proposal_diff_thread::Entity>,
-    #[sea_orm(has_many)]
-    pub file_views: HasMany<super::proposal_file_view::Entity>,
-    #[sea_orm(has_many)]
-    pub change_reviews: HasMany<super::proposal_change_review::Entity>,
-    #[sea_orm(has_many)]
-    pub revisions: HasMany<super::proposal_revision::Entity>,
-    #[sea_orm(has_many)]
-    pub events: HasMany<super::proposal_event::Entity>,
-    #[sea_orm(has_many, via = "proposal_issue")]
-    pub issues: HasMany<super::issue::Entity>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

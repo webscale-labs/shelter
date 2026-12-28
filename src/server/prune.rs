@@ -37,9 +37,10 @@ use crate::server::project::Overlay;
 use crate::server::project::PackMeta;
 use crate::server::project::Project;
 use crate::server::project::ProjectSource;
-use crate::server::project::Registry;
 use crate::server::push;
+use crate::server::registry::Registry;
 use crate::server::storage::HiddenRef;
+use crate::server::storage::Known;
 use crate::server::storage::MAX_PUBLISH_ATTEMPTS;
 use crate::server::storage::ProjectPath;
 use crate::server::storage::Storage;
@@ -143,7 +144,8 @@ pub async fn prune(
         op.packs = vec![pack_id.clone()];
         op.added_packs = vec![pack_id];
         let seq = op.seq;
-        if !storage.publish_prune(project.id, &op, &hidden).await? {
+        let published = storage.publish_checked(project.id, &op, Known::Hidden(&hidden));
+        if !published.await? {
             tracing::info!(project = %key, attempt, "another writer published operation {seq}; starting over");
             continue;
         }

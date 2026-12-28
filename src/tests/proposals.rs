@@ -23,6 +23,7 @@ use super::objects::{Objects, change};
 use super::{code, update};
 use crate::AppState;
 use crate::server::ci_runners;
+use crate::server::db::write_txn;
 use crate::server::entities::{
     issue, project, proposal, proposal_event, proposal_merge_group, proposal_revision, work_item,
 };
@@ -31,7 +32,6 @@ use crate::server::enums::{
     WorkItemKind,
 };
 use crate::server::project::{Limits, Project};
-use crate::server::projects;
 use crate::server::proposals::access;
 use crate::server::proposals::indexer;
 use crate::server::proposals::rows;
@@ -83,15 +83,8 @@ async fn bookmark_and_anonymous_proposals_record_revisions_and_guard_pushes() {
     let a = objects.commit_files(10, &[&t1], "a\n\nbody", A_TXT);
     let b = objects.commit_files(11, &[&a], "b", A_TXT);
     let c = objects.commit_files(12, &[&b], "c", A_TXT);
-    f.push(
-        objects,
-        vec![
-            update("main", None, Some(&t1)),
-            update("feature", None, Some(&c)),
-            update("landed", None, Some(&t1)),
-        ],
-    )
-    .await;
+    f.push_new(objects, &[("main", &t1), ("feature", &c), ("landed", &t1)])
+        .await;
 
     // Nothing is written for an invalid create.
     let create = |source: Value, cuts: Vec<String>| json!({ "title": " Feature ", "body": "Adds it", "source": source, "cuts": cuts });
@@ -138,16 +131,12 @@ async fn bookmark_and_anonymous_proposals_record_revisions_and_guard_pushes() {
     assert!(f.row(1).await.is_none());
 
     // A bookmark proposal: revision 1 from the current view.
-    let (status, detail) = f
-        .rest(
+    let detail = f
+        .propose(
             &f.alice,
-            "POST",
-            "proposals",
-            &[],
-            Some(create(json!({ "bookmark": "feature" }), vec![change(11)])),
+            create(json!({ "bookmark": "feature" }), vec![change(11)]),
         )
         .await;
-    assert_eq!(status, StatusCode::CREATED, "{detail}");
     let summary = &detail["proposal"];
     assert_eq!(summary["number"], 1);
     assert_eq!(summary["title"], "Feature");
@@ -224,16 +213,9 @@ async fn bookmark_and_anonymous_proposals_record_revisions_and_guard_pushes() {
     let g = objects.commit_files(21, &[&e], "g", A_TXT);
     let pack = f.upload(objects).await;
     let anonymous = json!({ "anonymous": { "head_commit_id": hex::encode(&g), "packs": [pack] } });
-    let (status, detail) = f
-        .rest(
-            &f.alice,
-            "POST",
-            "proposals",
-            &[],
-            Some(create(anonymous, vec![change(20)])),
-        )
+    let detail = f
+        .propose(&f.alice, create(anonymous, vec![change(20)]))
         .await;
-    assert_eq!(status, StatusCode::CREATED, "{detail}");
     assert_eq!(detail["proposal"]["number"], 2);
     assert_eq!(detail["proposal"]["source_ref"], "pr-2");
     assert_eq!(detail["proposal"]["source_kind"], "anonymous");
@@ -491,25 +473,13 @@ async fn cut_points_validate_and_reconcile_after_a_squash() {
     let q = objects.commit_files(31, &[&p], "q", A_TXT);
     let r = objects.commit_files(32, &[&q], "r", A_TXT);
     let s = objects.commit_files(33, &[&r], "s", A_TXT);
-    f.push(
-        objects,
-        vec![
-            update("main", None, Some(&t1)),
-            update("diamond", None, Some(&d)),
-            update("linear", None, Some(&s)),
-        ],
+    f.push_new(objects, &[("main", &t1), ("diamond", &d), ("linear", &s)])
+        .await;
+    f.propose(
+        &f.alice,
+        json!({ "title": "Diamond", "source": { "bookmark": "diamond" } }),
     )
     .await;
-    let (status, _) = f
-        .rest(
-            &f.alice,
-            "POST",
-            "proposals",
-            &[],
-            Some(json!({ "title": "Diamond", "source": { "bookmark": "diamond" } })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED);
 
     for (cut, problem) in [(11, "a parallel branch"), (14, "head"), (40, "not in")] {
         let (status, body) = f
@@ -609,9 +579,11 @@ async fn cut_points_validate_and_reconcile_after_a_squash() {
     }
 
     // Squashing q into r breaks the cut at q, which snaps to p.
-    let (status, _) = f.rest(&f.alice, "POST", "proposals", &[], Some(json!({ "title": "Linear", "source": { "bookmark": "linear" }, "cuts": [change(31)] })))
-        .await;
-    assert_eq!(status, StatusCode::CREATED);
+    f.propose(
+        &f.alice,
+        json!({ "title": "Linear", "source": { "bookmark": "linear" }, "cuts": [change(31)] }),
+    )
+    .await;
     let mut objects = Objects::new();
     let r2 = objects.commit_files(32, &[&p], "q and r", A_TXT);
     let s2 = objects.commit_files(33, &[&r2], "s", A_TXT);
@@ -638,23 +610,17 @@ async fn cut_points_validate_and_reconcile_after_a_squash() {
 #[tokio::test]
 async fn closing_deletes_the_anonymous_ref_and_reopening_recreates_it() {
     let f = Fixture::new().await;
-    let mut objects = Objects::new();
-    let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
-    f.push(objects, vec![update("main", None, Some(&t1))]).await;
+    let t1 = f.push_files(A_TXT).await;
     let mut objects = Objects::new();
     let e = objects.commit_files(20, &[&t1], "e", A_TXT);
     let pack = f.upload(objects).await;
     let source = json!({ "anonymous": { "head_commit_id": hex::encode(&e), "packs": [pack] } });
-    let (status, detail) = f
-        .rest(
+    let detail = f
+        .propose(
             &f.alice,
-            "POST",
-            "proposals",
-            &[],
-            Some(json!({ "title": "Anon", "source": source, "draft": true })),
+            json!({ "title": "Anon", "source": source, "draft": true }),
         )
         .await;
-    assert_eq!(status, StatusCode::CREATED, "{detail}");
     assert_eq!(detail["proposal"]["state"], "draft");
     assert_eq!(detail["groups"][0]["gates"]["draft"], true);
 
@@ -781,19 +747,9 @@ async fn insert_anonymous(f: &Fixture, number: i32) -> proposal::Model {
     proposal_merge_group::ActiveModel {
         id: Set(ProposalMergeGroupId::new()),
         proposal_id: Set(proposal.id.clone()),
-        title: Set(None),
         state: Set(ProposalGroupState::Open),
-        boundary_change_id: Set(None),
-        merge_order: Set(None),
-        merge_strategy: Set(None),
-        merged_by_id: Set(None),
-        merged_op_seq: Set(None),
-        merged_base_commit_id: Set(None),
-        merged_head_commit_id: Set(None),
-        merged_change_ids: Set(None),
-        merged_at: Set(None),
         created_at: Set(now),
-        updated_at: Set(now),
+        ..Default::default()
     }
     .insert(&f.state.db)
     .await
@@ -807,24 +763,12 @@ async fn the_indexer_is_idempotent_and_recovers_crashed_creates() {
     let mut objects = Objects::new();
     let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
     let a = objects.commit_files(10, &[&t1], "a", A_TXT);
-    f.push(
-        objects,
-        vec![
-            update("main", None, Some(&t1)),
-            update("feature", None, Some(&a)),
-        ],
+    f.push_new(objects, &[("main", &t1), ("feature", &a)]).await;
+    f.propose(
+        &f.alice,
+        json!({ "title": "Feature", "source": { "bookmark": "feature" } }),
     )
     .await;
-    let (status, _) = f
-        .rest(
-            &f.alice,
-            "POST",
-            "proposals",
-            &[],
-            Some(json!({ "title": "Feature", "source": { "bookmark": "feature" } })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED);
     let mut objects = Objects::new();
     let b = objects.commit_files(11, &[&a], "b", A_TXT);
     f.push(objects, vec![update("feature", Some(&a), Some(&b))])
@@ -913,16 +857,14 @@ async fn the_indexer_is_idempotent_and_recovers_crashed_creates() {
 #[tokio::test]
 async fn the_indexer_waits_for_another_writer() {
     let f = Fixture::new().await;
-    let mut objects = Objects::new();
-    let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
-    f.push(objects, vec![update("main", None, Some(&t1))]).await;
+    f.push_files(A_TXT).await;
     let project = f.project().await;
     project::Entity::update_many()
         .col_expr(project::Column::ProposalsOpSeq, Expr::value(0))
         .exec(&f.state.db)
         .await
         .unwrap();
-    let other = projects::write_txn(&f.state).await.unwrap();
+    let other = write_txn(&f.state.db).await.unwrap();
     let state = f.state.clone();
     let run = tokio::spawn(async move {
         indexer::index_project_with_automation(&state, &project, None, true).await
@@ -941,30 +883,16 @@ async fn a_failed_index_run_is_tried_again() {
     let mut objects = Objects::new();
     let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
     let a = objects.commit_files(10, &[&t1], "a", A_TXT);
-    let bookmarks = [("main", &t1), ("feature", &a)].map(|(name, id)| update(name, None, Some(id)));
-    f.push(objects, bookmarks.to_vec()).await;
+    f.push_new(objects, &[("main", &t1), ("feature", &a)]).await;
     let create = json!({ "title": "Feature", "source": { "bookmark": "feature" } });
-    let (status, _) = f
-        .rest(&f.alice, "POST", "proposals", &[], Some(create))
-        .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let pool = f.store.storage.pool();
-    sqlx::query(
-        "CREATE TRIGGER broken BEFORE INSERT ON proposal_revisions
-         BEGIN SELECT RAISE(ABORT, 'broken'); END",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
+    f.propose(&f.alice, create).await;
+    super::refuse(&f.state.db, "INSERT ON proposal_revisions").await;
     let mut objects = Objects::new();
     let b = objects.commit_files(11, &[&a], "b", A_TXT);
     f.push(objects, vec![update("feature", Some(&a), Some(&b))])
         .await;
     assert_eq!(f.revisions(1).await.len(), 1);
-    sqlx::query("DROP TRIGGER broken")
-        .execute(pool)
-        .await
-        .unwrap();
+    super::accept(&f.state.db).await;
     let recorded = async {
         while f.revisions(1).await.len() < 2 {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1008,9 +936,7 @@ async fn index_again(state: &AppState, project: &Arc<Project>) {
 #[tokio::test]
 async fn a_start_queues_the_trunk_job_that_a_stop_lost_for_a_remote_runner() {
     let f = Fixture::new().await;
-    let mut objects = Objects::new();
-    let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
-    f.push(objects, vec![update("main", None, Some(&t1))]).await;
+    let t1 = f.push_files(A_TXT).await;
     assert_eq!(sandbox_jobs(&f).await, Vec::<String>::new());
     // As if nothing had been indexed yet.
     project::Entity::update_many()
@@ -1080,9 +1006,7 @@ async fn a_push_to_the_former_trunk_through_a_stale_project_is_no_trunk_job() {
 #[tokio::test]
 async fn a_push_to_a_later_trunk_is_no_trunk_job() {
     let f = Fixture::new().await;
-    let mut objects = Objects::new();
-    let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
-    f.push(objects, vec![update("main", None, Some(&t1))]).await;
+    let t1 = f.push_files(A_TXT).await;
     let mut objects = Objects::new();
     let docs = objects.commit_files(2, &[&t1], "docs", A_TXT);
     let request = super::push_request(objects.finish(), vec![update("docs", None, Some(&docs))]);
@@ -1113,14 +1037,7 @@ async fn the_indexer_queues_sandbox_jobs_for_accepted_moves() {
     let mut objects = Objects::new();
     let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
     let c = objects.commit_files(10, &[&t1], "c", A_TXT);
-    f.push(
-        objects,
-        vec![
-            update("main", None, Some(&t1)),
-            update("feature", None, Some(&c)),
-        ],
-    )
-    .await;
+    f.push_new(objects, &[("main", &t1), ("feature", &c)]).await;
     let project = f.project().await;
     let t1_hex = hex::encode(&t1);
 
@@ -1324,29 +1241,17 @@ async fn creates_and_closes_pin_and_crashed_closes_and_reopens_converge() {
     let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
     let a = objects.commit_files(10, &[&t1], "a", A_TXT);
     let a2 = objects.commit_files(11, &[&t1], "a2", A_TXT);
-    f.push(
-        objects,
-        vec![
-            update("main", None, Some(&t1)),
-            update("feature", None, Some(&a)),
-            update("spare", None, Some(&a2)),
-        ],
-    )
-    .await;
+    f.push_new(objects, &[("main", &t1), ("feature", &a), ("spare", &a2)])
+        .await;
     let project = f.project().await;
 
     // A create pins the head and base it recorded; closing a bookmark proposal keeps them
     // pinned, so rewriting the bookmark afterwards loses nothing.
-    let (status, detail) = f
-        .rest(
-            &f.alice,
-            "POST",
-            "proposals",
-            &[],
-            Some(json!({ "title": "Feature", "source": { "bookmark": "feature" } })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{detail}");
+    f.propose(
+        &f.alice,
+        json!({ "title": "Feature", "source": { "bookmark": "feature" } }),
+    )
+    .await;
     assert!(pinned(&project, &a) && pinned(&project, &t1));
     let (status, detail) = f
         .rest(
@@ -1368,16 +1273,9 @@ async fn creates_and_closes_pin_and_crashed_closes_and_reopens_converge() {
     let e = objects.commit_files(20, &[&t1], "e", A_TXT);
     let pack = f.upload(objects).await;
     let source = json!({ "anonymous": { "head_commit_id": hex::encode(&e), "packs": [pack] } });
-    let (status, detail) = f
-        .rest(
-            &f.alice,
-            "POST",
-            "proposals",
-            &[],
-            Some(json!({ "title": "Anon", "source": source })),
-        )
+    let detail = f
+        .propose(&f.alice, json!({ "title": "Anon", "source": source }))
         .await;
-    assert_eq!(status, StatusCode::CREATED, "{detail}");
     assert_eq!(detail["proposal"]["source_ref"], "pr-2");
     let deleted = push::publish(
         &project,
@@ -1447,9 +1345,7 @@ async fn creates_and_closes_pin_and_crashed_closes_and_reopens_converge() {
 #[tokio::test]
 async fn creates_skip_orphaned_proposal_refs_and_startup_deletes_them() {
     let f = Fixture::new().await;
-    let mut objects = Objects::new();
-    let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
-    f.push(objects, vec![update("main", None, Some(&t1))]).await;
+    let t1 = f.push_files(A_TXT).await;
     let project = f.project().await;
     // `pr-1` without a proposal: a create whose rows were deleted after its ref published.
     let mut objects = Objects::new();
@@ -1474,16 +1370,9 @@ async fn creates_skip_orphaned_proposal_refs_and_startup_deletes_them() {
 
     // A new anonymous proposal with the same head does not inherit `pr-1`.
     let source = json!({ "anonymous": { "head_commit_id": hex::encode(&orphan), "packs": [] } });
-    let (status, detail) = f
-        .rest(
-            &f.alice,
-            "POST",
-            "proposals",
-            &[],
-            Some(json!({ "title": "Anon", "source": source })),
-        )
+    let detail = f
+        .propose(&f.alice, json!({ "title": "Anon", "source": source }))
         .await;
-    assert_eq!(status, StatusCode::CREATED, "{detail}");
     assert_eq!(detail["proposal"]["number"], 2);
     assert_eq!(detail["proposal"]["source_ref"], "pr-2");
 
@@ -1505,14 +1394,7 @@ async fn concurrent_creates_from_one_bookmark_open_one_proposal() {
     let mut objects = Objects::new();
     let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
     let a = objects.commit_files(10, &[&t1], "a", A_TXT);
-    f.push(
-        objects,
-        vec![
-            update("main", None, Some(&t1)),
-            update("feature", None, Some(&a)),
-        ],
-    )
-    .await;
+    f.push_new(objects, &[("main", &t1), ("feature", &a)]).await;
     let body = json!({ "title": "Feature", "source": { "bookmark": "feature" } });
     let (one, two) = tokio::join!(
         f.rest(&f.alice, "POST", "proposals", &[], Some(body.clone())),
@@ -1600,22 +1482,12 @@ async fn patch_edits_the_issues_a_proposal_closes() {
     let mut objects = Objects::new();
     let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
     let a = objects.commit_files(10, &[&t1], "a", A_TXT);
-    f.push(
-        objects,
-        vec![
-            update("main", None, Some(&t1)),
-            update("feature", None, Some(&a)),
-        ],
-    )
-    .await;
+    f.push_new(objects, &[("main", &t1), ("feature", &a)]).await;
     insert_issue(&f, 1).await;
     insert_issue(&f, 2).await;
 
     let create = json!({ "title": "Feature", "source": { "bookmark": "feature" } });
-    let (status, detail) = f
-        .rest(&f.alice, "POST", "proposals", &[], Some(create))
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{detail}");
+    let detail = f.propose(&f.alice, create).await;
     assert_eq!(issue_numbers(&detail), [0; 0]);
     let resource = format!("proposals/{}", detail["proposal"]["number"]);
     let patch = |body: Value| f.rest(&f.alice, "PATCH", &resource, &[], Some(body));
@@ -1649,14 +1521,7 @@ async fn a_new_title_is_one_line_and_an_old_one_stays() {
     let mut objects = Objects::new();
     let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
     let a = objects.commit_files(10, &[&t1], "a", A_TXT);
-    f.push(
-        objects,
-        vec![
-            update("main", None, Some(&t1)),
-            update("feature", None, Some(&a)),
-        ],
-    )
-    .await;
+    f.push_new(objects, &[("main", &t1), ("feature", &a)]).await;
     let bad = [
         "a\nb",
         "a\r\nb",
@@ -1721,8 +1586,7 @@ async fn a_create_whose_client_leaves_is_finished_or_never_started() {
     let mut objects = Objects::new();
     let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
     let a = objects.commit_files(10, &[&t1], "a", &[("a.txt", "b\n")]);
-    let bookmarks = [("main", &t1), ("a", &a)].map(|(name, id)| update(name, None, Some(id)));
-    f.push(objects, bookmarks.to_vec()).await;
+    f.push_new(objects, &[("main", &t1), ("a", &a)]).await;
     let project_id = rows::project_id(&*f.project().await);
     let path = f.project_path();
     for wait in 0..12 {
@@ -1757,9 +1621,7 @@ async fn a_create_whose_client_leaves_is_finished_or_never_started() {
 #[tokio::test]
 async fn the_indexer_deletes_a_proposal_that_never_got_its_ref() {
     let f = Fixture::new().await;
-    let mut objects = Objects::new();
-    let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
-    f.push(objects, vec![update("main", None, Some(&t1))]).await;
+    let t1 = f.push_files(A_TXT).await;
     insert_anonymous(&f, 5).await;
     let mut objects = Objects::new();
     let t2 = objects.commit_files(2, &[&t1], "trunk 2", A_TXT);
@@ -1774,8 +1636,7 @@ async fn limits_of_titles_descriptions_and_offsets() {
     let mut objects = Objects::new();
     let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
     let a = objects.commit_files(10, &[&t1], "a", &[("a.txt", "b\n")]);
-    let bookmarks = [("main", &t1), ("a", &a)].map(|(name, id)| update(name, None, Some(id)));
-    f.push(objects, bookmarks.to_vec()).await;
+    f.push_new(objects, &[("main", &t1), ("a", &a)]).await;
     let create = async |title: usize, body: usize| {
         let source = json!({ "bookmark": "a" });
         let input =
@@ -1806,8 +1667,7 @@ async fn an_edit_form_changes_only_what_its_user_changed() {
     let mut objects = Objects::new();
     let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
     let a = objects.commit_files(10, &[&t1], "a", &[("a.txt", "b\n")]);
-    let bookmarks = [("main", &t1), ("a", &a)].map(|(name, id)| update(name, None, Some(id)));
-    f.push(objects, bookmarks.to_vec()).await;
+    f.push_new(objects, &[("main", &t1), ("a", &a)]).await;
     let input = json!({ "title": "Old", "body": "one\ntwo", "source": { "bookmark": "a" } });
     let created = f.rest(&f.alice, "POST", "proposals", &[], Some(input));
     assert_eq!(created.await.0, StatusCode::CREATED);

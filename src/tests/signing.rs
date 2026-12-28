@@ -17,11 +17,10 @@ use treat::axum::response::Response;
 use treat::extract::FromTreatRequest as _;
 
 use super::objects::{COMMIT_TIME, change, commit_body, git_format};
-use super::{TestStore, TestUser, body_bytes, insert_user, user_with_token};
+use super::{TestUser, body_bytes, insert_user, server, user_with_token};
 use crate::AppState;
 use crate::server::auth::ApiCaller;
 use crate::server::enums::ProjectRole;
-use crate::server::project::Limits;
 use crate::server::projects::MergeRules;
 use crate::server::proposals::stack::{self, DependencyGate, GroupStatus, Stack, StackCommit};
 use crate::server::signing::{self, CommitSignature, KeyRing};
@@ -107,8 +106,7 @@ async fn proof(state: &AppState, caller: &TestUser, key: &PrivateKey, title: &st
 
 #[tokio::test]
 async fn signatures_verify_only_with_registered_keys_of_active_users() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
+    let (_store, state, _) = server().await;
     let alice = insert_user(&state, "alice", false).await;
     let registered = key(1, "alice@laptop");
     let stranger = key(2, "");
@@ -173,8 +171,7 @@ async fn signatures_verify_only_with_registered_keys_of_active_users() {
 
 #[tokio::test]
 async fn rest_adds_lists_and_deletes_signing_keys() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
+    let (_store, state, _) = server().await;
     let alice = user_with_token(&state, "alice", false).await;
     let bob = user_with_token(&state, "bob", false).await;
     let laptop = key(1, "alice@laptop");
@@ -239,8 +236,7 @@ async fn rest_adds_lists_and_deletes_signing_keys() {
 /// Nobody registers a key they can't sign with, and a proof serves only who got its challenge.
 #[tokio::test]
 async fn a_key_needs_a_proof_of_its_owner() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
+    let (_store, state, _) = server().await;
     let alice = user_with_token(&state, "alice", false).await;
     let mallory = user_with_token(&state, "mallory", false).await;
     let laptop = key(1, "");
@@ -300,10 +296,9 @@ async fn a_key_needs_a_proof_of_its_owner() {
 /// The command that the settings page shows, with each kind of key that `ssh-keygen` makes.
 #[tokio::test]
 async fn ssh_keygen_proves_keys_of_each_algorithm() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
+    let (_store, state, _) = server().await;
     let alice = user_with_token(&state, "alice", false).await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = shelter_testing::temp_dir();
     for (kind, bits, algorithm) in [
         ("ed25519", "256", "ssh-ed25519"),
         ("ecdsa", "256", "ecdsa-sha2-nistp256"),
@@ -342,8 +337,7 @@ async fn ssh_keygen_proves_keys_of_each_algorithm() {
 /// A hardware key signs a hash of the application, its flags, its counter, and the data.
 #[tokio::test]
 async fn a_hardware_key_proves_itself() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
+    let (_store, state, _) = server().await;
     let alice = user_with_token(&state, "alice", false).await;
     let device = Ed25519Keypair::from_seed(&[77; 32]);
     let public = KeyData::SkEd25519(SkEd25519::new(device.public, "ssh:"));
@@ -370,8 +364,7 @@ async fn a_hardware_key_proves_itself() {
 
 #[tokio::test]
 async fn signature_gate_needs_verified_signatures() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
+    let (_store, state, _) = server().await;
     let alice = insert_user(&state, "alice", false).await;
     let registered = key(1, "");
     signing_keys::add(&state.db, &alice, "", &public_line(&registered))
@@ -447,8 +440,7 @@ async fn signature_gate_needs_verified_signatures() {
 /// keys as they are now.
 #[tokio::test]
 async fn remembered_signatures_follow_the_registered_keys() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
+    let (_store, state, _) = server().await;
     let alice = insert_user(&state, "alice", false).await;
     let bob = insert_user(&state, "bob", false).await;
     let laptop = key(61, "");

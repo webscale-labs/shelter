@@ -30,8 +30,6 @@ pub struct Model {
     pub proposal: BelongsTo<super::proposal::Entity>,
     #[sea_orm(belongs_to, from = "resolved_by_id", to = "id", on_delete = "SetNull")]
     pub resolved_by: BelongsTo<Option<super::user::Entity>>,
-    #[sea_orm(has_many)]
-    pub comments: HasMany<super::proposal_diff_comment::Entity>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

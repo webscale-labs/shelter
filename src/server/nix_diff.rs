@@ -1,19 +1,20 @@
-//! Closure snapshots (in `dix` v1 JSON format) and Apache-2.0 closure diffing.
+//! Closure snapshots (in `dix` v1 JSON format) and their differences.
 //!
 //! A snapshot captures the runtime closure of one built Nix store path as `{ version: 1, path,
 //! closure: [{ path, narSize }], selected }`. Comparing two snapshots reports total closure size
 //! and path-count deltas along with added, removed, upgraded, downgraded, and rebuilt packages.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use anyhow::{Context as _, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::server::nix_store;
+use crate::server::num::saturating_i64;
 
 /// Format version of `dix snapshot` JSON documents.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+const SNAPSHOT_FORMAT_VERSION: u32 = 1;
 
 const MAX_SNAPSHOT_BYTES: usize = 512 << 10;
 const MAX_CLOSURE_ENTRIES: usize = 2_048;
@@ -214,47 +215,15 @@ pub struct ClosureSnapshotView {
 
 /// Parses the `References:` line of a signed `.narinfo` document into full `/nix/store/...` paths.
 pub fn parse_narinfo_references(narinfo: &str) -> Vec<String> {
-    for line in narinfo.lines() {
-        let Some(rest) = line.strip_prefix("References:") else {
-            continue;
-        };
-        return rest
-            .split_whitespace()
-            .map(|entry| format!("/nix/store/{entry}"))
-            .filter(|path| nix_store::is_store_path(path))
-            .collect();
-    }
-    Vec::new()
+    let line = (narinfo.lines()).find_map(|line| line.strip_prefix("References:"));
+    let paths = line.unwrap_or_default().split_whitespace();
+    paths
+        .map(|entry| format!("/nix/store/{entry}"))
+        .filter(|path| nix_store::is_store_path(path))
+        .collect()
 }
 
 impl ClosureSnapshot {
-    /// Fills empty `references` lists from an external map of `store_path -> references` (such as
-    /// `.narinfo` rows in `shelter_nars` for snapshots recorded before references were stored).
-    pub fn hydrate_references(&mut self, refs_by_hash: &HashMap<String, Vec<String>>) {
-        for entry in &mut self.closure {
-            if !entry.references.is_empty() {
-                continue;
-            }
-            let Some(hash) = entry
-                .path
-                .strip_prefix("/nix/store/")
-                .and_then(|rest| rest.get(..32))
-            else {
-                continue;
-            };
-            if let Some(refs) = refs_by_hash.get(hash) {
-                let mut clean: Vec<String> = refs
-                    .iter()
-                    .filter(|r| r.as_str() != entry.path.as_str())
-                    .cloned()
-                    .collect();
-                clean.sort();
-                clean.dedup();
-                entry.references = clean;
-            }
-        }
-    }
-
     /// Computes shortest reference chains from `self.path` to every reachable entry (BFS) and
     /// incoming reference counts across the closure.
     fn shortest_why_paths(&self) -> (HashMap<&str, Vec<String>>, HashMap<&str, usize>) {
@@ -307,8 +276,6 @@ impl ClosureSnapshot {
 
     /// Converts this validated snapshot into a largest-first [`ClosureSnapshotView`] for the UI.
     pub fn to_view(&self) -> ClosureSnapshotView {
-        let total = total_size(&self.closure);
-        let path_count = i64::try_from(self.closure.len()).unwrap_or(i64::MAX);
         let has_refs = self.closure.iter().any(|e| !e.references.is_empty());
         let (chains, incoming) = if has_refs {
             self.shortest_why_paths()
@@ -319,23 +286,16 @@ impl ClosureSnapshot {
             .closure
             .iter()
             .map(|entry| {
-                let (name, version) = entry
-                    .path
-                    .strip_prefix("/nix/store/")
-                    .and_then(|rest| rest.get(33..))
-                    .map(split_drv_name)
-                    .unwrap_or((entry.path.as_str(), ""));
+                let (name, version) = split_drv_name(&entry.path);
                 let why_path = chains.get(entry.path.as_str()).cloned().unwrap_or_default();
                 let referenced_by = incoming
                     .get(entry.path.as_str())
-                    .copied()
-                    .and_then(|n| i64::try_from(n).ok())
-                    .unwrap_or(0);
+                    .map_or(0, |count| *count as i64);
                 ClosureNodeView {
                     path: entry.path.clone(),
                     name: name.to_owned(),
                     version: (!version.is_empty()).then(|| version.to_owned()),
-                    nar_size: i64::try_from(entry.nar_size).unwrap_or(i64::MAX),
+                    nar_size: saturating_i64(entry.nar_size),
                     why_path,
                     referenced_by,
                 }
@@ -348,8 +308,8 @@ impl ClosureSnapshot {
         });
         ClosureSnapshotView {
             root: self.path.clone(),
-            total_size: total,
-            path_count,
+            total_size: total_size(&self.closure),
+            path_count: self.closure.len() as i64,
             entries,
         }
     }
@@ -365,100 +325,53 @@ struct PackageBucket {
 impl ClosureDiff {
     /// Computes the structured package and size diff from `before` to `after`.
     pub fn between(before: &ClosureSnapshot, after: &ClosureSnapshot) -> Self {
-        let size_before = total_size(&before.closure);
-        let size_after = total_size(&after.closure);
-        let path_count_before = i64::try_from(before.closure.len()).unwrap_or(i64::MAX);
-        let path_count_after = i64::try_from(after.closure.len()).unwrap_or(i64::MAX);
-
-        let old_buckets = group_packages(&before.closure);
-        let new_buckets = group_packages(&after.closure);
-
-        let mut added = Vec::new();
-        let mut removed = Vec::new();
-        let mut changed = Vec::new();
-
-        for (name, old) in &old_buckets {
-            match new_buckets.get(name) {
-                None => {
-                    let size_delta = -i64::try_from(old.total_size).unwrap_or(i64::MAX);
-                    removed.push(ClosurePackageDiff {
-                        name: name.clone(),
-                        kind: ClosureChangeKind::Removed,
-                        from_versions: old.versions.clone(),
-                        to_versions: Vec::new(),
-                        size_delta,
-                    });
-                }
-                Some(new) => {
-                    if old.paths == new.paths {
-                        continue;
-                    }
-                    let size_delta = i64::try_from(new.total_size)
-                        .unwrap_or(i64::MAX)
-                        .saturating_sub(i64::try_from(old.total_size).unwrap_or(i64::MAX));
+        let old_packages = group_packages(&before.closure);
+        let new_packages = group_packages(&after.closure);
+        let names: BTreeSet<&String> = old_packages.keys().chain(new_packages.keys()).collect();
+        let none = PackageBucket::default();
+        let (mut added, mut removed, mut changed) = (Vec::new(), Vec::new(), Vec::new());
+        for name in names {
+            let (old, new) = (old_packages.get(name), new_packages.get(name));
+            let (list, kind) = match (old, new) {
+                (Some(old), Some(new)) if old.paths == new.paths => continue,
+                (Some(old), Some(new)) => {
                     let kind = classify_change(&old.versions, &new.versions);
-                    changed.push(ClosurePackageDiff {
-                        name: name.clone(),
-                        kind,
-                        from_versions: old.versions.clone(),
-                        to_versions: new.versions.clone(),
-                        size_delta,
-                    });
+                    (&mut changed, kind)
                 }
-            }
-        }
-
-        for (name, new) in &new_buckets {
-            if old_buckets.contains_key(name) {
-                continue;
-            }
-            let size_delta = i64::try_from(new.total_size).unwrap_or(i64::MAX);
-            added.push(ClosurePackageDiff {
+                (Some(_), None) => (&mut removed, ClosureChangeKind::Removed),
+                (None, _) => (&mut added, ClosureChangeKind::Added),
+            };
+            let (old, new) = (old.unwrap_or(&none), new.unwrap_or(&none));
+            list.push(ClosurePackageDiff {
                 name: name.clone(),
-                kind: ClosureChangeKind::Added,
-                from_versions: Vec::new(),
+                kind,
+                from_versions: old.versions.clone(),
                 to_versions: new.versions.clone(),
-                size_delta,
+                size_delta: saturating_i64(new.total_size) - saturating_i64(old.total_size),
             });
         }
+        let totals = [&added, &removed, &changed].map(|list| list.len() as u32);
+        for list in [&mut added, &mut removed, &mut changed] {
+            list.sort_by_cached_key(|item| {
+                (
+                    item.kind == ClosureChangeKind::Rebuilt,
+                    std::cmp::Reverse(item.size_delta.unsigned_abs()),
+                    item.name.clone(),
+                )
+            });
+            list.truncate(MAX_DIFF_ITEMS);
+        }
 
-        let sort_key = |item: &ClosurePackageDiff| {
-            (
-                std::cmp::Reverse(item.size_delta.unsigned_abs()),
-                item.name.clone(),
-            )
-        };
-        added.sort_by_key(sort_key);
-        removed.sort_by_key(sort_key);
-        changed.sort_by_key(|item| {
-            let rank = match item.kind {
-                ClosureChangeKind::Upgraded
-                | ClosureChangeKind::Downgraded
-                | ClosureChangeKind::Changed => 0u8,
-                ClosureChangeKind::Rebuilt => 1u8,
-                ClosureChangeKind::Added | ClosureChangeKind::Removed => 2u8,
-            };
-            (
-                rank,
-                std::cmp::Reverse(item.size_delta.unsigned_abs()),
-                item.name.clone(),
-            )
-        });
-
-        let total_added = u32::try_from(added.len()).unwrap_or(u32::MAX);
-        let total_removed = u32::try_from(removed.len()).unwrap_or(u32::MAX);
-        let total_changed = u32::try_from(changed.len()).unwrap_or(u32::MAX);
-        added.truncate(MAX_DIFF_ITEMS);
-        removed.truncate(MAX_DIFF_ITEMS);
-        changed.truncate(MAX_DIFF_ITEMS);
-
+        let (size_before, size_after) = (total_size(&before.closure), total_size(&after.closure));
+        let (count_before, count_after) = (before.closure.len() as i64, after.closure.len() as i64);
+        let [total_added, total_removed, total_changed] = totals;
         Self {
             size_before,
             size_after,
-            size_delta: size_after.saturating_sub(size_before),
-            path_count_before,
-            path_count_after,
-            path_count_delta: path_count_after.saturating_sub(path_count_before),
+            size_delta: size_after - size_before,
+            path_count_before: count_before,
+            path_count_after: count_after,
+            path_count_delta: count_after - count_before,
             added,
             removed,
             changed,
@@ -470,10 +383,8 @@ impl ClosureDiff {
 }
 
 fn total_size(entries: &[ClosureEntry]) -> i64 {
-    let sum = entries
-        .iter()
-        .fold(0u64, |acc, entry| acc.saturating_add(entry.nar_size));
-    i64::try_from(sum).unwrap_or(i64::MAX)
+    let sizes = entries.iter().map(|entry| entry.nar_size);
+    saturating_i64(sizes.fold(0, u64::saturating_add))
 }
 
 fn group_packages(entries: &[ClosureEntry]) -> BTreeMap<String, PackageBucket> {
@@ -541,19 +452,16 @@ pub fn split_drv_name(store_path: &str) -> (&str, &str) {
 
 /// Compares two Nix version strings following `builtins.compareVersions` semantics.
 pub fn compare_nix_versions(a: &str, b: &str) -> Ordering {
-    let mut left = VersionParts::new(a);
-    let mut right = VersionParts::new(b);
+    let mut left = VersionParts { rest: a };
+    let mut right = VersionParts { rest: b };
     loop {
-        match (left.next(), right.next()) {
-            (None, None) => return Ordering::Equal,
-            (l, r) => {
-                let l = l.unwrap_or("");
-                let r = r.unwrap_or("");
-                let ord = compare_component(l, r);
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
+        let (l, r) = (left.next(), right.next());
+        if l.is_none() && r.is_none() {
+            return Ordering::Equal;
+        }
+        let ord = compare_component(l.unwrap_or(""), r.unwrap_or(""));
+        if ord != Ordering::Equal {
+            return ord;
         }
     }
 }
@@ -596,12 +504,6 @@ fn compare_component(a: &str, b: &str) -> Ordering {
 
 struct VersionParts<'a> {
     rest: &'a str,
-}
-
-impl<'a> VersionParts<'a> {
-    fn new(rest: &'a str) -> Self {
-        Self { rest }
-    }
 }
 
 impl<'a> Iterator for VersionParts<'a> {

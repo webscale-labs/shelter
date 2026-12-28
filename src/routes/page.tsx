@@ -51,7 +51,7 @@ export default async function Home({ request }: PageProps) {
             <CardHeader className="p-0">
               <div className="flex items-center justify-between gap-2">
                 <CardTitle>Server</CardTitle>
-                <ThemeSwitcher size="icon-sm" />
+                <ThemeSwitcher />
               </div>
             </CardHeader>
             <CardContent className="flex flex-col gap-1.5 p-0 text-caption">

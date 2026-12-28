@@ -34,7 +34,7 @@ use treat::extract::{Extract, FromTreatRequest};
 use treat::form::{ActionError, ValidatedForm};
 use treat_auth::{AuthStore as _, Callback, NativeResponse, SqlStore};
 
-use super::{TestStore, create_project, router, temp_project};
+use super::{TestStore, create_project, router, server, temp_project};
 use crate::AppState;
 use crate::server::accounts::{AccountChange, apply};
 use crate::server::auth::{
@@ -488,8 +488,7 @@ fn github_logins_are_trimmed_unprefixed_and_lowercased() {
 
 #[tokio::test]
 async fn rest_reads_take_an_api_token_as_the_basic_password() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
+    let (_store, state, _) = server().await;
     let nix = super::user_with_token(&state, "nix", false).await;
     let parts = |authorization: &str| {
         Request::builder()
@@ -818,8 +817,7 @@ async fn can_maintain_is_admin_owner_or_accepted_maintainer() {
 /// case-sensitively: a login that matches several users fails instead of picking one.
 #[tokio::test]
 async fn find_user_refuses_ambiguous_logins() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
+    let (_store, state, _) = server().await;
     for name in ["Alice", "alice", "bob"] {
         user::ActiveModel {
             id: Set(UserId::new()),
@@ -881,7 +879,7 @@ async fn a_server_with_a_replaced_signing_key_creates_no_project() {
     let state = state_with_leah(&store).await;
     let (leah, cookies) = run_github_oauth_flow(&state, "code_leah").await.unwrap();
     let context = context_with_cookies(&state, &cookies);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = shelter_testing::temp_dir();
     crate::server::server_signing::rotate(dir.path(), &state.db, false)
         .await
         .unwrap();
@@ -946,9 +944,10 @@ async fn a_slow_github_keeps_no_one_from_signing_in() {
         let signed_in = open(callback("code_leah")).await;
         assert!(signed_in.status().is_redirection());
         assert!(!extract_cookies(&signed_in).is_empty());
+        super::pass(std::time::Duration::from_secs(20)).await;
     };
     let all = async { tokio::join!(stuck, others) };
-    let (stuck, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), all)
+    let (stuck, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), all)
         .await
         .expect("GitHub has a time limit");
     assert!(stuck.iter().all(|reply| !reply.status().is_success()));
@@ -1147,8 +1146,7 @@ fn bearer(token: &str) -> HeaderMap {
 /// lock out one that works.
 #[tokio::test]
 async fn failed_sign_ins_are_limited_per_client() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
+    let (_store, state, _) = server().await;
     let alice = super::user_with_token(&state, "alice", false).await;
     let call = async |token: &str| {
         let context = context_with(&state, &[], bearer(token));
@@ -1268,8 +1266,7 @@ async fn a_ban_ends_sessions_tokens_and_open_work() {
 /// An old session, stolen or forgotten, binds no key to the account, on the web and over REST.
 #[tokio::test]
 async fn an_old_session_adds_no_signing_key() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
+    let (_store, state, _) = server().await;
     let alice = super::insert_user(&state, "alice", false).await;
     let now: u64 = Utc::now().timestamp().try_into().unwrap();
     let id = "ef".repeat(32);
@@ -1310,8 +1307,7 @@ async fn an_old_session_adds_no_signing_key() {
 /// Revoking a token ends the work that it started; a logout revokes only what a login made.
 #[tokio::test]
 async fn a_logout_revokes_the_token_of_a_login_only() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
+    let (_store, state, _) = server().await;
     let alice = super::user_with_token(&state, "alice", false).await;
     let end = async |token: &str| {
         let reply = rest_end(&state, &alice.user, &bearer(token)).await;

@@ -33,13 +33,14 @@ use treat::extract::Extract;
 use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
-use crate::server::ci_automation::FlakeOutput;
+use crate::server::ci_manifest::FlakeOutput;
 use crate::server::ci_runners;
 use crate::server::ci_shelter_pins;
+use crate::server::db::write_txn;
 use crate::server::entities::project;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::project_data::ProjectFiles;
-use crate::server::projects::{can_maintain, write_txn};
+use crate::server::projects::can_maintain;
 use crate::server::query::statement;
 use crate::server::repo::files::{EntryKind, PathRead};
 use crate::server::repo::lines::Work;
@@ -169,22 +170,7 @@ pub struct ScipSymbolSearchMatch {
     pub commit_id: String,
 }
 
-/// Creates the tables of the indices. Older servers could not make an index, so of their rows only
-/// the overrides count.
 pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    let known = async |table: &str, column: &str| {
-        db.query_one_raw(statement(
-            "SELECT 1 FROM pragma_table_info(?) WHERE name = ?",
-            [table.into(), column.into()],
-        ))
-        .await
-        .map(|row| row.is_some())
-    };
-    // The systems of a commit used to share a row. The next trunk build makes its index again.
-    if !known("shelter_scip_commits", "system").await? {
-        db.execute_unprepared("DROP TABLE IF EXISTS shelter_scip_commits")
-            .await?;
-    }
     for sql in [
         // Each system that builds a commit has an index of its own, as its code can differ.
         "CREATE TABLE IF NOT EXISTS shelter_scip_commits (
@@ -194,20 +180,19 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              indexed_at INTEGER NOT NULL,
              file_count INTEGER NOT NULL DEFAULT 0,
              symbol_count INTEGER NOT NULL DEFAULT 0,
-             source TEXT NOT NULL DEFAULT 'flake_output',
-             status TEXT NOT NULL DEFAULT 'indexed',
+             source TEXT NOT NULL,
+             status TEXT NOT NULL,
              message TEXT,
              dir TEXT,
              size_bytes INTEGER NOT NULL DEFAULT 0,
              PRIMARY KEY (project_id, commit_id, system)
          ) WITHOUT ROWID",
+        // The projects that maintainers chose for the names of packages.
         "CREATE TABLE IF NOT EXISTS shelter_scip_packages (
              project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
              manager TEXT NOT NULL,
              package_name TEXT NOT NULL,
-             target_project_path TEXT NOT NULL,
-             is_override INTEGER NOT NULL DEFAULT 0,
-             target_project_id TEXT REFERENCES projects (id) ON DELETE CASCADE,
+             target_project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
              PRIMARY KEY (project_id, manager, package_name)
          ) WITHOUT ROWID",
         // The project that the name of a package stands for, where no pin or override decides:
@@ -220,22 +205,6 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
          ) WITHOUT ROWID",
         "CREATE INDEX IF NOT EXISTS shelter_scip_owners_project
          ON shelter_scip_owners (project_id)",
-    ] {
-        db.execute_raw(statement(sql, [])).await?;
-    }
-    if !known("shelter_scip_packages", "target_project_id").await? {
-        db.execute_unprepared(
-            "ALTER TABLE shelter_scip_packages
-             ADD COLUMN target_project_id TEXT REFERENCES projects (id) ON DELETE CASCADE",
-        )
-        .await?;
-    }
-    for sql in [
-        "DELETE FROM shelter_scip_packages WHERE is_override = 0",
-        "UPDATE shelter_scip_packages SET target_project_id =
-             (SELECT id FROM projects WHERE path = target_project_path)
-         WHERE target_project_id IS NULL",
-        "DROP INDEX IF EXISTS shelter_scip_pkg_lookup",
     ] {
         db.execute_raw(statement(sql, [])).await?;
     }
@@ -487,7 +456,6 @@ fn remove_unknown(root: &std::path::Path, known: &HashSet<String>) -> anyhow::Re
 
 /// Records the index `dir` of `commit` on `system`, lets go of the oldest ones over the project's limits, and
 /// gives the project the packages it defines that no other one has.
-#[allow(clippy::too_many_arguments)]
 async fn record(
     state: &AppState,
     project: &ProjectId,
@@ -499,7 +467,7 @@ async fn record(
     problems: &[String],
 ) -> Result<(), DbErr> {
     let id = project.as_str();
-    let txn = write_txn(state).await?;
+    let txn = write_txn(&state.db).await?;
     let message = (!problems.is_empty()).then(|| problems.join("\n"));
     txn.execute_raw(statement(
         "INSERT INTO shelter_scip_commits
@@ -1147,8 +1115,7 @@ async fn providers(
     let (manager, package) = (symbol.manager.as_str(), symbol.package.as_str());
     let chosen = named(
         "SELECT target_project_id FROM shelter_scip_packages
-         WHERE project_id = ? AND manager = ? AND package_name = ? AND is_override = 1
-           AND target_project_id IS NOT NULL",
+         WHERE project_id = ? AND manager = ? AND package_name = ?",
         vec![project.id.as_str().into(), manager.into(), package.into()],
     )
     .await?;
@@ -1287,7 +1254,7 @@ pub(crate) async fn project_status(
         format!(
             "SELECT o.manager, o.package_name, p.path, 1 AS is_override
              FROM shelter_scip_packages o LEFT JOIN projects p ON p.id = o.target_project_id AND {}
-             WHERE o.project_id = ? AND o.is_override = 1
+             WHERE o.project_id = ?
              UNION ALL
              SELECT o.manager, o.package_name, p.path, 0
              FROM shelter_scip_owners o JOIN projects p ON p.id = o.project_id
@@ -1535,18 +1502,14 @@ pub async fn upsert_scip_package_override(
         .db
         .execute_raw(statement(
             "INSERT INTO shelter_scip_packages
-                 (project_id, manager, package_name, target_project_path, target_project_id,
-                  is_override)
-             VALUES (?, ?, ?, ?, ?, 1)
+                 (project_id, manager, package_name, target_project_id)
+             VALUES (?, ?, ?, ?)
              ON CONFLICT (project_id, manager, package_name) DO UPDATE SET
-                 target_project_path = excluded.target_project_path,
-                 target_project_id = excluded.target_project_id,
-                 is_override = 1",
+                 target_project_id = excluded.target_project_id",
             [
                 project.id.as_str().into(),
                 manager.into(),
                 package.into(),
-                target.path.as_str().into(),
                 target.id.as_str().into(),
             ],
         ))

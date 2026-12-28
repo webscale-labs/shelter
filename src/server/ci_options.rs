@@ -3,18 +3,18 @@
 //! They parse the same on every platform, so a configuration is checked where CI can't run too.
 
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
-use sea_orm::{ConnectionTrait, DatabaseConnection, FromQueryResult, TransactionTrait as _};
+use sea_orm::{ConnectionTrait, DatabaseConnection, FromQueryResult};
+use shelter_effects::Cgroups;
 
 use super::ci::guest;
 use crate::server::auth::ShelterUsers;
 use crate::server::ci_automation::local_system;
-use crate::server::ci_effects::immediate;
 use crate::server::ci_runners::{self, CiRunnerSummary, ONLINE_WINDOW_MS};
 use crate::server::db;
+use crate::server::db::write_txn;
 use crate::server::query::statement;
 use crate::server::storage::{ProjectId, ProjectPath, Storage, now_millis};
 use crate::server::typeid;
@@ -55,9 +55,10 @@ pub struct CiOptions {
         long,
         env = "SHELTER_CI_CGROUP",
         default_value = "off",
-        value_name = "off|self|PATH"
+        value_name = "off|self|PATH",
+        value_parser = parse_cgroup
     )]
-    pub ci_cgroup: CgroupChoice,
+    pub ci_cgroup: Cgroups,
 
     /// Disk space for what trunk jobs built, shared by all projects, in MiB. The least recently
     /// used builds go first. 0 turns this cache off.
@@ -130,26 +131,12 @@ impl Default for DebugOptions {
     }
 }
 
-/// Where the cgroups of the CI virtual machines go.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CgroupChoice {
-    Off,
-    /// In the cgroup of the server, whose own processes move into a child of it.
-    SelfGroup,
-    /// In this directory of the cgroup file system.
-    Path(PathBuf),
-}
-
-impl FromStr for CgroupChoice {
-    type Err = &'static str;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text {
-            "off" => Ok(Self::Off),
-            "self" => Ok(Self::SelfGroup),
-            path if path.starts_with('/') => Ok(Self::Path(path.into())),
-            _ => Err("expected `off`, `self`, or the absolute path of a cgroup"),
-        }
+fn parse_cgroup(text: &str) -> Result<Cgroups, &'static str> {
+    match text {
+        "off" => Ok(Cgroups::Off),
+        "self" => Ok(Cgroups::SelfGroup),
+        path if path.starts_with('/') => Ok(Cgroups::Path(path.into())),
+        _ => Err("expected `off`, `self`, or the absolute path of a cgroup"),
     }
 }
 
@@ -253,7 +240,7 @@ pub(crate) async fn clear_build_cache(
         .with_context(|| format!("project {path} has a malformed ID"))?;
     let (state_dir, project) = (state_dir(data), cache_project(project));
     // No runner starts a trunk job with the old names in between.
-    let txn = db.begin_with_options(immediate()).await?;
+    let txn = write_txn(db).await?;
     ci_runners::hold_cache_jobs(&txn, &project).await?;
     let jobs = unfinished_jobs(&txn, &project).await?;
     if jobs.running + jobs.queued + jobs.caching > 0 {
@@ -375,12 +362,12 @@ mod tests {
             (ci.ci_cpus, ci.ci_memory_mib, ci.ci_check_timeout_secs),
             (16, 512, 1)
         );
-        assert_eq!(ci.ci_cgroup, CgroupChoice::SelfGroup);
+        assert_eq!(ci.ci_cgroup, Cgroups::SelfGroup);
         let cgroup = |value| parse(&["--ci-cgroup", value]).unwrap().ci_cgroup;
-        assert_eq!(cgroup("off"), CgroupChoice::Off);
+        assert_eq!(cgroup("off"), Cgroups::Off);
         assert_eq!(
             cgroup("/sys/fs/cgroup/ci"),
-            CgroupChoice::Path("/sys/fs/cgroup/ci".into())
+            Cgroups::Path("/sys/fs/cgroup/ci".into())
         );
     }
 

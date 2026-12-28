@@ -324,7 +324,7 @@ mod tests {
 
     #[test]
     fn refuses_paths_that_leave_the_tree_or_reach_the_repository() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = shelter_testing::temp_dir();
         let root = dir.path();
         fs::create_dir(root.join(".git")).unwrap();
         for path in [
@@ -351,7 +351,7 @@ mod tests {
 
     #[test]
     fn never_writes_through_a_symlink() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = shelter_testing::temp_dir();
         let (root, outside) = (dir.path().join("root"), dir.path().join("outside"));
         fs::create_dir(&root).unwrap();
         fs::create_dir(&outside).unwrap();
@@ -382,7 +382,7 @@ mod tests {
 
     #[test]
     fn one_diverged_file_stops_the_whole_edit() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = shelter_testing::temp_dir();
         let root = dir.path();
         fs::write(root.join("a"), "1").unwrap();
         fs::write(root.join("b"), "mine").unwrap();
@@ -404,7 +404,7 @@ mod tests {
     #[test]
     fn a_failed_write_changes_everything_back() {
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = shelter_testing::temp_dir();
         let root = dir.path();
         for name in ["gone/only", "a", "locked/file"] {
             fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
@@ -442,7 +442,7 @@ mod tests {
     #[test]
     fn keeps_modes_symlinks_and_swaps_files_with_folders() {
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = shelter_testing::temp_dir();
         let root = dir.path();
         fs::create_dir(root.join("dir")).unwrap();
         fs::write(root.join("dir/inner"), "1").unwrap();

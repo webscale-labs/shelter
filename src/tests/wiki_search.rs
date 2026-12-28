@@ -287,10 +287,10 @@ async fn an_answer_has_no_long_anchor() {
 fn links_of_one_long_definition_parse_in_no_time() {
     let definition = format!("[a]: http://x/{}\n\n", "b".repeat(500_000));
     let source = definition + &"[a] x\n\n".repeat(70_000);
-    let start = std::time::Instant::now();
+    let start = shelter_testing::thread_time();
     let document = Document::parse(&source, 4 << 20).unwrap();
     assert!(document.memory() < source.len());
-    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    assert!(shelter_testing::thread_time() - start < Duration::from_secs(2));
 }
 
 /// The IDs of the headings, and whether the file has a title, are those of `markdown.tsx`.
@@ -768,11 +768,19 @@ async fn a_page_that_stalls_its_parser_is_found_by_its_name() {
         ("b.md", "# Page\n\nneedle\n"),
         ("needle.md", stalls.as_str()),
     ];
-    let (f, _) = Fixture::with_files(&files).await;
+    let f = Fixture::with_limits(Limits {
+        wiki_search_time: Duration::from_secs(1),
+        wiki_page_time: Duration::from_millis(500),
+        ..Limits::default()
+    })
+    .await;
+    create_wiki(&f.state, PARENT).await;
+    let mut objects = Objects::new();
+    let commit = commit_nested(&mut objects, 1, &[], &files);
+    f.push_wiki(objects, None, &commit).await;
     let search = async |text: &str| {
         let start = Instant::now();
         let found = f.search(text).await;
-        // Five seconds, and three for the page that is being read then.
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "{:?}",
@@ -797,9 +805,9 @@ async fn a_page_that_stalls_its_parser_is_found_by_its_name() {
     };
     assert_eq!(found.coverage, coverage);
     // It isn't tried again.
-    let start = Instant::now();
+    let read = f.corpus(&commit).await;
     f.search("page").await;
-    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(Arc::ptr_eq(&read, &f.corpus(&commit).await));
 }
 
 #[test]

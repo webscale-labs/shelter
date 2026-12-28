@@ -1197,21 +1197,11 @@ mod tests {
 
     const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
-    fn git_format() -> pb::ObjectFormat {
-        pb::ObjectFormat {
-            name: "git".into(),
-            object_id_length: 20,
-            change_id_length: 16,
-            root_commit_id: vec![0; 20].into(),
-            root_change_id: vec![0; 16].into(),
-            empty_tree_id: hex::decode(EMPTY_TREE).unwrap().into(),
-        }
-    }
-
     /// Decodes `raw` and returns it with the commit jj would read for it.
     fn commits(raw: &str) -> (CommitId, pb::Commit, backend::Commit) {
         let id = git::object_id(ObjectKind::Commit, raw.as_bytes(), 20).unwrap();
-        let derived = git::decode_commit(&id, raw.as_bytes(), &git_format()).unwrap();
+        let format = crate::remotes::default_git_format();
+        let derived = git::decode_commit(&id, raw.as_bytes(), &format).unwrap();
         let signature = backend::Signature {
             name: "A".into(),
             email: "a@b".into(),

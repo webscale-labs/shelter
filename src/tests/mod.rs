@@ -58,10 +58,12 @@ mod wiki;
 mod wiki_edit;
 mod wiki_search;
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -73,6 +75,8 @@ use prost::Message as _;
 use sea_orm::ActiveModelTrait as _;
 use sea_orm::ActiveValue::Set;
 use sea_orm::ColumnTrait as _;
+use sea_orm::ConnectionTrait as _;
+use sea_orm::DatabaseConnection;
 use sea_orm::EntityTrait as _;
 use sea_orm::IntoActiveModel as _;
 use sea_orm::QueryFilter as _;
@@ -125,8 +129,9 @@ use crate::server::entities::project;
 use crate::server::entities::user;
 use crate::server::nix_cache::Cache;
 use crate::server::project::Limits;
-use crate::server::project::Registry;
 use crate::server::project::STORAGE_VERSION;
+use crate::server::query::statement;
+use crate::server::registry::Registry;
 use crate::server::server_signing::ServerSigner;
 use crate::server::storage::Blobs;
 use crate::server::storage::ProjectId;
@@ -146,26 +151,52 @@ use crate::routes::route_9ae973036ae869cc as rest_project;
 use crate::routes::route_02809f5bc2684887 as protocol_projects;
 use crate::routes::route_f0511d686b7de4b2 as healthz;
 
+const DATABASE: &str = "shelter.db";
+
 /// A temporary store. Every app built on it shares it, like server processes sharing a database
 /// and a bucket.
 pub(crate) struct TestStore {
-    dir: TempDir,
+    dir: PathBuf,
     pub storage: Arc<Storage>,
 }
 
 impl TestStore {
+    /// An empty store. Its database is a copy, as creating all tables takes most of a short test.
     pub async fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = Storage::open(
-            &dir.path().join("shelter.db"),
-            Blobs::Directory(dir.path().join("assets")),
-            false,
-        )
-        .await
-        .unwrap();
+        static EMPTY: OnceCell<Vec<u8>> = OnceCell::const_new();
+        let empty = EMPTY.get_or_init(|| async {
+            let store = Self::open(shelter_testing::temp_dir()).await;
+            let pool = store.storage.pool();
+            db::sync_schema(&db::connect_sqlite(pool.clone()))
+                .await
+                .unwrap();
+            treat_auth::Auth::<ShelterUsers>::migrate(pool)
+                .await
+                .unwrap();
+            WorkItemSearch::open(pool).await.unwrap();
+            let copy = store.dir.join("copy.db");
+            let into = sqlx::query("VACUUM INTO ?").bind(copy.to_str());
+            into.execute(pool).await.unwrap();
+            std::fs::read(copy).unwrap()
+        });
+        let dir = shelter_testing::temp_dir();
+        std::fs::write(dir.path().join(DATABASE), empty.await).unwrap();
+        Self::open(dir).await
+    }
+
+    async fn open(temp: TempDir) -> Self {
+        thread_local! {
+            /// The directories of the stores that a test made. They go with its thread, which is after
+            /// its runtime: that waits for jobs whose caller is gone, and these still write.
+            static DIRS: RefCell<Vec<TempDir>> = const { RefCell::new(Vec::new()) };
+        }
+        let dir = temp.path().to_path_buf();
+        DIRS.with_borrow_mut(|dirs| dirs.push(temp));
+        let blobs = Blobs::Directory(dir.join("assets"));
+        let storage = Storage::open(&dir.join(DATABASE), blobs, false).await;
         Self {
+            storage: Arc::new(storage.unwrap()),
             dir,
-            storage: Arc::new(storage),
         }
     }
 
@@ -176,8 +207,8 @@ impl TestStore {
 
     pub async fn state_with_auth(&self, limits: Limits, auth_config: AuthConfig) -> AppState {
         let db = db::connect_sqlite(self.storage.pool().clone());
-        db::sync_schema(&db).await.unwrap();
         let work_item_search = WorkItemSearch::open(self.storage.pool()).await.unwrap();
+        // The tables are there, but its store wants this once in each process.
         treat_auth::Auth::<ShelterUsers>::migrate(self.storage.pool())
             .await
             .unwrap();
@@ -192,12 +223,12 @@ impl TestStore {
             ci: None,
             runner_hub: crate::server::ci_runner_api::CiRunnerHub::new(),
             debug_hub: crate::server::ci_debug::DebugHub::new(Default::default()),
-            nix_cache: Arc::new(Cache::new(self.dir.path())),
+            nix_cache: Arc::new(Cache::new(&self.dir)),
             signer: Arc::new(signer),
             secrets: Arc::new(crate::server::secrets::SecretVault::from_seed([7u8; 32])),
-            data_dir: self.dir.path().to_path_buf(),
+            data_dir: self.dir.clone(),
             background: crate::server::background::Background::default(),
-            vuln_db: crate::server::vuln_db::VulnStore::new(self.dir.path()),
+            vuln_db: crate::server::vuln_db::VulnStore::new(&self.dir),
             auth,
             auth_runtime,
             live: crate::server::live::Live::new(),
@@ -232,7 +263,7 @@ impl TestStore {
 
     /// The file of the asset directory that holds the bytes with SHA-256 `id`.
     pub fn asset_file(&self, id: &str) -> PathBuf {
-        let mut pending = vec![self.dir.path().join("assets")];
+        let mut pending = vec![self.dir.join("assets")];
         while let Some(dir) = pending.pop() {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -245,6 +276,14 @@ impl TestStore {
         }
         panic!("no asset file holds {id}");
     }
+}
+
+/// A server on a new store, with its [`router`].
+pub(crate) async fn server() -> (TestStore, AppState, Router) {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let app = router(state.clone());
+    (store, state, app)
 }
 
 /// The auth configuration of a server without GitHub sign-in.
@@ -507,6 +546,24 @@ async fn default_caller(
     next.run(request).await
 }
 
+/// Makes the database refuse each `write`, such as `INSERT ON projects`, until [`accept`]. It can
+/// refuse one at a time. A connection that still knows an earlier trigger of the name would refuse to
+/// make it again without `IF NOT EXISTS`.
+pub(crate) async fn refuse(db: &DatabaseConnection, write: &str) {
+    let refused = "SELECT 1 FROM sqlite_schema WHERE name = 'refuse'";
+    let refused = db.query_one_raw(statement(refused, [])).await.unwrap();
+    assert!(refused.is_none(), "the last `refuse` has no `accept`");
+    let trigger = format!(
+        "CREATE TRIGGER IF NOT EXISTS refuse BEFORE {write}
+         BEGIN SELECT RAISE(ABORT, 'refused by the test'); END"
+    );
+    db.execute_unprepared(&trigger).await.unwrap();
+}
+
+pub(crate) async fn accept(db: &DatabaseConnection) {
+    db.execute_unprepared("DROP TRIGGER refuse").await.unwrap();
+}
+
 const PROTOCOL_PROJECTS: &str = "/api/shelter/v1/projects/";
 const REST_PROJECTS: &str = "/api/v1/projects/";
 
@@ -728,6 +785,26 @@ fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// Lets `time` pass at once for all that waits by tokio's clock, such as most limits of the server.
+/// Needs a runtime of one thread.
+pub(crate) async fn pass(time: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(time).await;
+    tokio::time::resume();
+}
+
+/// Does `work`, which waits for a limit of the server: a second passes ([`pass`]) in a twentieth of
+/// one.
+pub(crate) async fn hurried<T>(work: impl Future<Output = T>) -> T {
+    let mut work = std::pin::pin!(work);
+    loop {
+        match tokio::time::timeout(Duration::from_millis(50), &mut work).await {
+            Ok(done) => return done,
+            Err(_) => pass(Duration::from_secs(1)).await,
+        }
+    }
+}
+
 /// A response of the test API.
 pub(crate) struct Reply {
     pub status: StatusCode,
@@ -878,7 +955,6 @@ pub(crate) async fn create_project_with(
     pb::ProjectInfo::decode(body).unwrap()
 }
 
-/// The storage ID of a created project.
 /// Deletes the project at `path` with its subprojects now, as the janitor of
 /// [`crate::server::settings_deletion`] does once their deletion is due.
 pub(crate) async fn delete_project(state: &AppState, path: &str) {
@@ -895,6 +971,7 @@ pub(crate) async fn delete_project(state: &AppState, path: &str) {
     assert_eq!(deleted[0], (id, path));
 }
 
+/// The storage ID of a created project.
 pub(crate) fn storage_id(info: &pb::ProjectInfo) -> ProjectId {
     ProjectId::from_bytes(&info.project_id).unwrap()
 }

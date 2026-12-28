@@ -235,7 +235,7 @@ function MergeStack({ path, detail, hrefs }: { path: string; detail: ProposalDet
       </div>
       {detail.groups.length === 0 && <p className={`border-t p-4 ${caption}`}>No merge groups to show.</p>}
       {detail.groups.map((group, index) => {
-        const label = `Group ${groupNumber(detail, group)}${group.title ? ` · ${group.title}` : ""}`;
+        const label = `Group ${groupNumber(detail, group)}`;
         if (group.state === "merged") return (
           <a key={group.id} href={withSearch(hrefs.files, new URLSearchParams({ group: group.id }))} className="flex flex-wrap items-center gap-2 border-t px-4 py-3 hover:bg-secondary/60">
             <Badge tone="success" size="sm">✓ Merged</Badge><span className="font-semibold"><LiningFigures>{label}</LiningFigures></span>

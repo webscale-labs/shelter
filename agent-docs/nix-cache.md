@@ -85,7 +85,7 @@ it publishes is only as trustworthy as the project's earlier trunk commits.
 bytes are an Asset in the project's namespace under the `nars` referrer. A store path keeps the first NAR it got: another
 one, of a build that isn't reproducible, is dropped, and `put_nar` gives the one that is held, which is
 what the build is recorded with. `shelter_nar_derivers(project_id, path_hash, derivation)` has every
-derivation that a path was published as an output of; the narinfo names only the first. Reads and writes are in `src/server/storage.rs` (`put_nar`, `read_narinfo`,
+derivation that a path was published as an output of; the narinfo names only the first. Reads and writes are in `src/server/cache_storage.rs` (`put_nar`, `read_narinfo`,
 `read_nar`).
 
 A passing trunk build also records the outputs it published in
@@ -130,7 +130,7 @@ Recording one keeps the newest 64 of that output, the newest that trunk built, a
 ## Cleanup
 
 `run_binary_cache_gc` removes the NARs that nothing reaches through the `References` of these roots
-(`plan_cleanup` in `ci_automation.rs`, `Storage::plan_cache_cleanup`):
+(`plan_cleanup` in `ci_cache.rs`, `Storage::plan_cache_cleanup`):
 
 - the builds of releases, and the paths that releases pinned;
 - the builds of the last N commits that have any;

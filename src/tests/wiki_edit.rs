@@ -871,10 +871,7 @@ async fn a_failure_at_any_step_leaves_nothing_that_a_retry_repeats() {
             f.propose(&f.alice, edit(&base, "first.md", "first\n"))
                 .await;
             let before = f.wiki_state().await;
-            f.sql(&format!(
-                "CREATE TRIGGER broken BEFORE {trigger} BEGIN SELECT RAISE(ABORT, 'broken'); END"
-            ))
-            .await;
+            super::refuse(&f.state.db, trigger).await;
             let edited = edit(&base, "guide.md", "mine\n");
             let first = f.save(&f.alice, edited.clone(), to.clone()).await;
             assert_eq!(first.is_err(), fails, "{what}: {first:?}");
@@ -883,7 +880,7 @@ async fn a_failure_at_any_step_leaves_nothing_that_a_retry_repeats() {
                 assert_eq!(f.wiki_state().await, before, "{what}");
                 assert_eq!(f.open().await.len(), 1, "{what}");
             }
-            f.sql("DROP TRIGGER broken").await;
+            super::accept(&f.state.db).await;
             let again = f.save(&f.alice, edited, to.clone()).await.unwrap();
             if let Ok(first) = first {
                 assert_eq!(again, first, "{what}");

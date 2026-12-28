@@ -73,7 +73,7 @@ use crate::server::access;
 use crate::server::auth;
 use crate::server::entities::user;
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::lock_update;
+use crate::server::lock_update::auto_merge;
 use crate::server::project::SERVER_CLIENT;
 use crate::server::projects;
 use crate::server::push::{self, Authority, PushContext};
@@ -105,7 +105,7 @@ pub struct FileEdit {
     /// The same for each try to save this edit (see the module documentation).
     pub key: String,
     /// The lock updater made it, so its commit may fetch private inputs and merge by itself
-    /// ([`lock_update::only_updates`]).
+    /// ([`auto_merge::only_updates`]).
     pub updater: bool,
 }
 
@@ -128,18 +128,6 @@ pub struct Saved {
     pub commit_id: CommitId,
     /// The proposal that has it.
     pub proposal: Option<i32>,
-}
-
-/// Test hooks of saving.
-#[cfg(test)]
-pub mod hooks {
-    use std::sync::LazyLock;
-
-    use crate::server::proposals::merge::hooks::Hooks;
-
-    /// Runs right before an edit in the project with the key as its ID moves its bookmark or
-    /// proposal, e.g. to push concurrently.
-    pub static BEFORE_PUBLISH: Hooks<()> = LazyLock::new(Default::default);
 }
 
 /// Saves `edit` of `caller` to `to`, in the project at `path` (see the module documentation).
@@ -196,14 +184,6 @@ pub async fn save(
 
 fn stale(message: impl Into<String>) -> ApiError {
     ApiError::conflict("stale_state", message)
-}
-
-fn commit_id(id: &Bytes) -> CommitId {
-    CommitId::new(id.to_vec())
-}
-
-fn normal(id: &CommitId) -> Option<pb::RefTarget> {
-    Some(pb::RefTarget::normal(Bytes::copy_from_slice(id.as_bytes())))
 }
 
 /// The ref that an edit moves.
@@ -322,7 +302,7 @@ impl Save<'_> {
         if self.edit.updater {
             // Before anyone sees the commit, as its checks can start right after.
             let project = &self.target.row.id;
-            lock_update::record_update(&self.state.db, project, &written.id).await?;
+            auto_merge::record_update(&self.state.db, project, &written.id).await?;
         }
         Ok((written, message))
     }
@@ -430,14 +410,11 @@ impl Save<'_> {
         let (snapshot, view) = service::snapshot_view(self.state, project).await?;
         let head = match onto.kind {
             pb::RefKind::Bookmark => service::bookmark_head(&view, onto.name)?,
-            kind => rows::view_target(&view, kind, onto.name)
-                .and_then(pb::RefTarget::as_normal)
-                .ok_or_else(|| {
-                    let message = format!("the commits of {} can't be read", onto.noun());
-                    ApiError::conflict("source_missing", message)
-                })?,
+            kind => rows::ref_commit(&view, kind, onto.name).ok_or_else(|| {
+                let message = format!("the commits of {} can't be read", onto.noun());
+                ApiError::conflict("source_missing", message)
+            })?,
         };
-        let head = commit_id(head);
         let change = self.change_id(&snapshot, &onto.place());
         for commit in self.commits_of(&snapshot, &change).await? {
             if !snapshot.is_ancestor(&commit, &head).await? {
@@ -473,18 +450,13 @@ impl Save<'_> {
         let (Written { id, packs }, _) = self.write(&snapshot, &head, change).await?;
         #[cfg(test)]
         merge::hooks::run(&hooks::BEFORE_PUBLISH, self.target.row.id.as_str()).await;
-        let update = pb::RefUpdate {
-            name: onto.name.to_owned(),
-            expected: normal(&head),
-            new_target: normal(&id),
-            force: false,
-        };
+        let expected = Some(rows::normal(&head));
         let response = push::publish(
             project,
             push::Publish {
                 packs,
                 pack: Bytes::new(),
-                updates: vec![(onto.kind, update)],
+                updates: vec![rows::ref_update(onto.kind, onto.name, expected, Some(&id))],
                 pins: Vec::new(),
                 description: format!("edit {}", self.file()),
                 client: SERVER_CLIENT.to_owned(),
@@ -513,7 +485,7 @@ impl Save<'_> {
     /// Opens a proposal of the edit to `bookmark`.
     async fn propose(&self, bookmark: &str) -> ApiResult<Saved> {
         let (snapshot, view) = service::snapshot_view(self.state, &self.target.project).await?;
-        let tip = commit_id(service::bookmark_head(&view, bookmark)?);
+        let tip = service::bookmark_head(&view, bookmark)?;
         let change = self.change_id(&snapshot, &format!("proposal to {bookmark}"));
         if let Some(saved) = self.proposed(&snapshot, bookmark, &change).await? {
             return Ok(saved);
@@ -576,4 +548,16 @@ impl Save<'_> {
         }
         Ok(None)
     }
+}
+
+/// Test hooks of saving.
+#[cfg(test)]
+pub mod hooks {
+    use std::sync::LazyLock;
+
+    use crate::server::proposals::merge::hooks::Hooks;
+
+    /// Runs right before an edit in the project with the key as its ID moves its bookmark or
+    /// proposal, e.g. to push concurrently.
+    pub static BEFORE_PUBLISH: Hooks<()> = LazyLock::new(Default::default);
 }

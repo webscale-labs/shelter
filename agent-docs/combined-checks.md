@@ -28,7 +28,7 @@ Yes.
 By the project's Git URL, and yes.
 
 - **Observed:** `inputs.api.url = "git+https://shelter.example/nea/api.git"` works with Nix today. `flake.lock` records `type = "git"`, `url`, `ref`, `rev`, `narHash`, `lastModified`, and `revCount`.
-- **Observed:** `ci_lock_pins.rs` skips this input, and the offline check then fails as soon as something uses it: `error: executing "git": No such file or directory`. This is so without any linked proposal.
+- **Observed:** the server skips this input, and the offline check then fails as soon as something uses it: `error: executing "git": No such file or directory`. This is so without any linked proposal.
 - **Observed:** A second kind of pin fixes it. The server exports `rev` from its storage, the guest adds the tree to its store as `source`, and compares the hash with `narHash`. Nix then resolves the locked input from its store, with no fetcher cache and no network, and `self.rev` is right. The hashes matched for trees with an executable file and a symlink.
 - **Observed:** `git+https://…?rev=<commit>&narHash=…` as the value of `--override-input` does not work offline, even if the tree is in the store. Nix trusts only a lock file that way.
 
@@ -48,10 +48,10 @@ The code, with its rules in the module comments:
 
 | What | Where |
 | --- | --- |
-| Reads lock files, with bounds on `follows` chains and depth, for the server and the runners | `crates/shelter-proto/src/pins.rs`, `follows.rs` |
+| Reads lock files, with bounds on `follows` chains and depth, for the server and the runners | `crates/shelter-proto/src/flake_lock.rs`, `pins.rs` |
 | Recognises and updates the pins of a proposal, and the queue of updates after a merge (`pin_bumps`, with `proposal_lock_pins` to find the dependents) | `src/server/proposals/pins.rs` |
 | Replaces an input of `flake.lock` with everything below it, as Nix does | `src/server/flake_lock.rs` |
-| Scheduled updates, and the hashes and counts of Shelter commits | `src/server/lock_update.rs` |
+| Scheduled updates, and the hashes and counts of Shelter commits | `src/server/lock_update/` |
 | Exports pinned trees into checks, and who may see their output | `src/server/ci_shelter_pins.rs` |
 | Stops a set | `src/server/proposals/links.rs` |
 
@@ -122,7 +122,7 @@ The runner code is in Playpen's `playpen-nix` and in `crates/shelter-runner`:
 | **Pinned trees from the host** | A list of directory and `narHash`. The guest adds each to its store under the name `source` and refuses a hash that doesn't match. Every check, evaluation, trunk build, and baseline gets them. Remote runners fetch the trees on their lease token. |
 | **Clear refusals** | An input that is neither a supported pin nor covered by a pinned tree is named in the first lines of the log, with the reason: a host that isn't allowed (with the setting that allows it), another kind of input, an attribute like `submodules`, or a Git ref with characters like `#`. The check still runs, since not every output needs every input. A lock file that Nix wouldn't write, such as a pin without a hash, fails the job. |
 | **Limits** | On the number, files, and bytes of all trees together, beside the ones per tree. |
-| **One pin module** | `shelter_proto::pins`, which `src/server/ci_lock_pins.rs` and `crates/shelter-runner/src/pins.rs` use. |
+| **One pin module** | `shelter_proto::pins`, which the server and the runners use. |
 
 The combined check also needed a lock step, extra read-only trees, and input overrides. Pins need none of them.
 
@@ -193,7 +193,7 @@ Implemented, with tests in `src/tests/proposals_pins.rs`.
 
 Implemented, with tests in `src/tests/proposals_pins.rs`. `nix_flake_update_writes_the_same_file` there compares an update with the one of the real Nix; it is ignored by default, since it needs `nix` (or `SHELTER_TEST_NIX`).
 
-- Shelter inputs in `lock_update.rs`, for `flake.lock` and the Tack lock.
+- Shelter inputs in `lock_update/inputs.rs`, for `flake.lock` and the Tack lock.
 - **Update pin** for an older revision (`POST proposals/{n}/pins/update` with `{ "input": "…" }`), and the automatic update after a merge, with the **Pin updates: manual only** setting.
 - Updates in order for a chain.
 

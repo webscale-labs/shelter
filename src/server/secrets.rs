@@ -11,8 +11,8 @@ use anyhow::{Context as _, ensure};
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait as _, ColumnTrait as _, ConnectionTrait, DatabaseConnection, DbErr,
-    EntityTrait as _, IntoActiveModel as _, QueryFilter as _, QueryOrder as _, QuerySelect as _,
-    Set,
+    EntityTrait as _, IntoActiveModel as _, PaginatorTrait as _, QueryFilter as _, QueryOrder as _,
+    QuerySelect as _, Set,
 };
 use shelter_proto::host_pattern::{canonical_host_pattern, split_pattern};
 use treat::extract::Extract;
@@ -26,8 +26,6 @@ use crate::server::entities::{project_secret, project_ssh_ca_key, secret_audit_e
 use crate::server::enums::{ProjectSecretKind, SecretAvailability};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::key_file;
-use crate::server::projects::can_maintain;
-use crate::server::storage::ProjectPath;
 use crate::server::typeid::{ProjectId, ProjectSecretId, SecretAuditId};
 
 const KEY_FILE: &str = "secrets.key";
@@ -165,6 +163,14 @@ impl SecretVault {
     }
 }
 
+fn decrypt_text(
+    vault: &SecretVault,
+    project: &ProjectId,
+    envelope: &[u8],
+) -> anyhow::Result<String> {
+    String::from_utf8(vault.decrypt(project, envelope)?).context("decrypted secret is not UTF-8")
+}
+
 /// Write-only metadata summary of a stored project secret (never includes secret bytes).
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -229,17 +235,14 @@ pub struct SecretAuditSummary {
 
 /// Decrypted secret held transiently in host memory while provisioning an effect or fetch VM.
 #[derive(Clone)]
-#[allow(dead_code)]
 pub(crate) struct DecryptedSecret {
     pub id: ProjectSecretId,
     pub name: String,
     pub kind: ProjectSecretKind,
     pub header_name: Option<String>,
     pub allowed_hosts: Vec<String>,
-    pub availability: SecretAvailability,
     pub value: String,
     pub dry_run_value: Option<String>,
-    pub version: i32,
 }
 
 impl fmt::Debug for DecryptedSecret {
@@ -359,26 +362,17 @@ pub(crate) fn audit_host(pattern: &str) -> (&str, u16) {
     (host, port.unwrap_or(443))
 }
 
-async fn require_maintainer(
-    state: &AppState,
-    caller: &user::Model,
-    path: &str,
-) -> ApiResult<ProjectId> {
-    let project = access::readable(&state.db, &caller.id, path).await?;
-    if !can_maintain(&state.db, &project.id, caller).await? {
-        return Err(ApiError::forbidden(
-            "Only project maintainers may manage project secrets",
-        ));
-    }
-    Ok(project.id)
+async fn maintained(state: &AppState, caller: &user::Model, path: &str) -> ApiResult<ProjectId> {
+    let refusal = "Only project maintainers may manage project secrets";
+    Ok(access::maintained(state, caller, path, refusal).await?.id)
 }
 
 pub(crate) async fn list(
     state: &AppState,
     caller: &user::Model,
-    path: &ProjectPath,
+    path: &str,
 ) -> ApiResult<Vec<ProjectSecretSummary>> {
-    let project_id = require_maintainer(state, caller, path.as_str()).await?;
+    let project_id = maintained(state, caller, path).await?;
     let rows = project_secret::Entity::find()
         .filter(project_secret::Column::ProjectId.eq(project_id))
         .order_by_asc(project_secret::Column::Name)
@@ -390,10 +384,10 @@ pub(crate) async fn list(
 pub(crate) async fn upsert(
     state: &AppState,
     caller: &user::Model,
-    path: &ProjectPath,
+    path: &str,
     input: UpsertProjectSecret,
 ) -> ApiResult<ProjectSecretSummary> {
-    let project_id = require_maintainer(state, caller, path.as_str()).await?;
+    let project_id = maintained(state, caller, path).await?;
     let project = project_id.clone();
     let name = validate_secret_name(&input.name)?;
     if input.value.is_empty() || input.value.len() > MAX_SECRET_VALUE_BYTES {
@@ -443,10 +437,7 @@ pub(crate) async fn upsert(
             }
         })
         .filter(|value| !value.trim().is_empty());
-    let ciphertext = state
-        .secrets
-        .encrypt(&project_id, input.value.as_bytes())
-        .map_err(ApiError::from)?;
+    let ciphertext = state.secrets.encrypt(&project_id, input.value.as_bytes())?;
     let now = Utc::now();
 
     let existing = project_secret::Entity::find()
@@ -473,9 +464,8 @@ pub(crate) async fn upsert(
     } else {
         let count = project_secret::Entity::find()
             .filter(project_secret::Column::ProjectId.eq(project_id.clone()))
-            .all(&state.db)
-            .await?
-            .len() as u64;
+            .count(&state.db)
+            .await?;
         if count >= MAX_SECRETS_PER_PROJECT {
             return Err(ApiError::bad_request(
                 "too_many_secrets",
@@ -510,10 +500,10 @@ pub(crate) async fn upsert(
 pub(crate) async fn delete(
     state: &AppState,
     caller: &user::Model,
-    path: &ProjectPath,
+    path: &str,
     name: &str,
 ) -> ApiResult<bool> {
-    let project_id = require_maintainer(state, caller, path.as_str()).await?;
+    let project_id = maintained(state, caller, path).await?;
     let res = project_secret::Entity::delete_many()
         .filter(project_secret::Column::ProjectId.eq(project_id.clone()))
         .filter(project_secret::Column::Name.eq(name))
@@ -539,10 +529,10 @@ pub(crate) async fn evict_source_bundles(state: &AppState, project: &ProjectId) 
 pub(crate) async fn list_audit(
     state: &AppState,
     caller: &user::Model,
-    path: &ProjectPath,
+    path: &str,
     limit: u64,
 ) -> ApiResult<Vec<SecretAuditSummary>> {
-    let project_id = require_maintainer(state, caller, path.as_str()).await?;
+    let project_id = maintained(state, caller, path).await?;
     let rows = secret_audit_event::Entity::find()
         .filter(secret_audit_event::Column::ProjectId.eq(project_id))
         .order_by_desc(secret_audit_event::Column::CreatedAt)
@@ -576,8 +566,8 @@ pub(crate) struct SecretUse {
     pub hits: u64,
 }
 
-/// Writes what `job` used to the audit log. In one transaction with the end of the job, so that neither
-/// is there without the other.
+/// Writes what `job` used to the audit log, and when to the secrets. In one transaction with the end of the
+/// job, so that neither is there without the other.
 pub(crate) async fn record_uses(
     db: &impl ConnectionTrait,
     job: Option<i64>,
@@ -585,57 +575,34 @@ pub(crate) async fn record_uses(
     uses: &[SecretUse],
 ) -> Result<(), DbErr> {
     for used in uses {
-        let secret = used.secret_id.as_ref();
-        let (host, port, action) = (&used.host, used.port, &used.action);
-        record_audit_event(
-            db, project, secret, &used.name, job, host, port, action, used.hits,
-        )
+        let now = Utc::now();
+        // The job may have outlived the secret.
+        let secret = match &used.secret_id {
+            Some(id) => project_secret::Entity::find_by_id(id.clone())
+                .one(db)
+                .await?
+                .filter(|secret| secret.project_id == *project),
+            None => None,
+        };
+        secret_audit_event::ActiveModel {
+            id: Set(SecretAuditId::new()),
+            project_id: Set(project.clone()),
+            secret_id: Set(secret.as_ref().map(|secret| secret.id.clone())),
+            secret_name: Set(used.name.clone()),
+            job_id: Set(job),
+            host: Set(used.host.clone()),
+            port: Set(i32::from(used.port)),
+            action: Set(used.action.clone()),
+            hit_count: Set(i64::try_from(used.hits).unwrap_or(i64::MAX)),
+            created_at: Set(now),
+        }
+        .insert(db)
         .await?;
-    }
-    Ok(())
-}
-
-/// Records secret usage (from Playpen's `CredentialEvent`s / `credential_hits` or SSH agent logs)
-/// and updates `last_used_at` on the secret row.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn record_audit_event(
-    db: &impl ConnectionTrait,
-    project_id: &ProjectId,
-    secret_id: Option<&ProjectSecretId>,
-    secret_name: &str,
-    job_id: Option<i64>,
-    host: &str,
-    port: u16,
-    action: &str,
-    hit_count: u64,
-) -> Result<(), DbErr> {
-    let now = Utc::now();
-    // The job may have outlived the secret.
-    let secret = match secret_id {
-        Some(id) => project_secret::Entity::find_by_id(id.clone())
-            .one(db)
-            .await?
-            .filter(|secret| secret.project_id == *project_id),
-        None => None,
-    };
-    secret_audit_event::ActiveModel {
-        id: Set(SecretAuditId::new()),
-        project_id: Set(project_id.clone()),
-        secret_id: Set(secret.as_ref().map(|secret| secret.id.clone())),
-        secret_name: Set(secret_name.to_owned()),
-        job_id: Set(job_id),
-        host: Set(host.to_owned()),
-        port: Set(i32::from(port)),
-        action: Set(action.to_owned()),
-        hit_count: Set(i64::try_from(hit_count).unwrap_or(i64::MAX)),
-        created_at: Set(now),
-    }
-    .insert(db)
-    .await?;
-    if let Some(secret) = secret {
-        let mut active = secret.into_active_model();
-        active.last_used_at = Set(Some(now));
-        active.update(db).await?;
+        if let Some(secret) = secret {
+            let mut active = secret.into_active_model();
+            active.last_used_at = Set(Some(now));
+            active.update(db).await?;
+        }
     }
     Ok(())
 }
@@ -716,8 +683,7 @@ pub(crate) async fn fetch_credentials_for_project(
     let cache_scope = scope_of(project_id, &rows);
     let mut rules = Vec::new();
     for row in rows {
-        let plain_bytes = state.secrets.decrypt(project_id, &row.ciphertext)?;
-        let value = String::from_utf8(plain_bytes).context("decrypted secret is not UTF-8")?;
+        let value = decrypt_text(&state.secrets, project_id, &row.ciphertext)?;
         let header = row
             .header_name
             .unwrap_or_else(|| "authorization".to_owned());
@@ -805,8 +771,7 @@ pub(crate) async fn decrypt_for_job(
         .await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let plain_bytes = state.secrets.decrypt(project_id, &row.ciphertext)?;
-        let value = String::from_utf8(plain_bytes).context("decrypted secret is not UTF-8")?;
+        let value = decrypt_text(&state.secrets, project_id, &row.ciphertext)?;
         let allowed_hosts = allowed_hosts(row.allowed_hosts)?;
         out.push(DecryptedSecret {
             id: row.id,
@@ -814,10 +779,8 @@ pub(crate) async fn decrypt_for_job(
             kind: row.kind,
             header_name: row.header_name,
             allowed_hosts,
-            availability: row.availability,
             value,
             dry_run_value: row.dry_run_value,
-            version: row.version,
         });
     }
     Ok(out)
@@ -829,8 +792,6 @@ pub async fn project_secrets(
     viewer: Extract<SignedIn>,
     path: String,
 ) -> ApiResult<Vec<ProjectSecretSummary>> {
-    let path = ProjectPath::parse(&path)
-        .ok_or_else(|| ApiError::bad_request("bad_project_path", "Invalid project path"))?;
     list(state, viewer.user(), &path).await
 }
 
@@ -841,8 +802,6 @@ pub async fn upsert_project_secret(
     path: String,
     input: UpsertProjectSecret,
 ) -> ApiResult<ProjectSecretSummary> {
-    let path = ProjectPath::parse(&path)
-        .ok_or_else(|| ApiError::bad_request("bad_project_path", "Invalid project path"))?;
     upsert(state, viewer.user(), &path, input).await
 }
 
@@ -853,8 +812,6 @@ pub async fn delete_project_secret(
     path: String,
     name: String,
 ) -> ApiResult<bool> {
-    let path = ProjectPath::parse(&path)
-        .ok_or_else(|| ApiError::bad_request("bad_project_path", "Invalid project path"))?;
     delete(state, viewer.user(), &path, &name).await
 }
 
@@ -865,8 +822,6 @@ pub async fn project_secret_audit(
     path: String,
     limit: Option<u64>,
 ) -> ApiResult<Vec<SecretAuditSummary>> {
-    let path = ProjectPath::parse(&path)
-        .ok_or_else(|| ApiError::bad_request("bad_project_path", "Invalid project path"))?;
     list_audit(state, viewer.user(), &path, limit.unwrap_or(50)).await
 }
 
@@ -1007,7 +962,7 @@ mod tests {
     #[tokio::test]
     async fn a_missing_key_with_encrypted_rows_is_not_replaced() {
         let f = ProjectFixture::new("alice/deploy").await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = shelter_testing::temp_dir();
         // Nothing is encrypted yet.
         let vault = SecretVault::open(dir.path(), &f.state.db).await.unwrap();
         let project = rows::project_id(&*f.project().await);
@@ -1059,12 +1014,12 @@ mod tests {
     #[tokio::test]
     async fn a_changed_or_deleted_fetch_secret_drops_the_sources_it_fetched() {
         let f = ProjectFixture::new("alice/deploy").await;
-        let path = f.project_path();
+        let path = f.path;
         let project = rows::project_id(&*f.project().await);
         let bundles = ci_options::state_dir(&f.state.data_dir).join("dependency-bundles");
         std::fs::create_dir_all(&bundles).unwrap();
-        let mine = bundles.join(format!("private-v2-{project}-aa-bb.tar"));
-        let other = bundles.join(format!("private-v2-{}-aa-bb.tar", ProjectId::new()));
+        let mine = bundles.join(format!("private-{project}-aa-bb.tar"));
+        let other = bundles.join(format!("private-{}-aa-bb.tar", ProjectId::new()));
         std::fs::write(&other, "x").unwrap();
         let save = async |value: &str| {
             let secret = UpsertProjectSecret {
@@ -1076,16 +1031,14 @@ mod tests {
                 value: value.into(),
                 dry_run_value: None,
             };
-            upsert(&f.state, &f.alice.user, &path, secret)
-                .await
-                .unwrap();
+            upsert(&f.state, &f.alice.user, path, secret).await.unwrap();
         };
         save("one-token").await;
         std::fs::write(&mine, "x").unwrap();
         save("two-token").await;
         assert!(!mine.exists());
         std::fs::write(&mine, "x").unwrap();
-        assert!(delete(&f.state, &f.alice.user, &path, "GIT").await.unwrap());
+        assert!(delete(&f.state, &f.alice.user, path, "GIT").await.unwrap());
         assert!(!mine.exists());
         assert!(other.exists());
     }
@@ -1093,18 +1046,18 @@ mod tests {
     #[tokio::test]
     async fn write_only_secret_crud_auth_and_audit() {
         let f = ProjectFixture::new("alice/deploy").await;
-        let path = f.project_path();
+        let path = f.path;
         let project_id = rows::project_id(&*f.project().await);
 
         // Non-maintainer (bob) is forbidden.
-        let err = list(&f.state, &f.bob.user, &path).await.unwrap_err();
+        let err = list(&f.state, &f.bob.user, path).await.unwrap_err();
         assert_eq!(err.code, "forbidden");
 
         // Wildcard `*` host is rejected for secrets.
         let bad = upsert(
             &f.state,
             &f.alice.user,
-            &path,
+            path,
             UpsertProjectSecret {
                 name: "API_TOKEN".into(),
                 kind: ProjectSecretKind::HttpHeader,
@@ -1122,7 +1075,7 @@ mod tests {
         let bad = upsert(
             &f.state,
             &f.alice.user,
-            &path,
+            path,
             UpsertProjectSecret {
                 name: "DEPLOY_KEY".into(),
                 kind: ProjectSecretKind::SshKey,
@@ -1141,7 +1094,7 @@ mod tests {
         let http_sec = upsert(
             &f.state,
             &f.alice.user,
-            &path,
+            path,
             UpsertProjectSecret {
                 name: "API_TOKEN".into(),
                 kind: ProjectSecretKind::HttpHeader,
@@ -1162,7 +1115,7 @@ mod tests {
         let file_sec = upsert(
             &f.state,
             &f.alice.user,
-            &path,
+            path,
             UpsertProjectSecret {
                 name: "AWS_CREDS".into(),
                 kind: ProjectSecretKind::File,
@@ -1181,7 +1134,7 @@ mod tests {
         let updated = upsert(
             &f.state,
             &f.alice.user,
-            &path,
+            path,
             UpsertProjectSecret {
                 name: "API_TOKEN".into(),
                 kind: ProjectSecretKind::HttpHeader,
@@ -1209,25 +1162,21 @@ mod tests {
         assert_eq!(sched_secs[0].name, "AWS_CREDS");
 
         // Record audit event and verify last_used_at updates.
-        record_audit_event(
-            &f.state.db,
-            &project_id,
-            Some(&api_dec.id),
-            &api_dec.name,
-            Some(99),
-            "api.example.com",
-            443,
-            "authorization",
-            3,
-        )
-        .await
-        .unwrap();
-        let audit = list_audit(&f.state, &f.alice.user, &path, 10)
+        let used = SecretUse {
+            secret_id: Some(api_dec.id.clone()),
+            name: api_dec.name.clone(),
+            host: "api.example.com".into(),
+            port: 443,
+            action: "authorization".into(),
+            hits: 3,
+        };
+        record_uses(&f.state.db, Some(99), &project_id, &[used])
             .await
             .unwrap();
+        let audit = list_audit(&f.state, &f.alice.user, path, 10).await.unwrap();
         assert_eq!(audit.len(), 1);
         assert_eq!(audit[0].hit_count, 3);
-        let listed = list(&f.state, &f.alice.user, &path).await.unwrap();
+        let listed = list(&f.state, &f.alice.user, path).await.unwrap();
         assert!(
             listed
                 .iter()
@@ -1239,13 +1188,13 @@ mod tests {
 
         // Delete removes secret while preserving audit history.
         assert!(
-            delete(&f.state, &f.alice.user, &path, "API_TOKEN")
+            delete(&f.state, &f.alice.user, path, "API_TOKEN")
                 .await
                 .unwrap()
         );
-        assert_eq!(list(&f.state, &f.alice.user, &path).await.unwrap().len(), 1);
+        assert_eq!(list(&f.state, &f.alice.user, path).await.unwrap().len(), 1);
         assert_eq!(
-            list_audit(&f.state, &f.alice.user, &path, 10)
+            list_audit(&f.state, &f.alice.user, path, 10)
                 .await
                 .unwrap()
                 .len(),

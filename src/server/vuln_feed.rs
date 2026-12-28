@@ -362,7 +362,7 @@ mod tests {
 
     #[tokio::test]
     async fn reads_every_nvd_page_and_keeps_the_database_when_one_fails() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = shelter_testing::temp_dir();
         let store = VulnStore::new(dir.path());
         let server = async |cut| {
             let app = Router::new()
@@ -419,7 +419,7 @@ mod tests {
         let bytes = zip.finish().unwrap().into_inner();
         let url = serve(Router::new().route("/all.zip", get(async move || bytes.clone()))).await;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = shelter_testing::temp_dir();
         let store = VulnStore::new(dir.path());
         refresh(&store, &feeds(&[url.join("/all.zip").unwrap()]))
             .await

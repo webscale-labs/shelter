@@ -21,8 +21,7 @@ pub struct Model {
     pub user_id: Option<UserId>,
     /// `[{user_id, key, elsewhere}]`, the
     /// [`Original`](crate::server::server_signing::Original)s: whose work the commits were that
-    /// this one replaced. Empty when it replaced none, so it is the work of `user_id`. The first
-    /// version kept `[username]`, which names nobody reliably, so such a row counts for nothing.
+    /// this one replaced. Empty when it replaced none, so it is the work of `user_id`.
     pub original_signers: Json,
     pub created_at: DateTimeUtc,
     #[sea_orm(belongs_to, from = "project_id", to = "id", on_delete = "Cascade")]

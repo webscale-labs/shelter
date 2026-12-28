@@ -4,8 +4,7 @@
 //! (`PROTOCOL.agent`), nothing else. Every signature is recorded with the host it was for, which
 //! OpenSSH 8.9 and later tell the agent (`session-bind@openssh.com`).
 
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context as _, anyhow, ensure};
@@ -16,8 +15,10 @@ use shelter_proto::host_pattern::{self, canonical_host_pattern};
 use shelter_proto::runner::SshSignRef;
 use ssh_key::{Certificate, PrivateKey, PublicKey, Signature, private::Ed25519Keypair};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixStream;
 use tokio::task::AbortHandle;
+
+use crate::services::PrivateSocket;
 
 const MAX_MESSAGE: usize = 256 << 10;
 /// Later signatures are made, but not recorded.
@@ -53,7 +54,7 @@ impl EphemeralKey {
 
     pub fn public_key(&self) -> anyhow::Result<String> {
         let key = PrivateKey::from(Ed25519Keypair::from_seed(&self.0.to_bytes()));
-        Ok(key.public_key().to_openssh().context("encode an SSH key")?)
+        key.public_key().to_openssh().context("encode an SSH key")
     }
 }
 
@@ -132,13 +133,7 @@ impl SshAgentBuilder {
 
     /// Serves the identities until the result is dropped. `known_hosts` names the hosts in the record.
     pub fn start(self, known_hosts: &str) -> anyhow::Result<SshAgent> {
-        let dir = tempfile::Builder::new()
-            .prefix("shelter-ssh-agent-")
-            .tempdir()?;
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
-        let socket = dir.path().join("agent.sock");
-        let listener = UnixListener::bind(&socket).context("bind the SSH agent's socket")?;
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+        let (listener, socket) = PrivateSocket::bind()?;
         let shared = Arc::new(Shared {
             identities: self.identities,
             hosts: host_keys(known_hosts),
@@ -156,7 +151,6 @@ impl SshAgentBuilder {
         .abort_handle();
         Ok(SshAgent {
             socket,
-            _dir: dir,
             task,
             shared,
         })
@@ -171,8 +165,7 @@ struct Shared {
 }
 
 pub struct SshAgent {
-    socket: PathBuf,
-    _dir: tempfile::TempDir,
+    socket: PrivateSocket,
     task: AbortHandle,
     shared: Arc<Shared>,
 }
@@ -185,7 +178,7 @@ impl Drop for SshAgent {
 
 impl SshAgent {
     pub fn socket(&self) -> &Path {
-        &self.socket
+        &self.socket.path
     }
 
     pub fn signs(&self) -> Vec<SshSignRef> {

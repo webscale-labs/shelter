@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { type FlakeHistoryEntry, flakeHistory } from "$/ci_automation";
+import { type FlakeHistoryEntry, flakeHistory } from "$/ci_evaluations";
 import {
   type BisectPredicateKind,
   type BisectRunView,
@@ -12,59 +12,30 @@ import {
 } from "$/ci_bisect";
 import { ClosureDiffView } from "@/components/ci/closure-diff";
 import { DrvDiffView } from "@/components/ci/drv-diff";
-import { errorMessage } from "@/components/problem";
+import { useLoad, useTask } from "@/components/requests";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { formatSize, plural, shortId } from "@/lib/format";
+import { formatSize, formatSizeDelta, plural, shortId } from "@/lib/format";
+import { outputPath } from "@/lib/flake";
 import { commitRev, compareHref, projectHref } from "@/lib/project-route";
 import { SANDBOX_STATUS } from "@/lib/sandbox-status";
-
-function formatDeltaBytes(delta: number): string {
-  const sign = delta > 0 ? "+" : "-";
-  return `${sign}${formatSize(Math.abs(delta))}`;
-}
 
 /** Rows of the matrix before "Show more". */
 const OUTPUTS_SHOWN = 24;
 
-/**
- * Hydra/Garnix-style cross-commit trunk history matrix and runtime closure size trendline for
- * the `/flake` page. Hidden automatically until at least 2 trunk runs exist.
- */
+/** Which outputs the last trunk commits had, how their closures grew, and a bisect between two of them. */
 export function FlakeHistory({ path }: { path: string }) {
-  const [entries, setEntries] = React.useState<FlakeHistoryEntry[]>([]);
+  const { data: entries = [] } = useLoad(() => flakeHistory(path, 12), [path]);
   const [allOutputs, setAllOutputs] = React.useState(false);
 
-  React.useEffect(() => {
-    let active = true;
-    flakeHistory(path, 12).then(
-      (data) => {
-        if (active) setEntries(data);
-      },
-      () => {},
-    );
-    return () => {
-      active = false;
-    };
-  }, [path]);
-
-  // Display chronologically oldest -> newest left-to-right so regressions read naturally.
+  // The oldest is on the left.
   const chronological = React.useMemo(() => [...entries].reverse(), [entries]);
 
-  const outputKeys = React.useMemo(() => {
-    const seen = new Set<string>();
-    const list: { key: string; label: string }[] = [];
-    for (const entry of entries) {
-      for (const output of entry.outputs) {
-        const key = `${output.kind}/${output.name}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        list.push({ key, label: `${output.kind}.${output.name}` });
-      }
-    }
-    return list.sort((a, b) => a.label.localeCompare(b.label));
+  const outputLabels = React.useMemo(() => {
+    const labels = new Set(entries.flatMap((entry) => entry.outputs.map((output) => `${output.kind}.${output.name}`)));
+    return [...labels].sort((a, b) => a.localeCompare(b));
   }, [entries]);
 
   const closureSeries = React.useMemo(() => {
@@ -130,11 +101,11 @@ export function FlakeHistory({ path }: { path: string }) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
-                {(allOutputs ? outputKeys : outputKeys.slice(0, OUTPUTS_SHOWN)).map(({ key, label }) => (
-                  <tr key={key} className="hover:bg-secondary/40">
+                {(allOutputs ? outputLabels : outputLabels.slice(0, OUTPUTS_SHOWN)).map((label) => (
+                  <tr key={label} className="hover:bg-secondary/40">
                     <td className="px-2.5 py-1 font-mono text-foreground">{label}</td>
                     {chronological.map((entry) => {
-                      const match = entry.outputs.find((o) => `${o.kind}/${o.name}` === key);
+                      const match = entry.outputs.find((output) => `${output.kind}.${output.name}` === label);
                       return (
                         <td key={entry.commitId} className="px-2 py-1 text-center font-mono">
                           {entry.outputHidden ? (
@@ -160,7 +131,7 @@ export function FlakeHistory({ path }: { path: string }) {
               </tbody>
             </table>
           </div>
-          {outputKeys.length > OUTPUTS_SHOWN && (
+          {outputLabels.length > OUTPUTS_SHOWN && (
             <Button
               type="button"
               size="sm"
@@ -169,7 +140,7 @@ export function FlakeHistory({ path }: { path: string }) {
               aria-expanded={allOutputs}
               onClick={() => setAllOutputs((all) => !all)}
             >
-              {allOutputs ? `Show the first ${OUTPUTS_SHOWN} outputs` : `Show ${outputKeys.length - OUTPUTS_SHOWN} more ${plural(outputKeys.length - OUTPUTS_SHOWN, "output")}`}
+              {allOutputs ? `Show the first ${OUTPUTS_SHOWN} outputs` : `Show ${outputLabels.length - OUTPUTS_SHOWN} more ${plural(outputLabels.length - OUTPUTS_SHOWN, "output")}`}
             </Button>
           )}
           <p className="mt-1.5 text-caption text-muted-foreground">
@@ -199,7 +170,7 @@ export function FlakeHistory({ path }: { path: string }) {
                       </span>
                       {delta !== 0 && (
                         <Badge tone={delta > 0 ? "danger" : "success"} size="sm">
-                          {formatDeltaBytes(delta)}
+                          {formatSizeDelta(delta)}
                         </Badge>
                       )}
                     </div>
@@ -238,6 +209,9 @@ export function FlakeHistory({ path }: { path: string }) {
 
 const FAILED = ["failed", "error", "timed_out"];
 
+/** While a bisect waits or runs, how often to look for its next step. */
+const POLL_MS = 1_500;
+
 /** The newest failed build that came after a passed one, and the last one that passed before it. */
 function defaultRange(chronological: FlakeHistoryEntry[]): { good: string; bad: string } {
   const passed = (entry: FlakeHistoryEntry) => entry.status === "passed";
@@ -257,71 +231,46 @@ function BisectPanel({
   path: string;
   chronological: FlakeHistoryEntry[];
 }) {
-  const { good: defaultGood, bad: defaultBad } = React.useMemo(() => defaultRange(chronological), [chronological]);
-
-  const [goodRev, setGoodRev] = React.useState(defaultGood);
-  const [badRev, setBadRev] = React.useState(defaultBad);
+  const [{ good, bad }, setRange] = React.useState(() => defaultRange(chronological));
   const [predicateKind, setPredicateKind] = React.useState<BisectPredicateKind>("check");
   const [predicateValue, setPredicateValue] = React.useState("");
-  const [runs, setRuns] = React.useState<BisectRunView[]>([]);
-  const [starting, setStarting] = React.useState(false);
-  const [error, setError] = React.useState<string | null>(null);
+  const { data: runs = [], error: loadError, reload, setData: setRuns } = useLoad(
+    () => projectBisectRuns(path),
+    [path],
+    {
+      pollMs: (all) => (all.some(({ status }) => status === "queued" || status === "running") ? POLL_MS : null),
+    },
+  );
+  const { running, error: taskError, run: runTask } = useTask();
+  const starting = running.has("start");
+  const error = taskError ?? loadError;
 
-  const refreshFailed = React.useCallback((err: unknown) => setError(errorMessage(err)), []);
-
-  React.useEffect(() => {
-    setGoodRev((prev) => prev || defaultGood);
-    setBadRev((prev) => prev || defaultBad);
-  }, [defaultGood, defaultBad]);
-
-  const refresh = React.useCallback(() => {
-    projectBisectRuns(path).then((list) => setRuns(list), refreshFailed);
-  }, [path, refreshFailed]);
-
-  React.useEffect(() => {
-    refresh();
-  }, [refresh]);
-
-  const hasActive = runs.some((r) => r.status === "queued" || r.status === "running");
-  React.useEffect(() => {
-    if (!hasActive) return;
-    const id = window.setInterval(refresh, 1500);
-    return () => window.clearInterval(id);
-  }, [hasActive, refresh]);
-
-  const handleStart = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!goodRev.trim() || !badRev.trim()) return;
-    setStarting(true);
-    setError(null);
-    startBisect(path, {
-      goodRev: goodRev.trim(),
-      badRev: badRev.trim(),
-      predicateKind,
-      predicateValue: predicateValue.trim(),
-      maxSteps: 12,
-      system: null,
-    }).then(
-      (run) => {
-        setRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
-        setStarting(false);
-      },
-      (err: unknown) => {
-        setError(errorMessage(err));
-        setStarting(false);
-      },
-    );
+  const start = (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!good.trim() || !bad.trim()) return;
+    void runTask(async () => {
+      const started = await startBisect(path, {
+        goodRev: good.trim(),
+        badRev: bad.trim(),
+        predicateKind,
+        predicateValue: predicateValue.trim(),
+        maxSteps: 12,
+        system: null,
+      });
+      setRuns([started, ...runs.filter((run) => run.id !== started.id)]);
+      reload();
+    }, "start");
   };
 
   return (
     <div className="flex flex-col gap-3">
-      <form onSubmit={handleStart} className="grid gap-2 rounded-md border bg-card-muted p-3 text-caption sm:grid-cols-2">
+      <form onSubmit={start} className="grid gap-2 rounded-md border bg-card-muted p-3 text-caption sm:grid-cols-2">
         <label className="flex flex-col gap-1 text-muted-foreground">
           <span>Known good revision</span>
           <input
             type="text"
-            value={goodRev}
-            onChange={(e) => setGoodRev(e.target.value)}
+            value={good}
+            onChange={(event) => setRange({ good: event.target.value, bad })}
             placeholder="commit ID or revset"
             className="h-7 rounded border border-input bg-background px-2 font-mono text-caption text-foreground"
           />
@@ -330,8 +279,8 @@ function BisectPanel({
           <span>Known bad revision</span>
           <input
             type="text"
-            value={badRev}
-            onChange={(e) => setBadRev(e.target.value)}
+            value={bad}
+            onChange={(event) => setRange({ good, bad: event.target.value })}
             placeholder="trunk() or commit ID"
             className="h-7 rounded border border-input bg-background px-2 font-mono text-caption text-foreground"
           />
@@ -381,7 +330,15 @@ function BisectPanel({
       {runs.length > 0 && (
         <ul className="flex flex-col gap-2">
           {runs.map((run) => (
-            <BisectRun key={run.id} path={path} run={run} onCancel={() => cancelBisectRun(path, run.id).then(refresh, refreshFailed)} />
+            <BisectRun
+              key={run.id}
+              path={path}
+              run={run}
+              onCancel={() => void runTask(async () => {
+                await cancelBisectRun(path, run.id);
+                reload();
+              }, "cancel")}
+            />
           ))}
         </ul>
       )}
@@ -474,7 +431,7 @@ function BisectRun({ path, run, onCancel }: { path: string; run: BisectRunView; 
       {run.steps.length > 0 && (
         <details className="text-[11px] text-muted-foreground">
           <summary className="cursor-pointer hover:text-foreground">
-            {run.steps.length} tested commit{run.steps.length === 1 ? "" : "s"}
+            {run.steps.length} tested {plural(run.steps.length, "commit")}
           </summary>
           <ul className="mt-1 flex flex-col gap-0.5 font-mono">
             {run.steps.map((step) => (
@@ -498,40 +455,30 @@ function BisectRun({ path, run, onCancel }: { path: string; run: BisectRunView; 
 
 /** What the found commit changed in derivations and closures, loaded when it is opened. */
 function CulpritChanges({ path, runId }: { path: string; runId: number }) {
-  const [changes, setChanges] = React.useState<BisectRunView["culpritChanges"] | string | undefined>(undefined);
-  const load = (open: boolean) => {
-    if (!open || (changes !== undefined && typeof changes !== "string")) return;
-    getBisectRun(path, runId).then(
-      (run) => setChanges(run.culpritChanges),
-      (err: unknown) => setChanges(errorMessage(err)),
-    );
-  };
+  const [open, setOpen] = React.useState(false);
   return (
-    <details onToggle={(event) => load(event.currentTarget.open)}>
+    <details onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary className="cursor-pointer text-muted-foreground hover:text-foreground">What it changed</summary>
-      <div className="mt-1.5 flex flex-col gap-1.5">
-        {changes === undefined ? (
-          <p className="text-muted-foreground">Loading…</p>
-        ) : typeof changes === "string" ? (
-          <p className="text-destructive">{changes}</p>
-        ) : changes === null ? (
-          <p className="text-muted-foreground">One of the two commits was never evaluated, or its details are hidden.</p>
-        ) : changes.length === 0 ? (
-          <p className="text-muted-foreground">No output changed.</p>
-        ) : (
-          changes.map((change) => (
-            <div key={`${change.kind}/${change.system ?? ""}/${change.name}`} className="flex flex-col gap-1">
-              <span className="font-mono text-foreground">
-                {change.change} {change.kind}
-                {change.system !== null && `.${change.system}`}.{change.name}
-              </span>
-              {change.closureDiff && <ClosureDiffView diff={change.closureDiff} />}
-              {change.drvDiff && <DrvDiffView diff={change.drvDiff} />}
-              {change.drvDiffNote && <p className="text-muted-foreground">{change.drvDiffNote}</p>}
-            </div>
-          ))
-        )}
-      </div>
+      <div className="mt-1.5 flex flex-col gap-1.5">{open && <CulpritChangeList path={path} runId={runId} />}</div>
     </details>
   );
+}
+
+function CulpritChangeList({ path, runId }: { path: string; runId: number }) {
+  const { data: run, error } = useLoad(() => getBisectRun(path, runId), [path, runId]);
+  if (error !== null) return <p className="text-destructive">{error}</p>;
+  if (run === undefined) return <p className="text-muted-foreground">Loading…</p>;
+  const changes = run.culpritChanges;
+  if (changes === null) {
+    return <p className="text-muted-foreground">One of the two commits was never evaluated, or its details are hidden.</p>;
+  }
+  if (changes.length === 0) return <p className="text-muted-foreground">No output changed.</p>;
+  return changes.map((change) => (
+    <div key={outputPath(change)} className="flex flex-col gap-1">
+      <span className="font-mono text-foreground">{change.change} {outputPath(change)}</span>
+      {change.closureDiff && <ClosureDiffView diff={change.closureDiff} />}
+      {change.drvDiff && <DrvDiffView diff={change.drvDiff} />}
+      {change.drvDiffNote && <p className="text-muted-foreground">{change.drvDiffNote}</p>}
+    </div>
+  ));
 }

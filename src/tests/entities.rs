@@ -6,7 +6,7 @@ use http_body_util::BodyExt as _;
 use prost::Message as _;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ConnectionTrait, EntityTrait, IntoActiveModel, ModelTrait,
-    QueryOrder, Statement, TransactionTrait,
+    Statement, TransactionTrait,
 };
 use serde_json::json;
 use shelter_proto::http::CONTENT_TYPE_PROTOBUF;
@@ -17,7 +17,7 @@ use treat::axum::body::Body;
 use treat::axum::http::{Request, StatusCode, header};
 use uuid::{Uuid, Version};
 
-use super::{TestStore, router};
+use super::{router, server};
 use crate::AppState;
 use crate::server::entities::{
     issue, issue_assignee, issue_type, issue_type_form_field, issue_type_label, issue_upvote,
@@ -230,9 +230,7 @@ fn typeid_spec_vector_and_typed_wrappers() {
 
 #[tokio::test]
 async fn users_and_projects_reconcile_and_foreign_keys() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = router(state.clone());
+    let (store, state, app) = server().await;
 
     let alice_id = UserId::new();
     let bob_id = UserId::new();
@@ -467,8 +465,7 @@ async fn users_and_projects_reconcile_and_foreign_keys() {
 
 #[tokio::test]
 async fn work_items_composite_pks_constraints_and_relations() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
+    let (_store, state, _) = server().await;
 
     let now = Utc::now();
     let alice_id = UserId::new();
@@ -558,7 +555,6 @@ async fn work_items_composite_pks_constraints_and_relations() {
         id: Set(label_bug.clone()),
         project_id: Set(project_a.clone()),
         name: Set("bug".to_owned()),
-        description: Set("Defect".to_owned()),
         color: Set("#d73a4a".to_owned()),
         created_at: Set(now),
     }
@@ -569,7 +565,6 @@ async fn work_items_composite_pks_constraints_and_relations() {
         id: Set(label_docs.clone()),
         project_id: Set(project_a.clone()),
         name: Set("docs".to_owned()),
-        description: Set("Documentation".to_owned()),
         color: Set("#0075ca".to_owned()),
         created_at: Set(now),
     }
@@ -582,7 +577,6 @@ async fn work_items_composite_pks_constraints_and_relations() {
             id: Set(LabelId::new()),
             project_id: Set(project_a.clone()),
             name: Set("bug".to_owned()),
-            description: Set(String::new()),
             color: Set("#000000".to_owned()),
             created_at: Set(now),
         }
@@ -717,7 +711,7 @@ async fn work_items_composite_pks_constraints_and_relations() {
     let issue_1_id = IssueId::new();
     let issue_3_id = IssueId::new();
     let issue_b1_id = IssueId::new();
-    let issue_1 = issue::ActiveModel {
+    issue::ActiveModel {
         id: Set(issue_1_id.clone()),
         work_item_id: Set(wi_a1.clone()),
         author_id: Set(alice_id.clone()),
@@ -986,81 +980,6 @@ async fn work_items_composite_pks_constraints_and_relations() {
         .is_err()
     );
 
-    // SeaORM relation traversal (`belongs_to`, `has_many`, and many-to-many `via`).
-    let related_wi = issue_1
-        .find_related(work_item::Entity)
-        .one(&state.db)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(related_wi.scoped_id, 1);
-
-    let wi_labels = related_wi
-        .find_related(label::Entity)
-        .all(&state.db)
-        .await
-        .unwrap();
-    assert_eq!(wi_labels.len(), 1);
-    assert_eq!(wi_labels[0].name, "bug");
-
-    let linked_proposals = issue_1
-        .find_related(proposal::Entity)
-        .all(&state.db)
-        .await
-        .unwrap();
-    assert_eq!(linked_proposals.len(), 1);
-    assert_eq!(linked_proposals[0].id, proposal_id);
-
-    let linked_issues = prop
-        .find_related(issue::Entity)
-        .all(&state.db)
-        .await
-        .unwrap();
-    assert_eq!(linked_issues.len(), 1);
-    assert_eq!(linked_issues[0].id, issue_1_id);
-
-    let it_model = issue_type::Entity::find_by_id(issue_type_bug.clone())
-        .one(&state.db)
-        .await
-        .unwrap()
-        .unwrap();
-    let it_labels = it_model
-        .find_related(label::Entity)
-        .all(&state.db)
-        .await
-        .unwrap();
-    assert_eq!(it_labels.len(), 1);
-    assert_eq!(it_labels[0].id, label_bug);
-
-    let ordered_fields = it_model
-        .find_related(issue_type_form_field::Entity)
-        .order_by_asc(issue_type_form_field::Column::Order)
-        .all(&state.db)
-        .await
-        .unwrap();
-    assert_eq!(ordered_fields.len(), 2);
-    assert_eq!(ordered_fields[0].order, 0);
-    assert_eq!(ordered_fields[1].order, 1);
-
-    assert_eq!(
-        issue_1
-            .find_related(issue_upvote::Entity)
-            .all(&state.db)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        issue_1
-            .find_related(issue_assignee::Entity)
-            .all(&state.db)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-
     // Deleting IssueType sets Issue.issue_type_id to None and cascades form fields & label links.
     issue_type::Entity::delete_by_id(issue_type_bug.clone())
         .exec(&state.db)
@@ -1173,8 +1092,7 @@ async fn insert_work_item(
 
 #[tokio::test]
 async fn shell_reads_count_open_work_and_who_maintains() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
+    let (_store, state, _) = server().await;
     let now = Utc::now();
     let alpha = ProjectId::new();
     let beta = ProjectId::new();
@@ -1337,8 +1255,7 @@ async fn count_rows(state: &AppState, table: &str) -> i64 {
 
 #[tokio::test]
 async fn proposal_tables_constraints_cascades_and_set_null() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
+    let (_store, state, _) = server().await;
     let now = Utc::now();
 
     // A fresh schema syncs again without changes, keeping the composite thread index.
@@ -1421,7 +1338,6 @@ async fn proposal_tables_constraints_cascades_and_set_null() {
         |state: ProposalGroupState, boundary: Option<&str>| proposal_merge_group::ActiveModel {
             id: Set(ProposalMergeGroupId::new()),
             proposal_id: Set(proposal_id.clone()),
-            title: Set(None),
             state: Set(state),
             boundary_change_id: Set(boundary.map(str::to_owned)),
             merge_order: Set(None),
@@ -1433,7 +1349,6 @@ async fn proposal_tables_constraints_cascades_and_set_null() {
             merged_change_ids: Set(None),
             merged_at: Set(None),
             created_at: Set(now),
-            updated_at: Set(now),
         };
     let tail = group(ProposalGroupState::Open, None)
         .insert(&state.db)
@@ -1484,15 +1399,6 @@ async fn proposal_tables_constraints_cascades_and_set_null() {
     assert!(review_commit("zzzz").insert(&state.db).await.is_err());
     assert_eq!(
         review
-            .find_related(proposal_review_commit::Entity)
-            .all(&state.db)
-            .await
-            .unwrap()
-            .len(),
-        2
-    );
-    assert_eq!(
-        review
             .find_related(proposal_merge_group::Entity)
             .one(&state.db)
             .await
@@ -1540,7 +1446,6 @@ async fn proposal_tables_constraints_cascades_and_set_null() {
         user_id: Set(alice.id.clone()),
         file_path: Set(path.to_owned()),
         commit_id: Set("cc".repeat(20)),
-        viewed_at: Set(now),
     };
     file_view("a.rs").insert(&state.db).await.unwrap();
     file_view("b.rs").insert(&state.db).await.unwrap();
@@ -1561,7 +1466,6 @@ async fn proposal_tables_constraints_cascades_and_set_null() {
         user_id: Set(alice.id.clone()),
         change_id: Set(change_id.to_owned()),
         commit_id: Set("cc".repeat(20)),
-        reviewed_at: Set(now),
     };
     change_review("zzzz").insert(&state.db).await.unwrap();
     assert!(change_review("zzzz").insert(&state.db).await.is_err());
@@ -1679,8 +1583,7 @@ async fn proposal_tables_constraints_cascades_and_set_null() {
 /// table each time, while nobody else can write.
 #[tokio::test]
 async fn every_foreign_key_has_an_index() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
+    let (_store, state, _) = server().await;
     let missing: Vec<String> = treat::assets::sqlx::query_scalar(
         "SELECT t.name || '.' || f.\"from\" FROM sqlite_master t
          JOIN pragma_foreign_key_list(t.name) f ON f.seq = 0
@@ -1699,8 +1602,7 @@ async fn every_foreign_key_has_an_index() {
 
 #[tokio::test]
 async fn a_project_with_many_replies_deletes_in_no_time() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
+    let (_store, state, _) = server().await;
     let alice = active_user(UserId::new(), "alice", "Alice", "alice@example.com", None)
         .insert(&state.db)
         .await

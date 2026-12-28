@@ -1,10 +1,12 @@
-//! Runs Hercules CI effects the same way on the Shelter server and on a remote runner.
+//! What the Shelter server's own CI runner and remote runners share: the sandbox of jobs ([`nix`]), their
+//! [`checkout`]s, and running Hercules CI effects.
 //!
 //! [`Executor`] boots a microVM for one effect. What the VM can reach is on the host's side: an egress
 //! proxy that puts secrets in place of placeholders, an SSH agent ([`agent`]), and the state API and the
 //! dry run's recorder ([`services`]). Whoever runs the effect supplies the rest with [`EffectHost`].
 
 pub mod agent;
+pub mod checkout;
 mod dry_run;
 #[cfg(all(
     target_os = "linux",
@@ -13,7 +15,14 @@ mod dry_run;
 mod executor;
 mod mask;
 pub mod meta;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub mod nix;
 mod services;
+
+use std::path::PathBuf;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -38,6 +47,33 @@ pub const IMPORT_LIMIT_SECS: u64 = 300;
 
 /// The rule that puts the state API's token in place of its placeholder.
 pub const STATE_RULE: &str = "internal:hercules-ci";
+
+/// Where the cgroups of the virtual machines go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cgroups {
+    Off,
+    /// In the cgroup of this process, which moves into a child of it.
+    SelfGroup,
+    /// In this directory of the cgroup file system.
+    Path(PathBuf),
+}
+
+/// The virtual machines of CI jobs and their caches.
+#[derive(Clone, Debug)]
+pub struct SandboxConfig {
+    /// The `playpen-vmm` executable.
+    pub vmm: PathBuf,
+    /// The Playpen Nix image.
+    pub image: PathBuf,
+    /// Owned by one process alone.
+    pub state_dir: PathBuf,
+    pub cgroups: Cgroups,
+    pub cpus: u8,
+    pub memory_mib: u32,
+    pub check_timeout_secs: u64,
+    pub build_cache_mib: u64,
+    pub public_cache_mib: u64,
+}
 
 /// Effects need a microVM, so on other systems no executor exists.
 #[cfg(not(all(

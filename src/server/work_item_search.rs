@@ -109,13 +109,6 @@ impl Projection {
             .text(BODY, Weight::B)
             .build()?;
         let queue = format!("shelter_{stem}_search_pending");
-        let initialized: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?)",
-        )
-        .bind(&queue)
-        .fetch_one(&mut **tx)
-        .await?;
-
         // Treat cannot join a SeaORM transaction. Triggers enqueue IDs in the source
         // transaction, including cascades. Resolve those IDs to current rows when draining.
         let enqueue = |id| format!("INSERT INTO {queue} VALUES ({id}) ON CONFLICT(id) DO NOTHING;");
@@ -141,13 +134,6 @@ impl Projection {
             sqlx::query(AssertSqlSafe(statement))
                 .execute(&mut **tx)
                 .await?;
-        }
-        if !initialized {
-            sqlx::query(AssertSqlSafe(format!(
-                "INSERT INTO {queue} SELECT id FROM {table}"
-            )))
-            .execute(&mut **tx)
-            .await?;
         }
         Ok(Self {
             index,

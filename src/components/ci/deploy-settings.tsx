@@ -2,11 +2,7 @@
 
 import * as React from "react";
 import { TreatServerError } from "@treatjs/client";
-import {
-  type CiScheduleSummary,
-  projectCiSchedules,
-  setCiScheduleEnabled,
-} from "$/ci_schedules";
+import { projectCiSchedules, setCiScheduleEnabled } from "$/ci_schedules";
 import {
   type DeployHostEntry,
   type ProjectDeploySettingsView,
@@ -19,7 +15,8 @@ import {
 } from "$/ssh_ca";
 import { EffectRunList, useEffectRuns } from "@/components/ci/flake-effects";
 import { errorMessage } from "@/components/problem";
-import { SettingsSection } from "@/components/settings-nav";
+import { useLoad, useTask } from "@/components/requests";
+import { SettingsError, SettingsSection } from "@/components/settings-nav";
 import { Time } from "@/components/time";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
@@ -27,6 +24,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { splitList } from "@/lib/format";
 
 /** What the last time of a schedule came to (`last_status` in `ci_schedules.rs`). */
 const SCHEDULE_STATUS: Record<string, string> = {
@@ -39,150 +37,13 @@ const SCHEDULE_STATUS: Record<string, string> = {
 };
 
 export function DeploySettingsSection({ path }: { path: string }) {
-  const [ca, setCa] = React.useState<ProjectSshCaView | null>(null);
-  const [revoking, setRevoking] = React.useState(false);
-  const [settings, setSettings] = React.useState<ProjectDeploySettingsView | null>(null);
+  const ca = useLoad(() => projectSshCa(path), [path]);
+  const settings = useLoad(() => projectDeploySettings(path), [path]);
+  const schedules = useLoad(() => projectCiSchedules(path), [path]);
   const effects = useEffectRuns(path);
-  const [schedules, setSchedules] = React.useState<CiScheduleSummary[]>([]);
-  /** Loads that failed, by what they load. */
-  const [loadErrors, setLoadErrors] = React.useState<Record<string, string>>({});
-  const [error, setError] = React.useState<string | null>(null);
-  const [formError, setFormError] = React.useState<string | null>(null);
-  const [savedNotice, setSavedNotice] = React.useState<string | null>(null);
-  const [busy, setBusy] = React.useState(false);
-  /** What the server says of the unreviewed commits on a new deploy bookmark, to confirm. */
-  const [unreviewed, setUnreviewed] = React.useState<string | null>(null);
-
-  // Editable deploy settings form state
-  const [bookmarksText, setBookmarksText] = React.useState("main");
-  const [principalsText, setPrincipalsText] = React.useState("");
-  const [knownHosts, setKnownHosts] = React.useState("");
-  const [deployHosts, setDeployHosts] = React.useState<DeployHostEntry[]>([]);
-  const [newDeployHost, setNewDeployHost] = React.useState("");
-  const [newDeployPrivate, setNewDeployPrivate] = React.useState(false);
-  const [timeoutSecs, setTimeoutSecs] = React.useState("600");
-  const [dryRunSshEnabled, setDryRunSshEnabled] = React.useState(false);
-  const [dryRunPrincipalsText, setDryRunPrincipalsText] = React.useState("");
-
-  const applySettings = React.useCallback((s: ProjectDeploySettingsView) => {
-    setSettings(s);
-    setBookmarksText(s.deployBookmarks.join(", "));
-    setPrincipalsText(s.sshPrincipals.join(", "));
-    setKnownHosts(s.knownHosts);
-    setDeployHosts(s.allowedDeployHosts);
-    setTimeoutSecs(String(s.effectTimeoutSecs));
-    setDryRunSshEnabled(s.dryRunSshEnabled);
-    setDryRunPrincipalsText(s.dryRunSshPrincipals.join(", "));
-  }, []);
-
-  React.useEffect(() => {
-    let active = true;
-    const load = <T,>(what: string, request: Promise<T>, apply: (value: T) => void) => {
-      request.then(
-        (value) => {
-          if (active) apply(value);
-        },
-        (err: unknown) => {
-          if (active) setLoadErrors((errors) => ({ ...errors, [what]: errorMessage(err) }));
-        },
-      );
-    };
-    setLoadErrors({});
-    load("The SSH certificate authority", projectSshCa(path), setCa);
-    load("The deploy settings", projectDeploySettings(path), applySettings);
-    load("The schedules", projectCiSchedules(path), setSchedules);
-    return () => {
-      active = false;
-    };
-  }, [path, applySettings]);
-
-  const handleRotateCa = async (revokePrevious: boolean) => {
-    setBusy(true);
-    setError(null);
-    try {
-      const updated = await rotateProjectSshCa(path, revokePrevious);
-      setCa(updated);
-    } catch (err: unknown) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleRevokeCa = async (fingerprint: string) => {
-    setBusy(true);
-    setError(null);
-    try {
-      const updated = await revokeProjectSshCa(path, fingerprint);
-      setCa(updated);
-    } catch (err: unknown) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleAddDeployHost = () => {
-    const h = newDeployHost.trim().toLowerCase();
-    if (!h) return;
-    setDeployHosts((prev) => {
-      const rest = prev.filter((item) => item.host !== h);
-      return [...rest, { host: h, allowPrivate: newDeployPrivate }];
-    });
-    setNewDeployHost("");
-    setNewDeployPrivate(false);
-  };
-
-  const handleRemoveDeployHost = (host: string) => {
-    setDeployHosts((prev) => prev.filter((item) => item.host !== host));
-  };
-
-  const handleSaveSettings = async (acceptUnreviewed: boolean) => {
-    if (!settings) return;
-    setBusy(true);
-    setUnreviewed(null);
-    setFormError(null);
-    setSavedNotice(null);
-    try {
-      const splitList = (raw: string) =>
-        raw
-          .split(/[,\s]+/)
-          .map((s) => s.trim())
-          .filter(Boolean);
-      const parsedTimeout = Number.parseInt(timeoutSecs, 10);
-      const updated = await updateProjectDeploySettings(path, {
-        opened: settings,
-        acceptUnreviewed,
-        deployBookmarks: splitList(bookmarksText),
-        sshPrincipals: splitList(principalsText),
-        knownHosts,
-        allowedDeployHosts: deployHosts,
-        effectTimeoutSecs: Number.isFinite(parsedTimeout) ? parsedTimeout : 600,
-        dryRunSshEnabled,
-        dryRunSshPrincipals: splitList(dryRunPrincipalsText),
-      });
-      applySettings(updated);
-      setSavedNotice("Deploy settings saved.");
-    } catch (err: unknown) {
-      if (err instanceof TreatServerError && err.code === "confirm-unreviewed") setUnreviewed(errorMessage(err));
-      else setFormError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleToggleSchedule = async (scheduleId: number, enabled: boolean) => {
-    setBusy(true);
-    setError(null);
-    try {
-      const updated = await setCiScheduleEnabled(path, scheduleId, enabled);
-      setSchedules(updated);
-    } catch (err: unknown) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const { busy: changing, error, run } = useTask();
+  const saving = useTask();
+  const busy = changing || saving.busy;
 
   return (
     <SettingsSection
@@ -192,85 +53,243 @@ export function DeploySettingsSection({ path }: { path: string }) {
         <p className="text-caption text-muted-foreground">SSH certificates of deployments never enter the VM.</p>
       }
     >
-      {error && (
-        <p role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-caption text-destructive">
-          {error}
-        </p>
+      {error && <SettingsError>{error}</SettingsError>}
+      {ca.error && <SettingsError>The SSH certificate authority could not be loaded: {ca.error}</SettingsError>}
+      {settings.error && <SettingsError>The deploy settings could not be loaded: {settings.error}</SettingsError>}
+      {schedules.error && <SettingsError>The schedules could not be loaded: {schedules.error}</SettingsError>}
+
+      {ca.data && (
+        <SshCa
+          ca={ca.data}
+          busy={busy}
+          onRotate={(revokePrevious) => void run(async () => ca.setData(await rotateProjectSshCa(path, revokePrevious)))}
+          onRevoke={(fingerprint) => void run(async () => ca.setData(await revokeProjectSshCa(path, fingerprint)))}
+        />
       )}
-      {Object.entries(loadErrors).map(([what, reason]) => (
-        <p key={what} role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-caption text-destructive">
-          {what} could not be loaded: {reason}
-        </p>
-      ))}
+      {settings.data && (
+        <DeployForm
+          path={path}
+          settings={settings.data}
+          busy={busy}
+          error={saving.error}
+          run={saving.run}
+          onSaved={settings.setData}
+        />
+      )}
 
-      {/* Per-project SSH CA */}
-      {ca && (
-        <div className="space-y-3 rounded-md border p-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="min-w-0">
-              <h3 className="text-label font-semibold">Project SSH certificate authority</h3>
-              <p className="text-caption text-muted-foreground">
-                For the NixOS configuration of the deploy hosts. Fingerprint: <code className="break-all">{ca.activeFingerprint}</code>
-              </p>
-            </div>
-            <div className="flex gap-2">
-              <Button type="button" size="sm" variant="secondary" disabled={busy} onClick={() => void handleRotateCa(false)}>
-                Rotate CA key
-              </Button>
-              <AlertDialog open={revoking} onOpenChange={setRevoking}>
-                <AlertDialogTrigger render={<Button size="sm" variant="destructive" disabled={busy} />}>
-                  Rotate &amp; revoke old…
-                </AlertDialogTrigger>
-                <AlertDialogContent>
-                  <AlertDialogHeader>
-                    <AlertDialogTitle>Rotate and revoke the old key?</AlertDialogTitle>
-                    <AlertDialogDescription>
-                      Deployments fail until every deploy host trusts the new key.
-                    </AlertDialogDescription>
-                  </AlertDialogHeader>
-                  <AlertDialogFooter>
-                    <AlertDialogCancel>Cancel</AlertDialogCancel>
-                    <AlertDialogAction onClick={() => {
-                      setRevoking(false);
-                      void handleRotateCa(true);
-                    }}>Rotate &amp; revoke</AlertDialogAction>
-                  </AlertDialogFooter>
-                </AlertDialogContent>
-              </AlertDialog>
-            </div>
-          </div>
+      <div className="space-y-2">
+        <h3 className="text-label font-semibold">Recent effect runs</h3>
+        {effects.error !== null ? (
+          <p role="alert" className="text-caption text-destructive">
+            The effect runs could not be loaded: {effects.error}
+          </p>
+        ) : effects.runs === undefined ? (
+          <p className="text-caption text-muted-foreground">Loading the effect runs…</p>
+        ) : effects.runs.length === 0 ? (
+          <p className="text-caption text-muted-foreground">No effect has run yet.</p>
+        ) : (
+          <EffectRunList path={path} runs={effects.runs} />
+        )}
+      </div>
 
-          <pre className="overflow-x-auto rounded bg-secondary/70 p-2.5 text-xs">{ca.nixosSnippet}</pre>
-
-          {ca.keys.length > 1 && (
-            <div className="space-y-1.5">
-              <p className="text-caption font-medium">CA key history</p>
-              <ul className="divide-y rounded border text-xs">
-                {ca.keys.map((k) => (
-                  <li key={k.fingerprint} className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <code className="break-all">{k.fingerprint}</code>
-                      {k.active && <Badge size="sm" tone="success">active</Badge>}
-                      {k.retiredAt && !k.revokedAt && <Badge size="sm" tone="neutral">retired</Badge>}
-                      {k.revokedAt && <Badge size="sm" tone="danger">revoked</Badge>}
-                    </div>
-                    {!k.revokedAt && (
-                      <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => void handleRevokeCa(k.fingerprint)}>
-                        Revoke
-                      </Button>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
+      {schedules.data && schedules.data.length > 0 && (
+        <div className="space-y-2">
+          <h3 className="text-label font-semibold">CI schedules</h3>
+          <ul className="divide-y rounded-md border text-caption">
+            {schedules.data.map((schedule) => (
+              <li key={schedule.id} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
+                <div>
+                  <span className="font-medium">{schedule.targetName}</span>{" "}
+                  <Badge size="sm" tone="neutral">{schedule.kind === "hercules_effect" ? "effect" : schedule.kind}</Badge>{" "}
+                  {schedule.targetSystem && <span className="text-xs text-muted-foreground">{schedule.targetSystem}</span>}
+                  {schedule.lastStatus && (
+                    <span className="ml-2 text-xs text-muted-foreground">
+                      last: {SCHEDULE_STATUS[schedule.lastStatus] ?? schedule.lastStatus}
+                    </span>
+                  )}
+                  {schedule.nextRunAt && (
+                    <span className="ml-2 text-xs text-muted-foreground">
+                      next: <Time value={schedule.nextRunAt} />
+                    </span>
+                  )}
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  disabled={busy}
+                  onClick={() => void run(async () => {
+                    schedules.setData(await setCiScheduleEnabled(path, schedule.id, !schedule.enabled));
+                  })}
+                >
+                  {schedule.enabled ? "Disable" : "Enable"}
+                </Button>
+              </li>
+            ))}
+          </ul>
         </div>
       )}
+    </SettingsSection>
+  );
+}
 
-      {settings && <form onSubmit={(event) => {
-        event.preventDefault();
-        void handleSaveSettings(false);
-      }} className="space-y-3 rounded-md border p-3.5">
+/** The certificate authority that signs the deployments' SSH certificates, with the keys it had. */
+function SshCa({ ca, busy, onRotate, onRevoke }: {
+  ca: ProjectSshCaView;
+  busy: boolean;
+  onRotate: (revokePrevious: boolean) => void;
+  onRevoke: (fingerprint: string) => void;
+}) {
+  const [revoking, setRevoking] = React.useState(false);
+  return (
+    <div className="space-y-3 rounded-md border p-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0">
+          <h3 className="text-label font-semibold">Project SSH certificate authority</h3>
+          <p className="text-caption text-muted-foreground">
+            For the NixOS configuration of the deploy hosts. Fingerprint: <code className="break-all">{ca.activeFingerprint}</code>
+          </p>
+        </div>
+        <div className="flex gap-2">
+          <Button type="button" size="sm" variant="secondary" disabled={busy} onClick={() => onRotate(false)}>
+            Rotate CA key
+          </Button>
+          <AlertDialog open={revoking} onOpenChange={setRevoking}>
+            <AlertDialogTrigger render={<Button size="sm" variant="destructive" disabled={busy} />}>
+              Rotate &amp; revoke old…
+            </AlertDialogTrigger>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>Rotate and revoke the old key?</AlertDialogTitle>
+                <AlertDialogDescription>
+                  Deployments fail until every deploy host trusts the new key.
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>Cancel</AlertDialogCancel>
+                <AlertDialogAction onClick={() => {
+                  setRevoking(false);
+                  onRotate(true);
+                }}>Rotate &amp; revoke</AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+        </div>
+      </div>
+
+      <pre className="overflow-x-auto rounded bg-secondary/70 p-2.5 text-xs">{ca.nixosSnippet}</pre>
+
+      {ca.keys.length > 1 && (
+        <div className="space-y-1.5">
+          <p className="text-caption font-medium">CA key history</p>
+          <ul className="divide-y rounded border text-xs">
+            {ca.keys.map((key) => (
+              <li key={key.fingerprint} className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <code className="break-all">{key.fingerprint}</code>
+                  {key.active && <Badge size="sm" tone="success">active</Badge>}
+                  {key.retiredAt && !key.revokedAt && <Badge size="sm" tone="neutral">retired</Badge>}
+                  {key.revokedAt && <Badge size="sm" tone="danger">revoked</Badge>}
+                </div>
+                {!key.revokedAt && (
+                  <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => onRevoke(key.fingerprint)}>
+                    Revoke
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
+type DeployFields = {
+  bookmarks: string;
+  principals: string;
+  knownHosts: string;
+  hosts: DeployHostEntry[];
+  timeoutSecs: string;
+  dryRunSsh: boolean;
+  dryRunPrincipals: string;
+};
+
+/** The stored settings as the form has them. */
+function formFields(settings: ProjectDeploySettingsView): DeployFields {
+  return {
+    bookmarks: settings.deployBookmarks.join(", "),
+    principals: settings.sshPrincipals.join(", "),
+    knownHosts: settings.knownHosts,
+    hosts: settings.allowedDeployHosts,
+    timeoutSecs: String(settings.effectTimeoutSecs),
+    dryRunSsh: settings.dryRunSshEnabled,
+    dryRunPrincipals: settings.dryRunSshPrincipals.join(", "),
+  };
+}
+
+function DeployForm({ path, settings, busy, error, run, onSaved }: {
+  path: string;
+  settings: ProjectDeploySettingsView;
+  /** Whether anything in the section runs. */
+  busy: boolean;
+  error: string | null;
+  run: (save: () => Promise<void>) => Promise<void>;
+  onSaved: (settings: ProjectDeploySettingsView) => void;
+}) {
+  const [edits, setEdits] = React.useState<Partial<DeployFields>>({});
+  const form = { ...formFields(settings), ...edits };
+  const [newHost, setNewHost] = React.useState("");
+  const [newHostPrivate, setNewHostPrivate] = React.useState(false);
+  const [saved, setSaved] = React.useState(false);
+  /** What the server says of the unreviewed commits on a new deploy bookmark, to confirm. */
+  const [unreviewed, setUnreviewed] = React.useState<string | null>(null);
+
+  const addHost = () => {
+    const host = newHost.trim().toLowerCase();
+    if (!host) return;
+    setEdits({
+      ...edits,
+      hosts: [...form.hosts.filter((item) => item.host !== host), { host, allowPrivate: newHostPrivate }],
+    });
+    setNewHost("");
+    setNewHostPrivate(false);
+  };
+
+  const save = (acceptUnreviewed: boolean) =>
+    run(async () => {
+      setUnreviewed(null);
+      setSaved(false);
+      const timeout = Number.parseInt(form.timeoutSecs, 10);
+      try {
+        onSaved(await updateProjectDeploySettings(path, {
+          opened: settings,
+          acceptUnreviewed,
+          deployBookmarks: splitList(form.bookmarks),
+          sshPrincipals: splitList(form.principals),
+          knownHosts: form.knownHosts,
+          allowedDeployHosts: form.hosts,
+          effectTimeoutSecs: Number.isFinite(timeout) ? timeout : 600,
+          dryRunSshEnabled: form.dryRunSsh,
+          dryRunSshPrincipals: splitList(form.dryRunPrincipals),
+        }));
+        setEdits({});
+        setSaved(true);
+      } catch (failure) {
+        if (!(failure instanceof TreatServerError && failure.code === "confirm-unreviewed")) throw failure;
+        setUnreviewed(errorMessage(failure));
+      }
+    });
+
+  return (
+    <>
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          void save(false);
+        }}
+        className="space-y-3 rounded-md border p-3.5"
+      >
         <h3 className="text-label font-semibold">Effect &amp; deploy configuration</h3>
 
         <div className="grid gap-3 sm:grid-cols-2">
@@ -278,8 +297,8 @@ export function DeploySettingsSection({ path }: { path: string }) {
             <Label htmlFor="deploy-bookmarks">Deploy bookmarks (comma-separated)</Label>
             <Input
               id="deploy-bookmarks"
-              value={bookmarksText}
-              onChange={(e) => setBookmarksText(e.target.value)}
+              value={form.bookmarks}
+              onChange={(event) => setEdits({ ...edits, bookmarks: event.target.value })}
               placeholder="main, staging"
             />
             <p className="text-xs text-muted-foreground">
@@ -290,8 +309,8 @@ export function DeploySettingsSection({ path }: { path: string }) {
             <Label htmlFor="ssh-principals">SSH certificate principals</Label>
             <Input
               id="ssh-principals"
-              value={principalsText}
-              onChange={(e) => setPrincipalsText(e.target.value)}
+              value={form.principals}
+              onChange={(event) => setEdits({ ...edits, principals: event.target.value })}
               placeholder="deploy"
             />
             <p className="text-xs text-muted-foreground">
@@ -307,8 +326,8 @@ export function DeploySettingsSection({ path }: { path: string }) {
             type="number"
             min={60}
             max={3600}
-            value={timeoutSecs}
-            onChange={(e) => setTimeoutSecs(e.target.value)}
+            value={form.timeoutSecs}
+            onChange={(event) => setEdits({ ...edits, timeoutSecs: event.target.value })}
           />
         </div>
 
@@ -320,34 +339,39 @@ export function DeploySettingsSection({ path }: { path: string }) {
           <div className="flex flex-wrap items-center gap-2">
             <Input
               id="deploy-host"
-              value={newDeployHost}
-              onChange={(e) => setNewDeployHost(e.target.value)}
+              value={newHost}
+              onChange={(event) => setNewHost(event.target.value)}
               placeholder="prod.example.com:22 or node.tailnet.ts.net:22"
               className="min-w-0 flex-1 max-sm:basis-full"
             />
-            {settings?.canAllowPrivate && (
+            {settings.canAllowPrivate && (
               <label className="flex items-center gap-1.5 text-xs">
                 <input
                   type="checkbox"
-                  checked={newDeployPrivate}
-                  onChange={(e) => setNewDeployPrivate(e.target.checked)}
+                  checked={newHostPrivate}
+                  onChange={(event) => setNewHostPrivate(event.target.checked)}
                 />
                 Allow private / LAN / Tailscale
               </label>
             )}
-            <Button type="button" size="sm" variant="secondary" onClick={handleAddDeployHost}>
+            <Button type="button" size="sm" variant="secondary" onClick={addHost}>
               Add host
             </Button>
           </div>
-          {deployHosts.length > 0 && (
+          {form.hosts.length > 0 && (
             <ul className="divide-y rounded border text-xs">
-              {deployHosts.map((h) => (
-                <li key={h.host} className="flex items-center justify-between px-2.5 py-1.5">
+              {form.hosts.map(({ host, allowPrivate }) => (
+                <li key={host} className="flex items-center justify-between px-2.5 py-1.5">
                   <div className="flex items-center gap-2">
-                    <code>{h.host}</code>
-                    {h.allowPrivate && <Badge size="sm" tone="warning">private allowed</Badge>}
+                    <code>{host}</code>
+                    {allowPrivate && <Badge size="sm" tone="warning">private allowed</Badge>}
                   </div>
-                  <Button type="button" size="sm" variant="ghost" onClick={() => handleRemoveDeployHost(h.host)}>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setEdits({ ...edits, hosts: form.hosts.filter((item) => item.host !== host) })}
+                  >
                     Remove
                   </Button>
                 </li>
@@ -361,8 +385,8 @@ export function DeploySettingsSection({ path }: { path: string }) {
           <Textarea
             id="known-hosts"
             rows={4}
-            value={knownHosts}
-            onChange={(e) => setKnownHosts(e.target.value)}
+            value={form.knownHosts}
+            onChange={(event) => setEdits({ ...edits, knownHosts: event.target.value })}
             placeholder="prod.example.com ssh-ed25519 AAAAC3..."
             spellCheck={false}
             className="font-mono text-xs"
@@ -373,18 +397,18 @@ export function DeploySettingsSection({ path }: { path: string }) {
           <label className="flex items-center gap-2 text-xs font-medium">
             <input
               type="checkbox"
-              checked={dryRunSshEnabled}
-              onChange={(e) => setDryRunSshEnabled(e.target.checked)}
+              checked={form.dryRunSsh}
+              onChange={(event) => setEdits({ ...edits, dryRunSsh: event.target.checked })}
             />
             Let dry runs of maintainers log in to the deploy hosts, to dry-activate
           </label>
-          {dryRunSshEnabled && (
+          {form.dryRunSsh && (
             <div className="space-y-1">
               <Label htmlFor="dry-run-principals">Principals of dry runs (other than those of deployments)</Label>
               <Input
                 id="dry-run-principals"
-                value={dryRunPrincipalsText}
-                onChange={(e) => setDryRunPrincipalsText(e.target.value)}
+                value={form.dryRunPrincipals}
+                onChange={(event) => setEdits({ ...edits, dryRunPrincipals: event.target.value })}
                 placeholder="deploy-dryrun"
               />
             </div>
@@ -395,9 +419,9 @@ export function DeploySettingsSection({ path }: { path: string }) {
           Save deploy settings
         </Button>
         {/* Here, where the button is: the top of the section can be out of sight. */}
-        {formError && <p role="alert" className="text-caption text-destructive">{formError}</p>}
-        {savedNotice && <p role="status" className="text-caption text-success">{savedNotice}</p>}
-      </form>}
+        {error && <p role="alert" className="text-caption text-destructive">{error}</p>}
+        {saved && <p role="status" className="text-caption text-success">Deploy settings saved.</p>}
+      </form>
       <AlertDialog open={unreviewed !== null} onOpenChange={(open) => {
         if (!open) setUnreviewed(null);
       }}>
@@ -408,62 +432,10 @@ export function DeploySettingsSection({ path }: { path: string }) {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={() => void handleSaveSettings(true)}>Add anyway</AlertDialogAction>
+            <AlertDialogAction onClick={() => void save(true)}>Add anyway</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-
-      <div className="space-y-2">
-        <h3 className="text-label font-semibold">Recent effect runs</h3>
-        {effects.error !== null ? (
-          <p role="alert" className="text-caption text-destructive">
-            The effect runs could not be loaded: {effects.error}
-          </p>
-        ) : effects.runs === null ? (
-          <p className="text-caption text-muted-foreground">Loading the effect runs…</p>
-        ) : effects.runs.length === 0 ? (
-          <p className="text-caption text-muted-foreground">No effect has run yet.</p>
-        ) : (
-          <EffectRunList path={path} runs={effects.runs} />
-        )}
-      </div>
-
-      {/* Shared CI schedules */}
-      {schedules.length > 0 && (
-        <div className="space-y-2">
-          <h3 className="text-label font-semibold">CI schedules</h3>
-          <ul className="divide-y rounded-md border text-caption">
-            {schedules.map((s) => (
-              <li key={s.id} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
-                <div>
-                  <span className="font-medium">{s.targetName}</span>{" "}
-                  <Badge size="sm" tone="neutral">{s.kind === "hercules_effect" ? "effect" : s.kind}</Badge>{" "}
-                  {s.targetSystem && <span className="text-xs text-muted-foreground">{s.targetSystem}</span>}
-                  {s.lastStatus && (
-                    <span className="ml-2 text-xs text-muted-foreground">
-                      last: {SCHEDULE_STATUS[s.lastStatus] ?? s.lastStatus}
-                    </span>
-                  )}
-                  {s.nextRunAt && (
-                    <span className="ml-2 text-xs text-muted-foreground">
-                      next: <Time value={s.nextRunAt} />
-                    </span>
-                  )}
-                </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="secondary"
-                  disabled={busy}
-                  onClick={() => void handleToggleSchedule(s.id, !s.enabled)}
-                >
-                  {s.enabled ? "Disable" : "Enable"}
-                </Button>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-    </SettingsSection>
+    </>
   );
 }

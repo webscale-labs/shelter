@@ -15,15 +15,13 @@
 //!   all visitors together, and a caller waits [`MAX_WAIT`] for one.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::UnixStream as StdStream;
 use std::process::Stdio;
-use std::sync::{Arc, LazyLock, Weak};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -36,6 +34,7 @@ use treat::axum::http::StatusCode;
 use crate::server::error::ApiError;
 use crate::server::nix_ecosystem::{self, FollowsCleanup};
 use crate::server::nix_options::{self, NixModuleOption};
+use crate::server::permits::Keyed;
 use crate::server::repo::page_text::Document;
 use crate::server::storage::ProjectId;
 use crate::server::symbols::{self, Language, Symbol};
@@ -59,7 +58,6 @@ const START_TIME: Duration = Duration::from_secs(5);
 /// of a `flake.nix`.
 const OUTLINE_TIME: Duration = Duration::from_secs(2);
 const OPTIONS_TIME: Duration = Duration::from_secs(1);
-const PAGE_TIME: Duration = Duration::from_secs(3);
 const FOLLOWS_TIME: Duration = Duration::from_secs(5);
 
 /// A child whose server is gone ends itself this many seconds after a request came, which is later
@@ -172,10 +170,15 @@ impl Worker {
         self.ask(&request, time.min(OPTIONS_TIME)).await
     }
 
-    /// [`Document::parse`].
-    pub async fn page(&mut self, source: &str, max: usize) -> Result<Option<Document>, Failure> {
+    /// [`Document::parse`], within `time`.
+    pub async fn page(
+        &mut self,
+        source: &str,
+        max: usize,
+        time: Duration,
+    ) -> Result<Option<Document>, Failure> {
         let source = source.into();
-        self.ask(&Request::Page { source, max }, PAGE_TIME).await
+        self.ask(&Request::Page { source, max }, time).await
     }
 
     /// [`nix_ecosystem::clean_follows`]. The inner error says why it can't be done.
@@ -308,8 +311,7 @@ enum Share {
 /// The turns of all children.
 struct Turns {
     process: Arc<Semaphore>,
-    /// Those of each share, as long as someone holds or waits for one.
-    shares: Mutex<HashMap<Share, Weak<Semaphore>>>,
+    shares: Keyed<Share>,
 }
 
 static TURNS: LazyLock<Turns> = LazyLock::new(Turns::new);
@@ -318,24 +320,13 @@ impl Turns {
     fn new() -> Self {
         Self {
             process: Arc::new(Semaphore::new(MAX_WORKERS)),
-            shares: Mutex::default(),
+            shares: Keyed::new(MAX_SHARE),
         }
-    }
-
-    fn of(&self, share: Share) -> Arc<Semaphore> {
-        let mut shares = self.shares.lock();
-        if let Some(turns) = shares.get(&share).and_then(Weak::upgrade) {
-            return turns;
-        }
-        shares.retain(|_, turns| turns.strong_count() > 0);
-        let turns = Arc::new(Semaphore::new(MAX_SHARE));
-        shares.insert(share, Arc::downgrade(&turns));
-        turns
     }
 
     async fn wait(&self, project: ProjectId, caller: Option<UserId>) -> Result<Turn, Failure> {
-        let caller = self.of(Share::Caller(caller));
-        let project = self.of(Share::Project(project));
+        let caller = self.shares.of(Share::Caller(caller));
+        let project = self.shares.of(Share::Project(project));
         // In this order, a caller who waits for their own files holds nothing that others need.
         let turn = async {
             Ok::<_, tokio::sync::AcquireError>(Turn {

@@ -4,14 +4,8 @@ import type { ClosureChangeKind, ClosureDiff, ClosurePackageDiff } from "$/nix_d
 import { LiningFigures } from "@/components/lining-figures";
 import { Badge } from "@/components/ui/badge";
 import { Collapsible, CollapsibleChevron, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { formatSize } from "@/lib/format";
+import { formatSize, formatSizeDelta } from "@/lib/format";
 import { cn } from "@/lib/utils";
-
-function formatSignedSize(bytes: number): string {
-  if (bytes === 0) return "±0 B";
-  const sign = bytes > 0 ? "+" : "−";
-  return `${sign}${formatSize(Math.abs(bytes))}`;
-}
 
 function badgeTone(delta: number): "warning" | "success" | "neutral" {
   if (delta > 0) return "warning";
@@ -28,26 +22,16 @@ const kindMeta: Record<ClosureChangeKind, { symbol: string; tone: string; label:
   rebuilt: { symbol: "↻", tone: "text-muted-foreground", label: "Rebuilt" },
 };
 
-/**
- * Compact expandable `dix`-style closure diff showing runtime size delta, path count delta,
- * and added / removed / upgraded / downgraded / rebuilt packages.
- */
-export function ClosureDiffView({
-  diff,
-  label,
-}: {
-  diff: ClosureDiff;
-  label?: string;
-}) {
+/** How the size of a runtime closure changed, and with a click each package that did. */
+export function ClosureDiffView({ diff, label }: { diff: ClosureDiff; label?: string }) {
   const rows: ClosurePackageDiff[] = [...diff.changed, ...diff.added, ...diff.removed];
-  const hasRows = rows.length > 0;
   const counts = [
     diff.totalAdded > 0 ? `+${diff.totalAdded}` : null,
     diff.totalRemoved > 0 ? `−${diff.totalRemoved}` : null,
     diff.totalChanged > 0 ? `~${diff.totalChanged}` : null,
   ].filter(Boolean);
 
-  if (!hasRows && diff.sizeDelta === 0) {
+  if (rows.length === 0 && diff.sizeDelta === 0) {
     return (
       <span className="text-caption text-muted-foreground">
         Closure unchanged ({formatSize(diff.sizeAfter)})
@@ -61,7 +45,7 @@ export function ClosureDiffView({
         <CollapsibleChevron />
         {label && <span className="font-mono font-semibold text-foreground">{label}</span>}
         <Badge size="sm" tone={badgeTone(diff.sizeDelta)}>
-          <LiningFigures>{formatSignedSize(diff.sizeDelta)}</LiningFigures>
+          <LiningFigures>{formatSizeDelta(diff.sizeDelta)}</LiningFigures>
         </Badge>
         <span className="text-muted-foreground">
           <LiningFigures>{`${formatSize(diff.sizeBefore)} → ${formatSize(diff.sizeAfter)}`}</LiningFigures>
@@ -94,7 +78,7 @@ export function ClosureDiffView({
                             : "text-muted-foreground",
                       )}
                     >
-                      <LiningFigures>{formatSignedSize(item.sizeDelta)}</LiningFigures>
+                      <LiningFigures>{formatSizeDelta(item.sizeDelta)}</LiningFigures>
                     </td>
                   </tr>
                 );

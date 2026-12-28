@@ -9,6 +9,7 @@ use sea_orm::ActiveModelTrait as _;
 use sea_orm::ActiveValue::Set;
 use sea_orm::ActiveValue::Unchanged;
 use sea_orm::ColumnTrait as _;
+use sea_orm::ConnectionTrait as _;
 use sea_orm::EntityTrait as _;
 use sea_orm::QueryFilter as _;
 use serde_json::Value;
@@ -19,13 +20,21 @@ use treat::axum::http::StatusCode;
 use super::objects::Objects;
 use super::{Reply, TestStore, TestUser};
 use crate::AppState;
+use crate::server::ci_manifest;
 use crate::server::entities::{project, project_collaborator, proposal_revision, user};
 use crate::server::enums::ProjectRole;
 use crate::server::project::{Limits, Project};
 use crate::server::projects;
 use crate::server::proposals::rows;
+use crate::server::query::statement;
 use crate::server::storage::{ProjectPath, next_op};
 use crate::server::typeid::ProjectCollaboratorId;
+
+/// What a job stores of a flake for which the guest printed `manifest`.
+pub(crate) fn stored_manifest(manifest: &Value) -> String {
+    let manifest = ci_manifest::parse_manifest(manifest.to_string().as_bytes()).unwrap();
+    serde_json::to_string(&manifest).unwrap()
+}
 
 /// The project at `path`, owned by alice, so her pushes may move its default bookmark.
 pub(crate) struct ProjectFixture {
@@ -128,6 +137,30 @@ impl ProjectFixture {
         model.update(&self.state.db).await.unwrap();
     }
 
+    /// Records the newest check of `commit`, a tip of `proposal`, against `base`.
+    pub async fn add_check(
+        &self,
+        proposal: &str,
+        commit: &str,
+        base: Option<&str>,
+        status: &str,
+        report: Option<&str>,
+    ) {
+        let sql = "INSERT INTO sandbox_jobs (project_id, kind, job_key, proposal_id, commit_id,
+                 before_commit, status, report)
+             SELECT w.project_id, 'proposal', hex(randomblob(8)), q.id, ?2, ?3, ?4, ?5
+             FROM proposals q JOIN work_items w ON w.id = q.work_item_id WHERE q.id = ?1";
+        let values = [
+            proposal.into(),
+            commit.into(),
+            base.into(),
+            status.into(),
+            report.into(),
+        ];
+        let added = self.state.db.execute_raw(statement(sql, values)).await;
+        assert_eq!(added.unwrap().rows_affected(), 1);
+    }
+
     /// A protocol push by `caller`; it must get a response.
     pub async fn push_as(&self, caller: &TestUser, request: pb::PushRequest) -> pb::PushResponse {
         let reply = super::send_as(
@@ -148,6 +181,21 @@ impl ProjectFixture {
         let response = self.push_as(&self.alice, request).await;
         assert!(response.accepted, "{response:?}");
         response
+    }
+
+    /// Pushes `objects` and the new `bookmarks` as alice.
+    pub async fn push_new(&self, objects: Objects, bookmarks: &[(&str, &Bytes)]) {
+        let update = |(name, id): &(&str, &Bytes)| super::update(name, None, Some(id));
+        self.push(objects, bookmarks.iter().map(update).collect())
+            .await;
+    }
+
+    /// Makes the first commit of `main`, with `files`.
+    pub async fn push_files(&self, files: &[(&str, &str)]) -> Bytes {
+        let mut objects = Objects::new();
+        let commit = objects.commit_files(1, &[], "trunk", files);
+        self.push_new(objects, &[("main", &commit)]).await;
+        commit
     }
 
     /// Uploads a pack; gives its ID.
@@ -211,6 +259,15 @@ impl ProjectFixture {
     ) -> (StatusCode, Value) {
         let reply = self.rest_reply(caller, method, resource, query, body).await;
         (reply.status, reply.json())
+    }
+
+    /// Opens a proposal as `caller`; gives its details.
+    pub async fn propose(&self, caller: &TestUser, proposal: Value) -> Value {
+        let (status, detail) = self
+            .rest(caller, "POST", "proposals", &[], Some(proposal))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{detail}");
+        detail
     }
 
     pub async fn row(&self, number: i64) -> Option<rows::Row> {

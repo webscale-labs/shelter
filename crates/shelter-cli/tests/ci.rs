@@ -227,7 +227,7 @@ impl Fixture {
             let server = server.clone();
             move |_, request| Some(server.lock().unwrap().answer(request))
         });
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = shelter_testing::temp_dir();
         let shl = Shl::new(tmp.path(), Some(TOKEN))
             .with_env("SHELTER_DEBUG_CACHE", tmp.path().join("sessions.json"));
         shl.ok(tmp.path(), &["init", "repo"]);
@@ -513,7 +513,7 @@ fn mcp_requests_run_at_the_same_time() {
             Some(response)
         }
     });
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = shelter_testing::temp_dir();
     let shl = Shl::new(tmp.path(), Some(TOKEN));
     let mut mcp = shl
         .command(tmp.path(), &["mcp", "--server", &http.url])

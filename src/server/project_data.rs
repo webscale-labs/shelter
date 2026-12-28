@@ -9,13 +9,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
-use sea_orm::{ConnectionTrait as _, EntityTrait as _, QuerySelect as _};
+use sea_orm::{EntityTrait as _, QuerySelect as _};
 
 use crate::AppState;
 use crate::server::ci;
 use crate::server::ci_options;
 use crate::server::entities::project;
-use crate::server::query::statement;
 use crate::server::repo::jj_repo;
 use crate::server::typeid::ProjectId;
 
@@ -104,7 +103,7 @@ pub(crate) async fn sweep(state: &AppState) -> anyhow::Result<()> {
         return Ok(());
     }
     // After the listing: a project has its row before its first file.
-    let mut owned: HashSet<String> = project::Entity::find()
+    let owned: HashSet<String> = project::Entity::find()
         .select_only()
         .column(project::Column::Id)
         .into_tuple::<String>()
@@ -112,17 +111,6 @@ pub(crate) async fn sweep(state: &AppState) -> anyhow::Result<()> {
         .await?
         .into_iter()
         .collect();
-    // Older servers kept a snapshot by its job alone, for at most two hours.
-    for row in state
-        .db
-        .query_all_raw(statement(
-            "SELECT CAST(job_id AS TEXT) FROM ci_debug_snapshots",
-            [],
-        ))
-        .await?
-    {
-        owned.insert(row.try_get_by_index(0)?);
-    }
     tokio::task::spawn_blocking(move || {
         for (name, path) in found {
             if !owned.contains(&name) {
@@ -198,7 +186,7 @@ mod tests {
         let mut projects = Vec::new();
         for path in ["alice/gone", "alice/gone+wiki", "alice/kept"] {
             let path = ProjectPath::parse(path).unwrap();
-            let id = rows::project_id(&*state.registry.get(&path).await.unwrap());
+            let id = rows::project_id(&state.registry.get(&path).await.unwrap());
             projects.push((id.clone(), fill(&state, &id)));
         }
         let kept = projects.pop().unwrap();
@@ -207,7 +195,7 @@ mod tests {
         let bundle = |project: &ProjectId| {
             // As `playpen_nix` names them.
             bundles.join(format!(
-                "private-v2-{}-{}-{}.tar",
+                "private-{}-{}-{}.tar",
                 project.as_str(),
                 "a".repeat(64),
                 "b".repeat(64)

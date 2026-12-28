@@ -8,18 +8,19 @@
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use treat::axum::Json;
 use treat::axum::http::StatusCode;
 use treat::axum::response::{IntoResponse as _, Response};
 
 use crate::AppState;
 use crate::server::access;
-use crate::server::ci_automation;
 use crate::server::ci_debug::{
     self, DebugCaller, ExecRequestBody, PromoteBody, RebuildBody, ResetBody, SessionRequest,
     WriteFileBody, sessions,
 };
+use crate::server::ci_evaluations;
+use crate::server::entities::project;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::reads;
 use crate::server::scip_index;
@@ -263,24 +264,22 @@ fn session_request(name: &str, args: &Value) -> ApiResult<Option<SessionRequest>
     }))
 }
 
-async fn resolve_scoped_project(
+/// The project `path`, which a debug token must be for.
+async fn scoped_project(
     state: &AppState,
     caller: &DebugCaller,
-    raw_project: &str,
-) -> ApiResult<(
-    crate::server::storage::ProjectPath,
-    crate::server::entities::project::Model,
-)> {
-    let path = reads::project_path(raw_project)?;
-    let proj = access::readable(&state.db, &caller.user().id, path.as_str()).await?;
-    if let DebugCaller::DebugToken(tok) = caller
-        && proj.id != tok.project_id
+    path: &str,
+) -> ApiResult<project::Model> {
+    let path = reads::project_path(path)?;
+    let project = access::readable(&state.db, &caller.user().id, path.as_str()).await?;
+    if let DebugCaller::DebugToken(token) = caller
+        && project.id != token.project_id
     {
         return Err(ApiError::forbidden(
             "Debug token is scoped to a different project",
         ));
     }
-    Ok((path, proj))
+    Ok(project)
 }
 
 async fn call_tool(
@@ -298,83 +297,53 @@ async fn call_tool(
         let path = reads::project_path(&project)?;
         return sessions::call(state, caller, &path, job_id, &session_id, request).await;
     }
+    let job = || {
+        let JobArgs { project, job_id } = arguments(args)?;
+        ApiResult::Ok((reads::project_path(&project)?, job_id))
+    };
+    let viewer = &caller.user().id;
     match name {
         "get_failed_ci_context" => {
-            let JobArgs { project, job_id } = arguments(args)?;
-            let path = reads::project_path(&project)?;
-            to_json(ci_debug::get_failure_context(state, caller, &path, job_id).await?)
+            let (path, job) = job()?;
+            to_json(ci_debug::get_failure_context(state, caller, &path, job).await?)
         }
         "open_debug_vm" => {
-            let JobArgs { project, job_id } = arguments(args)?;
-            let path = reads::project_path(&project)?;
-            to_json(sessions::open(state, caller, &path, job_id).await?)
+            let (path, job) = job()?;
+            to_json(sessions::open(state, caller, &path, job).await?)
         }
         "list_debug_vms" => {
-            let JobArgs { project, job_id } = arguments(args)?;
-            let path = reads::project_path(&project)?;
-            let live = sessions::list(state, caller, &path, job_id).await?;
+            let (path, job) = job()?;
+            let live = sessions::list(state, caller, &path, job).await?;
             Ok(json!({ "sessions": live }))
         }
-        // ---- Read-only Nix & SCIP context tools ----
         "get_proposal_nix_impact" => {
             let CommitArgs { project, commit } = arguments(args)?;
-            let (path, _proj) = resolve_scoped_project(state, caller, &project).await?;
-            let impact = ci_automation::proposal_nix_impact_inner(
-                state,
-                &caller.user().id,
-                path.as_str(),
-                &commit,
-            )
-            .await?;
-            to_json(impact)
+            let path = scoped_project(state, caller, &project).await?.path;
+            to_json(ci_evaluations::proposal_nix_impact_inner(state, viewer, &path, &commit).await?)
         }
         "get_flake_outputs" => {
             let CommitArgs { project, commit } = arguments(args)?;
-            let (path, _proj) = resolve_scoped_project(state, caller, &project).await?;
-            let eval = ci_automation::flake_evaluation_inner(
-                state,
-                &caller.user().id,
-                path.as_str(),
-                &commit,
-            )
-            .await?;
-            to_json(eval)
+            let path = scoped_project(state, caller, &project).await?.path;
+            to_json(ci_evaluations::flake_evaluation_inner(state, viewer, &path, &commit).await?)
         }
-        "scip_definition" => {
+        "scip_definition" | "scip_references" => {
             let SymbolArgs {
                 project,
                 commit,
                 symbol,
                 file,
             } = arguments(args)?;
-            let (_path, proj) = resolve_scoped_project(state, caller, &project).await?;
-            let found = scip_index::resolve_symbol(
-                state,
-                &caller.user().id,
-                &proj,
-                &commit,
-                &symbol,
-                file.as_deref(),
-            );
-            to_json(found.await?)
-        }
-        "scip_references" => {
-            let SymbolArgs {
-                project,
-                commit,
-                symbol,
-                file,
-            } = arguments(args)?;
-            let (_path, proj) = resolve_scoped_project(state, caller, &project).await?;
-            let found = scip_index::resolve_references(
-                state,
-                &caller.user().id,
-                &proj,
-                &commit,
-                &symbol,
-                file.as_deref(),
-            );
-            to_json(found.await?)
+            let project = scoped_project(state, caller, &project).await?;
+            let file = file.as_deref();
+            if name == "scip_definition" {
+                let found =
+                    scip_index::resolve_symbol(state, viewer, &project, &commit, &symbol, file);
+                to_json(found.await?)
+            } else {
+                let found =
+                    scip_index::resolve_references(state, viewer, &project, &commit, &symbol, file);
+                to_json(found.await?)
+            }
         }
         other => Err(ApiError::not_found(
             UNKNOWN_TOOL,
@@ -383,244 +352,162 @@ async fn call_tool(
     }
 }
 
+/// The definition of a tool. Its arguments are the strings `required` (and `job_id`, a number), and
+/// `others`: optional ones, and those of `required` with more to say.
+fn tool(name: &str, description: &str, required: &[&str], others: Value) -> Value {
+    let mut properties = Map::new();
+    for argument in required {
+        let kind = if *argument == "job_id" {
+            "integer"
+        } else {
+            "string"
+        };
+        properties.insert((*argument).to_owned(), json!({ "type": kind }));
+    }
+    if let Value::Object(others) = others {
+        properties.extend(others);
+    }
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": { "type": "object", "properties": properties, "required": required }
+    })
+}
+
 /// Complete MCP tool catalog shared between hosted `/api/v1/mcp` and `shl mcp`.
 pub fn tool_definitions() -> Vec<Value> {
+    const JOB: [&str; 2] = ["project", "job_id"];
+    const SESSION: [&str; 3] = ["project", "job_id", "session_id"];
     vec![
-        json!({
-            "name": "get_failed_ci_context",
-            "description": "1-shot orientation for a failed Shelter CI job (no VM boot). Returns failing derivations, phases, diagnostics, log tail, preserved /tmp/nix-build-* paths, and whether a fast failure snapshot is available.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string", "description": "Project path (owner/name)" },
-                    "job_id": { "type": "integer", "description": "CI sandbox job ID" }
-                },
-                "required": ["project", "job_id"]
-            }
-        }),
-        json!({
-            "name": "open_debug_vm",
-            "description": "Restore a failed CI job's VM snapshot (or cold-boot fallback) into an airgapped debug VM with read-only /source and writable /workspace. If the job ran an effect, the answer's effect_command is the argv that runs it in the VM.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string" },
-                    "job_id": { "type": "integer" }
-                },
-                "required": ["project", "job_id"]
-            }
-        }),
-        json!({
-            "name": "list_debug_vms",
-            "description": "List your live debug VMs, to go on with one or to close it when open_debug_vm says that you have too many. Each entry names the project and job_id that its other calls need.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string" },
-                    "job_id": { "type": "integer" }
-                },
-                "required": ["project", "job_id"]
-            }
-        }),
-        json!({
-            "name": "debug_exec",
-            "description": "Execute a command inside a live debug VM with structured stdout/stderr/exit_code. A command that runs out of time is killed: the answer then has timed_out, and what it printed until then. Optionally pass drv_env (/tmp/nix-build-*) to run inside the failed derivation's exact environment.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string" },
-                    "job_id": { "type": "integer" },
-                    "session_id": { "type": "string" },
-                    "argv": { "type": "array", "items": { "type": "string" } },
-                    "cwd": { "type": "string", "description": "Absolute, or relative to /workspace" },
-                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
-                    "drv_env": { "type": "string", "description": "Preserved /tmp/nix-build-* directory" },
-                    "stdin": { "type": "string" },
-                    "timeout_secs": { "type": "integer" }
-                },
-                "required": ["project", "job_id", "session_id", "argv"]
-            }
-        }),
-        json!({
-            "name": "debug_read_file",
-            "description": "Read a file inside the debug VM (/workspace, /source, /tmp/nix-build-*, or /nix/store/*).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string" },
-                    "job_id": { "type": "integer" },
-                    "session_id": { "type": "string" },
-                    "path": { "type": "string" }
-                },
-                "required": ["project", "job_id", "session_id", "path"]
-            }
-        }),
-        json!({
-            "name": "debug_write_file",
-            "description": "Write or create a file strictly inside /workspace in the debug VM.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string" },
-                    "job_id": { "type": "integer" },
-                    "session_id": { "type": "string" },
-                    "path": { "type": "string" },
-                    "content": { "type": "string" },
-                    "encoding": { "type": "string", "enum": ["utf8", "base64"] },
-                    "mode": { "type": "integer" }
-                },
-                "required": ["project", "job_id", "session_id", "path", "content"]
-            }
-        }),
-        json!({
-            "name": "debug_list_dir",
-            "description": "List entries in an allowed directory inside the debug VM (defaults to /workspace). Of a larger directory it gives any 5000, with truncated: true.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string" },
-                    "job_id": { "type": "integer" },
-                    "session_id": { "type": "string" },
-                    "path": { "type": "string" }
-                },
-                "required": ["project", "job_id", "session_id"]
-            }
-        }),
-        json!({
-            "name": "debug_checkpoint",
-            "description": "Save a fast rewind checkpoint inside the debug VM (up to 3 per session).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string" },
-                    "job_id": { "type": "integer" },
-                    "session_id": { "type": "string" }
-                },
-                "required": ["project", "job_id", "session_id"]
-            }
-        }),
-        json!({
-            "name": "debug_reset",
-            "description": "Rewind the debug VM and /workspace to the initial failure state or a saved checkpoint_id.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string" },
-                    "job_id": { "type": "integer" },
-                    "session_id": { "type": "string" },
-                    "checkpoint_id": { "type": "string" }
-                },
-                "required": ["project", "job_id", "session_id"]
-            }
-        }),
-        json!({
-            "name": "debug_rebuild",
-            "description": "Run offline Nix flake check or Nix build of specific attrs/drvs against /workspace using the VM's warm /nix/store. The answer lists the build directories of failed builds for drv_env, the newest first.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string" },
-                    "job_id": { "type": "integer" },
-                    "session_id": { "type": "string" },
-                    "targets": { "type": "array", "items": { "type": "string" } },
-                    "timeout_secs": { "type": "integer" }
-                },
-                "required": ["project", "job_id", "session_id"]
-            }
-        }),
-        json!({
-            "name": "debug_diff",
-            "description": "Get the unified diff and changed-file list between /source and /workspace. New files that a .gitignore ignores are left out.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string" },
-                    "job_id": { "type": "integer" },
-                    "session_id": { "type": "string" }
-                },
-                "required": ["project", "job_id", "session_id"]
-            }
-        }),
-        json!({
-            "name": "debug_promote_scratch",
-            "description": "Commit /workspace changes as a new Shelter Scratch Run for human review and verification.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string" },
-                    "job_id": { "type": "integer" },
-                    "session_id": { "type": "string" },
-                    "description": { "type": "string" },
-                    "run_effects": { "type": "boolean" }
-                },
-                "required": ["project", "job_id", "session_id"]
-            }
-        }),
-        json!({
-            "name": "close_debug_vm",
-            "description": "Terminate a live debug VM immediately and release its slot.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string" },
-                    "job_id": { "type": "integer" },
-                    "session_id": { "type": "string" }
-                },
-                "required": ["project", "job_id", "session_id"]
-            }
-        }),
-        json!({
-            "name": "get_proposal_nix_impact",
-            "description": "Inspect lock diffs, closure diffs, derivation diffs, eval cost, and CVE changes for a commit vs trunk.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string" },
-                    "commit": { "type": "string" }
-                },
-                "required": ["project", "commit"]
-            }
-        }),
-        json!({
-            "name": "get_flake_outputs",
-            "description": "Read recorded Nix flake evaluation outputs for a project commit.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string" },
-                    "commit": { "type": "string" }
-                },
-                "required": ["project", "commit"]
-            }
-        }),
-        json!({
-            "name": "scip_definition",
-            "description": "Look up the documentation and definitions of a SCIP symbol, also in projects that the commit pins and you can read.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string" },
-                    "commit": { "type": "string" },
-                    "symbol": { "type": "string" },
-                    "file": { "type": "string", "description": "The file the symbol is in; needed for a `local` one" }
-                },
-                "required": ["project", "commit", "symbol"]
-            }
-        }),
-        json!({
-            "name": "scip_references",
-            "description": "Find where a project revision uses a SCIP symbol.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string" },
-                    "commit": { "type": "string" },
-                    "symbol": { "type": "string" },
-                    "file": { "type": "string", "description": "The file the symbol is in; needed for a `local` one" }
-                },
-                "required": ["project", "commit", "symbol"]
-            }
-        }),
+        tool(
+            "get_failed_ci_context",
+            "1-shot orientation for a failed Shelter CI job (no VM boot). Returns failing derivations, phases, diagnostics, log tail, preserved /tmp/nix-build-* paths, and whether a fast failure snapshot is available.",
+            &JOB,
+            json!({
+                "project": { "type": "string", "description": "Project path (owner/name)" },
+                "job_id": { "type": "integer", "description": "CI sandbox job ID" }
+            }),
+        ),
+        tool(
+            "open_debug_vm",
+            "Restore a failed CI job's VM snapshot (or cold-boot fallback) into an airgapped debug VM with read-only /source and writable /workspace. If the job ran an effect, the answer's effect_command is the argv that runs it in the VM.",
+            &JOB,
+            json!({}),
+        ),
+        tool(
+            "list_debug_vms",
+            "List your live debug VMs, to go on with one or to close it when open_debug_vm says that you have too many. Each entry names the project and job_id that its other calls need.",
+            &JOB,
+            json!({}),
+        ),
+        tool(
+            "debug_exec",
+            "Execute a command inside a live debug VM with structured stdout/stderr/exit_code. A command that runs out of time is killed: the answer then has timed_out, and what it printed until then. Optionally pass drv_env (/tmp/nix-build-*) to run inside the failed derivation's exact environment.",
+            &["project", "job_id", "session_id", "argv"],
+            json!({
+                "argv": { "type": "array", "items": { "type": "string" } },
+                "cwd": { "type": "string", "description": "Absolute, or relative to /workspace" },
+                "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                "drv_env": { "type": "string", "description": "Preserved /tmp/nix-build-* directory" },
+                "stdin": { "type": "string" },
+                "timeout_secs": { "type": "integer" }
+            }),
+        ),
+        tool(
+            "debug_read_file",
+            "Read a file inside the debug VM (/workspace, /source, /tmp/nix-build-*, or /nix/store/*).",
+            &["project", "job_id", "session_id", "path"],
+            json!({}),
+        ),
+        tool(
+            "debug_write_file",
+            "Write or create a file strictly inside /workspace in the debug VM.",
+            &["project", "job_id", "session_id", "path", "content"],
+            json!({
+                "encoding": { "type": "string", "enum": ["utf8", "base64"] },
+                "mode": { "type": "integer" }
+            }),
+        ),
+        tool(
+            "debug_list_dir",
+            "List entries in an allowed directory inside the debug VM (defaults to /workspace). Of a larger directory it gives any 5000, with truncated: true.",
+            &SESSION,
+            json!({
+                "path": { "type": "string" }
+            }),
+        ),
+        tool(
+            "debug_checkpoint",
+            "Save a fast rewind checkpoint inside the debug VM (up to 3 per session).",
+            &SESSION,
+            json!({}),
+        ),
+        tool(
+            "debug_reset",
+            "Rewind the debug VM and /workspace to the initial failure state or a saved checkpoint_id.",
+            &SESSION,
+            json!({
+                "checkpoint_id": { "type": "string" }
+            }),
+        ),
+        tool(
+            "debug_rebuild",
+            "Run offline Nix flake check or Nix build of specific attrs/drvs against /workspace using the VM's warm /nix/store. The answer lists the build directories of failed builds for drv_env, the newest first.",
+            &SESSION,
+            json!({
+                "targets": { "type": "array", "items": { "type": "string" } },
+                "timeout_secs": { "type": "integer" }
+            }),
+        ),
+        tool(
+            "debug_diff",
+            "Get the unified diff and changed-file list between /source and /workspace. New files that a .gitignore ignores are left out.",
+            &SESSION,
+            json!({}),
+        ),
+        tool(
+            "debug_promote_scratch",
+            "Commit /workspace changes as a new Shelter Scratch Run for human review and verification.",
+            &SESSION,
+            json!({
+                "description": { "type": "string" },
+                "run_effects": { "type": "boolean" }
+            }),
+        ),
+        tool(
+            "close_debug_vm",
+            "Terminate a live debug VM immediately and release its slot.",
+            &SESSION,
+            json!({}),
+        ),
+        tool(
+            "get_proposal_nix_impact",
+            "Inspect lock diffs, closure diffs, derivation diffs, eval cost, and CVE changes for a commit vs trunk.",
+            &["project", "commit"],
+            json!({}),
+        ),
+        tool(
+            "get_flake_outputs",
+            "Read recorded Nix flake evaluation outputs for a project commit.",
+            &["project", "commit"],
+            json!({}),
+        ),
+        tool(
+            "scip_definition",
+            "Look up the documentation and definitions of a SCIP symbol, also in projects that the commit pins and you can read.",
+            &["project", "commit", "symbol"],
+            json!({
+                "file": { "type": "string", "description": "The file the symbol is in; needed for a `local` one" }
+            }),
+        ),
+        tool(
+            "scip_references",
+            "Find where a project revision uses a SCIP symbol.",
+            &["project", "commit", "symbol"],
+            json!({
+                "file": { "type": "string", "description": "The file the symbol is in; needed for a `local` one" }
+            }),
+        ),
     ]
 }
 
@@ -630,9 +517,8 @@ mod tests {
     use crate::server::ci_debug::{MintDebugTokenRequest, mint_debug_token, verify_debug_token};
     use crate::server::proposals::rows;
     use crate::server::query::statement;
+    use crate::tests::body_bytes;
     use crate::tests::fixture::ProjectFixture;
-    use crate::tests::objects::Objects;
-    use crate::tests::{body_bytes, update};
     use sea_orm::ConnectionTrait as _;
 
     async fn post(
@@ -660,10 +546,7 @@ mod tests {
     #[tokio::test]
     async fn the_tools_answer_with_objects_and_take_no_wrong_arguments() {
         let f = ProjectFixture::new("alice/demo").await;
-        let mut objects = Objects::new();
-        let commit = objects.commit_files(1, &[], "init", &[("README", "hi")]);
-        f.push(objects, vec![update("main", None, Some(&commit))])
-            .await;
+        let commit = f.push_files(&[("README", "hi")]).await;
         let commit = hex::encode(&commit);
         let project = rows::project_id(&*f.project().await);
         let mut jobs = Vec::new();

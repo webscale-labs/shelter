@@ -339,10 +339,7 @@ fn a_long_document_shows_in_full() {
 /// So many small blocks parse in no time, but React takes seconds for them.
 #[test]
 fn a_text_of_too_many_blocks_shows_as_it_is() {
-    let texts = [
-        fill("a\n\n", 1_000_000),
-        fill("`a` ", 1_000_000),
-    ];
+    let texts = [fill("a\n\n", 1_000_000), fill("`a` ", 1_000_000)];
     for (html, text) in render(&texts).iter().zip(&texts) {
         assert!(is_plain(html, text));
     }
@@ -379,7 +376,11 @@ fn a_short_text_makes_no_long_page() {
     assert!(pages[0].contains(">a</span></a>") && pages[0].contains("[a][a][a]</p>"));
     // Usual texts have room for all.
     let texts = [
-        format!("{}\n\n[a]: https://a.example/{}", fill("[a] ", 4_000), "b".repeat(80)),
+        format!(
+            "{}\n\n[a]: https://a.example/{}",
+            fill("[a] ", 4_000),
+            "b".repeat(80)
+        ),
         wide(20, 100),
     ];
     let pages = render(&texts);
@@ -419,7 +420,7 @@ fn nesting_has_a_limit() {
 /// refused would show in two ways: on the page, and in the preview of the editor.
 #[test]
 fn the_browser_and_the_server_show_the_same() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = shelter_testing::temp_dir();
     let bundle = directory.path().join("render.mjs");
     let build = r#"
         const [program, outfile] = JSON.parse(await Bun.stdin.text());
@@ -511,33 +512,21 @@ fn a_text_that_shows_as_it_is_has_no_links_and_no_title() {
     assert_eq!(page, json!([[["a.md", "b.png"], true], [[], false]]));
 }
 
-/// A table ends at a line `---`, which is a rule. It was a heading with the source of the table.
-/// The parts of a page that patterns look for take no longer in text made for them.
+/// The pattern that splits an address takes no longer in text made for it.
 #[test]
-fn addresses_and_conflict_labels_are_read_in_no_time() {
+fn addresses_are_read_in_no_time() {
     let result = run_bun(
         r##"
         // Vite provides the routes.
         Bun.plugin({ name: "routes", setup: (build) => build.module("$routes", () => ({ exports: { href: () => "" }, loader: "object" })) });
         const { resolveRepoPath } = await import("./src/lib/project-route.ts");
-        const { parseJjConflictMarkers } = await import("./src/components/ui/conflict-view.tsx");
         const start = performance.now();
         const paths = ["?".repeat(1_000_000) + "\u2028x", "../b.md?x#y", "b.md#x\n?", "#x"].map((target) => resolveRepoPath("docs/a.md", target));
-        const labels = ["main to it to side #1", "a to ".repeat(200_000) + "\u2028x"].map((label) => {
-          const text = `<<<<<<< Conflict 1 of 1\n%%%%%%% diff from ${label}\n-a\n+b\n+++++++ side #2\nc\n>>>>>>> Conflict 1 of 1 ends\n`;
-          const conflict = parseJjConflictMarkers(text).find((region) => region.kind === "conflict");
-          return [conflict.bases[0].label.slice(0, 10), conflict.sides[0].label];
-        });
-        console.log(JSON.stringify([paths, labels, performance.now() - start < 5_000]));
+        console.log(JSON.stringify([paths, performance.now() - start < 5_000]));
         "##,
         &Value::Null,
     );
-    let expected = json!([
-        ["docs", "b.md", "docs/b.md", "docs"],
-        [["main to it", "side #1"], ["a to a to ", "\u{2028}x"]],
-        true
-    ]);
-    assert_eq!(result, expected);
+    assert_eq!(result, json!([["docs", "b.md", "docs/b.md", "docs"], true]));
 }
 
 /// Link definitions show nothing, so they don't count as parts of the page. Footnotes do.
@@ -553,6 +542,7 @@ fn a_long_changelog_shows_with_its_formatting() {
     assert!(pages[1].contains(REASON));
 }
 
+/// A table ends at a line `---`, which is no underline of a heading there.
 #[test]
 fn a_rule_can_follow_a_table() {
     let html = &render(&["| a |\n| - |\n| b |\n---\nafter\n".to_owned()])[0];

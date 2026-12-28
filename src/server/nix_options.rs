@@ -20,6 +20,7 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::error::ApiResult;
+use crate::server::flake_edit::bindings;
 use crate::server::parse_worker::{Failure, Worker};
 use crate::server::reads::published_commit_id;
 use crate::server::repo::backend::ShelterBackend;
@@ -301,79 +302,43 @@ fn parse_mk_option_call(
     if path.is_empty() {
         return None;
     }
-    let path = path.to_owned();
-    let line = i64::try_from(binding_node.start_position().row + 1).unwrap_or(1);
-
+    let mut option = NixModuleOption {
+        path: path.to_owned(),
+        file: file.to_owned(),
+        line: binding_node.start_position().row as i64 + 1,
+        option_type: None,
+        default_value: None,
+        example: None,
+        description: None,
+    };
     if is_enable {
-        let desc = unquote_nix_string(arg, source).map(|what| format!("Whether to enable {what}."));
-        return Some(NixModuleOption {
-            path,
-            file: file.to_owned(),
-            line,
-            option_type: Some("bool".to_owned()),
-            default_value: Some("false".to_owned()),
-            example: Some("true".to_owned()),
-            description: desc,
-        });
+        option.option_type = Some("bool".to_owned());
+        option.default_value = Some("false".to_owned());
+        option.example = Some("true".to_owned());
+        option.description =
+            unquote_nix_string(arg, source).map(|what| format!("Whether to enable {what}."));
+        return Some(option);
     }
-
     if !matches!(arg.kind(), "attrset_expression" | "rec_attrset_expression") {
-        return Some(NixModuleOption {
-            path,
-            file: file.to_owned(),
-            line,
-            option_type: None,
-            default_value: None,
-            example: None,
-            description: None,
-        });
+        return Some(option);
     }
 
-    let mut option_type = None;
-    let mut default_value = None;
-    let mut example = None;
-    let mut description = None;
-
-    let mut cursor = arg.walk();
-    for child in arg.named_children(&mut cursor) {
-        let mut binding_cursor = child.walk();
-        let bindings: Vec<Node<'_>> = if child.kind() == "binding_set" {
-            child.named_children(&mut binding_cursor).collect()
-        } else {
-            vec![child]
+    for (name, binding) in bindings(arg, source) {
+        let (&[name], Some(value)) = (&name[..], binding.child_by_field_name("expression")) else {
+            continue;
         };
-        for b in bindings {
-            if b.kind() != "binding" {
-                continue;
+        match name {
+            "type" => option.option_type = Some(compact_expr(value, source, 120)),
+            "default" => option.default_value = Some(compact_expr(value, source, 120)),
+            "example" => option.example = Some(compact_expr(value, source, 160)),
+            "description" => {
+                option.description = unquote_nix_string(value, source)
+                    .or_else(|| Some(compact_expr(value, source, 240)));
             }
-            let Some(k) = b.child_by_field_name("attrpath") else {
-                continue;
-            };
-            let Some(v) = b.child_by_field_name("expression") else {
-                continue;
-            };
-            match node_text(k, source).trim() {
-                "type" => option_type = Some(compact_expr(v, source, 120)),
-                "default" => default_value = Some(compact_expr(v, source, 120)),
-                "example" => example = Some(compact_expr(v, source, 160)),
-                "description" => {
-                    description = unquote_nix_string(v, source)
-                        .or_else(|| Some(compact_expr(v, source, 240)));
-                }
-                _ => {}
-            }
+            _ => {}
         }
     }
-
-    Some(NixModuleOption {
-        path,
-        file: file.to_owned(),
-        line,
-        option_type,
-        default_value,
-        example,
-        description,
-    })
+    Some(option)
 }
 
 fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
@@ -381,9 +346,8 @@ fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
 }
 
 fn compact_expr(node: Node<'_>, source: &str, max_len: usize) -> String {
-    let raw = node_text(node, source);
-    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    shorten(collapsed, max_len)
+    let words: Vec<&str> = node_text(node, source).split_whitespace().collect();
+    shorten(words.join(" "), max_len)
 }
 
 fn shorten(mut text: String, max_len: usize) -> String {
@@ -396,20 +360,13 @@ fn shorten(mut text: String, max_len: usize) -> String {
 
 fn unquote_nix_string(node: Node<'_>, source: &str) -> Option<String> {
     let raw = node_text(node, source).trim();
-    if let Some(inner) = raw.strip_prefix("''").and_then(|s| s.strip_suffix("''")) {
-        let clean = inner.split_whitespace().collect::<Vec<_>>().join(" ");
-        return (!clean.is_empty()).then(|| shorten(clean, MAX_DESCRIPTION));
-    }
-    if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        let clean = inner
-            .replace("\\n", " ")
-            .replace("\\\"", "\"")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        return (!clean.is_empty()).then(|| shorten(clean, MAX_DESCRIPTION));
-    }
-    None
+    let quoted = |quotes: &str| raw.strip_prefix(quotes)?.strip_suffix(quotes);
+    let text = match quoted("''") {
+        Some(inner) => inner.to_owned(),
+        None => quoted("\"")?.replace("\\n", " ").replace("\\\"", "\""),
+    };
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!words.is_empty()).then(|| shorten(words, MAX_DESCRIPTION))
 }
 
 #[cfg(test)]

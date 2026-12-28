@@ -5,10 +5,9 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
 use clap::Parser;
+use shelter_effects::{Cgroups, SandboxConfig};
 use shelter_proto::runner::{DEFAULT_POLL_TIMEOUT_SECS, RUNNER_TOKEN_PREFIX, normalize_labels};
-use shelter_runner::backend::{
-    CgroupSelection, PlaypenBackend, PlaypenBackendConfig, SandboxBackend as _,
-};
+use shelter_runner::backend::{PlaypenBackend, SandboxBackend as _};
 use shelter_runner::client::RunnerClient;
 use shelter_runner::worker::{WorkerConfig, WorkerPool};
 use tokio::signal::unix::{SignalKind, signal};
@@ -102,11 +101,11 @@ fn load_token(cli: &Cli) -> anyhow::Result<String> {
     Ok(token)
 }
 
-fn parse_cgroup(raw: &str) -> CgroupSelection {
+fn parse_cgroup(raw: &str) -> Cgroups {
     match raw.trim() {
-        "" | "off" => CgroupSelection::Off,
-        "self" => CgroupSelection::FromSelf,
-        path => CgroupSelection::Path(PathBuf::from(path)),
+        "" | "off" => Cgroups::Off,
+        "self" => Cgroups::SelfGroup,
+        path => Cgroups::Path(PathBuf::from(path)),
     }
 }
 
@@ -122,11 +121,11 @@ async fn main() -> anyhow::Result<()> {
     let token = load_token(&cli)?;
     let labels = normalize_labels(&cli.labels).map_err(anyhow::Error::msg)?;
 
-    let backend = Arc::new(PlaypenBackend::open(PlaypenBackendConfig {
+    let backend = Arc::new(PlaypenBackend::open(SandboxConfig {
         vmm: cli.vmm,
         image: cli.image,
         state_dir: cli.state_dir,
-        cgroup: parse_cgroup(&cli.cgroup),
+        cgroups: parse_cgroup(&cli.cgroup),
         cpus: cli.cpus,
         memory_mib: cli.memory_mib,
         check_timeout_secs: cli.check_timeout_secs,

@@ -24,7 +24,6 @@ use crate::server::ci_schedules::{self, ScheduleWhen};
 use crate::server::ci_shelter_pins::{OutputAudience, require_ci_output};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::project_data::ProjectFiles;
-use crate::server::projects::can_maintain;
 use crate::server::query::statement;
 use crate::server::storage::now_millis;
 use crate::server::typeid::{ProjectId, UserId};
@@ -127,59 +126,33 @@ pub struct UpdateReproducibilityConfig {
     pub day_of_week: Option<i32>,
 }
 
-/// Creates the `shelter_reproducibility_results` table if it does not exist.
 pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    db.execute_raw(statement(
+    for sql in [
         "CREATE TABLE IF NOT EXISTS shelter_reproducibility_results (
              id INTEGER PRIMARY KEY,
              project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
              commit_id TEXT NOT NULL,
              system TEXT NOT NULL,
+             output_kind TEXT NOT NULL DEFAULT 'packages',
              output_name TEXT NOT NULL,
              drv_path TEXT NOT NULL,
              store_path TEXT,
              status TEXT NOT NULL CHECK (status IN ('reproducible', 'differs', 'failed')),
+             -- `ReproOutput`s of every output of the derivation.
+             outputs_json TEXT,
              diff_files_json TEXT,
-             orig_nar_path TEXT,
-             check_nar_path TEXT,
+             diff_truncated INTEGER NOT NULL DEFAULT 0,
+             -- Of the files in the result's directory below `ProjectFiles::ReproNars`.
+             nar_bytes INTEGER NOT NULL DEFAULT 0,
              log TEXT,
              checked_at INTEGER NOT NULL,
              expires_at INTEGER NOT NULL
          )",
-        [],
-    ))
-    .await?;
-    let present: Vec<String> = db
-        .query_all_raw(statement(
-            "SELECT name FROM pragma_table_info('shelter_reproducibility_results')",
-            [],
-        ))
-        .await?
-        .into_iter()
-        .map(|row| row.try_get_by_index(0))
-        .collect::<Result<_, DbErr>>()?;
-    for (column, ddl) in [
-        ("output_kind", "TEXT NOT NULL DEFAULT 'packages'"),
-        // `ReproOutput`s of every output of the derivation.
-        ("outputs_json", "TEXT"),
-        ("diff_truncated", "INTEGER NOT NULL DEFAULT 0"),
-        // Of the files in the result's directory below `ProjectFiles::ReproNars`.
-        ("nar_bytes", "INTEGER NOT NULL DEFAULT 0"),
-    ] {
-        if !present.iter().any(|name| name == column) {
-            db.execute_raw(statement(
-                &format!("ALTER TABLE shelter_reproducibility_results ADD COLUMN {column} {ddl}"),
-                [],
-            ))
-            .await?;
-        }
-    }
-    db.execute_raw(statement(
         "CREATE INDEX IF NOT EXISTS shelter_repro_project_output
          ON shelter_reproducibility_results (project_id, system, output_name, id)",
-        [],
-    ))
-    .await?;
+    ] {
+        db.execute_raw(statement(sql, [])).await?;
+    }
     Ok(())
 }
 
@@ -211,7 +184,7 @@ pub(crate) async fn record(
     state: &AppState,
     rebuilt: &Rebuilt<'_>,
     outcome: &ReproOutcome,
-    nars: Option<&Path>,
+    nars: &Path,
 ) -> anyhow::Result<ReproStatus> {
     let differs = |output: &ReproOutput| output.original_hash != output.rebuilt_hash;
     // The hashes decide, not what a runner makes of them.
@@ -226,7 +199,7 @@ pub(crate) async fn record(
     for (index, output) in outputs.iter_mut().enumerate() {
         let both = [false, true].map(|rebuilt| {
             let name = ReproOutput::nar_name(&outcome.derivation, index, rebuilt)?;
-            Some(nars?.join(name)).filter(|path| path.is_file())
+            Some(nars.join(name)).filter(|path| path.is_file())
         });
         let [Some(original), Some(rebuilt)] = both else {
             output.has_nars = false;
@@ -357,16 +330,12 @@ pub(crate) async fn purge(state: &AppState, now: i64) -> anyhow::Result<usize> {
     struct Row {
         id: i64,
         project_id: ProjectId,
-        // Where older servers kept each NAR.
-        orig_nar_path: Option<String>,
-        check_nar_path: Option<String>,
     }
     let rows = Row::find_by_statement(statement(
-        "SELECT id, project_id, orig_nar_path, check_nar_path FROM (
-             SELECT id, project_id, orig_nar_path, check_nar_path, expires_at,
+        "SELECT id, project_id FROM (
+             SELECT id, project_id, expires_at,
                     sum(nar_bytes) OVER (PARTITION BY project_id ORDER BY id DESC) AS total
-             FROM shelter_reproducibility_results
-             WHERE nar_bytes > 0 OR orig_nar_path IS NOT NULL OR check_nar_path IS NOT NULL
+             FROM shelter_reproducibility_results WHERE nar_bytes > 0
          ) WHERE expires_at <= ? OR total > ?",
         [now.into(), MAX_PROJECT_NAR_BYTES.into()],
     ))
@@ -375,25 +344,18 @@ pub(crate) async fn purge(state: &AppState, now: i64) -> anyhow::Result<usize> {
     let mut purged = 0;
     for row in &rows {
         let purge = async {
-            let gone = |result: std::io::Result<()>| match result {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-                _ => Ok(()),
-            };
             let dir = result_dir(&state.data_dir, &row.project_id, row.id);
-            gone(tokio::fs::remove_dir_all(&dir).await)
-                .with_context(|| format!("could not delete {}", dir.display()))?;
-            for path in [&row.orig_nar_path, &row.check_nar_path]
-                .into_iter()
-                .flatten()
-            {
-                gone(tokio::fs::remove_file(path).await)
-                    .with_context(|| format!("could not delete {path}"))?;
+            match tokio::fs::remove_dir_all(&dir).await {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error)
+                        .with_context(|| format!("could not delete {}", dir.display()));
+                }
+                _ => {}
             }
             state
                 .db
                 .execute_raw(statement(
-                    "UPDATE shelter_reproducibility_results
-                     SET nar_bytes = 0, orig_nar_path = NULL, check_nar_path = NULL WHERE id = ?",
+                    "UPDATE shelter_reproducibility_results SET nar_bytes = 0 WHERE id = ?",
                     [row.id.into()],
                 ))
                 .await?;
@@ -521,32 +483,28 @@ pub(crate) async fn get_reproducibility_inner(
     .one(db)
     .await?;
 
-    let (enabled, outputs_selector, hour_utc, day_of_week, next_run_at, last_run_at, last_status) =
-        if let Some(s) = sched {
-            let when: ScheduleWhen = serde_json::from_str(&s.when_json).unwrap_or_default();
-            let hr = when
-                .hour
-                .as_ref()
-                .and_then(|v| v.first().copied())
-                .map(i32::from)
-                .unwrap_or(3);
-            let dow = when
-                .day_of_week
-                .as_ref()
-                .and_then(|v| v.first().copied())
-                .map(i32::from);
-            (
-                s.enabled != 0,
-                s.target_name,
-                hr,
-                dow,
-                s.next_run_at.and_then(DateTime::from_timestamp_millis),
-                s.last_run_at.and_then(DateTime::from_timestamp_millis),
-                s.last_status,
-            )
-        } else {
-            (false, "packages".to_owned(), 3, Some(0), None, None, None)
-        };
+    let mut view = ProjectReproducibilityView {
+        enabled: false,
+        outputs_selector: "packages".to_owned(),
+        hour_utc: 3,
+        day_of_week: Some(0),
+        next_run_at: None,
+        last_run_at: None,
+        last_status: None,
+        results: Vec::new(),
+    };
+    if let Some(schedule) = sched {
+        let when: ScheduleWhen = serde_json::from_str(&schedule.when_json).unwrap_or_default();
+        let first = |values: Option<Vec<u8>>| values?.first().copied().map(i32::from);
+        view.enabled = schedule.enabled != 0;
+        view.outputs_selector = schedule.target_name;
+        view.hour_utc = first(when.hour).unwrap_or(3);
+        view.day_of_week = first(when.day_of_week);
+        let time = DateTime::from_timestamp_millis;
+        view.next_run_at = schedule.next_run_at.and_then(time);
+        view.last_run_at = schedule.last_run_at.and_then(time);
+        view.last_status = schedule.last_status;
+    }
 
     #[derive(FromQueryResult)]
     struct ResRow {
@@ -581,7 +539,6 @@ pub(crate) async fn get_reproducibility_inner(
     let trunk = trunk_outputs(db, project_id).await?;
 
     let mut refusals: BTreeMap<String, Option<String>> = BTreeMap::new();
-    let mut results = Vec::with_capacity(rows.len());
     for row in rows {
         // An output that trunk no longer has is never rebuilt again.
         if let Some(outputs) = trunk.get(&row.system)
@@ -615,7 +572,7 @@ pub(crate) async fn get_reproducibility_inner(
                 )
             })
         };
-        results.push(ReproResultView {
+        view.results.push(ReproResultView {
             outputs: outputs
                 .iter()
                 .enumerate()
@@ -644,16 +601,7 @@ pub(crate) async fn get_reproducibility_inner(
         });
     }
 
-    Ok(ProjectReproducibilityView {
-        enabled,
-        outputs_selector,
-        hour_utc,
-        day_of_week,
-        next_run_at,
-        last_run_at,
-        last_status,
-        results,
-    })
+    Ok(view)
 }
 
 /// Reads a project's reproducibility schedule and latest per-output rebuild results.
@@ -676,13 +624,8 @@ pub async fn update_reproducibility_schedule(
     path: String,
     input: UpdateReproducibilityConfig,
 ) -> ApiResult<ProjectReproducibilityView> {
-    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
-    let project_row = access::readable(&state.db, &viewer.user().id, project_path.as_str()).await?;
-    if !can_maintain(&state.db, &project_row.id, viewer.user()).await? {
-        return Err(ApiError::forbidden(
-            "Only project maintainers can configure reproducibility checks",
-        ));
-    }
+    let refusal = "Only project maintainers can configure reproducibility checks";
+    let project_row = access::maintained(state, viewer.user(), &path, refusal).await?;
     let selector = input.outputs_selector.trim();
     if !OUTPUT_KINDS.contains(&selector) {
         return Err(ApiError::bad_request(
@@ -965,8 +908,6 @@ mod tests {
     use super::*;
     use crate::server::proposals::rows;
     use crate::tests::fixture::ProjectFixture;
-    use crate::tests::objects::Objects;
-    use crate::tests::update;
 
     fn text(out: &mut Vec<u8>, bytes: &[u8]) {
         out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
@@ -1124,15 +1065,12 @@ mod tests {
     #[tokio::test]
     async fn a_result_keeps_the_nars_of_differing_outputs_until_they_expire() {
         let f = ProjectFixture::new("alice/repro").await;
-        let mut objects = Objects::new();
-        let commit = objects.commit_files(1, &[], "1", &[("flake.nix", "{ }")]);
-        f.push(objects, vec![update("main", None, Some(&commit))])
-            .await;
+        let commit = f.push_files(&[("flake.nix", "{ }")]).await;
         let commit = hex::encode(commit);
         let project = rows::project_id(&*f.project().await);
         let alice = &f.alice.user.id;
         let derivation = format!("/nix/store/{}-app.drv", "0".repeat(32));
-        let nars = tempfile::tempdir().unwrap();
+        let nars = shelter_testing::temp_dir();
         for (rebuilt, body) in [(false, b"v1"), (true, b"v2")] {
             let name = ReproOutput::nar_name(&derivation, 1, rebuilt).unwrap();
             let nar = nar(directory(&[("bin", file(body))]));
@@ -1153,7 +1091,7 @@ mod tests {
             kind: "packages",
             names: &names,
         };
-        let recorded = record(&f.state, &rebuilt, &outcome, Some(nars.path())).await;
+        let recorded = record(&f.state, &rebuilt, &outcome, nars.path()).await;
         assert_eq!(recorded.unwrap(), ReproStatus::Differs);
         assert_eq!(std::fs::read_dir(nars.path()).unwrap().count(), 0);
 
@@ -1200,7 +1138,9 @@ mod tests {
             ..outcome
         };
         for expected in [2, 2] {
-            record(&f.state, &rebuilt, &outcome, None).await.unwrap();
+            record(&f.state, &rebuilt, &outcome, nars.path())
+                .await
+                .unwrap();
             let count = "SELECT count(*) FROM shelter_reproducibility_results";
             let count = f.state.db.query_one_raw(statement(count, [])).await;
             let count: i64 = count.unwrap().unwrap().try_get_by_index(0).unwrap();

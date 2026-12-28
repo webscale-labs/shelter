@@ -41,7 +41,8 @@
 //! A published release changes only in the version of the wiki that it shows, which a maintainer
 //! can set, change, and drop at any time, because a release may be older than the wiki
 //! ([`release_pins`]). Every other edit is `409 release_published`, and only drafts can be
-//! deleted. A subproject has no releases: writing one is `400 no_releases`. Tags are unique per project among releases, drafts included (`409 release_exists`).
+//! deleted. A subproject has no releases: writing one is `400 no_releases`. Tags are unique per
+//! project among releases, drafts included (`409 release_exists`).
 //! Everyone who may read the project may read its published releases and download their files: the
 //! source archive, and the NAR of each pinned package (also served by the project's binary cache,
 //! so `nix copy --from` fetches it with its dependencies); drafts are listed to maintainers only.
@@ -49,7 +50,6 @@
 
 use std::collections::HashMap;
 
-use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
@@ -60,6 +60,7 @@ use sea_orm::{
     Select, Set, SqlErr,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use shelter_proto::http::is_valid_ref_name;
 use shelter_proto::pb;
 use shelter_proto::refs::is_commit_id_name;
@@ -75,6 +76,7 @@ use crate::server::api::{IMMUTABLE_PRIVATE, attachment};
 use crate::server::auth::{SignedIn, Visitor};
 use crate::server::ci_automation;
 use crate::server::compare;
+use crate::server::db::write_txn;
 use crate::server::entities::{project, release, user};
 use crate::server::enums::ReleaseState;
 use crate::server::error::{ApiError, ApiResult};
@@ -102,13 +104,13 @@ use crate::server::visitors;
 pub const MAX_RELEASES: u64 = 100;
 
 /// Most changes counted between two releases.
-pub const MAX_COUNTED_CHANGES: usize = 1000;
+const MAX_COUNTED_CHANGES: usize = 1000;
 
 /// In characters; [`ReleaseForm`] repeats it.
 pub const MAX_TITLE_CHARS: usize = 200;
 
 /// In characters; [`ReleaseForm`] repeats it.
-pub const MAX_NOTES_CHARS: usize = 50_000;
+const MAX_NOTES_CHARS: usize = 50_000;
 
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -517,15 +519,15 @@ async fn find(
         .await?)
 }
 
-/// The file name of the source archive of release `tag` of the project at `path`:
-/// `{name}-{version}.tar.gz`.
-pub fn archive_name(path: &ProjectPath, tag: &str) -> String {
-    let name = path.name();
-    let version = match tag.strip_prefix('v') {
-        Some(rest) if rest.starts_with(|c: char| c.is_ascii_digit()) => rest,
-        _ => tag,
-    };
-    format!("{name}-{}.tar.gz", version.replace('/', "-"))
+/// [`find`], or `404 release_not_found`.
+async fn require(state: &AppState, row: &project::Model, tag: &str) -> ApiResult<release::Model> {
+    let found = find(state, row, tag).await?;
+    found.ok_or_else(|| not_found(tag))
+}
+
+/// The file name of the source archive of release `tag` of the project at `path`.
+fn archive_name(path: &ProjectPath, tag: &str) -> String {
+    format!("{}.tar.gz", release_sbom::release_stem(path, tag))
 }
 
 /// The longest search of a release list, in bytes.
@@ -644,9 +646,7 @@ pub async fn detail(
     tag: &str,
 ) -> ApiResult<ReleaseView> {
     let row = project_row(state, path).await?;
-    let found = find(state, &row, tag)
-        .await?
-        .ok_or_else(|| not_found(tag))?;
+    let found = require(state, &row, tag).await?;
     view(state, caller, path, &row, found).await
 }
 
@@ -748,9 +748,6 @@ async fn published_views(
         };
         let sbom_missing = match &sboms {
             Some(ReleaseSboms::Missing(reason)) => Some(reason.clone()),
-            None if !pinned.is_empty() => {
-                Some("the release is older than SBOMs on this server".to_owned())
-            }
             _ => None,
         };
         let repro_rows = match row.commit_id.as_deref() {
@@ -918,7 +915,7 @@ fn base_view(row: &release::Model, names: &HashMap<UserId, String>) -> ReleaseVi
 }
 
 /// A package download pinned in a release manifest: the build at the release's exact commit.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PinnedArtifact {
     attr: String,
     system: String,
@@ -988,15 +985,10 @@ fn artifacts_of(row: &release::Model) -> Vec<PinnedArtifact> {
         .unwrap_or_default()
 }
 
-/// What publishing recorded about the SBOMs of a release; `None` for a draft, a release without
-/// packages, and one from before SBOMs were stored.
+/// What publishing recorded about the SBOMs of a release; `None` for a draft or a release without
+/// packages.
 fn sboms_of(row: &release::Model) -> Option<ReleaseSboms> {
     serde_json::from_value(row.sboms.clone()?).ok()
-}
-
-/// The JSON column value of the `packages` or `artifacts` list `items`.
-fn json_list<T: Serialize>(items: &[T]) -> sea_orm::entity::prelude::Json {
-    serde_json::json!(items)
 }
 
 /// Pins `selection` to builds recorded for the exact `commit`: each selected package must have a
@@ -1077,137 +1069,6 @@ async fn require_cached(
     Ok(())
 }
 
-/// Corrects the packages of published releases that older servers pinned with the hash of a build that
-/// the cache didn't take, as it had another build of the same store path: they get the one it has.
-///
-/// A release whose SBOMs name the pinned hash, or whose attestation may have, stays as it is: people
-/// may have these files. The download then says why it fails ([`gone`]).
-pub async fn correct_pins(state: &AppState) -> ApiResult<()> {
-    let txn = projects::write_txn(state).await?;
-    let rows = release::Entity::find()
-        .filter(release::Column::State.eq(ReleaseState::Published))
-        .filter(release::Column::Artifacts.is_not_null())
-        .all(&txn)
-        .await?;
-    for row in rows {
-        if matches!(sboms_of(&row), Some(ReleaseSboms::Files(_))) {
-            continue;
-        }
-        let mut artifacts = artifacts_of(&row);
-        let mut changed = false;
-        for artifact in &mut artifacts {
-            let Some(held) = held_instead(&txn, &row.project_id, artifact).await? else {
-                continue;
-            };
-            let commit = row.commit_id.as_deref().unwrap_or_default();
-            let rebuilds = release_sbom::repro_rows(&txn, &row.project_id, commit).await?;
-            let attested = rebuilds.iter().any(|rebuild| {
-                rebuild.outputs.iter().any(|output| {
-                    output.store_path == artifact.store_path
-                        && output.original_hash == artifact.nar_hash
-                        && output.rebuilt_hash == artifact.nar_hash
-                })
-            });
-            if attested {
-                continue;
-            }
-            tracing::info!(
-                release = row.tag,
-                package = artifact.attr,
-                system = artifact.system,
-                "corrected the hash of a release's package, which named a build that was never stored"
-            );
-            artifact.nar_hash = held.nar_hash;
-            artifact.nar_sha256 = held.nar_sha256;
-            artifact.size = held.size;
-            changed = true;
-        }
-        if changed {
-            release::ActiveModel {
-                id: sea_orm::ActiveValue::Unchanged(row.id),
-                artifacts: Set(Some(json_list(&artifacts))),
-                ..Default::default()
-            }
-            .update(&txn)
-            .await?;
-        }
-    }
-    txn.commit().await?;
-    Ok(())
-}
-
-/// A NAR of the cache.
-struct Held {
-    nar_hash: String,
-    nar_sha256: String,
-    size: i64,
-}
-
-/// The NAR that the cache holds for the store path of `artifact`, if it is another one than the release
-/// pinned and the cache has none with the pinned hash.
-async fn held_instead(
-    db: &impl ConnectionTrait,
-    project: &ProjectId,
-    artifact: &PinnedArtifact,
-) -> ApiResult<Option<Held>> {
-    let path_hash = nix_store::parse(&artifact.store_path).map_or("", |(hash, _)| hash);
-    let row = db
-        .query_one_raw(statement(
-            "SELECT nar_hash, nar_id,
-                    CAST(substr(narinfo, instr(narinfo, char(10) || 'NarSize: ') + 10) AS INTEGER)
-             FROM shelter_nars WHERE project_id = ?1 AND path_hash = ?2 AND NOT EXISTS (
-                 SELECT 1 FROM shelter_nars WHERE project_id = ?1 AND nar_hash = ?3)",
-            [
-                project.uuid().as_bytes().to_vec().into(),
-                path_hash.into(),
-                artifact.nar_hash.as_str().into(),
-            ],
-        ))
-        .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    Ok(Some(Held {
-        nar_hash: row.try_get_by_index(0)?,
-        nar_sha256: row.try_get_by_index(1)?,
-        size: row.try_get_by_index(2)?,
-    }))
-}
-
-/// Why the file of the pinned `artifact`, which the cache doesn't hold, can't be downloaded.
-async fn gone(
-    state: &AppState,
-    project: &ProjectId,
-    artifact: &PinnedArtifact,
-) -> ApiResult<ApiError> {
-    let PinnedArtifact {
-        attr,
-        system,
-        store_path,
-        ..
-    } = artifact;
-    Ok(match held_instead(&state.db, project, artifact).await? {
-        Some(_) => ApiError::not_found(
-            "package_never_stored",
-            format!(
-                "The release names a build of {attr} for {system} that was never stored: an earlier build \
-                 of the same store path had other content, and the project's Nix cache kept that one. The \
-                 release's SBOM or attestation describes the build that is missing, so the release can't \
-                 name the other one instead. `nix copy` gets the one that is there, {store_path}, from the \
-                 cache, and a new release can offer it as a download."
-            ),
-        ),
-        None => ApiError::not_found(
-            "package_removed",
-            format!(
-                "The project's Nix cache no longer has {store_path}, the build of {attr} for {system} that \
-                 the release names: a cleanup by an older version of this server removed it. A new release \
-                 can offer a new build."
-            ),
-        ),
-    })
-}
-
 /// Writes and stores the SBOMs of `artifacts`, or records why one can't be made. Either way the
 /// release can be published: its packages are what they are.
 async fn store_sboms(
@@ -1219,9 +1080,7 @@ async fn store_sboms(
     let project_id = rows::project_id(project);
     let manifest =
         ci_automation::saved_manifest_for_commit(&state.db, project_id.as_str(), subject.commit)
-            .await?
-            .map(|json| ci_automation::decode_stored_manifest(&json))
-            .transpose()
+            .await
             .map_err(ApiError::internal)?;
     let storage = &project.storage;
     let mut described = Vec::with_capacity(artifacts.len());
@@ -1299,9 +1158,7 @@ pub async fn update(
     patch: ReleasePatch,
 ) -> ApiResult<ReleaseView> {
     let row = writable(state, caller, path).await?;
-    let draft = find(state, &row, tag)
-        .await?
-        .ok_or_else(|| not_found(tag))?;
+    let draft = require(state, &row, tag).await?;
     if draft.state == ReleaseState::Published {
         let ReleasePatch {
             tag: None,
@@ -1353,7 +1210,7 @@ async fn set_wiki(
     }
     #[cfg(test)]
     hooks::after(path, hooks::Step::Wiki).await?;
-    let txn = projects::write_txn(state).await?;
+    let txn = write_txn(&state.db).await?;
     release_pins::store(&txn, &published.id, planned.as_ref()).await?;
     let written = release::ActiveModel {
         id: sea_orm::ActiveValue::Unchanged(published.id),
@@ -1376,9 +1233,7 @@ pub async fn delete(
     tag: &str,
 ) -> ApiResult<()> {
     let row = writable(state, caller, path).await?;
-    let draft = find(state, &row, tag)
-        .await?
-        .ok_or_else(|| not_found(tag))?;
+    let draft = require(state, &row, tag).await?;
     if draft.state != ReleaseState::Draft {
         return Err(already_published(tag));
     }
@@ -1442,17 +1297,8 @@ async fn save(
             id: Set(ReleaseId::new()),
             project_id: Set(row.id.clone()),
             state: Set(ReleaseState::Draft),
-            commit_id: Set(None),
-            change_id: Set(None),
-            archive_sha256: Set(None),
-            archive_size: Set(None),
-            packages: Set(None),
-            artifacts: Set(None),
-            sboms: Set(None),
-            wiki: Set(None),
             has_flake: Set(false),
             created_at: Set(now),
-            published_at: Set(None),
             ..Default::default()
         },
     };
@@ -1460,7 +1306,7 @@ async fn save(
     model.title = Set(fields.title.clone());
     model.notes = Set(fields.notes.clone());
     model.revision = Set(fields.revision.clone());
-    model.packages = Set(Some(json_list(&fields.packages)));
+    model.packages = Set(Some(json!(fields.packages)));
     model.author_id = Set(Some(caller.id.clone()));
     model.updated_at = Set(now);
     let mut planned = None;
@@ -1480,15 +1326,15 @@ async fn save(
         model.change_id = Set(Some(published.change.reverse_hex()));
         model.archive_sha256 = Set(Some(published.archive_sha256));
         model.archive_size = Set(Some(published.archive_size));
-        model.artifacts = Set(Some(json_list(&published.artifacts)));
-        model.sboms = Set(published.sboms.map(|sboms| serde_json::json!(sboms)));
+        model.artifacts = Set(Some(json!(published.artifacts)));
+        model.sboms = Set(published.sboms.map(|sboms| json!(sboms)));
         model.has_flake = Set(published.has_flake);
         model.published_at = Set(Some(now));
         artifacts = published.artifacts;
     } else {
-        model.wiki = Set(Some(serde_json::json!(fields.wiki)));
+        model.wiki = Set(Some(json!(fields.wiki)));
     }
-    let txn = projects::write_txn(state).await?;
+    let txn = write_txn(&state.db).await?;
     // From this row on, a cleanup of the cache keeps them.
     require_cached(&txn, &row.id, &artifacts).await?;
     let written = match draft {
@@ -1611,9 +1457,8 @@ async fn publish_tag(
             ));
         }
     };
-    let name = archive_name(path, &fields.tag);
-    let prefix = name.strip_suffix(".tar.gz").unwrap_or(&name);
-    let archive = snapshot.archive(&commit, prefix).await?;
+    let prefix = release_sbom::release_stem(path, &fields.tag);
+    let archive = snapshot.archive(&commit, &prefix).await?;
     let project = snapshot.project().clone();
     // Only builds recorded for this exact commit may attach; a selection without one blocks
     // publishing rather than silently becoming a source-only release.
@@ -1636,22 +1481,12 @@ async fn publish_tag(
         .await?;
     #[cfg(test)]
     hooks::after(path, hooks::Step::Archive).await?;
-    let id = Bytes::copy_from_slice(commit.as_bytes());
-    let updates = if create {
-        vec![(
-            pb::RefKind::Tag,
-            pb::RefUpdate {
-                name: fields.tag.clone(),
-                expected: None,
-                new_target: Some(pb::RefTarget::normal(id.clone())),
-                force: false,
-            },
-        )]
-    } else {
-        Vec::new()
-    };
+    let kind = pb::RefKind::Tag;
+    let updates = create.then(|| rows::ref_update(kind, &fields.tag, None, Some(&commit)));
+    let updates = Vec::from_iter(updates);
+    let pins = vec![rows::id_bytes(&commit)];
     let description = format!("release {}", fields.tag);
-    publish_server(state, &project, updates, vec![id], Vec::new(), description).await?;
+    publish_server(state, &project, updates, pins, description).await?;
     #[cfg(test)]
     hooks::after(path, hooks::Step::Tag).await?;
     Ok(Published {
@@ -1746,12 +1581,11 @@ pub async fn download(
             .into_iter()
             .find(|artifact| artifact.download().name == file)
             .ok_or_else(missing)?;
-        let read = project
+        let bytes = project
             .storage
-            .read_nar(project.id, &artifact.nar_hash, None);
-        let Some(bytes) = read.await? else {
-            return Err(gone(state, &row.id, &artifact).await?);
-        };
+            .read_nar(project.id, &artifact.nar_hash, None)
+            .await?
+            .ok_or_else(missing)?;
         (
             stored_response(bytes),
             "application/x-nix-nar",
@@ -1810,8 +1644,7 @@ pub async fn latest_release(
 ) -> ApiResult<Option<ReleaseView>> {
     let (path, permit) = visitors::page_read(state, &visitor, &path).await?;
     let row = project_row(state, &path).await?;
-    let newest = published(&row).one(&state.db).await?;
-    let Some(newest) = newest else {
+    let Some(newest) = published(&row).one(&state.db).await? else {
         return Ok(None);
     };
     let known = published_commits(&state.db, &row).await?;
@@ -1819,8 +1652,7 @@ pub async fn latest_release(
         let snapshot = state.registry.snapshot(&path).await?;
         published_views(state, &row, &snapshot, &[newest], &known).await
     };
-    let views: Vec<ReleaseView> = visitors::within(&permit, views).await?;
-    Ok(views.into_iter().next())
+    Ok(visitors::within(&permit, views).await?.pop())
 }
 
 /// The release `tag` of the project at `path`, or `None` when it has none (or it is a draft and
@@ -2005,11 +1837,7 @@ pub async fn save_release(
     let path = access::project_path(state, &signed_in.user().id, &form.path).await?;
     let row = writable(state, caller, &path).await?;
     let draft = match &form.draft {
-        Some(tag) => Some(
-            find(state, &row, tag)
-                .await?
-                .ok_or_else(|| not_found(tag))?,
-        ),
+        Some(tag) => Some(require(state, &row, tag).await?),
         None => None,
     };
     let fields = Fields {

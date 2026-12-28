@@ -19,24 +19,28 @@ const rawLogClass =
 const LOG_TOKEN_RE =
   /(\/nix\/store\/[0-9a-z]{32}-[A-Za-z0-9+._?=-]{1,180}\.drv)|((?<![A-Za-z0-9_./:-])(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.(?:rs|ts|tsx|js|jsx|mjs|cjs|nix|py|go|c|cc|cpp|h|hpp|zig|sh|toml|json|md|java|cs|rb|lua|ex|exs):([1-9][0-9]{0,6})(?::[0-9]{1,5})?)/g;
 
+/** What a log links to: the places it names in the code of `commit`, and the steps of its derivations. */
+type LogLinks = {
+  projectPath?: string;
+  commit?: string;
+  drvIds: ReadonlySet<string>;
+  onJumpDrv: (drvPath: string) => void;
+};
+
+/** A build that Nix fetched instead of running it. */
+function isCached(node: BuildNode): boolean {
+  return node.kind === "substitute" || node.kind === "copy_path";
+}
+
 /**
- * Interactive Nix build log viewer backed by structured `@nix` internal-JSON events:
- * - **Steps**: per-derivation rows with collapsible stdenv phases (auto-expanding only the failing phase)
- * - **Timeline**: horizontal critical-path waterfall highlighting cache hits vs. slow local builds
- * - **Raw log**: linked plain-text stream with clickable `file:line` & `.drv` links
+ * The log of a Nix build, as steps per derivation with their phases, as a timeline, and as text.
+ * Without a `graph` it is only the text. With `projectPath` and `commit`, the files it names are links.
  */
-export function BuildLog({
-  graph,
-  log,
-  running = false,
-  downloadName = "sandbox.log",
-  projectPath,
-  commit,
-}: {
+export function BuildLog({ graph, log, running = false, downloadName, projectPath, commit }: {
   graph: BuildGraph | null;
   log: string;
   running?: boolean;
-  downloadName?: string;
+  downloadName: string;
   projectPath?: string;
   commit?: string;
 }) {
@@ -44,25 +48,18 @@ export function BuildLog({
   const [tab, setTab] = React.useState("steps");
   const [focusedDrv, setFocusedDrv] = React.useState<string | null>(null);
 
-  const drvIds = React.useMemo(() => {
-    const set = new Set<string>();
-    for (const node of graph?.nodes ?? []) {
-      if (node.drvPath) set.add(node.drvPath);
-    }
-    return set;
-  }, [graph]);
-
-  const jumpToDrv = React.useCallback((drvPath: string) => {
+  const drvIds = React.useMemo(() => new Set(graph?.nodes.flatMap((node) => node.drvPath ?? [])), [graph]);
+  const jumpToDrv = (drvPath: string) => {
     setHideSubstituted(false);
     setTab("steps");
     setFocusedDrv(drvPath);
-  }, []);
+  };
+  const links: LogLinks = { projectPath, commit, drvIds, onJumpDrv: jumpToDrv };
 
-  const hasGraph = graph !== null && (graph.nodes.length > 0 || graph.diagnostics.length > 0);
-  if (!hasGraph) {
+  if (graph === null || (graph.nodes.length === 0 && graph.diagnostics.length === 0)) {
     return (
       <pre className={rawLogClass}>
-        <LinkedLogText text={log} projectPath={projectPath} commit={commit} />
+        <LinkedLogText text={log} links={links} />
       </pre>
     );
   }
@@ -74,9 +71,13 @@ export function BuildLog({
     summary.substituted > 0 && totalFinished > 0 ? Math.round((summary.substituted / totalFinished) * 100) : null;
   const hasBuilds = nodes.some((node) => node.kind === "build");
   const onlyWarnings = diagnostics.every((message) => message.startsWith("warning:"));
-  const visibleNodes = hideSubstituted
-    ? nodes.filter((node) => node.kind !== "substitute" && node.kind !== "copy_path")
-    : nodes;
+  const visibleNodes = hideSubstituted ? nodes.filter((node) => !isCached(node)) : nodes;
+  const counts = [
+    { count: summary.running, tone: "warning", label: "running" },
+    { count: summary.failed, tone: "danger", label: "failed" },
+    { count: builtCount, tone: "success", label: "built" },
+    { count: summary.substituted, tone: "neutral", label: "substituted" },
+  ] as const;
 
   const downloadLog = () => {
     const blob = new Blob([log], { type: "text/plain;charset=utf-8" });
@@ -92,27 +93,12 @@ export function BuildLog({
     <Tabs value={tab} onValueChange={setTab} className="min-w-0 gap-2.5">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
-          {summary.running > 0 && (
-            <Badge size="sm" tone="warning">
-              <BadgeDot pulse />
-              <LiningFigures>{`${summary.running} running`}</LiningFigures>
+          {counts.map(({ count, tone, label }) => count > 0 && (
+            <Badge key={label} size="sm" tone={tone}>
+              {label === "running" && <BadgeDot pulse />}
+              <LiningFigures>{`${count} ${label}`}</LiningFigures>
             </Badge>
-          )}
-          {summary.failed > 0 && (
-            <Badge size="sm" tone="danger">
-              <LiningFigures>{`${summary.failed} failed`}</LiningFigures>
-            </Badge>
-          )}
-          {builtCount > 0 && (
-            <Badge size="sm" tone="success">
-              <LiningFigures>{`${builtCount} built`}</LiningFigures>
-            </Badge>
-          )}
-          {summary.substituted > 0 && (
-            <Badge size="sm" tone="neutral">
-              <LiningFigures>{`${summary.substituted} substituted`}</LiningFigures>
-            </Badge>
-          )}
+          ))}
           {cacheHitPct !== null && (
             <Badge
               size="sm"
@@ -160,13 +146,7 @@ export function BuildLog({
               Nix diagnostics ({diagnostics.length})
             </p>
             <pre className="max-h-48 overflow-auto font-mono text-[12px]/[18px] whitespace-pre-wrap break-words text-foreground">
-              <LinkedLogText
-                text={diagnostics.join("\n")}
-                projectPath={projectPath}
-                commit={commit}
-                drvIds={drvIds}
-                onJumpDrv={jumpToDrv}
-              />
+              <LinkedLogText text={diagnostics.join("\n")} links={links} />
             </pre>
           </div>
         )}
@@ -178,10 +158,7 @@ export function BuildLog({
                 key={node.id}
                 node={node}
                 focused={focusedDrv !== null && node.drvPath === focusedDrv}
-                projectPath={projectPath}
-                commit={commit}
-                drvIds={drvIds}
-                onJumpDrv={jumpToDrv}
+                links={links}
               />
             ))}
           </ul>
@@ -193,8 +170,7 @@ export function BuildLog({
 
         {summary.truncatedNodes && (
           <p className={caption}>
-            Showing the first {nodes.length} of {summary.total} {plural(summary.total, "step")}; view the raw log for
-            full output.
+            Showing the first {nodes.length} of {summary.total} {plural(summary.total, "step")}.
           </p>
         )}
       </TabsContent>
@@ -206,13 +182,7 @@ export function BuildLog({
       <TabsContent value="raw">
         {log.length > 0 ? (
           <pre className={rawLogClass}>
-            <LinkedLogText
-              text={log}
-              projectPath={projectPath}
-              commit={commit}
-              drvIds={drvIds}
-              onJumpDrv={jumpToDrv}
-            />
+            <LinkedLogText text={log} links={links} />
           </pre>
         ) : (
           <p className={caption}>{running ? "Waiting for output…" : "No raw log output."}</p>
@@ -222,16 +192,15 @@ export function BuildLog({
   );
 }
 
-/**
- * Horizontal critical-path waterfall of derivations, highlighting cache hits vs. slow local builds.
- */
-function BuildWaterfall({
-  nodes,
-  onSelectDrv,
-}: {
-  nodes: BuildNode[];
-  onSelectDrv: (drvPath: string) => void;
-}) {
+const LEGEND = [
+  ["Local build", "bg-success"],
+  ["Slowest or running", "bg-warning"],
+  ["Failed", "bg-destructive"],
+  ["Cached / copy", "bg-muted-foreground/40"],
+] as const;
+
+/** When each derivation ran, as a bar on a common time axis. */
+function BuildWaterfall({ nodes, onSelectDrv }: { nodes: BuildNode[]; onSelectDrv: (drvPath: string) => void }) {
   if (nodes.length === 0) {
     return <p className={caption}>No build timeline entries to display.</p>;
   }
@@ -245,27 +214,24 @@ function BuildWaterfall({
     0,
     ...nodes.filter((n) => n.kind === "build").map((n) => n.elapsedMs ?? 0),
   );
+  const barClass = (node: BuildNode, duration: number) => {
+    if (node.status === "failed") return "bg-destructive";
+    if (node.status === "running") return "bg-warning";
+    if (isCached(node)) return "bg-muted-foreground/35";
+    const slow = node.kind === "build" && longestLocalMs > 1000 && duration >= longestLocalMs * 0.75;
+    return slow ? "bg-warning/90" : "bg-success/85";
+  };
 
   return (
     <div className="flex min-w-0 flex-col gap-2 rounded-md border p-3">
       <div className="flex flex-wrap items-center justify-between gap-2 text-caption text-muted-foreground">
         <div className="flex flex-wrap items-center gap-3">
-          <span className="inline-flex items-center gap-1.5">
-            <span className="inline-block size-2.5 rounded-xs bg-success" />
-            Local build
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="inline-block size-2.5 rounded-xs bg-warning" />
-            Slowest or running
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="inline-block size-2.5 rounded-xs bg-destructive" />
-            Failed
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="inline-block size-2.5 rounded-xs bg-muted-foreground/40" />
-            Cached / copy
-          </span>
+          {LEGEND.map(([label, color]) => (
+            <span key={label} className="inline-flex items-center gap-1.5">
+              <span className={cn("inline-block size-2.5 rounded-xs", color)} />
+              {label}
+            </span>
+          ))}
         </div>
         <span className="font-mono">
           Total span: <LiningFigures>{formatSeconds(totalSpan)}</LiningFigures>
@@ -277,19 +243,6 @@ function BuildWaterfall({
           const duration = Math.max(1, node.elapsedMs ?? 0);
           const leftPct = Math.min(99, Math.max(0, ((node.startedMs - minStart) / totalSpan) * 100));
           const widthPct = Math.max(1.2, Math.min(100 - leftPct, (duration / totalSpan) * 100));
-          const isCached = node.kind === "substitute" || node.kind === "copy_path";
-          const isBottleneck =
-            node.kind === "build" && longestLocalMs > 1000 && duration >= longestLocalMs * 0.75;
-          const barClass =
-            node.status === "failed"
-              ? "bg-destructive"
-              : node.status === "running"
-                ? "bg-warning"
-                : isCached
-                  ? "bg-muted-foreground/35"
-                  : isBottleneck
-                    ? "bg-warning/90"
-                    : "bg-success/85";
 
           return (
             <li key={node.id} className="grid min-w-0 grid-cols-12 items-center gap-2 text-caption">
@@ -302,7 +255,7 @@ function BuildWaterfall({
                   node.drvPath ? "hover:text-accent hover:underline" : "cursor-default",
                   node.status === "failed"
                     ? "font-semibold text-destructive"
-                    : isCached
+                    : isCached(node)
                       ? "text-muted-foreground"
                       : "text-foreground",
                 )}
@@ -312,7 +265,7 @@ function BuildWaterfall({
               </button>
               <div className="relative col-span-6 h-4 overflow-hidden rounded-xs bg-card-muted">
                 <div
-                  className={cn("absolute top-0.5 bottom-0.5 rounded-xs", barClass)}
+                  className={cn("absolute top-0.5 bottom-0.5 rounded-xs", barClass(node, duration))}
                   style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
                   title={`${node.label}: ${formatSeconds(duration)} (${node.kind})`}
                 />
@@ -330,36 +283,19 @@ function BuildWaterfall({
   );
 }
 
-function LinkedLogText({
-  text,
-  projectPath,
-  commit,
-  drvIds,
-  onJumpDrv,
-}: {
-  text: string;
-  projectPath?: string;
-  commit?: string;
-  drvIds?: Set<string>;
-  onJumpDrv?: (drvPath: string) => void;
-}) {
-  if ((!projectPath || !commit) && (!drvIds || drvIds.size === 0)) {
-    return <>{text}</>;
-  }
+function LinkedLogText({ text, links: { projectPath, commit, drvIds, onJumpDrv } }: { text: string; links: LogLinks }) {
+  if ((!projectPath || !commit) && drvIds.size === 0) return text;
   const parts: React.ReactNode[] = [];
   let lastIndex = 0;
-  let key = 0;
-  LOG_TOKEN_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = LOG_TOKEN_RE.exec(text)) !== null) {
+  for (const match of text.matchAll(LOG_TOKEN_RE)) {
     if (match.index > lastIndex) {
       parts.push(text.slice(lastIndex, match.index));
     }
     const [full, drvPath, fileLoc, lineNum] = match;
-    if (drvPath && drvIds?.has(drvPath) && onJumpDrv) {
+    if (drvPath && drvIds.has(drvPath)) {
       parts.push(
         <button
-          key={`drv-${key++}`}
+          key={match.index}
           type="button"
           onClick={() => onJumpDrv(drvPath)}
           className="text-accent underline decoration-dotted hover:decoration-solid"
@@ -369,14 +305,12 @@ function LinkedLogText({
         </button>,
       );
     } else if (fileLoc && lineNum && projectPath && commit) {
-      const colonIdx = fileLoc.indexOf(":");
-      const relPath = colonIdx === -1 ? fileLoc : fileLoc.slice(0, colonIdx);
       // Compilers print the segments of an include as they are written: `src/./main.c`.
-      const cleanPath = resolveRepoPath("", relPath);
+      const cleanPath = resolveRepoPath("", fileLoc.slice(0, fileLoc.indexOf(":")));
       if (cleanPath !== null) {
         const href = `${codeHref(projectPath, commitRev(commit), cleanPath)}#L${lineNum}`;
         parts.push(
-          <a key={`file-${key++}`} href={href} className="text-accent hover:underline">
+          <a key={match.index} href={href} className="text-accent hover:underline">
             {fileLoc}
           </a>,
         );
@@ -391,24 +325,10 @@ function LinkedLogText({
   if (lastIndex < text.length) {
     parts.push(text.slice(lastIndex));
   }
-  return <>{parts}</>;
+  return parts;
 }
 
-function BuildStepRow({
-  node,
-  focused,
-  projectPath,
-  commit,
-  drvIds,
-  onJumpDrv,
-}: {
-  node: BuildNode;
-  focused: boolean;
-  projectPath?: string;
-  commit?: string;
-  drvIds: Set<string>;
-  onJumpDrv: (drvPath: string) => void;
-}) {
+function BuildStepRow({ node, focused, links }: { node: BuildNode; focused: boolean; links: LogLinks }) {
   const rowRef = React.useRef<HTMLLIElement | null>(null);
   React.useEffect(() => {
     if (focused) {
@@ -426,7 +346,7 @@ function BuildStepRow({
       </span>
     ) : node.status === "running" ? (
       <BadgeDot pulse className="bg-warning" />
-    ) : node.kind === "substitute" || node.kind === "copy_path" ? (
+    ) : isCached(node) ? (
       <span className="text-muted-foreground" aria-label="Substituted">
         ↓
       </span>
@@ -492,19 +412,13 @@ function BuildStepRow({
               <ul className="flex flex-col gap-1.5">
                 {node.phases.map((phase, idx) => {
                   const isLast = idx === node.phases.length - 1;
-                  const failedPhase = node.status === "failed" && isLast;
-                  const runningPhase = node.status === "running" && isLast;
                   return (
                     <BuildPhaseRow
                       key={`${idx}:${phase.name}`}
                       phase={phase}
-                      failed={failedPhase}
-                      running={runningPhase}
-                      defaultOpen={failedPhase || runningPhase}
-                      projectPath={projectPath}
-                      commit={commit}
-                      drvIds={drvIds}
-                      onJumpDrv={onJumpDrv}
+                      failed={isLast && node.status === "failed"}
+                      running={isLast && node.status === "running"}
+                      links={links}
                     />
                   );
                 })}
@@ -515,13 +429,7 @@ function BuildStepRow({
                   <p className="mb-1 text-caption text-muted-foreground">Earlier lines truncated.</p>
                 )}
                 <pre className="max-h-72 overflow-auto font-mono text-[12px]/[18px] whitespace-pre-wrap break-words text-foreground">
-                  <LinkedLogText
-                    text={node.logLines.join("\n")}
-                    projectPath={projectPath}
-                    commit={commit}
-                    drvIds={drvIds}
-                    onJumpDrv={onJumpDrv}
-                  />
+                  <LinkedLogText text={node.logLines.join("\n")} links={links} />
                 </pre>
               </>
             )}
@@ -532,24 +440,12 @@ function BuildStepRow({
   );
 }
 
-function BuildPhaseRow({
-  phase,
-  failed,
-  running,
-  defaultOpen,
-  projectPath,
-  commit,
-  drvIds,
-  onJumpDrv,
-}: {
+/** One phase of a derivation, open when it is the one that failed or runs. */
+function BuildPhaseRow({ phase, failed, running, links }: {
   phase: BuildPhase;
   failed: boolean;
   running: boolean;
-  defaultOpen: boolean;
-  projectPath?: string;
-  commit?: string;
-  drvIds: Set<string>;
-  onJumpDrv: (drvPath: string) => void;
+  links: LogLinks;
 }) {
   const hasLines = phase.logLines.length > 0 || phase.logTruncated;
   const duration = phase.elapsedMs !== null ? formatSeconds(phase.elapsedMs) : null;
@@ -582,7 +478,7 @@ function BuildPhaseRow({
 
   return (
     <li className={cn("rounded border bg-background/60", failed && "border-destructive/40")}>
-      <Collapsible defaultOpen={defaultOpen}>
+      <Collapsible defaultOpen={failed || running}>
         <CollapsibleTrigger className="focus-ring flex w-full items-center gap-2 px-2.5 py-1 text-start outline-transparent hover:bg-secondary/40 focus-visible:outline-ring">
           {header}
         </CollapsibleTrigger>
@@ -592,13 +488,7 @@ function BuildPhaseRow({
               <p className="mb-1 text-[11px] text-muted-foreground">Earlier phase lines truncated.</p>
             )}
             <pre className="max-h-64 overflow-auto font-mono text-[12px]/[18px] whitespace-pre-wrap break-words text-foreground">
-              <LinkedLogText
-                text={phase.logLines.join("\n")}
-                projectPath={projectPath}
-                commit={commit}
-                drvIds={drvIds}
-                onJumpDrv={onJumpDrv}
-              />
+              <LinkedLogText text={phase.logLines.join("\n")} links={links} />
             </pre>
           </div>
         </CollapsibleContent>

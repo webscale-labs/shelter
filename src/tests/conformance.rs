@@ -15,9 +15,8 @@ use shelter_proto::pb::ref_update_result::Outcome;
 use treat::axum::Router;
 
 use super::objects::git_format;
-use super::{TestStore, error_code, send};
+use super::{error_code, send, server};
 use crate::AppState;
-use crate::server::project::Limits;
 
 /// Every case runs against a fresh project at this path.
 const PROJECT_PATH: &str = "alice/demo";
@@ -347,9 +346,7 @@ async fn push() {
     assert!(!cases.is_empty());
     let mut failures = Vec::new();
     // A new project for each case; to set up a server takes a second.
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
+    let (_store, state, app) = server().await;
     for case in &cases {
         if let Err(err) = run_case(&state, &app, case).await {
             failures.push(format!("{}: {err}", case["name"].as_str().unwrap()));

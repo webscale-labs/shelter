@@ -5,9 +5,9 @@
 //! - **Anchor.** A thread on the `new` side of commit `C` (revision `R`, stack `base..head`)
 //!   blames the line within `base..C` ([`Snapshot::line_origin`]): it is anchored to the change
 //!   of the commit `X` that last changed it, at the line's number in `X`. A line no commit of the
-//!   stack touched, also when one that landed before did, anchors to `C`'s change, as does a line on the `old` side (the merge of `C`'s
-//!   parents), a line of a file one of whose versions blame would read is too large, at the
-//!   line as given. The row keeps the change, `X` (`original_commit_id`), `R`
+//!   stack touched, also when one that landed before did, anchors to `C`'s change at the line as
+//!   given. So does a line on the `old` side (the merge of `C`'s parents), and one of a file with a
+//!   version that is too large for blame. The row keeps the change, `X` (`original_commit_id`), `R`
 //!   (`original_revision_version`), and the line.
 //! - **Position at revision `V`** (`V ≥ R`; threads younger than `V` are left out): the
 //!   anchor's commit in `V`'s stack (or, once its group landed, in the merged group's range; a
@@ -22,12 +22,12 @@
 //!   alone keep it current.
 //! - **Comments.** The first comment opens the thread. Anyone who can read the proposal may
 //!   comment; a comment is edited by its author only, and deleted by its author or a maintainer.
-//!   Deleting the last one deletes the thread. Replies and deletions of one thread are serialized (each locks the
-//!   thread's row first), and whether the thread is empty is decided after the deletion, so a
-//!   reply is never lost to a concurrent deletion. A pending comment (`is_pending`, no review)
-//!   is part of its author's review in progress, so a merged or closed proposal takes no new ones: only its author sees it (other users' pending
-//!   comments are never loaded), and a thread none of whose comments the caller sees does not
-//!   exist for them. Submitting a review ([`super::reviews::submit`]) attaches the pending
+//!   Deleting the last one deletes the thread. Replies and deletions are serialized (each holds
+//!   SQLite's write lock from the start), and whether the thread is empty is decided after the
+//!   deletion, so a reply is never lost to a concurrent deletion. A pending comment (`is_pending`,
+//!   no review) is part of its author's review in progress, so a merged or closed proposal takes no
+//!   new ones. Only its author sees it (other users' pending comments are never loaded), and a
+//!   thread none of whose comments the caller sees does not exist for them. Submitting a review ([`super::reviews::submit`]) attaches the pending
 //!   comments.
 //! - **Resolve.** The proposal's author, the thread's starter (author of its first comment), or
 //!   a maintainer ([`can_maintain`](crate::server::projects::can_maintain)) resolves and
@@ -35,8 +35,7 @@
 //! - **Bounds.** A proposal has at most [`MAX_THREADS`] threads, and its diff comments' bodies
 //!   total at most [`MAX_COMMENT_BYTES`] (`409 thread_limit` / `comment_limit`), without what other
 //!   users hold for a review, which is at most [`MAX_PENDING`] comments and [`MAX_PENDING_BYTES`]
-//!   each. A request's jj
-//!   work shares one deadline ([`Budget`]: [`REQUEST_TIMEOUTS`] times
+//!   each. A request's jj work shares one deadline ([`Budget`]: [`REQUEST_TIMEOUTS`] times
 //!   [`Limits::revset_timeout`](crate::server::project::Limits::revset_timeout)), loads at most
 //!   [`MAX_REQUEST_STACKS`] revision stacks beside the positioned revision's and the landed
 //!   groups', and maps at most [`MAX_LINE_MAPS`] lines; a line-map job keeps at most
@@ -58,7 +57,6 @@ use chrono::{DateTime, Utc};
 use jj_lib::backend::{ChangeId, CommitId};
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::RepoPathBuf;
-use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, DbErr,
     EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
@@ -75,6 +73,7 @@ use super::service::not_allowed;
 use super::stack;
 use super::stack::Stack;
 use crate::AppState;
+use crate::server::db::write_txn;
 use crate::server::entities::{
     proposal_diff_comment, proposal_diff_thread, proposal_merge_group, proposal_revision, user,
 };
@@ -98,22 +97,22 @@ pub const MAX_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_THREADS: i64 = 1_000;
 /// Most bytes of the bodies of one proposal's diff comments together (as the database counts
 /// text length: characters).
-pub const MAX_COMMENT_BYTES: i64 = 16 << 20;
+const MAX_COMMENT_BYTES: i64 = 16 << 20;
 /// Most comments of one proposal that a user holds for a review.
 pub const MAX_PENDING: i64 = 200;
 /// Most bytes of the bodies of those.
-pub const MAX_PENDING_BYTES: i64 = 2 << 20;
+const MAX_PENDING_BYTES: i64 = 2 << 20;
 /// How long one request for review data (threads, the Evolution matrix, an interdiff) may run
 /// its jj jobs together, in multiples of
 /// [`Limits::revset_timeout`](crate::server::project::Limits::revset_timeout).
-pub const REQUEST_TIMEOUTS: u32 = 2;
+const REQUEST_TIMEOUTS: u32 = 2;
 /// Most revision stacks one request loads, beside those it cannot do without (the revisions it
 /// positions at or compares, and landed groups).
 pub const MAX_REQUEST_STACKS: usize = 64;
 /// Most line maps one request computes.
-pub const MAX_LINE_MAPS: usize = 4_096;
+const MAX_LINE_MAPS: usize = 4_096;
 /// Most bytes of texts a line-map job keeps between its line maps.
-pub const TEXT_CACHE_BYTES: u64 = 32 << 20;
+const TEXT_CACHE_BYTES: u64 = 32 << 20;
 
 /// The jj work one request for review data may do (see the module documentation): one deadline
 /// for all its jobs and a number of revision stacks to load.
@@ -438,19 +437,14 @@ pub(super) async fn check_room<C: ConnectionTrait>(
     Ok(())
 }
 
-/// Locks the row of thread `id` in the transaction `db`, so replies and deletions of the thread
-/// run one at a time; `false` when the thread is gone.
-async fn lock_thread<C: ConnectionTrait>(db: &C, id: &ProposalDiffThreadId) -> ApiResult<bool> {
-    let locked = proposal_diff_thread::Entity::update_many()
-        .col_expr(
-            proposal_diff_thread::Column::ResolvedAt,
-            Expr::col(proposal_diff_thread::Column::ResolvedAt).into(),
-        )
-        .filter(proposal_diff_thread::Column::Id.eq(id.clone()))
-        .exec(db)
-        .await?
-        .rows_affected;
-    Ok(locked > 0)
+/// Fails if the thread `id` is gone in the write transaction `db`, which no reply or deletion of it
+/// runs beside.
+async fn ensure_thread<C: ConnectionTrait>(db: &C, id: &ProposalDiffThreadId) -> ApiResult<()> {
+    let found = proposal_diff_thread::Entity::find_by_id(id.clone());
+    match found.one(db).await? {
+        Some(_) => Ok(()),
+        None => Err(thread_not_found(id.as_str())),
+    }
 }
 
 /// A thread with the comments a caller sees, oldest first.
@@ -612,9 +606,8 @@ struct Positioner<'a> {
     /// Oldest first.
     revisions: Vec<proposal_revision::Model>,
     merged: Vec<proposal_merge_group::Model>,
-    /// `None`: the stack cannot be read.
-    stacks: HashMap<i32, Option<Arc<Stack>>>,
-    merged_stacks: HashMap<String, Option<Arc<Stack>>>,
+    /// By base and head commit (hex); `None`: the stack cannot be read.
+    stacks: HashMap<(String, String), Option<Arc<Stack>>>,
     maps: HashMap<LineQuery, Mapped>,
     /// Line maps left to compute.
     maps_left: usize,
@@ -638,7 +631,6 @@ impl<'a> Positioner<'a> {
             revisions,
             merged,
             stacks: HashMap::new(),
-            merged_stacks: HashMap::new(),
             maps: HashMap::new(),
             maps_left: MAX_LINE_MAPS,
         })
@@ -651,27 +643,44 @@ impl<'a> Positioner<'a> {
             .ok_or_else(|| ApiError::internal(format!("revision {version} is gone")))
     }
 
-    /// Whether the stack of revision `version` is loaded or may still be: takes one of the
-    /// budget's stacks for a stack not loaded yet.
-    fn reserve(&mut self, version: i32) -> bool {
-        self.stacks.contains_key(&version) || self.budget.take_stack()
+    /// Whether the stack of `revision` is loaded or may still be: takes one of the budget's stacks
+    /// for a stack not loaded yet.
+    fn reserve(&mut self, revision: &proposal_revision::Model) -> bool {
+        let (base, head) = (&revision.base_commit_id, &revision.head_commit_id);
+        self.stacks.contains_key(&(base.clone(), head.clone())) || self.budget.take_stack()
     }
 
-    /// The stack of revision `version`; `None` when it cannot be read.
-    async fn stack(&mut self, version: i32) -> ApiResult<Option<Arc<Stack>>> {
-        if let Some(stack) = self.stacks.get(&version) {
+    /// The stack `base..head` (hex) of a revision or a landed group; `None` when it cannot be read.
+    async fn stack(&mut self, base: &str, head: &str) -> ApiResult<Option<Arc<Stack>>> {
+        let key = (base.to_owned(), head.to_owned());
+        if let Some(stack) = self.stacks.get(&key) {
             return Ok(stack.clone());
         }
-        let revision = self.revision(version)?;
-        let base = rows::commit_id(&revision.base_commit_id)?;
-        let head = rows::commit_id(&revision.head_commit_id)?;
-        let stack = self
-            .budget
-            .stack(self.snapshot, &base, &head)
-            .await?
-            .map(Arc::new);
-        self.stacks.insert(version, stack.clone());
+        let (base, head) = (rows::commit_id(base)?, rows::commit_id(head)?);
+        let stack = self.budget.stack(self.snapshot, &base, &head).await?;
+        let stack = stack.map(Arc::new);
+        self.stacks.insert(key, stack.clone());
         Ok(stack)
+    }
+
+    /// The newest revision whose stack holds `commit`, among the newest that the budget reaches,
+    /// with the stack and the index of the commit.
+    async fn newest_with(
+        &mut self,
+        commit: &CommitId,
+    ) -> ApiResult<Option<(i32, Arc<Stack>, usize)>> {
+        for revision in self.revisions.clone().iter().rev() {
+            if !self.reserve(revision) {
+                break;
+            }
+            let (base, head) = (&revision.base_commit_id, &revision.head_commit_id);
+            if let Some(stack) = self.stack(base, head).await?
+                && let Some(index) = stack.index_of(commit)
+            {
+                return Ok(Some((revision.version, stack, index)));
+            }
+        }
+        Ok(None)
     }
 
     /// The commit of `change` at revision `version`: in a group that had landed by then (for a
@@ -679,53 +688,34 @@ impl<'a> Positioner<'a> {
     /// A landed group comes first: after a final squash, a kept source bookmark still reaches
     /// the original commits. A stack that cannot be read holds no change.
     async fn commit_at(&mut self, version: i32, change: &ChangeId) -> ApiResult<Option<CommitId>> {
-        let op_seq = self.revision(version)?.op_seq;
+        let revision = self.revision(version)?.clone();
         let hex = change.reverse_hex();
-        let landed: Vec<(String, bool, String, String)> = self
+        let landed: Vec<(bool, String, String)> = self
             .merged
             .iter()
-            .filter(|group| group.merged_op_seq.is_some_and(|seq| seq <= op_seq))
-            .filter(|group| {
-                group
-                    .merged_change_ids
-                    .as_ref()
-                    .and_then(|ids| ids.as_array())
-                    .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(&hex)))
-            })
+            .filter(|group| (group.merged_op_seq).is_some_and(|seq| seq <= revision.op_seq))
+            .filter(|group| rows::merged_changes(group).contains(&hex))
             .filter_map(|group| {
                 Some((
-                    group.id.to_string(),
                     group.merge_strategy == Some(ProposalMergeStrategy::Squash),
                     group.merged_base_commit_id.clone()?,
                     group.merged_head_commit_id.clone()?,
                 ))
             })
             .collect();
-        for (id, squashed, base, head) in landed {
+        for (squashed, base, head) in landed {
             if squashed {
                 return Ok(Some(rows::commit_id(&head)?));
             }
-            let stack = match self.merged_stacks.get(&id) {
-                Some(stack) => stack.clone(),
-                None => {
-                    let (base, head) = (rows::commit_id(&base)?, rows::commit_id(&head)?);
-                    let stack = self
-                        .budget
-                        .stack(self.snapshot, &base, &head)
-                        .await?
-                        .map(Arc::new);
-                    self.merged_stacks.insert(id, stack.clone());
-                    stack
-                }
-            };
-            if let Some(commit) = stack.and_then(|stack| stack.commit_of(change).cloned()) {
-                return Ok(Some(commit));
+            if let Some(stack) = self.stack(&base, &head).await?
+                && let Some(commit) = stack.commit_of(change)
+            {
+                return Ok(Some(commit.clone()));
             }
         }
-        Ok(self
-            .stack(version)
-            .await?
-            .and_then(|stack| stack.commit_of(change).cloned()))
+        let (base, head) = (&revision.base_commit_id, &revision.head_commit_id);
+        let stack = self.stack(base, head).await?;
+        Ok(stack.and_then(|stack| stack.commit_of(change).cloned()))
     }
 
     /// Computes the line maps of `queries` not computed yet, in one job, as far as the budget's
@@ -801,11 +791,8 @@ impl<'a> Positioner<'a> {
             .into_iter()
             .zip(history)
             .map(|(status, addressed_in)| Placement {
-                addressed_in: match status {
-                    Status::Current(..) => None,
-                    Status::Outdated(_) => addressed_in,
-                },
                 status,
+                addressed_in,
             })
             .collect())
     }
@@ -827,17 +814,17 @@ impl<'a> Positioner<'a> {
             let mut found = Vec::new();
             let mut complete = true;
             if matches!(status, Status::Outdated(_)) {
-                let versions: Vec<i32> = self
-                    .revisions
-                    .iter()
-                    .map(|revision| revision.version)
-                    .filter(|version| *version > anchor.version && *version < at)
-                    .collect();
-                for version in versions {
-                    if !self.reserve(version) {
+                let between = |revision: &&proposal_revision::Model| {
+                    revision.version > anchor.version && revision.version < at
+                };
+                let revisions: Vec<proposal_revision::Model> =
+                    self.revisions.iter().filter(between).cloned().collect();
+                for revision in revisions {
+                    if !self.reserve(&revision) {
                         complete = false;
                         break;
                     }
+                    let version = revision.version;
                     found.push((version, self.commit_at(version, &anchor.change).await?));
                 }
             }
@@ -942,17 +929,17 @@ async fn views(
     at: i32,
     viewer: &Viewer,
 ) -> ApiResult<Vec<DiffThread>> {
-    let user_ids: Vec<UserId> = loaded
-        .iter()
-        .flat_map(|loaded| {
+    let mut user_ids = Vec::new();
+    for loaded in &loaded {
+        user_ids.extend(
             loaded
                 .comments
                 .iter()
-                .map(|comment| comment.author_id.clone())
-                .chain(loaded.thread.resolved_by_id.clone())
-                .chain(loaded.starter.clone())
-        })
-        .collect();
+                .map(|comment| comment.author_id.clone()),
+        );
+        user_ids.extend(loaded.thread.resolved_by_id.clone());
+        user_ids.extend(loaded.starter.clone());
+    }
     let names = service::usernames(state, user_ids).await?;
     Ok(loaded
         .into_iter()
@@ -1146,14 +1133,9 @@ async fn project_range_lines(
             ))
         })
         .collect();
-    if let Err(error) = positioner
-        .map(
-            queries
-                .iter()
-                .filter(|(_, q)| q.from != q.to)
-                .map(|(_, q)| q.clone()),
-        )
-        .await
+    let moved = queries.iter().filter(|(_, query)| query.from != query.to);
+    let moved: Vec<LineQuery> = moved.map(|(_, query)| query.clone()).collect();
+    if let Err(error) = positioner.map(moved).await
         && !timed_out(&error)
     {
         return Err(error);
@@ -1194,7 +1176,7 @@ async fn latest_view(
     render(state, positioner, loaded, at, &viewer)
         .await?
         .pop()
-        .ok_or_else(|| thread_not_found(&id.to_string()))
+        .ok_or_else(|| thread_not_found(id.as_str()))
 }
 
 /// Opens a thread on a line of a commit's diff with its first comment (see the module
@@ -1238,26 +1220,8 @@ pub async fn create(
         service::ensure_mutable(&ctx.row, true)?;
     }
     let revisions = rows::revisions(&state.db, &ctx.row.proposal.id).await?;
-    let versions: Vec<i32> = revisions
-        .iter()
-        .rev()
-        .map(|revision| revision.version)
-        .collect();
     let mut positioner = Positioner::new(state, &ctx.snapshot, &ctx.row, revisions).await?;
-    // The newest revision whose stack holds the commit, among the newest the budget reaches.
-    let mut found = None;
-    for version in versions {
-        if !positioner.reserve(version) {
-            break;
-        }
-        let Some(stack) = positioner.stack(version).await? else {
-            continue;
-        };
-        if let Some(index) = stack.index_of(&commit) {
-            found = Some((version, stack, index));
-            break;
-        }
-    }
+    let found = positioner.newest_with(&commit).await?;
     let (version, stack, index) = found.ok_or_else(|| {
         ApiError::bad_request(
             "unknown_commit",
@@ -1307,36 +1271,25 @@ pub async fn create(
             input.side.as_str()
         )));
     }
-    let (anchor_change, anchor_commit, anchor_line) = match input.side {
-        DiffSide::New => {
-            match positioner
-                .budget
-                .run(
-                    ctx.snapshot
-                        .line_origin(stack.base(), &commit, &file_path, text, line - 1),
-                )
-                .await?
-            {
-                // One that landed before is no part of the stack.
-                Some((origin, origin_line)) => match stack.index_of(&origin) {
-                    Some(index) => (
-                        stack.commits()[index].change_id.clone(),
-                        origin,
-                        origin_line + 1,
-                    ),
-                    None => (change, commit, line),
-                },
-                None => (change, commit, line),
-            }
+    let mut anchor = (change, commit, line);
+    if input.side == DiffSide::New {
+        let origin =
+            (ctx.snapshot).line_origin(stack.base(), &anchor.1, &file_path, text, line - 1);
+        // An origin that landed before is no part of the stack.
+        if let Some((origin, origin_line)) = positioner.budget.run(origin).await?
+            && let Some(index) = stack.index_of(&origin)
+        {
+            let change = stack.commits()[index].change_id.clone();
+            anchor = (change, origin, origin_line + 1);
         }
-        DiffSide::Old => (change, commit, line),
-    };
+    }
+    let (anchor_change, anchor_commit, anchor_line) = anchor;
     let anchor_line =
         i32::try_from(anchor_line).map_err(|_| bad_line("the line is too far down"))?;
 
     let now = Utc::now();
     let thread_id = ProposalDiffThreadId::new();
-    let txn = projects::write_txn(state).await?;
+    let txn = write_txn(&state.db).await?;
     proposal_diff_thread::ActiveModel {
         id: Set(thread_id.clone()),
         proposal_id: Set(ctx.row.proposal.id.clone()),
@@ -1379,7 +1332,7 @@ pub async fn create(
             views(state, loaded, vec![placed], version, &viewer)
                 .await?
                 .pop()
-                .ok_or_else(|| thread_not_found(&thread_id.to_string()))
+                .ok_or_else(|| thread_not_found(thread_id.as_str()))
         }
         view => view,
     }
@@ -1419,10 +1372,8 @@ pub async fn reply(
         service::ensure_mutable(&ctx.row, true)?;
     }
     let loaded = find_thread(state, &ctx.row, thread_id, caller).await?;
-    let txn = projects::write_txn(state).await?;
-    if !lock_thread(&txn, &loaded.thread.id).await? {
-        return Err(thread_not_found(thread_id));
-    }
+    let txn = write_txn(&state.db).await?;
+    ensure_thread(&txn, &loaded.thread.id).await?;
     let comment = new_comment(
         &loaded.thread.id,
         caller,
@@ -1475,7 +1426,7 @@ pub async fn edit_comment(
     let mut active: proposal_diff_comment::ActiveModel = comment.into();
     active.body = Set(text_body);
     active.updated_at = Set(Utc::now());
-    let txn = projects::write_txn(state).await?;
+    let txn = write_txn(&state.db).await?;
     let comment = active.update(&txn).await.map_err(|err| match err {
         DbErr::RecordNotUpdated => comment_not_found(comment_id),
         err => err.into(),
@@ -1487,8 +1438,7 @@ pub async fn edit_comment(
 }
 
 /// Deletes a comment of the caller, or as a maintainer that of anyone, and the thread with its last
-/// comment. The thread's row is
-/// locked first and its emptiness is decided after the deletion, in one transaction.
+/// comment.
 pub async fn delete_comment(
     state: &AppState,
     caller: &user::Model,
@@ -1505,10 +1455,8 @@ pub async fn delete_comment(
         ));
     }
     let thread = &loaded.thread.id;
-    let txn = projects::write_txn(state).await?;
-    if !lock_thread(&txn, thread).await? {
-        return Err(thread_not_found(thread_id));
-    }
+    let txn = write_txn(&state.db).await?;
+    ensure_thread(&txn, thread).await?;
     let deleted = proposal_diff_comment::Entity::delete_many()
         .filter(proposal_diff_comment::Column::Id.eq(comment.id))
         .filter(proposal_diff_comment::Column::ThreadId.eq(thread.clone()))

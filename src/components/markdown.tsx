@@ -68,7 +68,7 @@ function PlainText({ text }: { text: string }) {
 }
 
 /** A link to something that doesn't exist; `href` is where it would be, if it can be anywhere. */
-export type MissingLink = { missing: true; href: string | null };
+type MissingLink = { missing: true; href: string | null };
 
 export type LinkTarget = string | MissingLink | null;
 

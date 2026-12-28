@@ -11,7 +11,6 @@ use std::collections::HashSet;
 use chrono::{DateTime, Utc};
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
-use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use shelter_proto::pb;
 use shelter_proto::refs::is_reserved_bookmark_name;
@@ -20,13 +19,13 @@ use shelter_proto::rest::breaks_line;
 use super::dto::{ProposalRepo, ProposalSummary};
 use super::merge;
 use super::rows;
-use super::service::{self, ProposalFilter, Target};
+use super::service::{self, ProposalFilter};
 use super::stack;
 use super::stack::Stack;
 use crate::AppState;
 use crate::server::entities::{proposal, user, work_item};
 use crate::server::enums::{ProposalSourceKind, ProposalState};
-use crate::server::error::{ApiError, ApiResult};
+use crate::server::error::ApiResult;
 use crate::server::num::saturating_i64;
 use crate::server::reads;
 use crate::server::repo::diffs::FileDiff;
@@ -139,10 +138,7 @@ pub(super) async fn index(
     let by_state: Vec<(ProposalState, i64)> = proposal::Entity::find()
         .select_only()
         .column(proposal::Column::State)
-        .column_as(
-            Expr::col((proposal::Entity, proposal::Column::Id)).count(),
-            "count",
-        )
+        .column_as(proposal::Column::Id.count(), "count")
         .inner_join(work_item::Entity)
         .filter(work_item::Column::ProjectId.is_in(ids.clone()))
         .group_by(proposal::Column::State)
@@ -192,13 +188,12 @@ pub(super) async fn index(
         {
             continue;
         }
-        if let Some(head) = bookmark.target.as_ref().and_then(pb::RefTarget::as_normal) {
-            offered.push((name, CommitId::new(head.to_vec())));
+        if let Some(head) = rows::ref_commit(&view, pb::RefKind::Bookmark, name) {
+            offered.push((name, head));
         }
     }
     let trunk = service::bookmark_head(&view, &target.row.default_bookmark);
     if let (Ok(trunk), false) = (trunk, offered.is_empty()) {
-        let trunk = CommitId::new(trunk.to_vec());
         let heads: Vec<CommitId> = offered.iter().map(|(_, head)| head.clone()).collect();
         let merged = stack::on_target(&target.project, &trunk, heads).await?;
         offered.retain(|(_, head)| !merged.contains(head));
@@ -250,24 +245,14 @@ pub(super) async fn preview(
     bookmark: &str,
     to_bookmark: Option<String>,
 ) -> ApiResult<ProposalPreview> {
-    let target: Target = service::target(state, path).await?;
+    let target = service::target(state, path).await?;
     let to_bookmark = to_bookmark.unwrap_or_else(|| target.row.default_bookmark.clone());
     service::check_bookmark_source(state, &target, bookmark, &to_bookmark).await?;
     let (snapshot, view) = service::snapshot_view(state, &target.project).await?;
     let base = service::bookmark_head(&view, &to_bookmark)?;
     let head = service::bookmark_head(&view, bookmark)?;
-    let stack = stack::load(
-        &snapshot,
-        &CommitId::new(base.to_vec()),
-        &CommitId::new(head.to_vec()),
-    )
-    .await?;
-    if stack.is_empty() || stack.is_landed() {
-        return Err(ApiError::bad_request(
-            "empty_proposal",
-            format!("the changes are already in {to_bookmark}"),
-        ));
-    }
+    let stack = stack::load(&snapshot, &base, &head).await?;
+    service::check_not_landed(&stack, &to_bookmark)?;
     let (conflicted, too_complex) = match merge::preview_conflicts(&snapshot, &stack).await {
         Err(err) if merges::is_too_complex(&err) => (false, true),
         conflicted => (conflicted?, false),

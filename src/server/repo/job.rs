@@ -32,7 +32,6 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
@@ -52,6 +51,7 @@ use treat::axum::http::StatusCode;
 use crate::server::error;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
+use crate::server::permits::{MemoryBudget, MemoryShare};
 use crate::server::project::Limits;
 use crate::server::project::Project;
 use crate::server::repo::jj_repo::backend_err;
@@ -80,6 +80,12 @@ const SIGNATURE_BATCH: usize = 512;
 #[error("the jj work was cancelled or timed out")]
 pub struct Cancelled;
 
+impl From<Cancelled> for BackendError {
+    fn from(err: Cancelled) -> Self {
+        Self::Other(err.into())
+    }
+}
+
 /// Why a job did not finish.
 #[derive(Debug, thiserror::Error)]
 pub enum JobError {
@@ -95,7 +101,7 @@ pub enum JobError {
 /// The code of [`Busy`].
 pub const MERGES_BUSY: &str = "merges_busy";
 
-/// Other jobs hold the memory this one needs ([`LargeMerges`], [`ScratchBudget`]). Unlike
+/// Other jobs hold the memory this one needs ([`LargeMerges`], [`Session`]). Unlike
 /// [`TooComplex`], that passes, so nothing may keep it as the answer.
 #[derive(Debug, thiserror::Error)]
 #[error("the server is busy with other large merges and diffs; try again in a moment")]
@@ -104,7 +110,7 @@ pub struct Busy(());
 impl Busy {
     /// Also keeps the pages that render now out of the page cache: some reads show less instead
     /// of failing, and the job doesn't know its page.
-    pub fn new() -> Self {
+    pub fn counted() -> Self {
         error::count_server_error();
         Self(())
     }
@@ -132,81 +138,42 @@ impl From<JobError> for ApiError {
     }
 }
 
-/// The byte budget of all scratch sessions of the process.
-pub struct ScratchBudget {
-    limit: usize,
-    used: AtomicUsize,
-}
-
-impl ScratchBudget {
-    pub fn new(limit: usize) -> Self {
-        Self {
-            limit,
-            used: AtomicUsize::new(0),
-        }
-    }
-
-    /// Bytes held by live sessions.
-    pub fn used(&self) -> usize {
-        self.used.load(Ordering::Relaxed)
-    }
-
-    pub fn reserve(&self, bytes: usize) -> Result<(), String> {
-        let mut used = self.used.load(Ordering::Relaxed);
-        loop {
-            let Some(total) = used.checked_add(bytes).filter(|total| *total <= self.limit) else {
-                return Err(format!(
-                    "writing {bytes} bytes would exceed the scratch budget ({used} of {} bytes \
-                     in use)",
-                    self.limit
-                ));
-            };
-            match self
-                .used
-                .compare_exchange_weak(used, total, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(_) => return Ok(()),
-                Err(actual) => used = actual,
-            }
-        }
-    }
-
-    pub fn release(&self, bytes: usize) {
-        self.used.fetch_sub(bytes, Ordering::Relaxed);
-    }
-}
-
 /// The objects jj wrote during one job, by Git object type and ID. Blobs are kept as
 /// [`ObjectKind::File`] whether jj wrote them as files or symlinks, like Git keeps one blob.
 pub struct Session {
-    budget: Arc<ScratchBudget>,
-    /// The part of `budget` that visitors have, for one of them.
-    visitors: Option<Arc<ScratchBudget>>,
-    kept: Mutex<Kept>,
-}
-
-#[derive(Default)]
-struct Kept {
-    objects: HashMap<(ObjectKind, Bytes), Bytes>,
-    /// Payload bytes of `objects`, reserved from the budget.
-    bytes: usize,
+    /// The payloads of `objects`.
+    share: MemoryShare,
+    /// The same of the part that visitors have, for one of them.
+    of_visitors: Option<MemoryShare>,
+    /// Bytes that all sessions together may take.
+    most: u64,
+    objects: Mutex<HashMap<(ObjectKind, Bytes), Bytes>>,
 }
 
 impl Session {
-    fn new(budget: Arc<ScratchBudget>, visitors: Option<Arc<ScratchBudget>>) -> Self {
+    fn new(room: &Arc<MemoryBudget>, of_visitors: Option<&Arc<MemoryBudget>>) -> Self {
         Self {
-            budget,
-            visitors,
-            kept: Mutex::default(),
+            share: MemoryShare::new(room),
+            of_visitors: of_visitors.map(MemoryShare::new),
+            most: room.most(),
+            objects: Mutex::default(),
         }
     }
 
-    fn reserve(&self, bytes: usize) -> Result<(), String> {
-        let Some(visitors) = &self.visitors else {
-            return self.budget.reserve(bytes);
-        };
-        visitors.reserve(bytes)?;
-        (self.budget.reserve(bytes)).inspect_err(|_| visitors.release(bytes))
+    /// Takes room for `bytes` more, or gives the budget that has none.
+    fn reserve(&self, bytes: u64) -> Result<(), &MemoryBudget> {
+        if let Some(of_visitors) = &self.of_visitors
+            && !of_visitors.try_add(bytes)
+        {
+            return Err(of_visitors.budget());
+        }
+        if self.share.try_add(bytes) {
+            return Ok(());
+        }
+        if let Some(of_visitors) = &self.of_visitors {
+            of_visitors.release(bytes);
+        }
+        Err(self.share.budget())
     }
 
     fn key(kind: ObjectKind, id: &[u8]) -> (ObjectKind, Bytes) {
@@ -218,49 +185,40 @@ impl Session {
     }
 
     pub fn get(&self, kind: ObjectKind, id: &[u8]) -> Option<Bytes> {
-        self.kept.lock().objects.get(&Self::key(kind, id)).cloned()
+        self.objects.lock().get(&Self::key(kind, id)).cloned()
     }
 
     /// Keeps an object. A write that exceeds the remaining budget fails; nothing is evicted, so
     /// every object written in a job stays readable until the job ends. A job that needs more than all of
     /// the budget does too much; one that finds it used by others may try again.
     pub fn insert(&self, kind: ObjectKind, id: &[u8], payload: Bytes) -> BackendResult<()> {
-        let mut kept = self.kept.lock();
+        let mut objects = self.objects.lock();
         let key = Self::key(kind, id);
-        if kept.objects.contains_key(&key) {
+        if objects.contains_key(&key) {
             return Ok(());
         }
-        if let Err(err) = self.reserve(payload.len()) {
-            if kept.bytes + payload.len() > self.budget.limit {
+        let bytes = payload.len() as u64;
+        if let Err(full) = self.reserve(bytes) {
+            if self.share.bytes() + bytes > self.most {
                 return Err(TooComplex::Bytes.into());
             }
-            tracing::warn!("{err}");
-            return Err(BackendError::Other(Busy::new().into()));
+            tracing::warn!(
+                "writing {bytes} bytes would exceed the scratch budget ({} of {} bytes in use)",
+                full.used(),
+                full.most()
+            );
+            return Err(BackendError::Other(Busy::counted().into()));
         }
-        kept.bytes += payload.len();
-        kept.objects.insert(key, payload);
+        objects.insert(key, payload);
         Ok(())
     }
 
     /// Every object kept so far, as `(kind, id, payload)`; blobs are [`ObjectKind::File`]. A job
     /// whose writes outlive it (a server merge) packs these before its session ends.
     pub fn objects(&self) -> Vec<(ObjectKind, Bytes, Bytes)> {
-        self.kept
-            .lock()
-            .objects
-            .iter()
+        (self.objects.lock().iter())
             .map(|((kind, id), payload)| (*kind, id.clone(), payload.clone()))
             .collect()
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        let bytes = self.kept.get_mut().bytes;
-        self.budget.release(bytes);
-        if let Some(visitors) = &self.visitors {
-            visitors.release(bytes);
-        }
     }
 }
 
@@ -308,7 +266,7 @@ impl LargeMerges {
         let mut running = self.running.lock();
         while is_full(&running) {
             if give_up() {
-                return Err(Busy::new());
+                return Err(Busy::counted());
             }
             self.freed
                 .wait_for(&mut running, Duration::from_millis(100));
@@ -740,10 +698,7 @@ where
         deadline: timeout.map(|timeout| Instant::now() + timeout),
         cancelled: cancelled.clone(),
         failed: Mutex::new(None),
-        scratch: Session::new(
-            caches.scratch.clone(),
-            visitor.then(|| caches.visitor_scratch.clone()),
-        ),
+        scratch: Session::new(&caches.scratch, visitor.then_some(&caches.visitor_scratch)),
         signatures: Mutex::new(HashMap::new()),
         signer: Mutex::new(None),
     });

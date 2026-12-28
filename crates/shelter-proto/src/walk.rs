@@ -65,7 +65,7 @@ use crate::pb::tree_entry::Value;
 
 /// The most entries that a folder of a new tree and the folders around it have together. The walk
 /// holds them all.
-pub const MAX_OPEN_ENTRIES: usize = 2_000_000;
+const MAX_OPEN_ENTRIES: usize = 2_000_000;
 
 /// The most entries of the base trees that the walk holds at once. It leaves out the base trees
 /// that don't fit, the last parents and hints first: then it plans again what only those have, which

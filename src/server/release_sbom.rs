@@ -147,7 +147,6 @@ pub(crate) fn complete_closure(json: &str, store_path: &str) -> Result<ClosureSn
         );
     }
     if reached.len() != references.len() {
-        // Closures from before references were recorded.
         return Err("the recorded closure lacks references".to_owned());
     }
     Ok(closure)
@@ -163,12 +162,13 @@ pub(crate) struct ReproRow {
     pub drv_path: String,
     pub status: String,
     /// Every output of the derivation with the hashes of both builds. Empty for a rebuild that
-    /// failed, and for one from before hashes were recorded, which proves nothing about any bytes.
+    /// failed.
     pub outputs: Vec<ReproOutput>,
     pub checked_at: DateTime<Utc>,
 }
 
-fn release_stem(path: &ProjectPath, tag: &str) -> String {
+/// How the names of the files of release `tag` of the project at `path` start: `{name}-{version}`.
+pub(crate) fn release_stem(path: &ProjectPath, tag: &str) -> String {
     let name = path.name();
     let version = match tag.strip_prefix('v') {
         Some(rest) if rest.starts_with(|c: char| c.is_ascii_digit()) => rest,

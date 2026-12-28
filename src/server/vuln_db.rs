@@ -19,7 +19,7 @@ use serde_json::Value as JsonValue;
 use crate::server::nix_diff::compare_nix_versions;
 
 /// The largest database file that is saved or loaded.
-pub(crate) const MAX_DB_BYTES: u64 = 256 << 20;
+const MAX_DB_BYTES: u64 = 256 << 20;
 const MAX_SUMMARY_CHARS: usize = 200;
 /// Bump it when the stored advisories mean something else: a file of another format isn't loaded.
 const FORMAT: u32 = 2;
@@ -981,7 +981,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_copy_is_shared_until_the_file_changes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = shelter_testing::temp_dir();
         let store = VulnStore::new(dir.path());
         assert!(matches!(store.get().await, DbState::Missing));
 
@@ -1007,9 +1007,5 @@ mod tests {
             panic!("not reloaded");
         };
         assert_eq!(new.matching("zlib", "1.3.1").len(), 2);
-
-        // What earlier versions saved lost the open ends of ranges.
-        std::fs::write(store.path(), r#"[{"id":"CVE-1","package":"zlib"}]"#).unwrap();
-        assert!(matches!(store.get().await, DbState::Unreadable(_)));
     }
 }

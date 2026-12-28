@@ -19,7 +19,7 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::auth::Visitor;
 use crate::server::built_closures::{self, BuiltClosure, Closures, OutputKey};
-use crate::server::ci_automation::{Change, FlakeChange};
+use crate::server::ci_manifest::{Change, FlakeChange};
 use crate::server::ci_shelter_pins;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::nix_diff::{ClosureSnapshot, split_drv_name};
@@ -296,7 +296,7 @@ impl WhitelistRule {
     }
 }
 
-/// The CVEs of one closure.
+/// The CVEs of one closure that CI recorded.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Scan {
     pub findings: Vec<CveFinding>,
@@ -358,20 +358,23 @@ pub(crate) fn diff_findings(
     (without(head, base), without(base, head))
 }
 
-/// Scans `closures` with one database and whitelist. An output whose closure can't be read is
-/// missing from the result.
+/// Scans `closures` with one database and whitelist, and gives each output's scan with the commit that
+/// built it. An output whose closure can't be read is missing.
 pub(crate) async fn scan_all(
     db: std::sync::Arc<VulnDb>,
     closures: Closures,
     whitelist: CveWhitelist,
-) -> ApiResult<BTreeMap<OutputKey, Scan>> {
+) -> ApiResult<BTreeMap<OutputKey, (String, Scan)>> {
     let today = Utc::now().date_naive();
     tokio::task::spawn_blocking(move || {
         closures
             .into_iter()
             .filter_map(|(key, BuiltClosure { commit, json })| {
                 match ClosureSnapshot::parse(&json) {
-                    Ok(closure) => Some((key, scan_closure(&db, &closure, &whitelist, today))),
+                    Ok(closure) => {
+                        let scan = scan_closure(&db, &closure, &whitelist, today);
+                        Some((key, (commit, scan)))
+                    }
                     Err(error) => {
                         tracing::warn!(%commit, output = ?key, error = format_args!("{error:#}"), "unreadable closure");
                         None
@@ -407,10 +410,6 @@ pub(crate) async fn proposal_cves(
     };
     let whitelist = CveWhitelist::of_commit(snapshot, head_commit).await?;
     let mut notes = whitelist.problems.clone();
-    let baselines: BTreeMap<OutputKey, String> = base
-        .iter()
-        .map(|(key, closure)| (key.clone(), closure.commit.clone()))
-        .collect();
     let mut base = scan_all(db.clone(), base, whitelist.clone()).await?;
     let mut head = scan_all(db, head, whitelist).await?;
 
@@ -443,15 +442,15 @@ pub(crate) async fn proposal_cves(
             total: None,
             whitelisted_count: 0,
         };
-        if let Some(scan) = head.remove(&key) {
+        if let Some((_, scan)) = head.remove(&key) {
             diff.total = Some(scan.findings.len() as i64);
             diff.whitelisted_count = scan.whitelisted;
             if change.change == Change::Added {
                 diff.comparison = CveComparison::NewPackage;
                 diff.added = scan.findings;
-            } else if let Some(before) = base.remove(&key) {
+            } else if let Some((commit, before)) = base.remove(&key) {
                 diff.comparison = CveComparison::Compared;
-                diff.baseline_commit = baselines.get(&key).cloned();
+                diff.baseline_commit = Some(commit);
                 (diff.added, diff.removed) = diff_findings(&before.findings, &scan.findings);
             } else {
                 diff.comparison = CveComparison::NoBaseline;
@@ -554,22 +553,19 @@ pub(crate) async fn trunk_cves(
     report.database_updated_at = db.updated_at;
     let closures =
         built_closures::closures(&state.db, project, &commit, Some(&derivations)).await?;
-    let built: BTreeMap<OutputKey, String> = closures
-        .iter()
-        .map(|(key, closure)| (key.clone(), closure.commit.clone()))
-        .collect();
     let whitelist = CveWhitelist::of_commit(&snapshot, &commit).await?;
     report.whitelist_problems.clone_from(&whitelist.problems);
     let mut scans = scan_all(db, closures, whitelist).await?;
     let mut cves = BTreeSet::new();
     for (key, _) in derivations {
-        let scan = scans.remove(&key);
-        if let Some(scan) = &scan {
+        let (built_commit, scan) = match scans.remove(&key) {
+            Some((commit, scan)) => (Some(commit), scan),
+            None => (None, Scan::default()),
+        };
+        if built_commit.is_some() {
             report.state = CveScanState::Scanned;
             cves.extend(scan.findings.iter().map(|finding| finding.cve_id.clone()));
         }
-        let built_commit = scan.is_some().then(|| built.get(&key).cloned()).flatten();
-        let scan = scan.unwrap_or_default();
         let (system, attr) = key;
         report.outputs.push(OutputCveReport {
             system,

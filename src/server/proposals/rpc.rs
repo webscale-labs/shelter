@@ -19,9 +19,7 @@ use super::merge;
 use super::merge::{MergeOptions, MergeResult};
 use super::ranges;
 use super::reviews;
-use super::reviews::{
-    ProposalReviewProgress, ProposalReviewView, ProposalTimeline, ReviewScope, SubmitReview,
-};
+use super::reviews::{ProposalReviewProgress, ProposalTimeline, ReviewScope, SubmitReview};
 use super::service;
 use super::service::{
     CreateProposal, OpenedProposal, ProposalFilter, ProposalPatch, ProposalSort, ProposalSource,
@@ -459,18 +457,6 @@ pub async fn submit_proposal_review(
     Ok(())
 }
 
-/// The reviews of proposal `#number`, oldest first.
-#[treat::rpc]
-pub async fn proposal_reviews(
-    state: &AppState,
-    signed_in: Extract<SignedIn>,
-    path: String,
-    number: i32,
-) -> ApiResult<Vec<ProposalReviewView>> {
-    let path = access::project_path(state, &signed_in.user().id, &path).await?;
-    reviews::list(state, &path, number).await
-}
-
 /// The caller's files viewed and changes reviewed on proposal `#number` that are still valid.
 #[treat::rpc]
 pub async fn proposal_review_progress(
@@ -735,43 +721,6 @@ pub async fn reply_proposal_thread(
     )
     .await
     .map_err(|err| body_error(err, treat::field!(ThreadReplyForm.body)))?;
-    state.live.touch(path.as_str()).await;
-    Ok(())
-}
-
-/// The form that edits the caller's comment `comment_id` of diff thread `thread_id`.
-#[treat::schema]
-pub struct ThreadCommentEditForm {
-    pub path: String,
-    pub number: i32,
-    pub thread_id: String,
-    pub comment_id: String,
-    #[check(non_empty, max_bytes(65536))]
-    pub body: String,
-}
-
-/// Edits the caller's comment `comment_id` of diff thread `thread_id`.
-#[treat::rpc(browser)]
-pub async fn edit_proposal_thread_comment(
-    state: &AppState,
-    signed_in: Extract<SignedIn>,
-    form: ValidatedForm<ThreadCommentEditForm>,
-) -> ActionResult<()> {
-    let form = form.into_inner();
-    let path = access::project_path(state, &signed_in.user().id, &form.path).await?;
-    let input = threads::CommentEdit { body: form.body };
-    let user = signed_in.user();
-    threads::edit_comment(
-        state,
-        user,
-        &path,
-        form.number,
-        &form.thread_id,
-        &form.comment_id,
-        input,
-    )
-    .await
-    .map_err(|err| body_error(err, treat::field!(ThreadCommentEditForm.body)))?;
     state.live.touch(path.as_str()).await;
     Ok(())
 }

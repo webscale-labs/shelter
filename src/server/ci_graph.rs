@@ -139,65 +139,11 @@ impl BuildGraphHead {
 
 impl BuildGraph {
     pub(crate) fn parse(json: &str) -> anyhow::Result<Self> {
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct StoredNode {
-            id: i64,
-            parent_id: Option<i64>,
-            kind: BuildNodeKind,
-            label: String,
-            drv_path: Option<String>,
-            phase: Option<String>,
-            status: BuildNodeStatus,
-            started_ms: i64,
-            elapsed_ms: Option<i64>,
-            log_lines: Vec<String>,
-            log_truncated: bool,
-            #[serde(default)]
-            phases: Vec<BuildPhase>,
-        }
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct StoredGraph {
-            summary: BuildGraphSummary,
-            nodes: Vec<StoredNode>,
-            #[serde(default)]
-            diagnostics: Vec<String>,
-        }
-
         ensure!(
             json.len() <= MAX_GRAPH_BYTES,
             "build graph is larger than {MAX_GRAPH_BYTES} bytes"
         );
-        let graph: Self = match serde_json::from_str(json) {
-            Ok(graph) => graph,
-            Err(_) => {
-                let stored: StoredGraph =
-                    serde_json::from_str(json).context("invalid build graph")?;
-                Self {
-                    summary: stored.summary,
-                    nodes: stored
-                        .nodes
-                        .into_iter()
-                        .map(|n| BuildNode {
-                            id: n.id,
-                            parent_id: n.parent_id,
-                            kind: n.kind,
-                            label: n.label,
-                            drv_path: n.drv_path,
-                            phase: n.phase,
-                            status: n.status,
-                            started_ms: n.started_ms,
-                            elapsed_ms: n.elapsed_ms,
-                            log_lines: n.log_lines,
-                            log_truncated: n.log_truncated,
-                            phases: n.phases,
-                        })
-                        .collect(),
-                    diagnostics: stored.diagnostics,
-                }
-            }
-        };
+        let graph: Self = serde_json::from_str(json).context("invalid build graph")?;
         ensure!(
             graph.nodes.len() <= MAX_GRAPH_NODES,
             "build graph has more than {MAX_GRAPH_NODES} nodes"
@@ -211,7 +157,6 @@ impl BuildGraph {
         struct Phase {
             name: String,
             started_ms: i64,
-            #[serde(default)]
             elapsed_ms: Option<i64>,
             log_lines: Vec<String>,
             log_truncated: bool,
@@ -219,17 +164,13 @@ impl BuildGraph {
         #[derive(serde::Deserialize)]
         struct Node {
             id: i64,
-            #[serde(default)]
             parent_id: Option<i64>,
             kind: BuildNodeKind,
             label: String,
-            #[serde(default)]
             drv_path: Option<String>,
-            #[serde(default)]
             phase: Option<String>,
             status: BuildNodeStatus,
             started_ms: i64,
-            #[serde(default)]
             elapsed_ms: Option<i64>,
             log_lines: Vec<String>,
             log_truncated: bool,
@@ -388,6 +329,7 @@ impl BuildGraph {
 ))]
 impl From<&playpen_nix::BuildGraph> for BuildGraph {
     fn from(graph: &playpen_nix::BuildGraph) -> Self {
+        let count = |number: u64| i64::try_from(number).unwrap_or(i64::MAX);
         Self {
             summary: BuildGraphSummary {
                 total: graph.summary.total,
@@ -401,10 +343,8 @@ impl From<&playpen_nix::BuildGraph> for BuildGraph {
                 .nodes
                 .iter()
                 .map(|node| BuildNode {
-                    id: i64::try_from(node.id).unwrap_or(i64::MAX),
-                    parent_id: node
-                        .parent_id
-                        .map(|id| i64::try_from(id).unwrap_or(i64::MAX)),
+                    id: count(node.id),
+                    parent_id: node.parent_id.map(count),
                     kind: match node.kind {
                         playpen_nix::BuildNodeKind::Build => BuildNodeKind::Build,
                         playpen_nix::BuildNodeKind::Substitute => BuildNodeKind::Substitute,
@@ -419,10 +359,8 @@ impl From<&playpen_nix::BuildGraph> for BuildGraph {
                         playpen_nix::BuildNodeStatus::Succeeded => BuildNodeStatus::Succeeded,
                         playpen_nix::BuildNodeStatus::Failed => BuildNodeStatus::Failed,
                     },
-                    started_ms: i64::try_from(node.started_ms).unwrap_or(i64::MAX),
-                    elapsed_ms: node
-                        .elapsed_ms
-                        .map(|ms| i64::try_from(ms).unwrap_or(i64::MAX)),
+                    started_ms: count(node.started_ms),
+                    elapsed_ms: node.elapsed_ms.map(count),
                     log_lines: node.log_lines.clone(),
                     log_truncated: node.log_truncated,
                     phases: node
@@ -430,10 +368,8 @@ impl From<&playpen_nix::BuildGraph> for BuildGraph {
                         .iter()
                         .map(|phase| BuildPhase {
                             name: phase.name.clone(),
-                            started_ms: i64::try_from(phase.started_ms).unwrap_or(i64::MAX),
-                            elapsed_ms: phase
-                                .elapsed_ms
-                                .map(|ms| i64::try_from(ms).unwrap_or(i64::MAX)),
+                            started_ms: count(phase.started_ms),
+                            elapsed_ms: phase.elapsed_ms.map(count),
                             log_lines: phase.log_lines.clone(),
                             log_truncated: phase.log_truncated,
                         })

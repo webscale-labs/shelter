@@ -5,22 +5,15 @@
 //!
 //! [`parse_lock`] and [`parse_nix`] are pure; [`crate::server::reads::flake`] reads the files
 //! and runs both as a job. Both take time near-linear in their input and recurse on none of it:
-//! `follows` paths are resolved with explicit stacks, and `flake.nix` reaches `rnix`, whose
-//! parser and tree recurse, only up to where [`scan`] finds it nesting no deeper than
-//! [`MAX_NIX_DEPTH`].
+//! `flake.nix` reaches `rnix`, whose parser and tree recurse, only up to where [`scan`] finds it
+//! nesting no deeper than [`MAX_NIX_DEPTH`].
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use rnix::ast::{self, AstToken as _, HasEntry as _};
 use rowan::ast::{AstChildren, AstNode as _};
-use serde_json::{Map, Value};
-use shelter_proto::follows::{self, Follows, Found};
-
-/// The lock file versions Nix reads (`nix/src/libflake/lockfile.cc`). Version 5 may keep
-/// `lastModified` and `narHash` in an `info` object beside `locked`; version 7 adds `parent` (the
-/// input a relative path input is relative to) and allows `follows` cycles.
-const LOCK_VERSIONS: std::ops::RangeInclusive<i64> = 5..=7;
+use shelter_proto::flake_lock;
 
 /// `flake.lock`: the nodes reachable from the root, the root first, then breadth first.
 #[treat::schema]
@@ -92,219 +85,58 @@ pub struct LockAttr {
 /// Parses `flake.lock`. A file Nix would refuse outright (not JSON, an unsupported version, no
 /// root) is an error; a dangling node or `follows` path is a problem beside the result.
 pub fn parse_lock(text: &str) -> Result<(FlakeLock, Vec<String>), String> {
-    let json: Value =
-        serde_json::from_str(text).map_err(|err| format!("is not valid JSON: {err}"))?;
-    let object = json.as_object().ok_or("is not a JSON object")?;
-    let version = match object.get("version") {
-        Some(Value::Number(number)) => number
-            .as_i64()
-            .ok_or_else(|| format!("has an invalid version {number}"))?,
-        Some(other) => return Err(format!("has an invalid version {other}")),
-        None => return Err("has no version".to_owned()),
-    };
-    if !LOCK_VERSIONS.contains(&version) {
-        return Err(format!(
-            "has version {version}, which is not supported (versions {} to {} are)",
-            LOCK_VERSIONS.start(),
-            LOCK_VERSIONS.end()
-        ));
+    let lock = flake_lock::FlakeLock::parse(text, usize::MAX)?;
+    let mut problems = lock.problems;
+    if lock.more_problems > 0 {
+        problems.push(format!("has {} more problems", lock.more_problems));
     }
-    let root = object
-        .get("root")
-        .and_then(Value::as_str)
-        .ok_or("has no root node")?;
-    let nodes = object
-        .get("nodes")
-        .and_then(Value::as_object)
-        .ok_or("has no nodes")?;
-    follows::check_sizes(nodes)?;
-    if !nodes.contains_key(root) {
-        return Err(format!("has no node for its root {root:?}"));
-    }
-
-    // A follows input's problem is known only once every follows path is resolved, so each
-    // problem keeps its place in the order the inputs are read.
-    let mut problems: Vec<Option<String>> = Vec::new();
-    let mut follows = Follows::new(nodes, root);
-    let mut followers: Vec<Follower> = Vec::new();
-    let mut result = Vec::new();
-    let mut seen = HashSet::from([root]);
-    let mut queue = VecDeque::from([root]);
-    while let Some(key) = queue.pop_front() {
-        let Some(node) = nodes.get(key).and_then(Value::as_object) else {
-            problems.push(Some(format!("references the missing node {key:?}")));
-            continue;
-        };
-        let mut inputs = Vec::new();
-        for (name, value) in node_inputs(node) {
-            let mut input = LockInput {
-                name: name.clone(),
-                node: None,
-                follows: None,
-                target: None,
-            };
-            match value {
-                Value::String(child) => {
-                    input.node = Some(child.clone());
-                    if nodes.contains_key(child.as_str()) {
-                        input.target = Some(child.clone());
-                    }
-                    if seen.insert(child.as_str()) {
-                        queue.push_back(child.as_str());
-                    }
-                }
-                Value::Array(_) => match follows_path(value) {
-                    Some(path) => {
-                        let id = follows.path(&path);
-                        followers.push(Follower {
-                            node: result.len(),
-                            input: inputs.len(),
-                            path: id,
-                            problem: problems.len(),
-                        });
-                        problems.push(None);
-                        input.follows = Some(path);
-                    }
-                    None => problems.push(Some(format!(
-                        "input {name:?} of {key:?} follows a path that is not a list of names"
-                    ))),
-                },
-                other => problems.push(Some(format!(
-                    "input {name:?} of {key:?} is neither a node nor a follows path: {other}"
-                ))),
-            }
-            inputs.push(input);
-        }
-        let is_root = key == root;
-        result.push(LockNode {
-            key: key.to_owned(),
-            inputs,
-            original: (!is_root)
-                .then(|| lock_ref(node.get("original"), None))
-                .flatten(),
-            locked: (!is_root)
-                .then(|| lock_ref(node.get("locked"), node.get("info")))
-                .flatten(),
-            flake: node.get("flake").and_then(Value::as_bool).unwrap_or(true),
-            parent: node.get("parent").and_then(follows_path),
-        });
-    }
-
-    follows.resolve();
-    let mut steps = follows::CHECK_STEPS;
-    let mut unchecked = false;
-    for Follower {
-        node,
-        input: at,
-        path: id,
-        problem: place,
-    } in followers
-    {
-        let (found, checked) = follows.find(id, &mut steps);
-        unchecked |= !checked;
-        let node = &mut result[node];
-        let input = &mut node.inputs[at];
-        let (name, key) = (&input.name, &node.key);
-        problems[place] = match found {
-            Found::At(Some(target)) => {
-                input.target = Some(target.to_owned());
-                None
-            }
-            Found::At(None) => Some(format!(
-                "input {name:?} of {key:?} follows {:?}, which does not exist",
-                follows.names(id).join("/")
-            )),
-            Found::Cycle(Some(cycle)) => Some(format!(
-                "input {name:?} of {key:?} follows a cycle: {cycle}"
-            )),
-            Found::Cycle(None) => Some(format!("input {name:?} of {key:?} follows a cycle")),
-        };
-    }
-    let mut problems: Vec<String> = problems.into_iter().flatten().collect();
-    if unchecked {
+    if lock.unchecked {
         problems.push(
             "has follows paths too long to check as Nix does; Nix may find cycles among them \
              that are not shown"
                 .to_owned(),
         );
     }
-    Ok((
-        FlakeLock {
-            version,
-            root: root.to_owned(),
-            nodes: result,
-        },
-        problems,
-    ))
+    let keys: Vec<String> = lock.nodes.iter().map(|node| node.key.clone()).collect();
+    let nodes = lock.nodes.into_iter().map(|node| LockNode {
+        key: node.key,
+        inputs: (node.inputs.into_iter())
+            .map(|input| LockInput {
+                name: input.name,
+                node: input.node,
+                follows: input.follows,
+                target: input.target.map(|at| keys[at].clone()),
+            })
+            .collect(),
+        original: node.original.map(LockRef::from),
+        locked: node.locked.map(LockRef::from),
+        flake: node.flake,
+        parent: node.parent,
+    });
+    let lock = FlakeLock {
+        version: lock.version,
+        root: lock.root,
+        nodes: nodes.collect(),
+    };
+    Ok((lock, problems))
 }
 
-/// A `follows` input, resolved once every follows path is: its node and its index there in the
-/// result, its path, and the place of its problem.
-struct Follower {
-    node: usize,
-    input: usize,
-    path: usize,
-    problem: usize,
-}
-
-fn node_inputs(node: &Map<String, Value>) -> impl Iterator<Item = (&String, &Value)> {
-    node.get("inputs")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-}
-
-fn follows_path(value: &Value) -> Option<Vec<String>> {
-    value
-        .as_array()?
-        .iter()
-        .map(|name| name.as_str().map(str::to_owned))
-        .collect()
-}
-
-/// The flake reference `value`, with the attributes of `info` (version 5) merged in.
-fn lock_ref(value: Option<&Value>, info: Option<&Value>) -> Option<LockRef> {
-    let mut merged: BTreeMap<&str, &Value> = BTreeMap::new();
-    for object in [value?, info.unwrap_or(&Value::Null)]
-        .into_iter()
-        .filter_map(Value::as_object)
-    {
-        merged.extend(object.iter().map(|(name, value)| (name.as_str(), value)));
-    }
-    let mut result = LockRef::default();
-    for (name, value) in merged {
-        let slot = match name {
-            "type" => &mut result.kind,
-            "owner" => &mut result.owner,
-            "repo" => &mut result.repo,
-            "url" => &mut result.url,
-            "rev" => &mut result.rev,
-            "ref" => &mut result.ref_name,
-            "narHash" => &mut result.nar_hash,
-            "lastModified" if value.as_i64().is_some() => {
-                result.last_modified = value.as_i64();
-                continue;
-            }
-            _ => {
-                result.attrs.push(lock_attr(name, value));
-                continue;
-            }
-        };
-        match value.as_str() {
-            Some(text) => *slot = Some(text.to_owned()),
-            None => result.attrs.push(lock_attr(name, value)),
+impl From<flake_lock::LockRef> for LockRef {
+    fn from(from: flake_lock::LockRef) -> Self {
+        let attrs = from.attrs.into_iter();
+        Self {
+            kind: from.kind,
+            owner: from.owner,
+            repo: from.repo,
+            url: from.url,
+            rev: from.rev,
+            ref_name: from.ref_name,
+            nar_hash: from.nar_hash,
+            last_modified: from.last_modified,
+            attrs: attrs
+                .map(|(name, value)| LockAttr { name, value })
+                .collect(),
         }
-    }
-    Some(result)
-}
-
-fn lock_attr(name: &str, value: &Value) -> LockAttr {
-    LockAttr {
-        name: name.to_owned(),
-        value: match value {
-            Value::String(text) => text.clone(),
-            other => other.to_string(),
-        },
     }
 }
 
@@ -407,7 +239,7 @@ impl Bound {
 /// (some 30 calls, 2.5 KiB of stack in a debug build), and its tree is at most a few nodes
 /// deeper than that per level, so 128 levels take under 400 KiB of stack, well within the
 /// 2 MiB of a blocking thread. Real flakes nest under 40.
-pub const MAX_NIX_DEPTH: usize = 128;
+const MAX_NIX_DEPTH: usize = 128;
 
 /// The most work [`tokenizer_work`] may estimate for `flake.nix`: about 16 million characters
 /// looked at, some tens of milliseconds.
@@ -418,7 +250,8 @@ const MAX_TOKENIZER_WORK: usize = 1 << 24;
 /// [`MAX_NIX_DEPTH`], which [`scan`] finds before `rnix` parses the text, only the text before it
 /// is read.
 pub fn parse_nix(text: &str) -> (FlakeNix, Vec<String>) {
-    read_nix(text, Reader::new(text.len())).finish()
+    let reader = read_nix(text, Reader::new(text.len()));
+    (reader.nix, reader.problems)
 }
 
 /// What `flake.nix` says about its inputs, all of it: [`FlakeNix`] is a summary for a page.
@@ -436,9 +269,12 @@ pub struct InputBindings {
 pub fn input_bindings(text: &str) -> Result<InputBindings, String> {
     let mut reader = Reader::new(text.len());
     reader.bindings = Some(Vec::new());
-    let mut reader = read_nix(text, reader);
-    let values = reader.bindings.take().unwrap_or_default();
-    let (nix, problems) = reader.finish();
+    let Reader {
+        nix,
+        problems,
+        bindings,
+        ..
+    } = read_nix(text, reader);
     if let Some(problem) = problems.into_iter().next() {
         return Err(problem);
     }
@@ -449,7 +285,7 @@ pub fn input_bindings(text: &str) -> Result<InputBindings, String> {
         return Err("computes its inputs".to_owned());
     }
     Ok(InputBindings {
-        values,
+        values: bindings.unwrap_or_default(),
         args: nix.outputs.map(|outputs| outputs.args).unwrap_or_default(),
     })
 }
@@ -606,10 +442,6 @@ impl Reader {
             full: false,
             bindings: None,
         }
-    }
-
-    fn finish(self) -> (FlakeNix, Vec<String>) {
-        (self.nix, self.problems)
     }
 
     /// Reads the bindings of `set`, descending into attribute set values (except `outputs`,
@@ -1975,6 +1807,11 @@ mod tests {
             "has no node for its root \"r\""
         );
 
+        let (lock, problems) =
+            parse_lock(r#"{"version": 7, "root": "root", "nodes": {"root": null}}"#).unwrap();
+        assert_eq!((&*lock.root, lock.nodes.len()), ("root", 0));
+        assert_eq!(problems, ["references the missing node \"root\""]);
+
         let broken = r#"{"version": 7, "root": "root", "nodes": {
             "root": {"inputs": {"a": ["b"], "b": ["a"], "c": ["nope"], "d": "ghost"}}}}"#;
         let (lock, problems) = parse_lock(broken).unwrap();
@@ -2206,9 +2043,9 @@ mod tests {
     /// Asserts that `text` is read, quickly and without overflowing the stack, with a problem
     /// that it nests too deep.
     fn too_deep(text: &str) {
-        let started = std::time::Instant::now();
+        let started = shelter_testing::thread_time();
         let (_, problems) = parse_nix(text);
-        let elapsed = started.elapsed();
+        let elapsed = shelter_testing::thread_time() - started;
         assert!(
             problems
                 .iter()
@@ -2482,9 +2319,9 @@ mod tests {
     #[test]
     fn nix_runs_too_long_to_tokenize_are_a_problem() {
         let text = format!("{{ x = {}a; }}", "a.".repeat(500_000));
-        let started = std::time::Instant::now();
+        let started = shelter_testing::thread_time();
         let (_, problems) = parse_nix(&text);
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(shelter_testing::thread_time() - started < std::time::Duration::from_secs(1));
         assert_eq!(
             problems,
             ["has runs of characters without spaces too long to read, so it is not read"]
@@ -2501,9 +2338,9 @@ mod tests {
         }
         text.push('}');
         assert!(count > 100_000);
-        let started = std::time::Instant::now();
+        let started = shelter_testing::thread_time();
         let (nix, problems) = parse_nix(&text);
-        let elapsed = started.elapsed();
+        let elapsed = shelter_testing::thread_time() - started;
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(nix.attrs.len(), count);
         assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
@@ -2516,16 +2353,16 @@ mod tests {
         // A long attribute path above many bindings would name the path in each of them.
         let path = vec!["a"; 20_000].join(" . ");
         let bindings: String = (0..20_000).map(|i| format!("b{i} = 1; ")).collect();
-        let started = std::time::Instant::now();
+        let started = shelter_testing::thread_time();
         let (nix, problems) = parse_nix(&format!("{{ {path} = {{ {bindings}}}; }}"));
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(shelter_testing::thread_time() - started < std::time::Duration::from_secs(2));
         assert_eq!(problems, [FULL]);
         assert!(!nix.attrs.is_empty() && nix.attrs.len() < 100);
         // An `inherit` of many names would copy its source for each of them.
         let names: String = (0..50_000).map(|i| format!(" n{i}")).collect();
-        let started = std::time::Instant::now();
+        let started = shelter_testing::thread_time();
         let (nix, problems) = parse_nix(&format!("{{ inherit{names}; }}"));
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(shelter_testing::thread_time() - started < std::time::Duration::from_secs(2));
         assert_eq!(problems, [FULL]);
         assert!(!nix.attrs.is_empty() && nix.attrs.len() < 100);
     }
@@ -2573,9 +2410,9 @@ mod tests {
             .map(|i| format!("\"a{i}\": [\"a{}\"]", i + 1))
             .collect();
         inputs.push(format!("\"a{HOPS}\": \"n\""));
-        let started = std::time::Instant::now();
+        let started = shelter_testing::thread_time();
         let (lock, problems) = parse_lock(&lock_with_root_inputs(&inputs)).unwrap();
-        let elapsed = started.elapsed();
+        let elapsed = shelter_testing::thread_time() - started;
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(lock.nodes[0].inputs.len(), HOPS + 1);
         assert!(
@@ -2589,9 +2426,9 @@ mod tests {
         // Into a cycle: Nix's walk of each input goes all the way round, which is checked for
         // the first inputs only.
         inputs[HOPS] = format!("\"a{HOPS}\": [\"a0\"]");
-        let started = std::time::Instant::now();
+        let started = shelter_testing::thread_time();
         let (lock, problems) = parse_lock(&lock_with_root_inputs(&inputs)).unwrap();
-        let elapsed = started.elapsed();
+        let elapsed = shelter_testing::thread_time() - started;
         assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
         assert!(
             lock.nodes[0]
@@ -2599,7 +2436,8 @@ mod tests {
                 .iter()
                 .all(|input| input.target.is_none())
         );
-        assert_eq!(problems.len(), HOPS + 2);
+        // Only the first ones have a text.
+        assert_eq!(problems.len(), flake_lock::MAX_PROBLEMS + 2);
         assert_eq!(
             problems[0],
             format!(
@@ -2609,9 +2447,12 @@ mod tests {
                 HOPS + 2 - 16
             )
         );
-        // The inputs are in the lock file's (sorted) key order.
-        assert!(problems.contains(&format!("input \"a{HOPS}\" of \"root\" follows a cycle")));
-        assert!(problems[HOPS + 1].starts_with("has follows paths too long to check"));
+        let [.., more, unchecked] = &problems[..] else {
+            panic!("{problems:?}")
+        };
+        let left = HOPS + 1 - flake_lock::MAX_PROBLEMS;
+        assert_eq!(more, &format!("has {left} more problems"));
+        assert!(unchecked.starts_with("has follows paths too long to check"));
     }
 
     #[test]

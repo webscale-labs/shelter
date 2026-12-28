@@ -16,7 +16,6 @@ use treat::axum::http::StatusCode;
 use super::fixture::ProjectFixture;
 use super::objects::{Objects, change};
 use super::{TestUser, call, code, project_uri, update};
-use crate::server::db;
 use crate::server::entities::{project, proposal_link, user};
 use crate::server::enums::{ProjectRole, ProjectVisibility, ProposalLinkKind};
 use crate::server::projects;
@@ -570,25 +569,10 @@ async fn links_show_the_check_of_the_latest_head() {
         [0, 1].map(|index| links["outgoing"][index]["checks"].clone())
     };
     let run = async |number: u8, status: &str| {
-        let head = f.detail(API, number).await["proposal"]["head_commit_id"].clone();
-        let sql = "INSERT INTO proposal_ci_runs (proposal_id, commit_id, status)
-             SELECT r.proposal_id, r.head_commit_id, ?2 FROM proposal_revisions r
-             JOIN proposals q ON q.id = r.proposal_id JOIN work_items w ON w.id = q.work_item_id
-             WHERE r.head_commit_id = ?1 AND w.scoped_id = ?3 AND w.project_id =
-                 (SELECT id FROM projects WHERE path = 'bob/api')
-             ON CONFLICT DO UPDATE SET status = excluded.status";
-        let values = [
-            head.as_str().unwrap().into(),
-            status.into(),
-            i32::from(number).into(),
-        ];
-        let done = f
-            .state
-            .db
-            .execute_raw(statement(sql, values))
-            .await
-            .unwrap();
-        assert_eq!(done.rows_affected(), 1);
+        let proposal = &f.detail(API, number).await["proposal"];
+        let text = |name: &str| proposal[name].as_str().unwrap();
+        f.add_check(text("id"), text("head_commit_id"), None, status, None)
+            .await;
     };
     run(1, "running").await;
     assert_eq!(checks().await, [json!("running"), Value::Null]);
@@ -835,7 +819,6 @@ async fn deleting_a_linked_project_removes_its_links() {
         .unwrap();
     assert_eq!(links.len(), 1, "{links:?}");
     assert_eq!(links[0].kind, ProposalLinkKind::Related);
-    assert_eq!(links[0].created_by_id, None);
     assert_eq!(
         f.links(WEB, 1).await,
         (vec!["related alice/web#2".to_owned()], vec![])
@@ -844,16 +827,8 @@ async fn deleting_a_linked_project_removes_its_links() {
 }
 
 #[tokio::test]
-async fn a_database_from_before_the_links_gets_their_table() {
+async fn both_directions_of_a_link_are_indexed() {
     let f = Fixture::new(WEB, API).await;
-    f.open(WEB, &f.alice, 1).await;
-    f.open(API, &f.bob, 1).await;
-    f.state
-        .db
-        .execute_raw(statement("DROP TABLE proposal_links", []))
-        .await
-        .unwrap();
-    db::sync_schema(&f.state.db).await.unwrap();
     let indexed = f
         .state
         .db
@@ -867,15 +842,13 @@ async fn a_database_from_before_the_links_gets_their_table() {
         .into_iter()
         .map(|row| row.try_get("", "name").unwrap())
         .collect::<BTreeSet<String>>();
-    // Both directions are looked up by an index, which deletions need too, also of a user.
+    // Deletions need them too.
     assert_eq!(
         indexed,
-        ["created_by_id", "from_proposal_id", "to_proposal_id"]
+        ["from_proposal_id", "to_proposal_id"]
             .map(str::to_owned)
             .into()
     );
-    f.linked(WEB, 1, "bob/api#1", "depends_on").await;
-    assert_eq!(f.links(API, 1).await.1, ["depends_on alice/web#1"]);
 }
 
 #[tokio::test]

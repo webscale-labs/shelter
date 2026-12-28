@@ -24,15 +24,15 @@ const dotEase = [0.23, 1, 0.32, 1] as const
 
 function RadioGroup({
   className,
-  value: valueProp,
-  defaultValue,
+  value,
   onValueChange,
   children,
   ...props
-}: Omit<RadioGroupPrimitive.Props<string>, "className"> & { className?: string }) {
-  const [uncontrolledValue, setUncontrolledValue] = React.useState<string | null>(defaultValue ?? null)
+}: Omit<RadioGroupPrimitive.Props<string>, "className" | "value" | "defaultValue"> & {
+  className?: string
+  value: string
+}) {
   const [enterFromEmpty, setEnterFromEmpty] = React.useState(false)
-  const value = valueProp !== undefined ? valueProp : uncontrolledValue
   const dotId = React.useId()
   const context = React.useMemo(() => ({ value, dotId, enterFromEmpty }), [value, dotId, enterFromEmpty])
 
@@ -40,13 +40,10 @@ function RadioGroup({
     <RadioGroupContext value={context}>
       <RadioGroupPrimitive
         data-slot="radio-group"
-        value={valueProp}
-        defaultValue={defaultValue}
+        value={value}
         onValueChange={(next, eventDetails) => {
           onValueChange?.(next, eventDetails)
-          if (eventDetails.isCanceled) return
           setEnterFromEmpty(!value)
-          if (valueProp === undefined) setUncontrolledValue(next)
         }}
         className={cn("relative isolate grid gap-3", className)}
         {...props}

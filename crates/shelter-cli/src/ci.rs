@@ -1,11 +1,9 @@
 //! `shl ci`: run ephemeral scratch checks, inspect failed CI jobs, and drive isolated failed-build
-//! debug VMs (`agent-docs/nix-forge-plan.md` §7 & `agent-docs/nix-forge-ux-plan.md` §6.4).
+//! debug VMs.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::io::IsTerminal as _;
-use std::io::Write as _;
-use std::path::Path;
+use std::io::{IsTerminal as _, Read as _, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -28,15 +26,14 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::RemoteArg;
 use crate::apply::{self, Edit, Entry};
-use crate::client::{Client, ServerError, is_lost_pack_error, is_server_error};
+use crate::client::{Client, ServerError, is_server_error};
 use crate::credentials::config_path;
-use crate::display::{for_stderr, for_stdout, plain};
+use crate::display::{for_stderr, for_stdout, plain, print_json, warn_truncated};
 use crate::fsutil;
 use crate::load_remote;
+use crate::project::project_client;
 use crate::push::{self, PushOptions};
-use crate::remotes;
 use crate::runtime::{net, set_exit_code, sleep};
-use crate::servers;
 
 /// The exit code of a command that ran out of time, as `timeout(1)` gives it.
 const TIMED_OUT: u8 = 124;
@@ -340,9 +337,8 @@ struct CachedDebugSession {
     server: String,
     project_path: String,
     job_id: i64,
-    /// Seconds since the Unix epoch; 0 in entries of older versions.
-    #[serde(default)]
-    remembered_at: u64,
+    /// Seconds since the Unix epoch.
+    remembered_at: i64,
 }
 
 impl DebugSessionCache {
@@ -378,13 +374,9 @@ impl DebugSessionCache {
     /// Keeps the 64 entries remembered last.
     fn evict(&mut self) {
         while self.sessions.len() > 64 {
-            let oldest = self
-                .sessions
-                .iter()
-                .min_by_key(|(_, entry)| entry.remembered_at);
-            let Some(oldest) = oldest.map(|(id, _)| id.clone()) else {
-                break;
-            };
+            let entries = self.sessions.iter();
+            let oldest = entries.min_by_key(|(_, entry)| entry.remembered_at);
+            let oldest = oldest.map(|(id, _)| id.clone()).unwrap_or_default();
             self.sessions.remove(&oldest);
         }
     }
@@ -394,10 +386,7 @@ impl DebugSessionCache {
             server: server.to_owned(),
             project_path: project_path.to_owned(),
             job_id,
-            remembered_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
+            remembered_at: chrono::Utc::now().timestamp(),
         };
         Self::update(|cache| {
             cache.sessions.insert(session_id.to_owned(), session);
@@ -412,68 +401,90 @@ impl DebugSessionCache {
     }
 }
 
-async fn resolve_client_for_target(
-    ui: &mut Ui,
-    command: &CommandHelper,
-    target: &DebugTargetArgs,
-) -> Result<Client, CommandError> {
-    let mut client = if let Some(project) = target.remote.or_project(target.project.as_deref()) {
-        let url = servers::project_url(&project).map_err(user_error)?;
-        let (server, path) = crate::client::split_project_url(&url).map_err(user_error)?;
-        Client::new(&server, &path).map_err(user_error)?
-    } else {
-        let ws = command.workspace_helper_no_snapshot(ui).await?;
-        let (_, entry) = remotes::RemotesFile::for_workspace(&ws)?
-            .resolve(target.remote.name())
-            .map_err(user_error)?;
-        entry.client().map_err(user_error)?
-    };
-    if let Some(tok) = target
-        .token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        client = client.with_bearer_token(tok.to_owned());
+impl DebugTargetArgs {
+    async fn client(&self, ui: &Ui, command: &CommandHelper) -> Result<Client, CommandError> {
+        let client = project_client(ui, command, self.project.as_deref(), &self.remote).await?;
+        Ok(client.with_token_option(self.token.as_deref()))
     }
-    Ok(client)
 }
 
-async fn resolve_session_client(
-    ui: &mut Ui,
-    command: &CommandHelper,
-    args: &DebugSessionArgs,
-) -> Result<(Client, i64), CommandError> {
-    let cached = DebugSessionCache::load().sessions.remove(&args.session_id);
-    // A session belongs to one job, so `--project` and `$SHELTER_PROJECT` only matter without it.
-    if let Some(entry) = cached {
-        let mut client = Client::new(&entry.server, &entry.project_path).map_err(user_error)?;
-        if let Some(tok) = args
-            .target
-            .token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            client = client.with_bearer_token(tok.to_owned());
+/// The answer to `request`, or an error that says what `failed`.
+async fn answer<T>(
+    request: impl Future<Output = anyhow::Result<T>>,
+    failed: impl Into<String>,
+) -> Result<T, CommandError> {
+    net(request)
+        .await
+        .map_err(|err| user_error_with_message(failed, err))
+}
+
+/// A debug session of a CI job.
+struct Session {
+    client: Client,
+    job_id: i64,
+    id: String,
+}
+
+impl Session {
+    async fn resolve(
+        ui: &Ui,
+        command: &CommandHelper,
+        args: DebugSessionArgs,
+    ) -> Result<Self, CommandError> {
+        let id = args.session_id;
+        // A session belongs to one job, so `--project` and `$SHELTER_PROJECT` only matter without it.
+        if let Some(entry) = DebugSessionCache::load().sessions.remove(&id) {
+            let client = Client::new(&entry.server, &entry.project_path).map_err(user_error)?;
+            return Ok(Self {
+                client: client.with_token_option(args.target.token.as_deref()),
+                job_id: args.job_id.unwrap_or(entry.job_id),
+                id,
+            });
         }
-        return Ok((client, args.job_id.unwrap_or(entry.job_id)));
+        let job_id = args.job_id.ok_or_else(|| {
+            user_error(format!(
+                "Session {id:?} was not started here; pass `--job <job-id>` (and `--project <owner/name>` if outside the repo)"
+            ))
+        })?;
+        let client = args.target.client(ui, command).await?;
+        Ok(Self { client, job_id, id })
     }
-    let job_id = args.job_id.ok_or_else(|| {
-        user_error(format!(
-            "Session {:?} was not started here; pass `--job <job-id>` (and `--project <owner/name>` if outside the repo)",
-            args.session_id
-        ))
-    })?;
-    let client = resolve_client_for_target(ui, command, &args.target).await?;
-    Ok((client, job_id))
-}
 
-fn print_json(ui: &mut Ui, value: &Value) -> Result<(), CommandError> {
-    let pretty = serde_json::to_string_pretty(value)
-        .map_err(|err| user_error(format!("JSON encode failed: {err}")))?;
-    writeln!(ui.stdout(), "{}", for_stdout(&pretty))?;
-    Ok(())
+    /// [`Client::ci_debug_run`].
+    async fn run(
+        &self,
+        action: &str,
+        body: &Value,
+        failed: impl Into<String>,
+    ) -> Result<Value, CommandError> {
+        let request = (self.client).ci_debug_run(self.job_id, &self.id, action, body);
+        answer(request, failed).await
+    }
+
+    /// [`Client::ci_debug_change`].
+    async fn change(
+        &self,
+        action: &str,
+        body: &Value,
+        failed: &str,
+    ) -> Result<Value, CommandError> {
+        let request = (self.client).ci_debug_change(self.job_id, &self.id, action, body);
+        answer(request, failed).await
+    }
+
+    async fn read(&self, path: &str, failed: impl Into<String>) -> Result<Value, CommandError> {
+        let request = (self.client).ci_debug_read(self.job_id, &self.id, path);
+        answer(request, failed).await
+    }
+
+    async fn list(&self, path: &str, failed: impl Into<String>) -> Result<Value, CommandError> {
+        let request = (self.client).ci_debug_list(self.job_id, &self.id, path);
+        answer(request, failed).await
+    }
+
+    async fn diff(&self, failed: &str) -> Result<Value, CommandError> {
+        answer(self.client.ci_debug_diff(self.job_id, &self.id), failed).await
+    }
 }
 
 /// The string `field` of `value` on one line, or `default`.
@@ -481,13 +492,15 @@ fn text(value: &Value, field: &str, default: &str) -> String {
     one_line(value[field].as_str().unwrap_or(default))
 }
 
-/// Says that the server cut `what`, if `value` is marked so.
-fn warn_truncated(ui: &Ui, value: &Value, what: &str) -> Result<(), CommandError> {
-    if value["truncated"].as_bool().unwrap_or(false) {
-        writeln!(
-            ui.warning_default(),
-            "The server cut {what}, which is too long."
-        )?;
+/// Writes the texts of the list `values` below `header`, unless it is empty.
+fn write_list(out: &mut dyn Write, header: &str, values: &Value) -> std::io::Result<()> {
+    let values = values.as_array().map_or(&[][..], Vec::as_slice);
+    if values.is_empty() {
+        return Ok(());
+    }
+    writeln!(out, "{header}")?;
+    for value in values.iter().filter_map(Value::as_str) {
+        writeln!(out, "  {}", one_line(value))?;
     }
     Ok(())
 }
@@ -517,9 +530,8 @@ pub(crate) async fn cmd_ci(
             let workspace_command = command.workspace_helper_no_snapshot(ui).await?;
             let (_, entry) = load_remote(&workspace_command, args.remote.name())?;
             let client = entry.client().map_err(user_error)?;
-            net(client.delete_scratch_run(args.run_id))
-                .await
-                .map_err(|err| user_error_with_message("Failed to delete the scratch run", err))?;
+            let deletion = client.delete_scratch_run(args.run_id);
+            answer(deletion, "Failed to delete the scratch run").await?;
             writeln!(ui.status(), "Deleted scratch run #{}.", args.run_id)?;
             Ok(())
         }
@@ -534,10 +546,10 @@ async fn cmd_bisect(
     command: &CommandHelper,
     args: &BisectArgs,
 ) -> Result<(), CommandError> {
-    let client = resolve_client_for_target(ui, command, &args.target).await?;
+    let client = args.target.client(ui, command).await?;
     let (predicate_kind, predicate_value) = if let Some(max_mib) = args.max_closure_delta {
-        ("closure_delta", format!("{max_mib}"))
-    } else if let Some(ref cve) = args.no_cve {
+        ("closure_delta", max_mib.to_string())
+    } else if let Some(cve) = &args.no_cve {
         ("no_cve", cve.clone())
     } else {
         ("check", args.check.clone().unwrap_or_default())
@@ -550,31 +562,25 @@ async fn cmd_bisect(
         "predicateValue": predicate_value,
         "maxSteps": args.max_steps,
     });
-    let mut run: Value = net(client.post_project_json("ci/bisect", &body))
-        .await
-        .map_err(|err| user_error_with_message("Failed to start bisect run", err))?;
+    let mut run = answer(client.start_bisect(&body), "Failed to start bisect run").await?;
 
-    let run_id = run.get("id").and_then(Value::as_i64).unwrap_or(0);
+    let run_id = run["id"].as_i64().unwrap_or(0);
     if !args.detach {
-        let mut printed_steps = 0usize;
+        let mut printed_steps = 0;
         loop {
             if !args.json
-                && let Some(steps) = run.get("steps").and_then(Value::as_array)
+                && let Some(steps) = run["steps"].as_array()
             {
                 for step in steps.iter().skip(printed_steps) {
-                    let num = step.get("step").and_then(Value::as_i64).unwrap_or(0);
-                    let commit = text(step, "commitId", "");
-                    let short: String = commit.chars().take(12).collect();
-                    let outcome = text(step, "outcome", "?");
-                    let cached = step
-                        .get("reusedCache")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let detail = text(step, "detail", "");
+                    let cached = step["reusedCache"].as_bool().unwrap_or(false);
                     writeln!(
                         ui.status(),
-                        "  step #{num}: {short} -> {outcome}{} ({detail})",
-                        if cached { " [cached]" } else { "" }
+                        "  step #{}: {:.12} -> {}{} ({})",
+                        step["step"].as_i64().unwrap_or(0),
+                        text(step, "commitId", ""),
+                        text(step, "outcome", "?"),
+                        if cached { " [cached]" } else { "" },
+                        text(step, "detail", "")
                     )?;
                 }
                 printed_steps = steps.len();
@@ -583,13 +589,9 @@ async fn cmd_bisect(
                 break;
             }
             sleep(Duration::from_millis(750)).await;
-            run = poll(async || {
-                client
-                    .get_project_json(&format!("ci/bisect/{run_id}"))
-                    .await
-            })
-            .await
-            .map_err(|err| user_error_with_message("Failed to poll bisect run", err))?;
+            run = poll(async || client.bisect(run_id).await)
+                .await
+                .map_err(|err| user_error_with_message("Failed to poll bisect run", err))?;
         }
     }
 
@@ -632,8 +634,6 @@ async fn cmd_run(ui: &mut Ui, command: &CommandHelper, args: &RunArgs) -> Result
     let commit = workspace_command
         .resolve_single_rev(ui, &args.revision)
         .await?;
-    let commit_id = commit.id().clone();
-    let repo_path = workspace_command.repo_path().to_path_buf();
     let (remote_name, mut entry) = load_remote(&workspace_command, args.remote.name())?;
     let options = PushOptions {
         // A work in progress needs no description.
@@ -641,47 +641,41 @@ async fn cmd_run(ui: &mut Ui, command: &CommandHelper, args: &RunArgs) -> Result
         allow_private: args.allow_private,
         ..PushOptions::default()
     };
-    let heads = std::slice::from_ref(&commit_id);
+    let heads = std::slice::from_ref(commit.id());
     let remote = RemoteName::new(&remote_name);
     push::validate_heads(ui, &workspace_command, remote, heads, &options).await?;
-    let repo = workspace_command.repo().as_ref();
 
     // Upload the commit's pack objects without creating any bookmark or proposal ref.
     let packs = push::upload_head(
         ui,
-        repo,
-        &repo_path,
+        &workspace_command,
         &remote_name,
         &mut entry,
-        &commit_id,
+        commit.id(),
         false,
     )
     .await?;
     let client = entry.client().map_err(user_error)?;
-    let mut payload = CreateScratchPayload {
-        commit_id: commit_id.hex(),
-        change_id: hex::encode(commit.change_id().as_bytes()),
-        run_effects: args.effects,
-        effect: args.effect.clone(),
-        packs: packs.unwrap_or_default(),
+    let create = async |packs| {
+        let payload = CreateScratchPayload {
+            commit_id: commit.id().hex(),
+            change_id: commit.change_id().hex(),
+            run_effects: args.effects,
+            effect: args.effect.clone(),
+            packs,
+        };
+        client.create_scratch_run(&payload).await
     };
-    let mut created = net(client.create_scratch_run(&payload)).await;
-    if let Err(err) = &created
-        && is_lost_pack_error(err)
-        && !payload.packs.is_empty()
-    {
-        payload.packs = push::reupload_head(
-            ui,
-            repo,
-            &repo_path,
-            &remote_name,
-            &mut entry,
-            &commit_id,
-            &payload.packs,
-        )
-        .await?;
-        created = net(client.create_scratch_run(&payload)).await;
-    }
+    let (created, _) = push::send_packs(
+        ui,
+        &workspace_command,
+        &remote_name,
+        &mut entry,
+        commit.id(),
+        packs.unwrap_or_default(),
+        create,
+    )
+    .await?;
     let created =
         created.map_err(|err| user_error_with_message("Failed to start scratch run", err))?;
 
@@ -748,10 +742,9 @@ async fn cmd_inspect(
     command: &CommandHelper,
     args: &InspectArgs,
 ) -> Result<(), CommandError> {
-    let client = resolve_client_for_target(ui, command, &args.target).await?;
-    let ctx = net(client.ci_failure_context(args.job_id))
-        .await
-        .map_err(|err| user_error_with_message("Failed to inspect CI job", err))?;
+    let client = args.target.client(ui, command).await?;
+    let context = client.ci_failure_context(args.job_id);
+    let ctx = answer(context, "Failed to inspect CI job").await?;
     if args.json {
         return print_json(ui, &ctx);
     }
@@ -773,16 +766,7 @@ async fn cmd_inspect(
             "no (cold-boot fallback)"
         }
     )?;
-    if let Some(dirs) = ctx["build_dirs"].as_array()
-        && !dirs.is_empty()
-    {
-        writeln!(out, "Preserved build dirs:")?;
-        for d in dirs {
-            if let Some(s) = d.as_str() {
-                writeln!(out, "  {}", one_line(s))?;
-            }
-        }
-    }
+    write_list(&mut out, "Preserved build dirs:", &ctx["build_dirs"])?;
     if let Some(drvs) = ctx["failed_drvs"].as_array()
         && !drvs.is_empty()
     {
@@ -800,16 +784,7 @@ async fn cmd_inspect(
             }
         }
     }
-    if let Some(diags) = ctx["diagnostics"].as_array()
-        && !diags.is_empty()
-    {
-        writeln!(out, "\nDiagnostics:")?;
-        for d in diags {
-            if let Some(s) = d.as_str() {
-                writeln!(out, "  {}", one_line(s))?;
-            }
-        }
-    }
+    write_list(&mut out, "\nDiagnostics:", &ctx["diagnostics"])?;
     let log = ctx["log_tail"].as_str().unwrap_or("").trim_end();
     if !log.is_empty() {
         writeln!(out, "\nEnd of the log:")?;
@@ -831,138 +806,42 @@ async fn cmd_debug(
     match sub {
         DebugCommand::Start {
             job_id,
-            json: as_json,
+            json,
             target,
-        } => {
-            let client = resolve_client_for_target(ui, command, &target).await?;
-            let started = net(client.ci_debug_start(job_id)).await.map_err(|err| {
-                let full = is_server_error(&err, "debug_quota_user");
-                let error = user_error_with_message("Failed to start debug VM", err);
-                if full {
-                    error.hinted(format!(
-                        "`shl ci debug list {job_id}` shows your sessions, and `shl ci debug stop` \
-                         ends one."
-                    ))
-                } else {
-                    error
-                }
-            })?;
-            if let Some(sid) = started["session_id"].as_str() {
-                DebugSessionCache::remember(sid, client.server(), client.project_path(), job_id);
-            }
-            if as_json {
-                return print_json(ui, &started);
-            }
-            let sid = text(&started, "session_id", "?");
-            writeln!(
-                ui.stdout(),
-                "Started debug session {sid} (mode: {}, workspace: {})",
-                text(&started, "mode", "?"),
-                text(&started, "workspace", "/workspace"),
-            )?;
-            if let Some(dirs) = started["build_dirs"].as_array()
-                && !dirs.is_empty()
-            {
-                writeln!(ui.stdout(), "Preserved build dirs:")?;
-                for d in dirs {
-                    if let Some(s) = d.as_str() {
-                        writeln!(ui.stdout(), "  {}", one_line(s))?;
-                    }
-                }
-            }
-            writeln!(
-                ui.hint_default(),
-                "Run commands with `shl ci debug exec {sid} -- <cmd...>` or attach with `shl ci debug shell {sid}`."
-            )?;
-            Ok(())
-        }
+        } => debug_start(ui, &target.client(ui, command).await?, job_id, json).await,
         DebugCommand::List {
             job_id,
-            json: as_json,
+            json,
             target,
-        } => {
-            let client = resolve_client_for_target(ui, command, &target).await?;
-            let sessions = net(client.ci_debug_sessions(job_id))
-                .await
-                .map_err(|err| user_error_with_message("Failed to list debug sessions", err))?;
-            for session in sessions.as_array().into_iter().flatten() {
-                if let (Some(sid), Some(path), Some(job)) = (
-                    session["session_id"].as_str(),
-                    session["project_path"].as_str(),
-                    session["job_id"].as_i64(),
-                ) {
-                    DebugSessionCache::remember(sid, client.server(), path, job);
-                }
-            }
-            if as_json {
-                return print_json(ui, &sessions);
-            }
-            for session in sessions.as_array().into_iter().flatten() {
-                writeln!(
-                    ui.stdout(),
-                    "{}  job {} of {}  {}, until {}",
-                    text(session, "session_id", "?"),
-                    session["job_id"],
-                    text(session, "project_path", "?"),
-                    text(session, "status", "?"),
-                    text(session, "expires_at", "?"),
-                )?;
-            }
-            Ok(())
-        }
+        } => debug_list(ui, &target.client(ui, command).await?, job_id, json).await,
         DebugCommand::Exec {
             session,
             drv,
             cwd,
             timeout,
-            json: as_json,
+            json,
             cmd,
         } => {
-            let (client, job_id) = resolve_session_client(ui, command, &session).await?;
+            let session = Session::resolve(ui, command, session).await?;
             let body = json!({
                 "argv": cmd,
                 "cwd": cwd,
                 "drv_env": drv,
                 "timeout_secs": timeout,
             });
-            let res = net(client.ci_debug_exec(job_id, &session.session_id, &body))
-                .await
-                .map_err(|err| user_error_with_message("Debug exec failed", err))?;
-            let exit_code = res["exit_code"].as_i64();
-            let timed_out = res["timed_out"].as_bool().unwrap_or(false);
-            set_exit_code(match exit_code {
-                Some(code) => u8::try_from(code).unwrap_or(1),
-                None if timed_out => TIMED_OUT,
-                None => 1,
-            });
-            if as_json {
-                return print_json(ui, &res);
-            }
-            let stdout = res["stdout"].as_str().unwrap_or("");
-            write!(ui.stdout(), "{}", for_stdout(stdout))?;
-            let stderr = res["stderr"].as_str().unwrap_or("");
-            write!(ui.stderr(), "{}", for_stderr(stderr))?;
-            warn_truncated(ui, &res, "the output")?;
-            if timed_out {
-                writeln!(ui.warning_default(), "The command ran out of time.")?;
-            } else if exit_code.is_none() {
-                writeln!(ui.warning_default(), "A signal ended the command.")?;
-            }
-            Ok(())
+            debug_exec(ui, &session, &body, json).await
         }
         DebugCommand::Read {
             session,
             path,
-            json: as_json,
+            json,
         } => {
-            let (client, job_id) = resolve_session_client(ui, command, &session).await?;
-            let res = net(client.ci_debug_read(job_id, &session.session_id, &path))
-                .await
-                .map_err(|err| user_error_with_message("Failed to read file", err))?;
-            if as_json {
-                return print_json(ui, &res);
+            let session = Session::resolve(ui, command, session).await?;
+            let file = session.read(&path, "Failed to read file").await?;
+            if json {
+                return print_json(ui, &file);
             }
-            let bytes = file_bytes(&res, &path)?;
+            let bytes = file_bytes(&file, &path)?;
             match std::str::from_utf8(&bytes) {
                 Ok(content) => write!(ui.stdout(), "{}", for_stdout(content))?,
                 Err(_) if std::io::stdout().is_terminal() => {
@@ -979,35 +858,26 @@ async fn cmd_debug(
             path,
             from_file,
             content,
-            json: as_json,
+            json,
         } => {
-            let (client, job_id) = resolve_session_client(ui, command, &session).await?;
-            let (encoding, payload) = if let Some(local) = from_file {
-                let bytes = std::fs::read(&local).map_err(|err| {
+            let session = Session::resolve(ui, command, session).await?;
+            let body = file_body(match (from_file, content) {
+                (Some(local), _) => std::fs::read(&local).map_err(|err| {
                     user_error_with_message(format!("Failed to read {}", local.display()), err)
-                })?;
-                match String::from_utf8(bytes) {
-                    Ok(text) => ("utf8", text),
-                    Err(err) => ("base64", BASE64_STD.encode(err.into_bytes())),
+                })?,
+                (None, Some(text)) => text.into_bytes(),
+                (None, None) => {
+                    let mut input = Vec::new();
+                    std::io::stdin()
+                        .read_to_end(&mut input)
+                        .map_err(|err| user_error_with_message("Failed to read stdin", err))?;
+                    input
                 }
-            } else if let Some(text) = content {
-                ("utf8", text)
-            } else {
-                use std::io::Read as _;
-                let mut buf = Vec::new();
-                std::io::stdin()
-                    .read_to_end(&mut buf)
-                    .map_err(|err| user_error_with_message("Failed to read stdin", err))?;
-                match String::from_utf8(buf) {
-                    Ok(text) => ("utf8", text),
-                    Err(err) => ("base64", BASE64_STD.encode(err.into_bytes())),
-                }
-            };
-            let body = json!({ "content": payload, "encoding": encoding });
-            let res = net(client.ci_debug_write(job_id, &session.session_id, &path, &body))
-                .await
-                .map_err(|err| user_error_with_message("Failed to write file", err))?;
-            if as_json {
+            });
+            let client = &session.client;
+            let written = client.ci_debug_write(session.job_id, &session.id, &path, &body);
+            let res = answer(written, "Failed to write file").await?;
+            if json {
                 return print_json(ui, &res);
             }
             writeln!(
@@ -1021,22 +891,18 @@ async fn cmd_debug(
         DebugCommand::Ls {
             session,
             path,
-            json: as_json,
+            json,
         } => {
-            let (client, job_id) = resolve_session_client(ui, command, &session).await?;
-            let res = net(client.ci_debug_list(job_id, &session.session_id, &path))
-                .await
-                .map_err(|err| user_error_with_message("Failed to list directory", err))?;
-            if as_json {
+            let session = Session::resolve(ui, command, session).await?;
+            let res = session.list(&path, "Failed to list directory").await?;
+            if json {
                 return print_json(ui, &res);
             }
-            if let Some(entries) = res["entries"].as_array() {
-                for entry in entries {
-                    let kind = text(entry, "kind", "?");
-                    let name = text(entry, "name", "?");
-                    let suffix = if kind == "dir" { "/" } else { "" };
-                    writeln!(ui.stdout(), "{kind:7} {name}{suffix}")?;
-                }
+            for entry in res["entries"].as_array().into_iter().flatten() {
+                let kind = text(entry, "kind", "?");
+                let name = text(entry, "name", "?");
+                let suffix = if kind == "dir" { "/" } else { "" };
+                writeln!(ui.stdout(), "{kind:7} {name}{suffix}")?;
             }
             warn_truncated(ui, &res, "the list")?;
             Ok(())
@@ -1045,80 +911,43 @@ async fn cmd_debug(
             session,
             targets,
             timeout,
-            json: as_json,
+            json,
         } => {
-            let (client, job_id) = resolve_session_client(ui, command, &session).await?;
+            let session = Session::resolve(ui, command, session).await?;
             let body = json!({ "targets": targets, "timeout_secs": timeout });
-            let res = net(client.ci_debug_rebuild(job_id, &session.session_id, &body))
-                .await
-                .map_err(|err| user_error_with_message("Offline rebuild failed", err))?;
-            let passed = res["passed"].as_bool().unwrap_or(false);
-            if as_json {
-                set_exit_code(u8::from(!passed));
-                return print_json(ui, &res);
-            }
-            if let Some(log) = res["log"].as_str()
-                && !log.is_empty()
-            {
-                writeln!(ui.stdout(), "{}", for_stdout(log))?;
-            }
-            if passed {
-                writeln!(ui.status(), "Offline rebuild passed.")?;
-                Ok(())
-            } else {
-                Err(user_error(format!(
-                    "Offline rebuild ended with status '{}'",
-                    text(&res, "status", "failed")
-                )))
-            }
+            debug_rebuild(ui, &session, &body, json).await
         }
-        DebugCommand::Checkpoint {
-            session,
-            json: as_json,
-        } => {
-            let (client, job_id) = resolve_session_client(ui, command, &session).await?;
-            let res = net(client.ci_debug_checkpoint(job_id, &session.session_id))
-                .await
-                .map_err(|err| user_error_with_message("Failed to create checkpoint", err))?;
-            if as_json {
+        DebugCommand::Checkpoint { session, json } => {
+            let session = Session::resolve(ui, command, session).await?;
+            let failed = "Failed to create checkpoint";
+            let res = session.change("checkpoint", &json!({}), failed).await?;
+            if json {
                 return print_json(ui, &res);
             }
-            writeln!(
-                ui.stdout(),
-                "Saved checkpoint {}",
-                text(&res, "checkpoint_id", "?")
-            )?;
+            let id = text(&res, "checkpoint_id", "?");
+            writeln!(ui.stdout(), "Saved checkpoint {id}")?;
             Ok(())
         }
         DebugCommand::Reset {
             session,
             checkpoint_id,
-            json: as_json,
+            json,
         } => {
-            let (client, job_id) = resolve_session_client(ui, command, &session).await?;
-            let res =
-                net(client.ci_debug_reset(job_id, &session.session_id, checkpoint_id.as_deref()))
-                    .await
-                    .map_err(|err| user_error_with_message("Failed to reset debug session", err))?;
-            if as_json {
+            let session = Session::resolve(ui, command, session).await?;
+            let body = json!({ "checkpoint_id": checkpoint_id });
+            let failed = "Failed to reset debug session";
+            let res = session.change("reset", &body, failed).await?;
+            if json {
                 return print_json(ui, &res);
             }
-            writeln!(
-                ui.status(),
-                "Reset debug VM to {}",
-                text(&res, "reset_to", "initial")
-            )?;
+            let state = text(&res, "reset_to", "initial");
+            writeln!(ui.status(), "Reset debug VM to {state}")?;
             Ok(())
         }
-        DebugCommand::Diff {
-            session,
-            json: as_json,
-        } => {
-            let (client, job_id) = resolve_session_client(ui, command, &session).await?;
-            let res = net(client.ci_debug_diff(job_id, &session.session_id))
-                .await
-                .map_err(|err| user_error_with_message("Failed to get diff", err))?;
-            if as_json {
+        DebugCommand::Diff { session, json } => {
+            let session = Session::resolve(ui, command, session).await?;
+            let res = session.diff("Failed to get diff").await?;
+            if json {
                 return print_json(ui, &res);
             }
             if let Some(diff) = res["diff"].as_str() {
@@ -1138,23 +967,19 @@ async fn cmd_debug(
                 )
                 .hinted("Pass it in `SHELTER_DEBUG_TOKEN`."));
             }
-            cmd_apply(ui, command, &session).await
+            debug_apply(ui, command, session).await
         }
         DebugCommand::Promote {
             session,
             description,
             effects,
-            json: as_json,
+            json,
         } => {
-            let (client, job_id) = resolve_session_client(ui, command, &session).await?;
-            let body = json!({
-                "description": description,
-                "run_effects": effects,
-            });
-            let res = net(client.ci_debug_promote(job_id, &session.session_id, &body))
-                .await
-                .map_err(|err| user_error_with_message("Failed to promote debug session", err))?;
-            if as_json {
+            let session = Session::resolve(ui, command, session).await?;
+            let body = json!({ "description": description, "run_effects": effects });
+            let failed = "Failed to promote debug session";
+            let res = session.change("promote", &body, failed).await?;
+            if json {
                 return print_json(ui, &res);
             }
             writeln!(
@@ -1164,32 +989,163 @@ async fn cmd_debug(
                 text(&res, "url", "")
             )?;
             if res["jj_bring_back_command"].is_string() {
-                writeln!(
-                    ui.hint_default(),
-                    "Bring back locally: {}",
-                    text(&res, "jj_bring_back_command", "")
-                )?;
+                let command = text(&res, "jj_bring_back_command", "");
+                writeln!(ui.hint_default(), "Bring back locally: {command}")?;
             }
             Ok(())
         }
         DebugCommand::Shell { session, drv } => {
-            let (client, job_id) = resolve_session_client(ui, command, &session).await?;
-            net(run_debug_shell(
-                &client,
-                job_id,
-                &session.session_id,
-                drv.as_deref(),
-            ))
-            .await
+            let session = Session::resolve(ui, command, session).await?;
+            net(debug_shell(&session, drv.as_deref())).await
         }
         DebugCommand::Stop { session } => {
-            let (client, job_id) = resolve_session_client(ui, command, &session).await?;
-            net(client.ci_debug_stop(job_id, &session.session_id))
-                .await
-                .map_err(|err| user_error_with_message("Failed to stop debug session", err))?;
-            DebugSessionCache::forget(&session.session_id);
-            writeln!(ui.status(), "Stopped debug session {}.", session.session_id)?;
+            let session = Session::resolve(ui, command, session).await?;
+            let stopped = session.client.ci_debug_stop(session.job_id, &session.id);
+            answer(stopped, "Failed to stop debug session").await?;
+            DebugSessionCache::forget(&session.id);
+            writeln!(ui.status(), "Stopped debug session {}.", session.id)?;
             Ok(())
+        }
+    }
+}
+
+async fn debug_start(
+    ui: &Ui,
+    client: &Client,
+    job_id: i64,
+    json: bool,
+) -> Result<(), CommandError> {
+    let started = net(client.ci_debug_start(job_id)).await.map_err(|err| {
+        let full = is_server_error(&err, "debug_quota_user");
+        let error = user_error_with_message("Failed to start debug VM", err);
+        if full {
+            error.hinted(format!(
+                "`shl ci debug list {job_id}` shows your sessions, and `shl ci debug stop` ends \
+                 one."
+            ))
+        } else {
+            error
+        }
+    })?;
+    if let Some(sid) = started["session_id"].as_str() {
+        DebugSessionCache::remember(sid, client.server(), client.project_path(), job_id);
+    }
+    if json {
+        return print_json(ui, &started);
+    }
+    let sid = text(&started, "session_id", "?");
+    writeln!(
+        ui.stdout(),
+        "Started debug session {sid} (mode: {}, workspace: {})",
+        text(&started, "mode", "?"),
+        text(&started, "workspace", "/workspace"),
+    )?;
+    write_list(
+        &mut ui.stdout(),
+        "Preserved build dirs:",
+        &started["build_dirs"],
+    )?;
+    writeln!(
+        ui.hint_default(),
+        "Run commands with `shl ci debug exec {sid} -- <cmd...>` or attach with `shl ci debug shell {sid}`."
+    )?;
+    Ok(())
+}
+
+async fn debug_list(ui: &Ui, client: &Client, job_id: i64, json: bool) -> Result<(), CommandError> {
+    let sessions = client.ci_debug_sessions(job_id);
+    let sessions = answer(sessions, "Failed to list debug sessions").await?;
+    for session in sessions.as_array().into_iter().flatten() {
+        if let (Some(sid), Some(path), Some(job)) = (
+            session["session_id"].as_str(),
+            session["project_path"].as_str(),
+            session["job_id"].as_i64(),
+        ) {
+            DebugSessionCache::remember(sid, client.server(), path, job);
+        }
+    }
+    if json {
+        return print_json(ui, &sessions);
+    }
+    for session in sessions.as_array().into_iter().flatten() {
+        writeln!(
+            ui.stdout(),
+            "{}  job {} of {}  {}, until {}",
+            text(session, "session_id", "?"),
+            session["job_id"],
+            text(session, "project_path", "?"),
+            text(session, "status", "?"),
+            text(session, "expires_at", "?"),
+        )?;
+    }
+    Ok(())
+}
+
+/// Runs the command of `body`, and ends `shl` with its exit code.
+async fn debug_exec(
+    ui: &Ui,
+    session: &Session,
+    body: &Value,
+    json: bool,
+) -> Result<(), CommandError> {
+    let res = session.run("exec", body, "Debug exec failed").await?;
+    let exit_code = res["exit_code"].as_i64();
+    let timed_out = res["timed_out"].as_bool().unwrap_or(false);
+    set_exit_code(match exit_code {
+        Some(code) => u8::try_from(code).unwrap_or(1),
+        None if timed_out => TIMED_OUT,
+        None => 1,
+    });
+    if json {
+        return print_json(ui, &res);
+    }
+    let stdout = res["stdout"].as_str().unwrap_or("");
+    write!(ui.stdout(), "{}", for_stdout(stdout))?;
+    let stderr = res["stderr"].as_str().unwrap_or("");
+    write!(ui.stderr(), "{}", for_stderr(stderr))?;
+    warn_truncated(ui, &res, "the output")?;
+    if timed_out {
+        writeln!(ui.warning_default(), "The command ran out of time.")?;
+    } else if exit_code.is_none() {
+        writeln!(ui.warning_default(), "A signal ended the command.")?;
+    }
+    Ok(())
+}
+
+async fn debug_rebuild(
+    ui: &Ui,
+    session: &Session,
+    body: &Value,
+    json: bool,
+) -> Result<(), CommandError> {
+    let res = session
+        .run("rebuild", body, "Offline rebuild failed")
+        .await?;
+    let passed = res["passed"].as_bool().unwrap_or(false);
+    if json {
+        set_exit_code(u8::from(!passed));
+        return print_json(ui, &res);
+    }
+    let log = res["log"].as_str().unwrap_or("");
+    if !log.is_empty() {
+        writeln!(ui.stdout(), "{}", for_stdout(log))?;
+    }
+    if !passed {
+        return Err(user_error(format!(
+            "Offline rebuild ended with status '{}'",
+            text(&res, "status", "failed")
+        )));
+    }
+    writeln!(ui.status(), "Offline rebuild passed.")?;
+    Ok(())
+}
+
+/// The body of `ci_debug_write` that writes `bytes`.
+fn file_body(bytes: Vec<u8>) -> Value {
+    match String::from_utf8(bytes) {
+        Ok(text) => json!({ "content": text, "encoding": "utf8" }),
+        Err(err) => {
+            json!({ "content": BASE64_STD.encode(err.as_bytes()), "encoding": "base64" })
         }
     }
 }
@@ -1222,23 +1178,18 @@ struct Change {
     target: Option<String>,
 }
 
-/// Reads files of one debug session.
-struct Session<'a> {
-    client: &'a Client,
-    job_id: i64,
-    id: &'a str,
+/// Reads the changed files of a debug session.
+struct ChangedFiles<'a> {
+    session: &'a Session,
     /// The entries of the folders of `/source` that were listed.
     source: BTreeMap<String, Value>,
 }
 
-impl Session<'_> {
+impl ChangedFiles<'_> {
     async fn file(&self, path: &str) -> Result<Vec<u8>, CommandError> {
-        let file = net(self.client.ci_debug_read(self.job_id, self.id, path))
-            .await
-            .map_err(|err| {
-                user_error_with_message(format!("Failed to fetch {}", one_line(path)), err)
-            })?;
-        file_bytes(&file, &one_line(path))
+        let shown = one_line(path);
+        let failed = format!("Failed to fetch {shown}");
+        file_bytes(&self.session.read(path, failed).await?, &shown)
     }
 
     /// What the workspace has at a changed path.
@@ -1261,11 +1212,8 @@ impl Session<'_> {
     /// The type and mode of `path` as `lstat` gives them, or `None` without such a file.
     async fn mode(&self, path: &str) -> Result<Option<u64>, CommandError> {
         let body = json!({ "argv": ["stat", "-c", "%f", "--", path] });
-        let read = net(self.client.ci_debug_exec(self.job_id, self.id, &body))
-            .await
-            .map_err(|err| {
-                user_error_with_message(format!("Failed to look at {}", one_line(path)), err)
-            })?;
+        let failed = format!("Failed to look at {}", one_line(path));
+        let read = self.session.run("exec", &body, failed).await?;
         let mode = read["stdout"].as_str().unwrap_or_default().trim();
         Ok(u64::from_str_radix(mode, 16)
             .ok()
@@ -1282,11 +1230,8 @@ impl Session<'_> {
             None => ("/source".to_owned(), change.path.as_str()),
         };
         if !self.source.contains_key(&dir) {
-            let listed = net(self.client.ci_debug_list(self.job_id, self.id, &dir))
-                .await
-                .map_err(|err| {
-                    user_error_with_message(format!("Failed to list {}", one_line(&dir)), err)
-                })?;
+            let failed = format!("Failed to list {}", one_line(&dir));
+            let listed = self.session.list(&dir, failed).await?;
             self.source.insert(dir.clone(), listed);
         }
         let entries = self.source[&dir]["entries"].as_array();
@@ -1295,20 +1240,17 @@ impl Session<'_> {
             .flatten()
             .find(|entry| entry["name"].as_str() == Some(name));
         let path = format!("/source/{}", change.path);
-        let mode = match entry {
-            Some(entry) => entry["mode"].as_u64(),
+        let (mode, symlink) = match entry {
+            Some(entry) => (entry["mode"].as_u64(), entry["kind"] == "symlink"),
             // The server cuts the list of a large folder.
-            None if self.source[&dir]["truncated"].as_bool() == Some(true) => {
-                self.mode(&path).await?
+            None if self.source[&dir]["truncated"] == true => {
+                let mode = self.mode(&path).await?;
+                (mode, mode.is_some_and(|mode| mode & 0o170_000 == 0o120_000))
             }
-            None => None,
+            None => (None, false),
         };
         let Some(mode) = mode else {
             return Err(user_error(format!("{} is missing", one_line(&path))));
-        };
-        let symlink = match entry {
-            Some(entry) => entry["kind"].as_str() == Some("symlink"),
-            None => mode & 0o170_000 == 0o120_000,
         };
         if !symlink {
             return Ok(Some(Entry::File {
@@ -1317,9 +1259,8 @@ impl Session<'_> {
             }));
         }
         let body = json!({ "argv": ["readlink", "-n", "--", path] });
-        let read = net(self.client.ci_debug_exec(self.job_id, self.id, &body))
-            .await
-            .map_err(|err| user_error_with_message("Failed to read a symlink", err))?;
+        let failed = "Failed to read a symlink";
+        let read = self.session.run("exec", &body, failed).await?;
         match (read["exit_code"].as_i64(), read["stdout"].as_str()) {
             (Some(0), Some(target)) => Ok(Some(Entry::Symlink(target.to_owned()))),
             _ => Err(user_error(format!(
@@ -1331,17 +1272,14 @@ impl Session<'_> {
 }
 
 /// Writes the edits of a debug VM to the working copy, all of them or none ([`apply::apply`]).
-async fn cmd_apply(
-    ui: &mut Ui,
+async fn debug_apply(
+    ui: &Ui,
     command: &CommandHelper,
-    session: &DebugSessionArgs,
+    session: DebugSessionArgs,
 ) -> Result<(), CommandError> {
-    let mut workspace_command = command.workspace_helper(ui).await?;
-    let root = workspace_command.workspace_root().to_path_buf();
-    let (client, job_id) = resolve_session_client(ui, command, session).await?;
-    let diff = net(client.ci_debug_diff(job_id, &session.session_id))
-        .await
-        .map_err(|err| user_error_with_message("Failed to inspect workspace diff", err))?;
+    let workspace_command = command.workspace_helper(ui).await?;
+    let session = Session::resolve(ui, command, session).await?;
+    let diff = session.diff("Failed to inspect workspace diff").await?;
     if diff["changes_truncated"].as_bool().unwrap_or(false) {
         return Err(user_error("The debug VM has too many changes to apply"));
     }
@@ -1351,18 +1289,13 @@ async fn cmd_apply(
         writeln!(ui.status(), "No changes in debug VM /workspace.")?;
         return Ok(());
     }
-    let removed: BTreeSet<&str> = changes
-        .iter()
-        .filter(|change| change.kind == "removed")
-        .map(|change| change.path.as_str())
-        .collect();
-    if removed.len() == changes.len() && !removed.is_empty() {
-        let tx = workspace_command.start_transaction();
-        let wc = tx
-            .base_workspace_helper()
+    if changes.iter().all(|change| change.kind == "removed") {
+        let removed: BTreeSet<&str> = changes.iter().map(|change| &*change.path).collect();
+        let wc = workspace_command
             .get_wc_commit_id()
             .ok_or_else(|| user_error("This workspace has no working copy"))?;
-        let tree = tx.repo().store().get_commit_async(wc).await?.tree();
+        let store = workspace_command.repo().store();
+        let tree = store.get_commit_async(wc).await?.tree();
         let kept = tree
             .entries()
             .any(|(path, _)| !removed.contains(path.as_internal_file_string()));
@@ -1374,21 +1307,19 @@ async fn cmd_apply(
     }
 
     // Everything is here before the first file changes.
-    let mut remote = Session {
-        client: &client,
-        job_id,
-        id: &session.session_id,
+    let mut files = ChangedFiles {
+        session: &session,
         source: BTreeMap::new(),
     };
     let mut edits = Vec::with_capacity(changes.len());
     for change in &changes {
         edits.push(Edit {
             path: change.path.clone(),
-            base: remote.base_entry(change).await?,
-            new: remote.new_entry(change).await?,
+            base: files.base_entry(change).await?,
+            new: files.new_entry(change).await?,
         });
     }
-    let applied = apply::apply(Path::new(&root), &edits).map_err(|failure| {
+    let applied = apply::apply(workspace_command.workspace_root(), &edits).map_err(|failure| {
         let message = plain(&format!("{:#}", failure.error));
         if failure.changed.is_empty() {
             return user_error(format!("Nothing was applied: {message}"))
@@ -1416,21 +1347,17 @@ async fn cmd_apply(
     writeln!(
         ui.status(),
         "Applied {applied} file(s) from debug session {} to working copy.",
-        session.session_id
+        session.id
     )?;
     Ok(())
 }
 
 /// Attaches the terminal to a shell in a debug VM until either side ends it. Runs inside [`net`].
-async fn run_debug_shell(
-    client: &Client,
-    job_id: i64,
-    sid: &str,
-    drv_env: Option<&str>,
-) -> Result<(), CommandError> {
+async fn debug_shell(session: &Session, drv_env: Option<&str>) -> Result<(), CommandError> {
     let mut size = crossterm::terminal::size().unwrap_or((100, 30));
-    let socket = client
-        .ci_debug_tty(job_id, sid, size.0, size.1, drv_env)
+    let socket = session
+        .client
+        .ci_debug_tty(session.job_id, &session.id, size.0, size.1, drv_env)
         .await
         .map_err(|err| user_error_with_message("Failed to connect to debug TTY", err))?;
 
@@ -1448,7 +1375,6 @@ async fn run_debug_shell(
     let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
     // A read of stdin blocks, and can't be cancelled.
     std::thread::spawn(move || {
-        use std::io::Read as _;
         let mut stdin = std::io::stdin();
         let mut buf = [0u8; 1024];
         while let Ok(n @ 1..) = stdin.read(&mut buf) {
@@ -1530,7 +1456,7 @@ mod tests {
     #[test]
     fn forgets_the_oldest_session_first() {
         let mut cache = DebugSessionCache::default();
-        for n in 0..65u64 {
+        for n in 0..65 {
             cache.sessions.insert(
                 format!("{:03}", 999 - n),
                 CachedDebugSession {

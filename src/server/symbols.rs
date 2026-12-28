@@ -266,75 +266,115 @@ fn extract_node(
     source: &str,
     out: &mut Collector,
 ) -> bool {
+    if let Some((kind, descend)) = named_declaration(language, node.kind()) {
+        if let Some(name) = field_text(node, "name", source) {
+            let name = match language {
+                Language::Rust => name.strip_prefix("r#").unwrap_or(name),
+                _ => name,
+            };
+            out.push(kind, name.to_owned(), line_of(node));
+        }
+        return descend;
+    }
     match language {
         Language::Rust => extract_rust(node, source, out),
         Language::TypeScript | Language::JavaScript => extract_script(node, place, source, out),
-        Language::Python => extract_python(node, source, out),
         Language::Go => extract_go(node, place, source, out),
         Language::Nix => extract_nix(node, place, source, out),
         Language::C | Language::Cpp => extract_c_family(node, source, out),
-        Language::Bash => extract_bash(node, source, out),
         Language::Zig => extract_zig(node, place, source, out),
-        Language::Java => extract_java(node, source, out),
-        Language::CSharp => extract_csharp(node, source, out),
-        Language::Ruby => extract_ruby(node, source, out),
-        Language::Lua => extract_lua(node, source, out),
         Language::Elixir => extract_elixir(node, source, out),
         Language::Toml => extract_toml(node, source, out),
+        Language::Java | Language::CSharp => node.kind() != "block",
+        Language::Python | Language::Bash | Language::Ruby | Language::Lua => true,
         Language::Markdown => false,
     }
 }
 
+/// What a node of the kind `node` declares if its field `name` has the name, and whether the outline
+/// also has the declarations in it.
+fn named_declaration(language: Language, node: &str) -> Option<(Kind, bool)> {
+    use Kind::*;
+    Some(match language {
+        Language::Rust => match node {
+            "struct_item" | "union_item" => (Struct, false),
+            "enum_item" => (Enum, false),
+            "trait_item" => (Trait, true),
+            "mod_item" => (Module, true),
+            "type_item" => (Type, false),
+            "function_item" | "function_signature_item" | "macro_definition" => (Fn, false),
+            _ => return None,
+        },
+        Language::TypeScript | Language::JavaScript => match node {
+            "function_declaration"
+            | "generator_function_declaration"
+            | "function_signature"
+            | "method_definition"
+            | "method_signature"
+            | "abstract_method_signature" => (Fn, false),
+            "class_declaration" | "abstract_class_declaration" => (Class, true),
+            "interface_declaration" => (Interface, false),
+            "type_alias_declaration" => (Type, false),
+            "enum_declaration" => (Enum, false),
+            "internal_module" | "module" => (Module, true),
+            _ => return None,
+        },
+        Language::Python => match node {
+            "class_definition" => (Class, true),
+            "function_definition" => (Fn, false),
+            _ => return None,
+        },
+        Language::Go => match node {
+            "function_declaration" | "method_declaration" => (Fn, false),
+            _ => return None,
+        },
+        Language::C | Language::Cpp => match node {
+            "namespace_definition" => (Module, true),
+            "alias_declaration" => (Type, false),
+            "preproc_function_def" => (Fn, false),
+            "preproc_def" => (Const, false),
+            _ => return None,
+        },
+        Language::Bash => match node {
+            "function_definition" => (Fn, false),
+            _ => return None,
+        },
+        Language::Zig | Language::Lua => match node {
+            "function_declaration" => (Fn, false),
+            _ => return None,
+        },
+        Language::Java => match node {
+            "class_declaration" | "record_declaration" => (Class, true),
+            "interface_declaration" | "annotation_type_declaration" => (Interface, true),
+            "enum_declaration" => (Enum, true),
+            "method_declaration" | "constructor_declaration" => (Fn, false),
+            _ => return None,
+        },
+        Language::CSharp => match node {
+            "namespace_declaration" | "file_scoped_namespace_declaration" => (Module, true),
+            "class_declaration" | "record_declaration" => (Class, true),
+            "struct_declaration" => (Struct, true),
+            "interface_declaration" => (Interface, true),
+            "enum_declaration" => (Enum, false),
+            "method_declaration" | "constructor_declaration" => (Fn, false),
+            _ => return None,
+        },
+        Language::Ruby => match node {
+            "module" => (Module, true),
+            "class" => (Class, true),
+            "method" | "singleton_method" => (Fn, false),
+            _ => return None,
+        },
+        Language::Nix | Language::Elixir | Language::Toml | Language::Markdown => return None,
+    })
+}
+
 fn extract_rust(node: Node<'_>, source: &str, out: &mut Collector) -> bool {
     match node.kind() {
-        "struct_item" | "union_item" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Struct, clean_rust_ident(name), line_of(node));
-            }
-            false
-        }
-        "enum_item" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Enum, clean_rust_ident(name), line_of(node));
-            }
-            false
-        }
-        "trait_item" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Trait, clean_rust_ident(name), line_of(node));
-            }
-            true
-        }
-        "mod_item" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Module, clean_rust_ident(name), line_of(node));
-            }
-            true
-        }
-        "type_item" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Type, clean_rust_ident(name), line_of(node));
-            }
-            false
-        }
         "const_item" | "static_item" => {
-            if let Some(name) = field_text(node, "name", source) {
-                let clean = clean_rust_ident(name);
-                if clean != "_" {
-                    out.push(Kind::Const, clean, line_of(node));
-                }
-            }
-            false
-        }
-        "function_item" | "function_signature_item" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Fn, clean_rust_ident(name), line_of(node));
-            }
-            false
-        }
-        "macro_definition" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Fn, clean_rust_ident(name), line_of(node));
+            if let Some(name) = field_text(node, "name", source).filter(|name| *name != "_") {
+                let name = name.strip_prefix("r#").unwrap_or(name);
+                out.push(Kind::Const, name.to_owned(), line_of(node));
             }
             false
         }
@@ -353,54 +393,8 @@ fn extract_rust(node: Node<'_>, source: &str, out: &mut Collector) -> bool {
     }
 }
 
-fn clean_rust_ident(name: &str) -> String {
-    name.strip_prefix("r#").unwrap_or(name).to_owned()
-}
-
 fn extract_script(node: Node<'_>, place: Place<'_>, source: &str, out: &mut Collector) -> bool {
     match node.kind() {
-        "function_declaration" | "generator_function_declaration" | "function_signature" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Fn, name.to_owned(), line_of(node));
-            }
-            false
-        }
-        "method_definition" | "method_signature" | "abstract_method_signature" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Fn, name.to_owned(), line_of(node));
-            }
-            false
-        }
-        "class_declaration" | "abstract_class_declaration" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Class, name.to_owned(), line_of(node));
-            }
-            true
-        }
-        "interface_declaration" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Interface, name.to_owned(), line_of(node));
-            }
-            false
-        }
-        "type_alias_declaration" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Type, name.to_owned(), line_of(node));
-            }
-            false
-        }
-        "enum_declaration" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Enum, name.to_owned(), line_of(node));
-            }
-            false
-        }
-        "internal_module" | "module" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Module, name.to_owned(), line_of(node));
-            }
-            true
-        }
         "lexical_declaration" | "variable_declaration" => {
             let is_top_level = place.parent == "program"
                 || (place.parent == "export_statement" && place.grandparent == "program");
@@ -437,32 +431,8 @@ fn extract_script(node: Node<'_>, place: Place<'_>, source: &str, out: &mut Coll
     }
 }
 
-fn extract_python(node: Node<'_>, source: &str, out: &mut Collector) -> bool {
-    match node.kind() {
-        "class_definition" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Class, name.to_owned(), line_of(node));
-            }
-            true
-        }
-        "function_definition" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Fn, name.to_owned(), line_of(node));
-            }
-            false
-        }
-        _ => true,
-    }
-}
-
 fn extract_go(node: Node<'_>, place: Place<'_>, source: &str, out: &mut Collector) -> bool {
     match node.kind() {
-        "function_declaration" | "method_declaration" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Fn, name.to_owned(), line_of(node));
-            }
-            false
-        }
         "type_spec" | "type_alias" => {
             if let Some(name) = field_text(node, "name", source) {
                 let kind = match node.child_by_field_name("type").map(|t| t.kind()) {
@@ -535,69 +505,30 @@ fn extract_nix(node: Node<'_>, place: Place<'_>, source: &str, out: &mut Collect
 
 fn extract_c_family(node: Node<'_>, source: &str, out: &mut Collector) -> bool {
     match node.kind() {
-        "function_definition" => {
+        "function_definition" | "type_definition" => {
             if let Some(decl) = node.child_by_field_name("declarator")
                 && let Some(name) = c_declarator_name(decl, source)
             {
-                out.push(Kind::Fn, name, line_of(node));
+                let is_type = node.kind() == "type_definition";
+                let kind = if is_type { Kind::Type } else { Kind::Fn };
+                out.push(kind, name, line_of(node));
             }
             false
         }
-        "struct_specifier" | "union_specifier" => {
-            if node.child_by_field_name("body").is_some()
-                && let Some(name) = field_text(node, "name", source)
-            {
-                out.push(Kind::Struct, name.to_owned(), line_of(node));
+        kind @ ("struct_specifier" | "union_specifier" | "class_specifier" | "enum_specifier") => {
+            // Without a body, the type is only used here.
+            if node.child_by_field_name("body").is_none() {
+                return false;
             }
-            node.child_by_field_name("body").is_some()
-        }
-        "class_specifier" => {
-            if node.child_by_field_name("body").is_some()
-                && let Some(name) = field_text(node, "name", source)
-            {
-                out.push(Kind::Class, name.to_owned(), line_of(node));
-            }
-            node.child_by_field_name("body").is_some()
-        }
-        "enum_specifier" => {
-            if node.child_by_field_name("body").is_some()
-                && let Some(name) = field_text(node, "name", source)
-            {
-                out.push(Kind::Enum, name.to_owned(), line_of(node));
-            }
-            false
-        }
-        "namespace_definition" => {
+            let kind = match kind {
+                "class_specifier" => Kind::Class,
+                "enum_specifier" => Kind::Enum,
+                _ => Kind::Struct,
+            };
             if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Module, name.to_owned(), line_of(node));
+                out.push(kind, name.to_owned(), line_of(node));
             }
-            true
-        }
-        "type_definition" => {
-            if let Some(decl) = node.child_by_field_name("declarator")
-                && let Some(name) = c_declarator_name(decl, source)
-            {
-                out.push(Kind::Type, name, line_of(node));
-            }
-            false
-        }
-        "alias_declaration" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Type, name.to_owned(), line_of(node));
-            }
-            false
-        }
-        "preproc_function_def" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Fn, name.to_owned(), line_of(node));
-            }
-            false
-        }
-        "preproc_def" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Const, name.to_owned(), line_of(node));
-            }
-            false
+            kind != Kind::Enum
         }
         "compound_statement" => false,
         _ => true,
@@ -624,36 +555,18 @@ fn c_declarator_name(mut node: Node<'_>, source: &str) -> Option<String> {
     None
 }
 
-fn extract_bash(node: Node<'_>, source: &str, out: &mut Collector) -> bool {
-    if node.kind() == "function_definition" {
-        if let Some(name) = field_text(node, "name", source) {
-            out.push(Kind::Fn, name.to_owned(), line_of(node));
-        }
-        return false;
-    }
-    true
-}
-
 fn extract_zig(node: Node<'_>, place: Place<'_>, source: &str, out: &mut Collector) -> bool {
     match node.kind() {
-        "function_declaration" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Fn, name.to_owned(), line_of(node));
-            }
-            false
-        }
         "variable_declaration" => {
             let is_container_member = matches!(
                 place.parent,
                 "source_file" | "struct_declaration" | "enum_declaration" | "union_declaration"
             );
-            if is_container_member {
-                if let Some(ident) = first_child_of_kind(node, "identifier") {
-                    let name = node_text(ident, source).trim();
-                    let kind = zig_decl_kind(node);
-                    out.push(kind, name.to_owned(), line_of(node));
-                    return matches!(kind, Kind::Struct | Kind::Enum);
-                }
+            if is_container_member && let Some(ident) = first_child_of_kind(node, "identifier") {
+                let name = node_text(ident, source).trim();
+                let kind = zig_decl_kind(node);
+                out.push(kind, name.to_owned(), line_of(node));
+                return matches!(kind, Kind::Struct | Kind::Enum);
             }
             false
         }
@@ -679,114 +592,6 @@ fn zig_decl_kind(node: Node<'_>) -> Kind {
         }
     }
     Kind::Const
-}
-
-fn extract_java(node: Node<'_>, source: &str, out: &mut Collector) -> bool {
-    match node.kind() {
-        "class_declaration" | "record_declaration" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Class, name.to_owned(), line_of(node));
-            }
-            true
-        }
-        "interface_declaration" | "annotation_type_declaration" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Interface, name.to_owned(), line_of(node));
-            }
-            true
-        }
-        "enum_declaration" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Enum, name.to_owned(), line_of(node));
-            }
-            true
-        }
-        "method_declaration" | "constructor_declaration" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Fn, name.to_owned(), line_of(node));
-            }
-            false
-        }
-        "block" => false,
-        _ => true,
-    }
-}
-
-fn extract_csharp(node: Node<'_>, source: &str, out: &mut Collector) -> bool {
-    match node.kind() {
-        "namespace_declaration" | "file_scoped_namespace_declaration" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Module, name.to_owned(), line_of(node));
-            }
-            true
-        }
-        "class_declaration" | "record_declaration" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Class, name.to_owned(), line_of(node));
-            }
-            true
-        }
-        "struct_declaration" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Struct, name.to_owned(), line_of(node));
-            }
-            true
-        }
-        "interface_declaration" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Interface, name.to_owned(), line_of(node));
-            }
-            true
-        }
-        "enum_declaration" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Enum, name.to_owned(), line_of(node));
-            }
-            false
-        }
-        "method_declaration" | "constructor_declaration" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Fn, name.to_owned(), line_of(node));
-            }
-            false
-        }
-        "block" => false,
-        _ => true,
-    }
-}
-
-fn extract_ruby(node: Node<'_>, source: &str, out: &mut Collector) -> bool {
-    match node.kind() {
-        "module" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Module, name.to_owned(), line_of(node));
-            }
-            true
-        }
-        "class" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Class, name.to_owned(), line_of(node));
-            }
-            true
-        }
-        "method" | "singleton_method" => {
-            if let Some(name) = field_text(node, "name", source) {
-                out.push(Kind::Fn, name.to_owned(), line_of(node));
-            }
-            false
-        }
-        _ => true,
-    }
-}
-
-fn extract_lua(node: Node<'_>, source: &str, out: &mut Collector) -> bool {
-    if node.kind() == "function_declaration" {
-        if let Some(name) = field_text(node, "name", source) {
-            out.push(Kind::Fn, name.to_owned(), line_of(node));
-        }
-        return false;
-    }
-    true
 }
 
 fn extract_elixir(node: Node<'_>, source: &str, out: &mut Collector) -> bool {

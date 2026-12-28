@@ -3,13 +3,11 @@
 import * as React from "react"
 import { Menu as MenuPrimitive } from "@base-ui/react/menu"
 import ArrowDown01Icon from "@hugeicons/core-free-icons/ArrowDown01Icon"
-import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon"
 import ArrowUp01Icon from "@hugeicons/core-free-icons/ArrowUp01Icon"
 import { HugeiconsIcon } from "@hugeicons/react"
 import { motion, useReducedMotion } from "motion/react"
 
 import { blinkOnPick, Highlight } from "@/components/ui/highlight"
-import { TickPath } from "@/components/ui/tick"
 import { cn, duration, isSecondaryClick, type WithClassName } from "@/lib/utils"
 
 type PositionerProps = Pick<
@@ -169,23 +167,8 @@ const menuRow = [
   "[&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
 ]
 
-/*
- * The tick is one stroke normalised to `pathLength="1"`, as in Checkbox. Checking draws it
- * after a short delay; unchecking retracts and fades it. A popup mounts its items already
- * checked, so ticks present on open render without a draw.
- */
-const tickClassName = [
-  "[stroke-dasharray:1] [stroke-dashoffset:1] opacity-0 transition-[stroke-dashoffset,opacity,var(--theme-color-properties)] duration-fast ease-out",
-  "group-data-checked/dropdown-menu-checkbox-item:[stroke-dashoffset:0] group-data-checked/dropdown-menu-checkbox-item:opacity-100",
-  "group-data-checked/dropdown-menu-checkbox-item:delay-draw group-data-checked/dropdown-menu-checkbox-item:duration-[var(--duration-draw),calc(var(--duration-draw)/3)]",
-]
-
 function DropdownMenu({ ...props }: React.ComponentProps<typeof MenuPrimitive.Root>) {
   return <MenuPrimitive.Root {...props} />
-}
-
-function DropdownMenuPortal({ ...props }: React.ComponentProps<typeof MenuPrimitive.Portal>) {
-  return <MenuPrimitive.Portal data-slot="dropdown-menu-portal" {...props} />
 }
 
 /* Base UI opens a menu on mousedown; a secondary click only brings up the context menu. */
@@ -253,29 +236,20 @@ function DropdownMenuGroup({ ...props }: React.ComponentProps<typeof MenuPrimiti
 const menuItemClassName = [
   "group/dropdown-menu-item",
   menuRow,
-  "data-inset:ps-8",
-  "data-[variant=default]:[&_svg:not([class*='text-'])]:text-muted-foreground",
-  "data-[variant=destructive]:text-destructive",
+  "[&_svg:not([class*='text-'])]:text-muted-foreground",
   "has-data-[slot=dropdown-menu-item-description]:items-start has-data-[slot=dropdown-menu-item-description]:py-1.5",
   "has-data-[slot=dropdown-menu-item-description]:[&>svg]:mt-px",
 ]
 
 function DropdownMenuItem({
   className,
-  inset,
-  variant = "default",
   closeOnClick = true,
   onClick,
   ...props
-}: WithClassName<React.ComponentProps<typeof MenuPrimitive.Item>> & {
-  inset?: boolean
-  variant?: "default" | "destructive"
-}) {
+}: WithClassName<React.ComponentProps<typeof MenuPrimitive.Item>>) {
   return (
     <MenuPrimitive.Item
       data-slot="dropdown-menu-item"
-      data-inset={inset}
-      data-variant={variant}
       closeOnClick={closeOnClick}
       onClick={closeOnClick ? blinkOnPick(onClick) : onClick}
       className={cn(menuItemClassName, className)}
@@ -290,18 +264,13 @@ function DropdownMenuItem({
  */
 function DropdownMenuLinkItem({
   className,
-  inset,
   closeOnClick = true,
   onClick,
   ...props
-}: WithClassName<React.ComponentProps<typeof MenuPrimitive.LinkItem>> & {
-  inset?: boolean
-}) {
+}: WithClassName<React.ComponentProps<typeof MenuPrimitive.LinkItem>>) {
   return (
     <MenuPrimitive.LinkItem
       data-slot="dropdown-menu-link-item"
-      data-inset={inset}
-      data-variant="default"
       closeOnClick={closeOnClick}
       onClick={closeOnClick ? blinkOnPick(onClick) : onClick}
       className={cn(menuItemClassName, className)}
@@ -324,43 +293,6 @@ function DropdownMenuItemDescription({ className, ...props }: React.ComponentPro
   )
 }
 
-/* Checkbox and radio items keep the menu open so several can be toggled; pass `closeOnClick` to close on click. */
-function DropdownMenuCheckboxItem({
-  className,
-  children,
-  closeOnClick = false,
-  onClick,
-  ...props
-}: WithClassName<React.ComponentProps<typeof MenuPrimitive.CheckboxItem>>) {
-  return (
-    <MenuPrimitive.CheckboxItem
-      data-slot="dropdown-menu-checkbox-item"
-      closeOnClick={closeOnClick}
-      onClick={closeOnClick ? blinkOnPick(onClick) : onClick}
-      className={cn("group/dropdown-menu-checkbox-item", menuRow, "ps-8", className)}
-      {...props}
-    >
-      <span className="pointer-events-none absolute start-2 flex size-4 items-center justify-center">
-        {/* Always mounted so the tick can animate out as well as in. */}
-        <MenuPrimitive.CheckboxItemIndicator keepMounted className="grid place-items-center">
-          <svg
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth={2}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            className="size-4"
-          >
-            <TickPath className={cn(tickClassName)} />
-          </svg>
-        </MenuPrimitive.CheckboxItemIndicator>
-      </span>
-      {children}
-    </MenuPrimitive.CheckboxItem>
-  )
-}
-
 const MenuRadioContext = React.createContext<{ value: unknown; dotId: string; enterFromEmpty: boolean }>({
   value: undefined,
   dotId: "dropdown-menu-radio",
@@ -374,14 +306,11 @@ const dotEase = [0.23, 1, 0.32, 1] as const
 let radioGroupMounts = 0
 
 function DropdownMenuRadioGroup({
-  value: valueProp,
-  defaultValue,
+  value,
   onValueChange,
   ...props
-}: React.ComponentProps<typeof MenuPrimitive.RadioGroup>) {
-  const [uncontrolledValue, setUncontrolledValue] = React.useState<unknown>(defaultValue)
+}: Omit<React.ComponentProps<typeof MenuPrimitive.RadioGroup>, "defaultValue">) {
   const [enterFromEmpty, setEnterFromEmpty] = React.useState(false)
-  const value = valueProp !== undefined ? valueProp : uncontrolledValue
 
   // Each mount gets its own layout id, so a reopened menu never glides its dot in from the last popup.
   const [dotId] = React.useState(() => `dropdown-menu-radio-${++radioGroupMounts}`)
@@ -391,13 +320,10 @@ function DropdownMenuRadioGroup({
     <MenuRadioContext value={context}>
       <MenuPrimitive.RadioGroup
         data-slot="dropdown-menu-radio-group"
-        value={valueProp}
-        defaultValue={defaultValue}
+        value={value}
         onValueChange={(next, eventDetails) => {
           onValueChange?.(next, eventDetails)
-          if (eventDetails.isCanceled) return
           setEnterFromEmpty(value == null)
-          if (valueProp === undefined) setUncontrolledValue(next)
         }}
         {...props}
       />
@@ -456,19 +382,12 @@ function DropdownMenuRadioItem({
 /* Labels its parent `DropdownMenuGroup` or `DropdownMenuRadioGroup`; render it inside one. */
 function DropdownMenuLabel({
   className,
-  inset,
   ...props
-}: WithClassName<React.ComponentProps<typeof MenuPrimitive.GroupLabel>> & {
-  inset?: boolean
-}) {
+}: WithClassName<React.ComponentProps<typeof MenuPrimitive.GroupLabel>>) {
   return (
     <MenuPrimitive.GroupLabel
       data-slot="dropdown-menu-label"
-      data-inset={inset}
-      className={cn(
-        "px-2 pt-1.5 pb-1 text-caption tracking-wide text-muted-foreground uppercase data-inset:ps-8",
-        className
-      )}
+      className={cn("px-2 pt-1.5 pb-1 text-caption tracking-wide text-muted-foreground uppercase", className)}
       {...props}
     />
   )
@@ -487,208 +406,16 @@ function DropdownMenuSeparator({
   )
 }
 
-function DropdownMenuShortcut({ className, ...props }: React.ComponentProps<"span">) {
-  return (
-    <span
-      data-slot="dropdown-menu-shortcut"
-      className={cn("ms-auto ps-4 text-caption tracking-wide text-muted-foreground tabular-nums", className)}
-      {...props}
-    />
-  )
-}
-
-function DropdownMenuSub({ ...props }: React.ComponentProps<typeof MenuPrimitive.SubmenuRoot>) {
-  return <MenuPrimitive.SubmenuRoot {...props} />
-}
-
-/* How far the safe triangle starts behind the pointer, and how far it reaches past the submenu. */
-const SAFE_AREA_TAIL = 8
-const SAFE_AREA_SPREAD = 16
-/* A pointer that rests on the triangle this long gives up on the submenu. */
-const SAFE_AREA_REST_MS = 400
-/* Moving up or down this far without nearing the submenu gives up on it too. */
-const SAFE_AREA_STRAY = 6
-
-/*
- * Moving from a submenu trigger toward its submenu often crosses the rows below. While the
- * submenu is open, a triangle reaches from just behind the pointer to the submenu's near edge,
- * a little past its top and bottom. The triangle is part of the trigger, so crossing it keeps
- * the trigger hovered and the rows under it stay quiet. It follows the pointer over the row,
- * freezes once the pointer leaves the row, and folds away when the pointer turns back, drifts
- * up or down, rests, or reaches the submenu.
- *
- * The triangle stays inside the menu's visible rows. Past them there is nothing to cross, and
- * reaching further would make the menu scroll.
- */
-function useSubmenuSafeArea() {
-  const areaRef = React.useRef<HTMLSpanElement>(null)
-  const restTimer = React.useRef(0)
-  const pathRef = React.useRef({ x: 0, y: 0, side: 1 })
-
-  React.useEffect(() => () => window.clearTimeout(restTimer.current), [])
-
-  const hide = React.useCallback(() => {
-    window.clearTimeout(restTimer.current)
-    if (areaRef.current) areaRef.current.hidden = true
-  }, [])
-
-  const onPointerMove = React.useCallback(
-    (event: React.PointerEvent<HTMLElement>) => {
-      const area = areaRef.current
-      const trigger = event.currentTarget
-      if (!area || event.pointerType !== "mouse") return
-      const popupId = trigger.getAttribute("aria-controls")
-      const popup = popupId ? trigger.ownerDocument.getElementById(popupId) : null
-      if (!popup || !trigger.hasAttribute("data-popup-open")) {
-        hide()
-        return
-      }
-
-      const restartRest = () => {
-        window.clearTimeout(restTimer.current)
-        restTimer.current = window.setTimeout(hide, SAFE_AREA_REST_MS)
-      }
-      const { clientX: x, clientY: y } = event
-      const from = trigger.getBoundingClientRect()
-
-      if (x < from.left || x >= from.right || y < from.top || y >= from.bottom) {
-        const path = pathRef.current
-        const progress = (x - path.x) * path.side
-        if (progress < 0 || (progress === 0 && Math.abs(y - path.y) > SAFE_AREA_STRAY)) {
-          hide()
-        } else if (progress > 0) {
-          pathRef.current = { x, y, side: path.side }
-          restartRest()
-        }
-        return
-      }
-
-      // Menus scale while they open, so lay the triangle out in the trigger's own pixels.
-      const scale = trigger.offsetWidth ? from.width / trigger.offsetWidth : 1
-      if (!scale) return
-      const localX = (clientX: number) => (clientX - from.left) / scale
-      const localY = (clientY: number) => (clientY - from.top) / scale
-      const to = popup.getBoundingClientRect()
-      const side = to.left + to.width / 2 >= from.left + from.width / 2 ? 1 : -1
-      const apexX = localX(x - side * SAFE_AREA_TAIL)
-      const apexY = localY(y)
-      const edgeX = localX(side > 0 ? to.left : to.right)
-      const top = localY(to.top - SAFE_AREA_SPREAD)
-      const bottom = localY(to.bottom + SAFE_AREA_SPREAD)
-
-      const viewport = trigger.closest<HTMLElement>("[data-slot=dropdown-menu-viewport]")
-      const bounds = viewport?.getBoundingClientRect()
-      const minX = bounds ? localX(bounds.left) : -Infinity
-      const minY = bounds ? localY(bounds.top) : -Infinity
-      const maxX = viewport ? minX + viewport.clientWidth : Infinity
-      const maxY = viewport ? minY + viewport.clientHeight : Infinity
-      const boxLeft = Math.max(Math.min(apexX, edgeX), minX)
-      const boxRight = Math.min(Math.max(apexX, edgeX), maxX)
-      const boxTop = Math.max(Math.min(top, apexY), minY)
-      const boxBottom = Math.min(Math.max(bottom, apexY), maxY)
-      if (boxRight <= boxLeft || boxBottom <= boxTop) {
-        hide()
-        return
-      }
-
-      pathRef.current = { x, y, side }
-      area.style.left = `${boxLeft}px`
-      area.style.top = `${boxTop}px`
-      area.style.width = `${boxRight - boxLeft}px`
-      area.style.height = `${boxBottom - boxTop}px`
-      area.style.clipPath = `polygon(${apexX - boxLeft}px ${apexY - boxTop}px, ${edgeX - boxLeft}px ${top - boxTop}px, ${edgeX - boxLeft}px ${bottom - boxTop}px)`
-      area.hidden = false
-      restartRest()
-    },
-    [hide]
-  )
-
-  return { areaRef, onPointerMove, onPointerLeave: hide }
-}
-
-function DropdownMenuSubTrigger({
-  className,
-  inset,
-  children,
-  onMouseDown,
-  onPointerMove,
-  onPointerLeave,
-  ...props
-}: WithClassName<React.ComponentProps<typeof MenuPrimitive.SubmenuTrigger>> & {
-  inset?: boolean
-}) {
-  const safeArea = useSubmenuSafeArea()
-
-  return (
-    <MenuPrimitive.SubmenuTrigger
-      data-slot="dropdown-menu-sub-trigger"
-      data-inset={inset}
-      className={cn(
-        "group/dropdown-menu-sub-trigger",
-        menuRow,
-        "data-inset:ps-8 data-popup-open:bg-secondary [&_svg:not([class*='text-'])]:text-muted-foreground",
-        className
-      )}
-      onMouseDown={(event) => {
-        // Base UI opens a submenu on mousedown; a secondary click only brings up the context menu.
-        if (isSecondaryClick(event)) event.preventBaseUIHandler()
-        onMouseDown?.(event)
-      }}
-      onPointerMove={(event) => {
-        onPointerMove?.(event)
-        safeArea.onPointerMove(event)
-      }}
-      onPointerLeave={(event) => {
-        onPointerLeave?.(event)
-        safeArea.onPointerLeave()
-      }}
-      {...props}
-    >
-      {children}
-      <span
-        ref={safeArea.areaRef}
-        hidden
-        aria-hidden
-        data-slot="dropdown-menu-sub-safe-area"
-        className="absolute z-10"
-      />
-      {/* The chevron points and nudges toward the open submenu, which opens on the inline end. */}
-      <HugeiconsIcon
-        icon={ArrowRight01Icon}
-        strokeWidth={2}
-        className={cn(
-          "ms-auto size-3.5 transition-[translate,var(--theme-color-properties)] duration-fast ease-out rtl:-scale-x-100",
-          "group-data-popup-open/dropdown-menu-sub-trigger:translate-x-0.5 group-data-popup-open/dropdown-menu-sub-trigger:duration-base",
-          "rtl:group-data-popup-open/dropdown-menu-sub-trigger:-translate-x-0.5"
-        )}
-      />
-    </MenuPrimitive.SubmenuTrigger>
-  )
-}
-
-function DropdownMenuSubContent(
-  props: WithClassName<React.ComponentProps<typeof MenuPrimitive.Popup>> & PositionerProps
-) {
-  return <DropdownMenuPopup data-slot="dropdown-menu-sub-content" {...props} />
-}
-
 export {
   DropdownMenu,
-  DropdownMenuPortal,
   DropdownMenuTrigger,
-  DropdownMenuPopup,
   DropdownMenuContent,
   DropdownMenuGroup,
   DropdownMenuLabel,
   DropdownMenuItem,
   DropdownMenuLinkItem,
   DropdownMenuItemDescription,
-  DropdownMenuCheckboxItem,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
   DropdownMenuSeparator,
-  DropdownMenuShortcut,
-  DropdownMenuSub,
-  DropdownMenuSubTrigger,
-  DropdownMenuSubContent,
 }

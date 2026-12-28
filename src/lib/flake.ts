@@ -39,15 +39,16 @@ function firstByName<T extends { name: string }>(items: T[]): Map<string, T> {
   return first;
 }
 
-const DEFAULT_HOSTS = new Map([
-  ["github", "github.com"],
-  ["gitlab", "gitlab.com"],
-  ["sourcehut", "git.sr.ht"],
+/** The usual host of each kind of forge, and where its pages have the tree of a commit. */
+const FORGES = new Map([
+  ["github", { host: "github.com", tree: "tree" }],
+  ["gitlab", { host: "gitlab.com", tree: "-/tree" }],
+  ["sourcehut", { host: "git.sr.ht", tree: "tree" }],
 ]);
 
 /** The host that a lock entry of `kind` names in place of the usual one, else `null`: its source is not what `github:owner/repo` says. */
 export function otherHost(kind: string | null, host: string | null | undefined): string | null {
-  return host && host.toLowerCase() !== DEFAULT_HOSTS.get(kind ?? "") ? host : null;
+  return host && host.toLowerCase() !== FORGES.get(kind ?? "")?.host ? host : null;
 }
 
 /** A flake reference as a URL-like label: `github:owner/repo/ref`, the `url`, or `path:…`. */
@@ -78,39 +79,28 @@ const SAFE_HOST = /^[A-Za-z0-9.-]{1,200}$/;
 const SAFE_SLUG = /^[A-Za-z0-9._-]{1,100}$/;
 const SAFE_REV = /^[0-9a-fA-F]{7,64}$/;
 
-/** Clickable upstream repository and commit URLs for a locked flake reference when hosted on a known forge. */
-export function upstreamRefUrls(ref: LockRef | null | undefined): {
-  repoUrl: string | null;
-  revUrl: string | null;
-} {
-  if (!ref) return { repoUrl: null, revUrl: null };
-  const hostAttr = ref.attrs.find((item) => item.name === "host")?.value;
-  const owner = ref.owner ?? "";
-  const repo = ref.repo ?? "";
-  const rev = ref.rev && SAFE_REV.test(ref.rev) ? ref.rev : null;
-
-  if (ref.kind === "github" && SAFE_SLUG.test(owner) && SAFE_SLUG.test(repo)) {
-    const host = hostAttr && SAFE_HOST.test(hostAttr) ? hostAttr : "github.com";
-    const repoUrl = `https://${host}/${owner}/${repo}`;
-    return { repoUrl, revUrl: rev ? `${repoUrl}/tree/${rev}` : null };
-  }
-  if (ref.kind === "gitlab" && SAFE_SLUG.test(owner) && SAFE_SLUG.test(repo)) {
-    const host = hostAttr && SAFE_HOST.test(hostAttr) ? hostAttr : "gitlab.com";
-    const repoUrl = `https://${host}/${owner}/${repo}`;
-    return { repoUrl, revUrl: rev ? `${repoUrl}/-/tree/${rev}` : null };
-  }
-  if (ref.kind === "sourcehut" && SAFE_SLUG.test(owner) && SAFE_SLUG.test(repo)) {
-    const host = hostAttr && SAFE_HOST.test(hostAttr) ? hostAttr : "git.sr.ht";
-    const repoUrl = `https://${host}/${owner}/${repo}`;
-    return { repoUrl, revUrl: rev ? `${repoUrl}/tree/${rev}` : null };
-  }
-  return { repoUrl: null, revUrl: null };
+/** The commit of a lock entry, if it can stand in a URL. */
+export function safeRev(rev: string | null | undefined): string | null {
+  return rev && SAFE_REV.test(rev) ? rev : null;
 }
 
-export type DuplicateCopy = {
+/** The pages of the repository and of the commit that a lock entry names, on a known kind of forge. */
+export function upstreamUrls(
+  ref: Pick<LockRef, "kind" | "owner" | "repo" | "rev"> | null | undefined,
+  host: string | null | undefined,
+): { repoUrl: string | null; revUrl: string | null } {
+  const forge = FORGES.get(ref?.kind ?? "");
+  const owner = ref?.owner ?? "";
+  const repo = ref?.repo ?? "";
+  if (!forge || !SAFE_SLUG.test(owner) || !SAFE_SLUG.test(repo)) return { repoUrl: null, revUrl: null };
+  const repoUrl = `https://${host && SAFE_HOST.test(host) ? host : forge.host}/${owner}/${repo}`;
+  const rev = safeRev(ref?.rev);
+  return { repoUrl, revUrl: rev && `${repoUrl}/${forge.tree}/${rev}` };
+}
+
+type DuplicateCopy = {
   nodeKey: string;
   rev: string | null;
-  lastModified: number | null;
   /** The branch, tag, or commit that its flake asks for, if any. */
   branch: string | null;
   /** The paths of the inputs that lock this node, e.g. `fenix/nixpkgs`, without those that follow one. */
@@ -156,8 +146,9 @@ function canonicalRepoKey(node: LockNode): string | null {
 /** How deep inputs may nest: a long chain would have the names of all before it in each path. */
 const MAX_INPUT_DEPTH = 64;
 
-/** The most inputs that the tree shows: one that others share is there for each of them. */
+/** The most inputs that the tree shows, and how deep it goes: one that others share is there for each of them. */
 const MAX_TREE_EDGES = 2_000;
+const MAX_TREE_DEPTH = 4;
 
 /** The shortest input path to each lock node that the root needs. */
 function inputPaths(lock: FlakeLock): Map<string, string[]> {
@@ -248,7 +239,6 @@ export function duplicateFlakeInputs(lock: FlakeLock | null): DuplicateFlakeInpu
     copies.push({
       nodeKey: node.key,
       rev: node.locked?.rev ?? null,
-      lastModified: node.locked?.lastModified ?? null,
       branch: askedBranch(node),
       referrers: referrersByNode.get(node.key) ?? [],
     });
@@ -278,7 +268,7 @@ export type InputTreeEdge = {
 };
 
 /** Builds a cycle-safe tree of direct and transitive flake inputs rooted at `lock.root`. */
-export function flakeInputTree(lock: FlakeLock | null, maxDepth = 4): InputTreeEdge[] {
+export function flakeInputTree(lock: FlakeLock | null): InputTreeEdge[] {
   if (!lock) return [];
   const byKey = new Map(lock.nodes.map((node) => [node.key, node]));
   const root = byKey.get(lock.root);
@@ -293,10 +283,8 @@ export function flakeInputTree(lock: FlakeLock | null, maxDepth = 4): InputTreeE
       const targetNode = targetKey ? (byKey.get(targetKey) ?? null) : null;
       const followsPath = input.follows ?? null;
       let children: InputTreeEdge[] = [];
-      if (targetNode && followsPath === null && depth < maxDepth && !trail.has(targetNode.key)) {
-        const nextTrail = new Set(trail);
-        nextTrail.add(targetNode.key);
-        children = expand(targetNode, depth + 1, nextTrail);
+      if (targetNode && followsPath === null && depth < MAX_TREE_DEPTH && !trail.has(targetNode.key)) {
+        children = expand(targetNode, depth + 1, new Set(trail).add(targetNode.key));
       }
       return {
         name: input.name,
@@ -309,6 +297,11 @@ export function flakeInputTree(lock: FlakeLock | null, maxDepth = 4): InputTreeE
   };
 
   return expand(root, 0, new Set([root.key]));
+}
+
+/** The attribute path of an evaluated output, such as `packages.x86_64-linux.default`. */
+export function outputPath({ kind, system, name }: { kind: string; system: string | null; name: string }): string {
+  return system ? `${kind}.${system}.${name}` : `${kind}.${name}`;
 }
 
 /** The name under which the server keeps the closure of the output `kind.<system>.name`. */

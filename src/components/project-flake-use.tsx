@@ -7,10 +7,11 @@ import {
   projectDevShellCacheSetting,
   runBinaryCacheGc,
   setProjectDevShellCache,
-} from "$/ci_automation";
+} from "$/ci_cache";
 import type { BinaryCacheSummary } from "$/reads";
-import { useOrigin } from "@/components/shell/clone";
 import { errorMessage } from "@/components/problem";
+import { useLoad, useTask } from "@/components/requests";
+import { useOrigin } from "@/components/shell/clone";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -25,6 +26,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { CopyTextButton } from "@/components/ui/copy-button";
 import { Snippet } from "@/components/ui/snippet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { nixAttrPath, nixString, shellWord, tomlKey, tomlString } from "@/lib/commands";
@@ -35,34 +37,22 @@ import { changeHref, flakeUrl, projectCacheHref } from "@/lib/project-route";
  * How to run, develop with, or depend on this project. Nix reads it over the project's Git Smart
  * HTTP endpoint, which takes an API token, so the caption names the netrc entry Nix needs.
  */
-export function UseFlake({
-  path,
-  commit,
-  hasFlake = true,
-  hasTack = false,
-  cachePublicKey,
-}: {
+export function UseFlake({ path, commit, hasFlake, hasTack, cachePublicKey }: {
   path: string;
   commit: string;
-  hasFlake?: boolean;
-  hasTack?: boolean;
-  cachePublicKey?: string;
+  hasFlake: boolean;
+  hasTack: boolean;
+  cachePublicKey: string;
 }) {
   const origin = useOrigin();
   const url = origin === null ? null : flakeUrl(origin, path, commit);
-  const host = origin === null ? null : new URL(origin).hostname;
-  const substituter = origin === null ? null : `${origin}${projectCacheHref(path)}`;
-  const cacheFlags =
-    substituter !== null && cachePublicKey
-      ? ` --extra-substituters ${shellWord(substituter)} --extra-trusted-public-keys ${shellWord(cachePublicKey)}`
-      : "";
   const repoName = path.split("/").at(-1) || "shelter";
-  const tackLines =
-    url === null
-      ? [""]
-      : hasFlake
-        ? [`[inputs.${tomlKey(repoName)}]`, `url = ${tomlString(url)}`]
-        : [`[inputs.${tomlKey(repoName)}]`, `url = ${tomlString(url)}`, `type = "fetch"`];
+  const fetchOnly = hasFlake ? [] : ['type = "fetch"'];
+  const nixCommand = (command: string) =>
+    origin === null || url === null
+      ? ""
+      : `nix ${command} --extra-substituters ${shellWord(`${origin}${projectCacheHref(path)}`)}`
+        + ` --extra-trusted-public-keys ${shellWord(cachePublicKey)} ${shellWord(url)}`;
   return (
     <Card className="min-w-0 gap-2.5">
       <Tabs defaultValue={hasFlake ? "develop" : "tack"} className="min-w-0 gap-2.5">
@@ -79,43 +69,21 @@ export function UseFlake({
           </TabsList>
         </div>
         {hasFlake && (
-          <TabsContent value="develop">
-            <div className="flex min-w-0 flex-col gap-2">
-              <Snippet prompt>{`shl dev ${shellWord(path)}`}</Snippet>
-              <details className="text-caption">
-                <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
-                  Or run directly with Nix (pre-configured with this project&apos;s binary cache)
-                </summary>
-                <div className="mt-1.5">
-                  <Snippet prompt>{url === null ? "" : `nix develop${cacheFlags} ${shellWord(url)}`}</Snippet>
-                </div>
-              </details>
-            </div>
-          </TabsContent>
-        )}
-        {hasFlake && (
-          <TabsContent value="run">
-            <div className="flex min-w-0 flex-col gap-2">
-              <Snippet prompt>{`shl nix run ${shellWord(path)}`}</Snippet>
-              <details className="text-caption">
-                <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
-                  Or run directly with Nix (pre-configured with this project&apos;s binary cache)
-                </summary>
-                <div className="mt-1.5">
-                  <Snippet prompt>{url === null ? "" : `nix run${cacheFlags} ${shellWord(url)}`}</Snippet>
-                </div>
-              </details>
-            </div>
-          </TabsContent>
-        )}
-        {hasFlake && (
-          <TabsContent value="input">
-            <Snippet lines={url === null ? [""] : [`${nixAttrPath(["inputs", repoName, "url"])} = ${nixString(url)};`]} />
-          </TabsContent>
+          <>
+            <TabsContent value="develop">
+              <RunCommand shl={`shl dev ${shellWord(path)}`} nix={nixCommand("develop")} />
+            </TabsContent>
+            <TabsContent value="run">
+              <RunCommand shl={`shl nix run ${shellWord(path)}`} nix={nixCommand("run")} />
+            </TabsContent>
+            <TabsContent value="input">
+              <Snippet lines={[url === null ? "" : `${nixAttrPath(["inputs", repoName, "url"])} = ${nixString(url)};`]} />
+            </TabsContent>
+          </>
         )}
         <TabsContent value="tack">
           <div className="flex min-w-0 flex-col gap-2">
-            <Snippet lines={tackLines} />
+            <Snippet lines={url === null ? [""] : [`[inputs.${tomlKey(repoName)}]`, `url = ${tomlString(url)}`, ...fetchOnly]} />
             {origin !== null && (
               <details className="text-caption">
                 <summary className="cursor-pointer text-muted-foreground">
@@ -129,7 +97,7 @@ export function UseFlake({
                       "",
                       `[inputs.${tomlKey(repoName)}]`,
                       `url = ${tomlString(`shelter:${path}`)}`,
-                      ...(hasFlake ? [] : ['type = "fetch"']),
+                      ...fetchOnly,
                     ]}
                   />
                 </div>
@@ -140,11 +108,11 @@ export function UseFlake({
       </Tabs>
       <p className="text-caption text-muted-foreground">
         The raw Nix URL pins commit <span className="font-mono">{shortId(commit)}</span>.
-        {host !== null && (
+        {origin !== null && (
           <>
             {" "}
             Without <span className="font-mono">shl</span>, add{" "}
-            <span className="font-mono">machine {host} password &lt;token&gt;</span> to your{" "}
+            <span className="font-mono">machine {new URL(origin).hostname} password &lt;token&gt;</span> to your{" "}
             <span className="font-mono">netrc-file</span>.
           </>
         )}
@@ -153,28 +121,61 @@ export function UseFlake({
   );
 }
 
+/** A command of the CLI, and what it runs with Nix. */
+function RunCommand({ shl, nix }: { shl: string; nix: string }) {
+  return (
+    <div className="flex min-w-0 flex-col gap-2">
+      <Snippet prompt>{shl}</Snippet>
+      <details className="text-caption">
+        <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
+          Or run directly with Nix and this project&apos;s binary cache
+        </summary>
+        <div className="mt-1.5">
+          <Snippet prompt>{nix}</Snippet>
+        </div>
+      </details>
+    </div>
+  );
+}
+
 /**
- * The project's signed Nix binary cache: the substituter URL and the key line an operator adds to
- * `trusted-public-keys`, which the server hands over with the flake so the page never tells the
- * reader to go find it in the startup log.
+ * The project's signed Nix binary cache: its substituter URL and public key, how to set them up, its
+ * latest builds, and for maintainers what it keeps.
  */
-export function FlakeBinaryCache({
-  path,
-  publicKey,
-  summary,
-}: {
+export function FlakeBinaryCache({ path, publicKey, summary }: {
   path: string;
   publicKey: string;
   summary: BinaryCacheSummary;
 }) {
   const origin = useOrigin();
-  const [copiedPath, setCopiedPath] = React.useState<string | null>(null);
   const substituter = origin === null ? null : `${origin}${projectCacheHref(path)}`;
   const label =
     origin === null
       ? "…"
       : `${new URL(origin).host}${projectCacheHref(path).replace(/^\/api\/v1\/projects\//, "/")}`;
-  const cacheName = path.replace("/", "-");
+  const url = substituter ?? "";
+  const configs = [
+    ["nixos", "NixOS", [
+      `nix.settings.extra-substituters = [ "${url}" ];`,
+      `nix.settings.extra-trusted-public-keys = [ "${publicKey}" ];`,
+    ]],
+    ["nixconf", "nix.conf", [
+      `extra-substituters = ${url}`,
+      `extra-trusted-public-keys = ${publicKey}`,
+    ]],
+    ["flake", "flake.nix", [
+      "nixConfig = {",
+      `  extra-substituters = [ "${url}" ];`,
+      `  extra-trusted-public-keys = [ "${publicKey}" ];`,
+      "};",
+    ]],
+    ["ncro", "ncro", [
+      "[[upstreams]]",
+      `name = "${path.replace("/", "-")}"`,
+      `url = "${url}"`,
+      `public_keys = ["${publicKey}"]`,
+    ]],
+  ] as const;
   return (
     <Card className="min-w-0 gap-2.5">
       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -204,53 +205,17 @@ export function FlakeBinaryCache({
           {publicKey}
         </span>
       </div>
-      <p className="text-caption text-muted-foreground">
-        Remove the old key <span className="font-mono">shelter-cache</span> if you have it: the server no longer signs
-        with it.
-      </p>
       <Tabs defaultValue="nixos" className="mt-0.5 min-w-0 gap-2">
         <TabsList variant="segmented" size="default" className="w-full">
-          <TabsTrigger value="nixos" className="flex-auto px-1.5">NixOS</TabsTrigger>
-          <TabsTrigger value="nixconf" className="flex-auto px-1.5">nix.conf</TabsTrigger>
-          <TabsTrigger value="flake" className="flex-auto px-1.5">flake.nix</TabsTrigger>
-          <TabsTrigger value="ncro" className="flex-auto px-1.5">ncro</TabsTrigger>
+          {configs.map(([value, title]) => (
+            <TabsTrigger key={value} value={value} className="flex-auto px-1.5">{title}</TabsTrigger>
+          ))}
         </TabsList>
-        <TabsContent value="nixos">
-          <Snippet
-            lines={[
-              `nix.settings.extra-substituters = [ "${substituter ?? ""}" ];`,
-              `nix.settings.extra-trusted-public-keys = [ "${publicKey}" ];`,
-            ]}
-          />
-        </TabsContent>
-        <TabsContent value="nixconf">
-          <Snippet
-            lines={[
-              `extra-substituters = ${substituter ?? ""}`,
-              `extra-trusted-public-keys = ${publicKey}`,
-            ]}
-          />
-        </TabsContent>
-        <TabsContent value="flake">
-          <Snippet
-            lines={[
-              "nixConfig = {",
-              `  extra-substituters = [ "${substituter ?? ""}" ];`,
-              `  extra-trusted-public-keys = [ "${publicKey}" ];`,
-              "};",
-            ]}
-          />
-        </TabsContent>
-        <TabsContent value="ncro">
-          <Snippet
-            lines={[
-              `[[upstreams]]`,
-              `name = "${cacheName}"`,
-              `url = "${substituter ?? ""}"`,
-              `public_keys = ["${publicKey}"]`,
-            ]}
-          />
-        </TabsContent>
+        {configs.map(([value, , lines]) => (
+          <TabsContent key={value} value={value}>
+            <Snippet lines={[...lines]} />
+          </TabsContent>
+        ))}
       </Tabs>
       {summary.recentBuilds.length > 0 && (
         <details className="text-caption">
@@ -259,7 +224,7 @@ export function FlakeBinaryCache({
           </summary>
           <ul className="mt-1.5 divide-y divide-border rounded-md border bg-card-muted">
             {summary.recentBuilds.map((build) => {
-              const cmd = substituter ? `nix copy --from ${shellWord(substituter)} ${shellWord(build.storePath)}` : null;
+              const command = substituter ? `nix copy --from ${shellWord(substituter)} ${shellWord(build.storePath)}` : null;
               return (
                 <li
                   key={`${build.commitId}:${build.system}:${build.attr}`}
@@ -276,20 +241,14 @@ export function FlakeBinaryCache({
                       </a>
                     </span>
                   </div>
-                  {cmd && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void navigator.clipboard.writeText(cmd).then(() => {
-                          setCopiedPath(build.storePath);
-                          window.setTimeout(() => setCopiedPath(null), 1600);
-                        });
-                      }}
+                  {command && (
+                    <CopyTextButton
+                      value={command}
                       className="shrink-0 rounded border border-border bg-card px-1.5 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
-                      title={`Copy: ${cmd}`}
+                      title={`Copy: ${command}`}
                     >
-                      {copiedPath === build.storePath ? "copied ✓" : "copy"}
-                    </button>
+                      copy
+                    </CopyTextButton>
                   )}
                 </li>
               );
@@ -303,46 +262,12 @@ export function FlakeBinaryCache({
   );
 }
 
+/** Whether the cache gets the default dev shell. Shows nothing if that can't be read. */
 function DevShellCacheToggle({ path }: { path: string }) {
-  const [enabled, setEnabled] = React.useState<boolean | null>(null);
-  const [canMaintain, setCanMaintain] = React.useState(false);
-  const [busy, setBusy] = React.useState(false);
-  const [error, setError] = React.useState<string | null>(null);
-
-  React.useEffect(() => {
-    let cancelled = false;
-    projectDevShellCacheSetting(path).then(
-      (res) => {
-        if (cancelled) return;
-        setEnabled(res.cacheDevShells);
-        setCanMaintain(res.canMaintain);
-      },
-      () => {
-        // Non-fatal; hide toggle when unauthenticated or unreachable.
-      },
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [path]);
-
-  if (enabled === null) return null;
-
-  const toggle = () => {
-    const next = !enabled;
-    setBusy(true);
-    setError(null);
-    setProjectDevShellCache(path, next).then(
-      (res) => {
-        setEnabled(res.cacheDevShells);
-        setBusy(false);
-      },
-      (err: unknown) => {
-        setError(errorMessage(err));
-        setBusy(false);
-      },
-    );
-  };
+  const { data: setting, setData: setSetting } = useLoad(() => projectDevShellCacheSetting(path), [path]);
+  const { busy, error, run } = useTask();
+  if (!setting) return null;
+  const enabled = setting.cacheDevShells;
 
   return (
     <div className="flex min-w-0 flex-col gap-1 border-t border-border/60 pt-2 text-caption">
@@ -350,8 +275,14 @@ function DevShellCacheToggle({ path }: { path: string }) {
         <span className="text-muted-foreground">
           Pre-warm <span className="font-mono text-foreground">devShells.default</span>
         </span>
-        {canMaintain ? (
-          <Button type="button" size="sm" variant="secondary" disabled={busy} onClick={toggle}>
+        {setting.canMaintain ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            disabled={busy}
+            onClick={() => void run(async () => setSetting(await setProjectDevShellCache(path, !enabled)))}
+          >
             {busy ? "Saving…" : enabled ? "On" : "Off"}
           </Button>
         ) : (
@@ -366,7 +297,6 @@ function DevShellCacheToggle({ path }: { path: string }) {
 }
 
 function BinaryCacheRetention({ path }: { path: string }) {
-  const [open, setOpen] = React.useState(false);
   const [keepBuilds, setKeepBuilds] = React.useState(10);
   const [status, setStatus] = React.useState<BinaryCacheGcStatus | null>(null);
   const [message, setMessage] = React.useState<string | null>(null);
@@ -380,34 +310,28 @@ function BinaryCacheRetention({ path }: { path: string }) {
     const asked = ++latest.current;
     setStatus(null);
     binaryCacheGcPreview(path, keep).then(
-      (res) => {
-        if (asked === latest.current) setStatus(res);
+      (preview) => {
+        if (asked === latest.current) setStatus(preview);
       },
-      (err: unknown) => {
-        if (asked === latest.current) setMessage(errorMessage(err));
+      (failure: unknown) => {
+        if (asked === latest.current) setMessage(errorMessage(failure));
       },
     );
   };
 
-  const runGc = () => {
+  const collect = async () => {
     if (status === null) return;
     setConfirming(false);
     setBusy(true);
     setMessage(null);
-    runBinaryCacheGc(path, status.keepTrunkBuilds, status.reclaimableNars).then(
-      (res) => {
-        setMessage(
-          `Deleted ${res.removedNars} ${plural(res.removedNars, "NAR")}; ${res.keptNars} protected.`,
-        );
-        setBusy(false);
-        loadPreview(keepBuilds);
-      },
-      (err: unknown) => {
-        setMessage(errorMessage(err));
-        setBusy(false);
-        loadPreview(keepBuilds);
-      },
-    );
+    try {
+      const { removedNars, keptNars } = await runBinaryCacheGc(path, status.keepTrunkBuilds, status.reclaimableNars);
+      setMessage(`Deleted ${removedNars} ${plural(removedNars, "NAR")}; ${keptNars} protected.`);
+    } catch (failure) {
+      setMessage(errorMessage(failure));
+    }
+    setBusy(false);
+    loadPreview(keepBuilds);
   };
 
   const reclaimable = status ? `${status.reclaimableNars} ${plural(status.reclaimableNars, "NAR")}` : "";
@@ -415,40 +339,31 @@ function BinaryCacheRetention({ path }: { path: string }) {
   return (
     <details
       className="text-caption"
-      open={open}
       onToggle={(event) => {
-        const next = (event.currentTarget as HTMLDetailsElement).open;
-        setOpen(next);
-        if (next && status === null) loadPreview(keepBuilds);
+        if (event.currentTarget.open && status === null) loadPreview(keepBuilds);
       }}
     >
       <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
         Cache retention & garbage collection
       </summary>
       <div className="mt-2 flex flex-col gap-2 rounded-md border bg-card-muted p-2.5">
-        <div className="flex flex-wrap items-center gap-2">
-          <label className="flex items-center gap-1.5 text-muted-foreground">
-            <span>Keep releases + last</span>
-            <select
-              value={keepBuilds}
-              disabled={busy}
-              onChange={(event) => {
-                const next = Number(event.target.value);
-                setKeepBuilds(next);
-                setMessage(null);
-                loadPreview(next);
-              }}
-              className="h-6 rounded border border-input bg-background px-1.5 font-mono text-caption text-foreground"
-            >
-              {[3, 5, 10, 20, 50].map((n) => (
-                <option key={n} value={n}>
-                  {n}
-                </option>
-              ))}
-            </select>
-            <span>trunk builds</span>
-          </label>
-        </div>
+        <label className="flex flex-wrap items-center gap-1.5 text-muted-foreground">
+          <span>Keep releases + last</span>
+          <select
+            value={keepBuilds}
+            disabled={busy}
+            onChange={(event) => {
+              const next = Number(event.target.value);
+              setKeepBuilds(next);
+              setMessage(null);
+              loadPreview(next);
+            }}
+            className="h-6 rounded border border-input bg-background px-1.5 font-mono text-caption text-foreground"
+          >
+            {[3, 5, 10, 20, 50].map((count) => <option key={count} value={count}>{count}</option>)}
+          </select>
+          <span>trunk builds</span>
+        </label>
         {status && (
           <p className="text-muted-foreground">
             <span className="font-mono font-semibold text-foreground">{status.reclaimableNars}</span>{" "}
@@ -474,7 +389,7 @@ function BinaryCacheRetention({ path }: { path: string }) {
               </AlertDialogHeader>
               <AlertDialogFooter>
                 <AlertDialogCancel>Keep</AlertDialogCancel>
-                <AlertDialogAction onClick={runGc}>Delete {reclaimable}</AlertDialogAction>
+                <AlertDialogAction onClick={() => void collect()}>Delete {reclaimable}</AlertDialogAction>
               </AlertDialogFooter>
             </AlertDialogContent>
           </AlertDialog>

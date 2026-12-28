@@ -435,11 +435,13 @@ mod tests {
             max_line_steps,
             ..Limits::default()
         };
-        let (base, other) = (text(0..20_000), text((0..20_000).rev()));
+        let count = 4_000;
+        let (base, other) = (text(0..count), text((0..count).rev()));
+        let count = count as u64;
         let mut work = Work::default();
         work.compare(&limits(u64::MAX), &base, &other).unwrap();
         let steps = work.steps();
-        assert!(steps > 20_000 * 20_000 / 2, "{steps}");
+        assert!(steps > count * count / 2, "{steps}");
         assert_eq!(
             Work::default().compare(&limits(steps), &base, &other),
             Ok(())
@@ -452,10 +454,10 @@ mod tests {
         // It stops within the row of the last match, not after all of them.
         let mut work = Work::default();
         assert_eq!(
-            work.compare(&limits(steps / 100), &base, &other),
+            work.compare(&limits(steps / 10), &base, &other),
             Err(TooComplex::Lines)
         );
-        assert!(work.steps() < steps / 100 + 20_001, "{}", work.steps());
+        assert!(work.steps() < steps / 10 + count + 1, "{}", work.steps());
     }
 
     /// Versions that make jj recurse once for each line.

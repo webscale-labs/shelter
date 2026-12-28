@@ -1,5 +1,4 @@
-//! `shl mcp`: local stdio Model Context Protocol (MCP) server for coding agents
-//! (`agent-docs/nix-forge-ux-plan.md` §6.4).
+//! `shl mcp`: local stdio Model Context Protocol (MCP) server for coding agents.
 //!
 //! Reads newline-delimited JSON-RPC 2.0 messages from stdin, forwards them to Shelter's hosted
 //! `/api/v1/mcp` endpoint using the user's configured credentials or `SHELTER_DEBUG_TOKEN`
@@ -58,15 +57,8 @@ pub(crate) async fn cmd_mcp(
     args: &McpArgs,
 ) -> Result<(), CommandError> {
     let server = resolve_server_url(ui, command, args.server.as_deref()).await?;
-    let mut client = Client::for_server(&server).map_err(user_error)?;
-    if let Some(tok) = args
-        .token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        client = client.with_bearer_token(tok.to_owned());
-    }
+    let client = Client::for_server(&server).map_err(user_error)?;
+    let client = client.with_token_option(args.token.as_deref());
 
     // A read of stdin blocks, and can't be cancelled.
     let (sender, lines) = tokio::sync::mpsc::channel(32);

@@ -18,12 +18,6 @@ pub struct Model {
     pub created_at: DateTimeUtc,
     #[sea_orm(belongs_to, from = "project_id", to = "id", on_delete = "Cascade")]
     pub project: BelongsTo<super::project::Entity>,
-    #[sea_orm(has_many)]
-    pub form_fields: HasMany<super::issue_type_form_field::Entity>,
-    #[sea_orm(has_many, via = "issue_type_label")]
-    pub labels: HasMany<super::label::Entity>,
-    #[sea_orm(has_many)]
-    pub issues: HasMany<super::issue::Entity>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

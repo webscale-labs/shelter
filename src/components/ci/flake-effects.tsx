@@ -8,37 +8,29 @@ import {
   retryProjectEffect,
   rollbackProjectEffect,
 } from "$/ci_effects";
-import { type CiScheduleSummary, projectCiSchedules } from "$/ci_schedules";
+import { projectCiSchedules } from "$/ci_schedules";
 import { JobDebugControls } from "@/components/ci/job-debug-controls";
-import { errorMessage } from "@/components/problem";
+import { useLoad, useTask } from "@/components/requests";
 import { Time } from "@/components/time";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge, BadgeDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { formatSeconds, shortId } from "@/lib/format";
+import { formatSeconds, plural, shortId } from "@/lib/format";
 import { changeHref } from "@/lib/project-route";
 
 /** While an effect waits or runs, how often to load the runs and the open logs. */
 const POLL_MS = 4_000;
 
-function effectTone(status: string): "neutral" | "warning" | "success" | "danger" | "outline" {
-  switch (status) {
-    case "passed":
-      return "success";
-    case "running":
-    case "queued":
-      return "warning";
-    case "failed":
-    case "timed_out":
-    case "error":
-      return "danger";
-    case "superseded":
-      return "outline";
-    default:
-      return "neutral";
-  }
-}
+const TONES = {
+  passed: "success",
+  running: "warning",
+  queued: "warning",
+  failed: "danger",
+  timed_out: "danger",
+  error: "danger",
+  superseded: "outline",
+} as const;
 
 /** What started a run, other than the push that the bookmark badge already says. */
 const TRIGGERS: Record<string, string> = {
@@ -69,32 +61,12 @@ function isActive(run: EffectRunView): boolean {
 
 /** The newest effect runs of the project at `path`, loaded again until the last one has ended. */
 export function useEffectRuns(path: string) {
-  const [runs, setRuns] = React.useState<EffectRunView[] | null>(null);
-  const [error, setError] = React.useState<string | null>(null);
-  const [version, setVersion] = React.useState(0);
-  const reload = React.useCallback(() => setVersion((current) => current + 1), []);
+  const { data: runs, error, reload } = useLoad(
+    () => projectEffects(path, null, null, 20),
+    [path],
+    { pollMs: (all) => (all.some(isActive) ? POLL_MS : null) },
+  );
   useEffectsChanged(reload);
-
-  React.useEffect(() => {
-    let active = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    projectEffects(path, null, null, 20).then(
-      (data) => {
-        if (!active) return;
-        setRuns(data);
-        setError(null);
-        if (data.some(isActive)) timer = setTimeout(reload, POLL_MS);
-      },
-      (err: unknown) => {
-        if (active) setError(errorMessage(err));
-      },
-    );
-    return () => {
-      active = false;
-      clearTimeout(timer);
-    };
-  }, [path, version, reload]);
-
   return { runs, error };
 }
 
@@ -104,36 +76,14 @@ export function useEffectRuns(path: string) {
  */
 export function FlakeEffectsCard({ path }: { path: string }) {
   const { runs, error } = useEffectRuns(path);
-  const [schedules, setSchedules] = React.useState<CiScheduleSummary[]>([]);
-  const [scheduleError, setScheduleError] = React.useState<string | null>(null);
-  const [bookmarkFilter, setBookmarkFilter] = React.useState<string>("all");
+  const { data: ciSchedules = [], error: scheduleError } = useLoad(() => projectCiSchedules(path), [path]);
+  const [bookmarkFilter, setBookmarkFilter] = React.useState("all");
 
-  React.useEffect(() => {
-    let active = true;
-    projectCiSchedules(path).then(
-      (all) => {
-        if (active) setSchedules(all.filter((s) => s.kind === "hercules_effect"));
-      },
-      (err: unknown) => {
-        if (active) setScheduleError(errorMessage(err));
-      },
-    );
-    return () => {
-      active = false;
-    };
-  }, [path]);
-
-  const bookmarks = React.useMemo(() => {
-    const names = new Set<string>();
-    for (const run of runs ?? []) {
-      if (run.bookmark) names.add(run.bookmark);
-    }
-    return [...names].sort();
-  }, [runs]);
-
+  const schedules = ciSchedules.filter((schedule) => schedule.kind === "hercules_effect");
   const problem = error ?? scheduleError;
-  if (problem === null && (runs === null || (runs.length === 0 && schedules.length === 0))) return null;
+  if (problem === null && (runs === undefined || (runs.length === 0 && schedules.length === 0))) return null;
   const all = runs ?? [];
+  const bookmarks = [...new Set(all.flatMap((run) => run.bookmark ?? []))].sort();
   const visible = bookmarkFilter === "all" ? all : all.filter((run) => run.bookmark === bookmarkFilter);
 
   return (
@@ -184,7 +134,7 @@ export function FlakeEffectsCard({ path }: { path: string }) {
       )}
 
       {visible.length === 0 ? (
-        runs !== null && <p className="text-caption text-muted-foreground">No effect has run yet.</p>
+        runs !== undefined && <p className="text-caption text-muted-foreground">No effect has run yet.</p>
       ) : (
         <EffectRunList path={path} runs={visible} />
       )}
@@ -194,9 +144,8 @@ export function FlakeEffectsCard({ path }: { path: string }) {
 
 /** `runs`, newest first, with the actions that the viewer may take. */
 export function EffectRunList({ path, runs }: { path: string; runs: EffectRunView[] }) {
-  const [busyId, setBusyId] = React.useState<number | null>(null);
+  const { busy, running, error, run: runTask } = useTask();
   const [confirmRollbackId, setConfirmRollbackId] = React.useState<number | null>(null);
-  const [actionError, setActionError] = React.useState<string | null>(null);
 
   // A rollback goes back from the last run of an effect, also to the run before one that failed.
   const seen = new Set<string>();
@@ -208,36 +157,30 @@ export function EffectRunList({ path, runs }: { path: string; runs: EffectRunVie
     last.add(run.id);
   }
 
-  const start = async (jobId: number, action: (path: string, jobId: number) => Promise<unknown>) => {
-    setBusyId(jobId);
-    setActionError(null);
-    try {
+  const start = (jobId: number, action: (path: string, jobId: number) => Promise<unknown>) =>
+    runTask(async () => {
       await action(path, jobId);
       setConfirmRollbackId(null);
       announceEffects();
-    } catch (err) {
-      setActionError(errorMessage(err));
-    } finally {
-      setBusyId(null);
-    }
-  };
+    }, String(jobId));
 
   return (
     <>
-      {actionError && (
+      {error && (
         <Alert tone="danger">
-          <AlertDescription>{actionError}</AlertDescription>
+          <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
       <ul className="divide-y divide-border">
         {runs.map((run) => {
           const retryable = run.status === "failed" || run.status === "timed_out" || run.status === "error";
+          const starting = running.has(String(run.id));
           const res = run.result;
           const trigger = run.trigger === null ? undefined : TRIGGERS[run.trigger];
           return (
             <li key={run.id} className="flex flex-col gap-2 py-2.5 first:pt-0 last:pb-0">
               <div className="flex flex-wrap items-center gap-2 text-caption">
-                <Badge tone={effectTone(run.status)} size="sm">
+                <Badge tone={TONES[run.status as keyof typeof TONES] ?? "neutral"} size="sm">
                   {isActive(run) && <BadgeDot pulse />}
                   {run.status.replace("_", " ")}
                 </Badge>
@@ -267,10 +210,10 @@ export function EffectRunList({ path, runs }: { path: string; runs: EffectRunVie
                         type="button"
                         size="sm"
                         variant="secondary"
-                        disabled={busyId !== null}
+                        disabled={busy}
                         onClick={() => void start(run.id, retryProjectEffect)}
                       >
-                        {busyId === run.id ? "Queueing…" : "Retry"}
+                        {starting ? "Queueing…" : "Retry"}
                       </Button>
                     )}
                     {run.status === "passed" && !last.has(run.id) && confirmRollbackId !== run.id && (
@@ -278,7 +221,7 @@ export function EffectRunList({ path, runs }: { path: string; runs: EffectRunVie
                         type="button"
                         size="sm"
                         variant="ghost"
-                        disabled={busyId !== null}
+                        disabled={busy}
                         onClick={() => setConfirmRollbackId(run.id)}
                       >
                         Rollback
@@ -290,10 +233,10 @@ export function EffectRunList({ path, runs }: { path: string; runs: EffectRunVie
                           type="button"
                           size="sm"
                           variant="destructive"
-                          disabled={busyId !== null}
+                          disabled={busy}
                           onClick={() => void start(run.id, rollbackProjectEffect)}
                         >
-                          {busyId === run.id ? "Rolling back…" : `Confirm rollback to ${shortId(run.commitId)}`}
+                          {starting ? "Rolling back…" : `Confirm rollback to ${shortId(run.commitId)}`}
                         </Button>
                         <Button type="button" size="sm" variant="ghost" onClick={() => setConfirmRollbackId(null)}>
                           Cancel
@@ -319,7 +262,7 @@ export function EffectRunList({ path, runs }: { path: string; runs: EffectRunVie
                   {res.sshSignCount > 0 && (
                     <span>
                       SSH: <span className="font-mono text-foreground">{res.sshSignCount}</span>{" "}
-                      {res.sshSignCount === 1 ? "signature" : "signatures"}
+                      {plural(res.sshSignCount, "signature")}
                       {res.caKeyId ? ` (${res.caKeyId})` : ""}
                     </span>
                   )}
@@ -348,52 +291,35 @@ export function EffectRunList({ path, runs }: { path: string; runs: EffectRunVie
   );
 }
 
-/** The log of `run`, loaded when it is opened, and again while the effect runs. */
 function EffectLog({ path, run }: { path: string; run: EffectRunView }) {
   const [open, setOpen] = React.useState(false);
-  const [log, setLog] = React.useState<string | null | undefined>(undefined);
-  const [error, setError] = React.useState<string | null>(null);
-
-  React.useEffect(() => {
-    if (!open) return;
-    let active = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const load = () => {
-      projectEffectRun(path, run.id).then(
-        (loaded) => {
-          if (!active) return;
-          setLog(loaded.log);
-          setError(null);
-          if (loaded.status === "running") timer = setTimeout(load, POLL_MS);
-        },
-        (err: unknown) => {
-          if (active) setError(errorMessage(err));
-        },
-      );
-    };
-    load();
-    return () => {
-      active = false;
-      clearTimeout(timer);
-    };
-  }, [open, path, run.id, run.status]);
-
   return (
     <details className="text-caption" onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary className="cursor-pointer text-muted-foreground hover:text-foreground">View effect log</summary>
-      {error !== null ? (
-        <p role="alert" className="mt-1.5 text-destructive">
-          The log could not be loaded: {error}
-        </p>
-      ) : log === undefined ? (
-        <p className="mt-1.5 text-muted-foreground">Loading the log…</p>
-      ) : log === null || log === "" ? (
-        <p className="mt-1.5 text-muted-foreground">There is no log that you may read.</p>
-      ) : (
-        <pre className="mt-1.5 max-h-64 overflow-auto rounded-md border bg-card-muted px-3 py-2 font-mono text-[12px]/[18px] whitespace-pre-wrap break-words text-foreground">
-          {log}
-        </pre>
-      )}
+      {open && <EffectLogText path={path} run={run} />}
     </details>
+  );
+}
+
+/** The log of `run`, loaded again while the effect runs. */
+function EffectLogText({ path, run }: { path: string; run: EffectRunView }) {
+  const { data, error } = useLoad(
+    () => projectEffectRun(path, run.id),
+    [path, run.id],
+    { pollMs: ({ status }) => (status === "running" ? POLL_MS : null), refreshOn: [run.status] },
+  );
+  if (error !== null) {
+    return (
+      <p role="alert" className="mt-1.5 text-destructive">
+        The log could not be loaded: {error}
+      </p>
+    );
+  }
+  if (data === undefined) return <p className="mt-1.5 text-muted-foreground">Loading the log…</p>;
+  if (!data.log) return <p className="mt-1.5 text-muted-foreground">There is no log that you may read.</p>;
+  return (
+    <pre className="mt-1.5 max-h-64 overflow-auto rounded-md border bg-card-muted px-3 py-2 font-mono text-[12px]/[18px] whitespace-pre-wrap break-words text-foreground">
+      {data.log}
+    </pre>
   );
 }

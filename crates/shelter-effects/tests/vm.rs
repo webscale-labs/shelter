@@ -151,7 +151,7 @@ async fn an_effect_runs_its_own_builder_and_a_dry_run_sends_nothing() {
         return;
     };
     let vmm: PathBuf = std::env::var_os("PLAYPEN_VMM").expect("PLAYPEN_VMM").into();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = shelter_testing::temp_dir();
     let nix = NixRunner::open(RunnerConfig {
         vmm: vmm.clone(),
         image: image.clone(),

@@ -12,29 +12,23 @@
 
 use std::collections::HashMap;
 use std::collections::btree_map::{BTreeMap, Entry};
-use std::hash::Hash;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
-use futures::StreamExt as _;
 use jj_lib::backend::CommitId;
 use parking_lot::Mutex;
-use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult, QueryResult, TransactionTrait as _,
-};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult, QueryResult};
 use shelter_proto::runner::{
-    ArtifactUploadResponse, BuildPlan, ClaimedJob, CompleteRequest, CompleteResponse,
-    DEFAULT_LEASE_TTL_SECS, DEFAULT_POLL_TIMEOUT_SECS, ExtraFetchHostRef, FetchCredentialRuleRef,
-    FetchCredentialsRef, HeartbeatRequest, HeartbeatResponse, JobLimits, LEASE_TOKEN_PREFIX,
+    BuildPlan, ClaimedJob, CompleteRequest, CompleteResponse, DEFAULT_LEASE_TTL_SECS,
+    DEFAULT_POLL_TIMEOUT_SECS, HeartbeatRequest, HeartbeatResponse, JobLimits, LEASE_TOKEN_PREFIX,
     PinnedTreeRef, PlanRequest, PollAnswer, PollRequest, ProgressRequest, ProgressResponse,
     RUNNER_API_PREFIX, RUNNER_PROTOCOL, RunnerFileKind, RunnerJobKind, RunnerJobStatus,
-    SshCertRequest, SshCertResponse, derivation_file_name, is_file_name, normalize_labels,
-    normalize_systems,
+    SshCertRequest, SshCertResponse, normalize_labels, normalize_systems,
 };
-use tokio::io::AsyncWriteExt as _;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Notify, watch};
+use treat::axum::Json;
 use treat::axum::body::Body;
 use treat::axum::http::{HeaderMap, StatusCode, header};
 use treat::axum::response::{IntoResponse, Response};
@@ -42,22 +36,25 @@ use treat::axum::response::{IntoResponse, Response};
 use crate::AppState;
 use crate::server::ci::{self, CheckRun, CheckStatus, LiveRunState};
 use crate::server::ci_automation::{
-    self, FlakeChange, JOB_ORDER, JOB_ROW, Job, JobKind, Manifest, Outcome, Published,
-    TrunkArtifacts,
+    self, JOB_ORDER, JOB_ROW, Job, JobKind, Outcome, TrunkArtifacts,
 };
-use crate::server::ci_effects::{self, immediate};
+use crate::server::ci_cache;
+use crate::server::ci_effects;
 use crate::server::ci_graph::{BuildGraph, BuildGraphHead};
+use crate::server::ci_manifest;
+use crate::server::ci_manifest::{FlakeChange, Manifest};
 use crate::server::ci_options::cache_project;
 use crate::server::ci_report::read_report;
+use crate::server::ci_runner_files::{
+    Uploads, read_published, remove_uploads, sweep_uploads, upload_dir, uploaded_artifacts,
+};
 use crate::server::ci_runners::{self, RunnerRow, TRUSTED};
 use crate::server::ci_scratch;
-use crate::server::ci_shelter_pins::{self, JobInputs};
-use crate::server::nix_cache::Bundle;
+use crate::server::ci_shelter_pins;
+use crate::server::db::write_txn;
 use crate::server::project::Project;
-use crate::server::project_data::ProjectFiles;
 use crate::server::query::statement;
 use crate::server::repo::snapshot::Snapshot;
-use crate::server::scip_index::ScipResult;
 use crate::server::secrets::{self, SecretUse};
 use crate::server::storage::{ProjectId as StorageProjectId, now_millis};
 use crate::server::typeid::ProjectId;
@@ -68,34 +65,8 @@ const MAX_JSON_BODY: usize = 4 << 20;
 /// The result of a job holds its manifest, report, build graph, closures and logs.
 const MAX_COMPLETE_BODY: usize = 24 << 20;
 
-/// Maximum raw NAR tar bundle size accepted by `/artifacts` (2 GiB, matching `playpen-nix`).
-const MAX_ARTIFACT_BYTES: u64 = 2 << 30;
-
 /// Interval at which the lease reaper scans for expired running leases.
 const LEASE_REAP_INTERVAL: Duration = Duration::from_secs(15);
-
-/// How many uploads all runners together may send at once, and those of one [`Lease::uploader`]. The
-/// others wait.
-const MAX_UPLOADS: usize = 16;
-const MAX_OWN_UPLOADS: usize = 3;
-
-/// The same for state files of effects. They are small, and an effect that waits for one may run out of
-/// time after it has deployed.
-const MAX_STATE_UPLOADS: usize = 32;
-const MAX_OWN_STATE_UPLOADS: usize = 8;
-
-/// How many bundles are checked and published at once, which takes memory for their files.
-const MAX_BUNDLES: usize = 2;
-
-/// How long an upload may send nothing, and how long it may take in all: as long as a runner waits.
-const UPLOAD_IDLE: Duration = Duration::from_secs(60);
-const UPLOAD_LIMIT: Duration = Duration::from_secs(1800);
-
-/// The bytes per second that an upload has to keep up on average, after its first [`UPLOAD_IDLE`].
-const UPLOAD_SPEED: u64 = 256 << 10;
-
-/// The file with the [`Published`] store paths of a job, in its upload directory.
-const PUBLISHED: &str = "published.json";
 
 /// The live output of a remote job that a page follows.
 struct LiveJob {
@@ -104,87 +75,6 @@ struct LiveJob {
     commit: String,
     attempt: i64,
     output: watch::Sender<Arc<LiveRunState>>,
-}
-
-/// A semaphore for each key that is in use.
-struct Slots<K>(Mutex<HashMap<K, Weak<Semaphore>>>);
-
-impl<K: Hash + Eq> Slots<K> {
-    fn new() -> Self {
-        Self(Mutex::default())
-    }
-
-    /// Waits for one of the `count` places of `key`.
-    async fn acquire(&self, key: K, count: usize) -> OwnedSemaphorePermit {
-        let slots = {
-            let mut all = self.0.lock();
-            all.retain(|_, slots| slots.strong_count() > 0);
-            let slots = all.get(&key).and_then(Weak::upgrade);
-            slots.unwrap_or_else(|| {
-                let slots = Arc::new(Semaphore::new(count));
-                all.insert(key, Arc::downgrade(&slots));
-                slots
-            })
-        };
-        acquire(&slots).await
-    }
-}
-
-async fn acquire(slots: &Arc<Semaphore>) -> OwnedSemaphorePermit {
-    let permit = slots.clone().acquire_owned().await;
-    permit.expect("nothing closes these semaphores")
-}
-
-/// Places for uploads that receive their bodies.
-struct Lane {
-    /// By [`Lease::uploader`].
-    own: Slots<String>,
-    max_own: usize,
-    all: Arc<Semaphore>,
-}
-
-/// Lets its upload receive its body.
-struct UploadPermit {
-    _own: OwnedSemaphorePermit,
-    _all: OwnedSemaphorePermit,
-}
-
-impl Lane {
-    fn new(max: usize, max_own: usize) -> Self {
-        Self {
-            own: Slots::new(),
-            max_own,
-            all: Arc::new(Semaphore::new(max)),
-        }
-    }
-
-    /// Waits until the runner of `lease` may send a file.
-    async fn receive(&self, lease: &Lease) -> UploadPermit {
-        UploadPermit {
-            _own: self.own.acquire(lease.uploader.clone(), self.max_own).await,
-            _all: acquire(&self.all).await,
-        }
-    }
-}
-
-/// Limits what uploads take of this server.
-struct Uploads {
-    /// One at a time for a job, since each counts what the job has sent before.
-    jobs: Slots<i64>,
-    files: Lane,
-    states: Lane,
-    bundles: Arc<Semaphore>,
-}
-
-impl Default for Uploads {
-    fn default() -> Self {
-        Self {
-            jobs: Slots::new(),
-            files: Lane::new(MAX_UPLOADS, MAX_OWN_UPLOADS),
-            states: Lane::new(MAX_STATE_UPLOADS, MAX_OWN_STATE_UPLOADS),
-            bundles: Arc::new(Semaphore::new(MAX_BUNDLES)),
-        }
-    }
 }
 
 /// In-memory coordination hub shared across `AppState`:
@@ -198,7 +88,7 @@ pub struct CiRunnerHub {
     live: Arc<Mutex<BTreeMap<i64, LiveJob>>>,
     /// A lock for each job that `/complete` works on. The reaper leaves these alone.
     completing: Arc<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>>,
-    uploads: Arc<Uploads>,
+    pub(super) uploads: Arc<Uploads>,
 }
 
 impl CiRunnerHub {
@@ -265,33 +155,24 @@ impl CiRunnerHub {
     }
 }
 
-fn json_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
-    let body = serde_json::json!({
-        "error": code,
-        "message": message.into(),
-    });
-    (
-        status,
-        [(header::CONTENT_TYPE, "application/json")],
-        body.to_string(),
-    )
-        .into_response()
+/// The answer to a request, or why there is none.
+pub type Answer = Result<Response, Response>;
+
+pub(super) fn json_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    let body = serde_json::json!({ "error": code, "message": message.into() });
+    (status, Json(body)).into_response()
 }
 
-fn json_ok<T: serde::Serialize>(value: &T) -> Response {
-    match serde_json::to_string(value) {
-        Ok(body) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            body,
-        )
-            .into_response(),
-        Err(err) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "encode_error",
-            err.to_string(),
-        ),
-    }
+fn unauthorized(code: &str, message: &str) -> Response {
+    json_error(StatusCode::UNAUTHORIZED, code, message)
+}
+
+pub(super) fn bad_request(code: &str, message: impl std::fmt::Display) -> Response {
+    json_error(StatusCode::BAD_REQUEST, code, format!("{message:#}"))
+}
+
+pub(super) fn json_ok<T: serde::Serialize>(value: &T) -> Answer {
+    Ok(Json(value).into_response())
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -304,7 +185,7 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     (!token.is_empty()).then_some(token)
 }
 
-fn internal(error: impl std::fmt::Display) -> Response {
+pub(super) fn internal(error: impl std::fmt::Display) -> Response {
     json_error(
         StatusCode::INTERNAL_SERVER_ERROR,
         "internal_error",
@@ -323,70 +204,20 @@ async fn read_json_body<T: serde::de::DeserializeOwned>(
             "Request body exceeds limit",
         )
     })?;
-    serde_json::from_slice(&bytes).map_err(|err| {
-        json_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_json",
-            format!("Invalid JSON payload: {err}"),
-        )
-    })
-}
-
-/// How long an upload that has sent `written` bytes in `elapsed` may take for the next ones.
-fn upload_patience(elapsed: Duration, written: u64) -> Duration {
-    let earned = UPLOAD_IDLE + Duration::from_secs(written / UPLOAD_SPEED);
-    let left = earned.min(UPLOAD_LIMIT).saturating_sub(elapsed);
-    left.min(UPLOAD_IDLE)
-}
-
-/// Writes `body` to `path`, at most `max` bytes.
-async fn save_body(body: Body, path: &Path, max: u64) -> Result<u64, Response> {
-    let mut file = tokio::fs::File::create(path).await.map_err(internal)?;
-    let mut written = 0;
-    let mut stream = body.into_data_stream();
-    let started = tokio::time::Instant::now();
-    loop {
-        let wait = upload_patience(started.elapsed(), written);
-        let chunk = tokio::time::timeout(wait, stream.next()).await;
-        let chunk = chunk.map_err(|_| {
-            json_error(
-                StatusCode::REQUEST_TIMEOUT,
-                "upload_too_slow",
-                "The upload stalled or took too long",
-            )
-        })?;
-        let Some(chunk) = chunk else { break };
-        let chunk = chunk.map_err(|error| {
-            json_error(
-                StatusCode::BAD_REQUEST,
-                "stream_error",
-                format!("Failed to read the upload: {error}"),
-            )
-        })?;
-        written += chunk.len() as u64;
-        if written > max {
-            return Err(json_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "upload_too_large",
-                format!("The upload exceeds {max} bytes"),
-            ));
-        }
-        file.write_all(&chunk).await.map_err(internal)?;
-    }
-    file.flush().await.map_err(internal)?;
-    Ok(written)
+    serde_json::from_slice(&bytes)
+        .map_err(|error| bad_request("invalid_json", format!("Invalid JSON payload: {error}")))
 }
 
 /// A job that a runner has or had, by its lease token.
 #[derive(Clone, Debug)]
-struct Lease {
-    job: Job,
+pub(super) struct Lease {
+    pub(super) job: Job,
     /// The hash of the token.
     hash: String,
-    runner: String,
+    pub(super) runner: String,
     /// Whose uploads it counts among: those of the user who answers for a project's own runner, or those
     /// for the project on a runner that an admin or the operator answers for.
-    uploader: String,
+    pub(super) uploader: String,
     running: bool,
     /// Whether the runner said that it has the job. If not, it never started: the answer to its poll got
     /// lost, or the runner stopped at that moment.
@@ -428,16 +259,18 @@ impl Lease {
         )
     }
 
+    /// The lease with the token hash `hash` of the job `id`, if the job still runs under it.
+    async fn running(db: &DatabaseConnection, id: i64, hash: &str) -> Result<Option<Self>, DbErr> {
+        let sql = Self::select("id = ? AND lease_token_hash = ? AND status = 'running'");
+        Self::find_by_statement(statement(sql, [id.into(), hash.into()]))
+            .one(db)
+            .await
+    }
+
     /// Where the job's uploads wait for its end. Each attempt has its own.
-    fn uploads(&self, state: &AppState) -> PathBuf {
+    pub(super) fn uploads(&self, state: &AppState) -> PathBuf {
         upload_dir(state, &self.job)
     }
-}
-
-fn upload_dir(state: &AppState, job: &Job) -> PathBuf {
-    ProjectFiles::RunnerUploads
-        .dir(&state.data_dir, &job.project_id)
-        .join(format!("{}-{}", job.id, job.attempt))
 }
 
 fn live_key(job: &Job) -> Option<String> {
@@ -458,15 +291,13 @@ async fn find_lease(
         .parse()
         .map_err(|_| json_error(StatusCode::BAD_REQUEST, "bad_job_id", "Invalid job ID"))?;
     let Some(token) = bearer_token(headers) else {
-        return Err(json_error(
-            StatusCode::UNAUTHORIZED,
+        return Err(unauthorized(
             "missing_token",
             "Missing Authorization: Bearer <lease_token>",
         ));
     };
     if !token.starts_with(LEASE_TOKEN_PREFIX) {
-        return Err(json_error(
-            StatusCode::UNAUTHORIZED,
+        return Err(unauthorized(
             "invalid_token",
             "Expected a job lease bearer token",
         ));
@@ -478,8 +309,7 @@ async fn find_lease(
         .await
         .map_err(internal)?
         .ok_or_else(|| {
-            json_error(
-                StatusCode::UNAUTHORIZED,
+            unauthorized(
                 "invalid_lease",
                 "Lease token is invalid or the job has gone to another runner",
             )
@@ -505,7 +335,7 @@ async fn live_lease(
 }
 
 /// Like [`live_lease`], for a runner that may have the job.
-async fn active_lease(
+pub(super) async fn active_lease(
     db: &DatabaseConnection,
     headers: &HeaderMap,
     raw_job_id: &str,
@@ -547,7 +377,10 @@ async fn active_lease_and_body<T: serde::de::DeserializeOwned>(
     Ok((active_lease(db, headers, raw_job_id).await?, body))
 }
 
-async fn open_snapshot(state: &AppState, project: &ProjectId) -> Result<Snapshot, Response> {
+pub(super) async fn open_snapshot(
+    state: &AppState,
+    project: &ProjectId,
+) -> Result<Snapshot, Response> {
     let id = StorageProjectId::new(*project.uuid().as_bytes());
     state.registry.snapshot_by_id(id).await.map_err(|error| {
         json_error(
@@ -558,46 +391,35 @@ async fn open_snapshot(state: &AppState, project: &ProjectId) -> Result<Snapshot
     })
 }
 
+fn unknown_runner() -> Response {
+    unauthorized("invalid_token", "Unknown or revoked runner token")
+}
+
 /// `POST /api/v1/runner/poll`
-pub async fn handle_poll(state: &AppState, headers: HeaderMap, body: Body) -> Response {
-    let Some(raw_token) = bearer_token(&headers) else {
-        return json_error(
-            StatusCode::UNAUTHORIZED,
+pub async fn handle_poll(state: &AppState, headers: HeaderMap, body: Body) -> Answer {
+    let token = bearer_token(&headers).ok_or_else(|| {
+        unauthorized(
             "missing_token",
             "Missing Authorization: Bearer <runner_token>",
-        );
-    };
-    let runner = match ci_runners::find_by_token(&state.db, raw_token).await {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            return json_error(
-                StatusCode::UNAUTHORIZED,
-                "invalid_token",
-                "Unknown or revoked runner token",
-            );
-        }
-        Err(err) => return internal(err),
-    };
-    let req: PollRequest = match read_json_body(body, MAX_JSON_BODY).await {
-        Ok(r) => r,
-        Err(resp) => return resp,
-    };
+        )
+    })?;
+    let runner = ci_runners::find_by_token(&state.db, token)
+        .await
+        .map_err(internal)?
+        .ok_or_else(unknown_runner)?;
+    let req: PollRequest = read_json_body(body, MAX_JSON_BODY).await?;
 
     let reported_systems = match normalize_systems(&req.systems) {
         Ok(s) if !s.is_empty() => s,
         Ok(_) => runner.parsed_systems(),
-        Err(msg) => return json_error(StatusCode::BAD_REQUEST, "bad_system", msg),
+        Err(msg) => return Err(bad_request("bad_system", msg)),
     };
     // Validate any labels sent by the runner for wire sanity, but NEVER let a runner overwrite
     // server-assigned `ci_runners.labels` (prevents untrusted runners from self-asserting labels
     // to claim restricted jobs).
     if let Err(msg) = normalize_labels(&req.labels) {
-        return json_error(StatusCode::BAD_REQUEST, "bad_label", msg);
+        return Err(bad_request("bad_label", msg));
     }
-    let max_jobs = i64::from(req.max_jobs.clamp(1, 64));
-    let active_jobs = i64::from(req.active_jobs);
-    let now = now_millis();
-
     // Not for a runner that is stopped or was taken over, also while its request arrived: proposals are
     // checked on the systems that this says.
     let sql = format!(
@@ -614,9 +436,9 @@ pub async fn handle_poll(state: &AppState, headers: HeaderMap, body: Body) -> Re
         .execute_raw(statement(
             sql,
             [
-                now.into(),
-                active_jobs.into(),
-                max_jobs.into(),
+                now_millis().into(),
+                i64::from(req.active_jobs).into(),
+                i64::from(req.max_jobs.clamp(1, 64)).into(),
                 serde_json::json!(reported_systems).to_string().into(),
                 i64::from(req.protocol).into(),
                 req.image_id.clone().into(),
@@ -624,11 +446,10 @@ pub async fn handle_poll(state: &AppState, headers: HeaderMap, body: Body) -> Re
                 runner.token_hash.as_str().into(),
             ],
         ))
-        .await;
-    match updated {
-        Ok(updated) if updated.rows_affected() > 0 => {}
-        Ok(_) => return refuse_poll(&state.db, &runner).await,
-        Err(err) => return internal(err),
+        .await
+        .map_err(internal)?;
+    if updated.rows_affected() == 0 {
+        return Err(refuse_poll(&state.db, &runner).await);
     }
 
     if req.protocol != RUNNER_PROTOCOL {
@@ -637,7 +458,7 @@ pub async fn handle_poll(state: &AppState, headers: HeaderMap, body: Body) -> Re
         } else {
             "Update the server before its runners"
         };
-        return json_error(
+        return Err(json_error(
             StatusCode::UPGRADE_REQUIRED,
             "runner_outdated",
             format!(
@@ -646,12 +467,11 @@ pub async fn handle_poll(state: &AppState, headers: HeaderMap, body: Body) -> Re
                 req.version.as_deref().unwrap_or("of an unknown version"),
                 req.protocol.max(1)
             ),
-        );
+        ));
     }
-    let mut clears = match ci_runners::note_cleared(&state.db, &runner.id, &req.cleared).await {
-        Ok(clears) => clears,
-        Err(err) => return internal(err),
-    };
+    let mut clears = ci_runners::note_cleared(&state.db, &runner.id, &req.cleared)
+        .await
+        .map_err(internal)?;
     clears.retain(|clear| !req.clearing.contains(clear));
     if !clears.is_empty() {
         return json_ok(&PollAnswer::ClearCaches { clears });
@@ -664,63 +484,45 @@ pub async fn handle_poll(state: &AppState, headers: HeaderMap, body: Body) -> Re
         .min(DEFAULT_POLL_TIMEOUT_SECS);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
 
-    loop {
-        if state.background.is_closing() {
-            return StatusCode::NO_CONTENT.into_response();
-        }
-        // Register notification BEFORE checking DB to avoid missed wakeups.
+    while !state.background.is_closing() {
+        // Before the look at the database, so that no job is missed.
         let notified = state.runner_hub.job_notify.notified();
         // A paused runner waits here like one for which there is nothing, until it is resumed.
         // Nor does a stopping server give out jobs, whose reports its exit would cut off. The poll waits
         // on, as the runner would ask again at once.
-        let claimed = if full || state.background.is_stopping() {
-            Ok(None)
-        } else {
-            try_claim_job(state, &runner).await
-        };
-        match claimed {
-            Ok(Some(claimed)) => {
-                // Until its next heartbeat says so itself.
-                let busy = state.db.execute_raw(statement(
-                    "UPDATE ci_runners SET active_jobs = active_jobs + 1 WHERE id = ?",
-                    [runner.id.as_str().into()],
-                ));
-                if let Err(error) = busy.await {
-                    tracing::warn!(runner = %runner.id, "could not count a runner's jobs: {error}");
-                }
-                return json_ok(&PollAnswer::Job(Box::new(claimed)));
+        if !full
+            && !state.background.is_stopping()
+            && let Some(claimed) = try_claim_job(state, &runner).await.map_err(internal)?
+        {
+            // Until its next heartbeat says so itself.
+            let busy = state.db.execute_raw(statement(
+                "UPDATE ci_runners SET active_jobs = active_jobs + 1 WHERE id = ?",
+                [runner.id.as_str().into()],
+            ));
+            if let Err(error) = busy.await {
+                tracing::warn!(runner = %runner.id, "could not count a runner's jobs: {error}");
             }
-            Ok(None) => {}
-            Err(err) => return internal(err),
+            return json_ok(&PollAnswer::Job(Box::new(claimed)));
         }
-        let now_inst = tokio::time::Instant::now();
-        if now_inst >= deadline {
-            return StatusCode::NO_CONTENT.into_response();
+        if tokio::time::Instant::now() >= deadline {
+            break;
         }
-        let remaining = deadline - now_inst;
-        let wait = tokio::time::timeout(remaining, notified);
+        let wait = tokio::time::timeout_at(deadline, notified);
         state.background.until_close(wait).await;
     }
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// The answer to a poll of `runner`, which is stopped, or has another token by now.
 async fn refuse_poll(db: &DatabaseConnection, runner: &RunnerRow) -> Response {
-    let seen = db
-        .execute_raw(statement(
-            "UPDATE ci_runners SET last_seen_at = ? WHERE token_hash = ?",
-            [now_millis().into(), runner.token_hash.as_str().into()],
-        ))
-        .await;
-    match seen {
+    let seen = db.execute_raw(statement(
+        "UPDATE ci_runners SET last_seen_at = ? WHERE token_hash = ?",
+        [now_millis().into(), runner.token_hash.as_str().into()],
+    ));
+    match seen.await {
         Ok(seen) if seen.rows_affected() > 0 => {}
-        Ok(_) => {
-            return json_error(
-                StatusCode::UNAUTHORIZED,
-                "invalid_token",
-                "Unknown or revoked runner token",
-            );
-        }
-        Err(err) => return internal(err),
+        Ok(_) => return unknown_runner(),
+        Err(error) => return internal(error),
     }
     let who = if runner.scope_project_id.is_some() {
         "a maintainer of the project can take it over in the project's settings"
@@ -753,7 +555,7 @@ async fn try_claim_job(state: &AppState, runner: &RunnerRow) -> anyhow::Result<O
         ci_runners::takes_job()
     );
     loop {
-        let token = ci_runners::mint_lease_token()?;
+        let token = ci_runners::mint_token(LEASE_TOKEN_PREFIX)?;
         let hash = ci_runners::hash_token(&token);
         let values = [
             runner.id.as_str().into(),
@@ -770,12 +572,7 @@ async fn try_claim_job(state: &AppState, runner: &RunnerRow) -> anyhow::Result<O
         match prepare_claimed(state, runner, &job, token).await {
             Ok(claimed) => {
                 // It has secrets, and took a while to put together.
-                let sql = Lease::select("id = ? AND lease_token_hash = ? AND status = 'running'");
-                let values = [job.id.into(), hash.as_str().into()];
-                let lease = Lease::find_by_statement(statement(sql, values))
-                    .one(&state.db)
-                    .await?;
-                match lease {
+                match Lease::running(&state.db, job.id, &hash).await? {
                     Some(lease) if lease.allowed => return Ok(Some(claimed)),
                     Some(lease) => {
                         let reason = "The runner may no longer run this job.";
@@ -786,8 +583,8 @@ async fn try_claim_job(state: &AppState, runner: &RunnerRow) -> anyhow::Result<O
                 return Ok(None);
             }
             Err(error) => {
-                let reason = format!("{error:#}");
-                end_job(state, &job, &hash, CheckStatus::Error, reason).await?;
+                let outcome = Outcome::without_manifest(CheckStatus::Error, format!("{error:#}"));
+                store_end(state, &job, &hash, outcome, None).await?;
             }
         }
     }
@@ -816,26 +613,32 @@ async fn prepare_claimed(
         JobKind::Cache => RunnerJobKind::Cache,
     };
     let effect = match job.kind {
-        JobKind::Effect => Some(ci_effects::remote_effect_config(state, job.id).await?),
-        JobKind::Scratch => ci_effects::remote_dry_run_config(state, job.id).await?,
+        JobKind::Effect => Some(ci_effects::effect_config(state, job).await?),
+        JobKind::Scratch => ci_effects::dry_run_template(state, job).await?,
         _ => None,
     };
     // The VM of an effect gets no sources, but one without a stored closure is built first.
     let staged = job.kind == JobKind::Effect && effect.as_ref().is_some_and(|e| e.closure_staged);
     let mut cache = cache_project(StorageProjectId::new(*job.project_id.uuid().as_bytes()));
-    let (pinned_trees, extra_fetch_hosts, fetch_credentials) = if staged {
-        Default::default()
-    } else {
-        let mut inputs =
-            ci_shelter_pins::job_inputs(state, &job.project_id, &job.commit_id).await?;
-        cache = std::mem::take(&mut inputs.cache);
+    let (mut pinned_trees, mut extra_fetch_hosts, mut fetch_credentials) = Default::default();
+    if !staged {
+        let inputs = ci_shelter_pins::job_inputs(state, &job.project_id, &job.commit_id).await?;
         ensure!(
             inputs.credentials.is_none()
                 || ci_runners::is_trusted(&state.db, &runner.id, &job.project_id).await?,
             "The project's private inputs need a runner that may have its secrets"
         );
-        remote_inputs(job, inputs)
-    };
+        cache = inputs.cache;
+        let trees = inputs.shelter.into_iter().enumerate();
+        let trees = trees.map(|(index, pin)| PinnedTreeRef {
+            url: format!("{RUNNER_API_PREFIX}/jobs/{}/trees/{index}", job.id),
+            nar_hash: pin.nar_hash,
+        });
+        pinned_trees = trees.collect::<Vec<_>>();
+        extra_fetch_hosts = inputs.extra_hosts;
+        // Nothing that they fetch stays on the runner's disk, where a change of the secret can't delete it.
+        fetch_credentials = inputs.credentials.map(|fetch| fetch.for_runner(None));
+    }
     // The job runs since before this is read, and a cache with running trunk jobs is not cleared. So
     // what they save never gets into the cache after a clear.
     cache = ci_runners::remote_cache(&state.db, &job.project_id, &cache).await?;
@@ -852,15 +655,8 @@ async fn prepare_claimed(
         .context("The project no longer exists")?
         .try_get_by_index(0)?;
 
-    let run = CheckRun {
-        target_system: Some(job.target_system.clone()),
-        runner_name: Some(runner.name.clone()),
-        job_id: Some(job.id),
-        ..CheckRun::running(String::new())
-    };
-    state
-        .runner_hub
-        .set_live(job, LiveRunState { run, graph: None });
+    let live = started(job, Some(runner.name.clone()));
+    state.runner_hub.set_live(job, live);
     let publishes = job.kind.publishes();
     Ok(ClaimedJob {
         job_id: job.id.to_string(),
@@ -868,8 +664,6 @@ async fn prepare_claimed(
         project_path,
         project_cache_key: cache,
         commit_id: job.commit_id.clone(),
-        before_commit: job.before_commit.clone(),
-        proposal_number: job.proposal_number,
         target_system: job.target_system.clone(),
         lease_token,
         lease_ttl_secs: DEFAULT_LEASE_TTL_SECS,
@@ -886,50 +680,9 @@ async fn prepare_claimed(
     })
 }
 
-/// `inputs` as a remote runner gets them. It names no cache for what the credentials fetch, so that
-/// nothing of it stays on the runner's disk, where a change of the secret can't delete it.
-fn remote_inputs(
-    job: &Job,
-    inputs: JobInputs,
-) -> (
-    Vec<PinnedTreeRef>,
-    Vec<ExtraFetchHostRef>,
-    Option<FetchCredentialsRef>,
-) {
-    let trees = inputs.shelter.into_iter().enumerate();
-    let trees = trees.map(|(idx, pin)| PinnedTreeRef {
-        url: format!("{RUNNER_API_PREFIX}/jobs/{}/trees/{idx}", job.id),
-        nar_hash: pin.nar_hash,
-    });
-    let hosts = inputs.extra_hosts.into_iter();
-    let hosts = hosts.map(|host| ExtraFetchHostRef {
-        host: host.host,
-        allow_private: host.allow_private,
-    });
-    let credentials = inputs.credentials.map(|fetch| FetchCredentialsRef {
-        cache_scope: None,
-        rules: fetch
-            .credentials
-            .rules
-            .into_iter()
-            .map(|rule| FetchCredentialRuleRef {
-                rule_id: rule.id,
-                host: rule.host,
-                header: rule.header,
-                value: rule.value,
-            })
-            .collect(),
-        pins: fetch.pins,
-    });
-    (trees.collect(), hosts.collect(), credentials)
-}
-
 /// `GET /api/v1/runner/jobs/{id}/source`
-pub async fn handle_source(state: &AppState, headers: HeaderMap, job_id: &str) -> Response {
-    let job = match active_lease(&state.db, &headers, job_id).await {
-        Ok(lease) => lease.job,
-        Err(resp) => return resp,
-    };
+pub async fn handle_source(state: &AppState, headers: HeaderMap, job_id: &str) -> Answer {
+    let job = active_lease(&state.db, &headers, job_id).await?.job;
     archive(state, &job.project_id, &job.commit_id, false).await
 }
 
@@ -939,29 +692,22 @@ pub async fn handle_pinned_tree(
     headers: HeaderMap,
     job_id: &str,
     raw_idx: &str,
-) -> Response {
-    let job = match active_lease(&state.db, &headers, job_id).await {
-        Ok(lease) => lease.job,
-        Err(resp) => return resp,
-    };
+) -> Answer {
+    let job = active_lease(&state.db, &headers, job_id).await?.job;
     // As when the job was claimed, which is what the index refers to. A grant may be gone by now.
-    let inputs = match ci_shelter_pins::job_inputs(state, &job.project_id, &job.commit_id).await {
-        Ok(inputs) => inputs,
-        Err(err) => {
-            return json_error(StatusCode::FORBIDDEN, "input_denied", format!("{err:#}"));
-        }
-    };
-    let tree = raw_idx
-        .parse()
-        .ok()
-        .and_then(|idx: usize| inputs.shelter.get(idx));
-    let Some(tree) = tree else {
-        return json_error(
-            StatusCode::NOT_FOUND,
-            "tree_not_found",
-            "Pinned tree index out of range",
-        );
-    };
+    let inputs = ci_shelter_pins::job_inputs(state, &job.project_id, &job.commit_id)
+        .await
+        .map_err(|error| json_error(StatusCode::FORBIDDEN, "input_denied", format!("{error:#}")))?;
+    let index = raw_idx.parse::<usize>().ok();
+    let tree = index
+        .and_then(|index| inputs.shelter.get(index))
+        .ok_or_else(|| {
+            json_error(
+                StatusCode::NOT_FOUND,
+                "tree_not_found",
+                "Pinned tree index out of range",
+            )
+        })?;
     archive(state, &tree.target_project_id, &tree.rev, true).await
 }
 
@@ -972,28 +718,23 @@ async fn archive(
     project: &ProjectId,
     commit: &str,
     omit_submodules: bool,
-) -> Response {
-    let Some(commit) = CommitId::try_from_hex(commit) else {
-        return internal("the commit ID is malformed");
-    };
-    let snapshot = match open_snapshot(state, project).await {
-        Ok(snapshot) => snapshot,
-        Err(resp) => return resp,
-    };
-    match snapshot.archive(&commit, "source").await {
-        Ok(archive) if archive.has_submodules && !omit_submodules => json_error(
+) -> Answer {
+    let commit =
+        CommitId::try_from_hex(commit).ok_or_else(|| internal("the commit ID is malformed"))?;
+    let snapshot = open_snapshot(state, project).await?;
+    let archive = snapshot
+        .archive(&commit, "source")
+        .await
+        .map_err(|error| json_error(error.status, error.code, error.message))?;
+    if archive.has_submodules && !omit_submodules {
+        return Err(json_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "submodules",
             ci::NO_SUBMODULES,
-        ),
-        Ok(archive) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/gzip")],
-            archive.bytes,
-        )
-            .into_response(),
-        Err(err) => json_error(err.status, err.code, err.message),
+        ));
     }
+    let gzip = [(header::CONTENT_TYPE, "application/gzip")];
+    Ok((gzip, archive.bytes).into_response())
 }
 
 /// The outputs that changed since the revision before `job`, or `None` if that has no evaluation.
@@ -1006,19 +747,15 @@ async fn changes_of(
         // Everything is new on a bookmark that did not exist.
         return Ok(job
             .builds_bookmark()
-            .then(|| ci_automation::compare(&Manifest::default(), manifest)));
+            .then(|| ci_manifest::compare(&Manifest::default(), manifest)));
     };
     let project = job.project_id.as_str();
-    let saved = ci_automation::saved_manifest_for_commit(&state.db, project, before).await?;
-    let Some(saved) = saved else {
-        return Ok(None);
-    };
-    let before = ci_automation::decode_stored_manifest(&saved)?;
-    Ok(Some(ci_automation::compare(&before, manifest)))
+    let before = ci_automation::saved_manifest_for_commit(&state.db, project, before).await?;
+    Ok(before.map(|before| ci_manifest::compare(&before, manifest)))
 }
 
 /// What the runner of `lease` builds of `manifest`.
-async fn plan(
+pub(super) async fn plan(
     state: &AppState,
     lease: &Lease,
     project: &Project,
@@ -1038,224 +775,18 @@ async fn plan(
 }
 
 /// `POST /api/v1/runner/jobs/{id}/plan`
-pub async fn handle_plan(
-    state: &AppState,
-    headers: HeaderMap,
-    job_id: &str,
-    body: Body,
-) -> Response {
+pub async fn handle_plan(state: &AppState, headers: HeaderMap, job_id: &str, body: Body) -> Answer {
     let request = active_lease_and_body(&state.db, &headers, job_id, body).await;
-    let (lease, req): (_, PlanRequest) = match request {
-        Ok(request) => request,
-        Err(resp) => return resp,
-    };
-    let manifest = match ci_automation::parse_manifest(req.manifest_json.as_bytes()) {
-        Ok(manifest) => manifest,
-        Err(error) => {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "bad_manifest",
-                format!("The manifest was rejected: {error:#}"),
-            );
-        }
-    };
-    let snapshot = match open_snapshot(state, &lease.job.project_id).await {
-        Ok(snapshot) => snapshot,
-        Err(resp) => return resp,
-    };
-    match plan(state, &lease, snapshot.project(), &manifest).await {
-        Ok(plan) => json_ok(&plan),
-        Err(error) => internal(error),
-    }
-}
-
-/// The kind of a file and the lease it is for, if that job reads or writes (`upload`) such files.
-async fn file_request(
-    state: &AppState,
-    headers: &HeaderMap,
-    job_id: &str,
-    kind: &str,
-    name: &str,
-    upload: bool,
-) -> Result<(Lease, RunnerFileKind), Response> {
-    let lease = active_lease(&state.db, headers, job_id).await?;
-    let job = &lease.job;
-    let Some(kind) = RunnerFileKind::parse(kind).filter(|_| is_file_name(name)) else {
-        return Err(json_error(
-            StatusCode::NOT_FOUND,
-            "file_not_found",
-            "There are no such files",
-        ));
-    };
-    // The closure of an effect runs with secrets later, so only who may have those may write it.
-    let secret = matches!(
-        kind,
-        RunnerFileKind::EffectClosure | RunnerFileKind::EffectState
-    );
-    let allowed = match (kind, upload) {
-        (RunnerFileKind::EffectClosure, true) => job.builds_bookmark(),
-        (RunnerFileKind::EffectClosure, false) => job.kind == JobKind::Effect,
-        (RunnerFileKind::EffectState, true) => job.kind == JobKind::Effect,
-        (RunnerFileKind::EffectState, false) => {
-            job.kind == JobKind::Effect
-                || (job.kind == JobKind::Scratch
-                    && ci_effects::remote_dry_run_config(state, job.id)
-                        .await
-                        .map_err(internal)?
-                        .is_some())
-        }
-        (RunnerFileKind::Scip, true) => job.kind == JobKind::Trunk,
-        (RunnerFileKind::ReproNar, true) => job.kind == JobKind::Reproducibility,
-        (RunnerFileKind::Scip | RunnerFileKind::ReproNar, false) => false,
-    };
-    let trusted = !secret
-        || ci_runners::is_trusted(&state.db, &lease.runner, &job.project_id)
-            .await
-            .map_err(internal)?;
-    if !allowed || !trusted {
-        return Err(json_error(
-            StatusCode::FORBIDDEN,
-            "file_forbidden",
-            "This job has no access to such files",
-        ));
-    }
-    Ok((lease, kind))
-}
-
-/// How many bytes of `kind` one job may upload.
-fn upload_quota(kind: RunnerFileKind) -> u64 {
-    match kind {
-        RunnerFileKind::EffectClosure => 4 * kind.max_bytes(),
-        RunnerFileKind::Scip => 2 * kind.max_bytes(),
-        RunnerFileKind::ReproNar => JobLimits::default().rebuild_nar_bytes,
-        RunnerFileKind::EffectState => u64::MAX,
-    }
-}
-
-/// `PUT /api/v1/runner/jobs/{id}/files/{kind}/{name}`
-pub async fn handle_put_file(
-    state: &AppState,
-    headers: HeaderMap,
-    job_id: &str,
-    kind: &str,
-    name: &str,
-    body: Body,
-) -> Response {
-    let (lease, file_kind) = match file_request(state, &headers, job_id, kind, name, true).await {
-        Ok(found) => found,
-        Err(resp) => return resp,
-    };
-    let uploads = &state.runner_hub.uploads;
-    let _job = uploads.jobs.acquire(lease.job.id, 1).await;
-    let lane = match file_kind {
-        RunnerFileKind::EffectState => &uploads.states,
-        _ => &uploads.files,
-    };
-    let permit = lane.receive(&lease).await;
-    let dir = lease.uploads(state).join(file_kind.as_str());
-    let staged = async {
-        tokio::fs::create_dir_all(&dir).await?;
-        let mut used = 0;
-        let mut entries = tokio::fs::read_dir(&dir).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            // The runner sends a file again if it got no answer.
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|file| file != name && is_file_name(file))
-            {
-                used += entry.metadata().await?.len();
-            }
-        }
-        let file = tempfile::NamedTempFile::new_in(&dir)?.into_temp_path();
-        std::io::Result::Ok((used, file))
-    };
-    let (used, file) = match staged.await {
-        Ok(staged) => staged,
-        Err(error) => return internal(error),
-    };
-    let max = file_kind
-        .max_bytes()
-        .min(upload_quota(file_kind).saturating_sub(used));
-    if let Err(resp) = save_body(body, &file, max).await {
-        return resp;
-    }
-    drop(permit);
-    // It may have taken long.
-    if let Err(resp) = file_request(state, &headers, job_id, kind, name, true).await {
-        return resp;
-    }
-    if file_kind == RunnerFileKind::EffectState {
-        // At once: the effect may have deployed what the file describes, even if it fails later.
-        let written =
-            ci_effects::write_effect_state(&state.data_dir, &lease.job.project_id, name, &file);
-        if let Err(error) = written.await {
-            return json_error(StatusCode::BAD_REQUEST, "bad_state", format!("{error:#}"));
-        }
-    } else if let Err(error) = file.persist(dir.join(name)) {
-        return internal(error);
-    }
-    StatusCode::NO_CONTENT.into_response()
-}
-
-/// `GET /api/v1/runner/jobs/{id}/files/{kind}/{name}`
-pub async fn handle_get_file(
-    state: &AppState,
-    headers: HeaderMap,
-    job_id: &str,
-    kind: &str,
-    name: &str,
-) -> Response {
-    let (lease, kind) = match file_request(state, &headers, job_id, kind, name, false).await {
-        Ok(found) => found,
-        Err(resp) => return resp,
-    };
-    let job = &lease.job;
-    let body = match kind {
-        RunnerFileKind::EffectClosure => {
-            // That of its own effect, whatever `name` says.
-            match ci_effects::staged_closure(state, job.id).await {
-                Ok(None) => None,
-                Ok(Some(file)) => match tokio::fs::File::open(file).await {
-                    Ok(file) => Some(file_body(file)),
-                    Err(error) => return internal(error),
-                },
-                Err(error) => return internal(error),
-            }
-        }
-        RunnerFileKind::EffectState => {
-            match ci_effects::read_effect_state(&state.data_dir, &job.project_id, name).await {
-                Ok(bytes) => bytes.map(Body::from),
-                Err(error) => {
-                    return json_error(StatusCode::BAD_REQUEST, "bad_state", format!("{error:#}"));
-                }
-            }
-        }
-        RunnerFileKind::Scip | RunnerFileKind::ReproNar => None,
-    };
-    match body {
-        Some(body) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/octet-stream")],
-            body,
+    let (lease, req): (_, PlanRequest) = request?;
+    let manifest = ci_manifest::parse_manifest(req.manifest_json.as_bytes()).map_err(|error| {
+        bad_request(
+            "bad_manifest",
+            format!("The manifest was rejected: {error:#}"),
         )
-            .into_response(),
-        None => json_error(
-            StatusCode::NOT_FOUND,
-            "file_not_found",
-            "There is no such file",
-        ),
-    }
-}
-
-/// The contents of `file`, read as the client takes them.
-pub(crate) fn file_body(file: tokio::fs::File) -> Body {
-    use tokio::io::AsyncReadExt as _;
-    Body::from_stream(futures::stream::try_unfold(file, |mut file| async move {
-        let mut chunk = bytes::BytesMut::with_capacity(64 << 10);
-        let read = file.read_buf(&mut chunk).await?;
-        std::io::Result::Ok((read > 0).then(|| (chunk.freeze(), file)))
-    }))
+    })?;
+    let snapshot = open_snapshot(state, &lease.job.project_id).await?;
+    let plan = plan(state, &lease, snapshot.project(), &manifest).await;
+    json_ok(&plan.map_err(internal)?)
 }
 
 /// Keeps the job of `lease` with its runner for another lease time, and notes that it has got the job. Gives
@@ -1281,13 +812,10 @@ pub async fn handle_heartbeat(
     headers: HeaderMap,
     job_id: &str,
     body: Body,
-) -> Response {
+) -> Answer {
     let request = lease_and_body(&state.db, &headers, job_id, body).await;
-    let (lease, req): (_, HeartbeatRequest) = match request {
-        Ok(request) => request,
-        Err(resp) => return resp,
-    };
-    let seen = state
+    let (lease, req): (_, HeartbeatRequest) = request?;
+    state
         .db
         .execute_raw(statement(
             "UPDATE ci_runners
@@ -1300,22 +828,13 @@ pub async fn handle_heartbeat(
                 lease.runner.as_str().into(),
             ],
         ))
-        .await;
-    if let Err(error) = seen {
-        return internal(error);
-    }
-    let kept = if lease.allowed {
-        renew(&state.db, &lease).await
-    } else {
-        Ok(false)
-    };
-    match kept {
-        Ok(kept) => json_ok(&HeartbeatResponse {
-            cancelled: !kept,
-            lease_ttl_secs: DEFAULT_LEASE_TTL_SECS,
-        }),
-        Err(error) => internal(error),
-    }
+        .await
+        .map_err(internal)?;
+    let kept = lease.allowed && renew(&state.db, &lease).await.map_err(internal)?;
+    json_ok(&HeartbeatResponse {
+        cancelled: !kept,
+        lease_ttl_secs: DEFAULT_LEASE_TTL_SECS,
+    })
 }
 
 /// `POST /api/v1/runner/jobs/{id}/progress`
@@ -1324,34 +843,29 @@ pub async fn handle_progress(
     headers: HeaderMap,
     job_id: &str,
     body: Body,
-) -> Response {
+) -> Answer {
     let request = lease_and_body(&state.db, &headers, job_id, body).await;
-    let (lease, req): (_, ProgressRequest) = match request {
-        Ok(request) => request,
-        Err(resp) => return resp,
-    };
-    if lease.allowed
-        && let Err(error) = show_progress(state, &lease, req).await
-    {
-        return internal(error);
+    let (lease, req): (_, ProgressRequest) = request?;
+    if lease.allowed {
+        show_progress(state, &lease, req).await.map_err(internal)?;
     }
-    let urgent_waiting = if lease.job.kind.gives_way() {
-        let waits = async {
-            let held = lease.job.kind == JobKind::Cache
-                && ci_runners::cache_jobs_held(&state.db, &lease.job.project_id).await?;
-            Ok::<_, DbErr>(held || urgent_job_waits(&state.db, &lease.runner).await?)
-        };
-        match waits.await {
-            Ok(waits) => waits,
-            Err(error) => return internal(error),
-        }
-    } else {
-        false
-    };
+    let urgent = urgent_waiting(state, &lease).await;
     json_ok(&ProgressResponse {
         cancelled: !lease.allowed,
-        urgent_waiting,
+        urgent_waiting: urgent.map_err(internal)?,
     })
+}
+
+/// Whether the job of `lease` has to end before its next package.
+async fn urgent_waiting(state: &AppState, lease: &Lease) -> Result<bool, DbErr> {
+    let (db, job) = (&state.db, &lease.job);
+    if !job.kind.gives_way() {
+        return Ok(false);
+    }
+    if job.kind == JobKind::Cache && ci_runners::cache_jobs_held(db, &job.project_id).await? {
+        return Ok(true);
+    }
+    urgent_job_waits(db, &lease.runner).await
 }
 
 /// Whether a job that people wait for could start on the runner `id` if it had room.
@@ -1368,31 +882,31 @@ async fn urgent_job_waits(db: &DatabaseConnection, id: &str) -> Result<bool, DbE
         .is_some())
 }
 
+/// What a page shows of `job` before it has any output.
+pub(super) fn started(job: &Job, runner_name: Option<String>) -> LiveRunState {
+    LiveRunState {
+        run: CheckRun {
+            target_system: Some(job.target_system.clone()),
+            runner_name,
+            job_id: Some(job.id),
+            ..CheckRun::running(String::new())
+        },
+        graph: None,
+    }
+}
+
+/// The build graph that a runner sent for `job`, if it is one.
+fn remote_graph(job: &Job, json: Option<&str>) -> Option<BuildGraph> {
+    BuildGraph::parse_remote(json?)
+        .inspect_err(|error| tracing::warn!(job = job.id, "ignoring a build graph: {error:#}"))
+        .ok()
+}
+
 /// Shows the output so far: live where a page follows it, else in the job's stored log.
 async fn show_progress(state: &AppState, lease: &Lease, req: ProgressRequest) -> Result<(), DbErr> {
     let job = &lease.job;
     let live = state.runner_hub.live(job.id);
-    let mut log = match (req.log_reset, req.log_chunk) {
-        (Some(log), _) => Some(log),
-        (None, Some(chunk)) => {
-            let before = match &live {
-                Some(live) => live.run.log.clone(),
-                None => state
-                    .db
-                    .query_one_raw(statement(
-                        "SELECT log FROM sandbox_jobs WHERE id = ?",
-                        [job.id.into()],
-                    ))
-                    .await?
-                    .map(|row| row.try_get_by_index::<Option<String>>(0))
-                    .transpose()?
-                    .flatten()
-                    .unwrap_or_default(),
-            };
-            Some(before + &chunk)
-        }
-        (None, None) => None,
-    };
+    let mut log = req.log_reset;
     if let Some(log) = &mut log {
         ci::limit_log(log);
     }
@@ -1409,25 +923,11 @@ async fn show_progress(state: &AppState, lease: &Lease, req: ProgressRequest) ->
         }
         return Ok(());
     }
-    let graph = match req.graph_json.as_deref().map(BuildGraph::parse_remote) {
-        Some(Ok(graph)) => Some(graph),
-        Some(Err(error)) => {
-            tracing::warn!(job = job.id, "ignoring a build graph: {error:#}");
-            None
-        }
-        None => None,
-    };
+    let graph = remote_graph(job, req.graph_json.as_deref());
     let mut next = match live {
         Some(live) => (*live).clone(),
         // This server started after the job did.
-        None => LiveRunState {
-            run: CheckRun {
-                target_system: Some(job.target_system.clone()),
-                job_id: Some(job.id),
-                ..CheckRun::running(String::new())
-            },
-            graph: None,
-        },
+        None => started(job, None),
     };
     if let Some(log) = log {
         next.run.log = log;
@@ -1438,110 +938,10 @@ async fn show_progress(state: &AppState, lease: &Lease, req: ProgressRequest) ->
     }
     state.runner_hub.set_live(job, next);
     // The job may have ended since the lease was read, and nothing would remove its output again.
-    let runs = state
-        .db
-        .query_one_raw(statement(
-            "SELECT 1 FROM sandbox_jobs
-             WHERE id = ? AND status = 'running' AND lease_token_hash = ?",
-            [job.id.into(), lease.hash.as_str().into()],
-        ))
-        .await?;
+    let runs = Lease::running(&state.db, job.id, &lease.hash).await?;
     if runs.is_none() {
         state.runner_hub.finish_live(job);
     }
-    Ok(())
-}
-
-/// `POST /api/v1/runner/jobs/{id}/artifacts`
-pub async fn handle_artifacts(
-    state: &AppState,
-    headers: HeaderMap,
-    job_id: &str,
-    body: Body,
-) -> Response {
-    let lease = match active_lease(&state.db, &headers, job_id).await {
-        Ok(lease) => lease,
-        Err(resp) => return resp,
-    };
-    if !lease.job.kind.publishes() {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "artifacts_forbidden",
-            "Only jobs of trunk may publish artifacts to the project binary cache",
-        );
-    }
-    let snapshot = match open_snapshot(state, &lease.job.project_id).await {
-        Ok(snapshot) => snapshot,
-        Err(resp) => return resp,
-    };
-    let limits = &state.runner_hub.uploads;
-    let _job = limits.jobs.acquire(lease.job.id, 1).await;
-    let permit = limits.files.receive(&lease).await;
-    let uploads = lease.uploads(state);
-    let file = async {
-        tokio::fs::create_dir_all(&uploads).await?;
-        tempfile::NamedTempFile::new_in(&uploads)
-    };
-    let file = match file.await {
-        Ok(file) => file,
-        Err(error) => return internal(error),
-    };
-    if let Err(resp) = save_body(body, file.path(), MAX_ARTIFACT_BYTES).await {
-        return resp;
-    }
-    drop(permit);
-    let _bundle = acquire(&limits.bundles).await;
-    // Host-side strict validation of every NAR hash, size, store path, and reference.
-    let bundle = match tokio::task::spawn_blocking(move || Bundle::open(file.reopen()?)).await {
-        Ok(Ok(bundle)) => Arc::new(bundle),
-        Ok(Err(err)) => {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_bundle",
-                format!("NAR export bundle rejected: {err:#}"),
-            );
-        }
-        Err(err) => return internal(err),
-    };
-    // All of this may have taken long.
-    if let Err(resp) = active_lease(&state.db, &headers, job_id).await {
-        return resp;
-    }
-    let total = bundle.len() as u64;
-    let (log, published) = ci_automation::publish_bundle(snapshot.project(), bundle).await;
-    let count = published.len() as u64;
-    if let Err(error) = remember_published(&uploads, published).await {
-        return internal(error);
-    }
-    json_ok(&ArtifactUploadResponse {
-        published: count,
-        total,
-        log,
-    })
-}
-
-/// What `/artifacts` published for the job with the upload directory `uploads`.
-async fn read_published(uploads: &Path) -> anyhow::Result<Vec<Published>> {
-    match tokio::fs::read(uploads.join(PUBLISHED)).await {
-        Ok(json) => Ok(serde_json::from_slice(&json)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// On disk, because a job outlives a restart of this server.
-async fn remember_published(uploads: &Path, published: Vec<Published>) -> anyhow::Result<()> {
-    let mut all = read_published(uploads).await?;
-    // The runner sends an export again if it got no answer.
-    all.retain(|known| {
-        published
-            .iter()
-            .all(|new| new.store_path != known.store_path)
-    });
-    all.extend(published);
-    let staged = uploads.join("published.new");
-    tokio::fs::write(&staged, serde_json::to_vec(&all)?).await?;
-    tokio::fs::rename(staged, uploads.join(PUBLISHED)).await?;
     Ok(())
 }
 
@@ -1551,23 +951,15 @@ pub async fn handle_complete(
     headers: HeaderMap,
     job_id: &str,
     body: Body,
-) -> Response {
-    let lease = match find_lease(&state.db, &headers, job_id).await {
-        Ok(lease) => lease,
-        Err(resp) => return resp,
-    };
-    let req: CompleteRequest = match read_json_body(body, MAX_COMPLETE_BODY).await {
-        Ok(r) => r,
-        Err(resp) => return resp,
-    };
+) -> Answer {
+    let lease = find_lease(&state.db, &headers, job_id).await?;
+    let req: CompleteRequest = read_json_body(body, MAX_COMPLETE_BODY).await?;
     // On a task of its own, so that a lost connection can't stop it halfway. The runner asks again,
     // and then waits for the lock.
     let state = state.clone();
-    match tokio::spawn(async move { complete(&state, &lease, req).await }).await {
-        Ok(Ok(())) => json_ok(&CompleteResponse { accepted: true }),
-        Ok(Err(error)) => internal(error),
-        Err(error) => internal(error),
-    }
+    let completed = tokio::spawn(async move { complete(&state, &lease, req).await }).await;
+    completed.map_err(internal)?.map_err(internal)?;
+    json_ok(&CompleteResponse { accepted: true })
 }
 
 async fn complete(state: &AppState, lease: &Lease, req: CompleteRequest) -> anyhow::Result<()> {
@@ -1599,12 +991,7 @@ async fn complete_alone(
 ) -> anyhow::Result<()> {
     let job = &lease.job;
     // It may have changed while this request waited.
-    let sql = Lease::select("id = ? AND lease_token_hash = ? AND status = 'running'");
-    let values = [job.id.into(), lease.hash.as_str().into()];
-    let current = Lease::find_by_statement(statement(sql, values))
-        .one(&state.db)
-        .await?;
-    let Some(lease) = current else {
+    let Some(lease) = Lease::running(&state.db, job.id, &lease.hash).await? else {
         // Already completed by a request whose answer got lost, or given to another runner.
         return Ok(());
     };
@@ -1629,24 +1016,20 @@ async fn complete_alone(
             log = format!("{:#}", inputs.explain(anyhow::Error::msg(log)));
         }
     }
-    let mut outcome = match outcome_of(state, &lease, &req, &mut log).await {
-        Ok(outcome) => outcome,
-        Err(error) => {
+    let mut outcome = outcome_of(state, &lease, &req, &mut log)
+        .await
+        .unwrap_or_else(|error| {
             log.push_str(&format!("\n{error:#}"));
-            Outcome::without_manifest(CheckStatus::Error, log)
-        }
-    };
+            Outcome::without_manifest(CheckStatus::Error, String::new())
+        });
+    outcome.log = log;
     outcome.uses = uses;
     outcome.report = req
         .report_json
         .and_then(|json| read_report(json.into_bytes(), &mut outcome.log));
     ci::limit_log(&mut outcome.log);
-    if let Some(graph) = &req.graph_json {
-        match BuildGraph::parse_remote(graph) {
-            Ok(graph) => outcome.build_graph = graph.to_json(),
-            Err(error) => tracing::warn!(job = job.id, "ignoring a build graph: {error:#}"),
-        }
-    }
+    let graph = remote_graph(job, req.graph_json.as_deref());
+    outcome.build_graph = graph.and_then(|graph| graph.to_json());
     outcome.elapsed_ms = req
         .elapsed_ms
         .and_then(|ms| i32::try_from(ms.clamp(0, i64::from(i32::MAX))).ok());
@@ -1689,8 +1072,8 @@ async fn secret_uses(
     }
 }
 
-/// What the job of `lease` came to: does with the runner's results what this server does with those
-/// of its own jobs.
+/// What the job of `lease` came to, without the log: does with the runner's results what this server does
+/// with those of its own jobs.
 async fn outcome_of(
     state: &AppState,
     lease: &Lease,
@@ -1698,35 +1081,32 @@ async fn outcome_of(
     log: &mut String,
 ) -> anyhow::Result<Outcome> {
     let job = &lease.job;
-    let mut status = match req.status {
-        RunnerJobStatus::Passed => CheckStatus::Passed,
-        RunnerJobStatus::Failed => CheckStatus::Failed,
-        RunnerJobStatus::TimedOut => CheckStatus::TimedOut,
-        RunnerJobStatus::Error | RunnerJobStatus::Cancelled => CheckStatus::Error,
-    };
+    let mut status = CheckStatus::from(req.status);
+    let ended = |status| Outcome::without_manifest(status, String::new());
     if job.kind == JobKind::Effect {
-        let mut outcome = Outcome::without_manifest(status, std::mem::take(log));
         let result = req.effect_result.as_ref().map(serde_json::to_string);
-        outcome.result = result.transpose()?;
-        return Ok(outcome);
+        return Ok(Outcome {
+            result: result.transpose()?,
+            ..ended(status)
+        });
     }
     if job.kind == JobKind::Scratch {
         if let Some(recorded) = &req.recorded_requests_json {
             ci_scratch::record_requests(&state.db, job.id, recorded).await?;
         }
-        return Ok(Outcome::without_manifest(status, std::mem::take(log)));
+        return Ok(ended(status));
     }
 
     let manifest = match &req.manifest_json {
         Some(json) => Some(
-            ci_automation::parse_manifest(json.as_bytes())
+            ci_manifest::parse_manifest(json.as_bytes())
                 .context("The runner's manifest was rejected")?,
         ),
         // A commit without a flake.
         None => (status == CheckStatus::Passed).then(Manifest::default),
     };
     let Some(mut manifest) = manifest else {
-        return Ok(Outcome::without_manifest(status, std::mem::take(log)));
+        return Ok(ended(status));
     };
     manifest.set_cost(req.eval_duration_ms, req.eval_peak_rss_bytes);
     let snapshot = open_snapshot(state, &job.project_id)
@@ -1751,23 +1131,22 @@ async fn outcome_of(
                 }
             }
             ci_automation::fail_on_eval_errors(&manifest, &job.target_system, &mut status, log);
-            return Ok(Outcome::without_manifest(status, std::mem::take(log)));
+            return Ok(ended(status));
         }
         JobKind::Reproducibility => {
             let nars = uploads.join(RunnerFileKind::ReproNar.as_str());
             let mut results = Vec::with_capacity(req.repro.len());
             for rebuilt in &req.repro {
                 let (result, line) =
-                    ci_automation::record_rebuild(state, job, &manifest, rebuilt, Some(&nars))
-                        .await?;
+                    ci_automation::record_rebuild(state, job, &manifest, rebuilt, &nars).await?;
                 results.push(result);
                 log.push_str(&line);
             }
             // Without a manifest there was no flake, so nothing to rebuild.
             if status == CheckStatus::Passed && req.manifest_json.is_some() {
-                status = ci_automation::rebuild_status(results.into_iter(), log);
+                status = ci_automation::rebuild_status(&results, log);
             }
-            return Ok(Outcome::without_manifest(status, std::mem::take(log)));
+            return Ok(ended(status));
         }
         JobKind::Cache => {
             // Without a manifest there was no flake, so nothing to add.
@@ -1775,14 +1154,13 @@ async fn outcome_of(
             if status == CheckStatus::Passed && req.manifest_json.is_some() {
                 let published = read_published(&uploads).await?;
                 let attempted = &req.attempted;
-                progress = ci_automation::finish_cache_job(
-                    project, job, &manifest, attempted, &published, log,
-                )
-                .await?;
+                progress =
+                    ci_cache::finish_cache_job(project, job, &manifest, attempted, &published, log)
+                        .await?;
             }
             return Ok(Outcome {
                 progress,
-                ..Outcome::without_manifest(status, std::mem::take(log))
+                ..ended(status)
             });
         }
         JobKind::Trunk | JobKind::Deploy => {
@@ -1798,58 +1176,14 @@ async fn outcome_of(
         }
         _ => {
             if status == CheckStatus::Passed
-                && ci_automation::has_eval_error(&manifest, &job.target_system)
+                && ci_manifest::has_eval_error(&manifest, &job.target_system)
             {
                 status = CheckStatus::Failed;
             }
         }
     }
     let changes = changes_of(state, job, &manifest).await?;
-    let outcome = Outcome::without_manifest(status, std::mem::take(log));
-    Ok(outcome.with_manifest(&manifest, changes.as_deref())?)
-}
-
-/// What the runner uploaded for a build of a bookmark that passed.
-async fn uploaded_artifacts(
-    state: &AppState,
-    lease: &Lease,
-    project: &Project,
-    manifest: &Manifest,
-    req: &CompleteRequest,
-    uploads: &Path,
-) -> anyhow::Result<TrunkArtifacts> {
-    let plan = plan(state, lease, project, manifest).await?;
-    let mut artifacts = TrunkArtifacts {
-        published: read_published(uploads).await?,
-        ..TrunkArtifacts::default()
-    };
-    let effects = uploads.join(RunnerFileKind::EffectClosure.as_str());
-    for derivation in plan.effects {
-        let name = derivation_file_name(&derivation).context("An effect has a bad derivation")?;
-        let file = effects.join(name);
-        // A server that stopped after it staged the closure, and before it stored the end of the job, gets
-        // the result again.
-        let (data, project, commit) =
-            (&state.data_dir, &lease.job.project_id, &lease.job.commit_id);
-        let staged = ci_effects::effect_closure_file(data, project, commit, &derivation)?;
-        ensure!(
-            tokio::fs::try_exists(&file).await? || tokio::fs::try_exists(staged).await?,
-            "The runner did not send the inputs of the effect {derivation}"
-        );
-        artifacts.effects.push((derivation, file));
-    }
-    let indices = uploads.join(RunnerFileKind::Scip.as_str());
-    for build in plan.scip {
-        let file = indices.join(&build.name);
-        let index = if tokio::fs::try_exists(&file).await? {
-            Ok(file)
-        } else {
-            let error = req.scip_errors.get(&build.name).cloned();
-            Err(error.unwrap_or_else(|| "The runner sent no index".to_owned()))
-        };
-        artifacts.scip.push(ScipResult { build, index });
-    }
-    Ok(artifacts)
+    Ok(ended(status).with_manifest(&manifest, changes.as_deref())?)
 }
 
 /// Stores the end of a job that a runner had, and tells who waits for it. Gives whether the runner
@@ -1872,31 +1206,9 @@ async fn store_end(
     Ok(true)
 }
 
-/// Ends `job` with `reason` as its log.
-async fn end_job(
-    state: &AppState,
-    job: &Job,
-    hash: &str,
-    status: CheckStatus,
-    reason: String,
-) -> anyhow::Result<bool> {
-    let outcome = Outcome::without_manifest(status, reason);
-    store_end(state, job, hash, outcome, None).await
-}
-
-async fn remove_uploads(state: &AppState, job: &Job) {
-    let dir = upload_dir(state, job);
-    match tokio::fs::remove_dir_all(&dir).await {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            tracing::warn!(path = %dir.display(), %error, "could not delete the uploads of a job");
-        }
-        _ => {}
-    }
-}
-
 /// Takes the job of `lease` from its runner, for `reason`: queues it again, or ends it if it ran often
-/// enough. A build of a push that a paused runner had to stop always waits again. With `expired`, only if the lease has not been renewed since that time. Gives whether the
-/// runner still had it.
+/// enough. A build of a push that a paused runner had to stop always waits again. With `expired`, only if
+/// the lease has not been renewed since that time. Gives whether the runner still had it.
 async fn lose_job(
     state: &AppState,
     lease: &Lease,
@@ -1948,7 +1260,7 @@ async fn lose_job(
         outcome.uses = uses;
         return store_end(state, job, &lease.hash, outcome, None).await;
     }
-    let txn = state.db.begin_with_options(immediate()).await?;
+    let txn = write_txn(&state.db).await?;
     let requeued = txn
         .execute_raw(statement(
             "UPDATE sandbox_jobs
@@ -1982,33 +1294,25 @@ pub async fn handle_ssh_cert(
     headers: HeaderMap,
     job_id: &str,
     body: Body,
-) -> Response {
+) -> Answer {
     let request = active_lease_and_body(&state.db, &headers, job_id, body).await;
-    let (lease, req): (_, SshCertRequest) = match request {
-        Ok(request) => request,
-        Err(resp) => return resp,
-    };
-    match ci_runners::is_trusted(&state.db, &lease.runner, &lease.job.project_id).await {
-        Ok(true) => {}
-        Ok(false) => {
-            return json_error(
-                StatusCode::FORBIDDEN,
-                "ssh_cert_refused",
-                "This runner may not run effects",
-            );
-        }
-        Err(error) => return internal(error),
+    let (lease, req): (_, SshCertRequest) = request?;
+    let refused = |status, error: String| json_error(status, "ssh_cert_refused", error);
+    let trusted = ci_runners::is_trusted(&state.db, &lease.runner, &lease.job.project_id).await;
+    if !trusted.map_err(internal)? {
+        let error = "This runner may not run effects".to_owned();
+        return Err(refused(StatusCode::FORBIDDEN, error));
     }
-    match ci_effects::issue_certificate(state, lease.job.id, &req.public_key).await {
-        Ok(signed) => json_ok(&SshCertResponse {
-            certificate: signed.certificate_openssh,
-            key_id: signed.key_id,
-            ca_fingerprint: signed.ca_fingerprint,
-            valid_after: signed.valid_after,
-            valid_before: signed.valid_before,
-        }),
-        Err(err) => json_error(StatusCode::CONFLICT, "ssh_cert_refused", format!("{err:#}")),
-    }
+    let signed = ci_effects::issue_certificate(state, &lease.job, &req.public_key)
+        .await
+        .map_err(|error| refused(StatusCode::CONFLICT, format!("{error:#}")))?;
+    json_ok(&SshCertResponse {
+        certificate: signed.certificate_openssh,
+        key_id: signed.key_id,
+        ca_fingerprint: signed.ca_fingerprint,
+        valid_after: signed.valid_after,
+        valid_before: signed.valid_before,
+    })
 }
 
 /// Takes the running jobs of the runner `id` from it, for `reason`.
@@ -2085,7 +1389,6 @@ pub(crate) async fn reap_expired_leases(state: &AppState, now: i64) -> anyhow::R
 /// Builds of a push stay queued for the next runner, since only a push queues them; they hold nothing
 /// up meanwhile. An evaluation goes to another system, or away until someone asks for it again.
 pub(crate) async fn end_abandoned_jobs(state: &AppState) -> anyhow::Result<usize> {
-    // Pushes no longer wait for these builds.
     ci_effects::release_waiting_pushes(state).await?;
     state.runner_hub.notify_jobs();
     let local = state.ci.is_some();
@@ -2120,7 +1423,7 @@ async fn end_abandoned_job(state: &AppState, job: &Job, abandoned: &str) -> anyh
         "No CI runner for {} takes this project's jobs any more. Start this again once one does.",
         job.target_system
     );
-    let txn = state.db.begin_with_options(ci_effects::immediate()).await?;
+    let txn = write_txn(&state.db).await?;
     let ended = txn
         .execute_raw(statement(
             format!(
@@ -2134,49 +1437,9 @@ async fn end_abandoned_job(state: &AppState, job: &Job, abandoned: &str) -> anyh
     if ended.rows_affected() == 0 {
         return Ok(false);
     }
-    if job.kind == JobKind::Proposal {
-        ci::show_abandoned(&txn, job, state.ci.is_some()).await?;
-    }
     txn.commit().await?;
     ci_automation::finished(state, job).await;
     Ok(true)
-}
-
-/// Deletes uploads of jobs that no runner has any more, which a server that stopped left.
-async fn sweep_uploads(state: &AppState) -> anyhow::Result<()> {
-    let rows = state
-        .db
-        .query_all_raw(statement(
-            "SELECT id || '-' || attempt FROM sandbox_jobs
-             WHERE status = 'running' AND runner_id IS NOT NULL",
-            [],
-        ))
-        .await?;
-    let running = rows
-        .into_iter()
-        .map(|row| row.try_get_by_index::<String>(0))
-        .collect::<Result<std::collections::HashSet<_>, _>>()?;
-    let root = ProjectFiles::RunnerUploads.root(&state.data_dir);
-    tokio::task::spawn_blocking(move || {
-        let projects = match std::fs::read_dir(root) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            projects => projects?,
-        };
-        for project in projects {
-            for job in std::fs::read_dir(project?.path())? {
-                let job = job?;
-                if !job
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| running.contains(name))
-                {
-                    std::fs::remove_dir_all(job.path())?;
-                }
-            }
-        }
-        Ok(())
-    })
-    .await?
 }
 
 /// Spawns the background lease expiry reaper task.
@@ -2221,12 +1484,15 @@ async fn reap(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use shelter_proto::runner::ArtifactUploadResponse;
+    use treat::axum::http::HeaderValue;
+
+    use crate::server::ci_runner_files::handle_artifacts;
     use crate::server::proposals::rows;
     use crate::tests::fixture::ProjectFixture;
     use crate::tests::objects::Objects;
     use crate::tests::update;
-    use http_body_util::BodyExt as _;
-    use treat::axum::http::HeaderValue;
 
     fn auth_headers(token: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -2237,16 +1503,10 @@ mod tests {
         h
     }
 
-    async fn read_body_bytes(resp: Response) -> (StatusCode, Vec<u8>) {
-        let status = resp.status();
-        let bytes = resp
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec();
-        (status, bytes)
+    async fn read_body_bytes(answer: Answer) -> (StatusCode, Vec<u8>) {
+        let response = answer.into_response();
+        let status = response.status();
+        (status, crate::tests::body_bytes(response).await.to_vec())
     }
 
     fn make_valid_nar_bundle(store_path: &str, deriver: &str, content: &[u8]) -> Vec<u8> {
@@ -2359,7 +1619,7 @@ mod tests {
             Body::from(poll_body.clone()),
         )
         .await;
-        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(read_body_bytes(resp).await.0, StatusCode::NO_CONTENT);
 
         // 2. Instance runner lacking `big-ram` label must NOT claim it
         let inst_small = ci_runners::create_runner(
@@ -2390,7 +1650,7 @@ mod tests {
             Body::from(small_body),
         )
         .await;
-        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(read_body_bytes(resp).await.0, StatusCode::NO_CONTENT);
 
         // 3. Instance runner with matching system & label claims it
         let inst_big = ci_runners::create_runner(
@@ -2594,18 +1854,6 @@ mod tests {
         assert_eq!(builds[0].system, "aarch64-linux");
         assert_eq!(builds[0].attr, "default");
         assert_eq!(builds[0].store_path, out_path);
-    }
-
-    #[test]
-    fn a_trickle_does_not_hold_a_place() {
-        let patience = |secs, written| upload_patience(Duration::from_secs(secs), written);
-        assert_eq!(patience(0, 0), UPLOAD_IDLE);
-        // A byte a second is over after a minute, however long it goes on.
-        assert_eq!(patience(60, 60), Duration::ZERO);
-        // A slow connection that keeps up may go on, and one that stalls may not use up its credit.
-        assert_eq!(patience(600, 600 * UPLOAD_SPEED), UPLOAD_IDLE);
-        assert_eq!(patience(10, 1 << 30), UPLOAD_IDLE);
-        assert_eq!(patience(1800, 2 << 30), Duration::ZERO);
     }
 
     #[tokio::test]
@@ -2859,7 +2107,7 @@ mod tests {
             Body::from(spoof_body),
         )
         .await;
-        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(read_body_bytes(resp).await.0, StatusCode::NO_CONTENT);
 
         // Verify DB labels were NOT overwritten by the spoofed PollRequest.
         let row = ci_runners::find_by_token(&f.state.db, &untrusted.token)
@@ -3093,7 +2341,7 @@ mod tests {
         stopping.background.stop();
         let body = Body::from(poll_body.clone());
         let refused = handle_poll(&stopping, auth_headers(&runner.token), body).await;
-        assert_eq!(refused.status(), StatusCode::NO_CONTENT);
+        assert_eq!(read_body_bytes(refused).await.0, StatusCode::NO_CONTENT);
         let (st, bytes) = read_body_bytes(
             handle_poll(&f.state, auth_headers(&runner.token), Body::from(poll_body)).await,
         )
@@ -3105,7 +2353,6 @@ mod tests {
         let request = async |public_key: &str| {
             let request = serde_json::to_vec(&SshCertRequest {
                 public_key: public_key.to_owned(),
-                remaining_timeout_secs: Some(240),
             });
             let answer = handle_ssh_cert(
                 &f.state,

@@ -54,7 +54,7 @@ pub async fn cmd_clone(
     }
     remotes::check_remote_name(&args.remote_name).map_err(user_error)?;
     let colocate = args.colocate.resolve(command)?;
-    let (_, entry, project) = remotes::discover_project_info(&args.project)
+    let (entry, project) = remotes::discover_project(&args.project)
         .await
         .map_err(user_error)?;
     // New repositories use the default format; refuse before touching disk.
@@ -209,11 +209,10 @@ async fn clone_into(
         .settings()
         .get_bool("git.track-default-bookmark-on-clone")?;
     let remote = RemoteName::new(remote_name);
-    let repo_path = workspace_command.repo_path().to_owned();
     let scope = FetchScope::default();
     // Nobody else uses the new repository, so what was loaded stays current.
-    let repo = workspace_command.repo().clone();
-    let download = fetch::download(repo.as_ref(), &repo_path, remote_name, entry, &scope).await?;
+    let download = fetch::download(&workspace_command, remote_name, entry, &scope).await?;
+    let repo_path = workspace_command.repo_path().to_owned();
     let lock = remotes::lock_refs(&repo_path)?;
     let mut tx = workspace_command.start_transaction();
     let applied = fetch::apply(ui, tx.repo_mut(), remote, &download, &scope, options).await?;

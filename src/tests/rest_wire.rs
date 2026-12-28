@@ -12,20 +12,13 @@ use crate::server::collaborators::{
 };
 use crate::server::enums::{
     ProjectRole, ProposalGroupState, ProposalLinkKind, ProposalSourceKind, ProposalState,
-    ReleaseState,
 };
 use crate::server::proposals::dto::{
     GateError, ProposalCommit, ProposalDetail, ProposalGroup, ProposalPage, ProposalRepo,
     ProposalSummary,
 };
-use crate::server::proposals::links::{
-    self, FailedMerge, MergeFailure, MergeSetPlan, MergeSetResult, PlannedMerge, ProposalLink,
-    ProposalLinks, SetProposal,
-};
+use crate::server::proposals::links::{self, ProposalLink, ProposalLinks};
 use crate::server::proposals::service::{self, ProposalSource};
-use crate::server::reads::{CommitSummary, Person};
-use crate::server::release_pins::{WikiVersion, WikiVersionKind};
-use crate::server::releases::{ReleasePatch, ReleaseView};
 use crate::server::typeid::ProjectCollaboratorId;
 
 /// `value` as JSON read back as `T`.
@@ -148,7 +141,6 @@ fn responses_read_as_the_client_types() {
         }],
         groups: vec![ProposalGroup {
             id: "group_01".into(),
-            title: Some("Group".into()),
             state: ProposalGroupState::Open,
             boundary_change_id: None,
             change_ids: vec!["z".repeat(32)],
@@ -210,150 +202,6 @@ fn responses_read_as_the_client_types() {
     assert_eq!(&*links.incoming[0].path, "nea/web");
     assert_eq!(links.incoming[0].checks, Some(rest::CheckStatus::TimedOut));
     assert_eq!(links.incoming[0].kind, rest::ProposalLinkKind::Related);
-
-    let failure = || MergeFailure {
-        code: "merge_conflict".into(),
-        message: "landing proposal #41 conflicts in a.txt".into(),
-    };
-    let planned = |number, error| PlannedMerge {
-        path: "nea/api".into(),
-        number,
-        title: "Planned".into(),
-        state: ProposalState::Open,
-        to_bookmark: "main".into(),
-        head_commit_id: Some("ab".repeat(20)),
-        merged_groups: 0,
-        gates: vec![],
-        pin_update_after: None,
-        error,
-    };
-    let plan: rest::MergeSetPlan = reread(&MergeSetPlan {
-        proposals: vec![planned(41, Some(failure())), planned(42, None)],
-        ready: false,
-    });
-    assert!(!plan.ready);
-    let [blocked, ready] = plan.proposals.as_slice() else {
-        panic!("{plan:?}");
-    };
-    assert_eq!(
-        (&*blocked.path, blocked.number, &*blocked.title),
-        ("nea/api", 41, "Planned")
-    );
-    assert_eq!(
-        (blocked.state, &*blocked.to_bookmark),
-        (rest::ProposalState::Open, "main")
-    );
-    assert_eq!(blocked.head_commit_id, Some("ab".repeat(20)));
-    let error = blocked.error.as_ref().unwrap();
-    assert_eq!(&*error.code, "merge_conflict");
-    assert_eq!(&*error.message, "landing proposal #41 conflicts in a.txt");
-    assert!(ready.error.is_none());
-
-    let proposal = |number| SetProposal {
-        path: "nea/api".into(),
-        number,
-        title: "Merged".into(),
-    };
-    let result: rest::MergeSetResult = reread(&MergeSetResult {
-        merged: vec![proposal(40)],
-        failed: Some(FailedMerge {
-            proposal: proposal(41),
-            error: failure(),
-        }),
-        not_tried: vec![proposal(42)],
-    });
-    let merged = &result.merged[0];
-    assert_eq!(
-        (&*merged.path, merged.number, &*merged.title),
-        ("nea/api", 40, "Merged")
-    );
-    let failed = result.failed.unwrap();
-    assert_eq!(
-        (failed.proposal.number, &*failed.error.code),
-        (41, "merge_conflict")
-    );
-    assert_eq!(result.not_tried[0].number, 42);
-}
-
-#[test]
-fn a_release_reads_as_the_client_type() {
-    let person = || Person {
-        name: "Alice".into(),
-        email: "alice@example.com".into(),
-        timestamp: Utc::now(),
-        tz_offset_minutes: 0,
-    };
-    let version = |kind, name: &str| WikiVersion {
-        kind,
-        name: Some(name.into()),
-    };
-    let view = |wiki: Option<WikiVersion>| ReleaseView {
-        id: "release_01".into(),
-        tag: "v1".into(),
-        title: "One".into(),
-        notes: String::new(),
-        revision: "trunk()".into(),
-        state: ReleaseState::Published,
-        author: None,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-        published_at: Some(Utc::now()),
-        commit: None,
-        signer: None,
-        previous: None,
-        downloads: vec![],
-        builds: vec![],
-        has_flake: false,
-        wiki_commit: wiki.is_some().then(|| CommitSummary {
-            commit_id: "ab".repeat(20),
-            commit_prefix_len: 4,
-            change_id: "z".repeat(32),
-            change_prefix_len: 4,
-            parents: vec![],
-            description: "Docs".into(),
-            author: person(),
-            committer: person(),
-            conflicted: false,
-            divergent: false,
-            signed: false,
-        }),
-        wiki_unreviewed: wiki.is_some(),
-        wiki,
-        sbom_spdx_name: None,
-        sbom_cyclonedx_name: None,
-        sbom_missing: None,
-        reproducibility: None,
-    };
-    let read: rest::Release = reread(&view(Some(version(WikiVersionKind::Bookmark, "v1"))));
-    assert_eq!((&*read.tag, &*read.title), ("v1", "One"));
-    let wiki = read.wiki.unwrap();
-    assert_eq!(wiki.kind, rest::WikiVersionKind::Bookmark);
-    assert_eq!(wiki.name.as_deref(), Some("v1"));
-    let commit = read.wiki_commit.unwrap();
-    assert_eq!(*commit.commit_id, *"ab".repeat(20));
-    assert_eq!(*commit.change_id, *"z".repeat(32));
-    assert!(read.wiki_unreviewed);
-    let read: rest::Release = reread(&view(None));
-    assert!(read.wiki.is_none() && read.wiki_commit.is_none() && !read.wiki_unreviewed);
-
-    // Each kind that a client sends is the one the server reads.
-    for &kind in rest::WikiVersionKind::ALL {
-        let name = matches!(
-            kind,
-            rest::WikiVersionKind::Bookmark | rest::WikiVersionKind::Change
-        );
-        let sent = rest::SetReleaseWiki {
-            wiki: rest::WikiVersion {
-                kind,
-                name: name.then(|| "docs".into()),
-            },
-        };
-        let patch: ReleasePatch = reread(&sent);
-        let wiki = patch.wiki.unwrap();
-        wiki.check().unwrap();
-        assert_eq!(reread::<rest::WikiVersion>(&wiki), sent.wiki);
-        assert!(patch.title.is_none() && !patch.publish);
-    }
 }
 
 #[test]
@@ -393,22 +241,6 @@ fn requests_read_as_the_server_types() {
     });
     assert_eq!(link.to, "nea/api#41");
     assert_eq!(link.kind, ProposalLinkKind::DependsOn);
-
-    let set: links::MergeSetRequest = reread(&rest::MergeSetRequest {
-        proposals: vec![rest::ConfirmedMerge {
-            path: "nea/api".into(),
-            number: 41,
-            head_commit_id: "ab".repeat(20),
-        }],
-    });
-    assert_eq!(
-        set.proposals,
-        [links::ConfirmedMerge {
-            path: "nea/api".into(),
-            number: 41,
-            head_commit_id: "ab".repeat(20),
-        }]
-    );
 }
 
 #[test]

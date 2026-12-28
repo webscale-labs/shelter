@@ -2,12 +2,11 @@
 
 use sea_orm::sea_query::Index;
 use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult, SqliteTransactionMode,
-    SqlxSqliteConnector, TransactionOptions, TransactionTrait,
+    ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, FromQueryResult,
+    SqliteTransactionMode, SqlxSqliteConnector, TransactionOptions, TransactionTrait,
 };
 use treat::assets::sqlx::SqlitePool;
 
-use crate::server::ci_effects::immediate;
 use crate::server::entities::{
     issue, issue_assignee, issue_type, issue_type_form_field, issue_type_label, issue_upvote,
     label, listed_admin, project, project_collaborator, project_deploy_setting, project_fetch_host,
@@ -19,7 +18,7 @@ use crate::server::entities::{
     server_signing_key, signing_key, thread_comment, user, work_item, work_item_label,
 };
 use crate::server::query::statement;
-use crate::server::typeid::{ProjectId, WorkItemId};
+use crate::server::typeid::ProjectId;
 
 /// Wraps Shelter's existing SQLite pool (shared with Treat Assets and VCS storage) as a
 /// SeaORM [`DatabaseConnection`].
@@ -27,80 +26,14 @@ pub fn connect_sqlite(pool: SqlitePool) -> DatabaseConnection {
     SqlxSqliteConnector::from_sqlx_sqlite_pool(pool)
 }
 
-/// Rebuilds `table` in the form of `ddl`, a `CREATE TABLE IF NOT EXISTS` whose `id` is
-/// `AUTOINCREMENT`, with those of `columns` that it already has. SQLite can change neither a
-/// constraint nor how IDs are given out. No later row gets an ID that the table ever had, as far as
-/// that is known, or that one of the columns in `seen` (a table that may not exist, and its column)
-/// still names.
-pub(super) async fn rebuild_table(
-    db: &DatabaseConnection,
-    table: &str,
-    ddl: &str,
-    columns: &[&str],
-    seen: &[(&str, &str)],
-) -> Result<(), DbErr> {
-    let txn = db.begin_with_options(immediate()).await?;
-    let number = async |sql: &str, value: &str| -> Result<i64, DbErr> {
-        let row = txn.query_one_raw(statement(sql, [value.into()])).await?;
-        let number = row.map(|row| row.try_get_by_index::<Option<i64>>(0));
-        Ok(number.transpose()?.flatten().unwrap_or(0))
-    };
-    let mut kept = Vec::new();
-    for column in columns {
-        let sql = format!("SELECT count(*) FROM pragma_table_info('{table}') WHERE name = ?");
-        if number(&sql, column).await? > 0 {
-            kept.push(*column);
-        }
-    }
-    let kept = kept.join(", ");
-    let next = format!("{table}_v2");
-    let create = ddl.replacen(
-        &format!("CREATE TABLE IF NOT EXISTS {table} "),
-        &format!("CREATE TABLE {next} "),
-        1,
-    );
-    for sql in [&format!("DROP TABLE IF EXISTS {next}"), &create] {
-        txn.execute_raw(statement(sql, [])).await?;
-    }
-    // `sqlite_sequence` exists from the first table on that is `AUTOINCREMENT`.
-    let mut last = number("SELECT seq FROM sqlite_sequence WHERE name = ?", table).await?;
-    for (table, column) in [(table, "id")].iter().chain(seen) {
-        let exists = "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?";
-        if number(exists, table).await? > 0 {
-            let max = format!("SELECT max({column}) FROM {table} WHERE ? <> ''");
-            last = last.max(number(&max, table).await?);
-        }
-    }
-    for sql in [
-        &format!("INSERT INTO {next} ({kept}) SELECT {kept} FROM {table}"),
-        &format!("DROP TABLE {table}"),
-        &format!("ALTER TABLE {next} RENAME TO {table}"),
-    ] {
-        txn.execute_raw(statement(sql, [])).await?;
-    }
-    txn.execute_raw(statement(
-        "DELETE FROM sqlite_sequence WHERE name = ?",
-        [table.into()],
-    ))
-    .await?;
-    txn.execute_raw(statement(
-        "INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)",
-        [table.into(), last.into()],
-    ))
-    .await?;
-    txn.commit().await
-}
-
-/// The statement that made `table`, or nothing without it.
-pub(super) async fn table_sql(db: &DatabaseConnection, table: &str) -> Result<String, DbErr> {
-    let row = db
-        .query_one_raw(statement(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
-            [table.into()],
-        ))
-        .await?;
-    let sql = row.map(|row| row.try_get_by_index(0)).transpose()?;
-    Ok(sql.unwrap_or_default())
+/// A transaction that takes SQLite's write lock up front, for all that read and then write: a deferred
+/// one fails with `database is locked` instead of waiting when another writer commits between the two.
+pub(crate) async fn write_txn(db: &DatabaseConnection) -> Result<DatabaseTransaction, DbErr> {
+    db.begin_with_options(TransactionOptions {
+        sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+        ..Default::default()
+    })
+    .await
 }
 
 /// Synchronizes Shelter's SeaORM entities against `db` in topological order without touching
@@ -149,17 +82,15 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         .register(proposal_event::Entity)
         .sync(db)
         .await?;
-    crate::server::ci::sync_schema(db).await?;
-    // Findings that were stored per commit; reports scan the closures anew.
-    db.execute_unprepared("DROP TABLE IF EXISTS shelter_cve_reports")
-        .await?;
+    crate::server::ci_automation::sync_schema(db).await?;
+    crate::server::ci_shelter_pins::sync_schema(db).await?;
     crate::server::ci_runners::sync_schema(db).await?;
     crate::server::ci_schedules::sync_schema(db).await?;
     crate::server::ci_scratch::sync_schema(db).await?;
     crate::server::ci_debug::sync_schema(db).await?;
     crate::server::ci_repro::sync_schema(db).await?;
     crate::server::scip_index::sync_schema(db).await?;
-    crate::server::lock_update::sync_schema(db).await?;
+    crate::server::lock_update::schedule::sync_schema(db).await?;
     crate::server::nix_ecosystem::sync_schema(db).await?;
     crate::server::proposals::pins::sync_schema(db).await?;
     crate::server::ci_bisect::sync_schema(db).await?;
@@ -216,69 +147,7 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         [],
     ))
     .await?;
-    share_work_item_numbers(db).await
-}
-
-/// Brings `work_item_numbers` up to date with the work items: one sequence for each project and
-/// its subprojects, in the row of the project.
-///
-/// A database from before the shared sequence can have a row for a subproject, and work items of
-/// it with numbers that the parent uses too. The row goes into the parent's, and those work items
-/// get new numbers, since `#N` names one work item of the family. A renumbered anonymous proposal
-/// keeps its ref, which `proposals.source_ref` names.
-async fn share_work_item_numbers(db: &DatabaseConnection) -> Result<(), DbErr> {
-    #[derive(FromQueryResult)]
-    struct Taken {
-        id: WorkItemId,
-        project_id: ProjectId,
-        path: String,
-        scoped_id: i32,
-    }
-    let txn = db
-        .begin_with_options(TransactionOptions {
-            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
-            ..Default::default()
-        })
-        .await?;
-    txn.execute_raw(statement(
-        "INSERT INTO work_item_numbers (project_id, last_id)
-         SELECT coalesce(p.parent_id, p.id), max(n.last_id) FROM (
-             SELECT project_id, max(scoped_id) AS last_id FROM work_items GROUP BY project_id
-             UNION ALL SELECT project_id, last_id FROM work_item_numbers
-         ) n JOIN projects p ON p.id = n.project_id GROUP BY 1
-         ON CONFLICT(project_id) DO UPDATE SET last_id = max(last_id, excluded.last_id)",
-        [],
-    ))
-    .await?;
-    txn.execute_raw(statement(
-        "DELETE FROM work_item_numbers
-         WHERE project_id IN (SELECT id FROM projects WHERE parent_id IS NOT NULL)",
-        [],
-    ))
-    .await?;
-    let taken = Taken::find_by_statement(statement(
-        "SELECT w.id, w.project_id, p.path, w.scoped_id FROM projects p
-         JOIN work_items w ON w.project_id = p.id
-         JOIN work_items o ON o.project_id = p.parent_id AND o.scoped_id = w.scoped_id
-         ORDER BY p.path, w.scoped_id",
-        [],
-    ))
-    .all(&txn)
-    .await?;
-    for item in taken {
-        let number = next_work_item_scoped_id(&txn, &item.project_id).await?;
-        tracing::warn!(
-            project = item.path,
-            "renumbered #{} to #{number}, since the parent project has a #{0} too",
-            item.scoped_id
-        );
-        txn.execute_raw(statement(
-            "UPDATE work_items SET scoped_id = ? WHERE id = ?",
-            [number.into(), item.id.as_str().into()],
-        ))
-        .await?;
-    }
-    txn.commit().await
+    Ok(())
 }
 
 /// Allocates the next `scoped_id` (`#1`, `#2`, ...) of a work item of `project_id`. A project

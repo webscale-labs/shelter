@@ -34,7 +34,6 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::StreamExt as _;
-use lru::LruCache;
 use parking_lot::Mutex;
 use shelter_proto::http::split_subproject_path;
 use tokio::sync::{Notify, OwnedMutexGuard};
@@ -45,6 +44,7 @@ use treat::axum::middleware::Next;
 use treat::axum::response::{Html, IntoResponse as _, Response};
 
 use crate::AppState;
+use crate::server::cache::ByteLru;
 use crate::server::storage::ProjectPath;
 use crate::server::{access, api, auth, error, git_http, projects, subprojects, visitors};
 
@@ -62,8 +62,8 @@ const BUDGET: usize = 64 << 20;
 /// Most bytes of one page to keep.
 const MAX_PAGE: usize = 4 << 20;
 
-/// What a page costs beside its key and its body.
-const OVERHEAD: usize = 1 << 10;
+/// About what the headers of a page take.
+const HEADERS: usize = 768;
 
 /// The mark of the render of a page for the cache, in the extensions of its request.
 #[derive(Clone)]
@@ -109,7 +109,7 @@ impl Fill {
 }
 
 pub struct PageCache {
-    pages: Mutex<Pages>,
+    pages: ByteLru<String, Arc<Page>>,
     /// Each page that renders now.
     renders: Mutex<HashMap<String, Render>>,
 }
@@ -131,11 +131,6 @@ enum Turn {
     },
 }
 
-struct Pages {
-    map: LruCache<String, Arc<Page>>,
-    total: usize,
-}
-
 struct Page {
     version: u64,
     rendered: Instant,
@@ -143,50 +138,37 @@ struct Page {
     body: Bytes,
 }
 
-impl PageCache {
-    pub fn new() -> Self {
+impl Default for PageCache {
+    fn default() -> Self {
         Self {
-            pages: Mutex::new(Pages {
-                map: LruCache::unbounded(),
-                total: 0,
-            }),
+            pages: ByteLru::new(BUDGET),
             renders: Mutex::default(),
         }
     }
+}
 
+impl PageCache {
     /// The page at `key` of `version`, also when it isn't fresh any more.
-    fn get(&self, key: &str, version: u64) -> Option<Arc<Page>> {
-        let mut pages = self.pages.lock();
-        let page = pages.map.get(key)?;
-        (page.version == version).then(|| page.clone())
+    fn get(&self, key: &String, version: u64) -> Option<Arc<Page>> {
+        self.pages.get(key).filter(|page| page.version == version)
     }
 
     fn insert(&self, key: String, page: Arc<Page>) {
-        let size = |key: &str, page: &Page| key.len() + page.body.len() + OVERHEAD;
-        let mut pages = self.pages.lock();
-        pages.total += size(&key, &page);
-        if let Some((key, old)) = pages.map.push(key, page) {
-            pages.total -= size(&key, &old);
-        }
-        while pages.total > BUDGET {
-            let Some((key, evicted)) = pages.map.pop_lru() else {
-                break;
-            };
-            pages.total -= size(&key, &evicted);
-        }
+        let size = key.len() + page.body.len() + HEADERS;
+        self.pages.insert_sized(key, page, size);
     }
 
     /// Makes every page as old as [`FRESH`].
     #[cfg(test)]
     pub(crate) fn expire(&self) {
-        for (_, page) in self.pages.lock().map.iter_mut() {
+        self.pages.update(|page| {
             *page = Arc::new(Page {
                 version: page.version,
                 rendered: page.rendered.checked_sub(FRESH).unwrap(),
                 headers: page.headers.clone(),
                 body: page.body.clone(),
             });
-        }
+        });
     }
 
     /// The turn to render the page at `key`, for a user or a visitor.
@@ -562,8 +544,8 @@ pub async fn hint_account(request: Request, next: Next) -> Response {
     let signed_in = headers
         .get_all(header::SET_COOKIE)
         .iter()
-        .filter_map(session)
-        .last();
+        .rev()
+        .find_map(session);
     if let Some(signed_in) = signed_in {
         let cookie = if signed_in {
             format!("{HINT}=1; Path=/; Max-Age=31536000; SameSite=Lax")

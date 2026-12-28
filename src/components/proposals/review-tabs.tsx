@@ -382,8 +382,8 @@ export async function ProposalChanges({ path, detail, searchParams, progress, vi
   const changes = unmergedChanges(detail);
   const requested = searchParams.get("change");
   const selectedId =
-    (requested && changes.some((row) => row.changeId === requested) ? requested : null) ??
-    changes.at(-1)?.changeId ??
+    (requested && changes.includes(requested) ? requested : null) ??
+    changes.at(-1) ??
     null;
   const selectedCommit = selectedId ? commitOfChange(detail, selectedId) : null;
   const selectedGroup = selectedId ? groupOfChange(detail, selectedId) : null;
@@ -423,8 +423,8 @@ export async function ProposalChanges({ path, detail, searchParams, progress, vi
   const files = diff ? diff.files.map((file) => toDiffFile(file, ownerChange)) : [];
   const loaded = range && diff ? await loadRangeThreads(path, number, range) : await loadThreads(path, number);
   const threadList = "failed" in loaded ? null : loaded.threads;
-  const selectedIndex = changes.findIndex((change) => change.changeId === selectedId);
-  const scopedChanges = new Set(scope === "group" ? selectedGroup?.change_ids : changes.slice(0, selectedIndex + 1).map((change) => change.changeId));
+  const upToSelected = selectedId ? changes.slice(0, changes.indexOf(selectedId) + 1) : [];
+  const scopedChanges = new Set(scope === "group" ? selectedGroup?.change_ids : upToSelected);
   const threadsInDiff = diff && threadList ? threadsFor(threadList, diff, toCommit, commitDiff)
     .filter((thread) => commitDiff || scopedChanges.has(thread.change_id)) : [];
   const inlineLines = diff && !("failed" in loaded) && loaded.lines !== null
@@ -553,24 +553,12 @@ export async function ProposalChanges({ path, detail, searchParams, progress, vi
                     </Badge>
                   )}
                   <span className="ms-auto flex items-center gap-2">
-                    {neighbours.older ? (
-                      <Button size="sm" variant="secondary" render={<a href={href(neighbours.older)} />}>
-                        Older
+                    {([["Older", neighbours.older], ["Newer", neighbours.newer]] as const).map(([label, change]) => (
+                      <Button key={label} size="sm" variant="secondary" disabled={change === null}
+                        render={change === null ? undefined : <a href={href(change)} />}>
+                        {label}
                       </Button>
-                    ) : (
-                      <Button size="sm" variant="secondary" disabled>
-                        Older
-                      </Button>
-                    )}
-                    {neighbours.newer ? (
-                      <Button size="sm" variant="secondary" render={<a href={href(neighbours.newer)} />}>
-                        Newer
-                      </Button>
-                    ) : (
-                      <Button size="sm" variant="secondary" disabled>
-                        Newer
-                      </Button>
-                    )}
+                    ))}
                   </span>
                 </div>
                 <h3 className="text-body font-bold text-foreground">{selectedCommit.description || "(no description)"}</h3>
@@ -915,9 +903,10 @@ export async function ProposalEvolution({ path, detail, searchParams }: Proposal
             <Card size="sm" className="gap-2 px-3.5 py-3">
               <span className="text-label font-bold">Addressed comments</span>
               <p className="text-caption text-muted-foreground">
-                {addressed.length} {addressed.length === 1 ? "thread was" : "threads were"} rewritten
-                since {from === to ? `rev ${to}` : `rev ${from}`} and is shown beside the change it
-                was ported to.
+                {addressed.length === 1
+                  ? "1 thread was rewritten"
+                  : `${addressed.length} threads were rewritten`}{" "}
+                since rev {from}, shown beside the new change.
               </p>
             </Card>
           )}

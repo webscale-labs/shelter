@@ -110,7 +110,7 @@ impl CommitSignature {
 }
 
 /// A registered key and its owner.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, FromQueryResult)]
 pub struct Signer {
     pub key_id: SigningKeyId,
     /// The SHA-256 fingerprint of the key.
@@ -130,21 +130,13 @@ struct Keys {
     server_keys: HashSet<String>,
 }
 
-#[derive(FromQueryResult)]
-struct KeyRow {
-    id: SigningKeyId,
-    user_id: UserId,
-    username: String,
-    fingerprint: String,
-}
-
 impl KeyRing {
     /// The registered keys of every user without a ban, and the server's keys that are not
     /// revoked.
     pub async fn load<C: ConnectionTrait>(db: &C) -> Result<KeyRing, DbErr> {
-        let rows = KeyRow::find_by_statement(Statement::from_string(
+        let rows = Signer::find_by_statement(Statement::from_string(
             db.get_database_backend(),
-            "SELECT k.id, k.user_id, u.username, k.fingerprint
+            "SELECT k.id AS key_id, k.user_id, u.username, k.fingerprint
              FROM signing_keys k JOIN users u ON u.id = k.user_id
              WHERE NOT EXISTS (
                  SELECT 1 FROM treat_auth_accounts a WHERE a.user_id = k.user_id AND a.banned
@@ -154,17 +146,7 @@ impl KeyRing {
         .await?;
         let keys = rows
             .into_iter()
-            .map(|row| {
-                (
-                    row.fingerprint.clone(),
-                    Signer {
-                        key_id: row.id,
-                        fingerprint: row.fingerprint,
-                        user_id: row.user_id,
-                        username: row.username,
-                    },
-                )
-            })
+            .map(|signer| (signer.fingerprint.clone(), signer))
             .collect();
         let server_keys = server_signing_key::Entity::find()
             .select_only()

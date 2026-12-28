@@ -442,6 +442,8 @@ pub struct TextLimits {
     pub total: u64,
     /// Reading stops after the file that is being read at this time.
     pub time: Duration,
+    /// How long it may take to parse one file.
+    pub page_time: Duration,
 }
 
 impl TextLimits {
@@ -542,15 +544,17 @@ impl Snapshot {
                         let bytes = backend.read_file_bytes(id).await.map_err(backend_err)?;
                         let max = TextLimits::memory(limits.file);
                         let document = match files::text(&bytes) {
-                            Some(source) => match worker.page(source, max).await {
-                                Ok(document) => document.map(Arc::new),
-                                Err(Failure::Time | Failure::Crashed) => None,
-                                Err(Failure::Busy) => {
-                                    *text = PageText::Unread;
-                                    return Ok((texts, Some(ReadLimit::Time)));
+                            Some(source) => {
+                                match worker.page(source, max, limits.page_time).await {
+                                    Ok(document) => document.map(Arc::new),
+                                    Err(Failure::Time | Failure::Crashed) => None,
+                                    Err(Failure::Busy) => {
+                                        *text = PageText::Unread;
+                                        return Ok((texts, Some(ReadLimit::Time)));
+                                    }
+                                    Err(failure) => return Err(failure.into()),
                                 }
-                                Err(failure) => return Err(failure.into()),
-                            },
+                            }
                             None => None,
                         };
                         FileText {

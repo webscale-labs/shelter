@@ -6,9 +6,9 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import type { CheckStatus } from "$/ci";
 import type { ProposalLinkKind } from "$/enums";
 import type { ProposalLink, ProposalLinks } from "$/proposals/links";
-import { type ProposalPinsView, proposalPins, updateProposalPin } from "$/proposals/pins";
+import { proposalPins, updateProposalPin } from "$/proposals/pins";
 import { addProposalLink, removeHiddenProposalLinks, removeProposalLink } from "$/proposals/rpc";
-import { errorMessage } from "@/components/problem";
+import { useLoad } from "@/components/requests";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -45,31 +45,11 @@ export function LinkedProposals({ path, number, links, editable }: {
 }) {
   const heading = React.useRef<HTMLHeadingElement>(null);
   const [status, setStatus] = React.useState("");
-  const [pins, setPins] = React.useState<ProposalPinsView | null>(null);
-  const [pinsError, setPinsError] = React.useState<string | null>(null);
-  const loads = React.useRef(0);
-  const pinAction = useAction({ toastErrors: true });
-
-  const loadPins = React.useCallback(() => {
-    const load = ++loads.current;
-    proposalPins(path, number).then(
-      (data) => {
-        if (load !== loads.current) return;
-        setPins(data);
-        setPinsError(null);
-      },
-      (error: unknown) => {
-        if (load === loads.current) setPinsError(errorMessage(error));
-      },
-    );
-  }, [path, number]);
   // A link that was added or removed changes what the pins say, too.
-  React.useEffect(() => {
-    loadPins();
-    return () => {
-      loads.current += 1;
-    };
-  }, [loadPins, links]);
+  const { data: pins, error: pinsError, reload: reloadPins } = useLoad(() => proposalPins(path, number), [path, number], {
+    refreshOn: [links],
+  });
+  const pinAction = useAction({ toastErrors: true });
 
   const notablePins = pins?.pins.filter((p) => p.status !== "branch") ?? [];
   const groups = linkGroups(links);
@@ -112,7 +92,7 @@ export function LinkedProposals({ path, number, links, editable }: {
                             () => updateProposalPin(path, number, pin.input),
                             () => {
                               setStatus(`Updated pin ${pin.input}.`);
-                              loadPins();
+                              reloadPins();
                             },
                           )
                         }
@@ -132,7 +112,7 @@ export function LinkedProposals({ path, number, links, editable }: {
                             () => addProposalLink(path, number, targetRef, "depends_on"),
                             () => {
                               setStatus(`This depends on ${targetRef} now.`);
-                              loadPins();
+                              reloadPins();
                             },
                           );
                         }}

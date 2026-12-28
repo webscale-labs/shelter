@@ -10,6 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use shelter_effects::{Cgroups, SandboxConfig};
 use shelter_proto::runner::{
     CacheClear, ClaimedJob, CompleteRequest, CredentialHit, HeartbeatRequest, PollAnswer,
     PollRequest, ReproOutcome, ReproOutput, ReproStatus, RunnerJobKind, RunnerJobStatus, ScipBuild,
@@ -17,8 +18,8 @@ use shelter_proto::runner::{
 };
 use shelter_runner::archive::extract_source_tar_gz;
 use shelter_runner::backend::{
-    BackendSessionSpec, CgroupSelection, CheckOutcome, EvalFailure, EvalOutput, PlaypenBackend,
-    PlaypenBackendConfig, ProgressCallback, SandboxBackend, SandboxSession,
+    BackendSessionSpec, CheckOutcome, EvalFailure, EvalOutput, PlaypenBackend, ProgressCallback,
+    SandboxBackend, SandboxSession,
 };
 use shelter_runner::client::RunnerClient;
 use shelter_runner::worker::{WorkerConfig, WorkerPool, execute_job};
@@ -27,7 +28,8 @@ use treat::axum::Router;
 use treat::axum::routing::{get, post};
 use treat::form::ValidatedForm;
 
-use super::fixture::ProjectFixture;
+use super::ci_debug::vm;
+use super::fixture::{ProjectFixture, stored_manifest};
 use super::git_http::spawn_server;
 use super::objects::Objects;
 use super::update;
@@ -42,11 +44,12 @@ use crate::routes::{
 use crate::server::ci;
 use crate::server::ci_automation;
 use crate::server::ci_effects;
+use crate::server::ci_evaluations;
 use crate::server::ci_options::clear_build_cache;
 use crate::server::ci_repro;
 use crate::server::ci_runner_api::{end_abandoned_jobs, reap_expired_leases};
 use crate::server::ci_runners::{self, CreatedCiRunner};
-use crate::server::lock_update::finished_checks_passed;
+use crate::server::lock_update::auto_merge::finished_checks_passed;
 use crate::server::nix_cache;
 use crate::server::project_data::ProjectFiles;
 use crate::server::proposals::rows;
@@ -83,7 +86,7 @@ pub(super) struct FakeVm {
 impl FakeVm {
     pub(super) fn new(script: Script) -> Arc<Self> {
         Arc::new(Self {
-            scratch: tempfile::tempdir().unwrap(),
+            scratch: shelter_testing::temp_dir(),
             script,
             calls: Arc::default(),
         })
@@ -321,7 +324,7 @@ impl SandboxSession for FakeSession {
 }
 
 pub(super) fn drv(name: &str) -> String {
-    let letter = name.bytes().map(|byte| u32::from(byte)).sum::<u32>() % 10;
+    let letter = name.bytes().map(u32::from).sum::<u32>() % 10;
     format!("/nix/store/{}-{name}.drv", letter.to_string().repeat(32))
 }
 
@@ -391,7 +394,7 @@ pub(super) fn manifest(outputs_of: &[(&str, &str, &str)]) -> Value {
     let outputs: Vec<Value> = outputs_of
         .iter()
         .map(|(kind, name, built)| {
-            let fingerprint = (*kind == "effects").then(|| r#"{"trigger":"push"}"#);
+            let fingerprint = (*kind == "effects").then_some(r#"{"trigger":"push"}"#);
             json!({ "kind": kind, "system": SYSTEM, "name": name, "derivation": drv(built),
                     "fingerprint": fingerprint })
         })
@@ -835,12 +838,12 @@ async fn a_trunk_build_adds_unchanged_packages_that_the_cache_lost() {
     let rerun = async |commit: &str| {
         let viewer = super::guard(&context, &web).await;
         let path = r.f.path.to_owned();
-        ci_automation::run_trunk_checks(&web, viewer, path, commit.to_owned()).await
+        ci_evaluations::run_trunk_checks(&web, viewer, path, commit.to_owned()).await
     };
     let offered = async |commit: &str| {
         let viewer = super::guard(&context, &web).await;
         let path = r.f.path.to_owned();
-        let page = ci_automation::flake_evaluation(&web, viewer, path, commit.to_owned());
+        let page = ci_evaluations::flake_evaluation(&web, viewer, path, commit.to_owned());
         page.await.unwrap().unwrap().can_run_checks
     };
     assert_eq!((offered(&old).await, offered(&new).await), (false, true));
@@ -877,20 +880,21 @@ async fn trunk_checks_start_again_although_another_system_waits_for_its_runner()
     let other = r.queue("trunk", &commit, None, None).await;
     db.execute_unprepared(&format!(
         "UPDATE sandbox_jobs SET job_key = '1:{SYSTEM}', status = 'failed', attempt = 2,
-             manifest = '{{\"outputs\":[]}}' WHERE id = {failed};
-         UPDATE sandbox_jobs SET job_key = '1', target_system = 'x86_64-linux' WHERE id = {other}"
+             manifest = '{}' WHERE id = {failed};
+         UPDATE sandbox_jobs SET job_key = '1', target_system = 'x86_64-linux' WHERE id = {other}",
+        stored_manifest(&manifest(&[]))
     ))
     .await
     .unwrap();
     let (web, _, context) = super::auth::signed_in_leah(&r.f.store).await;
     let offered = async || {
         let viewer = super::guard(&context, &web).await;
-        let page = ci_automation::flake_evaluation(&web, viewer, r.f.path.into(), commit.clone());
+        let page = ci_evaluations::flake_evaluation(&web, viewer, r.f.path.into(), commit.clone());
         page.await.unwrap().unwrap().can_run_checks
     };
     let start = async || {
         let viewer = super::guard(&context, &web).await;
-        ci_automation::run_trunk_checks(&web, viewer, r.f.path.into(), commit.clone()).await
+        ci_evaluations::run_trunk_checks(&web, viewer, r.f.path.into(), commit.clone()).await
     };
     assert!(offered().await);
     start().await.unwrap();
@@ -929,7 +933,7 @@ async fn a_package_that_the_cache_cannot_get_is_tried_a_few_times() {
             [
                 r.project.as_str().into(),
                 commit.as_str().into(),
-                manifest(&[("packages", "lib", "lib")]).to_string().into(),
+                stored_manifest(&manifest(&[("packages", "lib", "lib")])).into(),
             ],
         ))
         .await
@@ -1108,7 +1112,7 @@ async fn a_failure_counts_only_in_a_new_vm_and_the_page_says_why() {
         assert_eq!(tries().await, expected);
     }
     let user = &r.f.alice.user.id;
-    let page = ci_automation::flake_evaluation_inner(&r.f.state, user, r.f.path, &commit);
+    let page = ci_evaluations::flake_evaluation_inner(&r.f.state, user, r.f.path, &commit);
     let outputs = page.await.unwrap().unwrap().outputs;
     let failed: Vec<_> = outputs
         .iter()
@@ -1356,10 +1360,7 @@ async fn a_proposal_check_keeps_its_report_graph_and_closures() {
     let tip = hex::encode(tip);
     let input =
         json!({ "title": "t", "body": "", "cuts": [], "source": { "bookmark": "feature" } });
-    let (status, detail) =
-        r.f.rest(&r.f.alice, "POST", "proposals", &[], Some(input))
-            .await;
-    assert_eq!(status, 201, "{detail}");
+    r.f.propose(&r.f.alice, input).await;
     r.f.state
         .db
         .execute_unprepared("DELETE FROM sandbox_jobs WHERE kind <> 'trunk'")
@@ -1394,8 +1395,8 @@ async fn a_proposal_check_keeps_its_report_graph_and_closures() {
         r.f.state
             .db
             .query_one_raw(statement(
-                "SELECT status, report, build_graph FROM proposal_ci_runs WHERE commit_id = ?",
-                [tip.as_str().into()],
+                "SELECT status, report, build_graph FROM sandbox_jobs WHERE id = ?",
+                [job.into()],
             ))
             .await
             .unwrap()
@@ -1539,10 +1540,7 @@ async fn a_proposal_passes_once_the_checks_of_every_system_have() {
     let tip = hex::encode(tip);
     let input =
         json!({ "title": "t", "body": "", "cuts": [], "source": { "bookmark": "feature" } });
-    let (status, detail) =
-        r.f.rest(&r.f.alice, "POST", "proposals", &[], Some(input))
-            .await;
-    assert_eq!(status, 201, "{detail}");
+    r.f.propose(&r.f.alice, input).await;
     let drop_evaluations = "DELETE FROM sandbox_jobs WHERE kind = 'eval'";
     db.execute_unprepared(drop_evaluations).await.unwrap();
 
@@ -1701,7 +1699,7 @@ async fn builds_and_evaluations_survive_the_gap_between_two_runners() {
     let visit = async || {
         let viewer = super::guard(&context, &web).await;
         let path = r.f.path.to_owned();
-        let page = ci_automation::evaluate_flake(&web, viewer, path, commit.clone());
+        let page = ci_evaluations::evaluate_flake(&web, viewer, path, commit.clone());
         format!("{:?}", page.await.unwrap().status)
     };
     let remove = async |runner: &CreatedCiRunner| {
@@ -1943,7 +1941,7 @@ async fn one_effect_of_a_bookmark_runs_at_a_time_and_survives_a_restart() {
         .heartbeat(&claimed.job_id, &claimed.lease_token, &heartbeat)
         .await
         .unwrap();
-    ci::mark_interrupted(&r.f.state.db).await.unwrap();
+    ci_automation::recover(&r.f.state.db).await.unwrap();
     assert_eq!(r.status(jobs[0]).await, "running");
     // The runner is gone: the effect does not run again by itself, and the next one may start.
     reap().await;
@@ -1979,15 +1977,12 @@ async fn an_effect_whose_runner_was_disabled_still_records_what_it_used() {
         }],
         ..CompleteRequest::new(RunnerJobStatus::Cancelled, String::new())
     };
-    let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON secret_audit_events
-                  BEGIN SELECT RAISE(ABORT, 'the disk is full'); END";
-    r.f.state.db.execute_unprepared(refuse).await.unwrap();
+    super::refuse(&r.f.state.db, "INSERT ON secret_audit_events").await;
     let client = r.client(&runner);
     let accept = async {
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(r.status(job).await, "running", "not without its audit log");
-        let accept = "DROP TRIGGER refuse";
-        r.f.state.db.execute_unprepared(accept).await.unwrap();
+        super::accept(&r.f.state.db).await;
     };
     let (completed, ()) = tokio::join!(client.complete(&claimed, &request), accept);
     completed.unwrap();
@@ -2041,7 +2036,7 @@ async fn a_pinned_tree_arrives_as_the_runner_unpacks_it() {
         .download_pinned_tree(&job, &job.pinned_trees[0])
         .await
         .unwrap();
-    let target = tempfile::tempdir().unwrap();
+    let target = shelter_testing::temp_dir();
     extract_source_tar_gz(&archive, target.path()).unwrap();
     let read = |path: &str| std::fs::read_to_string(target.path().join(path)).unwrap();
     assert_eq!(
@@ -2130,7 +2125,7 @@ struct Left {
 /// Has `run` do all jobs that are queued, after each step.
 async fn work(f: &ProjectFixture, run: impl AsyncFn()) -> Left {
     let project = f.project().await;
-    let id = rows::project_id(&*project);
+    let id = rows::project_id(&project);
     let db = &f.state.db;
     let mut objects = Objects::new();
     let files = [("flake.nix", FLAKE), ("value", "one\n")];
@@ -2156,10 +2151,7 @@ async fn work(f: &ProjectFixture, run: impl AsyncFn()) -> Left {
         .await;
     let input =
         json!({ "title": "t", "body": "", "cuts": [], "source": { "bookmark": "feature" } });
-    let (status, detail) = f
-        .rest(&f.alice, "POST", "proposals", &[], Some(input))
-        .await;
-    assert_eq!(status, 201, "{detail}");
+    f.propose(&f.alice, input).await;
     run().await;
 
     let built = project
@@ -2239,12 +2231,12 @@ impl RemoteVms {
         let server = ci_runners::SERVER;
         let created =
             ci_runners::create_runner(&r.f.state.db, None, "vm", &systems, &[], 1, server).await;
-        let state = tempfile::tempdir().unwrap();
-        let backend = PlaypenBackend::open(PlaypenBackendConfig {
+        let state = shelter_testing::temp_dir();
+        let backend = PlaypenBackend::open(SandboxConfig {
             vmm: std::env::var_os("PLAYPEN_VMM").unwrap().into(),
             image: std::env::var_os("PLAYPEN_TEST_NIX_IMAGE").unwrap().into(),
             state_dir: state.path().to_owned(),
-            cgroup: CgroupSelection::Off,
+            cgroups: Cgroups::Off,
             cpus: 2,
             memory_mib: 2048,
             check_timeout_secs: 300,
@@ -2339,10 +2331,7 @@ async fn a_broken_tack_package_fails_the_check(f: &ProjectFixture, run: impl Asy
 async fn failed_check_of_feature(f: &ProjectFixture, run: impl AsyncFn()) -> String {
     let input =
         json!({ "title": "t", "body": "", "cuts": [], "source": { "bookmark": "feature" } });
-    let (status, detail) = f
-        .rest(&f.alice, "POST", "proposals", &[], Some(input))
-        .await;
-    assert_eq!(status, 201, "{detail}");
+    f.propose(&f.alice, input).await;
     run().await;
     let sql = "SELECT status, log FROM sandbox_jobs WHERE kind = 'proposal'";
     let job = f.state.db.query_one_raw(statement(sql, [])).await;
@@ -2358,47 +2347,40 @@ async fn failed_check_of_feature(f: &ProjectFixture, run: impl AsyncFn()) -> Str
 /// Needs what the tests of playpen-nix need, and skips itself without it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_output_that_does_not_evaluate_fails_the_check_on_every_runner() {
-    let mut local = ProjectFixture::new("alice/tack-local").await;
-    let Some(runner) = super::ci_debug::vm::runner(&local.state) else {
+    let Some((tack, tack_runner)) = vm::local("alice/tack-local", vm::runner).await else {
         return;
     };
-    local.state.ci = Some(runner.clone());
-    local.app = super::router(local.state.clone());
-    a_broken_tack_package_fails_the_check(&local, async || {
-        super::ci_debug::vm::run_jobs(&local.state, &runner).await
-    })
-    .await;
-
-    let r = Runners::new("alice/tack-remote").await;
-    let remote = RemoteVms::new(&r).await;
-    a_broken_tack_package_fails_the_check(&r.f, async || remote.run_jobs(&r).await).await;
-
-    let mut local = ProjectFixture::new("alice/home-local").await;
-    local.state.ci = super::ci_debug::vm::runner(&local.state);
-    let runner = local.state.ci.clone().unwrap();
-    local.app = super::router(local.state.clone());
-    a_broken_home_fails_the_check(&local, async || {
-        super::ci_debug::vm::run_jobs(&local.state, &runner).await
-    })
-    .await;
-    let r = Runners::new("alice/home-remote").await;
-    let remote = RemoteVms::new(&r).await;
-    a_broken_home_fails_the_check(&r.f, async || remote.run_jobs(&r).await).await;
+    let home = vm::local("alice/home-local", vm::runner).await;
+    let (home, home_runner) = home.unwrap();
+    let r_tack = Runners::new("alice/tack-remote").await;
+    let r_home = Runners::new("alice/home-remote").await;
+    let (vms_tack, vms_home) = (RemoteVms::new(&r_tack).await, RemoteVms::new(&r_home).await);
+    tokio::join!(
+        a_broken_tack_package_fails_the_check(&tack, async || {
+            vm::run_jobs(&tack.state, &tack_runner).await
+        }),
+        a_broken_home_fails_the_check(&home, async || {
+            vm::run_jobs(&home.state, &home_runner).await
+        }),
+        a_broken_tack_package_fails_the_check(&r_tack.f, async || {
+            vms_tack.run_jobs(&r_tack).await
+        }),
+        a_broken_home_fails_the_check(&r_home.f, async || vms_home.run_jobs(&r_home).await),
+    );
 }
 
 /// Needs what the tests of playpen-nix need, and skips itself without it.
 #[tokio::test(flavor = "multi_thread")]
 async fn this_server_and_a_remote_runner_leave_the_same_in_real_vms() {
-    let mut local = ProjectFixture::new("alice/demo").await;
-    let Some(runner) = super::ci_debug::vm::runner(&local.state) else {
+    let Some((local, runner)) = vm::local("alice/demo", vm::runner).await else {
         return;
     };
-    local.state.ci = Some(runner.clone());
-    local.app = super::router(local.state.clone());
-    let here = work(&local, async || {
-        super::ci_debug::vm::run_jobs(&local.state, &runner).await
-    })
-    .await;
+    let r = Runners::new("alice/remote").await;
+    let remote = RemoteVms::new(&r).await;
+    let (here, there) = tokio::join!(
+        work(&local, async || vm::run_jobs(&local.state, &runner).await),
+        work(&r.f, async || remote.run_jobs(&r).await),
+    );
     let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
     let expected = Left {
         jobs: vec![
@@ -2423,9 +2405,5 @@ async fn this_server_and_a_remote_runner_leave_the_same_in_real_vms() {
         restored: vec!["app".into(), "default".into(), "random".into()],
     };
     assert_eq!(here, expected);
-
-    let r = Runners::new("alice/remote").await;
-    let remote = RemoteVms::new(&r).await;
-    let there = work(&r.f, async || remote.run_jobs(&r).await).await;
     assert_eq!(there, expected);
 }

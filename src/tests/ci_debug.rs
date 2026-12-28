@@ -47,11 +47,7 @@ async fn mint(f: &ProjectFixture, user: &TestUser, job: i64) -> (TestUser, Strin
 }
 
 async fn commit(f: &ProjectFixture) -> Bytes {
-    let mut objects = Objects::new();
-    let commit = objects.commit_files(1, &[], "init", &[("README", "hi")]);
-    f.push(objects, vec![update("main", None, Some(&commit))])
-        .await;
-    commit
+    f.push_files(&[("README", "hi")]).await
 }
 
 #[tokio::test]
@@ -255,8 +251,6 @@ pub(super) mod vm {
     use super::*;
     use crate::server::ci::Runner;
     use crate::server::ci_automation;
-    use crate::server::ci_debug::DebugHub;
-    use crate::server::ci_options::DebugOptions;
     use crate::server::enums::ProjectSecretKind;
     use crate::server::project_data::ProjectFiles;
     use crate::server::secrets::{self, UpsertProjectSecret};
@@ -328,6 +322,18 @@ pub(super) mod vm {
         }
     }
 
+    /// A project of a server that runs CI itself, with `runner`.
+    pub(in crate::tests) async fn local(
+        path: &'static str,
+        runner: impl Fn(&AppState) -> Option<Arc<Runner>>,
+    ) -> Option<(ProjectFixture, Arc<Runner>)> {
+        let mut f = ProjectFixture::new(path).await;
+        let runner = runner(&f.state)?;
+        f.state.ci = Some(runner.clone());
+        f.app = crate::tests::router(f.state.clone());
+        Some((f, runner))
+    }
+
     pub(in crate::tests) async fn run_jobs(state: &AppState, runner: &Arc<Runner>) {
         while ci_automation::run_next(state, runner).await.unwrap() {}
     }
@@ -348,11 +354,7 @@ pub(super) mod vm {
 
     /// A project with `flake` whose jobs, in contrast to those of other tests, run here.
     async fn project(flake: &str) -> Option<(ProjectFixture, Arc<Runner>)> {
-        let mut f = ProjectFixture::new("alice/demo").await;
-        let runner = runner(&f.state)?;
-        f.state.ci = Some(runner.clone());
-        f.state.debug_hub = DebugHub::new(DebugOptions::default());
-        f.app = crate::tests::router(f.state.clone());
+        let (f, runner) = local("alice/demo", runner).await?;
         let mut objects = Objects::new();
         let files = [("flake.nix", flake), ("value", "bad\n")];
         let commit = objects.commit_files(1, &[], "init", &files);
@@ -383,8 +385,7 @@ pub(super) mod vm {
             value: "live-value".into(),
             dry_run_value: Some("dry-value".into()),
         };
-        let path = f.project_path();
-        secrets::upsert(&f.state, &f.alice.user, &path, secret)
+        secrets::upsert(&f.state, &f.alice.user, f.path, secret)
             .await
             .unwrap();
         run_jobs(&f.state, &runner).await;

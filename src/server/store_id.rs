@@ -376,7 +376,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_starts_only_beside_the_files_of_its_database() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = shelter_testing::temp_dir();
         let data = dir.path();
         let storage = serve(data, local(data)).await.unwrap();
         let project = temp_project(&storage, "alice/tools").await;
@@ -403,7 +403,7 @@ mod tests {
         assert!(err.contains("is missing or new"), "{err}");
 
         // So is that of another server.
-        let other = tempfile::tempdir().unwrap();
+        let other = shelter_testing::temp_dir();
         close(serve(other.path(), local(other.path())).await.unwrap()).await;
         lose_database(data);
         backup(other.path(), &data.join("shelter.db")).await;
@@ -440,7 +440,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_files_of_projects_keep_a_new_database_out_too() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = shelter_testing::temp_dir();
         let data = dir.path();
         let state = data.join("effect-state/project");
         std::fs::create_dir_all(&state).unwrap();
@@ -502,7 +502,7 @@ mod tests {
             access_key: "key".into(),
             secret_key: "secret".into(),
         };
-        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (first, second) = (shelter_testing::temp_dir(), shelter_testing::temp_dir());
         for _ in 0..2 {
             close(serve(first.path(), blobs()).await.unwrap()).await;
         }

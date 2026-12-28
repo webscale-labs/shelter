@@ -25,7 +25,7 @@
 //!    SQLite's write lock and reads the wiki's latest operation, so the pin is stored only if the
 //!    bookmark is still where [`plan`] found it (else `409 stale_state`). A push or a merge that
 //!    looked for pins before is refused by
-//!    [`Storage::publish_op_under`](crate::server::storage::Storage::publish_op_under), and looks
+//!    [`Storage::publish_checked`](crate::server::storage::Storage::publish_checked), and looks
 //!    again.
 //!
 //! What a release without an explicit version gets depends on the wiki:
@@ -44,7 +44,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use bytes::Bytes;
 use jj_lib::backend::CommitId;
 use jj_lib::index::IndexError;
 use jj_lib::object_id::ObjectId as _;
@@ -64,7 +63,7 @@ use crate::server::entities::{project, release, release_subproject_pin};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::project::Project;
 use crate::server::projects;
-use crate::server::proposals::rows::{self, project_id, view_target};
+use crate::server::proposals::rows::{self, project_id};
 use crate::server::proposals::service::publish_server;
 use crate::server::push::path_conflict;
 use crate::server::query::statement;
@@ -219,12 +218,6 @@ pub struct Rewritten {
     pub pinned: CommitInfo,
     /// What the change has now.
     pub current: CommitInfo,
-}
-
-impl Planned {
-    fn commit_id(&self) -> Bytes {
-        Bytes::copy_from_slice(self.commit.id.as_bytes())
-    }
 }
 
 /// The pin for the release `tag` of `project` with the version `version`, or `None` for no pin
@@ -493,27 +486,22 @@ fn unresolved(revision: &str, err: ResolveError) -> ApiError {
 /// Makes the wiki hold what `planned` pins: creates its bookmark, or keeps the commit of a fixed
 /// change from being pruned. It writes nothing for a bookmark that exists.
 pub async fn prepare(state: &AppState, planned: &Planned, tag: &str) -> ApiResult<()> {
-    let commit = planned.commit_id();
+    let commit = &planned.commit.id;
     let (updates, pins) = match &planned.bookmark {
         Some(_) if !planned.creates => return Ok(()),
         Some(name) => {
-            let update = pb::RefUpdate {
-                name: name.clone(),
-                expected: None,
-                new_target: Some(pb::RefTarget::normal(commit)),
-                force: false,
-            };
-            (vec![(pb::RefKind::Bookmark, update)], Vec::new())
+            let update = rows::ref_update(pb::RefKind::Bookmark, name, None, Some(commit));
+            (vec![update], Vec::new())
         }
-        None => (Vec::new(), vec![commit]),
+        None => (Vec::new(), vec![rows::id_bytes(commit)]),
     };
     let description = format!("wiki version of release {tag}");
-    publish_server(state, &planned.wiki, updates, pins, Vec::new(), description).await?;
+    publish_server(state, &planned.wiki, updates, pins, description).await?;
     Ok(())
 }
 
 /// Replaces the pin of `release` with `planned`, or drops it for `None`. `txn` must hold SQLite's
-/// write lock from its start ([`projects::write_txn`]). It fails with `409 stale_state` if the
+/// write lock from its start ([`write_txn`](crate::server::db::write_txn)). It fails with `409 stale_state` if the
 /// bookmark is no longer where [`plan`] found it, if the wiki is gone, or if the release no longer
 /// shows the commit that it should keep.
 pub async fn store(
@@ -549,8 +537,8 @@ pub async fn store(
     };
     let view = latest_view(txn, &planned.wiki).await?.ok_or_else(stale)?;
     if let Some(name) = &planned.bookmark {
-        let target = view_target(&view, pb::RefKind::Bookmark, name);
-        if target.and_then(pb::RefTarget::as_normal) != Some(&planned.commit_id()) {
+        let shown = rows::ref_commit(&view, pb::RefKind::Bookmark, name);
+        if shown.as_ref() != Some(&planned.commit.id) {
             return Err(stale());
         }
     }

@@ -3,10 +3,9 @@ use std::sync::Arc;
 use treat::axum::body::Body;
 use treat::axum::extract::State;
 use treat::axum::http::HeaderMap;
-use treat::axum::response::Response;
 
 use crate::AppState;
-use crate::server::ci_runner_api;
+use crate::server::ci_runner_api::{self, Answer};
 
 /// Records the final status, manifest, report, and log tail of a leased CI job.
 pub async fn handler(
@@ -14,6 +13,6 @@ pub async fn handler(
     headers: HeaderMap,
     params: super::Params,
     body: Body,
-) -> Response {
+) -> Answer {
     ci_runner_api::handle_complete(&state, headers, &params.id, body).await
 }

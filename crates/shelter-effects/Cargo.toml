@@ -1,6 +1,6 @@
 [package]
 name = "shelter-effects"
-description = "Runs Hercules CI effects in Playpen microVMs, for the Shelter server and its remote runners"
+description = "The CI sandbox and the Hercules CI effects that the Shelter server and its remote runners run in Playpen microVMs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,7 @@ base64 = "0.22"
 bytes.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+filetime = "0.2"
 getrandom = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
@@ -33,4 +34,8 @@ playpen = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "52719
 playpen-nix = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "52719e8aa7cb0b28a7a4c16a00318689ff587704" }
 
 [dev-dependencies]
+shelter-testing.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

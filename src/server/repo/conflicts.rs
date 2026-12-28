@@ -328,10 +328,9 @@ pub(super) async fn conflict_data(
         | ConflictKind::Type => {
             let mut described = Vec::with_capacity(simple.as_slice().len());
             for term in simple.iter() {
-                described.push(describe(store, path, term.as_ref(), kind).await?);
+                described.push((describe(store, path, term.as_ref(), kind).await?, false));
             }
-            let (bases, sides) = Merge::from_vec(described).into_removes_adds();
-            let region = conflict_region(sides, bases, &simple_labels, |_| false);
+            let region = conflict_region(Merge::from_vec(described), &simple_labels);
             if region.line_count() > max_lines {
                 (Vec::new(), true)
             } else {
@@ -453,14 +452,11 @@ fn content_regions(
         if hunk.as_slice().len() > left {
             return Ok((regions, true));
         }
-        let no_eol = |content: &BString| content.last().is_some_and(|last| *last != b'\n');
-        let side_eol: Vec<bool> = hunk.adds().map(no_eol).collect();
-        let base_eol: Vec<bool> = hunk.removes().map(no_eol).collect();
-        let (bases, sides) = hunk.map(|content| lines(content)).into_removes_adds();
-        let region = conflict_region(sides, bases, labels, |term| match term {
-            Term::Side(index) => side_eol[index],
-            Term::Base(index) => base_eol[index],
-        });
+        let ends_open = |content: &BString| content.last().is_some_and(|last| *last != b'\n');
+        let region = conflict_region(
+            hunk.map(|content| (lines(content), ends_open(content))),
+            labels,
+        );
         let Some(rest) = left.checked_sub(region.line_count()) else {
             return Ok((regions, true));
         };
@@ -470,48 +466,28 @@ fn content_regions(
     Ok((regions, false))
 }
 
-/// A term of a conflict region, by position among the sides or the bases.
-#[derive(Clone, Copy)]
-enum Term {
-    Side(usize),
-    Base(usize),
-}
-
-/// A conflict region of the lines of `sides` and `bases`, labelled as jj labels them
-/// (`build_hunk_sides` in jj's `conflicts.rs`). `no_eol` says which terms lack a final newline.
-fn conflict_region(
-    sides: impl ExactSizeIterator<Item = Vec<String>>,
-    bases: impl ExactSizeIterator<Item = Vec<String>>,
-    labels: &ConflictLabels,
-    no_eol: impl Fn(Term) -> bool,
-) -> ConflictRegion {
+/// The region of a conflicted hunk, labelled as jj labels it (`build_hunk_sides` in jj's
+/// `conflicts.rs`): the lines of its terms, and whether each lacks a final newline.
+fn conflict_region(hunk: Merge<(Vec<String>, bool)>, labels: &ConflictLabels) -> ConflictRegion {
+    let (bases, sides) = hunk.into_removes_adds();
     let num_bases = bases.len();
-    let bases = bases
-        .enumerate()
-        .map(|(index, lines)| {
-            let label = labels.get_remove(index).map_or_else(
-                || {
-                    if num_bases == 1 {
-                        "base".to_owned()
-                    } else {
-                        format!("base #{}", index + 1)
-                    }
-                },
-                str::to_owned,
-            );
-            term(label, no_eol(Term::Base(index)), lines)
-        })
-        .collect();
-    let sides = sides
-        .enumerate()
-        .map(|(index, lines)| {
-            let label = labels
-                .get_add(index)
-                .map_or_else(|| format!("side #{}", index + 1), str::to_owned);
-            term(label, no_eol(Term::Side(index)), lines)
-        })
-        .collect();
-    ConflictRegion::Conflict { sides, bases }
+    let bases = bases.enumerate().map(|(index, (lines, no_eol))| {
+        let label = match labels.get_remove(index) {
+            Some(label) => label.to_owned(),
+            None if num_bases == 1 => "base".to_owned(),
+            None => format!("base #{}", index + 1),
+        };
+        term(label, no_eol, lines)
+    });
+    let sides = sides.enumerate().map(|(index, (lines, no_eol))| {
+        let label = labels.get_add(index);
+        let label = label.map_or_else(|| format!("side #{}", index + 1), str::to_owned);
+        term(label, no_eol, lines)
+    });
+    ConflictRegion::Conflict {
+        sides: sides.collect(),
+        bases: bases.collect(),
+    }
 }
 
 fn term(mut label: String, no_eol: bool, lines: Vec<String>) -> ConflictTerm {

@@ -77,7 +77,7 @@ export function duration(token: DurationToken): number {
  * Whether a point lies inside an element's box at rest. The box keeps its layout size around its
  * on-screen center, so a press scale can't move the edge under a resting pointer.
  */
-export function isOverAtRest(element: HTMLElement, x: number, y: number): boolean {
+function isOverAtRest(element: HTMLElement, x: number, y: number): boolean {
   const box = element.getBoundingClientRect()
   const centerX = box.left + box.width / 2
   const centerY = box.top + box.height / 2

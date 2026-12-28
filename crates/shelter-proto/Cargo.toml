@@ -27,6 +27,7 @@ zstd.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+shelter-testing.workspace = true
 tempfile = "3"
 tokio = { workspace = true }
 
@@ -34,3 +35,6 @@ tokio = { workspace = true }
 prost.workspace = true
 prost-build.workspace = true
 protox.workspace = true
+
+[lints]
+workspace = true

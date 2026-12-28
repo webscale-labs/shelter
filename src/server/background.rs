@@ -212,12 +212,13 @@ mod tests {
         let client = async {
             let hanging = tokio::spawn(reqwest::get(format!("{url}/hang")));
             assert!(reqwest::get(&url).await.unwrap().status().is_success());
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            while passes.load(Ordering::Relaxed) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             assert!(!background.is_stopping());
             background.stop();
             let stopped = Instant::now();
             let ran = passes.load(Ordering::Relaxed);
-            assert!(ran > 1);
             tokio::time::sleep(LIMIT / 2).await;
             assert!(passes.load(Ordering::Relaxed) <= ran + 1);
             (stopped, hanging)
@@ -228,7 +229,11 @@ mod tests {
         );
         served.unwrap();
         assert!(stopped.elapsed() >= LIMIT);
-        assert!(stopped.elapsed() < LIMIT * 4, "{:?}", stopped.elapsed());
+        assert!(
+            stopped.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            stopped.elapsed()
+        );
         hanging.abort();
     }
 

@@ -39,6 +39,7 @@ use treat::axum::response::Response;
 
 use crate::AppState;
 use crate::server::api::IMMUTABLE_PRIVATE;
+use crate::server::cache_storage::NewNar;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::key_file;
 use crate::server::nix_store::{self, HASH_LEN, SHA256_LEN, STORE_DIR};
@@ -47,7 +48,7 @@ use crate::server::project_data::ProjectFiles;
 use crate::server::proposals::rows::project_id;
 use crate::server::reads;
 use crate::server::storage::ProjectId as StorageProjectId;
-use crate::server::storage::{NewNar, Storage, now_millis, stored_response};
+use crate::server::storage::{Storage, now_millis, stored_response};
 use crate::server::typeid::ProjectId;
 
 /// The priority the cache advertises to Nix (lower is preferred).
@@ -61,9 +62,6 @@ const MAX_NAR_BYTES: u64 = 512 << 20;
 
 const MAX_MANIFEST_BYTES: u64 = 16 << 20;
 
-/// The file of the key that signed the caches of all projects in older servers.
-const OLD_KEY_FILE: &str = "nix-cache.key";
-
 /// The binary caches' signing keys, one for each project.
 pub struct Cache {
     data_dir: PathBuf,
@@ -72,16 +70,6 @@ pub struct Cache {
 
 impl Cache {
     pub fn new(data_dir: &Path) -> Self {
-        let old = data_dir.join(OLD_KEY_FILE);
-        if old.exists() {
-            tracing::warn!(
-                path = %old.display(),
-                "this key signed the Nix binary caches of all projects and is not used any more; \
-                 each project has its own key now, so everyone who trusts `shelter-cache` must \
-                 replace it with the key on the project's Flake page (docs/operations.md); delete \
-                 the file to end this warning"
-            );
-        }
         Self {
             data_dir: data_dir.to_owned(),
             keys: Default::default(),
@@ -147,13 +135,10 @@ impl CacheKey {
         format!("{}:{}", self.name, BASE64.encode(signature.to_bytes()))
     }
 
-    /// The stored `.narinfo` `text` with this key's signature, and with no other: older servers
-    /// stored the one of their only key.
+    /// The stored `.narinfo` `text` with this key's signature.
     fn signed(&self, text: &str) -> anyhow::Result<String> {
-        let export = Export::from_narinfo(text)?;
-        let mut text = export.narinfo();
-        let _ = writeln!(text, "Sig: {}", self.sign(&export.fingerprint()));
-        Ok(text)
+        let signature = self.sign(&Export::from_narinfo(text)?.fingerprint());
+        Ok(format!("{text}Sig: {signature}\n"))
     }
 }
 
@@ -269,7 +254,7 @@ impl Export {
         text
     }
 
-    /// Reads the text of [`Self::narinfo`], also with a signature.
+    /// Reads the text of [`Self::narinfo`].
     pub(super) fn from_narinfo(text: &str) -> anyhow::Result<Self> {
         let field = |name: &str| {
             text.lines()
@@ -541,7 +526,7 @@ impl Bundle {
     }
 
     /// The number of store paths it holds.
-    pub fn len(&self) -> usize {
+    pub fn count(&self) -> usize {
         self.entries.len()
     }
 
@@ -613,11 +598,7 @@ mod tests {
                 .verify_strict(b"another fingerprint", &signature)
                 .is_err()
         );
-        // Older servers stored the text with the signature of the key they had for all projects.
-        let narinfo = key
-            .signed(&format!("{}Sig: shelter-cache:AAAA\n", export.narinfo()))
-            .unwrap();
-        assert!(!narinfo.contains("Sig: shelter-cache:"));
+        let narinfo = key.signed(&export.narinfo()).unwrap();
         assert!(
             narinfo.contains("URL: nar/0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73.nar")
         );
@@ -712,7 +693,7 @@ mod tests {
             (&*hashes[2], nars[2]),
         ];
         let bundle = open(&bundle_tar(&manifest_text, &members)).unwrap();
-        assert_eq!(bundle.len(), 3);
+        assert_eq!(bundle.count(), 3);
         // In any order, and more than once.
         for index in [2, 0, 1, 0] {
             let entry = bundle.entry(index).unwrap();
@@ -787,8 +768,8 @@ mod tests {
         let hashes = nars.map(nar_hash);
         let members = [(&*hashes[0], nars[0]), (&*hashes[1], nars[1])];
         let bundle = open(&bundle_tar(&manifest(&nars), &members)).unwrap();
-        assert_eq!(bundle.len(), 3);
-        for index in 0..3 {
+        assert_eq!(bundle.count(), 3);
+        for (index, nar) in nars.into_iter().enumerate() {
             let entry = bundle.entry(index).unwrap();
             assert!(
                 entry
@@ -796,7 +777,7 @@ mod tests {
                     .store_path
                     .ends_with(&format!("{index}-demo"))
             );
-            assert_eq!(entry.nar, nars[index]);
+            assert_eq!(entry.nar, nar);
         }
 
         refused(

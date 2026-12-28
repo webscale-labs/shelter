@@ -6,21 +6,21 @@ use treat::axum::http::StatusCode;
 use treat::extract::{Extract, FromTreatRequest as _};
 use treat::form::ValidatedForm;
 
-use super::fixture::ProjectFixture;
+use super::fixture::{ProjectFixture, stored_manifest};
 use super::objects::Objects;
 use super::visibility::{set_visibility, signed_in_member};
 use super::{create_project, project_row, project_uri, send_as, set_owner, update};
 use crate::AppState;
 use crate::server::auth::SignedIn;
 use crate::server::ci;
-use crate::server::ci_automation;
-use crate::server::ci_repro;
+use crate::server::ci_evaluations;
 use crate::server::ci_report::CheckReportHead;
+use crate::server::ci_repro;
 use crate::server::ci_runners;
 use crate::server::ci_shelter_pins::{self, OutputAudience, job_inputs, may_see_ci_output};
 use crate::server::entities::project_collaborator;
 use crate::server::enums::{ProjectRole, ProjectSecretKind, ProjectVisibility, SecretAvailability};
-use crate::server::lock_update;
+use crate::server::lock_update::auto_merge::record_update;
 use crate::server::nix_eval;
 use crate::server::proposals::rows;
 use crate::server::secrets::{self, UpsertProjectSecret};
@@ -58,8 +58,7 @@ async fn add_fetch_secret(f: &ProjectFixture, value: &str) {
         value: value.into(),
         dry_run_value: None,
     };
-    let path = f.project_path();
-    secrets::upsert(&f.state, &f.alice.user, &path, secret)
+    secrets::upsert(&f.state, &f.alice.user, f.path, secret)
         .await
         .unwrap();
 }
@@ -145,9 +144,8 @@ async fn credentials_serve_only_pins_that_trunk_locks() {
         .await;
     for deleted in [false, true] {
         if deleted {
-            let path = f.project_path();
             assert!(
-                secrets::delete(&f.state, &f.alice.user, &path, "GITLAB")
+                secrets::delete(&f.state, &f.alice.user, f.path, "GITLAB")
                     .await
                     .unwrap()
             );
@@ -200,10 +198,7 @@ async fn web_with_private_input(f: &ProjectFixture) -> (ProjectId, ProjectId, St
         .unwrap();
 
     let source = json!({ "title": "P", "source": { "bookmark": "p" } });
-    let (status, body) = f
-        .rest(&f.alice, "POST", "proposals", &[], Some(source))
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    f.propose(&f.alice, source).await;
     let (trunk, tip) = (hex::encode(trunk), hex::encode(tip));
     let output = |drv: char| {
         let drv = format!("/nix/store/{}-PRIVATE.drv", drv.to_string().repeat(32));
@@ -215,9 +210,10 @@ async fn web_with_private_input(f: &ProjectFixture) -> (ProjectId, ProjectId, St
                  changes, build_graph) VALUES ('{web_id}', {values})"
         )
     };
-    let manifest = |drv| json!({ "description": "PRIVATE", "outputs": output(drv) });
-    let changes =
-        r#"[{"kind":"packages","system":"x86_64-linux","name":"PRIVATE","change":"added"}]"#;
+    let manifest =
+        |drv| stored_manifest(&json!({ "description": "PRIVATE", "outputs": output(drv) }));
+    let changes = r#"[{"kind":"packages","system":"x86_64-linux","name":"PRIVATE","change":"added",
+            "closureDiff":null,"drvDiff":null,"drvDiffNote":null}]"#;
     for values in [
         format!(
             "'trunk', 't', '{trunk}', NULL, 'passed', 'PRIVATE', '{}', '{changes}', NULL",
@@ -231,8 +227,8 @@ async fn web_with_private_input(f: &ProjectFixture) -> (ProjectId, ProjectId, St
         state.db.execute_unprepared(&sql(values)).await.unwrap();
     }
     let insert = format!(
-        "INSERT OR REPLACE INTO proposal_ci_runs (proposal_id, commit_id, status, log, report)
-         SELECT id, '{tip}', 'failed', 'PRIVATE', '{REPORT}' FROM proposals"
+        "INSERT INTO sandbox_jobs (project_id, kind, job_key, proposal_id, commit_id, status, log, report)
+         SELECT '{web_id}', 'proposal', 'p', id, '{tip}', 'failed', 'PRIVATE', '{REPORT}' FROM proposals"
     );
     state.db.execute_unprepared(&insert).await.unwrap();
     (web_id, api_id, trunk, tip)
@@ -308,11 +304,11 @@ async fn a_viewer_who_cannot_read_an_input_sees_only_the_status() {
 
         for commit in [&trunk, &tip] {
             let call =
-                ci_automation::flake_evaluation(state, viewer().await, path(), commit.clone());
+                ci_evaluations::flake_evaluation(state, viewer().await, path(), commit.clone());
             let evaluation = Box::pin(call).await.unwrap().unwrap();
             assert!(matches!(
                 evaluation.status,
-                ci_automation::EvaluationStatus::Passed
+                ci_evaluations::EvaluationStatus::Passed
             ));
             assert_eq!(evaluation.output_hidden, !reads);
             assert_eq!(evaluation.outputs.len(), usize::from(reads));
@@ -320,7 +316,7 @@ async fn a_viewer_who_cannot_read_an_input_sees_only_the_status() {
             assert_eq!(evaluation.description.is_some(), reads);
             assert_eq!(evaluation.log.as_deref() == Some("PRIVATE"), reads);
         }
-        let call = ci_automation::proposal_nix_impact(state, viewer().await, path(), tip.clone());
+        let call = ci_evaluations::proposal_nix_impact(state, viewer().await, path(), tip.clone());
         let impact = Box::pin(call).await.unwrap();
         assert_eq!(impact.output_hidden.is_none(), reads);
         assert_eq!(impact.output_changes.is_some(), reads);
@@ -331,14 +327,14 @@ async fn a_viewer_who_cannot_read_an_input_sees_only_the_status() {
         assert_eq!(result.drv_path.is_some(), reads);
         assert_eq!(result.store_path.is_some(), reads);
         assert_eq!(result.log.is_some(), reads);
-        let call = ci_automation::flake_history(state, viewer().await, path(), None);
+        let call = ci_evaluations::flake_history(state, viewer().await, path(), None);
         let history = Box::pin(call).await.unwrap();
         assert_eq!(
             (history.len(), history[0].outputs.len()),
             (1, usize::from(reads))
         );
         let (attr, system) = ("PRIVATE".to_owned(), "x86_64-linux".to_owned());
-        let call = ci_automation::closure_snapshot(
+        let call = ci_evaluations::closure_snapshot(
             state,
             viewer().await,
             path(),
@@ -347,7 +343,7 @@ async fn a_viewer_who_cannot_read_an_input_sees_only_the_status() {
             system.clone(),
         );
         refused(Box::pin(call).await.err().map(|err| err.code), "closure");
-        let call = ci_automation::closure_diff(
+        let call = ci_evaluations::closure_diff(
             state,
             viewer().await,
             path(),
@@ -373,6 +369,22 @@ async fn a_viewer_who_cannot_read_an_input_sees_only_the_status() {
             );
         }
     }
+
+    // Each run keeps its results, by the ID of its report.
+    let web_row = f.row(1).await.unwrap();
+    let newer = REPORT.replace("unit", "lint");
+    let newer_id = CheckReportHead::of(&newer).unwrap().id;
+    f.add_check(web_row.proposal.id.as_str(), &tip, None, "failed", Some(&newer))
+        .await;
+    let read = async |id: &str| {
+        let id = id.to_owned();
+        let call = ci::proposal_check_report(state, viewer().await, path(), 1, tip.clone(), id);
+        let report = Box::pin(call).await.map_err(|error| error.code)?;
+        Ok::<_, &str>(report.results[0].check.clone())
+    };
+    assert_eq!(read(&newer_id).await.as_deref(), Ok("lint"));
+    assert_eq!(read(&report).await.as_deref(), Ok("unit"));
+    assert_eq!(read("another").await, Err("report_not_found"));
 
     // The same through REST: bob reads web only, alice both. A visitor can't start a VM even though
     // the project is public.
@@ -436,7 +448,7 @@ async fn a_maintainer_lets_exactly_one_commit_use_new_private_inputs() {
     };
     let lib = ("lib", gitlab("lib", HASH));
     let payroll = ("payroll", gitlab("payroll", HASH));
-    let trunk = commit(1, &[], &[lib.clone()]);
+    let trunk = commit(1, &[], std::slice::from_ref(&lib));
     let first = commit(2, &[&trunk], &[lib.clone(), payroll.clone()]);
     // The same lock file again, in another commit.
     let second = commit(3, &[&first], &[lib, payroll]);
@@ -445,8 +457,7 @@ async fn a_maintainer_lets_exactly_one_commit_use_new_private_inputs() {
     let project = rows::project_id(&*f.project().await);
     let (first_id, second_id) = (hex::encode(&first), hex::encode(&second));
     let source = json!({ "title": "P", "source": { "bookmark": "p" } });
-    let (status, body) = f.rest(&f.bob, "POST", "proposals", &[], Some(source)).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    f.propose(&f.bob, source).await;
     let systems = ["x86_64-linux".to_owned()];
     let user = f.alice.user.id.as_str();
     ci_runners::create_runner(&f.state.db, Some(&project), "ci", &systems, &[], 1, user)
@@ -558,15 +569,15 @@ async fn a_maintainer_lets_exactly_one_commit_use_new_private_inputs() {
         hex::encode(bumped)
     };
     assert_eq!(fetched(&bumped).await, Vec::<String>::new());
-    let commit_id = |id: &str| jj_lib::backend::CommitId::try_from_hex(id.to_owned()).unwrap();
-    lock_update::record_update(&state.db, &project, &commit_id(&bumped))
+    let commit_id = |id: &str| jj_lib::backend::CommitId::try_from_hex(id).unwrap();
+    record_update(&state.db, &project, &commit_id(&bumped))
         .await
         .unwrap();
     let inputs = job_inputs(&f.state, &project, &bumped).await.unwrap();
     assert_eq!(inputs.withheld, ["gitlab.com/acme/payroll at c9fe7d12cd78"]);
     assert_eq!(fetched(&bumped).await, ["lib"]);
     // Not on top of anyone else's commit.
-    lock_update::record_update(&state.db, &project, &commit_id(&second_id))
+    record_update(&state.db, &project, &commit_id(&second_id))
         .await
         .unwrap();
     assert_eq!(fetched(&second_id).await, ["lib"]);

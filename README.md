@@ -188,7 +188,7 @@ When prompted for credentials, use any username with a Shelter API token as the 
 
 ## Project Nix binary cache
 
-Passing trunk CI builds automatically populate a signed per-project Nix binary cache. Each project signs with its own key. Add a project's cache to your Nix config with the public key that its Flake page shows (a configuration with the former key for all projects, `shelter-cache:…`, [has to change](docs/operations.md#upgrading-from-the-key-for-all-projects)):
+Passing trunk CI builds automatically populate a signed per-project Nix binary cache. Each project signs with its own key. Add a project's cache to your Nix config with the public key that its Flake page shows:
 
 ```nix
 nix.settings.substituters = [ "https://<host>/api/v1/projects/<owner>/<name>/nix-cache" ];

@@ -32,6 +32,7 @@ use tempfile::TempDir;
 use super::Answer;
 use super::Response;
 use super::Shl;
+use super::TOKEN;
 use super::git;
 
 pub const PROJECT: &str = "alice/demo";
@@ -288,7 +289,6 @@ impl ServerState {
         let mut groups: Vec<_> = landed
             .map(|(change_ids, head)| {
                 serde_json::json!({
-                    "title": null,
                     "state": "merged",
                     "change_ids": change_ids,
                     "tip_commit_id": null,
@@ -304,7 +304,6 @@ impl ServerState {
             if index + 1 == stack.len() || proposal.cuts.contains(&commit.change_id) {
                 let merged = groups.len() < proposal.merged;
                 groups.push(serde_json::json!({
-                    "title": null,
                     "state": if merged { "merged" } else { "open" },
                     "change_ids": std::mem::take(&mut changes),
                     "tip_commit_id": (!merged).then(|| hex::encode(id)),
@@ -1020,4 +1019,13 @@ pub fn published_repo(shl: &Shl, tmp: &TempDir, url: &str) -> PathBuf {
     shl.ok(&alice, &["bookmark", "create", "main", "-r", "@"]);
     shl.ok(&alice, &["push", "-b", "main"]);
     alice
+}
+
+/// A server with [`published_repo`].
+pub fn published() -> (MockServer, TempDir, Shl, PathBuf) {
+    let server = MockServer::start();
+    let tmp = shelter_testing::temp_dir();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
+    let alice = published_repo(&shl, &tmp, &server.project_url());
+    (server, tmp, shl, alice)
 }

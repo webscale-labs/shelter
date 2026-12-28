@@ -33,6 +33,15 @@ export function SettingsSection({ id, title, badge, description, action, classNa
   );
 }
 
+/** Why something in a settings section failed. */
+export function SettingsError({ children }: { children: ReactNode }) {
+  return (
+    <p role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-caption text-destructive">
+      {children}
+    </p>
+  );
+}
+
 /** How far below the viewport top a section's top must reach for its link to become current. */
 const SPY_OFFSET = 96;
 

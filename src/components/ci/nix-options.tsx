@@ -1,44 +1,28 @@
 "use client";
 
 import * as React from "react";
-import { type NixModuleOptions, nixModuleOptions } from "$/nix_options";
+import { nixModuleOptions } from "$/nix_options";
+import { useLoad } from "@/components/requests";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { codeHref, commitRev } from "@/lib/project-route";
 
-/**
- * Searchable explorer for statically discovered NixOS / Home-Manager `mkOption` and
- * `mkEnableOption` declarations across `.nix` modules (zero VM boot).
- */
+/** The `mkOption` and `mkEnableOption` declarations in the `.nix` files of a commit, with a search. */
 export function NixModuleOptionsCard({ path, commit }: { path: string; commit: string }) {
-  const [{ options, unread, truncated }, setFound] = React.useState<NixModuleOptions>({ options: [], unread: [], truncated: false });
+  const { data } = useLoad(() => nixModuleOptions(path, commit), [path, commit]);
   const [query, setQuery] = React.useState("");
-
-  React.useEffect(() => {
-    let active = true;
-    nixModuleOptions(path, commit).then(
-      (data) => {
-        if (active) setFound(data);
-      },
-      () => {},
-    );
-    return () => {
-      active = false;
-    };
-  }, [path, commit]);
 
   const filtered = React.useMemo(() => {
     const needle = query.trim().toLowerCase();
-    if (needle === "") return options;
-    return options.filter(
-      (opt) =>
-        opt.path.toLowerCase().includes(needle) ||
-        opt.file.toLowerCase().includes(needle) ||
-        (opt.description?.toLowerCase().includes(needle) ?? false) ||
-        (opt.optionType?.toLowerCase().includes(needle) ?? false),
+    return (data?.options ?? []).filter((option) =>
+      [option.path, option.file, option.description, option.optionType].some((text) =>
+        text?.toLowerCase().includes(needle),
+      ),
     );
-  }, [options, query]);
+  }, [data, query]);
 
+  if (!data) return null;
+  const { options, unread, truncated } = data;
   if (options.length === 0 && unread.length === 0 && !truncated) return null;
 
   return (
@@ -110,7 +94,7 @@ export function NixModuleOptionsCard({ path, commit }: { path: string; commit: s
       )}
       {filtered.length > 100 && (
         <p className="text-caption text-muted-foreground">
-          Showing 100 of {filtered.length} matching options; refine the search to see more.
+          Showing 100 of {filtered.length} matching options.
         </p>
       )}
     </Card>

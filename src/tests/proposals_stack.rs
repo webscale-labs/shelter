@@ -6,8 +6,7 @@ use jj_lib::backend::ChangeId;
 use jj_lib::backend::CommitId;
 
 use super::objects::Objects;
-use super::{TestStore, create_project, force, push_pack};
-use crate::server::project::Limits;
+use super::{create_project, force, push_pack, server};
 use crate::server::proposals::stack;
 use crate::server::storage::ProjectPath;
 
@@ -15,9 +14,7 @@ const PATH: &str = "alice/stack";
 
 #[tokio::test]
 async fn loads_a_stack_with_a_merge_from_trunk() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
+    let (_store, state, app) = server().await;
     create_project(&app, PATH).await;
 
     // trunk: t1 → t2; stack: a → b → c (merges t2) → d, based on t1.

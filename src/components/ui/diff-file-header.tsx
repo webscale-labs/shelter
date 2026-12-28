@@ -1,11 +1,9 @@
 "use client"
 
-import * as React from "react"
-import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon"
+import type * as React from "react"
 import BinaryCodeIcon from "@hugeicons/core-free-icons/BinaryCodeIcon"
 import FileAddIcon from "@hugeicons/core-free-icons/FileAddIcon"
 import FileEditIcon from "@hugeicons/core-free-icons/FileEditIcon"
-import FileExportIcon from "@hugeicons/core-free-icons/FileExportIcon"
 import FileRemoveIcon from "@hugeicons/core-free-icons/FileRemoveIcon"
 import GitMergeIcon from "@hugeicons/core-free-icons/GitMergeIcon"
 import { HugeiconsIcon } from "@hugeicons/react"
@@ -16,7 +14,7 @@ import { MiddleTruncate } from "@/components/ui/middle-truncate"
 import { plural } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
-type DiffFileStatus = "added" | "modified" | "deleted" | "renamed" | "binary"
+type DiffFileStatus = "added" | "modified" | "deleted" | "binary"
 
 /** The header also shows conflicted files, which ConflictView renders. */
 type DiffFileHeaderStatus = DiffFileStatus | "conflict"
@@ -25,15 +23,13 @@ const STATUS: Record<DiffFileHeaderStatus, { label: string; icon: typeof FileAdd
   added: { label: "Added", icon: FileAddIcon, className: "text-success" },
   modified: { label: "Modified", icon: FileEditIcon, className: "text-warning-text" },
   deleted: { label: "Deleted", icon: FileRemoveIcon, className: "text-destructive" },
-  renamed: { label: "Renamed", icon: FileExportIcon, className: "text-accent" },
   binary: { label: "Binary", icon: BinaryCodeIcon, className: "text-muted-foreground" },
   conflict: { label: "Conflicted", icon: GitMergeIcon, className: "text-conflict" },
 }
 
-type DiffFileHeaderProps = Omit<React.ComponentProps<"div">, "children"> & {
+type DiffFileHeaderProps = {
   status: DiffFileHeaderStatus
   path: string
-  oldPath?: string
   additions?: number
   deletions?: number
   /** Leave undefined to hide the Viewed checkbox. */
@@ -49,14 +45,13 @@ type DiffFileHeaderProps = Omit<React.ComponentProps<"div">, "children"> & {
 }
 
 /**
- * A diff file's title row: status icon, path (`oldPath → path` for renames, shortened from the
- * middle when long), meta labels, +N −M counts, actions and a Viewed checkbox. The status is
- * spelled out for screen readers, and pressing the path collapses or expands the file.
+ * A diff file's title row: status icon, path (shortened from the middle when long), meta labels,
+ * +N −M counts, actions and a Viewed checkbox. The status is spelled out for screen readers, and
+ * pressing the path collapses or expands the file.
  */
 function DiffFileHeader({
   status,
   path,
-  oldPath,
   additions,
   deletions,
   viewed,
@@ -65,12 +60,9 @@ function DiffFileHeader({
   onCollapsedChange,
   meta,
   actions,
-  className,
-  ...props
 }: DiffFileHeaderProps) {
   const { label, icon, className: statusClassName } = STATUS[status]
   const collapsible = collapsed !== undefined
-  const renamed = oldPath != null && oldPath !== path
 
   const title = (
     <>
@@ -92,15 +84,6 @@ function DiffFileHeader({
           viewed ? "text-muted-foreground" : "text-foreground"
         )}
       >
-        {renamed && (
-          <>
-            <MiddleTruncate keepEnd={12} className="min-w-0 shrink text-muted-foreground">
-              {oldPath}
-            </MiddleTruncate>
-            <HugeiconsIcon icon={ArrowRight01Icon} strokeWidth={2} aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
-            <span className="sr-only"> to </span>
-          </>
-        )}
         <MiddleTruncate keepEnd={12} className="min-w-0 shrink">
           {path}
         </MiddleTruncate>
@@ -113,8 +96,7 @@ function DiffFileHeader({
       data-slot="diff-file-header"
       data-status={status}
       data-viewed={viewed || undefined}
-      className={cn("flex min-h-11 min-w-0 items-center gap-2 bg-card px-2 py-1.5", className)}
-      {...props}
+      className="flex min-h-11 min-w-0 items-center gap-2 bg-card px-2 py-1.5"
     >
       {collapsible ? (
         <button
@@ -182,4 +164,4 @@ function DiffFileHeader({
   )
 }
 
-export { DiffFileHeader, type DiffFileHeaderProps, type DiffFileHeaderStatus, type DiffFileStatus }
+export { DiffFileHeader, type DiffFileStatus }

@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { type CveFinding, type OutputCveReport, type TrunkCveReport, trunkCveReport } from "$/ci_cve";
-import { errorMessage } from "@/components/problem";
+import { useLoad } from "@/components/requests";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -72,27 +72,14 @@ function gap(report: TrunkCveReport): string | null {
  * not scanned.
  */
 export function FlakeCveCard({ path }: { path: string }) {
-  const [loaded, setLoaded] = React.useState<{ path: string; report: TrunkCveReport | string } | null>(null);
+  const { data: report, error } = useLoad(() => trunkCveReport(path), [path]);
   const [filter, setFilter] = React.useState("");
 
-  React.useEffect(() => {
-    let active = true;
-    const show = (report: TrunkCveReport | string) => {
-      if (active) setLoaded({ path, report });
-    };
-    trunkCveReport(path).then(show, (error: unknown) => show(errorMessage(error)));
-    return () => {
-      active = false;
-    };
-  }, [path]);
-
-  if (loaded === null || loaded.path !== path) return null;
-  const { report } = loaded;
-  if (typeof report === "string") {
-    return (
+  if (report === undefined) {
+    return error !== null && (
       <Card className="min-w-0 gap-3">
         <h2 className="text-label font-bold text-foreground">Security &amp; CVEs</h2>
-        <p className="text-caption text-muted-foreground">Could not load the CVE report: {report}</p>
+        <p className="text-caption text-muted-foreground">Could not load the CVE report: {error}</p>
       </Card>
     );
   }

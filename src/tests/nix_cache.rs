@@ -3,7 +3,6 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use ed25519_dalek::{Signature, VerifyingKey};
-use sea_orm::ConnectionTrait as _;
 use treat::axum::http::StatusCode;
 
 use super::fixture::ProjectFixture as Fixture;
@@ -11,7 +10,6 @@ use crate::server::nix_cache::{self, Entry, Export};
 use crate::server::project::Limits;
 use crate::server::project_data::ProjectFiles;
 use crate::server::proposals::rows;
-use crate::server::storage::{Blobs, BuildArtifact, Storage};
 
 const PATH: &str = "alice/tool";
 const HASH: &str = "754mnxiiif3q5jm5qvczm0a0d50bp9zf";
@@ -148,77 +146,4 @@ async fn a_key_is_made_once_and_stays_until_its_project_is_deleted() {
     // Another project at the path has another key.
     super::create_project(&f.app, "alice/moved").await;
     assert_ne!(text(&f, "nix-cache/public-key").await, key);
-}
-
-/// What an older server left: one key for all projects, narinfos that it signed, a build whose NAR
-/// a cleanup removed, and one recorded with a hash that the cache never had.
-#[tokio::test]
-async fn an_older_cache_is_served_with_the_projects_own_key() {
-    let f = Fixture::new(PATH).await;
-    let data = f.state.data_dir.clone();
-    std::fs::write(data.join("nix-cache.key"), "00".repeat(32)).unwrap();
-    let nar = b"built long ago";
-    let export = export("old", nar);
-    publish(&f, &export, nar).await;
-    let project = f.project().await;
-    let build = BuildArtifact {
-        kind: "packages".into(),
-        attr: "old".into(),
-        system: "x86_64-linux".into(),
-        store_path: export.store_path.clone(),
-        nar_hash: export.nar_hash.clone(),
-        nar_sha256: String::new(),
-        nar_size: 1,
-    };
-    project
-        .storage
-        .record_builds(project.id, "01", &[build], 1)
-        .await
-        .unwrap();
-    f.state
-        .db
-        .execute_unprepared(&format!(
-            "DROP TABLE shelter_nar_derivers;
-             UPDATE shelter_nars SET narinfo = narinfo || 'Sig: shelter-cache:' || '{}' || char(10);
-             UPDATE shelter_builds SET nar_hash = 'never-stored';
-             INSERT INTO shelter_builds SELECT project_id, commit_id, kind, 'gone', system,
-                 '/nix/store/{}-gone', nar_hash, nar_sha256, nar_size, created_at
-             FROM shelter_builds;",
-            BASE64.encode([1; 64]),
-            "1".repeat(32)
-        ))
-        .await
-        .unwrap();
-
-    let blobs = Blobs::Directory(data.join("assets"));
-    let storage = Storage::open(&data.join("shelter.db"), blobs, false)
-        .await
-        .unwrap();
-    let narinfo = text(&f, &format!("nix-cache/{HASH}.narinfo")).await;
-    let key = text(&f, "nix-cache/public-key").await;
-    assert!(accepts(&key, &narinfo, &export), "{narinfo}");
-    assert!(!narinfo.contains("shelter-cache:"), "{narinfo}");
-    let builds = storage.read_builds(project.id, "01").await.unwrap();
-    let [build] = &builds[..] else {
-        panic!("{} builds", builds.len());
-    };
-    assert_eq!(build.nar_hash, export.nar_hash);
-    assert_eq!(build.nar_size, nar.len() as i64);
-    assert!(
-        storage
-            .read_nar(project.id, &build.nar_hash, None)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    let row = f.state.db.query_one_raw(crate::server::query::statement(
-        "SELECT path_hash, derivation FROM shelter_nar_derivers",
-        [],
-    ));
-    let row = row.await.unwrap().unwrap();
-    let deriver: (String, String) = (
-        row.try_get_by_index(0).unwrap(),
-        row.try_get_by_index(1).unwrap(),
-    );
-    assert_eq!(deriver, (HASH.to_owned(), export.deriver.unwrap()));
 }

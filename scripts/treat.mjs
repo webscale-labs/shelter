@@ -14,6 +14,8 @@ const SERVER_OPTIONS = {
   "--s3-secret-key": "AWS_SECRET_ACCESS_KEY",
   "--max-pack-mib": "SHELTER_MAX_PACK_MIB",
   "--max-inline-pack-mib": "SHELTER_MAX_INLINE_PACK_MIB",
+  "--upload-quota-gib": "SHELTER_UPLOAD_QUOTA_GIB",
+  "--max-index-mib": "SHELTER_MAX_INDEX_MIB",
   "--clone-cache-mib": "SHELTER_CLONE_CACHE_MIB",
   "--project-idle-secs": "SHELTER_PROJECT_IDLE_SECS",
   "--compact-min-packs": "SHELTER_COMPACT_MIN_PACKS",

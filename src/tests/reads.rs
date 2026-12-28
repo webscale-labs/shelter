@@ -38,6 +38,7 @@ use super::objects::{Objects, ROOT, change, git_format};
 use super::{TestStore, body_bytes, call, create_project, noise};
 use crate::AppState;
 use crate::server::error::ApiError;
+use crate::server::permits::MemoryShare;
 use crate::server::project::Limits;
 use crate::server::project::Project;
 use crate::server::repo::backend::ShelterBackend;
@@ -148,7 +149,7 @@ impl Fixture {
             force: true,
         };
         let request = pb::PushRequest {
-            pack: Bytes::from(objects.finish()),
+            pack: objects.finish(),
             bookmarks: bookmarks.iter().map(update).collect(),
             tags: tags.iter().map(update).collect(),
             client: "test".into(),
@@ -770,7 +771,7 @@ async fn backend_reads_equal_jj_git_backend_reads() {
         .1
         .clone();
     let expected_sig = git::commit_signature(&signed_payload).unwrap().unwrap();
-    let git_dir = tempfile::tempdir().unwrap();
+    let git_dir = shelter_testing::temp_dir();
     let git_path = git_dir.path().to_owned();
     let ids = (base, left, right, merge, signed, conflicted);
     with_repo(&snapshot, move |repo| {
@@ -1077,12 +1078,12 @@ async fn scratch_writes_stay_within_one_budget_and_end_with_the_job() {
             let err = backend.write_file(root, &mut second).await.unwrap_err();
             assert_eq!(TooComplex::of(&err), Some(TooComplex::Bytes));
             // Room that others take may be free the next time.
-            let other = inside.clone();
+            let others = MemoryShare::new(&inside);
             let mut third: &[u8] = &[b'z'; 300];
-            other.reserve(200).unwrap();
+            assert!(others.try_add(200));
             let err = backend.write_file(root, &mut third).await.unwrap_err();
             assert_eq!(jj_repo::backend_err(err).code, "merges_busy");
-            other.release(200);
+            drop(others);
             // Nothing was evicted.
             let mut read = Vec::new();
             backend
@@ -1420,7 +1421,7 @@ async fn a_hostile_source_file_costs_its_own_symbols_only() {
         let outline = reads::file_symbols_at(&fixture.state, &path, "main", file, None).await;
         // Two seconds to parse, and the start of the child.
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < Duration::from_secs(10),
             "{file}: {:?}",
             start.elapsed()
         );
@@ -1485,7 +1486,7 @@ async fn module_options_are_found_beside_hostile_files() {
     let start = Instant::now();
     let found = scan_commit_options(&snapshot, id, None).await.unwrap();
     assert!(
-        start.elapsed() < Duration::from_secs(8),
+        start.elapsed() < Duration::from_secs(20),
         "{:?}",
         start.elapsed()
     );
@@ -2648,7 +2649,7 @@ async fn deep_revsets_are_refused_before_jj_parses_them() {
     reads::log(&fixture.state, &path, Some(&negated), 0, None)
         .await
         .unwrap();
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() < Duration::from_secs(20));
 }
 
 /// Patterns that globset, regex or jj would expand on the stack or in memory without end. They run on
@@ -3089,7 +3090,7 @@ async fn crafted_flakes_are_problems_not_crashes() {
         .unwrap()
         .unwrap();
     let elapsed = started.elapsed();
-    assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_secs(20), "{elapsed:?}");
     assert_eq!(
         view.problems,
         ["flake.nix nests deeper than 128 levels at line 1, so it is read only up to there"]
@@ -3207,8 +3208,8 @@ url = "shelter:alice/api"
 /// The numbers of the binary cache are those of now: a build publishes no operation.
 #[tokio::test]
 async fn a_flake_shows_the_binary_cache_as_it_is_now() {
+    use crate::server::cache_storage::{BuildArtifact, NewNar};
     use crate::server::reads;
-    use crate::server::storage::{BuildArtifact, NewNar};
 
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();

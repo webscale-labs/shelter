@@ -17,30 +17,26 @@ use treat::axum::http::StatusCode;
 use treat::axum::middleware::{Next, from_fn};
 use treat::axum::response::{IntoResponse as _, Response};
 
-use super::ci_debug::vm;
-use super::fixture::ProjectFixture;
+use super::ci_debug::vm::{self, local};
+use super::fixture::{ProjectFixture, stored_manifest};
 use super::git_http::spawn_server;
-use super::objects::Objects;
 use super::runner::{FakeVm, Runners, SYSTEM, Script, manifest, routes};
-use super::update;
-use crate::server::ci::{self, Runner};
+use super::{accept, hurried, refuse};
+use crate::AppState;
+use crate::server::ci::Runner;
+use crate::server::ci_cache;
+use crate::server::ci_evaluations;
 use crate::server::proposals::rows;
 use crate::server::query::statement;
 use crate::server::{ci_automation, ci_effects};
 
 /// Refuses to end jobs for which `when` holds.
 async fn refuse_ends(f: &ProjectFixture, when: &str) {
-    let trigger = format!(
-        "CREATE TRIGGER refuse BEFORE UPDATE OF status ON sandbox_jobs
-         WHEN OLD.status = 'running' AND NEW.status <> 'queued' AND {when}
-         BEGIN SELECT RAISE(ABORT, 'the disk is full'); END"
+    let end = format!(
+        "UPDATE OF status ON sandbox_jobs
+         WHEN OLD.status = 'running' AND NEW.status <> 'queued' AND {when}"
     );
-    f.state.db.execute_unprepared(&trigger).await.unwrap();
-}
-
-async fn accept_ends(f: &ProjectFixture) {
-    let trigger = "DROP TRIGGER refuse";
-    f.state.db.execute_unprepared(trigger).await.unwrap();
+    refuse(&f.state.db, &end).await;
 }
 
 async fn value<T: TryGetable>(f: &ProjectFixture, sql: &str) -> T {
@@ -71,7 +67,7 @@ async fn until(what: &str, holds: impl AsyncFn() -> bool) {
 }
 
 /// This server's own runner, whose VMs never start. `None` without KVM.
-fn dead_runner(f: &ProjectFixture) -> Option<Arc<Runner>> {
+fn dead_runner(state: &AppState) -> Option<Arc<Runner>> {
     if std::fs::File::options()
         .read(true)
         .write(true)
@@ -81,7 +77,7 @@ fn dead_runner(f: &ProjectFixture) -> Option<Arc<Runner>> {
         eprintln!("skipped: no KVM");
         return None;
     }
-    let dir = f.state.data_dir.join("dead-vm");
+    let dir = state.data_dir.join("dead-vm");
     std::fs::create_dir(&dir).unwrap();
     let image =
         r#"{"name":"dead","kernel":"kernel","rootfs":"rootfs","kernel_format":"elf","cmdline":""}"#;
@@ -97,28 +93,12 @@ fn dead_runner(f: &ProjectFixture) -> Option<Arc<Runner>> {
     }
     let vmm: PathBuf = dir.join("vmm");
     std::fs::set_permissions(&vmm, std::fs::Permissions::from_mode(0o755)).unwrap();
-    Some(vm::open(&f.state, &vmm, &dir))
-}
-
-/// A project of a server that runs CI itself, with `runner`.
-async fn local(
-    path: &'static str,
-    runner: impl Fn(&ProjectFixture) -> Option<Arc<Runner>>,
-) -> Option<(ProjectFixture, Arc<Runner>)> {
-    let mut f = ProjectFixture::new(path).await;
-    let runner = runner(&f)?;
-    f.state.ci = Some(runner.clone());
-    f.app = super::router(f.state.clone());
-    Some((f, runner))
+    Some(vm::open(state, &vmm, &dir))
 }
 
 /// Pushes a commit with `files` to `main`, and gives its ID.
 async fn push(f: &ProjectFixture, files: &[(&str, &str)]) -> String {
-    let mut objects = Objects::new();
-    let commit = objects.commit_files(1, &[], "c", files);
-    f.push(objects, vec![update("main", None, Some(&commit))])
-        .await;
-    hex::encode(commit)
+    hex::encode(f.push_files(files).await)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -135,7 +115,7 @@ async fn a_job_of_this_server_ends_once_the_database_takes_it() {
     });
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(newest(&f, "trunk").await.0, "running");
-    accept_ends(&f).await;
+    accept(&f.state.db).await;
     assert!(run.await.unwrap().unwrap());
     assert_eq!(newest(&f, "trunk").await.0, "passed");
 
@@ -146,7 +126,7 @@ async fn a_job_of_this_server_ends_once_the_database_takes_it() {
     assert!(ci_automation::run_next(&f.state, &runner).await.unwrap());
     let (status, log) = newest(&f, "trunk").await;
     assert_eq!(status, "error");
-    assert!(log.contains("the disk is full"), "{log}");
+    assert!(log.contains("refused by the test"), "{log}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -161,11 +141,14 @@ async fn a_build_whose_vm_dies_while_the_server_stops_runs_again() {
         let state = f.state.clone();
         async move { ci_automation::run_next(&state, &runner).await }
     });
-    until("the build runs", async || newest(&f, "trunk").await.0 == "running").await;
+    until("the build runs", async || {
+        newest(&f, "trunk").await.0 == "running"
+    })
+    .await;
     f.state.background.stop();
     assert!(run.await.unwrap().unwrap());
     assert_eq!(newest(&f, "trunk").await.0, "running");
-    ci::mark_interrupted(&f.state.db).await.unwrap();
+    ci_automation::recover(&f.state.db).await.unwrap();
     assert_eq!(newest(&f, "trunk").await.0, "queued");
 }
 
@@ -201,7 +184,7 @@ async fn an_effect_whose_end_was_refused_does_not_hold_up_the_next() {
     .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!((count("running").await, count("queued").await), (1, 1));
-    accept_ends(&f).await;
+    accept(&f.state.db).await;
     until("both effects are over", async || count("error").await == 2).await;
 }
 
@@ -212,7 +195,7 @@ async fn cache_jobs_without_a_vm_end_after_a_few_tries_and_the_page_says_why() {
     };
     let commit = push(&f, &[("flake.nix", "{ outputs = _: { }; }")]).await;
     // As the build of the push left it, before the server stopped.
-    let flake = manifest(&[("packages", "app", "app")]).to_string();
+    let flake = stored_manifest(&manifest(&[("packages", "app", "app")]));
     let flake = flake.replace(SYSTEM, "x86_64-linux");
     let built = "UPDATE sandbox_jobs SET status = 'passed', manifest = ? WHERE kind = 'trunk'";
     let built = statement(built, [flake.into()]);
@@ -224,27 +207,21 @@ async fn cache_jobs_without_a_vm_end_after_a_few_tries_and_the_page_says_why() {
         registry.loaded_count().await == 0
     })
     .await;
-    ci_automation::queue_missing_cache_jobs(&f.state)
-        .await
-        .unwrap();
+    ci_cache::queue_missing_cache_jobs(&f.state).await.unwrap();
     assert_eq!(registry.loaded_count().await, 0, "a look opens no project");
     for left in [1, 1, 0] {
         assert_eq!(value::<i64>(&f, waiting).await, 1);
         // Another look changes nothing while one waits.
-        ci_automation::queue_missing_cache_jobs(&f.state)
-            .await
-            .unwrap();
+        ci_cache::queue_missing_cache_jobs(&f.state).await.unwrap();
         assert_eq!(value::<i64>(&f, waiting).await, 1);
         assert!(ci_automation::run_next(&f.state, &runner).await.unwrap());
         assert_eq!(value::<i64>(&f, waiting).await, left);
     }
     assert_eq!(newest(&f, "cache").await.0, "error");
-    ci_automation::queue_missing_cache_jobs(&f.state)
-        .await
-        .unwrap();
+    ci_cache::queue_missing_cache_jobs(&f.state).await.unwrap();
     assert_eq!(value::<i64>(&f, waiting).await, 0);
     let page =
-        ci_automation::flake_evaluation_inner(&f.state, &f.alice.user.id, f.path, &commit).await;
+        ci_evaluations::flake_evaluation_inner(&f.state, &f.alice.user.id, f.path, &commit).await;
     let failures = page.unwrap().unwrap().cache_failures;
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].system, "x86_64-linux");
@@ -266,7 +243,7 @@ const PACKAGES: &str = r#"{
 /// Needs what the tests of playpen-nix need, and skips itself without it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cache_job_of_this_server_makes_room_and_survives_a_restart() {
-    let Some((mut f, runner)) = local("alice/cache", |f| vm::runner(&f.state)).await else {
+    let Some((mut f, runner)) = local("alice/cache", vm::runner).await else {
         return;
     };
     let commit = push(&f, &[("flake.nix", PACKAGES)]).await;
@@ -280,9 +257,7 @@ async fn a_cache_job_of_this_server_makes_room_and_survives_a_restart() {
     let lose = "DELETE FROM shelter_nars; DELETE FROM shelter_nar_derivers;
                 DELETE FROM shelter_exports; DELETE FROM shelter_builds";
     f.state.db.execute_unprepared(lose).await.unwrap();
-    ci_automation::queue_missing_cache_jobs(&f.state)
-        .await
-        .unwrap();
+    ci_cache::queue_missing_cache_jobs(&f.state).await.unwrap();
 
     // A deployment needs the slot to build its inputs. It gets it after the package at hand.
     let run = tokio::spawn({
@@ -320,12 +295,10 @@ async fn a_cache_job_of_this_server_makes_room_and_survives_a_restart() {
     f.app = super::router(f.state.clone());
     until("the runner is gone", async || stopped.strong_count() == 0).await;
 
-    ci::mark_interrupted(&f.state.db).await.unwrap();
+    ci_automation::recover(&f.state.db).await.unwrap();
     let runner = vm::runner(&f.state).unwrap();
     f.state.ci = Some(runner.clone());
-    ci_automation::queue_missing_cache_jobs(&f.state)
-        .await
-        .unwrap();
+    ci_cache::queue_missing_cache_jobs(&f.state).await.unwrap();
     vm::run_jobs(&f.state, &runner).await;
     let (status, log) = newest(&f, "cache").await;
     assert_eq!(status, "passed", "{log}");
@@ -339,7 +312,7 @@ async fn a_cache_job_of_this_server_makes_room_and_survives_a_restart() {
 /// Needs what the tests of playpen-nix need, and skips itself without it.
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_a_project_stops_its_job_on_this_server() {
-    let Some((f, runner)) = local("alice/gone", |f| vm::runner(&f.state)).await else {
+    let Some((f, runner)) = local("alice/gone", vm::runner).await else {
         return;
     };
     let endless = r#"{ outputs = _: { checks.x86_64-linux.endless = derivation {
@@ -354,7 +327,8 @@ async fn deleting_a_project_stops_its_job_on_this_server() {
         newest(&f, "trunk").await.0 == "running"
     })
     .await;
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    // Its VM starts.
+    tokio::time::sleep(Duration::from_secs(2)).await;
     f.delete().await;
     let ended = tokio::time::timeout(Duration::from_secs(20), run).await;
     assert!(ended.expect("the job goes on").unwrap().unwrap());
@@ -384,7 +358,7 @@ async fn restarting(
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_remote_job_survives_requests_that_get_lost() {
     let r = Runners::new("alice/lossy").await;
     let runner = r.enroll(true).await;
@@ -405,7 +379,8 @@ async fn a_remote_job_survives_requests_that_get_lost() {
     }));
     let (url, server) = spawn_server(app).await;
     let client = RunnerClient::new(&url, runner.token.clone()).unwrap();
-    execute_job(&client, &vm, &Arc::new(AtomicU32::new(1)), claimed.clone()).await;
+    let slots = Arc::new(AtomicU32::new(1));
+    hurried(execute_job(&client, &vm, &slots, claimed.clone())).await;
     server.abort();
     let log: String = r.column(job, "log").await;
     assert_eq!(r.status(job).await, "passed", "{log}");
@@ -440,17 +415,24 @@ async fn a_remote_job_survives_requests_that_get_lost() {
     let log: String = r.column(job, "log").await;
     assert_eq!(r.status(job).await, "passed", "{log}");
 
-    // A result that the database refuses for a while.
+    // A result that the database refuses for a while. After some tries the server stores an error instead,
+    // which must not get in when the database just takes writes again.
     r.f.state.db.execute_unprepared(running).await.unwrap();
+    let no_error = "CREATE TRIGGER no_error BEFORE UPDATE OF status ON sandbox_jobs
+                    WHEN NEW.status = 'error' BEGIN SELECT RAISE(ABORT, 'no error'); END";
+    r.f.state.db.execute_unprepared(no_error).await.unwrap();
     refuse_ends(&r.f, "true").await;
-    tokio::join!(
-        async { client.complete(&claimed, &request).await.unwrap() },
-        async {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            assert_eq!(r.status(job).await, "running");
-            accept_ends(&r.f).await;
-        }
-    );
+    hurried(async {
+        tokio::join!(
+            async { client.complete(&claimed, &request).await.unwrap() },
+            async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                assert_eq!(r.status(job).await, "running");
+                accept(&r.f.state.db).await;
+            }
+        )
+    })
+    .await;
     assert_eq!(r.status(job).await, "passed");
     let effects = "SELECT count(*) FROM sandbox_jobs WHERE kind = 'effect'";
     assert_eq!(value::<i64>(&r.f, effects).await, 1);
@@ -475,7 +457,7 @@ async fn a_cache_job_that_a_dead_runner_took_is_tried_again() {
     r.run(&runner, &vm(false)).await;
     let lose = "DELETE FROM shelter_exports; DELETE FROM shelter_nars; DELETE FROM shelter_builds";
     r.f.state.db.execute_unprepared(lose).await.unwrap();
-    ci_automation::queue_missing_cache_jobs(&r.f.state)
+    ci_cache::queue_missing_cache_jobs(&r.f.state)
         .await
         .unwrap();
     let failed = r.run(&runner, &vm(true)).await;

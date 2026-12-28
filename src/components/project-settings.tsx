@@ -4,7 +4,7 @@ import type { DangerSettings, GeneralSettings, IssueTypeSettings } from "$/setti
 import type { WikiSettings } from "$/settings_wiki";
 import { DeploySettingsSection } from "@/components/ci/deploy-settings";
 import { LockUpdatesSettingsSection } from "@/components/ci/lock-updates";
-import { ReproducibilityAndScipSection } from "@/components/ci/phase4-settings";
+import { ReproducibilitySettingsSection } from "@/components/ci/reproducibility-settings";
 import { CiRunnersSection } from "@/components/ci/runners-settings";
 import { SecretsSettingsSection } from "@/components/ci/secrets-settings";
 import { CollaboratorsSection } from "@/components/project-collaborators";
@@ -74,8 +74,8 @@ export function SettingsPanel({ path, general, collaborators, issueTypes, wiki, 
       <LockUpdatesSettingsSection path={path} />
       <SecretsSettingsSection path={path} initialManualOnly={general.pinUpdatesManualOnly} />
       <DeploySettingsSection path={path} />
-      <ReproducibilityAndScipSection path={path} />
-      <CiRunnersSection scope="project" path={path} />
+      <ReproducibilitySettingsSection path={path} />
+      <CiRunnersSection path={path} />
       <DangerSettingsSection key={danger.deleteAt ?? danger.projectId} path={path} settings={danger} />
     </Card>
   );

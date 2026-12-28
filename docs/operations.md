@@ -602,8 +602,7 @@ Nix store, where every user could read it. The runner's files are for its own us
 builds of private projects. Elsewhere, build the program with `nix build .#shelter-runner`.
 
 Update the server first and then its runners. When their versions don't fit, the server refuses the runner with
-`runner_outdated`, says which of the two to update, and lists the runner as outdated. Jobs that it runs at the time of
-the server's update still end normally.
+`runner_outdated`, says which of the two to update, and lists the runner as outdated.
 
 #### Who answers for a runner
 
@@ -825,27 +824,6 @@ A project without pushes gets no builds. There, a maintainer opens the Flake pag
 clicks **Run checks**. That runs the jobs of the last push again, on each system that has a
 runner and no such job waiting already. Effects that ran for the push
 don't run again. If the push had failed and passes now, its effects run, as they waited for it.
-
-#### Upgrading from the key for all projects
-
-Older servers signed the caches of all projects with one key, `shelter-cache`, in
-`nix-cache.key`. Whoever could publish to any project could so make packages that the
-users of every other one accepted. The server doesn't use that key any more: it serves
-all packages, also those published before, with the signature of their project's key.
-There is nothing to convert, but **everyone who uses a cache has to change their
-configuration**:
-
-1. Tell the users to remove `shelter-cache:…` from `trusted-public-keys` and to add the
-   key on the Flake page of each project they use, `shelter-cache-…:…`. Until then, Nix
-   ignores the caches ("not signed by any of the keys") and builds the packages
-   itself. `shl dev` and `shl nix` get the new key by themselves.
-2. Nix remembers the signatures it saw for up to 30 days. If it still refuses packages
-   with the new key, run the command once with `--refresh`.
-3. Users who keep the old key still trust what it signed before, from wherever it comes.
-   If people you don't trust could publish to a project, tell the users to check what
-   they installed from the caches.
-4. Delete `nix-cache.key` and its backups. The server logs a warning at each start
-   until it is gone.
 
 ### Effects and deployments
 

@@ -18,10 +18,10 @@ use super::objects::Objects;
 use super::subprojects::create_wiki;
 use super::{
     TestStore, TestUser, code as error_of, create_project, project_row, push_pack, rest, send,
-    set_owner, update, user_with_token, view,
+    server, set_owner, update, user_with_token, view,
 };
 use crate::AppState;
-use crate::server::entities::{issue, project, work_item};
+use crate::server::entities::{project, work_item};
 use crate::server::enums::{IssueState, ProjectVisibility, ProposalState, WorkItemKind};
 use crate::server::issues::{
     CreateIssueForm, EditIssueForm, IssueChange, IssueDetailForm, create_issue, edit_issue,
@@ -35,7 +35,6 @@ use crate::server::projects::{self, find_by_path, project_header};
 use crate::server::proposals::dto::{ProposalPage, ProposalRepo};
 use crate::server::proposals::service::{self, ProposalFilter, ProposalSort};
 use crate::server::proposals::{rows, rpc};
-use crate::server::query::statement;
 use crate::server::settings_deletion::delete_due;
 use crate::server::storage::{ProjectPath, now_millis};
 use crate::server::work_item_search::project_palette_matches;
@@ -283,73 +282,6 @@ async fn a_wiki_has_no_issues_of_its_own() {
         "{refused}"
     );
     assert_eq!(f.numbers().await, Vec::<i32>::new());
-}
-
-#[tokio::test]
-async fn an_old_database_gives_the_wiki_the_sequence_of_its_parent() {
-    let f = Family::new().await;
-    for n in [1, 2] {
-        f.open(PARENT, &f.bob, n, "code").await;
-    }
-    for n in [1, 2] {
-        f.open(WIKI, &f.bob, n, "docs").await;
-    }
-    // As an earlier server left it: the wiki counts for itself. It has #2, which the parent has
-    // too, and #5, and gave out numbers up to #7. The parent's sequence stands at #2.
-    let project = async |path: &str| find_by_path(&f.state.db, path).await.unwrap().unwrap().id;
-    let (parent, wiki) = (project(PARENT).await, project(WIKI).await);
-    for (from, to) in [(3, 2), (4, 5)] {
-        let sql = "UPDATE work_items SET scoped_id = ? WHERE project_id = ? AND scoped_id = ?";
-        let values = [to.into(), wiki.as_str().into(), from.into()];
-        f.state
-            .db
-            .execute_raw(statement(sql, values))
-            .await
-            .unwrap();
-    }
-    for (id, last) in [(&parent, 2), (&wiki, 7)] {
-        let sql = "INSERT OR REPLACE INTO work_item_numbers (project_id, last_id) VALUES (?, ?)";
-        let values = [id.as_str().into(), last.into()];
-        f.state
-            .db
-            .execute_raw(statement(sql, values))
-            .await
-            .unwrap();
-    }
-
-    let sequences = async |state: &AppState| -> Vec<(String, i64)> {
-        let sql = "SELECT p.path, n.last_id FROM work_item_numbers n
-             JOIN projects p ON p.id = n.project_id ORDER BY p.path";
-        let rows = state.db.query_all_raw(statement(sql, [])).await.unwrap();
-        rows.iter()
-            .map(|row| {
-                (
-                    row.try_get("", "path").unwrap(),
-                    row.try_get("", "last_id").unwrap(),
-                )
-            })
-            .collect()
-    };
-    // A second start finds nothing left to do.
-    for start in 1..=2 {
-        let state = f.store.state(Limits::default()).await;
-        assert_eq!(
-            sequences(&state).await,
-            [(PARENT.to_owned(), 8)],
-            "start {start}"
-        );
-        // The parent keeps #2, and the wiki's gets a number that nobody had.
-        assert_eq!(f.numbers().await, [1, 2, 5, 8], "start {start}");
-    }
-    for (number, path) in [(1, PARENT), (2, PARENT), (5, WIKI), (8, WIKI)] {
-        assert_eq!(
-            f.locate(PARENT, number).await.as_deref(),
-            Ok(path),
-            "#{number}"
-        );
-    }
-    assert_eq!(f.open(WIKI, &f.bob, 3, "docs").await, 9);
-    assert_eq!(f.parent_issue().await, 10);
 }
 
 #[tokio::test]
@@ -931,9 +863,7 @@ async fn a_change_in_the_wiki_refreshes_the_pages_of_its_parent() {
 
 #[tokio::test]
 async fn the_pages_of_the_parent_refresh_when_its_wiki_comes_moves_and_goes() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
+    let (store, state, app) = server().await;
     create_project(&app, PARENT).await;
     let stamp = |path: &str| state.live.stamp(path);
     let delete = async || super::delete_project(&state, WIKI).await;
@@ -982,9 +912,7 @@ async fn a_leftover_row_of_the_wiki_breaks_nothing_of_the_parent() {
     let issue = f.parent_issue().await;
     let old = find_by_path(&f.state.db, WIKI).await.unwrap().unwrap();
 
-    let keep =
-        "CREATE TRIGGER keep_rows BEFORE DELETE ON projects BEGIN SELECT RAISE(ABORT, 'no'); END";
-    f.state.db.execute_unprepared(keep).await.unwrap();
+    super::refuse(&f.state.db, "DELETE ON projects").await;
     super::delete_project(&f.state, WIKI).await;
     let left = async || {
         let rows = project::Entity::find().all(&f.state.db).await.unwrap();
@@ -1060,11 +988,7 @@ async fn a_leftover_row_of_the_wiki_breaks_nothing_of_the_parent() {
     check(&[docs], &[ProposalRepo::Code, ProposalRepo::Wiki]).await;
 
     // The next start deletes the old one.
-    f.state
-        .db
-        .execute_unprepared("DROP TRIGGER keep_rows")
-        .await
-        .unwrap();
+    super::accept(&f.state.db).await;
     f.store.state(Limits::default()).await;
     assert!(!left().await);
     check(&[docs], &[ProposalRepo::Code, ProposalRepo::Wiki]).await;
@@ -1136,23 +1060,11 @@ async fn the_title_of_an_issue_is_one_line_too() {
     };
     refused(edit("Fix\nthis", "").await);
 
-    // A title from before this rule shows, and an edit that sends it back keeps it.
-    let [row] = &issue::Entity::find().all(&f.state.db).await.unwrap()[..] else {
-        panic!("there is one issue");
-    };
-    let mut old: issue::ActiveModel = row.clone().into();
-    old.name = Set("Old\ntitle".into());
-    old.update(&f.state.db).await.unwrap();
-    assert!(matches!(
-        edit("Old\ntitle", "New").await,
-        Err(ActionError::Error(_))
-    ));
-    assert_eq!(shown().await, ("Old\ntitle".to_owned(), "New".to_owned()));
     assert!(matches!(
         edit("New title", "New").await,
         Err(ActionError::Error(_))
     ));
-    assert_eq!(shown().await.0, "New title");
+    assert_eq!(shown().await, ("New title".to_owned(), "New".to_owned()));
 }
 
 #[tokio::test]

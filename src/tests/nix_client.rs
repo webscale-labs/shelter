@@ -22,7 +22,7 @@ impl Client {
     async fn new() -> Option<Self> {
         let program = std::env::var("SHELTER_TEST_NIX").unwrap_or_else(|_| "nix".into());
         let client = Self {
-            dir: tempfile::tempdir().unwrap(),
+            dir: shelter_testing::temp_dir(),
             program,
         };
         for dir in ["home", "conf"] {
@@ -173,7 +173,7 @@ async fn nix_takes_a_package_only_with_the_key_of_its_project() {
         (&app, &app_nar, &[&dep, &twin]),
     ]))
     .unwrap();
-    for index in 0..bundle.len() {
+    for index in 0..bundle.count() {
         let entry = bundle.entry(index).unwrap();
         nix_cache::publish(&project.storage, project.id, &entry)
             .await

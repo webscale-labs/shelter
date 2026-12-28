@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn the_deepest_values_that_are_allowed_fit_on_a_small_stack() {
-        let key = vec!["a"; MAX_KEY_NAMES].join(".");
+        let key = ["a"; MAX_KEY_NAMES].join(".");
         let open = format!("{key}={{").repeat(MAX_BRACKETS);
         let deepest = format!("[{key}]\n{open}{key}=1{}", "}".repeat(MAX_BRACKETS));
         // The parser itself allows no more than 80 levels of some kinds, which is an error, too.

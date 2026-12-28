@@ -19,6 +19,7 @@ use treat::schema::issue as field_issue;
 
 use crate::AppState;
 use crate::server::auth::SignedIn;
+use crate::server::db::write_txn;
 use crate::server::entities::{label, project, user};
 use crate::server::enums::{ProjectRole, ProjectVisibility};
 use crate::server::error::{ApiError, ApiResult};
@@ -179,7 +180,7 @@ pub async fn general_settings(
     let bookmarks = bookmark_choices(state, &project)
         .await
         .map_err(ApiError::into_error)?;
-    let opened = opened(&project, shown(rules)).map_err(ApiError::into_error)?;
+    let opened = opened(&project, rules).map_err(ApiError::into_error)?;
     Ok(Some(GeneralSettings {
         opened,
         id: project.id.into_string(),
@@ -197,14 +198,6 @@ pub async fn general_settings(
         pin_updates_manual_only: project.pin_updates_manual_only,
         can_edit_trunk,
     }))
-}
-
-/// `rules` as the form shows them.
-fn shown(rules: MergeRules) -> MergeRules {
-    MergeRules {
-        approvals_required: rules.approvals_required.clamp(0, 10),
-        ..rules
-    }
 }
 
 /// The bookmarks that can be the trunk of `project`: those without a conflict, and the current one,
@@ -361,12 +354,12 @@ async fn save_rules(
     opened: &MergeRules,
     wanted: MergeRules,
 ) -> ApiResult<bool> {
-    let txn = projects::write_txn(state).await?;
+    let txn = write_txn(&state.db).await?;
     let row = project::Entity::find_by_id(project.clone())
         .one(&txn)
         .await?;
     let row = row.ok_or_else(|| ApiError::project_not_found(project))?;
-    let current = shown(projects::merge_rules(&txn, &row).await?);
+    let current = projects::merge_rules(&txn, &row).await?;
     let mut active = project::ActiveModel {
         id: Set(project.clone()),
         ..Default::default()
@@ -426,13 +419,8 @@ async fn plan_details<Rules>(
         if !projects::project_admin(&state.db, &project.id, viewer).await? {
             return Err(admins_only());
         }
-        let path = projects::storage_path(project).map_err(ApiError::internal)?;
-        let refs = crate::server::reads::refs(state, &path).await?;
-        if !refs
-            .bookmarks
-            .iter()
-            .any(|r| r.name == bookmark && !r.conflicted)
-        {
+        let choices = bookmark_choices(state, project).await?;
+        if !choices.iter().any(|choice| choice == bookmark) {
             return Err(ApiError::bad_request(
                 "unknown_bookmark",
                 "Choose an existing, unconflicted bookmark",
@@ -720,10 +708,10 @@ mod tests {
     use treat::form::ActionError;
 
     use super::*;
+    use crate::server::new_project::git_format;
     use crate::server::project::Limits;
     use crate::server::storage::ProjectPath;
-    use crate::server::typeid::UserId;
-    use crate::tests::TestStore;
+    use crate::tests::{TestStore, insert_user};
 
     /// Creates the project `path` with the trunk bookmark `main` and mirrors it into its row.
     async fn create_project(state: &AppState, path: &str) {
@@ -732,16 +720,7 @@ mod tests {
             .create(
                 &ProjectPath::parse(path).unwrap(),
                 pb::CreateProjectRequest {
-                    object_format: Some(pb::ObjectFormat {
-                        name: "git".into(),
-                        object_id_length: 20,
-                        change_id_length: 16,
-                        root_commit_id: vec![0; 20].into(),
-                        root_change_id: vec![0; 16].into(),
-                        empty_tree_id: hex::decode("4b825dc642cb6eb9a060e54bf8d69288fbee4904")
-                            .unwrap()
-                            .into(),
-                    }),
+                    object_format: Some(git_format()),
                     default_bookmark: "main".into(),
                     ..Default::default()
                 },
@@ -756,7 +735,7 @@ mod tests {
     /// The `opened` value of the form on the settings page of `row`.
     async fn opened_with(state: &AppState, row: &project::Model) -> String {
         let rules = projects::merge_rules(&state.db, row).await.unwrap();
-        super::opened(row, shown(rules)).unwrap()
+        super::opened(row, rules).unwrap()
     }
 
     #[tokio::test]
@@ -765,17 +744,7 @@ mod tests {
         let path = "alice/example";
         let state = store.state(Limits::default()).await;
         create_project(&state, path).await;
-        let mut contributor = user::Model {
-            id: UserId::new(),
-            username: "alice".into(),
-            display_name: "Alice".into(),
-            email: "alice@example.test".into(),
-            bio: String::new(),
-            avatar_url: None,
-            is_admin: false,
-            created_at: Utc::now(),
-            profile_customized: false,
-        };
+        let mut contributor = insert_user(&state, "alice", false).await;
         assert!(
             authorized_project(&state, &contributor, path)
                 .await
@@ -878,20 +847,7 @@ mod tests {
             ("bob", ProjectRole::Maintainer),
             ("carol", ProjectRole::Admin),
         ] {
-            let user = user::ActiveModel {
-                id: Set(UserId::new()),
-                username: Set(name.into()),
-                display_name: Set(name.into()),
-                email: Set(format!("{name}@example.test")),
-                bio: Set(String::new()),
-                avatar_url: Set(None),
-                is_admin: Set(false),
-                created_at: Set(Utc::now()),
-                ..Default::default()
-            }
-            .insert(&state.db)
-            .await
-            .unwrap();
+            let user = insert_user(&state, name, false).await;
             project_collaborator::ActiveModel {
                 id: Set(ProjectCollaboratorId::new()),
                 project_id: Set(row.id.clone()),

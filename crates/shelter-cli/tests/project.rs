@@ -239,7 +239,7 @@ fn collaborators_are_listed_invited_changed_and_removed() {
         people: vec![("bob".into(), "maintainer".into(), false)],
         ..State::default()
     });
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = shelter_testing::temp_dir();
     let dir = tmp.path();
     let shl = shl(dir);
     let url = mock.url(PROJECT);
@@ -313,7 +313,7 @@ fn refusals_reach_the_user() {
         owner: true,
         ..State::default()
     });
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = shelter_testing::temp_dir();
     let dir = tmp.path();
     let shl = shl(dir);
     let fails = |args: &[&str], project: &str| {
@@ -351,7 +351,7 @@ fn refusals_reach_the_user() {
 #[test]
 fn leaving_asks_first() {
     let mock = Mock::start(State::default());
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = shelter_testing::temp_dir();
     let dir = tmp.path();
     let shl = shl(dir);
     let url = mock.url(PROJECT);
@@ -378,7 +378,7 @@ fn a_remote_names_the_project_it_was_set_up_with() {
         people: vec![("bob".into(), "contributor".into(), false)],
         ..State::default()
     });
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = shelter_testing::temp_dir();
     let shl = shl(tmp.path());
     shl.ok(tmp.path(), &["init", "repo"]);
     let repo = tmp.path().join("repo");
@@ -419,7 +419,7 @@ fn invites_are_listed_accepted_and_declined() {
         invites: vec![HIDDEN.into(), "nea/api".into()],
         ..State::default()
     });
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = shelter_testing::temp_dir();
     let dir = tmp.path();
     let shl = shl(dir);
     let list = ["project", "invites", "list", "--server", &mock.server.url];
@@ -462,7 +462,7 @@ fn invites_are_listed_accepted_and_declined() {
 #[test]
 fn a_deletion_is_scheduled_and_can_be_cancelled() {
     let mock = Mock::start(State::default());
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = shelter_testing::temp_dir();
     let dir = tmp.path();
     let shl = shl(dir);
     let url = mock.url(PROJECT);
@@ -511,6 +511,22 @@ fn a_deletion_is_scheduled_and_can_be_cancelled() {
     }
 }
 
+#[test]
+fn a_command_on_a_remote_shows_warnings_once() {
+    let mock = Mock::start(State::default());
+    let tmp = shelter_testing::temp_dir();
+    let shl = shl(tmp.path());
+    shl.ok(tmp.path(), &["init", "repo"]);
+    let repo = tmp.path().join("repo");
+    shl.ok(&repo, &["remote", "add", "origin", &mock.url(PROJECT)]);
+    let alias = "revset-aliases.'trunk()'";
+    shl.ok(&repo, &["config", "set", "--repo", alias, "missing"]);
+    let (_, stderr) = shl.ok(&repo, &["project", "delete", "origin", "--yes"]);
+    assert!(stderr.contains("shl remote remove origin"), "{stderr}");
+    let warnings = stderr.matches("Failed to resolve").count();
+    assert_eq!(warnings, 1, "{stderr}");
+}
+
 /// An older server deletes at once when asked, so the command doesn't ask.
 #[test]
 fn a_server_that_deletes_at_once_is_left_alone() {
@@ -518,7 +534,7 @@ fn a_server_that_deletes_at_once_is_left_alone() {
         deletes_at_once: true,
         ..State::default()
     });
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = shelter_testing::temp_dir();
     let shl = shl(tmp.path());
     for flag in ["--yes", "--cancel"] {
         let stderr = shl.fails(tmp.path(), &["project", "delete", &mock.url(PROJECT), flag]);

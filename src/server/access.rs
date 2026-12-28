@@ -20,6 +20,7 @@ use crate::AppState;
 use crate::server::entities::{project, user};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::project::Project;
+use crate::server::projects::can_maintain;
 use crate::server::proposals::rows::project_id;
 use crate::server::reads;
 use crate::server::storage::ProjectId as StorageProjectId;
@@ -114,6 +115,22 @@ pub async fn project_path<'a>(
     let path = reads::project_path(path)?;
     check(state, user, &path).await?;
     Ok(path)
+}
+
+/// The row of the project at `path`, which `user` must maintain: fails as [`project_path`] does, or with
+/// `403` and `refusal`.
+pub async fn maintained(
+    state: &AppState,
+    user: &user::Model,
+    path: &str,
+    refusal: &str,
+) -> ApiResult<project::Model> {
+    let path = project_path(state, &user.id, path).await?;
+    let project = readable(&state.db, &user.id, path.as_str()).await?;
+    if !can_maintain(&state.db, &project.id, user).await? {
+        return Err(ApiError::forbidden(refusal));
+    }
+    Ok(project)
 }
 
 /// Checks that there is a stored project at `path` that `user` may read, without loading it; else

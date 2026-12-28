@@ -57,7 +57,7 @@ impl PartialOrd for ProjectRole {
 )]
 #[strum(serialize_all = "snake_case")]
 pub enum ProjectVisibility {
-    /// Everyone. Until pages work without an account, that is every signed-in user.
+    /// Everyone, also without an account.
     Public,
     /// Every signed-in user.
     Members,

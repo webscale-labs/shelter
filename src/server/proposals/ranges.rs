@@ -37,7 +37,7 @@ pub(super) async fn of(
     let range = (bound(from)?, bound(to)?);
     let row = service::find_row(state, path, number).await?;
     let groups = rows::groups(&state.db, &row.proposal.id).await?;
-    let landed = service::frozen(&groups)
+    let landed = rows::merged(&groups)
         .into_iter()
         .filter_map(landed_range)
         .collect::<ApiResult<Vec<_>>>()?;

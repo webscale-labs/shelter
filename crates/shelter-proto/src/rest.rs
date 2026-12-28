@@ -1,7 +1,7 @@
-//! The JSON REST API below [`REST_PREFIX`]: the request bodies a client sends and the response
-//! fields it reads. Names are snake_case on the wire, except in a [`Release`], a [`Collaborator`],
-//! and a [`ProjectInvite`]. Responses carry
-//! more fields than these types declare; deserializing ignores the rest.
+//! The JSON REST API below `/api/v1`: the request bodies a client sends and the response
+//! fields it reads. Names are snake_case on the wire, except in a [`Collaborator`] and a
+//! [`ProjectInvite`]. Responses carry more fields than these types declare; deserializing ignores
+//! the rest.
 
 use std::fmt;
 use std::ops::Deref;
@@ -9,19 +9,16 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// Prefix of the JSON REST API, relative to the server root.
-pub const REST_PREFIX: &str = "/api/v1";
-
 /// The `author` filter of a proposal list that names the caller.
 pub const AUTHOR_CALLER: &str = "@me";
 
 /// The URL of a REST resource: `{server}/api/v1/{path}`. A trailing slash on `server` is ignored.
 pub fn rest_url(server: &str, path: &str) -> String {
-    format!("{}{REST_PREFIX}/{path}", server.trim_end_matches('/'))
+    format!("{}/api/v1/{path}", server.trim_end_matches('/'))
 }
 
 /// `text` without control characters (C0, DEL and C1) other than newline and tab.
-pub fn strip_controls(text: &str) -> String {
+fn strip_controls(text: &str) -> String {
     text.chars()
         .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
         .collect()
@@ -243,23 +240,6 @@ wire_enum! {
     }
 }
 
-wire_enum! {
-    /// What a [`WikiVersion`] names.
-    WikiVersionKind ("wiki version kind") {
-        /// The bookmark with the name of the release's tag. A response never has it for a
-        /// published release.
-        Tag => "tag",
-        /// The bookmark `name`, whose current target the release shows.
-        Bookmark => "bookmark",
-        /// The change `name` as it was when the version was set. A request can name it with any
-        /// revision of the wiki. A release that shows the change already keeps its commit, unless
-        /// `name` is the ID of another commit of it.
-        Change => "change",
-        /// No version of the wiki.
-        None => "none",
-    }
-}
-
 /// The body of `POST …/projects/{owner}/{name}/proposals`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateProposal {
@@ -368,8 +348,6 @@ pub struct ProposalCommit {
 /// A merge group of a proposal.
 #[derive(Clone, Debug, Deserialize)]
 pub struct ProposalGroup {
-    #[serde(default)]
-    pub title: Option<Text>,
     pub state: ProposalGroupState,
     /// The group's changes (reverse hex), oldest first.
     pub change_ids: Vec<String>,
@@ -455,122 +433,6 @@ pub struct ProposalPinsView {
     pub warnings: Vec<Text>,
     #[serde(default)]
     pub manual_only: bool,
-}
-
-/// The plan of merging a proposal with everything it depends on
-/// (`POST …/proposals/{n}/merge-set?dry_run=true`).
-#[derive(Clone, Debug, Deserialize)]
-pub struct MergeSetPlan {
-    /// In merge order: the dependencies first, the proposal itself last.
-    pub proposals: Vec<PlannedMerge>,
-    /// Every one of them can merge.
-    pub ready: bool,
-}
-
-/// A proposal of a [`MergeSetPlan`].
-#[derive(Clone, Debug, Deserialize)]
-pub struct PlannedMerge {
-    /// The path of its project.
-    pub path: Text,
-    pub number: u64,
-    pub title: Text,
-    pub state: ProposalState,
-    pub to_bookmark: Text,
-    /// The head the merge lands (hex), for [`ConfirmedMerge`].
-    pub head_commit_id: Option<String>,
-    /// Why the set stops before this proposal, for an update of a pin; `None` if it doesn't.
-    #[serde(default)]
-    pub pin_update_after: Option<Text>,
-    /// Why it can't merge; `None` when it is ready.
-    pub error: Option<MergeFailure>,
-}
-
-/// Why a proposal of a set can't merge or didn't: the error of a single merge.
-#[derive(Clone, Debug, Deserialize)]
-pub struct MergeFailure {
-    pub code: Text,
-    pub message: Text,
-}
-
-/// The body of `POST …/proposals/{n}/merge-set`: the proposals of the plan, in its order.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MergeSetRequest {
-    pub proposals: Vec<ConfirmedMerge>,
-}
-
-/// A proposal to merge at the head that the plan showed.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ConfirmedMerge {
-    pub path: String,
-    pub number: u64,
-    pub head_commit_id: String,
-}
-
-/// What `POST …/proposals/{n}/merge-set` did.
-#[derive(Clone, Debug, Deserialize)]
-pub struct MergeSetResult {
-    /// The proposals that merged, in that order.
-    pub merged: Vec<SetProposal>,
-    /// The merge that failed and stopped the set; `None` when the whole set merged.
-    pub failed: Option<FailedMerge>,
-    /// The proposals after the failed one.
-    pub not_tried: Vec<SetProposal>,
-}
-
-/// A proposal in a [`MergeSetResult`].
-#[derive(Clone, Debug, Deserialize)]
-pub struct SetProposal {
-    /// The path of its project.
-    pub path: Text,
-    pub number: u64,
-    pub title: Text,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct FailedMerge {
-    pub proposal: SetProposal,
-    pub error: MergeFailure,
-}
-
-/// The version of a project's wiki that a release shows.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WikiVersion {
-    pub kind: WikiVersionKind,
-    /// Only for a bookmark or a change.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<Text>,
-}
-
-/// The body of `PATCH …/releases/{tag}` that sets the wiki version of a release, also of a
-/// published one, which takes no other field.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SetReleaseWiki {
-    pub wiki: WikiVersion,
-}
-
-/// A release (`…/releases/{tag}`).
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Release {
-    pub tag: Text,
-    pub title: Text,
-    /// What a draft chose, or what a published release shows; none without a version.
-    pub wiki: Option<WikiVersion>,
-    /// The commit of the wiki that a published release shows now.
-    pub wiki_commit: Option<ReleaseCommit>,
-    /// Nobody may have reviewed `wiki_commit`: neither the wiki's trunk nor merged proposals have
-    /// all of its history.
-    #[serde(default)]
-    pub wiki_unreviewed: bool,
-}
-
-/// A commit of a [`Release`].
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReleaseCommit {
-    pub commit_id: Text,
-    /// Reverse hex.
-    pub change_id: Text,
 }
 
 /// The username that names the caller in `DELETE …/collaborators/{username}`, which leaves.

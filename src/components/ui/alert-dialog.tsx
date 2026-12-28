@@ -6,8 +6,6 @@ import { AlertDialog as AlertDialogPrimitive } from "@base-ui/react/alert-dialog
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 
-type AlertDialogActions = AlertDialogPrimitive.Root.Actions
-
 function AlertDialog<Payload = unknown>(props: AlertDialogPrimitive.Root.Props<Payload>) {
   return <AlertDialogPrimitive.Root {...props} />
 }
@@ -20,12 +18,7 @@ function AlertDialogPortal({ ...props }: React.ComponentProps<typeof AlertDialog
   return <AlertDialogPrimitive.Portal data-slot="alert-dialog-portal" {...props} />
 }
 
-function AlertDialogOverlay({
-  className,
-  ...props
-}: Omit<React.ComponentProps<typeof AlertDialogPrimitive.Backdrop>, "className"> & {
-  className?: string
-}) {
+function AlertDialogOverlay() {
   return (
     <AlertDialogPrimitive.Backdrop
       data-slot="alert-dialog-overlay"
@@ -33,24 +26,20 @@ function AlertDialogOverlay({
         "fixed inset-0 z-50 bg-plum-950/20 supports-backdrop-filter:backdrop-blur-[1px]",
         "transition-[opacity,var(--theme-color-properties)] duration-slow ease-out",
         "data-starting-style:opacity-0",
-        "data-ending-style:opacity-0 data-ending-style:duration-base",
-        className
+        "data-ending-style:opacity-0 data-ending-style:duration-base"
       )}
-      {...props}
     />
   )
 }
 
 function AlertDialogContent({
   className,
-  overlayClassName,
   children,
   initialFocus,
   ref,
   ...props
 }: Omit<React.ComponentProps<typeof AlertDialogPrimitive.Popup>, "className"> & {
   className?: string
-  overlayClassName?: string
 }) {
   const popupRef = React.useRef<HTMLDivElement>(null)
   const setPopupRef = React.useCallback(
@@ -73,7 +62,7 @@ function AlertDialogContent({
 
   return (
     <AlertDialogPortal>
-      <AlertDialogOverlay className={overlayClassName} />
+      <AlertDialogOverlay />
       <AlertDialogPrimitive.Popup
         ref={setPopupRef}
         data-slot="alert-dialog-content"
@@ -167,9 +156,6 @@ export {
   AlertDialogDescription,
   AlertDialogFooter,
   AlertDialogHeader,
-  AlertDialogOverlay,
-  AlertDialogPortal,
   AlertDialogTitle,
   AlertDialogTrigger,
-  type AlertDialogActions,
 }

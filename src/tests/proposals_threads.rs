@@ -112,24 +112,12 @@ async fn threads_anchor_to_the_change_that_touched_the_line_and_follow_it() {
         "change",
         &[("f.txt", "1\n2\nA\n3\n4\nB\n5\n"), ("big.txt", &big)],
     );
-    f.push(
-        objects,
-        vec![
-            update("main", None, Some(&t1)),
-            update("feature", None, Some(&b)),
-        ],
+    f.push_new(objects, &[("main", &t1), ("feature", &b)]).await;
+    f.propose(
+        &f.alice,
+        json!({ "title": "Feature", "source": { "bookmark": "feature" } }),
     )
     .await;
-    let (status, detail) = f
-        .rest(
-            &f.alice,
-            "POST",
-            "proposals",
-            &[],
-            Some(json!({ "title": "Feature", "source": { "bookmark": "feature" } })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{detail}");
 
     // On B's diff, the line A added anchors to A; a line no change touched anchors to B.
     let on_a = f
@@ -324,24 +312,12 @@ async fn pending_comments_stay_private_and_resolving_is_restricted() {
     let mut objects = Objects::new();
     let t1 = objects.commit_files(1, &[], "change", &[("f.txt", "1\n2\n")]);
     let a = objects.commit_files(10, &[&t1], "change", &[("f.txt", "1\n2\nA\n")]);
-    f.push(
-        objects,
-        vec![
-            update("main", None, Some(&t1)),
-            update("feature", None, Some(&a)),
-        ],
+    f.push_new(objects, &[("main", &t1), ("feature", &a)]).await;
+    f.propose(
+        &f.alice,
+        json!({ "title": "Feature", "source": { "bookmark": "feature" } }),
     )
     .await;
-    let (status, detail) = f
-        .rest(
-            &f.alice,
-            "POST",
-            "proposals",
-            &[],
-            Some(json!({ "title": "Feature", "source": { "bookmark": "feature" } })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{detail}");
 
     // A pending thread exists only for its author.
     let mut pending = new_thread(&a, &change(10), "new", 3, "Draft note");
@@ -504,24 +480,13 @@ async fn pending_comments_stay_private_and_resolving_is_restricted() {
 
 /// Pushes trunk `t1` and bookmark `feature` at `head`, and opens proposal #1 from it.
 async fn propose(f: &Fixture, objects: Objects, t1: &Bytes, head: &Bytes) {
-    f.push(
-        objects,
-        vec![
-            update("main", None, Some(t1)),
-            update("feature", None, Some(head)),
-        ],
+    f.push_new(objects, &[("main", t1), ("feature", head)])
+        .await;
+    f.propose(
+        &f.alice,
+        json!({ "title": "Feature", "source": { "bookmark": "feature" } }),
     )
     .await;
-    let (status, detail) = f
-        .rest(
-            &f.alice,
-            "POST",
-            "proposals",
-            &[],
-            Some(json!({ "title": "Feature", "source": { "bookmark": "feature" } })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{detail}");
 }
 
 /// A reply racing the deletion of a thread's only comment either lands, keeping the thread, or
@@ -684,8 +649,7 @@ async fn held_comments_are_in_nobody_elses_way() {
     let mut objects = Objects::new();
     let t1 = objects.commit_files(1, &[], "change", &[("f.txt", "1\n")]);
     let a = objects.commit_files(10, &[&t1], "change", &[("f.txt", "2\n")]);
-    let bookmarks = [("main", &t1), ("feature", &a)].map(|(name, id)| update(name, None, Some(id)));
-    f.push(objects, bookmarks.to_vec()).await;
+    f.push_new(objects, &[("main", &t1), ("feature", &a)]).await;
     let create = json!({ "title": "Feature", "source": { "bookmark": "feature" } });
     let created = f.rest(&f.alice, "POST", "proposals", &[], Some(create));
     assert_eq!(created.await.0, StatusCode::CREATED);

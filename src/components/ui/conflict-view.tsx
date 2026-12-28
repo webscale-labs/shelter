@@ -26,7 +26,6 @@ import {
   DOGWOMAN_SHIKI_THEME_NAME,
   enhanceExpandButtons,
   flashElements,
-  stickyTopStyle,
   useHighlighterReady,
 } from "@/lib/diffs"
 import { plural, shortId } from "@/lib/format"
@@ -70,226 +69,6 @@ export type ConflictFile = {
   regions: Region[]
 }
 
-/* jj never writes a marker shorter than this. Longer ones mean the file has lookalikes. */
-const MIN_MARKER_LENGTH = 7
-
-/* Rust's `is_ascii_whitespace`, which jj uses to end a marker run. */
-const MARKER_END = /[ \t\n\f\r]/
-
-const NO_ENDING_EOL = / ?\(no terminating newline\)$/
-
-/* `qpvuntsm 90bbf324 "Fix the parser" (rebase destination)`: change ID (with an optional
- * divergence offset), commit ID, then an optional quoted description and a note. */
-const COMMIT_LABEL = /^([k-z]+)(?:\/\d+)? ([0-9a-f]+)(?: "(.*)")?(?: \([^()]*\))?$/
-
-type Line = { text: string; eol: boolean }
-
-type Marker = { char: string; length: number; label: string }
-
-type Draft = { label: string; lines: string[] }
-
-type Terms = { sides: Draft[]; bases: Draft[] }
-
-function splitLines(text: string): Line[] {
-  const parts = text.split("\n")
-  const lines = parts.map((part, index) => ({ text: part, eol: index < parts.length - 1 }))
-  // What follows the final newline, or the whole of an empty file.
-  if (lines.at(-1)?.text === "") lines.pop()
-  return lines
-}
-
-function readMarker(text: string): Marker | undefined {
-  const char = text[0]
-  if (char === undefined || !"<>+-%\\|=".includes(char)) return undefined
-  let length = 1
-  while (text[length] === char) length++
-  const next = text[length]
-  if (next !== undefined && !MARKER_END.test(next)) return undefined
-  return { char, length, label: text.slice(length).trim() }
-}
-
-/* jj style: `%` diffs from a base to a side, `-` and `+` are base and side snapshots, and a
- * `\` note right after a diff marker carries the side's `to:` label. */
-function readJjTerms(body: Line[], length: number): Terms | undefined {
-  const sides: Draft[] = []
-  const bases: Draft[] = []
-  let state: "diff" | "base" | "side" | undefined
-  for (const { text } of body) {
-    const marker = readMarker(text)
-    if (marker?.length === length) {
-      if (marker.char === "%") {
-        // jj before conflict labels wrote "diff from base to side #1" on a single line.
-        const to = marker.label.startsWith("diff from ") ? marker.label.lastIndexOf(" to ") : -1
-        const legacy = to > "diff from ".length
-        const label = legacy ? marker.label.slice("diff from ".length, to) : marker.label.replace(/^diff from:\s*/, "")
-        bases.push({ label, lines: [] })
-        sides.push({ label: legacy ? marker.label.slice(to + " to ".length) : "", lines: [] })
-        state = "diff"
-        continue
-      }
-      if (marker.char === "-") {
-        bases.push({ label: marker.label, lines: [] })
-        state = "base"
-        continue
-      }
-      if (marker.char === "+") {
-        sides.push({ label: marker.label, lines: [] })
-        state = "side"
-        continue
-      }
-      if (marker.char === "\\") {
-        const side = sides.at(-1)
-        if (state === "diff" && side && !side.label && /^to:/.test(marker.label)) {
-          side.label = marker.label.replace(/^to:\s*/, "")
-        }
-        continue
-      }
-    }
-    const side = sides.at(-1)
-    const base = bases.at(-1)
-    if (state === "side" && side) side.lines.push(text)
-    else if (state === "base" && base) base.lines.push(text)
-    else if (state === "diff" && side && base) {
-      const prefix = text[0]
-      const rest = text.slice(1)
-      if (prefix === "-") base.lines.push(rest)
-      else if (prefix === "+") side.lines.push(rest)
-      else if (prefix === " ") {
-        base.lines.push(rest)
-        side.lines.push(rest)
-      } else if (text === "" || text === "\r") {
-        // Editors that strip trailing whitespace turn " " context lines into empty ones.
-        base.lines.push(text)
-        side.lines.push(text)
-      } else return undefined
-    } else return undefined
-  }
-  return { sides, bases }
-}
-
-/* Git style, which jj writes for two sides on request: side, `|` base, `=`, side. */
-function readGitTerms(
-  body: Line[],
-  length: number,
-  openLabel: string,
-  closeLabel: string
-): Terms | undefined {
-  const left: Draft = { label: openLabel, lines: [] }
-  const base: Draft = { label: "", lines: [] }
-  const right: Draft = { label: closeLabel, lines: [] }
-  let current = left
-  for (const { text } of body) {
-    const marker = readMarker(text)
-    if (marker?.length === length && marker.char === "|") {
-      if (current !== left) return undefined
-      base.label = marker.label
-      current = base
-      continue
-    }
-    if (marker?.length === length && marker.char === "=") {
-      if (current !== base) return undefined
-      current = right
-      continue
-    }
-    current.lines.push(text)
-  }
-  if (current !== right) return undefined
-  return { sides: [left, right], bases: [base] }
-}
-
-function toTerm({ label, lines }: Draft, fallback: string): Term {
-  const term: Term = { label: label || fallback, lines }
-  const match = COMMIT_LABEL.exec(label.replace(NO_ENDING_EOL, ""))
-  if (match) {
-    term.changeId = match[1]
-    term.commitId = match[2]
-    if (match[3]) term.description = match[3]
-  }
-  return term
-}
-
-/* Reads the conflict opened at `start`, returning it with the index of its closing line. */
-function readConflict(lines: Line[], start: number) {
-  const open = readMarker(lines[start].text)
-  if (open?.char !== "<" || open.length < MIN_MARKER_LENGTH) return undefined
-
-  let end = start + 1
-  for (; end < lines.length; end++) {
-    const marker = readMarker(lines[end].text)
-    if (marker?.length !== open.length) continue
-    // A later opener of the same length starts the real conflict.
-    if (marker.char === "<") return undefined
-    if (marker.char === ">") break
-  }
-  const close = lines[end]
-  if (!close) return undefined
-
-  const body = lines.slice(start + 1, end)
-  const first = body[0] && readMarker(body[0].text)
-  const style = first?.length === open.length ? first.char : undefined
-  const terms =
-    style === "%" || style === "-" || style === "+"
-      ? readJjTerms(body, open.length)
-      : style === undefined || style === "|"
-        ? readGitTerms(body, open.length, open.label, readMarker(close.text)?.label ?? "")
-        : undefined
-  if (!terms || terms.bases.length === 0 || terms.sides.length !== terms.bases.length + 1) {
-    return undefined
-  }
-
-  // When a term lacks its final newline, jj gives every term one and leaves the newline off
-  // the closing marker instead. Take those separators back off.
-  if (!close.eol) {
-    for (const term of [...terms.sides, ...terms.bases]) {
-      const last = term.lines.pop()
-      if (last !== undefined && last !== "" && last !== "\r") {
-        term.lines.push(last.endsWith("\r") ? last.slice(0, -1) : last)
-      }
-    }
-  }
-
-  const numbered = terms.bases.length > 1
-  const region: Region = {
-    kind: "conflict",
-    sides: terms.sides.map((side, index) => toTerm(side, `side #${index + 1}`)),
-    bases: terms.bases.map((base, index) => toTerm(base, numbered ? `base #${index + 1}` : "base")),
-  }
-  return { region, end }
-}
-
-/**
- * Reads a file with jj conflict markers into regions. It takes all of jj's marker styles:
- * `diff` (a `%%%%%%%` diff from a base to a side plus `+++++++` snapshots), `snapshot`
- * (`+++++++` sides and `-------` bases) and two-sided `git` markers. Markers may be longer
- * than seven characters, as jj makes them when the file already has lookalike lines, but
- * every marker in one conflict has its opener's length. Lines that only look like markers
- * stay in the resolved text, which is otherwise kept verbatim, and neighbouring resolved
- * lines share one region.
- *
- * Lines follow `Term`'s rules. Whether the file ends with a newline is not kept, but a term
- * jj saw without one says `(no terminating newline)` at the end of its label.
- */
-export function parseJjConflictMarkers(text: string): Region[] {
-  const lines = splitLines(text)
-  const regions: Region[] = []
-  let resolved: string[] = []
-  let index = 0
-  while (index < lines.length) {
-    const conflict = readConflict(lines, index)
-    if (!conflict) {
-      resolved.push(lines[index].text)
-      index++
-      continue
-    }
-    if (resolved.length > 0) regions.push({ kind: "resolved", lines: resolved })
-    resolved = []
-    regions.push(conflict.region)
-    index = conflict.end + 1
-  }
-  if (resolved.length > 0) regions.push({ kind: "resolved", lines: resolved })
-  return regions
-}
-
 type ConflictRegion = Extract<Region, { kind: "conflict" }>
 
 type ConflictMode = "diff" | "sides"
@@ -299,21 +78,8 @@ const CONFLICT_MODES = [
   ["sides", "Sides"],
 ] as const satisfies readonly (readonly [ConflictMode, string])[]
 
-type ConflictViewOptions = {
-  file: ConflictFile | null
-  /** "diff" (the default) mirrors jj: the first side whole, then each later side as changes from its base. */
-  mode?: ConflictMode
-  defaultMode?: ConflictMode
-  onModeChange?: (mode: ConflictMode) => void
-  /** The conflicted change, named in the default help line. */
-  changeId?: string
-  /** Caller-provided buttons for a conflict region, such as copying a side. */
-  renderRegionActions?: (region: ConflictRegion, index: number) => React.ReactNode
-  /** Replaces the default help line under the regions. `false` hides it. */
-  help?: React.ReactNode
-  /** Resolved lines kept visible on each side of a conflict. */
-  contextLines?: number
-}
+/** Resolved lines kept visible on each side of a conflict. */
+const CONTEXT_LINES = 3
 
 const KIND_LABEL: Record<NonNullable<ConflictFile["fileConflict"]>, string> = {
   content: "content conflict",
@@ -471,14 +237,12 @@ function ConflictRegionView({
   index,
   total,
   mode,
-  actions,
 }: {
   path: string
   region: ConflictRegion
   index: number
   total: number
   mode: ConflictMode
-  actions?: React.ReactNode
 }) {
   const sections =
     mode === "diff"
@@ -534,7 +298,6 @@ function ConflictRegionView({
       >
         <span className="font-display text-label text-foreground">Conflict {index + 1}</span>
         <span className="text-muted-foreground">{region.sides.length} {plural(region.sides.length, "side")}</span>
-        {actions != null && <div className="ms-auto flex items-center gap-1">{actions}</div>}
       </div>
       <div
         key={mode}
@@ -553,16 +316,14 @@ function ResolvedRegionView({
   lines,
   before,
   after,
-  contextLines,
 }: {
   path: string
   lines: string[]
   before: boolean
   after: boolean
-  contextLines: number
 }) {
-  const head = before ? lines.slice(0, contextLines) : []
-  const tail = after ? lines.slice(Math.max(head.length, lines.length - contextLines)) : []
+  const head = before ? lines.slice(0, CONTEXT_LINES) : []
+  const tail = after ? lines.slice(Math.max(head.length, lines.length - CONTEXT_LINES)) : []
   const hidden = lines.slice(head.length, lines.length - tail.length)
   if (hidden.length <= 1) return <SnapshotCode path={path} lines={lines} />
 
@@ -590,16 +351,9 @@ function ResolvedRegionView({
 }
 
 /* modify/delete, binary, executable-bit and type conflicts: one line per term instead of content. */
-function FileLevelSummary({
-  file,
-  renderRegionActions,
-}: {
-  file: ConflictFile
-  renderRegionActions?: ConflictViewOptions["renderRegionActions"]
-}) {
+function FileLevelSummary({ file }: { file: ConflictFile }) {
   const region = file.regions.find((item): item is ConflictRegion => item.kind === "conflict")
   if (!region) return <EmptyTerm>jj recorded no terms for this conflict.</EmptyTerm>
-  const actions = renderRegionActions?.(region, 0)
 
   const explain = (term: Term, isBase: boolean) => {
     switch (file.fileConflict) {
@@ -627,11 +381,6 @@ function FileLevelSummary({
 
   return (
     <div className="mx-2 my-2 flex flex-col gap-px overflow-clip rounded-md border-2 border-conflict bg-border [&>*]:bg-card">
-      {actions != null && (
-        <div data-slot="conflict-region-header" className="flex min-h-9 items-center justify-end gap-1 bg-conflict/12! px-3 py-1.5">
-          {actions}
-        </div>
-      )}
       {rows}
     </div>
   )
@@ -651,21 +400,12 @@ function Command({ children }: { children: React.ReactNode }) {
 /**
  * State and parts for a conflicted file, shared by `ConflictView` and `DiffFile`. Returns the
  * header's meta and actions, the body, and a keydown handler for n / p; `null` without a file.
+ * `changeId` is the conflicted change, which the help line names.
  */
-function useConflictView(options: ConflictViewOptions & { file: ConflictFile }): ConflictViewParts
-function useConflictView(options: ConflictViewOptions): ConflictViewParts | null
-function useConflictView({
-  file,
-  mode: modeProp,
-  defaultMode = "diff",
-  onModeChange,
-  changeId,
-  renderRegionActions,
-  help,
-  contextLines = 3,
-}: ConflictViewOptions): ConflictViewParts | null {
-  const [uncontrolledMode, setUncontrolledMode] = React.useState<ConflictMode>(defaultMode)
-  const mode = modeProp ?? uncontrolledMode
+function useConflictView(file: ConflictFile, changeId: string | undefined): ConflictViewParts
+function useConflictView(file: ConflictFile | null, changeId: string | undefined): ConflictViewParts | null
+function useConflictView(file: ConflictFile | null, changeId: string | undefined): ConflictViewParts | null {
+  const [mode, setMode] = React.useState<ConflictMode>("diff")
   const bodyRef = React.useRef<HTMLDivElement>(null)
   const [current, setCurrent] = React.useState(-1)
   const [announcement, setAnnouncement] = React.useState("")
@@ -682,11 +422,6 @@ function useConflictView({
   const sides = Math.max(0, ...conflicts.map((region) => region.sides.length))
   const summaryOnly = file.fileConflict != null && SUMMARY_KINDS[file.fileConflict] === true
   const total = summaryOnly ? 0 : conflicts.length
-
-  const setMode = (next: ConflictMode) => {
-    onModeChange?.(next)
-    if (modeProp === undefined) setUncontrolledMode(next)
-  }
 
   /* Steps to a conflict region. Returns false at either end, so n / p can fall through to the list. */
   const step = (direction: 1 | -1) => {
@@ -771,7 +506,7 @@ function useConflictView({
   const body = (
     <div ref={bodyRef} data-slot="conflict-view-body" data-mode={mode} className="border-t bg-card pb-1">
       {summaryOnly ? (
-        <FileLevelSummary file={file} renderRegionActions={renderRegionActions} />
+        <FileLevelSummary file={file} />
       ) : (
         file.regions.map((region, index) => {
           if (region.kind === "resolved") {
@@ -782,7 +517,6 @@ function useConflictView({
                 lines={region.lines}
                 before={index > firstConflict}
                 after={index < lastConflict}
-                contextLines={contextLines}
               />
             )
           }
@@ -795,21 +529,14 @@ function useConflictView({
               index={regionIndex}
               total={total}
               mode={mode}
-              actions={renderRegionActions?.(region, regionIndex)}
             />
           )
         })
       )}
-      {help !== false && (
-        <p data-slot="conflict-view-help" className="px-3 pt-2 pb-1.5 text-caption text-muted-foreground">
-          {help ?? (
-            <>
-              Resolve it locally: run <Command>jj new {changeId ?? "<change>"}</Command>, then{" "}
-              <Command>jj resolve {file.path}</Command>, and squash the fix back with <Command>jj squash</Command>.
-            </>
-          )}
-        </p>
-      )}
+      <p data-slot="conflict-view-help" className="px-3 pt-2 pb-1.5 text-caption text-muted-foreground">
+        Resolve it locally: run <Command>jj new {changeId ?? "<change>"}</Command>, then{" "}
+        <Command>jj resolve {file.path}</Command>, and squash the fix back with <Command>jj squash</Command>.
+      </p>
       <div aria-live="polite" className="sr-only">
         {announcement}
       </div>
@@ -819,13 +546,6 @@ function useConflictView({
   return { meta, actions, body, onKeyDown }
 }
 
-type ConflictViewProps = Omit<React.ComponentProps<"section">, "children"> &
-  Omit<ConflictViewOptions, "file"> & {
-    file: ConflictFile
-    /** Height of anything fixed above the page's scroll; the header sticks below it. */
-    stickyTop?: number | string
-  }
-
 /**
  * A read-only view of a jj conflict with every side shown honestly, N sides included. "diff"
  * mode mirrors jj (the first side whole, then each later side as changes from its base); "sides"
@@ -833,35 +553,16 @@ type ConflictViewProps = Omit<React.ComponentProps<"section">, "children"> &
  * landing announced and flashed. Resolving happens in jj, so there are no resolution controls.
  * Inside a DiffView, pass the conflict on the file instead and DiffFile renders this as its body.
  */
-function ConflictView({
-  file,
-  mode,
-  defaultMode,
-  onModeChange,
-  changeId,
-  renderRegionActions,
-  help,
-  contextLines,
-  stickyTop,
-  className,
-  style,
-  onKeyDown,
-  ...props
-}: ConflictViewProps) {
-  const view = useConflictView({ file, mode, defaultMode, onModeChange, changeId, renderRegionActions, help, contextLines })
+function ConflictView({ file, changeId }: { file: ConflictFile; changeId: string }) {
+  const view = useConflictView(file, changeId)
 
   return (
     <section
       data-slot="conflict-view"
       role="group"
       aria-label={`${file.path}, conflicted`}
-      className={cn("overflow-clip rounded-md border bg-card", className)}
-      style={stickyTopStyle(stickyTop, style)}
-      onKeyDown={(event) => {
-        onKeyDown?.(event)
-        view.onKeyDown(event)
-      }}
-      {...props}
+      className="overflow-clip rounded-md border bg-card"
+      onKeyDown={view.onKeyDown}
     >
       <div className="sticky top-(--diff-sticky-top,0px) z-[1]">
         <DiffFileHeader status="conflict" path={file.path} meta={view.meta} actions={view.actions} />
@@ -871,11 +572,4 @@ function ConflictView({
   )
 }
 
-export {
-  ConflictView,
-  useConflictView,
-  type ConflictMode,
-  type ConflictRegion,
-  type ConflictViewOptions,
-  type ConflictViewProps,
-}
+export { ConflictView, useConflictView }

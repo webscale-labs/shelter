@@ -19,9 +19,7 @@
 
 use std::time::Duration;
 
-use chrono::DateTime;
-use chrono::TimeDelta;
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use sea_orm::{ConnectionTrait, DbErr, EntityTrait as _, FromQueryResult, QueryFilter as _};
 
 use crate::AppState;
@@ -30,9 +28,7 @@ use crate::server::entities::user;
 use crate::server::error::ApiResult;
 use crate::server::projects;
 use crate::server::query::statement;
-use crate::server::storage::ProjectId;
-use crate::server::storage::ProjectPath;
-use crate::server::storage::now_millis;
+use crate::server::storage::{ProjectId, ProjectPath, now_millis};
 use crate::server::typeid::{ProjectId as LiveId, UserId};
 
 /// How long a scheduled deletion waits before the project is permanently deleted.
@@ -157,35 +153,13 @@ pub fn spawn_due_janitor(state: AppState) {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use shelter_proto::ObjectKind;
     use shelter_proto::pb;
 
-    use super::DELETION_DELAY;
-    use super::cancel_deletion;
-    use super::delete_due;
-    use super::deletion_due;
-    use super::schedule_deletion;
-    use crate::AppState;
+    use super::*;
     use crate::server::entities::project;
-    use crate::server::project::Limits;
-    use crate::server::project::STORAGE_VERSION;
-    use crate::server::projects;
-    use crate::server::storage::ProjectPath;
-    use crate::server::storage::now_millis;
-    use crate::server::typeid::UserId;
+    use crate::server::new_project::git_format;
+    use crate::server::project::{Limits, STORAGE_VERSION};
     use crate::tests::{TestStore, insert_user};
-
-    fn object_format() -> pb::ObjectFormat {
-        let empty_tree = shelter_proto::git::object_id(ObjectKind::Tree, &[], 20).unwrap();
-        pb::ObjectFormat {
-            name: "git".into(),
-            object_id_length: 20,
-            change_id_length: 16,
-            root_commit_id: vec![0; 20].into(),
-            root_change_id: vec![0; 16].into(),
-            empty_tree_id: Bytes::from(empty_tree),
-        }
-    }
 
     /// Creates `alice/demo` in storage and the live `projects` row, as a create request of the
     /// returned user does.
@@ -193,7 +167,7 @@ mod tests {
         let state = store.state(Limits::default()).await;
         let config = pb::ProjectConfig {
             storage_version: STORAGE_VERSION,
-            object_format: Some(object_format()),
+            object_format: Some(git_format()),
             default_bookmark: "main".into(),
             created_at_millis: now_millis(),
             project_id: Bytes::copy_from_slice(&[7; 16]),

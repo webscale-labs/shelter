@@ -233,16 +233,17 @@ function Readme({ path, readme }: { path: string; readme: ReadmeView }) {
  */
 function ProjectSummary({ path, root, flake }: { path: string; root: PathView; flake: FlakeView | Failed | null }) {
   const entries = root.entries ?? [];
-  const tackOnly = flake !== null && !("failed" in flake) && flake.nix === null && flake.lock === null && flake.tack !== null;
+  /** The pinset of a project that has no flake. */
+  const tack = flake !== null && !("failed" in flake) && flake.nix === null && flake.lock === null ? flake.tack : null;
   const inputs =
     flake === null || "failed" in flake
       ? []
-      : tackOnly
-        ? tackInputs(flake.tack).map((pin) => ({ name: pin.name, source: tackSourceLabel(pin) }))
+      : tack !== null
+        ? tackInputs(tack).map((pin) => ({ name: pin.name, source: tackSourceLabel(pin) }))
         : flakeInputs(flake.nix?.inputs ?? [], flake.lock).map((input) => ({ name: input.name, source: inputSource(input) }));
   const more = entries.length - 3 + (root.entriesTruncated ? 1 : 0);
-  const nixLabel = tackOnly ? "Tack" : "Flake";
-  const nixFile = tackOnly ? ".tack/pins.toml" : "flake.nix";
+  const nixLabel = tack !== null ? "Tack" : "Flake";
+  const nixFile = tack !== null ? ".tack/pins.toml" : "flake.nix";
   // Visitors read the file itself: the Flake page needs an account.
   const nixFileHref = codeHref(path, "trunk()", nixFile);
   const nixDetail =

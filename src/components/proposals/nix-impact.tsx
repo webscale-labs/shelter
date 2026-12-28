@@ -1,14 +1,13 @@
 "use client";
 
 import * as React from "react";
-import { type EvalCost, type ProposalNixImpact as NixImpactData, proposalNixImpact } from "$/ci_automation";
+import { type EvalCost, type ProposalNixImpact as NixImpactData, proposalNixImpact } from "$/ci_evaluations";
 import type { NixosHostDiff } from "$/nix_nixos_diff";
-import { type ProposalPinsView, proposalPins, updateProposalPin } from "$/proposals/pins";
-import { ClosureDiffView } from "@/components/ci/closure-diff";
-import { DrvDiffView } from "@/components/ci/drv-diff";
+import { proposalPins, updateProposalPin } from "$/proposals/pins";
 import { LockDiffCards } from "@/components/ci/lock-diff";
+import { OutputChanges } from "@/components/ci/output-changes";
 import { LiningFigures } from "@/components/lining-figures";
-import { errorMessage } from "@/components/problem";
+import { useLoad, useTask } from "@/components/requests";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -16,9 +15,8 @@ import { ACCENT_LINK } from "@/components/text-links";
 import { formatSeconds, formatSize, plural, shortId } from "@/lib/format";
 import { changeHref, commitRev, projectHref, proposalHref } from "@/lib/project-route";
 
-const changeTones = { added: "success", modified: "warning", removed: "danger" } as const;
-
-const POLL_INTERVAL_MS = 5_000;
+/** While the evaluation of the tip waits or runs, how often to ask for its result. */
+const POLL_MS = 5_000;
 
 /** Smaller changes of the evaluation cost, in percent, are not highlighted. */
 const NOTABLE_PERCENT = 5;
@@ -206,58 +204,26 @@ export function ProposalNixImpact({
 }: {
   path: string;
   commit: string;
-  proposalNumber?: number;
+  proposalNumber: number;
 }) {
-  const [impact, setImpact] = React.useState<NixImpactData | null>(null);
-  const [pins, setPins] = React.useState<ProposalPinsView | null>(null);
-  const [updatingPin, setUpdatingPin] = React.useState<string | null>(null);
-  const [pinError, setPinError] = React.useState<string | null>(null);
+  const { data: impact } = useLoad(
+    () => proposalNixImpact(path, commit),
+    [path, commit],
+    { pollMs: (answer) => (answer.hasNix && answer.evaluating ? POLL_MS : null) },
+  );
+  const { data: pins, setData: setPins } = useLoad(() => proposalPins(path, proposalNumber), [path, proposalNumber], {
+    refreshOn: [commit],
+  });
+  const pinUpdate = useTask();
 
-  React.useEffect(() => {
-    let active = true;
-    let timer: number | undefined;
-    const load = () => {
-      proposalNixImpact(path, commit).then(
-        (data) => {
-          if (!active) return;
-          setImpact(data);
-          if (data.hasNix && data.evaluating) timer = window.setTimeout(load, POLL_INTERVAL_MS);
-        },
-        () => {},
-      );
-    };
-    load();
-    if (proposalNumber !== undefined) {
-      proposalPins(path, proposalNumber).then(
-        (data) => {
-          if (active) setPins(data);
-        },
-        () => {},
-      );
-    }
-    return () => {
-      active = false;
-      window.clearTimeout(timer);
-    };
-  }, [path, commit, proposalNumber]);
-
-  const handleUpdatePin = async (input: string) => {
-    if (proposalNumber === undefined) return;
-    setUpdatingPin(input);
-    setPinError(null);
-    try {
+  const updatePin = (input: string) =>
+    pinUpdate.run(async () => {
       await updateProposalPin(path, proposalNumber, input);
-      const refreshed = await proposalPins(path, proposalNumber);
-      setPins(refreshed);
-    } catch (err: unknown) {
-      setPinError(errorMessage(err));
-    } finally {
-      setUpdatingPin(null);
-    }
-  };
+      setPins(await proposalPins(path, proposalNumber));
+    }, input);
 
-  const hasPinnedProposals = pins !== null && pins.pins.some((p) => p.status !== "branch");
-  if ((!impact || !impact.hasNix) && !hasPinnedProposals) return null;
+  const pinned = pins?.pins.filter((pin) => pin.status !== "branch") ?? [];
+  if (!impact?.hasNix && pinned.length === 0) return null;
 
   const hasLockDiffs = (impact?.lockDiffs.length ?? 0) > 0;
   const changes = impact?.outputChanges ?? null;
@@ -309,45 +275,43 @@ export function ProposalNixImpact({
       </div>
       {impact?.outputHidden && <p className="text-caption text-muted-foreground">{impact.outputHidden}</p>}
 
-      {pins && pins.pins.some((p) => p.status !== "branch") && (
+      {pinned.length > 0 && (
         <div className="flex min-w-0 flex-col gap-1.5 text-caption">
           <h3 className="font-semibold text-muted-foreground">Pinned Shelter inputs</h3>
           <ul className="flex flex-col gap-1.5">
-            {pins.pins
-              .filter((p) => p.status !== "branch")
-              .map((pin) => (
-                <li key={pin.input} className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-mono font-semibold">{pin.input}</span>
-                      {pin.proposal_number !== null ? (
-                        <a className={ACCENT_LINK} href={proposalHref(pin.project_path, pin.proposal_number)}>
-                          {pin.summary}
-                        </a>
-                      ) : (
-                        <span>{pin.summary}</span>
-                      )}
-                      {(pin.status === "dangling" || pin.status === "closed_proposal") && (
-                        <Badge size="sm" tone="warning">warning</Badge>
-                      )}
-                    </div>
-                    {pin.warning && <p className="text-muted-foreground">{pin.warning}</p>}
+            {pinned.map((pin) => (
+              <li key={pin.input} className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-mono font-semibold">{pin.input}</span>
+                    {pin.proposal_number !== null ? (
+                      <a className={ACCENT_LINK} href={proposalHref(pin.project_path, pin.proposal_number)}>
+                        {pin.summary}
+                      </a>
+                    ) : (
+                      <span>{pin.summary}</span>
+                    )}
+                    {(pin.status === "dangling" || pin.status === "closed_proposal") && (
+                      <Badge size="sm" tone="warning">warning</Badge>
+                    )}
                   </div>
-                  {pin.can_update && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="secondary"
-                      disabled={updatingPin !== null}
-                      onClick={() => void handleUpdatePin(pin.input)}
-                    >
-                      {updatingPin === pin.input ? "Updating…" : "Update pin"}
-                    </Button>
-                  )}
-                </li>
-              ))}
+                  {pin.warning && <p className="text-muted-foreground">{pin.warning}</p>}
+                </div>
+                {pin.can_update && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    disabled={pinUpdate.busy}
+                    onClick={() => void updatePin(pin.input)}
+                  >
+                    {pinUpdate.running.has(pin.input) ? "Updating…" : "Update pin"}
+                  </Button>
+                )}
+              </li>
+            ))}
           </ul>
-          {pinError && <p role="alert" className="text-destructive">{pinError}</p>}
+          {pinUpdate.error && <p role="alert" className="text-destructive">{pinUpdate.error}</p>}
         </div>
       )}
 
@@ -378,41 +342,13 @@ export function ProposalNixImpact({
       {hasOutputChanges && changes && (
         <div className="flex min-w-0 flex-col gap-1.5 text-caption">
           <h3 className="font-semibold text-muted-foreground">Changed outputs vs. trunk</h3>
-          <ul className="flex flex-col gap-1.5 font-mono">
-            {changes.map((change) => (
-              <li
-                key={`${change.change}/${change.kind}/${change.system ?? ""}/${change.name}`}
-                className="flex flex-col gap-1"
-              >
-                <span>
-                  <Badge tone={changeTones[change.change]} size="sm">
-                    {change.change}
-                  </Badge>{" "}
-                  {change.kind}
-                  {change.system ? `.${change.system}` : ""}.{change.name}
-                </span>
-                {change.closureDiff && (
-                  <div className="ps-2 font-sans">
-                    <ClosureDiffView diff={change.closureDiff} />
-                  </div>
-                )}
-                {change.drvDiff && (
-                  <div className="ps-2 font-sans">
-                    <DrvDiffView diff={change.drvDiff} />
-                  </div>
-                )}
-                {change.drvDiffNote && (
-                  <p className="ps-2 font-sans text-muted-foreground">{change.drvDiffNote}</p>
-                )}
-              </li>
-            ))}
-          </ul>
+          <OutputChanges changes={changes} />
         </div>
       )}
 
       {impact?.evalCost && <EvalCostView cost={impact.evalCost} />}
 
-      {!hasLockDiffs && !hasOutputChanges && !hasPinnedProposals && cveDiffs.length === 0 && (impact?.headEvalErrors ?? 0) === 0 && (
+      {!hasLockDiffs && !hasOutputChanges && pinned.length === 0 && cveDiffs.length === 0 && (impact?.headEvalErrors ?? 0) === 0 && (
         <p className="text-caption text-muted-foreground">
           {changes !== null
             ? "No lockfile or evaluated output changes against trunk."

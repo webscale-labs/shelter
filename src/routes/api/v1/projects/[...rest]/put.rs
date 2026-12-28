@@ -3,7 +3,7 @@ use std::sync::Arc;
 use treat::axum::body::Body;
 use treat::axum::extract::Query;
 use treat::axum::extract::State;
-use treat::axum::http::HeaderMap;
+use treat::axum::http::{HeaderMap, Method};
 use treat::axum::response::Response;
 use treat::extract::Extract;
 
@@ -22,5 +22,15 @@ pub async fn handler(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    rest::project_put_with_debug(&state, &caller.0.0, &params.rest, &query, &headers, body).await
+    let method = Method::PUT;
+    rest::project_write_with_debug(
+        &state,
+        &caller.0.0,
+        method,
+        &params.rest,
+        &query,
+        &headers,
+        body,
+    )
+    .await
 }

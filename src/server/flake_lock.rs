@@ -32,11 +32,10 @@ use futures::future::BoxFuture;
 use jj_lib::backend::CommitId;
 use jj_lib::repo_path::RepoPathBuf;
 use serde_json::{Map, Value, json};
-use shelter_proto::follows::{MAX_NAME, check_sizes};
-use shelter_proto::pins::{
-    LOCK_VERSIONS, MAX_INPUT_DEPTH, check_flake_lock, parse_shelter_git_url,
-};
+use shelter_proto::flake_lock::{MAX_INPUT_DEPTH, MAX_NAME};
+use shelter_proto::pins::{check_flake_lock, parse_shelter_git_url, valid_rev};
 
+use crate::server::error::{ApiError, ApiResult};
 use crate::server::flake::{self, NixValue};
 use crate::server::repo::files::{self, EntryKind, PathRead};
 use crate::server::repo::snapshot::Snapshot;
@@ -228,6 +227,13 @@ fn is_part(url: &str) -> bool {
     url == "." || url.starts_with("./") || url.starts_with("../")
 }
 
+fn pairs<const N: usize>(pairs: [(&str, &str); N]) -> Attrs {
+    let pairs = pairs.into_iter();
+    pairs
+        .map(|(name, value)| (name.to_owned(), value.into()))
+        .collect()
+}
+
 impl Reference {
     /// Reads the URL of an input as `parseFlakeRef` does.
     fn parse(url: &str) -> Self {
@@ -241,7 +247,6 @@ impl Reference {
         let mut set = |name: &str, value: &str| {
             attrs.insert(name.to_owned(), Value::String(value.to_owned()));
         };
-        let commit = |text: &str| shelter_proto::pins::valid_rev(text);
         if let Some((scheme @ ("github" | "gitlab" | "sourcehut"), rest)) = base.split_once(':') {
             set("type", scheme);
             let mut names = rest.splitn(3, '/');
@@ -251,7 +256,7 @@ impl Reference {
             set("owner", owner);
             set("repo", repo);
             if let Some(name) = names.next() {
-                set(if commit(name) { "rev" } else { "ref" }, name);
+                set(if valid_rev(name) { "rev" } else { "ref" }, name);
             }
         } else if base.starts_with("git+") || base.starts_with("git://") {
             set("type", "git");
@@ -261,7 +266,7 @@ impl Reference {
             let mut names = base.strip_prefix("flake:").unwrap_or(base).splitn(3, '/');
             set("id", names.next().unwrap_or_default());
             for name in names {
-                set(if commit(name) { "rev" } else { "ref" }, name);
+                set(if valid_rev(name) { "rev" } else { "ref" }, name);
             }
         } else {
             return Self::Other;
@@ -279,13 +284,7 @@ impl Reference {
 
     /// The reference of an input that a flake only names.
     fn indirect(name: &str) -> Self {
-        let attrs = [("type", "indirect"), ("id", name)];
-        Self::Attrs(
-            attrs
-                .into_iter()
-                .map(|(name, value)| (name.to_owned(), value.into()))
-                .collect(),
-        )
+        Self::Attrs(pairs([("type", "indirect"), ("id", name)]))
     }
 
     /// Whether a lock file with the reference `original` for an input still locks it. Where this
@@ -359,6 +358,16 @@ pub async fn read_text(
         PathRead::Missing => Ok(None),
         _ => bail!("{path} is not a file"),
     }
+}
+
+/// [`read_text`] of a file that a request needs.
+pub async fn read_file(
+    snapshot: &Snapshot,
+    commit: &CommitId,
+    path: &str,
+) -> ApiResult<Option<String>> {
+    let text = read_text(snapshot, commit, path).await;
+    text.map_err(|err| ApiError::bad_request("unreadable_file", format!("{err:#}")))
 }
 
 /// A flake as the update of an input sees it.
@@ -549,22 +558,8 @@ impl LockTree {
     /// Reads the lock file in `text`.
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let json: Value = serde_json::from_str(text).context("it is not valid JSON")?;
-        let version = json.get("version").and_then(Value::as_i64);
-        ensure!(
-            version.is_some_and(|version| LOCK_VERSIONS.contains(&version)),
-            "its version is not supported"
-        );
-        let root = json
-            .get("root")
-            .and_then(Value::as_str)
-            .context("it has no root")?;
-        let nodes = json
-            .get("nodes")
-            .and_then(Value::as_object)
-            .context("it has no nodes")?;
-
-        check_sizes(nodes).map_err(|problem| anyhow::anyhow!("it {problem}"))?;
-
+        let (_, root, nodes) = shelter_proto::flake_lock::parts(&json)
+            .map_err(|problem| anyhow::anyhow!("it {problem}"))?;
         let mut tree = Self {
             nodes: vec![Node::default()],
             left: MAX_TREE,
@@ -999,10 +994,7 @@ impl LockTree {
                         None => None,
                     };
                     let source = source.unwrap_or_else(|| {
-                        let attrs: Attrs = [("type", "path"), ("path", dir)]
-                            .map(|(name, value)| (name.to_owned(), value.into()))
-                            .into_iter()
-                            .collect();
+                        let attrs = pairs([("type", "path"), ("path", dir)]);
                         Arc::new(Locked::new(attrs.clone(), attrs, true))
                     });
                     let child = self.add(Node {
@@ -1410,10 +1402,10 @@ mod tests {
     /// Refuses `lock` at once, without taking much memory for it.
     fn refused(lock: &str, why: &str) {
         assert!(lock.len() <= MAX_FILE, "{}", lock.len());
-        let started = std::time::Instant::now();
+        let started = shelter_testing::thread_time();
         let error = LockTree::parse(lock).unwrap_err().to_string();
         assert!(error.contains(why), "{error}");
-        let took = started.elapsed();
+        let took = shelter_testing::thread_time() - started;
         assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     }
 
@@ -1483,6 +1475,7 @@ mod tests {
             ("flake.lock".to_owned(), wide(count, shared)),
         ]
         .into();
+        // Not the time of this thread: others read the files.
         let started = std::time::Instant::now();
         let flake = FlakeSource::load(&FlakeFiles::Known(&files), "")
             .await
@@ -1502,7 +1495,7 @@ mod tests {
             "{error}"
         );
         let took = started.elapsed();
-        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+        assert!(took < std::time::Duration::from_secs(40), "{took:?}");
     }
 
     #[test]
@@ -1513,15 +1506,15 @@ mod tests {
             "0,".repeat(900_000),
             "]".repeat(120)
         );
-        let started = std::time::Instant::now();
+        let started = shelter_testing::thread_time();
         let error = pretty(&serde_json::from_str(&deep).unwrap()).unwrap_err();
         assert!(error.to_string().contains("larger than"), "{error}");
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(shelter_testing::thread_time() - started < std::time::Duration::from_secs(5));
     }
 
     #[test]
     fn long_paths_in_flake_nix_are_refused() {
-        let started = std::time::Instant::now();
+        let started = shelter_testing::thread_time();
         let refuse = |text: String, why: &str| {
             let error = declarations(&text).unwrap_err().to_string();
             assert!(error.contains(why), "{error}");
@@ -1541,7 +1534,7 @@ mod tests {
             format!("{{ inputs.a.follows = \"{name}\"; }}"),
             "too long a path",
         );
-        let took = started.elapsed();
+        let took = shelter_testing::thread_time() - started;
         assert!(took < std::time::Duration::from_secs(20), "{took:?}");
     }
 

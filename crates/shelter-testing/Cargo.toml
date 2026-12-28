@@ -1,0 +1,14 @@
+[package]
+name = "shelter-testing"
+description = "What the tests of the workspace share"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

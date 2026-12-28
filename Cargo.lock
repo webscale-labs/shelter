@@ -6433,6 +6433,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shelter-proto",
+ "shelter-testing",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -6451,6 +6452,7 @@ dependencies = [
  "bytes",
  "chrono",
  "ed25519-dalek",
+ "filetime",
  "getrandom 0.4.3",
  "http-body-util",
  "hyper",
@@ -6461,6 +6463,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shelter-proto",
+ "shelter-testing",
  "ssh-key",
  "tar",
  "tempfile",
@@ -6485,6 +6488,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.11.0",
+ "shelter-testing",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -6499,23 +6503,19 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "base64 0.22.1",
  "bytes",
  "clap",
- "filetime",
  "futures",
- "getrandom 0.4.3",
- "playpen",
  "playpen-nix",
  "reqwest",
  "serde",
  "serde_json",
  "shelter-effects",
  "shelter-proto",
+ "shelter-testing",
  "tar",
  "tempfile",
  "tokio",
- "toml",
  "tracing",
  "tracing-subscriber",
  "zlib-rs",
@@ -6568,6 +6568,7 @@ dependencies = [
  "shelter-effects",
  "shelter-proto",
  "shelter-runner",
+ "shelter-testing",
  "ssh-key",
  "strum",
  "tar",
@@ -6608,6 +6609,14 @@ dependencies = [
  "zip",
  "zlib-rs",
  "zstd",
+]
+
+[[package]]
+name = "shelter-testing"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
 ]
 
 [[package]]

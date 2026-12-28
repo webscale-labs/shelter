@@ -8,19 +8,20 @@ use shelter_proto::pb;
 use shelter_proto::runner::{ReproOutcome, ReproOutput, ReproStatus};
 use treat::axum::http::StatusCode;
 
-use super::fixture::ProjectFixture as Fixture;
+use super::fixture::{ProjectFixture as Fixture, stored_manifest};
 use super::objects::Objects;
 use super::{TestUser, update};
-use crate::server::ci_automation::clean_binary_cache;
+use crate::server::cache_storage::{BuildArtifact, NewNar};
+use crate::server::ci_cache::clean_binary_cache;
 use crate::server::ci_repro;
 use crate::server::nix_cache;
 use crate::server::nix_diff::{ClosureEntry, ClosureSnapshot};
 use crate::server::nix_store;
 use crate::server::proposals::rows;
 use crate::server::release_sbom::ATTESTATION_NAMESPACE;
-use crate::server::releases::{self, correct_pins, hooks};
-use crate::server::server_signing::{ServerSigner, verify_namespace};
-use crate::server::storage::{BuildArtifact, NewNar, ProjectPath, now_millis};
+use crate::server::releases::{self, hooks};
+use crate::server::server_signing::ServerSigner;
+use crate::server::storage::{ProjectPath, now_millis};
 
 const PATH: &str = "alice/tool";
 
@@ -694,88 +695,6 @@ async fn sboms_describe_exactly_the_pinned_packages_and_never_change() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
-/// Older servers recorded, and releases pinned, the hash of a second build of a path that the cache
-/// didn't take.
-#[tokio::test]
-async fn a_release_that_pinned_a_build_that_was_never_stored_is_corrected_or_says_so() {
-    let (f, _, second) = project().await;
-    let nar = b"the build that the cache has";
-    let store_path = seed_build(&f, &second, "tool", "x86_64-linux", nar).await;
-    let body = release("v1", &second, "One", &["x86_64-linux"], true);
-    let (status, view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED, "{view}");
-    let db = &f.state.db;
-    let break_pin = async |sboms: &str| {
-        db.execute_unprepared(&format!(
-            "UPDATE releases SET sboms = '{sboms}', artifacts = json_set(artifacts,
-                 '$[0].nar_hash', 'never-stored', '$[0].nar_sha256', '00', '$[0].size', 1)"
-        ))
-        .await
-        .unwrap();
-        correct_pins(&f.state).await.unwrap();
-    };
-    let file = "releases/v1/tool-x86_64-linux.nar";
-    let refused = async || {
-        let (status, body) = json_call(&f, &f.carol, "GET", file, None).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-        assert!(
-            body["message"].as_str().unwrap().contains(&store_path),
-            "{body}"
-        );
-        body["code"].as_str().unwrap().to_owned()
-    };
-
-    // Nothing describes the build that is missing.
-    break_pin(r#"{"missing":"CI recorded no closure"}"#).await;
-    let (status, bytes) = call(&f, &f.carol, "GET", file, None).await;
-    assert_eq!((status, &bytes[..]), (StatusCode::OK, &nar[..]));
-    let (_, view) = json_call(&f, &f.carol, "GET", "releases/v1", None).await;
-    let downloads = view["downloads"].as_array().unwrap();
-    let package = downloads
-        .iter()
-        .find(|file| file["label"] == "tool")
-        .unwrap();
-    assert_eq!(package["sha256"], hex::encode(sha2::Sha256::digest(nar)));
-    assert_eq!(package["size"], nar.len());
-
-    // The release's SBOMs do.
-    break_pin(r#"{"files":[]}"#).await;
-    assert_eq!(refused().await, "package_never_stored");
-
-    // A signed attestation may.
-    let id = rows::project_id(&*f.project().await);
-    let outcome = ReproOutcome {
-        derivation: "tool.drv".into(),
-        status: ReproStatus::Reproducible,
-        outputs: vec![ReproOutput {
-            name: "out".into(),
-            store_path: store_path.clone(),
-            original_hash: "never-stored".into(),
-            rebuilt_hash: "never-stored".into(),
-            has_nars: false,
-        }],
-        log: String::new(),
-    };
-    let commit = hex::encode(&second);
-    let rebuilt = ci_repro::Rebuilt {
-        project: &id,
-        commit: &commit,
-        system: "x86_64-linux",
-        kind: "packages",
-        names: &["tool".to_owned()],
-    };
-    ci_repro::record(&f.state, &rebuilt, &outcome, None)
-        .await
-        .unwrap();
-    break_pin(r#"{"missing":"CI recorded no closure"}"#).await;
-    assert_eq!(refused().await, "package_never_stored");
-
-    db.execute_unprepared("DELETE FROM shelter_nars")
-        .await
-        .unwrap();
-    assert_eq!(refused().await, "package_removed");
-}
-
 /// Each system has a trunk job of its own for the same commit.
 #[tokio::test]
 async fn a_release_has_the_packages_of_every_system_that_built_the_commit() {
@@ -810,8 +729,9 @@ async fn evaluated_trunk(f: &Fixture, commit: &Bytes) {
         .db
         .execute_unprepared(&format!(
             "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, status, manifest)
-             VALUES ('{project}', 'trunk', 'e', '{}', 'passed', '{{\"outputs\":[]}}')",
-            hex::encode(commit)
+             VALUES ('{project}', 'trunk', 'e', '{}', 'passed', '{}')",
+            hex::encode(commit),
+            stored_manifest(&json!({ "outputs": [] }))
         ))
         .await
         .unwrap();
@@ -931,7 +851,7 @@ async fn an_attestation_names_only_the_packages_that_were_reproducible() {
             kind,
             names: &[attr.to_owned()],
         };
-        ci_repro::record(&f.state, &rebuilt, &outcome, None)
+        ci_repro::record(&f.state, &rebuilt, &outcome, &f.state.data_dir)
             .await
             .unwrap();
     };
@@ -983,12 +903,15 @@ async fn an_attestation_names_only_the_packages_that_were_reproducible() {
     assert_eq!(reply.headers["cache-control"], "private, no-cache");
     let envelope = reply.json();
     let field = |name: &str| envelope[name].as_str().unwrap();
-    assert!(verify_namespace(
-        field("publicKey"),
-        ATTESTATION_NAMESPACE,
-        field("statementJson").as_bytes(),
-        field("signature"),
-    ));
+    let signature = ssh_key::SshSig::from_pem(field("signature")).unwrap();
+    ssh_key::PublicKey::from_openssh(field("publicKey"))
+        .unwrap()
+        .verify(
+            ATTESTATION_NAMESPACE,
+            field("statementJson").as_bytes(),
+            &signature,
+        )
+        .unwrap();
     let statement: Value = serde_json::from_str(field("statementJson")).unwrap();
     assert_eq!(
         statement["subject"],

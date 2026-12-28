@@ -18,12 +18,12 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 use crate::server::api;
 use crate::server::auth::{self, AuthConfig, AuthRuntime, GitHubEndpoints, ShelterUsers};
 use crate::server::background::{Background, Signals};
-use crate::server::ci_options::{self, CgroupChoice, CiOptions};
+use crate::server::ci_options::{self, CiOptions};
 use crate::server::db;
 use crate::server::disconnects::Disconnects;
 use crate::server::project::Limits;
-use crate::server::project::Registry;
 use crate::server::projects;
+use crate::server::registry::Registry;
 use crate::server::storage::Blobs;
 use crate::server::storage::Storage;
 use crate::server::vuln_feed::Feeds;
@@ -443,13 +443,13 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
             server::ci::Runner::open(vmm, image, &ci_options::state_dir(data_dir), &args.ci)
         })
         .transpose()?;
-    if ci.is_some() && args.ci.ci_cgroup == CgroupChoice::Off {
+    if ci.is_some() && args.ci.ci_cgroup == shelter_effects::Cgroups::Off {
         tracing::warn!(
             "CI virtual machines run without cgroup limits, so when memory runs out the kernel may \
              kill the server instead of a virtual machine; set --ci-cgroup (docs/operations.md)"
         );
     }
-    server::ci::mark_interrupted(&db).await?;
+    server::ci_automation::recover(&db).await?;
     server::ci_bisect::mark_interrupted(&db).await?;
     treat_auth::Auth::<ShelterUsers>::migrate(storage.pool()).await?;
 
@@ -509,9 +509,6 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         live: server::live::Live::new(),
     };
     projects::reconcile(&state).await?;
-    server::releases::correct_pins(&state)
-        .await
-        .context("failed to correct the packages of older releases")?;
     server::proposals::indexer::reconcile(&state).await?;
     if let Err(error) = server::project_data::sweep(&state).await {
         tracing::warn!("could not look for the files of deleted projects: {error:#}");
@@ -592,7 +589,7 @@ fn start_loops(state: AppState, project_idle: Duration, vuln_feeds: Option<Feeds
     server::ci_runner_api::spawn_lease_reaper(state.clone());
     server::ci_repro::spawn_janitor(state.clone());
     server::settings_deletion::spawn_due_janitor(state.clone());
-    server::lock_update::spawn_scheduler(state.clone());
+    server::lock_update::schedule::spawn_scheduler(state.clone());
     server::proposals::pins::spawn_updater(state.clone());
     server::nix_ecosystem::spawn_backfill(state.clone());
     if let Some(feeds) = vuln_feeds {

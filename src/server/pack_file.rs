@@ -10,8 +10,7 @@
 //!
 //! Frame offsets in the index are relative to the start of `pack`. Loading a
 //! pack's index reads the prefix, and then the index. `memory` tells before that how much memory the
-//! index takes ([`index_memory`]): the low 19 bits, shifted left by the upper five. It is zero in
-//! packs from before the server wrote it.
+//! index takes ([`index_memory`]): the low 19 bits, shifted left by the upper five.
 //!
 //! [`PackBuilder`] writes a pack to a temporary file, as one can be larger than the memory.
 
@@ -46,9 +45,6 @@ const INDEX_VERSION: u32 = 1;
 
 /// Bits of the number in the `memory` of a prefix, below those of the shift.
 const MEMORY_BITS: u32 = 19;
-
-/// Memory for each byte of an index whose prefix doesn't tell it.
-const UNKNOWN_MEMORY: u64 = 12;
 
 /// Bytes of an index that is copied when it is read.
 const SMALL_INDEX: u64 = 1 << 20;
@@ -150,7 +146,7 @@ impl PackBuilder {
     }
 
     /// Bytes of the pack so far: where the next frame starts.
-    pub fn len(&self) -> u64 {
+    pub fn position(&self) -> u64 {
         self.written + self.writer.buffered_len() as u64
     }
 
@@ -161,7 +157,7 @@ impl PackBuilder {
 
     /// Appends the next bytes of a frame; `last` ends it. Gives where they start in the pack.
     pub fn push_part(&mut self, bytes: &[u8], last: bool) -> ApiResult<u64> {
-        let start = self.len();
+        let start = self.position();
         self.writer.push_frame_part(bytes, last);
         if self.writer.buffered_len() >= WRITE_SIZE {
             self.write_out()?;
@@ -241,11 +237,10 @@ fn read_prefix(pack_id: &str, bytes: &[u8], file_size: u64) -> ApiResult<Prefix>
     if head_len > file_size {
         return Err(truncated());
     }
-    let memory = match decode_memory([prefix[5], prefix[6], prefix[7]]) {
-        0 => index_len.saturating_mul(UNKNOWN_MEMORY),
-        memory => memory,
-    };
-    Ok(Prefix { head_len, memory })
+    Ok(Prefix {
+        head_len,
+        memory: decode_memory([prefix[5], prefix[6], prefix[7]]),
+    })
 }
 
 fn check_size(pack_id: &str, head_len: u64, pack_size: u64, file_size: u64) -> ApiResult<()> {

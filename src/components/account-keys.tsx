@@ -8,7 +8,7 @@ import { type ApiTokenSummary, type CreatedApiToken, createApiToken, revokeApiTo
 import { HiddenFields } from "@/components/hidden-fields";
 import { EmptyNote } from "@/components/empty-state";
 import { FieldIssues } from "@/components/field-issues";
-import { errorMessage } from "@/components/problem";
+import { useTask } from "@/components/requests";
 import { GitHubSignInForm } from "@/components/github-sign-in-form";
 import { siteLinks } from "@/components/shell/links";
 import { Time } from "@/components/time";
@@ -220,20 +220,8 @@ export function SigningKeysSection({
 /** Adds a key: `shl key add`, or `ssh-keygen` and its output here. Both prove that the user holds the key. */
 function AddSigningKey() {
   const [challenge, setChallenge] = React.useState<string | null>(null);
-  const [error, setError] = React.useState<string | null>(null);
-  const [busy, setBusy] = React.useState(false);
-
-  const start = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      setChallenge(await signingKeyChallenge());
-    } catch (err: unknown) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const { busy, error, run } = useTask();
+  const start = () => run(async () => setChallenge(await signingKeyChallenge()));
 
   return (
     <div className="flex flex-col gap-2.5">

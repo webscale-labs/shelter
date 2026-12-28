@@ -9,10 +9,6 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Highlight } from "@/components/ui/highlight"
 import { cn } from "@/lib/utils"
 
-/* Plain <kbd> children of the input row and footer pick up key styling. */
-const kbdChildren =
-  "[&_kbd]:inline-flex [&_kbd]:h-4.5 [&_kbd]:min-w-4.5 [&_kbd]:items-center [&_kbd]:justify-center [&_kbd]:rounded-sm [&_kbd]:border [&_kbd]:bg-background [&_kbd]:px-1 [&_kbd]:font-sans [&_kbd]:text-caption [&_kbd]:text-muted-foreground"
-
 function Command({ className, ...props }: React.ComponentProps<typeof CommandPrimitive>) {
   return (
     <CommandPrimitive
@@ -31,25 +27,23 @@ function Command({ className, ...props }: React.ComponentProps<typeof CommandPri
  * and closes at once.
  */
 function CommandDialog({
-  title = "Command palette",
-  description = "Search for a project, revset, or command.",
+  title,
+  description,
   children,
   className,
-  showCloseButton = false,
   filter,
   ...props
 }: Omit<React.ComponentProps<typeof Dialog>, "children"> & {
-  children?: React.ReactNode
-  title?: string
-  description?: string
+  children: React.ReactNode
+  title: string
+  description: string
   className?: string
-  showCloseButton?: boolean
   filter?: React.ComponentProps<typeof Command>["filter"]
 }) {
   return (
     <Dialog {...props}>
       <DialogContent
-        showCloseButton={showCloseButton}
+        showCloseButton={false}
         overlayClassName="duration-fast data-ending-style:duration-0"
         className={cn(
           "top-[12vh] translate-y-0 gap-0 overflow-hidden p-0 sm:max-w-[640px]",
@@ -67,13 +61,9 @@ function CommandDialog({
   )
 }
 
-/* Children render after the input: scope chips, an `esc` hint. */
-function CommandInput({ className, children, ...props }: React.ComponentProps<typeof CommandPrimitive.Input>) {
+function CommandInput({ className, ...props }: React.ComponentProps<typeof CommandPrimitive.Input>) {
   return (
-    <div
-      data-slot="command-input-wrapper"
-      className={cn("flex h-11 shrink-0 items-center gap-2 border-b px-3", kbdChildren)}
-    >
+    <div data-slot="command-input-wrapper" className="flex h-11 shrink-0 items-center gap-2 border-b px-3">
       <HugeiconsIcon icon={Search01Icon} strokeWidth={2} className="size-4 shrink-0 text-muted-foreground" />
       <CommandPrimitive.Input
         data-slot="command-input"
@@ -84,7 +74,6 @@ function CommandInput({ className, children, ...props }: React.ComponentProps<ty
         )}
         {...props}
       />
-      {children}
     </div>
   )
 }
@@ -142,16 +131,6 @@ function CommandGroup({ className, ...props }: React.ComponentProps<typeof Comma
   )
 }
 
-function CommandSeparator({ className, ...props }: React.ComponentProps<typeof CommandPrimitive.Separator>) {
-  return (
-    <CommandPrimitive.Separator
-      data-slot="command-separator"
-      className={cn("h-px bg-border", className)}
-      {...props}
-    />
-  )
-}
-
 function CommandItem({ className, ...props }: React.ComponentProps<typeof CommandPrimitive.Item>) {
   return (
     <CommandPrimitive.Item
@@ -168,31 +147,6 @@ function CommandItem({ className, ...props }: React.ComponentProps<typeof Comman
   )
 }
 
-function CommandShortcut({ className, ...props }: React.ComponentProps<"span">) {
-  return (
-    <span
-      data-slot="command-shortcut"
-      className={cn("ms-auto ps-4 text-caption tracking-widest text-muted-foreground", className)}
-      {...props}
-    />
-  )
-}
-
-/* Hint bar under the list. */
-function CommandFooter({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="command-footer"
-      className={cn(
-        "flex h-9 shrink-0 items-center gap-4 border-t bg-card-muted px-3 text-caption text-muted-foreground",
-        kbdChildren,
-        className
-      )}
-      {...props}
-    />
-  )
-}
-
 export {
   Command,
   CommandDialog,
@@ -201,7 +155,4 @@ export {
   CommandEmpty,
   CommandGroup,
   CommandItem,
-  CommandShortcut,
-  CommandSeparator,
-  CommandFooter,
 }

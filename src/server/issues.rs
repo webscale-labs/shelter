@@ -5,9 +5,9 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Duration, Utc};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, JoinType,
-    QueryFilter, QueryOrder, QuerySelect, RelationTrait, Set, TransactionSession, TransactionTrait,
-    Value,
+    ActiveModelBehavior, ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
+    FromQueryResult, IntoActiveModel, JoinType, QueryFilter, QueryOrder, QuerySelect,
+    RelationTrait, Set, TransactionSession, TransactionTrait, Value,
 };
 use shelter_proto::http::split_subproject_path;
 use shelter_proto::rest::breaks_line;
@@ -20,6 +20,7 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::auth::{SignedIn, Visitor};
 use crate::server::db::next_work_item_scoped_id;
+use crate::server::db::write_txn;
 use crate::server::entities::{
     issue, issue_assignee, issue_type, issue_type_form_field, issue_type_label, issue_upvote,
     label, project, proposal, proposal_issue, thread_comment, user, work_item, work_item_label,
@@ -138,7 +139,7 @@ pub struct IssueComment {
 pub struct IssuePerson {
     pub username: String,
     pub avatar_url: Option<String>,
-    /// The user who made this assignment, or `None` for rows that predate attribution.
+    /// Who made this assignment, unless their account is gone.
     pub assigned_by: Option<String>,
 }
 
@@ -495,17 +496,6 @@ async fn issue_rows<'a>(
         .collect()
 }
 
-#[derive(FromQueryResult)]
-struct IssueAuthor {
-    username: String,
-}
-
-#[derive(FromQueryResult)]
-struct IssueCount {
-    state: IssueState,
-    count: i64,
-}
-
 #[treat::rpc]
 pub async fn project_issues(
     state: &AppState,
@@ -552,28 +542,29 @@ pub async fn project_issues(
     ))
     .all(db)
     .await?;
-    let authors = IssueAuthor::find_by_statement(statement(
-        "SELECT DISTINCT u.username FROM users u JOIN issues i ON i.author_id = u.id
-         JOIN work_items w ON w.id = i.work_item_id WHERE w.project_id = ? ORDER BY u.username",
-        [project.id.as_str().into()],
-    ))
-    .all(db)
-    .await?
-    .into_iter()
-    .map(|row| row.username)
-    .collect();
-    let counts = IssueCount::find_by_statement(statement(
-        "SELECT i.state, count(*) AS count FROM issues i JOIN work_items w ON w.id = i.work_item_id
-         WHERE w.project_id = ? GROUP BY i.state",
-        [project.id.as_str().into()],
-    ))
-    .all(db)
-    .await?;
+    let issues_of_project = issue::Entity::find()
+        .select_only()
+        .inner_join(work_item::Entity)
+        .filter(work_item::Column::ProjectId.eq(project.id.clone()));
+    let authors = issues_of_project
+        .clone()
+        .column(user::Column::Username)
+        .inner_join(user::Entity)
+        .distinct()
+        .order_by_asc(user::Column::Username)
+        .into_tuple()
+        .all(db)
+        .await?;
+    let counts: Vec<(IssueState, i64)> = issues_of_project
+        .column(issue::Column::State)
+        .column_as(issue::Column::Id.count(), "count")
+        .group_by(issue::Column::State)
+        .into_tuple()
+        .all(db)
+        .await?;
     let count = |state| {
-        counts
-            .iter()
-            .find(|row| row.state == state)
-            .map_or(0, |row| row.count)
+        let found = counts.iter().find(|(counted, _)| *counted == state);
+        found.map_or(0, |(_, count)| *count)
     };
     Ok(IssuePage {
         issues,
@@ -864,11 +855,6 @@ async fn replies(
     Ok((rows, earlier))
 }
 
-#[derive(FromQueryResult)]
-struct CountRow {
-    count: i64,
-}
-
 fn article_kind(type_name: Option<&str>, labels: &[IssueLabel]) -> ArticleKind {
     let classify = |name: &str| match name.to_ascii_lowercase() {
         name if name.contains("bug") || name.contains("crash") => Some(ArticleKind::Bug),
@@ -897,6 +883,16 @@ async fn issue_type_name(
         .one(db)
         .await?
         .map(|model| model.name))
+}
+
+/// The first column of the row that `sql` gives.
+async fn count(
+    db: &impl ConnectionTrait,
+    sql: &str,
+    values: impl IntoIterator<Item = Value>,
+) -> Result<i64, DbErr> {
+    let row = db.query_one_raw(statement(sql, values)).await?;
+    row.map_or(Ok(0), |row| row.try_get_by_index(0))
 }
 
 /// The issue `number` with its last replies, or with the page that ends with the reply `reply`, if
@@ -944,9 +940,7 @@ pub async fn issue_detail(
             (page, earlier, later) = (older, before, true);
         }
     }
-    let comments: Vec<_> = page
-        .into_iter()
-        .rev()
+    let comments = (page.into_iter().rev())
         .map(|row| row.into_comment(&maintainers))
         .collect();
     let answer = match &issue.answer_comment_id {
@@ -1012,38 +1006,30 @@ pub async fn issue_detail(
         // The others are choices for a link.
         proposals.retain(|proposal| proposal.linked);
     }
-    let week_votes = CountRow::find_by_statement(statement(
-        "SELECT count(*) AS count FROM issue_upvotes
-         WHERE issue_id = ? AND created_at >= ?",
+    let week_votes = count(
+        db,
+        "SELECT count(*) FROM issue_upvotes WHERE issue_id = ? AND created_at >= ?",
         [
             issue.id.as_str().into(),
             (Utc::now() - Duration::days(7)).into(),
         ],
-    ))
-    .one(db)
-    .await?
-    .map_or(0, |row| row.count);
-    let open_count = CountRow::find_by_statement(statement(
-        "SELECT count(*) AS count FROM issues i JOIN work_items w ON w.id = i.work_item_id
+    )
+    .await?;
+    let open_count = count(
+        db,
+        "SELECT count(*) FROM issues i JOIN work_items w ON w.id = i.work_item_id
          WHERE w.project_id = ? AND i.state = 'open'",
         [project.id.as_str().into()],
-    ))
-    .one(db)
-    .await?
-    .map_or(0, |row| row.count);
-    // A closed issue keeps the place its votes would take among the open ones; a project with no
-    // open issues has no rank to show.
-    let rank = CountRow::find_by_statement(statement(
-        "SELECT count(*) + 1 AS count FROM issues i JOIN work_items w ON w.id = i.work_item_id
+    )
+    .await?;
+    let ahead = count(
+        db,
+        "SELECT count(*) FROM issues i JOIN work_items w ON w.id = i.work_item_id
          WHERE w.project_id = ? AND i.state = 'open' AND (
-             SELECT count(*) FROM issue_upvotes v WHERE v.issue_id = i.id) > (
-             SELECT count(*) FROM issue_upvotes v WHERE v.issue_id = ?)",
-        [project.id.as_str().into(), issue.id.as_str().into()],
-    ))
-    .one(db)
-    .await?
-    .map(|row| row.count)
-    .filter(|_| open_count > 0);
+             SELECT count(*) FROM issue_upvotes v WHERE v.issue_id = i.id) > ?",
+        [project.id.as_str().into(), summary.votes.into()],
+    )
+    .await?;
     let type_name = issue_type_name(db, &issue).await?;
     let can_change_state =
         viewer.is_some_and(|viewer| issue.author_id == viewer.id) || viewer_maintains;
@@ -1057,7 +1043,7 @@ pub async fn issue_detail(
     Ok(Some(IssueDetail {
         article_kind: article_kind(type_name.as_deref(), &summary.labels),
         type_name,
-        author_avatar: author_avatar(db, &issue.author_id).await?,
+        author_avatar: participants.first().and_then(|row| row.avatar_url.clone()),
         summary,
         state: issue.state,
         body: issue.body,
@@ -1073,17 +1059,10 @@ pub async fn issue_detail(
         proposals,
         viewer: viewer.map(|viewer| viewer.username.clone()),
         week_votes,
-        rank,
+        rank: (open_count > 0).then_some(ahead + 1),
         open_count,
         answer,
     }))
-}
-
-async fn author_avatar(db: &impl ConnectionTrait, id: &UserId) -> Result<Option<String>, DbErr> {
-    Ok(user::Entity::find_by_id(id.clone())
-        .one(db)
-        .await?
-        .and_then(|user| user.avatar_url))
 }
 
 /// Whether `viewer` may manage `issue` of the project `project_id`: its author, or a maintainer.
@@ -1233,6 +1212,7 @@ fn new_title(title: &str) -> Result<&str, treat::schema::Issue> {
     }
 }
 
+/// Opens an issue as `viewer`, and gives its number.
 async fn insert_issue(
     db: &(impl ConnectionTrait + TransactionTrait),
     viewer: &UserId,
@@ -1267,12 +1247,66 @@ async fn insert_issue(
         db,
         viewer,
         &project,
-        &template,
+        template,
         title,
         form.body.trim(),
         answers,
     )
     .await?)
+}
+
+async fn write_issue(
+    db: &(impl ConnectionTrait + TransactionTrait),
+    viewer: &UserId,
+    project: &project::Model,
+    template: EffectiveTemplate,
+    title: &str,
+    body: &str,
+    answers: Vec<(String, String)>,
+) -> ApiResult<i32> {
+    let tx = db.begin().await?;
+    let work_item_id = WorkItemId::new();
+    let now = Utc::now();
+    let number = next_work_item_scoped_id(&tx, &project.id).await?;
+    work_item::ActiveModel {
+        id: Set(work_item_id.clone()),
+        project_id: Set(project.id.clone()),
+        scoped_id: Set(number),
+        kind: Set(WorkItemKind::Issue),
+        created_at: Set(now),
+    }
+    .insert(&tx)
+    .await?;
+    issue::ActiveModel {
+        id: Set(IssueId::new()),
+        work_item_id: Set(work_item_id.clone()),
+        author_id: Set(viewer.clone()),
+        issue_type_id: Set(template.type_id),
+        name: Set(title.into()),
+        body: Set(body.into()),
+        form_values: Set(Some(serde_json::json!(answers))),
+        answer_comment_id: Set(None),
+        state: Set(IssueState::Open),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&tx)
+    .await?;
+    // A default template that was never edited has no saved label yet, so its single label is
+    // created on first use; a customized type supplies its own default labels.
+    let labels = label_ids(&tx, &project.id, &template.labels).await?;
+    let labels = labels
+        .into_iter()
+        .map(|label| work_item_label::ActiveModel {
+            work_item_id: Set(work_item_id.clone()),
+            label_id: Set(label),
+            created_at: Set(now),
+        });
+    work_item_label::Entity::insert_many(labels)
+        .exec(&tx)
+        .await?;
+    tx.commit().await?;
+    Ok(number)
 }
 
 /// The labels `names` of `project`, which differ in more than case. Those that it has in no case are
@@ -1299,68 +1333,12 @@ pub(crate) async fn label_ids(
             id: Set(LabelId::new()),
             project_id: Set(project.clone()),
             name: Set(name.clone()),
-            description: Set(String::new()),
             color: Set(label_color(name).into()),
             created_at: Set(Utc::now()),
         };
         ids.push(created.insert(tx).await?.id);
     }
     Ok(ids)
-}
-
-async fn write_issue(
-    db: &(impl ConnectionTrait + TransactionTrait),
-    viewer: &UserId,
-    project: &project::Model,
-    template: &EffectiveTemplate,
-    title: &str,
-    body: &str,
-    answers: Vec<(String, String)>,
-) -> ApiResult<i32> {
-    let tx = db.begin().await?;
-    let work_item_id = WorkItemId::new();
-    let now = Utc::now();
-    let number = next_work_item_scoped_id(&tx, &project.id).await?;
-    work_item::ActiveModel {
-        id: Set(work_item_id.clone()),
-        project_id: Set(project.id.clone()),
-        scoped_id: Set(number),
-        kind: Set(WorkItemKind::Issue),
-        created_at: Set(now),
-    }
-    .insert(&tx)
-    .await?;
-    issue::ActiveModel {
-        id: Set(IssueId::new()),
-        work_item_id: Set(work_item_id.clone()),
-        author_id: Set(viewer.clone()),
-        issue_type_id: Set(template.type_id.clone()),
-        name: Set(title.into()),
-        body: Set(body.into()),
-        form_values: Set(Some(serde_json::json!(answers))),
-        answer_comment_id: Set(None),
-        state: Set(IssueState::Open),
-        created_at: Set(now),
-        updated_at: Set(now),
-    }
-    .insert(&tx)
-    .await?;
-    // A default template that was never edited has no saved label yet, so its single label is
-    // created on first use; a customized type supplies its own default labels.
-    let labels = label_ids(&tx, &project.id, &template.labels).await?;
-    if !labels.is_empty() {
-        work_item_label::Entity::insert_many(labels.into_iter().map(|label| {
-            work_item_label::ActiveModel {
-                work_item_id: Set(work_item_id.clone()),
-                label_id: Set(label),
-                created_at: Set(now),
-            }
-        }))
-        .exec(&tx)
-        .await?;
-    }
-    tx.commit().await?;
-    Ok(number)
 }
 
 #[treat::schema]
@@ -1389,19 +1367,27 @@ async fn set_vote(
     issue_id: IssueId,
     voted: bool,
 ) -> Result<(), DbErr> {
-    if voted {
-        issue_upvote::Entity::insert(issue_upvote::ActiveModel {
-            issue_id: Set(issue_id),
-            user_id: Set(viewer.clone()),
-            created_at: Set(Utc::now()),
-        })
-        .on_conflict_do_nothing()
-        .exec(db)
-        .await?;
-    } else {
-        issue_upvote::Entity::delete_by_id((issue_id, viewer.clone()))
-            .exec(db)
+    let vote = issue_upvote::ActiveModel {
+        issue_id: Set(issue_id),
+        user_id: Set(viewer.clone()),
+        created_at: Set(Utc::now()),
+    };
+    set_link(db, vote, voted).await
+}
+
+/// Adds the row `link` of a join table unless it is there, or deletes it.
+async fn set_link<A>(db: &impl ConnectionTrait, link: A, enabled: bool) -> Result<(), DbErr>
+where
+    A: ActiveModelTrait + ActiveModelBehavior + Send,
+    <A::Entity as EntityTrait>::Model: IntoActiveModel<A>,
+{
+    if enabled {
+        A::Entity::insert(link)
+            .on_conflict_do_nothing()
+            .exec_without_returning(db)
             .await?;
+    } else {
+        link.delete(db).await?;
     }
     Ok(())
 }
@@ -1511,15 +1497,10 @@ pub async fn edit_issue(
 ) -> ActionResult<()> {
     let form = form.into_inner();
     let issue = manageable_issue(&state.db, viewer.user(), &form.path, form.number).await?;
-    // The form sends the title back as it is, also one from before the rules of `new_title`.
-    let title = (form.title != issue.name)
-        .then(|| new_title(&form.title))
-        .transpose()
-        .map_err(|issue| issue.at(treat::field!(EditIssueForm.title)))?;
+    let title =
+        new_title(&form.title).map_err(|issue| issue.at(treat::field!(EditIssueForm.title)))?;
     let mut active: issue::ActiveModel = issue.into();
-    if let Some(title) = title {
-        active.name = Set(title.into());
-    }
+    active.name = Set(title.into());
     active.body = Set(form.body.trim().into());
     active.updated_at = Set(Utc::now());
     active.update(&state.db).await.map_err(ApiError::from)?;
@@ -1595,25 +1576,21 @@ pub async fn update_issue_detail(
         )));
     }
     let (target, enabled) = (form.target.as_str(), form.enabled);
-    let outcome = match form.kind {
+    match form.kind {
         IssueChange::Assignee => {
             // In one transaction, as whoever is assigned can lose their role in between.
-            let txn = projects::write_txn(state).await?;
+            let txn = write_txn(&state.db).await?;
             update_assignee(&txn, viewer, &project, &issue, target, enabled).await?;
-            Ok(txn.commit().await?)
+            txn.commit().await?;
         }
-        IssueChange::Label => update_label(db, &project, &issue, target, enabled).await,
-        IssueChange::Proposal => update_proposal_link(db, &project, &issue, target, enabled).await,
-        IssueChange::Answer => update_answer(db, &issue, target, enabled).await,
-    };
-    outcome?;
+        IssueChange::Label => update_label(db, &project, &issue, target, enabled).await?,
+        IssueChange::Proposal => {
+            update_proposal_link(db, &project, &issue, target, enabled).await?;
+        }
+        IssueChange::Answer => update_answer(db, &issue, target, enabled).await?,
+    }
     state.live.touch(&form.path).await;
     Ok(())
-}
-
-#[derive(FromQueryResult)]
-struct Found {
-    found: bool,
 }
 
 /// Assigns or unassigns `target` as `viewer`. Only a maintainer may assign someone other than
@@ -1639,34 +1616,20 @@ async fn update_assignee(
     }
     let mut values = assignable_values(project, &issue.id, &viewer.id, viewer_maintains).to_vec();
     values.push(assignee.id.as_str().into());
-    let assignable = Found::find_by_statement(statement(
-        format!("SELECT ?5 IN ({ASSIGNABLE_IDS}) AS found"),
-        values,
-    ))
-    .one(db)
-    .await?
-    .is_some_and(|row| row.found);
-    if !assignable {
+    let sql = format!("SELECT count(*) FROM ({ASSIGNABLE_IDS}) WHERE owner_id = ?5");
+    if count(db, &sql, values).await? == 0 {
         return Err(ApiError::bad_request(
             "bad_assignee",
             "Only project contributors can be assigned",
         ));
     }
-    if enabled {
-        issue_assignee::Entity::insert(issue_assignee::ActiveModel {
-            issue_id: Set(issue.id.clone()),
-            user_id: Set(assignee.id),
-            assigned_by: Set(Some(viewer.id.clone())),
-            created_at: Set(Utc::now()),
-        })
-        .on_conflict_do_nothing()
-        .exec(db)
-        .await?;
-    } else {
-        issue_assignee::Entity::delete_by_id((issue.id.clone(), assignee.id))
-            .exec(db)
-            .await?;
-    }
+    let link = issue_assignee::ActiveModel {
+        issue_id: Set(issue.id.clone()),
+        user_id: Set(assignee.id),
+        assigned_by: Set(Some(viewer.id.clone())),
+        created_at: Set(Utc::now()),
+    };
+    set_link(db, link, enabled).await?;
     touch_issue(db, issue).await
 }
 
@@ -1730,20 +1693,12 @@ async fn update_label(
         .one(db)
         .await?
         .ok_or_else(|| ApiError::not_found("label_not_found", "No such label in this project"))?;
-    if enabled {
-        work_item_label::Entity::insert(work_item_label::ActiveModel {
-            work_item_id: Set(issue.work_item_id.clone()),
-            label_id: Set(label.id),
-            created_at: Set(Utc::now()),
-        })
-        .on_conflict_do_nothing()
-        .exec(db)
-        .await?;
-    } else {
-        work_item_label::Entity::delete_by_id((issue.work_item_id.clone(), label.id))
-            .exec(db)
-            .await?;
-    }
+    let link = work_item_label::ActiveModel {
+        work_item_id: Set(issue.work_item_id.clone()),
+        label_id: Set(label.id),
+        created_at: Set(Utc::now()),
+    };
+    set_link(db, link, enabled).await?;
     touch_issue(db, issue).await
 }
 
@@ -1767,30 +1722,24 @@ async fn update_proposal_link(
         .ok_or_else(|| {
             ApiError::not_found("proposal_not_found", "No such proposal in this project")
         })?;
-    let linked = proposal_issue::Entity::find_by_id((proposal.id.clone(), issue.id.clone()))
-        .one(db)
-        .await?
-        .is_some();
-    if enabled {
-        if !matches!(proposal.state, ProposalState::Draft | ProposalState::Open) && !linked {
-            return Err(ApiError::bad_request(
-                "bad_proposal",
-                "Only open proposals can be linked",
-            ));
-        }
-        proposal_issue::Entity::insert(proposal_issue::ActiveModel {
-            proposal_id: Set(proposal.id),
-            issue_id: Set(issue.id.clone()),
-            created_at: Set(Utc::now()),
-        })
-        .on_conflict_do_nothing()
-        .exec(db)
-        .await?;
-    } else {
-        proposal_issue::Entity::delete_by_id((proposal.id, issue.id.clone()))
-            .exec(db)
-            .await?;
+    if enabled
+        && !matches!(proposal.state, ProposalState::Draft | ProposalState::Open)
+        && proposal_issue::Entity::find_by_id((proposal.id.clone(), issue.id.clone()))
+            .one(db)
+            .await?
+            .is_none()
+    {
+        return Err(ApiError::bad_request(
+            "bad_proposal",
+            "Only open proposals can be linked",
+        ));
     }
+    let link = proposal_issue::ActiveModel {
+        proposal_id: Set(proposal.id),
+        issue_id: Set(issue.id.clone()),
+        created_at: Set(Utc::now()),
+    };
+    set_link(db, link, enabled).await?;
     touch_issue(db, issue).await
 }
 
@@ -1853,8 +1802,43 @@ async fn touch_issue(db: &impl ConnectionTrait, issue: &issue::Model) -> ApiResu
 mod tests {
     use super::*;
     use crate::server::enums::ProjectRole;
-    use crate::server::project::Limits;
     use crate::tests::{TestStore, insert_user};
+
+    /// The project at `path`.
+    async fn new_project(
+        db: &impl ConnectionTrait,
+        owner: Option<&UserId>,
+        path: &str,
+    ) -> project::Model {
+        let now = Utc::now();
+        project::ActiveModel {
+            id: Set(ProjectId::new()),
+            owner_id: Set(owner.cloned()),
+            name: Set(path.rsplit('/').next().unwrap().into()),
+            path: Set(path.into()),
+            trunk_merge_role: Set(ProjectRole::Maintainer),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap()
+    }
+
+    fn issue_form(path: &str, template: &str, title: &str) -> CreateIssueForm {
+        let answers = match template {
+            "bug" => answers(&["Run clone", "Clone succeeds", "Clone hangs"]),
+            _ => Vec::new(),
+        };
+        CreateIssueForm {
+            path: path.into(),
+            template: template.into(),
+            title: title.into(),
+            body: String::new(),
+            answers,
+        }
+    }
 
     /// The answers to the fields of a bug, in another order than the form has.
     fn answers(texts: &[&str; 3]) -> Vec<IssueAnswerInput> {
@@ -1890,63 +1874,24 @@ mod tests {
         .unwrap();
         let mut ids = Vec::new();
         for name in ["first", "other"] {
-            let row = project::ActiveModel {
-                id: Set(ProjectId::new()),
-                owner_id: Set(Some(viewer.id.clone())),
-                name: Set(name.into()),
-                path: Set(format!("mira/{name}")),
-                trunk_merge_role: Set(ProjectRole::Maintainer),
-                created_at: Set(now),
-                updated_at: Set(now),
-                ..Default::default()
-            }
-            .insert(db)
-            .await
-            .unwrap();
+            let row = new_project(db, Some(&viewer.id), &format!("mira/{name}")).await;
             ids.push(row.id);
         }
-        let mut bug = CreateIssueForm {
-            path: "mira/first".into(),
-            template: "bug".into(),
-            title: "Clone hangs".into(),
-            body: "Fresh repository".into(),
-            answers: Vec::new(),
-        };
-        assert!(insert_issue(db, &viewer.id, &bug).await.is_err());
-        bug.answers = answers(&["Run clone", "Clone succeeds", "Clone hangs"]);
-        assert_eq!(insert_issue(db, &viewer.id, &bug).await.unwrap(), 1);
-        // This issue predates the index; the next inserts use the installed change queue.
         let search = WorkItemSearch::open(store.storage.pool()).await.unwrap();
-        assert_eq!(
-            insert_issue(
-                db,
-                &viewer.id,
-                &CreateIssueForm {
-                    title: "Server hangs".into(),
-                    body: "Fresh cloning".into(),
-                    path: bug.path.clone(),
-                    template: bug.template.clone(),
-                    answers: answers(&["Run clone", "Clone succeeds", "Clone hangs"]),
-                },
-            )
-            .await
-            .unwrap(),
-            2,
-        );
-        assert_eq!(
-            insert_issue(
-                db,
-                &viewer.id,
-                &CreateIssueForm {
-                    path: "mira/other".into(),
-                    title: "Clone returns an error".into(),
-                    ..bug
-                }
-            )
-            .await
-            .unwrap(),
-            1
-        );
+        let bug = issue_form("mira/first", "bug", "Clone hangs");
+        let unanswered = CreateIssueForm {
+            answers: Vec::new(),
+            ..issue_form("mira/first", "bug", "Clone hangs")
+        };
+        assert!(insert_issue(db, &viewer.id, &unanswered).await.is_err());
+        assert_eq!(insert_issue(db, &viewer.id, &bug).await.unwrap(), 1);
+        let second = CreateIssueForm {
+            body: "Fresh cloning".into(),
+            ..issue_form("mira/first", "bug", "Server hangs")
+        };
+        assert_eq!(insert_issue(db, &viewer.id, &second).await.unwrap(), 2);
+        let other = issue_form("mira/other", "bug", "Clone returns an error");
+        assert_eq!(insert_issue(db, &viewer.id, &other).await.unwrap(), 1);
         let issue = find_issue(db, &ids[0], 1).await.unwrap().unwrap();
         for _ in 0..2 {
             set_vote(db, &viewer.id, issue.id.clone(), true)
@@ -2111,53 +2056,22 @@ mod tests {
             .exec(db)
             .await
             .unwrap();
-        assert_eq!(
-            insert_issue(
-                db,
-                &viewer.id,
-                &CreateIssueForm {
-                    path: "mira/first".into(),
-                    template: "bug".into(),
-                    title: "Still hangs after restart".into(),
-                    body: String::new(),
-                    answers: answers(&["Run clone", "Clone succeeds", "Clone hangs"]),
-                },
-            )
-            .await
-            .unwrap(),
-            3
-        );
+        let third = issue_form("mira/first", "bug", "Still hangs after restart");
+        assert_eq!(insert_issue(db, &viewer.id, &third).await.unwrap(), 3);
     }
 
     #[tokio::test]
     async fn replies_come_in_pages_that_end_with_the_last_one() {
-        let store = TestStore::new().await;
-        let state = store.state(Limits::default()).await;
+        let (_store, state, _) = crate::tests::server().await;
         let owner = insert_user(&state, "owner", false).await;
         let now = Utc::now();
-        let project = ProjectId::new();
-        project::ActiveModel {
-            id: Set(project.clone()),
-            owner_id: Set(Some(owner.id.clone())),
-            name: Set("home".into()),
-            path: Set("owner/home".into()),
-            trunk_merge_role: Set(ProjectRole::Maintainer),
-            created_at: Set(now),
-            updated_at: Set(now),
-            ..Default::default()
-        }
-        .insert(&state.db)
-        .await
-        .unwrap();
-        let form = CreateIssueForm {
-            path: "owner/home".into(),
-            template: "question".into(),
-            title: "Can I?".into(),
-            body: String::new(),
-            answers: Vec::new(),
-        };
+        let project = new_project(&state.db, Some(&owner.id), "owner/home").await;
+        let form = issue_form("owner/home", "question", "Can I?");
         insert_issue(&state.db, &owner.id, &form).await.unwrap();
-        let issue = find_issue(&state.db, &project, 1).await.unwrap().unwrap();
+        let issue = find_issue(&state.db, &project.id, 1)
+            .await
+            .unwrap()
+            .unwrap();
         let add = async |seconds: i64, text: String| {
             let id = ThreadCommentId::new();
             thread_comment::ActiveModel {
@@ -2213,21 +2127,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_issue_takes_a_label_that_differs_only_in_case() {
-        let store = TestStore::new().await;
-        let state = store.state(Limits::default()).await;
-        let project = ProjectId::new();
-        project::ActiveModel {
-            id: Set(project.clone()),
-            name: Set("home".into()),
-            path: Set("owner/home".into()),
-            trunk_merge_role: Set(ProjectRole::Maintainer),
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
-            ..Default::default()
-        }
-        .insert(&state.db)
-        .await
-        .unwrap();
+        let (_store, state, _) = crate::tests::server().await;
+        let project = new_project(&state.db, None, "owner/home").await.id;
         let first = label_ids(&state.db, &project, &["Bug".into()])
             .await
             .unwrap();
@@ -2257,84 +2158,17 @@ mod tests {
 
     #[tokio::test]
     async fn detail_changes_stay_in_the_project_and_only_questions_take_answers() {
-        let store = TestStore::new().await;
-        let state = store.state(Limits::default()).await;
+        let (_store, state, _) = crate::tests::server().await;
         let db = &state.db;
         let now = Utc::now();
-        let owner = user::ActiveModel {
-            id: Set(UserId::new()),
-            username: Set("owner".into()),
-            display_name: Set("Owner".into()),
-            email: Set("owner@example.test".into()),
-            created_at: Set(now),
-            ..Default::default()
+        let owner = insert_user(&state, "owner", false).await;
+        let outsider = insert_user(&state, "outsider", false).await;
+        let project = new_project(db, Some(&owner.id), "owner/home").await;
+        let other = new_project(db, Some(&owner.id), "owner/other").await;
+        for (template, title) in [("question", "Can I? "), ("bug", "It broke")] {
+            let form = issue_form("owner/home", template, title);
+            insert_issue(db, &owner.id, &form).await.unwrap();
         }
-        .insert(db)
-        .await
-        .unwrap();
-        let outsider = user::ActiveModel {
-            id: Set(UserId::new()),
-            username: Set("outsider".into()),
-            display_name: Set("Outsider".into()),
-            email: Set("outsider@example.test".into()),
-            created_at: Set(now),
-            ..Default::default()
-        }
-        .insert(db)
-        .await
-        .unwrap();
-        let project = project::ActiveModel {
-            id: Set(ProjectId::new()),
-            owner_id: Set(Some(owner.id.clone())),
-            name: Set("home".into()),
-            path: Set("owner/home".into()),
-            trunk_merge_role: Set(ProjectRole::Maintainer),
-            created_at: Set(now),
-            updated_at: Set(now),
-            ..Default::default()
-        }
-        .insert(db)
-        .await
-        .unwrap();
-        let other = project::ActiveModel {
-            id: Set(ProjectId::new()),
-            owner_id: Set(Some(owner.id.clone())),
-            name: Set("other".into()),
-            path: Set("owner/other".into()),
-            trunk_merge_role: Set(ProjectRole::Maintainer),
-            created_at: Set(now),
-            updated_at: Set(now),
-            ..Default::default()
-        }
-        .insert(db)
-        .await
-        .unwrap();
-        insert_issue(
-            db,
-            &owner.id,
-            &CreateIssueForm {
-                path: "owner/home".into(),
-                template: "question".into(),
-                title: "Can I? ".into(),
-                body: String::new(),
-                answers: Vec::new(),
-            },
-        )
-        .await
-        .unwrap();
-        insert_issue(
-            db,
-            &owner.id,
-            &CreateIssueForm {
-                path: "owner/home".into(),
-                template: "bug".into(),
-                title: "It broke".into(),
-                body: String::new(),
-                answers: answers(&["a", "b", "c"]),
-            },
-        )
-        .await
-        .unwrap();
         let question = find_issue(db, &project.id, 1).await.unwrap().unwrap();
         let bug = find_issue(db, &project.id, 2).await.unwrap().unwrap();
 
@@ -2343,7 +2177,6 @@ mod tests {
             id: Set(LabelId::new()),
             project_id: Set(other.id.clone()),
             name: Set("elsewhere".into()),
-            description: Set(String::new()),
             color: Set("#888888".into()),
             created_at: Set(now),
         }
@@ -2398,20 +2231,10 @@ mod tests {
         assert_eq!(assignee.assigned_by, Some(owner.id.clone()));
 
         // In a subproject it is the owner of the parent, not one of its own.
-        let wiki = project::ActiveModel {
-            id: Set(ProjectId::new()),
-            owner_id: Set(Some(outsider.id.clone())),
-            parent_id: Set(Some(project.id.clone())),
-            name: Set("home+wiki".into()),
-            path: Set("owner/home+wiki".into()),
-            trunk_merge_role: Set(ProjectRole::Maintainer),
-            created_at: Set(now),
-            updated_at: Set(now),
-            ..Default::default()
-        }
-        .insert(db)
-        .await
-        .unwrap();
+        let wiki = new_project(db, Some(&outsider.id), "owner/home+wiki").await;
+        let mut wiki = wiki.into_active_model();
+        wiki.parent_id = Set(Some(project.id.clone()));
+        let wiki = wiki.update(db).await.unwrap();
         for (target, assignable) in [("owner", true), ("outsider", false)] {
             let assigned = update_assignee(db, &owner, &wiki, &bug, target, true).await;
             assert_eq!(assigned.is_ok(), assignable, "{target}");

@@ -13,6 +13,7 @@ import {
 import { FieldIssues } from "@/components/field-issues";
 import { HiddenFields } from "@/components/hidden-fields";
 import { errorMessage } from "@/components/problem";
+import { useLoad } from "@/components/requests";
 import { WikiVersionField } from "@/components/release-wiki";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -27,7 +28,6 @@ import { projectHref } from "@/lib/project-route";
 export type RevisionPreview = {
   revision: string;
   changeId: string;
-  changePrefixLen: number;
   /** The first line of its description (see `firstLine`). */
   description: string;
   conflicted: boolean;
@@ -85,7 +85,6 @@ export function ReleaseForm({
   const publish = useField(form.fields.publish);
   // The selection as the checkboxes show it, in the order of the package list items.
   const [selected, setSelected] = React.useState<ReleasePackage[]>(draft?.packages ?? []);
-  const [available, setAvailable] = React.useState<ReleaseBuild[]>([]);
   const [publishing, setPublishing] = React.useState(true);
   const [deleting, setDeleting] = React.useState(false);
   const [deleteError, setDeleteError] = React.useState<string | null>(null);
@@ -94,26 +93,14 @@ export function ReleaseForm({
   // The packages a build of the current revision produced. A selected package the list lacks
   // still shows, so a maintainer sees a stale selection rather than losing it silently.
   const trimmed = revision.value.trim();
-  React.useEffect(() => {
-    let cancelled = false;
-    releaseBuilds(path, trimmed)
-      .then((builds) => {
-        if (!cancelled) setAvailable(builds);
-      })
-      .catch(() => {
-        if (!cancelled) setAvailable([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [path, trimmed]);
-
-  const choices = React.useMemo(() => {
-    const extra = selected
+  const builds = useLoad(() => releaseBuilds(path, trimmed), [path], { refreshOn: [trimmed] });
+  const available = builds.error === null ? (builds.data ?? []) : [];
+  const choices = [
+    ...available,
+    ...selected
       .filter((package_) => !available.some(samePackage(package_)))
-      .map((package_) => ({ ...package_, ready: false, size: null, sha256: null }) as ReleaseBuild);
-    return [...available, ...extra];
-  }, [available, selected]);
+      .map((package_): ReleaseBuild => ({ ...package_, ready: false, size: null, sha256: null })),
+  ];
 
   function toggle(build: ReleasePackage, on: boolean) {
     const package_ = { attr: build.attr, system: build.system };

@@ -19,20 +19,6 @@ function Combobox<Value, Multiple extends boolean | undefined = false, Item = Va
   return <ComboboxPrimitive.Root {...props} />
 }
 
-/* Base UI labels trigger-only compositions here; label a searchable input with FieldLabel. */
-function ComboboxLabel({
-  className,
-  ...props
-}: WithClassName<React.ComponentProps<typeof ComboboxPrimitive.Label>>) {
-  return (
-    <ComboboxPrimitive.Label
-      data-slot="combobox-label"
-      className={cn("font-sans text-label font-bold text-foreground data-disabled:text-disabled-foreground", className)}
-      {...props}
-    />
-  )
-}
-
 /* Group the input, clear button and trigger so the popup anchors to the whole control. */
 function ComboboxInputGroup({
   className,
@@ -114,28 +100,6 @@ function ComboboxTrigger({
         />
       )}
     </ComboboxPrimitive.Trigger>
-  )
-}
-
-function ComboboxClear({
-  className,
-  children,
-  ...props
-}: WithClassName<React.ComponentProps<typeof ComboboxPrimitive.Clear>>) {
-  return (
-    <ComboboxPrimitive.Clear
-      data-slot="combobox-clear"
-      aria-label="Clear selection"
-      className={cn(
-        controlButton,
-        "data-starting-style:opacity-0 data-ending-style:pointer-events-none data-ending-style:opacity-0 data-ending-style:duration-fast",
-        "not-data-visible:pointer-events-none not-data-visible:opacity-0 not-data-visible:not-data-ending-style:invisible",
-        className
-      )}
-      {...props}
-    >
-      {children ?? <HugeiconsIcon icon={Cancel01Icon} strokeWidth={2} />}
-    </ComboboxPrimitive.Clear>
   )
 }
 
@@ -395,23 +359,7 @@ function ComboboxGroupLabel({
   )
 }
 
-function ComboboxSeparator({
-  className,
-  ...props
-}: WithClassName<React.ComponentProps<typeof ComboboxPrimitive.Separator>>) {
-  return (
-    <ComboboxPrimitive.Separator
-      data-slot="combobox-separator"
-      className={cn("pointer-events-none mx-1 my-1 h-px bg-border", className)}
-      {...props}
-    />
-  )
-}
-
 const ComboboxCollection = ComboboxPrimitive.Collection
-const ComboboxStatus = ComboboxPrimitive.Status
-const createComboboxItems = ComboboxPrimitive.createItems
-const useComboboxFilter = ComboboxPrimitive.useFilter
 
 export {
   Combobox,
@@ -419,7 +367,6 @@ export {
   ComboboxChipLabel,
   ComboboxChipRemove,
   ComboboxChips,
-  ComboboxClear,
   ComboboxCollection,
   ComboboxContent,
   ComboboxEmpty,
@@ -428,12 +375,7 @@ export {
   ComboboxInput,
   ComboboxInputGroup,
   ComboboxItem,
-  ComboboxLabel,
   ComboboxList,
-  ComboboxSeparator,
-  ComboboxStatus,
   ComboboxTrigger,
   ComboboxValue,
-  createComboboxItems,
-  useComboboxFilter,
 }

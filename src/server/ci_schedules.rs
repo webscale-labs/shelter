@@ -7,11 +7,12 @@
 //! Both run the newest commit of `trunk()` whose build passed ([`latest_passed_trunk`]).
 
 use std::collections::BTreeSet;
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use chrono::{DateTime, Datelike as _, TimeZone as _, Timelike as _, Utc};
 use jj_lib::object_id::ObjectId as _;
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult, TransactionTrait as _};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
 use serde::{Deserialize, Serialize};
 use shelter_effects::meta::{EffectMeta, Trigger};
 use treat::extract::Extract;
@@ -19,10 +20,11 @@ use treat::extract::Extract;
 use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
-use crate::server::ci_automation::{FlakeOutput, local_system};
-use crate::server::ci_effects::{self, ScheduledEffect, immediate};
+use crate::server::ci_automation::local_system;
+use crate::server::ci_effects::{self, ScheduledEffect};
+use crate::server::ci_manifest::FlakeOutput;
+use crate::server::db::write_txn;
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::projects::can_maintain;
 use crate::server::query::statement;
 use crate::server::repo::snapshot::ResolveError;
 use crate::server::storage::{ProjectPath, now_millis};
@@ -48,87 +50,16 @@ pub struct ScheduleWhen {
 }
 
 impl ScheduleWhen {
-    /// Parses a Hercules CI `when` JSON value where each field may be an integer, string weekday
-    /// (`"Sun"`, `"Mon"`, ...), or array of them.
+    /// Parses a Hercules CI `when` JSON value where each field may be an integer, a weekday
+    /// (`"Sun"`, `"Mon"`, ...), or an array of them.
     pub fn from_hercules_json(value: &serde_json::Value) -> Option<Self> {
-        let obj = value.as_object()?;
-        let parse_u8_list = |key: &str, min: u8, max: u8| -> Option<Option<Vec<u8>>> {
-            let Some(v) = obj.get(key) else {
-                return Some(None);
-            };
-            if v.is_null() {
-                return Some(None);
-            }
-            let items: Vec<&serde_json::Value> = match v {
-                serde_json::Value::Array(arr) => arr.iter().collect(),
-                other => vec![other],
-            };
-            let mut out = BTreeSet::new();
-            for item in items {
-                let n = item.as_u64().and_then(|n| u8::try_from(n).ok())?;
-                if n < min || n > max {
-                    return None;
-                }
-                out.insert(n);
-            }
-            Some((!out.is_empty()).then(|| out.into_iter().collect()))
-        };
-
-        let parse_dow = |key: &str| -> Option<Option<Vec<u8>>> {
-            let Some(v) = obj.get(key) else {
-                return Some(None);
-            };
-            if v.is_null() {
-                return Some(None);
-            }
-            let items: Vec<&serde_json::Value> = match v {
-                serde_json::Value::Array(arr) => arr.iter().collect(),
-                other => vec![other],
-            };
-            let mut out = BTreeSet::new();
-            for item in items {
-                let n = if let Some(u) = item.as_u64() {
-                    if u == 7 { 0 } else { u8::try_from(u).ok()? }
-                } else if let Some(s) = item.as_str() {
-                    match s.trim().to_ascii_lowercase().as_str() {
-                        "sun" | "sunday" => 0,
-                        "mon" | "monday" => 1,
-                        "tue" | "tues" | "tuesday" => 2,
-                        "wed" | "wednesday" => 3,
-                        "thu" | "thur" | "thurs" | "thursday" => 4,
-                        "fri" | "friday" => 5,
-                        "sat" | "saturday" => 6,
-                        _ => return None,
-                    }
-                } else {
-                    return None;
-                };
-                if n > 6 {
-                    return None;
-                }
-                out.insert(n);
-            }
-            Some((!out.is_empty()).then(|| out.into_iter().collect()))
-        };
-
-        let minute = parse_u8_list("minute", 0, 59)?;
-        let hour = parse_u8_list("hour", 0, 23)?;
-        let day_of_week = if obj.contains_key("dayOfWeek") {
-            parse_dow("dayOfWeek")?
-        } else {
-            parse_dow("day_of_week")?
-        };
-        let day_of_month = if obj.contains_key("dayOfMonth") {
-            parse_u8_list("dayOfMonth", 1, 31)?
-        } else {
-            parse_u8_list("day_of_month", 1, 31)?
-        };
-
+        let fields = value.as_object()?;
+        let field = |name: &str, other: &str| fields.get(name).or_else(|| fields.get(other));
         Some(Self {
-            minute,
-            hour,
-            day_of_week,
-            day_of_month,
+            minute: numbers(fields.get("minute"), 0..=59, number)?,
+            hour: numbers(fields.get("hour"), 0..=23, number)?,
+            day_of_week: numbers(field("dayOfWeek", "day_of_week"), 0..=6, weekday)?,
+            day_of_month: numbers(field("dayOfMonth", "day_of_month"), 1..=31, number)?,
         })
     }
 
@@ -145,25 +76,19 @@ impl ScheduleWhen {
     /// Computes the earliest UTC timestamp (epoch millis) strictly after `after_ms` matching this
     /// schedule, searching up to 366 days ahead.
     pub fn next_run_after(&self, after_ms: i64) -> Option<i64> {
-        let minutes: Vec<u8> = self.minute.clone().unwrap_or_else(|| vec![0]);
-        if minutes.is_empty() || minutes.iter().any(|&m| m > 59) {
-            return None;
-        }
-        if let Some(hours) = &self.hour
-            && (hours.is_empty() || hours.iter().any(|&h| h > 23))
+        let valid = |values: &Option<Vec<u8>>, range: RangeInclusive<u8>| {
+            values.as_ref().is_none_or(|values| {
+                !values.is_empty() && values.iter().all(|value| range.contains(value))
+            })
+        };
+        if !(valid(&self.minute, 0..=59)
+            && valid(&self.hour, 0..=23)
+            && valid(&self.day_of_week, 0..=6)
+            && valid(&self.day_of_month, 1..=31))
         {
             return None;
         }
-        if let Some(dows) = &self.day_of_week
-            && (dows.is_empty() || dows.iter().any(|&d| d > 6))
-        {
-            return None;
-        }
-        if let Some(doms) = &self.day_of_month
-            && (doms.is_empty() || doms.iter().any(|&d| d == 0 || d > 31))
-        {
-            return None;
-        }
+        let minutes = self.minute.as_deref().unwrap_or(&[0]);
 
         // Start at the next whole minute strictly after `after_ms`.
         let next_min_secs = (after_ms.div_euclid(60_000) + 1) * 60;
@@ -206,6 +131,46 @@ impl ScheduleWhen {
     }
 }
 
+/// The sorted values of a field of `when`, if it has any. `None` if one is not in `range` or not a value
+/// that `parse` knows.
+fn numbers(
+    field: Option<&serde_json::Value>,
+    range: RangeInclusive<u8>,
+    parse: impl Fn(&serde_json::Value) -> Option<u8>,
+) -> Option<Option<Vec<u8>>> {
+    let items = match field {
+        None | Some(serde_json::Value::Null) => return Some(None),
+        Some(serde_json::Value::Array(items)) => items.as_slice(),
+        Some(item) => std::slice::from_ref(item),
+    };
+    let parsed = items
+        .iter()
+        .map(|item| parse(item).filter(|n| range.contains(n)));
+    let numbers = parsed.collect::<Option<BTreeSet<u8>>>()?;
+    Some((!numbers.is_empty()).then(|| numbers.into_iter().collect()))
+}
+
+fn number(item: &serde_json::Value) -> Option<u8> {
+    item.as_u64()?.try_into().ok()
+}
+
+/// 0 for Sunday, which also is day 7.
+fn weekday(item: &serde_json::Value) -> Option<u8> {
+    let Some(name) = item.as_str() else {
+        return number(item).map(|day| if day == 7 { 0 } else { day });
+    };
+    match name.trim().to_ascii_lowercase().as_str() {
+        "sun" | "sunday" => Some(0),
+        "mon" | "monday" => Some(1),
+        "tue" | "tues" | "tuesday" => Some(2),
+        "wed" | "wednesday" => Some(3),
+        "thu" | "thur" | "thurs" | "thursday" => Some(4),
+        "fri" | "friday" => Some(5),
+        "sat" | "saturday" => Some(6),
+        _ => None,
+    }
+}
+
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CiScheduleSummary {
@@ -221,60 +186,29 @@ pub struct CiScheduleSummary {
     pub last_status: Option<String>,
 }
 
-const SCHEDULES_DDL: &str = "CREATE TABLE IF NOT EXISTS ci_schedules (
-     id INTEGER PRIMARY KEY,
-     project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
-     kind TEXT NOT NULL CHECK (kind IN ('hercules_effect', 'reproducibility')),
-     target_name TEXT NOT NULL,
-     target_system TEXT NOT NULL DEFAULT '',
-     effect_hosts TEXT,
-     effect_timeout_secs INTEGER,
-     when_json TEXT NOT NULL,
-     enabled INTEGER NOT NULL DEFAULT 1,
-     next_run_at INTEGER,
-     last_run_at INTEGER,
-     last_status TEXT,
-     created_at INTEGER NOT NULL,
-     updated_at INTEGER NOT NULL,
-     UNIQUE (project_id, kind, target_name, target_system)
- )";
-
-/// Creates the shared `ci_schedules` table, or rebuilds one from before schedules had a system: that is
-/// part of its unique key, which SQLite cannot change. The next trunk build brings the systems of
-/// effects; until then they ran on x86_64.
 pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    db.execute_raw(statement(SCHEDULES_DDL, [])).await?;
-    let has_system = db
-        .query_one_raw(statement(
-            "SELECT 1 FROM pragma_table_info('ci_schedules') WHERE name = 'target_system'",
-            [],
-        ))
-        .await?
-        .is_some();
-    if !has_system {
-        let txn = db.begin_with_options(immediate()).await?;
-        let columns =
-            "id, project_id, kind, target_name, when_json, enabled, next_run_at, last_run_at,
-             last_status, created_at, updated_at";
-        for sql in [
-            "ALTER TABLE ci_schedules RENAME TO ci_schedules_old",
-            SCHEDULES_DDL,
-            &format!(
-                "INSERT INTO ci_schedules ({columns}, target_system)
-                 SELECT {columns}, CASE kind WHEN 'hercules_effect' THEN 'x86_64-linux' ELSE '' END
-                 FROM ci_schedules_old"
-            ),
-            "DROP TABLE ci_schedules_old",
-        ] {
-            txn.execute_raw(statement(sql, [])).await?;
-        }
-        txn.commit().await?;
-    }
-    db.execute_raw(statement(
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS ci_schedules (
+             id INTEGER PRIMARY KEY,
+             project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+             kind TEXT NOT NULL CHECK (kind IN ('hercules_effect', 'reproducibility')),
+             target_name TEXT NOT NULL,
+             target_system TEXT NOT NULL DEFAULT '',
+             effect_hosts TEXT,
+             effect_timeout_secs INTEGER,
+             when_json TEXT NOT NULL,
+             enabled INTEGER NOT NULL DEFAULT 1,
+             next_run_at INTEGER,
+             last_run_at INTEGER,
+             last_status TEXT,
+             created_at INTEGER NOT NULL,
+             updated_at INTEGER NOT NULL,
+             UNIQUE (project_id, kind, target_name, target_system)
+         )",
         "CREATE INDEX IF NOT EXISTS ci_schedules_due ON ci_schedules (enabled, next_run_at) WHERE enabled = 1",
-        [],
-    ))
-    .await?;
+    ] {
+        db.execute_raw(statement(sql, [])).await?;
+    }
     Ok(())
 }
 
@@ -289,11 +223,7 @@ pub async fn upsert_schedule(
     now_ms: i64,
 ) -> Result<(), DbErr> {
     let when_json = serde_json::to_string(when).unwrap_or_else(|_| "{}".into());
-    let next_run = if enabled {
-        when.next_run_after(now_ms)
-    } else {
-        None
-    };
+    let next_run = enabled.then(|| when.next_run_after(now_ms)).flatten();
     db.execute_raw(statement(
         "INSERT INTO ci_schedules
              (project_id, kind, target_name, when_json, enabled, next_run_at, created_at, updated_at)
@@ -407,10 +337,9 @@ pub async fn project_ci_schedules(
     viewer: Extract<SignedIn>,
     path: String,
 ) -> ApiResult<Vec<CiScheduleSummary>> {
-    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
-    let project = state.registry.get(&project_path).await?;
-    let pid = crate::server::proposals::rows::project_id(&project);
-    list_for_project(&state.db, &pid).await
+    let path = access::project_path(state, &viewer.user().id, &path).await?;
+    let project = access::readable(&state.db, &viewer.user().id, path.as_str()).await?;
+    list_for_project(&state.db, &project.id).await
 }
 
 /// Toggles an existing CI schedule enabled/disabled (maintainers only).
@@ -422,20 +351,14 @@ pub async fn set_ci_schedule_enabled(
     schedule_id: i64,
     enabled: bool,
 ) -> ApiResult<Vec<CiScheduleSummary>> {
-    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
-    let project = state.registry.get(&project_path).await?;
-    let pid = crate::server::proposals::rows::project_id(&project);
-    if !can_maintain(&state.db, &pid, viewer.user()).await? {
-        return Err(ApiError::forbidden(
-            "Only project maintainers can manage CI schedules.",
-        ));
-    }
+    let refusal = "Only project maintainers can manage CI schedules.";
+    let project = access::maintained(state, viewer.user(), &path, refusal).await?;
     let now = now_millis();
     let row = state
         .db
         .query_one_raw(statement(
             "SELECT when_json FROM ci_schedules WHERE id = ? AND project_id = ?",
-            [schedule_id.into(), pid.as_str().into()],
+            [schedule_id.into(), project.id.as_str().into()],
         ))
         .await?
         .ok_or_else(|| ApiError::not_found("schedule_not_found", "Schedule not found"))?;
@@ -456,11 +379,11 @@ pub async fn set_ci_schedule_enabled(
                 next_run.into(),
                 now.into(),
                 schedule_id.into(),
-                pid.as_str().into(),
+                project.id.as_str().into(),
             ],
         ))
         .await?;
-    list_for_project(&state.db, &pid).await
+    list_for_project(&state.db, &project.id).await
 }
 
 pub(crate) async fn list_for_project(
@@ -526,8 +449,7 @@ fn parsed(path: &str) -> ApiResult<ProjectPath> {
 }
 
 /// The newest commit of trunk that passed the trunk builds of all its systems, apart from systems whose
-/// last runner is gone. A commit that trunk no
-/// longer has, because the bookmark was moved back, does not count.
+/// last runner is gone. A commit that trunk lacks since the bookmark was moved back does not count.
 pub(crate) async fn latest_passed_trunk(
     state: &AppState,
     project: &ProjectId,
@@ -537,7 +459,7 @@ pub(crate) async fn latest_passed_trunk(
     struct Built {
         commit_id: String,
     }
-    // A build that passed and runs again (`ci_automation::run_trunk_checks`) still counts.
+    // A build that passed and runs again (`ci_evaluations::run_trunk_checks`) still counts.
     const AGAIN: &str = "(j.effects_ready = 1 AND j.status IN ('queued', 'running')
                           AND j.manifest IS NOT NULL)";
     // The last build of a commit on a system decides.
@@ -620,7 +542,7 @@ async fn fire(state: &AppState, row: &DueRow, now_ms: i64) -> ApiResult<bool> {
     let next_run = serde_json::from_str::<ScheduleWhen>(&row.when_json)
         .ok()
         .and_then(|when| when.next_run_after(now_ms));
-    let txn = state.db.begin_with_options(immediate()).await?;
+    let txn = write_txn(&state.db).await?;
     let claimed = txn
         .execute_raw(statement(
             "UPDATE ci_schedules SET next_run_at = ?, last_run_at = ?, updated_at = ?
@@ -688,8 +610,7 @@ async fn queue_reproducibility(
     now_ms: i64,
 ) -> Result<&'static str, DbErr> {
     let project = &row.project_id;
-    let systems =
-        super::ci_runners::eligible_systems_conn(txn, project, state.ci.is_some()).await?;
+    let systems = super::ci_runners::eligible_systems(txn, project, state.ci.is_some()).await?;
     if systems.is_empty() {
         return Ok("no_runner");
     }
@@ -936,40 +857,5 @@ mod tests {
         let first = when.next_run_after(0).unwrap();
         assert_eq!(when.next_run_after(first), Some(first + 24 * 3600 * 1000));
         assert_eq!(when, ScheduleWhen::default().at_stable_time("a"));
-    }
-
-    #[tokio::test]
-    async fn an_old_table_keeps_its_schedules() {
-        let f = ProjectFixture::new("alice/upgrade").await;
-        let project = rows::project_id(&*f.project().await);
-        for sql in [
-            "DROP TABLE ci_schedules",
-            "CREATE TABLE ci_schedules (
-                 id INTEGER PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
-                 kind TEXT NOT NULL, target_name TEXT NOT NULL, when_json TEXT NOT NULL,
-                 enabled INTEGER NOT NULL DEFAULT 1, next_run_at INTEGER, last_run_at INTEGER, last_status TEXT,
-                 created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
-                 UNIQUE (project_id, kind, target_name))",
-        ] {
-            f.state.db.execute_raw(statement(sql, [])).await.unwrap();
-        }
-        f.state
-            .db
-            .execute_raw(statement(
-                "INSERT INTO ci_schedules (project_id, kind, target_name, when_json, enabled, created_at, updated_at)
-                 VALUES (?, 'hercules_effect', 'schedule.a', '{}', 0, 1, 1)",
-                [project.as_str().into()],
-            ))
-            .await
-            .unwrap();
-        for _ in 0..2 {
-            sync_schema(&f.state.db).await.unwrap();
-        }
-        let rows = list_for_project(&f.state.db, &project).await.unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(
-            (rows[0].enabled, rows[0].target_system.as_deref()),
-            (false, Some("x86_64-linux"))
-        );
     }
 }

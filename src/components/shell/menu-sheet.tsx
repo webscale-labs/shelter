@@ -32,11 +32,7 @@ export function MenuSheet({ title, children }: { title: string; children: React.
       <SheetTrigger render={<Button variant="secondary" size="icon-lg" aria-label="Menu" data-account-menu />}>
         <HugeiconsIcon icon={Menu01Icon} strokeWidth={2} />
       </SheetTrigger>
-      <SheetContent
-        side="inline-end"
-        showCloseButton={false}
-        className="w-full gap-3.5 overflow-y-auto px-4 pt-4 pb-6 sm:max-w-sm"
-      >
+      <SheetContent className="w-full gap-3.5 overflow-y-auto px-4 pt-4 pb-6">
         <div className="flex items-center gap-2">
           <SheetTitle className="min-w-0 flex-1 truncate">{title}</SheetTitle>
           <SheetClose render={<Button variant="secondary" size="icon-lg" aria-label="Close" />}>

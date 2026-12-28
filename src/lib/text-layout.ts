@@ -54,11 +54,8 @@ export function useFontsVersion() {
   return React.useSyncExternalStore(subscribeFonts, () => fontsVersion, () => 0)
 }
 
-/*
- * The element's text style, read after layout and again when fonts load. Pass `deps` that
- * change the element's font, such as a size variant.
- */
-export function useTextStyle(ref: React.RefObject<Element | null>, deps: React.DependencyList = []) {
+/* The element's text style, read after layout and again when fonts load. */
+export function useTextStyle(ref: React.RefObject<Element | null>) {
   const version = useFontsVersion()
   const [style, setStyle] = React.useState<TextStyle | null>(null)
 
@@ -87,7 +84,7 @@ export function useTextStyle(ref: React.RefObject<Element | null>, deps: React.D
     })
     observer.observe(element)
     return () => observer.disconnect()
-  }, [ref, version, ...deps])
+  }, [ref, version])
 
   return style
 }
@@ -176,12 +173,6 @@ export function middleTruncate(text: string, style: TextStyle, maxWidth: number,
     else high = mid - 1
   }
   return candidate(low)
-}
-
-/* Characters to keep after the ellipsis so a file name's extension survives truncation. */
-export function extensionLength(name: string) {
-  const dot = name.lastIndexOf(".")
-  return dot > 0 && name.length - dot <= 8 ? name.length - dot : 0
 }
 
 /* Children that render as plain text, joined, or null for anything else, which can't be measured. */

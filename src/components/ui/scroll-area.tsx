@@ -75,4 +75,4 @@ function ScrollBar({ className, orientation = "vertical", ...props }: WithClassN
   )
 }
 
-export { ScrollArea, ScrollBar }
+export { ScrollArea }

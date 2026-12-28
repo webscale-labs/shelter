@@ -229,7 +229,7 @@ pub async fn cmd_auth(ui: &mut Ui, subcommand: AuthCommand) -> Result<(), Comman
             } else {
                 "the stored credential"
             };
-            if !client.has_credential() {
+            if client.credential().is_none() {
                 return Err(user_error(format!("Not signed in to {server_url}"))
                     .hinted(format!("Sign in with `shl auth login {server_url}`.")));
             }

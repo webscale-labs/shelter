@@ -6,6 +6,7 @@ a directory (`<data>/assets`) or an S3 bucket. This document describes how
 a project is stored and served. The record formats are defined in
 [`storage.proto`](../crates/shelter-proto/proto/shelter/v1/storage.proto).
 Implementation: [`storage.rs`](../src/server/storage.rs),
+[`cache_storage.rs`](../src/server/cache_storage.rs),
 [`project.rs`](../src/server/project.rs),
 [`ingest.rs`](../src/server/ingest.rs),
 [`pack_file.rs`](../src/server/pack_file.rs) and
@@ -68,9 +69,8 @@ a new installation writes it. The server doesn't start, and deletes nothing, if
 
 The usual cause is a wrong `--data` or bucket, a missing `--s3-bucket`, or a
 `shelter.db` that is gone. Correct the option, or restore the `shelter.db` that
-belongs to the files. If the database is the right one, for example after an
-upgrade from a version without the ID or after you moved the files, tie the
-files to it with the options of the server, then start again:
+belongs to the files. If the database is the right one, for example after you
+moved the files, tie the files to it with the options of the server, then start again:
 
 ```sh
 shelter-server adopt-store --data /path/to/data
@@ -163,8 +163,7 @@ pack   = the stored pack (protocol/specification.md §3)
 
 `memory` is how much memory the server needs for the index, by the estimate of
 [`--max-index-mib`](operations.md#limits-of-a-push): the low 19 bits, shifted left by
-the number in the upper five. It is zero in packs from before this field; those count as
-12 times their `index_len`.
+the number in the upper five.
 
 Frame offsets in the index are relative to the start of `pack`. Naming the
 file by the SHA-256 of all its bytes means the asset store needs no table

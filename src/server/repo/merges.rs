@@ -214,7 +214,7 @@ async fn width(tree: &MergedTree, merging: bool) -> BackendResult<()> {
     while let Some((path, trees)) = folders.pop() {
         let mut read = Vec::with_capacity(trees.len());
         for (id, count) in trees.into_iter().filter(|(_, count)| *count != 0) {
-            job::check().map_err(|err| BackendError::Other(err.into()))?;
+            job::check()?;
             read.push((store.get_tree(path.clone(), &id).await?, count));
         }
         let mut entries: HashMap<&RepoPathComponent, HashMap<Option<&TreeValue>, i64>> =
@@ -422,7 +422,7 @@ pub async fn landed(
     let versions = versions.and_then(ResolvedChangeTargets::into_visible);
     let index = repo.index();
     for id in versions.unwrap_or_default() {
-        job::check().map_err(|err| BackendError::Other(err.into()))?;
+        job::check()?;
         if !index.is_ancestor(&id, target).await.map_err(failed)?
             || index.is_ancestor(&id, commit.id()).await.map_err(failed)?
         {
@@ -483,7 +483,7 @@ async fn plan(
         if let Some(plan) = Plan::new(repo, project, &mut nodes).run(ids)? {
             return Ok(plan);
         }
-        job::check().map_err(|err| BackendError::Other(err.into()))?;
+        job::check()?;
     }
 }
 
@@ -630,7 +630,7 @@ impl<'a> Plan<'a> {
                 // The level below asks for it again.
                 continue;
             };
-            job::check().map_err(|err| BackendError::Other(err.into()))?;
+            job::check()?;
             let (ids, next) = (level.ids.clone(), level.next);
             let Some(ancestors) = self.common_ancestors(&ids[..next], other)? else {
                 return Ok(None);
@@ -1016,7 +1016,7 @@ impl Changes {
 
     /// jj's `has_diff_from_parent` and `matches_diff_from_parent`.
     async fn matches(&self, commit: &Commit) -> BackendResult<bool> {
-        job::check().map_err(|err| BackendError::Other(err.into()))?;
+        job::check()?;
         let parents = commit.parents().await?;
         if let [parent] = parents.as_slice() {
             let unchanged = commit.tree_ids() == parent.tree_ids();

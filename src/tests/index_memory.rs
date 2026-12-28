@@ -2,7 +2,7 @@
 //! limit of it uses.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 
 use bytes::Bytes;
@@ -105,35 +105,46 @@ fn chain(count: usize, with: impl Fn(usize) -> (String, Vec<u8>)) -> (Objects, B
     (objects, head.remove(0))
 }
 
-/// Packs that take much more memory than their size tells, and one like those of real projects.
-fn packs() -> Vec<(&'static str, Objects, Bytes)> {
+/// Each third of the packs that take much more memory than their size tells, and of one like those of
+/// real projects.
+fn packs(part: usize) -> Vec<(&'static str, Objects, Bytes)> {
     let number = |n: usize| (String::new(), n.to_string().into_bytes());
-    let mut packs = Vec::new();
-    let mut add = |name, (objects, head)| packs.push((name, objects, head));
+    let (mut packs, mut next) = (Vec::new(), 0);
+    let mut add = |name, pack: &dyn Fn() -> (Objects, Bytes)| {
+        if next % 3 == part {
+            let (objects, head) = pack();
+            packs.push((name, objects, head));
+        }
+        next += 1;
+    };
 
-    // Just more than what fits a table, so that it has just grown.
-    let (mut files, head) = chain(1, number);
-    for n in 0..29_000 {
-        files.raw(ObjectKind::File, format!("{n}").as_bytes());
-    }
-    add("tiny files", (files, head));
+    add("tiny files", &|| {
+        // Just more than what fits a table, so that it has just grown.
+        let (mut files, head) = chain(1, number);
+        for n in 0..29_000 {
+            files.raw(ObjectKind::File, format!("{n}").as_bytes());
+        }
+        (files, head)
+    });
 
-    let (mut deltas, head) = chain(1, number);
-    let base = vec![b'x'; 300];
-    let base_id = deltas.raw(ObjectKind::File, &base);
-    for n in 0..14_500 {
-        let mut file = base.clone();
-        file.extend_from_slice(format!("{n:020}").repeat(2).as_bytes());
-        deltas.delta(ObjectKind::File, &file, (&base_id, &base));
-    }
-    add("deltas", (deltas, head));
+    add("deltas", &|| {
+        let (mut deltas, head) = chain(1, number);
+        let base = vec![b'x'; 300];
+        let base_id = deltas.raw(ObjectKind::File, &base);
+        for n in 0..14_500 {
+            let mut file = base.clone();
+            file.extend_from_slice(format!("{n:020}").repeat(2).as_bytes());
+            deltas.delta(ObjectKind::File, &file, (&base_id, &base));
+        }
+        (deltas, head)
+    });
 
-    add("empty commits", chain(14_500, number));
+    add("empty commits", &|| chain(14_500, number));
     let one_label = |n: usize| {
         let headers = "jj:conflict-labels x\n".to_owned();
         (headers, n.to_string().into_bytes())
     };
-    add("commits with a label", chain(7_300, one_label));
+    add("commits with a label", &|| chain(7_300, one_label));
     let long = |byte: u8| {
         move |n: usize| {
             let mut message = n.to_string().into_bytes();
@@ -141,80 +152,97 @@ fn packs() -> Vec<(&'static str, Objects, Bytes)> {
             (String::new(), message)
         }
     };
-    add("long messages", chain(120, long(b'x')));
-    add("messages that are not UTF-8", chain(60, long(0xff)));
+    add("long messages", &|| chain(120, long(b'x')));
+    add("messages that are not UTF-8", &|| chain(60, long(0xff)));
 
-    let (mut merges, head) = chain(1_000, number);
-    let parents = vec![head.clone(); 1_000];
-    for n in 0..100 {
-        commit(&mut merges, &parents, "", n.to_string().as_bytes());
-    }
-    add("many parents", (merges, head));
+    add("many parents", &|| {
+        let (mut merges, head) = chain(1_000, number);
+        let parents = vec![head.clone(); 1_000];
+        for n in 0..100 {
+            commit(&mut merges, &parents, "", n.to_string().as_bytes());
+        }
+        (merges, head)
+    });
 
     let tree = hex::encode(object_id(ObjectKind::Tree, b""));
     let trees = vec![tree; 1_999].join(" ");
-    add(
-        "many sides",
+    add("many sides", &|| {
         chain(60, |n| {
             let labels = " \n".repeat(1_999);
             let headers = format!("jj:trees {trees}\njj:conflict-labels{labels}");
             (headers, n.to_string().into_bytes())
-        }),
-    );
-
-    let mut import = Objects::new();
-    let folders: Vec<(String, Bytes)> = (0..145)
-        .map(|folder| {
-            let texts: Vec<String> = (0..200).map(|file| format!("{folder} {file}")).collect();
-            let names: Vec<String> = (0..200).map(|file| format!("{file:03}")).collect();
-            let texts = texts.iter().map(String::as_bytes);
-            let files: Vec<(&str, &[u8])> = names.iter().map(String::as_str).zip(texts).collect();
-            (format!("{folder:03}"), import.tree(&files))
         })
-        .collect();
-    let folders: Vec<(&str, &str, &[u8])> = folders
-        .iter()
-        .map(|(name, id)| ("40000", &name[..], &id[..]))
-        .collect();
-    let tree = import.tree_entries(&folders);
-    let head = import.commit(1, &[], &tree, "Import");
-    add("one large commit", (import, head));
+    });
 
-    let mut project = Objects::new();
-    let mut head: Vec<Bytes> = Vec::new();
-    for n in 0..1_500 {
-        let texts: Vec<String> = (0..3)
-            .map(|file| format!("{file} {n}\n").repeat(20))
+    add("one large commit", &|| {
+        let mut import = Objects::new();
+        let folders: Vec<(String, Bytes)> = (0..145)
+            .map(|folder| {
+                let texts: Vec<String> = (0..200).map(|file| format!("{folder} {file}")).collect();
+                let names: Vec<String> = (0..200).map(|file| format!("{file:03}")).collect();
+                let texts = texts.iter().map(String::as_bytes);
+                let files: Vec<(&str, &[u8])> =
+                    names.iter().map(String::as_str).zip(texts).collect();
+                (format!("{folder:03}"), import.tree(&files))
+            })
             .collect();
-        let names = ["a.rs", "b.rs", "c.rs"];
-        let files: Vec<(&str, &[u8])> = names
-            .into_iter()
-            .zip(texts.iter().map(String::as_bytes))
+        let folders: Vec<(&str, &str, &[u8])> = folders
+            .iter()
+            .map(|(name, id)| ("40000", &name[..], &id[..]))
             .collect();
-        let tree = project.tree(&files);
-        let parents: Vec<&Bytes> = head.iter().collect();
-        let message = format!("Change {n}\n\n{}", "Because of this and that. ".repeat(10));
-        head = vec![project.commit(1, &parents, &tree, &message)];
-    }
-    add("a project", (project, head.remove(0)));
+        let tree = import.tree_entries(&folders);
+        let head = import.commit(1, &[], &tree, "Import");
+        (import, head)
+    });
+
+    add("a project", &|| {
+        let mut project = Objects::new();
+        let mut head: Vec<Bytes> = Vec::new();
+        for n in 0..1_500 {
+            let texts: Vec<String> = (0..3)
+                .map(|file| format!("{file} {n}\n").repeat(20))
+                .collect();
+            let names = ["a.rs", "b.rs", "c.rs"];
+            let files: Vec<(&str, &[u8])> = names
+                .into_iter()
+                .zip(texts.iter().map(String::as_bytes))
+                .collect();
+            let tree = project.tree(&files);
+            let parents: Vec<&Bytes> = head.iter().collect();
+            let message = format!("Change {n}\n\n{}", "Because of this and that. ".repeat(10));
+            head = vec![project.commit(1, &parents, &tree, &message)];
+        }
+        (project, head.remove(0))
+    });
     packs
 }
 
 #[test]
 fn indexes_take_no_more_memory_than_their_estimate() {
-    let test = Command::new(std::env::current_exe().unwrap())
-        .args(["tests::index_memory::measure", "--exact", "--ignored"])
-        .arg("--nocapture")
-        .output()
-        .unwrap();
-    let text = String::from_utf8_lossy(&test.stdout);
-    let errors = String::from_utf8_lossy(&test.stderr);
-    println!("{text}");
-    assert!(
-        test.status.success() && text.contains("1 passed"),
-        "{errors}"
-    );
+    let start = |part: usize| {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["tests::index_memory::measure", "--exact", "--ignored"])
+            .arg("--nocapture")
+            .env(PART, part.to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    for test in [0, 1, 2].map(start) {
+        let test = test.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&test.stdout);
+        let errors = String::from_utf8_lossy(&test.stderr);
+        println!("{text}");
+        assert!(
+            test.status.success() && text.contains("1 passed"),
+            "{errors}"
+        );
+    }
 }
+
+/// The variable that tells a process which third of the work of [`measure`] it does.
+const PART: &str = "INDEX_MEMORY_PART";
 
 /// Prints what each step takes, in MiB.
 #[tokio::test]
@@ -228,7 +256,8 @@ async fn measure() {
     };
     let mib = |bytes: u64| bytes as f64 / f64::from(1 << 20);
     let mut failed = Vec::new();
-    for (name, objects, head) in packs() {
+    let part: usize = std::env::var(PART).unwrap().parse().unwrap();
+    for (name, objects, head) in packs(part) {
         let f = ProjectFixture::with_limits(PATH, limits.clone()).await;
         let project = f.project().await;
         let pack = objects.finish();
@@ -305,7 +334,9 @@ async fn measure() {
         LIVE.store(0, Relaxed);
     }
     assert!(failed.is_empty(), "over the estimate: {failed:?}");
-    nothing_is_kept_without_room(limits).await;
+    if part == 1 {
+        nothing_is_kept_without_room(limits).await;
+    }
 }
 
 /// What a request names takes no memory before it has room, and what a push leaves behind doesn't

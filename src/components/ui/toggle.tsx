@@ -1,8 +1,5 @@
 "use client"
-
-import * as React from "react"
 import { Toggle as TogglePrimitive } from "@base-ui/react/toggle"
-import { HugeiconsIcon } from "@hugeicons/react"
 import { cva, type VariantProps } from "class-variance-authority"
 
 import { cn } from "@/lib/utils"
@@ -92,46 +89,4 @@ function Toggle({
   )
 }
 
-const iconSwap = "col-start-1 row-start-1 transition-[opacity,scale,filter,var(--theme-color-properties)] duration-base ease-out"
-
-/*
- * Crossfades `icon` to `pressedIcon` as the toggle presses, like CopyButton's tick. Without
- * `pressedIcon`, the pressed icon is `icon` filled in, such as an outline bookmark turning
- * solid.
- */
-function ToggleIcon({
-  icon,
-  pressedIcon,
-  className,
-  ...props
-}: Omit<React.ComponentProps<typeof HugeiconsIcon>, "icon" | "altIcon" | "showAlt" | "className"> & {
-  icon: React.ComponentProps<typeof HugeiconsIcon>["icon"]
-  pressedIcon?: React.ComponentProps<typeof HugeiconsIcon>["icon"]
-  className?: string
-}) {
-  return (
-    <span data-slot="toggle-icon" aria-hidden className={cn("grid shrink-0 place-items-center", className)}>
-      <HugeiconsIcon
-        icon={icon}
-        strokeWidth={2}
-        {...props}
-        className={cn(
-          iconSwap,
-          "blur-[0px] group-data-pressed/toggle:scale-80 group-data-pressed/toggle:opacity-0 group-data-pressed/toggle:blur-[2px]"
-        )}
-      />
-      <HugeiconsIcon
-        icon={pressedIcon ?? icon}
-        strokeWidth={2}
-        {...props}
-        className={cn(
-          iconSwap,
-          !pressedIcon && "[&_path]:fill-current",
-          "scale-80 opacity-0 blur-[2px] group-data-pressed/toggle:scale-100 group-data-pressed/toggle:opacity-100 group-data-pressed/toggle:blur-[0px]"
-        )}
-      />
-    </span>
-  )
-}
-
-export { Toggle, ToggleIcon, toggleVariants }
+export { Toggle }

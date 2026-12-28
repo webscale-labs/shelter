@@ -66,22 +66,27 @@ export SHELTER_SERVERS="$TMP/servers.toml"
 export GIT_CONFIG_GLOBAL="$TMP/gitconfig" GIT_CONFIG_NOSYSTEM=1
 touch "$JJ_CONFIG" "$GIT_CONFIG_GLOBAL"
 
-# Signing in needs GitHub, so alice's account is written to the database, as her
-# first sign-in would do. `shl` reads her token from SHELTER_TOKEN.
-node --disable-warning=ExperimentalWarning - "$TMP/server-data/shelter.db" <<'JS'
-const { DatabaseSync } = require("node:sqlite");
-const db = new DatabaseSync(process.argv[2], { timeout: 10_000 });
-const id = "user_01mafyd7jve1sr2b1hebsq25sk";
-db.prepare(
-  `INSERT INTO users (id, display_name, username, email, is_admin, created_at)
-   VALUES (?, 'Alice', 'alice', 'alice@example.com', TRUE, ?)`,
-).run(id, new Date().toISOString().replace("Z", "+00:00"));
-db.prepare(
-  `INSERT INTO treat_auth_accounts (user_id, session_version, email_verified, banned)
-   VALUES (?, randomblob(16), FALSE, FALSE)`,
-).run(id);
-JS
-SHELTER_TOKEN="$("$ROOT/target/release/shelter-server" token create --user alice --data "$TMP/server-data")"
+# Runs SQL on the server's database.
+sql() {
+  node --disable-warning=ExperimentalWarning -e '
+    const { DatabaseSync } = require("node:sqlite");
+    new DatabaseSync(process.argv[1], { timeout: 10_000 }).exec(process.argv[2]);
+  ' "$TMP/server-data/shelter.db" "$1"
+}
+# Signing in needs GitHub, so this writes what the first sign-in of user NAME
+# with ID and IS_ADMIN would, and prints a new token.
+add_user() {
+  local name="$1" username
+  username="$(echo "$name" | tr '[:upper:]' '[:lower:]')"
+  sql "INSERT INTO users (id, display_name, username, email, is_admin, created_at)
+       VALUES ('$2', '$name', '$username', '$username@example.com', $3,
+               strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'));
+       INSERT INTO treat_auth_accounts (user_id, session_version, email_verified, banned)
+       VALUES ('$2', randomblob(16), FALSE, FALSE);"
+  "$ROOT/target/release/shelter-server" token create --user "$username" --data "$TMP/server-data"
+}
+# `shl` reads alice's token from SHELTER_TOKEN.
+SHELTER_TOKEN="$(add_user Alice user_01mafyd7jve1sr2b1hebsq25sk TRUE)"
 export SHELTER_TOKEN
 git config --global "http.$BASE/.extraHeader" "Authorization: Bearer $SHELTER_TOKEN"
 
@@ -334,10 +339,7 @@ sleep 1
   || fail "the cancelled deletion kept its date"
 # The server deletes the projects that came due while it was stopped.
 stop_server
-node --disable-warning=ExperimentalWarning - "$TMP/server-data/shelter.db" <<'JS'
-const { DatabaseSync } = require("node:sqlite");
-new DatabaseSync(process.argv[2], { timeout: 10_000 }).exec("UPDATE shelter_deletions SET delete_at = 1");
-JS
+sql "UPDATE shelter_deletions SET delete_at = 1"
 start_server
 for _ in $(seq 50); do
   "$SH" project info scratch >/dev/null 2>&1 || break
@@ -411,11 +413,7 @@ jj new main -m "Proposed" && echo proposed > proposed.txt
 "$SH" pr
 proposed="$(commit_id @)"
 number="$(rest "$API/proposals?state=open" | node -pe 'JSON.parse(require("fs").readFileSync(0)).proposals[0].number')"
-node --disable-warning=ExperimentalWarning - "$TMP/server-data/shelter.db" <<'JS'
-const { DatabaseSync } = require("node:sqlite");
-new DatabaseSync(process.argv[2], { timeout: 10_000 })
-  .exec("UPDATE projects SET visibility = 'public' WHERE path = 'alice/open'");
-JS
+sql "UPDATE projects SET visibility = 'public' WHERE path = 'alice/open'"
 anyone() {
   env -u SHELTER_TOKEN SHELTER_CREDENTIALS="$TMP/no-credentials.toml" GIT_CONFIG_GLOBAL=/dev/null \
     GIT_TERMINAL_PROMPT=0 "$@"
@@ -465,20 +463,7 @@ if anyone git -C open-git fetch -q origin "$removed" 2>/dev/null; then fail "a r
 
 step "collaborators"
 cd "$TMP/alice"
-node --disable-warning=ExperimentalWarning - "$TMP/server-data/shelter.db" <<'JS'
-const { DatabaseSync } = require("node:sqlite");
-const db = new DatabaseSync(process.argv[2], { timeout: 10_000 });
-const id = "user_01mafyd7jve1sr2b1hebsq25sm";
-db.prepare(
-  `INSERT INTO users (id, display_name, username, email, is_admin, created_at)
-   VALUES (?, 'Erin', 'erin', 'erin@example.com', FALSE, ?)`,
-).run(id, new Date().toISOString().replace("Z", "+00:00"));
-db.prepare(
-  `INSERT INTO treat_auth_accounts (user_id, session_version, email_verified, banned)
-   VALUES (?, randomblob(16), FALSE, FALSE)`,
-).run(id);
-JS
-ERIN="$("$ROOT/target/release/shelter-server" token create --user erin --data "$TMP/server-data")"
+ERIN="$(add_user Erin user_01mafyd7jve1sr2b1hebsq25sm FALSE)"
 people() { "$SH" project collaborators list | contains "$1"; }
 "$SH" project collaborators invite erin
 people "erin *contributor (invited)" || fail "the invite is not listed"

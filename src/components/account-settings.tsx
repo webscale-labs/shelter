@@ -73,7 +73,7 @@ export async function AccountSettings() {
           </Card>
           {user.isAdmin && (
             <Card className="min-w-0 gap-0 p-0">
-              <CiRunnersSection scope="instance" />
+              <CiRunnersSection path={null} />
             </Card>
           )}
         </div>

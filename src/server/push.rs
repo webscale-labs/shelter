@@ -70,7 +70,7 @@
 //!      exempt.
 //! 6. A new operation `seq + 1` is written with create-if-absent. If another
 //!    server process won the race, or a release set or dropped a pin since
-//!    step 5 read them ([`Storage::publish_op_under`]), the push is
+//!    step 5 read them ([`Storage::publish_checked`]), the push is
 //!    re-evaluated against the new state and retried. So a pin protects its
 //!    bookmark from the moment that it is stored. A change of the default
 //!    bookmark is an operation too, and step 5 reads the one in storage, not
@@ -81,7 +81,7 @@
 //!
 //! [`MAX_CONFLICT_SIDES`]: shelter_proto::walk::MAX_CONFLICT_SIDES
 //! [`MAX_PARENTS`]: shelter_proto::walk::MAX_PARENTS
-//! [`Storage::publish_op_under`]: crate::server::storage::Storage::publish_op_under
+//! [`Storage::publish_checked`]: crate::server::storage::Storage::publish_checked
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -103,7 +103,6 @@ use shelter_proto::http::MAX_PUSH_PACKS;
 use shelter_proto::http::MAX_PUSH_UPDATES;
 use shelter_proto::http::error_code;
 use shelter_proto::http::is_valid_ref_name;
-use shelter_proto::http::split_subproject_path;
 use shelter_proto::pb;
 use shelter_proto::pb::RefKind;
 use shelter_proto::pb::ref_update_result::Outcome;
@@ -138,7 +137,7 @@ use crate::server::signing::KeyRing;
 use crate::server::signing::verify_commits;
 use crate::server::storage::MAX_PUBLISH_ATTEMPTS;
 use crate::server::storage::now_millis;
-use crate::server::storage::{DeployBookmarks, PinnedBookmarks};
+use crate::server::storage::{Known, ProtectedBookmarks};
 use crate::server::typeid::UserId;
 use crate::server::work;
 
@@ -433,7 +432,7 @@ pub(crate) async fn check(
         None => {
             let permit = project.caches().work.admit_check(user).await?;
             let overlay = project.load_packs(packs).await?;
-            project.check_index(&overlay)?;
+            project.check_index(overlay.index_memory())?;
             check_commits(project, &overlay).await?;
             // Another request with the same packs may have started one meanwhile.
             let same = |check: &Check| check.generation == generation && check.ended().is_none();
@@ -670,7 +669,7 @@ async fn publish_proven(
         let current = project.current_op();
         let view = current.view.as_ref();
         let overlay = project.load_admitted(&request.packs).await?;
-        project.check_index(&overlay)?;
+        project.check_index(overlay.index_memory())?;
         check_commits(project, &overlay).await?;
         for id in &request.pins {
             if !knows_commit(project, &overlay, id) {
@@ -684,69 +683,11 @@ async fn publish_proven(
             }
         }
 
-        // Indexed by `RefKind`.
-        let mut refs = [
-            to_map(view.map_or(&[][..], |view| &view.bookmarks[..])),
-            to_map(view.map_or(&[][..], |view| &view.tags[..])),
-            to_map(view.map_or(&[][..], |view| &view.proposals[..])),
-        ];
-        let mut results = Vec::new();
-        let mut changes = Vec::new();
-        let mut seen = HashSet::new();
-        for &(kind, ref update) in &request.updates {
-            let actual = refs[kind as usize].get(&update.name).cloned();
-            let (outcome, message) = check_update(
-                project,
-                &overlay,
-                request.authority,
-                context,
-                kind,
-                update,
-                actual.as_ref(),
-                &mut seen,
-            );
-            if outcome == Outcome::Updated {
-                changes.push(pb::RefChange {
-                    name: update.name.clone(),
-                    kind: kind as i32,
-                    old_target: actual.clone(),
-                    new_target: update.new_target.clone(),
-                });
-            }
-            results.push(pb::RefUpdateResult {
-                name: update.name.clone(),
-                kind: kind as i32,
-                outcome: outcome as i32,
-                actual,
-                message,
-            });
-        }
-
-        let shown = |refs: &[BTreeMap<String, pb::RefTarget>; 3]| {
-            refs[RefKind::Bookmark as usize].len() + refs[RefKind::Tag as usize].len()
-        };
-        let before = shown(&refs);
-        // The view after the push, used to check directory/file conflicts.
-        for change in &changes {
-            let kind_refs = &mut refs[change.kind() as usize];
-            match &change.new_target {
-                Some(target) => kind_refs.insert(change.name.clone(), target.clone()),
-                None => kind_refs.remove(&change.name),
-            };
-        }
-        for result in &mut results {
-            if result.outcome() != Outcome::Updated || result.actual.is_some() {
-                continue;
-            }
-            let kind_refs = &refs[result.kind() as usize];
-            if !kind_refs.contains_key(&result.name) {
-                continue;
-            }
-            if let Some(other) = path_conflict(kind_refs, &result.name) {
-                result.message = format!("conflicts with {} {other}", result.kind().noun());
-                result.set_outcome(Outcome::Invalid);
-            }
-        }
+        let Evaluated {
+            refs,
+            changes,
+            mut results,
+        } = evaluate(project, &overlay, request, context, view);
 
         let rejected = results
             .iter()
@@ -765,7 +706,8 @@ async fn publish_proven(
             }));
         }
 
-        let after = shown(&refs);
+        let before = view.map_or(0, |view| view.bookmarks.len() + view.tags.len());
+        let after = refs[RefKind::Bookmark as usize].len() + refs[RefKind::Tag as usize].len();
         if after > MAX_PROJECT_REFS && after > before {
             return Err(ApiError::bad_request(
                 error_code::TOO_MANY_REFS,
@@ -811,21 +753,17 @@ async fn publish_proven(
             }
             return Err(error);
         }
-        let pinned = pinned_bookmarks(project, &changes).await?;
-        let mut default_bookmark = String::new();
-        let mut deploy = None;
-        if changes_bookmark(&changes) {
-            let deploy = deploy.insert(project.storage.deploy_bookmarks(project.id).await?);
-            // After the refresh: a later change makes the operation below lose its race.
-            default_bookmark = project.storage.default_bookmark(project.id).await?;
+        // After the refresh: a later change of trunk makes the operation below lose its race.
+        let mut protected = None;
+        if (changes.iter()).any(|change| change.kind() == RefKind::Bookmark) {
+            let protected =
+                protected.insert(project.storage.protected_bookmarks(project.id).await?);
             check_protected(
                 project,
                 &overlay,
                 request.authority,
                 context,
-                &default_bookmark,
-                pinned.as_ref(),
-                deploy,
+                protected,
                 &changes,
             )
             .await?;
@@ -857,14 +795,19 @@ async fn publish_proven(
             added_packs,
             added_pins: added_pins.into_iter().collect(),
             removed_pins: Vec::new(),
-            default_bookmark,
-            deploy_bookmarks: deploy.iter().flatten().cloned().collect(),
+            default_bookmark: (protected.as_ref())
+                .map(|protected| protected.trunk.clone())
+                .unwrap_or_default(),
+            deploy_bookmarks: (protected.iter())
+                .flat_map(|protected| protected.deploy.iter().cloned())
+                .collect(),
         };
-        let published = project
+        let known = protected.as_ref().map_or(Known::Nothing, Known::Protected);
+        if !project
             .storage
-            .publish_op_under(project.id, &op, pinned.as_ref(), deploy.as_ref())
-            .await?;
-        if !published {
+            .publish_checked(project.id, &op, known)
+            .await?
+        {
             tracing::info!(project = %project.key, seq, "lost race for operation; retrying push");
             continue;
         }
@@ -885,22 +828,86 @@ async fn publish_proven(
     ))
 }
 
-fn changes_bookmark(changes: &[pb::RefChange]) -> bool {
-    changes
-        .iter()
-        .any(|change| change.kind() == RefKind::Bookmark)
+/// What the updates of a push do.
+struct Evaluated {
+    /// The refs after the push, indexed by [`RefKind`].
+    refs: [BTreeMap<String, pb::RefTarget>; 3],
+    changes: Vec<pb::RefChange>,
+    /// One for each update.
+    results: Vec<pb::RefUpdateResult>,
 }
 
-/// The pinned bookmarks of the project, for a push whose `changes` include a
-/// bookmark. `None` when no pin matters: releases pin only subprojects.
-async fn pinned_bookmarks(
+/// Checks each update of `request` against the refs of `view` (step 2 of the module
+/// documentation).
+fn evaluate(
     project: &Project,
-    changes: &[pb::RefChange],
-) -> ApiResult<Option<PinnedBookmarks>> {
-    if split_subproject_path(project.key.as_str()).is_none() || !changes_bookmark(changes) {
-        return Ok(None);
+    overlay: &Overlay,
+    request: &Publish<'_>,
+    context: &PushContext,
+    view: Option<&pb::View>,
+) -> Evaluated {
+    let mut refs = [
+        to_map(view.map_or(&[][..], |view| &view.bookmarks[..])),
+        to_map(view.map_or(&[][..], |view| &view.tags[..])),
+        to_map(view.map_or(&[][..], |view| &view.proposals[..])),
+    ];
+    let mut results = Vec::new();
+    let mut changes = Vec::new();
+    let mut seen = HashSet::new();
+    for &(kind, ref update) in &request.updates {
+        let actual = refs[kind as usize].get(&update.name).cloned();
+        let (outcome, message) = check_update(
+            project,
+            overlay,
+            request.authority,
+            context,
+            kind,
+            update,
+            actual.as_ref(),
+            &mut seen,
+        );
+        if outcome == Outcome::Updated {
+            changes.push(pb::RefChange {
+                name: update.name.clone(),
+                kind: kind as i32,
+                old_target: actual.clone(),
+                new_target: update.new_target.clone(),
+            });
+        }
+        results.push(pb::RefUpdateResult {
+            name: update.name.clone(),
+            kind: kind as i32,
+            outcome: outcome as i32,
+            actual,
+            message,
+        });
     }
-    project.storage.pinned_bookmarks(project.id).await.map(Some)
+    for change in &changes {
+        let kind_refs = &mut refs[change.kind() as usize];
+        match &change.new_target {
+            Some(target) => kind_refs.insert(change.name.clone(), target.clone()),
+            None => kind_refs.remove(&change.name),
+        };
+    }
+    // Directory/file conflicts, which only a new ref can make.
+    for result in &mut results {
+        if result.outcome() != Outcome::Updated || result.actual.is_some() {
+            continue;
+        }
+        let kind_refs = &refs[result.kind() as usize];
+        if !kind_refs.contains_key(&result.name) {
+            continue;
+        }
+        if let Some(other) = path_conflict(kind_refs, &result.name) {
+            result.message = format!("conflicts with {} {other}", result.kind().noun());
+            result.set_outcome(Outcome::Invalid);
+        }
+    }
+    Evaluated {
+        refs,
+        changes,
+        results,
+    }
 }
 
 /// `the release v1`, or `the releases v1, v2`.
@@ -943,22 +950,17 @@ pub fn deploy_bookmark_in_use(name: &str, why: &str) -> ApiError {
     )
 }
 
-/// The protected bookmark `name` for a message; `None` if it isn't one: neither
-/// the default bookmark `trunk`, nor one of the bookmarks `deploy`, nor pinned by
-/// `releases`.
-fn protected(
-    name: &str,
-    trunk: &str,
-    deploy: &DeployBookmarks,
-    releases: Option<&Vec<String>>,
-) -> Option<String> {
-    if name == trunk {
+/// The bookmark `name` for a message, if it is one of `protected`.
+fn describe(name: &str, protected: &ProtectedBookmarks) -> Option<String> {
+    if name == protected.trunk {
         return Some(format!("the default bookmark {name}"));
     }
-    if deploy.contains(name) {
+    if protected.deploy.contains(name) {
         return Some(format!("the deploy bookmark {name}"));
     }
-    releases.map(|tags| format!("the bookmark {name}, pinned by {},", named_releases(tags)))
+    let tags = protected.pinned.get(name)?;
+    let releases = named_releases(tags);
+    Some(format!("the bookmark {name}, pinned by {releases},"))
 }
 
 /// Why the caller of `context` may not move the bookmark `name` with a push,
@@ -972,13 +974,8 @@ pub async fn move_refusal(
     if context.trunk.as_ref().is_none_or(|rules| rules.may_push) {
         return Ok(None);
     }
-    let pinned = project.storage.pinned_bookmarks(project.id).await?;
-    let trunk = project.storage.default_bookmark(project.id).await?;
-    let deploy = project.storage.deploy_bookmarks(project.id).await?;
-    Ok(
-        protected(name, &trunk, &deploy, pinned.get(name))
-            .map(|bookmark| push_forbidden(&bookmark)),
-    )
+    let protected = project.storage.protected_bookmarks(project.id).await?;
+    Ok(describe(name, &protected).map(|bookmark| push_forbidden(&bookmark)))
 }
 
 /// The refusal to push the protected bookmark that `bookmark` describes.
@@ -994,16 +991,13 @@ fn push_forbidden(bookmark: &str) -> ApiError {
 }
 
 /// Checks the changes of protected bookmarks among `changes`, as step 5 of the
-/// module documentation says. `trunk` is the default bookmark.
-#[expect(clippy::too_many_arguments)]
+/// module documentation says.
 async fn check_protected(
     project: &Project,
     overlay: &Overlay,
     authority: Authority,
     context: &PushContext,
-    trunk: &str,
-    pinned: Option<&PinnedBookmarks>,
-    deploy: &DeployBookmarks,
+    protected: &ProtectedBookmarks,
     changes: &[pb::RefChange],
 ) -> ApiResult<()> {
     for change in changes
@@ -1011,7 +1005,7 @@ async fn check_protected(
         .filter(|change| change.kind() == RefKind::Bookmark)
     {
         let name = &change.name;
-        let releases = pinned.and_then(|pinned| pinned.get(name));
+        let releases = protected.pinned.get(name);
         if let Some(tags) = releases
             && change.new_target.is_none()
         {
@@ -1020,7 +1014,7 @@ async fn check_protected(
         }
         match authority {
             Authority::Protocol => {
-                let Some(bookmark) = protected(name, trunk, deploy, releases) else {
+                let Some(bookmark) = describe(name, protected) else {
                     continue;
                 };
                 if let Some(rules) = &context.trunk {
@@ -1038,10 +1032,10 @@ async fn check_protected(
                 // Only a merge has a source.
                 if context.source_bookmarks.contains(name) {
                     let why = "so a merge leaves it where it is; try again";
-                    if name == trunk {
+                    if *name == protected.trunk {
                         return Err(default_bookmark_in_use(name, why));
                     }
-                    if deploy.contains(name) {
+                    if protected.deploy.contains(name) {
                         return Err(deploy_bookmark_in_use(name, why));
                     }
                 }
@@ -1297,7 +1291,6 @@ pub(crate) fn path_conflict<'a, T>(refs: &'a BTreeMap<String, T>, name: &str) ->
         .filter(|other| other.starts_with(&dir))
 }
 
-#[expect(clippy::too_many_arguments)]
 fn check_update(
     project: &Project,
     overlay: &Overlay,

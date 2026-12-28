@@ -1,4 +1,4 @@
-//! Apache-2.0 structural Nix derivation differ (in-browser `nix-diff`).
+//! The structural difference of two Nix derivations, as `nix-diff` shows it.
 //!
 //! Compares two bounded [`DrvSnapshot`] records (captured from `nix derivation show` JSON) to
 //! explain *why* a derivation hash changed: builder or argument changes, environment variable
@@ -544,7 +544,7 @@ mod tests {
             ..DrvSnapshot::default()
         };
         let mut diff = DrvDiff::between(&snapshot(1), &snapshot(2));
-        assert_eq!(diff.causal_chain, [String::new(); 0]);
+        assert_eq!(diff.causal_chain, Vec::<String>::new());
         diff.explain(&graph(1, old), &graph(2, new), changes);
         diff.causal_chain
     }
@@ -591,7 +591,7 @@ mod tests {
             ],
         };
         let updated = [source_path(&hash.replace("My", "Ny")).unwrap()];
-        let chain = explained(&[source.clone()], &updated, &changes);
+        let chain = explained(std::slice::from_ref(&source), &updated, &changes);
         assert_eq!(
             chain,
             ["lib input updated", "app-deps-1.0.drv", "app-1.0.drv"]

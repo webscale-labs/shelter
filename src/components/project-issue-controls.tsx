@@ -1,6 +1,6 @@
 "use client";
 
-import { type ComponentProps, useEffect, useId, useRef } from "react";
+import { useEffect, useId, useRef } from "react";
 import { navigate } from "@treatjs/client";
 import { FormErrors, useField, useForm } from "@treatjs/react";
 import type { AssignedIssueQuery } from "$/assigned_issues";
@@ -63,7 +63,7 @@ export function IssueVote({
       {form.hidden}
       <HiddenFields fields={[form.fields.path, form.fields.number]} checks={[form.fields.voted]} />
       <span className={cn("contents", className)}>
-        <Upvote type="button" pressed={item.voted} count={item.votes - Number(item.voted)} disabled={form.pending}
+        <Upvote pressed={item.voted} count={item.votes - Number(item.voted)} disabled={form.pending}
           size={size}
           onPressedChange={() => { void (visiting && !hasAccount() ? navigate(signIn) : form.submit()); }} />
       </span>
@@ -72,20 +72,9 @@ export function IssueVote({
   );
 }
 
-export function IssueStateButton({
-  path,
-  number,
-  closed,
-  formKey,
-}: {
-  path: string;
-  number: number;
-  closed: boolean;
-  formKey?: string;
-}) {
-  const uid = useId();
+function IssueStateButton({ path, number, closed }: { path: string; number: number; closed: boolean }) {
   const form = useForm(changeIssueState, {
-    key: `${formKey ?? uid}#${closed ? "closed" : "open"}`,
+    key: `reply#${path}#${number}#${closed ? "closed" : "open"}`,
     initial: { path, number, closed: !closed },
   });
   return (
@@ -98,8 +87,10 @@ export function IssueStateButton({
   );
 }
 
+type ReplyProps = { path: string; number: number; closed: boolean; canChangeState: boolean };
+
 /** The reply composer of the detail page, or for a visitor the way to sign in. The pinned phone bar jumps to it. */
-export function IssueReply(props: ComponentProps<typeof IssueCommentForm>) {
+export function IssueReply(props: ReplyProps) {
   return (
     <div id="reply" className="flex min-w-0 scroll-mt-24 flex-col">
       <WithAccount otherwise={<SignInCard>Sign in to reply or vote.</SignInCard>}>
@@ -112,17 +103,7 @@ export function IssueReply(props: ComponentProps<typeof IssueCommentForm>) {
 /**
  * The detail page's reply composer. A jump to `#reply` focuses the textarea; close/reopen sits outside the form and submits its own action.
  */
-function IssueCommentForm({
-  path,
-  number,
-  closed,
-  canChangeState,
-}: {
-  path: string;
-  number: number;
-  closed: boolean;
-  canChangeState: boolean;
-}) {
+function IssueCommentForm({ path, number, closed, canChangeState }: ReplyProps) {
   const form = useForm(commentOnIssue, { initial: { path, number, body: "" } });
   const textarea = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
@@ -134,17 +115,6 @@ function IssueCommentForm({
     return () => window.removeEventListener("hashchange", focus);
   }, []);
   const body = useField(form.fields.body);
-  const reply = (
-    <Button
-      type="submit"
-      form="reply-form"
-      variant="primary"
-      className="h-9 px-3.5 disabled:bg-primary/75 disabled:text-primary-foreground"
-      disabled={form.pending || !body.value.trim()}
-    >
-      Reply
-    </Button>
-  );
   return (
     <div className="flex flex-col gap-2.5 rounded-md border border-border bg-card p-4">
       <form {...form.props} id="reply-form" className="flex flex-col gap-2.5">
@@ -164,8 +134,16 @@ function IssueCommentForm({
       <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
         <p className="text-caption text-muted-foreground">Just want to show support? Use ▲ upvote instead of replying.</p>
         <div className="flex items-center gap-2 max-sm:w-full max-sm:[&>*]:flex-1">
-          {canChangeState && <IssueStateButton key={closed ? "closed" : "open"} formKey={`reply#${path}#${number}`} path={path} number={number} closed={closed} />}
-          {reply}
+          {canChangeState && <IssueStateButton key={closed ? "closed" : "open"} path={path} number={number} closed={closed} />}
+          <Button
+            type="submit"
+            form="reply-form"
+            variant="primary"
+            className="h-9 px-3.5 disabled:bg-primary/75 disabled:text-primary-foreground"
+            disabled={form.pending || !body.value.trim()}
+          >
+            Reply
+          </Button>
         </div>
       </div>
     </div>

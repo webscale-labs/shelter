@@ -8,14 +8,15 @@ use sea_orm::ConnectionTrait as _;
 use serde_json::{Value, json};
 use treat::axum::http::StatusCode;
 
-use super::fixture::ProjectFixture;
+use super::ci_debug::vm;
+use super::fixture::{ProjectFixture, stored_manifest};
 use super::objects::Objects;
 use super::{TestUser, update};
-use crate::server::ci_automation::{
-    ProposalNixImpact, flake_evaluation_inner, proposal_nix_impact_inner,
-};
 use crate::server::ci_bisect;
 use crate::server::ci_cve::{CveComparison, CveScanState, trunk_cves};
+use crate::server::ci_evaluations::{
+    ProposalNixImpact, flake_evaluation_inner, proposal_nix_impact_inner,
+};
 use crate::server::enums::{ProjectRole, ProjectVisibility};
 use crate::server::lock_diff::LockChangeKind;
 use crate::server::nix_diff::{ClosureEntry, ClosureSnapshot};
@@ -108,8 +109,8 @@ impl History {
         log: &str,
     ) {
         let project = rows::project_id(&*self.f.project().await);
-        let manifest = json!({ "eval_status": "complete", "outputs": outputs }).to_string();
-        let manifest = (!outputs.is_empty()).then_some(manifest);
+        let manifest = json!({ "eval_status": "complete", "outputs": outputs });
+        let manifest = (!outputs.is_empty()).then(|| stored_manifest(&manifest));
         self.f
             .state
             .db
@@ -165,8 +166,8 @@ impl History {
             .state
             .db
             .execute_unprepared(
-                "INSERT INTO ci_runners (id, name, token_hash, systems, created_by, created_at, owner_id)
-                 VALUES ('r', 'r', 'r', '[\"x86_64-linux\"]', 'x', 0, 'server')",
+                "INSERT INTO ci_runners (id, name, token_hash, systems, created_at, owner_id)
+                 VALUES ('r', 'r', 'r', '[\"x86_64-linux\"]', 0, 'server')",
             )
             .await
             .unwrap();
@@ -395,7 +396,8 @@ async fn the_flake_page_compares_a_package_with_the_commit_that_built_it() {
     .await;
     h.built(2, "app", closure("app-2", &[], 3)).await;
     let changes = json!([
-        { "kind": "packages", "system": X86, "name": "app", "change": "modified" }
+        { "kind": "packages", "system": X86, "name": "app", "change": "modified",
+          "closureDiff": null, "drvDiff": null, "drvDiffNote": null }
     ]);
     h.f.state
         .db
@@ -757,8 +759,8 @@ async fn runs_end_at_a_restart_and_only_their_owner_or_a_maintainer_cancels_them
                 .db
                 .query_one_raw(statement(
                     "INSERT INTO ci_bisect_runs (project_id, created_by_user_id, good_commit,
-                     bad_commit, predicate_kind, status, created_at)
-                 VALUES (?, ?, ?, ?, 'check', 'running', 0) RETURNING id",
+                     bad_commit, predicate_kind, target_system, status, created_at)
+                 VALUES (?, ?, ?, ?, 'check', 'x86_64-linux', 'running', 0) RETURNING id",
                     [
                         project.as_str().into(),
                         user.user.id.as_str().into(),
@@ -865,12 +867,49 @@ async fn results_of_a_private_input_are_hidden_from_who_cannot_read_it() {
 
 /// No commit has a result yet, so every probe builds in a VM. It needs what the tests of
 /// playpen-nix need, and skips itself without it.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn bisect_tests_unknown_commits_in_vms() {
-    let mut h = History::new(1, &[]).await;
-    let Some(runner) = super::ci_debug::vm::runner(&h.f.state) else {
+    if vm::guest_image().is_none() {
         return;
+    }
+    let finds = async |h: &History, bisect, culprit: usize, changed| {
+        let run = h.bisect(bisect).await;
+        assert_eq!(run["culpritCommit"], h.commits[culprit].as_str(), "{run}");
+        assert!(run["steps"][0]["reusedCache"] == false, "{run}");
+        let changes = run["culpritChanges"].as_array().unwrap();
+        let change = changes.iter().find(|change| change["name"] == changed);
+        assert!(
+            change.is_some_and(|change| change["drvDiff"].is_object()),
+            "{run}"
+        );
     };
+    let checks = async {
+        let h = history_of_flakes().await;
+        finds(&h, json!({}), 2, "lint").await;
+        // What the first run built is no result of a job.
+        let unit = json!({ "predicateValue": "checks.unit" });
+        finds(&h, unit, 4, "unit").await;
+    };
+    let closures = async {
+        let h = history_of_flakes().await;
+        let cve = json!({ "predicateKind": "no_cve", "predicateValue": "CVE-2024-1" });
+        finds(&h, cve, 3, "tool").await;
+        // Every build of `tool` has the same size.
+        let growth = json!({ "predicateKind": "closure_delta", "predicateValue": "0" });
+        let run = h.bisect(growth).await;
+        assert_eq!(run["status"], "failed", "{run}");
+        let summary = run["summary"].as_str().unwrap();
+        assert!(
+            summary.starts_with("The bad revision is good: Largest growth"),
+            "{summary}"
+        );
+    };
+    tokio::join!(checks, closures);
+}
+
+/// Seven commits that nothing built yet, on a server whose CI runs in VMs of its own.
+async fn history_of_flakes() -> History {
+    let mut h = History::new(1, &[]).await;
     let base = Bytes::from(hex::decode(&h.commits[0]).unwrap());
     let mut objects = Objects::new();
     let mut commits: Vec<Bytes> = Vec::new();
@@ -900,35 +939,7 @@ async fn bisect_tests_unknown_commits_in_vms() {
         .await;
     h.commits = commits.iter().map(hex::encode).collect();
     h.advisories(&[("CVE-2024-1", "openssl", "3.5.0")]);
-    h.f.state.ci = Some(runner);
+    h.f.state.ci = vm::runner(&h.f.state);
     h.f.app = super::router(h.f.state.clone());
-
-    for (bisect, culprit, changed) in [
-        (json!({}), 2, "lint"),
-        (json!({ "predicateValue": "checks.unit" }), 4, "unit"),
-        (
-            json!({ "predicateKind": "no_cve", "predicateValue": "CVE-2024-1" }),
-            3,
-            "tool",
-        ),
-    ] {
-        let run = h.bisect(bisect).await;
-        assert_eq!(run["culpritCommit"], h.commits[culprit].as_str(), "{run}");
-        assert!(run["steps"][0]["reusedCache"] == false, "{run}");
-        let changes = run["culpritChanges"].as_array().unwrap();
-        let change = changes.iter().find(|change| change["name"] == changed);
-        assert!(
-            change.is_some_and(|change| change["drvDiff"].is_object()),
-            "{run}"
-        );
-    }
-    // Every build of `tool` has the same size.
-    let growth = json!({ "predicateKind": "closure_delta", "predicateValue": "0" });
-    let run = h.bisect(growth).await;
-    assert_eq!(run["status"], "failed", "{run}");
-    let summary = run["summary"].as_str().unwrap();
-    assert!(
-        summary.starts_with("The bad revision is good: Largest growth"),
-        "{summary}"
-    );
+    h
 }

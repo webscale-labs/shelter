@@ -10,9 +10,9 @@ use super::fixture::ProjectFixture;
 use super::objects::git_commit;
 use super::subprojects::create_wiki;
 use super::{
-    TestStore, TestUser, call, call_err, commit_count, create_project, delete_project, get,
-    parse_fetch, project_uri, push_pack, push_request, send_as, storage_id, update,
-    user_with_token, view,
+    TestUser, call, call_err, commit_count, create_project, delete_project, get, parse_fetch,
+    project_uri, push_pack, push_request, send_as, server, storage_id, update, user_with_token,
+    view,
 };
 use crate::server::accounts::{self, AccountChange};
 use crate::server::enums::ProjectRole;
@@ -21,7 +21,7 @@ use crate::server::project::Limits;
 use crate::server::projects::read_project_header;
 use crate::server::push;
 use crate::server::settings_deletion::{DELETION_DELAY, delete_due, schedule_deletion};
-use crate::server::storage::{ProjectId, ProjectPath, now_millis};
+use crate::server::storage::{ProjectPath, now_millis};
 
 async fn patch(app: &Router, path: &str, request: pb::UpdateProjectRequest) -> pb::ProjectInfo {
     let (status, body) = call(app, "PATCH", &project_uri(path), request.encode_to_vec()).await;
@@ -89,8 +89,7 @@ async fn ops(app: &Router, path: &str) -> Vec<(u64, String)> {
 
 #[tokio::test]
 async fn edits_description_and_default_bookmark() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (store, _, app) = server().await;
     let created = create_project(&app, "alice/demo").await;
 
     let edited = patch(
@@ -204,9 +203,7 @@ async fn edits_description_and_default_bookmark() {
 
 #[tokio::test]
 async fn pushes_in_flight_continue_after_an_edit_and_fail_after_a_move() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
+    let (_store, state, app) = server().await;
     create_project(&app, "alice/demo").await;
     let (pack, first) = git_commit("first", &[], &[("a.txt", b"a\n", None)]);
     push_pack(
@@ -278,8 +275,7 @@ async fn pushes_in_flight_continue_after_an_edit_and_fail_after_a_move() {
 
 #[tokio::test]
 async fn moves_keep_the_project() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (_store, _, app) = server().await;
     let created = create_project(&app, "alice/demo").await;
     let (pack, first) = git_commit("first", &[], &[("a.txt", b"a\n", None)]);
     push_pack(
@@ -375,8 +371,7 @@ async fn moves_keep_the_project() {
 
 #[tokio::test]
 async fn guards_protect_updates_and_deletes() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (store, _, app) = server().await;
     let created = create_project(&app, "alice/demo").await;
     let other = Bytes::from(vec![9; 16]);
 
@@ -644,9 +639,7 @@ async fn a_deletion_ends_with_the_rights_of_who_scheduled_it() {
 
 #[tokio::test]
 async fn deletes_release_everything_and_free_the_path() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
+    let (store, state, app) = server().await;
     let created = create_project(&app, "alice/demo").await;
     create_project(&app, "bob/tools").await;
     let project = storage_id(&created);
@@ -712,9 +705,7 @@ async fn deletes_release_everything_and_free_the_path() {
 
 #[tokio::test]
 async fn requests_in_flight_on_a_deleted_project_fail_with_project_not_found() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
+    let (_store, state, app) = server().await;
     create_project(&app, "alice/demo").await;
     let (pack, first) = git_commit("first", &[], &[("a.txt", b"a\n", None)]);
     push_pack(
@@ -738,7 +729,7 @@ async fn requests_in_flight_on_a_deleted_project_fail_with_project_not_found() {
     delete_project(&state, "alice/demo").await;
 
     let (pack, third) = git_commit("third", &[], &[("c.txt", b"c\n", None)]);
-    let upload = ingest::ingest_pack(&project, pack.clone().into(), &[]).await;
+    let upload = ingest::ingest_pack(&project, pack.clone(), &[]).await;
     let no_proposals = push::PushContext::default();
     let inline = push::push(
         &project,
@@ -772,8 +763,7 @@ async fn requests_in_flight_on_a_deleted_project_fail_with_project_not_found() {
 
 #[tokio::test]
 async fn patch_and_delete_only_apply_to_projects() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (_store, _, app) = server().await;
     create_project(&app, "alice/demo").await;
     for method in ["PATCH", "DELETE"] {
         for (endpoint, status, code) in [
@@ -802,12 +792,10 @@ async fn patch_and_delete_only_apply_to_projects() {
     info(&app, "alice/demo").await;
 }
 
-/// A description has the limit of the web forms. One from before the limit stays until it changes.
+/// A description has the limit of the web forms.
 #[tokio::test]
 async fn long_descriptions_are_refused() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
+    let (_store, _, app) = server().await;
     let path = "alice/demo";
     let long = "x".repeat(2049);
     let create = pb::CreateProjectRequest {
@@ -831,21 +819,5 @@ async fn long_descriptions_are_refused() {
     assert_eq!(
         (status, &*error.code),
         (StatusCode::BAD_REQUEST, "bad_description")
-    );
-
-    let key = ProjectPath::parse(path).unwrap();
-    let storage = state.registry.storage();
-    let mut config = storage.project(&key).await.unwrap().unwrap();
-    config.description = long.clone();
-    let id = ProjectId::from_bytes(&config.project_id).unwrap();
-    storage.update_project(id, &key, &config).await.unwrap();
-    let kept = pb::UpdateProjectRequest {
-        default_bookmark: Some("trunk".into()),
-        ..describe(&long)
-    };
-    let edited = patch(&app, path, kept).await;
-    assert_eq!(
-        (&*edited.default_bookmark, edited.description),
-        ("trunk", long)
     );
 }

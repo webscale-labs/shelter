@@ -29,7 +29,6 @@ use sea_orm::{
     QueryFilter as _,
 };
 use serde::{Deserialize, Serialize};
-use sha2::Digest as _;
 use treat::axum::Json;
 use treat::axum::extract::ws::WebSocketUpgrade;
 use treat::axum::http::{HeaderMap, Method, StatusCode};
@@ -40,10 +39,13 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::api::QueryPairs;
 use crate::server::auth::{self, Credential, SignedIn, Visitor};
-use crate::server::ci::{CheckStatus, guest};
-use crate::server::ci_automation;
+use crate::server::ci::{CheckStatus, Checked, guest};
+use crate::server::ci_automation::{self, Job};
+use crate::server::ci_evaluations;
 use crate::server::ci_graph::{BuildGraph, BuildNodeStatus};
+use crate::server::ci_manifest::FlakeChange;
 use crate::server::ci_options::DebugOptions;
+use crate::server::ci_runners::hash_token;
 use crate::server::ci_shelter_pins;
 use crate::server::entities::{project, user};
 use crate::server::error::{ApiError, ApiResult};
@@ -383,7 +385,6 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         [],
     ))
     .await?;
-    add_counter(db, "ci_debug_snapshots", "last_used_at").await?;
     db.execute_raw(statement(
         "CREATE INDEX IF NOT EXISTS ci_debug_snapshots_expires
          ON ci_debug_snapshots (expires_at, created_at)",
@@ -435,28 +436,12 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         [],
     ))
     .await?;
-    add_counter(db, "ci_debug_sessions", "terminal_count").await?;
     db.execute_raw(statement(
         "CREATE INDEX IF NOT EXISTS ci_debug_sessions_job
          ON ci_debug_sessions (project_id, job_id, created_at)",
         [],
     ))
     .await?;
-    Ok(())
-}
-
-/// Adds the integer `column`, 0 in every row, to `table` of an older database that lacks it.
-async fn add_counter(db: &DatabaseConnection, table: &str, column: &str) -> Result<(), DbErr> {
-    let present = db
-        .query_one_raw(statement(
-            "SELECT 1 FROM pragma_table_info(?) WHERE name = ?",
-            [table.into(), column.into()],
-        ))
-        .await?;
-    if present.is_none() {
-        let sql = format!("ALTER TABLE {table} ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0");
-        db.execute_raw(statement(&sql, [])).await?;
-    }
     Ok(())
 }
 
@@ -488,21 +473,19 @@ pub fn spawn_janitor(state: AppState) {
     });
 }
 
-/// Captures a failure snapshot for `job_id` before the CI VM closes, storing it under
-/// `<data_dir>/debug-snapshots/<project_id>/<job_id>/`, if the disk budget has room for it.
-pub(crate) async fn capture_failure_snapshot(
+/// Keeps the VM of `job` for debug sessions if its build failed as `checked` says, before the VM closes:
+/// in `<data_dir>/debug-snapshots/<project_id>/<job_id>/`, if the disk budget has room for it.
+pub(super) async fn capture_if_failed(
     state: &AppState,
-    job_id: i64,
-    project_id: &ProjectId,
-    commit_id: &str,
-    system: &str,
+    job: &Job,
     vm: &guest::PreparedGuest,
-    build_graph_json: Option<&str>,
+    checked: &Checked,
 ) {
     let budget = state.debug_hub.snapshot_budget();
-    if budget == 0 {
+    if budget == 0 || !matches!(checked.status, CheckStatus::Failed | CheckStatus::TimedOut) {
         return;
     }
+    let job_id = job.id;
     let Some(guard) = state.debug_hub.write_snapshot(job_id) else {
         tracing::warn!(
             job_id,
@@ -511,7 +494,7 @@ pub(crate) async fn capture_failure_snapshot(
         return;
     };
     let dest = ProjectFiles::DebugSnapshots
-        .dir(&state.data_dir, project_id)
+        .dir(&state.data_dir, &job.project_id)
         .join(job_id.to_string());
     let captured = async {
         let Some(meta) = guest::capture_debug_snapshot(vm, &dest).await? else {
@@ -526,7 +509,7 @@ pub(crate) async fn capture_failure_snapshot(
         );
         let now = now_millis();
         let ttl = i64::try_from(state.debug_hub.options().ci_debug_snapshot_secs)? * 1000;
-        let failed_drvs = extract_failed_drvs(build_graph_json);
+        let failed_drvs = extract_failed_drvs(checked.graph.as_deref());
         state
             .db
             .execute_raw(statement(
@@ -546,9 +529,9 @@ pub(crate) async fn capture_failure_snapshot(
                      expires_at = excluded.expires_at",
                 [
                     job_id.into(),
-                    project_id.as_str().into(),
-                    commit_id.into(),
-                    system.into(),
+                    job.project_id.as_str().into(),
+                    job.commit_id.as_str().into(),
+                    job.target_system.as_str().into(),
                     dest.to_string_lossy().into_owned().into(),
                     serde_json::to_string(&failed_drvs)?.into(),
                     serde_json::to_string(&meta.build_dirs)?.into(),
@@ -641,9 +624,9 @@ async fn remove_dir(dir: PathBuf) {
     let _ = removed.await;
 }
 
-/// Removes failure snapshots that expired or whose job is gone, then the least recently used ones until those left and the
-/// checkpoints of live sessions fit the disk budget, and then directories without a record. A
-/// snapshot that a session uses stays. Gives how many it removed.
+/// Removes failure snapshots that expired or whose job is gone, then the least recently used ones until
+/// those left and the checkpoints of live sessions fit the disk budget, and then directories without a
+/// record. A snapshot that a session uses stays. Gives how many it removed.
 pub async fn purge_snapshots(state: &AppState, now_ms: i64) -> Result<u64, DbErr> {
     #[derive(FromQueryResult)]
     struct Row {
@@ -746,14 +729,6 @@ pub(super) fn failed_nodes(graph: &BuildGraph) -> Vec<String> {
         .collect()
 }
 
-// =============================================================================
-// Job-Scoped Debug Tokens (`shld_...`)
-// =============================================================================
-
-pub fn hash_debug_token(raw: &str) -> String {
-    hex::encode(sha2::Sha256::digest(raw.as_bytes()))
-}
-
 fn generate_debug_token() -> ApiResult<(String, String)> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|err| {
@@ -788,7 +763,7 @@ pub async fn verify_debug_token(state: &AppState, raw: &str) -> ApiResult<DebugT
         "SELECT id, project_id, job_id, created_by_user_id, can_promote_scratch
          FROM ci_debug_tokens
          WHERE token_hash = ?",
-        [hash_debug_token(raw).into()],
+        [hash_token(raw).into()],
     ))
     .one(&state.db)
     .await?
@@ -1021,10 +996,6 @@ pub struct PromoteBody {
     pub run_effects: bool,
 }
 
-// =============================================================================
-// Authorization & Job Lookup
-// =============================================================================
-
 #[derive(FromQueryResult)]
 pub(super) struct JobRow {
     pub(super) id: i64,
@@ -1032,13 +1003,18 @@ pub(super) struct JobRow {
     pub(super) commit_id: String,
     pub(super) bookmark: Option<String>,
     before_commit: Option<String>,
-    proposal_id: Option<String>,
     proposal_number: Option<i64>,
     status: String,
     log: Option<String>,
     build_graph: Option<String>,
     changes: Option<String>,
     target_system: String,
+}
+
+impl JobRow {
+    pub(super) fn graph(&self) -> Option<BuildGraph> {
+        BuildGraph::parse(self.build_graph.as_deref()?).ok()
+    }
 }
 
 #[derive(FromQueryResult)]
@@ -1055,7 +1031,7 @@ async fn load_job(
     job_id: i64,
 ) -> Result<Option<JobRow>, DbErr> {
     JobRow::find_by_statement(statement(
-        "SELECT id, kind, commit_id, bookmark, before_commit, proposal_id, proposal_number,
+        "SELECT id, kind, commit_id, bookmark, before_commit, proposal_number,
                 status, log, build_graph, changes, target_system
          FROM sandbox_jobs
          WHERE id = ? AND project_id = ?",
@@ -1209,40 +1185,6 @@ pub(super) async fn load_snapshot(
     Ok(row.filter(|row| Path::new(&row.snapshot_dir).join("meta.json").is_file()))
 }
 
-/// The log and the build graph of a job. A proposal's are with its run.
-pub(super) async fn job_output(
-    db: &DatabaseConnection,
-    job: &JobRow,
-) -> Result<(String, Option<BuildGraph>), DbErr> {
-    #[derive(FromQueryResult)]
-    struct Output {
-        log: String,
-        build_graph: Option<String>,
-    }
-    let mut output = Output {
-        log: job.log.clone().unwrap_or_default(),
-        build_graph: job.build_graph.clone(),
-    };
-    if job.kind == "proposal"
-        && let Some(proposal_id) = job.proposal_id.as_deref()
-        && let Some(run) = Output::find_by_statement(statement(
-            "SELECT log, build_graph FROM proposal_ci_runs WHERE proposal_id = ? AND commit_id = ?",
-            [proposal_id.into(), job.commit_id.as_str().into()],
-        ))
-        .one(db)
-        .await?
-    {
-        if output.log.is_empty() {
-            output.log = run.log;
-        }
-        output.build_graph = output.build_graph.or(run.build_graph);
-    }
-    let graph = output
-        .build_graph
-        .and_then(|json| BuildGraph::parse(&json).ok());
-    Ok((output.log, graph))
-}
-
 /// The derivations that failed, by the build graph, or else by the snapshot's record.
 pub(super) fn failed_drvs(
     graph: Option<&BuildGraph>,
@@ -1282,14 +1224,7 @@ pub(super) fn vm_refusal(state: &AppState, job: &JobRow) -> Option<ApiError> {
             ),
         ));
     }
-    let failed = [
-        CheckStatus::Failed,
-        CheckStatus::TimedOut,
-        CheckStatus::Error,
-    ]
-    .iter()
-    .any(|status| sea_orm::ActiveEnum::to_value(status) == job.status);
-    if !failed {
+    if !["failed", "timed_out", "error"].contains(&job.status.as_str()) {
         return Some(ApiError::conflict(
             "job_not_failed",
             format!(
@@ -1301,10 +1236,6 @@ pub(super) fn vm_refusal(state: &AppState, job: &JobRow) -> Option<ApiError> {
     None
 }
 
-// =============================================================================
-// Core Operations (shared by REST, Treat RPCs, and MCP)
-// =============================================================================
-
 /// Builds the 1-shot failure context for `(project_path, job_id)` without booting a VM.
 pub async fn get_failure_context(
     state: &AppState,
@@ -1313,7 +1244,7 @@ pub async fn get_failure_context(
     job_id: i64,
 ) -> ApiResult<FailureContext> {
     let (project, job) = authorize_path(state, caller, project_path, job_id).await?;
-    let (mut log_text, graph) = job_output(&state.db, &job).await?;
+    let mut log_text = job.log.clone().unwrap_or_default();
     let mut before_hidden = false;
     // The changes and the log also show the revision before, which can have other inputs.
     if let Some(before) = &job.before_commit {
@@ -1330,6 +1261,7 @@ pub async fn get_failure_context(
     let snapshot = load_snapshot(state, &project.id, &job).await?;
 
     let mut summaries = Vec::new();
+    let graph = job.graph();
     for drv in failed_drvs(graph.as_ref(), snapshot.as_ref()) {
         summaries.push(FailedDrvSummary {
             label: drv.rsplit('/').next().unwrap_or(&drv).to_owned(),
@@ -1420,13 +1352,13 @@ async fn drv_diffs(
     let recorded = job
         .changes
         .as_deref()
-        .and_then(|json| ci_automation::stored_changes(json).ok());
+        .and_then(|json| serde_json::from_str::<Vec<FlakeChange>>(json).ok());
     let changes = match recorded {
         Some(changes) => changes,
         None => {
             let user = &caller.user().id;
             let (path, commit) = (&project.path, &job.commit_id);
-            match ci_automation::proposal_nix_impact_inner(state, user, path, commit).await {
+            match ci_evaluations::proposal_nix_impact_inner(state, user, path, commit).await {
                 Ok(impact) => impact.output_changes?,
                 Err(err) => {
                     tracing::debug!(job_id = job.id, %err, "no derivation diffs for a failed job");
@@ -1473,7 +1405,7 @@ pub async fn mint_debug_token(
     let can_promote = req.can_promote_scratch.unwrap_or(true);
 
     let (id, raw_token) = generate_debug_token()?;
-    let hash = hash_debug_token(&raw_token);
+    let hash = hash_token(&raw_token);
     let now = now_millis();
     let expires_ms = now.saturating_add(ttl_secs.saturating_mul(1000));
 
@@ -1587,11 +1519,6 @@ pub async fn revoke_debug_token(
     Ok(res.rows_affected() > 0)
 }
 
-// =============================================================================
-// REST Dispatch Helper (boxed from rest.rs to keep stack frames small)
-// =============================================================================
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_rest(
     state: &AppState,
     caller: &DebugCaller,
@@ -1710,10 +1637,6 @@ pub(crate) async fn handle_rest(
     Ok((status, Json(answer)).into_response())
 }
 
-// =============================================================================
-// Treat Browser RPCs
-// =============================================================================
-
 /// Returns debug snapshot availability, failed derivations, and active `shld_` tokens for a job.
 #[treat::rpc(browser)]
 pub async fn job_debug_info(
@@ -1744,7 +1667,7 @@ pub(crate) async fn debug_info(
         Err(error) => return Err(error),
     };
     let snapshot = load_snapshot(state, &project.id, &job).await?;
-    let (_, graph) = job_output(&state.db, &job).await?;
+    let failed_drvs = failed_drvs(job.graph().as_ref(), snapshot.as_ref());
     Ok(JobDebugInfo {
         details: Some(JobDebugDetails {
             vm_unavailable: vm_refusal(state, &job).map(|refusal| refusal.message),
@@ -1754,7 +1677,7 @@ pub(crate) async fn debug_info(
             status: job.status,
             commit_id: job.commit_id,
             build_dirs: build_dirs(snapshot.as_ref()),
-            failed_drvs: failed_drvs(graph.as_ref(), snapshot.as_ref()),
+            failed_drvs,
             snapshot_available: snapshot.is_some(),
             snapshot_expires_at: snapshot.and_then(|row| time(row.expires_at)),
             active_tokens: list_active_tokens_for_job(&state.db, &project.id, job.id).await?,

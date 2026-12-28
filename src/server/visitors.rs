@@ -30,16 +30,14 @@
 //! [`Limits::visitor_page_bytes`]: crate::server::project::Limits::visitor_page_bytes
 //! [`Limits::visitor_body_bytes`]: crate::server::project::Limits::visitor_body_bytes
 
-use std::collections::HashMap;
-use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt as _;
-use parking_lot::Mutex;
 use sea_orm::FromQueryResult;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use treat::axum::body::{Body, HttpBody as _};
 use treat::axum::http::{HeaderValue, StatusCode, header};
 use treat::axum::response::Response;
@@ -49,6 +47,7 @@ use crate::server::access;
 use crate::server::api::{self, IMMUTABLE_PRIVATE, IMMUTABLE_SHARED, MAX_QUERY_BODY};
 use crate::server::auth::Visitor;
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::permits;
 use crate::server::project::Project;
 use crate::server::proposals::rows::project_id;
 use crate::server::query::statement;
@@ -89,10 +88,7 @@ pub fn busy() -> ApiError {
 }
 
 async fn take(limit: Arc<Semaphore>, wait: Duration) -> ApiResult<OwnedSemaphorePermit> {
-    match timeout(wait, limit.acquire_owned()).await {
-        Ok(Ok(permit)) => Ok(permit),
-        Ok(Err(_)) | Err(_) => Err(busy()),
-    }
+    permits::take(limit, 1, wait).await.ok_or_else(busy)
 }
 
 /// Takes a permit of `limit` for a visitor; `503 visitors_busy` when none is free soon. A `user`
@@ -116,40 +112,6 @@ pub fn admit_now(
     match user {
         Some(_) => Ok(None),
         None => (limit.clone().try_acquire_owned().map(Some)).map_err(|_| busy()),
-    }
-}
-
-/// The visitors' reads of each project that run or wait now.
-pub struct ProjectReads {
-    most: usize,
-    running: Mutex<HashMap<ProjectPath, Weak<Semaphore>>>,
-}
-
-impl ProjectReads {
-    pub fn new(most: usize) -> Self {
-        Self {
-            most: most.max(1),
-            running: Mutex::default(),
-        }
-    }
-
-    /// The limit of the project at `path`, which its subprojects share: a page reads both.
-    fn of(&self, path: &ProjectPath) -> Arc<Semaphore> {
-        let path = path.root();
-        let mut running = self.running.lock();
-        if let Some(limit) = running.get(&path).and_then(Weak::upgrade) {
-            return limit;
-        }
-        running.retain(|_, limit| limit.strong_count() > 0);
-        let limit = Arc::new(Semaphore::new(self.most));
-        running.insert(path, Arc::downgrade(&limit));
-        limit
-    }
-
-    /// How many more reads of the project at `path` may run now.
-    #[cfg(test)]
-    pub(crate) fn free(&self, path: &ProjectPath) -> usize {
-        self.of(path).available_permits()
     }
 }
 
@@ -200,9 +162,11 @@ pub async fn admit_read(
         return Ok(None);
     }
     let caches = state.registry.caches();
+    // A page reads a project and its subprojects, so they share a limit.
+    let project = caches.visitor_projects.of(path.root());
     // In this order, the reads that wait for others of their project take no room of the rest.
     Ok(Some(ReadPermit {
-        _project: take(caches.visitor_projects.of(path), PROJECT_WAIT).await?,
+        _project: take(project, PROJECT_WAIT).await?,
         _process: take(caches.visitor_reads.clone(), WAIT).await?,
     }))
 }

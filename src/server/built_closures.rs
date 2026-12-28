@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use sea_orm::{ConnectionTrait as _, DatabaseConnection};
 
-use crate::server::ci_automation::FlakeOutput;
+use crate::server::ci_manifest::FlakeOutput;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::project::Project;
 use crate::server::proposals::rows::project_id;
@@ -101,7 +101,7 @@ pub(crate) fn derivations_of(outputs: &[FlakeOutput]) -> Derivations {
 }
 
 /// `None` for an output whose closure isn't recorded.
-fn key(kind: &str, system: String, name: &str) -> Option<OutputKey> {
+pub(crate) fn key(kind: &str, system: String, name: &str) -> Option<OutputKey> {
     match (kind, name) {
         ("packages", _) => Some((system, name.to_owned())),
         ("devShells", "default") => Some((system, "devShells.default".to_owned())),

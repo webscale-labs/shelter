@@ -18,6 +18,7 @@ import { BuildLog } from "@/components/ci/build-log";
 import { JobDebugControls } from "@/components/ci/job-debug-controls";
 import { LeaveGuard } from "@/components/leave-guard";
 import { errorMessage } from "@/components/problem";
+import { useTask } from "@/components/requests";
 import { Time } from "@/components/time";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
@@ -311,19 +312,12 @@ function DryRun({ log, requests }: { log: string | null; requests: ScratchRunVie
 
 function DeleteRun({ path, run }: { path: string; run: ScratchRunView }) {
   const [open, setOpen] = React.useState(false);
-  const [deleting, setDeleting] = React.useState(false);
-  const [error, setError] = React.useState<string | null>(null);
-  const remove = async () => {
-    setDeleting(true);
-    setError(null);
-    try {
+  const { busy: deleting, error, run: runTask } = useTask();
+  const remove = () =>
+    runTask(async () => {
       await deleteScratchRun(path, run.id);
-      void navigate(projectHref(path, "/flake"));
-    } catch (failure) {
-      setError(errorMessage(failure));
-      setDeleting(false);
-    }
-  };
+      await navigate(projectHref(path, "/flake"));
+    });
   return (
     <AlertDialog open={open} onOpenChange={(next) => { if (!deleting) setOpen(next); }}>
       <AlertDialogTrigger render={<Button type="button" variant="ghost" />}>Delete</AlertDialogTrigger>
@@ -354,8 +348,7 @@ function PromoteRun({ path, run }: { path: string; run: ScratchRunView }) {
   const [open, setOpen] = React.useState(false);
   const [title, setTitle] = React.useState(`Scratch #${run.id} (${shortId(run.changeId)})`);
   const [body, setBody] = React.useState("");
-  const [promoting, setPromoting] = React.useState(false);
-  const [error, setError] = React.useState<string | null>(null);
+  const { busy: promoting, error, run: runTask } = useTask();
 
   if (!open) {
     return (
@@ -366,19 +359,11 @@ function PromoteRun({ path, run }: { path: string; run: ScratchRunView }) {
       </div>
     );
   }
-  const promote = async (event: React.FormEvent) => {
-    event.preventDefault();
-    setPromoting(true);
-    setError(null);
-    try {
+  const promote = () =>
+    runTask(async () => {
       const number = await promoteScratchToProposal(path, run.id, title.trim(), body.trim());
-      void navigate(proposalHref(path, number));
-    } catch (failure) {
-      setError(errorMessage(failure));
-    } finally {
-      setPromoting(false);
-    }
-  };
+      await navigate(proposalHref(path, number));
+    });
   return (
     <Card className="min-w-0 gap-3">
       <div className="flex items-center justify-between gap-2">
@@ -387,7 +372,13 @@ function PromoteRun({ path, run }: { path: string; run: ScratchRunView }) {
           Cancel
         </Button>
       </div>
-      <form onSubmit={(event) => void promote(event)} className="flex flex-col gap-2.5">
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          void promote();
+        }}
+        className="flex flex-col gap-2.5"
+      >
         <div className="flex flex-col gap-1">
           <Label htmlFor="scratch-proposal-title">Proposal title</Label>
           <Input id="scratch-proposal-title" value={title} onChange={(event) => setTitle(event.target.value)} required />
@@ -440,8 +431,7 @@ function FileEditor({ path, run, files, isOwner }: {
   const [failure, setFailure] = React.useState<{ file: string; message: string; missing: boolean } | null>(null);
   const [typed, setTyped] = React.useState("");
   const [runEffects, setRunEffects] = React.useState(run.runEffects);
-  const [submitting, setSubmitting] = React.useState(false);
-  const [submitError, setSubmitError] = React.useState<string | null>(null);
+  const { busy: submitting, error: submitError, run: submit } = useTask();
   const editor = React.useRef<HTMLTextAreaElement>(null);
   /** The number of the last file asked for: only its answer counts. */
   const request = React.useRef(0);
@@ -486,21 +476,14 @@ function FileEditor({ path, run, files, isOwner }: {
   const changed = [...opened].filter(([, file]) => edited(file));
   const file = current === null ? undefined : opened.get(current);
 
-  const rerun = async (event: React.FormEvent) => {
-    event.preventDefault();
-    setSubmitting(true);
-    setSubmitError(null);
-    try {
+  const rerun = () =>
+    submit(async () => {
       const edits = changed.map(([filePath, { text }]) => ({ filePath, content: text }));
       const next = await rerunScratch(path, run.id, { edits, runEffects });
       // They are in the commit of the next run now, so there is nothing to ask about.
       setOpened(new Map());
-      void navigate(scratchHref(path, next.id));
-    } catch (error) {
-      setSubmitError(errorMessage(error));
-      setSubmitting(false);
-    }
-  };
+      await navigate(scratchHref(path, next.id));
+    });
 
   return (
     <Card className="min-w-0 gap-3">
@@ -577,7 +560,13 @@ function FileEditor({ path, run, files, isOwner }: {
         </Alert>
       )}
 
-      <form onSubmit={(event) => void rerun(event)} className="flex min-w-0 flex-col gap-2.5">
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          void rerun();
+        }}
+        className="flex min-w-0 flex-col gap-2.5"
+      >
         {current !== null && file !== undefined ? (
           <div className="flex min-w-0 flex-col gap-1">
             <Label htmlFor="scratch-file" className="font-mono text-caption wrap-anywhere">
@@ -641,7 +630,7 @@ function FileEditor({ path, run, files, isOwner }: {
                   ? "Starting new scratch run…"
                   : changed.length === 0
                     ? "Run again"
-                    : `Run with ${changed.length} edited ${changed.length === 1 ? "file" : "files"}`}
+                    : `Run with ${changed.length} edited ${plural(changed.length, "file")}`}
               </Button>
             </div>
           </div>

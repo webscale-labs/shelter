@@ -26,7 +26,7 @@ import { Card } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
 import { shortId } from "@/lib/format";
 import { codeHref, commitRev } from "@/lib/project-route";
-import { latestTackTimestamp } from "@/lib/tack";
+import { unixDate } from "@/lib/time";
 
 /**
  * The Flake section: `/{owner}/{project}/flake[/{rev}]`, what `flake.nix` and `flake.lock` in the root
@@ -52,7 +52,14 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
           flake.lock, or .tack/pins.toml in its root directory.
         </EmptyState>
         {commit && (
-          <FlakeOutputs key={commit.commit.commitId} path={path} commit={commit.commit.commitId} evaluate={false} />
+          <FlakeOutputs
+            key={commit.commit.commitId}
+            path={path}
+            commit={commit.commit.commitId}
+            evaluate={false}
+            hasFlake={false}
+            staticDescription={null}
+          />
         )}
       </div>
     );
@@ -88,12 +95,12 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
           </p>
         </div>
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          {tack?.lock !== null && tack !== null && (
+          {tack?.lock && (
             <Button variant="secondary" render={<a href={codeHref(path, view.rev, ".tack/pins.lock.json")} />}>
               pins.lock.json
             </Button>
           )}
-          {tack?.config !== null && tack !== null && (
+          {tack?.config && (
             <Button variant="secondary" render={<a href={codeHref(path, view.rev, ".tack/pins.toml")} />}>
               View pins.toml
             </Button>
@@ -219,12 +226,10 @@ function SectionTitle({ children }: { children: React.ReactNode }) {
 
 /** The latest `lastModified` of `flake.lock` and `.tack/pins.lock.json`, as the time the inputs were locked. */
 function latestInputDate(lock: FlakeLock | null, tack: TackView | null): Date | null {
-  let latest: number | null = latestTackTimestamp(tack?.lock ?? null);
-  for (const node of lock?.nodes ?? []) {
-    const value = node.locked?.lastModified ?? null;
-    if (value !== null && (latest === null || value > latest)) latest = value;
-  }
-  return latest === null ? null : modifiedDate(latest);
+  let latest = 0;
+  for (const node of lock?.nodes ?? []) latest = Math.max(latest, node.locked?.lastModified ?? 0);
+  for (const entry of tack?.lock?.entries ?? []) latest = Math.max(latest, entry.lastModified ?? 0);
+  return unixDate(latest);
 }
 
 function TackSettings({ config }: { config: TackConfig }) {
@@ -287,13 +292,6 @@ function TackSettings({ config }: { config: TackConfig }) {
       </div>
     </details>
   );
-}
-
-/** The date of `lastModified` (seconds since the Unix epoch), unless it is negative or past what a `Date` holds. */
-function modifiedDate(lastModified: number | null): Date | null {
-  if (lastModified === null || lastModified < 0) return null;
-  const date = new Date(lastModified * 1000);
-  return Number.isNaN(date.getTime()) ? null : date;
 }
 
 /** A value of flake.nix: a literal as it reads, or a computed one as a badge with its source. */

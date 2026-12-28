@@ -37,6 +37,13 @@ export function formatMonth(value: string): string {
   return MONTH.format(new Date(value));
 }
 
+/** The time `seconds` after the Unix epoch, or `null` without one or past what a `Date` holds. */
+export function unixDate(seconds: number | null): Date | null {
+  if (seconds === null || seconds <= 0) return null;
+  const date = new Date(seconds * 1000);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
 /** How far the time `value` is from `now`: "3 days ago" and "in 2 hours", or "3d ago" narrow. */
 export function relativeTime(value: string, now = Date.now(), style: RelativeStyle = "long"): string {
   const seconds = (new Date(value).getTime() - now) / 1000;

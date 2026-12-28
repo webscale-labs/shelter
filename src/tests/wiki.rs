@@ -302,10 +302,7 @@ async fn a_failed_set_up_is_finished_by_the_next_one() {
         ),
     ] {
         let f = Fixture::new().await;
-        f.sql(&format!(
-            "CREATE TRIGGER broken BEFORE {trigger} BEGIN SELECT RAISE(ABORT, 'broken'); END"
-        ))
-        .await;
+        super::refuse(&f.state.db, trigger).await;
         for _ in 0..2 {
             assert_eq!(f.set_up(&f.alice).await, Err("internal"), "{step}");
             assert_eq!(f.wiki_state().await.is_some(), exists, "{step}");
@@ -316,7 +313,7 @@ async fn a_failed_set_up_is_finished_by_the_next_one() {
             fails(&shown.version, VersionProblem::NoPages);
             assert_eq!((shown.page, shown.pages), (None, Vec::new()));
         }
-        f.sql("DROP TRIGGER broken").await;
+        super::accept(&f.state.db).await;
         f.set_up(&f.alice).await.unwrap();
         assert_eq!(f.finds("").await.as_deref(), Ok("README.md"), "{step}");
     }

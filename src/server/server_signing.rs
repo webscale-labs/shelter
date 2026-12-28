@@ -1,8 +1,8 @@
 //! The key this server signs commits with, and what is known of each signature.
 //!
 //! The server writes commits for signed-in users: the first commit of a new project or wiki,
-//! edits on the web, and the commits a merge rebases or squashes. It signs them with an ed25519 key of its own, in the
-//! form that Git and jj verify ([`crate::server::signing`]). A user's signature proves that the
+//! edits on the web, and the commits a merge rebases or squashes. It signs them with an ed25519
+//! key of its own, in the form that Git and jj verify ([`crate::server::signing`]). A user's signature proves that the
 //! holder of their key signed that exact commit; the server's proves only that this server wrote
 //! the commit. [`crate::server::proposals::merge`] has the rule of which rewritten commits are
 //! signed.
@@ -28,7 +28,7 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait as _, ColumnTrait as _, ConnectionTrait, DatabaseConnection, DbErr,
     EntityTrait as _, FromQueryResult, IntoActiveModel as _, QueryFilter as _, QueryOrder as _,
-    Set, SqliteTransactionMode, TransactionOptions, TransactionTrait as _,
+    Set,
 };
 use serde::{Deserialize, Serialize};
 use ssh_key::private::Ed25519Keypair;
@@ -38,6 +38,7 @@ use treat::axum::response::{IntoResponse as _, Response};
 
 use crate::AppState;
 use crate::server::db;
+use crate::server::db::write_txn;
 use crate::server::entities::{server_signature, server_signing_key, signing_key};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::key_file;
@@ -103,12 +104,7 @@ impl ServerSigner {
     ) -> anyhow::Result<Vec<String>> {
         let fingerprint = self.fingerprint();
         let now = Utc::now();
-        let txn = db
-            .begin_with_options(TransactionOptions {
-                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
-                ..Default::default()
-            })
-            .await?;
+        let txn = write_txn(db).await?;
         let registered = signing_key::Entity::find()
             .filter(signing_key::Column::Fingerprint.eq(fingerprint.clone()))
             .one(&txn)
@@ -198,22 +194,6 @@ impl ServerSigner {
     }
 }
 
-/// Verifies an armored SSHSIG signature created by [`ServerSigner::sign_namespace`].
-pub fn verify_namespace(
-    public_key_openssh: &str,
-    namespace: &str,
-    data: &[u8],
-    signature_pem: &str,
-) -> bool {
-    let Ok(pubkey) = ssh_key::PublicKey::from_openssh(public_key_openssh) else {
-        return false;
-    };
-    let Ok(sig) = ssh_key::SshSig::from_pem(signature_pem) else {
-        return false;
-    };
-    pubkey.verify(namespace, data, &sig).is_ok()
-}
-
 /// Someone whose work a commit is that the server signed. Rewriting the commit again carries
 /// them along, however often and by whomever it is merged.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -224,7 +204,6 @@ pub struct Original {
     pub key: Option<String>,
     /// Known only from the record of another project, which not everyone may read, so views don't
     /// name them.
-    #[serde(default)]
     pub elsewhere: bool,
 }
 
@@ -412,8 +391,7 @@ pub async fn settle<'a, C: ConnectionTrait>(
     Ok(())
 }
 
-/// Whose work the commit of `row` is. `None` when the row doesn't say: its user was deleted, or
-/// it is of the first version, which kept usernames.
+/// Whose work the commit of `row` is. `None` when its user was deleted.
 fn originals_of(row: &server_signature::Model) -> Option<Vec<Original>> {
     let originals: Vec<Original> = serde_json::from_value(row.original_signers.clone()).ok()?;
     if !originals.is_empty() {

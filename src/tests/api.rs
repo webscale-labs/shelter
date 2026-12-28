@@ -14,7 +14,7 @@ use treat::axum::http::StatusCode;
 use super::objects::{COMMIT_TIME, Objects, ROOT, commit_body, git_format, object_id};
 use super::{
     Reply, TestStore, TestUser, call, call_err, commit_count, create_project, error_code,
-    parse_fetch, send, send_as, update,
+    parse_fetch, send, send_as, server, update,
 };
 use crate::server::project::Limits;
 use crate::server::push;
@@ -100,8 +100,7 @@ async fn get_object(app: &Router, kind: &str, id: &[u8]) -> (StatusCode, Bytes) 
 
 #[tokio::test]
 async fn push_fetch_roundtrip() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (store, _, app) = server().await;
 
     let info = create_project(&app, PATH).await;
     assert_eq!(info.path, "alice/demo");
@@ -276,8 +275,7 @@ async fn push_fetch_roundtrip() {
 
 #[tokio::test]
 async fn push_retry_after_lost_response_is_unchanged() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (_store, _, app) = server().await;
     create_project(&app, PATH).await;
     let mut objects = Objects::new();
     let file = objects.raw(ObjectKind::File, b"hello\n");
@@ -304,8 +302,7 @@ async fn push_retry_after_lost_response_is_unchanged() {
 
 #[tokio::test]
 async fn push_requires_names_that_are_git_refs() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (_store, _, app) = server().await;
     create_project(&app, PATH).await;
     let mut objects = Objects::new();
     let file = objects.raw(ObjectKind::File, b"hello\n");
@@ -394,8 +391,7 @@ async fn push_requires_names_that_are_git_refs() {
 
 #[tokio::test]
 async fn push_validates_ref_targets_and_commit_ids() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (_store, _, app) = server().await;
     create_project(&app, PATH).await;
     let mut objects = Objects::new();
     let file = objects.raw(ObjectKind::File, b"hello\n");
@@ -475,8 +471,7 @@ async fn push_validates_ref_targets_and_commit_ids() {
 
 #[tokio::test]
 async fn git_origin_commits_round_trip() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (_store, _, app) = server().await;
     create_project(&app, PATH).await;
 
     let mut objects = Objects::new();
@@ -528,8 +523,7 @@ async fn git_origin_commits_round_trip() {
 
 #[tokio::test]
 async fn project_paths_and_pagination() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (_store, _, app) = server().await;
     let paths = ["alice/a", "alice/b", "alice/b-x", "alice-x/e", "bob/x"];
     for path in paths.iter().rev() {
         let info = create_project(&app, path).await;
@@ -617,7 +611,7 @@ async fn inline_pack_push() {
         PATH,
         pb::PushRequest {
             bookmarks: vec![update("main", None, Some(&commit))],
-            pack: Bytes::from(objects.finish()),
+            pack: objects.finish(),
             ..Default::default()
         },
     )
@@ -638,7 +632,7 @@ async fn inline_pack_push() {
     let c2 = objects.commit(2, &[&commit], &tree, "big");
     let request = pb::PushRequest {
         bookmarks: vec![update("main", Some(&commit), Some(&c2))],
-        pack: Bytes::from(objects.finish()),
+        pack: objects.finish(),
         ..Default::default()
     };
     let (status, error) = call_err(
@@ -656,12 +650,11 @@ async fn inline_pack_push() {
 /// installed `shl` names every bookmark that it pushes, as does the text that the server generates.
 #[tokio::test]
 async fn long_texts_of_a_push_are_shortened_in_the_log() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (_store, _, app) = server().await;
     create_project(&app, PATH).await;
     let mut objects = Objects::new();
     let commit = objects.commit_files(1, &[], "one", &[("a.txt", "a\n")]);
-    let pack = Bytes::from(objects.finish());
+    let pack = objects.finish();
     let names: Vec<String> = (0..150)
         .map(|n| format!("nea/{n:03}-{}", "ü".repeat(20)))
         .collect();
@@ -707,8 +700,7 @@ async fn long_texts_of_a_push_are_shortened_in_the_log() {
 
 #[tokio::test]
 async fn inline_pack_delta_bases_in_named_packs() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (_store, _, app) = server().await;
     create_project(&app, PATH).await;
 
     let v1 = random_text(8000, 0x2545f491);
@@ -729,7 +721,7 @@ async fn inline_pack_delta_bases_in_named_packs() {
     let t2 = objects.tree_entries(&[("100644", "f", &f2)]);
     let c2_body = commit_body(&t2, &[&c1], COMMIT_TIME, "", "two\n");
     let c2 = objects.delta(ObjectKind::Commit, &c2_body, (&c1, &c1_body));
-    let inline = Bytes::from(objects.finish());
+    let inline = objects.finish();
 
     // Without naming pack A, the bases are missing.
     let request = pb::PushRequest {
@@ -769,8 +761,7 @@ async fn inline_pack_delta_bases_in_named_packs() {
 
 #[tokio::test]
 async fn delta_bases_across_packs() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (store, _, app) = server().await;
     create_project(&app, PATH).await;
 
     let v1 = random_text(8000, 0x2545f491);
@@ -883,8 +874,7 @@ async fn errors_are_protobuf() {
 
 #[tokio::test]
 async fn browsers_get_protobuf_bodies_as_json_text() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (_store, _, app) = server().await;
     let browser = |uri: &'static str| {
         let app = app.clone();
         async move {
@@ -915,8 +905,7 @@ async fn browsers_get_protobuf_bodies_as_json_text() {
 
 #[tokio::test]
 async fn uploads_validate_known_objects_has_is_capped_and_etags_match_loosely() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (_store, _, app) = server().await;
     create_project(&app, PATH).await;
     let mut objects = Objects::new();
     let file = objects.raw(ObjectKind::File, b"published content\n");
@@ -986,8 +975,7 @@ async fn uploads_validate_known_objects_has_is_capped_and_etags_match_loosely() 
 
 #[tokio::test]
 async fn fetch_failures_end_in_an_abort_record_when_the_client_handles_them() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (store, _, app) = server().await;
     create_project(&app, PATH).await;
     let mut objects = Objects::new();
     let file = objects.raw(ObjectKind::File, &random_text(4096, 7));
@@ -1119,8 +1107,7 @@ async fn packs_are_compacted_and_other_processes_rebuild() {
 #[tokio::test]
 async fn reads_are_copies_deltas_forwarded_and_clones_cached() {
     use shelter_proto::pack::Encoding;
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (store, _, app) = server().await;
     let project = ProjectId::from_bytes(&create_project(&app, PATH).await.project_id).unwrap();
 
     let v1 = random_text(8000, 0x2545f491);
@@ -1232,8 +1219,7 @@ async fn reads_are_copies_deltas_forwarded_and_clones_cached() {
 
 #[tokio::test]
 async fn clones_redirect_to_immutable_snapshots_and_listing_is_cheap() {
-    let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let (store, _, app) = server().await;
     let create = pb::CreateProjectRequest {
         object_format: Some(git_format()),
         description: "demo project".into(),
@@ -1355,8 +1341,7 @@ fn outcomes(response: &pb::PushResponse) -> Vec<(pb::RefKind, Outcome, &str)> {
 
 #[tokio::test]
 async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writers() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
+    let (_store, state, _) = server().await;
     let registry = state.registry.clone();
     let app = super::router(state);
     create_project(&app, PATH).await;
@@ -1613,7 +1598,7 @@ async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writer
         .await
         .unwrap();
     assert!(response.accepted, "{response:?}");
-    assert_eq!(project.current_op().added_pins, [c3.clone()]);
+    assert_eq!(project.current_op().added_pins, std::slice::from_ref(&c3));
     assert_eq!(*project.pinned_commits(), [c3.clone()].into());
 
     // Extra pins that are pinned already write nothing.
@@ -1645,7 +1630,7 @@ async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writer
     .await;
     assert!(closed.accepted, "{closed:?}");
     assert!(project.current_view().proposals.is_empty());
-    assert_eq!(project.current_op().added_pins, [c1.clone()]);
+    assert_eq!(project.current_op().added_pins, std::slice::from_ref(&c1));
     assert_eq!(*project.pinned_commits(), [c1.clone(), c3.clone()].into());
     assert_eq!(clone_location().await, clone_before);
 }
@@ -1655,9 +1640,7 @@ async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writer
 /// Git accepts an API token as the HTTP Basic password. Wrong credentials are always refused.
 #[tokio::test]
 async fn protocol_and_git_requests_need_an_api_token() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
+    let (_store, state, app) = server().await;
     create_project(&app, PATH).await;
     let bob = super::user_with_token(&state, "bob", false).await;
 
@@ -1741,9 +1724,7 @@ async fn protocol_and_git_requests_need_an_api_token() {
 async fn creates_need_the_callers_owner_segment_and_writes_a_maintainer() {
     use sea_orm::EntityTrait as _;
 
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
+    let (_store, state, app) = server().await;
     let bob = super::user_with_token(&state, "bob", false).await;
     let carol = super::user_with_token(&state, "carol", false).await;
     let create = pb::CreateProjectRequest {
@@ -1843,9 +1824,7 @@ async fn creates_need_the_callers_owner_segment_and_writes_a_maintainer() {
 async fn default_bookmark_changes_need_a_project_admin() {
     use sea_orm::{ActiveModelTrait as _, ActiveValue::Set};
 
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
+    let (_store, state, app) = server().await;
     let info = create_project(&app, PATH).await;
     let alice = super::user_with_token(&state, "alice", false).await;
     let bob = super::user_with_token(&state, "bob", false).await;
@@ -1923,9 +1902,7 @@ async fn default_bookmark_changes_need_a_project_admin() {
 /// `unsigned_commits`). Other bookmarks take any caller.
 #[tokio::test]
 async fn trunk_pushes_need_a_project_admin_and_follow_the_trunk_rules() {
-    let store = TestStore::new().await;
-    let state = store.state(Limits::default()).await;
-    let app = super::router(state.clone());
+    let (_store, state, app) = server().await;
     create_project(&app, PATH).await;
     let alice = super::user_with_token(&state, "alice", false).await;
     let bob = super::user_with_token(&state, "bob", false).await;

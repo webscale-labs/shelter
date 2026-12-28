@@ -17,9 +17,6 @@
 
 use std::path::Path;
 use std::path::PathBuf;
-use std::time::Duration;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
 use anyhow::Context as _;
 use jj_lib::lock::FileLock;
@@ -28,9 +25,9 @@ use serde::Serialize;
 
 use crate::fsutil;
 
-/// Uploads older than this are not reused (the server may have collected
-/// unpublished packs by then).
-const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Uploads older than this, in seconds, are not reused (the server may have
+/// collected unpublished packs by then).
+const MAX_AGE: i64 = 24 * 60 * 60;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -44,7 +41,7 @@ impl PendingFile {
         let mut file: Self = fsutil::read_if_exists(path)?
             .and_then(|text| toml::from_str(&text).ok())
             .unwrap_or_default();
-        let cutoff = now().saturating_sub(MAX_AGE.as_secs());
+        let cutoff = chrono::Utc::now().timestamp() - MAX_AGE;
         file.uploads.retain(|upload| upload.uploaded_at >= cutoff);
         Ok(file)
     }
@@ -58,19 +55,12 @@ pub struct PendingUpload {
     /// Hex IDs of the commits contained in the packs.
     pub commits: Vec<String>,
     /// Seconds since the Unix epoch.
-    pub uploaded_at: u64,
+    pub uploaded_at: i64,
 }
 
 pub struct PendingPacks {
     path: PathBuf,
     file: PendingFile,
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 impl PendingPacks {
@@ -112,7 +102,7 @@ impl PendingPacks {
             uploads.push(PendingUpload {
                 packs: vec![pack],
                 commits,
-                uploaded_at: now(),
+                uploaded_at: chrono::Utc::now().timestamp(),
             });
         })
     }
@@ -135,7 +125,7 @@ mod tests {
 
     #[test]
     fn round_trip_and_expiry() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = shelter_testing::temp_dir();
         let mut pending = PendingPacks::load(dir.path(), "origin").unwrap();
         let mut other = PendingPacks::load(dir.path(), "origin").unwrap();
         assert!(pending.uploads().is_empty());

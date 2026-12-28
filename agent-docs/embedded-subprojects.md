@@ -70,7 +70,7 @@ The other refusals are `400 bad_wiki_version`, `404 wiki_not_found`, and `404 wi
 
 **Publishing order.** The release and the wiki bookmark live in different stores, so they can't share a transaction. The bookmark is created after everything else but the release row, and the row and the pin are written in one transaction. A failure in between leaves an ordinary bookmark, which a second try pins where it is. The module documentation of `src/server/releases.rs` has all steps.
 
-**Races.** The transaction of the pin reads the wiki's latest operation and refuses a bookmark that has moved or gone since it was looked up (`409 stale_state`). A push or a merge reads the pins, and its operation is written only if they are still the same (`Storage::publish_op_under`). So whichever comes first, a stored pin has its bookmark, and the bookmark is protected. This also holds between several server processes.
+**Races.** The transaction of the pin reads the wiki's latest operation and refuses a bookmark that has moved or gone since it was looked up (`409 stale_state`). A push or a merge reads the pins, and its operation is written only if they are still the same (`Storage::publish_checked`). So whichever comes first, a stored pin has its bookmark, and the bookmark is protected. This also holds between several server processes.
 
 ## Proposals
 

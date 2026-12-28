@@ -6,7 +6,6 @@
 //! its new folders must work in a URL and in every checkout, which [`names`] decides. Files that
 //! exist keep whatever name they have.
 
-use bytes::Bytes;
 use jj_lib::backend::ChangeId;
 use jj_lib::backend::CommitId;
 use jj_lib::backend::TreeValue;
@@ -209,7 +208,7 @@ impl Snapshot {
             };
             let now = value(&commit).await?;
             if let Some(Some(TreeValue::File { id, .. })) = now.as_resolved()
-                && id.as_bytes() == Bytes::from(edited)
+                && id.as_bytes() == edited
             {
                 return Ok(Since::Edited);
             }

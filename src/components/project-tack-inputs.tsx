@@ -3,16 +3,14 @@
 import * as React from "react";
 import type { TackView } from "$/tack";
 import { ClaimedSigner } from "@/components/ci/lock-diff";
-import { Time } from "@/components/time";
+import { InputRow } from "@/components/flake-input-row";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { otherHost } from "@/lib/flake";
-import { shortId } from "@/lib/format";
 import { changeHref, projectHref } from "@/lib/project-route";
 import {
   type TackPin,
   tackInputs,
-  tackPinDiagnostic,
   tackSourceLabel,
   tackUpstreamUrls,
 } from "@/lib/tack";
@@ -163,29 +161,25 @@ function GroupChip({ active, onClick, label }: { active: boolean; onClick: () =>
   );
 }
 
-function TackPinRow({ pin }: { pin: TackPin }) {
-  const date = modifiedDate(pin.locked?.lastModified ?? null);
-  const pinType = pin.declared?.pinType;
-  const shelterProject = pin.declared?.shelterProject ?? null;
-  const lockedRev = pin.locked?.rev ?? null;
-  const upstream = shelterProject === null ? tackUpstreamUrls(pin.locked) : { repoUrl: null, revUrl: null };
-  const host = otherHost(pin.locked?.kind ?? null, pin.locked?.host);
-  const diag = tackPinDiagnostic(pin);
+function TackPinRow({ pin: { name, declared, locked, declaredUrl } }: { pin: TackPin }) {
+  const pinType = declared?.pinType;
+  const shelterProject = declared?.shelterProject ?? null;
+  const rev = locked?.rev ?? null;
+  const frozen = declared?.frozen ?? null;
+  const host = otherHost(locked?.kind ?? null, locked?.host);
+  const urls =
+    shelterProject === null
+      ? tackUpstreamUrls(locked)
+      : { repoUrl: projectHref(shelterProject), revUrl: rev && changeHref(shelterProject, rev) };
   return (
-    <div className="flex min-w-0 items-center gap-1.5">
-      <div className="flex min-w-0 flex-col gap-px text-caption leading-4">
-        <span className="flex flex-wrap items-center gap-1 font-mono font-bold text-foreground">
-          {shelterProject !== null ? (
-            <a href={projectHref(shelterProject)} className="hover:underline">
-              {pin.name}
-            </a>
-          ) : upstream.repoUrl !== null ? (
-            <a href={upstream.repoUrl} target="_blank" rel="noreferrer" className="hover:underline">
-              {pin.name}
-            </a>
-          ) : (
-            pin.name
-          )}
+    <InputRow
+      name={name}
+      source={shelterProject ?? tackSourceLabel({ name, declared, locked, declaredUrl })}
+      rev={rev}
+      {...urls}
+      lastModified={locked?.lastModified ?? null}
+      badges={
+        <>
           {shelterProject !== null && (
             <Badge tone="outline" size="sm" title={`Hosted on this Shelter server: ${shelterProject}`}>
               shelter
@@ -201,78 +195,29 @@ function TackPinRow({ pin }: { pin: TackPin }) {
               {pinType}
             </Badge>
           )}
-          {pin.declared?.frozen && (
-            <Badge tone="warning" size="sm" title={`frozen: ${pin.declared.frozen}`}>
+          {frozen && (
+            <Badge tone="warning" size="sm" title={`frozen: ${frozen}`}>
               frozen
             </Badge>
           )}
-          {diag.unlocked && (
+          {declared?.topFollows === null && locked === undefined && (
             <Badge tone="warning" size="sm" title="Declared in .tack/pins.toml with no entry in .tack/pins.lock.json">
               unlocked
             </Badge>
           )}
-          {diag.frozenMismatch && (
+          {frozen !== null && frozen !== "true" && rev !== null && !rev.startsWith(frozen) && (
             <Badge tone="danger" size="sm" title="Locked revision does not match the frozen revision in pins.toml">
               frozen drift
             </Badge>
           )}
-          {pin.locked?.claimedSigner && <ClaimedSigner name={pin.locked.claimedSigner} />}
-          {pin.locked?.patched && (
+          {locked?.claimedSigner && <ClaimedSigner name={locked.claimedSigner} />}
+          {locked?.patched && (
             <Badge tone="outline" size="sm">
               patched
             </Badge>
           )}
-        </span>
-        {shelterProject !== null ? (
-          <span className="truncate font-mono text-muted-foreground">
-            <a href={projectHref(shelterProject)} className="hover:text-foreground hover:underline">
-              {shelterProject}
-            </a>
-            {lockedRev && (
-              <>
-                {" @ "}
-                <a href={changeHref(shelterProject, lockedRev)} className="hover:text-foreground hover:underline">
-                  {shortId(lockedRev)}
-                </a>
-              </>
-            )}
-          </span>
-        ) : (
-          <span className="truncate font-mono text-muted-foreground" title={tackSourceLabel(pin)}>
-            {upstream.repoUrl ? (
-              <a href={upstream.repoUrl} target="_blank" rel="noreferrer" className="hover:text-foreground hover:underline">
-                {tackSourceLabel(pin)}
-              </a>
-            ) : (
-              tackSourceLabel(pin)
-            )}
-            {lockedRev && (
-              <>
-                {" @ "}
-                {upstream.revUrl ? (
-                  <a href={upstream.revUrl} target="_blank" rel="noreferrer" className="hover:text-foreground hover:underline">
-                    {shortId(lockedRev)}
-                  </a>
-                ) : (
-                  shortId(lockedRev)
-                )}
-              </>
-            )}
-          </span>
-        )}
-      </div>
-      <div className="flex-1" />
-      {date && (
-        <span className="shrink-0 text-caption text-muted-foreground">
-          <Time value={date.toISOString()} />
-        </span>
-      )}
-    </div>
+        </>
+      }
+    />
   );
-}
-
-function modifiedDate(seconds: number | null): Date | null {
-  if (seconds === null || seconds <= 0 || seconds > 8_640_000_000_000) return null;
-  const date = new Date(seconds * 1000);
-  return Number.isNaN(date.getTime()) ? null : date;
 }

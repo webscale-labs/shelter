@@ -6,15 +6,16 @@ use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, bail, ensure};
+use shelter_effects::checkout::set_mtimes;
 
 /// Maximum uncompressed tar size accepted from Shelter (128 MiB).
-pub const MAX_SOURCE_TAR_BYTES: usize = 128 << 20;
+const MAX_SOURCE_TAR_BYTES: usize = 128 << 20;
 
 /// Maximum files/entries in a single extracted checkout.
-pub const MAX_SOURCE_ENTRIES: usize = 20_000;
+const MAX_SOURCE_ENTRIES: usize = 20_000;
 
 /// Decompresses a `.tar.gz` byte buffer with a strict upper bound on output bytes.
-pub fn gunzip_bounded(input: &[u8], limit: usize) -> anyhow::Result<Vec<u8>> {
+fn gunzip_bounded(input: &[u8], limit: usize) -> anyhow::Result<Vec<u8>> {
     let mut inflate = zlib_rs::Inflate::new(true, 16 + 15);
     let mut out = Vec::new();
     let mut in_pos = 0usize;
@@ -129,51 +130,6 @@ fn strip_source_prefix(raw: &Path) -> anyhow::Result<PathBuf> {
     Ok(out)
 }
 
-fn set_mtimes(path: &Path, mtime: u64) -> std::io::Result<()> {
-    if path.symlink_metadata()?.is_dir() {
-        for entry in std::fs::read_dir(path)? {
-            set_mtimes(&entry?.path(), mtime)?;
-        }
-    }
-    let time = filetime::FileTime::from_unix_time(mtime.cast_signed(), 0);
-    filetime::set_symlink_file_times(path, time, time)
-}
-
-/// Returns true if `source` contains a regular `flake.nix` or a regular `.tack/pins.toml` paired
-/// with a regular `ci.nix` or `default.nix`.
-pub fn has_nix_entrypoint(source: &Path) -> anyhow::Result<bool> {
-    match source.join("flake.nix").symlink_metadata() {
-        Ok(meta) => {
-            ensure!(meta.is_file(), "The root flake.nix is not a regular file");
-            return Ok(true);
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
-    let tack_dir = source.join(".tack");
-    match tack_dir.symlink_metadata() {
-        Ok(meta) => ensure!(meta.is_dir(), "The root .tack entry is not a directory"),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err.into()),
-    }
-    match tack_dir.join("pins.toml").symlink_metadata() {
-        Ok(meta) => ensure!(meta.is_file(), ".tack/pins.toml is not a regular file"),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err.into()),
-    }
-    for name in ["ci.nix", "default.nix"] {
-        match source.join(name).symlink_metadata() {
-            Ok(meta) => {
-                ensure!(meta.is_file(), "The root {name} is not a regular file");
-                return Ok(true);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err.into()),
-        }
-    }
-    Ok(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,7 +159,7 @@ mod tests {
     }
 
     #[test]
-    fn extracts_valid_source_tar_gz_and_detects_flake() {
+    fn extracts_valid_source_tar_gz() {
         let mut tar = tar::Builder::new(Vec::new());
         let data = b"{ outputs = _: {}; }";
         let mut hdr = tar::Header::new_gnu();
@@ -215,9 +171,8 @@ mod tests {
             .unwrap();
         let gz = gzip(&tar.into_inner().unwrap());
 
-        let dest = tempfile::tempdir().unwrap();
+        let dest = shelter_testing::temp_dir();
         extract_source_tar_gz(&gz, dest.path()).unwrap();
-        assert!(has_nix_entrypoint(dest.path()).unwrap());
         assert_eq!(
             std::fs::read_to_string(dest.path().join("flake.nix")).unwrap(),
             "{ outputs = _: {}; }"

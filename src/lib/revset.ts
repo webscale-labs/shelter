@@ -12,7 +12,7 @@ export type RevsetRefs = {
  * Whether `text` is one jj symbol, such as `v0.4.1`, `main@origin`, or `feat/x`, that a range or
  * a suggestion may use as it is. A trailing `-` or `+` would be an operator, and `..` a range.
  */
-export function isBareSymbol(text: string): boolean {
+function isBareSymbol(text: string): boolean {
   return /^[\w@](?:[\w./@+-]*[\w@])?$/.test(text) && !text.includes("..");
 }
 

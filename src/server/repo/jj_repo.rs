@@ -216,7 +216,7 @@ pub fn backend_err(err: BackendError) -> ApiError {
     }
     match &err {
         BackendError::Other(other) if other.is::<Cancelled>() => JobError::TimedOut.into(),
-        BackendError::Other(other) if other.is::<Busy>() => Busy::new().into(),
+        BackendError::Other(other) if other.is::<Busy>() => Busy::counted().into(),
         BackendError::ObjectNotFound {
             object_type, hash, ..
         } => ApiError::not_found(

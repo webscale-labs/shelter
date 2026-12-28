@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use jj_lib::backend::{ChangeId, CommitId};
 use jj_lib::object_id::ObjectId as _;
@@ -10,6 +11,7 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ActiveValue::Unchanged, ColumnTrait, ConnectionTrait,
     DbErr, EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, RelationTrait as _,
+    SelectTwo,
 };
 use shelter_proto::pb;
 
@@ -18,7 +20,7 @@ use crate::server::entities::{
     proposal, proposal_event, proposal_issue, proposal_merge_group, proposal_revision, work_item,
 };
 use crate::server::enums::{
-    ProposalEventKind, ProposalGroupState, ProposalSourceKind, ProposalState, WorkItemKind,
+    ProposalEventKind, ProposalGroupState, ProposalSourceKind, ProposalState,
 };
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::project::Project;
@@ -52,6 +54,22 @@ pub fn project_id(project: &Project) -> ProjectId {
     ProjectId::from_uuid(project.id.uuid())
 }
 
+/// The proposals of a project.
+fn of_project(project_id: &ProjectId) -> SelectTwo<proposal::Entity, work_item::Entity> {
+    proposal::Entity::find()
+        .find_also_related(work_item::Entity)
+        .filter(work_item::Column::ProjectId.eq(project_id.clone()))
+}
+
+/// The rows of `query`, by ascending number.
+async fn read<C: ConnectionTrait>(
+    db: &C,
+    query: SelectTwo<proposal::Entity, work_item::Entity>,
+) -> Result<Vec<Row>, DbErr> {
+    let found = query.order_by_asc(work_item::Column::ScopedId).all(db);
+    Ok(rows(found.await?))
+}
+
 fn rows(found: Vec<(proposal::Model, Option<work_item::Model>)>) -> Vec<Row> {
     found
         .into_iter()
@@ -66,14 +84,8 @@ fn rows(found: Vec<(proposal::Model, Option<work_item::Model>)>) -> Vec<Row> {
 
 /// The draft and open proposals of a project, oldest first.
 pub async fn active<C: ConnectionTrait>(db: &C, project_id: &ProjectId) -> Result<Vec<Row>, DbErr> {
-    let found = proposal::Entity::find()
-        .find_also_related(work_item::Entity)
-        .filter(work_item::Column::ProjectId.eq(project_id.clone()))
-        .filter(proposal::Column::State.is_in(ACTIVE))
-        .order_by_asc(work_item::Column::ScopedId)
-        .all(db)
-        .await?;
-    Ok(rows(found))
+    let active = proposal::Column::State.is_in(ACTIVE);
+    read(db, of_project(project_id).filter(active)).await
 }
 
 /// The `limit` newest anonymous proposals of a project that `author` opened to the bookmark `to`, in
@@ -85,9 +97,7 @@ pub async fn opened<C: ConnectionTrait>(
     to: &str,
     limit: u64,
 ) -> Result<Vec<(Row, String)>, DbErr> {
-    let found = proposal::Entity::find()
-        .find_also_related(work_item::Entity)
-        .filter(work_item::Column::ProjectId.eq(project_id.clone()))
+    let found = of_project(project_id)
         .filter(proposal::Column::AuthorId.eq(author.clone()))
         .filter(proposal::Column::ToBookmark.eq(to))
         .filter(proposal::Column::SourceKind.eq(ProposalSourceKind::Anonymous))
@@ -147,15 +157,10 @@ pub async fn merged_after<C: ConnectionTrait>(
     project_id: &ProjectId,
     after: i64,
 ) -> Result<Vec<Row>, DbErr> {
-    let found = proposal::Entity::find()
-        .find_also_related(work_item::Entity)
-        .filter(work_item::Column::ProjectId.eq(project_id.clone()))
+    let merged = of_project(project_id)
         .filter(proposal::Column::State.eq(ProposalState::Merged))
-        .filter(proposal::Column::LastOpSeq.gt(after))
-        .order_by_asc(work_item::Column::ScopedId)
-        .all(db)
-        .await?;
-    Ok(rows(found))
+        .filter(proposal::Column::LastOpSeq.gt(after));
+    read(db, merged).await
 }
 
 /// The proposals of a project with a merge intent (`pending_merge`), whatever their state,
@@ -164,14 +169,8 @@ pub async fn pending<C: ConnectionTrait>(
     db: &C,
     project_id: &ProjectId,
 ) -> Result<Vec<Row>, DbErr> {
-    let found = proposal::Entity::find()
-        .find_also_related(work_item::Entity)
-        .filter(work_item::Column::ProjectId.eq(project_id.clone()))
-        .filter(proposal::Column::PendingMerge.is_not_null())
-        .order_by_asc(work_item::Column::ScopedId)
-        .all(db)
-        .await?;
-    Ok(rows(found))
+    let pending = proposal::Column::PendingMerge.is_not_null();
+    read(db, of_project(project_id).filter(pending)).await
 }
 
 /// The proposal `#number` of a project.
@@ -180,14 +179,9 @@ pub async fn by_number<C: ConnectionTrait>(
     project_id: &ProjectId,
     number: i32,
 ) -> Result<Option<Row>, DbErr> {
-    let found = proposal::Entity::find()
-        .find_also_related(work_item::Entity)
-        .filter(work_item::Column::ProjectId.eq(project_id.clone()))
-        .filter(work_item::Column::ScopedId.eq(number))
-        .filter(work_item::Column::Kind.eq(WorkItemKind::Proposal))
-        .all(db)
-        .await?;
-    Ok(rows(found).pop())
+    let numbered = work_item::Column::ScopedId.eq(number);
+    let found = read(db, of_project(project_id).filter(numbered)).await?;
+    Ok(found.into_iter().next())
 }
 
 /// The latest revision of a proposal.
@@ -246,6 +240,25 @@ pub async fn groups<C: ConnectionTrait>(
         .order_by_asc(proposal_merge_group::Column::Id)
         .all(db)
         .await
+}
+
+/// The merged groups among `groups`, in merge order.
+pub fn merged(groups: &[proposal_merge_group::Model]) -> Vec<&proposal_merge_group::Model> {
+    let mut merged: Vec<&proposal_merge_group::Model> = groups
+        .iter()
+        .filter(|group| group.state == ProposalGroupState::Merged)
+        .collect();
+    merged.sort_by_key(|group| group.merge_order);
+    merged
+}
+
+/// The original change IDs (reverse hex) that a merged group landed, oldest first.
+pub fn merged_changes(group: &proposal_merge_group::Model) -> Vec<String> {
+    group
+        .merged_change_ids
+        .as_ref()
+        .and_then(|ids| serde_json::from_value(ids.clone()).ok())
+        .unwrap_or_default()
 }
 
 /// The unmerged cut rows among `groups` (every row with a boundary that has not landed).
@@ -311,13 +324,11 @@ pub async fn set_drafts<C: ConnectionTrait>(
     db: &C,
     proposal_id: &ProposalId,
     states: &[(Option<ChangeId>, ProposalGroupState)],
-    now: DateTime<Utc>,
 ) -> Result<(), DbErr> {
     for (boundary, state) in states {
         let column = proposal_merge_group::Column::BoundaryChangeId;
         proposal_merge_group::Entity::update_many()
             .col_expr(proposal_merge_group::Column::State, Expr::value(*state))
-            .col_expr(proposal_merge_group::Column::UpdatedAt, Expr::value(now))
             .filter(proposal_merge_group::Column::ProposalId.eq(proposal_id.clone()))
             .filter(proposal_merge_group::Column::State.ne(ProposalGroupState::Merged))
             .filter(proposal_merge_group::Column::State.ne(*state))
@@ -372,6 +383,37 @@ pub fn view_target<'a>(
     shelter_proto::refs::find_ref(refs, name).and_then(|found| found.target.as_ref())
 }
 
+/// The commit of the ref `name` of `kind` in `view`; `None` if it is missing or conflicted.
+pub fn ref_commit(view: &pb::View, kind: pb::RefKind, name: &str) -> Option<CommitId> {
+    let id = view_target(view, kind, name)?.as_normal()?;
+    Some(CommitId::new(id.to_vec()))
+}
+
+pub fn id_bytes(id: &CommitId) -> Bytes {
+    Bytes::copy_from_slice(id.as_bytes())
+}
+
+/// The target of a ref that is at the commit `id`.
+pub fn normal(id: &CommitId) -> pb::RefTarget {
+    pb::RefTarget::normal(id_bytes(id))
+}
+
+/// The update of the ref `name` from `expected` to the commit `new`; `None` is no ref.
+pub fn ref_update(
+    kind: pb::RefKind,
+    name: &str,
+    expected: Option<pb::RefTarget>,
+    new: Option<&CommitId>,
+) -> (pb::RefKind, pb::RefUpdate) {
+    let update = pb::RefUpdate {
+        name: name.to_owned(),
+        expected,
+        new_target: new.map(normal),
+        force: false,
+    };
+    (kind, update)
+}
+
 /// The kind of ref a proposal source of `kind` names.
 pub fn ref_kind(kind: ProposalSourceKind) -> pb::RefKind {
     match kind {
@@ -392,9 +434,6 @@ pub async fn link_issues<C: ConnectionTrait>(
     issues: &[IssueId],
     now: DateTime<Utc>,
 ) -> Result<(), DbErr> {
-    if issues.is_empty() {
-        return Ok(());
-    }
     proposal_issue::Entity::insert_many(issues.iter().map(|issue_id| {
         proposal_issue::ActiveModel {
             proposal_id: Set(proposal_id.clone()),

@@ -10,13 +10,14 @@ use shelter_proto::runner::{
 };
 use treat::axum::body::{Body, to_bytes};
 use treat::axum::http::{HeaderMap, StatusCode, header};
-use treat::axum::response::Response;
+use treat::axum::response::IntoResponse;
 
 use super::TestUser;
 use super::fixture::ProjectFixture;
 use super::objects::Objects;
 use super::update;
 use crate::server::ci_runner_api;
+use crate::server::ci_runner_files;
 use crate::server::ci_runners;
 use crate::server::enums::ProjectVisibility;
 use crate::server::project_data::ProjectFiles;
@@ -101,7 +102,7 @@ pub(crate) fn index(documents: Vec<DocumentProto>) -> IndexProto {
 
 /// Ingests `index` as the output `scip.x86_64-linux.main` of `commit`, as a trunk job does.
 async fn ingest(f: &ProjectFixture, project: &ProjectId, commit: &str, index: &IndexProto) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = shelter_testing::temp_dir();
     let file = dir.path().join("index.scip");
     std::fs::write(&file, index.encode_to_vec()).unwrap();
     let log = scip_index::ingest(
@@ -129,7 +130,7 @@ fn built(index: Result<std::path::PathBuf, String>) -> ScipResult {
 impl ProjectFixture {
     async fn id_of(&self, path: &str) -> ProjectId {
         let path = ProjectPath::parse(path).unwrap();
-        rows::project_id(&*self.state.registry.get(&path).await.unwrap())
+        rows::project_id(&self.state.registry.get(&path).await.unwrap())
     }
 
     /// Creates the project `path` of alice's.
@@ -232,7 +233,6 @@ fn lock(f: &ProjectFixture, pins: &[(&str, &str)]) -> String {
 struct Pinned {
     f: ProjectFixture,
     api: ProjectId,
-    web: ProjectId,
     pinned: String,
     newest: String,
     commit: String,
@@ -273,7 +273,6 @@ impl Pinned {
         Self {
             f,
             api,
-            web,
             pinned,
             newest,
             commit,
@@ -409,12 +408,12 @@ async fn the_first_project_with_a_package_keeps_it_and_an_override_wins() {
         "lib.rs".to_owned(),
         2,
     );
-    assert_eq!(find().await, [owned.clone()]);
+    assert_eq!(find().await, std::slice::from_ref(&owned));
 
     treat::assets::sqlx::query(
         "INSERT INTO shelter_scip_packages
-             (project_id, manager, package_name, target_project_path, target_project_id, is_override)
-         VALUES (?, 'cargo', 'alice-api', 'alice/copy', ?, 1)",
+             (project_id, manager, package_name, target_project_id)
+         VALUES (?, 'cargo', 'alice-api', ?)",
     )
     .bind(other.as_str())
     .bind(copy.as_str())
@@ -679,7 +678,8 @@ fn json(value: &impl serde::Serialize) -> Body {
     Body::from(serde_json::to_vec(value).unwrap())
 }
 
-async fn read<T: serde::de::DeserializeOwned>(reply: Response) -> T {
+async fn read<T: serde::de::DeserializeOwned>(reply: impl IntoResponse) -> T {
+    let reply = reply.into_response();
     let status = reply.status();
     let body = to_bytes(reply.into_body(), 1 << 20).await.unwrap();
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
@@ -747,7 +747,7 @@ async fn a_trunk_build_with_a_scip_output_leads_to_definitions() {
         &[(0, 7, 13, VERIFY, true), (1, 15, 21, VERIFY, false)],
     );
     let bytes = index(vec![lib]).encode_to_vec();
-    let sent = ci_runner_api::handle_put_file(
+    let sent = ci_runner_files::handle_put_file(
         &f.state,
         lease(),
         &job.job_id,
@@ -756,7 +756,8 @@ async fn a_trunk_build_with_a_scip_output_leads_to_definitions() {
         Body::from(bytes),
     )
     .await;
-    assert!(sent.status().is_success(), "{}", sent.status());
+    let sent = sent.into_response().status();
+    assert!(sent.is_success(), "{sent}");
     let done = CompleteRequest {
         manifest_json: Some(manifest),
         image_id: Some("image".into()),
@@ -764,7 +765,7 @@ async fn a_trunk_build_with_a_scip_output_leads_to_definitions() {
         ..CompleteRequest::new(RunnerJobStatus::Passed, "built\n")
     };
     let reply = ci_runner_api::handle_complete(&f.state, lease(), &job.job_id, json(&done)).await;
-    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(reply.into_response().status(), StatusCode::OK);
 
     let (_, status) = f.scip(&f.alice, "alice/web", "status", &[]).await;
     assert_eq!(status["latestCommitId"], commit, "{status}");
@@ -810,7 +811,7 @@ async fn the_index_of_another_system_adds_to_the_one_of_a_commit() {
     f.push_to("alice/web", objects, None, &commit).await;
     let commit = hex::encode(commit);
     let (go, rust) = ("x gomod web-go 1 alpha().", "x cargo web 1 beta().");
-    let dir = tempfile::tempdir().unwrap();
+    let dir = shelter_testing::temp_dir();
     let ingest = async |system: &str, documents: Vec<DocumentProto>, failed: &[&str]| {
         let file = dir.path().join(system);
         std::fs::write(&file, index(documents).encode_to_vec()).unwrap();
@@ -868,7 +869,7 @@ async fn a_dev_shell_makes_no_index_for_a_flake_that_does() {
     let commit = objects.commit_files(1, &[], "web", &[("Cargo.toml", "")]);
     f.push_to("alice/web", objects, None, &commit).await;
     let commit = hex::encode(commit);
-    let output = |kind: &str, system: &str, name: &str| crate::server::ci_automation::FlakeOutput {
+    let output = |kind: &str, system: &str, name: &str| crate::server::ci_manifest::FlakeOutput {
         kind: kind.into(),
         system: Some(system.into()),
         name: name.into(),

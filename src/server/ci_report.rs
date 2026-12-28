@@ -141,9 +141,9 @@ impl CheckReport {
     }
 }
 
-/// What a [`CheckRun`](super::ci::CheckRun) tells about its [`CheckReport`]. A report can take 256 KiB, and an open page
-/// renders again at each change in its project, so it asks for the results with
-/// [`proposal_check_report`](super::ci::proposal_check_report), once for each `id`.
+/// What a [`CheckRun`](super::ci::CheckRun) tells about its [`CheckReport`]. A report can take
+/// 256 KiB, and an open page renders again at each change in its project, so it asks for the results
+/// with [`proposal_check_report`](super::ci::proposal_check_report), once for each `id`.
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckReportHead {
@@ -153,7 +153,7 @@ pub struct CheckReportHead {
 }
 
 impl CheckReportHead {
-    /// The head of a report as stored, or `None` for one from before reports had a summary.
+    /// The head of a report as stored.
     pub(crate) fn of(json: &str) -> Option<Self> {
         #[derive(serde::Deserialize)]
         struct Report {

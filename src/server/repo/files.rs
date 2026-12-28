@@ -249,9 +249,7 @@ impl Snapshot {
         })
         .await
     }
-}
 
-impl Snapshot {
     /// The ID of the file at `path` in `commit`; `None` if there is no file, or a conflict.
     pub async fn file_id(&self, commit: &CommitId, path: &RepoPath) -> ApiResult<Option<FileId>> {
         let commit = commit.clone();

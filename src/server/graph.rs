@@ -10,6 +10,7 @@
 use std::collections::BinaryHeap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -191,69 +192,27 @@ impl CommitGraph {
         haves: &[NodeIndex],
         shallow: &HashSet<NodeIndex>,
     ) -> Vec<NodeIndex> {
-        const WANT: u8 = 1;
-        const HAVE: u8 = 2;
-        let mut flags: HashMap<NodeIndex, u8> = HashMap::new();
-        let mut heap: BinaryHeap<(u32, NodeIndex)> = BinaryHeap::new();
-        // Number of queued nodes that are reachable from a want but (so far)
-        // not from a have. Once it drops to zero, everything that's left is
-        // reachable from a have and the walk can stop.
-        let mut interesting = 0usize;
-        let mut queued: HashSet<NodeIndex> = HashSet::new();
-
-        let mark = |node: NodeIndex,
-                    add: u8,
-                    flags: &mut HashMap<NodeIndex, u8>,
-                    heap: &mut BinaryHeap<(u32, NodeIndex)>,
-                    queued: &mut HashSet<NodeIndex>,
-                    interesting: &mut usize| {
-            let entry = flags.entry(node).or_insert(0);
-            let before = *entry;
-            *entry |= add;
-            let after = *entry;
-            if queued.contains(&node) {
-                if before == WANT && after & HAVE != 0 {
-                    *interesting -= 1;
-                }
-            } else if before == 0 {
-                queued.insert(node);
-                heap.push((self.nodes[node as usize].generation, node));
-                if after == WANT {
-                    *interesting += 1;
-                }
-            }
+        let mut walk = Walk {
+            graph: self,
+            flags: HashMap::new(),
+            queue: BinaryHeap::new(),
+            wanted: 0,
         };
-
         for &node in haves {
-            mark(
-                node,
-                HAVE,
-                &mut flags,
-                &mut heap,
-                &mut queued,
-                &mut interesting,
-            );
+            walk.mark(node, HAVE);
         }
         for &node in wants {
-            mark(
-                node,
-                WANT,
-                &mut flags,
-                &mut heap,
-                &mut queued,
-                &mut interesting,
-            );
+            walk.mark(node, WANT);
         }
-
         let mut result = Vec::new();
-        while interesting > 0 {
-            let Some((_, node)) = heap.pop() else {
-                break;
-            };
-            queued.remove(&node);
-            let node_flags = flags[&node];
-            if node_flags == WANT {
-                interesting -= 1;
+        while walk.wanted > 0
+            && let Some((_, node)) = walk.queue.pop()
+        {
+            let flags = walk.flags.entry(node).or_default();
+            *flags &= !QUEUED;
+            let flags = *flags;
+            if flags == WANT {
+                walk.wanted -= 1;
                 if node != 0 {
                     result.push(node);
                 }
@@ -262,14 +221,7 @@ impl CommitGraph {
                 continue;
             }
             for &parent in &self.nodes[node as usize].parents {
-                mark(
-                    parent,
-                    node_flags,
-                    &mut flags,
-                    &mut heap,
-                    &mut queued,
-                    &mut interesting,
-                );
+                walk.mark(parent, flags);
             }
         }
         result.sort_by_key(|&node| (self.nodes[node as usize].generation, node));
@@ -316,7 +268,7 @@ impl CommitGraph {
         let mut inside = HashSet::new();
         let mut seen: HashSet<NodeIndex> = HashSet::new();
         // Breadth first, so each commit is reached at its smallest depth.
-        let mut queue: std::collections::VecDeque<(NodeIndex, u32)> = wants
+        let mut queue: VecDeque<(NodeIndex, u32)> = wants
             .iter()
             .filter(|&&node| node != 0 && seen.insert(node))
             .map(|&node| (node, 1))
@@ -378,6 +330,39 @@ impl CommitGraph {
             return false;
         }
         true
+    }
+}
+
+/// A node is reachable from a want, or from a have, or it is still in the queue.
+const WANT: u8 = 1;
+const HAVE: u8 = 2;
+const QUEUED: u8 = 4;
+
+/// The walk of [`CommitGraph::missing_shallow`].
+struct Walk<'a> {
+    graph: &'a CommitGraph,
+    flags: HashMap<NodeIndex, u8>,
+    /// By generation, so that all children of a node come before it.
+    queue: BinaryHeap<(u32, NodeIndex)>,
+    /// How many queued nodes only wants reach so far. Once there is none, haves reach all that is left.
+    wanted: usize,
+}
+
+impl Walk<'_> {
+    fn mark(&mut self, node: NodeIndex, add: u8) {
+        let flags = self.flags.entry(node).or_default();
+        let before = *flags;
+        *flags |= add;
+        if before == 0 {
+            *flags |= QUEUED;
+            let generation = self.graph.nodes[node as usize].generation;
+            self.queue.push((generation, node));
+            if add == WANT {
+                self.wanted += 1;
+            }
+        } else if before == WANT | QUEUED && add & HAVE != 0 {
+            self.wanted -= 1;
+        }
     }
 }
 

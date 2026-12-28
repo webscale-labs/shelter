@@ -151,7 +151,6 @@ impl EffectHost for RemoteHost {
     async fn certificate(&self, public_key: &str) -> anyhow::Result<Certificate> {
         let request = SshCertRequest {
             public_key: public_key.to_owned(),
-            remaining_timeout_secs: None,
         };
         let signed = self
             .client

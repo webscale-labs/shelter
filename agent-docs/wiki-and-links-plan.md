@@ -39,7 +39,7 @@ flowchart LR
 
 Implemented: `src/server/proposals/links.rs`, with tests in `src/tests/proposals_links.rs`.
 
-- Entity `proposal_link`: `from_proposal_id`, `to_proposal_id` (both cascade), `kind` (`ProposalLinkKind`: `depends_on | related`), `created_by_id` (set null), `created_at`. The primary key is the pair. Register it in `db::sync_schema` and add it to [database-schemas.md](database-schemas.md).
+- Entity `proposal_link`: `from_proposal_id`, `to_proposal_id` (both cascade), `kind` (`ProposalLinkKind`: `depends_on | related`). The primary key is the pair. Register it in `db::sync_schema` and add it to [database-schemas.md](database-schemas.md).
 - New module `src/server/proposals/links.rs`: `add`, `remove`, and `list` in both directions.
 - The caller must be the author of the `from` proposal or maintain its project. A merged or closed `from` proposal takes no changes.
 - `add` checks for a cycle with a recursive query over `depends_on` links, in one immediate write transaction with the insert. Two opposite links added at once can't both succeed.

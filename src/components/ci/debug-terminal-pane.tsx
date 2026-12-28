@@ -21,12 +21,8 @@ type ServerFrame =
 
 const FONT_SIZE = 13;
 
-/**
- * Lazy-loaded Ghostty (`ghostty-web` / `libghostty-vt` WASM) terminal bound to a Shelter debug VM
- * WebSocket TTY (`WS /api/v1/projects/{owner}/{project}/ci/jobs/{jobId}/debug-sessions/{sessionId}/tty`).
- * Each new `epoch` starts another shell, for a VM that was rewound.
- */
-export function DebugTerminalPane({
+/** A shell in a debug VM. Each new `epoch` starts another one, for a VM that was rewound. */
+export default function DebugTerminalPane({
   projectPath,
   jobId,
   sessionId,
@@ -209,5 +205,3 @@ export function DebugTerminalPane({
     </div>
   );
 }
-
-export default DebugTerminalPane;

@@ -23,6 +23,16 @@ This directory documents Shelter's SeaORM database architecture, entity relation
 - [nix-cache.md](nix-cache.md) — The project-scoped signed Nix binary cache: `nix-cache-info`, `.narinfo`, and NAR reads under the REST path, the ed25519 key of each project, what a cleanup keeps, and how a passing trunk CI job exports and publishes its outputs and their runtime closure.
 - [visual-checks.md](visual-checks.md) — The required way to look at signed-in pages: a debug build (`npm run build -- --profile dev`) on a copy of `shelter-data`, a local mock GitHub through `SHELTER_DEV_GITHUB_URL` (debug builds only), omp's managed Chromium on `localhost`, and cleanup.
 
+## Tests
+
+`cargo test --workspace` runs all Rust tests, and `cargo test -p shelter-server <part of a name>` some of the server's.
+
+- **VMs:** tests with real microVMs skip themselves unless `PLAYPEN_TEST_NIX_IMAGE` (a Playpen Nix image) and `PLAYPEN_VMM` (the `playpen-vmm` program) are set.
+- **Setup:** `server()` in `src/tests/mod.rs` gives an empty server, and `ProjectFixture` in `src/tests/fixture.rs` a project with users, pushes and proposals. Each test has its own database, a copy of one with all tables.
+- **Limits:** a test never waits for a real limit of the server. Set a lower one in `Limits`, or let the time pass with `pass` and `hurried` in `src/tests/mod.rs`.
+- **Time:** a test must hold on a busy machine. Measure parsers with `shelter_testing::thread_time`, not with the clock.
+- **Slow tests:** `RUSTC_BOOTSTRAP=1 target/debug/deps/shelter_server-<hash> -Zunstable-options --report-time` shows the time of each. One without a VM should stay below 2 s.
+
 ## Database & Treat Sync Workflow
 
 Shelter defines its database models directly with SeaORM 2.0 (`#[sea_orm::model]`) under `src/server/entities/*.rs` and synchronizes tables non-destructively at server startup via `crate::server::db::sync_schema`.

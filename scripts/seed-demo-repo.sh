@@ -382,64 +382,53 @@ EOF
 # Commit 5: Full Nix flake (checks, devShell, apps) — Release v0.1.0 target
 # ---------------------------------------------------------------------------
 "$SH" new -m "Add Nix checks, devShell, and app outputs to flake.nix"
-cat > flake.nix <<'EOF'
-{
-  description = "Explain cron expressions in plain English";
-
-  inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-  };
-
-  outputs = { self, nixpkgs }:
-    let
-      system = "x86_64-linux";
-      pkgs = nixpkgs.legacyPackages.${system};
-      cronfmt = pkgs.stdenv.mkDerivation {
-        pname = "cronfmt";
-        version = "0.1.0";
-        src = self;
-        nativeBuildInputs = [ pkgs.rustc ];
-        buildPhase = ''
-          rustc --edition 2021 -O src/main.rs -o cronfmt
-        '';
-        installPhase = ''
-          install -Dm755 cronfmt $out/bin/cronfmt
-        '';
-      };
-    in
-    {
-      packages.${system} = {
-        default = cronfmt;
-        inherit cronfmt;
-      };
-
-      apps.${system}.default = {
-        type = "app";
-        program = "${cronfmt}/bin/cronfmt";
-      };
-
-      devShells.${system}.default = pkgs.mkShell {
-        packages = [ pkgs.rustc pkgs.rustfmt ];
-      };
-
-      checks.${system} = {
-        unit-tests = pkgs.runCommand "cronfmt-unit-tests" {
-          nativeBuildInputs = [ pkgs.rustc ];
-        } ''
-          cp -r ${self}/* .
-          rustc --edition 2021 --test src/main.rs -o unit-tests
-          ./unit-tests
-          touch $out
-        '';
-
-        cli-smoke = pkgs.runCommand "cronfmt-cli-smoke" {} ''
-          out="$(${cronfmt}/bin/cronfmt "*/15 * * * *")"
-          test "$out" = "Every 15 minutes"
-          touch $out
-        '';
-      };
-    };
-}
+patch -s flake.nix <<'EOF'
+@@ -10,7 +10,5 @@
+       system = "x86_64-linux";
+       pkgs = nixpkgs.legacyPackages.${system};
+-    in
+-    {
+-      packages.${system}.default = pkgs.stdenv.mkDerivation {
++      cronfmt = pkgs.stdenv.mkDerivation {
+         pname = "cronfmt";
+         version = "0.1.0";
+@@ -24,4 +22,36 @@
+         '';
+       };
++    in
++    {
++      packages.${system} = {
++        default = cronfmt;
++        inherit cronfmt;
++      };
++
++      apps.${system}.default = {
++        type = "app";
++        program = "${cronfmt}/bin/cronfmt";
++      };
++
++      devShells.${system}.default = pkgs.mkShell {
++        packages = [ pkgs.rustc pkgs.rustfmt ];
++      };
++
++      checks.${system} = {
++        unit-tests = pkgs.runCommand "cronfmt-unit-tests" {
++          nativeBuildInputs = [ pkgs.rustc ];
++        } ''
++          cp -r ${self}/* .
++          rustc --edition 2021 --test src/main.rs -o unit-tests
++          ./unit-tests
++          touch $out
++        '';
++
++        cli-smoke = pkgs.runCommand "cronfmt-cli-smoke" {} ''
++          out="$(${cronfmt}/bin/cronfmt "*/15 * * * *")"
++          test "$out" = "Every 15 minutes"
++          touch $out
++        '';
++      };
+     };
+ }
 EOF
 
 V010_CHANGE="$("$SH" log --no-graph -r @ -T 'change_id.short()')"
@@ -449,154 +438,50 @@ V010_CHANGE="$("$SH" log --no-graph -r @ -T 'change_id.short()')"
 # Commit 6: Support @hourly and @daily presets (touches parser.rs & main.rs)
 # ---------------------------------------------------------------------------
 "$SH" new -m "Support @hourly and @daily shorthand presets"
-cat > src/parser.rs <<'EOF'
-//! Minimal 5-field cron expression parser with shorthand presets.
-
-pub const FIELD_COUNT: usize = 5;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Field {
-    Any,
-    Value(u32),
-    Step(u32),
-    Range(u32, u32),
-    List(Vec<u32>),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Schedule {
-    pub minute: Field,
-    pub hour: Field,
-    pub day_of_month: Field,
-    pub month: Field,
-    pub day_of_week: Field,
-}
-
-impl Schedule {
-    pub fn parse(expr: &str) -> Result<Self, String> {
-        let expanded = expand_preset(expr.trim());
-        let parts: Vec<&str> = expanded.split_whitespace().collect();
-        if parts.len() != FIELD_COUNT {
-            return Err(format!(
-                "expected {} fields, got {}",
-                FIELD_COUNT,
-                parts.len()
-            ));
-        }
-        Ok(Self {
-            minute: parse_field(parts[0], 0, 59)?,
-            hour: parse_field(parts[1], 0, 23)?,
-            day_of_month: parse_field(parts[2], 1, 31)?,
-            month: parse_field(parts[3], 1, 12)?,
-            day_of_week: parse_field(parts[4], 0, 6)?,
-        })
-    }
-}
-
-pub fn expand_preset(expr: &str) -> &str {
-    match expr {
-        "@hourly" => "0 * * * *",
-        "@daily" | "@midnight" => "0 0 * * *",
-        "@weekly" => "0 0 * * 0",
-        other => other,
-    }
-}
-
-pub fn parse_field(token: &str, min: u32, max: u32) -> Result<Field, String> {
-    if token == "*" {
-        return Ok(Field::Any);
-    }
-    if let Some(step) = token.strip_prefix("*/") {
-        let n = parse_bound(step, 1, max)?;
-        return Ok(Field::Step(n));
-    }
-    if let Some((start, end)) = token.split_once('-') {
-        let a = parse_bound(start, min, max)?;
-        let b = parse_bound(end, min, max)?;
-        if a > b {
-            return Err(format!("invalid range '{token}': start > end"));
-        }
-        return Ok(Field::Range(a, b));
-    }
-    if token.contains(',') {
-        let mut values = Vec::new();
-        for part in token.split(',') {
-            values.push(parse_bound(part, min, max)?);
-        }
-        return Ok(Field::List(values));
-    }
-    Ok(Field::Value(parse_bound(token, min, max)?))
-}
-
-fn parse_bound(raw: &str, min: u32, max: u32) -> Result<u32, String> {
-    let n: u32 = raw
-        .parse()
-        .map_err(|_| format!("invalid integer '{raw}'"))?;
-    if n < min || n > max {
-        return Err(format!("value {n} out of range {min}..={max}"));
-    }
-    Ok(n)
-}
+patch -s src/parser.rs <<'EOF'
+@@ -1,3 +1,3 @@
+-//! Minimal 5-field cron expression parser.
++//! Minimal 5-field cron expression parser with shorthand presets.
+ 
+ pub const FIELD_COUNT: usize = 5;
+@@ -23,5 +23,6 @@
+ impl Schedule {
+     pub fn parse(expr: &str) -> Result<Self, String> {
+-        let parts: Vec<&str> = expr.split_whitespace().collect();
++        let expanded = expand_preset(expr.trim());
++        let parts: Vec<&str> = expanded.split_whitespace().collect();
+         if parts.len() != FIELD_COUNT {
+             return Err(format!(
+@@ -38,4 +39,13 @@
+             day_of_week: parse_field(parts[4], 0, 6)?,
+         })
++    }
++}
++
++pub fn expand_preset(expr: &str) -> &str {
++    match expr {
++        "@hourly" => "0 * * * *",
++        "@daily" | "@midnight" => "0 0 * * *",
++        "@weekly" => "0 0 * * 0",
++        other => other,
+     }
+ }
 EOF
 
-cat > src/main.rs <<'EOF'
-mod format;
-mod parser;
-
-use std::env;
-use std::process::ExitCode;
-
-use crate::parser::Schedule;
-
-fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        eprintln!("Usage: cronfmt \"<cron-expression>\"");
-        return ExitCode::SUCCESS;
-    }
-
-    let expr = args.join(" ");
-    match Schedule::parse(&expr) {
-        Ok(schedule) => {
-            println!("{}", format::describe(&schedule));
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("error: {err}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn explains_every_15_minutes() {
-        let s = Schedule::parse("*/15 * * * *").unwrap();
-        assert_eq!(format::describe(&s), "Every 15 minutes");
-    }
-
-    #[test]
-    fn explains_weekday_morning() {
-        let s = Schedule::parse("30 9 * * 1-5").unwrap();
-        assert_eq!(format::describe(&s), "At 09:30, Monday through Friday");
-    }
-
-    #[test]
-    fn expands_shorthand_presets() {
-        let hourly = Schedule::parse("@hourly").unwrap();
-        assert_eq!(format::describe(&hourly), "Every hour");
-        let daily = Schedule::parse("@daily").unwrap();
-        assert_eq!(format::describe(&daily), "At 00:00");
-    }
-
-    #[test]
-    fn rejects_short_expression() {
-        assert!(Schedule::parse("* * *").is_err());
-    }
-}
+patch -s src/main.rs <<'EOF'
+@@ -44,4 +44,12 @@
+ 
+     #[test]
++    fn expands_shorthand_presets() {
++        let hourly = Schedule::parse("@hourly").unwrap();
++        assert_eq!(format::describe(&hourly), "Every hour");
++        let daily = Schedule::parse("@daily").unwrap();
++        assert_eq!(format::describe(&daily), "At 00:00");
++    }
++
++    #[test]
+     fn rejects_short_expression() {
+         assert!(Schedule::parse("* * *").is_err());
 EOF
 
 MAIN_HEAD="$("$SH" log --no-graph -r @ -T 'change_id.short()')"
@@ -622,150 +507,69 @@ SIDE_B="$("$SH" log --no-graph -r @ -T 'change_id.short()')"
 
 # Change 1 (Merge Group 1): --json output mode
 "$SH" new main -m "Add --json output mode"
-cat > src/format.rs <<'EOF'
-//! Formats parsed cron schedules into readable English or JSON.
-
-use crate::parser::{Field, Schedule};
-
-pub const WEEKDAYS: [&str; 7] = [
-    "Sunday",
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-];
-
-pub fn describe(schedule: &Schedule) -> String {
-    let mut parts = Vec::new();
-
-    match (&schedule.minute, &schedule.hour) {
-        (Field::Any, Field::Any) => parts.push("Every minute".to_string()),
-        (Field::Step(n), Field::Any) => parts.push(format!("Every {n} minutes")),
-        (Field::Value(0), Field::Any) => parts.push("Every hour".to_string()),
-        (Field::Value(m), Field::Value(h)) => parts.push(format!("At {h:02}:{m:02}")),
-        (Field::Value(m), Field::Step(h)) => {
-            parts.push(format!("At minute {m:02}, every {h} hours"))
-        }
-        _ => parts.push(format!(
-            "Minute {:?}, hour {:?}",
-            schedule.minute, schedule.hour
-        )),
-    }
-
-    if let Some(dow) = describe_weekday(&schedule.day_of_week) {
-        parts.push(dow);
-    }
-
-    if let Field::Value(dom) = schedule.day_of_month {
-        parts.push(format!("on day {dom} of the month"));
-    }
-
-    parts.join(", ")
-}
-
-pub fn describe_json(expr: &str, schedule: &Schedule) -> String {
-    let summary = describe(schedule).replace('"', "\\\"");
-    let escaped_expr = expr.replace('"', "\\\"");
-    format!("{{\"expression\":\"{escaped_expr}\",\"summary\":\"{summary}\"}}")
-}
-
-fn describe_weekday(field: &Field) -> Option<String> {
-    match field {
-        Field::Any => None,
-        Field::Value(d) => Some(format!("on {}", WEEKDAYS[*d as usize])),
-        Field::Range(a, b) => Some(format!(
-            "{} through {}",
-            WEEKDAYS[*a as usize], WEEKDAYS[*b as usize]
-        )),
-        Field::List(days) => {
-            let names: Vec<&str> = days.iter().map(|d| WEEKDAYS[*d as usize]).collect();
-            Some(format!("on {}", names.join(", ")))
-        }
-        Field::Step(n) => Some(format!("every {n} days of the week")),
-    }
-}
+patch -s src/format.rs <<'EOF'
+@@ -1,3 +1,3 @@
+-//! Formats parsed cron schedules into readable English descriptions.
++//! Formats parsed cron schedules into readable English or JSON.
+ 
+ use crate::parser::{Field, Schedule};
+@@ -41,4 +41,10 @@
+ }
+ 
++pub fn describe_json(expr: &str, schedule: &Schedule) -> String {
++    let summary = describe(schedule).replace('"', "\\\"");
++    let escaped_expr = expr.replace('"', "\\\"");
++    format!("{{\"expression\":\"{escaped_expr}\",\"summary\":\"{summary}\"}}")
++}
++
+ fn describe_weekday(field: &Field) -> Option<String> {
+     match field {
 EOF
 
-cat > src/main.rs <<'EOF'
-mod format;
-mod parser;
-
-use std::env;
-use std::process::ExitCode;
-
-use crate::parser::Schedule;
-
-fn main() -> ExitCode {
-    let mut args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        eprintln!("Usage: cronfmt [--json] \"<cron-expression>\"");
-        return ExitCode::SUCCESS;
-    }
-
-    let json = if args[0] == "--json" {
-        args.remove(0);
-        true
-    } else {
-        false
-    };
-
-    let expr = args.join(" ");
-    match Schedule::parse(&expr) {
-        Ok(schedule) => {
-            if json {
-                println!("{}", format::describe_json(&expr, &schedule));
-            } else {
-                println!("{}", format::describe(&schedule));
-            }
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("error: {err}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn explains_every_15_minutes() {
-        let s = Schedule::parse("*/15 * * * *").unwrap();
-        assert_eq!(format::describe(&s), "Every 15 minutes");
-    }
-
-    #[test]
-    fn explains_weekday_morning() {
-        let s = Schedule::parse("30 9 * * 1-5").unwrap();
-        assert_eq!(format::describe(&s), "At 09:30, Monday through Friday");
-    }
-
-    #[test]
-    fn expands_shorthand_presets() {
-        let hourly = Schedule::parse("@hourly").unwrap();
-        assert_eq!(format::describe(&hourly), "Every hour");
-        let daily = Schedule::parse("@daily").unwrap();
-        assert_eq!(format::describe(&daily), "At 00:00");
-    }
-
-    #[test]
-    fn formats_json_output() {
-        let s = Schedule::parse("*/15 * * * *").unwrap();
-        assert_eq!(
-            format::describe_json("*/15 * * * *", &s),
-            "{\"expression\":\"*/15 * * * *\",\"summary\":\"Every 15 minutes\"}"
-        );
-    }
-
-    #[test]
-    fn rejects_short_expression() {
-        assert!(Schedule::parse("* * *").is_err());
-    }
-}
+patch -s src/main.rs <<'EOF'
+@@ -8,14 +8,25 @@
+ 
+ fn main() -> ExitCode {
+-    let args: Vec<String> = env::args().skip(1).collect();
++    let mut args: Vec<String> = env::args().skip(1).collect();
+     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+-        eprintln!("Usage: cronfmt \"<cron-expression>\"");
++        eprintln!("Usage: cronfmt [--json] \"<cron-expression>\"");
+         return ExitCode::SUCCESS;
+     }
++
++    let json = if args[0] == "--json" {
++        args.remove(0);
++        true
++    } else {
++        false
++    };
+ 
+     let expr = args.join(" ");
+     match Schedule::parse(&expr) {
+         Ok(schedule) => {
+-            println!("{}", format::describe(&schedule));
++            if json {
++                println!("{}", format::describe_json(&expr, &schedule));
++            } else {
++                println!("{}", format::describe(&schedule));
++            }
+             ExitCode::SUCCESS
+         }
+@@ -52,4 +63,13 @@
+ 
+     #[test]
++    fn formats_json_output() {
++        let s = Schedule::parse("*/15 * * * *").unwrap();
++        assert_eq!(
++            format::describe_json("*/15 * * * *", &s),
++            "{\"expression\":\"*/15 * * * *\",\"summary\":\"Every 15 minutes\"}"
++        );
++    }
++
++    #[test]
+     fn rejects_short_expression() {
+         assert!(Schedule::parse("* * *").is_err());
 EOF
 
 # Change 2 (Merge Group 2): --next N preview helper
@@ -804,150 +608,101 @@ fn matches_field(field: &Field, value: u32) -> bool {
 }
 EOF
 
-cat > src/main.rs <<'EOF'
-mod format;
-mod parser;
-mod schedule;
-
-use std::env;
-use std::process::ExitCode;
-
-use crate::parser::Schedule;
-
-fn main() -> ExitCode {
-    let mut args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        eprintln!("Usage: cronfmt [--json] [--next N] \"<cron-expression>\"");
-        return ExitCode::SUCCESS;
-    }
-
-    let mut json = false;
-    let mut next_count: Option<usize> = None;
-
-    while let Some(arg) = args.first() {
-        if arg == "--json" {
-            json = true;
-            args.remove(0);
-        } else if arg == "--next" {
-            args.remove(0);
-            let raw = args.first().cloned().unwrap_or_default();
-            if raw.is_empty() {
-                eprintln!("error: --next requires a number");
-                return ExitCode::FAILURE;
-            }
-            args.remove(0);
-            match raw.parse::<usize>() {
-                Ok(n) => next_count = Some(n),
-                Err(_) => {
-                    eprintln!("error: invalid --next count '{raw}'");
-                    return ExitCode::FAILURE;
-                }
-            }
-        } else {
-            break;
-        }
-    }
-
-    let expr = args.join(" ");
-    match Schedule::parse(&expr) {
-        Ok(sched) => {
-            if json {
-                println!("{}", format::describe_json(&expr, &sched));
-            } else {
-                println!("{}", format::describe(&sched));
-            }
-            if let Some(n) = next_count {
-                let slots = schedule::next_slots(&sched, n);
-                println!("Next: {}", slots.join(", "));
-            }
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("error: {err}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn explains_every_15_minutes() {
-        let s = Schedule::parse("*/15 * * * *").unwrap();
-        assert_eq!(format::describe(&s), "Every 15 minutes");
-    }
-
-    #[test]
-    fn explains_weekday_morning() {
-        let s = Schedule::parse("30 9 * * 1-5").unwrap();
-        assert_eq!(format::describe(&s), "At 09:30, Monday through Friday");
-    }
-
-    #[test]
-    fn expands_shorthand_presets() {
-        let hourly = Schedule::parse("@hourly").unwrap();
-        assert_eq!(format::describe(&hourly), "Every hour");
-        let daily = Schedule::parse("@daily").unwrap();
-        assert_eq!(format::describe(&daily), "At 00:00");
-    }
-
-    #[test]
-    fn formats_json_output() {
-        let s = Schedule::parse("*/15 * * * *").unwrap();
-        assert_eq!(
-            format::describe_json("*/15 * * * *", &s),
-            "{\"expression\":\"*/15 * * * *\",\"summary\":\"Every 15 minutes\"}"
-        );
-    }
-
-    #[test]
-    fn previews_next_slots() {
-        let s = Schedule::parse("*/15 * * * *").unwrap();
-        assert_eq!(
-            schedule::next_slots(&s, 4),
-            vec!["00:00", "00:15", "00:30", "00:45"]
-        );
-    }
-
-    #[test]
-    fn rejects_short_expression() {
-        assert!(Schedule::parse("* * *").is_err());
-    }
-}
+patch -s src/main.rs <<'EOF'
+@@ -1,4 +1,5 @@
+ mod format;
+ mod parser;
++mod schedule;
+ 
+ use std::env;
+@@ -10,22 +11,46 @@
+     let mut args: Vec<String> = env::args().skip(1).collect();
+     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+-        eprintln!("Usage: cronfmt [--json] \"<cron-expression>\"");
++        eprintln!("Usage: cronfmt [--json] [--next N] \"<cron-expression>\"");
+         return ExitCode::SUCCESS;
+     }
+ 
+-    let json = if args[0] == "--json" {
+-        args.remove(0);
+-        true
+-    } else {
+-        false
+-    };
++    let mut json = false;
++    let mut next_count: Option<usize> = None;
++
++    while let Some(arg) = args.first() {
++        if arg == "--json" {
++            json = true;
++            args.remove(0);
++        } else if arg == "--next" {
++            args.remove(0);
++            let raw = args.first().cloned().unwrap_or_default();
++            if raw.is_empty() {
++                eprintln!("error: --next requires a number");
++                return ExitCode::FAILURE;
++            }
++            args.remove(0);
++            match raw.parse::<usize>() {
++                Ok(n) => next_count = Some(n),
++                Err(_) => {
++                    eprintln!("error: invalid --next count '{raw}'");
++                    return ExitCode::FAILURE;
++                }
++            }
++        } else {
++            break;
++        }
++    }
+ 
+     let expr = args.join(" ");
+     match Schedule::parse(&expr) {
+-        Ok(schedule) => {
++        Ok(sched) => {
+             if json {
+-                println!("{}", format::describe_json(&expr, &schedule));
++                println!("{}", format::describe_json(&expr, &sched));
+             } else {
+-                println!("{}", format::describe(&schedule));
++                println!("{}", format::describe(&sched));
++            }
++            if let Some(n) = next_count {
++                let slots = schedule::next_slots(&sched, n);
++                println!("Next: {}", slots.join(", "));
+             }
+             ExitCode::SUCCESS
+@@ -72,4 +97,13 @@
+ 
+     #[test]
++    fn previews_next_slots() {
++        let s = Schedule::parse("*/15 * * * *").unwrap();
++        assert_eq!(
++            schedule::next_slots(&s, 4),
++            vec!["00:00", "00:15", "00:30", "00:45"]
++        );
++    }
++
++    #[test]
+     fn rejects_short_expression() {
+         assert!(Schedule::parse("* * *").is_err());
 EOF
 
 # Change 3 (Merge Group 2): Document new flags in README.md
 "$SH" new -m "Document --json and --next flags in README.md"
-cat > README.md <<'EOF'
-# cronfmt
-
-A tiny, zero-dependency Rust CLI that explains cron expressions in plain English.
-
-## Examples
-
-```sh
-cronfmt "*/15 * * * *"
-# Every 15 minutes
-
-cronfmt "30 9 * * 1-5"
-# At 09:30, Monday through Friday
-
-cronfmt --json "@hourly"
-# {"expression":"@hourly","summary":"Every hour"}
-
-cronfmt --next 4 "*/15 * * * *"
-# Every 15 minutes
-# Next: 00:00, 00:15, 00:30, 00:45
-```
-
-## Building with Nix
-
-```sh
-nix build
-nix flake check
-```
+patch -s README.md <<'EOF'
+@@ -11,4 +11,11 @@
+ cronfmt "30 9 * * 1-5"
+ # At 09:30, Monday through Friday
++
++cronfmt --json "@hourly"
++# {"expression":"@hourly","summary":"Every hour"}
++
++cronfmt --next 4 "*/15 * * * *"
++# Every 15 minutes
++# Next: 00:00, 00:15, 00:30, 00:45
+ ```
+ 
 EOF
 
 # Verify compilation & tests on the tip of the stack if rustc is available

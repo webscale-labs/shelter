@@ -551,7 +551,7 @@ a branch only if that branch was rewritten or merged (see below):
   * Another bookmark or a tracked proposal still has it, and the new version
     isn't on the default bookmark.
   * A local bookmark that is ahead of the one it tracks would leave that, or get
-    commits of another bookmark.
+    commits that another bookmark has or had before the fetch.
 
   `shl fetch` says so in one line if `@` is on such a commit. `jj rebase` moves
   your work when you want that. If a change landed on several bookmarks, your
@@ -835,13 +835,14 @@ shl pr untrack 42    # stop tracking it
   versions (a commit that reappears on a bookmark fetched in the same
   operation, e.g. after a merge, counts too). Changes that the new version
   lacks are abandoned. What was on a change that a merge squashed moves onto the
-  squashed commit.
+  squashed commit, or stays if no bookmark has that any more, e.g. after a
+  force-push.
 * When the server no longer has `pr-42`, a fetch of all bookmarks (without
   `-b`) untracks it, removes
   `pr-42@origin` and its Git ref, and says whether it was merged or closed. The
   commits of a merged proposal are abandoned, and your work on them moves onto
-  what the merge made of them (they stay if that isn't here). Those of a closed
-  one stay.
+  what the merge made of them (they stay if no bookmark has that here). Those of
+  a closed one stay.
 * What another ref still has stays by the same rules as with
   [bookmarks](#fetch). So local `main` and the work on it stay where they are when
   a proposal merges its commits into `release`.

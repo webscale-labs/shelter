@@ -6,16 +6,15 @@ use std::time::Duration;
 
 use sea_orm::ConnectionTrait as _;
 use serde_json::{Value, json};
-use shelter_runner::backend::{CgroupSelection, PlaypenBackend, PlaypenBackendConfig};
+use shelter_effects::{Cgroups, SandboxConfig};
+use shelter_runner::backend::PlaypenBackend;
 use shelter_runner::client::RunnerClient;
 use shelter_runner::worker::{WorkerConfig, WorkerPool};
 use treat::axum::http::StatusCode;
 
-use super::ci_debug::vm::{guest_image, run_jobs, runner};
+use super::ci_debug::vm::{guest_image, local, run_jobs, runner};
 use super::fixture::ProjectFixture;
 use super::git_http::spawn_server;
-use super::objects::Objects;
-use super::update;
 use crate::server::enums::{ProjectSecretKind, SecretAvailability};
 use crate::server::proposals::rows;
 use crate::server::query::statement;
@@ -114,7 +113,7 @@ async fn with_secrets(f: &ProjectFixture) {
             value: value.into(),
             dry_run_value: None,
         };
-        secrets::upsert(&f.state, &f.alice.user, &f.project_path(), input)
+        secrets::upsert(&f.state, &f.alice.user, f.path, input)
             .await
             .unwrap();
     }
@@ -226,17 +225,11 @@ async fn ended(f: &ProjectFixture, kind: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_push_runs_its_effects_and_a_scratch_run_only_records_them() {
-    let mut f = ProjectFixture::new("alice/demo").await;
-    let Some(runner) = runner(&f.state) else {
+    let Some((f, runner)) = local("alice/demo", runner).await else {
         return;
     };
-    f.state.ci = Some(runner.clone());
-    f.app = super::router(f.state.clone());
     with_secrets(&f).await;
-    let mut objects = Objects::new();
-    let commit = objects.commit_files(1, &[], "init", &[("flake.nix", FLAKE)]);
-    f.push(objects, vec![update("main", None, Some(&commit))])
-        .await;
+    let commit = f.push_files(&[("flake.nix", FLAKE)]).await;
     let commit = hex::encode(&commit);
 
     // First the dry run, whose state must not reach the project's.
@@ -271,12 +264,12 @@ async fn a_remote_runner_does_what_the_server_does() {
         f.alice.user.id.as_str(),
     );
     let token = created.await.unwrap().token;
-    let state_dir = tempfile::tempdir().unwrap();
-    let backend = PlaypenBackend::open(PlaypenBackendConfig {
+    let state_dir = shelter_testing::temp_dir();
+    let backend = PlaypenBackend::open(SandboxConfig {
         vmm,
         image,
         state_dir: state_dir.path().to_path_buf(),
-        cgroup: CgroupSelection::Off,
+        cgroups: Cgroups::Off,
         cpus: 2,
         memory_mib: 2048,
         check_timeout_secs: 120,
@@ -296,10 +289,7 @@ async fn a_remote_runner_does_what_the_server_does() {
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let worker = tokio::spawn(async move { pool.run(stopped).await });
 
-    let mut objects = Objects::new();
-    let commit = objects.commit_files(1, &[], "init", &[("flake.nix", FLAKE)]);
-    f.push(objects, vec![update("main", None, Some(&commit))])
-        .await;
+    let commit = f.push_files(&[("flake.nix", FLAKE)]).await;
     let commit = hex::encode(&commit);
     // The fixture has no CI of its own, so its indexer queues nothing.
     queue_trunk(&f, &commit).await;

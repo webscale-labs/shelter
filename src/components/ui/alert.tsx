@@ -99,17 +99,4 @@ function AlertDescription({ className, ...props }: React.ComponentProps<"div">) 
   )
 }
 
-function AlertAction({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="alert-action"
-      className={cn(
-        "col-start-2 row-span-2 row-start-1 flex items-center gap-2 self-center group-has-[>svg]/alert-body:col-start-3",
-        className
-      )}
-      {...props}
-    />
-  )
-}
-
-export { Alert, AlertTitle, AlertDescription, AlertAction, alertVariants }
+export { Alert, AlertTitle, AlertDescription }

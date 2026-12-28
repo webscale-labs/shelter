@@ -13,7 +13,6 @@ use std::time::Instant;
 
 use common::Pace;
 use common::Shl;
-use common::TOKEN;
 use common::git;
 use common::git_ok;
 use common::shelter::*;
@@ -32,10 +31,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let server = MockServer::start();
-        let tmp = tempfile::tempdir().unwrap();
-        let shl = Shl::new(tmp.path(), Some(TOKEN));
-        let alice = published_repo(&shl, &tmp, &server.project_url());
+        let (server, tmp, shl, alice) = published();
         Self {
             server,
             tmp,
@@ -238,10 +234,10 @@ fn edits_during_a_fetch_stay() {
 fn an_upload_may_take_longer_than_the_timeout() {
     let f = Fixture::new();
     let large = "[snapshot]\nmax-new-file-size = 0\n";
-    let shl = (f.shl.with_env("SHELTER_TIMEOUT", "1")).with_config("large.toml", large);
+    let shl = (f.shl.with_env("SHELTER_TIMEOUT", "0.5")).with_config("large.toml", large);
     *f.server.http.pace.lock().unwrap() = Some(Pace {
         bytes: 1 << 20,
-        pause: Duration::from_millis(200),
+        pause: Duration::from_millis(100),
     });
     // Uploaded as a pack, and sent with the push itself.
     for (name, mib) in [("large", 12), ("inline", 7)] {
@@ -250,7 +246,7 @@ fn an_upload_may_take_longer_than_the_timeout() {
         let start = Instant::now();
         shl.ok(&f.alice, &["push", "--named", &format!("{name}=@")]);
         assert!(
-            start.elapsed() > Duration::from_millis(1200),
+            start.elapsed() > Duration::from_millis(600),
             "the test is too fast"
         );
         assert!(f.server.bookmark(name).is_some());
@@ -262,17 +258,17 @@ fn an_upload_may_take_longer_than_the_timeout() {
 #[test]
 fn the_answer_to_an_upload_may_take_longer_than_the_timeout() {
     let f = Fixture::new();
-    let shl = f.shl.with_env("SHELTER_TIMEOUT", "1");
+    let shl = f.shl.with_env("SHELTER_TIMEOUT", "0.5");
     // The system buffers all of it, so it is sent long before the server reads it.
     *f.server.http.pace.lock().unwrap() = Some(Pace {
         bytes: 150 << 10,
-        pause: Duration::from_secs(4),
+        pause: Duration::from_secs(2),
     });
     shl.ok(&f.alice, &["new", "main", "-m", "late"]);
     std::fs::write(f.alice.join("file"), noise(200 << 10)).unwrap();
     let start = Instant::now();
     shl.ok(&f.alice, &["push", "--named", "late=@"]);
-    assert!(start.elapsed() > Duration::from_secs(4), "too fast");
+    assert!(start.elapsed() > Duration::from_secs(2), "too fast");
     assert!(f.server.bookmark("late").is_some());
 }
 
@@ -282,7 +278,7 @@ fn a_stalled_upload_fails() {
     let f = Fixture::new();
     let shl = f
         .shl
-        .with_env("SHELTER_TIMEOUT", "1")
+        .with_env("SHELTER_TIMEOUT", "0.5")
         .with_config("large.toml", "[snapshot]\nmax-new-file-size = 0\n");
     *f.server.http.pace.lock().unwrap() = Some(Pace {
         bytes: 1 << 20,
@@ -431,6 +427,30 @@ fn a_shallow_clone_gets_older_commits() {
     state.bookmarks.insert("old".to_owned(), id);
     drop(state);
     check("bookmark", &["fetch"]);
+}
+
+/// A tag that moves to a new version of its commit together with a bookmark doesn't keep local work
+/// from following.
+#[test]
+fn local_work_follows_a_rewrite_that_a_tag_follows_too() {
+    let f = Fixture::new();
+    let tag_main = || {
+        let mut state = f.server.state.lock().unwrap();
+        let main = state.bookmarks["main"].clone();
+        state.tags.insert("v1".to_owned(), main);
+    };
+    f.change("main", "second");
+    f.shl.ok(&f.alice, &["bookmark", "set", "main", "-r", "@"]);
+    f.shl.ok(&f.alice, &["push", "-b", "main"]);
+    tag_main();
+    let bob = f.clone(&f.bob(), "bob", &[]);
+    f.bob().ok(&bob, &["new", "main", "-m", "work"]);
+    let args = ["describe", "--ignore-immutable", "main", "-m", "reworded"];
+    f.shl.ok(&f.alice, &args);
+    f.shl.ok(&f.alice, &["push", "-b", "main"]);
+    tag_main();
+    f.bob().ok(&bob, &["fetch"]);
+    assert_eq!(f.shl.show(&bob, "@-", TEXT), "reworded");
 }
 
 /// An author keeps the commits of a proposal that is untracked or closed, also the working copy.
@@ -859,6 +879,55 @@ fn local_work_follows_a_squash_merge() {
             assert!(stderr.contains("Created proposal #2: local."), "{stderr}");
         }
     }
+}
+
+/// A tag on a commit of the proposal goes away in the same fetch as the merge arrives.
+#[test]
+fn local_work_follows_a_squash_merge_of_a_tagged_commit() {
+    let t = Tracked::new(At::Above, |f| f.shl.clone());
+    let tagged = hex::decode(&t.stack[2].0).unwrap();
+    let mut state = t.f.server.state.lock().unwrap();
+    state.tags.insert("v1".to_owned(), tagged);
+    drop(state);
+    t.shl.ok(&t.repo, &["fetch"]);
+    t.squash(&["a", "b", "c"]);
+    let head = t.merge(&[0, 1, 2]);
+    t.f.server.state.lock().unwrap().tags.clear();
+    t.shl.ok(&t.repo, &["fetch"]);
+    t.moved_to(At::Above, &head);
+}
+
+/// Only a tag moves to the new version of a commit that a bookmark, which moved too, still has.
+#[test]
+fn work_that_stays_when_a_tag_is_rewritten_is_reported() {
+    let f = Fixture::new();
+    let tag = |id: String| {
+        let id = hex::decode(id).unwrap();
+        let mut state = f.server.state.lock().unwrap();
+        state.tags.insert("v1".to_owned(), id);
+    };
+    let old = f.change("main", "second");
+    f.shl.ok(&f.alice, &["bookmark", "set", "main", "-r", "@"]);
+    f.shl.ok(&f.alice, &["push", "-b", "main"]);
+    tag(old.clone());
+    let bob = f.clone(&f.shl, "bob", &[]);
+    f.shl.ok(&bob, &["new", "main", "-m", "work"]);
+    let other = f.clone(&f.shl, "other", &[]);
+
+    f.change("main", "third");
+    f.shl.ok(&f.alice, &["bookmark", "set", "main", "-r", "@"]);
+    f.shl.ok(&f.alice, &["push", "-b", "main"]);
+    let args = ["describe", "--ignore-immutable", "main", "-m", "reworded"];
+    f.shl.ok(&other, &args);
+    f.shl.ok(&other, &["push", "--named", "new=main"]);
+    let mut state = f.server.state.lock().unwrap();
+    let new = state.bookmarks.remove("new").unwrap();
+    drop(state);
+    tag(hex::encode(new));
+
+    let (_, stderr) = f.shl.ok(&bob, &["fetch"]);
+    assert_eq!(f.shl.show(&bob, "@-", COMMIT), old);
+    assert!(stderr.contains("stays on the old version"), "{stderr}");
 }
 
 /// `main` is promoted to the diverged bookmark `release` with a proposal. Local `main` stays on its

@@ -24,6 +24,7 @@ use crate::server::auth::GITHUB_PROVIDER;
 use crate::server::entities::user;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::ingest::ingest_pack;
+use crate::server::project::Project;
 use crate::server::proposals::rows::project_id;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
@@ -172,9 +173,7 @@ pub(crate) async fn write_entries(
                 builder = builder.set_change_id(change_id);
             }
             let written = builder.write().await.map_err(backend_err)?;
-            let mut objects = job::current()
-                .map(|job| job.scratch().objects())
-                .unwrap_or_default();
+            let mut objects = written_objects();
             // The job keeps every blob as a file, and the same blob may be both.
             let links: Vec<_> = objects
                 .iter()
@@ -192,17 +191,7 @@ pub(crate) async fn write_entries(
         originals: Vec::new(),
     };
     server_signing::record(&state.db, &project_id(&project), &author.id, &[signed]).await?;
-    let level = project.limits().compression_level;
-    let mut writer = PackWriter::new();
-    for (kind, id, payload) in &objects {
-        writer.push_object(*kind, id, payload, None, level)?;
-    }
-    let pack = Bytes::from(writer.finish_to_vec().0);
-    let pack_id = ingest_pack(&project, pack, &[]).await?.pack_id;
-    let mut packs: Vec<String> = Some(pack_id)
-        .filter(|id| !id.is_empty())
-        .into_iter()
-        .collect();
+    let mut packs = store(&project, &objects).await?;
     if !project.has_object(ObjectKind::Commit, parent.as_bytes()) {
         let hidden = project.storage.hidden_packs(project.id, parent.as_bytes());
         packs.extend(hidden.await?.ok_or_else(|| {
@@ -210,4 +199,29 @@ pub(crate) async fn write_entries(
         })?);
     }
     Ok(Written { id, packs })
+}
+
+/// The objects that the job on this thread wrote: `(kind, id, payload)`.
+pub(crate) fn written_objects() -> Vec<(ObjectKind, Bytes, Bytes)> {
+    job::current()
+        .map(|job| job.scratch().objects())
+        .unwrap_or_default()
+}
+
+/// Stores `objects` in a pack of `project`, and gives its ID, or none if there was nothing to store.
+pub(crate) async fn store(
+    project: &Project,
+    objects: &[(ObjectKind, Bytes, Bytes)],
+) -> ApiResult<Vec<String>> {
+    if objects.is_empty() {
+        return Ok(Vec::new());
+    }
+    let level = project.limits().compression_level;
+    let mut writer = PackWriter::new();
+    for (kind, id, payload) in objects {
+        writer.push_object(*kind, id, payload, None, level)?;
+    }
+    let pack = Bytes::from(writer.finish_to_vec().0);
+    let pack_id = ingest_pack(project, pack, &[]).await?.pack_id;
+    Ok(Vec::from_iter((!pack_id.is_empty()).then_some(pack_id)))
 }

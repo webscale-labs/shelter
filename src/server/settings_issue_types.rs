@@ -9,16 +9,14 @@
 use std::collections::HashSet;
 
 use chrono::Utc;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, Set, SqlErr,
-    SqliteTransactionMode, TransactionOptions, TransactionTrait,
-};
+use sea_orm::{ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set};
 use serde_json::Value;
 use treat::FailureStatus;
-use treat::form::{ActionError, ActionResult};
+use treat::form::ActionResult;
 use treat::schema::{Issue, issue};
 
 use crate::AppState;
+use crate::server::db::write_txn;
 use crate::server::entities::{issue_type, issue_type_form_field, issue_type_label, project};
 use crate::server::enums::FormFieldType;
 use crate::server::issues::{self, BUILTIN_KEYS, EffectiveTemplate, IssueField};
@@ -33,7 +31,6 @@ const MAX_FIELD_LABEL: usize = 200;
 const MAX_FIELD_DESCRIPTION: usize = 1_000;
 const MAX_OPTION: usize = 100;
 const MAX_LABEL_NAME: usize = 64;
-const NAME_CONFLICT: &str = "An issue type with this name already exists";
 
 /// One issue type as the project settings editor sees it.
 #[treat::schema]
@@ -211,16 +208,13 @@ async fn replace_labels(
         .filter(issue_type_label::Column::IssueTypeId.eq(issue_type_id.clone()))
         .exec(tx)
         .await?;
-    if !ids.is_empty() {
-        issue_type_label::Entity::insert_many(ids.into_iter().map(|label_id| {
-            issue_type_label::ActiveModel {
-                issue_type_id: Set(issue_type_id.clone()),
-                label_id: Set(label_id),
-            }
-        }))
-        .exec(tx)
-        .await?;
-    }
+    let rows = ids
+        .into_iter()
+        .map(|label_id| issue_type_label::ActiveModel {
+            issue_type_id: Set(issue_type_id.clone()),
+            label_id: Set(label_id),
+        });
+    issue_type_label::Entity::insert_many(rows).exec(tx).await?;
     Ok(())
 }
 
@@ -233,9 +227,6 @@ async fn replace_fields(
         .filter(issue_type_form_field::Column::IssueTypeId.eq(issue_type_id.clone()))
         .exec(tx)
         .await?;
-    if fields.is_empty() {
-        return Ok(());
-    }
     issue_type_form_field::Entity::insert_many((0..).zip(fields).map(|(order, field)| {
         issue_type_form_field::ActiveModel {
             issue_type_id: Set(issue_type_id.clone()),
@@ -252,17 +243,6 @@ async fn replace_fields(
     .exec(tx)
     .await?;
     Ok(())
-}
-
-fn name_taken() -> Issue {
-    issue("name_taken", NAME_CONFLICT).at(treat::field!(SaveProjectIssueType.name))
-}
-
-fn map_db(err: DbErr) -> ActionError {
-    match err.sql_err() {
-        Some(SqlErr::UniqueConstraintViolation(_)) => name_taken().into(),
-        _ => treat::Error::from(err).into(),
-    }
 }
 
 /// Where a save of `key` goes: the key the effective list knows the type by, the ID of its row
@@ -345,14 +325,7 @@ pub(crate) async fn save_issue_type(
     let fields = parse_fields(&form.fields)?;
     let labels = parse_labels(&form.labels)?;
 
-    let tx = state
-        .db
-        .begin_with_options(TransactionOptions {
-            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
-            ..Default::default()
-        })
-        .await
-        .map_err(treat::Error::from)?;
+    let tx = write_txn(&state.db).await.map_err(treat::Error::from)?;
     let (effective_key, target_id, exists) = resolve_target(&tx, project, form.key.trim()).await?;
 
     let effective = issues::effective_templates(&tx, &project.id)
@@ -362,37 +335,28 @@ pub(crate) async fn save_issue_type(
         .iter()
         .any(|template| template.key != effective_key && template.name.eq_ignore_ascii_case(name))
     {
-        return Err(name_taken().into());
+        let taken = issue("name_taken", "An issue type with this name already exists");
+        return Err(taken.at(treat::field!(SaveProjectIssueType.name)).into());
     }
 
     let id = target_id.unwrap_or_else(IssueTypeId::new);
     let intro = (!intro.is_empty()).then(|| intro.to_owned());
-    if exists {
-        issue_type::ActiveModel {
-            id: Set(id.clone()),
-            name: Set(name.to_owned()),
-            description: Set(description.to_owned()),
-            form_title: Set(title.to_owned()),
-            form_intro: Set(intro),
-            ..Default::default()
-        }
-        .update(&tx)
-        .await
-        .map_err(map_db)?;
+    let mut row = issue_type::ActiveModel {
+        id: Set(id.clone()),
+        project_id: Set(project.id.clone()),
+        name: Set(name.to_owned()),
+        description: Set(description.to_owned()),
+        form_title: Set(title.to_owned()),
+        form_intro: Set(intro),
+        ..Default::default()
+    };
+    let saved = if exists {
+        row.update(&tx).await
     } else {
-        issue_type::ActiveModel {
-            id: Set(id.clone()),
-            project_id: Set(project.id.clone()),
-            name: Set(name.to_owned()),
-            description: Set(description.to_owned()),
-            form_title: Set(title.to_owned()),
-            form_intro: Set(intro),
-            created_at: Set(Utc::now()),
-        }
-        .insert(&tx)
-        .await
-        .map_err(map_db)?;
-    }
+        row.created_at = Set(Utc::now());
+        row.insert(&tx).await
+    };
+    saved.map_err(treat::Error::from)?;
     replace_fields(&tx, &id, &fields).await?;
     replace_labels(&tx, &project.id, &id, &labels).await?;
     tx.commit().await.map_err(treat::Error::from)?;
@@ -403,9 +367,8 @@ pub(crate) async fn save_issue_type(
 mod tests {
     use super::*;
     use crate::server::enums::ProjectRole;
-    use crate::server::project::Limits;
-    use crate::tests::TestStore;
     use treat::axum::http::StatusCode;
+    use treat::form::ActionError;
 
     async fn new_project(state: &AppState, path: &str) -> project::Model {
         let now = Utc::now();
@@ -462,8 +425,7 @@ mod tests {
 
     #[tokio::test]
     async fn issue_types_round_trip_keep_defaults_and_guard_projects() {
-        let store = TestStore::new().await;
-        let state = store.state(Limits::default()).await;
+        let (_store, state, _) = crate::tests::server().await;
         let project = new_project(&state, "alice/alpha").await;
         let other = new_project(&state, "alice/beta").await;
 

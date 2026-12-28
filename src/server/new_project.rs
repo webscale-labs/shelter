@@ -8,12 +8,10 @@
 //! early, and a failure of the second takes the project back.
 
 use bytes::Bytes;
-use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPathBuf;
 use shelter_proto::ObjectKind;
-use shelter_proto::http::error_code;
-use shelter_proto::http::is_valid_project_segment;
+use shelter_proto::http::{error_code, is_valid_project_segment};
 use shelter_proto::pb;
 use shelter_proto::pb::ref_update_result::Outcome;
 use treat::extract::Extract;
@@ -28,6 +26,7 @@ use crate::server::project::SERVER_CLIENT;
 use crate::server::projects;
 use crate::server::proposals::indexer;
 use crate::server::proposals::merge::uninterrupted;
+use crate::server::proposals::{rows, service};
 use crate::server::push::{self, Authority, PushContext};
 use crate::server::server_commit::{self, NewCommit, Written};
 use crate::server::storage::{ProjectPath, now_millis};
@@ -173,7 +172,7 @@ async fn create(
 
 /// The object format of a new jj repository with a SHA-1 Git backend, as `shl project create`
 /// gives a project outside a workspace.
-fn git_format() -> pb::ObjectFormat {
+pub(crate) fn git_format() -> pb::ObjectFormat {
     pb::ObjectFormat {
         name: "git".into(),
         object_id_length: 20,
@@ -218,14 +217,11 @@ pub(crate) async fn first_commit(
         push::Publish {
             packs,
             pack: Bytes::new(),
-            updates: vec![(
+            updates: vec![rows::ref_update(
                 pb::RefKind::Bookmark,
-                pb::RefUpdate {
-                    name: bookmark.clone(),
-                    expected: None,
-                    new_target: Some(pb::RefTarget::normal(Bytes::copy_from_slice(id.as_bytes()))),
-                    force: false,
-                },
+                &bookmark,
+                None,
+                Some(&id),
             )],
             pins: Vec::new(),
             description: format!("create bookmark {bookmark}"),
@@ -249,11 +245,7 @@ pub(crate) async fn first_commit(
             },
         ));
     }
-    if let Some(row) = projects::from_info(&project.info(), project.current_op().timestamp_millis)
-        && let Err(err) = projects::advance(state, row).await
-    {
-        tracing::warn!(project = %path, "the projects table missed the first commit: {err}");
-    }
+    service::advance_projects_row(state, &project).await;
     // The next index run finds what this one misses.
     if let Err(err) = indexer::index_project(state, &project, None).await {
         tracing::warn!(project = %path, "the first commit was not indexed: {err}");
@@ -334,13 +326,11 @@ fn nix_string(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::project::Limits;
-    use crate::tests::{TestStore, insert_user};
+    use crate::tests::insert_user;
 
     #[tokio::test]
     async fn first_commit_publishes_the_trunk_with_the_starter_files() {
-        let store = TestStore::new().await;
-        let state = store.state(Limits::default()).await;
+        let (_store, state, _) = crate::tests::server().await;
         let path = ProjectPath::parse("alice/paws").unwrap();
         let alice = insert_user(&state, "alice", false).await;
         let request = pb::CreateProjectRequest {
@@ -417,8 +407,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_first_commit_takes_the_project_back() {
-        let store = TestStore::new().await;
-        let state = store.state(Limits::default()).await;
+        let (_store, state, _) = crate::tests::server().await;
         let path = ProjectPath::parse("alice/paws").unwrap();
         let alice = insert_user(&state, "alice", false).await;
         let request = pb::CreateProjectRequest {

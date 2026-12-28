@@ -169,8 +169,8 @@ pub async fn cmd_fetch(
         )
         .await;
     }
-    let repo_path = workspace_command.repo_path().to_owned();
-    remotes::refresh_entry(ui, command, &repo_path, &name, &mut entry).await?;
+    let repo_path = workspace_command.repo_path();
+    remotes::refresh_entry(ui, command, repo_path, &name, &mut entry).await?;
     let options = import_options(ui, &workspace_command)?;
     let remote = RemoteName::new(&name);
     let view = workspace_command.repo().view();
@@ -200,17 +200,8 @@ pub async fn cmd_fetch(
         proposals,
         track_proposals: false,
     };
-    let repo = workspace_command.repo().clone();
-    let (download, mut workspace_command, lock) = fetch(
-        ui,
-        command,
-        repo.as_ref(),
-        &repo_path,
-        &name,
-        &entry,
-        &scope,
-    )
-    .await?;
+    let (download, mut workspace_command, lock) =
+        fetch(ui, command, &workspace_command, &name, &entry, &scope).await?;
     let missing = missing_bookmarks(
         workspace_command.repo().view(),
         remote,
@@ -230,7 +221,7 @@ pub async fn cmd_fetch(
     }
     tx.finish(ui, format!("fetch from shelter remote {name}"))
         .await?;
-    remotes::record_op_seq(&repo_path, &name, download.op_seq())?;
+    remotes::record_op_seq(workspace_command.repo_path(), &name, download.op_seq())?;
     drop(lock);
     print_untracked(ui, &applied)?;
     trunk::set_if_missing(
@@ -279,6 +270,12 @@ fn print_untracked(ui: &Ui, applied: &Applied) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The bookmarks to ask for to get a partial view without any: none has the
+/// name of a proposal ref.
+fn no_bookmarks() -> Vec<String> {
+    vec![proposal_ref_name(1)]
+}
+
 /// Fetches the commits `ids` (hex) with their history, and indexes them without making them
 /// visible.
 async fn fetch_commits(
@@ -306,14 +303,13 @@ async fn fetch_commits(
         return Ok(());
     }
     let request = pb::FetchRequest {
-        bookmarks: vec![proposal_ref_name(1)],
+        bookmarks: no_bookmarks(),
         skip_tags: true,
         wants: missing.iter().map(convert::id_bytes).collect(),
         capabilities: vec![CAPABILITY_ABORT_RECORD.to_owned()],
         ..Default::default()
     };
-    let repo_path = workspace_command.repo_path();
-    let outcome = receive(repo.as_ref(), repo_path, remote_name, entry, request).await?;
+    let outcome = receive(workspace_command, remote_name, entry, request).await?;
     let workspace_command = command.workspace_helper_no_snapshot(ui).await?;
     let repo = workspace_command.repo();
     let mut commits = Vec::with_capacity(missing.len());
@@ -379,7 +375,7 @@ struct Haves {
 }
 
 /// Everything the view's refs point at that is present in the index, and what
-/// arrived from `remote_name` before a fetch failed.
+/// was `received` before a fetch failed.
 async fn haves(
     repo: &dyn Repo,
     objects: &GitObjects,
@@ -436,15 +432,15 @@ fn received_path(repo_path: &Path, remote_name: &str) -> PathBuf {
 /// Fetches what `request` asks for into the object database, without what is
 /// here already. After a failure, the next call goes on from what arrived.
 async fn receive(
-    repo: &dyn Repo,
-    repo_path: &Path,
+    workspace_command: &WorkspaceCommandHelper,
     remote_name: &str,
     entry: &RemoteEntry,
     mut request: pb::FetchRequest,
 ) -> Result<FetchOutcome, CommandError> {
+    let repo = workspace_command.repo().as_ref();
     let client = entry.client().map_err(user_error)?;
     let objects = GitObjects::new(repo.store()).map_err(user_error)?;
-    let path = received_path(repo_path, remote_name);
+    let path = received_path(workspace_command.repo_path(), remote_name);
     let received = fsutil::read_if_exists(&path)
         .map_err(user_error)?
         .unwrap_or_default();
@@ -471,10 +467,22 @@ async fn receive(
     }
 }
 
-/// The server's bookmarks as commit IDs. Server views only hold resolved
-/// targets, so anything else is a protocol error. With `requested`, other
-/// names are ignored. Bookmarks with names reserved for proposal refs are
-/// left out and listed in `reserved`.
+/// The commit that `kind` `r` of the server points to. Its views only hold
+/// resolved targets, so anything else is a protocol error.
+fn resolved_target(kind: &str, r: &pb::Ref, id_len: usize) -> anyhow::Result<CommitId> {
+    let target = convert::ref_target_from_pb(r.target.as_ref(), id_len)?;
+    let Some(id) = target.as_normal() else {
+        bail!(
+            "the server sent {kind} {:?} without a resolved target",
+            r.name
+        );
+    };
+    Ok(id.clone())
+}
+
+/// The server's bookmarks. With `requested`, other names are ignored.
+/// Bookmarks with names reserved for proposal refs are left out and listed in
+/// `reserved`.
 fn server_bookmarks<'a>(
     refs: &'a [pb::Ref],
     requested: Option<&HashSet<&str>>,
@@ -489,51 +497,40 @@ fn server_bookmarks<'a>(
         if requested.is_some_and(|requested| !requested.contains(r.name.as_str())) {
             continue;
         }
-        // A bookmark `pr-N` or `pr-N/...` (from before the reservation, or
-        // from a server that doesn't reserve them) would collide with
-        // `pr-N@<remote>` and its Git ref.
+        // It would collide with `pr-N@<remote>` and its Git ref.
         if is_reserved_bookmark_name(&r.name) {
             reserved.push(&r.name);
             continue;
         }
-        let target = convert::ref_target_from_pb(r.target.as_ref(), id_len)?;
-        let Some(id) = target.as_normal() else {
-            bail!(
-                "the server sent bookmark {:?} without a resolved target",
-                r.name
-            );
-        };
-        if bookmarks.insert(r.name.as_str(), id.clone()).is_some() {
+        let id = resolved_target("bookmark", r, id_len)?;
+        if bookmarks.insert(r.name.as_str(), id).is_some() {
             bail!("the server sent bookmark {:?} twice", r.name);
         }
     }
     Ok(bookmarks)
 }
 
-/// The server's targets of the `requested` proposal refs (`None` = absent,
-/// i.e. deleted).
+/// The server's targets of the `requested` proposals (`None` = absent, i.e.
+/// deleted).
 fn server_proposals(
     refs: &[pb::Ref],
-    requested: impl Iterator<Item = String>,
+    requested: &[u64],
     id_len: usize,
-) -> anyhow::Result<BTreeMap<String, Option<CommitId>>> {
-    let mut proposals: BTreeMap<String, Option<CommitId>> =
-        requested.map(|name| (name, None)).collect();
+) -> anyhow::Result<BTreeMap<u64, Option<CommitId>>> {
+    let mut proposals: BTreeMap<u64, Option<CommitId>> =
+        requested.iter().map(|number| (*number, None)).collect();
     for r in refs {
-        let Some(slot) = proposals.get_mut(&r.name) else {
+        let number = proposal_number(&r.name);
+        let Some(slot) = number.and_then(|number| proposals.get_mut(&number)) else {
             bail!(
                 "the server sent proposal {:?}, which wasn't requested",
                 r.name
             );
         };
-        let target = convert::ref_target_from_pb(r.target.as_ref(), id_len)?;
-        let Some(id) = target.as_normal() else {
-            bail!(
-                "the server sent proposal {:?} without a resolved target",
-                r.name
-            );
-        };
-        if slot.replace(id.clone()).is_some() {
+        if slot
+            .replace(resolved_target("proposal", r, id_len)?)
+            .is_some()
+        {
             bail!("the server sent proposal {:?} twice", r.name);
         }
     }
@@ -576,12 +573,12 @@ fn write_bookmark_refs(
         Ok(format!("{prefix}{name}").try_into()?)
     };
     let deletions = current
-        .keys()
-        .filter(|name| !bookmarks.contains_key(name.as_str()))
-        .map(|name| {
+        .iter()
+        .filter(|(name, _)| !bookmarks.contains_key(name.as_str()))
+        .map(|(name, target)| {
             Ok(RefEdit {
                 change: Change::Delete {
-                    expected: PreviousValue::MustExistAndMatch(current[name].clone()),
+                    expected: PreviousValue::MustExistAndMatch(target.clone()),
                     log: RefLog::AndReference,
                 },
                 name: full_name(name)?,
@@ -644,10 +641,15 @@ pub struct Download {
 /// bookmarks: the last one of a rebased group, or the squashed commit.
 pub type Landed = HashMap<ChangeId, Vec<CommitId>>;
 
-/// What becomes of commits that an import leaves without a ref, other than being
-/// abandoned.
-#[derive(Clone, Copy, Default)]
-pub struct OldCommits<'a> {
+/// What an import of remote refs goes by, besides the refs.
+#[derive(Clone, Copy)]
+pub struct Import<'a> {
+    pub options: &'a GitImportOptions,
+    /// The visible heads before the operation changed any ref.
+    pub old_visible_heads: &'a [CommitId],
+    /// What it imported beforehand. What that replaced stays replaced, and for
+    /// proposals its commits count as new versions too.
+    pub earlier: Option<&'a Imported>,
     /// These and their ancestors stay.
     pub kept_heads: &'a [CommitId],
     /// What is on a commit of one of these changes, and has no new version of it
@@ -659,6 +661,51 @@ pub struct OldCommits<'a> {
     pub default_bookmark: Option<&'a str>,
     /// The heads of the proposals once the import is done, also of closed ones.
     pub proposal_heads: &'a [CommitId],
+}
+
+impl<'a> Import<'a> {
+    pub fn new(options: &'a GitImportOptions, old_visible_heads: &'a [CommitId]) -> Self {
+        Self {
+            options,
+            old_visible_heads,
+            earlier: None,
+            kept_heads: &[],
+            landed: None,
+            default_bookmark: None,
+            proposal_heads: &[],
+        }
+    }
+}
+
+/// What an import did.
+#[derive(Default)]
+pub struct Imported {
+    pub stats: GitImportStats,
+    /// The commits that have a new version, or that a merge squashed.
+    replaced: HashSet<CommitId>,
+    /// The commits with a new version that local work doesn't follow.
+    stayed: Vec<CommitId>,
+}
+
+impl Imported {
+    fn add(&mut self, other: Self) {
+        let stats = &mut self.stats;
+        let more = other.stats;
+        stats.abandoned_commits.extend(more.abandoned_commits);
+        stats.rewritten_commit_ids.extend(more.rewritten_commit_ids);
+        stats
+            .abandoned_commits
+            .retain(|commit| !stats.rewritten_commit_ids.contains(commit.id()));
+        stats
+            .changed_remote_bookmarks
+            .extend(more.changed_remote_bookmarks);
+        stats
+            .changed_remote_bookmarks
+            .sort_unstable_by(|a, b| a.symbol.cmp(&b.symbol));
+        stats.changed_remote_tags.extend(more.changed_remote_tags);
+        self.replaced.extend(other.replaced);
+        self.stayed.extend(other.stayed);
+    }
 }
 
 fn add_landed(landed: &mut Landed, detail: &ProposalDetail) {
@@ -692,30 +739,27 @@ impl Download {
 }
 
 /// Asks remote `remote_name` for what `scope` names, and stores the objects
-/// that `repo` lacks. Changes no ref.
+/// that the repository lacks. Changes no ref.
 pub async fn download(
-    repo: &dyn Repo,
-    repo_path: &Path,
+    workspace_command: &WorkspaceCommandHelper,
     remote_name: &str,
     entry: &RemoteEntry,
     scope: &FetchScope,
 ) -> Result<Download, CommandError> {
+    let repo = workspace_command.repo();
     let proposals = scope.proposals.iter().copied();
     let request = pb::FetchRequest {
-        haves: vec![],
         bookmarks: match &scope.bookmarks {
             BookmarkScope::All => vec![],
             BookmarkScope::Named(names) => names.clone(),
-            // No bookmark has a proposal ref's name, so naming one asks for
-            // a partial view without bookmarks.
-            BookmarkScope::None => vec![proposal_ref_name(1)],
+            BookmarkScope::None => no_bookmarks(),
         },
         skip_tags: scope.skip_tags,
-        wants: vec![],
         capabilities: vec![CAPABILITY_ABORT_RECORD.to_owned()],
         proposals: proposals.clone().map(proposal_ref_name).collect(),
+        ..Default::default()
     };
-    let mut outcome = receive(repo, repo_path, remote_name, entry, request).await?;
+    let mut outcome = receive(workspace_command, remote_name, entry, request).await?;
     let view = outcome.header.view.take().unwrap_or_default();
     let sent: HashSet<&str> = (view.proposals.iter())
         .map(|proposal| proposal.name.as_str())
@@ -765,25 +809,24 @@ pub async fn download(
     })
 }
 
-/// [`download`]s for `repo`, then takes `lock_refs` and loads the repository
-/// again, to [`apply`] the answer to. It is never older than what the
-/// repository has of the server.
+/// [`download`]s, then takes `lock_refs` and loads the repository again, to
+/// [`apply`] the answer to. It is never older than what the repository has of
+/// the server.
 pub async fn fetch(
     ui: &Ui,
     command: &CommandHelper,
-    repo: &dyn Repo,
-    repo_path: &Path,
+    workspace_command: &WorkspaceCommandHelper,
     remote_name: &str,
     entry: &RemoteEntry,
     scope: &FetchScope,
 ) -> Result<(Download, WorkspaceCommandHelper, FileLock), CommandError> {
-    let mut answer = download(repo, repo_path, remote_name, entry, scope).await?;
+    let mut answer = download(workspace_command, remote_name, entry, scope).await?;
+    let repo_path = workspace_command.repo_path();
     let (workspace_command, lock) = remotes::lock_workspace(ui, command, repo_path).await?;
     let current = remotes::current_entry(repo_path, remote_name, entry)?;
     if answer.op_seq() < current.op_seq {
         // Under the lock, nothing can overtake this one.
-        let repo = workspace_command.repo().as_ref();
-        answer = download(repo, repo_path, remote_name, entry, scope).await?;
+        answer = download(&workspace_command, remote_name, entry, scope).await?;
     }
     fsutil::remove_if_exists(&received_path(repo_path, remote_name)).map_err(user_error)?;
     Ok((answer, workspace_command, lock))
@@ -827,14 +870,14 @@ pub async fn apply(
             RefName::new(name).to_remote_symbol(remote)
         )?;
     }
-    let names = scope.proposals.iter().copied().map(proposal_ref_name);
-    let mut proposals = server_proposals(&view.proposals, names, id_len).map_err(user_error)?;
+    let mut proposals =
+        server_proposals(&view.proposals, &scope.proposals, id_len).map_err(user_error)?;
     let git_repo = git::get_git_repo(mut_repo.store())?;
     let sent = itertools::chain(
-        bookmarks.iter().map(|(&name, id)| (name, id)),
+        bookmarks.iter().map(|(&name, id)| (name.to_owned(), id)),
         proposals
             .iter()
-            .filter_map(|(name, id)| Some((name.as_str(), id.as_ref()?))),
+            .filter_map(|(number, id)| Some((proposal_ref_name(*number), id.as_ref()?))),
     );
     for (name, id) in sent {
         let is_commit = git_repo
@@ -843,7 +886,7 @@ pub async fn apply(
         if !is_commit {
             return Err(user_error(format!(
                 "{} points to commit {} which the server did not send",
-                RefName::new(name).to_remote_symbol(remote),
+                RefName::new(&name).to_remote_symbol(remote),
                 id.hex()
             )));
         }
@@ -851,10 +894,8 @@ pub async fn apply(
 
     mut_repo.ensure_remote(remote);
     let tracked = remotes::tracked_proposals(mut_repo.view(), remote);
-    let is_tracked =
-        |name: &str| proposal_number(name).is_some_and(|number| tracked.contains_key(&number));
     if !scope.track_proposals {
-        proposals.retain(|name, _| is_tracked(name));
+        proposals.retain(|number, _| tracked.contains_key(number));
     }
     // What became of the commits of a merged proposal comes with the bookmarks,
     // and local work follows only if both arrive together.
@@ -873,7 +914,6 @@ pub async fn apply(
         .filter(|(_, end)| **end != ProposalEnd::Merged)
         .flat_map(|(number, _)| tracked[number].added_ids().cloned())
         .collect();
-    let default_bookmark = Some(&*download.default_bookmark);
     let old_visible_heads = visible_heads(mut_repo.view());
     write_bookmark_refs(&git_repo, remote, &bookmarks, requested.as_ref()).map_err(user_error)?;
     // Bookmarks first: their abandonment then still pins the old proposal and
@@ -881,7 +921,7 @@ pub async fn apply(
     // jj would also move what is on other bookmarks when it reappears on a
     // changed one, so `settle` does that part.
     let abandon = std::mem::take(&mut options.abandon_unreachable_commits);
-    let mut stats = git::import_some_refs(mut_repo, &options, |kind, symbol| {
+    let stats = git::import_some_refs(mut_repo, &options, |kind, symbol| {
         kind == GitRefKind::Bookmark
             && symbol.remote == remote
             && !is_proposal_ref_name(symbol.name.as_str())
@@ -891,11 +931,17 @@ pub async fn apply(
     })
     .await?;
     options.abandon_unreachable_commits = abandon;
-    let options = &options;
+    let mut imported = Imported {
+        stats: GitImportStats {
+            rewritten_commit_ids: HashSet::new(),
+            ..stats
+        },
+        ..Imported::default()
+    };
     let mut proposal_heads = kept_heads.clone();
     proposal_heads.extend(proposals.values().flatten().cloned());
     for (number, target) in &tracked {
-        if !proposals.contains_key(&proposal_ref_name(*number)) {
+        if !proposals.contains_key(number) {
             proposal_heads.extend(target.added_ids().cloned());
         }
     }
@@ -904,70 +950,33 @@ pub async fn apply(
         commits.push(mut_repo.store().get_commit_async(id).await?);
     }
     mut_repo.index_commits(&commits).await.map_err(user_error)?;
-    let settled = settle(
-        mut_repo,
-        &stats.changed_remote_bookmarks,
-        RemoteRefKind::Bookmark,
-        options,
-        old_visible_heads.clone(),
-        &[],
-        OldCommits {
-            default_bookmark,
-            proposal_heads: &proposal_heads,
-            ..OldCommits::default()
-        },
-    )
-    .await?;
-    stats.abandoned_commits = settled.abandoned;
-    stats.rewritten_commit_ids = settled.rewritten;
-    let mut stayed = settled.stayed;
-    let new_bookmark_heads: Vec<CommitId> = stats
-        .changed_remote_bookmarks
-        .iter()
-        .flat_map(|update| update.new_target.added_ids().cloned())
-        .collect();
-    let (proposal_stats, proposals_stayed) = import_proposals(
-        mut_repo,
-        remote,
-        &proposals,
-        options,
-        old_visible_heads,
-        &new_bookmark_heads,
-        OldCommits {
-            kept_heads: &kept_heads,
-            landed: Some(&download.landed),
-            default_bookmark,
-            proposal_heads: &proposal_heads,
-        },
-    )
-    .await?;
-    merge_import_stats(&mut stats, proposal_stats);
-    stayed.extend(proposals_stayed);
+    let import = Import {
+        default_bookmark: Some(&download.default_bookmark),
+        proposal_heads: &proposal_heads,
+        ..Import::new(&options, &old_visible_heads)
+    };
+    let changes = &imported.stats.changed_remote_bookmarks;
+    let settled = settle(mut_repo, remote, RemoteRefKind::Bookmark, changes, import).await?;
+    imported.add(settled);
+    let import_of_proposals = Import {
+        earlier: Some(&imported),
+        kept_heads: &kept_heads,
+        landed: Some(&download.landed),
+        ..import
+    };
+    let settled = import_proposals(mut_repo, remote, &proposals, import_of_proposals).await?;
+    imported.add(settled);
     if !scope.skip_tags {
-        let changed_tags =
-            diff_tags(remote, mut_repo.view(), &view.tags, id_len).map_err(user_error)?;
-        let old_visible_heads = visible_heads(mut_repo.view());
-        let settled = import_remote_refs(
-            mut_repo,
-            &changed_tags,
-            RemoteRefKind::Tag,
-            options,
-            old_visible_heads,
-            &[],
-            OldCommits {
-                default_bookmark,
-                proposal_heads: &proposal_heads,
-                ..OldCommits::default()
-            },
-        )
-        .await?;
-        stats.abandoned_commits.extend(settled.abandoned);
-        stats.rewritten_commit_ids.extend(settled.rewritten);
-        stats.changed_remote_tags = changed_tags;
-        stayed.extend(settled.stayed);
+        let import = Import {
+            old_visible_heads: &visible_heads(mut_repo.view()),
+            earlier: Some(&imported),
+            ..import
+        };
+        let settled = import_tags(mut_repo, remote, &view.tags, import).await?;
+        imported.add(settled);
     }
     let work = mut_repo.view().wc_commit_ids().values().cloned().collect();
-    let stayed = RevsetExpression::commits(stayed);
+    let stayed = RevsetExpression::commits(imported.stayed);
     if !reached(mut_repo, &stayed, work).await?.is_empty() {
         writeln!(
             ui.status(),
@@ -975,23 +984,10 @@ pub async fn apply(
              has, or your bookmark would leave its branch."
         )?;
     }
-    Ok(Applied { stats, untracked })
-}
-
-pub fn merge_import_stats(stats: &mut GitImportStats, proposals: GitImportStats) {
-    stats.abandoned_commits.extend(proposals.abandoned_commits);
-    stats
-        .rewritten_commit_ids
-        .extend(proposals.rewritten_commit_ids);
-    stats
-        .changed_remote_bookmarks
-        .extend(proposals.changed_remote_bookmarks);
-    stats
-        .changed_remote_bookmarks
-        .sort_unstable_by(|a, b| a.symbol.cmp(&b.symbol));
-    stats
-        .abandoned_commits
-        .retain(|commit| !stats.rewritten_commit_ids.contains(commit.id()));
+    Ok(Applied {
+        stats: imported.stats,
+        untracked,
+    })
 }
 
 /// Sets the remote-tracking proposal refs `pr-N@<remote>` to `targets`
@@ -1000,25 +996,17 @@ pub fn merge_import_stats(stats: &mut GitImportStats, proposals: GitImportStats)
 /// `refs/remotes/<remote>/pr-N`. Commits only the old targets reached are
 /// abandoned (`git.abandon-unreachable-commits`), and commits rewritten on
 /// the server are recorded as rewrites, so `@` and other local descendants
-/// are rebased onto the new versions. `old_visible_heads` are the visible
-/// heads before the operation changed any ref, `other_new_heads` the new
-/// targets of the other refs it changed: a proposal commit that reappears
-/// there (e.g. merged into its target bookmark) counts as rewritten too.
-/// `old_commits` says what else becomes of the old ones. The caller holds
-/// `lock_refs`. Returns the changes, abandoned and rewritten commits as import
-/// stats, and the commits with a new version that local work doesn't follow.
+/// are rebased onto the new versions. The caller holds `lock_refs`.
 pub async fn import_proposals(
     mut_repo: &mut MutableRepo,
     remote: &RemoteName,
-    targets: &BTreeMap<String, Option<CommitId>>,
-    options: &GitImportOptions,
-    old_visible_heads: Vec<CommitId>,
-    other_new_heads: &[CommitId],
-    old_commits: OldCommits<'_>,
-) -> Result<(GitImportStats, Vec<CommitId>), CommandError> {
+    targets: &BTreeMap<u64, Option<CommitId>>,
+    import: Import<'_>,
+) -> Result<Imported, CommandError> {
     let mut changes = Vec::new();
-    for (name, target) in targets {
-        let symbol = RefName::new(name).to_remote_symbol(remote);
+    for (number, target) in targets {
+        let name = RefNameBuf::from(proposal_ref_name(*number));
+        let symbol = name.to_remote_symbol(remote);
         let old = mut_repo.view().get_remote_bookmark(symbol);
         let new_target = RefTarget::resolved(target.clone());
         if old.target != new_target {
@@ -1030,30 +1018,58 @@ pub async fn import_proposals(
         }
     }
     if changes.is_empty() {
-        return Ok(Default::default());
+        return Ok(Imported::default());
     }
-    let settled = import_remote_refs(
-        mut_repo,
-        &changes,
-        RemoteRefKind::Proposal,
-        options,
-        old_visible_heads,
-        other_new_heads,
-        old_commits,
-    )
-    .await?;
+    add_new_heads(mut_repo, &changes).await?;
+    for update in &changes {
+        let proposal = RemoteRef {
+            target: update.new_target.clone(),
+            state: RemoteRefState::New,
+        };
+        mut_repo.set_remote_bookmark(update.symbol.as_ref(), proposal);
+    }
+    let mut imported = settle(mut_repo, remote, RemoteRefKind::Proposal, &changes, import).await?;
     let changed: HashSet<&RefName> = changes
         .iter()
         .map(|update| update.symbol.name.as_ref())
         .collect();
     remotes::export_remote_bookmarks(mut_repo, remote, |name| changed.contains(name))?;
-    let stats = GitImportStats {
-        abandoned_commits: settled.abandoned,
-        rewritten_commit_ids: settled.rewritten,
-        changed_remote_bookmarks: changes,
-        ..GitImportStats::default()
-    };
-    Ok((stats, settled.stayed))
+    imported.stats.changed_remote_bookmarks = changes;
+    Ok(imported)
+}
+
+/// Sets the remote tags to `server`'s. New ones are tracked, and tracked ones
+/// merged into the local tags.
+async fn import_tags(
+    mut_repo: &mut MutableRepo,
+    remote: &RemoteName,
+    server: &[pb::Ref],
+    import: Import<'_>,
+) -> Result<Imported, CommandError> {
+    let id_len = mut_repo.store().commit_id_length();
+    let changes = diff_tags(remote, mut_repo.view(), server, id_len).map_err(user_error)?;
+    add_new_heads(mut_repo, &changes).await?;
+    for update in &changes {
+        let symbol = update.symbol.as_ref();
+        let old = &update.old_remote_ref;
+        let tag = RemoteRef {
+            target: update.new_target.clone(),
+            state: if old == RemoteRef::absent_ref() {
+                RemoteRefState::Tracked
+            } else {
+                old.state
+            },
+        };
+        if tag.is_tracked() {
+            mut_repo
+                .merge_local_tag(symbol.name, old.tracked_target(), &tag.target)
+                .await?;
+        }
+        mut_repo.set_remote_tag(symbol, tag);
+    }
+    let mut imported = settle(mut_repo, remote, RemoteRefKind::Tag, &changes, import).await?;
+    imported.stats.changed_remote_tags = changes;
+    Ok(imported)
 }
 
 fn diff_tags(
@@ -1091,27 +1107,11 @@ fn diff_tags(
     Ok(updates)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RemoteRefKind {
-    /// Imported by jj, except for what becomes of the old commits.
-    Bookmark,
-    /// Remote tags; new ones are tracked and merged into local tags.
-    Tag,
-    /// Proposal refs `pr-N`, remote bookmarks that are never tracked.
-    Proposal,
-}
-
-/// Applies remote ref changes like jj-lib's `git::import_refs`.
-/// For the other arguments and the result, see [`settle`].
-async fn import_remote_refs(
+/// Makes the new targets of `changes` visible.
+async fn add_new_heads(
     mut_repo: &mut MutableRepo,
     changes: &[GitImportRefUpdate],
-    kind: RemoteRefKind,
-    options: &GitImportOptions,
-    old_visible_heads: Vec<CommitId>,
-    other_new_heads: &[CommitId],
-    old_commits: OldCommits<'_>,
-) -> Result<Settled, CommandError> {
+) -> Result<(), CommandError> {
     let mut head_commits = Vec::new();
     for update in changes {
         for id in update.new_target.added_ids() {
@@ -1126,136 +1126,89 @@ async fn import_remote_refs(
         }
     }
     mut_repo.add_heads(&head_commits).await?;
-
-    for update in changes {
-        let symbol = update.symbol.as_ref();
-        match kind {
-            // `git::import_some_refs` has set them.
-            RemoteRefKind::Bookmark => {}
-            RemoteRefKind::Tag => {
-                let base_target = update.old_remote_ref.tracked_target();
-                let state = if &update.old_remote_ref != RemoteRef::absent_ref() {
-                    update.old_remote_ref.state
-                } else {
-                    RemoteRefState::Tracked
-                };
-                let new_remote_ref = RemoteRef {
-                    target: update.new_target.clone(),
-                    state,
-                };
-                if new_remote_ref.is_tracked() {
-                    mut_repo
-                        .merge_local_tag(symbol.name, base_target, &new_remote_ref.target)
-                        .await?;
-                }
-                mut_repo.set_remote_tag(symbol, new_remote_ref);
-            }
-            RemoteRefKind::Proposal => {
-                let new_remote_ref = if update.new_target.is_absent() {
-                    RemoteRef::absent()
-                } else {
-                    RemoteRef {
-                        target: update.new_target.clone(),
-                        state: RemoteRefState::New,
-                    }
-                };
-                mut_repo.set_remote_bookmark(symbol, new_remote_ref);
-            }
-        }
-    }
-
-    settle(
-        mut_repo,
-        changes,
-        kind,
-        options,
-        old_visible_heads,
-        other_new_heads,
-        old_commits,
-    )
-    .await
+    Ok(())
 }
 
-/// What became of the commits that remote refs no longer have.
-struct Settled {
-    abandoned: Vec<Commit>,
-    rewritten: HashSet<CommitId>,
-    /// Those with a new version that local work doesn't follow.
-    stayed: Vec<CommitId>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteRefKind {
+    Bookmark,
+    Tag,
+    /// Remote bookmarks `pr-N` that are never tracked.
+    Proposal,
 }
 
-/// Abandons and rewrites the commits that `changes`, which the view has
-/// already, took from remote refs. `old_visible_heads` are the visible heads
-/// before the refs changed; commits of `other_new_heads` (new targets of refs
-/// changed beforehand) may replace old commits too, and `old_commits` says what
-/// becomes of the others.
+/// Abandons and rewrites the commits that `changes` to refs of `kind`, which
+/// the view has already, took from `remote`. The result has no changed refs.
 async fn settle(
     mut_repo: &mut MutableRepo,
-    changes: &[GitImportRefUpdate],
+    remote: &RemoteName,
     kind: RemoteRefKind,
-    options: &GitImportOptions,
-    old_visible_heads: Vec<CommitId>,
-    other_new_heads: &[CommitId],
-    old_commits: OldCommits<'_>,
-) -> Result<Settled, CommandError> {
-    let mut old_referenced_heads = Vec::new();
-    let mut new_referenced_heads = other_new_heads.to_vec();
-    for update in changes {
-        old_referenced_heads.extend(update.old_remote_ref.target.added_ids().cloned());
-        new_referenced_heads.extend(update.new_target.added_ids().cloned());
+    changes: &[GitImportRefUpdate],
+    import: Import<'_>,
+) -> Result<Imported, CommandError> {
+    let old_referenced_heads: Vec<CommitId> = changes
+        .iter()
+        .flat_map(|update| update.old_remote_ref.target.added_ids().cloned())
+        .collect();
+    if !import.options.abandon_unreachable_commits || old_referenced_heads.is_empty() {
+        return Ok(Imported::default());
     }
-    let any_old_referenced = !old_referenced_heads.is_empty();
+    let earlier_changes = match (kind, import.earlier) {
+        (RemoteRefKind::Proposal, Some(earlier)) => &*earlier.stats.changed_remote_bookmarks,
+        _ => &[],
+    };
+    let new_referenced_heads: Vec<CommitId> = itertools::chain(earlier_changes, changes)
+        .flat_map(|update| update.new_target.added_ids().cloned())
+        .collect();
     let any_new_referenced = !new_referenced_heads.is_empty();
-    let old_visible_heads = RevsetExpression::commits(old_visible_heads);
+    let old_visible_heads = RevsetExpression::commits(import.old_visible_heads.to_vec());
     let old_referenced_heads = RevsetExpression::commits(old_referenced_heads);
     let new_referenced_heads = RevsetExpression::commits(new_referenced_heads);
-    let branches = match changes.first() {
-        Some(update) => {
-            Branches::new(mut_repo, &update.symbol.remote, changes, kind, old_commits).await?
-        }
-        None => Branches::default(),
-    };
+    let branches =
+        Branches::new(mut_repo, remote, kind, changes, earlier_changes, import).await?;
     let mut stayed = vec![];
     let mut replaced = vec![];
-    let mut abandoned_commits = if options.abandon_unreachable_commits && any_old_referenced {
-        let mut kept_heads = old_commits.kept_heads.to_vec();
-        for (old, new) in landed_commits(
-            mut_repo,
-            &old_referenced_heads,
-            &new_referenced_heads,
-            &branches,
-            old_commits.landed,
-        )
-        .await?
-        {
-            match new {
-                Some(new) => replaced.push((old, new)),
-                None => {
-                    stayed.push(old.clone());
-                    kept_heads.push(old);
-                }
+    let mut kept_heads = import.kept_heads.to_vec();
+    let landed = landed_commits(
+        mut_repo,
+        &old_referenced_heads,
+        &new_referenced_heads,
+        &branches,
+        import.landed,
+    );
+    for (old, new) in landed.await? {
+        match new {
+            Some(new) => replaced.push((old, new)),
+            None => {
+                stayed.push(old.clone());
+                kept_heads.push(old);
             }
         }
-        kept_heads.extend(branches.targets(|_| true));
-        kept_heads.extend_from_slice(old_commits.proposal_heads);
-        abandon_unreachable_commits(mut_repo, &old_referenced_heads, &kept_heads).await?
-    } else {
-        vec![]
-    };
-    let mut replacements = if options.record_synthetic_predecessors && any_new_referenced {
-        record_rewrites(
+    }
+    kept_heads.extend(branches.targets(|_| true));
+    kept_heads.extend_from_slice(import.proposal_heads);
+    let mut abandoned_commits =
+        unreachable_commits(mut_repo, &old_referenced_heads, kept_heads).await?;
+    for commit in &abandoned_commits {
+        if !import
+            .earlier
+            .is_some_and(|earlier| earlier.replaced.contains(commit.id()))
+        {
+            mut_repo.record_abandoned_commit(commit);
+        }
+    }
+    let mut replacements = HashMap::new();
+    if import.options.record_synthetic_predecessors && any_new_referenced {
+        replacements = record_rewrites(
             mut_repo,
             &old_visible_heads,
             &old_referenced_heads,
             &new_referenced_heads,
             &branches,
-            options.abandon_unreachable_commits,
             &mut stayed,
         )
-        .await?
-    } else {
-        HashMap::new()
-    };
+        .await?;
+    }
     let mut rewritten_commit_ids: HashSet<CommitId> = replacements.keys().cloned().collect();
     for (old, new) in replaced {
         if rewritten_commit_ids.contains(&old) {
@@ -1279,9 +1232,13 @@ async fn settle(
         follow_the_stack(mut_repo, &abandoned_commits, &replacements).await?;
     }
     abandoned_commits.retain(|commit| !rewritten_commit_ids.contains(commit.id()));
-    Ok(Settled {
-        abandoned: abandoned_commits,
-        rewritten: rewritten_commit_ids,
+    Ok(Imported {
+        stats: GitImportStats {
+            abandoned_commits,
+            rewritten_commit_ids,
+            ..GitImportStats::default()
+        },
+        replaced: replacements.into_keys().collect(),
         stayed,
     })
 }
@@ -1294,14 +1251,19 @@ fn pinned_commit_ids(view: &View) -> Vec<CommitId> {
         .collect()
 }
 
-/// Commits referenced by untracked remote bookmarks/tags, including hidden
-/// ones.
-fn remotely_pinned_commit_ids(view: &View) -> Vec<CommitId> {
-    itertools::chain(view.all_remote_bookmarks(), view.all_remote_tags())
+/// The visible commits.
+fn visible() -> Arc<ResolvedRevsetExpression> {
+    RevsetExpression::visible_heads().ancestors()
+}
+
+/// The visible commits that untracked remote bookmarks and tags have.
+fn remotely_pinned(view: &View) -> Arc<ResolvedRevsetExpression> {
+    let ids = itertools::chain(view.all_remote_bookmarks(), view.all_remote_tags())
         .filter(|(_, remote_ref)| !remote_ref.is_tracked())
         .flat_map(|(_, remote_ref)| remote_ref.target.added_ids())
         .cloned()
-        .collect()
+        .collect();
+    RevsetExpression::commits(ids).intersection(&visible())
 }
 
 /// Decides which commits stay where they are although a new version of them
@@ -1326,6 +1288,9 @@ struct Branches {
 
 struct RemoteBookmark {
     tracked: bool,
+    /// Its target before the fetch.
+    at_start: Option<CommitId>,
+    /// Its target before the changes that are settled now.
     before: Option<CommitId>,
     now: Option<CommitId>,
 }
@@ -1353,32 +1318,40 @@ async fn reached(
 }
 
 impl Branches {
-    /// The refs of `remote` after `changes` to those of `kind`.
+    /// The refs of `remote` after `changes` to those of `kind`, and
+    /// `earlier_changes` to its bookmarks.
     async fn new(
         mut_repo: &MutableRepo,
         remote: &RemoteName,
-        changes: &[GitImportRefUpdate],
         kind: RemoteRefKind,
-        old_commits: OldCommits<'_>,
+        changes: &[GitImportRefUpdate],
+        earlier_changes: &[GitImportRefUpdate],
+        import: Import<'_>,
     ) -> Result<Self, CommandError> {
         let view = mut_repo.view();
-        let mut before = HashMap::new();
+        let changes_bookmarks = kind == RemoteRefKind::Bookmark;
+        let moved = if changes_bookmarks {
+            changes
+        } else {
+            earlier_changes
+        };
+        let mut moved: HashMap<&RefName, Option<CommitId>> = moved
+            .iter()
+            .map(|update| {
+                let old = update.old_remote_ref.target.as_normal().cloned();
+                (&*update.symbol.name, old)
+            })
+            .collect();
         let mut branches = Self {
-            proposals: old_commits.proposal_heads.to_vec(),
+            proposals: import.proposal_heads.to_vec(),
             ..Self::default()
         };
-        if kind == RemoteRefKind::Bookmark {
-            before.extend(changes.iter().map(|update| {
-                let old = update.old_remote_ref.target.as_normal().cloned();
-                (&update.symbol.name, old)
-            }));
-        }
         for (name, remote_ref) in view.remote_bookmarks(remote) {
             if is_proposal_ref_name(name.as_str()) {
                 continue;
             }
             let now = remote_ref.target.as_normal().cloned();
-            if old_commits.default_bookmark == Some(name.as_str()) {
+            if import.default_bookmark == Some(name.as_str()) {
                 branches.default = now.clone();
             }
             let tracked = remote_ref.is_tracked();
@@ -1388,10 +1361,12 @@ impl Branches {
             {
                 branches.local.push((base.clone(), local.clone()));
             }
-            let before = before.remove(&name.to_owned());
+            let at_start = moved.remove(name).unwrap_or_else(|| now.clone());
+            let before = if changes_bookmarks { &at_start } else { &now };
             branches.bookmarks.push(RemoteBookmark {
                 tracked,
-                before: before.unwrap_or_else(|| now.clone()),
+                before: before.clone(),
+                at_start,
                 now,
             });
         }
@@ -1404,8 +1379,7 @@ impl Branches {
     }
 
     fn published(&self) -> Arc<ResolvedRevsetExpression> {
-        RevsetExpression::commits(self.targets(|_| true))
-            .intersection(&RevsetExpression::visible_heads().ancestors())
+        RevsetExpression::commits(self.targets(|_| true)).intersection(&visible())
     }
 
     async fn on_default(
@@ -1418,8 +1392,8 @@ impl Branches {
 
     /// Whether replacing `old` with `new` would move a local bookmark off the
     /// remote one that it tracks, so that a push moves that sideways, or put
-    /// commits of a bookmark that didn't have `old` below it, so that a push
-    /// adds them.
+    /// commits below it that a bookmark without `old` has, or had before the
+    /// fetch, so that a push adds them.
     async fn are_left(
         &self,
         mut_repo: &MutableRepo,
@@ -1439,6 +1413,9 @@ impl Branches {
             for bookmark in &self.bookmarks {
                 if !reaches(mut_repo, bookmark.before.as_ref(), old).await? {
                     others.extend(bookmark.now.clone());
+                }
+                if !reaches(mut_repo, bookmark.at_start.as_ref(), old).await? {
+                    others.extend(bookmark.at_start.clone());
                 }
             }
             let added = RevsetExpression::commits(vec![base.clone(), local.clone()])
@@ -1496,8 +1473,8 @@ enum Replacement {
 
 /// The commits of `landed` changes that `old_heads` reach, but neither
 /// `new_heads`, `branches`, an untracked remote ref nor where they landed, with
-/// what replaces them: `None` if that isn't visible here, or on another branch
-/// than a local bookmark.
+/// what replaces them: `None` if no bookmark of the remote has that here, or if
+/// it is on another branch than a local bookmark.
 async fn landed_commits(
     mut_repo: &MutableRepo,
     old_heads: &Arc<ResolvedRevsetExpression>,
@@ -1515,17 +1492,19 @@ async fn landed_commits(
             present.push(id.clone());
         }
     }
-    let visible = RevsetExpression::visible_heads().ancestors();
-    let targets = RevsetExpression::commits(present).intersection(&visible);
+    // A later force-push may have dropped what a merge made.
+    let published = branches.published();
+    let targets = RevsetExpression::commits(present).intersection(&published.ancestors());
     let pins = RevsetExpression::union_all(&[
         new_heads.clone(),
         targets.clone(),
-        branches.published(),
-        RevsetExpression::commits(remotely_pinned_commit_ids(mut_repo.view()))
-            .intersection(&visible),
+        published,
+        // Also those that are hidden.
+        RevsetExpression::commits(branches.proposals.clone()),
+        remotely_pinned(mut_repo.view()),
     ]);
     let targets: HashSet<CommitId> = targets.evaluate(mut_repo)?.stream().try_collect().await?;
-    let old = pins.range(old_heads).intersection(&visible);
+    let old = pins.range(old_heads).intersection(&visible());
     let old: Vec<(CommitId, ChangeId)> = old
         .evaluate(mut_repo)?
         .commit_change_ids()
@@ -1568,48 +1547,41 @@ async fn landed_commits(
     Ok(commits)
 }
 
-/// Abandons commits that were only reachable from old remote ref targets
-/// (and not from `kept_heads`).
-async fn abandon_unreachable_commits(
-    mut_repo: &mut MutableRepo,
+/// The commits that were only reachable from old remote ref targets (and not
+/// from `kept_heads`).
+async fn unreachable_commits(
+    mut_repo: &MutableRepo,
     hidable_heads: &Arc<ResolvedRevsetExpression>,
-    kept_heads: &[CommitId],
+    kept_heads: Vec<CommitId>,
 ) -> Result<Vec<Commit>, CommandError> {
     let pinned_expression = RevsetExpression::union_all(&[
         RevsetExpression::commits(pinned_commit_ids(mut_repo.view())),
-        RevsetExpression::commits(remotely_pinned_commit_ids(mut_repo.view()))
-            .intersection(&RevsetExpression::visible_heads().ancestors()),
-        RevsetExpression::commits(kept_heads.to_vec()),
+        remotely_pinned(mut_repo.view()),
+        RevsetExpression::commits(kept_heads),
         RevsetExpression::root(),
     ]);
     let abandoned_expression = pinned_expression
         .range(hidable_heads)
-        .intersection(&RevsetExpression::visible_heads().ancestors());
-    let abandoned_commits: Vec<Commit> = abandoned_expression
+        .intersection(&visible());
+    Ok(abandoned_expression
         .evaluate(mut_repo)?
         .stream()
         .commits(mut_repo.store())
         .try_collect()
-        .await?;
-    for commit in &abandoned_commits {
-        mut_repo.record_abandoned_commit(commit);
-    }
-    Ok(abandoned_commits)
+        .await?)
 }
 
 /// Maps old commits to the fetched commits that replaced them (matched by
 /// change ID) like jj-lib's `record_synthetic_predecessors`, so descendants
-/// are rebased onto the new versions. Rewrites are only recorded when
-/// `rewrite_commits` (`git.abandon-unreachable-commits`) is set, and not for
-/// what stays according to [`Branches`], which goes to `stayed`. Returns the old commit IDs that have been
-/// mapped, with a new one of each.
+/// are rebased onto the new versions. What stays according to [`Branches`] goes
+/// to `stayed`. Returns the old commit IDs that have been mapped, with a new one
+/// of each.
 async fn record_rewrites(
     mut_repo: &mut MutableRepo,
     old_visible_heads: &Arc<ResolvedRevsetExpression>,
     old_referenced_heads: &Arc<ResolvedRevsetExpression>,
     new_referenced_heads: &Arc<ResolvedRevsetExpression>,
     branches: &Branches,
-    rewrite_commits: bool,
     stayed: &mut Vec<CommitId>,
 ) -> Result<HashMap<CommitId, CommitId>, CommandError> {
     async fn change_map(
@@ -1624,22 +1596,13 @@ async fn record_rewrites(
         }
         Ok(map)
     }
-    if !rewrite_commits {
-        return Ok(HashMap::new());
-    }
-    let old_referenced =
-        change_map(mut_repo, new_referenced_heads.range(old_referenced_heads)).await?;
+    // Previously abandoned commits shouldn't be rewritten again.
+    let gone = new_referenced_heads
+        .range(old_referenced_heads)
+        .intersection(&old_visible_heads.ancestors());
+    let old_referenced = change_map(mut_repo, gone.clone()).await?;
     let new_referenced =
         change_map(mut_repo, old_visible_heads.range(new_referenced_heads)).await?;
-    // Previously abandoned commits shouldn't be rewritten again.
-    let rewritable: HashSet<CommitId> = new_referenced_heads
-        .range(old_referenced_heads)
-        .intersection(&old_visible_heads.ancestors())
-        .evaluate(mut_repo)?
-        .stream()
-        .try_collect()
-        .await?;
-    let gone = new_referenced_heads.range(old_referenced_heads);
     let tracked = reached(mut_repo, &gone, branches.targets(|b| b.tracked)).await?;
     let mut others = branches.targets(|b| !b.tracked);
     others.extend_from_slice(&branches.proposals);
@@ -1649,7 +1612,7 @@ async fn record_rewrites(
         let Some(old_commit_ids) = old_referenced.get(change_id) else {
             continue;
         };
-        for old in old_commit_ids.iter().filter(|id| rewritable.contains(id)) {
+        for old in old_commit_ids {
             if tracked.contains(old) {
                 stayed.push(old.clone());
                 continue;
@@ -1736,7 +1699,8 @@ mod tests {
         proposals: BTreeMap<u64, Proposal>,
         next_proposal: u64,
         ended: BTreeMap<u64, ProposalEnd>,
-        landed: Landed,
+        /// For each proposal, the changes that merges landed, and where.
+        merged: BTreeMap<u64, Vec<(ChangeId, CommitId)>>,
         commits: usize,
         log: String,
     }
@@ -1898,7 +1862,8 @@ mod tests {
             };
             for id in lands {
                 let change = self.get(id).await.change_id().clone();
-                self.landed.entry(change).or_default().push(landed.clone());
+                let merged = self.merged.entry(number).or_default();
+                merged.push((change, landed.clone()));
             }
             self.bookmarks.insert(target, landed.clone());
             if rest.is_empty() {
@@ -1960,6 +1925,37 @@ mod tests {
             }
         }
 
+        /// What [`download`] asks for: the merges of the tracked proposals that moved, then
+        /// of those that ended.
+        fn landed(&self) -> Landed {
+            let tracked = remotes::tracked_proposals(self.local.view(), remote());
+            let moved = tracked.iter().filter(|(number, target)| {
+                let proposal = self.proposals.get(number);
+                proposal.is_some_and(|proposal| target.as_normal() != Some(&proposal.head))
+            });
+            let ended = tracked
+                .iter()
+                .filter(|(number, _)| self.ended.get(number) == Some(&ProposalEnd::Merged));
+            let mut landed = Landed::new();
+            for (number, _) in moved.chain(ended) {
+                for (change, place) in self.merged.get(number).into_iter().flatten() {
+                    landed
+                        .entry(change.clone())
+                        .or_default()
+                        .push(place.clone());
+                }
+            }
+            landed
+        }
+
+        /// Whether a merge landed `change` in `line`.
+        fn landed_in(&self, change: &ChangeId, line: &[CommitId]) -> bool {
+            let merged = self.merged.values().flatten();
+            merged
+                .filter(|(landed, _)| landed == change)
+                .any(|(_, place)| line.contains(place))
+        }
+
         /// Returns whether it worked.
         async fn fetch(&mut self) -> bool {
             let pb_ref = |name: &str, id: &CommitId| pb::Ref {
@@ -1985,7 +1981,7 @@ mod tests {
                     ..Default::default()
                 },
                 ended: self.ended.clone(),
-                landed: self.landed.clone(),
+                landed: self.landed(),
                 default_bookmark: "main".to_owned(),
             };
             let scope = FetchScope {
@@ -2101,6 +2097,17 @@ mod tests {
                     "{name} left its branch:{}",
                     self.log
                 );
+                let changes_now = self.changes(&line_now).await;
+                for id in line {
+                    let change = self.get(id).await.change_id().clone();
+                    assert!(
+                        changes_now.contains(&change)
+                            || before[name].contains(id)
+                            || self.landed_in(&change, &now[name]),
+                        "{name} lost a commit of its own:{}",
+                        self.log
+                    );
+                }
                 let lost = self.lowest_lost(line, &line_now).await;
                 for (other, commits) in &now {
                     let had = before.get(other);
@@ -2160,9 +2167,7 @@ mod tests {
             let mut landed = false;
             for id in line.iter().filter(|id| !line_now.contains(id)) {
                 let change = self.get(id).await.change_id().clone();
-                landed |= on_main.contains(&change);
-                let places = self.landed.get(&change).into_iter().flatten();
-                landed |= places.into_iter().any(|place| main.contains(place));
+                landed |= on_main.contains(&change) || self.landed_in(&change, main);
             }
             assert!(
                 landed,
@@ -2174,7 +2179,7 @@ mod tests {
 
     /// Returns how often local work moved.
     async fn run_history(seed: u64) -> usize {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = shelter_testing::temp_dir();
         let mut config = StackedConfig::with_defaults();
         let random_ids = format!("debug.randomness-seed = {seed}");
         config.add_layer(ConfigLayer::parse(ConfigSource::User, &random_ids).unwrap());
@@ -2191,7 +2196,7 @@ mod tests {
             proposals: BTreeMap::new(),
             next_proposal: 1,
             ended: BTreeMap::new(),
-            landed: Landed::new(),
+            merged: BTreeMap::new(),
             commits: 0,
             log: format!("seed {seed}:"),
         };
@@ -2226,6 +2231,15 @@ mod tests {
             moved += usize::from(work_moved);
         }
         moved
+    }
+
+    /// Merges whose commits a force-push dropped (the first makes `main` get commits of `release`,
+    /// the third puts it on an outdated squashed commit), and overlapping proposals.
+    #[test]
+    fn local_work_stays_when_a_force_push_drops_a_merge() {
+        for seed in [8104, 11746, 28193, 68881] {
+            futures::executor::block_on(run_history(seed));
+        }
     }
 
     /// Random pushes, force-pushes, proposals and merges, with local work in between.

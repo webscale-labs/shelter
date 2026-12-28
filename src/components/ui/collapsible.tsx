@@ -109,4 +109,4 @@ function CollapsibleContent({
   )
 }
 
-export { Collapsible, CollapsibleTrigger, CollapsibleChevron, CollapsibleContent, collapsibleChevronVariants }
+export { Collapsible, CollapsibleTrigger, CollapsibleChevron, CollapsibleContent }

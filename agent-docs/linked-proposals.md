@@ -9,7 +9,7 @@ Status: Links, the merge gate, the card on the proposal page, the CLI flags, and
 | `depends_on` | This proposal needs the other one to land first | Blocks this proposal until the other has merged |
 | `related` | For context only | None |
 
-- `proposal_links`: `from_proposal_id`, `to_proposal_id`, `kind`, `created_by_id`, `created_at`. The primary key is the pair, so there is at most one link from one proposal to another. To change its kind, remove it and add it again.
+- `proposal_links`: `from_proposal_id`, `to_proposal_id`, `kind`. The primary key is the pair, so there is at most one link from one proposal to another. To change its kind, remove it and add it again.
 - A `depends_on` link that would close a cycle is refused. Projects that need each other's change at the same time must split one of the proposals, for example by adding the new API before removing the old one.
 - The author of the `from` proposal and that project's maintainers can add and remove its links. The other project needs to do nothing, because a link never blocks the proposal it points to.
 - If a dependency closes without merging, the dependent proposal stays blocked and says why. Its author removes the link or points it at a replacement.

@@ -182,7 +182,7 @@ function ReleaseWiki({ path, release, bookmarks }: { path: string; release: Rele
  * version, and downloads. With `wikiBookmarks` (see `maintainersWikiBookmarks`), the viewer can
  * change the wiki version.
  */
-export function ReleaseCard({
+function ReleaseCard({
   path,
   release,
   latest,
@@ -197,6 +197,7 @@ export function ReleaseCard({
   wikiBookmarks: string[] | null;
 }) {
   const commit = release.commit;
+  const pinnedPackages = release.downloads.filter((file) => file.storePath !== null);
   return (
     <Card className="min-w-0 gap-3 p-[18px]">
       <div className="flex min-w-0 flex-wrap items-baseline gap-x-2.5 gap-y-1">
@@ -281,61 +282,52 @@ export function ReleaseCard({
       )}
       <ReleaseWiki path={path} release={release} bookmarks={wikiBookmarks} />
       {release.downloads.length > 0 && <Downloads path={path} release={release} folded={folded} />}
-      {(release.sbomSpdxName !== null ||
-        release.sbomCyclonedxName !== null ||
-        release.sbomMissing !== null ||
-        release.reproducibility !== null) && (
-        <div className="flex flex-wrap items-center gap-2 rounded-md border bg-card-muted px-3 py-2 text-caption">
-          <span className="font-semibold text-foreground">Supply chain</span>
-          {release.sbomSpdxName && (
-            <a
-              href={releaseDownloadHref(path, release.tag, release.sbomSpdxName)}
-              download={release.sbomSpdxName}
-              className="rounded border border-border bg-card px-2 py-0.5 font-mono text-foreground hover:underline"
-            >
-              SPDX 2.3 SBOM
-            </a>
-          )}
-          {release.sbomCyclonedxName && (
-            <a
-              href={releaseDownloadHref(path, release.tag, release.sbomCyclonedxName)}
-              download={release.sbomCyclonedxName}
-              className="rounded border border-border bg-card px-2 py-0.5 font-mono text-foreground hover:underline"
-            >
-              CycloneDX 1.5 SBOM
-            </a>
-          )}
-          {release.sbomMissing !== null && (
-            <span className="text-muted-foreground">No SBOM: {release.sbomMissing}</span>
-          )}
-          {release.reproducibility && (
-            <a
-              href={releaseDownloadHref(path, release.tag, release.reproducibility.attestationName)}
-              download={release.reproducibility.attestationName}
-              className="rounded border border-success/40 bg-card px-2 py-0.5 font-mono text-success hover:underline"
-              title={`Signed by server key ${release.reproducibility.keyFingerprint}`}
-            >
-              Signed reproducibility attestation
-            </a>
-          )}
-        </div>
+      <SupplyChain path={path} release={release} />
+      {(release.hasFlake || pinnedPackages.length > 0) && (
+        <NixInstall
+          href={
+            release.hasFlake && release.downloads[0]
+              ? releaseDownloadHref(path, release.tag, release.downloads[0].name)
+              : null
+          }
+          cacheHref={projectCacheHref(path)}
+          packages={pinnedPackages}
+        />
       )}
-      {(() => {
-        const pinnedPackages = release.downloads.filter((file) => file.storePath !== null);
-        if (!release.hasFlake && pinnedPackages.length === 0) return null;
-        return (
-          <NixInstall
-            href={
-              release.hasFlake && release.downloads[0]
-                ? releaseDownloadHref(path, release.tag, release.downloads[0].name)
-                : null
-            }
-            cacheHref={projectCacheHref(path)}
-            packages={pinnedPackages}
-          />
-        );
-      })()}
     </Card>
+  );
+}
+
+/** The SBOMs of a release, or why it has none, and the attestation of its rebuilds. */
+function SupplyChain({ path, release }: { path: string; release: ReleaseView }) {
+  const { sbomSpdxName, sbomCyclonedxName, sbomMissing, reproducibility } = release;
+  if (sbomSpdxName === null && sbomCyclonedxName === null && sbomMissing === null && reproducibility === null) return null;
+  const sboms = [[sbomSpdxName, "SPDX 2.3 SBOM"], [sbomCyclonedxName, "CycloneDX 1.5 SBOM"]] as const;
+  return (
+    <div className="flex flex-wrap items-center gap-2 rounded-md border bg-card-muted px-3 py-2 text-caption">
+      <span className="font-semibold text-foreground">Supply chain</span>
+      {sboms.map(([name, label]) => name && (
+        <a
+          key={label}
+          href={releaseDownloadHref(path, release.tag, name)}
+          download={name}
+          className="rounded border border-border bg-card px-2 py-0.5 font-mono text-foreground hover:underline"
+        >
+          {label}
+        </a>
+      ))}
+      {sbomMissing !== null && <span className="text-muted-foreground">No SBOM: {sbomMissing}</span>}
+      {reproducibility && (
+        <a
+          href={releaseDownloadHref(path, release.tag, reproducibility.attestationName)}
+          download={reproducibility.attestationName}
+          className="rounded border border-success/40 bg-card px-2 py-0.5 font-mono text-success hover:underline"
+          title={`Signed by server key ${reproducibility.keyFingerprint}`}
+        >
+          Signed reproducibility attestation
+        </a>
+      )}
+    </div>
   );
 }
 
@@ -605,7 +597,6 @@ async function preview(path: string, revision: string): Promise<RevisionPreview 
     return {
       revision,
       changeId: commit.changeId,
-      changePrefixLen: commit.changePrefixLen,
       description: firstLine(commit),
       conflicted: commit.conflicted,
     };

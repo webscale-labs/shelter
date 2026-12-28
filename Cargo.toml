@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 # The root package, the server, is a member too.
-members = ["crates/shelter-proto", "crates/shelter-cli", "crates/shelter-effects", "crates/shelter-runner"]
+members = ["crates/shelter-proto", "crates/shelter-cli", "crates/shelter-effects", "crates/shelter-runner", "crates/shelter-testing"]
 # Treat's crates belong to the workspace of its checkout, which setup links here.
 exclude = [".treat-local"]
 
@@ -12,9 +12,16 @@ license = "Apache-2.0"
 rust-version = "1.95"
 publish = false
 
+[workspace.lints.clippy]
+# Neither makes code here clearer: errors are built on slow paths only, and handlers take what they need.
+result_large_err = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+
 [workspace.dependencies]
 shelter-proto = { path = "crates/shelter-proto" }
 shelter-effects = { path = "crates/shelter-effects" }
+shelter-testing = { path = "crates/shelter-testing" }
 
 anyhow = "1"
 async-trait = "0.1"
@@ -64,6 +71,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 # Treat Assets keep the pack files and clone snapshots, in a directory or an S3 bucket, with their
 # rows in the SQLite database of the server. Shelter's SeaORM entities share that database.
@@ -79,8 +89,6 @@ bytes.workspace = true
 bstr = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap.workspace = true
-# Gives the checkout of a CI job the time of its commit, symbolic links too.
-filetime = "0.2"
 futures.workspace = true
 getrandom = "0.4"
 # Numbers the lines of files before each diff, where the hash of the standard library is too slow
@@ -181,11 +189,14 @@ playpen = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "52719
 playpen-nix = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "52719e8aa7cb0b28a7a4c16a00318689ff587704" }
 
 [dev-dependencies]
+filetime = "0.2"
 # Tests compare `ShelterBackend` with jj's Git backend on the same objects.
 gix.workspace = true
 jj-lib = { workspace = true, features = ["git"] }
 # Tests run the real client and worker against the server's API.
 shelter-runner = { path = "crates/shelter-runner" }
+shelter-testing.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
 tower = { version = "0.5", features = ["util"] }
 treat = { package = "treat-rs", path = ".treat-local/source/crates/treat-rs", version = "=0.1.0", features = ["test-util"] }
@@ -197,6 +208,8 @@ treat-build = { path = ".treat-local/source/crates/treat-build", version = "=0.1
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
+# The tests take 32 s instead of 46 s.
+opt-level = 1
 debug = false
 
 [patch."ssh://git@github.com/webscale-labs/playpen.git"]

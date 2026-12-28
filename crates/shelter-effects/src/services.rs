@@ -59,10 +59,28 @@ pub fn valid_state_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-/// An HTTP server on a Unix socket that only this user can open. Stops when dropped.
-pub(crate) struct Service {
-    socket: PathBuf,
+/// A Unix socket that only this user can open. Gone when dropped.
+pub(crate) struct PrivateSocket {
+    pub(crate) path: PathBuf,
     _dir: tempfile::TempDir,
+}
+
+impl PrivateSocket {
+    pub(crate) fn bind() -> anyhow::Result<(UnixListener, Self)> {
+        let dir = tempfile::Builder::new()
+            .prefix("shelter-effect-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let path = dir.path().join("socket");
+        let listener = UnixListener::bind(&path).context("bind a socket for the effect")?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        Ok((listener, Self { path, _dir: dir }))
+    }
+}
+
+/// An HTTP server on a socket of its own. Stops when dropped.
+pub(crate) struct Service {
+    socket: PrivateSocket,
     task: AbortHandle,
 }
 
@@ -82,7 +100,7 @@ fn answer(status: StatusCode, body: impl Into<Bytes>) -> Answer {
 
 impl Service {
     pub(crate) fn socket(&self) -> &Path {
-        &self.socket
+        &self.socket.path
     }
 
     fn start<F>(
@@ -91,13 +109,7 @@ impl Service {
     where
         F: Future<Output = Answer> + Send + 'static,
     {
-        let dir = tempfile::Builder::new()
-            .prefix("shelter-effect-")
-            .tempdir()?;
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
-        let socket = dir.path().join("http.sock");
-        let listener = UnixListener::bind(&socket).context("bind a socket for the effect")?;
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+        let (listener, socket) = PrivateSocket::bind()?;
         let task = tokio::spawn(async move {
             // Ends the connections with the service.
             let mut connections = tokio::task::JoinSet::new();
@@ -116,11 +128,7 @@ impl Service {
             }
         })
         .abort_handle();
-        Ok(Self {
-            socket,
-            _dir: dir,
-            task,
-        })
+        Ok(Self { socket, task })
     }
 
     /// The state API for requests that carry `token`.

@@ -119,7 +119,7 @@ impl ShelterBackend {
 
     /// Checks the length of an ID, and that the current job may go on.
     fn check_id(&self, id: &[u8], object_type: &str) -> BackendResult<()> {
-        job::check().map_err(|err| BackendError::Other(err.into()))?;
+        job::check()?;
         if id.len() == self.id_len() {
             return Ok(());
         }
@@ -141,16 +141,20 @@ impl ShelterBackend {
         let Some(job) = job::current() else {
             return Ok(());
         };
+        // If it is nowhere, the read says so.
+        job.read(path, self.blob_size(id).await?.unwrap_or(0))
+    }
+
+    /// The size of the blob `id`, from the header of its frame: nothing is decoded.
+    async fn blob_size(&self, id: &[u8]) -> BackendResult<Option<u64>> {
         let project = self.project()?;
         let stored = Self::stored_blob_kind(&project, id).await;
-        let size = match stored.map_err(|err| read_err(ObjectKind::File, id, err))? {
-            Some(kind) => {
-                (project.payload_size(kind, id).await).map_err(|err| read_err(kind, id, err))?
-            }
-            // If it is nowhere, the read says so.
-            None => Self::scratch(ObjectKind::File, id).map_or(0, |payload| payload.len() as u64),
-        };
-        job.read(path, size)
+        match stored.map_err(|err| read_err(ObjectKind::File, id, err))? {
+            Some(kind) => (project.payload_size(kind, id).await)
+                .map(Some)
+                .map_err(|err| read_err(ObjectKind::File, id, err)),
+            None => Ok(Self::scratch(ObjectKind::File, id).map(|payload| payload.len() as u64)),
+        }
     }
 
     /// The payload of an object, from the project if it has it, else from the scratch session.
@@ -203,21 +207,11 @@ impl ShelterBackend {
         Ok(project.recall(kinds, id).await?.map(|(kind, _)| kind))
     }
 
-    /// The size of the file `id`, from the header of its frame: nothing is decoded.
+    /// The size of the file `id`; nothing is decoded.
     pub async fn file_size(&self, id: &FileId) -> BackendResult<u64> {
         self.check_id(id.as_bytes(), "file")?;
-        let project = self.project()?;
-        let id = id.as_bytes();
-        let stored = Self::stored_blob_kind(&project, id).await;
-        match stored.map_err(|err| read_err(ObjectKind::File, id, err))? {
-            Some(kind) => project
-                .payload_size(kind, id)
-                .await
-                .map_err(|err| read_err(ObjectKind::File, id, err)),
-            None => Self::scratch(ObjectKind::File, id)
-                .map(|payload| payload.len() as u64)
-                .ok_or_else(|| not_found(ObjectKind::File, id)),
-        }
+        (self.blob_size(id.as_bytes()).await?)
+            .ok_or_else(|| not_found(ObjectKind::File, id.as_bytes()))
     }
 
     /// At most the first `max` bytes of the file `id`, and its size. A file over `max` bytes is
@@ -605,33 +599,22 @@ impl Backend for ShelterBackend {
         }
         self.check_id(id.as_bytes(), "commit")?;
         let project = self.project()?;
-        if let Some(commit) = project.with_graph(|graph| graph.commit(id.as_bytes()).cloned()) {
-            let secure_sig = if commit.signed {
-                self.secure_sig(id.as_bytes()).await?
-            } else {
-                None
-            };
-            return Ok(self.to_commit(&commit, secure_sig));
+        let mut commit = project.with_graph(|graph| graph.commit(id.as_bytes()).cloned());
+        if commit.is_none()
+            && let Some(payload) = Self::scratch(ObjectKind::Commit, id.as_bytes())
+        {
+            let written = git::decode_commit(id.as_bytes(), &payload, &self.format)
+                .map_err(|err| read_err(ObjectKind::Commit, id.as_bytes(), err.to_string()))?;
+            commit = Some(Arc::new(written));
         }
-        let Some(payload) = Self::scratch(ObjectKind::Commit, id.as_bytes()) else {
-            // Not one that the graph shows: the commit of a hidden ref, or none.
+        if commit.is_none() {
             let hidden = project.hidden_commit(id.as_bytes()).await;
-            let hidden = hidden
-                .map_err(|err| read_err(ObjectKind::Commit, id.as_bytes(), err))?
-                .ok_or_else(|| not_found(ObjectKind::Commit, id.as_bytes()))?;
-            let secure_sig = if hidden.signed {
-                self.secure_sig(id.as_bytes()).await?
-            } else {
-                None
-            };
-            return Ok(self.to_commit(&hidden, secure_sig));
-        };
-        let commit = git::decode_commit(id.as_bytes(), &payload, &self.format)
-            .map_err(|err| read_err(ObjectKind::Commit, id.as_bytes(), err.to_string()))?;
-        let secure_sig = if commit.signed {
-            signature_of(&payload)?
-        } else {
-            None
+            commit = hidden.map_err(|err| read_err(ObjectKind::Commit, id.as_bytes(), err))?;
+        }
+        let commit = commit.ok_or_else(|| not_found(ObjectKind::Commit, id.as_bytes()))?;
+        let secure_sig = match commit.signed {
+            true => self.secure_sig(id.as_bytes()).await?,
+            false => None,
         };
         Ok(self.to_commit(&commit, secure_sig))
     }

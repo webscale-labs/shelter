@@ -7,7 +7,7 @@ import { HugeiconsIcon } from "@hugeicons/react"
 import { flushSync } from "react-dom"
 
 import { Button } from "@/components/ui/button"
-import { cn, durationMs } from "@/lib/utils"
+import { durationMs } from "@/lib/utils"
 
 type Theme = "light" | "dark"
 
@@ -138,21 +138,7 @@ function useTheme() {
   return context
 }
 
-function ThemeSwitcher({
-  className,
-  variant = "ghost",
-  size = "icon",
-  type = "button",
-  disabled,
-  onClick,
-  "aria-label": ariaLabel,
-  ...props
-}: Omit<
-  React.ComponentProps<typeof Button>,
-  "children" | "size" | "aria-pressed" | "aria-disabled"
-> & {
-  size?: "icon-sm" | "icon" | "icon-lg"
-}) {
+function ThemeSwitcher() {
   const { theme, override, systemTheme, mounted, toggleTheme } = useTheme()
   const action =
     override === null
@@ -161,28 +147,21 @@ function ThemeSwitcher({
 
   return (
     <Button
-      {...props}
       data-slot="theme-switcher"
       data-theme={mounted ? theme : undefined}
       data-theme-source={override === null ? "system" : "override"}
-      variant={variant}
-      size={size}
-      type={type}
-      disabled={disabled}
-      aria-label={ariaLabel ?? "Override system theme"}
+      variant="ghost"
+      size="icon-sm"
+      aria-label="Override system theme"
       aria-description={
         mounted
           ? `${theme === "dark" ? "Dark" : "Light"} theme. ${override === null ? "Following system preference." : "Manual override."} ${action}.`
           : undefined
       }
       aria-pressed={override !== null}
-      aria-disabled={disabled || undefined}
       title={mounted ? action : "Toggle theme"}
-      className={cn("group/theme-switcher", className)}
-      onClick={(event) => {
-        onClick?.(event)
-        if (!event.defaultPrevented && !disabled) toggleTheme()
-      }}
+      className="group/theme-switcher"
+      onClick={toggleTheme}
     >
       <span data-slot="theme-icon" aria-hidden className="grid">
         <HugeiconsIcon
@@ -202,4 +181,4 @@ function ThemeSwitcher({
   )
 }
 
-export { ThemeProvider, ThemeSwitcher, useTheme, type Theme }
+export { ThemeProvider, ThemeSwitcher, useTheme }

@@ -110,23 +110,14 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
         "edit b",
         &[("a.txt", "a1\n"), ("b.txt", "b1\n")],
     );
-    f.push(
-        objects,
-        vec![
-            update("main", None, Some(&t1)),
-            update("feature", None, Some(&c2)),
-        ],
-    )
-    .await;
+    f.push_new(objects, &[("main", &t1), ("feature", &c2)])
+        .await;
     let create = json!({
         "title": "Feature",
         "source": { "bookmark": "feature" },
         "cuts": [change(10)],
     });
-    let (status, detail) = f
-        .rest(&f.alice, "POST", "proposals", &[], Some(create))
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{detail}");
+    let detail = f.propose(&f.alice, create).await;
     let group1 = detail["groups"][0]["id"].as_str().unwrap().to_owned();
     assert_eq!(approvals(&detail), [0, 0]);
 
@@ -571,10 +562,7 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
 /// Creates proposal #1 from bookmark `feature` as alice.
 async fn create_proposal(f: &Fixture) {
     let create = json!({ "title": "Feature", "source": { "bookmark": "feature" } });
-    let (status, detail) = f
-        .rest(&f.alice, "POST", "proposals", &[], Some(create))
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{detail}");
+    f.propose(&f.alice, create).await;
 }
 
 #[tokio::test]
@@ -583,14 +571,8 @@ async fn reviews_check_the_head_and_count_only_maintainer_approvals() {
     let mut objects = Objects::new();
     let t1 = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
     let c1 = objects.commit_files(10, &[&t1], "edit a", &[("a.txt", "a1\n")]);
-    f.push(
-        objects,
-        vec![
-            update("main", None, Some(&t1)),
-            update("feature", None, Some(&c1)),
-        ],
-    )
-    .await;
+    f.push_new(objects, &[("main", &t1), ("feature", &c1)])
+        .await;
     create_proposal(&f).await;
 
     // A non-maintainer's approval is recorded and shown, but does not count.
@@ -663,14 +645,8 @@ async fn a_review_racing_a_close_never_lands_on_the_closed_proposal() {
     let mut objects = Objects::new();
     let t1 = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
     let c1 = objects.commit_files(10, &[&t1], "edit a", &[("a.txt", "a1\n")]);
-    f.push(
-        objects,
-        vec![
-            update("main", None, Some(&t1)),
-            update("feature", None, Some(&c1)),
-        ],
-    )
-    .await;
+    f.push_new(objects, &[("main", &t1), ("feature", &c1)])
+        .await;
     create_proposal(&f).await;
     for round in 0..6 {
         if round > 0 {
@@ -730,14 +706,7 @@ async fn evolution_classifies_a_missing_change_by_the_merges_of_its_time() {
     let t1 = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
     let a = objects.commit_files(10, &[&t1], "edit a", &[("a.txt", "a1\n"), ("b.txt", "b\n")]);
     let b = objects.commit_files(11, &[&a], "edit b", &[("a.txt", "a1\n"), ("b.txt", "b1\n")]);
-    f.push(
-        objects,
-        vec![
-            update("main", None, Some(&t1)),
-            update("feature", None, Some(&b)),
-        ],
-    )
-    .await;
+    f.push_new(objects, &[("main", &t1), ("feature", &b)]).await;
     create_proposal(&f).await;
     let mut objects = Objects::new();
     let b2 = objects.commit_files(11, &[&t1], "edit b", &[("a.txt", "a\n"), ("b.txt", "b1\n")]);
@@ -763,7 +732,6 @@ async fn evolution_classifies_a_missing_change_by_the_merges_of_its_time() {
     let group = proposal_merge_group::ActiveModel {
         id: Set(ProposalMergeGroupId::new()),
         proposal_id: Set(row.proposal.id.clone()),
-        title: Set(None),
         state: Set(ProposalGroupState::Merged),
         boundary_change_id: Set(None),
         merge_order: Set(Some(1)),
@@ -775,7 +743,6 @@ async fn evolution_classifies_a_missing_change_by_the_merges_of_its_time() {
         merged_change_ids: Set(Some(json!([change(10)]))),
         merged_at: Set(Some(now)),
         created_at: Set(now),
-        updated_at: Set(now),
     }
     .insert(&f.state.db)
     .await
@@ -843,14 +810,8 @@ async fn four_changes(f: &Fixture) -> Vec<Bytes> {
         commits.push(objects.commit_files(seed, &[&parent], "edit", &[("a.txt", &text)]));
     }
     let head = commits.last().unwrap().clone();
-    f.push(
-        objects,
-        vec![
-            update("main", None, Some(&trunk)),
-            update("feature", None, Some(&head)),
-        ],
-    )
-    .await;
+    f.push_new(objects, &[("main", &trunk), ("feature", &head)])
+        .await;
     create_proposal(f).await;
     let cut = format!("proposals/1/cuts/{}", change(10));
     let (status, body) = f.rest(&f.alice, "PUT", &cut, &[], Some(json!({}))).await;
@@ -963,14 +924,8 @@ async fn an_approval_covers_every_commit_of_a_divergent_change() {
     let trunk = objects.commit_files(1, &[], "trunk", &[("a.txt", "0\n")]);
     let one = objects.commit_files(10, &[&trunk], "one", &[("a.txt", "1\n")]);
     let two = objects.commit_files(10, &[&one], "two", &[("a.txt", "2\n")]);
-    f.push(
-        objects,
-        vec![
-            update("main", None, Some(&trunk)),
-            update("feature", None, Some(&two)),
-        ],
-    )
-    .await;
+    f.push_new(objects, &[("main", &trunk), ("feature", &two)])
+        .await;
     create_proposal(&f).await;
     let approve = json!({ "state": "approved", "head_commit_id": hex::encode(&two) });
     let (status, review) = f.review(&f.bob, approve).await;

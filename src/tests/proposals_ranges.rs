@@ -27,8 +27,7 @@ async fn project(path: &'static str) -> ProjectFixture {
 
 async fn propose(f: &ProjectFixture, cuts: &[String]) {
     let body = json!({ "title": "P", "source": { "bookmark": "feature" }, "cuts": cuts });
-    let (status, detail) = f.rest(&f.alice, "POST", "proposals", &[], Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED, "{detail}");
+    f.propose(&f.alice, body).await;
 }
 
 async fn get(f: &ProjectFixture, resource: &str) -> Value {
@@ -88,8 +87,7 @@ async fn what_landed_with_another_proposal_adds_no_files() {
     propose(&f, &[]).await;
     assert_eq!(paths(&stack_diff(&f).await.0), ["a.txt", "c.txt"]);
     let body = json!({ "title": "First", "source": { "bookmark": "first" } });
-    let (status, _) = f.rest(&f.alice, "POST", "proposals", &[], Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED);
+    f.propose(&f.alice, body).await;
     let body = json!({ "head_commit_id": hex::encode(&b), "strategy": "squash" });
     let merge = f.rest(&f.dave, "POST", "proposals/2/merge", &[], Some(body));
     assert_eq!(merge.await.0, StatusCode::OK);
@@ -233,14 +231,7 @@ async fn merged_groups_leave_out_what_landed_between_them() {
         "b",
         &[("a.txt", "a2\n"), ("b.txt", "b\n"), ("t.txt", "t\n")],
     );
-    f.push(
-        objects,
-        vec![
-            update("main", None, Some(&t1)),
-            update("feature", None, Some(&b)),
-        ],
-    )
-    .await;
+    f.push_new(objects, &[("main", &t1), ("feature", &b)]).await;
     propose(&f, &[change(10)]).await;
     let merge = async |groups: Value| {
         let mut body = groups;

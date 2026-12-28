@@ -9,6 +9,7 @@ use sea_orm::ConnectionTrait as _;
 
 use super::{TestStore, temp_project};
 use crate::server::ci;
+use crate::server::ci_automation;
 use crate::server::ci_options::{cache_project, clear_build_cache, state_dir};
 use crate::server::project::Limits;
 use crate::server::query::statement;
@@ -20,7 +21,7 @@ async fn clears_the_build_cache_of_the_named_project_only() {
     let store = TestStore::new().await;
     let project = temp_project(&store.storage, "alice/demo").await;
     let db = store.state(Limits::default()).await.db;
-    let data = tempfile::tempdir().unwrap();
+    let data = shelter_testing::temp_dir();
     let path = ProjectPath::parse("alice/demo").unwrap();
     let clear =
         async |path: &ProjectPath| clear_build_cache(&store.storage, &db, data.path(), path).await;
@@ -53,7 +54,7 @@ async fn refuses_to_clear_while_a_trunk_job_may_still_save_builds() {
     let project = temp_project(&store.storage, "alice/demo").await;
     let db = store.state(Limits::default()).await.db;
     let id = ProjectId::from_uuid(project.uuid());
-    let data = tempfile::tempdir().unwrap();
+    let data = shelter_testing::temp_dir();
     let path = ProjectPath::parse("alice/demo").unwrap();
     let cache = state_dir(data.path())
         .join("build-caches")
@@ -83,7 +84,7 @@ async fn refuses_to_clear_while_a_trunk_job_may_still_save_builds() {
     assert!(refusal().await.contains("1 running and 1 queued"));
 
     // A server that starts after a crash runs the interrupted job again.
-    ci::mark_interrupted(&db).await.unwrap();
+    ci_automation::recover(&db).await.unwrap();
     assert!(refusal().await.contains("0 running and 2 queued"));
     assert!(cache.exists());
 

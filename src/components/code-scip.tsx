@@ -13,6 +13,7 @@ import {
   scipSymbol,
 } from "$/scip_index";
 import { errorMessage } from "@/components/problem";
+import { useLoad } from "@/components/requests";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { PopoverContent, Popover } from "@/components/ui/popover";
@@ -155,7 +156,11 @@ function useLatest<T>() {
 export function useScipCodeIntel(scip: ScipFileContext | undefined, filePath: string) {
   const projectPath = scip?.projectPath;
   const commitId = scip?.commitId;
-  const [data, setData] = React.useState<ScipFileView | null>(null);
+  // Without its symbols the file is still readable, and nothing invites a click.
+  const { data = null } = useLoad(
+    async () => (projectPath === undefined || commitId === undefined ? null : scipFileOccurrences(projectPath, commitId, filePath)),
+    [projectPath, commitId, filePath],
+  );
   const [selected, setSelected] = React.useState<Hit | null>(null);
   const [hovered, setHovered] = React.useState<{ hit: Hit; anchor: HTMLElement } | null>(null);
   const [showReferences, setShowReferences] = React.useState(false);
@@ -167,21 +172,6 @@ export function useScipCodeIntel(scip: ScipFileContext | undefined, filePath: st
   const pointed = React.useRef<{ hit: Hit; token: HTMLElement; timer: number } | null>(null);
 
   React.useEffect(() => setJumpBack(readJumpBack()), []);
-
-  React.useEffect(() => {
-    if (projectPath === undefined || commitId === undefined) return;
-    let active = true;
-    scipFileOccurrences(projectPath, commitId, filePath).then(
-      (view) => {
-        if (active) setData(view);
-      },
-      // Without its symbols the file is still readable, and nothing invites a click.
-      () => {},
-    );
-    return () => {
-      active = false;
-    };
-  }, [projectPath, commitId, filePath]);
 
   const lines = React.useMemo(() => byLine(data), [data]);
 

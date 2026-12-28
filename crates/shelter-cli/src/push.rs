@@ -56,7 +56,6 @@ use jj_cli::ui::Ui;
 use jj_lib::backend::ChangeId;
 use jj_lib::backend::CommitId;
 use jj_lib::commit::Commit;
-use jj_lib::index::IndexResult;
 use jj_lib::merge::Diff;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::RefTarget;
@@ -77,7 +76,6 @@ use jj_lib::revset::RevsetContainingFn;
 use jj_lib::revset::RevsetEvaluationError;
 use jj_lib::revset::RevsetExpression;
 use jj_lib::revset::RevsetStreamExt as _;
-use jj_lib::revset::UserRevsetExpression;
 use jj_lib::rewrite::CommitRewriter;
 use jj_lib::signing::SignBehavior;
 use jj_lib::str_util::StringExpression;
@@ -89,9 +87,6 @@ use shelter_proto::refs::find_ref;
 use shelter_proto::refs::is_reserved_bookmark_name;
 use shelter_proto::rest::one_line;
 use shelter_proto::walk::Planner;
-
-/// How many bookmarks the description of a push names.
-const MAX_NAMED: usize = 5;
 
 use crate::RemoteArg;
 use crate::client::Client;
@@ -238,17 +233,12 @@ impl PushArgs {
     }
 }
 
+/// How many bookmarks the description of a push names.
+const MAX_NAMED: usize = 5;
 /// The most reused packs that an upload names as possible bases of its deltas.
 const MAX_PENDING_BASES: usize = 500;
 /// Commits older than this many predecessors are not used as delta hints.
 const MAX_HINT_COMMITS: usize = 10_000;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BookmarkMoveDirection {
-    Forward,
-    Backward,
-    Sideways,
-}
 
 pub async fn cmd_push(
     ui: &mut Ui,
@@ -357,7 +347,6 @@ pub async fn push_refs(
     mut selection: Selection,
     options: &PushOptions,
 ) -> Result<Option<Vec<RefUpdate>>, CommandError> {
-    let repo_path = workspace_command.repo_path().to_owned();
     prepare(
         ui,
         workspace_command,
@@ -382,8 +371,7 @@ pub async fn push_refs(
         .collect_vec();
     let delivery = Delivery::start(
         ui,
-        workspace_command.repo().as_ref(),
-        &repo_path,
+        workspace_command,
         remote_name,
         entry,
         &new_heads,
@@ -398,7 +386,7 @@ pub async fn push_refs(
         record_push(
             ui,
             command,
-            &repo_path,
+            workspace_command.repo_path(),
             remote_name,
             entry,
             &selection,
@@ -465,7 +453,7 @@ async fn record_push(
         }
     }
     record_remote_refs(tx.repo_mut(), remote, &selection.updates, seen >= op_seq).await?;
-    remotes::export_bookmarks(tx.repo_mut(), remote)?;
+    remotes::export_remote_bookmarks(tx.repo_mut(), remote, |_| true)?;
     if tx.repo().has_changes() {
         tx.finish(ui, selection.description.clone()).await?;
     }
@@ -496,8 +484,7 @@ async fn current_version(repo: &dyn Repo, id: &CommitId) -> Result<CommitId, Com
 /// (`PendingPacks::forget`) after the server published them.
 pub async fn upload_head(
     ui: &Ui,
-    repo: &dyn Repo,
-    repo_path: &Path,
+    workspace_command: &WorkspaceCommandHelper,
     remote_name: &str,
     entry: &mut RemoteEntry,
     head: &CommitId,
@@ -505,8 +492,7 @@ pub async fn upload_head(
 ) -> Result<Option<Vec<String>>, CommandError> {
     Delivery::start(
         ui,
-        repo,
-        repo_path,
+        workspace_command,
         remote_name,
         entry,
         std::slice::from_ref(head),
@@ -517,35 +503,30 @@ pub async fn upload_head(
     .await
 }
 
-/// [`upload_head`] again after the server lost (or never had) the packs
-/// `lost` that an earlier upload left pending: forgets them and uploads the
-/// packs `head` needs anew. Returns the IDs of the packs to name.
-pub async fn reupload_head(
+/// Makes the request `send`, which names the `packs` of [`upload_head`]. If the
+/// server lost (or never had) those that an earlier upload left pending, uploads
+/// what `head` needs anew and makes the request again, once. Returns the last
+/// answer, and the packs that it is for.
+pub async fn send_packs<T>(
     ui: &Ui,
-    repo: &dyn Repo,
-    repo_path: &Path,
+    workspace_command: &WorkspaceCommandHelper,
     remote_name: &str,
     entry: &mut RemoteEntry,
     head: &CommitId,
-    lost: &[String],
-) -> Result<Vec<String>, CommandError> {
-    PendingPacks::load(repo_path, remote_name)
-        .and_then(|mut pending| pending.forget(lost))
+    packs: Vec<String>,
+    send: impl AsyncFn(Vec<String>) -> anyhow::Result<T>,
+) -> Result<(anyhow::Result<T>, Vec<String>), CommandError> {
+    let answer = net(send(packs.clone())).await;
+    if packs.is_empty() || !answer.as_ref().is_err_and(is_lost_pack_error) {
+        return Ok((answer, packs));
+    }
+    PendingPacks::load(workspace_command.repo_path(), remote_name)
+        .and_then(|mut pending| pending.forget(&packs))
         .map_err(user_error)?;
     writeln!(ui.warning_default(), "{LOST_PACKS_WARNING}")?;
-    Ok(Delivery::start(
-        ui,
-        repo,
-        repo_path,
-        remote_name,
-        entry,
-        std::slice::from_ref(head),
-        false,
-    )
-    .await?
-    .upload()
-    .await?
-    .unwrap_or_default())
+    let packs = upload_head(ui, workspace_command, remote_name, entry, head, false).await?;
+    let packs = packs.unwrap_or_default();
+    Ok((net(send(packs.clone())).await, packs))
 }
 
 const LOST_PACKS_WARNING: &str =
@@ -555,7 +536,7 @@ const LOST_PACKS_WARNING: &str =
 /// and tags, untracked for proposals. If the repository has `seen` a state of
 /// the server that is newer than the updates, a ref that moved on stays where
 /// it is. The caller holds `lock_refs` and exports them as Git refs
-/// (`remotes::export_bookmarks`).
+/// (`remotes::export_remote_bookmarks`).
 pub async fn record_remote_refs(
     mut_repo: &mut MutableRepo,
     remote: &RemoteName,
@@ -605,8 +586,7 @@ pub async fn record_remote_refs(
 /// and once without the reused pending packs if the server lost them.
 struct Delivery<'a> {
     ui: &'a Ui,
-    repo: &'a dyn Repo,
-    repo_path: &'a Path,
+    workspace_command: &'a WorkspaceCommandHelper,
     remote_name: &'a str,
     entry: &'a mut RemoteEntry,
     dry_run: bool,
@@ -621,13 +601,14 @@ struct Delivery<'a> {
 impl<'a> Delivery<'a> {
     async fn start(
         ui: &'a Ui,
-        repo: &'a dyn Repo,
-        repo_path: &'a Path,
+        workspace_command: &'a WorkspaceCommandHelper,
         remote_name: &'a str,
         entry: &'a mut RemoteEntry,
         new_heads: &[CommitId],
         dry_run: bool,
     ) -> Result<Self, CommandError> {
+        let repo = workspace_command.repo().as_ref();
+        let repo_path = workspace_command.repo_path();
         let client = entry.client().map_err(user_error)?;
         let objects = GitObjects::new(repo.store()).map_err(user_error)?;
         let pending = PendingPacks::load(repo_path, remote_name).map_err(user_error)?;
@@ -635,8 +616,7 @@ impl<'a> Delivery<'a> {
         let server_present = server_present_commits(repo, &client, remote, new_heads).await?;
         Ok(Self {
             ui,
-            repo,
-            repo_path,
+            workspace_command,
             remote_name,
             entry,
             dry_run,
@@ -652,15 +632,16 @@ impl<'a> Delivery<'a> {
     /// Plans the objects to send (earlier versions in `old_targets` serve as
     /// delta hints), and checks the commits; `None` on a dry run.
     async fn plan(&self, old_targets: &[CommitId]) -> Result<Option<PushPlan>, CommandError> {
+        let repo = self.workspace_command.repo().as_ref();
         let plan = plan_push(
-            self.repo,
+            repo,
             &self.objects,
             &self.pending,
             &self.server_present,
             old_targets,
         )
         .await?;
-        check_reproducible(&self.objects, self.repo.store(), &plan.commits)
+        check_reproducible(&self.objects, repo.store(), &plan.commits)
             .await
             .map_err(user_error)?;
         if self.dry_run {
@@ -682,7 +663,7 @@ impl<'a> Delivery<'a> {
             self.retried_too_large = true;
             let info = net(self.client.server_info()).await.map_err(user_error)?;
             self.entry.set_limits(&info);
-            RemotesFile::update(self.repo_path, |remotes| {
+            RemotesFile::update(self.workspace_command.repo_path(), |remotes| {
                 if let Some(stored) = remotes.remotes.get_mut(self.remote_name) {
                     stored.set_limits(&info);
                 }
@@ -924,6 +905,72 @@ fn push_request(updates: &[RefUpdate], description: &str, packs: Vec<String>) ->
     }
 }
 
+/// Selects the updates of `--all`, `--tracked` and `--deleted`.
+async fn select_bulk_updates(
+    ui: &Ui,
+    workspace_command: &WorkspaceCommandHelper,
+    remote: &RemoteName,
+    args: &PushArgs,
+    options: &PushOptions,
+) -> Result<Selection, CommandError> {
+    let mut updates = vec![];
+    let view = workspace_command.repo().view();
+    let mut validator = CommitsValidator::new(ui, workspace_command, remote, options)?;
+    for (name, targets) in view.local_remote_bookmarks(remote) {
+        if skip_proposal_name(ui, name, &targets)? {
+            continue;
+        }
+        let (selected, allow_new, allow_delete) = if args.all {
+            (true, true, args.deleted)
+        } else if args.tracked {
+            (targets.remote_ref.is_tracked(), false, args.deleted)
+        } else {
+            (targets.local_target.is_absent(), false, true)
+        };
+        if !selected {
+            continue;
+        }
+        let remote_symbol = name.to_remote_symbol(remote);
+        match classify_bookmark_update(remote_symbol, targets, allow_new, allow_delete) {
+            Ok(Some(update)) => updates.extend(validator.checked(ui, name, update).await?),
+            Ok(None) => {}
+            Err(reason) => reason.print(ui)?,
+        }
+    }
+    let what = if args.all {
+        "all bookmarks"
+    } else if args.tracked {
+        "all tracked bookmarks"
+    } else {
+        "all deleted bookmarks"
+    };
+    Ok(Selection {
+        updates,
+        created: vec![],
+        description: format!("push {what} to shelter remote {}", remote.as_symbol()),
+    })
+}
+
+/// The description of a push of `updates`, which names the first few bookmarks.
+fn push_description(updates: &[RefUpdate], remote: &RemoteName) -> String {
+    let bookmarks = if updates.len() == 1 {
+        "bookmark"
+    } else {
+        "bookmarks"
+    };
+    let names = (updates.iter().take(MAX_NAMED))
+        .map(|update| update.name.as_symbol())
+        .join(", ");
+    let more = match updates.len().saturating_sub(MAX_NAMED) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    format!(
+        "push {bookmarks} {names}{more} to shelter remote {}",
+        remote.as_symbol()
+    )
+}
+
 /// Selects bookmark updates like `jj git push`. Bookmarks created by
 /// `--change`/`--named` are added to `tx`, which nobody commits. Names reserved for proposal refs
 /// (`pr-N`) are never pushed as bookmarks.
@@ -935,51 +982,11 @@ async fn select_updates(
     options: &PushOptions,
 ) -> Result<Selection, CommandError> {
     let remote = RemoteName::new(remote_name);
-    let mut updates: Vec<RefUpdate> = vec![];
     if args.all || args.tracked || args.deleted {
-        let view = tx.repo().view();
-        let mut validator = CommitsValidator::new(ui, tx.base_workspace_helper(), remote, options)?;
-        for (name, targets) in view.local_remote_bookmarks(remote) {
-            if skip_proposal_name(ui, name, &targets)? {
-                continue;
-            }
-            let (allow_new, allow_delete) = if args.all {
-                (true, args.deleted)
-            } else if args.tracked {
-                if !targets.remote_ref.is_tracked() {
-                    continue;
-                }
-                (false, args.deleted)
-            } else {
-                if targets.local_target.is_present() {
-                    continue;
-                }
-                (false, true)
-            };
-            let remote_symbol = name.to_remote_symbol(remote);
-            match classify_bookmark_update(remote_symbol, targets, allow_new, allow_delete) {
-                Ok(Some(update)) => match validator.validate_update(&update).await? {
-                    Ok(()) => updates.push(RefUpdate::bookmark(name.to_owned(), update)),
-                    Err(reason) => reason.print(ui, tx.base_workspace_helper(), name)?,
-                },
-                Ok(None) => {}
-                Err(reason) => reason.print(ui)?,
-            }
-        }
-        let what = if args.all {
-            "all bookmarks"
-        } else if args.tracked {
-            "all tracked bookmarks"
-        } else {
-            "all deleted bookmarks"
-        };
-        return Ok(Selection {
-            updates,
-            created: vec![],
-            description: format!("push {what} to shelter remote {}", remote.as_symbol()),
-        });
+        return select_bulk_updates(ui, tx.base_workspace_helper(), remote, args, options).await;
     }
 
+    let mut updates: Vec<RefUpdate> = vec![];
     let mut seen: HashSet<RefNameBuf> = HashSet::new();
     // --change and --named don't move existing bookmarks, so the selections
     // below can't pick up stale state.
@@ -1067,35 +1074,13 @@ async fn select_updates(
         seen.insert(name.to_owned());
         let remote_symbol = name.to_remote_symbol(remote);
         match classify_bookmark_update(remote_symbol, targets, false, false) {
-            Ok(Some(update)) => match validator.validate_update(&update).await? {
-                Ok(()) => updates.push(RefUpdate::bookmark(name.to_owned(), update)),
-                Err(reason) => reason.print(ui, tx.base_workspace_helper(), name)?,
-            },
+            Ok(Some(update)) => updates.extend(validator.checked(ui, name, update).await?),
             Ok(None) => {}
             Err(reason) => reason.print(ui)?,
         }
     }
 
-    let description = match updates.as_slice() {
-        [update] => format!(
-            "push bookmark {} to shelter remote {}",
-            update.name.as_symbol(),
-            remote.as_symbol()
-        ),
-        _ => {
-            let names = (updates.iter().take(MAX_NAMED))
-                .map(|update| update.name.as_symbol())
-                .join(", ");
-            let more = match updates.len().saturating_sub(MAX_NAMED) {
-                0 => String::new(),
-                more => format!(" and {more} more"),
-            };
-            format!(
-                "push bookmarks {names}{more} to shelter remote {}",
-                remote.as_symbol()
-            )
-        }
-    };
+    let description = push_description(&updates, remote);
     Ok(Selection {
         updates,
         created,
@@ -1164,7 +1149,7 @@ pub fn named_bookmark_update(
     repo: &dyn Repo,
     remote: &RemoteName,
     name: &RefName,
-) -> Result<Option<Diff<Option<CommitId>>>, CommandError> {
+) -> Result<Option<RefUpdate>, CommandError> {
     ensure_not_proposal_name(name)?;
     let view = repo.view();
     let remote_symbol = name.to_remote_symbol(remote);
@@ -1173,12 +1158,8 @@ pub fn named_bookmark_update(
         remote_ref: view.get_remote_bookmark(remote_symbol),
     };
     let allow_new = !has_tracked_remote_bookmarks(repo, name);
-    Ok(classify_bookmark_update(
-        remote_symbol,
-        targets,
-        allow_new,
-        false,
-    )?)
+    let update = classify_bookmark_update(remote_symbol, targets, allow_new, false)?;
+    Ok(update.map(|update| RefUpdate::bookmark(name.to_owned(), update)))
 }
 
 struct RejectedRefUpdateReason {
@@ -1304,7 +1285,7 @@ impl RejectedCommitReason {
 /// Checks that the commits a bookmark update would publish have
 /// descriptions, authors and committers, and aren't private.
 struct CommitsValidator<'repo> {
-    repo: &'repo dyn Repo,
+    workspace_helper: &'repo WorkspaceCommandHelper,
     known_heads: Vec<CommitId>,
     immutable_heads: Arc<ResolvedRevsetExpression>,
     private_commits: Option<(String, Box<RevsetContainingFn<'repo>>)>,
@@ -1318,8 +1299,7 @@ impl<'repo> CommitsValidator<'repo> {
         remote: &RemoteName,
         options: &PushOptions,
     ) -> Result<Self, CommandError> {
-        let repo = workspace_helper.repo().as_ref();
-        let known_heads = remote_bookmark_heads(repo.view(), remote);
+        let known_heads = remote_bookmark_heads(workspace_helper.repo().view(), remote);
         let immutable_heads = resolve_immutable_heads(workspace_helper)?;
         let private_commits = if options.allow_private {
             None
@@ -1334,7 +1314,7 @@ impl<'repo> CommitsValidator<'repo> {
             Some((revset_str, is_private))
         };
         Ok(Self {
-            repo,
+            workspace_helper,
             known_heads,
             immutable_heads,
             private_commits,
@@ -1342,11 +1322,19 @@ impl<'repo> CommitsValidator<'repo> {
         })
     }
 
-    async fn validate_update(
+    /// `update` of bookmark `name`, or `None` with a warning if a commit that it
+    /// would publish may not be pushed.
+    async fn checked(
         &mut self,
-        update: &Diff<Option<CommitId>>,
-    ) -> Result<Result<(), RejectedCommitReason>, RevsetEvaluationError> {
-        self.validate_commits(update.after.as_slice()).await
+        ui: &Ui,
+        name: &RefName,
+        update: Diff<Option<CommitId>>,
+    ) -> Result<Option<RefUpdate>, CommandError> {
+        if let Err(reason) = self.validate_commits(update.after.as_slice()).await? {
+            reason.print(ui, self.workspace_helper, name)?;
+            return Ok(None);
+        }
+        Ok(Some(RefUpdate::bookmark(name.to_owned(), update)))
     }
 
     async fn validate_commits(
@@ -1356,10 +1344,11 @@ impl<'repo> CommitsValidator<'repo> {
         let new_commits = RevsetExpression::commits(self.known_heads.clone())
             .union(&self.immutable_heads)
             .range(&RevsetExpression::commits(new_heads.to_vec()));
+        let repo = self.workspace_helper.repo();
         let mut commit_stream = new_commits
-            .evaluate(self.repo)?
+            .evaluate(repo.as_ref())?
             .stream()
-            .commits(self.repo.store());
+            .commits(repo.store());
         while let Some(commit) = commit_stream.try_next().await? {
             let mut reasons = vec![];
             let mut hint = None;
@@ -1456,21 +1445,6 @@ async fn check_conflicts(
     Ok(())
 }
 
-fn ready_to_push_revset_expression(
-    workspace_helper: &WorkspaceCommandHelper,
-    remote: &RemoteName,
-    updates: &[RefUpdate],
-) -> Arc<UserRevsetExpression> {
-    let repo = workspace_helper.repo();
-    let new_heads = updates
-        .iter()
-        .filter_map(|update| update.after.clone())
-        .collect_vec();
-    RevsetExpression::commits(remote_bookmark_heads(repo.view(), remote))
-        .union(workspace_helper.env().immutable_heads_expression())
-        .range(&RevsetExpression::commits(new_heads))
-}
-
 /// The targets of `remote`'s remote-tracking bookmarks: commits the server
 /// is known to have.
 fn remote_bookmark_heads(view: &View, remote: &RemoteName) -> Vec<CommitId> {
@@ -1497,8 +1471,13 @@ async fn sign_commits(
     remote: &RemoteName,
     selection: &mut Selection,
 ) -> Result<(), CommandError> {
-    let commits_to_push =
-        ready_to_push_revset_expression(workspace_command, remote, &selection.updates);
+    let known_heads = remote_bookmark_heads(workspace_command.repo().view(), remote);
+    let new_heads = (selection.updates.iter())
+        .filter_map(|update| update.after.clone())
+        .collect();
+    let commits_to_push = RevsetExpression::commits(known_heads)
+        .union(workspace_command.env().immutable_heads_expression())
+        .range(&RevsetExpression::commits(new_heads));
     let mut sign_settings = workspace_command.settings().sign_settings();
     sign_settings.behavior = SignBehavior::Own;
     let commit_ids: IndexSet<CommitId> = workspace_command
@@ -1572,23 +1551,15 @@ async fn print_commits_ready_to_push(
     repo: &dyn Repo,
     updates: &[RefUpdate],
 ) -> Result<(), CommandError> {
-    let to_direction =
-        async |old: &CommitId, new: &CommitId| -> IndexResult<BookmarkMoveDirection> {
-            if repo.index().is_ancestor(old, new).await? {
-                Ok(BookmarkMoveDirection::Forward)
-            } else if repo.index().is_ancestor(new, old).await? {
-                Ok(BookmarkMoveDirection::Backward)
-            } else {
-                Ok(BookmarkMoveDirection::Sideways)
-            }
-        };
     for update in updates {
         let description = match (&update.before, &update.after) {
             (Some(old), Some(new)) => {
-                let direction = match to_direction(old, new).await? {
-                    BookmarkMoveDirection::Forward => "forward",
-                    BookmarkMoveDirection::Backward => "backward",
-                    BookmarkMoveDirection::Sideways => "sideways",
+                let direction = if repo.index().is_ancestor(old, new).await? {
+                    "forward"
+                } else if repo.index().is_ancestor(new, old).await? {
+                    "backward"
+                } else {
+                    "sideways"
                 };
                 format!(
                     "move {direction} from {} to {}",

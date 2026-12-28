@@ -1,16 +1,12 @@
 "use client"
 
 import * as React from "react"
-import { flushSync } from "react-dom"
 import { useRender } from "@base-ui/react/use-render"
 import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon"
 import { HugeiconsIcon } from "@hugeicons/react"
 import { cva, type VariantProps } from "class-variance-authority"
 
-import { CollapsibleChevron } from "@/components/ui/collapsible"
 import { Highlight } from "@/components/ui/highlight"
-import { lineStats, plainText, textHeight, useContentWidth, useFontsVersion, useTextStyle } from "@/lib/text-layout"
-import { usePrefersReducedMotion } from "@/lib/motion"
 import { cn } from "@/lib/utils"
 
 /*
@@ -57,18 +53,6 @@ function ItemGroup({
       />
       {children}
     </div>
-  )
-}
-
-function ItemSeparator({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      role="separator"
-      aria-orientation="horizontal"
-      data-slot="item-separator"
-      className={cn("h-px shrink-0 bg-border", className)}
-      {...props}
-    />
   )
 }
 
@@ -179,130 +163,16 @@ function ItemTitle({ className, ...props }: React.ComponentProps<"div">) {
   )
 }
 
-const descriptionClassName =
-  "text-caption text-muted-foreground [&>a]:underline [&>a]:underline-offset-4 [&>a:hover]:text-accent"
-
-/*
- * `expandable` adds a "Show more" toggle when the text runs past its two clamped lines at the
- * current width. pretext predicts the wrap before paint, so the toggle appears only when needed
- * and the height animates to the known full height. Measuring needs plain text children, so
- * other children render clamped without a toggle.
- */
-function ItemDescription({
-  className,
-  expandable = false,
-  ...props
-}: React.ComponentProps<"p"> & { expandable?: boolean }) {
-  if (expandable) return <ExpandableItemDescription className={className} {...props} />
-
+function ItemDescription({ className, ...props }: React.ComponentProps<"p">) {
   return (
     <p
       data-slot="item-description"
-      className={cn("line-clamp-2", descriptionClassName, className)}
+      className={cn(
+        "line-clamp-2 text-caption text-muted-foreground [&>a]:underline [&>a]:underline-offset-4 [&>a:hover]:text-accent",
+        className
+      )}
       {...props}
     />
-  )
-}
-
-const CLAMP_LINES = 2
-
-/*
- * The text clamps while collapsed and at rest. A toggle drops the clamp, pins the current height
- * and transitions it to the predicted target, then clears it on `transitionend`. Collapsing keeps
- * the lines unclamped until the height lands, so the ellipsis appears only at the end.
- */
-function ExpandableItemDescription({ className, children, id, ...props }: React.ComponentProps<"p">) {
-  const textRef = React.useRef<HTMLParagraphElement>(null)
-  const generatedId = React.useId()
-  const textId = id ?? generatedId
-  const reduceMotion = usePrefersReducedMotion()
-  const fontsVersion = useFontsVersion()
-  const style = useTextStyle(textRef)
-  const text = plainText(children)
-  const width = useContentWidth(textRef)
-
-  const [expanded, setExpanded] = React.useState(false)
-  const [animating, setAnimating] = React.useState(false)
-  const transition = React.useRef<{ from: string; to: number } | null>(null)
-
-  const overflows = React.useMemo(
-    () => text !== null && style !== null && width !== null && lineStats(text, style, width).lineCount > CLAMP_LINES,
-    [text, style, width, fontsVersion]
-  )
-
-  React.useLayoutEffect(() => {
-    const element = textRef.current
-    const next = transition.current
-    if (!element || !next) return
-    transition.current = null
-    element.style.height = next.from
-    element.getBoundingClientRect()
-    element.style.height = `${next.to}px`
-  }, [expanded])
-
-  const toggle = (event: React.MouseEvent<HTMLButtonElement>) => {
-    // The row may be a link or button itself; the toggle must not activate it.
-    event.preventDefault()
-    event.stopPropagation()
-
-    const element = textRef.current
-    const next = !expanded
-    setExpanded(next)
-    if (reduceMotion || !element || text === null || !style || width === null) return
-    const from = getComputedStyle(element).height
-    const to = next ? textHeight(text, style, width) : CLAMP_LINES * style.lineHeight
-    if (parseFloat(from) === to) return
-    transition.current = { from, to }
-    setAnimating(true)
-  }
-
-  const settle = (event: React.TransitionEvent<HTMLParagraphElement>) => {
-    if (event.target !== event.currentTarget || event.propertyName !== "height") return
-
-    // The clamp returns in the same frame the pinned height goes, so the collapsed text never flashes full.
-    const element = event.currentTarget
-    flushSync(() => setAnimating(false))
-    element.style.height = ""
-  }
-
-  return (
-    <div data-slot="item-description-expandable" className="flex min-w-0 flex-col gap-0.5">
-      <p
-        ref={textRef}
-        id={textId}
-        data-slot="item-description"
-        data-expanded={expanded || undefined}
-        className={cn(
-          expanded || animating ? "overflow-hidden" : "line-clamp-2",
-          animating && "transition-[height] ease-out",
-          expanded ? "duration-slow" : "duration-base",
-          descriptionClassName,
-          className
-        )}
-        onTransitionEnd={settle}
-        {...props}
-      >
-        {children}
-      </p>
-      {overflows && (
-        <button
-          type="button"
-          data-slot="item-description-toggle"
-          data-panel-open={expanded ? "" : undefined}
-          aria-expanded={expanded}
-          aria-controls={textId}
-          onClick={toggle}
-          className={cn(
-            "group/collapsible-trigger inline-flex self-start items-center gap-1 rounded-sm text-caption font-bold text-muted-foreground hover:text-foreground",
-            "focus-ring outline-transparent focus-visible:outline-ring",
-            "transition-[var(--theme-color-properties),outline-width,outline-offset] duration-base ease-out"
-          )}
-        >
-          {expanded ? "Show less" : "Show more"}
-          <CollapsibleChevron variant="expand" className="size-3.5" />
-        </button>
-      )}
-    </div>
   )
 }
 
@@ -311,26 +181,6 @@ function ItemActions({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="item-actions"
       className={cn("flex shrink-0 items-center gap-2", className)}
-      {...props}
-    />
-  )
-}
-
-function ItemHeader({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="item-header"
-      className={cn("flex basis-full items-center justify-between gap-2", className)}
-      {...props}
-    />
-  )
-}
-
-function ItemFooter({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="item-footer"
-      className={cn("flex basis-full items-center justify-between gap-2", className)}
       {...props}
     />
   )
@@ -367,12 +217,6 @@ export {
   ItemActions,
   ItemChevron,
   ItemGroup,
-  ItemSeparator,
   ItemTitle,
   ItemDescription,
-  ItemHeader,
-  ItemFooter,
-  itemVariants,
-  itemGroupVariants,
-  itemMediaVariants,
 }

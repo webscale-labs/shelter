@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait as _, ColumnTrait as _, DatabaseConnection, EntityTrait as _,
-    QueryFilter as _, QueryOrder as _, Set,
+    ActiveModelTrait as _, ColumnTrait as _, DatabaseConnection, DbErr, EntityTrait as _,
+    PaginatorTrait as _, QueryFilter as _, QueryOrder as _, Set,
 };
 use shelter_proto::pins::{ExtraFetchHost, MAX_EXTRA_FETCH_HOSTS, parse_fetch_host_port};
 use treat::extract::Extract;
@@ -15,7 +15,7 @@ use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::entities::{project, project_fetch_host, project_input_grant, user};
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::projects::{self, can_maintain};
+use crate::server::projects;
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::ProjectId;
 
@@ -61,23 +61,13 @@ fn canonicalize_fetch_host(raw: &str) -> ApiResult<String> {
     }
 }
 
-async fn resolve_maintainer_project(
+async fn maintained(
     state: &AppState,
     viewer: &user::Model,
-    raw_path: &str,
+    path: &str,
 ) -> ApiResult<project::Model> {
-    let project_path = ProjectPath::parse(raw_path)
-        .ok_or_else(|| ApiError::bad_request("bad_path", "Invalid project path"))?;
-    let project = access::readable(&state.db, &viewer.id, project_path.as_str()).await?;
-    if !can_maintain(&state.db, &project.id, viewer)
-        .await
-        .map_err(ApiError::internal)?
-    {
-        return Err(ApiError::forbidden(
-            "Only project maintainers can manage fetch settings",
-        ));
-    }
-    Ok(project)
+    let refusal = "Only project maintainers can manage fetch settings";
+    access::maintained(state, viewer, path, refusal).await
 }
 
 /// The project whose grants count for `target`: a subproject follows its parent.
@@ -89,7 +79,7 @@ fn grant_target(target: project::Model) -> ProjectId {
 pub(crate) async fn list_for_project(
     db: &DatabaseConnection,
     project_id: &ProjectId,
-) -> anyhow::Result<Vec<ExtraFetchHost>> {
+) -> Result<Vec<ExtraFetchHost>, DbErr> {
     let rows = project_fetch_host::Entity::find()
         .filter(project_fetch_host::Column::ProjectId.eq(project_id.clone()))
         .order_by_asc(project_fetch_host::Column::Host)
@@ -109,13 +99,12 @@ pub(crate) async fn list_fetch_hosts_inner(
     viewer: &user::Model,
     path: &str,
 ) -> ApiResult<Vec<ProjectFetchHostSummary>> {
-    let project = resolve_maintainer_project(state, viewer, path).await?;
+    let project = maintained(state, viewer, path).await?;
     let rows = project_fetch_host::Entity::find()
         .filter(project_fetch_host::Column::ProjectId.eq(project.id))
         .order_by_asc(project_fetch_host::Column::Host)
         .all(&state.db)
-        .await
-        .map_err(ApiError::internal)?;
+        .await?;
     Ok(rows
         .into_iter()
         .map(|row| ProjectFetchHostSummary {
@@ -132,7 +121,7 @@ pub(crate) async fn upsert_fetch_host_inner(
     path: &str,
     input: UpsertProjectFetchHost,
 ) -> ApiResult<ProjectFetchHostSummary> {
-    let project = resolve_maintainer_project(state, viewer, path).await?;
+    let project = maintained(state, viewer, path).await?;
     let host = canonicalize_fetch_host(&input.host)?;
     let allow_private = input.allow_private.unwrap_or(false);
     if allow_private && !viewer.is_admin {
@@ -143,8 +132,7 @@ pub(crate) async fn upsert_fetch_host_inner(
 
     let existing = project_fetch_host::Entity::find_by_id((project.id.clone(), host.clone()))
         .one(&state.db)
-        .await
-        .map_err(ApiError::internal)?;
+        .await?;
 
     if let Some(row) = existing {
         if row.allow_private != allow_private && !viewer.is_admin {
@@ -155,7 +143,7 @@ pub(crate) async fn upsert_fetch_host_inner(
         let created_at = row.created_at;
         let mut active: project_fetch_host::ActiveModel = row.into();
         active.allow_private = Set(allow_private);
-        active.update(&state.db).await.map_err(ApiError::internal)?;
+        active.update(&state.db).await?;
         return Ok(ProjectFetchHostSummary {
             host,
             allow_private,
@@ -165,11 +153,9 @@ pub(crate) async fn upsert_fetch_host_inner(
 
     let existing_count = project_fetch_host::Entity::find()
         .filter(project_fetch_host::Column::ProjectId.eq(project.id.clone()))
-        .all(&state.db)
-        .await
-        .map_err(ApiError::internal)?
-        .len();
-    if existing_count >= MAX_EXTRA_FETCH_HOSTS {
+        .count(&state.db)
+        .await?;
+    if existing_count >= MAX_EXTRA_FETCH_HOSTS as u64 {
         return Err(ApiError::bad_request(
             "too_many_fetch_hosts",
             format!("At most {MAX_EXTRA_FETCH_HOSTS} extra fetch hosts are allowed per project"),
@@ -185,8 +171,7 @@ pub(crate) async fn upsert_fetch_host_inner(
         created_at: Set(now),
     }
     .insert(&state.db)
-    .await
-    .map_err(ApiError::internal)?;
+    .await?;
 
     Ok(ProjectFetchHostSummary {
         host,
@@ -201,12 +186,11 @@ pub(crate) async fn delete_fetch_host_inner(
     path: &str,
     raw_host: &str,
 ) -> ApiResult<bool> {
-    let project = resolve_maintainer_project(state, viewer, path).await?;
+    let project = maintained(state, viewer, path).await?;
     let host = canonicalize_fetch_host(raw_host)?;
     let res = project_fetch_host::Entity::delete_by_id((project.id, host))
         .exec(&state.db)
-        .await
-        .map_err(ApiError::internal)?;
+        .await?;
     Ok(res.rows_affected > 0)
 }
 
@@ -215,13 +199,12 @@ pub(crate) async fn list_input_grants_inner(
     viewer: &user::Model,
     path: &str,
 ) -> ApiResult<Vec<ProjectInputGrantSummary>> {
-    let target = resolve_maintainer_project(state, viewer, path).await?;
+    let target = maintained(state, viewer, path).await?;
     let grants = project_input_grant::Entity::find()
         .filter(project_input_grant::Column::TargetProjectId.eq(grant_target(target)))
         .order_by_asc(project_input_grant::Column::CreatedAt)
         .all(&state.db)
-        .await
-        .map_err(ApiError::internal)?;
+        .await?;
     let consumers = grants.iter().map(|grant| grant.consumer_project_id.clone());
     let mut paths: HashMap<ProjectId, String> = project::Entity::find()
         .filter(project::Column::Id.is_in(consumers))
@@ -247,17 +230,13 @@ pub(crate) async fn add_input_grant_inner(
     target_path: &str,
     consumer_path: &str,
 ) -> ApiResult<ProjectInputGrantSummary> {
-    let target = resolve_maintainer_project(state, viewer, target_path).await?;
+    let target = maintained(state, viewer, target_path).await?;
     let parsed_consumer = ProjectPath::parse(consumer_path.trim())
         .ok_or_else(|| ApiError::bad_request("bad_path", "Invalid consumer project path"))?;
     let consumer = projects::find_by_path(&state.db, parsed_consumer.as_str())
-        .await
-        .map_err(ApiError::internal)?
+        .await?
         .ok_or_else(|| ApiError::not_found("project_not_found", "Consumer project not found"))?;
-    if !access::may_read(&state.db, &viewer.id, &consumer.id)
-        .await
-        .map_err(ApiError::internal)?
-    {
+    if !access::may_read(&state.db, &viewer.id, &consumer.id).await? {
         return Err(ApiError::not_found(
             "project_not_found",
             "Consumer project not found",
@@ -273,8 +252,7 @@ pub(crate) async fn add_input_grant_inner(
     if let Some(existing) =
         project_input_grant::Entity::find_by_id((target.clone(), consumer.id.clone()))
             .one(&state.db)
-            .await
-            .map_err(ApiError::internal)?
+            .await?
     {
         return Ok(ProjectInputGrantSummary {
             consumer_project_id: consumer.id.into_string(),
@@ -290,8 +268,7 @@ pub(crate) async fn add_input_grant_inner(
         created_at: Set(now),
     }
     .insert(&state.db)
-    .await
-    .map_err(ApiError::internal)?;
+    .await?;
     Ok(ProjectInputGrantSummary {
         consumer_project_id: consumer.id.into_string(),
         consumer_path: Some(consumer.path),
@@ -307,7 +284,7 @@ pub(crate) async fn revoke_input_grant_inner(
     target_path: &str,
     consumer: &str,
 ) -> ApiResult<bool> {
-    let target = resolve_maintainer_project(state, viewer, target_path).await?;
+    let target = maintained(state, viewer, target_path).await?;
     let consumer = match ProjectId::parse(consumer) {
         Ok(id) => id,
         Err(_) => {
@@ -322,8 +299,7 @@ pub(crate) async fn revoke_input_grant_inner(
     };
     let res = project_input_grant::Entity::delete_by_id((grant_target(target), consumer))
         .exec(&state.db)
-        .await
-        .map_err(ApiError::internal)?;
+        .await?;
     Ok(res.rows_affected > 0)
 }
 

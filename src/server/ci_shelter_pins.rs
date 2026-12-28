@@ -1,5 +1,5 @@
-//! Resolving, authorizing, and exporting Shelter-hosted `flake.lock` / Tack Git inputs (C2 of
-//! `agent-docs/combined-checks.md`).
+//! Resolving, authorizing, and exporting Shelter-hosted `flake.lock` / Tack Git inputs
+//! (`agent-docs/combined-checks.md`).
 //!
 //! A locked `type = "git"` input targeting this server's origin is exported directly from Shelter's
 //! storage as a pinned tree verified against its `narHash` inside the offline VM. A private target
@@ -25,7 +25,8 @@ use sea_orm::{
 };
 use sha2::{Digest as _, Sha256};
 use shelter_proto::host_pattern;
-use shelter_proto::pins::{self as shared_pins, ExtraFetchHost, ShelterPin, SourcePins};
+use shelter_proto::pins::{self as shared_pins, ExtraFetchHost, LockFiles, ShelterPin, SourcePins};
+use shelter_proto::runner::{FetchCredentialRuleRef, FetchCredentialsRef};
 use tokio::sync::Semaphore;
 
 use crate::AppState;
@@ -35,7 +36,7 @@ use crate::server::entities::{project, project_input_grant, user};
 use crate::server::enums::ProjectVisibility;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::fetch_hosts;
-use crate::server::lock_update;
+use crate::server::lock_update::auto_merge::only_updates;
 use crate::server::projects;
 use crate::server::query::statement;
 use crate::server::repo::files::{EntryKind, PathRead};
@@ -144,7 +145,7 @@ pub(crate) async fn consumer_allowed_private_target(
 }
 
 /// Resolves and authorizes every `ShelterPin` for `consumer_project`.
-pub(crate) async fn resolve_shelter_pins(
+async fn resolve_shelter_pins(
     state: &AppState,
     consumer_project: &ProjectId,
     pins: &[ShelterPin],
@@ -205,9 +206,9 @@ impl From<LockError> for anyhow::Error {
 }
 
 /// A project, one of its commits, and the hosts that it allows, on which its pins depend.
-type PinsKey = (ProjectId, CommitId, Vec<(String, bool)>);
+type PinsKey = (ProjectId, CommitId, Vec<ExtraFetchHost>);
 
-/// What [`parse_locks`] made of the locks of commits, as pages ask for the same ones again and again.
+/// The pins of commits, or why no job can use their locks, as pages ask for the same ones again and again.
 /// A commit never changes, but one that isn't here can still be pushed, so what goes wrong before
 /// its locks are read is never kept.
 static COMMIT_PINS: LazyLock<Mutex<HashMap<PinsKey, Result<SourcePins, String>>>> =
@@ -230,24 +231,22 @@ async fn commit_pins(
     commit: &CommitId,
     extra_hosts: &[ExtraFetchHost],
 ) -> Result<SourcePins, LockError> {
-    let hosts = extra_hosts
-        .iter()
-        .map(|host| (host.host.clone(), host.allow_private));
     let project = crate::server::proposals::rows::project_id(snapshot.project());
-    let key = (project, commit.clone(), hosts.collect());
+    let key = (project, commit.clone(), extra_hosts.to_vec());
     let known = || COMMIT_PINS.lock().get(&key).cloned();
     if let Some(known) = known() {
         return known.map_err(LockError::Unusable);
     }
-    let closed = |error| LockError::Internal(ApiError::internal(error));
-    let _permit = READING_LOCKS.acquire().await.map_err(closed)?;
+    let _permit = READING_LOCKS.acquire().await.map_err(internal)?;
     // Another request may have read it meanwhile.
     if let Some(known) = known() {
         return known.map_err(LockError::Unusable);
     }
     let files = read_locks(snapshot, commit).await?;
-    let parsed = parse_locks(state, files, extra_hosts).await;
-    let parsed = parsed.map_err(LockError::Internal)?;
+    let (origin, hosts) = (state.auth_runtime.origin.clone(), extra_hosts.to_vec());
+    let parsed = tokio::task::spawn_blocking(move || files.source_pins(Some(&origin), &hosts));
+    let parsed = parsed.await.map_err(internal)?;
+    let parsed = parsed.map_err(|error| format!("{error:#}"));
     let long = |reason: &String| reason.len() > MAX_KEPT_REASON;
     if !parsed.as_ref().is_err_and(long) {
         let mut pins = COMMIT_PINS.lock();
@@ -259,73 +258,37 @@ async fn commit_pins(
     parsed.map_err(LockError::Unusable)
 }
 
-/// The lock files, and what Tack needs beside its own, by path; `None` for one that isn't there.
-type LockFiles = [(&'static str, Option<Vec<u8>>); 3];
-
-async fn read_locks(snapshot: &Snapshot, commit: &CommitId) -> Result<LockFiles, LockError> {
-    let read = async |path: &str| -> Result<Option<Vec<u8>>, LockError> {
-        let repo_path = RepoPathBuf::from_internal_string(path)
-            .map_err(|error| LockError::Internal(ApiError::internal(error)))?;
-        let read = snapshot
-            .read_path(commit, &repo_path, Some(shared_pins::MAX_LOCK_FILE_BYTES))
-            .await;
-        match read {
-            Ok(PathRead::Missing) => Ok(None),
-            Ok(PathRead::File(file)) if file.kind == EntryKind::File && !file.truncated => {
-                Ok(Some(file.bytes.to_vec()))
-            }
-            Ok(_) => Err(LockError::Unusable(format!(
-                "{path} is not a regular file of at most {} bytes",
-                shared_pins::MAX_LOCK_FILE_BYTES
-            ))),
-            Err(error) => {
-                let error = ApiError::from(error);
-                Err(if error.status.is_server_error() {
-                    LockError::Internal(error)
-                } else {
-                    LockError::Unusable(error.message)
-                })
-            }
-        }
-    };
-    Ok([
-        ("flake.lock", read("flake.lock").await?),
-        (".tack/pins.lock.json", read(".tack/pins.lock.json").await?),
-        (".tack/pins.toml", read(".tack/pins.toml").await?),
-    ])
+fn internal(error: impl std::fmt::Display) -> LockError {
+    LockError::Internal(ApiError::internal(error))
 }
 
-/// The pins of `files`, or why no job can use them, which depends on nothing else.
-async fn parse_locks(
-    state: &AppState,
-    files: LockFiles,
-    extra_hosts: &[ExtraFetchHost],
-) -> ApiResult<Result<SourcePins, String>> {
-    if files[..2].iter().all(|(_, bytes)| bytes.is_none()) {
-        return Ok(Ok(SourcePins::default()));
-    }
-    let origin = state.auth_runtime.origin.clone();
-    let extra_hosts = extra_hosts.to_vec();
-    let parsed = tokio::task::spawn_blocking(move || {
-        let dir = tempfile::Builder::new()
-            .prefix("shelter-lock-read-")
-            .tempdir()?;
-        std::fs::create_dir(dir.path().join(".tack"))?;
-        for (path, bytes) in files {
-            if let Some(bytes) = bytes {
-                std::fs::write(dir.path().join(path), bytes)?;
+async fn read_locks(snapshot: &Snapshot, commit: &CommitId) -> Result<LockFiles, LockError> {
+    let read = async |path: &str| -> Result<Option<String>, LockError> {
+        let repo_path = RepoPathBuf::from_internal_string(path).map_err(internal)?;
+        let max = shared_pins::MAX_LOCK_FILE_BYTES;
+        match snapshot.read_path(commit, &repo_path, Some(max)).await {
+            Ok(PathRead::Missing) => Ok(None),
+            Ok(PathRead::File(file)) if file.kind == EntryKind::File && !file.truncated => {
+                let text = String::from_utf8(file.bytes.to_vec());
+                let text = text.map_err(|_| format!("{path} is not UTF-8 text"));
+                Ok(Some(text.map_err(LockError::Unusable)?))
             }
+            Ok(_) => Err(LockError::Unusable(format!(
+                "{path} is not a regular file of at most {max} bytes"
+            ))),
+            Err(error) if error.status.is_server_error() => Err(LockError::Internal(error)),
+            Err(error) => Err(LockError::Unusable(error.message)),
         }
-        std::io::Result::Ok(shared_pins::extract_source_pins_with_options(
-            dir.path(),
-            None,
-            Some(&origin),
-            &extra_hosts,
-        ))
-    });
-    let parsed = parsed.await.map_err(ApiError::internal)?;
-    let parsed = parsed.map_err(ApiError::internal)?;
-    Ok(parsed.map_err(|error| format!("{error:#}")))
+    };
+    let mut files = LockFiles {
+        flake_lock: read("flake.lock").await?,
+        tack_lock: read(".tack/pins.lock.json").await?,
+        tack_toml: None,
+    };
+    if files.tack_lock.is_some() {
+        files.tack_toml = read(".tack/pins.toml").await?;
+    }
+    Ok(files)
 }
 
 /// The projects on this server that the locks of `commit` pin: none if no job can use the locks.
@@ -388,6 +351,25 @@ pub(super) fn project_of_cache(cache: &str) -> &str {
 pub(crate) struct TrustedFetch {
     pub(crate) credentials: ProjectFetchCredentials,
     pub(crate) pins: SourcePins,
+}
+
+impl TrustedFetch {
+    /// As the sandbox takes it. Without a `cache_scope`, nothing that the credentials fetch stays on the
+    /// runner's disk.
+    pub(crate) fn for_runner(&self, cache_scope: Option<String>) -> FetchCredentialsRef {
+        let rules = self.credentials.rules.iter();
+        let rules = rules.map(|rule| FetchCredentialRuleRef {
+            rule_id: rule.id.clone(),
+            host: rule.host.clone(),
+            header: rule.header.clone(),
+            value: rule.value.clone(),
+        });
+        FetchCredentialsRef {
+            cache_scope,
+            rules: rules.collect(),
+            pins: self.pins.clone(),
+        }
+    }
 }
 
 impl JobInputs {
@@ -503,7 +485,7 @@ async fn trusted_pins(
         Err(LockError::Unusable(_)) => SourcePins::default(),
         Err(LockError::Internal(error)) => return Err(error),
     };
-    let updates = lock_update::only_updates(state, snapshot, project, commit).await?;
+    let updates = only_updates(state, snapshot, project, commit).await?;
     let approved = approved_inputs(state, project, commit).await?;
     Ok(select(pins, |has| {
         has(&locked, Same::Pin)
@@ -1006,10 +988,7 @@ mod tests {
                 } },
             },
         });
-        let mut objects = Objects::new();
-        let commit = objects.commit_files(1, &[], "c", &[("flake.lock", &lock.to_string())]);
-        f.push(objects, vec![update("main", None, Some(&commit))])
-            .await;
+        let commit = f.push_files(&[("flake.lock", &lock.to_string())]).await;
         let commit = hex::encode(&commit);
         let inputs = job_inputs(&f.state, &id, &commit).await.unwrap();
         assert!(inputs.pins.tarballs.is_empty());
@@ -1113,6 +1092,5 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(err, PRIVATE_INPUT_DENIED);
-        let _ = update;
     }
 }

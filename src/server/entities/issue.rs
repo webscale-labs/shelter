@@ -38,12 +38,6 @@ pub struct Model {
         on_delete = "SetNull"
     )]
     pub answer_comment: BelongsTo<Option<super::thread_comment::Entity>>,
-    #[sea_orm(has_many)]
-    pub upvotes: HasMany<super::issue_upvote::Entity>,
-    #[sea_orm(has_many)]
-    pub assignees: HasMany<super::issue_assignee::Entity>,
-    #[sea_orm(has_many, via = "proposal_issue")]
-    pub proposals: HasMany<super::proposal::Entity>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

@@ -41,6 +41,7 @@ const DIFF_CSS = `
     }
   }
   [data-diffs-header] { background-color: var(--card); }
+  /* A page with a sticky bar of its own sets the offset that keeps the file headers below it. */
   [data-diffs-header][data-sticky] { top: var(--diff-sticky-top, 0px); }
   [data-diffs-header] ~ pre { border-top: 1px solid var(--border); }
   [data-separator="line-info"] [data-separator-content],
@@ -125,12 +126,6 @@ const DIFF_VARIABLES = {
   "--diffs-selection-number-fg": "var(--foreground)",
 } as React.CSSProperties
 
-/* Sets `--diff-sticky-top`, the offset that the sticky file headers keep below a page's own sticky bar. */
-function stickyTopStyle(stickyTop: number | string | undefined, style: React.CSSProperties | undefined) {
-  if (stickyTop === undefined) return style
-  return { "--diff-sticky-top": typeof stickyTop === "number" ? `${stickyTop}px` : stickyTop, ...style } as React.CSSProperties
-}
-
 const EXPAND_LABELS = { up: "Show lines above", down: "Show lines below", both: "Show hidden lines" }
 const enhancedRoots = new WeakSet<Node>()
 
@@ -196,6 +191,5 @@ export {
   DOGWOMAN_SHIKI_THEME_NAME,
   enhanceExpandButtons,
   flashElements,
-  stickyTopStyle,
   useHighlighterReady,
 }

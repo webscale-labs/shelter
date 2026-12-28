@@ -253,7 +253,7 @@ export function ProposalReview({ path, detail, progress, group, pendingCount = 0
           <input {...head.input({ type: "hidden" })} />
           <div className="grid gap-0.5">
             <h2 className="font-semibold">
-              <LiningFigures>{scoped ? `Review ${scopeName}${scoped.title ? ` · ${scoped.title}` : ""}` : grouped ? "Review all unmerged changes" : "Review"}</LiningFigures>
+              <LiningFigures>{scoped ? `Review ${scopeName}` : grouped ? "Review all unmerged changes" : "Review"}</LiningFigures>
             </h2>
             <p className="text-caption text-muted-foreground">
               {changes}{!scoped && grouped && ` in ${unmerged.length} groups`} · {reviewedCount} of {changeIds.length} reviewed{item.revision ? ` · revision ${item.revision}` : ""}

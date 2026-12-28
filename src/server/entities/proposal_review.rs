@@ -28,10 +28,6 @@ pub struct Model {
     pub user: BelongsTo<super::user::Entity>,
     #[sea_orm(belongs_to, from = "target_group_id", to = "id", on_delete = "SetNull")]
     pub target_group: BelongsTo<Option<super::proposal_merge_group::Entity>>,
-    #[sea_orm(has_many)]
-    pub commits: HasMany<super::proposal_review_commit::Entity>,
-    #[sea_orm(has_many)]
-    pub diff_comments: HasMany<super::proposal_diff_comment::Entity>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

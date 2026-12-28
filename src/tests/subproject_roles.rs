@@ -28,7 +28,7 @@ use super::{
 };
 use crate::AppState;
 use crate::server::auth::SignedIn;
-use crate::server::ci_automation::evaluate_flake;
+use crate::server::ci_evaluations::evaluate_flake;
 use crate::server::entities::{project, project_collaborator, user};
 use crate::server::enums::ProjectRole;
 use crate::server::projects::{self, find_by_path, maintainer_ids, merge_rules};
@@ -146,11 +146,7 @@ impl Fixture {
     /// Proposes `source` to trunk as `caller`.
     async fn propose(&self, caller: &TestUser, source: Value) -> Value {
         let body = json!({ "title": "Docs", "source": source });
-        let (status, detail) = self
-            .rest(caller, "POST", "proposals", &[], Some(body))
-            .await;
-        assert_eq!(status, StatusCode::CREATED, "{detail}");
-        detail
+        self.0.propose(caller, body).await
     }
 
     /// The gates of the first group of proposal `#number`.
@@ -468,13 +464,13 @@ async fn merges_and_pushes_follow_the_rules_of_the_parent() {
     let body = commit_body(&tree, &[&t1], COMMIT_TIME, &headers, "clean\n");
     let clean = objects.raw(ObjectKind::Commit, &sign(&body, &alice_key, "git"));
     let conflicting = objects.commit_files(20, &[&t1], "conflicting", &[("a.md", "mine\n")]);
-    f.push(
+    f.push_new(
         objects,
-        vec![
-            update("main", None, Some(&t2)),
-            update("next", None, Some(&t3)),
-            update("clean", None, Some(&clean)),
-            update("conflicting", None, Some(&conflicting)),
+        &[
+            ("main", &t2),
+            ("next", &t3),
+            ("clean", &clean),
+            ("conflicting", &conflicting),
         ],
     )
     .await;
@@ -610,14 +606,7 @@ async fn a_wiki_never_waits_for_checks_and_queues_none() {
         let mut objects = Objects::new();
         let t1 = objects.commit_files(1, &[], "trunk", &[("a.md", "a\n")]);
         let c = objects.commit_files(10, &[&t1], "docs", &[("a.md", "b\n")]);
-        f.push(
-            objects,
-            vec![
-                update("main", None, Some(&t1)),
-                update("docs", None, Some(&c)),
-            ],
-        )
-        .await;
+        f.push_new(objects, &[("main", &t1), ("docs", &c)]).await;
         let detail = f.propose(&f.alice, json!({ "bookmark": "docs" })).await;
         let number = detail["proposal"]["number"].as_i64().unwrap();
         numbers.push(number);

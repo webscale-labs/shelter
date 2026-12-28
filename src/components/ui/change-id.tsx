@@ -28,12 +28,11 @@ const tailRevealed = [
  * A jj change ID that copies itself on click. It shows the first 8 characters with the
  * shortest unique prefix (`prefixLength`) in bold. Hover, keyboard focus, or a copy widens
  * it to the full `id`. The full ID floats over the text that follows, so the line never
- * reflows. A copy tints the ID like a selection and announces "Copied" for `timeout` ms.
+ * reflows. A copy tints the ID like a selection and announces "Copied" for a moment.
  */
 function ChangeId({
   id,
   prefixLength,
-  timeout = 1500,
   className,
   onClick,
   "aria-label": ariaLabel,
@@ -41,9 +40,8 @@ function ChangeId({
 }: Omit<React.ComponentProps<"button">, "id"> & {
   id: string
   prefixLength: number
-  timeout?: number
 }) {
-  const [copied, markCopied] = useCopied(timeout)
+  const [copied, markCopied] = useCopied()
   const [flash, setFlash] = React.useState(0)
 
   const shortLength = Math.min(id.length, Math.max(SHORT_LENGTH, prefixLength))

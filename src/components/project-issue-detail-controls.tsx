@@ -52,7 +52,7 @@ const pickerPlaceholders: Record<PickerKind, string> = {
 /**
  * The sidebar picker of the issue page: assignees, labels, or linked proposals. Each row is its
  * own `updateIssueDetail` form, so a click applies that one change and the popover stays open for
- * the next one. The parent supplies the trigger as `children`.
+ * the next one.
  */
 export function IssueDetailPicker({
   path,
@@ -60,14 +60,12 @@ export function IssueDetailPicker({
   kind,
   items,
   viewer,
-  children,
 }: {
   path: string;
   number: number;
   kind: PickerKind;
   items: IssueDetailPickerItem[];
-  viewer?: string;
-  children?: React.ReactNode;
+  viewer: string;
 }) {
   const [open, setOpen] = React.useState(false);
   const [query, setQuery] = React.useState("");
@@ -75,9 +73,8 @@ export function IssueDetailPicker({
   const listed = normalizedQuery
     ? items.filter((item) => item.label.toLowerCase().includes(normalizedQuery) || item.value.toLowerCase().includes(normalizedQuery))
     : items;
-  const viewerItem = kind === "assignee" && viewer ? items.find((item) => item.value === viewer) : undefined;
+  const viewerItem = kind === "assignee" ? items.find((item) => item.value === viewer) : undefined;
   const others = viewerItem ? listed.filter((item) => item.value !== viewer) : listed;
-  const triggerLabel = kind === "proposal" ? "+ Link" : "Edit";
 
   return (
     <Popover open={open} onOpenChange={(next) => { setOpen(next); if (!next) setQuery(""); }}>
@@ -91,7 +88,7 @@ export function IssueDetailPicker({
           />
         }
       >
-        {children ?? triggerLabel}
+        {kind === "proposal" ? "+ Link" : "Edit"}
       </PopoverTrigger>
       <PopoverContent align="end" sideOffset={6} className="w-80 gap-0 overflow-hidden p-0">
         <div className="flex items-center gap-2 border-b px-3 py-2.5">
@@ -122,7 +119,6 @@ export function IssueDetailPicker({
               number={number}
               kind={kind}
               item={{ ...viewerItem, label: "Assign yourself", detail: undefined }}
-              formKey={`${path}#${number}#${kind}#${viewerItem.value}`}
               emphasize
             />
           </div>
@@ -130,7 +126,7 @@ export function IssueDetailPicker({
         <div className="max-h-80 overflow-y-auto overscroll-contain py-1">
           {others.length > 0 ? (
             others.map((item) => (
-              <PickerRow key={`${kind}:${item.value}`} path={path} number={number} kind={kind} item={item} formKey={`${path}#${number}#${kind}#${item.value}`} />
+              <PickerRow key={`${kind}:${item.value}`} path={path} number={number} kind={kind} item={item} />
             ))
           ) : (
             <p className="px-3 py-6 text-center text-caption text-muted-foreground">
@@ -148,18 +144,16 @@ function PickerRow({
   number,
   kind,
   item,
-  formKey,
   emphasize = false,
 }: {
   path: string;
   number: number;
   kind: PickerKind;
   item: IssueDetailPickerItem;
-  formKey: string;
   emphasize?: boolean;
 }) {
   const form = useForm(updateIssueDetail, {
-    key: `${formKey}#${item.selected ? "on" : "off"}`,
+    key: `${path}#${number}#${kind}#${item.value}#${item.selected ? "on" : "off"}`,
     initial: { path, number, kind, target: item.value, enabled: !item.selected },
   });
   const stateBadge = item.state ? PROPOSAL_STATES[item.state] : undefined;
@@ -171,12 +165,9 @@ function PickerRow({
         type="submit"
         aria-pressed={item.selected}
         disabled={form.pending}
-        className={cn(
-          "flex w-full items-start gap-2 rounded-sm px-3 py-[7px] text-start text-label hover:bg-secondary focus-ring outline-transparent focus-visible:outline-ring",
-          "disabled:cursor-progress",
-        )}
+        className="flex w-full items-start gap-2 rounded-sm px-3 py-[7px] text-start text-label hover:bg-secondary focus-ring outline-transparent focus-visible:outline-ring disabled:cursor-progress"
       >
-        <PickerCheck checked={item.selected} glyph={kind !== "label"} className="mt-0.5" />
+        <PickerCheck checked={item.selected} glyph={kind !== "label"} />
         {kind === "assignee" ? (
           <>
             <Avatar size="sm">
@@ -209,10 +200,10 @@ function PickerRow({
   );
 }
 
-function PickerCheck({ checked, glyph = false, className }: { checked: boolean; glyph?: boolean; className?: string }) {
+function PickerCheck({ checked, glyph }: { checked: boolean; glyph: boolean }) {
   if (glyph) {
     return (
-      <span aria-hidden className={cn("grid size-3.5 shrink-0 place-items-center text-caption font-bold text-success", className)}>
+      <span aria-hidden className="mt-0.5 grid size-3.5 shrink-0 place-items-center text-caption font-bold text-success">
         {checked ? "✓" : null}
       </span>
     );
@@ -221,9 +212,8 @@ function PickerCheck({ checked, glyph = false, className }: { checked: boolean; 
     <span
       aria-hidden
       className={cn(
-        "grid size-3.5 shrink-0 place-items-center rounded-sm border",
+        "mt-0.5 grid size-3.5 shrink-0 place-items-center rounded-sm border",
         checked ? "border-primary bg-primary text-primary-foreground" : "border-border bg-card",
-        className,
       )}
     >
       {checked && <HugeiconsIcon icon={Tick02Icon} strokeWidth={3} className="size-2.5" />}

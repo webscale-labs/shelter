@@ -24,21 +24,20 @@
 //! [`Limits::ingest_jobs`]: crate::server::project::Limits::ingest_jobs
 //! [`Limits::pack_jobs`]: crate::server::project::Limits::pack_jobs
 
-use std::collections::HashMap;
 use std::future::{Future, poll_fn};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use parking_lot::Mutex;
 use shelter_proto::http::error_code;
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use tracing::Instrument as _;
 use treat::axum::http::StatusCode;
 
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::permits::{self, Keyed};
 use crate::server::project::Limits;
 use crate::server::typeid::UserId;
 
@@ -70,6 +69,8 @@ const WAITING: usize = 32;
 /// How long a request waits for others to end.
 const WAIT: Duration = Duration::from_secs(60);
 
+const FETCHES_BUSY: &str = "you have too many fetches running";
+
 /// The permits, shared by all projects.
 pub struct Work {
     pub ingest: Arc<Semaphore>,
@@ -82,47 +83,10 @@ pub struct Work {
     small_uploads: Arc<Semaphore>,
     /// Held by a compaction: each holds many packs.
     pub compactions: Semaphore,
-    uploads: PerUser,
-    fetches: PerUser,
-    queries: PerUser,
-    checks: PerUser,
-}
-
-/// Permits for each user.
-struct PerUser {
-    count: usize,
-    users: Mutex<HashMap<UserId, Weak<Semaphore>>>,
-}
-
-impl PerUser {
-    fn new(count: usize) -> Self {
-        Self {
-            count: count.max(1),
-            users: Mutex::default(),
-        }
-    }
-
-    fn of(&self, user: &UserId) -> Arc<Semaphore> {
-        let mut users = self.users.lock();
-        match users.get(user).and_then(Weak::upgrade) {
-            Some(limit) => limit,
-            None => {
-                users.retain(|_, limit| limit.strong_count() > 0);
-                let limit = Arc::new(Semaphore::new(self.count));
-                users.insert(user.clone(), Arc::downgrade(&limit));
-                limit
-            }
-        }
-    }
-
-    async fn admit(&self, user: &UserId, busy: &str) -> ApiResult<OwnedSemaphorePermit> {
-        let limit = self.of(user);
-        // Each permit and each request that waits has the semaphore.
-        if Arc::strong_count(&limit) > self.count + WAITING {
-            return Err(uploads_busy(busy));
-        }
-        take(limit, 1, busy).await
-    }
+    uploads: Keyed<UserId>,
+    fetches: Keyed<UserId>,
+    queries: Keyed<UserId>,
+    checks: Keyed<UserId>,
 }
 
 impl Work {
@@ -139,10 +103,10 @@ impl Work {
                 mebibytes(limits.max_index / 4).max(mebibytes(LARGE_UPLOAD)) as usize
             ),
             compactions: Semaphore::new(1),
-            uploads: PerUser::new(limits.user_uploads),
-            fetches: PerUser::new(limits.user_fetches),
-            queries: PerUser::new(limits.user_fetches),
-            checks: PerUser::new(limits.user_uploads),
+            uploads: Keyed::new(limits.user_uploads),
+            fetches: Keyed::new(limits.user_fetches),
+            queries: Keyed::new(limits.user_fetches),
+            checks: Keyed::new(limits.user_uploads),
         }
     }
 
@@ -194,32 +158,29 @@ impl Work {
         user: &UserId,
         patience: Option<Duration>,
     ) -> ApiResult<OwnedSemaphorePermit> {
-        let permit = self.fetches.of(user).acquire_owned();
-        let permit = match patience {
-            Some(patience) => timeout(patience, permit)
+        let limit = self.fetches.of(user.clone());
+        match patience {
+            Some(patience) => permits::take(limit, 1, patience)
                 .await
-                .map_err(|_| uploads_busy("you have too many fetches running"))?,
-            None => permit.await,
-        };
-        permit.map_err(ApiError::internal)
+                .ok_or_else(|| uploads_busy(FETCHES_BUSY)),
+            None => limit.acquire_owned().await.map_err(ApiError::internal),
+        }
     }
 
     /// Room for the large body of a fetch of `user`.
     pub async fn admit_query(&self, user: &UserId) -> ApiResult<OwnedSemaphorePermit> {
-        let busy = "you have too many fetches running";
-        self.queries.admit(user, busy).await
+        admit(&self.queries, user, FETCHES_BUSY).await
     }
 
     /// Room for one more request of `user` that names packs. One that has it must not ask again.
     pub async fn admit_upload(&self, user: &UserId) -> ApiResult<OwnedSemaphorePermit> {
-        let busy = "you have other uploads running";
-        self.uploads.admit(user, busy).await
+        admit(&self.uploads, user, "you have other uploads running").await
     }
 
     /// Room for one more check of packs of `user`. They go on when the request ends.
     pub async fn admit_check(&self, user: &UserId) -> ApiResult<OwnedSemaphorePermit> {
         let busy = "the server still checks other pushes of yours";
-        self.checks.admit(user, busy).await
+        admit(&self.checks, user, busy).await
     }
 
     /// Room for unpublished indexes that take `bytes` of memory, at most [`Limits::max_index`].
@@ -240,10 +201,22 @@ fn mebibytes(bytes: u64) -> u32 {
 }
 
 async fn take(limit: Arc<Semaphore>, count: u32, busy: &str) -> ApiResult<OwnedSemaphorePermit> {
-    match timeout(WAIT, limit.acquire_many_owned(count)).await {
-        Ok(Ok(permit)) => Ok(permit),
-        Ok(Err(_)) | Err(_) => Err(uploads_busy(busy)),
+    let permit = permits::take(limit, count, WAIT).await;
+    permit.ok_or_else(|| uploads_busy(busy))
+}
+
+/// Takes one of the permits that `user` has of `limits`.
+async fn admit(
+    limits: &Keyed<UserId>,
+    user: &UserId,
+    busy: &str,
+) -> ApiResult<OwnedSemaphorePermit> {
+    let limit = limits.of(user.clone());
+    // Each permit and each request that waits has the semaphore.
+    if Arc::strong_count(&limit) > limits.permits() + WAITING {
+        return Err(uploads_busy(busy));
     }
+    take(limit, 1, busy).await
 }
 
 fn uploads_busy(busy: &str) -> ApiError {
@@ -346,6 +319,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::tests::hurried;
 
     #[tokio::test]
     async fn work_stops_when_its_caller_leaves() {
@@ -396,10 +370,13 @@ mod tests {
                 assert_eq!(run(&limit, move || async move { Ok(n) }).await.unwrap(), n);
             }
         };
-        tokio::select! {
-            _ = long => unreachable!("the work has no end"),
-            done = timeout(Duration::from_secs(60), short) => done.unwrap(),
-        }
+        hurried(async {
+            tokio::select! {
+                _ = long => unreachable!("the work has no end"),
+                done = timeout(Duration::from_secs(60), short) => done.unwrap(),
+            }
+        })
+        .await;
     }
 
     #[tokio::test]

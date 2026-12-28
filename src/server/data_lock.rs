@@ -48,7 +48,7 @@ mod tests {
 
     #[test]
     fn one_server_has_the_data_directory() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = shelter_testing::temp_dir();
         let data = dir.path().join("data");
         let first = take(&data).unwrap();
         assert!(first.is_some());

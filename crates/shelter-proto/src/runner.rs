@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::pins::SourcePins;
+use crate::pins::{ExtraFetchHost, SourcePins};
 
 /// Prefix of static enrollment bearer tokens held by a `shelter-runner` daemon.
 pub const RUNNER_TOKEN_PREFIX: &str = "shlr_";
@@ -33,7 +33,7 @@ pub const RUNNER_API_PREFIX: &str = "/api/v1/runner";
 /// The version of this protocol. A server refuses the polls of a runner with another one, with
 /// `426 runner_outdated` and a message that says which of the two to update. Raise it with every change
 /// that one side can't ignore.
-pub const RUNNER_PROTOCOL: u32 = 3;
+pub const RUNNER_PROTOCOL: u32 = 4;
 
 /// Default lease lifetime in seconds before the server reaps a silent runner.
 pub const DEFAULT_LEASE_TTL_SECS: u64 = 60;
@@ -42,13 +42,13 @@ pub const DEFAULT_LEASE_TTL_SECS: u64 = 60;
 pub const DEFAULT_POLL_TIMEOUT_SECS: u64 = 25;
 
 /// Maximum number of Nix systems a single runner may advertise.
-pub const MAX_RUNNER_SYSTEMS: usize = 8;
+const MAX_RUNNER_SYSTEMS: usize = 8;
 
 /// Maximum number of custom capability labels a single runner may advertise.
-pub const MAX_RUNNER_LABELS: usize = 32;
+const MAX_RUNNER_LABELS: usize = 32;
 
 /// Maximum length of a runner name in characters.
-pub const MAX_RUNNER_NAME_CHARS: usize = 100;
+const MAX_RUNNER_NAME_CHARS: usize = 100;
 
 /// What kind of CI job a runner has leased.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,10 +228,8 @@ pub struct PollRequest {
     #[serde(default)]
     pub labels: Vec<String>,
     /// Guest image or sandbox toolchain digest currently active on the runner.
-    #[serde(default)]
     pub image_id: Option<String>,
     /// Runner binary version string.
-    #[serde(default)]
     pub version: Option<String>,
     /// Number of jobs currently executing on this runner.
     #[serde(default)]
@@ -240,7 +238,6 @@ pub struct PollRequest {
     #[serde(default = "default_max_jobs")]
     pub max_jobs: u32,
     /// Optional long-poll timeout hint in seconds (clamped by server to `0..=25`).
-    #[serde(default)]
     pub wait_secs: Option<u64>,
     /// What the runner has deleted since its last poll that got an answer.
     #[serde(default)]
@@ -291,14 +288,6 @@ pub struct PinnedTreeRef {
     pub nar_hash: String,
 }
 
-/// An extra HTTPS host permitted in the job's source fetch VM.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExtraFetchHostRef {
-    pub host: String,
-    #[serde(default)]
-    pub allow_private: bool,
-}
-
 /// A host-side proxy credential rule delivered transiently to a trusted runner for fetching
 /// private flake inputs (held in runner memory for this lease only).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,13 +316,10 @@ impl std::fmt::Debug for FetchCredentialRuleRef {
 /// Private source fetch credentials and bundle cache isolation scope for a leased job.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FetchCredentialsRef {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_scope: Option<String>,
-    #[serde(default)]
     pub rules: Vec<FetchCredentialRuleRef>,
     /// The only pins of the checkout to fetch with the credentials. The runner fetches the others in a
     /// VM without them, whatever their host.
-    #[serde(default)]
     pub pins: SourcePins,
 }
 
@@ -341,7 +327,6 @@ pub struct FetchCredentialsRef {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectHostEntryRef {
     pub host: String,
-    #[serde(default)]
     pub allow_private: bool,
 }
 
@@ -351,11 +336,9 @@ pub struct EffectCredentialRuleRef {
     pub rule_id: String,
     pub secret_name: String,
     pub host: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<String>,
     pub placeholder: String,
     pub real_value: String,
-    #[serde(default)]
     pub allow_plain_http: bool,
 }
 
@@ -396,7 +379,7 @@ impl std::fmt::Debug for EffectSshKeyRef {
 
 /// What one run of an effect did, as stored in `sandbox_jobs.result_json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase")]
 pub struct EffectResultSummary {
     pub exit_code: Option<i32>,
     pub duration_ms: i64,
@@ -416,39 +399,26 @@ pub struct EffectJobConfig {
     pub derivation: String,
     /// Whether `GET /files/effect-closure/{name}` has the effect's closure. Without it the runner
     /// evaluates the commit and builds the closure itself.
-    #[serde(default)]
     pub closure_staged: bool,
     /// Requests go to a recording sink instead of to their hosts.
-    #[serde(default)]
     pub dry_run: bool,
     /// Whether an effect that names no secrets in its `secretsMap` gets none, instead of all.
-    #[serde(default)]
     pub only_mapped_secrets: bool,
     /// The hosts whose requests a dry run records, because their secret has no value for dry runs.
-    #[serde(default)]
     pub recorded_hosts: Vec<String>,
     /// The Hercules CI variables of the sandbox. They hold no secrets.
-    #[serde(default)]
     pub environment: BTreeMap<String, String>,
-    #[serde(default)]
     pub ssh_keys: Vec<EffectSshKeyRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bookmark: Option<String>,
     pub timeout_secs: u64,
-    #[serde(default)]
     pub allowed_deploy_hosts: Vec<EffectHostEntryRef>,
-    #[serde(default)]
     pub known_hosts: String,
     /// Rendered `HERCULES_CI_SECRETS_JSON` containing placeholders for HTTP secrets and values
     /// only for explicitly-opted `File` secrets.
     pub secrets_json: String,
     /// Names of `File`-kind secrets whose real values entered the VM (surfaced in warnings).
-    #[serde(default)]
     pub enters_vm_secrets: Vec<String>,
-    #[serde(default)]
     pub http_rules: Vec<EffectCredentialRuleRef>,
     /// Whether the runner should request a single-use SSH CA certificate via `/ssh-cert`.
-    #[serde(default)]
     pub ssh_enabled: bool,
 }
 
@@ -463,7 +433,6 @@ impl std::fmt::Debug for EffectJobConfig {
             .field("recorded_hosts", &self.recorded_hosts)
             .field("environment", &self.environment)
             .field("ssh_keys", &self.ssh_keys)
-            .field("bookmark", &self.bookmark)
             .field("timeout_secs", &self.timeout_secs)
             .field("allowed_deploy_hosts", &self.allowed_deploy_hosts)
             .field("enters_vm_secrets", &self.enters_vm_secrets)
@@ -484,10 +453,6 @@ pub struct ClaimedJob {
     /// The build cache to use on the runner's disk: one for each project and set of private inputs.
     pub project_cache_key: String,
     pub commit_id: String,
-    #[serde(default)]
-    pub before_commit: Option<String>,
-    #[serde(default)]
-    pub proposal_number: Option<i32>,
     pub target_system: String,
     /// Per-lease bearer token (`shlj_...`) required for all `/jobs/{job_id}/*` endpoints.
     pub lease_token: String,
@@ -496,23 +461,17 @@ pub struct ClaimedJob {
     /// Relative path on the Shelter server from which to download the checkout tar archive.
     pub source_url: String,
     /// The server's public origin. Locked Git inputs below it come as `pinned_trees`.
-    #[serde(default)]
     pub shelter_origin: Option<String>,
     /// Optional Shelter-hosted pinned trees required by `flake.lock` / Tack locks (C2).
-    #[serde(default)]
     pub pinned_trees: Vec<PinnedTreeRef>,
     /// Optional project-configured extra HTTPS fetch hosts (with admin-approved `allow_private`).
-    #[serde(default)]
-    pub extra_fetch_hosts: Vec<ExtraFetchHostRef>,
+    pub extra_fetch_hosts: Vec<ExtraFetchHost>,
     /// Optional host-side proxy credentials for private source inputs (trusted runners only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetch_credentials: Option<FetchCredentialsRef>,
     /// What `herculesCI` is evaluated with: the branch, the commit and the repository.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<serde_json::Value>,
     /// The effect to run, or for [`RunnerJobKind::Scratch`] the template of its dry runs. Only a
     /// runner that may run effects gets one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect: Option<EffectJobConfig>,
     /// Whether this job is allowed to upload NAR exports to `/artifacts` for binary cache signing.
     pub allow_cache_publish: bool,
@@ -536,13 +495,11 @@ pub struct ScipBuild {
     /// A derivation whose output is an `index.scip`, or the dev shell to run `indexer` in.
     pub derivation: String,
     /// `rust-analyzer` or `scip-typescript`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexer: Option<String>,
 }
 
 /// What a job builds. The server picks the derivations from the manifest, for its own jobs too.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct BuildPlan {
     /// The derivations that decide the job's result, or those that a reproducibility job rebuilds or a
     /// cache job adds, in this order.
@@ -560,9 +517,7 @@ pub struct BuildPlan {
 /// Request body of `POST /api/v1/runner/jobs/{job_id}/heartbeat`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeartbeatRequest {
-    #[serde(default)]
     pub active_jobs: u32,
-    #[serde(default)]
     pub image_id: Option<String>,
 }
 
@@ -577,14 +532,9 @@ pub struct HeartbeatResponse {
 /// Request body of `POST /api/v1/runner/jobs/{job_id}/progress`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgressRequest {
-    /// Incremental log text appended since the last progress update.
-    #[serde(default)]
-    pub log_chunk: Option<String>,
-    /// Full replacement log text when the runner truncated earlier lines.
-    #[serde(default)]
+    /// The whole log so far.
     pub log_reset: Option<String>,
     /// Serialized `BuildGraph` JSON snapshot.
-    #[serde(default)]
     pub graph_json: Option<String>,
 }
 
@@ -594,7 +544,6 @@ pub struct ProgressResponse {
     pub cancelled: bool,
     /// The runner has no room for a more urgent job that waits. A reproducibility job then ends
     /// before its next package.
-    #[serde(default)]
     pub urgent_waiting: bool,
 }
 
@@ -615,7 +564,6 @@ pub struct ArtifactUploadResponse {
 pub struct CacheAttempt {
     pub derivation: String,
     /// Why it failed.
-    #[serde(default)]
     pub error: Option<String>,
 }
 
@@ -631,9 +579,7 @@ pub struct CredentialHit {
 pub struct SshSignRef {
     pub key_id: String,
     /// The secret that holds the key, or none for the deploy certificate.
-    #[serde(default)]
     pub secret_id: Option<String>,
-    #[serde(default)]
     pub host: Option<String>,
     pub at_ms: i64,
 }
@@ -658,7 +604,6 @@ pub struct ReproOutput {
     pub original_hash: String,
     pub rebuilt_hash: String,
     /// Whether both NARs were uploaded. Only differing outputs have any, while the job's budget lasts.
-    #[serde(default)]
     pub has_nars: bool,
 }
 
@@ -679,9 +624,7 @@ pub struct ReproOutcome {
     pub derivation: String,
     pub status: ReproStatus,
     /// Every output, once both builds passed.
-    #[serde(default)]
     pub outputs: Vec<ReproOutput>,
-    #[serde(default)]
     pub log: String,
 }
 
@@ -690,51 +633,35 @@ pub struct ReproOutcome {
 pub struct CompleteRequest {
     pub status: RunnerJobStatus,
     /// Evaluated flake/Tack manifest JSON, if evaluation succeeded.
-    #[serde(default)]
     pub manifest_json: Option<String>,
     /// Structured test report JSON (`playpen-nix-report`), if collected.
-    #[serde(default)]
     pub report_json: Option<String>,
     /// Structured derivation build graph JSON, if collected.
-    #[serde(default)]
     pub graph_json: Option<String>,
     /// What the effect did (for [`RunnerJobKind::Effect`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect_result: Option<EffectResultSummary>,
     /// The requests a dry run recorded, as JSON (for [`RunnerJobKind::Scratch`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_requests_json: Option<String>,
     /// Closure snapshots of the packages a proposal check built, as `playpen-nix` printed them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshots_json: Option<String>,
     /// The rebuilds of a reproducibility job.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repro: Vec<ReproOutcome>,
     /// What a cache job tried to add.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempted: Vec<CacheAttempt>,
     /// Why an index of the plan was not made, by its name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scip_errors: BTreeMap<String, String>,
     /// Uses of the fetch credentials and of the effect's rules, also of a job that failed.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub credential_hits: Vec<CredentialHit>,
     /// Signatures of the effect's SSH agent.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ssh_signs: Vec<SshSignRef>,
     /// Wall-clock time of the evaluation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_duration_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_peak_rss_bytes: Option<u64>,
     /// Final log tail (clamped by server to `MAX_LOG_BYTES`).
-    #[serde(default)]
     pub log_tail: String,
     /// Total wall-clock job duration in milliseconds.
-    #[serde(default)]
     pub elapsed_ms: Option<i64>,
     /// Guest image digest used for this execution.
-    #[serde(default)]
     pub image_id: Option<String>,
 }
 
@@ -774,9 +701,6 @@ pub struct CompleteResponse {
 pub struct SshCertRequest {
     /// Ephemeral `ssh-ed25519 ...` public key generated in runner memory for this effect attempt.
     pub public_key: String,
-    /// Optional remaining effect timeout in seconds (clamped by server to project deploy timeout).
-    #[serde(default)]
-    pub remaining_timeout_secs: Option<u64>,
 }
 
 /// Response body of `POST /api/v1/runner/jobs/{job_id}/ssh-cert`.
@@ -808,7 +732,7 @@ pub fn validate_runner_name(raw: &str) -> Result<String, String> {
 }
 
 /// Validates a Nix system string such as `x86_64-linux`, `aarch64-linux`, or `aarch64-darwin`.
-pub fn validate_system(raw: &str) -> Result<String, String> {
+fn validate_system(raw: &str) -> Result<String, String> {
     let sys = raw.trim();
     let Some((cpu, os)) = sys.split_once('-') else {
         return Err(format!(
@@ -831,7 +755,7 @@ pub fn validate_system(raw: &str) -> Result<String, String> {
 }
 
 /// Validates a runner capability label such as `big-ram`, `nvme`, or `gpu.nvidia`.
-pub fn validate_label(raw: &str) -> Result<String, String> {
+fn validate_label(raw: &str) -> Result<String, String> {
     let label = raw.trim();
     if label.is_empty() || label.len() > 64 {
         return Err(format!(
@@ -911,8 +835,6 @@ mod tests {
             project_path: "alice/demo".into(),
             project_cache_key: "project_01".into(),
             commit_id: "deadbeef".into(),
-            before_commit: Some("cafebabe".into()),
-            proposal_number: None,
             target_system: "aarch64-linux".into(),
             lease_token: format!("{LEASE_TOKEN_PREFIX}abc"),
             lease_ttl_secs: DEFAULT_LEASE_TTL_SECS,

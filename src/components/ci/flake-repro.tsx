@@ -1,14 +1,12 @@
 "use client";
 
-import * as React from "react";
 import {
-  type ProjectReproducibilityView,
   projectReproducibility,
   type ReproDiffFile,
   type ReproOutputView,
   type ReproResultView,
 } from "$/ci_repro";
-import { errorMessage } from "@/components/problem";
+import { useLoad } from "@/components/requests";
 import { Time } from "@/components/time";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -19,7 +17,7 @@ import { changeHref } from "@/lib/project-route";
 
 type Tone = "success" | "warning" | "danger" | "neutral";
 
-function reproTone(status: string): Tone {
+export function reproTone(status: string): Tone {
   switch (status) {
     case "reproducible":
       return "success";
@@ -45,25 +43,7 @@ function worstTone(results: ReproResultView[]): Tone {
  * built again, with the files that differ and both NARs while they are kept.
  */
 export function FlakeReproducibilityCard({ path }: { path: string }) {
-  const [view, setView] = React.useState<ProjectReproducibilityView | null>(null);
-  const [error, setError] = React.useState<string | null>(null);
-
-  React.useEffect(() => {
-    let active = true;
-    projectReproducibility(path).then(
-      (data) => {
-        if (!active) return;
-        setView(data);
-        setError(null);
-      },
-      (err: unknown) => {
-        if (active) setError(errorMessage(err));
-      },
-    );
-    return () => {
-      active = false;
-    };
-  }, [path]);
+  const { data: view, error } = useLoad(() => projectReproducibility(path), [path]);
 
   if (error !== null) {
     return (

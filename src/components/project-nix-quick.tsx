@@ -5,15 +5,16 @@ import type { ProjectRefs } from "$/reads";
 import { useOrigin } from "@/components/shell/clone";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { CopyTextButton } from "@/components/ui/copy-button";
 import { shellWord, tomlKey, tomlString } from "@/lib/commands";
 import { formatSize, plural, shortId } from "@/lib/format";
 import { commitRev, compareHref, flakeUrl, projectHref } from "@/lib/project-route";
 import { refRevset } from "@/lib/revset";
 
-/**
- * Compact Quick-Use bar and cached-build badge rendered inside the Project Overview's Flake/Tack
- * card so visitors can immediately copy a `nix run` / `nix develop` / Tack pin command.
- */
+const chipClass =
+  "rounded border border-border bg-card-muted px-1.5 py-0.5 font-mono text-[11px]/[14px] text-muted-foreground hover:border-foreground hover:text-foreground";
+
+/** The Nix commands of the overview's flake card, to copy, and how many builds the cache has. */
 export function OverviewNixQuickUse({
   path,
   commit,
@@ -29,18 +30,8 @@ export function OverviewNixQuickUse({
   buildsBytes: number;
 }) {
   const origin = useOrigin();
-  const [copied, setCopied] = React.useState<string | null>(null);
   const repoName = path.split("/").at(-1) || "project";
   const url = origin === null ? null : flakeUrl(origin, path, commit);
-  const run = url === null ? "" : `nix run ${shellWord(url)}`;
-  const develop = url === null ? "" : `nix develop ${shellWord(url)}`;
-
-  const copy = (id: string, text: string) => {
-    void navigator.clipboard.writeText(text).then(() => {
-      setCopied(id);
-      window.setTimeout(() => setCopied(null), 1600);
-    });
-  };
 
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-1.5 pt-0.5">
@@ -49,35 +40,24 @@ export function OverviewNixQuickUse({
           {buildCount} cached {plural(buildCount, "build")} · {formatSize(buildsBytes)}
         </Badge>
       )}
-      {url !== null && hasFlake && (
-        <>
-          <button
-            type="button"
-            onClick={() => copy("run", run)}
-            className="rounded border border-border bg-card-muted px-1.5 py-0.5 font-mono text-[11px]/[14px] text-muted-foreground hover:border-foreground hover:text-foreground"
-            title={`Copy: ${run}`}
-          >
-            {copied === "run" ? "copied ✓" : "nix run"}
-          </button>
-          <button
-            type="button"
-            onClick={() => copy("dev", develop)}
-            className="rounded border border-border bg-card-muted px-1.5 py-0.5 font-mono text-[11px]/[14px] text-muted-foreground hover:border-foreground hover:text-foreground"
-            title={`Copy: ${develop}`}
-          >
-            {copied === "dev" ? "copied ✓" : "nix develop"}
-          </button>
-        </>
-      )}
+      {url !== null && hasFlake && ["nix run", "nix develop"].map((command) => (
+        <CopyTextButton
+          key={command}
+          value={`${command} ${shellWord(url)}`}
+          className={chipClass}
+          title={`Copy: ${command} ${shellWord(url)}`}
+        >
+          {command}
+        </CopyTextButton>
+      ))}
       {url !== null && !hasFlake && (
-        <button
-          type="button"
-          onClick={() => copy("tack", `[inputs.${tomlKey(repoName)}]\nurl = ${tomlString(url)}\ntype = "fetch"`)}
-          className="rounded border border-border bg-card-muted px-1.5 py-0.5 font-mono text-[11px]/[14px] text-muted-foreground hover:border-foreground hover:text-foreground"
+        <CopyTextButton
+          value={`[inputs.${tomlKey(repoName)}]\nurl = ${tomlString(url)}\ntype = "fetch"`}
+          className={chipClass}
           title="Copy Tack [inputs] snippet"
         >
-          {copied === "tack" ? "copied ✓" : "copy tack pin"}
-        </button>
+          copy tack pin
+        </CopyTextButton>
       )}
     </div>
   );
@@ -87,8 +67,8 @@ const refSelectClass =
   "h-7 min-w-0 flex-1 truncate sm:max-w-64 rounded-md border border-input bg-background px-2 font-mono text-caption text-foreground focus-visible:outline-2 focus-visible:outline-ring";
 
 /**
- * Revision switcher (bookmarks & tags) and "Compare with…" picker for the `/flake` header. Each
- * opens on its button, so that the arrow keys can go through the choices.
+ * The choice of another revision of the Flake page, and of one to compare this with. Each opens on
+ * its button, so that the arrow keys can go through the choices.
  */
 export function FlakeRevisionBar({
   path,

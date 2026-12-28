@@ -2,7 +2,7 @@ import type { CheckRun, CheckStreamEvent } from "$/ci";
 import type { BuildGraph, BuildGraphDelta, BuildNode } from "$/ci_graph";
 
 /** Applies an incremental SSE `BuildGraphDelta` onto the previous client `BuildGraph`. */
-export function applyGraphDelta(prev: BuildGraph | null, delta: BuildGraphDelta): BuildGraph {
+function applyGraphDelta(prev: BuildGraph | null, delta: BuildGraphDelta): BuildGraph {
   const byId = new Map<number, BuildNode>((prev?.nodes ?? []).map((node) => [node.id, node]));
   for (const node of delta.upserted) {
     byId.set(node.id, node);

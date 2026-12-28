@@ -4,5 +4,4 @@ pub mod archive;
 pub mod backend;
 pub mod client;
 mod effect;
-mod pins;
 pub mod worker;

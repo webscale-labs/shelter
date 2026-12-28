@@ -21,9 +21,20 @@ export function formatSize(bytes: number): string {
   return `${value.toFixed(1)} ${units[unit]}`;
 }
 
+/** How much a byte count grew: "+3.2 KiB", "−512 B", "±0 B". */
+export function formatSizeDelta(bytes: number): string {
+  if (bytes === 0) return "±0 B";
+  return `${bytes > 0 ? "+" : "−"}${formatSize(Math.abs(bytes))}`;
+}
+
 /** A duration in seconds: "3.2s", "48s". */
 export function formatSeconds(ms: number): string {
   return `${(ms / 1_000).toFixed(ms < 10_000 ? 1 : 0)}s`;
+}
+
+/** The items of a list as typed into a field, with commas or spaces between them. */
+export function splitList(text: string): string[] {
+  return text.split(/[,\s]+/).filter(Boolean);
 }
 
 /** The title of a commit: the first line of its description. */

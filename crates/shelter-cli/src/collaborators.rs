@@ -17,7 +17,9 @@ use crate::display::print_table;
 use crate::keys::ServerArgs;
 use crate::keys::server_client;
 use crate::project::Target;
+use crate::project::TargetArg;
 use crate::project::change_error;
+use crate::project::require_prompt;
 use crate::project::resolve_target;
 use crate::runtime::net;
 
@@ -26,11 +28,7 @@ pub enum CollaboratorsCommand {
     /// List the owner, the collaborators and the open invites
     ///
     /// Project maintainers only.
-    List {
-        /// Shelter remote name, or a project (URL, `SERVER:owner/name` or
-        /// `owner/name`) (default: the workspace's default remote)
-        target: Option<String>,
-    },
+    List(TargetArg),
     /// Invite a user of the server
     ///
     /// The invite gives no access before they accept it, with `shl project
@@ -38,9 +36,8 @@ pub enum CollaboratorsCommand {
     Invite {
         /// Username
         username: String,
-        /// Shelter remote name, or a project (URL, `SERVER:owner/name` or
-        /// `owner/name`) (default: the workspace's default remote)
-        target: Option<String>,
+        #[command(flatten)]
+        target: TargetArg,
         /// `admin`, `maintainer` or `contributor`
         #[arg(long, default_value_t = ProjectRole::Contributor)]
         role: ProjectRole,
@@ -53,9 +50,8 @@ pub enum CollaboratorsCommand {
         username: String,
         /// `admin`, `maintainer` or `contributor`
         role: ProjectRole,
-        /// Shelter remote name, or a project (URL, `SERVER:owner/name` or
-        /// `owner/name`) (default: the workspace's default remote)
-        target: Option<String>,
+        #[command(flatten)]
+        target: TargetArg,
     },
     /// Remove a collaborator, or cancel an open invite
     ///
@@ -64,9 +60,8 @@ pub enum CollaboratorsCommand {
     Remove {
         /// Username
         username: String,
-        /// Shelter remote name, or a project (URL, `SERVER:owner/name` or
-        /// `owner/name`) (default: the workspace's default remote)
-        target: Option<String>,
+        #[command(flatten)]
+        target: TargetArg,
     },
     /// Leave a project that you are a collaborator of
     ///
@@ -74,9 +69,8 @@ pub enum CollaboratorsCommand {
     /// You are unassigned from its open issues. The owner can't leave. Asks
     /// for confirmation, unless --yes is given.
     Leave {
-        /// Shelter remote name, or a project (URL, `SERVER:owner/name` or
-        /// `owner/name`) (default: the workspace's default remote)
-        target: Option<String>,
+        #[command(flatten)]
+        target: TargetArg,
         /// Leave without asking for confirmation
         #[arg(long)]
         yes: bool,
@@ -136,14 +130,14 @@ pub async fn cmd_collaborators(
     subcommand: CollaboratorsCommand,
 ) -> Result<(), CommandError> {
     // A remote names the project it was set up with, not another one that took over the path.
-    let resolve = async |ui: &Ui, target: Option<String>| {
-        let target = resolve_target(ui, command, target.as_deref()).await?;
+    let resolve = async |ui: &Ui, target: TargetArg| {
+        let target = target.resolve(ui, command).await?;
         let project_id = target.recorded_id()?;
         Ok::<_, CommandError>((target, project_id))
     };
     let failed = |target: &Target, err| change_error(err, target, None);
     match subcommand {
-        CollaboratorsCommand::List { target } => {
+        CollaboratorsCommand::List(target) => {
             let (target, id) = resolve(ui, target).await?;
             let people = net(target.client.collaborators(id.as_deref()))
                 .await
@@ -214,11 +208,7 @@ pub async fn cmd_collaborators(
             let (target, id) = resolve(ui, target).await?;
             let path = target.client.project_path();
             if !yes {
-                if !ui.can_prompt() {
-                    return Err(user_error(format!(
-                        "Refusing to leave {path} without confirmation; pass --yes"
-                    )));
-                }
+                require_prompt(ui, &format!("leave {path}"))?;
                 writeln!(
                     ui.warning_default(),
                     "You lose your role on {path}, and can't read it while it is private."

@@ -42,8 +42,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::HashMap;
-use std::collections::HashSet;
 use std::future::Future;
 use std::ops::Range;
 use std::path::Path;
@@ -72,11 +70,13 @@ use treat::assets::AssetService;
 use treat::assets::ByteRange;
 use treat::assets::DirectoryStore;
 use treat::assets::S3Store;
-use treat::assets::sqlx;
 use treat::assets::sqlx::SqliteConnection;
 use treat::assets::sqlx::SqlitePool;
+use treat::assets::sqlx::query::Query;
+use treat::assets::sqlx::sqlite::SqliteArguments;
 use treat::assets::sqlx::sqlite::SqliteConnectOptions;
 use treat::assets::sqlx::sqlite::SqliteJournalMode;
+use treat::assets::sqlx::{self, Sqlite};
 use treat::axum::body::Body;
 use treat::axum::http::{StatusCode, header};
 use treat::axum::response::{IntoResponse as _, Response};
@@ -85,8 +85,6 @@ use uuid::Uuid;
 
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
-use crate::server::nix_diff::parse_narinfo_references;
-use crate::server::nix_store;
 use crate::server::num::saturating_i64;
 use crate::server::pack_file::PackFile;
 use crate::server::project::MOVE_PREFIX;
@@ -103,16 +101,6 @@ pub const NARS: &str = "nars";
 /// How many times a writer tries to publish an operation while other writers take its sequence
 /// number first.
 pub const MAX_PUBLISH_ATTEMPTS: usize = 5;
-
-/// How many closure snapshots of one output a project keeps, each at most 512 KiB.
-pub const MAX_CLOSURE_SNAPSHOTS: i64 = 64;
-
-/// How many a project keeps of all outputs together.
-pub const MAX_PROJECT_CLOSURE_SNAPSHOTS: i64 = 1024;
-
-/// How often a derivation may fail to get into the binary cache before the next jobs leave it alone, such
-/// as one whose closure is too large.
-const MAX_EXPORT_TRIES: i64 = 3;
 
 /// The protocol a clone snapshot answers. Each kind keeps its own snapshot of the latest view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -145,7 +133,7 @@ pub const SUPERSEDED_GRACE: Duration = Duration::from_secs(10 * 60);
 /// last put is older than this. It is longer than the longest upload.
 const COLLECT_AFTER: Duration = Duration::from_secs(60 * 60);
 
-/// The tables of the records. Each statement is idempotent, so every start runs them.
+/// The tables of the records, which every start creates if they are missing.
 const TABLES: &str = r#"
 -- One row: the store ID (`store_id.rs`).
 CREATE TABLE IF NOT EXISTS shelter_store (
@@ -219,6 +207,7 @@ CREATE TABLE IF NOT EXISTS shelter_clones (
     retired_at INTEGER,
     PRIMARY KEY (project_id, clone_id)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS shelter_clones_by_view ON shelter_clones (project_id, kind, view_key);
 CREATE TABLE IF NOT EXISTS shelter_large_clones (
     -- The full clones that are too large for a snapshot, until a prune or until the refs shrink.
     project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
@@ -241,7 +230,7 @@ CREATE TABLE IF NOT EXISTS shelter_nars (
     path_hash TEXT NOT NULL,
     -- Nix's base32 hash of the NAR: the name of the `.nar` file a narinfo's URL points at.
     nar_hash TEXT NOT NULL,
-    -- The `.narinfo` text. It is signed when it is served, so a signature in it means nothing.
+    -- The `.narinfo` text, unsigned. The signature is added when it is served.
     narinfo TEXT NOT NULL,
     -- The asset ID of the NAR bytes (the SHA-256 of their bytes, hex).
     nar_id TEXT NOT NULL,
@@ -250,6 +239,14 @@ CREATE TABLE IF NOT EXISTS shelter_nars (
     PRIMARY KEY (project_id, path_hash)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS shelter_nars_by_nar ON shelter_nars (project_id, nar_hash);
+CREATE TABLE IF NOT EXISTS shelter_nar_derivers (
+    project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
+    path_hash TEXT NOT NULL,
+    -- The store path of the derivation. A path can be the output of several, when only how their
+    -- sources are fetched differs.
+    derivation TEXT NOT NULL,
+    PRIMARY KEY (project_id, path_hash, derivation)
+) WITHOUT ROWID;
 -- The flake outputs a trunk CI build produced, by exact commit: what a release may pin as a
 -- package download. The NAR itself lives in `shelter_nars`: no row here is without one.
 CREATE TABLE IF NOT EXISTS shelter_builds (
@@ -307,131 +304,6 @@ CREATE TABLE IF NOT EXISTS shelter_deletions (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS shelter_deletions_by_due ON shelter_deletions (delete_at);
 "#;
-
-/// Drops a `shelter_large_clones` without the column `commits`. The server finds out again what it
-/// said.
-async fn migrate_large_clones(pool: &SqlitePool) -> anyhow::Result<()> {
-    let columns: Vec<String> =
-        sqlx::query_scalar("SELECT name FROM pragma_table_info('shelter_large_clones')")
-            .fetch_all(pool)
-            .await?;
-    if !columns.is_empty() && !columns.iter().any(|name| name == "commits") {
-        sqlx::raw_sql("DROP TABLE shelter_large_clones")
-            .execute(pool)
-            .await?;
-    }
-    Ok(())
-}
-
-/// Gives the `shelter_clones` of an older database its `kind` column, which the `git:` prefix of
-/// the view key of a Git snapshot used to stand for, then indexes the column. Idempotent.
-async fn migrate_clone_kind(pool: &SqlitePool) -> anyhow::Result<()> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let has_kind: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('shelter_clones') WHERE name = 'kind')",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    if !has_kind {
-        sqlx::raw_sql(
-            "ALTER TABLE shelter_clones ADD COLUMN kind TEXT NOT NULL DEFAULT 'shelter';
-             UPDATE shelter_clones SET kind = 'git', view_key = substr(view_key, 5)
-               WHERE view_key GLOB 'git:*';
-             DROP INDEX IF EXISTS shelter_clones_by_view;",
-        )
-        .execute(&mut *tx)
-        .await?;
-    }
-    sqlx::query(
-        "CREATE INDEX IF NOT EXISTS shelter_clones_by_view \
-         ON shelter_clones (project_id, kind, view_key)",
-    )
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-/// Gives the `shelter_deletions` of an older database its `requested_by` column.
-async fn migrate_deletions(pool: &SqlitePool) -> anyhow::Result<()> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let old: bool = sqlx::query_scalar(
-        "SELECT NOT EXISTS (SELECT 1 FROM pragma_table_info('shelter_deletions') \
-                            WHERE name = 'requested_by')",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    if old {
-        sqlx::query("ALTER TABLE shelter_deletions ADD COLUMN requested_by TEXT")
-            .execute(&mut *tx)
-            .await?;
-    }
-    tx.commit().await?;
-    Ok(())
-}
-
-/// Drops the `shelter_exports` of servers that didn't note why a derivation failed. What it says is
-/// found again from what the cache holds.
-async fn drop_old_exports(pool: &SqlitePool) -> anyhow::Result<()> {
-    let old: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('shelter_exports')) \
-             AND NOT EXISTS (SELECT 1 FROM pragma_table_info('shelter_exports') \
-                             WHERE name = 'error')",
-    )
-    .fetch_one(pool)
-    .await?;
-    if old {
-        sqlx::query("DROP TABLE shelter_exports")
-            .execute(pool)
-            .await?;
-    }
-    Ok(())
-}
-
-/// Creates `shelter_nar_derivers` in an older database, with the derivation that each narinfo
-/// names, and corrects the builds of older servers: those whose NAR a cleanup removed go, and those
-/// recorded with a NAR that the cache didn't take, as it had another one for the path, get the hash
-/// of the one it has. Idempotent.
-async fn migrate_nar_derivers(pool: &SqlitePool) -> anyhow::Result<()> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'shelter_nar_derivers')",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    if !exists {
-        sqlx::raw_sql(
-            "CREATE TABLE shelter_nar_derivers (
-                 project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
-                 path_hash TEXT NOT NULL,
-                 -- The store path of the derivation. A path can be the output of several, when only
-                 -- how their sources are fetched differs.
-                 derivation TEXT NOT NULL,
-                 PRIMARY KEY (project_id, path_hash, derivation)
-             ) WITHOUT ROWID;
-             INSERT INTO shelter_nar_derivers
-             SELECT project_id, path_hash,
-                 '/nix/store/' || substr(rest, 1, instr(rest || char(10), char(10)) - 1)
-             FROM (SELECT project_id, path_hash,
-                       substr(narinfo, instr(narinfo, char(10) || 'Deriver: ') + 10) AS rest
-                   FROM shelter_nars WHERE instr(narinfo, char(10) || 'Deriver: ') > 0);
-             DELETE FROM shelter_builds AS b WHERE NOT EXISTS (
-                 SELECT 1 FROM shelter_nars n
-                 WHERE n.project_id = b.project_id AND n.path_hash = substr(b.store_path, 12, 32));
-             UPDATE shelter_builds AS b
-             SET nar_hash = n.nar_hash, nar_sha256 = n.nar_id,
-                 nar_size =
-                     CAST(substr(n.narinfo, instr(n.narinfo, char(10) || 'NarSize: ') + 10) AS INTEGER)
-             FROM shelter_nars n
-             WHERE n.project_id = b.project_id AND n.path_hash = substr(b.store_path, 12, 32)
-                 AND n.nar_hash <> b.nar_hash;",
-        )
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
-    Ok(())
-}
 
 /// A validated project path: `owner/name`, or `owner/name+slug` for a subproject.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -508,27 +380,15 @@ impl ProjectId {
         Uuid::from_bytes(self.0)
     }
 
+    /// The ID of its row in `projects`.
+    pub(super) fn row_id(&self) -> String {
+        typeid::ProjectId::from_uuid(self.uuid()).into_string()
+    }
+
     /// The asset namespace of the project's packs and clone snapshots.
-    fn namespace(&self) -> AssetNamespace {
+    pub(super) fn namespace(&self) -> AssetNamespace {
         AssetNamespace::new(hex::encode(self.0))
     }
-}
-
-/// A flake output a trunk CI build produced at a commit: its identity for a release manifest,
-/// and the NAR the cache holds for it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BuildArtifact {
-    /// The flake output kind (`packages`).
-    pub kind: String,
-    /// The output's attribute name (`hello`).
-    pub attr: String,
-    pub system: String,
-    pub store_path: String,
-    /// The Nix base32 hash of the NAR, which names its `.nar` file in the cache.
-    pub nar_hash: String,
-    /// The hex SHA-256 of the NAR bytes: the checksum of a download.
-    pub nar_sha256: String,
-    pub nar_size: i64,
 }
 
 /// Where the asset service keeps the bytes.
@@ -564,12 +424,27 @@ pub struct Updated {
     pub op: pb::StoredOperation,
 }
 
-/// The bookmarks of a subproject that releases of its parent pin
-/// ([`release_pins`](crate::server::release_pins)), each with the tags of those releases.
-pub type PinnedBookmarks = BTreeMap<String, Vec<String>>;
+/// The bookmarks that only some pushes and merges may move ([`crate::server::push`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProtectedBookmarks {
+    /// The default bookmark.
+    pub trunk: String,
+    /// Those whose pushes run the project's effects, as its deploy settings list them.
+    pub deploy: BTreeSet<String>,
+    /// Those that releases of the parent of a subproject pin
+    /// ([`release_pins`](crate::server::release_pins)), each with the tags of these releases.
+    pub pinned: BTreeMap<String, Vec<String>>,
+}
 
-/// The bookmarks whose pushes run a project's effects.
-pub type DeployBookmarks = BTreeSet<String>;
+/// What an operation was checked against, besides the operation before it.
+#[derive(Clone, Copy)]
+pub enum Known<'a> {
+    Nothing,
+    /// The protected bookmarks, for a push that changes a bookmark.
+    Protected(&'a ProtectedBookmarks),
+    /// The hidden refs, for a prune that kept what they need.
+    Hidden(&'a [HiddenRef]),
+}
 
 /// A commit that the server keeps until `expires_at` and that no view, clone or revset shows.
 ///
@@ -592,89 +467,20 @@ pub struct Released {
 }
 
 pub struct Storage {
-    pool: SqlitePool,
+    pub(super) pool: SqlitePool,
     /// Each write transaction takes a turn of the file's write queue, which the asset service and
     /// treat-auth share, so none of them fails with `database is locked`.
-    queue: WriteQueue,
-    assets: AssetService,
+    pub(super) queue: WriteQueue,
+    pub(super) assets: AssetService,
     description: String,
     /// The local directory of the database, which also holds the jj caches (`jj/`).
     local_dir: PathBuf,
 }
 
-/// A NAR for [`Storage::put_nar`].
-pub struct NewNar<'a> {
-    /// The hash part of the store path: the `.narinfo` name Nix requests.
-    pub path_hash: &'a str,
-    /// The name of the `.nar` file that the narinfo's `URL:` points at.
-    pub nar_hash: &'a str,
-    /// The metadata, unsigned.
-    pub narinfo: &'a str,
-    /// The derivation that the path is an output of, if known.
-    pub deriver: Option<&'a str>,
-    pub body: &'a [u8],
-}
-
-/// What a cleanup of a binary cache keeps, with all that it references.
-#[derive(Default)]
-pub struct CacheRoots {
-    /// The builds of these commits.
-    pub commits: HashSet<String>,
-    /// All outputs of these derivations.
-    pub derivations: HashSet<String>,
-    /// The newest build of each of these flake outputs: its kind, system, and attribute.
-    pub outputs: HashSet<(String, String, String)>,
-    pub paths: HashSet<String>,
-}
-
-/// A derivation whose outputs a binary cache has with their closures, although no job recorded that, and the
-/// narinfo and the asset ID of each of these paths.
-pub type HeldExport = (String, Vec<(String, String)>);
-
-/// What a binary cache has: the narinfo and the asset ID of each path, by its hash part.
-struct HeldPaths(HashMap<String, (String, String)>);
-
-impl HeldPaths {
-    async fn read(tx: &mut SqliteConnection, project: ProjectId) -> ApiResult<Self> {
-        let rows: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT path_hash, narinfo, nar_id FROM shelter_nars WHERE project_id = ?",
-        )
-        .bind(project.as_bytes())
-        .fetch_all(tx)
-        .await?;
-        Ok(Self(
-            rows.into_iter()
-                .map(|(hash, narinfo, nar)| (hash, (narinfo, nar)))
-                .collect(),
-        ))
-    }
-
-    /// `paths` and everything they need at run time, if it has all of that.
-    fn closures(&self, paths: &[String]) -> Option<Vec<(String, String)>> {
-        let hash = |path: &String| nix_store::parse(path).map(|(hash, _)| hash.to_owned());
-        let mut pending = paths.iter().map(hash).collect::<Option<Vec<_>>>()?;
-        let mut seen: HashSet<String> = pending.iter().cloned().collect();
-        let mut found = Vec::new();
-        while let Some(path) = pending.pop() {
-            let entry = self.0.get(&path)?;
-            let references = parse_narinfo_references(&entry.0);
-            pending.extend(
-                references
-                    .iter()
-                    .filter_map(hash)
-                    .filter(|path| seen.insert(path.clone())),
-            );
-            found.push(entry.clone());
-        }
-        Some(found)
-    }
-}
-
-pub struct CacheCleanup {
-    /// The path hash and the asset ID of each NAR to remove.
-    pub remove: Vec<(String, String)>,
-    /// How many NARs stay.
-    pub kept: usize,
+/// The directory of the `database`.
+fn data_dir(database: &Path) -> PathBuf {
+    let dir = database.parent().filter(|dir| !dir.as_os_str().is_empty());
+    dir.unwrap_or(Path::new(".")).to_owned()
 }
 
 impl Storage {
@@ -683,14 +489,9 @@ impl Storage {
     /// Assets after its grace horizon; only the serving process collects. It fails, and changes
     /// nothing, if `blobs` belongs to another database ([`Places`]).
     pub async fn open(database: &Path, blobs: Blobs, collect: bool) -> anyhow::Result<Self> {
-        if let Some(parent) = database.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
-        let local_dir = database
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        let local_dir = data_dir(database);
+        std::fs::create_dir_all(&local_dir)
+            .with_context(|| format!("failed to create {}", local_dir.display()))?;
         let places = Places::new(database, &local_dir, &blobs)?;
         if collect && !database.try_exists()? {
             places.check_new().await?;
@@ -725,18 +526,12 @@ impl Storage {
                 (AssetService::builder(store), location)
             }
         };
-        let builder = if collect {
-            builder.collect_after(COLLECT_AFTER)
-        } else {
-            builder
+        let builder = match collect {
+            true => builder.collect_after(COLLECT_AFTER),
+            false => builder,
         };
         let assets = builder.database(pool.clone()).build();
-        drop_old_exports(&pool).await?;
-        migrate_large_clones(&pool).await?;
         sqlx::raw_sql(TABLES).execute(&pool).await?;
-        migrate_clone_kind(&pool).await?;
-        migrate_deletions(&pool).await?;
-        migrate_nar_derivers(&pool).await?;
         // Before the migration of the assets, which starts the collection.
         if collect && let Err(err) = places.bind(&pool).await {
             pool.close().await;
@@ -756,8 +551,7 @@ impl Storage {
     /// Makes the files in `blobs`, and those beside the `database`, the ones of this database: the
     /// next server deletes all that it doesn't list.
     pub async fn adopt(database: &Path, blobs: Blobs) -> anyhow::Result<()> {
-        let local_dir = database.parent().unwrap_or(Path::new("."));
-        let places = Places::new(database, local_dir, &blobs)?;
+        let places = Places::new(database, &data_dir(database), &blobs)?;
         let storage = Self::open(database, blobs, false).await?;
         places.adopt(&storage.pool).await?;
         storage.pool.close().await;
@@ -859,7 +653,7 @@ impl Storage {
             }
             return Ok(false);
         }
-        insert_op(&mut *tx, id, op).await?;
+        insert_op(&mut tx, id, op).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -948,12 +742,7 @@ impl Storage {
         .bind(now)
         .fetch_all(&self.pool)
         .await?;
-        ids.into_iter()
-            .map(|id| {
-                ProjectId::from_bytes(&id)
-                    .ok_or_else(|| ApiError::internal("stored project_id has the wrong length"))
-            })
-            .collect()
+        ids.into_iter().map(|id| stored_id(&id)).collect()
     }
 
     /// Moves a project to `path` and replaces its configuration, and records the change as an
@@ -1095,7 +884,6 @@ impl Storage {
 
     /// Releases the assets of `project` and removes its rows, in the open transaction `tx`.
     async fn delete_records(&self, tx: &mut WriteTx, project: ProjectId) -> ApiResult<()> {
-        let namespace = project.namespace();
         for (referrer, delete) in [
             (
                 CLONES,
@@ -1119,10 +907,7 @@ impl Storage {
                 .fetch_all(&mut **tx)
                 .await?;
             for id in ids {
-                let id: AssetId = id.parse().map_err(ApiError::internal)?;
-                self.assets
-                    .unreference(&mut *tx, &namespace, &id, referrer)
-                    .await?;
+                self.unreference(tx, project, &id, referrer).await?;
             }
         }
         for delete in [
@@ -1171,10 +956,7 @@ impl Storage {
         .await?;
         rows.into_iter()
             .map(|(path, config, seq)| {
-                let path = ProjectPath::parse(&path).ok_or_else(|| {
-                    ApiError::internal(format!("stored path {path:?} is invalid"))
-                })?;
-                Ok((path, decode_config(&config)?, seq as u64))
+                Ok((stored_path(&path)?, decode_config(&config)?, seq as u64))
             })
             .collect()
     }
@@ -1218,12 +1000,7 @@ impl Storage {
     }
 
     pub async fn latest_seq(&self, project: ProjectId) -> ApiResult<Option<u64>> {
-        let seq: Option<i64> =
-            sqlx::query_scalar("SELECT MAX(seq) FROM shelter_operations WHERE project_id = ?")
-                .bind(project.as_bytes())
-                .fetch_one(&self.pool)
-                .await?;
-        Ok(seq.map(|seq| seq as u64))
+        read_latest_seq(&mut *self.pool.acquire().await?, project).await
     }
 
     /// Publishes an operation. Returns `false` if operation `op.seq` already exists (another
@@ -1238,7 +1015,7 @@ impl Storage {
         project: ProjectId,
         op: &pb::StoredOperation,
     ) -> ApiResult<bool> {
-        self.publish_op_under(project, op, None, None).await
+        self.publish_checked(project, op, Known::Nothing).await
     }
 
     /// The path of `project` now.
@@ -1248,30 +1025,17 @@ impl Storage {
                 .bind(project.as_bytes())
                 .fetch_optional(&self.pool)
                 .await?;
-        let path = path.ok_or_else(|| gone(project))?;
-        ProjectPath::parse(&path)
-            .ok_or_else(|| ApiError::internal(format!("bad stored project path {path:?}")))
+        stored_path(&path.ok_or_else(|| gone(project))?)
     }
 
     /// The default bookmark of `project`.
     pub async fn default_bookmark(&self, project: ProjectId) -> ApiResult<String> {
-        let config: Option<Vec<u8>> =
-            sqlx::query_scalar("SELECT config FROM shelter_projects WHERE project_id = ?")
-                .bind(project.as_bytes())
-                .fetch_optional(&self.pool)
-                .await?;
-        let config = config.ok_or_else(|| gone(project))?;
-        Ok(decode_config(&config)?.default_bookmark)
+        read_default_bookmark(&mut *self.pool.acquire().await?, project).await
     }
 
-    /// The bookmarks of `project` that releases pin.
-    pub async fn pinned_bookmarks(&self, project: ProjectId) -> ApiResult<PinnedBookmarks> {
-        read_pinned_bookmarks(&mut *self.pool.acquire().await?, project).await
-    }
-
-    /// The bookmarks of `project` whose pushes deploy, as its deploy settings list them.
-    pub async fn deploy_bookmarks(&self, project: ProjectId) -> ApiResult<DeployBookmarks> {
-        read_deploy_bookmarks(&mut *self.pool.acquire().await?, project).await
+    /// The protected bookmarks of `project` now.
+    pub async fn protected_bookmarks(&self, project: ProjectId) -> ApiResult<ProtectedBookmarks> {
+        read_protected_bookmarks(&mut *self.pool.acquire().await?, project).await
     }
 
     /// The commits among `commits` (hex) that merges of proposals of `project` replaced with
@@ -1293,63 +1057,32 @@ impl Storage {
              JOIN work_items w ON w.id = p.work_item_id WHERE w.project_id = ?",
         )
         .bind(commits)
-        .bind(typeid::ProjectId::from_uuid(project.uuid()).into_string())
+        .bind(project.row_id())
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
     }
 
-    /// [`Storage::publish_op`] of an operation that was checked against the release pins
-    /// `pinned` and the deploy bookmarks `deploy`: when either has changed since, it also returns
-    /// `false` and publishes nothing, so that the caller checks again.
-    pub async fn publish_op_under(
+    /// [`Storage::publish_op`] of an operation that was checked against `known`: when that has
+    /// changed since, it also returns `false` and publishes nothing, so that the caller checks again.
+    pub async fn publish_checked(
         &self,
         project: ProjectId,
         op: &pb::StoredOperation,
-        pinned: Option<&PinnedBookmarks>,
-        deploy: Option<&DeployBookmarks>,
-    ) -> ApiResult<bool> {
-        self.publish_checked(project, op, pinned, deploy, None)
-            .await
-    }
-
-    /// [`Storage::publish_op`] of a prune that kept what the hidden refs `hidden` need: when they
-    /// have changed since, it returns `false` and publishes nothing.
-    pub async fn publish_prune(
-        &self,
-        project: ProjectId,
-        op: &pb::StoredOperation,
-        hidden: &[HiddenRef],
-    ) -> ApiResult<bool> {
-        self.publish_checked(project, op, None, None, Some(hidden))
-            .await
-    }
-
-    async fn publish_checked(
-        &self,
-        project: ProjectId,
-        op: &pb::StoredOperation,
-        pinned: Option<&PinnedBookmarks>,
-        deploy: Option<&DeployBookmarks>,
-        hidden: Option<&[HiddenRef]>,
+        known: Known<'_>,
     ) -> ApiResult<bool> {
         let mut tx = self.queue.begin().await?;
-        if !insert_op(&mut *tx, project, op).await? {
+        if !insert_op(&mut tx, project, op).await? {
             return Ok(false);
         }
-        if let Some(hidden) = hidden
-            && read_hidden_refs(&mut tx, project).await? != hidden
-        {
-            return Ok(false);
-        }
-        if let Some(pinned) = pinned
-            && read_pinned_bookmarks(&mut *tx, project).await? != *pinned
-        {
-            return Ok(false);
-        }
-        if let Some(deploy) = deploy
-            && read_deploy_bookmarks(&mut *tx, project).await? != *deploy
-        {
+        let holds = match known {
+            Known::Nothing => true,
+            Known::Protected(protected) => {
+                read_protected_bookmarks(&mut tx, project).await? == *protected
+            }
+            Known::Hidden(hidden) => read_hidden_refs(&mut tx, project).await? == hidden,
+        };
+        if !holds {
             return Ok(false);
         }
         for pack_id in &op.packs {
@@ -1440,15 +1173,8 @@ impl Storage {
         hidden: &HiddenRef,
     ) -> ApiResult<bool> {
         let mut tx = self.queue.begin().await?;
-        let latest: Option<i64> =
-            sqlx::query_scalar("SELECT MAX(seq) FROM shelter_operations WHERE project_id = ?")
-                .bind(project.as_bytes())
-                .fetch_one(&mut *tx)
-                .await?;
-        let Some(latest) = latest else {
-            return Err(gone(project));
-        };
-        if latest as u64 != seq {
+        let latest = read_latest_seq(&mut tx, project).await?;
+        if latest.ok_or_else(|| gone(project))? != seq {
             return Ok(false);
         }
         sqlx::query(
@@ -1485,14 +1211,11 @@ impl Storage {
     /// Drops the hidden ref `name`, if it is there. [`Storage::release_expired`] then releases its
     /// packs, unless something else needs them.
     pub async fn drop_hidden_ref(&self, project: ProjectId, name: &str) -> ApiResult<()> {
-        let mut tx = self.queue.begin().await?;
-        sqlx::query("DELETE FROM shelter_hidden_refs WHERE project_id = ? AND name = ?")
-            .bind(project.as_bytes())
-            .bind(name)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(())
+        let delete =
+            sqlx::query("DELETE FROM shelter_hidden_refs WHERE project_id = ? AND name = ?")
+                .bind(project.as_bytes())
+                .bind(name);
+        self.write(project, delete).await
     }
 
     /// Stores a pack file and keeps it readable for [`UPLOAD_GRACE`], or until an operation
@@ -1535,7 +1258,7 @@ impl Storage {
             .bind(&meta.id)
             .execute(&mut *tx)
             .await?;
-            if read_uploaded_bytes(&mut *tx, user).await? > quota {
+            if read_uploaded_bytes(&mut tx, user).await? > quota {
                 return Err(over_quota(quota));
             }
         }
@@ -1560,9 +1283,6 @@ impl Storage {
         pack_id: &str,
         range: Option<Range<u64>>,
     ) -> ApiResult<Option<(Bytes, u64)>> {
-        let Ok(id) = pack_id.parse::<AssetId>() else {
-            return Ok(None);
-        };
         let byte_range = match range {
             Some(range) if range.is_empty() => {
                 return Err(ApiError::internal("empty read of a pack file"));
@@ -1570,9 +1290,7 @@ impl Storage {
             Some(range) => Some(ByteRange::Closed(range.start, range.end - 1)),
             None => None,
         };
-        let namespace = project.namespace();
-        let read = self.assets.read(&namespace, &id, PACKS, byte_range);
-        let Some(read) = in_time(read).await?? else {
+        let Some(read) = self.read_asset(project, pack_id, PACKS, byte_range).await? else {
             return Ok(None);
         };
         let length = read.length();
@@ -1601,9 +1319,52 @@ impl Storage {
         .await?)
     }
 
+    /// Opens the asset `id`, or `range` of it. `None` if `referrer` has none with that ID.
+    pub(super) async fn read_asset(
+        &self,
+        project: ProjectId,
+        id: &str,
+        referrer: &str,
+        range: Option<ByteRange>,
+    ) -> ApiResult<Option<AssetBytes>> {
+        let Ok(id) = id.parse::<AssetId>() else {
+            return Ok(None);
+        };
+        let namespace = project.namespace();
+        Ok(in_time(self.assets.read(&namespace, &id, referrer, range)).await??)
+    }
+
+    pub(super) async fn unreference(
+        &self,
+        tx: &mut WriteTx,
+        project: ProjectId,
+        id: &str,
+        referrer: &str,
+    ) -> ApiResult<()> {
+        let id: AssetId = id.parse().map_err(ApiError::internal)?;
+        let namespace = project.namespace();
+        self.assets
+            .unreference(tx, &namespace, &id, referrer)
+            .await?;
+        Ok(())
+    }
+
+    /// Runs one statement that writes to `project`.
+    pub(super) async fn write(
+        &self,
+        project: ProjectId,
+        statement: Query<'_, Sqlite, SqliteArguments>,
+    ) -> ApiResult<()> {
+        let mut tx = self.queue.begin().await?;
+        let written = statement.execute(&mut *tx).await;
+        written.map_err(|err| self::written(err, project))?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Puts the bytes of `body` into the store. Fails when the store takes nothing for
     /// [`STORE_PUT_IDLE`].
-    async fn put(
+    pub(super) async fn put(
         &self,
         namespace: &AssetNamespace,
         body: impl AsyncRead + Unpin,
@@ -1642,8 +1403,7 @@ impl Storage {
         bytes: u64,
         commits: usize,
     ) -> ApiResult<()> {
-        let mut tx = self.queue.begin().await?;
-        sqlx::query(
+        let large = sqlx::query(
             "INSERT INTO shelter_large_clones (project_id, kind, bytes, commits) \
              VALUES (?, ?, ?, ?) ON CONFLICT (project_id, kind) \
              DO UPDATE SET bytes = excluded.bytes, commits = excluded.commits",
@@ -1651,12 +1411,8 @@ impl Storage {
         .bind(project.as_bytes())
         .bind(kind.as_str())
         .bind(saturating_i64(bytes))
-        .bind(saturating_i64(commits as u64))
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| written(err, project))?;
-        tx.commit().await?;
-        Ok(())
+        .bind(saturating_i64(commits as u64));
+        self.write(project, large).await
     }
 
     /// Stores the snapshot `body` of the full clone of `kind`; gives its ID. As the clone of
@@ -1716,11 +1472,7 @@ impl Storage {
         project: ProjectId,
         clone_id: &str,
     ) -> ApiResult<Option<AssetBytes>> {
-        let Ok(id) = clone_id.parse::<AssetId>() else {
-            return Ok(None);
-        };
-        let namespace = project.namespace();
-        Ok(in_time(self.assets.read(&namespace, &id, CLONES, None)).await??)
+        self.read_asset(project, clone_id, CLONES, None).await
     }
 
     /// Stores a release archive and keeps it for as long as the project lives; gives its ID, the
@@ -1755,199 +1507,7 @@ impl Storage {
         project: ProjectId,
         archive_id: &str,
     ) -> ApiResult<Option<AssetBytes>> {
-        let Ok(id) = archive_id.parse::<AssetId>() else {
-            return Ok(None);
-        };
-        let namespace = project.namespace();
-        Ok(in_time(self.assets.read(&namespace, &id, ARCHIVES, None)).await??)
-    }
-
-    /// Stores a validated NAR and its `.narinfo` in the project's binary cache, unless the cache has
-    /// one for the store path already. Gives the `.narinfo` and the asset ID of the NAR that it
-    /// holds then. The NAR bytes are referenced from the asset service, so the collection keeps them
-    /// until [`Self::clean_cache`] or the end of the project.
-    pub async fn put_nar(
-        &self,
-        project: ProjectId,
-        nar: NewNar<'_>,
-        now: i64,
-    ) -> ApiResult<(String, String)> {
-        let namespace = project.namespace();
-        let id = self.put(&namespace, nar.body).await?;
-        let mut tx = self.queue.begin().await?;
-        let inserted = sqlx::query(
-            "INSERT INTO shelter_nars (project_id, path_hash, nar_hash, narinfo, nar_id, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-        )
-        .bind(project.as_bytes())
-        .bind(nar.path_hash)
-        .bind(nar.nar_hash)
-        .bind(nar.narinfo)
-        .bind(id.to_string())
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| written(err, project))?
-        .rows_affected();
-        if inserted == 1 {
-            self.assets
-                .reference(&mut tx, &namespace, &id, NARS)
-                .await?;
-        }
-        if let Some(derivation) = nar.deriver {
-            sqlx::query(
-                "INSERT INTO shelter_nar_derivers (project_id, path_hash, derivation) \
-                 VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-            )
-            .bind(project.as_bytes())
-            .bind(nar.path_hash)
-            .bind(derivation)
-            .execute(&mut *tx)
-            .await?;
-        }
-        let held = sqlx::query_as(
-            "SELECT narinfo, nar_id FROM shelter_nars WHERE project_id = ? AND path_hash = ?",
-        )
-        .bind(project.as_bytes())
-        .bind(nar.path_hash)
-        .fetch_one(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(held)
-    }
-
-    /// The unsigned `.narinfo` of the store path with prefix `path_hash`: its text and the asset ID
-    /// of its NAR. `None` if the cache has no such path.
-    pub async fn read_narinfo(
-        &self,
-        project: ProjectId,
-        path_hash: &str,
-    ) -> ApiResult<Option<(String, String)>> {
-        let row: Option<(String, String)> = sqlx::query_as(
-            "SELECT narinfo, nar_id FROM shelter_nars WHERE project_id = ? AND path_hash = ?",
-        )
-        .bind(project.as_bytes())
-        .bind(path_hash)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row)
-    }
-
-    /// Reads all `(path_hash, narinfo)` entries of `project` to hydrate runtime reference graphs
-    /// for older closure snapshots that did not store `references` inline.
-    pub async fn read_all_narinfos(&self, project: ProjectId) -> ApiResult<Vec<(String, String)>> {
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT path_hash, narinfo FROM shelter_nars WHERE project_id = ?")
-                .bind(project.as_bytes())
-                .fetch_all(&self.pool)
-                .await?;
-        Ok(rows)
-    }
-
-    /// Opens the NAR bytes named `nar_hash` in the project's cache with `range`. `None` if the
-    /// cache has no NAR with that hash.
-    pub async fn read_nar(
-        &self,
-        project: ProjectId,
-        nar_hash: &str,
-        range: Option<ByteRange>,
-    ) -> ApiResult<Option<AssetBytes>> {
-        let nar_id: Option<String> = sqlx::query_scalar(
-            "SELECT nar_id FROM shelter_nars WHERE project_id = ? AND nar_hash = ? LIMIT 1",
-        )
-        .bind(project.as_bytes())
-        .bind(nar_hash)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(nar_id) = nar_id else {
-            return Ok(None);
-        };
-        let id: AssetId = nar_id.parse().map_err(ApiError::internal)?;
-        let namespace = project.namespace();
-        Ok(in_time(self.assets.read(&namespace, &id, NARS, range)).await??)
-    }
-
-    /// Records the flake outputs a trunk build of `commit` produced, replacing earlier records of
-    /// the same outputs. The others of the commit stay: each system has a job of its own. A build
-    /// whose NAR the cache doesn't hold is not recorded. A release pins them by commit, system and
-    /// attribute, so a later build of another commit never becomes this one's artifact.
-    pub async fn record_builds(
-        &self,
-        project: ProjectId,
-        commit: &str,
-        builds: &[BuildArtifact],
-        now: i64,
-    ) -> ApiResult<()> {
-        let mut tx = self.queue.begin().await?;
-        for build in builds {
-            sqlx::query(
-                "INSERT INTO shelter_builds (project_id, commit_id, kind, attr, system, store_path, \
-                 nar_hash, nar_sha256, nar_size, created_at) \
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 WHERE EXISTS (\
-                     SELECT 1 FROM shelter_nars WHERE project_id = ?1 \
-                     AND path_hash = substr(?6, 12, 32) AND nar_hash = ?7) \
-                 ON CONFLICT (project_id, commit_id, kind, system, attr) DO UPDATE SET \
-                 store_path = excluded.store_path, nar_hash = excluded.nar_hash, \
-                 nar_sha256 = excluded.nar_sha256, nar_size = excluded.nar_size, \
-                 created_at = excluded.created_at",
-            )
-            .bind(project.as_bytes())
-            .bind(commit)
-            .bind(&build.kind)
-            .bind(&build.attr)
-            .bind(&build.system)
-            .bind(&build.store_path)
-            .bind(&build.nar_hash)
-            .bind(&build.nar_sha256)
-            .bind(build.nar_size)
-            .bind(now)
-            .execute(&mut *tx)
-            .await
-            .map_err(|err| written(err, project))?;
-        }
-        tx.commit().await?;
-        Ok(())
-    }
-
-    /// The package artifacts a trunk build of `commit` produced, ordered by attribute.
-    pub async fn read_builds(
-        &self,
-        project: ProjectId,
-        commit: &str,
-    ) -> ApiResult<Vec<BuildArtifact>> {
-        let mut builds = self.read_all_builds(project, commit).await?;
-        builds.retain(|build| build.kind == "packages");
-        Ok(builds)
-    }
-
-    /// Like [`Self::read_builds`], with the default dev shells.
-    pub async fn read_all_builds(
-        &self,
-        project: ProjectId,
-        commit: &str,
-    ) -> ApiResult<Vec<BuildArtifact>> {
-        let rows: Vec<(String, String, String, String, String, String, i64)> = sqlx::query_as(
-            "SELECT kind, attr, system, store_path, nar_hash, nar_sha256, nar_size FROM \
-             shelter_builds WHERE project_id = ? AND commit_id = ? ORDER BY attr, system",
-        )
-        .bind(project.as_bytes())
-        .bind(commit)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(
-                |(kind, attr, system, store_path, nar_hash, nar_sha256, nar_size)| BuildArtifact {
-                    kind,
-                    attr,
-                    system,
-                    store_path,
-                    nar_hash,
-                    nar_sha256,
-                    nar_size,
-                },
-            )
-            .collect())
+        self.read_asset(project, archive_id, ARCHIVES, None).await
     }
 
     /// A transaction that sees the database as it is now.
@@ -1960,503 +1520,9 @@ impl Storage {
         Ok(self.queue.begin().await?)
     }
 
-    /// What [`Self::clean_cache`] would remove from the binary cache of `project`: all that `roots`
-    /// doesn't name and that nothing it names needs at run time.
-    pub async fn plan_cache_cleanup(
-        tx: &mut SqliteConnection,
-        project: ProjectId,
-        roots: &CacheRoots,
-    ) -> ApiResult<CacheCleanup> {
-        let nars: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT path_hash, narinfo, nar_id FROM shelter_nars WHERE project_id = ?",
-        )
-        .bind(project.as_bytes())
-        .fetch_all(&mut *tx)
-        .await?;
-        let derivers: Vec<(String, String)> = sqlx::query_as(
-            "SELECT path_hash, derivation FROM shelter_nar_derivers WHERE project_id = ?",
-        )
-        .bind(project.as_bytes())
-        .fetch_all(&mut *tx)
-        .await?;
-        let builds: Vec<(String, String, String, String, String)> = sqlx::query_as(
-            "SELECT commit_id, kind, system, attr, store_path FROM shelter_builds \
-             WHERE project_id = ? ORDER BY created_at DESC",
-        )
-        .bind(project.as_bytes())
-        .fetch_all(&mut *tx)
-        .await?;
-
-        let path_hash = |path: &str| nix_store::parse(path).map(|(hash, _)| hash.to_owned());
-        let mut kept: HashSet<String> = roots
-            .paths
-            .iter()
-            .filter_map(|path| path_hash(path))
-            .collect();
-        let mut newest = HashSet::new();
-        for (commit, kind, system, attr, store_path) in builds {
-            let output = (kind, system, attr);
-            // The first one of an output is its newest.
-            let wanted = !newest.contains(&output) && roots.outputs.contains(&output);
-            newest.insert(output);
-            if wanted || roots.commits.contains(&commit) {
-                kept.extend(path_hash(&store_path));
-            }
-        }
-        // A build names one output of its derivation. The others belong to it.
-        let derivations: HashSet<&str> = derivers
-            .iter()
-            .filter(|(path, derivation)| {
-                kept.contains(path) || roots.derivations.contains(derivation)
-            })
-            .map(|(_, derivation)| derivation.as_str())
-            .collect();
-        kept.extend(
-            derivers
-                .iter()
-                .filter(|(_, derivation)| derivations.contains(derivation.as_str()))
-                .map(|(path, _)| path.clone()),
-        );
-
-        let narinfos: HashMap<&str, &str> = nars
-            .iter()
-            .map(|(hash, narinfo, _)| (hash.as_str(), narinfo.as_str()))
-            .collect();
-        let mut pending: Vec<String> = kept.iter().cloned().collect();
-        while let Some(path) = pending.pop() {
-            let Some(narinfo) = narinfos.get(path.as_str()) else {
-                continue;
-            };
-            for reference in parse_narinfo_references(narinfo) {
-                if let Some(hash) = path_hash(&reference)
-                    && kept.insert(hash.clone())
-                {
-                    pending.push(hash);
-                }
-            }
-        }
-        let total = nars.len();
-        let remove: Vec<(String, String)> = nars
-            .into_iter()
-            .filter(|(hash, _, _)| !kept.contains(hash))
-            .map(|(hash, _, nar_id)| (hash, nar_id))
-            .collect();
-        Ok(CacheCleanup {
-            kept: total - remove.len(),
-            remove,
-        })
-    }
-
-    /// Removes what `cleanup`, planned in `tx`, says from the binary cache of `project`, with the
-    /// records of the builds that it was. The asset collection then removes the bytes.
-    pub async fn clean_cache(
-        &self,
-        tx: &mut WriteTx,
-        project: ProjectId,
-        cleanup: &CacheCleanup,
-    ) -> ApiResult<()> {
-        let paths: Vec<&str> = cleanup
-            .remove
-            .iter()
-            .map(|(hash, _)| hash.as_str())
-            .collect();
-        let paths = serde_json::to_string(&paths).map_err(ApiError::internal)?;
-        for delete in [
-            // Trunk may name one of them again.
-            "DELETE FROM shelter_exports WHERE project_id = ?1 AND derivation IN (\
-                 SELECT derivation FROM shelter_nar_derivers WHERE project_id = ?1 \
-                 AND path_hash IN (SELECT value FROM json_each(?2)))",
-            "DELETE FROM shelter_nars WHERE project_id = ? \
-             AND path_hash IN (SELECT value FROM json_each(?))",
-            "DELETE FROM shelter_nar_derivers WHERE project_id = ? \
-             AND path_hash IN (SELECT value FROM json_each(?))",
-        ] {
-            sqlx::query(delete)
-                .bind(project.as_bytes())
-                .bind(&paths)
-                .execute(&mut **tx)
-                .await?;
-        }
-        sqlx::query(
-            "DELETE FROM shelter_builds AS b WHERE project_id = ? AND NOT EXISTS (\
-                 SELECT 1 FROM shelter_nars n WHERE n.project_id = b.project_id \
-                 AND n.path_hash = substr(b.store_path, 12, 32))",
-        )
-        .bind(project.as_bytes())
-        .execute(&mut **tx)
-        .await?;
-        // Two store paths can have the same bytes.
-        let held: Vec<String> =
-            sqlx::query_scalar("SELECT DISTINCT nar_id FROM shelter_nars WHERE project_id = ?")
-                .bind(project.as_bytes())
-                .fetch_all(&mut **tx)
-                .await?;
-        let held: HashSet<&str> = held.iter().map(String::as_str).collect();
-        let removed: HashSet<&str> = cleanup.remove.iter().map(|(_, id)| id.as_str()).collect();
-        for id in removed.difference(&held) {
-            let id: AssetId = id.parse().map_err(ApiError::internal)?;
-            self.assets
-                .unreference(&mut *tx, &project.namespace(), &id, NARS)
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// Those of the derivations `wanted` that the binary cache of `project` lacks and that no longer
-    /// failed too often, in the order to try them: the ones with the fewest failed tries first, and of
-    /// these the ones that waited longest, so that slow ones don't hold up the others.
-    ///
-    /// `wanted` has the store paths of all outputs of each derivation, if known. A job that was interrupted
-    /// recorded nothing of what it added. A derivation that the cache holds with all outputs and their
-    /// closures is given apart, for the caller to record.
-    pub async fn missing_exports(
-        &self,
-        project: ProjectId,
-        wanted: &BTreeMap<String, Option<Vec<String>>>,
-    ) -> ApiResult<(Vec<String>, Vec<HeldExport>)> {
-        let mut tx = self.pool.begin().await?;
-        let names: Vec<&String> = wanted.keys().collect();
-        let known: Vec<(String, Option<bool>, Option<i64>, Option<i64>)> = sqlx::query_as(
-            "SELECT wanted.value, e.published, e.tries, e.tried_at \
-             FROM json_each(?2) wanted LEFT JOIN shelter_exports e \
-                 ON e.project_id = ?1 AND e.derivation = wanted.value",
-        )
-        .bind(project.as_bytes())
-        .bind(serde_json::to_string(&names).map_err(ApiError::internal)?)
-        .fetch_all(&mut *tx)
-        .await?;
-        let mut missing: Vec<(i64, i64, String)> = Vec::new();
-        let mut unrecorded = Vec::new();
-        let mut held: Option<HeldPaths> = None;
-        for (derivation, published, tries, tried_at) in known {
-            if published == Some(true) {
-                continue;
-            }
-            if let Some(outputs) = wanted.get(&derivation).and_then(Option::as_ref) {
-                let held = match &mut held {
-                    Some(held) => held,
-                    None => held.insert(HeldPaths::read(&mut tx, project).await?),
-                };
-                if let Some(paths) = held.closures(outputs) {
-                    unrecorded.push((derivation, paths));
-                    continue;
-                }
-            }
-            let tries = tries.unwrap_or(0);
-            if tries < MAX_EXPORT_TRIES {
-                missing.push((tries, tried_at.unwrap_or(0), derivation));
-            }
-        }
-        missing.sort_unstable();
-        let missing = missing.into_iter().map(|(_, _, drv)| drv).collect();
-        Ok((missing, unrecorded))
-    }
-
-    /// Records that a job starts with `derivation`.
-    pub async fn start_export(
-        &self,
-        project: ProjectId,
-        derivation: &str,
-        now: i64,
-    ) -> ApiResult<()> {
-        let mut tx = self.queue.begin().await?;
-        sqlx::query(
-            "INSERT INTO shelter_exports (project_id, derivation, tried_at) VALUES (?, ?, ?) \
-             ON CONFLICT DO UPDATE SET tried_at = excluded.tried_at",
-        )
-        .bind(project.as_bytes())
-        .bind(derivation)
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| written(err, project))?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    /// Records that the cache now holds `published` completely, and that an attempt to add each of
-    /// `failed` came to nothing, and why. What another job published meanwhile stays published.
-    pub async fn record_exports(
-        &self,
-        project: ProjectId,
-        published: &BTreeSet<&str>,
-        failed: &BTreeMap<&str, &str>,
-        now: i64,
-    ) -> ApiResult<()> {
-        let mut tx = self.queue.begin().await?;
-        for (derivations, sql) in [
-            (
-                serde_json::to_string(published),
-                "INSERT INTO shelter_exports (project_id, derivation, published, tried_at) \
-                 SELECT ?1, value, 1, ?3 FROM json_each(?2) WHERE true \
-                 ON CONFLICT DO UPDATE SET published = 1, tries = 0, error = NULL",
-            ),
-            (
-                serde_json::to_string(failed),
-                "INSERT INTO shelter_exports (project_id, derivation, tries, tried_at, error) \
-                 SELECT ?1, key, 1, ?3, value FROM json_each(?2) WHERE true \
-                 ON CONFLICT DO UPDATE SET tries = tries + 1, \
-                     tried_at = excluded.tried_at, error = excluded.error WHERE published = 0",
-            ),
-        ] {
-            sqlx::query(sql)
-                .bind(project.as_bytes())
-                .bind(derivations.map_err(ApiError::internal)?)
-                .bind(now)
-                .execute(&mut *tx)
-                .await
-                .map_err(|err| written(err, project))?;
-        }
-        tx.commit().await?;
-        Ok(())
-    }
-
-    /// Why each of `derivations` that the binary cache of `project` lacks failed when a job last tried to
-    /// add it.
-    pub async fn export_errors(
-        &self,
-        project: ProjectId,
-        derivations: &BTreeSet<&str>,
-    ) -> ApiResult<HashMap<String, String>> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT derivation, error FROM shelter_exports \
-             WHERE project_id = ? AND published = 0 AND error IS NOT NULL \
-             AND derivation IN (SELECT value FROM json_each(?))",
-        )
-        .bind(project.as_bytes())
-        .bind(serde_json::to_string(derivations).map_err(ApiError::internal)?)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().collect())
-    }
-
-    /// Lets the next jobs of `project` try again what others failed to add to the cache.
-    pub async fn retry_exports(&self, project: ProjectId) -> ApiResult<()> {
-        let mut tx = self.queue.begin().await?;
-        sqlx::query("UPDATE shelter_exports SET tries = 0 WHERE project_id = ? AND published = 0")
-            .bind(project.as_bytes())
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    /// The latest `limit` commits of `project` that trunk jobs recorded builds of.
-    pub async fn recent_build_commits(
-        tx: &mut SqliteConnection,
-        project: ProjectId,
-        limit: i64,
-    ) -> ApiResult<Vec<String>> {
-        let rows: Vec<String> = sqlx::query_scalar(
-            "SELECT commit_id FROM shelter_builds WHERE project_id = ? \
-             GROUP BY commit_id ORDER BY MAX(created_at) DESC LIMIT ?",
-        )
-        .bind(project.as_bytes())
-        .bind(limit)
-        .fetch_all(&mut *tx)
-        .await?;
-        Ok(rows)
-    }
-
-    /// Reads binary-cache summary counts and the most recently published trunk package builds.
-    pub async fn read_cache_summary(
-        &self,
-        project: ProjectId,
-        recent_limit: i64,
-    ) -> ApiResult<(
-        i64,
-        i64,
-        i64,
-        Vec<(String, String, String, String, i64, i64)>,
-    )> {
-        let (nar_count,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM shelter_nars WHERE project_id = ?")
-                .bind(project.as_bytes())
-                .fetch_one(&self.pool)
-                .await?;
-        let (build_count, builds_bytes): (i64, i64) = sqlx::query_as(
-            "SELECT COUNT(*), COALESCE(SUM(nar_size), 0) FROM shelter_builds \
-             WHERE project_id = ? AND kind = 'packages'",
-        )
-        .bind(project.as_bytes())
-        .fetch_one(&self.pool)
-        .await?;
-        let recent: Vec<(String, String, String, String, i64, i64)> = sqlx::query_as(
-            "SELECT commit_id, attr, system, store_path, nar_size, created_at \
-             FROM shelter_builds WHERE project_id = ? AND kind = 'packages' \
-             ORDER BY created_at DESC, attr ASC LIMIT ?",
-        )
-        .bind(project.as_bytes())
-        .bind(recent_limit)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok((nar_count, build_count, builds_bytes, recent))
-    }
-
-    /// Records `dix` v1 JSON closure snapshots for the package outputs built at `commit`. Of each
-    /// output, the newest [`MAX_CLOSURE_SNAPSHOTS`] stay, the newest of trunk, and those of releases. Of all
-    /// together the newest [`MAX_PROJECT_CLOSURE_SNAPSHOTS`] stay, with the same exceptions, for the
-    /// outputs that trunk still has.
-    pub async fn record_closure_snapshots(
-        &self,
-        project: ProjectId,
-        commit: &str,
-        snapshots: &[(String, String, String)],
-        now: i64,
-    ) -> ApiResult<()> {
-        if snapshots.is_empty() {
-            return Ok(());
-        }
-        let mut tx = self.queue.begin().await?;
-        for (attr, system, snapshot_json) in snapshots {
-            sqlx::query(
-                "INSERT INTO shelter_closure_snapshots (project_id, commit_id, attr, system, \
-                 snapshot_json, created_at) VALUES (?, ?, ?, ?, ?, ?) \
-                 ON CONFLICT (project_id, commit_id, system, attr) \
-                 DO UPDATE SET snapshot_json = excluded.snapshot_json, created_at = excluded.created_at",
-            )
-            .bind(project.as_bytes())
-            .bind(commit)
-            .bind(attr)
-            .bind(system)
-            .bind(snapshot_json)
-            .bind(now)
-            .execute(&mut *tx)
-            .await
-            .map_err(|err| written(err, project))?;
-            // A release shows how its packages changed since the one before, and an unchanged
-            // package has the closure of the last trunk job that built it.
-            sqlx::query(
-                "WITH recorded AS (
-                     SELECT s.commit_id, s.created_at,
-                         EXISTS (SELECT 1 FROM sandbox_jobs j WHERE j.project_id = ?4
-                                 AND j.commit_id = s.commit_id AND j.kind = 'trunk') AS trunk
-                     FROM shelter_closure_snapshots s
-                     WHERE s.project_id = ?1 AND s.system = ?2 AND s.attr = ?3)
-                 DELETE FROM shelter_closure_snapshots
-                 WHERE project_id = ?1 AND system = ?2 AND attr = ?3
-                     AND commit_id NOT IN
-                         (SELECT commit_id FROM recorded ORDER BY created_at DESC LIMIT ?5)
-                     AND commit_id NOT IN (SELECT commit_id FROM recorded WHERE trunk
-                                           ORDER BY created_at DESC LIMIT 1)
-                     AND commit_id NOT IN (SELECT commit_id FROM releases
-                                           WHERE project_id = ?4 AND commit_id IS NOT NULL)",
-            )
-            .bind(project.as_bytes())
-            .bind(system)
-            .bind(attr)
-            .bind(typeid::ProjectId::from_uuid(project.uuid()).as_str())
-            .bind(MAX_CLOSURE_SNAPSHOTS)
-            .execute(&mut *tx)
-            .await?;
-        }
-        // Outputs come and go under ever new names. Those that trunk has now keep their newest closure.
-        sqlx::query(
-            "WITH extra AS MATERIALIZED (
-                 SELECT system, attr, commit_id FROM shelter_closure_snapshots
-                 WHERE project_id = ?1 ORDER BY created_at DESC, commit_id, system, attr
-                 LIMIT -1 OFFSET ?3),
-             trunk AS MATERIALIZED (
-                 SELECT output.value ->> '$.system' AS system,
-                     CASE output.value ->> '$.kind' WHEN 'devShells' THEN 'devShells.' ELSE '' END
-                         || (output.value ->> '$.name') AS attr
-                 FROM (SELECT max(id) AS id FROM sandbox_jobs
-                       WHERE project_id = ?2 AND kind = 'trunk' AND manifest IS NOT NULL
-                           AND EXISTS (SELECT 1 FROM extra)
-                       GROUP BY target_system) newest
-                     CROSS JOIN sandbox_jobs j ON j.id = newest.id
-                     CROSS JOIN json_each(j.manifest, '$.outputs') output
-                 WHERE output.value ->> '$.kind' IN ('packages', 'devShells'))
-             DELETE FROM shelter_closure_snapshots AS s
-             WHERE project_id = ?1 AND (system, attr, commit_id) IN extra
-                 AND commit_id NOT IN (SELECT commit_id FROM releases
-                                       WHERE project_id = ?2 AND commit_id IS NOT NULL)
-                 AND NOT ((system, attr) IN trunk AND commit_id = (
-                     SELECT n.commit_id FROM shelter_closure_snapshots n
-                     WHERE n.project_id = ?1 AND n.system = s.system AND n.attr = s.attr
-                         AND EXISTS (SELECT 1 FROM sandbox_jobs j WHERE j.project_id = ?2
-                                     AND j.commit_id = n.commit_id AND j.kind = 'trunk')
-                     ORDER BY n.created_at DESC LIMIT 1))",
-        )
-        .bind(project.as_bytes())
-        .bind(typeid::ProjectId::from_uuid(project.uuid()).as_str())
-        .bind(MAX_PROJECT_CLOSURE_SNAPSHOTS)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    /// All stored closure snapshots for `commit`, keyed by `(system, attr)`.
-    pub async fn read_closure_snapshots(
-        &self,
-        project: ProjectId,
-        commit: &str,
-    ) -> ApiResult<std::collections::BTreeMap<(String, String), String>> {
-        let rows: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT system, attr, snapshot_json FROM shelter_closure_snapshots \
-             WHERE project_id = ? AND commit_id = ? ORDER BY system, attr",
-        )
-        .bind(project.as_bytes())
-        .bind(commit)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(system, attr, json)| ((system, attr), json))
-            .collect())
-    }
-
-    /// Stored closure snapshot JSON for one `(system, attr)` at `commit`.
-    pub async fn read_closure_snapshot(
-        &self,
-        project: ProjectId,
-        commit: &str,
-        system: &str,
-        attr: &str,
-    ) -> ApiResult<Option<String>> {
-        let row: Option<String> = sqlx::query_scalar(
-            "SELECT snapshot_json FROM shelter_closure_snapshots \
-             WHERE project_id = ? AND commit_id = ? AND system = ? AND attr = ?",
-        )
-        .bind(project.as_bytes())
-        .bind(commit)
-        .bind(system)
-        .bind(attr)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row)
-    }
-
-    /// The commits that recorded a closure snapshot for `(system, attr)`, newest first, of those that
-    /// a trunk job built.
-    pub async fn closure_commits(
-        &self,
-        project: ProjectId,
-        system: &str,
-        attr: &str,
-        limit: i64,
-    ) -> ApiResult<Vec<String>> {
-        Ok(sqlx::query_scalar(
-            "SELECT commit_id FROM shelter_closure_snapshots s \
-             WHERE project_id = ?1 AND system = ?2 AND attr = ?3 AND EXISTS ( \
-                 SELECT 1 FROM sandbox_jobs j \
-                 WHERE j.project_id = ?5 AND j.commit_id = s.commit_id AND j.kind = 'trunk') \
-             ORDER BY created_at DESC LIMIT ?4",
-        )
-        .bind(project.as_bytes())
-        .bind(system)
-        .bind(attr)
-        .bind(limit)
-        .bind(typeid::ProjectId::from_uuid(project.uuid()).as_str())
-        .fetch_all(&self.pool)
-        .await?)
-    }
-
     /// Releases every clone snapshot of a project at once (prune: they may hold pruned
     /// objects). Returns how many there were.
     pub async fn drop_clones(&self, project: ProjectId) -> ApiResult<u64> {
-        let namespace = project.namespace();
         let mut tx = self.queue.begin().await?;
         let clones: Vec<String> = sqlx::query_scalar(
             "DELETE FROM shelter_clones WHERE project_id = ? RETURNING clone_id",
@@ -2468,11 +1534,8 @@ impl Storage {
             .bind(project.as_bytes())
             .execute(&mut *tx)
             .await?;
-        for clone_id in &clones {
-            let id: AssetId = clone_id.parse().map_err(ApiError::internal)?;
-            self.assets
-                .unreference(&mut tx, &namespace, &id, CLONES)
-                .await?;
+        for id in &clones {
+            self.unreference(&mut tx, project, id, CLONES).await?;
         }
         tx.commit().await?;
         Ok(clones.len() as u64)
@@ -2499,10 +1562,7 @@ impl Storage {
             .await?
             .rows_affected();
             if released > 0 {
-                let id: AssetId = pack_id.parse().map_err(ApiError::internal)?;
-                self.assets
-                    .unreference(&mut tx, &project.namespace(), &id, PACKS)
-                    .await?;
+                self.unreference(&mut tx, project, pack_id, PACKS).await?;
             }
         }
         tx.commit().await?;
@@ -2540,12 +1600,8 @@ impl Storage {
         .await?;
         for (referrer, rows) in [(PACKS, &packs), (CLONES, &clones)] {
             for (project, id) in rows {
-                let project = ProjectId::from_bytes(project)
-                    .ok_or_else(|| ApiError::internal("stored project_id has the wrong length"))?;
-                let id: AssetId = id.parse().map_err(ApiError::internal)?;
-                self.assets
-                    .unreference(&mut tx, &project.namespace(), &id, referrer)
-                    .await?;
+                let project = stored_id(project)?;
+                self.unreference(&mut tx, project, id, referrer).await?;
             }
         }
         tx.commit().await?;
@@ -2605,7 +1661,7 @@ pub fn next_op(
     }
 }
 
-async fn project_exists(conn: &mut sqlx::SqliteConnection, project: ProjectId) -> ApiResult<bool> {
+async fn project_exists(conn: &mut SqliteConnection, project: ProjectId) -> ApiResult<bool> {
     let found: Option<i64> =
         sqlx::query_scalar("SELECT 1 FROM shelter_projects WHERE project_id = ?")
             .bind(project.as_bytes())
@@ -2617,7 +1673,7 @@ async fn project_exists(conn: &mut sqlx::SqliteConnection, project: ProjectId) -
 /// The IDs and paths of `project` and its subprojects, the project first. Empty if the project
 /// doesn't exist.
 async fn family(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut SqliteConnection,
     project: ProjectId,
 ) -> ApiResult<Vec<(ProjectId, ProjectPath)>> {
     // `,` follows `+`, so the range holds exactly the paths that start with `{path}+`.
@@ -2630,18 +1686,24 @@ async fn family(
     .fetch_all(conn)
     .await?;
     rows.into_iter()
-        .map(|(id, path)| {
-            let id = ProjectId::from_bytes(&id)
-                .ok_or_else(|| ApiError::internal("stored project_id has the wrong length"))?;
-            let path = ProjectPath::parse(&path)
-                .ok_or_else(|| ApiError::internal(format!("stored path {path:?} is invalid")))?;
-            Ok((id, path))
-        })
+        .map(|(id, path)| Ok((stored_id(&id)?, stored_path(&path)?)))
         .collect()
 }
 
+async fn read_latest_seq(
+    conn: &mut SqliteConnection,
+    project: ProjectId,
+) -> ApiResult<Option<u64>> {
+    let seq: Option<i64> =
+        sqlx::query_scalar("SELECT MAX(seq) FROM shelter_operations WHERE project_id = ?")
+            .bind(project.as_bytes())
+            .fetch_one(conn)
+            .await?;
+    Ok(seq.map(|seq| seq as u64))
+}
+
 async fn read_latest_op(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut SqliteConnection,
     project: ProjectId,
 ) -> ApiResult<Option<pb::StoredOperation>> {
     let bytes: Option<Vec<u8>> = sqlx::query_scalar(
@@ -2655,7 +1717,7 @@ async fn read_latest_op(
 }
 
 async fn read_hidden_refs(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut SqliteConnection,
     project: ProjectId,
 ) -> ApiResult<Vec<HiddenRef>> {
     let rows: Vec<(String, Vec<u8>, i64)> = sqlx::query_as(
@@ -2679,7 +1741,7 @@ async fn read_hidden_refs(
 }
 
 async fn read_hidden_packs(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut SqliteConnection,
     project: ProjectId,
     name: &str,
 ) -> ApiResult<Vec<String>> {
@@ -2693,48 +1755,56 @@ async fn read_hidden_packs(
     .await?)
 }
 
-async fn read_deploy_bookmarks(
-    conn: &mut sqlx::SqliteConnection,
+async fn read_default_bookmark(
+    conn: &mut SqliteConnection,
     project: ProjectId,
-) -> ApiResult<DeployBookmarks> {
-    let json: Option<String> = sqlx::query_scalar(
-        "SELECT deploy_bookmarks FROM project_deploy_settings WHERE project_id = ?",
-    )
-    .bind(typeid::ProjectId::from_uuid(project.uuid()).into_string())
-    .fetch_optional(conn)
-    .await?;
-    json.map_or_else(
-        || Ok(DeployBookmarks::new()),
-        |json| {
-            serde_json::from_str(&json)
-                .map_err(|err| ApiError::internal(format!("bad stored deploy bookmarks: {err}")))
-        },
-    )
+) -> ApiResult<String> {
+    let config: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT config FROM shelter_projects WHERE project_id = ?")
+            .bind(project.as_bytes())
+            .fetch_optional(conn)
+            .await?;
+    let config = config.ok_or_else(|| gone(project))?;
+    Ok(decode_config(&config)?.default_bookmark)
 }
 
-async fn read_pinned_bookmarks(
-    conn: &mut sqlx::SqliteConnection,
+async fn read_protected_bookmarks(
+    conn: &mut SqliteConnection,
     project: ProjectId,
-) -> ApiResult<PinnedBookmarks> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
+) -> ApiResult<ProtectedBookmarks> {
+    let trunk = read_default_bookmark(conn, project).await?;
+    let deploy: Option<String> = sqlx::query_scalar(
+        "SELECT deploy_bookmarks FROM project_deploy_settings WHERE project_id = ?",
+    )
+    .bind(project.row_id())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let deploy = deploy.map_or_else(|| Ok(BTreeSet::new()), |json| serde_json::from_str(&json));
+    let deploy =
+        deploy.map_err(|err| ApiError::internal(format!("bad stored deploy bookmarks: {err}")))?;
+    let pins: Vec<(String, String)> = sqlx::query_as(
         "SELECT p.bookmark, r.tag FROM release_subproject_pins p \
          JOIN releases r ON r.id = p.release_id \
          WHERE p.subproject_id = ? AND p.bookmark IS NOT NULL ORDER BY p.bookmark, r.tag",
     )
-    .bind(typeid::ProjectId::from_uuid(project.uuid()).into_string())
+    .bind(project.row_id())
     .fetch_all(conn)
     .await?;
-    let mut pinned = PinnedBookmarks::new();
-    for (bookmark, tag) in rows {
+    let mut pinned: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (bookmark, tag) in pins {
         pinned.entry(bookmark).or_default().push(tag);
     }
-    Ok(pinned)
+    Ok(ProtectedBookmarks {
+        trunk,
+        deploy,
+        pinned,
+    })
 }
 
 /// Inserts an operation and applies its pin deltas to `shelter_pins`. Returns `false` (and
 /// changes nothing) if operation `op.seq` already exists.
 async fn insert_op(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut SqliteConnection,
     project: ProjectId,
     op: &pb::StoredOperation,
 ) -> ApiResult<bool> {
@@ -2773,7 +1843,7 @@ async fn insert_op(
 
 /// The error of a write for `project`: a foreign key violation means the project was deleted
 /// while the request was in flight.
-fn written(err: sqlx::Error, project: ProjectId) -> ApiError {
+pub(super) fn written(err: sqlx::Error, project: ProjectId) -> ApiError {
     match err.as_database_error() {
         Some(db) if db.is_foreign_key_violation() => gone(project),
         _ => err.into(),
@@ -2884,6 +1954,16 @@ async fn read_all(read: AssetBytes) -> ApiResult<Bytes> {
         bytes.extend_from_slice(&piece);
     }
     Ok(bytes.freeze())
+}
+
+fn stored_id(bytes: &[u8]) -> ApiResult<ProjectId> {
+    ProjectId::from_bytes(bytes)
+        .ok_or_else(|| ApiError::internal("stored project_id has the wrong length"))
+}
+
+fn stored_path(path: &str) -> ApiResult<ProjectPath> {
+    ProjectPath::parse(path)
+        .ok_or_else(|| ApiError::internal(format!("stored path {path:?} is invalid")))
 }
 
 fn config_id(config: &pb::ProjectConfig) -> ApiResult<ProjectId> {

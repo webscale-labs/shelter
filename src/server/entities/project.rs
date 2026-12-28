@@ -12,7 +12,7 @@ pub struct Model {
     #[sea_orm(indexed)]
     pub owner_id: Option<UserId>,
     /// The project a subproject belongs to, which its `path` (`owner/parent+slug`) names. `None`
-    /// for an ordinary project. A table older than this column has no foreign key on it.
+    /// for an ordinary project.
     #[sea_orm(indexed)]
     pub parent_id: Option<ProjectId>,
     #[sea_orm(unique)]
@@ -65,14 +65,6 @@ pub struct Model {
         on_delete = "Cascade"
     )]
     pub parent: BelongsTo<Option<Entity>>,
-    #[sea_orm(has_many)]
-    pub collaborators: HasMany<super::project_collaborator::Entity>,
-    #[sea_orm(has_many)]
-    pub work_items: HasMany<super::work_item::Entity>,
-    #[sea_orm(has_many)]
-    pub labels: HasMany<super::label::Entity>,
-    #[sea_orm(has_many)]
-    pub issue_types: HasMany<super::issue_type::Entity>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

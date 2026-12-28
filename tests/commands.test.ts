@@ -85,6 +85,6 @@ test("a ref name stays one name in a revset", () => {
 
 test("a dev shell has a closure of its own, not that of the package with its name", () => {
   expect(closureAttr("packages", "default")).toBe("default");
-  // As `record_published` in ci_automation.rs stores it.
+  // As `record_published` in ci_cache.rs stores it.
   expect(closureAttr("devShells", "default")).toBe("devShells.default");
 });
