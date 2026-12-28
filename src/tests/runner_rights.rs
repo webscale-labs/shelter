@@ -65,7 +65,8 @@ async fn stop(r: &Runners, own: bool) -> Option<RunnerStop> {
 }
 
 /// The lease of `job` gives and takes nothing, and the job ends as if the runner had vanished.
-async fn assert_cut_off(r: &Runners, client: &RunnerClient, job: &ClaimedJob) {
+async fn assert_cut_off(r: &Runners, runner: &CreatedCiRunner, job: &ClaimedJob) {
+    let client = &r.client(runner);
     let (id, token) = (&job.job_id, &job.lease_token);
     assert_eq!(refused(client.download_source(job).await), Some(409));
     assert_eq!(refused(client.plan(job, "{}").await), Some(409));
@@ -81,6 +82,9 @@ async fn assert_cut_off(r: &Runners, client: &RunnerClient, job: &ClaimedJob) {
         refused(client.upload_file(job, kind, "x", &file).await),
         Some(409)
     );
+    // The server may close the connection of a refused upload, whose body it didn't read, just as the client
+    // uses it again. A runner sends the heartbeat again.
+    let client = &r.client(runner);
     let beat = client
         .heartbeat(id, token, &HeartbeatRequest::default())
         .await;
@@ -133,7 +137,7 @@ async fn a_runner_stops_with_the_rights_of_who_registered_it() {
         r.claim(runner).await.expect("a job is queued")
     };
     let after = async |runner: &CreatedCiRunner, job: &ClaimedJob, own, why| {
-        assert_cut_off(&r, &r.client(runner), job).await;
+        assert_cut_off(&r, runner, job).await;
         let error = r.try_claim(&runner.token, SYSTEM).await.unwrap_err();
         assert!(
             format!("{error:#}").contains("may no longer do that"),

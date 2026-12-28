@@ -131,6 +131,71 @@ async fn a_job_of_this_server_ends_once_the_database_takes_it() {
     assert_contains(&log, "refused by the test");
 }
 
+/// Nothing started yet, so it waits for the database.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_database_ends_no_job_before_its_vm_starts() {
+    let Some((f, runner)) = local("alice/wait", dead_runner).await else {
+        return;
+    };
+    let commit = push(&f, &[("flake.nix", "{ outputs = _: { }; }")]).await;
+    let db = &f.state.db;
+    let hide = "ALTER TABLE project_secrets RENAME TO hidden";
+    db.execute_unprepared(hide).await.unwrap();
+    let show = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let show = "ALTER TABLE hidden RENAME TO project_secrets";
+        db.execute_unprepared(show).await.unwrap();
+    };
+    let (ran, ()) = tokio::join!(ci_automation::run_next(&f.state, &runner), show);
+    assert!(ran.unwrap());
+    let (_, log) = newest(&f, "trunk").await;
+    assert!(!log.contains("no such table"), "{log}");
+
+    let project = rows::project_id(&*f.project().await);
+    refuse(db, "UPDATE OF effect_secrets ON sandbox_jobs").await;
+    super::execute(
+        db,
+        "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system, effect_name, bookmark)
+         VALUES (?1, 'effect', 'one', ?2, 'x86_64-linux', 'one', 'main')",
+        [project.as_str().into(), commit.as_str().into()],
+    )
+    .await;
+    ci_effects::spawn_local_pool(f.state.clone());
+    until("the effect starts", async || {
+        newest(&f, "effect").await.0 != "queued"
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    accept(db).await;
+    until("the effect ends", async || {
+        newest(&f, "effect").await.0 == "error"
+    })
+    .await;
+    let (_, log) = newest(&f, "effect").await;
+    assert!(!log.contains("refused by the test"), "{log}");
+
+    // An effect that starts now would be cut off.
+    refuse(db, "UPDATE OF effect_secrets ON sandbox_jobs").await;
+    let again = "UPDATE sandbox_jobs SET status = 'queued' WHERE kind = 'effect'";
+    db.execute_unprepared(again).await.unwrap();
+    until("the effect starts again", async || {
+        newest(&f, "effect").await.0 == "running"
+    })
+    .await;
+    f.state.background.stop();
+    accept(db).await;
+    until("the effect is put back or ends", async || {
+        newest(&f, "effect").await.0 != "running"
+    })
+    .await;
+    assert_eq!(newest(&f, "effect").await.0, "queued");
+    let starts = "SELECT attempt - earlier_attempts FROM sandbox_jobs WHERE kind = 'effect'";
+    // Only the first time counts.
+    assert_eq!(value::<i64>(&f, starts).await, 1);
+    let given = "SELECT count(*) FROM sandbox_jobs WHERE effect_secrets IS NOT NULL";
+    assert_eq!(value::<i64>(&f, given).await, 0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_build_whose_vm_dies_while_the_server_stops_runs_again() {
     let Some((f, runner)) = local("alice/stop", dead_runner).await else {
@@ -471,4 +536,53 @@ async fn a_cache_job_that_a_dead_runner_took_is_tried_again() {
     // One that added something starts the count again.
     let failures = "SELECT cache_failures FROM sandbox_jobs WHERE kind = 'cache'";
     assert_eq!(value::<i64>(&r.f, failures).await, 0);
+}
+
+/// The effect is over, but the server takes nothing until its lease is.
+#[tokio::test]
+async fn a_runner_says_what_an_effect_used_also_after_its_lease() {
+    let r = Runners::new("alice/offline").await;
+    let runner = r.enroll(true).await;
+    let commit = r.commit(1, "flake", None).await;
+    let job = r.queue("effect", &commit, None, Some("deploy")).await;
+    let claimed = r.claim(&runner).await.unwrap();
+    let away = Arc::new(Mutex::new(false));
+    let app = routes(r.f.state.clone()).layer(from_fn({
+        let away = away.clone();
+        move |request: Request, next: Next| {
+            let away = away.clone();
+            async move {
+                let path = request.uri().path().to_owned();
+                if *away.lock() && (path.ends_with("/complete") || path.ends_with("/heartbeat")) {
+                    return StatusCode::BAD_GATEWAY.into_response();
+                }
+                let answer = next.run(request).await;
+                // The first one confirms the job.
+                *away.lock() |= path.ends_with("/heartbeat");
+                answer
+            }
+        }
+    }));
+    let (url, server) = spawn_server(app).await;
+    let client = RunnerClient::new(&url, runner.token.clone()).unwrap();
+    let slots = Arc::new(AtomicU32::new(1));
+    // It ends at once, and used nothing.
+    let vm = FakeVm::new(Script {
+        dead: true,
+        ..Script::default()
+    });
+    let ran = hurried(async {
+        tokio::join!(execute_job(&client, &vm, &slots, claimed), async {
+            tokio::time::sleep(Duration::from_secs(90)).await;
+            let later = crate::server::storage::now_millis() + 120_000;
+            let reaped = crate::server::ci_runner_api::reap_expired_leases(&r.f.state, later);
+            assert_eq!(reaped.await.unwrap(), 1);
+            *away.lock() = false;
+        })
+    });
+    ran.await;
+    server.abort();
+    assert_eq!(r.status(job).await, "error");
+    let unknown = "SELECT count(*) FROM sandbox_jobs WHERE effect_secrets IS NOT NULL";
+    assert_eq!(value::<i64>(&r.f, unknown).await, 0);
 }

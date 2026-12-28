@@ -39,7 +39,7 @@ use crate::server::nix_store;
 use crate::server::num::saturating_i64;
 use crate::server::project::Project;
 use crate::server::proposals::rows::project_id;
-use crate::server::query::{exists, statement};
+use crate::server::query::{exists, scalar, statement};
 use crate::server::reads::{self, FlakeFile, project_path};
 use crate::server::repo::files::{EntryKind, PathRead};
 use crate::server::repo::snapshot::Snapshot;
@@ -1099,14 +1099,23 @@ pub async fn run_trunk_checks(
             "The checks of trunk are queued or running already",
         ));
     }
-    // Without a job, trunk moved here before the project had a runner.
+    let bookmark = "SELECT default_bookmark FROM projects WHERE id = ?";
+    let bookmark: Option<String> = scalar(&txn, bookmark, [project_id.as_str().into()]).await?;
+    let bookmark = bookmark.ok_or_else(|| ApiError::project_not_found(&path))?;
+    let sql = "SELECT max(CAST(job_key AS INTEGER)) FROM sandbox_jobs
+                 WHERE project_id = ? AND kind = 'trunk' AND bookmark = ?";
+    let newest = [project_id.as_str().into(), bookmark.as_str().into()];
+    let newest: Option<i64> = scalar(&txn, sql, newest).await?;
+    // Trunk moved here while no runner took jobs, if it has no job, or if one of a later push has. Its effects
+    // must then replace those of that push.
     let (seq, before) = runs
         .push
+        .filter(|(seq, _)| newest.is_none_or(|newest| newest <= *seq))
         .unwrap_or_else(|| (saturating_i64(latest.unwrap_or(0)), None));
     txn.execute_raw(statement(
         "UPDATE sandbox_jobs
-         SET status = 'queued', runner_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL,
-             finished_at = NULL, earlier_attempts = attempt
+         SET status = 'queued', bookmark = ?5, runner_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL,
+             finished_at = NULL, earlier_attempts = attempt, unconfirmed = 0
          WHERE project_id = ?1 AND kind = 'trunk' AND commit_id = ?2
            AND CAST(job_key AS INTEGER) = ?3
            AND target_system IN (SELECT value FROM json_each(?4))",
@@ -1117,12 +1126,14 @@ pub async fn run_trunk_checks(
             serde_json::to_string(&runs.startable)
                 .map_err(ApiError::internal)?
                 .into(),
+            bookmark.as_str().into(),
         ],
     ))
     .await?;
     // The systems that had no runner at the time of the push.
     let push = u64::try_from(seq).map_err(ApiError::internal)?;
-    queue_trunk(&txn, &project_id, push, before.as_deref(), &commit, local).await?;
+    let before = before.as_deref();
+    queue_trunk(&txn, &project_id, push, &bookmark, before, &commit, local).await?;
     txn.commit().await?;
     state.runner_hub.notify_jobs();
     tracing::info!(project = %path, commit, user = %user.id, "started the checks of trunk again");

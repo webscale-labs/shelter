@@ -528,6 +528,16 @@ impl Runners {
         self.claim_for(runner, SYSTEM).await
     }
 
+    /// Claims the next job, which the runner starts.
+    pub(super) async fn start(&self, runner: &CreatedCiRunner) -> ClaimedJob {
+        let job = self.claim(runner).await.expect("a job is queued");
+        let beat = HeartbeatRequest::default();
+        let client = self.client(runner);
+        let beat = client.heartbeat(&job.job_id, &job.lease_token, &beat).await;
+        assert!(!beat.unwrap().cancelled);
+        job
+    }
+
     pub(super) async fn claim_for(
         &self,
         runner: &CreatedCiRunner,
@@ -577,7 +587,7 @@ impl Runners {
                 "INSERT INTO sandbox_jobs
                      (project_id, kind, job_key, commit_id, before_commit, target_system, effect_name, bookmark)
                  VALUES (?1, ?2, (SELECT count(*) + 1 FROM sandbox_jobs) || ':x', ?3, ?4, ?5, ?6,
-                         CASE ?2 WHEN 'effect' THEN 'main' END)
+                         CASE WHEN ?2 IN ('trunk', 'effect') THEN 'main' END)
                  RETURNING id",
                 [
                     self.project.as_str().into(),
@@ -904,7 +914,7 @@ async fn trunk_checks_start_again_although_another_system_waits_for_its_runner()
     assert_eq!(start().await.unwrap_err().code, "ci_busy");
     // It has all its tries again.
     for expected in ["queued", "error"] {
-        r.claim(&runner).await.unwrap();
+        r.start(&runner).await;
         reap_expired_leases(&r.f.state, now_millis() + 120_000)
             .await
             .unwrap();

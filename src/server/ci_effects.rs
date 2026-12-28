@@ -7,6 +7,7 @@
 //!
 //! `shelter-effects` runs them, here and on remote runners, from the same [`EffectJobConfig`].
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,7 +33,7 @@ use treat::extract::Extract;
 
 use super::ci::guest::{self, PreparedGuest};
 use super::ci::{CacheAccess, Runner};
-use super::ci_automation::{self, JOB_ROW, Job, JobKind, JobVm, Outcome, local_system};
+use super::ci_automation::{self, Holder, JOB_ROW, Job, JobKind, JobVm, Outcome, local_system};
 use super::ci_manifest::FlakeOutput;
 use crate::AppState;
 use crate::server::access;
@@ -50,7 +51,7 @@ use crate::server::query::{column, exists, scalar, statement};
 use crate::server::secrets::{self, DecryptedSecret, SecretUse};
 use crate::server::ssh_ca::{self, EffectiveDeploySettings, SignedEffectCert};
 use crate::server::storage::now_millis;
-use crate::server::typeid::{ProjectId, ProjectSecretId, UserId};
+use crate::server::typeid::{ProjectId, UserId};
 use crate::server::{ci_runners, ci_schedules};
 
 /// How many effects of different bookmarks this server runs at once.
@@ -88,7 +89,7 @@ async fn project_and_settings(
     let project = project_of_job(&state.db, project).await?;
     let settings = ssh_ca::effective_deploy_settings(&state.db, &project)
         .await
-        .map_err(|error| anyhow!("The deploy settings cannot be read: {}", error.message))?;
+        .context("The deploy settings cannot be read")?;
     Ok((project, settings))
 }
 
@@ -240,6 +241,12 @@ pub(super) async fn effect_config(state: &AppState, job: &Job) -> anyhow::Result
     config.derivation = job.effect_derivation.clone().unwrap_or_default();
     config.effect_name = name;
     add_secrets(&mut config, &secrets)?;
+    // For the audit log, should nobody say what the effect used.
+    let given: Vec<_> = secrets.iter().map(|s| (&s.id, &s.name)).collect();
+    let given = serde_json::to_string(&given)?;
+    let sql = "UPDATE sandbox_jobs SET effect_secrets = ? WHERE id = ?";
+    let given = statement(sql, [given.into(), job.id.into()]);
+    state.db.execute_raw(given).await?;
     let mounted: Vec<SecretUse> = secrets
         .iter()
         .filter(|secret| secret.kind == ProjectSecretKind::File)
@@ -637,8 +644,9 @@ struct NewJob<'a> {
     derivation: Option<String>,
 }
 
-/// Queues `job`, unless its key exists, or one of the same effect, commit and trigger is waiting or
-/// running. Gives its ID if it was queued.
+/// Queues `job`, unless its key exists, or one of the same effect, commit and trigger stands for its push
+/// already, or is waiting or running with no other commit's behind it, which would then be deployed last.
+/// Gives its ID if it was queued.
 async fn insert(db: &impl ConnectionTrait, job: NewJob<'_>) -> Result<Option<i64>, DbErr> {
     scalar(
         db,
@@ -647,10 +655,15 @@ async fn insert(db: &impl ConnectionTrait, job: NewJob<'_>) -> Result<Option<i64
               no_supersede, trunk_seq, effect_hosts, effect_timeout_secs, effect_derivation)
          SELECT ?1, 'effect', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
          WHERE NOT EXISTS (
-             SELECT 1 FROM sandbox_jobs
+             SELECT 1 FROM sandbox_jobs s
              WHERE project_id = ?1 AND kind = 'effect' AND commit_id = ?3 AND target_system = ?4
                AND bookmark = ?5 AND effect_name = ?6 AND effect_trigger = ?7
-               AND status IN ('queued', 'running'))
+               AND (trunk_seq = ?9 OR (status IN ('queued', 'running') AND NOT EXISTS (
+                   SELECT 1 FROM sandbox_jobs o
+                   WHERE o.project_id = ?1 AND o.kind = 'effect' AND o.commit_id <> ?3
+                     AND o.target_system = ?4 AND o.bookmark = ?5 AND o.effect_name = ?6
+                     AND o.effect_trigger = 'push' AND o.status = 'queued' AND o.id > s.id
+                     AND ?7 = 'push'))))
          ON CONFLICT (project_id, kind, job_key) DO NOTHING
          RETURNING id",
         [
@@ -676,7 +689,9 @@ pub(super) fn hosts_json(meta: &EffectMeta) -> Option<String> {
 }
 
 /// The effects among the outputs of a manifest, whatever their system.
-fn effects_of(outputs: &[FlakeOutput]) -> anyhow::Result<Vec<(&FlakeOutput, EffectMeta)>> {
+pub(super) fn effects_of(
+    outputs: &[FlakeOutput],
+) -> anyhow::Result<Vec<(&FlakeOutput, EffectMeta)>> {
     outputs
         .iter()
         .filter(|output| output.kind == "effects" && output.derivation.is_some())
@@ -688,131 +703,158 @@ fn effects_of(outputs: &[FlakeOutput]) -> anyhow::Result<Vec<(&FlakeOutput, Effe
         .collect()
 }
 
-/// Called once for each passed job that built `commit_id` as the head of `bookmark`: the trunk jobs,
-/// and those of other deploy bookmarks. When the jobs of all systems for that push have passed, apart from
-/// systems whose last runner is gone ([`release_waiting_pushes`] looks for those), queues
-/// its push effects if `bookmark` is a deploy bookmark, and for trunk registers the scheduled ones.
+/// Called in the transaction that ends the job `build` as passed: a trunk job, or one of another deploy
+/// bookmark. When the jobs of all systems for that push have passed, apart from systems whose last runner is
+/// gone ([`release_waiting_pushes`] looks for those), queues its push effects if the bookmark is a deploy
+/// bookmark, and for trunk registers the scheduled ones. `local` says whether this server runs jobs itself.
 ///
-/// Waiting push effects of earlier pushes to the bookmark are superseded, unless they opted out. Gives
-/// the number of effects queued.
+/// Waiting push effects of earlier pushes to the bookmark are superseded, unless they opted out. A build
+/// that took longer than that of a later push has nothing to say any more. Gives the number of effects
+/// queued.
 pub(crate) async fn enqueue_effects_for_push(
-    state: &AppState,
-    project_id: &ProjectId,
-    bookmark: &str,
-    commit_id: &str,
-    trunk_job_id: i64,
-    outputs: &[FlakeOutput],
+    txn: &impl ConnectionTrait,
+    build: i64,
+    local: bool,
 ) -> ApiResult<usize> {
+    #[derive(FromQueryResult)]
+    struct Build {
+        project_id: ProjectId,
+        kind: String,
+        job_key: String,
+        commit_id: String,
+        bookmark: Option<String>,
+        manifest: String,
+    }
+    let ready = "UPDATE sandbox_jobs SET effects_ready = 1 WHERE id = ?
+                 RETURNING project_id, kind, job_key, commit_id, bookmark, manifest";
+    let id = build;
+    let build = Build::find_by_statement(statement(ready, [id.into()]))
+        .one(txn)
+        .await?
+        .ok_or_else(|| ApiError::internal("the build of the effects is gone"))?;
+    let project_id = &build.project_id;
     let Some(project) = project::Entity::find_by_id(project_id.clone())
-        .one(&state.db)
+        .one(txn)
         .await?
     else {
         return Ok(0);
     };
-    let effects = effects_of(outputs).map_err(ApiError::from)?;
-    let settings = ssh_ca::effective_deploy_settings(&state.db, &project).await?;
-
-    #[derive(FromQueryResult)]
-    struct Build {
-        kind: String,
-        job_key: String,
-    }
-    let txn = write_txn(&state.db).await?;
+    let outputs = ci_manifest::decode_stored_manifest(&build.manifest)
+        .map_err(ApiError::internal)?
+        .outputs;
+    let effects = effects_of(&outputs).map_err(ApiError::from)?;
+    let settings = ssh_ca::effective_deploy_settings(txn, &project).await?;
     // The push a job is for is the start of its key.
-    let build = Build::find_by_statement(statement(
-        "UPDATE sandbox_jobs SET effects_ready = 1 WHERE id = ? RETURNING kind, job_key",
-        [trunk_job_id.into()],
-    ))
-    .one(&txn)
-    .await?
-    .ok_or_else(|| ApiError::internal("the build of the effects is gone"))?;
     let seq: i64 = build
         .job_key
         .split(':')
         .next()
         .and_then(|seq| seq.parse().ok())
         .ok_or_else(|| ApiError::internal(format!("a build has the key {:?}", build.job_key)))?;
+    let waiting = format!(
+        "SELECT 1 FROM sandbox_jobs j
+         WHERE j.project_id = ?1 AND j.kind = ?2 AND (j.job_key = ?3 OR j.job_key LIKE ?3 || ':%')
+           AND (?2 = 'trunk' OR j.bookmark IS ?4) AND j.effects_ready = 0 AND NOT {} LIMIT 1",
+        ci_runners::abandoned(local)
+    );
     let group = [
         project_id.as_str().into(),
         build.kind.as_str().into(),
         seq.into(),
-        (build.kind != "trunk").then_some(bookmark).into(),
+        build.bookmark.as_deref().into(),
     ];
-    let waiting = format!(
-        "SELECT 1 FROM sandbox_jobs j
-         WHERE j.project_id = ?1 AND j.kind = ?2 AND (j.job_key = ?3 OR j.job_key LIKE ?3 || ':%')
-           AND (?4 IS NULL OR j.bookmark = ?4) AND j.effects_ready = 0 AND NOT {} LIMIT 1",
-        ci_runners::abandoned(state.ci.is_some())
-    );
-    if exists(&txn, waiting, group).await? {
-        txn.commit().await?;
+    if exists(txn, waiting, group).await? {
         return Ok(0);
     }
 
-    if build.kind == "trunk" {
-        // A build that took longer than that of a later push has nothing to say about schedules.
-        let newer = "SELECT 1 FROM sandbox_jobs
-             WHERE project_id = ? AND kind = 'trunk' AND effects_ready = 1 AND status IN ('running', 'passed')
-               AND CAST(job_key AS INTEGER) > ? LIMIT 1";
-        if !exists(&txn, newer, [project_id.as_str().into(), seq.into()]).await? {
-            ci_schedules::sync_effects(&txn, project_id, &effects, now_millis()).await?;
-        }
+    let decides = "UPDATE sandbox_jobs SET trunk_seq = ? WHERE id = ?";
+    txn.execute_raw(statement(decides, [seq.into(), id.into()]))
+        .await?;
+    let bookmark = build
+        .bookmark
+        .ok_or_else(|| ApiError::internal("a build has no bookmark"))?;
+    let newer = format!(
+        "SELECT 1 FROM (SELECT ? AS project_id, ? AS bookmark, ? AS trunk_seq) e WHERE {NEWER_PUSH}"
+    );
+    let push = [
+        project_id.as_str().into(),
+        bookmark.as_str().into(),
+        seq.into(),
+    ];
+    let newer = exists(txn, newer, push).await?;
+    // The default bookmark may be another one by now.
+    if build.kind == "trunk" && bookmark == project.default_bookmark && !newer {
+        ci_schedules::sync_effects(txn, project_id, &effects, now_millis()).await?;
     }
-
+    if !settings.deploy_bookmarks.contains(&bookmark) {
+        return Ok(0);
+    }
+    supersede_replaced(txn, project_id).await?;
     let mut queued = 0;
-    if settings
-        .deploy_bookmarks
-        .iter()
-        .any(|name| name == bookmark)
-    {
+    for (output, meta) in &effects {
+        if meta.trigger != Trigger::Push || (newer && !meta.no_supersede) {
+            continue;
+        }
+        let system = output.system.as_deref().unwrap_or(local_system());
+        let job = NewJob {
+            project: project_id,
+            key: format!("{seq}:{bookmark}:{system}:{}", output.name),
+            commit: &build.commit_id,
+            system,
+            bookmark: &bookmark,
+            name: &output.name,
+            trigger: "push",
+            no_supersede: meta.no_supersede,
+            trunk_seq: Some(seq),
+            hosts: hosts_json(meta),
+            timeout_secs: meta.timeout(),
+            derivation: output.derivation.clone(),
+        };
+        let (name, derivation) = (job.name, job.derivation.clone());
+        if insert(txn, job).await?.is_some() {
+            queued += 1;
+            continue;
+        }
+        // One of an earlier push of this commit waits or runs. It stands for this push from now on, which
+        // must not replace it.
         txn.execute_raw(statement(
-            "UPDATE sandbox_jobs SET status = 'superseded', finished_at = ?
-             WHERE project_id = ? AND kind = 'effect' AND bookmark = ? AND effect_trigger = 'push'
-               AND status = 'queued' AND no_supersede = 0 AND trunk_seq < ?",
+            "UPDATE sandbox_jobs SET trunk_seq = ?1, effect_derivation = coalesce(?7, effect_derivation)
+             WHERE project_id = ?2 AND kind = 'effect' AND commit_id = ?3 AND target_system = ?4
+               AND bookmark = ?5 AND effect_name = ?6 AND effect_trigger = 'push'
+               AND status IN ('queued', 'running') AND trunk_seq < ?1",
             [
-                now_millis().into(),
-                project_id.as_str().into(),
-                bookmark.into(),
                 seq.into(),
+                project_id.as_str().into(),
+                build.commit_id.as_str().into(),
+                system.into(),
+                bookmark.as_str().into(),
+                name.into(),
+                derivation.into(),
             ],
         ))
         .await?;
-        // The other way round: this push is not the last whose build has finished.
-        let superseded = exists(
-            &txn,
-            "SELECT 1 FROM sandbox_jobs
-             WHERE project_id = ? AND kind = 'effect' AND bookmark = ? AND effect_trigger = 'push'
-               AND trunk_seq > ? LIMIT 1",
-            [project_id.as_str().into(), bookmark.into(), seq.into()],
-        )
-        .await?;
-        for (output, meta) in &effects {
-            if meta.trigger != Trigger::Push || (superseded && !meta.no_supersede) {
-                continue;
-            }
-            let system = output.system.as_deref().unwrap_or(local_system());
-            let job = NewJob {
-                project: project_id,
-                key: format!("{seq}:{bookmark}:{system}:{}", output.name),
-                commit: commit_id,
-                system,
-                bookmark,
-                name: &output.name,
-                trigger: "push",
-                no_supersede: meta.no_supersede,
-                trunk_seq: Some(seq),
-                hosts: hosts_json(meta),
-                timeout_secs: meta.timeout(),
-                derivation: output.derivation.clone(),
-            };
-            queued += usize::from(insert(&txn, job).await?.is_some());
-        }
-    }
-    txn.commit().await?;
-    if queued > 0 {
-        state.runner_hub.notify_jobs();
     }
     Ok(queued)
+}
+
+/// The condition that a push to the bookmark of `e` after its `trunk_seq` has passed its builds.
+const NEWER_PUSH: &str = "EXISTS (
+    SELECT 1 FROM sandbox_jobs b
+    WHERE b.project_id = e.project_id AND b.bookmark = e.bookmark AND b.trunk_seq > e.trunk_seq)";
+
+/// Ends the waiting push effects of `project` that a newer push replaces.
+pub(super) async fn supersede_replaced(
+    txn: &impl ConnectionTrait,
+    project: &ProjectId,
+) -> Result<(), DbErr> {
+    let sql = format!(
+        "UPDATE sandbox_jobs AS e SET status = 'superseded', finished_at = ?
+         WHERE e.project_id = ? AND e.kind = 'effect' AND e.effect_trigger = 'push'
+           AND e.status = 'queued' AND e.no_supersede = 0 AND {NEWER_PUSH}"
+    );
+    let values = [now_millis().into(), project.as_str().into()];
+    txn.execute_raw(statement(sql, values)).await?;
+    Ok(())
 }
 
 /// Queues the effects of pushes that wait for a build which no runner will take, because the last one for
@@ -849,48 +891,38 @@ struct Waiting {
 
 /// Queues the effects of the push of `job`, if a build of it for another system waited for `job` alone.
 async fn release_push(state: &AppState, job: &Waiting) -> ApiResult<()> {
-    #[derive(FromQueryResult)]
-    struct Built {
-        id: i64,
-        commit_id: String,
-        bookmark: String,
-        manifest: String,
-    }
     let seq = job.job_key.split(':').next().unwrap_or_default();
+    let txn = write_txn(&state.db).await?;
     // One build that waited for the others has what is to be queued.
-    let built = Built::find_by_statement(statement(
-        "SELECT j.id, j.commit_id, coalesce(j.bookmark, p.default_bookmark) AS bookmark, j.manifest
-         FROM sandbox_jobs j JOIN projects p ON p.id = j.project_id
-         WHERE j.project_id = ?1 AND j.kind = ?2 AND (j.job_key = ?3 OR j.job_key LIKE ?3 || ':%')
-           AND j.bookmark IS ?4 AND j.effects_ready = 1 AND j.status IN ('running', 'passed')
-           AND j.manifest IS NOT NULL LIMIT 1",
+    let built: Option<i64> = scalar(
+        &txn,
+        "SELECT id FROM sandbox_jobs
+         WHERE project_id = ?1 AND kind = ?2 AND (job_key = ?3 OR job_key LIKE ?3 || ':%')
+           AND bookmark IS ?4 AND effects_ready = 1 AND status IN ('running', 'passed')
+           AND manifest IS NOT NULL LIMIT 1",
         [
             job.project_id.as_str().into(),
             job.kind.as_str().into(),
             seq.into(),
             job.bookmark.as_deref().into(),
         ],
-    ))
-    .one(&state.db)
+    )
     .await?;
     // Without one, the first to pass finds that this job doesn't count, if that is still so.
     let Some(built) = built else {
         return Ok(());
     };
-    let manifest = ci_manifest::decode_stored_manifest(&built.manifest);
-    let outputs = manifest.map_err(ApiError::internal)?.outputs;
-    let (project, bookmark, commit) = (&job.project_id, &built.bookmark, &built.commit_id);
-    enqueue_effects_for_push(state, project, bookmark, commit, built.id, &outputs).await?;
+    enqueue_effects_for_push(&txn, built, state.ci.is_some()).await?;
     // From now on it holds nothing up, however it ends. It still builds if a runner comes back.
-    state
-        .db
-        .execute_raw(statement(
-            "UPDATE sandbox_jobs SET effects_ready = 1 WHERE id = ? AND status = 'queued'",
-            [job.id.into()],
-        ))
-        .await?;
+    txn.execute_raw(statement(
+        "UPDATE sandbox_jobs SET effects_ready = 1 WHERE id = ? AND status = 'queued'",
+        [job.id.into()],
+    ))
+    .await?;
+    txn.commit().await?;
+    state.runner_hub.notify_jobs();
     if job.kind == "trunk" {
-        ci_cache::queue_cache_jobs(state, project, built.id, true)
+        ci_cache::queue_cache_jobs(state, &job.project_id, built, true)
             .await
             .map_err(ApiError::internal)?;
     }
@@ -1149,9 +1181,9 @@ pub(crate) fn spawn_local_pool(state: AppState) {
 
 /// Takes the oldest effect this server can run whose bookmark has none running. One statement, so two
 /// effects of a bookmark cannot both start.
-async fn claim(db: &DatabaseConnection) -> Result<Option<Job>, DbErr> {
+pub(super) async fn claim(db: &DatabaseConnection) -> Result<Option<Job>, DbErr> {
     let sql = format!(
-        "UPDATE sandbox_jobs SET status = 'running', attempt = attempt + 1, log = NULL
+        "UPDATE sandbox_jobs SET status = 'running', attempt = attempt + 1, unconfirmed = 0, log = NULL
          WHERE status = 'queued' AND id = (
              SELECT j.id FROM sandbox_jobs j
              WHERE j.kind = 'effect' AND j.status = 'queued' AND j.target_system = ?
@@ -1180,16 +1212,27 @@ async fn run_local(state: &AppState, runner: Arc<Runner>, job: Job) {
     let Some(ended) = ci_automation::run_while_wanted(&state.db, job.id, run).await else {
         return;
     };
-    let report = ended.unwrap_or_else(|error| {
-        EffectReport::error(format!("Shelter could not run the effect: {error:#}"))
-    });
+    let report = match ended {
+        Ok(Some(report)) => report,
+        Ok(None) => return,
+        Err(error) => EffectReport::error(format!("Shelter could not run the effect: {error:#}")),
+    };
     finish(state, &job, report).await;
     // The next effect of the bookmark may have waited for this one, on another runner too.
     state.runner_hub.notify_jobs();
 }
 
-async fn execute(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Result<EffectReport> {
-    let config = effect_config(state, job).await?;
+/// Gives `None` if the server stops before the effect starts, which then waits again.
+async fn execute(
+    state: &AppState,
+    runner: &Runner,
+    job: &Job,
+) -> anyhow::Result<Option<EffectReport>> {
+    let config = ci_automation::persist(|| effect_config(state, job)).await?;
+    if state.background.is_stopping() {
+        ci_automation::persist(|| put_back(state, job)).await?;
+        return Ok(None);
+    }
     let closure = match closure_of(state, job).await? {
         Some(closure) => closure,
         None => build_closure(state, runner, job, &config.effect_name).await?,
@@ -1199,7 +1242,23 @@ async fn execute(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Result
         job: job.clone(),
         streams: true,
     });
-    Ok(runner.machine.effects().run(&config, &closure, host).await)
+    let report = runner.machine.effects().run(&config, &closure, host).await;
+    Ok(Some(report))
+}
+
+/// Queues the effect `job` of this server again, which did not start.
+async fn put_back(state: &AppState, job: &Job) -> anyhow::Result<()> {
+    let txn = write_txn(&state.db).await?;
+    txn.execute_raw(statement(
+        "UPDATE sandbox_jobs
+         SET status = 'queued', earlier_attempts = earlier_attempts + 1, effect_secrets = NULL
+         WHERE id = ? AND status = 'running'",
+        [job.id.into()],
+    ))
+    .await?;
+    supersede_replaced(&txn, &job.project_id).await?;
+    txn.commit().await?;
+    Ok(())
 }
 
 /// Builds and stages the closure of an effect whose trunk job could not, because it ran on a runner that
@@ -1231,10 +1290,10 @@ async fn build_closure(
 }
 
 /// Stores how the effect of `job` ended, and what it used in the audit log.
-async fn finish(state: &AppState, job: &Job, report: EffectReport) {
+pub(super) async fn finish(state: &AppState, job: &Job, report: EffectReport) {
     let (hits, signs) = (&report.credential_hits, &report.ssh_signs);
     let uses = loop {
-        match secret_uses(&state.db, &job.project_id, hits, signs).await {
+        match secret_uses(&state.db, job.id, hits, signs, false).await {
             Ok(uses) => break uses,
             // Without them, the job must not end.
             Err(error) => {
@@ -1245,65 +1304,97 @@ async fn finish(state: &AppState, job: &Job, report: EffectReport) {
     };
     let outcome = Outcome {
         result: serde_json::to_string(&report.summary).ok(),
-        uses,
+        uses: Some(uses),
         ..Outcome::without_manifest(report.status.into(), report.log)
     };
-    ci_automation::store_outcome(state, job, None, outcome, None).await;
+    ci_automation::store_outcome(state, job, Holder::Server, outcome, None).await;
 }
 
-/// The uses of the project's secrets by an effect. A rule's ID is that of its secret and the number of
-/// its host, as [`add_secrets`] gave it.
+/// The most signatures of one effect in the audit log, as its agent reports no more.
+const MAX_SIGNS: usize = 256;
+/// The longest name of a key in the audit log, in characters.
+const MAX_KEY_NAME: usize = 255;
+
+/// The uses of secrets that a report of the effect `job` names, among the secrets that it was given: one of
+/// each host of a secret, and a limited number of signatures. A rule's ID is that of its secret and the
+/// number of its host, as [`add_secrets`] gave it. A `late` report may also name only the certificate that
+/// the effect got.
 pub(crate) async fn secret_uses(
     db: &impl ConnectionTrait,
-    project: &ProjectId,
+    job: i64,
     hits: &[CredentialHit],
     signs: &[SshSignRef],
+    late: bool,
 ) -> Result<Vec<SecretUse>, DbErr> {
-    let mut uses = Vec::with_capacity(hits.len() + signs.len());
+    let given = secrets::given(db, job).await?;
+    let mut used = BTreeMap::<(&str, Option<usize>), u64>::new();
     for CredentialHit { rule_id, hits } in hits.iter().filter(|hit| hit.hits > 0) {
         // Others are of no secret.
         let Some((secret, index)) = rule_id.rsplit_once(':') else {
             continue;
         };
-        let Ok(secret) = ProjectSecretId::parse(secret) else {
-            continue;
-        };
+        if let Some((id, _)) = given.iter().find(|(id, _)| id.as_str() == secret) {
+            let index = index
+                .parse()
+                .ok()
+                .filter(|index| *index < secrets::MAX_ALLOWED_HOSTS);
+            let sum = used.entry((id.as_str(), index)).or_default();
+            *sum = sum.saturating_add(*hits);
+        }
+    }
+    let mut uses = BTreeMap::new();
+    for ((secret, index), hits) in used {
+        let (id, name) = given.iter().find(|(id, _)| id.as_str() == secret).unwrap();
         // Deleted since: its use is still worth a row.
-        let row = project_secret::Entity::find_by_id(secret)
+        let row = project_secret::Entity::find_by_id(id.clone())
             .one(db)
-            .await?
-            .filter(|row| row.project_id == *project);
+            .await?;
         let hosts: Vec<String> = row
             .as_ref()
             .and_then(|row| serde_json::from_value(row.allowed_hosts.clone()).ok())
             .unwrap_or_default();
-        let entry = index.parse().ok().and_then(|index: usize| hosts.get(index));
+        let entry = index.and_then(|index| hosts.get(index));
         let (host, port) = secrets::audit_host(entry.map_or("", String::as_str));
-        let (secret_id, name, header) = match row {
-            Some(row) => (Some(row.id), row.name, row.header_name),
-            None => (None, "deleted secret".to_owned(), None),
-        };
-        uses.push(SecretUse {
-            secret_id,
-            name,
+        let header = row.and_then(|row| row.header_name);
+        let new = || SecretUse {
+            secret_id: Some(id.clone()),
+            name: name.clone(),
             host: host.to_owned(),
             port,
             action: header.unwrap_or_else(|| "placeholder".to_owned()),
-            hits: *hits,
-        });
+            hits: 0,
+        };
+        let sum: &mut SecretUse = uses
+            .entry((secret, host.to_owned(), port))
+            .or_insert_with(new);
+        sum.hits = sum.hits.saturating_add(hits);
     }
-    uses.extend(signs.iter().map(|sign| {
-        let secret = sign.secret_id.as_deref();
+    let mut uses: Vec<SecretUse> = uses.into_values().collect();
+    let certificate = "SELECT secret_name FROM secret_audit_events
+                       WHERE job_id = ? AND action = 'ssh_certificate'";
+    let certificates: Vec<String> = if signs.is_empty() || !late {
+        Vec::new()
+    } else {
+        column(db, certificate, [job.into()]).await?
+    };
+    let signs = signs.iter().filter_map(|sign| {
+        let secret = match &sign.secret_id {
+            Some(id) => Some(given.iter().find(|(given, _)| given.as_str() == id)?),
+            None if late && !certificates.contains(&sign.key_id) => return None,
+            None => None,
+        };
+        let short = |text: &str, max: usize| text.chars().take(max).collect::<String>();
         let (host, port) = known_host(sign.host.as_deref().unwrap_or("unknown host"));
-        SecretUse {
-            secret_id: secret.and_then(|id| ProjectSecretId::parse(id).ok()),
-            name: sign.key_id.clone(),
-            host: host.to_owned(),
+        Some(SecretUse {
+            secret_id: secret.map(|(id, _)| id.clone()),
+            name: short(&sign.key_id, MAX_KEY_NAME),
+            host: short(host, MAX_KEY_NAME),
             port,
             action: "ssh_sign".to_owned(),
             hits: 1,
-        }
-    }));
+        })
+    });
+    uses.extend(signs.take(MAX_SIGNS));
     Ok(uses)
 }
 
@@ -1730,6 +1821,7 @@ mod tests {
 
     use super::*;
     use crate::server::proposals::{indexer, rows};
+    use crate::server::typeid::ProjectSecretId;
     use crate::server::{proposals, push};
     use crate::tests::execute;
     use crate::tests::fixture::ProjectFixture;
@@ -1764,10 +1856,15 @@ mod tests {
         let job = Job::find(&f.state.db, row.try_get_by_index(0).unwrap());
         let job = job.await.unwrap();
         crate::tests::refuse(&f.state.db, "INSERT ON secret_audit_events").await;
+        // It was deleted meanwhile.
+        let secret = ProjectSecretId::new();
+        let given = serde_json::json!([[secret.as_str(), "API"]]).to_string();
+        let given = statement("UPDATE sandbox_jobs SET effect_secrets = ?", [given.into()]);
+        f.state.db.execute_raw(given).await.unwrap();
         let mut report = EffectReport::error("ended".into());
         report.credential_hits = vec![
             CredentialHit {
-                rule_id: format!("{}:0", ProjectSecretId::new().as_str()),
+                rule_id: format!("{}:0", secret.as_str()),
                 hits: 2,
             },
             // The rule of the state API, and nonsense.
@@ -1790,6 +1887,40 @@ mod tests {
         assert_eq!(rows.len(), 1);
         let row: (String, i64) = rows[0].try_get_many_by_index().unwrap();
         assert_eq!(row, ("ended".to_owned(), 2));
+    }
+
+    #[tokio::test]
+    async fn a_restart_leaves_the_secrets_of_an_effect_in_the_audit_log() {
+        let f = ProjectFixture::new("alice/crash").await;
+        let (db, project) = (&f.state.db, rows::project_id(&*f.project().await));
+        let secret = secrets::UpsertProjectSecret {
+            name: "API".into(),
+            kind: ProjectSecretKind::HttpHeader,
+            header_name: None,
+            allowed_hosts: vec!["api.example".into()],
+            availability: None,
+            value: "a real value".into(),
+            dry_run_value: None,
+        };
+        secrets::upsert(&f.state, &f.alice.user, f.path, secret)
+            .await
+            .unwrap();
+        db.execute_raw(statement(
+            "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system, effect_name, bookmark)
+             VALUES (?, 'effect', 'one', '01', ?, 'one', 'main')",
+            [project.as_str().into(), local_system().into()],
+        ))
+        .await
+        .unwrap();
+        let job = claim(db).await.unwrap().unwrap();
+        effect_config(&f.state, &job).await.unwrap();
+        for _ in 0..2 {
+            ci_automation::recover(db).await.unwrap();
+        }
+        let sql = "SELECT e.secret_name || ' ' || e.action || ' ' || j.status
+                   FROM secret_audit_events e JOIN sandbox_jobs j ON j.id = e.job_id";
+        let rows: Vec<String> = column(db, sql, []).await.unwrap();
+        assert_eq!(rows, ["API use_unknown error"]);
     }
 
     #[test]
@@ -1880,29 +2011,23 @@ mod tests {
                 .query_one_raw(statement(
                     "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, bookmark, status)
                      VALUES (?, ?, ?, ?, ?, 'running') RETURNING id",
-                    [self.project.as_str().into(), kind.into(), key.into(), format!("c{key}").into(), bookmark.into()],
+                    [self.project.as_str().into(), kind.into(), key.into(), format!("c{key}").into(), bookmark.unwrap_or("main").into()],
                 ))
                 .await;
             row.unwrap().unwrap().try_get_by_index(0).unwrap()
         }
 
-        async fn enqueue(
-            &self,
-            build: i64,
-            bookmark: &str,
-            commit: &str,
-            outputs: &[FlakeOutput],
-        ) -> usize {
-            enqueue_effects_for_push(
-                &self.f.state,
-                &self.project,
-                bookmark,
-                commit,
-                build,
-                outputs,
-            )
+        /// Ends the build of `commit` as passed with `outputs`. Gives how many effects that queued.
+        async fn enqueue(&self, build: i64, commit: &str, outputs: &[FlakeOutput]) -> usize {
+            let db = &self.f.state.db;
+            let manifest = serde_json::json!({ "outputs": outputs }).to_string();
+            db.execute_raw(statement(
+                "UPDATE sandbox_jobs SET status = 'passed', commit_id = ?, manifest = ? WHERE id = ?",
+                [commit.into(), manifest.into(), build.into()],
+            ))
             .await
-            .unwrap()
+            .unwrap();
+            enqueue_effects_for_push(db, build, false).await.unwrap()
         }
 
         /// Every run as `name@commit trigger status`, oldest first.
@@ -1935,7 +2060,7 @@ mod tests {
         let outputs = [output("deploy", push), output("publish", publish)];
 
         let first = q.build("trunk", "1", None).await;
-        assert_eq!(q.enqueue(first, "main", "c1", &outputs).await, 2);
+        assert_eq!(q.enqueue(first, "c1", &outputs).await, 2);
         let nightly = ScheduledEffect {
             project: &q.project,
             name: "schedule.nightly",
@@ -1950,15 +2075,15 @@ mod tests {
                 .unwrap()
         );
         // The same build once more, as after a restart, changes nothing.
-        assert_eq!(q.enqueue(first, "main", "c1", &outputs).await, 0);
+        assert_eq!(q.enqueue(first, "c1", &outputs).await, 0);
 
         // The third push is built before the second.
         let (second, third) = (
             q.build("trunk", "2", None).await,
             q.build("trunk", "3", None).await,
         );
-        assert_eq!(q.enqueue(third, "main", "c3", &outputs).await, 2);
-        assert_eq!(q.enqueue(second, "main", "c2", &outputs).await, 1);
+        assert_eq!(q.enqueue(third, "c3", &outputs).await, 2);
+        assert_eq!(q.enqueue(second, "c2", &outputs).await, 1);
         assert_eq!(
             q.runs().await,
             [
@@ -1978,13 +2103,13 @@ mod tests {
         let outputs = [output("deploy", serde_json::json!({ "trigger": "push" }))];
         let x86 = q.build("trunk", "7", None).await;
         let arm = q.build("trunk", "7:aarch64-linux", None).await;
-        assert_eq!(q.enqueue(x86, "main", "c7", &outputs).await, 0);
-        assert_eq!(q.enqueue(arm, "main", "c7", &outputs).await, 1);
+        assert_eq!(q.enqueue(x86, "c7", &outputs).await, 0);
+        assert_eq!(q.enqueue(arm, "c7", &outputs).await, 1);
         // Another bookmark deploys only when it is a deploy bookmark.
         let other = q
             .build("deploy", "8:staging:x86_64-linux", Some("staging"))
             .await;
-        assert_eq!(q.enqueue(other, "staging", "c8", &outputs).await, 0);
+        assert_eq!(q.enqueue(other, "c8", &outputs).await, 0);
     }
 
     #[tokio::test]
@@ -2071,6 +2196,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_newest_push_is_deployed_last_without_supersede() {
+        let q = Queue::new("alice/kept").await;
+        let meta = serde_json::json!({ "trigger": "push", "no_supersede": true });
+        let outputs = [output("deploy", meta)];
+        // The first one waits behind nothing, and the last push finds its own waiting last.
+        for (key, commit, queued) in [
+            ("1", "x", 1),
+            ("2", "x", 0),
+            ("3", "y", 1),
+            ("4", "x", 1),
+            ("5", "x", 0),
+        ] {
+            let build = q.build("trunk", key, None).await;
+            assert_eq!(
+                q.enqueue(build, commit, &outputs).await,
+                queued,
+                "push {key}"
+            );
+        }
+        assert_eq!(
+            q.runs().await,
+            [
+                "deploy@x push queued",
+                "deploy@y push queued",
+                "deploy@x push queued"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn builds_count_for_the_bookmark_that_they_were_pushed_to() {
+        let q = Queue::new("alice/renamed").await;
+        let db = &q.f.state.db;
+        deploy_staging(&q.f.state, &q.project).await;
+        let outputs = [output("deploy", serde_json::json!({ "trigger": "push" }))];
+        let staging = q.build("deploy", "3:staging:x86_64-linux", Some("staging"));
+        assert_eq!(q.enqueue(staging.await, "c3", &outputs).await, 1);
+        // Two pushes to `main`, and then `staging` becomes the default bookmark.
+        for seq in [5, 6] {
+            ci_automation::queue_trunk(db, &q.project, seq, "main", None, "c5", true)
+                .await
+                .unwrap();
+        }
+        let builds = "SELECT id FROM sandbox_jobs WHERE kind = 'trunk' ORDER BY id";
+        let builds: Vec<i64> = column(db, builds, []).await.unwrap();
+        assert_eq!(q.enqueue(builds[0], "c5", &outputs).await, 1);
+        let default = "UPDATE projects SET default_bookmark = 'staging'";
+        db.execute_unprepared(default).await.unwrap();
+        let staging =
+            |runs: Vec<String>| runs.into_iter().filter(|run| run.contains("@c3")).collect();
+        supersede_replaced(db, &q.project).await.unwrap();
+        let runs: Vec<String> = staging(q.runs().await);
+        assert_eq!(runs, ["deploy@c3 push queued"]);
+        // The effect of the other build is that of `main`, too.
+        let when = serde_json::json!({ "trigger": "schedule", "when": { "hour": [3] } });
+        let [deploy] = outputs;
+        q.enqueue(builds[1], "c6", &[deploy, output("nightly", when)])
+            .await;
+        let runs: Vec<String> = staging(q.runs().await);
+        assert_eq!(runs, ["deploy@c3 push queued"]);
+        let of = "SELECT bookmark FROM sandbox_jobs WHERE kind = 'effect' AND commit_id = 'c6'";
+        let of: Vec<String> = column(db, of, []).await.unwrap();
+        assert_eq!(of, ["main"]);
+        // Only the default bookmark has schedules.
+        let schedules: Vec<String> = column(db, "SELECT target_name FROM ci_schedules", [])
+            .await
+            .unwrap();
+        assert!(schedules.is_empty());
+    }
+
+    #[tokio::test]
     async fn each_bookmark_of_a_commit_keeps_its_own_effect() {
         let q = Queue::new("alice/targets").await;
         let state = &q.f.state;
@@ -2095,7 +2291,7 @@ mod tests {
             let build = q
                 .build(kind, key, (kind == "deploy").then_some(bookmark))
                 .await;
-            assert_eq!(q.enqueue(build, bookmark, &commit, &outputs).await, 1);
+            assert_eq!(q.enqueue(build, &commit, &outputs).await, 1);
         }
         let runs = list_effects_for_project(&state.db, &q.project, true, None, None, 100);
         let run = runs
@@ -2145,7 +2341,7 @@ mod tests {
             )
             .await;
         }
-        assert_eq!(q.enqueue(x86, "main", "c7", &outputs).await, 0);
+        assert_eq!(q.enqueue(x86, "c7", &outputs).await, 0);
         release_waiting_pushes(&q.f.state).await.unwrap();
         assert!(q.runs().await.is_empty(), "the runner may still take it");
 
@@ -2180,7 +2376,7 @@ mod tests {
         set(arm, "queued", "aarch64-linux").await;
         release_waiting_pushes(&q.f.state).await.unwrap();
         set(arm, "running", "aarch64-linux").await;
-        assert_eq!(q.enqueue(arm, "main", "c7", &outputs).await, 0);
+        assert_eq!(q.enqueue(arm, "c7", &outputs).await, 0);
 
         // The other way round: what waits for a paused runner is not left out.
         let (x86, arm) = (
@@ -2197,7 +2393,7 @@ mod tests {
         ci_runners::set_runner_enabled(db, &runner.runner.id, None, false)
             .await
             .unwrap();
-        assert_eq!(q.enqueue(x86, "main", "c8", &outputs).await, 0);
+        assert_eq!(q.enqueue(x86, "c8", &outputs).await, 0);
         release_waiting_pushes(&q.f.state).await.unwrap();
         assert!(q.runs().await.is_empty());
     }

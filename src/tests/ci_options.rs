@@ -69,14 +69,14 @@ async fn refuses_to_clear_while_a_trunk_job_may_still_save_builds() {
     };
 
     // The first job of a project has not made its cache yet.
-    ci::queue_trunk(&db, &id, 1, None, "bad", true)
+    ci::queue_trunk(&db, &id, 1, "main", None, "bad", true)
         .await
         .unwrap();
     assert!(refusal().await.contains("0 running and 1 queued"));
 
     std::fs::create_dir_all(&cache).unwrap();
     set("running", "1").await;
-    ci::queue_trunk(&db, &id, 2, Some("bad"), "fix", true)
+    ci::queue_trunk(&db, &id, 2, "main", Some("bad"), "fix", true)
         .await
         .unwrap();
     assert!(refusal().await.contains("1 running and 1 queued"));

@@ -293,7 +293,7 @@ pub async fn execute_job<B: SandboxBackend + 'static>(
         ended = &mut run => Ok(ended),
     };
     let mut used = None;
-    if matches!(ended, Err(Lost::Cancelled)) && job.kind == RunnerJobKind::Effect {
+    if ended.is_err() && job.kind == RunnerJobKind::Effect {
         stop.send_replace(true);
         used = tokio::time::timeout(STOP_LIMIT, &mut run).await.ok();
     }
@@ -301,36 +301,46 @@ pub async fn execute_job<B: SandboxBackend + 'static>(
     drop(run);
     let request = match ended {
         Ok(request) => request,
-        Err(Lost::Cancelled) => {
-            tracing::info!(job_id = %job.job_id, "the server cancelled the job");
+        Err(lost) => {
+            tracing::info!(job_id = %job.job_id, ?lost, "the server took the job back; stopped it");
             let mut request = cancelled();
             if let Some(used) = used {
+                // For the audit log, which takes them also when the lease is over.
+                request.effect_result = used.effect_result;
                 request.credential_hits = used.credential_hits;
                 request.ssh_signs = used.ssh_signs;
+            } else if lost == Lost::Gone {
+                return;
             }
             request
         }
-        Err(Lost::Gone) => {
-            tracing::warn!(job_id = %job.job_id, "lost the job's lease; stopped it");
-            return;
-        }
     };
-    let cancelled = request.status == RunnerJobStatus::Cancelled;
+    let is_cancelled = request.status == RunnerJobStatus::Cancelled;
     let request = CompleteRequest {
         elapsed_ms: Some(i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)),
         image_id: Some(backend.image_id().to_owned()),
         ..request
     };
-    if cancelled {
+    if is_cancelled {
         // The lease ends by itself if this does not arrive.
         submit(client, job, request).await;
         return;
     }
+    let late = (job.kind == RunnerJobKind::Effect).then(|| CompleteRequest {
+        // That there is one says that the uses are all.
+        effect_result: Some(request.effect_result.clone().unwrap_or_default()),
+        credential_hits: request.credential_hits.clone(),
+        ssh_signs: request.ssh_signs.clone(),
+        ..cancelled()
+    });
     tokio::select! {
         () = submit(client, job, request) => {}
         _ = &mut lost => {
             // Also after the server took the result, but before its answer was here.
             tracing::info!(job_id = %job.job_id, "the job's lease ended");
+            if let Some(late) = late {
+                submit(client, job, late).await;
+            }
         }
     }
 }

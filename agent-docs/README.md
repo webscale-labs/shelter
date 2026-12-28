@@ -33,6 +33,23 @@ This directory documents Shelter's SeaORM database architecture, entity relation
 - **Time:** a test must hold on a busy machine. Measure parsers with `shelter_testing::thread_time`, not with the clock.
 - **Slow tests:** `RUSTC_BOOTSTRAP=1 target/debug/deps/shelter_server-<hash> -Zunstable-options --report-time` shows the time of each. One without a VM should stay below 2 s.
 
+## Model of the CI job queue
+
+`models/ci_jobs.qnt` states the rules of the job queue in [Quint](https://quint-lang.org): leases, attempts, effects, replaced pushes, runner rights, the audit log, and what a restart, a lost answer or a refused write may do. Its header lists the rules. Change one there and in [operations.md](../docs/operations.md) first, then in the server.
+
+`src/server/ci_model.rs` replays `models/ci_jobs.traces.json` against the server in about a second and compares the rows of the queue after each step, without Quint. After a change of the model, `node scripts/ci-traces.mjs` writes new traces, for which it needs Quint 0.35 (`QUINT=<path>`); a test fails until then. The orders of events that broke a rule once have tests in `src/tests/ci_rules.rs`.
+
+A `val` that ends in `Inv` must always hold, one that ends in `Wit` must be reached in some trace, and each `run` that ends in `Test` is one order of events. With Quint 0.35:
+
+```sh
+quint test models/ci_jobs.qnt
+quint run models/ci_jobs.qnt --max-samples 200000 --max-steps 40 \
+  --invariants $(grep -oE '\w+Inv\b' models/ci_jobs.qnt | sort -u) \
+  --witnesses $(grep -oE '\w+Wit\b' models/ci_jobs.qnt | sort -u)
+```
+
+A new invariant needs a try with its rule broken in a copy of the model: if the simulation doesn't find that, it proves nothing.
+
 ## Database & Treat Sync Workflow
 
 Shelter defines its database models directly with SeaORM 2.0 (`#[sea_orm::model]`) under `src/server/entities/*.rs` and synchronizes tables non-destructively at server startup via `crate::server::db::sync_schema`.

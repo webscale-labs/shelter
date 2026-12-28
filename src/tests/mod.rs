@@ -11,6 +11,7 @@ mod ci_history;
 mod ci_options;
 mod ci_output;
 mod ci_queue;
+mod ci_rules;
 mod collaborators;
 mod conformance;
 mod crud;

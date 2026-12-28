@@ -525,7 +525,17 @@ fn next_run(when_json: &str, now_ms: i64) -> Option<i64> {
 
 /// Queues what `row` schedules and sets its next time, both or neither. Gives whether it was still due.
 async fn fire(state: &AppState, row: &DueRow, now_ms: i64) -> ApiResult<bool> {
-    let commit = latest_passed_trunk(state, &row.project_id, &row.path).await;
+    let commit = match latest_passed_trunk(state, &row.project_id, &row.path).await {
+        Ok(commit) => commit,
+        Err(error) => {
+            let sql = "UPDATE ci_schedules SET last_status = 'error' WHERE id = ?";
+            state
+                .db
+                .execute_raw(statement(sql, [row.id.into()]))
+                .await?;
+            return Err(error);
+        }
+    };
     let next_run = next_run(&row.when_json, now_ms);
     let txn = write_txn(&state.db).await?;
     let claimed = txn
@@ -545,12 +555,8 @@ async fn fire(state: &AppState, row: &DueRow, now_ms: i64) -> ApiResult<bool> {
         return Ok(false);
     }
     let status = match &commit {
-        Err(error) => {
-            tracing::warn!(schedule = row.id, project = row.path, %error, "cannot read trunk for a CI schedule");
-            "error"
-        }
-        Ok(None) => "no_passed_build",
-        Ok(Some(commit)) => match row.kind.as_str() {
+        None => "no_passed_build",
+        Some(commit) => match row.kind.as_str() {
             "hercules_effect" => {
                 let effects = ci_effects::evaluated_effects(&txn, &row.project_id, commit).await?;
                 let evaluated = effects.into_iter().find(|(output, _)| {

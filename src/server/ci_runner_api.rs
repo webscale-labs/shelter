@@ -36,7 +36,7 @@ use treat::axum::response::{IntoResponse, Response};
 use crate::AppState;
 use crate::server::ci::{self, CheckRun, CheckStatus, LiveRunState};
 use crate::server::ci_automation::{
-    self, JOB_ORDER, JOB_ROW, Job, JobKind, Outcome, TrunkArtifacts,
+    self, Holder, JOB_ORDER, JOB_ROW, Job, JobKind, Outcome, TrunkArtifacts,
 };
 use crate::server::ci_cache;
 use crate::server::ci_effects;
@@ -47,7 +47,7 @@ use crate::server::ci_report::read_report;
 use crate::server::ci_runner_files::{
     Uploads, read_published, remove_uploads, sweep_uploads, upload_dir, uploaded_artifacts,
 };
-use crate::server::ci_runners::{self, RunnerRow, TRUSTED};
+use crate::server::ci_runners::{self, RunnerRow};
 use crate::server::ci_scratch;
 use crate::server::ci_shelter_pins;
 use crate::server::db::write_txn;
@@ -64,6 +64,10 @@ const MAX_JSON_BODY: usize = 4 << 20;
 
 /// The result of a job holds its manifest, report, build graph, closures and logs.
 const MAX_COMPLETE_BODY: usize = 24 << 20;
+
+/// How often in a row a job goes to runners that never say that they have it, before it ends: else nobody
+/// would see why it doesn't run.
+const MAX_UNCONFIRMED: i64 = 5;
 
 /// Interval at which the lease reaper scans for expired running leases.
 const LEASE_REAP_INTERVAL: Duration = Duration::from_secs(15);
@@ -101,6 +105,11 @@ impl CiRunnerHub {
         self.job_notify.notify_waiters();
     }
 
+    /// Whether `/complete` works on `job`, whose result is here then.
+    pub(super) fn is_completing(&self, job: i64) -> bool {
+        self.completing.lock().contains_key(&job)
+    }
+
     /// Subscribes to the live output of a remote job of the proposal or scratch run `key`, if one is
     /// currently running. With jobs for several systems it is the one that was queued first.
     pub(crate) fn subscribe_live(
@@ -114,7 +123,7 @@ impl CiRunnerHub {
         Some(job.output.subscribe())
     }
 
-    fn live(&self, job: i64) -> Option<Arc<LiveRunState>> {
+    pub(super) fn live(&self, job: i64) -> Option<Arc<LiveRunState>> {
         Some(self.live.lock().get(&job)?.output.borrow().clone())
     }
 
@@ -222,9 +231,10 @@ pub(super) struct Lease {
     /// Whether the runner said that it has the job. If not, it never started: the answer to its poll got
     /// lost, or the runner stopped at that moment.
     confirmed: bool,
+    /// How often in a row that happened before.
+    unconfirmed: i64,
     expires_at: Option<i64>,
-    /// Whether the runner may still have the job: someone can pause it or take its trust away, and who
-    /// answers for it can lose the right to do that.
+    /// Whether the runner may still have the job, see [`ci_runners::keeps_job`].
     allowed: bool,
 }
 
@@ -237,6 +247,7 @@ impl FromQueryResult for Lease {
             uploader: row.try_get(prefix, "uploader")?,
             running: row.try_get::<String>(prefix, "status")? == "running",
             confirmed: row.try_get(prefix, "lease_confirmed")?,
+            unconfirmed: row.try_get(prefix, "unconfirmed")?,
             expires_at: row.try_get(prefix, "lease_expires_at")?,
             allowed: row.try_get(prefix, "allowed")?,
         })
@@ -247,15 +258,15 @@ impl Lease {
     /// The leases for which `condition` holds.
     fn select(condition: &str) -> String {
         format!(
-            "SELECT {JOB_ROW}, status, runner_id, lease_token_hash, lease_confirmed, lease_expires_at,
+            "SELECT {JOB_ROW}, status, runner_id, lease_token_hash, lease_confirmed, unconfirmed,
+                    lease_expires_at,
                     coalesce((SELECT r.owner_id FROM ci_runners r WHERE r.id = runner_id
                               AND r.scope_project_id IS NOT NULL AND r.owner_id <> 'server'),
                              project_id) AS uploader,
-                    EXISTS (SELECT 1 FROM ci_runners r WHERE r.id = runner_id AND {}
-                            AND (kind <> 'effect' OR {TRUSTED})) AS allowed
+                    {} AS allowed
              FROM sandbox_jobs WHERE {condition} AND lease_token_hash IS NOT NULL
                  AND runner_id IS NOT NULL",
-            ci_runners::active()
+            ci_runners::keeps_job()
         )
     }
 
@@ -265,6 +276,11 @@ impl Lease {
         Self::find_by_statement(statement(sql, [id.into(), hash.into()]))
             .one(db)
             .await
+    }
+
+    /// Whether the job is an effect that may have changed something already.
+    fn started_effect(&self) -> bool {
+        self.job.kind == JobKind::Effect && self.confirmed
     }
 
     /// Where the job's uploads wait for its end. Each attempt has its own.
@@ -540,7 +556,8 @@ async fn refuse_poll(db: &DatabaseConnection, runner: &RunnerRow) -> Response {
     )
 }
 
-/// Leases the most urgent queued job that `runner` may take. One whose inputs it can't get ends.
+/// Leases the most urgent queued job that `runner` may take. One whose inputs it can't get ends, unless the
+/// next try may get them.
 async fn try_claim_job(state: &AppState, runner: &RunnerRow) -> anyhow::Result<Option<ClaimedJob>> {
     // One statement, so that everything still holds when the job starts: two runners can't start two
     // effects of a bookmark, and a poll that began before the runner was disabled or taken over gets
@@ -576,15 +593,22 @@ async fn try_claim_job(state: &AppState, runner: &RunnerRow) -> anyhow::Result<O
                     Some(lease) if lease.allowed => return Ok(Some(claimed)),
                     Some(lease) => {
                         let reason = "The runner may no longer run this job.";
-                        lose_job(state, &lease, None, reason, Vec::new()).await?;
+                        lose_job(state, &lease, Loss::Withdrawn, reason, None).await?;
                     }
                     None => {}
                 }
                 return Ok(None);
             }
+            Err(error) if ci_automation::is_passing(&error) => {
+                if let Some(lease) = Lease::running(&state.db, job.id, &hash).await? {
+                    let reason = format!("This server could not prepare the job: {error:#}.");
+                    lose_job(state, &lease, Loss::Unprepared, &reason, None).await?;
+                }
+                return Err(error);
+            }
             Err(error) => {
                 let outcome = Outcome::without_manifest(CheckStatus::Error, format!("{error:#}"));
-                store_end(state, &job, &hash, outcome, None).await?;
+                store_end(state, &job, Holder::Lost(&hash), outcome, None).await?;
             }
         }
     }
@@ -786,12 +810,14 @@ pub async fn handle_plan(state: &AppState, headers: HeaderMap, job_id: &str, bod
 async fn renew(db: &DatabaseConnection, lease: &Lease) -> Result<bool, DbErr> {
     let renewed = db
         .execute_raw(statement(
-            "UPDATE sandbox_jobs SET lease_expires_at = ?, lease_confirmed = 1
-             WHERE id = ? AND status = 'running' AND lease_token_hash = ?",
+            // The reaper may be ending it since `lease` was read.
+            "UPDATE sandbox_jobs SET lease_expires_at = ?, lease_confirmed = 1, unconfirmed = 0
+             WHERE id = ? AND status = 'running' AND lease_token_hash = ? AND lease_expires_at > ?",
             [
                 lease_end().into(),
                 lease.job.id.into(),
                 lease.hash.as_str().into(),
+                now_millis().into(),
             ],
         ))
         .await?;
@@ -982,18 +1008,15 @@ async fn complete_alone(
     // It may have changed while this request waited.
     let Some(lease) = Lease::running(&state.db, job.id, &lease.hash).await? else {
         // Already completed by a request whose answer got lost, or given to another runner.
-        return Ok(());
+        return record_late_uses(&state.db, lease, &req).await;
     };
     let uses = secret_uses(state, job, &req).await?;
+    let withdrawn = "The runner may no longer run this job.";
     if req.status == RunnerJobStatus::Cancelled || !lease.allowed {
-        lose_job(
-            state,
-            &lease,
-            None,
-            "The runner may no longer run this job.",
-            uses,
-        )
-        .await?;
+        if !lose_job(state, &lease, Loss::Withdrawn, withdrawn, uses).await? {
+            // The reaper was faster.
+            record_late_uses(&state.db, &lease, &req).await?;
+        }
         return Ok(());
     }
 
@@ -1012,9 +1035,10 @@ async fn complete_alone(
             Outcome::without_manifest(CheckStatus::Error, String::new())
         });
     outcome.log = log;
-    outcome.uses = uses;
+    outcome.uses = uses.clone();
     outcome.report = req
         .report_json
+        .clone()
         .and_then(|json| read_report(json.into_bytes(), &mut outcome.log));
     ci::limit_log(&mut outcome.log);
     let graph = remote_graph(job, req.graph_json.as_deref());
@@ -1022,31 +1046,90 @@ async fn complete_alone(
     outcome.elapsed_ms = req
         .elapsed_ms
         .and_then(|ms| i32::try_from(ms.clamp(0, i64::from(i32::MAX))).ok());
-    let image = req.image_id.filter(|_| outcome.manifest.is_some());
-    store_end(state, job, &lease.hash, outcome, image).await?;
+    let image = req.image_id.clone();
+    let image = image.filter(|_| outcome.manifest.is_some());
+    if store_end(state, job, Holder::Runner(&lease.hash), outcome, image).await? {
+        return Ok(());
+    }
+    if let Some(lease) = Lease::running(&state.db, job.id, &lease.hash).await?
+        && ci_automation::persist(|| {
+            lose_job(state, &lease, Loss::Withdrawn, withdrawn, uses.clone())
+        })
+        .await?
+    {
+        return Ok(());
+    }
+    record_late_uses(&state.db, &lease, &req).await
+}
+
+/// How long after the end of an effect its runner may still say what it used.
+const LATE_USES_MS: i64 = 24 * 3600 * 1000;
+
+/// Adds the uses of an effect to the audit log that its runner reports after the end of its `lease`. They
+/// change nothing else, and only the first report counts.
+async fn record_late_uses(
+    db: &DatabaseConnection,
+    lease: &Lease,
+    req: &CompleteRequest,
+) -> anyhow::Result<()> {
+    if lease.job.kind != JobKind::Effect || !knows_uses(req) {
+        return Ok(());
+    }
+    let unknown = "SELECT 1 FROM sandbox_jobs
+                   WHERE id = ? AND lease_token_hash = ? AND status <> 'running'
+                     AND effect_secrets IS NOT NULL AND finished_at > ?";
+    let id = lease.job.id;
+    let since = now_millis() - LATE_USES_MS;
+    let values = || [id.into(), lease.hash.as_str().into(), since.into()];
+    // Most reports are repeated ones, which must not wait for the database's only writer.
+    if !exists(db, unknown, values()).await? {
+        return Ok(());
+    }
+    let (hits, signs) = (&req.credential_hits, &req.ssh_signs);
+    let uses = ci_effects::secret_uses(db, id, hits, signs, true).await?;
+    let txn = write_txn(db).await?;
+    if exists(&txn, unknown, values()).await? {
+        secrets::record_end(&txn, id, Some(&uses)).await?;
+        txn.commit().await?;
+    }
     Ok(())
 }
 
-/// The uses of the project's secrets that the runner reports. An error of the database is one: the
-/// runner then reports again.
+/// Whether the report of an effect says what it used. One that did not stop in time doesn't.
+fn knows_uses(req: &CompleteRequest) -> bool {
+    req.status != RunnerJobStatus::Cancelled
+        || req.effect_result.is_some()
+        || !(req.credential_hits.is_empty() && req.ssh_signs.is_empty())
+}
+
+/// The uses of the project's secrets that the runner reports, `None` if it doesn't know them. An error of the
+/// database is one: the runner then reports again.
 async fn secret_uses(
     state: &AppState,
     job: &Job,
     req: &CompleteRequest,
-) -> Result<Vec<SecretUse>, DbErr> {
+) -> Result<Option<Vec<SecretUse>>, DbErr> {
+    let mut uses = Vec::new();
     if job.kind == JobKind::Effect {
+        if !knows_uses(req) {
+            return Ok(None);
+        }
         let (hits, signs) = (&req.credential_hits, &req.ssh_signs);
-        return ci_effects::secret_uses(&state.db, &job.project_id, hits, signs).await;
+        uses = ci_effects::secret_uses(&state.db, job.id, hits, signs, false).await?;
     }
     if req.credential_hits.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Some(uses));
     }
+    // Also of an effect, whose sources the runner fetched if it had to build it first.
     let hits = req.credential_hits.iter();
     let hits = hits.map(|hit| (hit.rule_id.clone(), hit.hits)).collect();
     match secrets::fetch_credentials_for_project(state, &job.project_id).await {
-        Ok(credentials) => Ok(credentials.map_or_else(Vec::new, |credentials| {
-            secrets::source_fetches(&credentials, &hits)
-        })),
+        Ok(credentials) => {
+            if let Some(credentials) = credentials {
+                uses.extend(secrets::source_fetches(&credentials, &hits));
+            }
+            Ok(Some(uses))
+        }
         Err(error) => match error.downcast::<DbErr>() {
             Ok(error) => Err(error),
             Err(error) => {
@@ -1055,7 +1138,7 @@ async fn secret_uses(
                     ?hits,
                     "could not record the use of the project's credentials: {error:#}"
                 );
-                Ok(Vec::new())
+                Ok(Some(uses))
             }
         },
     }
@@ -1175,16 +1258,16 @@ async fn outcome_of(
     Ok(ended(status).with_manifest(&manifest, changes.as_deref())?)
 }
 
-/// Stores the end of a job that a runner had, and tells who waits for it. Gives whether the runner
-/// with the lease `hash` still had it.
+/// Stores the end of a job that a runner had, and tells who waits for it. Gives whether `holder` still had
+/// it.
 async fn store_end(
     state: &AppState,
     job: &Job,
-    hash: &str,
+    holder: Holder<'_>,
     outcome: Outcome,
     image: Option<String>,
 ) -> anyhow::Result<bool> {
-    if !ci_automation::store_outcome(state, job, Some(hash), outcome, image).await {
+    if !ci_automation::store_outcome(state, job, holder, outcome, image).await {
         return Ok(false);
     }
     state.runner_hub.finish_live(job);
@@ -1195,22 +1278,42 @@ async fn store_end(
     Ok(true)
 }
 
+/// How a runner lost its job.
+#[derive(Clone, Copy)]
+enum Loss {
+    /// Its lease was over at this time.
+    Expired(i64),
+    /// It may no longer have the job.
+    Withdrawn,
+    /// It never got the job, as this server failed.
+    Unprepared,
+}
+
 /// Takes the job of `lease` from its runner, for `reason`: queues it again, or ends it if it ran often
-/// enough. A build of a push that a paused runner had to stop always waits again. With `expired`, only if
-/// the lease has not been renewed since that time. Gives whether the runner still had it.
+/// enough. A build of a push that a paused runner had to stop always waits again. An expired lease ends only
+/// if it has not been renewed since. `uses` are those of secrets that the runner reported. Gives whether the
+/// runner still had the job.
 async fn lose_job(
     state: &AppState,
     lease: &Lease,
-    expired: Option<i64>,
+    loss: Loss,
     reason: &str,
-    uses: Vec<SecretUse>,
+    uses: Option<Vec<SecretUse>>,
 ) -> anyhow::Result<bool> {
     let job = &lease.job;
-    // An effect may have changed something already.
-    let may_have_run = job.kind == JobKind::Effect && lease.confirmed;
-    let again = !may_have_run
-        && (job.tries() < ci_automation::MAX_ATTEMPTS
-            || (expired.is_none() && job.builds_bookmark()));
+    let expired = match loss {
+        Loss::Expired(at) => Some(at),
+        Loss::Withdrawn | Loss::Unprepared => None,
+    };
+    let withdrawn = matches!(loss, Loss::Withdrawn);
+    // Only what a runner started is a try.
+    let again = if lease.started_effect() {
+        false
+    } else if lease.confirmed {
+        job.tries() < ci_automation::MAX_ATTEMPTS || (withdrawn && job.builds_bookmark())
+    } else {
+        withdrawn || lease.unconfirmed + 1 < MAX_UNCONFIRMED
+    };
     if !again {
         if let Some(expired) = expired {
             // From here on the runner can't renew it.
@@ -1227,28 +1330,36 @@ async fn lose_job(
                 return Ok(false);
             }
         }
-        let log = if may_have_run {
+        let log = if lease.started_effect() {
             let sql = "SELECT coalesce(log, '') FROM sandbox_jobs WHERE id = ?";
             let before: Option<String> = scalar(&state.db, sql, [job.id.into()]).await?;
             format!(
                 "{}\n{reason} Effects are not run again by themselves.",
                 before.unwrap_or_default()
             )
-        } else {
+        } else if lease.confirmed {
             format!("{reason} The job ran {} times; not retried.", job.tries())
+        } else {
+            format!(
+                "{reason} No runner started it, {MAX_UNCONFIRMED} times in a row; not tried again."
+            )
         };
         let mut outcome = Outcome::without_manifest(CheckStatus::Error, log);
-        outcome.uses = uses;
-        return store_end(state, job, &lease.hash, outcome, None).await;
+        if uses.is_some() || lease.started_effect() {
+            outcome.uses = uses;
+        }
+        return store_end(state, job, Holder::Lost(&lease.hash), outcome, None).await;
     }
     let txn = write_txn(&state.db).await?;
     let requeued = txn
         .execute_raw(statement(
             "UPDATE sandbox_jobs
              SET status = 'queued', runner_id = NULL, lease_token_hash = NULL,
-                 lease_expires_at = NULL, log = NULL
+                 lease_expires_at = NULL, log = NULL, unconfirmed = ?,
+                 earlier_attempts = earlier_attempts + (lease_confirmed = 0)
              WHERE id = ? AND status = 'running' AND lease_token_hash = ? AND lease_expires_at <= ?",
             [
+                (lease.unconfirmed + i64::from(!lease.confirmed && !withdrawn)).into(),
                 job.id.into(),
                 lease.hash.as_str().into(),
                 expired.unwrap_or(i64::MAX).into(),
@@ -1258,11 +1369,19 @@ async fn lose_job(
     if requeued.rows_affected() == 0 {
         return Ok(false);
     }
+    if job.kind == JobKind::Effect {
+        // A newer push may have replaced it meanwhile.
+        ci_effects::supersede_replaced(&txn, &job.project_id).await?;
+    }
+    let uses = uses.unwrap_or_default();
     secrets::record_uses(&txn, Some(job.id), &job.project_id, &uses).await?;
     txn.commit().await?;
     state.runner_hub.finish_live(job);
     remove_uploads(state, job).await;
-    state.runner_hub.notify_jobs();
+    // What this server can't prepare must not go around all idle runners at once.
+    if !matches!(loss, Loss::Unprepared) {
+        state.runner_hub.notify_jobs();
+    }
     Ok(true)
 }
 
@@ -1296,16 +1415,18 @@ pub async fn handle_ssh_cert(
     })
 }
 
-/// Takes the running jobs of the runner `id` from it, for `reason`.
+/// Takes the jobs of the runner `id` whose leases are void from it, for `reason`, apart from effects that it
+/// started.
 pub(crate) async fn end_leases(state: &AppState, id: &str, reason: &str) -> anyhow::Result<()> {
     let leases = Lease::find_by_statement(statement(
-        Lease::select("status = 'running' AND runner_id = ?"),
-        [id.into()],
+        Lease::select("status = 'running' AND runner_id = ? AND lease_token_hash LIKE ? || '%'"),
+        [id.into(), ci_runners::VOID_LEASE.into()],
     ));
     let mut failed = None;
-    for lease in leases.all(&state.db).await? {
+    let leases = leases.all(&state.db).await?;
+    for lease in leases.iter().filter(|lease| !lease.started_effect()) {
         // The other jobs have to stop too.
-        if let Err(error) = lose_job(state, &lease, None, reason, Vec::new()).await {
+        if let Err(error) = lose_job(state, lease, Loss::Withdrawn, reason, None).await {
             tracing::error!(
                 job = lease.job.id,
                 "could not take a job from its runner: {error:#}"
@@ -1339,20 +1460,24 @@ pub(crate) async fn reap_expired_leases(state: &AppState, now: i64) -> anyhow::R
     let mut count = 0;
     for lease in expired {
         // Its results are here, whatever became of the runner since.
-        if state
-            .runner_hub
-            .completing
-            .lock()
-            .contains_key(&lease.job.id)
-        {
+        if state.runner_hub.is_completing(lease.job.id) {
             continue;
         }
-        let reason = if lease.confirmed {
+        let void = lease.hash.starts_with(ci_runners::VOID_LEASE);
+        let reason = if void {
+            ci_runners::TAKEN_OVER
+        } else if lease.confirmed {
             "The runner stopped answering."
         } else {
             "The runner never confirmed that it got this job."
         };
-        match lose_job(state, &lease, Some(now), reason, Vec::new()).await {
+        // Nobody can renew a void lease.
+        let loss = if void && !lease.started_effect() {
+            Loss::Withdrawn
+        } else {
+            Loss::Expired(now)
+        };
+        match lose_job(state, &lease, loss, reason, None).await {
             Ok(lost) => count += usize::from(lost),
             // The next round tries it again.
             Err(error) => tracing::warn!(
@@ -1593,6 +1718,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_heartbeat_does_not_revive_a_lease_that_the_reaper_ended() {
+        let f = ProjectFixture::new("alice/beat").await;
+        let (db, project) = (&f.state.db, rows::project_id(&*f.project().await));
+        // The heartbeat arrived in time, and then the reaper was faster.
+        db.execute_raw(statement(
+            "INSERT INTO sandbox_jobs (id, project_id, kind, job_key, commit_id, status, runner_id,
+                                       lease_token_hash, lease_expires_at, lease_confirmed)
+             VALUES (7, ?, 'effect', 'one', '01', 'running', 'gone', 'hash', 0, 1)",
+            [project.as_str().into()],
+        ))
+        .await
+        .unwrap();
+        let lease = Lease::running(db, 7, "hash").await.unwrap().unwrap();
+        assert!(!renew(db, &lease).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn runner_poll_isolates_project_scope_systems_and_labels() {
         let f = ProjectFixture::new("alice/demo").await;
         let project_id = rows::project_id(&*f.project().await);
@@ -1651,8 +1793,8 @@ mod tests {
         // Queue trunk job for aarch64-linux
         execute(
             &f.state.db,
-            "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system)
-             VALUES (?, 'trunk', '1:aarch64-linux', ?, 'aarch64-linux')",
+            "INSERT INTO sandbox_jobs (project_id, kind, job_key, bookmark, commit_id, target_system)
+             VALUES (?, 'trunk', '1:aarch64-linux', 'main', ?, 'aarch64-linux')",
             [project_id.as_str().into(), commit_hex.as_str().into()],
         )
         .await;
@@ -1851,6 +1993,9 @@ mod tests {
             .await
             .expect(StatusCode::FORBIDDEN);
 
+        let started = "UPDATE sandbox_jobs SET lease_confirmed = 1";
+        execute(&f.state.db, started, []).await;
+
         // Expire lease in the future -> requeued (attempt 1 < 2)
         let reaped = reap_expired_leases(&f.state, now_millis() + 120_000)
             .await
@@ -1859,6 +2004,8 @@ mod tests {
 
         // Attempt 2 claim
         claim(&f, &runner.token, "x86_64-linux").await;
+
+        execute(&f.state.db, started, []).await;
 
         // Expire lease again -> permanently marked `error`
         let reaped2 = reap_expired_leases(&f.state, now_millis() + 240_000)

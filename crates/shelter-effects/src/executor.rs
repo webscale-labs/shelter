@@ -273,8 +273,10 @@ impl Executor {
         let (updates, changed) = watch::channel(String::new());
         let archive = format!("{ARCHIVE}/effect.tar");
         let ended = tokio::select! {
-            ended = supervise(&sandbox, &archive, &environment, config.timeout_secs, &mut seen.log, updates) => ended,
+            // First, so that an effect whose lease ended while its VM started does nothing.
+            biased;
             () = stop => Ok(Ended { status: RunnerJobStatus::Cancelled, exit_code: None }),
+            ended = supervise(&sandbox, &archive, &environment, config.timeout_secs, &mut seen.log, updates) => ended,
             _ = publish(changed, &*host) => unreachable!("the log's sender lives as long as the effect"),
         };
         seen.hits = sandbox

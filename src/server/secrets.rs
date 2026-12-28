@@ -26,6 +26,7 @@ use crate::server::entities::{project_secret, project_ssh_ca_key, secret_audit_e
 use crate::server::enums::{ProjectSecretKind, SecretAvailability};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::key_file;
+use crate::server::query::{scalar, statement};
 use crate::server::typeid::{ProjectId, ProjectSecretId, SecretAuditId};
 
 const KEY_FILE: &str = "secrets.key";
@@ -33,7 +34,7 @@ const KEY_FILE: &str = "secrets.key";
 const ENVELOPE_V1: u8 = 0x01;
 const NONCE_LEN: usize = 12;
 const MAX_SECRET_VALUE_BYTES: usize = 64 << 10;
-const MAX_ALLOWED_HOSTS: usize = 32;
+pub(crate) const MAX_ALLOWED_HOSTS: usize = 32;
 const MAX_SECRETS_PER_PROJECT: u64 = 128;
 
 const FORBIDDEN_HEADERS: &[&str] = &[
@@ -566,8 +567,51 @@ pub(crate) struct SecretUse {
     pub hits: u64,
 }
 
-/// Writes what `job` used to the audit log, and when to the secrets. In one transaction with the end of the
-/// job, so that neither is there without the other.
+/// The `action` of a secret in the audit log that a run had, when nobody could say whether it used it.
+const USE_UNKNOWN: &str = "use_unknown";
+
+/// The secrets that the effect `job` was given, by ID and name, until the audit log has what it used.
+pub(crate) async fn given(
+    db: &impl ConnectionTrait,
+    job: i64,
+) -> Result<Vec<(ProjectSecretId, String)>, DbErr> {
+    let sql = "SELECT coalesce(effect_secrets, '[]') FROM sandbox_jobs WHERE id = ?";
+    let given: Option<String> = scalar(db, sql, [job.into()]).await?;
+    serde_json::from_str(given.as_deref().unwrap_or("[]"))
+        .map_err(|error| DbErr::Json(error.to_string()))
+}
+
+/// Writes what the job `id` used to the audit log, in one transaction with its end, so that neither is there
+/// without the other. Without `uses`, as its runner is lost, these are the secrets that it had.
+pub(crate) async fn record_end(
+    txn: &impl ConnectionTrait,
+    id: i64,
+    uses: Option<&[SecretUse]>,
+) -> Result<(), DbErr> {
+    let sql = "SELECT project_id FROM sandbox_jobs WHERE id = ?";
+    let Some(project): Option<ProjectId> = scalar(txn, sql, [id.into()]).await? else {
+        return Ok(());
+    };
+    if let Some(uses) = uses {
+        record_uses(txn, Some(id), &project, uses).await?;
+        let known = "UPDATE sandbox_jobs SET effect_secrets = NULL WHERE id = ?";
+        txn.execute_raw(statement(known, [id.into()])).await?;
+        return Ok(());
+    }
+    let unknown = given(txn, id).await?;
+    let unknown = unknown.into_iter().map(|(id, name)| SecretUse {
+        secret_id: Some(id),
+        name,
+        host: String::new(),
+        port: 0,
+        action: USE_UNKNOWN.to_owned(),
+        hits: 0,
+    });
+    let unknown: Vec<SecretUse> = unknown.collect();
+    record_uses(txn, Some(id), &project, &unknown).await
+}
+
+/// Writes what `job` used to the audit log, and when to the secrets.
 pub(crate) async fn record_uses(
     db: &impl ConnectionTrait,
     job: Option<i64>,
@@ -598,7 +642,7 @@ pub(crate) async fn record_uses(
         }
         .insert(db)
         .await?;
-        if let Some(secret) = secret {
+        if let Some(secret) = secret.filter(|_| used.hits > 0) {
             let mut active = secret.into_active_model();
             active.last_used_at = Set(Some(now));
             active.update(db).await?;

@@ -29,10 +29,10 @@ use crate::server::ci_manifest::{
     packages_to_build, parse_manifest,
 };
 use crate::server::db::write_txn;
+use crate::server::error::ApiError;
 use crate::server::nix_diff::ClosureSnapshot;
 use crate::server::project::Project;
-use crate::server::projects::project_of_job;
-use crate::server::query::{exists, scalar, statement};
+use crate::server::query::{column, exists, scalar, statement};
 use crate::server::scip_index::{self, ScipResult};
 use crate::server::secrets::{self, SecretUse};
 use crate::server::storage::now_millis;
@@ -70,6 +70,12 @@ const MAX_QUEUED_EVALUATIONS: i64 = 32;
 /// its ID: that of a deleted job must never become another one's.
 ///
 /// - `lease_confirmed`: the runner said that it has the job. Before that, it did nothing with it.
+/// - `unconfirmed`: how often in a row a runner took the job and never said that it has it.
+/// - `effect_secrets`: the ID and name of each secret that an effect got, until the audit log has what it
+///   used.
+/// - `bookmark`: of a build or an effect, the bookmark that was pushed to.
+/// - `trunk_seq`: the push of an effect, or the newest one that it stands for, and that of the build which
+///   decided about the effects of its push.
 /// - `effect_cert_key`: the public key that has the certificate of `effect_cert_issued_attempt`.
 /// - `cache_failures`: the additions to the binary cache in a row that came to nothing, with this one once
 ///   it is over.
@@ -113,6 +119,8 @@ pub(crate) const SCHEMA: &[&str] = &["CREATE TABLE IF NOT EXISTS sandbox_jobs (
      effects_ready INTEGER NOT NULL DEFAULT 0,
      finished_at INTEGER,
      lease_confirmed INTEGER NOT NULL DEFAULT 0,
+     unconfirmed INTEGER NOT NULL DEFAULT 0,
+     effect_secrets TEXT,
      effect_cert_key TEXT,
      cache_failures INTEGER NOT NULL DEFAULT 0,
      UNIQUE (project_id, kind, job_key)
@@ -123,6 +131,8 @@ pub(crate) const SCHEMA: &[&str] = &["CREATE TABLE IF NOT EXISTS sandbox_jobs (
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_evaluated ON sandbox_jobs (project_id, target_system, id) WHERE kind = 'trunk' AND manifest IS NOT NULL",
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_proposal ON sandbox_jobs (proposal_id, commit_id, id)",
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_bookmark ON sandbox_jobs (project_id, bookmark, kind, status, id)",
+        // Whether a newer push to a bookmark has passed its builds.
+        "CREATE INDEX IF NOT EXISTS sandbox_jobs_pushes ON sandbox_jobs (project_id, bookmark, trunk_seq) WHERE trunk_seq IS NOT NULL",
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_lease ON sandbox_jobs (status, lease_expires_at) WHERE status = 'running'",
 ];
 
@@ -132,9 +142,16 @@ pub(super) const MAX_ATTEMPTS: i64 = 2;
 /// Ends or requeues the jobs that ran in this server's process when it stopped. Those of remote runners
 /// go on: their leases end if their runners are gone too.
 pub(crate) async fn recover(db: &DatabaseConnection) -> Result<(), DbErr> {
+    let txn = write_txn(db).await?;
+    let effects = "SELECT id FROM sandbox_jobs
+                   WHERE status = 'running' AND runner_id IS NULL AND kind = 'effect'";
+    let effects: Vec<i64> = column(&txn, effects, []).await?;
+    for effect in effects {
+        secrets::record_end(&txn, effect, None).await?;
+    }
     // An effect may have changed something already, and a job that was running at every crash may
     // be what causes them.
-    db.execute_raw(statement(
+    txn.execute_raw(statement(
         "UPDATE sandbox_jobs
          SET status = 'error', finished_at = ?, cache_failures = cache_failures + (kind = 'cache'),
              log = CASE kind WHEN 'effect'
@@ -144,13 +161,13 @@ pub(crate) async fn recover(db: &DatabaseConnection) -> Result<(), DbErr> {
         [now_millis().into(), MAX_ATTEMPTS.into()],
     ))
     .await?;
-    db.execute_raw(statement(
+    txn.execute_raw(statement(
         "UPDATE sandbox_jobs SET status = 'queued', log = NULL
          WHERE status = 'running' AND runner_id IS NULL",
         [],
     ))
     .await?;
-    Ok(())
+    txn.commit().await
 }
 
 /// The key of the job on `system` that `key` queues, on each system one.
@@ -162,12 +179,14 @@ pub(super) fn job_key(key: &str, system: &str) -> String {
     }
 }
 
-/// Queues the build of `after`, the new tip of the default bookmark, for every system that has a runner.
+/// Queues the build of `after`, the new tip of the default bookmark `bookmark`, for every system that has a
+/// runner.
 /// `local` says whether this server runs jobs itself.
 pub(crate) async fn queue_trunk(
     tx: &impl ConnectionTrait,
     project: &ProjectId,
     seq: u64,
+    bookmark: &str,
     before: Option<&str>,
     after: &str,
     local: bool,
@@ -175,11 +194,13 @@ pub(crate) async fn queue_trunk(
     let systems = super::ci_runners::eligible_systems(tx, project, local).await?;
     for system in systems {
         tx.execute_raw(statement(
-            "INSERT INTO sandbox_jobs (project_id, kind, job_key, before_commit, commit_id, target_system)
-             VALUES (?, 'trunk', ?, ?, ?, ?) ON CONFLICT (project_id, kind, job_key) DO NOTHING",
+            "INSERT INTO sandbox_jobs
+                 (project_id, kind, job_key, bookmark, before_commit, commit_id, target_system)
+             VALUES (?, 'trunk', ?, ?, ?, ?, ?) ON CONFLICT (project_id, kind, job_key) DO NOTHING",
             [
                 project.as_str().into(),
                 job_key(&seq.to_string(), &system).into(),
+                bookmark.into(),
                 before.into(),
                 after.into(),
                 system.into(),
@@ -475,9 +496,9 @@ fn local_job() -> String {
 }
 
 /// Starts the next job for this server's own runner.
-async fn claim_next(db: &DatabaseConnection) -> Result<Option<Job>, DbErr> {
+pub(super) async fn claim_next(db: &DatabaseConnection) -> Result<Option<Job>, DbErr> {
     let sql = format!(
-        "UPDATE sandbox_jobs SET status = 'running', attempt = attempt + 1, log = NULL
+        "UPDATE sandbox_jobs SET status = 'running', attempt = attempt + 1, unconfirmed = 0, log = NULL
          WHERE id = (SELECT j.id FROM sandbox_jobs j WHERE {} ORDER BY {JOB_ORDER} LIMIT 1)
          RETURNING {JOB_ROW}",
         local_job()
@@ -525,10 +546,12 @@ pub(crate) async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<b
         .manifest
         .is_some()
         .then(|| runner.machine.image_id().to_owned());
-    let stored = store_outcome(state, &job, None, outcome, image).await;
+    let stored = store_outcome(state, &job, Holder::Server, outcome, image).await;
     ci::collect_caches(state, runner).await;
     if stored {
         finished(state, &job).await;
+        // The effects of the push may wait now, for any runner.
+        state.runner_hub.notify_jobs();
     }
     Ok(true)
 }
@@ -564,20 +587,60 @@ pub(super) async fn run_while_wanted<T: Send + 'static>(
     }
 }
 
-/// Ends `job` with `outcome`, if it still runs under `lease`, the hash of a remote runner's lease token.
-/// Gives whether it did. Tries until the database takes it: a job that stays `running` holds up others, and
-/// nothing else would end it. After [`STORE_TRIES`], an error is tried too.
+/// Whether `error` is one of this server, such as a busy database, which the next try may not have.
+pub(super) fn is_passing(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<DbErr>()
+            || cause
+                .downcast_ref::<ApiError>()
+                .is_some_and(|error| error.status.is_server_error())
+    })
+}
+
+/// Does `work`, which a job needs before it starts or to get rid of its runner, up to [`STORE_TRIES`] times while its
+/// errors [may pass](is_passing).
+pub(super) async fn persist<T, F: Future<Output = anyhow::Result<T>>>(
+    work: impl Fn() -> F,
+) -> anyhow::Result<T> {
+    let mut pause = STORE_PAUSE;
+    for _ in 1..STORE_TRIES {
+        match work().await {
+            Err(error) if is_passing(&error) => {
+                tracing::warn!("the database is busy; trying again for a CI job: {error:#}");
+            }
+            done => return done,
+        }
+        tokio::time::sleep(pause).await;
+        pause *= 2;
+    }
+    work().await
+}
+
+/// Who has the job that ends. Remote runners have it by the hash of their lease token.
+#[derive(Clone, Copy)]
+pub(super) enum Holder<'a> {
+    Server,
+    /// Gave the result, which counts only while it may have the job.
+    Runner(&'a str),
+    /// Lost the job, and this server ends it.
+    Lost(&'a str),
+}
+
+/// Ends `job` with `outcome`, if `holder` still has it. Gives whether it did. Tries until the database
+/// takes it: a job that stays `running` holds up others, and nothing else would end it. After
+/// [`STORE_TRIES`], an error is tried too. The effects of a push that passed are queued in the same
+/// transaction, as they must not run if the build ends otherwise.
 pub(super) async fn store_outcome(
     state: &AppState,
     job: &Job,
-    lease: Option<&str>,
+    holder: Holder<'_>,
     mut outcome: Outcome,
     image: Option<String>,
 ) -> bool {
     ci::limit_log(&mut outcome.log);
     let mut pause = STORE_PAUSE;
     for tries in 1u32.. {
-        let whole = try_store_outcome(state, job, lease, outcome.clone(), image.clone());
+        let whole = try_store_outcome(state, job, holder, outcome.clone(), image.clone());
         let error = match whole.await {
             Ok(stored) => return stored,
             Err(error) => error,
@@ -600,7 +663,7 @@ pub(super) async fn store_outcome(
                     ),
                 )
             };
-            if let Ok(stored) = try_store_outcome(state, job, lease, lost, None).await {
+            if let Ok(stored) = try_store_outcome(state, job, holder, lost, None).await {
                 return stored;
             }
         }
@@ -613,21 +676,28 @@ pub(super) async fn store_outcome(
 async fn try_store_outcome(
     state: &AppState,
     job: &Job,
-    lease: Option<&str>,
+    holder: Holder<'_>,
     outcome: Outcome,
     image: Option<String>,
-) -> Result<bool, DbErr> {
+) -> anyhow::Result<bool> {
+    let (lease, counts) = match holder {
+        Holder::Server => (None, "TRUE".to_owned()),
+        Holder::Runner(lease) => (Some(lease), super::ci_runners::keeps_job()),
+        Holder::Lost(lease) => (Some(lease), "TRUE".to_owned()),
+    };
     // That of a scratch run is part of its log.
     let report = outcome.report.filter(|_| job.kind == JobKind::Proposal);
     let txn = write_txn(&state.db).await?;
     let stored = txn
         .execute_raw(statement(
-            "UPDATE sandbox_jobs
-             SET status = ?, manifest = ?, changes = ?, log = ?, image_id = ?, build_graph = ?,
-                 eval_stats = ?, report = ?, elapsed_ms = ?, result_json = COALESCE(?, result_json), finished_at = ?,
-                 lease_expires_at = NULL,
-                 cache_failures = CASE WHEN kind <> 'cache' OR ? THEN 0 ELSE cache_failures + 1 END
-             WHERE id = ? AND status = 'running' AND lease_token_hash IS ?",
+            format!(
+                "UPDATE sandbox_jobs
+                 SET status = ?, manifest = ?, changes = ?, log = ?, image_id = ?, build_graph = ?,
+                     eval_stats = ?, report = ?, elapsed_ms = ?, result_json = COALESCE(?, result_json),
+                     finished_at = ?, lease_expires_at = NULL,
+                     cache_failures = CASE WHEN kind <> 'cache' OR ? THEN 0 ELSE cache_failures + 1 END
+                 WHERE id = ? AND status = 'running' AND lease_token_hash IS ? AND {counts}"
+            ),
             [
                 sea_orm::ActiveEnum::to_value(&outcome.status).into(),
                 outcome.manifest.into(),
@@ -648,7 +718,18 @@ async fn try_store_outcome(
         .await?;
     let stored = stored.rows_affected() > 0;
     if stored {
-        secrets::record_uses(&txn, Some(job.id), &job.project_id, &outcome.uses).await?;
+        secrets::record_end(&txn, job.id, outcome.uses.as_deref()).await?;
+        if outcome.status == CheckStatus::Passed && job.builds_bookmark() {
+            let local = state.ci.is_some();
+            super::ci_effects::enqueue_effects_for_push(&txn, job.id, local).await?;
+            if job.kind == JobKind::Trunk {
+                txn.execute_raw(statement(
+                    "UPDATE ci_projects SET cache_held = 0 WHERE project_id = ? AND cache_held = 1",
+                    [job.project_id.as_str().into()],
+                ))
+                .await?;
+            }
+        }
     }
     txn.commit().await?;
     Ok(stored)
@@ -697,8 +778,8 @@ pub(super) struct Outcome {
     pub(super) elapsed_ms: Option<i32>,
     /// Whether a cache job added a derivation, or tried one that counts.
     pub(super) progress: bool,
-    /// What the job used of the project's secrets, for the audit log.
-    pub(super) uses: Vec<SecretUse>,
+    /// What the job used of the project's secrets, for the audit log. `None` if nobody can say.
+    pub(super) uses: Option<Vec<SecretUse>>,
 }
 
 impl Outcome {
@@ -714,7 +795,7 @@ impl Outcome {
             report: None,
             elapsed_ms: None,
             progress: false,
-            uses: Vec::new(),
+            uses: Some(Vec::new()),
         }
     }
 
@@ -777,7 +858,7 @@ impl JobVm {
         access: CacheAccess,
         updates: Option<&RunUpdates>,
     ) -> anyhow::Result<Option<Self>> {
-        let checkout = ci::export_source(state, &job.project_id, commit).await?;
+        let checkout = persist(|| ci::export_source(state, &job.project_id, commit)).await?;
         if !checkout.has_nix_entrypoint()? {
             return Ok(None);
         }
@@ -1121,8 +1202,8 @@ pub(super) struct TrunkArtifacts {
 }
 
 /// What follows a trunk or deploy build that ended as `status`, on whichever runner: records the
-/// outputs, stages the closures of effects, stores the code index, and queues the effects. Gives the
-/// job's status, and adds to its `log`.
+/// outputs, stages the closures of effects, and stores the code index. Gives the job's status, and adds to
+/// its `log`. The effects are queued with the end of the job, see [`store_outcome`].
 pub(super) async fn finish_trunk_job(
     state: &AppState,
     project: &Project,
@@ -1161,6 +1242,8 @@ pub(super) async fn finish_trunk_job(
     if has_eval_error(manifest, &job.target_system) {
         return Ok(CheckStatus::Failed);
     }
+    // Else the end of the job could never be stored.
+    super::ci_effects::effects_of(&manifest.outputs)?;
     for (derivation, closure) in &artifacts.effects {
         super::ci_effects::stage_effect_closure(
             state,
@@ -1171,41 +1254,6 @@ pub(super) async fn finish_trunk_job(
         )
         .await
         .with_context(|| format!("Could not keep the closure of the effect {derivation}"))?;
-    }
-    let bookmark = match &job.bookmark {
-        Some(bookmark) => bookmark.clone(),
-        None => {
-            project_of_job(&state.db, &job.project_id)
-                .await?
-                .default_bookmark
-        }
-    };
-    // An effect may start before this job has ended, and finds its derivation here.
-    state
-        .db
-        .execute_raw(statement(
-            "UPDATE sandbox_jobs SET manifest = ? WHERE id = ?",
-            [serde_json::to_string(manifest)?.into(), job.id.into()],
-        ))
-        .await?;
-    super::ci_effects::enqueue_effects_for_push(
-        state,
-        &job.project_id,
-        &bookmark,
-        &job.commit_id,
-        job.id,
-        &manifest.outputs,
-    )
-    .await
-    .context("Could not queue the effects")?;
-    if job.kind == JobKind::Trunk {
-        state
-            .db
-            .execute_raw(statement(
-                "UPDATE ci_projects SET cache_held = 0 WHERE project_id = ? AND cache_held = 1",
-                [job.project_id.as_str().into()],
-            ))
-            .await?;
     }
     Ok(CheckStatus::Passed)
 }
@@ -1650,7 +1698,7 @@ pub(super) mod tests {
         let f = crate::tests::fixture::ProjectFixture::new("alice/local").await;
         let project = project_id(&*f.project().await);
         let db = &f.state.db;
-        queue_trunk(db, &project, 1, None, "00", true)
+        queue_trunk(db, &project, 1, "main", None, "00", true)
             .await
             .unwrap();
         db.execute_unprepared(
@@ -1696,6 +1744,7 @@ pub(super) mod tests {
             &f.state.db,
             &project_id,
             7,
+            "main",
             None,
             "0000000000000000000000000000000000000007",
             true,

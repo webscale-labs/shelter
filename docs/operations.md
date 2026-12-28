@@ -616,7 +616,7 @@ do that:
 | from `shelter-server runner create` | never: the operator of the server answers for it |
 
 A stopped runner gets no more jobs, sources, secrets or certificates, and nothing that it still sends counts,
-also of a job that it is running. That job waits for another runner, except for an effect, which ends with an error. The
+also of a job that it is running, except for the project's secrets that it used, which the audit log gets. That job waits for another runner, except for an effect, which ends with an error. The
 runner can keep what it has already received, so replace the secrets that such a person could read.
 
 The settings show why a runner is stopped. Another maintainer, or an admin for runners of all projects, can **take
@@ -651,12 +651,14 @@ never had a runner, on a server without sandbox CI, merges without checks.
   * Builds of a push stay queued until there is a runner for that system again. The push deploys without them.
   * Evaluations go to another system. Without one, a visit to the Flake page starts them again later.
   * Other jobs, such as proposal checks and effects, end with an error that says so. Start them again by hand.
-* A paused runner takes no jobs. What it was running stops and waits again, except for effects, and what waits for
-  it stays until you resume or delete it. A push whose build waits doesn't deploy until then. While all runners for a
+* A paused runner takes no jobs, and what waits for it stays until you resume or delete it. A push whose build waits doesn't deploy until then. While all runners for a
   system are paused or stopped, new proposals still get checks for it, which wait, but new pushes get no builds.
-* A runner that gets no answer from the server for a minute stops its job, and so does one that is disabled or
-  deleted. The job then goes to another runner once. Effects are the exception, as they may have changed something:
-  they end with an error and don't run again by themselves.
+* A runner that gets no answer from the server for a minute stops its job, and so does one that is paused, stopped or
+  deleted. A result that the server could not store before that doesn't count either. The job then goes to another
+  runner, but starts at most twice. A build of a push starts again however often you pause its runner. Effects are
+  the exception, as they may have changed something: they end with an error and don't run again by themselves.
+* If someone takes over a runner that runs an effect, the next effect of that bookmark waits up to a minute and a
+  quarter, as the old machine may only notice then.
 * A runner that gets SIGTERM or Ctrl-C takes no new jobs and stops once its running ones have ended, so that a
   restart doesn't cut a deployment off. The NixOS module gives it `stopTimeoutSecs` for that, 2 hours by default.
   A unit of your own needs `KillMode=mixed` and a long `TimeoutStopSec=`.
@@ -666,9 +668,12 @@ never had a runner, on a server without sandbox CI, merges without checks.
   nothing for a minute, stays below 256 KiB a second on average after its first minute, or takes longer than half an
   hour.
 * Restarting the server doesn't interrupt jobs on remote runners, if it answers again within that minute. The runner sends
-  what the restart cut off again, also the result of a job.
+  what the restart cut off again, also the result of a job. A result that arrives twice counts once.
+* While the database takes no writes, the server keeps a result and tries again. If only the result can't be stored, the
+  job ends with an error that says so.
 * A runner starts a job once the server knows that it has it. If either of them stops right before, the job goes back
-  to the queue, also an effect.
+  to the queue, also an effect, and that is no start. After five times in a row it ends with an error, so that you see
+  why it doesn't run.
 * The server signs what a runner sends for trunk with the project's cache key, after checking that every file has
   the hash it claims. It can't check that the runner built it from the source, so add only machines you trust to
   build.
@@ -839,6 +844,9 @@ gets ones that stay the same.
 Each effect runs in a virtual machine of its own, as its own builder, with the
 environment of its derivation. One effect of a bookmark runs at a time. A newer
 push replaces those that still wait, except effects with `noSupersede = true`.
+If the newer push is of the same commit, an effect that already runs counts for both.
+If the build of an older push passes after that of a newer one, it doesn't change the
+schedules, and only its effects with `noSupersede = true` run.
 An effect never runs again by itself after an error, since it may have done part
 of its work. Maintainers can retry it, or roll back to a commit whose effect passed.
 
@@ -871,7 +879,10 @@ The project's settings have what effects may use:
 
 The log and the names of secrets and hosts are for people who may see the commit's
 CI output, and the names only for maintainers. Each use of a secret, and each SSH
-signature, is a row in the project's audit log. State files (`getStateFile` and
+signature, is a row in the project's audit log. If a runner is lost, or the server
+stops, while it runs an effect, nobody knows what that used: the log then has each secret that
+it was given, with its use as unknown. What the runner still reports in the next 24 hours is added,
+unless someone took it over. State files (`getStateFile` and
 `putStateFile`, up to 16 MiB each) lie in `effect-state/` of the project in the data
 directory, also with S3 storage: back them up with the rest of it.
 

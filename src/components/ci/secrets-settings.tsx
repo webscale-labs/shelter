@@ -150,7 +150,9 @@ export function SecretsSettingsSection({
                   <span>
                     <span className="font-mono font-semibold">{use.name}</span>{" "}
                     <span className="text-muted-foreground">
-                      {use.action} → {use.host}:{use.port} ({use.hitCount}×)
+                      {use.action === "use_unknown"
+                        ? "available to a lost run, use unknown"
+                        : `${use.action} → ${use.host}:${use.port} (${use.hitCount}×)`}
                     </span>
                   </span>
                   <Time value={use.createdAt} className="text-muted-foreground" />

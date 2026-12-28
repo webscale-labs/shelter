@@ -21,6 +21,7 @@ use tokio::io::AsyncWriteExt as _;
 use super::ci::{
     CacheAccess, CheckRun, CheckStatus, Checked, Checkout, LiveRunState, RunUpdates, Runner,
 };
+use super::ci_automation::persist;
 use super::ci_effects::repository_info;
 use super::ci_graph::BuildGraph;
 use super::ci_options::CiOptions;
@@ -145,9 +146,13 @@ pub(super) async fn start(
     access: CacheAccess,
 ) -> anyhow::Result<PreparedGuest> {
     let project = checkout.project_id();
-    let repository = repository_info(state, &project, &checkout.commit, bookmark).await?;
-    let inputs = job_inputs(state, &project, &checkout.commit).await?;
-    let exported = export_shelter_trees(state, &inputs.shelter).await?;
+    let prepare = async || {
+        let repository = repository_info(state, &project, &checkout.commit, bookmark).await?;
+        let inputs = job_inputs(state, &project, &checkout.commit).await?;
+        let exported = export_shelter_trees(state, &inputs.shelter).await?;
+        anyhow::Ok((repository, inputs, exported))
+    };
+    let (repository, inputs, exported) = persist(prepare).await?;
     let trees = exported.iter().map(|tree| PinnedTree {
         path: tree.path(),
         nar_hash: tree.nar_hash.clone(),

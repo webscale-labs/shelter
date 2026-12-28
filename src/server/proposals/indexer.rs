@@ -739,7 +739,8 @@ impl Run<'_> {
         if let Some(op) = moves {
             if let Some(trunk) = trunk_move(op) {
                 let before = trunk.before.as_deref();
-                ci::queue_trunk(&txn, project_id, seq, before, &trunk.after, self.local).await?;
+                let (bookmark, after) = (&op.default_bookmark, &trunk.after);
+                ci::queue_trunk(&txn, project_id, seq, bookmark, before, after, self.local).await?;
                 queued_any = true;
             }
             queued_any |=

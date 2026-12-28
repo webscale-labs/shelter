@@ -15,6 +15,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::{Args, Subcommand};
@@ -347,8 +348,18 @@ pub(crate) async fn create_runner(
     Ok(CreatedCiRunner { token, runner })
 }
 
+/// How long a takeover waits for the old jobs of the runner to be free.
+const END_LEASES: Duration = Duration::from_secs(5);
+
+/// What the lease tokens of a runner that was taken over become, before the ID of the job.
+pub(crate) const VOID_LEASE: &str = "ended:";
+/// Why a job of such a runner is lost.
+pub(crate) const TAKEN_OVER: &str = "Someone else took the runner over.";
+
 /// Makes the user `owner` answer for the runner `id`, with a new token: whoever answered for it until
-/// now may still know the old one, and hold its machine. The jobs it has go back to the queue.
+/// now may still know the old one, and hold its machine. The jobs it has go back to the queue. An effect
+/// that it started ends with its lease: the old machine may not know before that it has to stop, and the
+/// next effect of the bookmark must not run beside it.
 pub(crate) async fn take_over_runner(
     state: &AppState,
     id: &str,
@@ -376,14 +387,24 @@ pub(crate) async fn take_over_runner(
     }
     // The tokens of its leases would work again as well.
     txn.execute_raw(statement(
-        "UPDATE sandbox_jobs SET lease_token_hash = 'ended:' || id
-         WHERE runner_id = ? AND status = 'running'",
-        [id.into()],
+        "UPDATE sandbox_jobs SET lease_token_hash = ? || id WHERE runner_id = ? AND status = 'running'",
+        [VOID_LEASE.into(), id.into()],
     ))
     .await?;
     let runner = summary(&txn, id).await?;
     txn.commit().await?;
-    ci_runner_api::end_leases(state, id, "Someone else took the runner over.").await?;
+    // Only this answer has the token, so nothing after the commit may keep it back. What is left of the
+    // leases ends with their time.
+    let (state, id) = (state.clone(), id.to_owned());
+    let ended = tokio::spawn(async move {
+        if let Err(error) = ci_runner_api::end_leases(&state, &id, TAKEN_OVER).await {
+            tracing::warn!(
+                runner = id,
+                "could not end the leases of a runner yet: {error:#}"
+            );
+        }
+    });
+    let _ = tokio::time::timeout(END_LEASES, ended).await;
     Ok(CreatedCiRunner { token, runner })
 }
 
@@ -504,6 +525,16 @@ pub(crate) fn local_serves(project: &str) -> String {
     format!(
         "NOT EXISTS (SELECT 1 FROM ci_projects asks
                      WHERE asks.project_id = {project} AND asks.required_labels <> '[]')"
+    )
+}
+
+/// The condition that the runner that has a row of `sandbox_jobs` may keep the job. Someone can pause it or
+/// take its trust away, and who answers for it can lose the right to do that.
+pub(crate) fn keeps_job() -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM ci_runners r WHERE r.id = runner_id AND {}
+                 AND (kind <> 'effect' OR {TRUSTED}))",
+        active()
     )
 }
 

@@ -18,7 +18,8 @@ pub struct Model {
     pub job_id: Option<i64>,
     pub host: String,
     pub port: i32,
-    /// Lowercase header name (HTTP), `"ssh_sign"` (SSH agent), or `"file_mount"` (File secret).
+    /// Lowercase header name (HTTP), `"ssh_sign"` (SSH agent), `"file_mount"` (File secret), or
+    /// `"use_unknown"`: a run had it that never said what it used.
     pub action: String,
     pub hit_count: i64,
     pub created_at: DateTimeUtc,
