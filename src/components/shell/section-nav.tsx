@@ -11,7 +11,7 @@ import {
   tabsListVariants,
   tabsTriggerVariants,
 } from "@/components/ui/tabs";
-import { cn, prefersReducedMotion } from "@/lib/utils";
+import { cn, isPlainClick, prefersReducedMotion } from "@/lib/utils";
 
 import type { NavItem } from "./types";
 
@@ -136,17 +136,7 @@ export function SectionNav({
   }, [scroll, shown]);
 
   function follow(event: React.MouseEvent<HTMLAnchorElement>, item: SectionNavItem) {
-    if (
-      event.defaultPrevented ||
-      event.button !== 0 ||
-      event.metaKey ||
-      event.ctrlKey ||
-      event.shiftKey ||
-      event.altKey ||
-      item.id === active
-    ) {
-      return;
-    }
+    if (event.defaultPrevented || !isPlainClick(event) || item.id === active) return;
     event.preventDefault();
     if (item.id === shown) return;
     const pick = { from: active, id: item.id };

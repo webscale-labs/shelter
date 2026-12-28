@@ -117,6 +117,16 @@ pub async fn project_path<'a>(
     Ok(path)
 }
 
+/// The row of the project at `path`: fails as [`project_path`] does.
+pub async fn readable_path(
+    state: &AppState,
+    user: &UserId,
+    path: &str,
+) -> ApiResult<project::Model> {
+    let path = project_path(state, user, path).await?;
+    readable(&state.db, user, path.as_str()).await
+}
+
 /// The row of the project at `path`, which `user` must maintain: fails as [`project_path`] does, or with
 /// `403` and `refusal`.
 pub async fn maintained(
@@ -125,8 +135,7 @@ pub async fn maintained(
     path: &str,
     refusal: &str,
 ) -> ApiResult<project::Model> {
-    let path = project_path(state, &user.id, path).await?;
-    let project = readable(&state.db, &user.id, path.as_str()).await?;
+    let project = readable_path(state, &user.id, path).await?;
     if !can_maintain(&state.db, &project.id, user).await? {
         return Err(ApiError::forbidden(refusal));
     }

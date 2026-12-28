@@ -116,19 +116,9 @@ pub struct GitPin {
     pub ref_name: Option<String>,
 }
 
-/// An exact pinned GitLab input (`type = "gitlab"`).
+/// An exact pinned GitLab or SourceHut input (`type = "gitlab"` or `"sourcehut"`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GitlabPin {
-    pub host: String,
-    pub owner: String,
-    pub repo: String,
-    pub rev: String,
-    pub nar_hash: String,
-}
-
-/// An exact pinned SourceHut input (`type = "sourcehut"`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SourcehutPin {
+pub struct ForgePin {
     pub host: String,
     pub owner: String,
     pub repo: String,
@@ -166,8 +156,8 @@ pub struct SourcePins {
     pub github: Vec<GithubPin>,
     pub tarballs: Vec<TarballPin>,
     pub git: Vec<GitPin>,
-    pub gitlab: Vec<GitlabPin>,
-    pub sourcehut: Vec<SourcehutPin>,
+    pub gitlab: Vec<ForgePin>,
+    pub sourcehut: Vec<ForgePin>,
     pub shelter: Vec<ShelterPin>,
     /// The inputs that a check can't fetch, as a sentence each. A build that uses one fails inside
     /// Nix, whose message doesn't say why.
@@ -273,6 +263,9 @@ enum Source<'a> {
     Part,
 }
 
+/// By host, owner, repository and commit.
+type ForgePins = BTreeMap<(String, String, String, String), String>;
+
 /// Collects the pins of the lock files of one checkout: the hash of each, by what it fetches.
 struct Collector<'a> {
     /// As [`normalize_origin`] gives it.
@@ -283,9 +276,8 @@ struct Collector<'a> {
     tarballs: BTreeMap<String, String>,
     /// By URL, commit and ref.
     git: BTreeMap<(String, String, Option<String>), String>,
-    /// By host, owner, repository and commit.
-    gitlab: BTreeMap<(String, String, String, String), String>,
-    sourcehut: BTreeMap<(String, String, String, String), String>,
+    gitlab: ForgePins,
+    sourcehut: ForgePins,
     /// By project, commit and directory.
     shelter: BTreeMap<(String, String, Option<String>), String>,
     unsupported: Vec<String>,
@@ -379,6 +371,14 @@ impl Collector<'_> {
             let value = value.clone().filter(|value| valid(value));
             value.with_context(|| format!("{input} has no usable {what}"))
         };
+        let on_forge = |pins: &mut ForgePins, forge: &str, host, valid_owner: fn(&str) -> bool| {
+            let owner = usable(&format!("{forge} owner"), &locked.owner, valid_owner)?;
+            let repo = usable(&format!("{forge} repository"), &locked.repo, valid_repo)?;
+            let key = (host, owner, repo, rev()?);
+            insert(pins, key, nar_hash.clone(), |(host, owner, repo, rev)| {
+                format!("{file} locks {forge} {host}/{owner}/{repo} at {rev}")
+            })
+        };
         match source {
             Source::Github => {
                 ensure!(locked.url.is_none(), "{input} is a GitHub input with a URL");
@@ -394,31 +394,14 @@ impl Collector<'_> {
                 })
             }
             Source::Gitlab { host } => {
-                let owner = usable("GitLab owner", &locked.owner, valid_gitlab_owner)?;
-                let repo = usable("GitLab repository", &locked.repo, valid_repo)?;
-                let key = (host, owner, repo, rev()?);
-                insert(
-                    &mut self.gitlab,
-                    key,
-                    nar_hash,
-                    |(host, owner, repo, rev)| {
-                        format!("{file} locks GitLab {host}/{owner}/{repo} at {rev}")
-                    },
-                )
+                on_forge(&mut self.gitlab, "GitLab", host, valid_gitlab_owner)
             }
-            Source::Sourcehut { host } => {
-                let owner = usable("SourceHut owner", &locked.owner, valid_sourcehut_owner)?;
-                let repo = usable("SourceHut repository", &locked.repo, valid_repo)?;
-                let key = (host, owner, repo, rev()?);
-                insert(
-                    &mut self.sourcehut,
-                    key,
-                    nar_hash,
-                    |(host, owner, repo, rev)| {
-                        format!("{file} locks SourceHut {host}/{owner}/{repo} at {rev}")
-                    },
-                )
-            }
+            Source::Sourcehut { host } => on_forge(
+                &mut self.sourcehut,
+                "SourceHut",
+                host,
+                valid_sourcehut_owner,
+            ),
             Source::Git { url } => {
                 let key = (url.to_owned(), rev()?, locked.ref_name.clone());
                 insert(&mut self.git, key, nar_hash, |(url, rev, _)| {
@@ -577,9 +560,18 @@ impl Collector<'_> {
         let github = self.github.into_iter();
         let tarballs = self.tarballs.into_iter();
         let git = self.git.into_iter();
-        let gitlab = self.gitlab.into_iter();
-        let sourcehut = self.sourcehut.into_iter();
         let shelter = self.shelter.into_iter();
+        let on_forge = |pins: ForgePins| {
+            pins.into_iter()
+                .map(|((host, owner, repo, rev), nar_hash)| ForgePin {
+                    host,
+                    owner,
+                    repo,
+                    rev,
+                    nar_hash,
+                })
+                .collect()
+        };
         Ok(SourcePins {
             github: github
                 .map(|((owner, repo, rev), nar_hash)| GithubPin {
@@ -600,24 +592,8 @@ impl Collector<'_> {
                     ref_name,
                 })
                 .collect(),
-            gitlab: gitlab
-                .map(|((host, owner, repo, rev), nar_hash)| GitlabPin {
-                    host,
-                    owner,
-                    repo,
-                    rev,
-                    nar_hash,
-                })
-                .collect(),
-            sourcehut: sourcehut
-                .map(|((host, owner, repo, rev), nar_hash)| SourcehutPin {
-                    host,
-                    owner,
-                    repo,
-                    rev,
-                    nar_hash,
-                })
-                .collect(),
+            gitlab: on_forge(self.gitlab),
+            sourcehut: on_forge(self.sourcehut),
             shelter: shelter
                 .map(|((project_path, rev, dir), nar_hash)| ShelterPin {
                     project_path,
@@ -673,7 +649,7 @@ fn check_attributes(input: &str, locked: &LockRef) -> anyhow::Result<()> {
 }
 
 /// `host`, with `port` unless that is the one of HTTPS.
-fn host_with_port(host: &str, port: u16) -> String {
+pub fn host_with_port(host: &str, port: u16) -> String {
     if port == 443 {
         host.to_owned()
     } else {

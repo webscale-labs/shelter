@@ -2,6 +2,7 @@
 
 import * as React from "react"
 
+import { part } from "@/components/ui/part"
 import { cn } from "@/lib/utils"
 
 // Single characters match case-insensitively, so Shift+K still presses a K key.
@@ -112,14 +113,6 @@ function Kbd({
   )
 }
 
-function KbdGroup({ className, ...props }: React.ComponentProps<"kbd">) {
-  return (
-    <kbd
-      data-slot="kbd-group"
-      className={cn("inline-flex items-center gap-1", className)}
-      {...props}
-    />
-  )
-}
+const KbdGroup = part("kbd", "kbd-group", "inline-flex items-center gap-1")
 
 export { Kbd, KbdGroup }

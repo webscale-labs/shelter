@@ -159,14 +159,7 @@ html:root {
   /* Purpose-specific timings. */
   --duration-draw: 180ms; /* checkmark strokes */
   --delay-draw: 75ms; /* lets a fill land before its mark draws */
-  --duration-progress: 500ms;
-  --delay-progress-success: calc(var(--duration-progress) / 2); /* lets a finishing bar mostly fill before it turns green */
-  --duration-progress-hold: 600ms; /* a finished bar stays green this long before it fades away */
-  --delay-progress-hide: calc(var(--delay-progress-success) + var(--duration-progress) + var(--duration-progress-hold));
   --duration-shake: 320ms;
-  --duration-shimmer: 1.6s;
-  --duration-hold: 1000ms; /* press-and-hold before a destructive confirm fires */
-  --duration-indeterminate: 1.4s; /* one pass of an indeterminate progress segment */
   --duration-status-pulse: 1.8s; /* one ring of a live status dot */
   --duration-flash: 700ms; /* tint fading out on copied text and touched file rows */
   --duration-blink: 200ms; /* a picked menu row blinks off and back on before its menu closes */
@@ -183,49 +176,11 @@ html:root {
   --skullet-highlight: var(--secondary-hover);
   --skullet-radius: var(--radius-sm);
 
-  /*
-   * Charts. Series alternate plum and persimmon as they lighten, so neighbours stay apart.
-   * The scale runs light to dark for heatmaps and choropleths.
-   */
+  /* Series alternate plum and persimmon as they lighten, so neighbours stay apart. */
   --chart-1: var(--plum-900);
   --chart-2: var(--persimmon-600);
   --chart-3: var(--plum-500);
   --chart-4: var(--persimmon-400);
-  --chart-5: var(--sand-500);
-
-  --chart-scale-01: var(--sand-200);
-  --chart-scale-02: var(--persimmon-200);
-  --chart-scale-03: var(--persimmon-300);
-  --chart-scale-04: var(--persimmon-500);
-  --chart-scale-05: var(--persimmon-700);
-  --chart-scale-pattern-color: var(--sand-300);
-
-  --chart-background: var(--background);
-  --chart-foreground: var(--plum-600);
-  --chart-foreground-muted: var(--sand-400);
-  --chart-label: var(--muted-foreground);
-  --chart-line-primary: var(--chart-1);
-  --chart-line-secondary: var(--chart-2);
-  --chart-crosshair: var(--plum-400);
-  --chart-grid: var(--sand-300);
-  --chart-brush-border: var(--chart-grid);
-  --chart-tooltip-background: var(--popover);
-  --chart-tooltip-foreground: var(--popover-foreground);
-  --chart-tooltip-muted: var(--muted-foreground);
-  --chart-indicator-color: var(--plum-900);
-  --chart-indicator-secondary-color: var(--sand-100);
-  --chart-marker-background: var(--sand-200);
-  --chart-marker-border: var(--sand-300);
-  --chart-marker-foreground: var(--plum-900);
-  --chart-marker-badge-background: var(--plum-900);
-  --chart-marker-badge-foreground: var(--sand-100);
-  --chart-segment-background: rgb(80 56 71 / 0.05);
-  --chart-segment-line: rgb(80 56 71 / 0.25);
-
-  --legend-foreground: var(--foreground);
-  --legend-muted: var(--muted);
-  --legend-muted-foreground: var(--muted-foreground);
-  --legend-track: var(--secondary-hover);
 
   --floating-shadow: 0 4px 12px rgb(80 56 71 / 0.1);
   /* Shelter Figma brand & illustration tokens */
@@ -242,124 +197,21 @@ html:root {
   --kennel-shadow: 0 15px 25px rgb(105 72 88 / 0.15);
 }
 
-:root[data-theme="dark"] {
-  --theme-950: #181419;
-  --theme-900: #211a21;
-  --theme-800: #302630;
-  --theme-700: #423342;
-  --theme-600: #5b4858;
-  --theme-500: #7a6475;
-  --theme-400: #a28b9b;
-  --theme-300: #c4b0bd;
-  --theme-200: #e0ced8;
-  --theme-100: #eee2e8;
-  --theme-50: #f7eff3;
+/* The dark theme on `:root`: the chosen one, or the system's while none is chosen. */
+@custom-variant dark-theme {
+  &[data-theme="dark"] {
+    @slot;
+  }
 
-  color-scheme: dark;
-
-  --background: var(--theme-950);
-  --background-hero: var(--theme-900);
-  --foreground: var(--sand-100);
-  --card: var(--theme-900);
-  --card-muted: var(--theme-800);
-  --card-foreground: var(--foreground);
-  --popover: var(--theme-900);
-  --popover-foreground: var(--foreground);
-
-  --primary: var(--plum-300);
-  --primary-hover: var(--plum-200);
-  --primary-foreground: var(--theme-950);
-  --secondary: var(--theme-800);
-  --secondary-hover: var(--theme-700);
-  --secondary-foreground: var(--foreground);
-  --muted: var(--theme-800);
-  --muted-foreground: var(--theme-400);
-
-  --accent: var(--persimmon-300);
-  --accent-hover: var(--persimmon-200);
-  --accent-foreground: var(--theme-950);
-  --accent-subtle: color-mix(in oklab, var(--accent) 18%, var(--background));
-  --flash: color-mix(in oklab, var(--accent) 25%, var(--background));
-
-  --destructive: #e58b90;
-  --destructive-hover: #f0a7ab;
-  --destructive-foreground: var(--theme-950);
-  --success: #88bc92;
-  --success-foreground: var(--theme-950);
-  --warning: #dfb36d;
-  --warning-foreground: var(--theme-950);
-  --warning-text: var(--warning);
-
-  --border: var(--theme-700);
-  --input: var(--theme-500);
-  --disabled: var(--theme-800);
-  --disabled-foreground: var(--theme-500);
-  --ring: var(--plum-400);
-  --ring-primary: var(--plum-700);
-  --ring-accent: var(--persimmon-800);
-  --ring-destructive: #70272f;
-  --tooltip-muted-foreground: color-mix(in oklab, var(--primary-foreground) 80%, var(--primary));
-
-  --syntax-comment: var(--theme-300);
-  --syntax-keyword: var(--persimmon-300);
-  --syntax-string: #a3d1ad;
-  --syntax-constant: #f4aca1;
-  --syntax-function: var(--plum-300);
-  --syntax-type: #e8c286;
-  --syntax-punctuation: var(--syntax-comment);
-  --diff-add: color-mix(in oklab, var(--success) 6%, var(--card));
-  --diff-add-word: color-mix(in oklab, var(--success) 32%, var(--card));
-  --diff-remove: color-mix(in oklab, var(--destructive) 6%, var(--card));
-  --diff-remove-word: color-mix(in oklab, var(--destructive) 28%, var(--card));
-  --diff-gutter: color-mix(in oklab, var(--foreground) 5%, var(--card));
-  --conflict: var(--warning);
-  /* Catppuccin Mocha's hues at Dogwoman's dark lightness and chroma, 6:1 or better on the card. */
-  --file-icon-overlay1: var(--theme-500);
-  --file-icon-rosewater: #d3c0bd;
-  --file-icon-flamingo: #d4b4b4;
-  --file-icon-pink: #d8abcc;
-  --file-icon-mauve: #ba9bdf;
-  --file-icon-red: #da8ba0;
-  --file-icon-maroon: #d895a0;
-  --file-icon-peach: #e1a27b;
-  --file-icon-yellow: #d7c296;
-  --file-icon-green: #94c98f;
-  --file-icon-teal: #84c8bd;
-  --file-icon-sky: #7bc4d1;
-  --file-icon-sapphire: #6eb7d8;
-  --file-icon-blue: #82a8e7;
-  --file-icon-lavender: #a4ade5;
-
-  --chart-1: var(--plum-300);
-  --chart-2: var(--persimmon-400);
-  --chart-3: var(--plum-500);
-  --chart-4: var(--persimmon-200);
-  --chart-5: var(--theme-400);
-  --chart-scale-01: var(--theme-800);
-  --chart-scale-02: #674538;
-  --chart-scale-03: var(--persimmon-600);
-  --chart-scale-04: var(--persimmon-400);
-  --chart-scale-05: var(--persimmon-200);
-  --chart-scale-pattern-color: var(--theme-500);
-  --chart-foreground: var(--muted-foreground);
-  --chart-foreground-muted: var(--theme-500);
-  --chart-crosshair: var(--plum-400);
-  --chart-grid: var(--border);
-  --chart-indicator-color: var(--primary);
-  --chart-indicator-secondary-color: var(--primary-foreground);
-  --chart-marker-background: var(--secondary);
-  --chart-marker-border: var(--border);
-  --chart-marker-foreground: var(--foreground);
-  --chart-marker-badge-background: var(--primary);
-  --chart-marker-badge-foreground: var(--primary-foreground);
-  --chart-segment-background: color-mix(in oklab, var(--foreground) 5%, transparent);
-  --chart-segment-line: color-mix(in oklab, var(--foreground) 25%, transparent);
-  --floating-shadow: 0 4px 12px rgb(0 0 0 / 0.35);
-  --kennel-shadow: 0 15px 25px rgb(0 0 0 / 0.4);
+  @media (prefers-color-scheme: dark) {
+    &:not([data-theme="light"]) {
+      @slot;
+    }
+  }
 }
 
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
+:root {
+  @variant dark-theme {
     --theme-950: #181419;
     --theme-900: #211a21;
     --theme-800: #302630;
@@ -430,6 +282,7 @@ html:root {
     --diff-remove-word: color-mix(in oklab, var(--destructive) 28%, var(--card));
     --diff-gutter: color-mix(in oklab, var(--foreground) 5%, var(--card));
     --conflict: var(--warning);
+    /* Catppuccin Mocha's hues at Dogwoman's dark lightness and chroma, 6:1 or better on the card. */
     --file-icon-overlay1: var(--theme-500);
     --file-icon-rosewater: #d3c0bd;
     --file-icon-flamingo: #d4b4b4;
@@ -450,26 +303,6 @@ html:root {
     --chart-2: var(--persimmon-400);
     --chart-3: var(--plum-500);
     --chart-4: var(--persimmon-200);
-    --chart-5: var(--theme-400);
-    --chart-scale-01: var(--theme-800);
-    --chart-scale-02: #674538;
-    --chart-scale-03: var(--persimmon-600);
-    --chart-scale-04: var(--persimmon-400);
-    --chart-scale-05: var(--persimmon-200);
-    --chart-scale-pattern-color: var(--theme-500);
-    --chart-foreground: var(--muted-foreground);
-    --chart-foreground-muted: var(--theme-500);
-    --chart-crosshair: var(--plum-400);
-    --chart-grid: var(--border);
-    --chart-indicator-color: var(--primary);
-    --chart-indicator-secondary-color: var(--primary-foreground);
-    --chart-marker-background: var(--secondary);
-    --chart-marker-border: var(--border);
-    --chart-marker-foreground: var(--foreground);
-    --chart-marker-badge-background: var(--primary);
-    --chart-marker-badge-foreground: var(--primary-foreground);
-    --chart-segment-background: color-mix(in oklab, var(--foreground) 5%, transparent);
-    --chart-segment-line: color-mix(in oklab, var(--foreground) 25%, transparent);
     --floating-shadow: 0 4px 12px rgb(0 0 0 / 0.35);
     --kennel-shadow: 0 15px 25px rgb(0 0 0 / 0.4);
   }
@@ -487,18 +320,6 @@ html:root {
 :root[data-theme-changing] {
   --theme-color-properties: background-color, border-color, outline-color, text-decoration-color, fill, stroke, stop-color, box-shadow;
   --theme-color-delay: var(--theme-change-head-start);
-}
-
-@property --shimmer-base-color {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: transparent;
-}
-
-@property --shimmer-peak-color {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: transparent;
 }
 
 [data-slot="theme-switcher"] [data-slot="theme-icon"] {
@@ -642,16 +463,6 @@ html:root {
   --color-chart-2: var(--chart-2);
   --color-chart-3: var(--chart-3);
   --color-chart-4: var(--chart-4);
-  --color-chart-5: var(--chart-5);
-  --color-chart-label: var(--chart-label);
-  --color-chart-grid: var(--chart-grid);
-  --color-chart-tooltip-background: var(--chart-tooltip-background);
-  --color-chart-tooltip-foreground: var(--chart-tooltip-foreground);
-  --color-chart-tooltip-muted: var(--chart-tooltip-muted);
-  --color-legend-foreground: var(--legend-foreground);
-  --color-legend-muted: var(--legend-muted);
-  --color-legend-muted-foreground: var(--legend-muted-foreground);
-  --color-legend-track: var(--legend-track);
 
   /* Radii: sm for controls, md for cards and menus, lg for dialogs and sheets. */
   --radius-sm: 4px;
@@ -693,29 +504,14 @@ html:root {
   --transition-duration-slow: var(--duration-slow);
   --transition-duration-slower: var(--duration-slower);
   --transition-duration-draw: var(--duration-draw);
-  --transition-duration-progress: var(--duration-progress);
   --transition-duration-flash: var(--duration-flash);
   --transition-delay-draw: var(--delay-draw);
-  --transition-delay-progress-hide: var(--delay-progress-hide);
   --transition-delay-reveal: var(--delay-reveal);
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   --ease-in: cubic-bezier(0.55, 0, 1, 0.45);
-  --animate-shimmer: dogwoman-shimmer var(--duration-shimmer) var(--ease-in-out) infinite;
   --animate-shake: dogwoman-shake var(--duration-shake) var(--ease-out);
-  --animate-pop-in: dogwoman-pop-in var(--duration-base) var(--ease-out) both;
-  --animate-draw: dogwoman-draw var(--duration-draw) var(--ease-out) var(--delay-draw) both;
-  --animate-indeterminate: dogwoman-indeterminate var(--duration-indeterminate) var(--ease-in-out) infinite;
   --animate-status-pulse: dogwoman-status-pulse var(--duration-status-pulse) var(--ease-out) infinite;
-}
-
-@keyframes dogwoman-shimmer {
-  from {
-    transform: translateX(-100%);
-  }
-  to {
-    transform: translateX(100%);
-  }
 }
 
 /*
@@ -814,19 +610,6 @@ html:root {
   }
 }
 
-/*
- * Slides a segment from just off the track's start to just past its end.
- * The track is an inline-size container, so `100cqw` is its full width.
- */
-@keyframes dogwoman-indeterminate {
-  from {
-    translate: -100%;
-  }
-  to {
-    translate: 100cqw;
-  }
-}
-
 /* Grows a ring out of a status dot while it fades. */
 @keyframes dogwoman-status-pulse {
   from {
@@ -908,7 +691,7 @@ html:root {
  * control. The value is the press scale: `press-hit-[0.985]` beside `scale-[0.985]`, under the
  * same conditions. The insets resolve against the width and the height, so the cover is exact at
  * any size; the `1px` allows for a border. The scale makes the control the containing block, so
- * it needs no `relative`. HoldButton's fill keeps `::before`.
+ * it needs no `relative`.
  */
 @utility press-hit-* {
   --press-hit-scale: --value([number]);
@@ -1094,8 +877,8 @@ html:root {
   }
 
   /*
-   * Movement and theme colors snap into place while opacity still fades. Spinners keep turning and
-   * indeterminate progress keeps sliding, because they show that work is still running.
+   * Movement and theme colors snap into place while opacity still fades. Spinners keep turning,
+   * because they show that work is still running.
    */
   @media (prefers-reduced-motion: reduce) {
     *,
@@ -1106,42 +889,15 @@ html:root {
       transition-property: opacity !important;
     }
 
-    [data-slot]:not([data-slot="spinner"], [data-slot="progress-indicator"][data-indeterminate]),
-    [data-slot]:not([data-slot="spinner"])
-      *:not([data-slot="spinner"], [data-slot="progress-indicator"][data-indeterminate]) {
+    [data-slot]:not([data-slot="spinner"]),
+    [data-slot]:not([data-slot="spinner"]) *:not([data-slot="spinner"]) {
       animation-duration: 0.01ms !important;
     }
   }
 }
 
-/* Slider: the value bubble opens while its thumb is keyboard-focused or dragged. */
 /* This browser is signed in, also while the page has yet to load whose it is (`own-page.ts`). */
 @custom-variant account (html[data-account] &);
-
-@custom-variant slider-bubble-open {
-  [data-slot="slider-thumb"]:is(:has(input:focus-visible), [data-dragging]:has(input:focus)) & {
-    @slot;
-  }
-}
-
-/* Input OTP. The empty active cell's caret blinks, and a cell lights green when the code checks out. */
-@keyframes dogwoman-caret-blink {
-  0%,
-  70%,
-  100% {
-    opacity: 1;
-  }
-  20%,
-  50% {
-    opacity: 0;
-  }
-}
-
-@keyframes dogwoman-input-otp-flash {
-  from {
-    background-color: color-mix(in oklab, var(--success) 30%, var(--background));
-  }
-}
 
 /*
  * Scroll Area: fades each edge of the viewport where content is hidden. Base UI writes the
@@ -1180,123 +936,5 @@ html:root {
 
   &:dir(rtl) {
     --scroll-area-fade-x: to left;
-  }
-}
-
-/*
- * Code Block: `scroll-fade-xy` fades every edge of a scroller where code is hidden, like
- * `scroll-fade-x` and `scroll-fade-y` together. Code always reads left to right, so the
- * horizontal fades never flip.
- */
-@property --scroll-fade-top {
-  syntax: "<length>";
-  inherits: false;
-  initial-value: 0px;
-}
-
-@property --scroll-fade-bottom {
-  syntax: "<length>";
-  inherits: false;
-  initial-value: 0px;
-}
-
-@keyframes dogwoman-scroll-fade-top {
-  from {
-    --scroll-fade-top: 0px;
-  }
-  to {
-    --scroll-fade-top: var(--scroll-fade-size);
-  }
-}
-
-@keyframes dogwoman-scroll-fade-bottom {
-  from {
-    --scroll-fade-bottom: var(--scroll-fade-size);
-  }
-  to {
-    --scroll-fade-bottom: 0px;
-  }
-}
-
-@utility scroll-fade-xy {
-  --scroll-fade-size: 36px;
-
-  @supports (animation-timeline: scroll()) {
-    mask-image:
-      linear-gradient(
-        to right,
-        transparent,
-        rgb(0 0 0 / 0.3) calc(var(--scroll-fade-start) * 0.5),
-        #000 var(--scroll-fade-start),
-        #000 calc(100% - var(--scroll-fade-end)),
-        rgb(0 0 0 / 0.3) calc(100% - var(--scroll-fade-end) * 0.5),
-        transparent
-      ),
-      linear-gradient(
-        to bottom,
-        transparent,
-        rgb(0 0 0 / 0.3) calc(var(--scroll-fade-top) * 0.5),
-        #000 var(--scroll-fade-top),
-        #000 calc(100% - var(--scroll-fade-bottom)),
-        rgb(0 0 0 / 0.3) calc(100% - var(--scroll-fade-bottom) * 0.5),
-        transparent
-      );
-    mask-composite: intersect;
-    animation:
-      dogwoman-scroll-fade-start 1ms linear both,
-      dogwoman-scroll-fade-end 1ms linear both,
-      dogwoman-scroll-fade-top 1ms linear both,
-      dogwoman-scroll-fade-bottom 1ms linear both;
-    animation-timeline: scroll(x self), scroll(x self), scroll(y self), scroll(y self);
-    animation-range:
-      0 var(--scroll-fade-size),
-      calc(100% - var(--scroll-fade-size)) 100%,
-      0 var(--scroll-fade-size),
-      calc(100% - var(--scroll-fade-size)) 100%;
-  }
-}
-
-/*
- * Trace: a highlight sweeps across a running title. The text keeps its color for the sweep's
- * base, and under reduced motion the title stays plain.
- */
-@keyframes dogwoman-text-shimmer {
-  from {
-    background-position: 100% 0;
-  }
-  to {
-    background-position: 0% 0;
-  }
-}
-
-@utility text-shimmer {
-  @media (prefers-reduced-motion: no-preference) {
-    background-image: linear-gradient(90deg, currentColor 40%, var(--foreground) 50%, currentColor 60%);
-    background-size: 300% 100%;
-    background-clip: text;
-    -webkit-text-fill-color: transparent;
-    animation: dogwoman-text-shimmer var(--duration-shimmer) var(--ease-in-out) infinite;
-  }
-}
-
-/* Questionnaire: the next question slides in from the side it came from while it fades in. */
-@keyframes dogwoman-slide-in {
-  from {
-    opacity: 0;
-    translate: var(--slide-in-from, 0) 0;
-  }
-}
-
-/* Bubble and Marker: a new bubble grows from its sender's corner, and a separator's rules draw out from the label. */
-@keyframes dogwoman-grow-in {
-  from {
-    opacity: 0;
-    scale: 0.9;
-  }
-}
-
-@keyframes dogwoman-grow-x {
-  from {
-    scale: 0 1;
   }
 }

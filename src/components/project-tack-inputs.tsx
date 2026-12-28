@@ -4,6 +4,7 @@ import * as React from "react";
 import type { TackView } from "$/tack";
 import { ClaimedSigner } from "@/components/ci/lock-diff";
 import { InputRow } from "@/components/flake-input-row";
+import { FilterField } from "@/components/text-field";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { otherHost } from "@/lib/flake";
@@ -111,14 +112,7 @@ export function TackInputsCard({ tack, title }: { tack: TackView; title: string 
         </div>
       )}
       {showSearch && (
-        <input
-          type="search"
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          placeholder="Filter pins…"
-          aria-label="Filter Tack pins"
-          className="h-7 w-full rounded-md border border-input bg-background px-2 text-caption text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-ring"
-        />
+        <FilterField label="Filter Tack pins" value={query} onChange={setQuery} placeholder="Filter pins…" />
       )}
       {pins.length === 0 ? (
         <p className="text-caption text-muted-foreground">The Tack pinset declares no inputs.</p>

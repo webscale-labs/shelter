@@ -9,6 +9,7 @@ use crate::server::nix_diff::ClosureDiff;
 use crate::server::nix_drv_diff::{DrvDiff, DrvGraph, DrvSnapshot};
 use crate::server::nix_nixos_diff::{NixosHostDiff, NixosSummary};
 use crate::server::nix_store;
+use crate::server::text::truncated;
 
 const MAX_OUTPUTS: usize = 1024;
 /// The outputs of one derivation.
@@ -300,7 +301,7 @@ pub(crate) fn parse_manifest(bytes: &[u8]) -> anyhow::Result<Manifest> {
             if trimmed.is_empty() {
                 output.error = None;
             } else {
-                *error = truncate_utf8(trimmed, MAX_OUTPUT_ERROR_BYTES);
+                *error = truncated(trimmed.to_owned(), MAX_OUTPUT_ERROR_BYTES);
             }
         }
         if output.error.is_some() {
@@ -354,17 +355,6 @@ pub(crate) fn parse_manifest(bytes: &[u8]) -> anyhow::Result<Manifest> {
         manifest.drvs = manifest.drvs.into_iter().take(64).collect();
     }
     Ok(manifest)
-}
-
-fn truncate_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut end = max_bytes.saturating_sub(3);
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &text[..end])
 }
 
 /// Each output of `manifest` by its key, with its derivation (or fingerprint) as its identity.

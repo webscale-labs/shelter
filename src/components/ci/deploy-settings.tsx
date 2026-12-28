@@ -17,8 +17,9 @@ import { EffectRunList, useEffectRuns } from "@/components/ci/flake-effects";
 import { errorMessage } from "@/components/problem";
 import { useLoad, useTask } from "@/components/requests";
 import { SettingsError, SettingsSection } from "@/components/settings-nav";
+import { TextField } from "@/components/text-field";
 import { Time } from "@/components/time";
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
+import { AlertDialog, AlertDialogAction, AlertDialogContent, AlertDialogFooter, AlertDialogHeader, AlertDialogTrigger } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -49,9 +50,7 @@ export function DeploySettingsSection({ path }: { path: string }) {
     <SettingsSection
       id="deploy"
       title="Deploy & effects"
-      description={
-        <p className="text-caption text-muted-foreground">SSH certificates of deployments never enter the VM.</p>
-      }
+      description="SSH certificates of deployments never enter the VM."
     >
       {error && <SettingsError>{error}</SettingsError>}
       {ca.error && <SettingsError>The SSH certificate authority could not be loaded: {ca.error}</SettingsError>}
@@ -159,14 +158,10 @@ function SshCa({ ca, busy, onRotate, onRevoke }: {
               Rotate &amp; revoke old…
             </AlertDialogTrigger>
             <AlertDialogContent>
-              <AlertDialogHeader>
-                <AlertDialogTitle>Rotate and revoke the old key?</AlertDialogTitle>
-                <AlertDialogDescription>
-                  Deployments fail until every deploy host trusts the new key.
-                </AlertDialogDescription>
+              <AlertDialogHeader title="Rotate and revoke the old key?">
+                Deployments fail until every deploy host trusts the new key.
               </AlertDialogHeader>
               <AlertDialogFooter>
-                <AlertDialogCancel>Cancel</AlertDialogCancel>
                 <AlertDialogAction onClick={() => {
                   setRevoking(false);
                   onRotate(true);
@@ -292,44 +287,34 @@ function DeployForm({ path, settings, busy, error, run, onSaved }: {
       >
         <h3 className="text-label font-semibold">Effect &amp; deploy configuration</h3>
 
-        <div className="grid gap-3 sm:grid-cols-2">
-          <div className="space-y-1">
-            <Label htmlFor="deploy-bookmarks">Deploy bookmarks (comma-separated)</Label>
-            <Input
-              id="deploy-bookmarks"
-              value={form.bookmarks}
-              onChange={(event) => setEdits({ ...edits, bookmarks: event.target.value })}
-              placeholder="main, staging"
-            />
-            <p className="text-xs text-muted-foreground">
-              Whoever may push the default bookmark can deploy by moving one of these.
-            </p>
-          </div>
-          <div className="space-y-1">
-            <Label htmlFor="ssh-principals">SSH certificate principals</Label>
-            <Input
-              id="ssh-principals"
-              value={form.principals}
-              onChange={(event) => setEdits({ ...edits, principals: event.target.value })}
-              placeholder="deploy"
-            />
-            <p className="text-xs text-muted-foreground">
-              Without any, deployments get no certificate.
-            </p>
-          </div>
-        </div>
-
-        <div className="space-y-1">
-          <Label htmlFor="deploy-timeout">Effect timeout (seconds, 60–3600)</Label>
-          <Input
-            id="deploy-timeout"
-            type="number"
-            min={60}
-            max={3600}
-            value={form.timeoutSecs}
-            onChange={(event) => setEdits({ ...edits, timeoutSecs: event.target.value })}
+        <div className="grid gap-3 *:content-start sm:grid-cols-2">
+          <TextField
+            id="deploy-bookmarks"
+            label="Deploy bookmarks (comma-separated)"
+            hint="Whoever may push the default bookmark can deploy by moving one of these."
+            value={form.bookmarks}
+            onChange={(bookmarks) => setEdits({ ...edits, bookmarks })}
+            placeholder="main, staging"
+          />
+          <TextField
+            id="ssh-principals"
+            label="SSH certificate principals"
+            hint="Without any, deployments get no certificate."
+            value={form.principals}
+            onChange={(principals) => setEdits({ ...edits, principals })}
+            placeholder="deploy"
           />
         </div>
+
+        <TextField
+          id="deploy-timeout"
+          label="Effect timeout (seconds, 60–3600)"
+          type="number"
+          min={60}
+          max={3600}
+          value={form.timeoutSecs}
+          onChange={(timeoutSecs) => setEdits({ ...edits, timeoutSecs })}
+        />
 
         <div className="space-y-1.5">
           <Label htmlFor="deploy-host">Allowed deploy hosts</Label>
@@ -403,15 +388,13 @@ function DeployForm({ path, settings, busy, error, run, onSaved }: {
             Let dry runs of maintainers log in to the deploy hosts, to dry-activate
           </label>
           {form.dryRunSsh && (
-            <div className="space-y-1">
-              <Label htmlFor="dry-run-principals">Principals of dry runs (other than those of deployments)</Label>
-              <Input
-                id="dry-run-principals"
-                value={form.dryRunPrincipals}
-                onChange={(event) => setEdits({ ...edits, dryRunPrincipals: event.target.value })}
-                placeholder="deploy-dryrun"
-              />
-            </div>
+            <TextField
+              id="dry-run-principals"
+              label="Principals of dry runs (other than those of deployments)"
+              value={form.dryRunPrincipals}
+              onChange={(dryRunPrincipals) => setEdits({ ...edits, dryRunPrincipals })}
+              placeholder="deploy-dryrun"
+            />
           )}
         </div>
 
@@ -426,12 +409,8 @@ function DeployForm({ path, settings, busy, error, run, onSaved }: {
         if (!open) setUnreviewed(null);
       }}>
         <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Deploy unreviewed commits?</AlertDialogTitle>
-            <AlertDialogDescription>{unreviewed}</AlertDialogDescription>
-          </AlertDialogHeader>
+          <AlertDialogHeader title="Deploy unreviewed commits?">{unreviewed}</AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction onClick={() => void save(true)}>Add anyway</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

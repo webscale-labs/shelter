@@ -1,11 +1,10 @@
 //! What a job may fetch with a project's credentials, and who may see what it got out of its inputs.
 
-use sea_orm::{ActiveModelTrait as _, ActiveValue::Set, ConnectionTrait as _, TryIntoModel as _};
+use sea_orm::{ActiveModelTrait as _, ConnectionTrait as _, TryIntoModel as _};
 use serde_json::{Value, json};
 use treat::axum::http::StatusCode;
-use treat::extract::{Extract, FromTreatRequest as _};
-use treat::form::ValidatedForm;
 
+use super::Answer as _;
 use super::fixture::{ProjectFixture, stored_manifest};
 use super::objects::Objects;
 use super::visibility::{set_visibility, signed_in_member};
@@ -18,13 +17,12 @@ use crate::server::ci_report::CheckReportHead;
 use crate::server::ci_repro;
 use crate::server::ci_runners;
 use crate::server::ci_shelter_pins::{self, OutputAudience, job_inputs, may_see_ci_output};
-use crate::server::entities::project_collaborator;
 use crate::server::enums::{ProjectRole, ProjectSecretKind, ProjectVisibility, SecretAvailability};
 use crate::server::lock_update::auto_merge::record_update;
 use crate::server::nix_eval;
 use crate::server::proposals::rows;
 use crate::server::secrets::{self, UpsertProjectSecret};
-use crate::server::typeid::{ProjectCollaboratorId, ProjectId, UserId};
+use crate::server::typeid::{ProjectId, UserId};
 
 const HASH: &str = "sha256-5AIVFLRcx8YAwbFTVPTs7YhwJH7JyHfAQsvXmpovcXI=";
 const OTHER_HASH: &str = "sha256-ziZn2PvCJE5JEEpqTdxXwJpPB+L3YqoCpTAMCzyaP3U=";
@@ -87,9 +85,11 @@ async fn credentials_serve_only_pins_that_trunk_locks() {
     let trunk = commit(1, &[], &trunk_lock);
     let probe = commit(2, &[&trunk], &probe_lock);
     let rehash = commit(3, &[&trunk], &rehash_lock);
-    let refs = [("main", &trunk), ("probe", &probe), ("rehash", &rehash)];
-    let refs = refs.map(|(name, id)| update(name, None, Some(id)));
-    f.push(objects, refs.to_vec()).await;
+    f.push_new(
+        objects,
+        &[("main", &trunk), ("probe", &probe), ("rehash", &rehash)],
+    )
+    .await;
     let project = rows::project_id(&*f.project().await);
     let inputs = async |commit: &[u8]| {
         job_inputs(&f.state, &project, &hex::encode(commit))
@@ -178,8 +178,9 @@ async fn web_with_private_input(f: &ProjectFixture) -> (ProjectId, ProjectId, St
     let push = super::push_request(objects.finish(), vec![update("main", None, Some(&api))]);
     let uri = format!("{}/push", project_uri("alice/api"));
     let body = prost::Message::encode_to_vec(&push);
-    let reply = send_as(&f.app, "POST", &uri, Some(&f.alice.bearer()), body).await;
-    assert_eq!(reply.status, StatusCode::OK);
+    send_as(&f.app, "POST", &uri, Some(&f.alice.bearer()), body)
+        .await
+        .expect(StatusCode::OK);
     set_visibility(state, "alice/api", ProjectVisibility::Private).await;
 
     let url = format!("{}/alice/api", state.auth_runtime.origin);
@@ -189,8 +190,7 @@ async fn web_with_private_input(f: &ProjectFixture) -> (ProjectId, ProjectId, St
     let mut objects = Objects::new();
     let trunk = objects.commit_files(2, &[], "trunk", &files);
     let tip = objects.commit_files(3, &[&trunk], "tip", &files);
-    let refs = [("main", &trunk), ("p", &tip)].map(|(name, id)| update(name, None, Some(id)));
-    f.push(objects, refs.to_vec()).await;
+    f.push_new(objects, &[("main", &trunk), ("p", &tip)]).await;
     let web_id = rows::project_id(&*f.project().await);
     let api_id = project_row(state, "alice/api").await.id.unwrap();
     ci_shelter_pins::grant_input_access(state, &api_id, &web_id, &f.alice.user.id)
@@ -237,17 +237,10 @@ async fn web_with_private_input(f: &ProjectFixture) -> (ProjectId, ProjectId, St
 const REPORT: &str = r#"{"summary":{"passed":0,"failed":1,"skipped":0,"error":0,"flaky":0},"results":[{"check":"unit","name":"PRIVATE","status":"failed"}]}"#;
 
 async fn read_api(state: &AppState, api: &ProjectId, user: &UserId) {
-    project_collaborator::ActiveModel {
-        id: Set(ProjectCollaboratorId::new()),
-        project_id: Set(api.clone()),
-        user_id: Set(user.clone()),
-        role: Set(ProjectRole::Contributor),
-        pending_invite: Set(false),
-        created_at: Set(chrono::Utc::now()),
-    }
-    .insert(&state.db)
-    .await
-    .unwrap();
+    super::collaborator(api, user, ProjectRole::Contributor, false)
+        .insert(&state.db)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -258,10 +251,7 @@ async fn a_viewer_who_cannot_read_an_input_sees_only_the_status() {
     let (web, api, trunk, tip) = web_with_private_input(&f).await;
     let (state, leah, context) = signed_in_member(&f.store).await;
     let state = &state;
-    let viewer = async || {
-        let signed_in = SignedIn::from_treat_request(&context, state).await.unwrap();
-        Extract::for_test(signed_in)
-    };
+    let viewer = async || super::guard::<SignedIn>(&context, state).await;
     let path = || "alice/web".to_owned();
     let hidden = Some(ci_shelter_pins::OUTPUT_HIDDEN);
     let report = CheckReportHead::of(REPORT).unwrap().id;
@@ -374,8 +364,14 @@ async fn a_viewer_who_cannot_read_an_input_sees_only_the_status() {
     let web_row = f.row(1).await.unwrap();
     let newer = REPORT.replace("unit", "lint");
     let newer_id = CheckReportHead::of(&newer).unwrap().id;
-    f.add_check(web_row.proposal.id.as_str(), &tip, None, "failed", Some(&newer))
-        .await;
+    f.add_check(
+        web_row.proposal.id.as_str(),
+        &tip,
+        None,
+        "failed",
+        Some(&newer),
+    )
+    .await;
     let read = async |id: &str| {
         let id = id.to_owned();
         let call = ci::proposal_check_report(state, viewer().await, path(), 1, tip.clone(), id);
@@ -391,12 +387,10 @@ async fn a_viewer_who_cannot_read_an_input_sees_only_the_status() {
     let body = || json!({ "attrPath": "packages.x86_64-linux", "rev": tip });
     let compare = format!("compare/{trunk}/{tip}/closures");
     for (caller, allowed) in [(&f.bob, false), (&f.alice, true)] {
-        let (status, answer) = f
-            .rest(caller, "POST", "flake/eval", &[], Some(body()))
-            .await;
+        let (status, answer) = f.post(caller, "flake/eval", body()).await;
         assert_eq!(status == StatusCode::OK, allowed, "{answer}");
         assert_eq!(answer.to_string().contains("PRIVATE"), allowed, "{answer}");
-        let (status, answer) = f.rest(caller, "GET", &compare, &[], None).await;
+        let (status, answer) = f.get(caller, &compare).await;
         assert_eq!(status == StatusCode::OK, allowed, "{answer}");
     }
     set_visibility(&f.state, "alice/web", ProjectVisibility::Public).await;
@@ -452,8 +446,8 @@ async fn a_maintainer_lets_exactly_one_commit_use_new_private_inputs() {
     let first = commit(2, &[&trunk], &[lib.clone(), payroll.clone()]);
     // The same lock file again, in another commit.
     let second = commit(3, &[&first], &[lib, payroll]);
-    let refs = [("main", &trunk), ("p", &first)].map(|(name, id)| update(name, None, Some(id)));
-    f.push(objects, refs.to_vec()).await;
+    f.push_new(objects, &[("main", &trunk), ("p", &first)])
+        .await;
     let project = rows::project_id(&*f.project().await);
     let (first_id, second_id) = (hex::encode(&first), hex::encode(&second));
     let source = json!({ "title": "P", "source": { "bookmark": "p" } });
@@ -474,12 +468,9 @@ async fn a_maintainer_lets_exactly_one_commit_use_new_private_inputs() {
     };
     let (state, leah, context) = signed_in_member(&f.store).await;
     let state = &state;
-    let viewer = async || {
-        let signed_in = SignedIn::from_treat_request(&context, state).await.unwrap();
-        Extract::for_test(signed_in)
-    };
+    let viewer = async || super::guard::<SignedIn>(&context, state).await;
     let group = async || {
-        let (_, detail) = f.rest(&f.alice, "GET", "proposals/1", &[], None).await;
+        let (_, detail) = f.get(&f.alice, "proposals/1").await;
         detail["groups"][0]["id"].as_str().unwrap().to_owned()
     };
     let check = async |commit: &str| {
@@ -495,9 +486,7 @@ async fn a_maintainer_lets_exactly_one_commit_use_new_private_inputs() {
             group: group().await,
             private_inputs: private_inputs.to_owned(),
         };
-        let form = ValidatedForm::validate(form, state, &context)
-            .await
-            .unwrap();
+        let form = super::valid(form, state, &context).await;
         Box::pin(ci::run_proposal_check(state, viewer().await, form)).await
     };
     let sql = "UPDATE sandbox_jobs SET status = 'failed' WHERE kind IN ('proposal', 'eval')";
@@ -547,11 +536,7 @@ async fn a_maintainer_lets_exactly_one_commit_use_new_private_inputs() {
     );
 
     // The next push has the same inputs, but nobody has looked at its code.
-    f.push(
-        Objects::new(),
-        vec![update("p", Some(&first), Some(&second))],
-    )
-    .await;
+    f.push_move(Objects::new(), "p", &first, &second).await;
     assert_eq!(fetched(&second_id).await, ["lib"]);
     assert_eq!(check(&second_id).await.unwrap().withheld, [name]);
 
@@ -564,8 +549,7 @@ async fn a_maintainer_lets_exactly_one_commit_use_new_private_inputs() {
         let mut objects = Objects::new();
         let files = [("flake.nix", FLAKE), ("flake.lock", lock.as_str())];
         let bumped = objects.commit_files(4, &[&trunk], "update", &files);
-        f.push(objects, vec![update("updates", None, Some(&bumped))])
-            .await;
+        f.push_new(objects, &[("updates", &bumped)]).await;
         hex::encode(bumped)
     };
     assert_eq!(fetched(&bumped).await, Vec::<String>::new());
@@ -636,8 +620,9 @@ async fn a_build_with_the_hash_of_a_private_input_does_not_get_it_from_a_cache()
     let push = super::push_request(objects.finish(), vec![update("main", None, Some(&api))]);
     let uri = format!("{}/push", project_uri("alice/api"));
     let body = prost::Message::encode_to_vec(&push);
-    let reply = send_as(&f.app, "POST", &uri, Some(&f.alice.bearer()), body).await;
-    assert_eq!(reply.status, StatusCode::OK);
+    send_as(&f.app, "POST", &uri, Some(&f.alice.bearer()), body)
+        .await
+        .expect(StatusCode::OK);
     set_visibility(&f.state, "alice/api", ProjectVisibility::Private).await;
     let web_id = rows::project_id(&*f.project().await);
     let api_id = project_row(&f.state, "alice/api").await.id.unwrap();
@@ -698,8 +683,8 @@ async fn a_build_with_the_hash_of_a_private_input_does_not_get_it_from_a_cache()
     ];
     let trunk = objects.commit_files(2, &[], "trunk", &files);
     let thief = objects.commit_files(3, &[&trunk], "thief", &[("flake.nix", &steals)]);
-    let refs = [("main", &trunk), ("thief", &thief)].map(|(name, id)| update(name, None, Some(id)));
-    f.push(objects, refs.to_vec()).await;
+    f.push_new(objects, &[("main", &trunk), ("thief", &thief)])
+        .await;
     vm::run_jobs(&f.state, &runner).await;
     let job = async |kind: &str| {
         let sql = "SELECT status, log FROM sandbox_jobs WHERE kind = ?";
@@ -737,10 +722,9 @@ async fn a_build_with_the_hash_of_a_private_input_does_not_get_it_from_a_cache()
     assert!(holds_source);
 
     let input = json!({ "commit_id": hex::encode(&thief), "change_id": "01".repeat(16) });
-    let (status, scratch) = f
-        .rest(&f.alice, "POST", "scratch-runs", &[], Some(input))
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{scratch}");
+    f.post(&f.alice, "scratch-runs", input)
+        .await
+        .expect(StatusCode::CREATED);
     vm::run_jobs(&f.state, &runner).await;
     let (status, log) = job("scratch").await;
     assert_eq!(status, "failed", "{log}");

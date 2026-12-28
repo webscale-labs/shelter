@@ -19,17 +19,15 @@ import { JobDebugControls } from "@/components/ci/job-debug-controls";
 import { LeaveGuard } from "@/components/leave-guard";
 import { errorMessage } from "@/components/problem";
 import { useTask } from "@/components/requests";
+import { TextField } from "@/components/text-field";
 import { Time } from "@/components/time";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
   AlertDialog,
   AlertDialogAction,
-  AlertDialogCancel,
   AlertDialogContent,
-  AlertDialogDescription,
   AlertDialogFooter,
   AlertDialogHeader,
-  AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { Badge, BadgeDot } from "@/components/ui/badge";
@@ -44,12 +42,10 @@ import { reduceCheckStream } from "@/lib/build-graph";
 import { copyWithToast } from "@/lib/clipboard";
 import { plural, shortId } from "@/lib/format";
 import { projectHref, proposalHref, scratchHref, withSearch } from "@/lib/project-route";
-import { SANDBOX_STATUS } from "@/lib/sandbox-status";
+import { isPending, SANDBOX_STATUS } from "@/lib/sandbox-status";
 
 /** How long after a lost event stream or a failed read the page asks again. */
 const RETRY_MS = 3_000;
-
-const pending = (status: string) => status === "queued" || status === "running";
 
 /** The badge of the status of a scratch run. */
 export function ScratchStatus({ status }: { status: string }) {
@@ -117,7 +113,7 @@ function Workbench({ path, scratchId }: { path: string; scratchId: number }) {
     };
   }, [path, scratchId, attempt]);
 
-  const follow = workbench !== null && pending(workbench.run.status);
+  const follow = workbench !== null && isPending(workbench.run.status);
   // The fragment is not sent: it only makes the URL of the next stream another one.
   const stream = useEventStream(
     follow
@@ -128,7 +124,7 @@ function Workbench({ path, scratchId }: { path: string; scratchId: number }) {
   const over = follow && (stream.done || stream.error !== undefined);
   const recorded = React.useMemo(() => (workbench === null ? null : asCheckRun(workbench.run)), [workbench]);
   const live = React.useMemo(() => reduceCheckStream(stream.events, recorded), [stream.events, recorded]);
-  const ended = live.run !== null && !pending(live.run.status);
+  const ended = live.run !== null && !isPending(live.run.status);
   // The stream only has the output. The rest of the run, such as its recorded requests, comes with
   // another read, which also tells how a run went on after a lost stream.
   React.useEffect(() => {
@@ -152,7 +148,7 @@ function Workbench({ path, scratchId }: { path: string; scratchId: number }) {
   // A replaced run keeps its status: the stream has none for it.
   const run = follow && live.run !== null ? { ...workbench.run, status: live.run.status, log: live.run.log } : workbench.run;
   const graph = live.graph ?? workbench.graph;
-  const activeRun = pending(run.status);
+  const activeRun = isPending(run.status);
 
   return (
     <div className="flex min-w-0 flex-col gap-4">
@@ -322,19 +318,15 @@ function DeleteRun({ path, run }: { path: string; run: ScratchRunView }) {
     <AlertDialog open={open} onOpenChange={(next) => { if (!deleting) setOpen(next); }}>
       <AlertDialogTrigger render={<Button type="button" variant="ghost" />}>Delete</AlertDialogTrigger>
       <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>Delete scratch run #{run.id}?</AlertDialogTitle>
-          <AlertDialogDescription>
-            This deletes its log and its hidden commit, and stops it if it is running. A proposal made from it stays.
-          </AlertDialogDescription>
+        <AlertDialogHeader title={`Delete scratch run #${run.id}?`}>
+          This deletes its log and its hidden commit, and stops it if it is running. A proposal made from it stays.
         </AlertDialogHeader>
         {error !== null && (
           <Alert tone="danger">
             <AlertDescription>{error}</AlertDescription>
           </Alert>
         )}
-        <AlertDialogFooter>
-          <AlertDialogCancel disabled={deleting}>Keep</AlertDialogCancel>
+        <AlertDialogFooter cancel="Keep" pending={deleting}>
           <AlertDialogAction disabled={deleting} onClick={() => void remove()}>
             {deleting ? "Deleting…" : "Delete run"}
           </AlertDialogAction>
@@ -379,10 +371,7 @@ function PromoteRun({ path, run }: { path: string; run: ScratchRunView }) {
         }}
         className="flex flex-col gap-2.5"
       >
-        <div className="flex flex-col gap-1">
-          <Label htmlFor="scratch-proposal-title">Proposal title</Label>
-          <Input id="scratch-proposal-title" value={title} onChange={(event) => setTitle(event.target.value)} required />
-        </div>
+        <TextField id="scratch-proposal-title" label="Proposal title" value={title} onChange={setTitle} required />
         <div className="flex flex-col gap-1">
           <Label htmlFor="scratch-proposal-body">Description (optional)</Label>
           <Textarea

@@ -1,12 +1,41 @@
 //! Helpers of the hand-written SQLite queries and their list pages.
 
-use sea_orm::{DbBackend, Statement, Value};
+use sea_orm::{ConnectionTrait, DbBackend, DbErr, Statement, TryGetable, Value};
 
 /// Rows a list page shows.
 pub const PAGE_SIZE: i64 = 25;
 
 pub fn statement(sql: impl Into<String>, values: impl IntoIterator<Item = Value>) -> Statement {
     Statement::from_sql_and_values(DbBackend::Sqlite, sql, values)
+}
+
+/// The first column of the first row that `sql` gives, if there is one.
+pub async fn scalar<T: TryGetable>(
+    db: &impl ConnectionTrait,
+    sql: impl Into<String>,
+    values: impl IntoIterator<Item = Value>,
+) -> Result<Option<T>, DbErr> {
+    let row = db.query_one_raw(statement(sql, values)).await?;
+    row.map(|row| row.try_get_by_index(0)).transpose()
+}
+
+/// The first column of all rows that `sql` gives.
+pub async fn column<T: TryGetable, C: FromIterator<T>>(
+    db: &impl ConnectionTrait,
+    sql: impl Into<String>,
+    values: impl IntoIterator<Item = Value>,
+) -> Result<C, DbErr> {
+    let rows = db.query_all_raw(statement(sql, values)).await?;
+    rows.iter().map(|row| row.try_get_by_index(0)).collect()
+}
+
+/// Whether `sql` gives a row.
+pub async fn exists(
+    db: &impl ConnectionTrait,
+    sql: impl Into<String>,
+    values: impl IntoIterator<Item = Value>,
+) -> Result<bool, DbErr> {
+    Ok(db.query_one_raw(statement(sql, values)).await?.is_some())
 }
 
 /// A list page of [`PAGE_SIZE`] rows.

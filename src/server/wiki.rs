@@ -844,6 +844,7 @@ pub async fn set_up(state: &AppState, caller: &user::Model, path: &ProjectPath) 
         ));
     }
     let parent = access::project(state, &caller.id, path).await?;
+    // By the ID of the loaded project: another one could take the path in between.
     let row = project::Entity::find_by_id(project_id(&parent))
         .one(&state.db)
         .await?

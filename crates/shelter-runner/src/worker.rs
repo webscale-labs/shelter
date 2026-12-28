@@ -9,19 +9,19 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, ensure};
 use shelter_effects::checkout::{NO_FLAKE, has_nix_entrypoint};
+use shelter_effects::{PinnedTree, SessionInputs};
 use shelter_proto::pins::extract_source_pins;
 use shelter_proto::runner::{
     BuildPlan, CacheAttempt, CacheClear, ClaimedJob, CompleteRequest, HeartbeatRequest, PollAnswer,
-    PollRequest, ProgressRequest, RUNNER_PROTOCOL, ReproOutput, RunnerFileKind, RunnerJobKind,
-    RunnerJobStatus, ScipBuild, derivation_file_name,
+    PollRequest, ProgressRequest, RUNNER_PROTOCOL, ReproOutcome, ReproOutput, RunnerFileKind,
+    RunnerJobKind, RunnerJobStatus, ScipBuild, derivation_file_name,
 };
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::{Mutex, Semaphore, watch};
 
 use crate::archive::extract_source_tar_gz;
 use crate::backend::{
-    BackendSessionSpec, CheckOutcome, EvalFailure, PinnedTreeInput, SandboxBackend, SandboxSession,
-    failed_fetch_hits,
+    CheckOutcome, EvalFailure, SandboxBackend, SandboxSession, failed_fetch_hits,
 };
 use crate::client::{Retry, RunnerClient, refused_status};
 use crate::effect::{run_dry_effects, run_effect_job};
@@ -552,16 +552,16 @@ async fn run_in_session(
     for (index, tree) in job.pinned_trees.iter().enumerate() {
         let path = temp.path().join(format!("pinned-tree-{index}"));
         extract(client.download_pinned_tree(job, tree).await?, &path).await?;
-        pinned_trees.push(PinnedTreeInput {
+        pinned_trees.push(PinnedTree {
             path,
             nar_hash: tree.nar_hash.clone(),
         });
     }
     let session = backend
-        .start(BackendSessionSpec {
+        .start(SessionInputs {
             source: &source_dir,
             pins: &pins,
-            pinned_trees: &pinned_trees,
+            pinned_trees,
             extra_fetch_hosts: &job.extra_fetch_hosts,
             fetch_credentials: job.fetch_credentials.as_ref(),
             cache: &job.project_cache_key,
@@ -945,6 +945,26 @@ impl Run<'_> {
         true
     }
 
+    /// Rebuilds the packages of the plan, one at a time.
+    async fn reproducibility(&self) -> anyhow::Result<CompleteRequest> {
+        let (plan, mut request) = match self.evaluate_and_plan().await? {
+            Ok(planned) => planned,
+            Err(failure) => return Ok(failure.into()),
+        };
+        let log = &mut request.log_tail;
+        log.push_str(&plan.note);
+        let started = Instant::now();
+        let mut nar_bytes = self.job.limits.rebuild_nar_bytes;
+        for (index, derivation) in plan.packages.iter().enumerate() {
+            if self.ends_before(&plan, index, started, log).await {
+                break;
+            }
+            let outcome = self.rebuild(derivation, &mut nar_bytes).await?;
+            request.repro.push(outcome);
+        }
+        Ok(request)
+    }
+
     /// Adds the packages of the plan to the project's binary cache, one at a time.
     async fn fill_cache(&self) -> anyhow::Result<CompleteRequest> {
         let (plan, mut request) = match self.evaluate_and_plan().await? {
@@ -953,18 +973,13 @@ impl Run<'_> {
         };
         let log = &mut request.log_tail;
         log.push_str(&plan.note);
-        let limits = &self.job.limits;
         let started = Instant::now();
         for (index, derivation) in plan.packages.iter().enumerate() {
             if self.ends_before(&plan, index, started, log).await {
                 break;
             }
-            let limit = Duration::from_secs(limits.optional_build_secs);
-            let added = match self.session.build(derivation, limit).await {
-                Ok(()) => self.publish(&[derivation], log).await,
-                Err(error) => Err(error.context("It does not build")),
-            };
-            let error = added.err().map(|error| format!("{error:#}"));
+            let error = self.add_to_cache(derivation, log).await.err();
+            let error = error.map(|error| format!("{error:#}"));
             if let Some(error) = &error {
                 let _ = writeln!(log, "{derivation}: {error}");
                 if index > 0 {
@@ -981,54 +996,46 @@ impl Run<'_> {
         Ok(request)
     }
 
-    /// Rebuilds the packages of the plan, one at a time.
-    async fn reproducibility(&self) -> anyhow::Result<CompleteRequest> {
-        let (plan, mut request) = match self.evaluate_and_plan().await? {
-            Ok(planned) => planned,
-            Err(failure) => return Ok(failure.into()),
-        };
-        let log = &mut request.log_tail;
-        log.push_str(&plan.note);
-        let limits = &self.job.limits;
-        let started = Instant::now();
-        let mut nar_bytes = limits.rebuild_nar_bytes;
-        for (index, derivation) in plan.packages.iter().enumerate() {
-            if self.ends_before(&plan, index, started, log).await {
-                break;
+    async fn add_to_cache(&self, derivation: &str, log: &mut String) -> anyhow::Result<()> {
+        let limit = Duration::from_secs(self.job.limits.optional_build_secs);
+        let built = self.session.build(derivation, limit).await;
+        built.context("It does not build")?;
+        self.publish(&[derivation], log).await
+    }
+
+    /// Rebuilds `derivation` and uploads the NARs of outputs that differ, as far as `nar_bytes` are left.
+    async fn rebuild(&self, derivation: &str, nar_bytes: &mut u64) -> anyhow::Result<ReproOutcome> {
+        let nars = tempfile::Builder::new()
+            .prefix("rebuild-")
+            .tempdir_in(self.files)?;
+        let kind = RunnerFileKind::ReproNar;
+        let max = kind.max_bytes().min(*nar_bytes);
+        let limit = Duration::from_secs(self.job.limits.rebuild_secs);
+        let mut outcome = self
+            .session
+            .rebuild(derivation, limit, max, nars.path())
+            .await?;
+        for (index, output) in outcome.outputs.iter_mut().enumerate() {
+            if !output.has_nars {
+                continue;
             }
-            let nars = tempfile::Builder::new()
-                .prefix("rebuild-")
-                .tempdir_in(self.files)?;
-            let kind = RunnerFileKind::ReproNar;
-            let max = nar_bytes.min(kind.max_bytes());
-            let limit = Duration::from_secs(limits.rebuild_secs);
-            let mut outcome = self
-                .session
-                .rebuild(derivation, limit, max, nars.path())
-                .await?;
-            for (index, output) in outcome.outputs.iter_mut().enumerate() {
-                if !output.has_nars {
-                    continue;
+            for rebuilt in [false, true] {
+                let name = ReproOutput::nar_name(derivation, index, rebuilt)
+                    .context("a rebuilt derivation has a bad name")?;
+                let file = nars.path().join(&name);
+                let size = file.metadata()?.len();
+                // The hashes say that it differs, also without the files.
+                if size > *nar_bytes {
+                    output.has_nars = false;
+                    break;
                 }
-                for rebuilt in [false, true] {
-                    let name = ReproOutput::nar_name(derivation, index, rebuilt)
-                        .context("a rebuilt derivation has a bad name")?;
-                    let file = nars.path().join(&name);
-                    let size = file.metadata()?.len();
-                    // The hashes say that it differs, also without the files.
-                    if size > nar_bytes {
-                        output.has_nars = false;
-                        break;
-                    }
-                    self.client
-                        .upload_file(self.job, kind, &name, &file)
-                        .await?;
-                    nar_bytes -= size;
-                }
+                self.client
+                    .upload_file(self.job, kind, &name, &file)
+                    .await?;
+                *nar_bytes -= size;
             }
-            keep_end(&mut outcome.log, MAX_REBUILD_LOG_BYTES);
-            request.repro.push(outcome);
         }
-        Ok(request)
+        keep_end(&mut outcome.log, MAX_REBUILD_LOG_BYTES);
+        Ok(outcome)
     }
 }

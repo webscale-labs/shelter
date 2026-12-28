@@ -11,6 +11,7 @@ use shelter_proto::pb;
 use treat::axum::Router;
 use treat::axum::http::StatusCode;
 
+use super::Answer as _;
 use super::objects::{Objects, git_commit, object_id};
 use super::{TestStore, call, create_project, push_pack, server, storage_id, update, view};
 use crate::server::pack_file;
@@ -119,8 +120,9 @@ async fn prune_and_release_remove_unreachable_objects() {
 
     // An upload that is never pushed.
     let (orphan, _) = git_commit("orphan", &[], &[("orphan.txt", b"never published\n", None)]);
-    let (status, body) = call(&a, "POST", &format!("{PROJECT}/packs"), orphan).await;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let body = call(&a, "POST", &format!("{PROJECT}/packs"), orphan)
+        .await
+        .ok();
     let orphan_id = pb::PackUploadResponse::decode(body).unwrap().pack_id;
 
     let expected = prune::PruneReport {
@@ -269,14 +271,14 @@ async fn prune_and_release_remove_unreachable_objects() {
             bookmarks: vec!["main".into()],
             ..Default::default()
         };
-        let (status, body) = call(
+        call(
             app,
             "POST",
             &format!("{PROJECT}/fetch"),
             fetch.encode_to_vec(),
         )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body:?}");
+        .await
+        .ok();
     }
 }
 
@@ -356,27 +358,14 @@ async fn pins_keep_proposal_history_through_pushes_compaction_and_prune() {
     let (bookmark, proposal) = (pb::RefKind::Bookmark, pb::RefKind::Proposal);
     let pinned = || -> Vec<Bytes> { project.pinned_commits().iter().cloned().collect() };
     let added = || project.current_op().added_pins.clone();
+    let land = async |pack, kind, update| {
+        publish(&project, pack, kind, update, &context, Authority::Protocol).await;
+    };
 
     let (pack, t1) = commit("trunk 1", None);
-    publish(
-        &project,
-        pack,
-        bookmark,
-        update("main", None, Some(&t1)),
-        &context,
-        Authority::Protocol,
-    )
-    .await;
+    land(pack, bookmark, update("main", None, Some(&t1))).await;
     let (pack, s1) = commit("source 1", None);
-    publish(
-        &project,
-        pack,
-        bookmark,
-        update("feature", None, Some(&s1)),
-        &context,
-        Authority::Protocol,
-    )
-    .await;
+    land(pack, bookmark, update("feature", None, Some(&s1))).await;
     let (pack, p1) = commit("proposal 1", None);
     publish(
         &project,
@@ -389,68 +378,28 @@ async fn pins_keep_proposal_history_through_pushes_compaction_and_prune() {
     .await;
     // Creating refs pins nothing; neither does fast-forwarding the target or the source.
     let (pack, t2) = commit("trunk 2", Some(&t1));
-    publish(
-        &project,
-        pack,
-        bookmark,
-        update("main", Some(&t1), Some(&t2)),
-        &context,
-        Authority::Protocol,
-    )
-    .await;
+    land(pack, bookmark, update("main", Some(&t1), Some(&t2))).await;
     let (pack, s2) = commit("source 2", Some(&s1));
-    publish(
-        &project,
-        pack,
-        bookmark,
-        update("feature", Some(&s1), Some(&s2)),
-        &context,
-        Authority::Protocol,
-    )
-    .await;
+    land(pack, bookmark, update("feature", Some(&s1), Some(&s2))).await;
     assert!(pinned().is_empty());
 
     // A non-fast-forward move of a source bookmark pins its old target (the push context of an
     // anonymous push has the same source bookmarks).
     let (pack, s3) = commit("rewritten source", None);
-    publish(
-        &project,
-        pack,
-        bookmark,
-        update("feature", Some(&s2), Some(&s3)),
-        &context,
-        Authority::Protocol,
-    )
-    .await;
+    land(pack, bookmark, update("feature", Some(&s2), Some(&s3))).await;
     assert_eq!(pinned(), sorted(&[&s2]));
     assert_eq!(added(), std::slice::from_ref(&s2));
 
     // A non-fast-forward move of a target bookmark pins its old target.
     let (pack, x) = commit("rewritten trunk", None);
-    publish(
-        &project,
-        pack,
-        bookmark,
-        update("main", Some(&t2), Some(&x)),
-        &context,
-        Authority::Protocol,
-    )
-    .await;
+    land(pack, bookmark, update("main", Some(&t2), Some(&x))).await;
     assert_eq!(pinned(), sorted(&[&s2, &t2]));
     // Each operation stores only what it pinned, never the whole set.
     assert_eq!(added(), std::slice::from_ref(&t2));
 
     // A non-fast-forward move of a proposal ref pins its old target.
     let (pack, p2) = commit("proposal 2", None);
-    publish(
-        &project,
-        pack,
-        proposal,
-        update("pr-1", Some(&p1), Some(&p2)),
-        &context,
-        Authority::Protocol,
-    )
-    .await;
+    land(pack, proposal, update("pr-1", Some(&p1), Some(&p2))).await;
     let pins = sorted(&[&s2, &t2, &p1]);
     assert_eq!(pinned(), pins);
 
@@ -525,15 +474,7 @@ async fn pins_keep_proposal_history_through_pushes_compaction_and_prune() {
 
     // A later fast-forward of the proposal keeps them and pins nothing.
     let (pack, p3) = commit("proposal 3", Some(&p2));
-    publish(
-        &project,
-        pack,
-        proposal,
-        update("pr-1", Some(&p2), Some(&p3)),
-        &context,
-        Authority::Protocol,
-    )
-    .await;
+    land(pack, proposal, update("pr-1", Some(&p2), Some(&p3))).await;
     assert_eq!(pinned(), pins);
     assert!(added().is_empty());
 
@@ -654,8 +595,9 @@ async fn unrelated_commits_beside_a_hidden_one_dont_count() {
         .map(|seed| objects.commit(seed, &[&gone], &tree, "on what goes away"))
         .collect();
     let hidden = objects.commit(20, &[&kept], &tree, "hidden");
-    let (status, body) = call(&app, "POST", &format!("{PROJECT}/packs"), objects.finish()).await;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let body = call(&app, "POST", &format!("{PROJECT}/packs"), objects.finish())
+        .await
+        .ok();
     let pack = pb::PackUploadResponse::decode(body).unwrap().pack_id;
     let project = Registry::new(storage.clone(), Limits::default())
         .get(&key)

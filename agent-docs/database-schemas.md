@@ -19,7 +19,7 @@ Commit IDs and change IDs are not TypeIDs: they are stored as lower-case hex `St
 
 ### Native Enums (`src/server/enums.rs`)
 
-All 17 domain enums (`ProjectRole`, `ProjectVisibility`, `ProjectSecretKind`, `SecretAvailability`, `WorkItemKind`, `IssueState`, `ProposalState`, `ProposalReviewState`, `ProposalSourceKind`, `ProposalGroupState`, `ProposalMergeStrategy`, `ProposalRevisionTrigger`, `ProposalLinkKind`, `ProposalEventKind`, `DiffSide`, `FormFieldType`, `ReleaseState`) derive both `#[treat::schema(rename_all = "snake_case")]` (exporting TypeScript union types in `$/enums`) and SeaORM `EnumIter` + `DeriveActiveEnum` (`rs_type = "String", db_type = "String(StringLen::None)", rename_all = "snake_case"`), plus strum's `EnumString` (`FromStr`) and `IntoStaticStr` behind an `as_str` method.
+All 17 domain enums (`ProjectRole`, `ProjectVisibility`, `ProjectSecretKind`, `SecretAvailability`, `WorkItemKind`, `IssueState`, `ProposalState`, `ProposalReviewState`, `ProposalSourceKind`, `ProposalGroupState`, `ProposalMergeStrategy`, `ProposalRevisionTrigger`, `ProposalLinkKind`, `ProposalEventKind`, `DiffSide`, `FormFieldType`, `ReleaseState`) have both `#[treat::schema(rename_all = "snake_case")]` (exporting TypeScript union types in `$/enums`) and `#[stored_enum]` (`crates/shelter-macros`). That derives SeaORM's `EnumIter` + `DeriveActiveEnum` (`rs_type = "String", db_type = "String(StringLen::None)", rename_all = "snake_case"`), and strum's `EnumString` (`FromStr`) and `IntoStaticStr`, which most use behind an `as_str` method.
 
 ### Nullable JSON (`Option<Json>`)
 

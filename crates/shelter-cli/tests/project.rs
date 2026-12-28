@@ -16,6 +16,7 @@ use prost::Message as _;
 use serde_json::Value;
 use serde_json::json;
 use shelter_proto::pb;
+use shelter_testing::assert_contains;
 
 const PROJECT: &str = "alice/web";
 const HIDDEN: &str = "alice/secret";
@@ -229,6 +230,15 @@ fn protocol(state: &mut State, method: &str, endpoint: &str) -> Response {
     }
 }
 
+/// What `shl project collaborators` does, once each.
+const COMMANDS: [&[&str]; 5] = [
+    &["list"],
+    &["invite", "carol"],
+    &["role", "bob", "admin"],
+    &["remove", "bob"],
+    &["leave", "--yes"],
+];
+
 fn shl(dir: &Path) -> Shl {
     Shl::new(dir, Some(TOKEN))
 }
@@ -249,19 +259,10 @@ fn collaborators_are_listed_invited_changed_and_removed() {
     };
 
     let stderr = run(&["invite", "@carol", &url]);
-    assert!(
-        stderr.contains("Invited @carol to alice/web as contributor"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(&format!("shl project invites accept {url}")),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Invited @carol to alice/web as contributor");
+    assert_contains(&stderr, &format!("shl project invites accept {url}"));
     let stderr = run(&["role", "carol", "admin", &url]);
-    assert!(
-        stderr.contains("The invite of @carol is now admin on alice/web"),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "The invite of @carol is now admin on alice/web");
 
     let (stdout, _) = shl.ok(dir, &["project", "collaborators", "list", &url]);
     let lines: Vec<&str> = stdout.lines().collect();
@@ -276,12 +277,9 @@ fn collaborators_are_listed_invited_changed_and_removed() {
     );
 
     let stderr = run(&["remove", "@carol", &url]);
-    assert!(
-        stderr.contains("Cancelled the invite of @carol to alice/web"),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Cancelled the invite of @carol to alice/web");
     let stderr = run(&["remove", "bob", &url]);
-    assert!(stderr.contains("Removed @bob from alice/web"), "{stderr}");
+    assert_contains(&stderr, "Removed @bob from alice/web");
     let resource = "/api/v1/projects/alice/web/collaborators";
     assert_eq!(
         mock.writes(),
@@ -297,12 +295,12 @@ fn collaborators_are_listed_invited_changed_and_removed() {
     );
 
     let stderr = shl.fails(dir, &["project", "collaborators", "remove", "bob", &url]);
-    assert!(stderr.contains("collaborator_not_found"), "{stderr}");
+    assert_contains(&stderr, "collaborator_not_found");
     let stderr = shl.fails(
         dir,
         &["project", "collaborators", "role", "bob", "owner", &url],
     );
-    assert!(stderr.contains("maintainer"), "{stderr}");
+    assert_contains(&stderr, "maintainer");
 }
 
 #[test]
@@ -323,23 +321,16 @@ fn refusals_reach_the_user() {
             &[&["project", "collaborators"], args, &[&url]].concat(),
         )
     };
-    let commands: [&[&str]; 5] = [
-        &["list"],
-        &["invite", "carol"],
-        &["role", "bob", "admin"],
-        &["remove", "bob"],
-        &["leave", "--yes"],
-    ];
-    for args in &commands[1..4] {
+    for args in &COMMANDS[1..4] {
         let stderr = fails(args, PROJECT);
         assert!(
             stderr.contains("`forbidden`, HTTP 403"),
             "{args:?}: {stderr}"
         );
     }
-    let stderr = fails(commands[4], PROJECT);
-    assert!(stderr.contains("is_owner"), "{stderr}");
-    for args in commands {
+    let stderr = fails(COMMANDS[4], PROJECT);
+    assert_contains(&stderr, "is_owner");
+    for args in COMMANDS {
         let stderr = fails(args, HIDDEN);
         assert!(
             stderr.contains("alice/secret does not exist"),
@@ -358,14 +349,14 @@ fn leaving_asks_first() {
     let leave = ["project", "collaborators", "leave", &url];
 
     let stderr = shl.fails(dir, &leave);
-    assert!(stderr.contains("pass --yes"), "{stderr}");
+    assert_contains(&stderr, "pass --yes");
     let refused = shl.interactive().run_with_stdin(dir, &leave, "n\n");
     assert!(!refused.status.success());
     assert!(mock.writes().is_empty());
 
     let left = "DELETE /api/v1/projects/alice/web/collaborators/@me null";
     let (_, stderr) = shl.interactive().ok_with_stdin(dir, &leave, "y\n");
-    assert!(stderr.contains("Left alice/web"), "{stderr}");
+    assert_contains(&stderr, "Left alice/web");
     assert_eq!(mock.writes(), [left]);
     shl.ok(dir, &["project", "collaborators", "leave", &url, "--yes"]);
     assert_eq!(mock.writes(), [left]);
@@ -383,16 +374,9 @@ fn a_remote_names_the_project_it_was_set_up_with() {
     shl.ok(tmp.path(), &["init", "repo"]);
     let repo = tmp.path().join("repo");
     shl.ok(&repo, &["remote", "add", "origin", &mock.url(PROJECT)]);
-    let commands: [&[&str]; 5] = [
-        &["list"],
-        &["invite", "carol"],
-        &["role", "bob", "admin"],
-        &["remove", "bob"],
-        &["leave", "--yes"],
-    ];
     mock.writes();
     mock.state.lock().unwrap().replaced = true;
-    for command in commands {
+    for command in COMMANDS {
         let stderr = shl.fails(&repo, &[&["project", "collaborators"], command].concat());
         assert!(
             stderr.contains("is now a different project"),
@@ -401,7 +385,7 @@ fn a_remote_names_the_project_it_was_set_up_with() {
     }
     assert_eq!(mock.state.lock().unwrap().people.len(), 1);
     mock.state.lock().unwrap().replaced = false;
-    for command in commands {
+    for command in COMMANDS {
         shl.ok(&repo, &[&["project", "collaborators"], command].concat());
     }
     let writes = mock.writes();
@@ -437,15 +421,9 @@ fn invites_are_listed_accepted_and_declined() {
         dir,
         &["project", "invites", "decline", &mock.url("nea/api")],
     );
-    assert!(
-        stderr.contains("Declined the invite to nea/api"),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Declined the invite to nea/api");
     let (_, stderr) = shl.ok(dir, &["project", "invites", "accept", &mock.url(HIDDEN)]);
-    assert!(
-        stderr.contains("Joined alice/secret as maintainer"),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Joined alice/secret as maintainer");
     assert_eq!(
         mock.writes(),
         [
@@ -454,9 +432,9 @@ fn invites_are_listed_accepted_and_declined() {
         ]
     );
     let stderr = shl.fails(dir, &["project", "invites", "accept", &mock.url(HIDDEN)]);
-    assert!(stderr.contains("no open invite"), "{stderr}");
+    assert_contains(&stderr, "no open invite");
     let (_, stderr) = shl.ok(dir, &list);
-    assert!(stderr.contains("No open invites"), "{stderr}");
+    assert_contains(&stderr, "No open invites");
 }
 
 #[test]
@@ -473,41 +451,35 @@ fn a_deletion_is_scheduled_and_can_be_cancelled() {
         .format("%Y-%m-%d %H:%M:%S");
 
     let stderr = shl.fails(dir, &["project", "delete", &url]);
-    assert!(stderr.contains("pass --yes"), "{stderr}");
+    assert_contains(&stderr, "pass --yes");
     assert_eq!(delete_at(), None);
     // The second one doesn't move the date.
     for _ in 0..2 {
         let (_, stderr) = shl.ok(dir, &["project", "delete", &url, "--yes"]);
         let scheduled = format!("Project alice/web will be permanently deleted on {due}");
         assert!(stderr.contains(&scheduled), "{stderr}");
-        assert!(
-            stderr.contains(&format!("shl project delete {url} --cancel")),
-            "{stderr}"
-        );
+        assert_contains(&stderr, &format!("shl project delete {url} --cancel"));
         assert_eq!(delete_at(), Some(DUE));
     }
 
     let (_, stderr) = shl.ok(dir, &["project", "delete", &url, "--cancel"]);
-    assert!(stderr.contains("Project alice/web stays"), "{stderr}");
+    assert_contains(&stderr, "Project alice/web stays");
     assert_eq!(delete_at(), None);
     shl.ok(dir, &["project", "delete", &url, "--cancel"]);
     // The wiki goes with its project all the same.
     let wiki = mock.url("alice/web+wiki");
     let (_, stderr) = shl.ok(dir, &["project", "delete", &wiki, "--cancel"]);
     assert!(!stderr.contains("stays"), "{stderr}");
-    assert!(
-        stderr.contains("If alice/web is scheduled for deletion"),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "If alice/web is scheduled for deletion");
     let stderr = shl.fails(dir, &["project", "delete", &url, "--cancel", "--yes"]);
-    assert!(stderr.contains("cannot be used with"), "{stderr}");
+    assert_contains(&stderr, "cannot be used with");
 
     mock.state.lock().unwrap().replaced = true;
     for flag in ["--yes", "--cancel"] {
         let stderr = shl.fails(dir, &["project", "delete", &url, flag]);
-        assert!(stderr.contains("was replaced by another one"), "{stderr}");
+        assert_contains(&stderr, "was replaced by another one");
         let stderr = shl.fails(dir, &["project", "delete", &mock.url(HIDDEN), flag]);
-        assert!(stderr.contains("alice/secret does not exist"), "{stderr}");
+        assert_contains(&stderr, "alice/secret does not exist");
     }
 }
 
@@ -522,7 +494,7 @@ fn a_command_on_a_remote_shows_warnings_once() {
     let alias = "revset-aliases.'trunk()'";
     shl.ok(&repo, &["config", "set", "--repo", alias, "missing"]);
     let (_, stderr) = shl.ok(&repo, &["project", "delete", "origin", "--yes"]);
-    assert!(stderr.contains("shl remote remove origin"), "{stderr}");
+    assert_contains(&stderr, "shl remote remove origin");
     let warnings = stderr.matches("Failed to resolve").count();
     assert_eq!(warnings, 1, "{stderr}");
 }
@@ -538,10 +510,7 @@ fn a_server_that_deletes_at_once_is_left_alone() {
     let shl = shl(tmp.path());
     for flag in ["--yes", "--cancel"] {
         let stderr = shl.fails(tmp.path(), &["project", "delete", &mock.url(PROJECT), flag]);
-        assert!(
-            stderr.contains("`scheduled-deletion` capability"),
-            "{stderr}"
-        );
+        assert_contains(&stderr, "`scheduled-deletion` capability");
     }
     assert!(mock.writes().is_empty());
 }

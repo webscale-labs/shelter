@@ -18,7 +18,7 @@ use crate::client;
 use crate::client::Client;
 use crate::credentials;
 use crate::credentials::Credential;
-use crate::runtime::net;
+use crate::runtime::{ask, net};
 use crate::servers;
 
 #[derive(clap::Subcommand, Clone, Debug)]
@@ -233,7 +233,7 @@ pub async fn cmd_auth(ui: &mut Ui, subcommand: AuthCommand) -> Result<(), Comman
                 return Err(user_error(format!("Not signed in to {server_url}"))
                     .hinted(format!("Sign in with `shl auth login {server_url}`.")));
             }
-            if net(client.check_auth()).await.map_err(user_error)? {
+            if ask(client.check_auth()).await? {
                 writeln!(
                     ui.stdout(),
                     "{server_url}: signed in ({source} is accepted)"

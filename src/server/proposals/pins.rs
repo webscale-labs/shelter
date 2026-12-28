@@ -162,31 +162,22 @@ pub struct UpdateProposalPinResult {
     pub new_rev: String,
 }
 
-/// Creates the tables of the updates that are due, and of what the open proposals pin.
-pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    db.execute_raw(statement(
-        // `requested` counts the merges, so that a run settles only those that it saw.
-        "CREATE TABLE IF NOT EXISTS pin_bumps (
+/// The tables of the updates that are due, and of what the open proposals pin.
+pub(crate) const SCHEMA: &[&str] = &[
+    // `requested` counts the merges, so that a run settles only those that it saw.
+    "CREATE TABLE IF NOT EXISTS pin_bumps (
              proposal_id TEXT PRIMARY KEY REFERENCES proposals (id) ON DELETE CASCADE,
              requested INTEGER NOT NULL DEFAULT 1,
              attempts INTEGER NOT NULL DEFAULT 0,
              next_at INTEGER NOT NULL
          ) WITHOUT ROWID",
-        [],
-    ))
-    .await?;
-    db.execute_raw(statement(
-        // `projects` is a JSON array of the paths that the `flake.lock` at `head_commit_id` pins.
-        "CREATE TABLE IF NOT EXISTS proposal_lock_pins (
+    // `projects` is a JSON array of the paths that the `flake.lock` at `head_commit_id` pins.
+    "CREATE TABLE IF NOT EXISTS proposal_lock_pins (
              proposal_id TEXT PRIMARY KEY REFERENCES proposals (id) ON DELETE CASCADE,
              head_commit_id TEXT NOT NULL,
              projects TEXT NOT NULL
          ) WITHOUT ROWID",
-        [],
-    ))
-    .await?;
-    Ok(())
-}
+];
 
 // ---------- Where a pinned commit is ----------
 

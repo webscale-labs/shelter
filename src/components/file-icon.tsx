@@ -29,7 +29,7 @@ export function fileIconName(name: string, executable: boolean): FileIconName {
  * The Catppuccin icon of the directory `name`: its folder's own (`src`, `.github`, `tests`), else
  * the plain folder; `open` picks the variant of a directory whose entries show.
  */
-export function folderIconName(name: string, open = false): FileIconName {
+function folderIconName(name: string, open = false): FileIconName {
   const icon = FOLDER_NAME_ICONS.get(name.toLowerCase()) ?? "_folder";
   return open ? (`${icon}_open` as FileIconName) : icon;
 }

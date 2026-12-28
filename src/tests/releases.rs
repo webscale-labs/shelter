@@ -8,6 +8,7 @@ use shelter_proto::pb;
 use shelter_proto::runner::{ReproOutcome, ReproOutput, ReproStatus};
 use treat::axum::http::StatusCode;
 
+use super::Answer as _;
 use super::fixture::{ProjectFixture as Fixture, stored_manifest};
 use super::objects::Objects;
 use super::{TestUser, update};
@@ -35,17 +36,6 @@ async fn call(
 ) -> (StatusCode, Bytes) {
     let reply = f.rest_reply(caller, method, resource, &[], body).await;
     (reply.status, reply.body)
-}
-
-async fn json_call(
-    f: &Fixture,
-    caller: &TestUser,
-    method: &str,
-    resource: &str,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
-    let reply = f.rest_reply(caller, method, resource, &[], body).await;
-    (reply.status, reply.json())
 }
 
 /// The body of a release `tag` of `commit` that selects the package `tool` of each of
@@ -113,8 +103,7 @@ async fn project_at(path: &'static str) -> (Fixture, Bytes, Bytes) {
             ("flake.nix", "{ outputs = _: { }; }\n"),
         ],
     );
-    f.push(objects, vec![update("main", None, Some(&second))])
-        .await;
+    f.push_new(objects, &[("main", &second)]).await;
     (f, first, second)
 }
 
@@ -128,8 +117,10 @@ async fn publishing_tags_the_commit_and_stores_its_source_archive() {
         "notes": "- one\n",
         "publish": true,
     });
-    let (status, first_release) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED, "{first_release}");
+    let first_release = f
+        .post(&f.alice, "releases", body)
+        .await
+        .expect(StatusCode::CREATED);
     assert_eq!(first_release["state"], "published");
     assert_eq!(first_release["commit"]["commitId"], hex::encode(&first));
     assert_eq!(first_release["author"], "alice");
@@ -142,22 +133,19 @@ async fn publishing_tags_the_commit_and_stores_its_source_archive() {
 
     // A draft names the revision as typed; publishing it resolves it.
     let body = json!({ "tag": "v0.2.0", "title": "Second", "notes": "Flakes." });
-    let (status, draft) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    let draft = f
+        .post(&f.alice, "releases", body)
+        .await
+        .expect(StatusCode::CREATED);
     assert_eq!(draft["state"], "draft");
     assert_eq!(draft["revision"], "trunk()");
     assert_eq!(draft["downloads"], json!([]));
     assert_eq!(f.target(pb::RefKind::Tag, "v0.2.0").await, None);
 
-    let (status, release) = json_call(
-        &f,
-        &f.alice,
-        "PATCH",
-        "releases/v0.2.0",
-        Some(json!({ "publish": true })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{release}");
+    let release = f
+        .patch(&f.alice, "releases/v0.2.0", json!({ "publish": true }))
+        .await
+        .ok();
     assert_eq!(release["state"], "published");
     assert_eq!(release["hasFlake"], true);
     assert_eq!(release["commit"]["commitId"], hex::encode(&second));
@@ -175,15 +163,15 @@ async fn publishing_tags_the_commit_and_stores_its_source_archive() {
     let download = &downloads[0];
     assert_eq!(download["name"], "tool-0.2.0.tar.gz");
     assert_eq!(download["system"], "any");
-    let (status, bytes) = call(
+    let bytes = call(
         &f,
         &f.carol,
         "GET",
         "releases/v0.2.0/tool-0.2.0.tar.gz",
         None,
     )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    .await
+    .ok();
     assert_eq!(download["size"], bytes.len());
     assert_eq!(
         download["sha256"],
@@ -207,12 +195,12 @@ async fn publishing_tags_the_commit_and_stores_its_source_archive() {
             ),
         ]
     );
-    let (status, _) = call(&f, &f.carol, "GET", "releases/v0.2.0/other.tar.gz", None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    call(&f, &f.carol, "GET", "releases/v0.2.0/other.tar.gz", None)
+        .await
+        .expect(StatusCode::NOT_FOUND);
 
     // Newest first, for anyone signed in.
-    let (status, list) = json_call(&f, &f.carol, "GET", "releases", None).await;
-    assert_eq!(status, StatusCode::OK, "{list}");
+    let list = f.get(&f.carol, "releases").await.ok();
     let tags: Vec<&str> = list["releases"]
         .as_array()
         .unwrap()
@@ -224,56 +212,42 @@ async fn publishing_tags_the_commit_and_stores_its_source_archive() {
     assert_eq!(list["canMaintain"], false);
 
     // A published release stays as it is.
-    let (status, body) = json_call(
-        &f,
-        &f.alice,
-        "PATCH",
-        "releases/v0.2.0",
-        Some(json!({ "title": "Renamed" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(body["code"], "release_published");
-    let (status, body) = json_call(&f, &f.alice, "DELETE", "releases/v0.2.0", None).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(body["code"], "release_published");
+    f.patch(&f.alice, "releases/v0.2.0", json!({ "title": "Renamed" }))
+        .await
+        .refused(StatusCode::CONFLICT, "release_published");
+    f.remove(&f.alice, "releases/v0.2.0")
+        .await
+        .refused(StatusCode::CONFLICT, "release_published");
 }
 
 #[tokio::test]
 async fn drafts_are_for_maintainers_and_tags_are_not_moved() {
     let (f, first, _second) = project().await;
     let body = json!({ "tag": "v1", "title": "One" });
-    let (status, body) = json_call(&f, &f.carol, "POST", "releases", Some(body)).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    f.post(&f.carol, "releases", body)
+        .await
+        .expect(StatusCode::FORBIDDEN);
 
-    let (status, _) = json_call(
-        &f,
-        &f.alice,
-        "POST",
-        "releases",
-        Some(json!({ "tag": "v1", "title": "One" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let (_, list) = json_call(&f, &f.carol, "GET", "releases", None).await;
+    f.post(&f.alice, "releases", json!({ "tag": "v1", "title": "One" }))
+        .await
+        .expect(StatusCode::CREATED);
+    let (_, list) = f.get(&f.carol, "releases").await;
     assert_eq!(list["drafts"], json!([]));
-    let (status, _) = json_call(&f, &f.carol, "GET", "releases/v1", None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    let (_, list) = json_call(&f, &f.alice, "GET", "releases", None).await;
+    f.get(&f.carol, "releases/v1")
+        .await
+        .expect(StatusCode::NOT_FOUND);
+    let (_, list) = f.get(&f.alice, "releases").await;
     assert_eq!(list["drafts"][0]["tag"], "v1");
     assert_eq!(list["canMaintain"], true);
 
     // One release per tag, drafts included.
-    let (status, body) = json_call(
-        &f,
+    f.post(
         &f.alice,
-        "POST",
         "releases",
-        Some(json!({ "tag": "v1", "title": "Again" })),
+        json!({ "tag": "v1", "title": "Again" }),
     )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(body["code"], "release_exists");
+    .await
+    .refused(StatusCode::CONFLICT, "release_exists");
 
     // A tag pushed at another commit is not moved.
     let request = pb::PushRequest {
@@ -283,9 +257,9 @@ async fn drafts_are_for_maintainers_and_tags_are_not_moved() {
     };
     f.push_as(&f.alice, request).await;
     let body = json!({ "tag": "v2", "title": "Two", "publish": true });
-    let (status, body) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["code"], "tag_exists");
+    f.post(&f.alice, "releases", body)
+        .await
+        .refused(StatusCode::CONFLICT, "tag_exists");
     // At the same commit, the tag is adopted.
     let body = json!({
         "tag": "v2",
@@ -293,20 +267,23 @@ async fn drafts_are_for_maintainers_and_tags_are_not_moved() {
         "title": "Two",
         "publish": true,
     });
-    let (status, body) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let body = f
+        .post(&f.alice, "releases", body)
+        .await
+        .expect(StatusCode::CREATED);
     assert_eq!(body["commit"]["commitId"], hex::encode(&first));
 
-    let (status, _) = call(&f, &f.alice, "DELETE", "releases/v1", None).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    let (status, body) = json_call(&f, &f.alice, "GET", "releases/v1", None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["code"], "release_not_found");
+    call(&f, &f.alice, "DELETE", "releases/v1", None)
+        .await
+        .expect(StatusCode::NO_CONTENT);
+    f.get(&f.alice, "releases/v1")
+        .await
+        .refused(StatusCode::NOT_FOUND, "release_not_found");
 
     let body = json!({ "tag": "bad tag", "title": "x" });
-    let (status, body) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["code"], "bad_tag");
+    f.post(&f.alice, "releases", body)
+        .await
+        .refused(StatusCode::BAD_REQUEST, "bad_tag");
 }
 
 /// The delete reads the draft, and then waits for the write lock of the publish.
@@ -315,8 +292,9 @@ async fn deleting_a_draft_never_deletes_what_was_published_meanwhile() {
     const PATH: &str = "alice/racing";
     let (f, _, second) = project_at(PATH).await;
     let body = release("v1", &second, "One", &[], false);
-    let (status, _) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED);
+    f.post(&f.alice, "releases", body)
+        .await
+        .expect(StatusCode::CREATED);
 
     let deletion = std::sync::Arc::new(parking_lot::Mutex::new(None));
     let (state, alice, slot) = (f.state.clone(), f.alice.user.clone(), deletion.clone());
@@ -334,14 +312,13 @@ async fn deleting_a_draft_never_deletes_what_was_published_meanwhile() {
     });
     hooks::AFTER.lock().insert(PATH.to_owned(), hook);
     let body = json!({ "publish": true });
-    let (status, view) = json_call(&f, &f.alice, "PATCH", "releases/v1", Some(body)).await;
+    let (status, view) = f.patch(&f.alice, "releases/v1", body).await;
     hooks::AFTER.lock().remove(PATH);
     assert_eq!(status, StatusCode::OK, "{view}");
     let deletion = deletion.lock().take().unwrap();
     let refused = deletion.await.unwrap().unwrap_err();
     assert_eq!(refused.code, "release_published");
-    let (status, view) = json_call(&f, &f.carol, "GET", "releases/v1", None).await;
-    assert_eq!(status, StatusCode::OK, "{view}");
+    let view = f.get(&f.carol, "releases/v1").await.ok();
     assert_eq!(view["state"], "published");
 }
 
@@ -352,8 +329,9 @@ async fn a_draft_is_published_once() {
     const PATH: &str = "alice/twice";
     let (f, _, second) = project_at(PATH).await;
     let body = release("v1", &second, "One", &[], false);
-    let (status, _) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED);
+    f.post(&f.alice, "releases", body)
+        .await
+        .expect(StatusCode::CREATED);
     let first = std::sync::Arc::new(parking_lot::Mutex::new(true));
     let (state, alice) = (f.state.clone(), f.alice.user.clone());
     let hook: hooks::After = Box::new(move |step| {
@@ -375,10 +353,10 @@ async fn a_draft_is_published_once() {
     });
     hooks::AFTER.lock().insert(PATH.to_owned(), hook);
     let body = json!({ "publish": true });
-    let (status, view) = json_call(&f, &f.alice, "PATCH", "releases/v1", Some(body)).await;
+    let (status, view) = f.patch(&f.alice, "releases/v1", body).await;
     hooks::AFTER.lock().remove(PATH);
     assert_eq!(status, StatusCode::CONFLICT, "{view}");
-    let (_, view) = json_call(&f, &f.carol, "GET", "releases/v1", None).await;
+    let (_, view) = f.get(&f.carol, "releases/v1").await;
     assert_eq!(view["title"], "Other");
 }
 
@@ -392,8 +370,9 @@ async fn a_list_finds_every_release_and_knows_the_one_before_each() {
         ("v4", &second),
     ] {
         let body = release(tag, commit, &format!("Ünicode {tag}"), &[], true);
-        let (status, view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
-        assert_eq!(status, StatusCode::CREATED, "{view}");
+        f.post(&f.alice, "releases", body)
+            .await
+            .expect(StatusCode::CREATED);
     }
     let list = async |query: &[(&str, &str)]| {
         let reply = f.rest_reply(&f.carol, "GET", "releases", query, None).await;
@@ -477,16 +456,18 @@ async fn a_selected_package_needs_a_build_of_the_exact_commit_and_pins_it() {
     let (f, first, second) = project().await;
     // A package selected on a draft whose commit has no build can't publish.
     let body = release("v1", &first, "One", &["x86_64-linux"], true);
-    let (status, body) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["code"], "build_not_ready");
+    f.post(&f.alice, "releases", body)
+        .await
+        .refused(StatusCode::CONFLICT, "build_not_ready");
 
     // A build of the exact commit is pinned, and its NAR is downloadable with the recorded hash.
     let nar = b"a NAR of the tool output";
     let store_path = seed_build(&f, &second, "tool", "x86_64-linux", nar).await;
     let body = release("v1", &second, "One", &["x86_64-linux"], true);
-    let (status, release_view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED, "{release_view}");
+    let release_view = f
+        .post(&f.alice, "releases", body)
+        .await
+        .expect(StatusCode::CREATED);
     let downloads = release_view["downloads"].as_array().unwrap();
     assert_eq!(downloads.len(), 2, "{release_view}");
     let package = downloads
@@ -499,23 +480,23 @@ async fn a_selected_package_needs_a_build_of_the_exact_commit_and_pins_it() {
     assert_eq!(package["size"], nar.len());
     assert_eq!(package["sha256"], hex::encode(sha2::Sha256::digest(nar)));
 
-    let (status, bytes) = call(
+    let bytes = call(
         &f,
         &f.carol,
         "GET",
         "releases/v1/tool-x86_64-linux.nar",
         None,
     )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    .await
+    .ok();
     assert_eq!(bytes.as_ref(), nar);
 
     // A build of another commit never attaches: the release of `first` still fails, even now
     // that `second` has a build.
     let body = release("v2", &first, "Two", &["x86_64-linux"], true);
-    let (status, body) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["code"], "build_not_ready");
+    f.post(&f.alice, "releases", body)
+        .await
+        .refused(StatusCode::CONFLICT, "build_not_ready");
 }
 
 #[tokio::test]
@@ -529,8 +510,10 @@ async fn a_draft_shows_which_selected_packages_have_a_build() {
         &["x86_64-linux", "aarch64-linux"],
         false,
     );
-    let (status, draft) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    let draft = f
+        .post(&f.alice, "releases", body)
+        .await
+        .expect(StatusCode::CREATED);
     let builds = draft["builds"].as_array().unwrap();
     assert_eq!(builds.len(), 2);
     let linux = builds
@@ -559,7 +542,7 @@ async fn a_package_may_have_any_name() {
         .iter()
         .map(|name| json!({ "attr": name, "system": "x86_64-linux" }))
         .collect();
-    let (status, view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
+    let (status, view) = f.post(&f.alice, "releases", body).await;
     assert_eq!(status, StatusCode::CREATED, "{view}");
     let files: Vec<_> = view["downloads"].as_array().unwrap()[1..].to_vec();
     assert_eq!(files.len(), names.len());
@@ -587,16 +570,17 @@ async fn only_the_page_of_a_release_compares_its_closures() {
         let path = seed_build(&f, commit, "tool", "x86_64-linux", tag.as_bytes()).await;
         seed_closure(&f, commit, "tool", &path, deps).await;
         let body = release(tag, commit, tag, &["x86_64-linux"], true);
-        let (status, view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
-        assert_eq!(status, StatusCode::CREATED, "{view}");
+        f.post(&f.alice, "releases", body)
+            .await
+            .expect(StatusCode::CREATED);
     }
-    let (_, view) = json_call(&f, &f.carol, "GET", "releases/v2", None).await;
+    let (_, view) = f.get(&f.carol, "releases/v2").await;
     let diff = &view["downloads"][1]["closureDiff"];
     assert_eq!(
         (&diff["pathCountBefore"], &diff["pathCountAfter"]),
         (&json!(2), &json!(3))
     );
-    let (_, list) = json_call(&f, &f.carol, "GET", "releases", None).await;
+    let (_, list) = f.get(&f.carol, "releases").await;
     assert_eq!(
         list["releases"][0]["downloads"][1]["closureDiff"],
         Value::Null
@@ -650,16 +634,18 @@ async fn sboms_describe_exactly_the_pinned_packages_and_never_change() {
     )
     .await;
     let body = release("v1", &second, "One", &["x86_64-linux"], true);
-    let (status, view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED, "{view}");
+    let view = f
+        .post(&f.alice, "releases", body)
+        .await
+        .expect(StatusCode::CREATED);
     assert_eq!(view["sbomMissing"], Value::Null);
 
     let name = |field: &str| view[field].as_str().unwrap().to_owned();
     let files = [name("sbomSpdxName"), name("sbomCyclonedxName")];
     let read = async |file: &str| {
-        let (status, bytes) = call(&f, &f.carol, "GET", &format!("releases/v1/{file}"), None).await;
-        assert_eq!(status, StatusCode::OK);
-        bytes
+        call(&f, &f.carol, "GET", &format!("releases/v1/{file}"), None)
+            .await
+            .ok()
     };
     let spdx = read(&files[0]).await;
     let document: Value = serde_json::from_slice(&spdx).unwrap();
@@ -683,16 +669,19 @@ async fn sboms_describe_exactly_the_pinned_packages_and_never_change() {
     // A release whose closure isn't recorded says so, and still publishes.
     seed_build(&f, &first, "tool", "x86_64-linux", nar).await;
     let body = release("v0", &first, "Zero", &["x86_64-linux"], true);
-    let (status, view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED, "{view}");
+    let view = f
+        .post(&f.alice, "releases", body)
+        .await
+        .expect(StatusCode::CREATED);
     assert_eq!(view["sbomSpdxName"], Value::Null);
     let reason = view["sbomMissing"].as_str().unwrap();
     assert!(
         reason.starts_with("tool for x86_64-linux: CI recorded no closure"),
         "{reason}"
     );
-    let (status, _) = call(&f, &f.carol, "GET", "releases/v0/tool-0.spdx.json", None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    call(&f, &f.carol, "GET", "releases/v0/tool-0.spdx.json", None)
+        .await
+        .expect(StatusCode::NOT_FOUND);
 }
 
 /// Each system has a trunk job of its own for the same commit.
@@ -718,8 +707,9 @@ async fn a_release_has_the_packages_of_every_system_that_built_the_commit() {
     assert_eq!(builds[0].store_path, again);
 
     let body = release("v1", &second, "One", &systems, true);
-    let (status, view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED, "{view}");
+    f.post(&f.alice, "releases", body)
+        .await
+        .expect(StatusCode::CREATED);
 }
 
 /// A trunk job of `commit` that evaluated to no outputs.
@@ -753,7 +743,7 @@ async fn cleaning_the_cache_keeps_the_packages_of_a_release() {
         &["x86_64-linux", "aarch64-linux"],
         true,
     );
-    let (status, view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
+    let (status, view) = f.post(&f.alice, "releases", body).await;
     assert_eq!(status, StatusCode::CREATED, "{view}");
     // As if the records of the commit's builds were gone.
     f.state
@@ -793,12 +783,13 @@ async fn a_release_whose_package_leaves_the_cache_meanwhile_is_refused() {
     });
     hooks::AFTER.lock().insert(PATH.to_owned(), hook);
     let body = release("v1", &first, "One", &["x86_64-linux"], true);
-    let (status, view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
+    let (status, view) = f.post(&f.alice, "releases", body).await;
     hooks::AFTER.lock().remove(PATH);
     assert_eq!(status, StatusCode::CONFLICT, "{view}");
     assert_eq!(view["code"], "build_not_ready");
-    let (status, _) = json_call(&f, &f.alice, "GET", "releases/v1", None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    f.get(&f.alice, "releases/v1")
+        .await
+        .expect(StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -823,7 +814,7 @@ async fn an_attestation_names_only_the_packages_that_were_reproducible() {
         "tag": "v1", "revision": format!("commit_id({commit})"), "title": "One",
         "packages": packages, "publish": true,
     });
-    let (status, view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
+    let (status, view) = f.post(&f.alice, "releases", body).await;
     assert_eq!(status, StatusCode::CREATED, "{view}");
     assert_eq!(view["reproducibility"], Value::Null);
 
@@ -889,7 +880,7 @@ async fn an_attestation_names_only_the_packages_that_were_reproducible() {
     )
     .await;
 
-    let (_, view) = json_call(&f, &f.carol, "GET", "releases/v1", None).await;
+    let (_, view) = f.get(&f.carol, "releases/v1").await;
     let badge = &view["reproducibility"];
     assert_eq!(
         (&badge["verifiedCount"], &badge["totalCount"]),
@@ -899,7 +890,7 @@ async fn an_attestation_names_only_the_packages_that_were_reproducible() {
     assert_eq!(badge["allReproducible"], false);
     let file = format!("releases/v1/{}", badge["attestationName"].as_str().unwrap());
     let reply = f.rest_reply(&f.carol, "GET", &file, &[], None).await;
-    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
     assert_eq!(reply.headers["cache-control"], "private, no-cache");
     let envelope = reply.json();
     let field = |name: &str| envelope[name].as_str().unwrap();
@@ -926,6 +917,7 @@ async fn an_attestation_names_only_the_packages_that_were_reproducible() {
     // A server whose key was replaced signs nothing more with the old one.
     let next = ServerSigner::from_seed([9u8; 32]);
     next.make_current(&f.state.db, true).await.unwrap();
-    let reply = f.rest_reply(&f.carol, "GET", &file, &[], None).await;
-    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+    f.rest_reply(&f.carol, "GET", &file, &[], None)
+        .await
+        .expect(StatusCode::INTERNAL_SERVER_ERROR);
 }

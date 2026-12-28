@@ -1264,19 +1264,29 @@ mod tests {
         assert_eq!(partition.issues[0].problem, CutProblem::NotInStack);
     }
 
+    fn status(draft: bool, approvals: usize, total_approvals: usize) -> GroupStatus {
+        GroupStatus {
+            draft,
+            approvals,
+            total_approvals,
+        }
+    }
+
+    /// The cut at change `old` goes to change `new`, or away.
+    fn moved(old: u8, new: Option<u8>) -> CutDecision {
+        CutDecision {
+            old: change(old),
+            new: new.map(change),
+        }
+    }
+
     #[test]
     fn an_abandoned_boundary_snaps_to_its_parent() {
         let previous = linear();
         // Change 3 abandoned; 4 rebased onto 2 as commit 14.
         let current = stack_of(&[(1, 1, &[0]), (2, 2, &[1]), (14, 4, &[2])]);
         let result = reconcile(&previous, &current, &[change(1), change(3)]);
-        assert_eq!(
-            result,
-            [CutDecision {
-                old: change(3),
-                new: Some(change(2)),
-            }]
-        );
+        assert_eq!(result, [moved(3, Some(2))]);
     }
 
     #[test]
@@ -1285,13 +1295,7 @@ mod tests {
         // Change 2 squashed into 1 (commit 11); 3 and 4 rebased.
         let current = stack_of(&[(11, 1, &[0]), (13, 3, &[11]), (14, 4, &[13])]);
         let result = reconcile(&previous, &current, &[change(2)]);
-        assert_eq!(
-            result,
-            [CutDecision {
-                old: change(2),
-                new: Some(change(1)),
-            }]
-        );
+        assert_eq!(result, [moved(2, Some(1))]);
     }
 
     #[test]
@@ -1300,34 +1304,16 @@ mod tests {
         // Changes 1 and 2 abandoned.
         let current = stack_of(&[(13, 3, &[0]), (14, 4, &[13])]);
         let result = reconcile(&previous, &current, &[change(2), change(3)]);
-        assert_eq!(
-            result,
-            [CutDecision {
-                old: change(2),
-                new: None,
-            }]
-        );
+        assert_eq!(result, [moved(2, None)]);
 
         // Change 3 abandoned; its cut would land on the cut at 2.
         let current = stack_of(&[(1, 1, &[0]), (2, 2, &[1]), (14, 4, &[2])]);
         let result = reconcile(&previous, &current, &[change(3), change(2)]);
-        assert_eq!(
-            result,
-            [CutDecision {
-                old: change(3),
-                new: None,
-            }]
-        );
+        assert_eq!(result, [moved(3, None)]);
 
         // Not in the previous stack and not valid now.
         let result = reconcile(&previous, &current, &[change(9)]);
-        assert_eq!(
-            result,
-            [CutDecision {
-                old: change(9),
-                new: None,
-            }]
-        );
+        assert_eq!(result, [moved(9, None)]);
     }
 
     #[test]
@@ -1336,13 +1322,7 @@ mod tests {
         // 2 now has a sibling 5; 3 merges both.
         let current = simple(&[(1, &[0]), (2, &[1]), (5, &[1]), (3, &[2, 5]), (4, &[3])]);
         let result = reconcile(&previous, &current, &[change(2), change(3)]);
-        assert_eq!(
-            result,
-            [CutDecision {
-                old: change(2),
-                new: Some(change(1)),
-            }]
-        );
+        assert_eq!(result, [moved(2, Some(1))]);
     }
 
     #[test]
@@ -1433,23 +1413,7 @@ mod tests {
         stack.commits[3].conflicted = true;
         stack.commits[1].signature = CommitSignature::Unsigned;
         let groups = stack.partition(&[change(1), change(2)]).groups;
-        let statuses = [
-            GroupStatus {
-                draft: false,
-                approvals: 1,
-                total_approvals: 2,
-            },
-            GroupStatus {
-                draft: true,
-                approvals: 2,
-                total_approvals: 2,
-            },
-            GroupStatus {
-                draft: false,
-                approvals: 1,
-                total_approvals: 1,
-            },
-        ];
+        let statuses = [status(false, 1, 2), status(true, 2, 2), status(false, 1, 1)];
         let reports = gates(
             &stack,
             &groups,
@@ -1504,18 +1468,7 @@ mod tests {
         let mut stack = linear();
         stack.commits[0].signature = CommitSignature::Unsigned;
         let groups = stack.partition(&[change(1)]).groups;
-        let statuses = [
-            GroupStatus {
-                draft: false,
-                approvals: 0,
-                total_approvals: 2,
-            },
-            GroupStatus {
-                draft: false,
-                approvals: 3,
-                total_approvals: 3,
-            },
-        ];
+        let statuses = [status(false, 0, 2), status(false, 3, 3)];
         let settings = MergeRules {
             changes_signed: true,
             checks_pass: false,
@@ -1575,11 +1528,6 @@ mod tests {
             (&behind, true, true),
         ] {
             let groups = stack.partition(&[]).groups;
-            let status = GroupStatus {
-                draft: false,
-                approvals: 1,
-                total_approvals: 1,
-            };
             let settings = MergeRules {
                 changes_signed: true,
                 server_signed,
@@ -1589,7 +1537,7 @@ mod tests {
             let reports = gates(
                 stack,
                 &groups,
-                &[status],
+                &[status(false, 1, 1)],
                 &settings,
                 Some(ProjectRole::Admin),
                 &[],

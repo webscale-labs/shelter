@@ -43,7 +43,6 @@ use crate::server::ci_effects;
 use crate::server::ci_graph::{BuildGraph, BuildGraphHead};
 use crate::server::ci_manifest;
 use crate::server::ci_manifest::{FlakeChange, Manifest};
-use crate::server::ci_options::cache_project;
 use crate::server::ci_report::read_report;
 use crate::server::ci_runner_files::{
     Uploads, read_published, remove_uploads, sweep_uploads, upload_dir, uploaded_artifacts,
@@ -53,10 +52,11 @@ use crate::server::ci_scratch;
 use crate::server::ci_shelter_pins;
 use crate::server::db::write_txn;
 use crate::server::project::Project;
-use crate::server::query::statement;
+use crate::server::projects::project_of_job;
+use crate::server::query::{exists, scalar, statement};
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::secrets::{self, SecretUse};
-use crate::server::storage::{ProjectId as StorageProjectId, now_millis};
+use crate::server::storage::now_millis;
 use crate::server::typeid::ProjectId;
 
 /// Maximum JSON request body size (4 MiB).
@@ -381,8 +381,8 @@ pub(super) async fn open_snapshot(
     state: &AppState,
     project: &ProjectId,
 ) -> Result<Snapshot, Response> {
-    let id = StorageProjectId::new(*project.uuid().as_bytes());
-    state.registry.snapshot_by_id(id).await.map_err(|error| {
+    let opened = state.registry.snapshot_by_id(project.storage_id());
+    opened.await.map_err(|error| {
         json_error(
             StatusCode::NOT_FOUND,
             "project_missing",
@@ -619,7 +619,7 @@ async fn prepare_claimed(
     };
     // The VM of an effect gets no sources, but one without a stored closure is built first.
     let staged = job.kind == JobKind::Effect && effect.as_ref().is_some_and(|e| e.closure_staged);
-    let mut cache = cache_project(StorageProjectId::new(*job.project_id.uuid().as_bytes()));
+    let mut cache = job.project_id.as_str().to_owned();
     let (mut pinned_trees, mut extra_fetch_hosts, mut fetch_credentials) = Default::default();
     if !staged {
         let inputs = ci_shelter_pins::job_inputs(state, &job.project_id, &job.commit_id).await?;
@@ -645,15 +645,7 @@ async fn prepare_claimed(
     let bookmark = job.bookmark.as_deref();
     let repository =
         ci_effects::repository_info(state, &job.project_id, &job.commit_id, bookmark).await?;
-    let project_path = state
-        .db
-        .query_one_raw(statement(
-            "SELECT path FROM projects WHERE id = ?",
-            [job.project_id.as_str().into()],
-        ))
-        .await?
-        .context("The project no longer exists")?
-        .try_get_by_index(0)?;
+    let project_path = project_of_job(&state.db, &job.project_id).await?.path;
 
     let live = started(job, Some(runner.name.clone()));
     state.runner_hub.set_live(job, live);
@@ -876,10 +868,7 @@ async fn urgent_job_waits(db: &DatabaseConnection, id: &str) -> Result<bool, DbE
         ci_runners::takes_job(),
         ci_automation::URGENT
     );
-    Ok(db
-        .query_one_raw(statement(sql, [id.into()]))
-        .await?
-        .is_some())
+    exists(db, sql, [id.into()]).await
 }
 
 /// What a page shows of `job` before it has any output.
@@ -1239,16 +1228,8 @@ async fn lose_job(
             }
         }
         let log = if may_have_run {
-            let before: Option<String> = state
-                .db
-                .query_one_raw(statement(
-                    "SELECT log FROM sandbox_jobs WHERE id = ?",
-                    [job.id.into()],
-                ))
-                .await?
-                .map(|row| row.try_get_by_index(0))
-                .transpose()?
-                .flatten();
+            let sql = "SELECT coalesce(log, '') FROM sandbox_jobs WHERE id = ?";
+            let before: Option<String> = scalar(&state.db, sql, [job.id.into()]).await?;
             format!(
                 "{}\n{reason} Effects are not run again by themselves.",
                 before.unwrap_or_default()
@@ -1339,8 +1320,8 @@ pub(crate) async fn end_leases(state: &AppState, id: &str, reason: &str) -> anyh
 async fn sweep_live(state: &AppState) -> anyhow::Result<()> {
     let live: Vec<i64> = state.runner_hub.live.lock().keys().copied().collect();
     for job in live {
-        let row = statement("SELECT 1 FROM sandbox_jobs WHERE id = ?", [job.into()]);
-        if state.db.query_one_raw(row).await?.is_none() {
+        let sql = "SELECT 1 FROM sandbox_jobs WHERE id = ?";
+        if !exists(&state.db, sql, [job.into()]).await? {
             state.runner_hub.drop_live(job);
         }
     }
@@ -1448,13 +1429,10 @@ pub(crate) fn spawn_lease_reaper(state: AppState) {
         if let Err(error) = sweep_uploads(&state).await {
             tracing::warn!("could not delete old uploads of CI runners: {error:#}");
         }
-        state
-            .background
-            .clone()
-            .every(LEASE_REAP_INTERVAL, move || {
-                let state = state.clone();
-                async move { reap(&state).await }
-            });
+        state.every(
+            LEASE_REAP_INTERVAL,
+            |state| async move { reap(&state).await },
+        );
     });
 }
 
@@ -1484,6 +1462,9 @@ async fn reap(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::Answer as _;
+    use crate::tests::execute;
+    use bytes::Bytes;
 
     use shelter_proto::runner::ArtifactUploadResponse;
     use treat::axum::http::HeaderValue;
@@ -1503,10 +1484,64 @@ mod tests {
         h
     }
 
-    async fn read_body_bytes(answer: Answer) -> (StatusCode, Vec<u8>) {
+    async fn read_body_bytes(answer: Answer) -> (StatusCode, Bytes) {
         let response = answer.into_response();
         let status = response.status();
-        (status, crate::tests::body_bytes(response).await.to_vec())
+        (status, crate::tests::body_bytes(response).await)
+    }
+
+    /// A runner of the server for `system`, or of alice's `project`.
+    async fn runner(
+        f: &ProjectFixture,
+        project: Option<&ProjectId>,
+        system: &str,
+        labels: &[String],
+        max_jobs: i64,
+    ) -> ci_runners::CreatedCiRunner {
+        let owner = project.map_or(ci_runners::SERVER, |_| f.alice.user.id.as_str());
+        let systems = [system.to_owned()];
+        ci_runners::create_runner(&f.state.db, project, "r", &systems, labels, max_jobs, owner)
+            .await
+            .unwrap()
+    }
+
+    /// The answer to a poll of the runner of `token` that doesn't wait.
+    async fn poll(
+        state: &AppState,
+        token: &str,
+        system: &str,
+        labels: &[String],
+    ) -> (StatusCode, Bytes) {
+        let request = PollRequest {
+            labels: labels.to_vec(),
+            image_id: Some("img-arm".into()),
+            version: Some("0.1.0".into()),
+            wait_secs: Some(0),
+            ..PollRequest::new(vec![system.to_owned()])
+        };
+        let body = Body::from(serde_json::to_vec(&request).unwrap());
+        read_body_bytes(handle_poll(state, auth_headers(token), body).await).await
+    }
+
+    /// The job that the runner of `token` gets for `system`.
+    async fn claim(f: &ProjectFixture, token: &str, system: &str) -> ClaimedJob {
+        let body = poll(&f.state, token, system, &[]).await.ok();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn upload(f: &ProjectFixture, job: &ClaimedJob, bundle: Vec<u8>) -> (StatusCode, Bytes) {
+        let (headers, body) = (auth_headers(&job.lease_token), Body::from(bundle));
+        read_body_bytes(handle_artifacts(&f.state, headers, &job.job_id, body).await).await
+    }
+
+    /// The only column of a query for one row.
+    async fn scalar<T: sea_orm::TryGetable>(f: &ProjectFixture, sql: &str, value: &str) -> T {
+        let row = f
+            .state
+            .db
+            .query_one_raw(statement(sql, [value.into()]))
+            .await;
+        row.unwrap().unwrap().try_get_by_index(0).unwrap()
     }
 
     fn make_valid_nar_bundle(store_path: &str, deriver: &str, content: &[u8]) -> Vec<u8> {
@@ -1551,8 +1586,9 @@ mod tests {
         let uri = format!("{}/push", crate::tests::project_uri(path));
         let body = prost::Message::encode_to_vec(&push);
         let token = f.alice.bearer();
-        let reply = crate::tests::send_as(&f.app, "POST", &uri, Some(&token), body).await;
-        assert_eq!(reply.status, StatusCode::OK);
+        crate::tests::send_as(&f.app, "POST", &uri, Some(&token), body)
+            .await
+            .expect(StatusCode::OK);
         hex::encode(&commit)
     }
 
@@ -1561,117 +1597,40 @@ mod tests {
         let f = ProjectFixture::new("alice/demo").await;
         let project_id = rows::project_id(&*f.project().await);
         crate::tests::create_project(&f.app, "alice/other").await;
-        let other_project_str: String = f
-            .state
-            .db
-            .query_one_raw(statement(
-                "SELECT id FROM projects WHERE path = 'alice/other'",
-                [],
-            ))
-            .await
-            .unwrap()
-            .unwrap()
-            .try_get_by_index(0)
-            .unwrap();
-        let other_project = ProjectId::parse(&other_project_str).unwrap();
+        let sql = "SELECT id FROM projects WHERE path = ?";
+        let other_project: String = scalar(&f, sql, "alice/other").await;
+        let other_project = ProjectId::parse(&other_project).unwrap();
 
         let commit = pushed_commit(&f, "alice/other", 1).await;
         // Queue a trunk job on `other_project`, which asks for the label `big-ram`.
         ci_runners::set_required_labels(&f.state.db, &other_project, &["big-ram".into()])
             .await
             .unwrap();
-        f.state
-            .db
-            .execute_raw(statement(
-                "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system)
-                 VALUES (?, 'trunk', '1', ?, 'aarch64-linux')",
-                [other_project.as_str().into(), commit.into()],
-            ))
-            .await
-            .unwrap();
+        execute(
+            &f.state.db,
+            "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system)
+             VALUES (?, 'trunk', '1', ?, 'aarch64-linux')",
+            [other_project.as_str().into(), commit.into()],
+        )
+        .await;
 
         // 1. Project-scoped runner for `alice/demo` must NOT claim `alice/other`'s job
-        let scoped = ci_runners::create_runner(
-            &f.state.db,
-            Some(&project_id),
-            "demo-arm",
-            &["aarch64-linux".into()],
-            &["big-ram".into()],
-            1,
-            f.alice.user.id.as_str(),
-        )
-        .await
-        .unwrap();
-        let poll_body = serde_json::to_vec(&PollRequest {
-            systems: vec!["aarch64-linux".into()],
-            labels: vec!["big-ram".into()],
-            image_id: Some("img1".into()),
-            version: Some("0.1.0".into()),
-            active_jobs: 0,
-            max_jobs: 1,
-            wait_secs: Some(0),
-            ..PollRequest::new(Vec::new())
-        })
-        .unwrap();
-        let resp = handle_poll(
-            &f.state,
-            auth_headers(&scoped.token),
-            Body::from(poll_body.clone()),
-        )
-        .await;
-        assert_eq!(read_body_bytes(resp).await.0, StatusCode::NO_CONTENT);
+        let arm = "aarch64-linux";
+        let big_ram = ["big-ram".to_owned()];
+        let scoped = runner(&f, Some(&project_id), arm, &big_ram, 1).await;
+        poll(&f.state, &scoped.token, arm, &big_ram)
+            .await
+            .expect(StatusCode::NO_CONTENT);
 
         // 2. Instance runner lacking `big-ram` label must NOT claim it
-        let inst_small = ci_runners::create_runner(
-            &f.state.db,
-            None,
-            "inst-small",
-            &["aarch64-linux".into()],
-            &[],
-            1,
-            ci_runners::SERVER,
-        )
-        .await
-        .unwrap();
-        let small_body = serde_json::to_vec(&PollRequest {
-            systems: vec!["aarch64-linux".into()],
-            labels: vec![],
-            image_id: None,
-            version: None,
-            active_jobs: 0,
-            max_jobs: 1,
-            wait_secs: Some(0),
-            ..PollRequest::new(Vec::new())
-        })
-        .unwrap();
-        let resp = handle_poll(
-            &f.state,
-            auth_headers(&inst_small.token),
-            Body::from(small_body),
-        )
-        .await;
-        assert_eq!(read_body_bytes(resp).await.0, StatusCode::NO_CONTENT);
+        let inst_small = runner(&f, None, arm, &[], 1).await;
+        poll(&f.state, &inst_small.token, arm, &[])
+            .await
+            .expect(StatusCode::NO_CONTENT);
 
         // 3. Instance runner with matching system & label claims it
-        let inst_big = ci_runners::create_runner(
-            &f.state.db,
-            None,
-            "inst-big",
-            &["aarch64-linux".into()],
-            &["big-ram".into()],
-            1,
-            ci_runners::SERVER,
-        )
-        .await
-        .unwrap();
-        let resp = handle_poll(
-            &f.state,
-            auth_headers(&inst_big.token),
-            Body::from(poll_body),
-        )
-        .await;
-        let (status, bytes) = read_body_bytes(resp).await;
-        assert_eq!(status, StatusCode::OK);
+        let inst_big = runner(&f, None, arm, &big_ram, 1).await;
+        let bytes = poll(&f.state, &inst_big.token, arm, &big_ram).await.ok();
         let claimed: ClaimedJob = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(claimed.target_system, "aarch64-linux");
         assert!(claimed.allow_cache_publish);
@@ -1683,54 +1642,25 @@ mod tests {
         let f = ProjectFixture::new("alice/cache").await;
         let mut objs = Objects::new();
         let commit = objs.commit_files(1, &[], "init", &[("flake.nix", "{ outputs = _: {}; }")]);
-        f.push(objs, vec![update("main", None, Some(&commit))])
-            .await;
+        f.push_new(objs, &[("main", &commit)]).await;
         let commit_hex = hex::encode(commit);
         let project_id = rows::project_id(&*f.project().await);
 
-        let runner = ci_runners::create_runner(
-            &f.state.db,
-            None,
-            "arm-builder",
-            &["aarch64-linux".into()],
-            &[],
-            1,
-            ci_runners::SERVER,
-        )
-        .await
-        .unwrap();
+        let runner = runner(&f, None, "aarch64-linux", &[], 1).await;
 
         // Queue trunk job for aarch64-linux
-        f.state
-            .db
-            .execute_raw(statement(
-                "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system)
-                 VALUES (?, 'trunk', '1:aarch64-linux', ?, 'aarch64-linux')",
-                [project_id.as_str().into(), commit_hex.as_str().into()],
-            ))
-            .await
-            .unwrap();
-
-        let poll_body = serde_json::to_vec(&PollRequest {
-            systems: vec!["aarch64-linux".into()],
-            labels: vec![],
-            image_id: Some("img-arm".into()),
-            version: Some("0.1.0".into()),
-            active_jobs: 0,
-            max_jobs: 1,
-            wait_secs: Some(0),
-            ..PollRequest::new(Vec::new())
-        })
-        .unwrap();
-        let (status, bytes) = read_body_bytes(
-            handle_poll(&f.state, auth_headers(&runner.token), Body::from(poll_body)).await,
+        execute(
+            &f.state.db,
+            "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system)
+             VALUES (?, 'trunk', '1:aarch64-linux', ?, 'aarch64-linux')",
+            [project_id.as_str().into(), commit_hex.as_str().into()],
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
-        let claimed: ClaimedJob = serde_json::from_slice(&bytes).unwrap();
+
+        let claimed = claim(&f, &runner.token, "aarch64-linux").await;
 
         // Source download returns a valid gzip archive
-        let (src_status, src_bytes) = read_body_bytes(
+        let src_bytes = read_body_bytes(
             handle_source(
                 &f.state,
                 auth_headers(&claimed.lease_token),
@@ -1738,43 +1668,20 @@ mod tests {
             )
             .await,
         )
-        .await;
-        assert_eq!(src_status, StatusCode::OK);
+        .await
+        .ok();
         assert!(src_bytes.starts_with(&[0x1f, 0x8b]));
 
         // Corrupt artifact bundle is rejected with 400
-        let (bad_status, _) = read_body_bytes(
-            handle_artifacts(
-                &f.state,
-                auth_headers(&claimed.lease_token),
-                &claimed.job_id,
-                Body::from(b"not a tar".to_vec()),
-            )
-            .await,
-        )
-        .await;
-        assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+        upload(&f, &claimed, b"not a tar".to_vec())
+            .await
+            .expect(StatusCode::BAD_REQUEST);
 
         // Valid NAR bundle is accepted and signed by host
         let drv = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo.drv";
         let out_path = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-demo";
         let nar = make_valid_nar_bundle(out_path, drv, b"hello-nar-bytes");
-        let (art_status, art_bytes) = read_body_bytes(
-            handle_artifacts(
-                &f.state,
-                auth_headers(&claimed.lease_token),
-                &claimed.job_id,
-                Body::from(nar),
-            )
-            .await,
-        )
-        .await;
-        assert_eq!(
-            art_status,
-            StatusCode::OK,
-            "{}",
-            String::from_utf8_lossy(&art_bytes)
-        );
+        let art_bytes = upload(&f, &claimed, nar).await.ok();
         let art_resp: ArtifactUploadResponse = serde_json::from_slice(&art_bytes).unwrap();
         assert_eq!(art_resp.published, 1);
 
@@ -1798,44 +1705,18 @@ mod tests {
             ..CompleteRequest::new(RunnerJobStatus::Passed, "built ok\n")
         })
         .unwrap();
-        let (comp_status, _) = read_body_bytes(
-            handle_complete(
-                &f.state,
-                auth_headers(&claimed.lease_token),
-                &claimed.job_id,
-                Body::from(complete_body.clone()),
-            )
-            .await,
-        )
-        .await;
-        assert_eq!(comp_status, StatusCode::OK);
-
         // Idempotent retry succeeds
-        let (retry_status, _) = read_body_bytes(
-            handle_complete(
-                &f.state,
-                auth_headers(&claimed.lease_token),
-                &claimed.job_id,
-                Body::from(complete_body),
-            )
-            .await,
-        )
-        .await;
-        assert_eq!(retry_status, StatusCode::OK);
+        for report in 1..=2 {
+            println!("report {report}");
+            let headers = auth_headers(&claimed.lease_token);
+            let body = Body::from(complete_body.clone());
+            let answer = handle_complete(&f.state, headers, &claimed.job_id, body).await;
+            read_body_bytes(answer).await.ok();
+        }
 
         // The stats of the evaluation came with its manifest
-        let eval_stats: Option<String> = f
-            .state
-            .db
-            .query_one_raw(statement(
-                "SELECT eval_stats FROM sandbox_jobs WHERE id = ?",
-                [claimed.job_id.parse::<i64>().unwrap().into()],
-            ))
-            .await
-            .unwrap()
-            .unwrap()
-            .try_get_by_index(0)
-            .unwrap();
+        let sql = "SELECT eval_stats FROM sandbox_jobs WHERE id = ?";
+        let eval_stats: Option<String> = scalar(&f, sql, &claimed.job_id).await;
         assert_eq!(
             eval_stats.as_deref(),
             Some(
@@ -1864,14 +1745,14 @@ mod tests {
         let runner = ci_runners::create_runner(&f.state.db, None, "r", &[], &[], 1, server);
         let runner = runner.await.unwrap().runner.id;
         let db = &f.state.db;
-        db.execute_raw(statement(
+        execute(
+            db,
             "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, status, runner_id,
                                        lease_token_hash, lease_expires_at, attempt)
              VALUES (?, 'scratch', 'k', 'c', 'running', ?, 'first', 0, 1)",
             [project.as_str().into(), runner.as_str().into()],
-        ))
-        .await
-        .unwrap();
+        )
+        .await;
         let sql = Lease::select("job_key = 'k'");
         let lease = async || {
             let lease = Lease::find_by_statement(statement(&sql, [])).one(db).await;
@@ -1912,17 +1793,7 @@ mod tests {
     async fn runners_evaluate_visited_pages_before_proposal_tips() {
         let f = ProjectFixture::new("alice/order").await;
         let project_id = rows::project_id(&*f.project().await);
-        let runner = ci_runners::create_runner(
-            &f.state.db,
-            None,
-            "order",
-            &["x86_64-linux".into()],
-            &[],
-            4,
-            ci_runners::SERVER,
-        )
-        .await
-        .unwrap();
+        let runner = runner(&f, None, "x86_64-linux", &[], 4).await;
         let mut commits = Vec::new();
         for seed in 1..=3 {
             commits.push(pushed_commit(&f, "alice/order", seed).await);
@@ -1933,20 +1804,18 @@ mod tests {
             ("eval", visit, None),
             ("trunk", trunk, None),
         ] {
-            f.state
-                .db
-                .execute_raw(statement(
-                    "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, proposal_number)
-                     VALUES (?1, ?2, ?3, ?3, ?4)",
-                    [
-                        project_id.as_str().into(),
-                        kind.into(),
-                        commit.into(),
-                        proposal.into(),
-                    ],
-                ))
-                .await
-                .unwrap();
+            execute(
+                &f.state.db,
+                "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, proposal_number)
+                 VALUES (?1, ?2, ?3, ?3, ?4)",
+                [
+                    project_id.as_str().into(),
+                    kind.into(),
+                    commit.into(),
+                    proposal.into(),
+                ],
+            )
+            .await;
         }
         let row = ci_runners::find_by_token(&f.state.db, &runner.token)
             .await
@@ -1962,64 +1831,25 @@ mod tests {
     async fn lease_reaper_requeues_once_then_marks_error_and_artifacts_forbidden_on_eval() {
         let f = ProjectFixture::new("alice/reap").await;
         let project_id = rows::project_id(&*f.project().await);
-        let runner = ci_runners::create_runner(
-            &f.state.db,
-            None,
-            "flaky",
-            &["x86_64-linux".into()],
-            &[],
-            1,
-            ci_runners::SERVER,
-        )
-        .await
-        .unwrap();
+        let runner = runner(&f, None, "x86_64-linux", &[], 1).await;
 
         let commit = pushed_commit(&f, "alice/reap", 1).await;
-        f.state
-            .db
-            .execute_raw(statement(
-                "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id)
-                 VALUES (?, 'eval', 'k1', ?)",
-                [project_id.as_str().into(), commit.into()],
-            ))
-            .await
-            .unwrap();
-
-        let poll = || {
-            serde_json::to_vec(&PollRequest {
-                systems: vec!["x86_64-linux".into()],
-                labels: vec![],
-                image_id: None,
-                version: None,
-                active_jobs: 0,
-                max_jobs: 1,
-                wait_secs: Some(0),
-                ..PollRequest::new(Vec::new())
-            })
-            .unwrap()
-        };
-
-        // Attempt 1 claim
-        let (st, bytes) = read_body_bytes(
-            handle_poll(&f.state, auth_headers(&runner.token), Body::from(poll())).await,
+        execute(
+            &f.state.db,
+            "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id)
+             VALUES (?, 'eval', 'k1', ?)",
+            [project_id.as_str().into(), commit.into()],
         )
         .await;
-        assert_eq!(st, StatusCode::OK);
-        let claimed: ClaimedJob = serde_json::from_slice(&bytes).unwrap();
+
+        // Attempt 1 claim
+        let claimed = claim(&f, &runner.token, "x86_64-linux").await;
         assert!(!claimed.allow_cache_publish);
 
         // Eval job is forbidden from uploading artifacts
-        let (art_st, _) = read_body_bytes(
-            handle_artifacts(
-                &f.state,
-                auth_headers(&claimed.lease_token),
-                &claimed.job_id,
-                Body::from(vec![]),
-            )
-            .await,
-        )
-        .await;
-        assert_eq!(art_st, StatusCode::FORBIDDEN);
+        upload(&f, &claimed, vec![])
+            .await
+            .expect(StatusCode::FORBIDDEN);
 
         // Expire lease in the future -> requeued (attempt 1 < 2)
         let reaped = reap_expired_leases(&f.state, now_millis() + 120_000)
@@ -2028,11 +1858,7 @@ mod tests {
         assert_eq!(reaped, 1);
 
         // Attempt 2 claim
-        let (st2, _) = read_body_bytes(
-            handle_poll(&f.state, auth_headers(&runner.token), Body::from(poll())).await,
-        )
-        .await;
-        assert_eq!(st2, StatusCode::OK);
+        claim(&f, &runner.token, "x86_64-linux").await;
 
         // Expire lease again -> permanently marked `error`
         let reaped2 = reap_expired_leases(&f.state, now_millis() + 240_000)
@@ -2040,18 +1866,8 @@ mod tests {
             .unwrap();
         assert_eq!(reaped2, 1);
 
-        let status: String = f
-            .state
-            .db
-            .query_one_raw(statement(
-                "SELECT status FROM sandbox_jobs WHERE id = ?",
-                [claimed.job_id.parse::<i64>().unwrap().into()],
-            ))
-            .await
-            .unwrap()
-            .unwrap()
-            .try_get_by_index(0)
-            .unwrap();
+        let sql = "SELECT status FROM sandbox_jobs WHERE id = ?";
+        let status: String = scalar(&f, sql, &claimed.job_id).await;
         assert_eq!(status, "error");
     }
 
@@ -2066,48 +1882,18 @@ mod tests {
         // This server's own runner has no labels either.
         let systems = ci_runners::eligible_systems(&f.state.db, &project_id, true).await;
         assert!(systems.unwrap().is_empty());
-        f.state
-            .db
-            .execute_raw(statement(
-                "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system)
-                 VALUES (?, 'trunk', '1', '0000000000000000000000000000000000000001', 'x86_64-linux')",
-                [project_id.as_str().into()],
-            ))
-            .await
-            .unwrap();
+        let sql = "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system)
+                 VALUES (?, 'trunk', '1', '0000000000000000000000000000000000000001', 'x86_64-linux')";
+        execute(&f.state.db, sql, [project_id.as_str().into()]).await;
 
         // Register a runner with NO labels.
-        let untrusted = ci_runners::create_runner(
-            &f.state.db,
-            None,
-            "untrusted-runner",
-            &["x86_64-linux".into()],
-            &[],
-            1,
-            ci_runners::SERVER,
-        )
-        .await
-        .unwrap();
+        let untrusted = runner(&f, None, "x86_64-linux", &[], 1).await;
 
         // Runner tries to self-advertise `labels: ["effects"]` in PollRequest.
-        let spoof_body = serde_json::to_vec(&PollRequest {
-            systems: vec!["x86_64-linux".into()],
-            labels: vec!["effects".into()],
-            image_id: None,
-            version: None,
-            active_jobs: 0,
-            max_jobs: 1,
-            wait_secs: Some(0),
-            ..PollRequest::new(Vec::new())
-        })
-        .unwrap();
-        let resp = handle_poll(
-            &f.state,
-            auth_headers(&untrusted.token),
-            Body::from(spoof_body),
-        )
-        .await;
-        assert_eq!(read_body_bytes(resp).await.0, StatusCode::NO_CONTENT);
+        let spoofed = ["effects".to_owned()];
+        poll(&f.state, &untrusted.token, "x86_64-linux", &spoofed)
+            .await
+            .expect(StatusCode::NO_CONTENT);
 
         // Verify DB labels were NOT overwritten by the spoofed PollRequest.
         let row = ci_runners::find_by_token(&f.state.db, &untrusted.token)
@@ -2145,15 +1931,15 @@ mod tests {
             dep_objs.finish(),
             vec![update("main", None, Some(&dep_commit))],
         );
-        let reply = crate::tests::send_as(
+        crate::tests::send_as(
             &f.app,
             "POST",
             &format!("{}/push", crate::tests::project_uri("alice/dep-c2")),
             Some(&f.alice.bearer()),
             prost::Message::encode_to_vec(&push_dep),
         )
-        .await;
-        assert_eq!(reply.status, StatusCode::OK);
+        .await
+        .expect(StatusCode::OK);
 
         // Push a commit to alice/web-c2 pinning alice/dep-c2 in flake.lock.
         let hash = "sha256-5AIVFLRcx8YAwbFTVPTs7YhwJH7JyHfAQsvXmpovcXI=";
@@ -2181,52 +1967,24 @@ mod tests {
             &[("flake.nix", "{ outputs = _: {}; }"), ("flake.lock", &lock)],
         );
         let web_rev = hex::encode(&web_commit);
-        f.push(web_objs, vec![update("main", None, Some(&web_commit))])
-            .await;
+        f.push_new(web_objs, &[("main", &web_commit)]).await;
 
         // Make alice/dep-c2 private.
         let mut active = dep_row.into_active_model();
         active.visibility = Set(crate::server::enums::ProjectVisibility::Private);
         active.update(&f.state.db).await.unwrap();
 
-        let runner = ci_runners::create_runner(
+        let runner = runner(&f, None, "x86_64-linux", &[], 1).await;
+
+        execute(
             &f.state.db,
-            None,
-            "c2-runner",
-            &["x86_64-linux".into()],
-            &[],
-            1,
-            ci_runners::SERVER,
+            "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system)
+             VALUES (?, 'trunk', 'c2-1', ?, 'x86_64-linux')",
+            [web_id.as_str().into(), web_rev.as_str().into()],
         )
-        .await
-        .unwrap();
+        .await;
 
-        f.state
-            .db
-            .execute_raw(statement(
-                "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system)
-                 VALUES (?, 'trunk', 'c2-1', ?, 'x86_64-linux')",
-                [web_id.as_str().into(), web_rev.as_str().into()],
-            ))
-            .await
-            .unwrap();
-
-        let poll_body = serde_json::to_vec(&PollRequest {
-            systems: vec!["x86_64-linux".into()],
-            labels: vec![],
-            image_id: None,
-            version: None,
-            active_jobs: 0,
-            max_jobs: 1,
-            wait_secs: Some(0),
-            ..PollRequest::new(Vec::new())
-        })
-        .unwrap();
-        let poll = async || {
-            let headers = auth_headers(&runner.token);
-            let body = Body::from(poll_body.clone());
-            read_body_bytes(handle_poll(&f.state, headers, body).await).await
-        };
+        let poll = async || poll(&f.state, &runner.token, "x86_64-linux", &[]).await;
         // Without the grant no runner gets the job, and its log doesn't name the project.
         assert_eq!(poll().await.0, StatusCode::NO_CONTENT);
         let sql = "SELECT status, log FROM sandbox_jobs WHERE job_key = 'c2-1'";
@@ -2251,8 +2009,7 @@ mod tests {
         grant().await;
         let sql = "UPDATE sandbox_jobs SET status = 'queued'";
         f.state.db.execute_unprepared(sql).await.unwrap();
-        let (st, bytes) = poll().await;
-        assert_eq!(st, StatusCode::OK);
+        let bytes = poll().await.ok();
         let claimed: ClaimedJob = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(claimed.pinned_trees.len(), 1);
         assert_eq!(claimed.pinned_trees[0].nar_hash, hash);
@@ -2266,15 +2023,13 @@ mod tests {
         crate::server::ci_shelter_pins::revoke_input_access(&f.state, &dep_id, &web_id)
             .await
             .unwrap();
-        let (deny_st, deny_bytes) = tree().await;
-        assert_eq!(deny_st, StatusCode::FORBIDDEN);
+        let deny_bytes = tree().await.expect(StatusCode::FORBIDDEN);
         let deny_text = String::from_utf8_lossy(&deny_bytes);
         assert!(!deny_text.contains("dep-c2"), "{deny_text}");
 
         // With grant: 200 gzip archive.
         grant().await;
-        let (ok_st, ok_bytes) = tree().await;
-        assert_eq!(ok_st, StatusCode::OK);
+        let ok_bytes = tree().await.ok();
         assert!(ok_bytes.starts_with(&[0x1f, 0x8b]));
     }
 
@@ -2300,54 +2055,27 @@ mod tests {
         .await
         .unwrap();
 
-        let runner = ci_runners::create_runner(
-            &f.state.db,
-            Some(&project_id),
-            "eff-runner",
-            &["x86_64-linux".into()],
-            &[],
-            1,
-            f.alice.user.id.as_str(),
-        )
-        .await
-        .unwrap();
+        let runner = runner(&f, Some(&project_id), "x86_64-linux", &[], 1).await;
         let commit = pushed_commit(&f, "alice/eff-cert", 1).await;
-        f.state
-            .db
-            .execute_raw(statement(
-                "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system, bookmark, effect_name)
-                 VALUES (?, 'effect', '1:main:deploy', ?, 'x86_64-linux', 'main', 'deploy')",
-                [project_id.as_str().into(), commit.into()],
-            ))
-            .await
-            .unwrap();
+        let sql = "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system, bookmark, effect_name)
+                 VALUES (?, 'effect', '1:main:deploy', ?, 'x86_64-linux', 'main', 'deploy')";
+        execute(
+            &f.state.db,
+            sql,
+            [project_id.as_str().into(), commit.into()],
+        )
+        .await;
 
-        let poll_body = serde_json::to_vec(&PollRequest {
-            systems: vec!["x86_64-linux".into()],
-            labels: vec![],
-            image_id: None,
-            version: None,
-            active_jobs: 0,
-            max_jobs: 1,
-            wait_secs: Some(0),
-            ..PollRequest::new(Vec::new())
-        })
-        .unwrap();
         // A stopping server still answers, but gives out no job.
         let stopping = AppState {
             background: Default::default(),
             ..f.state.clone()
         };
         stopping.background.stop();
-        let body = Body::from(poll_body.clone());
-        let refused = handle_poll(&stopping, auth_headers(&runner.token), body).await;
-        assert_eq!(read_body_bytes(refused).await.0, StatusCode::NO_CONTENT);
-        let (st, bytes) = read_body_bytes(
-            handle_poll(&f.state, auth_headers(&runner.token), Body::from(poll_body)).await,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        let claimed: ClaimedJob = serde_json::from_slice(&bytes).unwrap();
+        poll(&stopping, &runner.token, "x86_64-linux", &[])
+            .await
+            .expect(StatusCode::NO_CONTENT);
+        let claimed = claim(&f, &runner.token, "x86_64-linux").await;
         assert_eq!(claimed.kind, RunnerJobKind::Effect);
 
         let request = async |public_key: &str| {
@@ -2379,8 +2107,7 @@ mod tests {
         }
 
         // Another key gets none in the same attempt.
-        let (status, body) = request(&keys[1]).await;
-        assert_eq!(status, StatusCode::CONFLICT);
+        let body = request(&keys[1]).await.expect(StatusCode::CONFLICT);
         assert!(String::from_utf8_lossy(&body).contains("ssh_cert_refused"));
     }
 }

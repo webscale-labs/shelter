@@ -2,11 +2,12 @@
 
 import * as React from "react";
 import { refresh } from "@treatjs/client";
-import { FormErrors, useField, useForm } from "@treatjs/react";
+import { FormErrors, useForm } from "@treatjs/react";
 import { useEventStream } from "@treatjs/stream";
 import { href } from "$routes";
 import { type CheckRun, CheckStreamEvent, type PrivateInputs, type ProposalSystemRun, proposalCheckGraph, runProposalCheck } from "$/ci";
 import type { BuildGraph } from "$/ci_graph";
+import { ActionForm } from "@/components/action-form";
 import { BuildLog } from "@/components/ci/build-log";
 import { JobDebugControls } from "@/components/ci/job-debug-controls";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -16,7 +17,7 @@ import { Card } from "@/components/ui/card";
 import { reduceCheckStream } from "@/lib/build-graph";
 import { formatSeconds } from "@/lib/format";
 import { withSearch } from "@/lib/project-route";
-import { SANDBOX_STATUS } from "@/lib/sandbox-status";
+import { isPending, SANDBOX_STATUS } from "@/lib/sandbox-status";
 import { CheckResults } from "./check-results";
 
 const caption = "text-caption text-muted-foreground";
@@ -43,7 +44,7 @@ export function CiRunControls({ path, number, commit, group, scope, wiki, enable
   privateInputs: PrivateInputs | null;
 }) {
   const withheld = privateInputs?.withheld ?? [];
-  const follow = recordedRun?.status === "running" || recordedRun?.status === "queued";
+  const follow = isPending(recordedRun?.status);
   const [attempt, setAttempt] = React.useState(0);
   // The fragment is not sent: it only makes the URL of the next stream another one.
   const stream = useEventStream(
@@ -68,7 +69,7 @@ export function CiRunControls({ path, number, commit, group, scope, wiki, enable
   }, [path, number, commit, graphId, reduced.graph]);
   const graph = reduced.graph ?? (fetchedGraph?.id === graphId ? fetchedGraph.graph : null);
   const running = run?.status === "running";
-  const pending = running || run?.status === "queued";
+  const pending = isPending(run?.status);
   const disconnected = stream.error !== undefined || (stream.done && pending);
   const ended = stream.done && !pending;
   const over = stream.done || stream.error !== undefined;
@@ -85,11 +86,7 @@ export function CiRunControls({ path, number, commit, group, scope, wiki, enable
     key: `${group}#${commit}#${withheld.length}`,
     initial: { path, number, commit, group, privateInputs: withheld.join("\n") },
   });
-  const pathField = useField(form.fields.path);
-  const numberField = useField(form.fields.number);
-  const commitField = useField(form.fields.commit);
-  const groupField = useField(form.fields.group);
-  const privateInputsField = useField(form.fields.privateInputs);
+  const { fields } = form;
   const duration = run && run.elapsedMs !== null ? formatSeconds(run.elapsedMs) : null;
 
   return (
@@ -150,13 +147,8 @@ export function CiRunControls({ path, number, commit, group, scope, wiki, enable
         <p className={caption}>{running ? "The check is running." : pending ? "Waiting for the sandbox runner." : "The run produced no log output."}</p>
       )}
       {enabled && eligible && canRun && !pending && (
-        <form {...form.props} className="flex flex-wrap items-center gap-2">
-          {form.hidden}
-          <input {...pathField.input({ type: "hidden" })} />
-          <input {...numberField.input({ type: "hidden" })} />
-          <input {...commitField.input({ type: "hidden" })} />
-          <input {...groupField.input({ type: "hidden" })} />
-          <input {...privateInputsField.input({ type: "hidden" })} />
+        <ActionForm form={form} className="flex flex-wrap items-center gap-2"
+          fields={[fields.path, fields.number, fields.commit, fields.group, fields.privateInputs]}>
           {withheld.length > 0 && (
             <Alert tone="warning">
               <AlertTitle>This commit asks for private inputs</AlertTitle>
@@ -179,7 +171,7 @@ export function CiRunControls({ path, number, commit, group, scope, wiki, enable
             {withheld.length > 0 ? "Allow private inputs and run check" : run && run.status !== "passed" ? "Retry check" : "Run check"}
           </Button>
           <FormErrors form={form} />
-        </form>
+        </ActionForm>
       )}
       {privateInputs?.approvedBy && <p className={caption}>{privateInputs.approvedBy} allowed this commit to use private inputs.</p>}
       {enabled && !eligible && <p className={caption}>Checks run only on the current tip of an unmerged merge group with a readable stack.</p>}

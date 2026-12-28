@@ -15,12 +15,9 @@ import { useOrigin } from "@/components/shell/clone";
 import {
   AlertDialog,
   AlertDialogAction,
-  AlertDialogCancel,
   AlertDialogContent,
-  AlertDialogDescription,
   AlertDialogFooter,
   AlertDialogHeader,
-  AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
@@ -380,15 +377,11 @@ function BinaryCacheRetention({ path }: { path: string }) {
               {busy ? "Deleting…" : `Delete ${reclaimable}…`}
             </AlertDialogTrigger>
             <AlertDialogContent>
-              <AlertDialogHeader>
-                <AlertDialogTitle>Delete {reclaimable} from the binary cache?</AlertDialogTitle>
-                <AlertDialogDescription>
-                  Releases, trunk, and the last {keepBuilds} trunk builds keep what they need. Nix rebuilds the rest
-                  when someone needs it.
-                </AlertDialogDescription>
+              <AlertDialogHeader title={`Delete ${reclaimable} from the binary cache?`}>
+                Releases, trunk, and the last {keepBuilds} trunk builds keep what they need. Nix rebuilds the rest
+                when someone needs it.
               </AlertDialogHeader>
-              <AlertDialogFooter>
-                <AlertDialogCancel>Keep</AlertDialogCancel>
+              <AlertDialogFooter cancel="Keep">
                 <AlertDialogAction onClick={() => void collect()}>Delete {reclaimable}</AlertDialogAction>
               </AlertDialogFooter>
             </AlertDialogContent>

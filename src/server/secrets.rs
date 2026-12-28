@@ -830,6 +830,7 @@ mod tests {
     use super::*;
     use crate::server::proposals::rows;
     use crate::tests::fixture::ProjectFixture;
+    use shelter_testing::assert_contains;
 
     #[test]
     fn vault_binds_ciphertext_to_project_id_aad() {
@@ -991,18 +992,14 @@ mod tests {
         let key = dir.path().join(KEY_FILE);
         let kept = std::fs::read(&key).unwrap();
         std::fs::remove_file(&key).unwrap();
-        let error = SecretVault::open(dir.path(), &f.state.db)
-            .await
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("is missing"), "{error}");
+        let error = async || {
+            let opened = SecretVault::open(dir.path(), &f.state.db).await;
+            opened.err().unwrap().to_string()
+        };
+        assert_contains(&error().await, "is missing");
         assert!(!key.exists());
         std::fs::write(&key, format!("{}\n", "00".repeat(32))).unwrap();
-        let error = SecretVault::open(dir.path(), &f.state.db)
-            .await
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("can't decrypt"), "{error}");
+        assert_contains(&error().await, "can't decrypt");
         std::fs::write(&key, kept).unwrap();
         SecretVault::open(dir.path(), &f.state.db).await.unwrap();
     }
@@ -1023,13 +1020,9 @@ mod tests {
         std::fs::write(&other, "x").unwrap();
         let save = async |value: &str| {
             let secret = UpsertProjectSecret {
-                name: "GIT".into(),
-                kind: ProjectSecretKind::HttpHeader,
-                header_name: None,
                 allowed_hosts: vec!["git.example.org".into()],
                 availability: Some(SecretAvailability::SourceFetch),
-                value: value.into(),
-                dry_run_value: None,
+                ..secret("GIT", ProjectSecretKind::HttpHeader, value)
             };
             upsert(&f.state, &f.alice.user, path, secret).await.unwrap();
         };
@@ -1043,110 +1036,81 @@ mod tests {
         assert!(other.exists());
     }
 
+    /// What someone enters for a secret of effects without hosts.
+    fn secret(name: &str, kind: ProjectSecretKind, value: &str) -> UpsertProjectSecret {
+        UpsertProjectSecret {
+            name: name.into(),
+            kind,
+            header_name: None,
+            allowed_hosts: vec![],
+            availability: Some(SecretAvailability::TrunkEffects),
+            value: value.into(),
+            dry_run_value: None,
+        }
+    }
+
     #[tokio::test]
     async fn write_only_secret_crud_auth_and_audit() {
         let f = ProjectFixture::new("alice/deploy").await;
         let path = f.path;
         let project_id = rows::project_id(&*f.project().await);
+        let save = async |secret| upsert(&f.state, &f.alice.user, path, secret).await;
 
         // Non-maintainer (bob) is forbidden.
         let err = list(&f.state, &f.bob.user, path).await.unwrap_err();
         assert_eq!(err.code, "forbidden");
 
         // Wildcard `*` host is rejected for secrets.
-        let bad = upsert(
-            &f.state,
-            &f.alice.user,
-            path,
-            UpsertProjectSecret {
-                name: "API_TOKEN".into(),
-                kind: ProjectSecretKind::HttpHeader,
-                header_name: Some("authorization".into()),
-                allowed_hosts: vec!["*".into()],
-                availability: Some(SecretAvailability::TrunkEffects),
-                value: "real-secret".into(),
-                dry_run_value: None,
-            },
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(bad.code, "bad_host_pattern");
+        let any_host = UpsertProjectSecret {
+            header_name: Some("authorization".into()),
+            allowed_hosts: vec!["*".into()],
+            ..secret("API_TOKEN", ProjectSecretKind::HttpHeader, "real-secret")
+        };
+        assert_eq!(save(any_host).await.unwrap_err().code, "bad_host_pattern");
         // So is a key that no effect could use, as a single-line field would leave it.
-        let bad = upsert(
-            &f.state,
-            &f.alice.user,
-            path,
-            UpsertProjectSecret {
-                name: "DEPLOY_KEY".into(),
-                kind: ProjectSecretKind::SshKey,
-                header_name: None,
-                allowed_hosts: vec!["web1.example.com".into()],
-                availability: Some(SecretAvailability::TrunkEffects),
-                value: "-----BEGIN OPENSSH PRIVATE KEY----- b3BlbnNzaC1r -----END OPENSSH PRIVATE KEY-----".into(),
-                dry_run_value: None,
-            },
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(bad.code, "bad_ssh_key");
+        let key =
+            "-----BEGIN OPENSSH PRIVATE KEY----- b3BlbnNzaC1r -----END OPENSSH PRIVATE KEY-----";
+        let one_line = UpsertProjectSecret {
+            allowed_hosts: vec!["web1.example.com".into()],
+            ..secret("DEPLOY_KEY", ProjectSecretKind::SshKey, key)
+        };
+        assert_eq!(save(one_line).await.unwrap_err().code, "bad_ssh_key");
 
         // Maintainer creates an HTTP secret + a File secret.
-        let http_sec = upsert(
-            &f.state,
-            &f.alice.user,
-            path,
-            UpsertProjectSecret {
-                name: "API_TOKEN".into(),
-                kind: ProjectSecretKind::HttpHeader,
-                header_name: Some("Authorization".into()),
-                allowed_hosts: vec!["api.example.com".into(), "deploy.tailnet.ts.net:443".into()],
-                availability: Some(SecretAvailability::TrunkEffects),
-                value: "Bearer real-token-1".into(),
-                dry_run_value: Some("Bearer dry-token".into()),
-            },
-        )
-        .await
-        .unwrap();
+        let http_sec = UpsertProjectSecret {
+            header_name: Some("Authorization".into()),
+            allowed_hosts: vec!["api.example.com".into(), "deploy.tailnet.ts.net:443".into()],
+            dry_run_value: Some("Bearer dry-token".into()),
+            ..secret(
+                "API_TOKEN",
+                ProjectSecretKind::HttpHeader,
+                "Bearer real-token-1",
+            )
+        };
+        let http_sec = save(http_sec).await.unwrap();
         assert_eq!(http_sec.version, 1);
         assert!(!http_sec.enters_vm);
         assert!(http_sec.has_dry_run_value);
         assert_eq!(http_sec.header_name.as_deref(), Some("authorization"));
 
-        let file_sec = upsert(
-            &f.state,
-            &f.alice.user,
-            path,
-            UpsertProjectSecret {
-                name: "AWS_CREDS".into(),
-                kind: ProjectSecretKind::File,
-                header_name: None,
-                allowed_hosts: vec![],
-                availability: Some(SecretAvailability::TrunkAndScheduled),
-                value: "[default]\naws_secret_access_key=abc".into(),
-                dry_run_value: None,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(file_sec.enters_vm);
+        let credentials = "[default]\naws_secret_access_key=abc";
+        let file_sec = UpsertProjectSecret {
+            availability: Some(SecretAvailability::TrunkAndScheduled),
+            ..secret("AWS_CREDS", ProjectSecretKind::File, credentials)
+        };
+        assert!(save(file_sec).await.unwrap().enters_vm);
 
         // Replacing bumps version and never leaks value in summary.
-        let updated = upsert(
-            &f.state,
-            &f.alice.user,
-            path,
-            UpsertProjectSecret {
-                name: "API_TOKEN".into(),
-                kind: ProjectSecretKind::HttpHeader,
-                header_name: Some("authorization".into()),
-                allowed_hosts: vec!["api.example.com".into()],
-                availability: Some(SecretAvailability::TrunkEffects),
-                value: "Bearer real-token-2".into(),
-                dry_run_value: None,
-            },
-        )
-        .await
-        .unwrap();
+        let updated = UpsertProjectSecret {
+            header_name: Some("authorization".into()),
+            allowed_hosts: vec!["api.example.com".into()],
+            ..secret(
+                "API_TOKEN",
+                ProjectSecretKind::HttpHeader,
+                "Bearer real-token-2",
+            )
+        };
+        let updated = save(updated).await.unwrap();
         assert_eq!(updated.version, 2);
         assert!(!format!("{updated:?}").contains("real-token-2"));
 

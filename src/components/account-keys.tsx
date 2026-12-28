@@ -5,7 +5,7 @@ import { TreatServerError } from "@treatjs/client";
 import { FormErrors, useField, useForm } from "@treatjs/react";
 import { addSigningKey, removeSigningKey, signingKeyChallenge, type SigningKeySummary } from "$/signing_keys";
 import { type ApiTokenSummary, type CreatedApiToken, createApiToken, revokeApiToken } from "$/tokens";
-import { HiddenFields } from "@/components/hidden-fields";
+import { ActionForm } from "@/components/action-form";
 import { EmptyNote } from "@/components/empty-state";
 import { FieldIssues } from "@/components/field-issues";
 import { useTask } from "@/components/requests";
@@ -41,14 +41,12 @@ export function ApiTokensSection({ tokens }: { readonly tokens: ApiTokenSummary[
   const [reauth, setReauth] = React.useState(false);
 
   return (
-    <SettingsSection id="api-tokens" title="API tokens" description={
-      <p className="text-caption text-muted-foreground">
-        Tokens let <code className="font-mono">shl</code>, <code className="font-mono">git</code>, and scripts act as
-        you. Send one as <code className="font-mono">Authorization: Bearer &lt;token&gt;</code>, or as the password of
-        Git’s HTTP sign-in. Each lasts 90 days. Manage device sign-ins in{" "}
-        <a href={siteLinks.sessions} className="text-accent link-underline">Sessions</a>.
-      </p>
-    }>
+    <SettingsSection id="api-tokens" title="API tokens" description={<>
+      Tokens let <code className="font-mono">shl</code>, <code className="font-mono">git</code>, and scripts act as
+      you. Send one as <code className="font-mono">Authorization: Bearer &lt;token&gt;</code>, or as the password of
+      Git’s HTTP sign-in. Each lasts 90 days. Manage device sign-ins in{" "}
+      <a href={siteLinks.sessions} className="text-accent link-underline">Sessions</a>.
+    </>}>
 
       {created && (
         <div role="status" className="flex flex-col gap-2 rounded-md border border-success bg-card-muted px-3 py-2.5">
@@ -67,18 +65,14 @@ export function ApiTokensSection({ tokens }: { readonly tokens: ApiTokenSummary[
       {reauth ? (
         <ReauthNotice action="create a token" next={siteLinks.keys} />
       ) : (
-        <form
-          {...form.props}
+        <ActionForm
+          form={form}
           className="flex flex-col gap-2"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void form.submit().then((outcome) => {
-              if (outcome.type === "success") setCreated(outcome.result);
-              else if (outcome.type === "error" && outcome.error instanceof TreatServerError && outcome.error.code === "reauth-required") setReauth(true);
-            });
+          onOutcome={(outcome) => {
+            if (outcome.type === "success") setCreated(outcome.result);
+            else if (outcome.type === "error" && outcome.error instanceof TreatServerError && outcome.error.code === "reauth-required") setReauth(true);
           }}
         >
-          {form.hidden}
           <div className="flex flex-col gap-2 sm:flex-row">
             <Input {...name.input({ "aria-label": "Token name", placeholder: "Token name, e.g. laptop or CI", maxLength: 100 })} />
             <Button type="submit" disabled={form.pending} className="shrink-0">
@@ -87,7 +81,7 @@ export function ApiTokensSection({ tokens }: { readonly tokens: ApiTokenSummary[
           </div>
           <FieldIssues field={name} />
           <FormErrors form={form} />
-        </form>
+        </ActionForm>
       )}
 
       {tokens.length === 0 ? (
@@ -105,11 +99,9 @@ export function ApiTokensSection({ tokens }: { readonly tokens: ApiTokenSummary[
 
 export function CliSessionsSection({ sessions }: { readonly sessions: ApiTokenSummary[] }) {
   return (
-    <SettingsSection id="cli-sessions" title="CLI sessions" description={
-      <p className="text-caption text-muted-foreground">
-        Devices signed in with <code className="font-mono">shl auth login</code>.
-      </p>
-    }>
+    <SettingsSection id="cli-sessions" title="CLI sessions" description={<>
+      Devices signed in with <code className="font-mono">shl auth login</code>.
+    </>}>
       {sessions.length === 0 ? (
         <EmptyNote>No active CLI sessions.</EmptyNote>
       ) : (
@@ -128,9 +120,8 @@ function TokenRow({ token, cli = false }: { readonly token: ApiTokenSummary; cli
 
   return (
     <li>
-      <form {...form.props} className={cn("flex items-center gap-3 py-3", cli ? "px-3 md:px-3.5" : "flex-wrap px-3.5")}>
-        {form.hidden}
-        <HiddenFields fields={[form.fields.key]} />
+      <ActionForm form={form} fields={[form.fields.key]}
+        className={cn("flex items-center gap-3 py-3", cli ? "px-3 md:px-3.5" : "flex-wrap px-3.5")}>
         <div className="min-w-0 flex-1">
           <div className={cn("flex flex-col gap-0.5", cli && "gap-1 lg:flex-row lg:items-center lg:justify-between lg:gap-3")}>
             <span className={cn("min-w-0", cli ? "wrap-anywhere font-mono text-caption md:text-label" : "truncate text-label font-semibold")}>
@@ -148,7 +139,7 @@ function TokenRow({ token, cli = false }: { readonly token: ApiTokenSummary; cli
           aria-label={cli ? `Sign out CLI session ${keyPrefix}` : `Revoke ${token.name}`}>
           {label}
         </Button>
-      </form>
+      </ActionForm>
     </li>
   );
 }
@@ -165,11 +156,7 @@ export function SigningKeysSection({
   readonly fresh: boolean;
 }) {
   return (
-    <SettingsSection id="signing-keys" title="Signing keys" description={
-      <p className="text-caption text-muted-foreground">
-        Commits signed with these SSH keys show as signed by you.
-      </p>
-    }>
+    <SettingsSection id="signing-keys" title="Signing keys" description="Commits signed with these SSH keys show as signed by you.">
 
       {signingKeys.length === 0 ? (
         <EmptyNote>No signing keys yet.</EmptyNote>
@@ -251,18 +238,14 @@ function SignatureForm({ challenge, onDone, onRestart }: {
   const signature = useField(form.fields.signature);
 
   return (
-    <form
-      {...form.props}
+    <ActionForm
+      form={form}
+      fields={[form.fields.challenge]}
       className="flex flex-col gap-2.5"
-      onSubmit={(event) => {
-        event.preventDefault();
-        void form.submit().then((outcome) => {
-          if (outcome.type === "success") onDone();
-        });
+      onOutcome={(outcome) => {
+        if (outcome.type === "success") onDone();
       }}
     >
-      {form.hidden}
-      <HiddenFields fields={[form.fields.challenge]} />
       <p className="text-caption">Sign this with your key, within 15 minutes:</p>
       <Snippet prompt className="w-full">
         {`printf %s '${challenge}' | ssh-keygen -Y sign -n shelter-signing-key -f ~/.ssh/id_ed25519`}
@@ -294,7 +277,7 @@ function SignatureForm({ challenge, onDone, onRestart }: {
         <Button type="button" variant="ghost" disabled={form.pending} onClick={onRestart}>New command</Button>
         <Button type="submit" disabled={form.pending}>Add key</Button>
       </div>
-    </form>
+    </ActionForm>
   );
 }
 
@@ -302,13 +285,11 @@ function RemoveSigningKeyButton({ id, title }: { readonly id: string; readonly t
   const form = useForm(removeSigningKey, { key: id, initial: { id } });
 
   return (
-    <form {...form.props} className="flex flex-col items-end gap-1">
-      {form.hidden}
-      <HiddenFields fields={[form.fields.id]} />
+    <ActionForm form={form} fields={[form.fields.id]} className="flex flex-col items-end gap-1">
       <Button type="submit" variant="secondary" size="sm" disabled={form.pending} aria-label={`Remove ${title}`}>
         Remove
       </Button>
       <FormErrors form={form} />
-    </form>
+    </ActionForm>
   );
 }

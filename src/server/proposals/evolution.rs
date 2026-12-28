@@ -32,6 +32,7 @@
 //!   no diff and the interdiff is `truncated`.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Display;
 
 use jj_lib::backend::{ChangeId, CommitId};
 use jj_lib::object_id::ObjectId as _;
@@ -494,7 +495,7 @@ pub async fn evolution(
     })
 }
 
-fn revision_not_found(number: i32, version: i32) -> ApiError {
+pub(super) fn revision_not_found(number: i32, version: impl Display) -> ApiError {
     ApiError::not_found(
         "revision_not_found",
         format!("proposal #{number} has no revision {version}"),

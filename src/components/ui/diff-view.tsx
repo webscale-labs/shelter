@@ -10,8 +10,9 @@ import {
 } from "@pierre/diffs"
 import { FileDiff as PierreFileDiff, type FileDiffOptions } from "@pierre/diffs/react"
 
+import type { ConflictFileView } from "$/reads"
 import { Button } from "@/components/ui/button"
-import { useConflictView, type ConflictFile } from "@/components/ui/conflict-view"
+import { useConflictView } from "@/components/ui/conflict-view"
 import { DiffFileHeader, type DiffFileStatus } from "@/components/ui/diff-file-header"
 import {
   DIFF_CSS,
@@ -38,7 +39,7 @@ type DiffFileData = {
   /** Labels for the header's meta slot, such as "formatting only" or "moved". */
   meta?: React.ReactNode
   /** A jj conflict in this file. The file then renders ConflictView as its body instead of a diff. */
-  conflict?: ConflictFile
+  conflict?: ConflictFileView
   /** The change the file belongs to, named in the conflict help line. */
   changeId?: string
 }
@@ -275,15 +276,19 @@ function useHeightGlide(
   return { collapse, expand }
 }
 
-type DiffFileProps<T> = {
-  file: DiffFileData
-  layout: DiffLayout
-  wrap: boolean
-  annotations?: readonly DiffAnnotation<T>[]
+/** What every file of a `DiffView` gets as the view has it. */
+type SharedProps<T> = {
   renderAnnotation?: (annotation: DiffAnnotation<T>, file: DiffFileData) => React.ReactNode
   /** The selected line range. A selection in another file is ignored. */
   selection?: DiffSelection | null
   onSelectionChange?: (selection: DiffSelection | null) => void
+}
+
+type DiffFileProps<T> = SharedProps<T> & {
+  file: DiffFileData
+  layout: DiffLayout
+  wrap: boolean
+  annotations?: readonly DiffAnnotation<T>[]
   viewed?: boolean
   onViewedChange?: (viewed: boolean) => void
 }
@@ -542,16 +547,13 @@ function DiffFilePlaceholder({ children }: { children: React.ReactNode }) {
   )
 }
 
-type DiffViewProps<T> = {
+type DiffViewProps<T> = SharedProps<T> & {
   files: readonly DiffFileData[]
   /** `split` needs a window at least 1024px wide; narrower windows stack. */
   layout?: DiffLayout
   wrap?: boolean
   /** Annotations keyed by file path. */
   annotations?: Readonly<Record<string, readonly DiffAnnotation<T>[]>>
-  renderAnnotation?: (annotation: DiffAnnotation<T>, file: DiffFileData) => React.ReactNode
-  selection?: DiffSelection | null
-  onSelectionChange?: (selection: DiffSelection | null) => void
   /** Paths marked viewed. */
   viewed?: readonly string[]
   onViewedChange?: (path: string, viewed: boolean) => void
@@ -575,12 +577,10 @@ function DiffView<T = unknown>({
   layout = "stacked",
   wrap = false,
   annotations,
-  renderAnnotation,
-  selection,
-  onSelectionChange,
   viewed,
   onViewedChange,
   "aria-label": ariaLabel = "Changes",
+  ...shared
 }: DiffViewProps<T>) {
   const rootRef = React.useRef<HTMLDivElement>(null)
   const wide = useMediaQuery(WIDE_QUERY)
@@ -687,9 +687,7 @@ function DiffView<T = unknown>({
           layout={effectiveLayout}
           wrap={wrap}
           annotations={annotations?.[file.path]}
-          renderAnnotation={renderAnnotation}
-          selection={selection}
-          onSelectionChange={onSelectionChange}
+          {...shared}
           viewed={viewedSet ? viewedSet.has(file.path) : onViewedChange ? false : undefined}
           onViewedChange={onViewedChange ? (next) => onViewedChange(file.path, next) : undefined}
         />

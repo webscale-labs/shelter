@@ -20,7 +20,6 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use super::impact;
 use super::inputs::{TACK_LOCK, tack_config, tack_hold};
-use super::run::truncated;
 use super::schedule::{Schedule, read_schedule};
 use crate::AppState;
 use crate::server::auth;
@@ -35,9 +34,10 @@ use crate::server::projects;
 use crate::server::proposals::file_edit;
 use crate::server::proposals::merge;
 use crate::server::proposals::rows as proposal_rows;
-use crate::server::query::statement;
+use crate::server::query::{column, statement};
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectPath;
+use crate::server::text::truncated;
 use crate::server::typeid::{ProjectId, ProposalId, UserId};
 
 /// Most commits of a proposal that is merged without a person.
@@ -230,7 +230,7 @@ async fn checks_finished(
         .db
         .execute_raw(statement(
             "UPDATE lock_update_schedules SET last_message = ? WHERE project_id = ?",
-            [truncated(&message, 300).into(), project_id.as_str().into()],
+            [truncated(message, 300).into(), project_id.as_str().into()],
         ))
         .await?;
     Ok(())
@@ -376,21 +376,16 @@ async fn landing(
         return Ok(None);
     }
     let ids: Vec<String> = landing.items.iter().map(|commit| commit.id.hex()).collect();
-    let foreign = state
-        .db
-        .query_all_raw(statement(
-            "SELECT landing.value FROM json_each(?2) landing WHERE landing.value NOT IN
-                 (SELECT commit_id FROM lock_update_commits WHERE project_id = ?1)",
-            [
-                project_id.as_str().into(),
-                serde_json::json!(ids).to_string().into(),
-            ],
-        ))
-        .await?;
-    let foreign: HashSet<String> = foreign
-        .iter()
-        .map(|row| row.try_get_by_index(0))
-        .collect::<Result<_, DbErr>>()?;
+    let foreign: HashSet<String> = column(
+        &state.db,
+        "SELECT landing.value FROM json_each(?2) landing WHERE landing.value NOT IN
+             (SELECT commit_id FROM lock_update_commits WHERE project_id = ?1)",
+        [
+            project_id.as_str().into(),
+            serde_json::json!(ids).to_string().into(),
+        ],
+    )
+    .await?;
     let commits = landing.items.into_iter().map(|commit| {
         let foreign = foreign.contains(&commit.id.hex());
         (commit.id, foreign)
@@ -466,6 +461,7 @@ mod tests {
     use crate::server::enums::ProposalState;
     use crate::server::proposals::file_edit::{FileEdit, SaveTo};
     use crate::tests::create_project;
+    use crate::tests::execute;
     use crate::tests::fixture::ProjectFixture;
 
     /// Records a job of `kind` for `commit` that ended with `status`.
@@ -478,24 +474,22 @@ mod tests {
     ) {
         let id = row(f, f.path).await.id;
         let manifest = r#"{"outputs":[],"nixosSummaries":[]}"#;
-        f.state
-            .db
-            .execute_raw(statement(
-                "INSERT INTO sandbox_jobs (project_id, kind, job_key, proposal_id, commit_id,
-                     target_system, status, manifest)
-                 VALUES (?1, ?2, ?2 || ?3 || ?5, ?4, ?3, 'x86_64-linux', ?5,
-                     CASE WHEN ?2 = 'eval' AND ?5 = 'passed' THEN ?6 END)",
-                [
-                    id.as_str().into(),
-                    kind.into(),
-                    commit.into(),
-                    proposal.map(str::to_owned).into(),
-                    status.into(),
-                    manifest.into(),
-                ],
-            ))
-            .await
-            .unwrap();
+        execute(
+            &f.state.db,
+            "INSERT INTO sandbox_jobs (project_id, kind, job_key, proposal_id, commit_id,
+                 target_system, status, manifest)
+             VALUES (?1, ?2, ?2 || ?3 || ?5, ?4, ?3, 'x86_64-linux', ?5,
+                 CASE WHEN ?2 = 'eval' AND ?5 = 'passed' THEN ?6 END)",
+            [
+                id.as_str().into(),
+                kind.into(),
+                commit.into(),
+                proposal.map(str::to_owned).into(),
+                status.into(),
+                manifest.into(),
+            ],
+        )
+        .await;
     }
 
     /// The impact of a commit that is known to be harmless.
@@ -620,14 +614,13 @@ mod tests {
         let target = LockUpdateTarget::Flake;
         let run = execute_lock_update(&f.state, &f.alice.user.id, &project, target, "", &github);
         let number = run.await.unwrap().proposal_number.unwrap();
-        f.state
-            .db
-            .execute_raw(statement(
-                "UPDATE lock_update_schedules SET auto_merge = 1, actor_user_id = ? WHERE project_id = ?",
-                [f.alice.id.as_str().into(), id.as_str().into()],
-            ))
-            .await
-            .unwrap();
+        let sql = "UPDATE lock_update_schedules SET auto_merge = 1, actor_user_id = ? WHERE project_id = ?";
+        execute(
+            &f.state.db,
+            sql,
+            [f.alice.id.as_str().into(), id.as_str().into()],
+        )
+        .await;
         let found = f.row(number.into()).await.unwrap();
         let proposal = found.proposal.id.clone();
         let head = async || {
@@ -693,7 +686,7 @@ mod tests {
         assert!(message.contains("not scanned"), "{message}");
         // The next run finds nothing new, and tries the merge once more.
         let clear = "UPDATE lock_update_schedules SET last_message = NULL";
-        f.state.db.execute_raw(statement(clear, [])).await.unwrap();
+        execute(&f.state.db, clear, []).await;
         let run = execute_lock_update(&f.state, &f.alice.user.id, &project, target, "", &github);
         let again = run.await.unwrap();
         assert!(again.message.contains("already contains"), "{again:?}");
@@ -758,11 +751,7 @@ mod tests {
             for edit in 0..20 {
                 let sql = "UPDATE proposals SET body = body || ? WHERE id = ?";
                 let values = [format!(" {edit}").into(), id.as_str().into()];
-                f.state
-                    .db
-                    .execute_raw(statement(sql, values))
-                    .await
-                    .unwrap();
+                execute(&f.state.db, sql, values).await;
             }
         };
         let (written, ()) = tokio::join!(write_impact(&f.state.db, &id, &section), edits);

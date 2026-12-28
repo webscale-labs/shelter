@@ -315,32 +315,15 @@ export function interdiffStatusLabel(status: InterdiffStatus): string {
 }
 
 /** Counts and line totals of an interdiff, for its summary bar. */
-export function interdiffTotals(interdiff: ProposalInterdiff) {
-  let rewritten = 0;
-  let rebasedOnly = 0;
-  let added = 0;
-  let removed = 0;
-  let additions = 0;
-  let deletions = 0;
-  for (const change of interdiff.changes) {
-    switch (change.status) {
-      case "changed":
-        rewritten += 1;
-        break;
-      case "rebase_only":
-        rebasedOnly += 1;
-        break;
-      case "added":
-        added += 1;
-        break;
-      case "removed":
-        removed += 1;
-        break;
-      default:
-        break;
-    }
-    additions += change.diff?.additions ?? 0;
-    deletions += change.diff?.deletions ?? 0;
-  }
-  return { rewritten, rebasedOnly, added, removed, additions, deletions };
+export function interdiffTotals({ changes }: ProposalInterdiff) {
+  const count = (status: InterdiffStatus) => changes.filter((change) => change.status === status).length;
+  const lines = (of: "additions" | "deletions") => changes.reduce((sum, { diff }) => sum + (diff?.[of] ?? 0), 0);
+  return {
+    rewritten: count("changed"),
+    rebasedOnly: count("rebase_only"),
+    added: count("added"),
+    removed: count("removed"),
+    additions: lines("additions"),
+    deletions: lines("deletions"),
+  };
 }

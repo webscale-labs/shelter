@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
 use jj_lib::object_id::ObjectId as _;
-use sea_orm::{ConnectionTrait as _, DatabaseConnection, DbErr, FromQueryResult, QueryResult};
+use sea_orm::{ConnectionTrait as _, DatabaseConnection, DbErr, FromQueryResult};
 use serde::{Deserialize, Serialize};
 use shelter_effects::meta::Trigger;
 use treat::extract::Extract;
@@ -21,7 +21,7 @@ use crate::server::ci_shelter_pins::may_see_ci_output;
 use crate::server::entities::user;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::projects::can_maintain;
-use crate::server::query::statement;
+use crate::server::query::{scalar, statement};
 use crate::server::repo::snapshot::ResolveError;
 use crate::server::typeid::ProjectId;
 use crate::server::{ci_effects, ssh_ca};
@@ -589,7 +589,7 @@ async fn trunk_manifest(
     let Some(row) = row else { return Ok(None) };
     Ok(Some((
         row.try_get_by_index(0)?,
-        stored_manifest(&row, 1).await?,
+        decode_manifest(row.try_get_by_index(1)?).await?,
     )))
 }
 
@@ -599,21 +599,20 @@ async fn host_summaries(
     project: &ProjectId,
     commit: &str,
 ) -> ApiResult<Option<HostSummaries>> {
-    let row = db
-        .query_one_raw(statement(
-            "SELECT manifest FROM sandbox_jobs
-             WHERE project_id = ? AND commit_id = ? AND kind IN ('trunk', 'deploy') AND manifest IS NOT NULL
-             ORDER BY id DESC LIMIT 1",
-            [project.as_str().into(), commit.into()],
-        ))
-        .await?;
-    let Some(row) = row else { return Ok(None) };
-    Ok(Some(stored_manifest(&row, 0).await?.nixos_summaries))
+    let json: Option<String> = scalar(
+        db,
+        "SELECT manifest FROM sandbox_jobs
+         WHERE project_id = ? AND commit_id = ? AND kind IN ('trunk', 'deploy') AND manifest IS NOT NULL
+         ORDER BY id DESC LIMIT 1",
+        [project.as_str().into(), commit.into()],
+    )
+    .await?;
+    let Some(json) = json else { return Ok(None) };
+    Ok(Some(decode_manifest(json).await?.nixos_summaries))
 }
 
 /// Reads a manifest, which can have megabytes, away from the async threads.
-async fn stored_manifest(row: &QueryResult, column: usize) -> ApiResult<Manifest> {
-    let json: String = row.try_get_by_index(column)?;
+async fn decode_manifest(json: String) -> ApiResult<Manifest> {
     tokio::task::spawn_blocking(move || decode_stored_manifest(&json))
         .await
         .map_err(ApiError::internal)?
@@ -624,68 +623,41 @@ async fn stored_manifest(row: &QueryResult, column: usize) -> ApiResult<Manifest
 mod tests {
     use super::*;
     use crate::server::proposals::rows;
+    use crate::tests::execute;
     use crate::tests::fixture::{ProjectFixture, stored_manifest as stored};
     use crate::tests::objects::Objects;
-    use crate::tests::update;
+
+    fn unit(name: &str, hash: &str) -> NixosSystemdUnit {
+        NixosSystemdUnit {
+            name: name.into(),
+            hash: hash.into(),
+        }
+    }
 
     #[test]
     fn computes_crisp_semantic_nixos_diff() {
-        let before = NixosSummary {
-            systemd_units: vec![
-                NixosSystemdUnit {
-                    name: "nginx.service".into(),
-                    hash: "aaaa".into(),
+        let summary =
+            |nginx: &str, tcp: &[i32], caddy: &str, sshd: &str, kernel: &str| NixosSummary {
+                systemd_units: vec![unit("nginx.service", nginx), unit("sshd.service", "bbbb")],
+                firewall: NixosFirewallSummary {
+                    enable: true,
+                    allowed_tcp_ports: tcp.to_vec(),
+                    allowed_udp_ports: vec![],
                 },
-                NixosSystemdUnit {
-                    name: "sshd.service".into(),
-                    hash: "bbbb".into(),
-                },
-            ],
-            firewall: NixosFirewallSummary {
-                enable: true,
-                allowed_tcp_ports: vec![22, 80],
-                allowed_udp_ports: vec![],
-            },
-            system_packages: vec![NixosSystemPackage {
-                pname: "caddy".into(),
-                version: "2.8.4".into(),
-            }],
-            etc_files: vec![NixosEtcFile {
-                target: "ssh/sshd_config".into(),
-                hash: "1111".into(),
-            }],
-            kernel_version: Some("6.12.1".into()),
-            state_version: Some("24.11".into()),
-            ..NixosSummary::default()
-        };
-        let after = NixosSummary {
-            systemd_units: vec![
-                NixosSystemdUnit {
-                    name: "nginx.service".into(),
-                    hash: "cccc".into(),
-                },
-                NixosSystemdUnit {
-                    name: "sshd.service".into(),
-                    hash: "bbbb".into(),
-                },
-            ],
-            firewall: NixosFirewallSummary {
-                enable: true,
-                allowed_tcp_ports: vec![22, 80, 443],
-                allowed_udp_ports: vec![],
-            },
-            system_packages: vec![NixosSystemPackage {
-                pname: "caddy".into(),
-                version: "2.9.1".into(),
-            }],
-            etc_files: vec![NixosEtcFile {
-                target: "ssh/sshd_config".into(),
-                hash: "2222".into(),
-            }],
-            kernel_version: Some("6.12.4".into()),
-            state_version: Some("24.11".into()),
-            ..NixosSummary::default()
-        };
+                system_packages: vec![NixosSystemPackage {
+                    pname: "caddy".into(),
+                    version: caddy.into(),
+                }],
+                etc_files: vec![NixosEtcFile {
+                    target: "ssh/sshd_config".into(),
+                    hash: sshd.into(),
+                }],
+                kernel_version: Some(kernel.into()),
+                state_version: Some("24.11".into()),
+                ..NixosSummary::default()
+            };
+        let before = summary("aaaa", &[22, 80], "2.8.4", "1111", "6.12.1");
+        let after = summary("cccc", &[22, 80, 443], "2.9.1", "2222", "6.12.4");
 
         let diff =
             NixosHostDiff::between("prod-01", Some("x86_64-linux"), &before, &after).unwrap();
@@ -708,10 +680,7 @@ mod tests {
         let base = NixosSummary::default();
         let cases: [(&str, fn(&mut NixosSummary)); 9] = [
             ("adds a.service", |s| {
-                s.systemd_units.push(NixosSystemdUnit {
-                    name: "a.service".into(),
-                    hash: "1".into(),
-                });
+                s.systemd_units.push(unit("a.service", "1"));
             }),
             ("enables firewall", |s| s.firewall.enable = true),
             ("opens TCP 22", |s| s.firewall.allowed_tcp_ports.push(22)),
@@ -755,13 +724,7 @@ mod tests {
     #[test]
     fn a_cut_list_claims_no_removals() {
         let summary = |names: &[&str], truncated: Vec<String>| NixosSummary {
-            systemd_units: names
-                .iter()
-                .map(|name| NixosSystemdUnit {
-                    name: (*name).into(),
-                    hash: "1".into(),
-                })
-                .collect(),
+            systemd_units: names.iter().map(|name| unit(name, "1")).collect(),
             truncated,
             ..NixosSummary::default()
         };
@@ -788,8 +751,7 @@ mod tests {
         let old = objects.commit(1, &[], &tree, "old");
         let middle = objects.commit(2, &[&old], &tree, "middle");
         let trunk = objects.commit(3, &[&middle], &tree, "trunk");
-        f.push(objects, vec![update("main", None, Some(&trunk))])
-            .await;
+        f.push_new(objects, &[("main", &trunk)]).await;
 
         let manifest = |kernel: &str| {
             stored(&serde_json::json!({
@@ -806,12 +768,10 @@ mod tests {
                 ],
             }))
         };
-        let add = async |kind: &str,
-                         key: &str,
-                         commit: &str,
-                         status: &str,
-                         more: [Option<String>; 2]| {
-            let [manifest, hosts] = more;
+        // `more` is the kernel of an evaluation, or the hosts that an effect names.
+        let add = async |kind: &str, key: &str, commit: &str, status: &str, more: &str| {
+            let manifest = (kind != "effect").then(|| manifest(more));
+            let hosts = (kind == "effect" && !more.is_empty()).then(|| more.to_owned());
             let insert = statement(
                 "INSERT INTO sandbox_jobs
                      (project_id, kind, job_key, commit_id, status, manifest, effect_hosts, finished_at)
@@ -824,47 +784,15 @@ mod tests {
             f.state.db.execute_raw(insert).await.unwrap();
         };
         let [old, trunk, gone] = [hex::encode(&old), hex::encode(&trunk), "ab".repeat(20)];
-        f.state
-            .db
-            .execute_raw(statement("DELETE FROM sandbox_jobs", []))
-            .await
-            .unwrap();
-        add("trunk", "1", &old, "passed", [Some(manifest("6.12")), None]).await;
-        add(
-            "trunk",
-            "3",
-            &trunk,
-            "passed",
-            [Some(manifest("6.18")), None],
-        )
-        .await;
+        execute(&f.state.db, "DELETE FROM sandbox_jobs", []).await;
+        add("trunk", "1", &old, "passed", "6.12").await;
+        add("trunk", "3", &trunk, "passed", "6.18").await;
         // A proposal's evaluation is not trunk's.
-        add("eval", "4", &gone, "passed", [Some(manifest("9.9")), None]).await;
-        add(
-            "effect",
-            "a",
-            &old,
-            "passed",
-            [None, Some(r#"["web1"]"#.into())],
-        )
-        .await;
-        add(
-            "effect",
-            "b",
-            &trunk,
-            "failed",
-            [None, Some(r#"["web1"]"#.into())],
-        )
-        .await;
-        add("effect", "deploy-web10", &trunk, "passed", [None, None]).await;
-        add(
-            "effect",
-            "c",
-            &trunk,
-            "queued",
-            [None, Some(r#"["web1"]"#.into())],
-        )
-        .await;
+        add("eval", "4", &gone, "passed", "9.9").await;
+        add("effect", "a", &old, "passed", r#"["web1"]"#).await;
+        add("effect", "b", &trunk, "failed", r#"["web1"]"#).await;
+        add("effect", "deploy-web10", &trunk, "passed", "").await;
+        add("effect", "c", &trunk, "queued", r#"["web1"]"#).await;
 
         let fleet = fleet_of(&f.state, &f.alice.user, f.path).await.unwrap();
         assert_eq!(fleet.trunk_commit.as_ref(), Some(&trunk));
@@ -915,14 +843,7 @@ mod tests {
         assert_eq!((web10.commits_behind, web10.deploying), (None, false));
 
         // The deployed commit is not on this server.
-        add(
-            "effect",
-            "d",
-            &gone,
-            "passed",
-            [None, Some(r#"["web10"]"#.into())],
-        )
-        .await;
+        add("effect", "d", &gone, "passed", r#"["web10"]"#).await;
         let fleet = fleet_of(&f.state, &f.alice.user, f.path).await.unwrap();
         let web10 = &fleet.hosts[2];
         assert_eq!(

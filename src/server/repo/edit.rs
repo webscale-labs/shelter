@@ -198,8 +198,7 @@ impl Snapshot {
         let id_len = self.project.id_len();
         let edited = git::object_id(ObjectKind::File, contents.as_bytes(), id_len)
             .map_err(ApiError::internal)?;
-        let timeout = self.project.limits().revset_timeout;
-        self.job(timeout, move |repo| async move {
+        self.job(self.timeout(), move |repo| async move {
             let value = async |commit: &CommitId| {
                 known(&repo, commit)?;
                 let commit = repo.store().get_commit_async(commit).await;
@@ -234,8 +233,7 @@ impl Snapshot {
         let id_len = self.project.id_len();
         let edited = git::object_id(ObjectKind::File, contents.as_bytes(), id_len)
             .map_err(ApiError::internal)?;
-        let timeout = self.project.limits().revset_timeout;
-        self.job(timeout, move |repo| async move {
+        self.job(self.timeout(), move |repo| async move {
             for id in commits {
                 job::check()?;
                 if !repo.index().has_id(&id).map_err(jj_err)? {
@@ -262,8 +260,7 @@ impl Snapshot {
     /// Whether `ancestor` is `commit` or in its history.
     pub async fn is_ancestor(&self, ancestor: &CommitId, commit: &CommitId) -> ApiResult<bool> {
         let (ancestor, commit) = (ancestor.clone(), commit.clone());
-        let timeout = self.project.limits().revset_timeout;
-        self.job(timeout, move |repo| async move {
+        self.job(self.timeout(), move |repo| async move {
             known(&repo, &ancestor)?;
             known(&repo, &commit)?;
             let found = repo.index().is_ancestor(&ancestor, &commit).await;

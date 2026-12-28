@@ -22,12 +22,14 @@ pub mod meta;
 pub mod nix;
 mod services;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use shelter_proto::pins::{ExtraFetchHost, SourcePins};
 use shelter_proto::runner::{
-    CompleteRequest, CredentialHit, EffectResultSummary, RunnerJobStatus, SshSignRef,
+    CompleteRequest, CredentialHit, EffectResultSummary, FetchCredentialsRef, RunnerJobStatus,
+    SshSignRef,
 };
 
 pub use dry_run::{DRY_RUN_LIMIT, DryRunReport, EffectSource, dry_run, export};
@@ -73,6 +75,26 @@ pub struct SandboxConfig {
     pub check_timeout_secs: u64,
     pub build_cache_mib: u64,
     pub public_cache_mib: u64,
+}
+
+/// A tree on the host that a locked input names, checked against `nar_hash` inside the offline VM.
+pub struct PinnedTree {
+    pub path: PathBuf,
+    pub nar_hash: String,
+}
+
+/// What one job's VM gets.
+pub struct SessionInputs<'a> {
+    /// The checkout, mounted read-only.
+    pub source: &'a Path,
+    pub pins: &'a SourcePins,
+    pub pinned_trees: Vec<PinnedTree>,
+    pub extra_fetch_hosts: &'a [ExtraFetchHost],
+    pub fetch_credentials: Option<&'a FetchCredentialsRef>,
+    /// The project's build cache.
+    pub cache: &'a str,
+    /// Whether the job also saves its builds there.
+    pub saves_builds: bool,
 }
 
 /// Effects need a microVM, so on other systems no executor exists.

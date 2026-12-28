@@ -2,7 +2,7 @@
 
 import { FormErrors, useField, useForm } from "@treatjs/react";
 import { editIssue, type EditIssueForm } from "$/issues";
-import { HiddenFields } from "@/components/hidden-fields";
+import { ActionForm } from "@/components/action-form";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { MarkdownEditor } from "@/components/ui/markdown-editor";
@@ -12,9 +12,7 @@ export function IssueEditor({ initial, cancelHref }: { initial: EditIssueForm; c
   const title = useField(form.fields.title);
   const body = useField(form.fields.body);
   return (
-    <form {...form.props} className="flex min-w-0 flex-col gap-4">
-      {form.hidden}
-      <HiddenFields fields={[form.fields.path, form.fields.number, form.fields.body]} />
+    <ActionForm form={form} fields={[form.fields.path, form.fields.number, form.fields.body]} className="flex min-w-0 flex-col gap-4">
       <div className="flex flex-col gap-1.5">
         <label htmlFor="issue-title" className="text-label font-bold">Title</label>
         <Input {...title.input({ required: true })} id="issue-title" disabled={form.pending} />
@@ -28,6 +26,6 @@ export function IssueEditor({ initial, cancelHref }: { initial: EditIssueForm; c
         <Button variant="secondary" render={<a href={cancelHref} />}>Cancel</Button>
         <Button type="submit" variant="primary" disabled={form.pending || !title.value.trim()}>Save changes</Button>
       </div>
-    </form>
+    </ActionForm>
   );
 }

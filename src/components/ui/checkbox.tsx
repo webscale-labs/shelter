@@ -2,7 +2,7 @@
 
 import { Checkbox as CheckboxPrimitive } from "@base-ui/react/checkbox"
 
-import { TickPath } from "@/components/ui/tick"
+import { StrokeSvg, TickPath } from "@/components/ui/tick"
 import { cn, followPress, type WithClassName } from "@/lib/utils"
 
 /*
@@ -42,16 +42,7 @@ function Checkbox({
         data-slot="checkbox-indicator"
         className="pointer-events-none grid place-items-center"
       >
-        <svg
-          aria-hidden
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth={2.5}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          className="size-3"
-        >
+        <StrokeSvg aria-hidden strokeWidth={2.5} className="size-3">
           {/* MinusSign geometry from HugeIcons; the minus draws from the inline start. */}
           <TickPath
             className={cn(
@@ -70,7 +61,7 @@ function Checkbox({
               "group-data-indeterminate/checkbox:delay-draw group-data-indeterminate/checkbox:duration-[var(--duration-draw),calc(var(--duration-draw)/3)]"
             )}
           />
-        </svg>
+        </StrokeSvg>
       </CheckboxPrimitive.Indicator>
     </CheckboxPrimitive.Root>
   )

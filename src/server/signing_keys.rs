@@ -195,13 +195,9 @@ pub async fn remove_signing_key(
 
 /// `GET /api/v1/user/signing-keys` by `caller`.
 pub async fn rest_list(state: &AppState, caller: &user::Model) -> Response {
-    match list(&state.db, caller).await {
-        Ok(keys) => {
-            let keys: Vec<SigningKey> = keys.iter().map(SigningKey::from).collect();
-            Json(keys).into_response()
-        }
-        Err(err) => rest::error_response(err),
-    }
+    let keys = list(&state.db, caller).await;
+    let keys = keys.map(|keys| keys.iter().map(SigningKey::from).collect::<Vec<_>>());
+    rest::answer(keys).unwrap_or_else(rest::error_response)
 }
 
 /// `GET /api/v1/user/signing-keys/challenge` by `caller`.
@@ -224,25 +220,18 @@ pub async fn rest_add(state: &AppState, caller: &ApiCaller, body: Body) -> Respo
         let body: AddSigningKey = rest::from_json(&bytes)?;
         let user = caller.user();
         let key = proven_key(state, user, &body.challenge, &body.signature)?;
-        add(&state.db, user, &body.title, &key).await
-    }
-    .await;
-    match result {
-        Ok(key) => (StatusCode::CREATED, Json(SigningKey::from(&key))).into_response(),
-        Err(err) => rest::error_response(err),
-    }
+        let key = add(&state.db, user, &body.title, &key).await?;
+        Ok(SigningKey::from(&key))
+    };
+    rest::created(result.await).unwrap_or_else(rest::error_response)
 }
 
 /// `DELETE /api/v1/user/signing-keys/{id}` by `caller`.
 pub async fn rest_delete(state: &AppState, caller: &user::Model, id: &str) -> Response {
-    match remove(&state.db, caller, id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => rest::error_response(ApiError::not_found(
-            "not_found",
-            format!("no signing key {id}"),
-        )),
-        Err(err) => rest::error_response(err),
-    }
+    let removed = remove(&state.db, caller, id).await;
+    removed
+        .and_then(|found| rest::deleted(found, "not_found", format!("no signing key {id}")))
+        .unwrap_or_else(rest::error_response)
 }
 
 /// The keys of `user`, the oldest first.

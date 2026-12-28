@@ -244,8 +244,7 @@ impl Snapshot {
     /// The pages of `commit`.
     pub async fn pages(&self, commit: &CommitId) -> ApiResult<Pages> {
         let commit = commit.clone();
-        let timeout = self.project.limits().revset_timeout;
-        self.job(timeout, move |repo| async move {
+        self.job(self.timeout(), move |repo| async move {
             let mut dirs = VecDeque::from([root(&repo, &commit).await?]);
             let mut pages = Vec::new();
             let mut entries = 0;
@@ -285,8 +284,7 @@ impl Snapshot {
         addresses: Vec<String>,
     ) -> ApiResult<Vec<Found>> {
         let commit = commit.clone();
-        let timeout = self.project.limits().revset_timeout;
-        self.job(timeout, move |repo| async move {
+        self.job(self.timeout(), move |repo| async move {
             let mut found = Vec::with_capacity(addresses.len());
             for address in &addresses {
                 // jj's store caches the trees.
@@ -300,8 +298,7 @@ impl Snapshot {
     /// Whether `address` finds a page in each of `commits`, in their order.
     pub async fn having_page(&self, commits: Vec<CommitId>, address: &str) -> ApiResult<Vec<bool>> {
         let address = address.to_owned();
-        let timeout = self.project.limits().revset_timeout;
-        self.job(timeout, move |repo| async move {
+        self.job(self.timeout(), move |repo| async move {
             let mut having = Vec::with_capacity(commits.len());
             for commit in &commits {
                 let found = find(root(&repo, commit).await?, &address).await?;

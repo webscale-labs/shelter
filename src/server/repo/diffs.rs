@@ -117,20 +117,21 @@ pub enum Change {
 }
 
 /// One changed path.
+#[treat::schema(module = "reads", rename = "DiffFile")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileDiff {
     pub path: String,
     pub change: Change,
     /// Either side is binary (see [`is_binary`]); there is no patch.
     pub binary: bool,
-    /// The new side is a conflict jj could not resolve.
+    /// The new side is a conflict jj could not resolve; its patch shows jj's conflict markers.
     pub conflicted: bool,
     /// Added and removed lines; 0 for a `too_large` or binary file.
     pub additions: usize,
     pub deletions: usize,
-    /// The unified patch, with a `diff --git` header; `None` for a binary or `too_large` file
-    /// a patch over [`Limits::max_patch_bytes`], and one that [`Limits::max_diff_bytes`] has no room
-    /// for.
+    /// The unified patch, with a `diff --git` header, its paths quoted as Git quotes them; `None`
+    /// for a binary or `too_large` file, a patch over [`Limits::max_patch_bytes`], and one that
+    /// [`Limits::max_diff_bytes`] has no room for.
     pub patch: Option<String>,
     /// The patch was dropped for its length; the line counts are kept.
     pub patch_too_large: bool,
@@ -203,8 +204,7 @@ impl Snapshot {
 
     /// The commit that [`Snapshot::combined_diff`] of `ranges` starts from. Merges nothing.
     pub async fn combined_base(&self, ranges: Vec<CommitRange>) -> ApiResult<Option<CommitId>> {
-        let timeout = self.project.limits().revset_timeout;
-        self.job(timeout, move |repo| async move {
+        self.job(self.timeout(), move |repo| async move {
             let joined = join(&ranges);
             let [range] = joined.as_slice() else {
                 return Ok(None);

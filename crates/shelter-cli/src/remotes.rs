@@ -74,7 +74,7 @@ use crate::client::Client;
 use crate::convert::id_bytes;
 use crate::fsutil;
 use crate::refuse_unintegrated;
-use crate::runtime::net;
+use crate::runtime::{ask, net};
 use crate::servers;
 use crate::trunk;
 
@@ -261,14 +261,11 @@ pub async fn refresh_entry(
     entry: &mut RemoteEntry,
 ) -> Result<(), CommandError> {
     let client = entry.client().map_err(user_error)?;
-    let project = net(client.project_info())
-        .await
-        .map_err(user_error)?
-        .ok_or_else(|| {
-            user_error(format!("Project {} does not exist", entry.url)).hinted(format!(
-                "If it was moved, run `shl remote set-url {name} <project>`."
-            ))
-        })?;
+    let project = ask(client.project_info()).await?.ok_or_else(|| {
+        user_error(format!("Project {} does not exist", entry.url)).hinted(format!(
+            "If it was moved, run `shl remote set-url {name} <project>`."
+        ))
+    })?;
     if project.default_bookmark == entry.default_bookmark {
         return Ok(());
     }

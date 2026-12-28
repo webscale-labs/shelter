@@ -109,7 +109,7 @@ use crate::server::enums::{ProposalEventKind, ProposalLinkKind, ProposalState};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
 use crate::server::projects::{self, MergeRules};
-use crate::server::query::statement;
+use crate::server::query::{exists, statement};
 use crate::server::reads;
 use crate::server::storage::ProjectPath;
 use crate::server::subprojects;
@@ -483,18 +483,17 @@ async fn depends_on<C: ConnectionTrait>(
     start: &ProposalId,
     end: &ProposalId,
 ) -> Result<bool, DbErr> {
-    let found = db
-        .query_one_raw(statement(
-            "WITH RECURSIVE needed (id) AS (
-                 SELECT ?1 UNION
-                 SELECT l.to_proposal_id FROM needed
-                 JOIN proposal_links l ON l.from_proposal_id = needed.id AND l.kind = 'depends_on'
-             )
-             SELECT 1 FROM needed WHERE id = ?2",
-            [start.as_str().into(), end.as_str().into()],
-        ))
-        .await?;
-    Ok(found.is_some())
+    exists(
+        db,
+        "WITH RECURSIVE needed (id) AS (
+             SELECT ?1 UNION
+             SELECT l.to_proposal_id FROM needed
+             JOIN proposal_links l ON l.from_proposal_id = needed.id AND l.kind = 'depends_on'
+         )
+         SELECT 1 FROM needed WHERE id = ?2",
+        [start.as_str().into(), end.as_str().into()],
+    )
+    .await
 }
 
 /// [`dependency_gates`] of one proposal.

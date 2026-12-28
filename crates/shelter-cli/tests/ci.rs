@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use shelter_proto::ObjectKind;
 use shelter_proto::pack::{PackReader, PackWriter};
 use shelter_proto::pb;
+use shelter_testing::assert_contains;
 use tempfile::TempDir;
 
 const PROJECT: &str = "alice/demo";
@@ -275,8 +276,8 @@ fn a_scratch_run_is_followed_until_it_passes() {
     assert!(!stderr.contains("alias"), "{stderr}");
     f.shl.ok(&f.repo, &["st"]);
     assert_eq!(stdout, "building a\nbuilding b\ndone\n");
-    assert!(stderr.contains("Started scratch run #7"), "{stderr}");
-    assert!(stderr.contains("Scratch run #7 passed."), "{stderr}");
+    assert_contains(&stderr, "Started scratch run #7");
+    assert_contains(&stderr, "Scratch run #7 passed.");
     let server = f.server.lock().unwrap();
     assert_eq!(server.runs.len(), 1);
     let id = server.runs[0]["commit_id"].as_str().unwrap();
@@ -317,7 +318,7 @@ fn private_commits_are_not_uploaded_for_a_run() {
     shl.ok(&f.repo, &["describe", "-m", "secret"]);
     shl.ok(&f.repo, &["new"]);
     let stderr = shl.fails(&f.repo, &["ci", "run"]);
-    assert!(stderr.contains("is private"), "{stderr}");
+    assert_contains(&stderr, "is private");
     assert!(f.server.lock().unwrap().objects.is_empty());
     shl.ok(&f.repo, &["ci", "run", "--allow-private"]);
 }
@@ -338,13 +339,13 @@ fn a_hidden_commit_is_fetched_by_its_id() {
     let log = f.shl.ok(&other, &["log"]).0;
 
     let short = f.shl.fails(&other, &["fetch", "--commit", &id[..12]]);
-    assert!(short.contains("not a full commit ID"), "{short}");
+    assert_contains(&short, "not a full commit ID");
     f.shl.ok(&other, &["fetch", "--commit", &id]);
     assert_eq!(f.shl.ok(&other, &["log"]).0, log);
     f.shl.ok(&other, &["restore", "--from", &id]);
     assert_eq!(std::fs::read_to_string(other.join("a.txt")).unwrap(), "a\n");
     let (_, again) = f.shl.ok(&other, &["fetch", "--commit", &id]);
-    assert!(again.contains("already here"), "{again}");
+    assert_contains(&again, "already here");
 }
 
 #[test]
@@ -472,7 +473,7 @@ fn inspect_shows_the_logs_of_the_project_that_a_flag_names() {
         "      cc hello.c\n      hello.c:1: error\n",
         "End of the log:\n  building hello\n  error: 1 build failed\n",
     ] {
-        assert!(stdout.contains(line), "{stdout}");
+        assert_contains(&stdout, line);
     }
 
     let elsewhere = f
@@ -486,7 +487,7 @@ fn inspect_shows_the_logs_of_the_project_that_a_flag_names() {
     elsewhere.ok(&f.repo, &[&inspect[..], &["--project", &project]].concat());
     let both = [&remote[..], &["--project", &project]].concat();
     let stderr = f.shl.fails(&f.repo, &both);
-    assert!(stderr.contains("cannot be used with"), "{stderr}");
+    assert_contains(&stderr, "cannot be used with");
 }
 
 /// A tool that boots a VM doesn't hold up the others, and can be cancelled.
@@ -601,10 +602,7 @@ fn dev_signs_git_in_and_keeps_the_netrc_and_exit_code() {
         netrc.starts_with("machine 127.0.0.1\n") && netrc.contains(TOKEN),
         "{netrc}"
     );
-    assert!(
-        netrc.contains("machine cache.example login me password mine"),
-        "{netrc}"
-    );
+    assert_contains(&netrc, "machine cache.example login me password mine");
     // Only what the test itself sets.
     let env = read("env");
     let leaks: HashSet<&str> = env.lines().filter(|line| line.contains(TOKEN)).collect();

@@ -5,7 +5,7 @@ import { navigate } from "@treatjs/client";
 import { FormErrors, useField, useForm } from "@treatjs/react";
 import type { AssignedIssueQuery } from "$/assigned_issues";
 import { changeIssueState, commentOnIssue, voteOnIssue, type IssueLabel, type IssueQuery, type IssueSummary } from "$/issues";
-import { HiddenFields } from "@/components/hidden-fields";
+import { ActionForm } from "@/components/action-form";
 import { ISSUE_SORT_ITEMS } from "@/components/issue-lists";
 import { ListFilters, optionalFilterItems } from "@/components/list-filters";
 import { SignInCard, WithAccount, hasAccount, useSignInHref, useVisiting } from "@/components/shell/visiting";
@@ -59,16 +59,15 @@ export function IssueVote({
     initial: { path, number: item.number, voted: !item.voted },
   });
   return (
-    <form {...form.props} className="shrink-0" aria-label={`Vote on issue ${item.number}`}>
-      {form.hidden}
-      <HiddenFields fields={[form.fields.path, form.fields.number]} checks={[form.fields.voted]} />
+    <ActionForm form={form} fields={[form.fields.path, form.fields.number]} checks={[form.fields.voted]}
+      className="shrink-0" aria-label={`Vote on issue ${item.number}`}>
       <span className={cn("contents", className)}>
         <Upvote pressed={item.voted} count={item.votes - Number(item.voted)} disabled={form.pending}
           size={size}
           onPressedChange={() => { void (visiting && !hasAccount() ? navigate(signIn) : form.submit()); }} />
       </span>
       <FormErrors form={form} />
-    </form>
+    </ActionForm>
   );
 }
 
@@ -78,12 +77,10 @@ function IssueStateButton({ path, number, closed }: { path: string; number: numb
     initial: { path, number, closed: !closed },
   });
   return (
-    <form {...form.props} className="shrink-0">
-      {form.hidden}
-      <HiddenFields fields={[form.fields.path, form.fields.number]} checks={[form.fields.closed]} />
+    <ActionForm form={form} fields={[form.fields.path, form.fields.number]} checks={[form.fields.closed]} className="shrink-0">
       <Button type="submit" className="h-9 px-3.5" variant="secondary" disabled={form.pending}>{closed ? "Reopen" : "Close issue"}</Button>
       <FormErrors form={form} />
-    </form>
+    </ActionForm>
   );
 }
 
@@ -117,9 +114,7 @@ function IssueCommentForm({ path, number, closed, canChangeState }: ReplyProps) 
   const body = useField(form.fields.body);
   return (
     <div className="flex flex-col gap-2.5 rounded-md border border-border bg-card p-4">
-      <form {...form.props} id="reply-form" className="flex flex-col gap-2.5">
-        {form.hidden}
-        <HiddenFields fields={[form.fields.path, form.fields.number]} />
+      <ActionForm form={form} fields={[form.fields.path, form.fields.number]} id="reply-form" className="flex flex-col gap-2.5">
         <Textarea
           {...body.textarea()}
           ref={textarea}
@@ -130,7 +125,7 @@ function IssueCommentForm({ path, number, closed, canChangeState }: ReplyProps) 
           className="h-[88px] min-h-[88px] p-3 text-body"
         />
         <FormErrors form={form} />
-      </form>
+      </ActionForm>
       <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
         <p className="text-caption text-muted-foreground">Just want to show support? Use ▲ upvote instead of replying.</p>
         <div className="flex items-center gap-2 max-sm:w-full max-sm:[&>*]:flex-1">

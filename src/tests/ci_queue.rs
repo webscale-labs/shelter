@@ -12,12 +12,14 @@ use sea_orm::{ConnectionTrait as _, TryGetable};
 use shelter_proto::runner::{CompleteRequest, RunnerJobKind, RunnerJobStatus};
 use shelter_runner::client::RunnerClient;
 use shelter_runner::worker::execute_job;
+use shelter_testing::assert_contains;
 use treat::axum::extract::Request;
 use treat::axum::http::StatusCode;
 use treat::axum::middleware::{Next, from_fn};
 use treat::axum::response::{IntoResponse as _, Response};
 
 use super::ci_debug::vm::{self, local};
+use super::execute;
 use super::fixture::{ProjectFixture, stored_manifest};
 use super::git_http::spawn_server;
 use super::runner::{FakeVm, Runners, SYSTEM, Script, manifest, routes};
@@ -126,7 +128,7 @@ async fn a_job_of_this_server_ends_once_the_database_takes_it() {
     assert!(ci_automation::run_next(&f.state, &runner).await.unwrap());
     let (status, log) = newest(&f, "trunk").await;
     assert_eq!(status, "error");
-    assert!(log.contains("refused by the test"), "{log}");
+    assert_contains(&log, "refused by the test");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -161,15 +163,14 @@ async fn an_effect_whose_end_was_refused_does_not_hold_up_the_next() {
     let project = rows::project_id(&*f.project().await);
     refuse_ends(&f, "NEW.kind = 'effect'").await;
     for name in ["one", "two"] {
-        f.state
-            .db
-            .execute_raw(statement(
-                "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system, effect_name, bookmark)
-                 VALUES (?1, 'effect', ?2, ?3, 'x86_64-linux', ?2, 'main')",
-                [project.as_str().into(), name.into(), commit.as_str().into()],
-            ))
-            .await
-            .unwrap();
+        let sql = "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system, effect_name, bookmark)
+                 VALUES (?1, 'effect', ?2, ?3, 'x86_64-linux', ?2, 'main')";
+        execute(
+            &f.state.db,
+            sql,
+            [project.as_str().into(), name.into(), commit.as_str().into()],
+        )
+        .await;
     }
     ci_effects::spawn_local_pool(f.state.clone());
     let count = async |status: &str| {

@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use chrono::Utc;
 use prost::Message as _;
 use sea_orm::ActiveModelTrait as _;
 use sea_orm::ActiveValue::Set;
@@ -12,7 +11,7 @@ use sea_orm::ColumnTrait as _;
 use sea_orm::ConnectionTrait as _;
 use sea_orm::EntityTrait as _;
 use sea_orm::QueryFilter as _;
-use serde_json::Value;
+use serde_json::{Value, json};
 use shelter_proto::pb;
 use treat::axum::Router;
 use treat::axum::http::StatusCode;
@@ -21,14 +20,13 @@ use super::objects::Objects;
 use super::{Reply, TestStore, TestUser};
 use crate::AppState;
 use crate::server::ci_manifest;
-use crate::server::entities::{project, project_collaborator, proposal_revision, user};
+use crate::server::entities::{project, proposal_revision, user};
 use crate::server::enums::ProjectRole;
 use crate::server::project::{Limits, Project};
 use crate::server::projects;
 use crate::server::proposals::rows;
 use crate::server::query::statement;
 use crate::server::storage::{ProjectPath, next_op};
-use crate::server::typeid::ProjectCollaboratorId;
 
 /// What a job stores of a flake for which the guest printed `manifest`.
 pub(crate) fn stored_manifest(manifest: &Value) -> String {
@@ -115,14 +113,12 @@ impl ProjectFixture {
 
     /// Makes `user` a collaborator with `role` (an invite still pending with `pending`).
     pub async fn collaborate(&self, user: &user::Model, role: ProjectRole, pending: bool) {
-        project_collaborator::ActiveModel {
-            id: Set(ProjectCollaboratorId::new()),
-            project_id: Set(rows::project_id(&*self.project().await)),
-            user_id: Set(user.id.clone()),
-            role: Set(role),
-            pending_invite: Set(pending),
-            created_at: Set(Utc::now()),
-        }
+        super::collaborator(
+            &rows::project_id(&*self.project().await),
+            &user.id,
+            role,
+            pending,
+        )
         .insert(&self.state.db)
         .await
         .unwrap();
@@ -135,6 +131,12 @@ impl ProjectFixture {
         };
         edit(&mut model);
         model.update(&self.state.db).await.unwrap();
+    }
+
+    /// Sets how many approvals a merge into the default bookmark needs.
+    pub async fn require_approvals(&self, count: i32) {
+        self.configure(|row| row.trunk_merge_approvals_required = Set(count))
+            .await;
     }
 
     /// Records the newest check of `commit`, a tip of `proposal`, against `base`.
@@ -163,16 +165,16 @@ impl ProjectFixture {
 
     /// A protocol push by `caller`; it must get a response.
     pub async fn push_as(&self, caller: &TestUser, request: pb::PushRequest) -> pb::PushResponse {
-        let reply = super::send_as(
+        let body = super::send_as(
             &self.app,
             "POST",
             &format!("{}/push", super::project_uri(self.path)),
             Some(&caller.bearer()),
             request.encode_to_vec(),
         )
-        .await;
-        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
-        pb::PushResponse::decode(reply.body).unwrap()
+        .await
+        .expect(StatusCode::OK);
+        pb::PushResponse::decode(body).unwrap()
     }
 
     /// Pushes `objects` and bookmark updates as alice; the push must be accepted.
@@ -190,10 +192,36 @@ impl ProjectFixture {
             .await;
     }
 
+    /// Pushes `objects` and moves `bookmark` from the commit `from` to `to`, as alice.
+    pub async fn push_move(
+        &self,
+        objects: Objects,
+        bookmark: &str,
+        from: &Bytes,
+        to: &Bytes,
+    ) -> pb::PushResponse {
+        self.push(objects, vec![super::update(bookmark, Some(from), Some(to))])
+            .await
+    }
+
+    /// Pushes a commit of `files` on `parent`, the target of `bookmark`, which moves to it.
+    pub async fn commit_on(
+        &self,
+        bookmark: &str,
+        parent: &Bytes,
+        seed: u8,
+        description: &str,
+        files: &[(&str, &str)],
+    ) -> Bytes {
+        let mut objects = Objects::new();
+        let commit = objects.commit_files(seed, &[parent], description, files);
+        self.push_move(objects, bookmark, parent, &commit).await;
+        commit
+    }
+
     /// Makes the first commit of `main`, with `files`.
     pub async fn push_files(&self, files: &[(&str, &str)]) -> Bytes {
-        let mut objects = Objects::new();
-        let commit = objects.commit_files(1, &[], "trunk", files);
+        let (objects, commit) = Objects::trunk(files);
         self.push_new(objects, &[("main", &commit)]).await;
         commit
     }
@@ -204,6 +232,12 @@ impl ProjectFixture {
         let (status, body) = super::call(&self.app, "POST", &uri, objects.finish()).await;
         assert_eq!(status, StatusCode::OK, "{body:?}");
         pb::PackUploadResponse::decode(body).unwrap().pack_id
+    }
+
+    /// Uploads `objects`; gives the source of an anonymous proposal of the commit `head`.
+    pub async fn anonymous(&self, objects: Objects, head: &Bytes) -> Value {
+        let pack = self.upload(objects).await;
+        json!({ "anonymous": { "head_commit_id": hex::encode(head), "packs": [pack] } })
     }
 
     /// The view, as the protocol serves it.
@@ -218,6 +252,10 @@ impl ProjectFixture {
         rows::view_target(&project.current_view(), kind, name)
             .and_then(pb::RefTarget::as_normal)
             .cloned()
+    }
+
+    pub async fn bookmark(&self, name: &str) -> Option<Bytes> {
+        self.target(pb::RefKind::Bookmark, name).await
     }
 
     /// Names a tag, which no push may create, after the full ID of `commit`, and points it at
@@ -261,6 +299,36 @@ impl ProjectFixture {
         (reply.status, reply.json())
     }
 
+    pub async fn get(&self, caller: &TestUser, resource: &str) -> (StatusCode, Value) {
+        self.rest(caller, "GET", resource, &[], None).await
+    }
+
+    pub async fn put(&self, caller: &TestUser, resource: &str) -> (StatusCode, Value) {
+        self.rest(caller, "PUT", resource, &[], None).await
+    }
+
+    pub async fn remove(&self, caller: &TestUser, resource: &str) -> (StatusCode, Value) {
+        self.rest(caller, "DELETE", resource, &[], None).await
+    }
+
+    pub async fn post(
+        &self,
+        caller: &TestUser,
+        resource: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        self.rest(caller, "POST", resource, &[], Some(body)).await
+    }
+
+    pub async fn patch(
+        &self,
+        caller: &TestUser,
+        resource: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        self.rest(caller, "PATCH", resource, &[], Some(body)).await
+    }
+
     /// Opens a proposal as `caller`; gives its details.
     pub async fn propose(&self, caller: &TestUser, proposal: Value) -> Value {
         let (status, detail) = self
@@ -268,6 +336,12 @@ impl ProjectFixture {
             .await;
         assert_eq!(status, StatusCode::CREATED, "{detail}");
         detail
+    }
+
+    /// Opens a proposal from the bookmark `feature` as alice.
+    pub async fn propose_feature(&self) -> Value {
+        let proposal = json!({ "title": "Feature", "source": { "bookmark": "feature" } });
+        self.propose(&self.alice, proposal).await
     }
 
     pub async fn row(&self, number: i64) -> Option<rows::Row> {

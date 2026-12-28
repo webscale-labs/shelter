@@ -47,6 +47,7 @@ use crate::server::projects;
 use crate::server::proposals::links;
 use crate::server::registry::check_guard;
 use crate::server::rest;
+use crate::server::settings::settings_href;
 use crate::server::storage::{ProjectId as StorageProjectId, ProjectPath};
 use crate::server::typeid::{ProjectCollaboratorId, ProjectId};
 
@@ -206,7 +207,7 @@ async fn managed_project(
 /// Refuses a REST request that names another project than `project` as its `guard`.
 fn guarded(project: &project::Model, guard: Option<StorageProjectId>) -> ApiResult<()> {
     let path = projects::storage_path(project).map_err(ApiError::internal)?;
-    check_guard(&path, projects::storage_id(project), Ok(guard))
+    check_guard(&path, project.id.storage_id(), Ok(guard))
 }
 
 /// Refuses a form that knew the project at its path as `id`, if another one took the path since.
@@ -276,13 +277,7 @@ async fn after_change(
     if !projects::can_maintain(&state.db, &project.id, viewer).await? {
         return open_or_home(state, viewer, project).await;
     }
-    let path = projects::storage_path(project)?;
-    let page = treat::href!(
-        "/[owner]/[project]/settings",
-        owner = path.owner(),
-        project = path.name()
-    )?;
-    let list = format!("{}#collaborators", page.as_str());
+    let list = settings_href(project, "collaborators")?;
     Ok(treat::redirect_local(list))
 }
 
@@ -299,12 +294,7 @@ async fn open_or_home(
         return Ok(treat::redirect_local(treat::href!("/")));
     }
     let path = projects::storage_path(project)?;
-    let page = treat::href!(
-        "/[owner]/[project]",
-        owner = path.owner(),
-        project = path.name()
-    )?;
-    Ok(treat::redirect_local(page))
+    Ok(treat::redirect_local(projects::page(&path)?))
 }
 
 /// Renders the open pages of `project` and of linked proposals again, which may now show less.
@@ -710,10 +700,7 @@ pub async fn rest_write(
 
 /// `GET /api/v1/user/project-invites` by `caller`.
 pub async fn rest_invites(state: &AppState, caller: &user::Model) -> Response {
-    match open_invites(state, caller).await {
-        Ok(invites) => Json(invites).into_response(),
-        Err(err) => rest::error_response(err),
-    }
+    rest::answer(open_invites(state, caller).await).unwrap_or_else(rest::error_response)
 }
 
 /// The body of `POST /api/v1/user/project-invites/{id}`.

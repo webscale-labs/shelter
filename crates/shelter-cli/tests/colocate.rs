@@ -11,6 +11,7 @@ use common::git_ok;
 use prost::Message as _;
 use shelter_proto::pack::PackWriter;
 use shelter_proto::pb;
+use shelter_testing::assert_contains;
 
 const COLOCATE_FALSE: &str = "[git]\ncolocate = false\n";
 
@@ -206,7 +207,7 @@ fn clone_names_the_wiki_and_puts_it_beside_the_project() {
     let wiki = format!("{docs}+wiki");
     let (_, stderr) = shl.ok(dir, &["clone", &wiki]);
     assert_eq!(hint(&stderr), None, "{stderr}");
-    assert!(stderr.contains(r#"into "docs-wiki""#), "{stderr}");
+    assert_contains(&stderr, r#"into "docs-wiki""#);
     assert!(dir.join("docs-wiki/.jj").is_dir());
     assert!(!dir.join("docs+wiki").exists());
     // A named destination is taken as it is, and `%2B` is the same project.

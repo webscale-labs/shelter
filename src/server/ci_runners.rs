@@ -18,7 +18,6 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use clap::{Args, Subcommand};
-use sea_orm::sea_query::StringLen;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
 use sha2::Digest as _;
 use shelter_proto::runner::{
@@ -29,14 +28,14 @@ use treat::extract::Extract;
 
 use crate::AppState;
 use crate::server::access;
-use crate::server::auth::{ShelterUsers, SignedIn};
+use crate::server::auth::SignedIn;
 use crate::server::ci_automation::local_system;
 use crate::server::ci_effects::NO_EFFECT_RUNS;
 use crate::server::ci_runner_api;
 use crate::server::db::{self, write_txn};
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::projects::read_project_header;
-use crate::server::query::statement;
+use crate::server::projects::can_maintain;
+use crate::server::query::{column, exists, scalar, statement};
 use crate::server::storage::{Storage, now_millis};
 use crate::server::typeid::{CiRunnerId, ProjectId};
 
@@ -46,8 +45,7 @@ pub(crate) const ONLINE_WINDOW_MS: i64 = 90_000;
 /// Who answers for a runner that was made on the server's command line, in place of a user's ID.
 pub(crate) const SERVER: &str = "server";
 
-pub(crate) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    for sql in [
+pub(crate) const SCHEMA: &[&str] = &[
         "CREATE TABLE IF NOT EXISTS ci_runners (
              id TEXT PRIMARY KEY,
              name TEXT NOT NULL,
@@ -89,11 +87,7 @@ pub(crate) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              PRIMARY KEY (runner_id, project_id)
          ) WITHOUT ROWID",
         "CREATE INDEX IF NOT EXISTS ci_runners_scope ON ci_runners (scope_project_id, enabled)",
-    ] {
-        db.execute_raw(statement(sql, [])).await?;
-    }
-    Ok(())
-}
+];
 
 /// SHA-256 hex digest of a bearer token (`shlr_...` or `shlj_...`).
 pub(crate) fn hash_token(token: &str) -> String {
@@ -110,12 +104,7 @@ pub(crate) fn mint_token(prefix: &str) -> anyhow::Result<String> {
 /// Why a runner gets no work, sources or secrets: the person who answers for it lost the right to
 /// register it.
 #[treat::schema(rename_all = "snake_case")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, sea_orm::EnumIter, sea_orm::DeriveActiveEnum)]
-#[sea_orm(
-    rs_type = "String",
-    db_type = "String(StringLen::None)",
-    rename_all = "snake_case"
-)]
+#[shelter_macros::stored_enum]
 pub enum RunnerStop {
     /// Their account is gone.
     AccountGone,
@@ -288,13 +277,22 @@ pub(crate) async fn find_by_token(
         .await
 }
 
+/// The runners `r` that `rest`, the end of the SQL query, selects.
+async fn summaries(
+    db: &impl ConnectionTrait,
+    rest: &str,
+    values: impl IntoIterator<Item = sea_orm::Value>,
+) -> Result<Vec<CiRunnerSummary>, DbErr> {
+    let sql = format!("{} {rest}", select_runners());
+    let rows = RunnerRow::find_by_statement(statement(sql, values));
+    let rows = rows.all(db).await?.into_iter();
+    let now = now_millis();
+    Ok(rows.map(|row| row.into_summary(now)).collect())
+}
+
 async fn summary(db: &impl ConnectionTrait, id: &str) -> Result<CiRunnerSummary, DbErr> {
-    let sql = format!("{} WHERE r.id = ?", select_runners());
-    let row = RunnerRow::find_by_statement(statement(sql, [id.into()]))
-        .one(db)
-        .await?
-        .ok_or_else(|| DbErr::RecordNotFound(format!("the runner {id}")))?;
-    Ok(row.into_summary(now_millis()))
+    let found = summaries(db, "WHERE r.id = ?", [id.into()]).await?.pop();
+    found.ok_or_else(|| DbErr::RecordNotFound(format!("the runner {id}")))
 }
 
 /// Registers a runner for which `owner` answers: a user's ID or [`SERVER`].
@@ -333,7 +331,7 @@ pub(crate) async fn create_runner(
         [
             id.as_str().into(),
             name.into(),
-            scope_project_id.map(|p| p.as_str().to_owned()).into(),
+            scope_project_id.map(ProjectId::as_str).into(),
             token_hash.into(),
             systems_json.into(),
             labels_json.into(),
@@ -366,7 +364,7 @@ pub(crate) async fn take_over_runner(
                 owner.into(),
                 hash_token(&token).into(),
                 id.into(),
-                scope_project_id.map(|p| p.as_str().to_owned()).into(),
+                scope_project_id.map(ProjectId::as_str).into(),
             ],
         ))
         .await?;
@@ -393,16 +391,8 @@ pub(crate) async fn list_runners(
     db: &DatabaseConnection,
     scope_project_id: Option<&ProjectId>,
 ) -> Result<Vec<CiRunnerSummary>, DbErr> {
-    let sql = format!(
-        "{} WHERE r.scope_project_id IS ? ORDER BY r.created_at DESC, r.id DESC",
-        select_runners()
-    );
-    let scope = scope_project_id.map(|project| project.as_str().to_owned());
-    let rows = RunnerRow::find_by_statement(statement(sql, [scope.into()]))
-        .all(db)
-        .await?;
-    let now = now_millis();
-    Ok(rows.into_iter().map(|r| r.into_summary(now)).collect())
+    let rest = "WHERE r.scope_project_id IS ? ORDER BY r.created_at DESC, r.id DESC";
+    summaries(db, rest, [scope_project_id.map(ProjectId::as_str).into()]).await
 }
 
 pub(crate) async fn set_runner_enabled(
@@ -411,7 +401,7 @@ pub(crate) async fn set_runner_enabled(
     scope_project_id: Option<&ProjectId>,
     enabled: bool,
 ) -> Result<bool, DbErr> {
-    let scope = scope_project_id.map(|project| project.as_str().to_owned());
+    let scope = scope_project_id.map(ProjectId::as_str);
     let changed = db
         .execute_raw(statement(
             "UPDATE ci_runners SET enabled = ? WHERE id = ? AND scope_project_id IS ?",
@@ -443,19 +433,14 @@ pub(crate) async fn delete_runner(
     id: &str,
     scope_project_id: Option<&ProjectId>,
 ) -> Result<bool, DbErr> {
-    let scope = scope_project_id.map(|project| project.as_str().to_owned());
+    let scope = scope_project_id.map(ProjectId::as_str);
     let txn = write_txn(db).await?;
-    let deleted = txn
-        .query_one_raw(statement(
-            "DELETE FROM ci_runners WHERE id = ? AND scope_project_id IS ?
-             RETURNING last_seen_at IS NOT NULL",
-            [id.into(), scope.clone().into()],
-        ))
-        .await?;
-    let Some(deleted) = deleted else {
+    let sql = "DELETE FROM ci_runners WHERE id = ? AND scope_project_id IS ?
+               RETURNING last_seen_at IS NOT NULL";
+    let Some(was_seen) = scalar(&txn, sql, [id.into(), scope.into()]).await? else {
         return Ok(false);
     };
-    if deleted.try_get_by_index::<bool>(0)? {
+    if was_seen {
         txn.execute_raw(statement(
             "INSERT INTO ci_projects (project_id, lost_runner)
              SELECT id, 1 FROM projects WHERE ?1 IS NULL OR id = ?1
@@ -534,8 +519,7 @@ pub(crate) async fn is_trusted(
            AND (r.scope_project_id IS NULL OR r.scope_project_id = ?2)",
         active()
     );
-    let row = db.query_one_raw(statement(sql, [id.into(), project.as_str().into()]));
-    Ok(row.await?.is_some())
+    exists(db, sql, [id.into(), project.as_str().into()]).await
 }
 
 /// Whether a remote runner takes jobs of `project`, also when it is paused or stopped: checks wait for it.
@@ -547,8 +531,7 @@ pub(crate) async fn has_runner(
         "SELECT 1 FROM ci_runners r WHERE {} LIMIT 1",
         may_serve("?1")
     );
-    let row = db.query_one_raw(statement(sql, [project.as_str().into()]));
-    Ok(row.await?.is_some())
+    exists(db, sql, [project.as_str().into()]).await
 }
 
 /// Whether remote runners check the proposals of `project`, so that a merge can need these checks. True
@@ -558,14 +541,9 @@ pub(crate) async fn checks_configured(
     db: &DatabaseConnection,
     project: &ProjectId,
 ) -> Result<bool, DbErr> {
-    let row = db
-        .query_one_raw(statement(
-            "SELECT 1 FROM ci_runners WHERE scope_project_id IS NULL OR scope_project_id = ?1
-             UNION ALL SELECT 1 FROM ci_projects WHERE project_id = ?1 AND lost_runner = 1 LIMIT 1",
-            [project.as_str().into()],
-        ))
-        .await?;
-    Ok(row.is_some())
+    let sql = "SELECT 1 FROM ci_runners WHERE scope_project_id IS NULL OR scope_project_id = ?1
+         UNION ALL SELECT 1 FROM ci_projects WHERE project_id = ?1 AND lost_runner = 1 LIMIT 1";
+    exists(db, sql, [project.as_str().into()]).await
 }
 
 /// Why checks of `project` don't run, for its proposals: a system's runners are paused or stopped, or
@@ -628,15 +606,12 @@ async fn systems_of(
          UNION SELECT ?2 WHERE ?3 AND {}",
         local_serves("?1")
     );
-    let mut systems = BTreeSet::new();
     let values = [
         project_id.as_str().into(),
         local_system().into(),
         local.into(),
     ];
-    for row in db.query_all_raw(statement(sql, values)).await? {
-        systems.insert(row.try_get_by_index(0)?);
-    }
+    let systems: BTreeSet<String> = column(db, sql, values).await?;
     Ok(systems.into_iter().collect())
 }
 
@@ -671,13 +646,8 @@ pub(crate) async fn remote_cache(
     project: &ProjectId,
     cache: &str,
 ) -> Result<String, DbErr> {
-    let row = db
-        .query_one_raw(statement(
-            "SELECT cache_generation FROM ci_projects WHERE project_id = ?",
-            [project.as_str().into()],
-        ))
-        .await?;
-    let generation = row.map(|row| row.try_get_by_index(0)).transpose()?;
+    let sql = "SELECT cache_generation FROM ci_projects WHERE project_id = ?";
+    let generation = scalar(db, sql, [project.as_str().into()]).await?;
     Ok(CacheClear::cache_name(cache, generation.unwrap_or(0)))
 }
 
@@ -704,8 +674,7 @@ pub(crate) async fn cache_jobs_held(
     project: &ProjectId,
 ) -> Result<bool, DbErr> {
     let held = "SELECT 1 FROM ci_projects WHERE project_id = ? AND cache_held = 1";
-    let row = db.query_one_raw(statement(held, [project.as_str().into()]));
-    Ok(row.await?.is_some())
+    exists(db, held, [project.as_str().into()]).await
 }
 
 /// Gives the build caches of `project` on remote runners new names ([`remote_cache`]), and asks every
@@ -737,16 +706,9 @@ pub(crate) async fn runners_to_clear(
     db: &impl ConnectionTrait,
     project: &str,
 ) -> Result<Vec<CiRunnerSummary>, DbErr> {
-    let sql = format!(
-        "{} WHERE EXISTS (SELECT 1 FROM ci_cache_clears c WHERE c.runner_id = r.id AND c.project_id = ?)
-         ORDER BY r.name, r.id",
-        select_runners()
-    );
-    let rows = RunnerRow::find_by_statement(statement(sql, [project.into()]))
-        .all(db)
-        .await?;
-    let now = now_millis();
-    Ok(rows.into_iter().map(|row| row.into_summary(now)).collect())
+    let rest = "WHERE EXISTS (SELECT 1 FROM ci_cache_clears c WHERE c.runner_id = r.id AND c.project_id = ?)
+                ORDER BY r.name, r.id";
+    summaries(db, rest, [project.into()]).await
 }
 
 /// Records which `cleared` caches the runner `id` has deleted, and gives what is left for it to delete.
@@ -789,16 +751,9 @@ async fn required_labels(
     db: &DatabaseConnection,
     project: &ProjectId,
 ) -> anyhow::Result<Vec<String>> {
-    let row = db
-        .query_one_raw(statement(
-            "SELECT required_labels FROM ci_projects WHERE project_id = ?",
-            [project.as_str().into()],
-        ))
-        .await?;
-    let Some(row) = row else {
-        return Ok(Vec::new());
-    };
-    Ok(serde_json::from_str(&row.try_get_by_index::<String>(0)?)?)
+    let sql = "SELECT required_labels FROM ci_projects WHERE project_id = ?";
+    let labels: Option<String> = scalar(db, sql, [project.as_str().into()]).await?;
+    labels.map_or(Ok(Vec::new()), |labels| Ok(serde_json::from_str(&labels)?))
 }
 
 /// Makes jobs of `project`, also those that wait, go only to runners with all of `labels`. This server's
@@ -836,10 +791,7 @@ async fn require_project_maintainer(
     path: &str,
 ) -> ApiResult<ProjectId> {
     let project = access::readable(&state.db, &viewer.user().id, path).await?;
-    let can_maintain = read_project_header(&state.db, viewer.user(), path)
-        .await?
-        .is_some_and(|h| h.can_maintain);
-    if !can_maintain {
+    if !can_maintain(&state.db, &project.id, viewer.user()).await? {
         return Err(ApiError::forbidden(
             "Only project maintainers may manage project CI runners",
         ));
@@ -1071,28 +1023,16 @@ pub enum RunnerCommand {
 }
 
 async fn resolve_cli_project(db: &DatabaseConnection, path: &str) -> anyhow::Result<ProjectId> {
-    let row = db
-        .query_one_raw(statement(
-            "SELECT id FROM projects WHERE path = ?",
-            [path.trim().into()],
-        ))
-        .await?
-        .with_context(|| format!("no project {path:?}"))?;
-    let id: String = row.try_get_by_index(0)?;
-    Ok(ProjectId::parse(&id)?)
+    let sql = "SELECT id FROM projects WHERE path = ?";
+    let id = scalar(db, sql, [path.trim().into()]).await?;
+    id.with_context(|| format!("no project {path:?}"))
 }
 
 /// The project of the runner `id`, or `None` if it is for all of them.
 async fn scope_of(db: &DatabaseConnection, id: &str) -> anyhow::Result<Option<ProjectId>> {
-    let row = db
-        .query_one_raw(statement(
-            "SELECT scope_project_id FROM ci_runners WHERE id = ?",
-            [id.into()],
-        ))
-        .await?
-        .with_context(|| format!("no runner {id}"))?;
-    let project: Option<String> = row.try_get_by_index(0)?;
-    Ok(project.as_deref().map(ProjectId::parse).transpose()?)
+    let sql = "SELECT scope_project_id FROM ci_runners WHERE id = ?";
+    let project = scalar(db, sql, [id.into()]).await?;
+    project.with_context(|| format!("no runner {id}"))
 }
 
 impl CiRunnerSummary {
@@ -1112,10 +1052,7 @@ impl CiRunnerSummary {
 }
 
 pub async fn run_cli(storage: Arc<Storage>, args: RunnerArgs) -> anyhow::Result<()> {
-    let db = db::connect_sqlite(storage.pool().clone());
-    db::sync_schema(&db).await?;
-    // Every query about runners asks for bans, and the server may never have run yet.
-    treat_auth::Auth::<ShelterUsers>::migrate(storage.pool()).await?;
+    let db = db::for_command(&storage).await?;
     match args.command {
         RunnerCommand::Create {
             name,
@@ -1163,14 +1100,8 @@ pub async fn run_cli(storage: Arc<Storage>, args: RunnerArgs) -> anyhow::Result<
                     list_runners(&db, Some(&project)).await?
                 }
                 None => {
-                    let sql = format!(
-                        "{} ORDER BY r.scope_project_id, r.created_at DESC, r.id DESC",
-                        select_runners()
-                    );
-                    let rows = RunnerRow::find_by_statement(statement(sql, []));
-                    let now = now_millis();
-                    let rows = rows.all(&db).await?.into_iter();
-                    rows.map(|row| row.into_summary(now)).collect()
+                    let rest = "ORDER BY r.scope_project_id, r.created_at DESC, r.id DESC";
+                    summaries(&db, rest, []).await?
                 }
             };
             if runners.is_empty() {

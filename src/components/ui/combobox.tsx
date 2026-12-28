@@ -8,38 +8,26 @@ import { HugeiconsIcon } from "@hugeicons/react"
 
 import { Highlight } from "@/components/ui/highlight"
 import { MiddleTruncate } from "@/components/ui/middle-truncate"
-import { TickPath } from "@/components/ui/tick"
-import { cn, isSecondaryClick, type WithClassName } from "@/lib/utils"
+import { onTriggerMouseDown, POPUP_MOTION } from "@/components/ui/popup"
+import { StrokeSvg, TickPath } from "@/components/ui/tick"
+import { part } from "@/components/ui/part"
+import { cn, type WithClassName } from "@/lib/utils"
 
 const ChipsMotionContext = React.createContext<React.RefObject<boolean> | null>(null)
 
-function Combobox<Value, Multiple extends boolean | undefined = false, Item = Value>(
-  props: ComboboxPrimitive.Root.Props<Value, Multiple, Item>
-) {
-  return <ComboboxPrimitive.Root {...props} />
-}
+const Combobox = ComboboxPrimitive.Root
 
 /* Group the input, clear button and trigger so the popup anchors to the whole control. */
-function ComboboxInputGroup({
-  className,
-  ...props
-}: WithClassName<React.ComponentProps<typeof ComboboxPrimitive.InputGroup>>) {
-  return (
-    <ComboboxPrimitive.InputGroup
-      data-slot="combobox-input-group"
-      className={cn(
-        "group/combobox-control flex min-h-8 w-full min-w-0 items-center gap-1 rounded-sm border border-input bg-background pe-1 font-sans text-label text-foreground",
-        "focus-ring outline-transparent has-[:focus-visible]:outline-ring data-popup-open:outline-ring",
-        "transition-[outline-width,outline-offset,var(--theme-color-properties)] duration-base ease-out",
-        "data-invalid:outline-destructive aria-invalid:outline-destructive has-[[aria-invalid=true]]:outline-destructive has-[[aria-invalid=true]]:animate-shake",
-        "data-disabled:cursor-not-allowed data-disabled:bg-disabled data-disabled:text-disabled-foreground",
-        "[&>[data-slot=combobox-input]]:h-7.5 [&_[data-slot=combobox-input]]:border-0 [&_[data-slot=combobox-input]]:bg-transparent [&_[data-slot=combobox-input]]:outline-none [&_[data-slot=combobox-input]]:animate-none",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const ComboboxInputGroup = part(
+  ComboboxPrimitive.InputGroup,
+  "combobox-input-group",
+  "group/combobox-control flex min-h-8 w-full min-w-0 items-center gap-1 rounded-sm border border-input bg-background pe-1 font-sans text-label text-foreground",
+  "focus-ring outline-transparent has-[:focus-visible]:outline-ring data-popup-open:outline-ring",
+  "transition-[outline-width,outline-offset,var(--theme-color-properties)] duration-base ease-out",
+  "data-invalid:outline-destructive aria-invalid:outline-destructive has-[[aria-invalid=true]]:outline-destructive has-[[aria-invalid=true]]:animate-shake",
+  "data-disabled:cursor-not-allowed data-disabled:bg-disabled data-disabled:text-disabled-foreground",
+  "[&>[data-slot=combobox-input]]:h-7.5 [&_[data-slot=combobox-input]]:border-0 [&_[data-slot=combobox-input]]:bg-transparent [&_[data-slot=combobox-input]]:outline-none [&_[data-slot=combobox-input]]:animate-none"
+)
 
 /* A secondary click (right button, or Control-click on macOS) on the input or trigger leaves the popup closed. */
 function ComboboxInput({
@@ -59,10 +47,7 @@ function ComboboxInput({
         "[&::-webkit-search-cancel-button]:appearance-none [&::-webkit-search-decoration]:appearance-none",
         className
       )}
-      onMouseDown={(event) => {
-        if (isSecondaryClick(event)) event.preventBaseUIHandler()
-        onMouseDown?.(event)
-      }}
+      onMouseDown={onTriggerMouseDown(onMouseDown)}
       {...props}
     />
   )
@@ -87,10 +72,7 @@ function ComboboxTrigger({
       data-slot="combobox-trigger"
       aria-label="Show options"
       className={cn("group/combobox-trigger", controlButton, className)}
-      onMouseDown={(event) => {
-        if (isSecondaryClick(event)) event.preventBaseUIHandler()
-        onMouseDown?.(event)
-      }}
+      onMouseDown={onTriggerMouseDown(onMouseDown)}
       {...props}
     >
       {children ?? (
@@ -134,12 +116,8 @@ function ComboboxContent({
           className={cn(
             "flex max-h-(--available-height) min-w-[max(8rem,var(--anchor-width))] flex-col overflow-hidden origin-(--transform-origin)",
             "rounded-md border border-border bg-popover font-sans text-label text-popover-foreground shadow-floating outline-hidden",
-            "transition-[opacity,scale,translate,var(--theme-color-properties)] duration-base ease-out data-ending-style:duration-fast",
-            "data-starting-style:scale-[0.97] data-starting-style:opacity-0 data-ending-style:scale-[0.97] data-ending-style:opacity-0",
-            "data-starting-style:data-[side=bottom]:-translate-y-1 data-starting-style:data-[side=top]:translate-y-1",
-            "data-starting-style:data-[side=left]:translate-x-1 data-starting-style:data-[side=right]:-translate-x-1",
-            "data-starting-style:data-[side=inline-start]:translate-x-1 data-starting-style:data-[side=inline-end]:-translate-x-1",
-            "rtl:data-starting-style:data-[side=inline-start]:-translate-x-1 rtl:data-starting-style:data-[side=inline-end]:translate-x-1",
+            POPUP_MOTION,
+            "data-ending-style:scale-[0.97]",
             className
           )}
           {...props}
@@ -194,16 +172,7 @@ function ComboboxItem({
         data-slot="combobox-item-indicator"
         className="pointer-events-none absolute end-2 grid size-4 place-items-center"
       >
-        <svg
-          aria-hidden
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth={2}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          className="size-4"
-        >
+        <StrokeSvg aria-hidden className="size-4">
           <TickPath
             className={cn(
               "[stroke-dasharray:1] [stroke-dashoffset:1] opacity-0 transition-[stroke-dashoffset,opacity,var(--theme-color-properties)] duration-fast ease-out",
@@ -211,24 +180,17 @@ function ComboboxItem({
               "group-data-selected/combobox-item:delay-draw group-data-selected/combobox-item:duration-[var(--duration-draw),calc(var(--duration-draw)/3)]"
             )}
           />
-        </svg>
+        </StrokeSvg>
       </ComboboxPrimitive.ItemIndicator>
     </ComboboxPrimitive.Item>
   )
 }
 
-function ComboboxEmpty({
-  className,
-  ...props
-}: WithClassName<React.ComponentProps<typeof ComboboxPrimitive.Empty>>) {
-  return (
-    <ComboboxPrimitive.Empty
-      data-slot="combobox-empty"
-      className={cn("px-3 py-4 text-center text-label text-muted-foreground empty:p-0", className)}
-      {...props}
-    />
-  )
-}
+const ComboboxEmpty = part(
+  ComboboxPrimitive.Empty,
+  "combobox-empty",
+  "px-3 py-4 text-center text-label text-muted-foreground empty:p-0"
+)
 
 function ComboboxValue(props: React.ComponentProps<typeof ComboboxPrimitive.Value>) {
   const previousValue = React.useRef<unknown>(undefined)
@@ -317,9 +279,7 @@ function ComboboxChip({
 }
 
 /* A chip's text, shortened from the middle so both ends of a long value such as an email show. */
-function ComboboxChipLabel(props: React.ComponentProps<typeof MiddleTruncate>) {
-  return <MiddleTruncate data-slot="combobox-chip-label" {...props} />
-}
+const ComboboxChipLabel = part(MiddleTruncate, "combobox-chip-label")
 
 function ComboboxChipRemove({
   className,
@@ -342,22 +302,13 @@ function ComboboxChipRemove({
   )
 }
 
-function ComboboxGroup(props: React.ComponentProps<typeof ComboboxPrimitive.Group>) {
-  return <ComboboxPrimitive.Group data-slot="combobox-group" {...props} />
-}
+const ComboboxGroup = part(ComboboxPrimitive.Group, "combobox-group")
 
-function ComboboxGroupLabel({
-  className,
-  ...props
-}: WithClassName<React.ComponentProps<typeof ComboboxPrimitive.GroupLabel>>) {
-  return (
-    <ComboboxPrimitive.GroupLabel
-      data-slot="combobox-group-label"
-      className={cn("px-2 py-1 text-caption tracking-wide text-muted-foreground uppercase", className)}
-      {...props}
-    />
-  )
-}
+const ComboboxGroupLabel = part(
+  ComboboxPrimitive.GroupLabel,
+  "combobox-group-label",
+  "px-2 py-1 text-caption tracking-wide text-muted-foreground uppercase"
+)
 
 const ComboboxCollection = ComboboxPrimitive.Collection
 

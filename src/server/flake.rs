@@ -1571,6 +1571,13 @@ mod tests {
         }
     }
 
+    fn integer(value: i64) -> NixValue {
+        NixValue {
+            integer: Some(value),
+            ..empty()
+        }
+    }
+
     fn dynamic(source: &str) -> NixValue {
         NixValue {
             dynamic: Some(source.to_owned()),
@@ -1930,13 +1937,7 @@ mod tests {
                     }
                 ),
                 attr("sandbox", boolean(true)),
-                attr(
-                    "max-jobs",
-                    NixValue {
-                        integer: Some(4),
-                        ..empty()
-                    }
-                ),
+                attr("max-jobs", integer(4)),
                 attr("bash-prompt", string("dev> ")),
                 attr("extra-trusted-public-keys", dynamic("[ key ]")),
                 attr("accept-flake-config", boolean(false)),
@@ -1986,27 +1987,9 @@ mod tests {
             nix.attrs,
             [
                 attr("inputs", dynamic("import ./inputs.nix")),
-                attr(
-                    "quoted.x",
-                    NixValue {
-                        integer: Some(1),
-                        ..empty()
-                    }
-                ),
-                attr(
-                    "\"a.b\"",
-                    NixValue {
-                        integer: Some(-2),
-                        ..empty()
-                    }
-                ),
-                attr(
-                    "packages",
-                    NixValue {
-                        integer: Some(1),
-                        ..empty()
-                    }
-                ),
+                attr("quoted.x", integer(1)),
+                attr("\"a.b\"", integer(-2)),
+                attr("packages", integer(1)),
             ]
         );
         assert_eq!(

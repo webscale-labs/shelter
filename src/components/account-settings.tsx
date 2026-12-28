@@ -42,12 +42,10 @@ export async function AccountSettings() {
             <ProfileSettingsForm user={user} />
           </Card>
           <Card className="min-w-0 gap-0 p-0">
-            <SettingsSection id="command-line" title="Command line" description={
-              <p className="text-caption text-muted-foreground">
-                Sign in <code className="font-mono">shl</code> from your terminal: it opens this site to approve the
-                device and stores an API token. Every request to Shelter needs one.
-              </p>
-            }>
+            <SettingsSection id="command-line" title="Command line" description={<>
+              Sign in <code className="font-mono">shl</code> from your terminal: it opens this site to approve the
+              device and stores an API token. Every request to Shelter needs one.
+            </>}>
               <Snippet prompt className="w-full">
                 shl auth login
               </Snippet>

@@ -411,7 +411,7 @@ impl Snapshot {
         }
     }
 
-    fn timeout(&self) -> Duration {
+    pub(super) fn timeout(&self) -> Duration {
         self.project.limits().revset_timeout
     }
 

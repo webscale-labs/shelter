@@ -18,7 +18,7 @@ import { outputCommand, shellWord } from "@/lib/commands";
 import { outputPath } from "@/lib/flake";
 import { formatSeconds, formatSize, plural, shortId } from "@/lib/format";
 import { flakeUrl, projectCacheHref } from "@/lib/project-route";
-import { SANDBOX_STATUS } from "@/lib/sandbox-status";
+import { isFailed, isPending, SANDBOX_STATUS } from "@/lib/sandbox-status";
 import { cn } from "@/lib/utils";
 
 /** How often a queued or running evaluation is asked for its result again. */
@@ -198,13 +198,13 @@ export function FlakeOutputs({ path, commit, evaluate, hasFlake, staticDescripti
   const { data: evaluation, error: failure, reload } = useLoad(
     () => (evaluate ? evaluateFlake(path, commit) : flakeEvaluation(path, commit)),
     [path, commit, evaluate],
-    { pollMs: (answer) => (answer?.status === "queued" || answer?.status === "running" ? POLL_MS : null) },
+    { pollMs: (answer) => (isPending(answer?.status) ? POLL_MS : null) },
   );
   const checks = useTask();
 
   const status = evaluation?.status;
-  const pending = status === "queued" || status === "running";
-  const failed = status === "failed" || status === "timed_out" || status === "error";
+  const pending = isPending(status);
+  const failed = isFailed(status);
   const outputs = evaluation?.outputs ?? [];
   const errored = outputs.filter((output) => output.error !== null);
   const uncached = outputs.filter((output) => output.cacheError !== null);

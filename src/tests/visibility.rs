@@ -8,9 +8,10 @@ use sea_orm::{
 };
 use serde_json::json;
 use shelter_proto::pb;
+use shelter_testing::assert_contains;
 use treat::axum::Router;
 use treat::axum::http::StatusCode;
-use treat::extract::{Extract, FromTreatRequest as _};
+use treat::extract::Extract;
 use treat::form::ValidatedForm;
 
 use super::auth::signed_in_leah;
@@ -33,9 +34,7 @@ use crate::server::collaborators::{
     CollaboratorRoleForm, InviteCollaboratorForm, LeaveProjectForm, RemoveCollaboratorForm,
 };
 use crate::server::entities::project_collaborator::Entity as ProjectCollaborator;
-use crate::server::entities::{
-    issue, issue_assignee, project, project_collaborator, user, work_item,
-};
+use crate::server::entities::{issue, issue_assignee, project, user, work_item};
 use crate::server::enums::{
     DiffSide, IssueState, ProjectRole, ProjectSecretKind, ProjectVisibility, ProposalLinkKind,
     ProposalMergeStrategy, ProposalReviewState, ProposalState, WorkItemKind,
@@ -344,11 +343,7 @@ async fn visitors_open_the_pages_of_public_projects() {
     let trunk = fixture.push_files(&[("README.md", "# Hi\n")]).await;
     let (state, app) = (&fixture.state, &fixture.app);
     let id = hex::encode(&trunk);
-    let (parts, ()) = treat::axum::http::Request::builder()
-        .uri("/")
-        .body(())
-        .unwrap()
-        .into_parts();
+    let (parts, ()) = treat::axum::http::Request::new(()).into_parts();
     let visitor =
         async || Extract::for_test(super::extract::<Visitor>(state, &parts).await.unwrap());
     let main = || "main".to_owned();
@@ -448,10 +443,7 @@ async fn visitors_open_the_pages_of_public_projects() {
         }
     }
 
-    let row = projects::find_by_path(&state.db, SECRET)
-        .await
-        .unwrap()
-        .unwrap();
+    let row = super::row(state, SECRET).await;
     insert_issue(state, &row.id, &fixture.alice.user.id, "It broke").await;
     let query = |search: &str, labels: &[&str], author: &str| IssueQuery {
         state: IssueState::Open,
@@ -553,40 +545,26 @@ async fn visitors_open_the_pages_of_public_projects() {
 async fn visitors_read_the_proposals_of_public_projects() {
     let fixture = ProjectFixture::new(SECRET).await;
     let (state, app) = (&fixture.state, &fixture.app);
-    let mut objects = Objects::new();
-    let trunk = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
+    let (mut objects, trunk) = Objects::trunk(&[("a.txt", "a\n")]);
     let head = objects.commit_files(2, &[&trunk], "p", &[("a.txt", "b\n")]);
     let other = objects.commit_files(3, &[&trunk], "q", &[("a.txt", "c\n")]);
-    let refs = [("main", &trunk), ("p", &head), ("q", &other)];
-    let refs = refs.map(|(name, id)| update(name, None, Some(id)));
-    fixture.push(objects, refs.to_vec()).await;
+    fixture
+        .push_new(objects, &[("main", &trunk), ("p", &head), ("q", &other)])
+        .await;
     let body = json!({ "title": "P", "source": { "bookmark": "p" } });
-    let reply = rest(
-        app,
-        &fixture.alice,
-        "POST",
-        SECRET,
-        "proposals",
-        &[],
-        Some(body),
-    )
-    .await;
-    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.body);
+    let detail = fixture.propose(&fixture.alice, body).await;
     let [trunk, head, other] = [trunk, head, other].map(hex::encode);
-    let change = reply.json()["commits"][0]["change_id"].clone();
+    let change = detail["commits"][0]["change_id"].clone();
     for (body, pending) in [("sent", false), ("unsent", true)] {
         let thread = json!({ "change_id": change, "commit_id": head, "file_path": "a.txt",
             "side": "new", "line": 1, "body": body, "pending": pending });
         let to = "proposals/1/threads";
-        let reply = rest(app, &fixture.alice, "POST", SECRET, to, &[], Some(thread)).await;
-        assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.body);
+        rest(app, &fixture.alice, "POST", SECRET, to, &[], Some(thread))
+            .await
+            .expect(StatusCode::CREATED);
     }
 
-    let (parts, ()) = treat::axum::http::Request::builder()
-        .uri("/")
-        .body(())
-        .unwrap()
-        .into_parts();
+    let (parts, ()) = treat::axum::http::Request::new(()).into_parts();
     let visitor =
         async || Extract::for_test(super::extract::<Visitor>(state, &parts).await.unwrap());
     let path = || SECRET.to_owned();
@@ -676,11 +654,7 @@ async fn visitors_neither_see_nor_start_checks() {
     let fixture = ProjectFixture::new(SECRET).await;
     let state = &fixture.state;
     set_visibility(state, SECRET, ProjectVisibility::Public).await;
-    let (parts, ()) = treat::axum::http::Request::builder()
-        .uri("/")
-        .body(())
-        .unwrap()
-        .into_parts();
+    let (parts, ()) = treat::axum::http::Request::new(()).into_parts();
     assert!(
         super::extract::<Visitor>(state, &parts)
             .await
@@ -756,10 +730,7 @@ async fn only_the_owner_and_server_admins_rename_a_project() {
 async fn only_server_admins_reach_a_project_without_a_row() {
     let fixture = ProjectFixture::new(SECRET).await;
     let (state, app) = (&fixture.state, &fixture.app);
-    let row = projects::find_by_path(&state.db, SECRET)
-        .await
-        .unwrap()
-        .unwrap();
+    let row = super::row(state, SECRET).await;
     project::Entity::delete_by_id(row.id)
         .exec(&state.db)
         .await
@@ -800,10 +771,7 @@ async fn a_new_project_gets_its_owner_whatever_rows_there_are() {
     projects::create(&state, &path, request(), &alice.id)
         .await
         .unwrap();
-    let row = projects::find_by_path(&state.db, "alice/new")
-        .await
-        .unwrap()
-        .unwrap();
+    let row = super::row(&state, "alice/new").await;
     assert_ne!(row.id, old.id);
     assert_eq!(row.owner_id.as_ref(), Some(&alice.id));
     assert_eq!(row.visibility, ProjectVisibility::Members);
@@ -819,10 +787,7 @@ async fn a_new_project_gets_its_owner_whatever_rows_there_are() {
     row.owner_id = Some(alice.id.clone());
     row.visibility = ProjectVisibility::Members;
     projects::insert(&state, row).await.unwrap();
-    let row = projects::find_by_path(&state.db, "alice/raced")
-        .await
-        .unwrap()
-        .unwrap();
+    let row = super::row(&state, "alice/raced").await;
     assert_eq!(row.owner_id.as_ref(), Some(&alice.id));
     assert_eq!(row.visibility, ProjectVisibility::Members);
     assert!(can_view(&app, &alice, "alice/raced").await);
@@ -864,18 +829,9 @@ async fn rpcs_hide_a_private_project() {
     let app = super::router(state.clone());
     create_project(&app, SECRET).await;
     // Something for the palette to find.
-    let row = projects::find_by_path(&state.db, SECRET)
-        .await
-        .unwrap()
-        .unwrap();
+    let row = super::row(&state, SECRET).await;
     insert_issue(&state, &row.id, &leah.id, "The secret plan").await;
-    let viewer = async || {
-        Extract::for_test(
-            SignedIn::from_treat_request(&context, &state)
-                .await
-                .unwrap(),
-        )
-    };
+    let viewer = async || super::guard::<SignedIn>(&context, &state).await;
     let path = || SECRET.to_owned();
     let main = || "main".to_owned();
 
@@ -961,9 +917,7 @@ async fn rpcs_hide_a_private_project() {
             number: 1,
             voted: true,
         };
-        let vote = ValidatedForm::validate(vote, &state, &context)
-            .await
-            .unwrap();
+        let vote = super::valid(vote, &state, &context).await;
         check! {
             issues::project_issues(path(), query);
             issues::vote_on_issue(vote);
@@ -1016,7 +970,7 @@ async fn rpcs_hide_a_private_project() {
         let hidden = ApiError::project_not_found(SECRET).message;
         macro_rules! check_forms {
             ($($module:ident::$rpc:ident($form:expr);)*) => {$(
-                let form = ValidatedForm::validate($form, &state, &context).await.unwrap();
+                let form = super::valid($form, &state, &context).await;
                 let call = |viewer| Box::pin($module::$rpc(&state, viewer, form));
                 let result = call(guard(&context, &state).await).await;
                 let refused = format!("{result:?}").contains(&hidden);
@@ -1275,7 +1229,7 @@ async fn every_other_rpc_hides_a_private_project() {
             (|$path:ident| $($module:ident::$rpc:ident($form:expr);)*) => {$({
                 let answer = async |path: &str| {
                     let $path = || path.to_owned();
-                    let form = ValidatedForm::validate($form, &state, &context).await.unwrap();
+                    let form = super::valid($form, &state, &context).await;
                     let viewer = guard(&context, &state).await;
                     let result = Box::pin($module::$rpc(&state, viewer, form)).await;
                     format!("{:?}", result.map(drop)).replace(path, "{}")
@@ -1376,8 +1330,7 @@ async fn lists_leave_out_private_projects() {
     for path in ["alice/open", SECRET] {
         create_project(&app, path).await;
         set_owner(&state, path, &alice).await;
-        let mut objects = Objects::new();
-        let trunk = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
+        let (mut objects, trunk) = Objects::trunk(&[("a.txt", "a\n")]);
         let mine = objects.commit_files(2, &[&trunk], "mine", &[("a.txt", "b\n")]);
         let other = objects.commit_files(3, &[&trunk], "other", &[("a.txt", "c\n")]);
         let refs = [("main", &trunk), ("mine", &mine), ("other", &other)];
@@ -1385,8 +1338,9 @@ async fn lists_leave_out_private_projects() {
         push_pack(&app, path, objects.finish(), refs.to_vec()).await;
         for (by, bookmark) in [(&author, "mine"), (&alice, "other")] {
             let body = json!({ "title": bookmark, "source": { "bookmark": bookmark } });
-            let reply = rest(&app, by, "POST", path, "proposals", &[], Some(body)).await;
-            assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.body);
+            rest(&app, by, "POST", path, "proposals", &[], Some(body))
+                .await
+                .expect(StatusCode::CREATED);
         }
         let head = hex::encode(&other);
         let review = json!({ "state": "approved", "head_commit_id": head });
@@ -1402,10 +1356,7 @@ async fn lists_leave_out_private_projects() {
         .await;
         assert!(reply.status.is_success(), "{:?}", reply.body);
 
-        let project = projects::find_by_path(&state.db, path)
-            .await
-            .unwrap()
-            .unwrap();
+        let project = super::row(&state, path).await;
         let issue = insert_issue(&state, &project.id, &leah.id, "Broken").await;
         issue_assignee::ActiveModel {
             issue_id: Set(issue),
@@ -1418,13 +1369,7 @@ async fn lists_leave_out_private_projects() {
         .unwrap();
     }
 
-    let viewer = async || {
-        Extract::for_test(
-            SignedIn::from_treat_request(&context, &state)
-                .await
-                .unwrap(),
-        )
-    };
+    let viewer = async || super::guard::<SignedIn>(&context, &state).await;
     for (visibility, count) in [
         (ProjectVisibility::Members, 2),
         (ProjectVisibility::Private, 1),
@@ -1567,10 +1512,7 @@ async fn a_restart_keeps_the_visibility_and_a_lost_row_comes_back_private() {
 
     set_visibility(&state, SECRET, ProjectVisibility::Public).await;
     let state = store.state(Limits::default()).await;
-    let row = projects::find_by_path(&state.db, SECRET)
-        .await
-        .unwrap()
-        .unwrap();
+    let row = super::row(&state, SECRET).await;
     assert_eq!(row.visibility, ProjectVisibility::Public);
     project::Entity::delete_by_id(row.id)
         .exec(&state.db)
@@ -1590,18 +1532,8 @@ async fn the_settings_form_renames_a_project_for_its_owner_only() {
         create_project(&app, path).await;
     }
     create_wiki(&state, "leah/tool").await;
-    let id = projects::find_by_path(&state.db, "leah/tool")
-        .await
-        .unwrap()
-        .unwrap()
-        .id;
-    let viewer = async || {
-        Extract::for_test(
-            SignedIn::from_treat_request(&context, &state)
-                .await
-                .unwrap(),
-        )
-    };
+    let id = super::project_id(&state, "leah/tool").await;
+    let viewer = async || super::guard::<SignedIn>(&context, &state).await;
     // A successful rename redirects, which is an error value too.
     let rename = async |name: &str| {
         let form = RenameProjectForm {
@@ -1609,9 +1541,7 @@ async fn the_settings_form_renames_a_project_for_its_owner_only() {
             project_id: id.to_string(),
             name: name.into(),
         };
-        let form = ValidatedForm::validate(form, &state, &context)
-            .await
-            .unwrap();
+        let form = super::valid(form, &state, &context).await;
         let result = settings::rename_project(&state, viewer().await, form).await;
         format!("{:?}", result.unwrap_err())
     };
@@ -1620,20 +1550,18 @@ async fn the_settings_form_renames_a_project_for_its_owner_only() {
         danger.unwrap().unwrap().can_rename
     };
 
-    ProjectCollaborator::insert(project_collaborator::ActiveModel {
-        id: Set(ProjectCollaboratorId::new()),
-        project_id: Set(id.clone()),
-        user_id: Set(leah.id.clone()),
-        role: Set(ProjectRole::Admin),
-        pending_invite: Set(false),
-        created_at: Set(chrono::Utc::now()),
-    })
+    ProjectCollaborator::insert(super::collaborator(
+        &id,
+        &leah.id,
+        ProjectRole::Admin,
+        false,
+    ))
     .exec(&state.db)
     .await
     .unwrap();
     assert!(!can_rename("leah/tool").await);
     let refused = rename("renamed").await;
-    assert!(refused.contains("Only the project's owner"), "{refused}");
+    assert_contains(&refused, "Only the project's owner");
 
     let mut row = project_row(&state, "leah/tool").await;
     row.owner_id = Set(Some(leah.id.clone()));
@@ -1649,7 +1577,7 @@ async fn the_settings_form_renames_a_project_for_its_owner_only() {
         assert!(refused.contains(code), "{name}: {refused}");
     }
     let renamed = rename(" renamed ").await;
-    assert!(renamed.contains("/leah/renamed/settings"), "{renamed}");
+    assert_contains(&renamed, "/leah/renamed/settings");
     for (path, exists) in [
         ("leah/tool", false),
         ("leah/tool+wiki", false),
@@ -1670,33 +1598,17 @@ async fn project_admins_change_the_visibility_in_the_settings() {
     let path = "alice/tool";
     create_project(&app, path).await;
     create_wiki(&state, path).await;
-    let id = projects::find_by_path(&state.db, path)
-        .await
-        .unwrap()
-        .unwrap()
-        .id;
-    let viewer = async || {
-        Extract::for_test(
-            SignedIn::from_treat_request(&context, &state)
-                .await
-                .unwrap(),
-        )
-    };
+    let id = super::project_id(&state, path).await;
+    let viewer = async || super::guard::<SignedIn>(&context, &state).await;
     // A change redirects, which is an error value too.
     let change = async |path: &str, visibility| {
-        let id = projects::find_by_path(&state.db, path)
-            .await
-            .unwrap()
-            .unwrap()
-            .id;
+        let id = super::project_id(&state, path).await;
         let form = ProjectVisibilityForm {
             path: path.into(),
             project_id: id.to_string(),
             visibility,
         };
-        let form = ValidatedForm::validate(form, &state, &context)
-            .await
-            .unwrap();
+        let form = super::valid(form, &state, &context).await;
         let result = settings::change_project_visibility(&state, viewer().await, form).await;
         format!("{:?}", result.unwrap_err())
     };
@@ -1710,23 +1622,16 @@ async fn project_admins_change_the_visibility_in_the_settings() {
             .exec(&state.db)
             .await
             .unwrap();
-        ProjectCollaborator::insert(project_collaborator::ActiveModel {
-            id: Set(ProjectCollaboratorId::new()),
-            project_id: Set(id.clone()),
-            user_id: Set(leah.id.clone()),
-            role: Set(role),
-            pending_invite: Set(false),
-            created_at: Set(chrono::Utc::now()),
-        })
-        .exec(&state.db)
-        .await
-        .unwrap();
+        ProjectCollaborator::insert(super::collaborator(&id, &leah.id, role, false))
+            .exec(&state.db)
+            .await
+            .unwrap();
     };
 
     collaborate(ProjectRole::Maintainer).await;
     assert!(!settings(path).await.unwrap().can_change_visibility);
     let refused = change(path, ProjectVisibility::Private).await;
-    assert!(refused.contains("Only project admins"), "{refused}");
+    assert_contains(&refused, "Only project admins");
     assert!(can_view(&app, &bob, path).await);
 
     collaborate(ProjectRole::Admin).await;
@@ -1734,7 +1639,7 @@ async fn project_admins_change_the_visibility_in_the_settings() {
     let wiki = "alice/tool+wiki";
     assert!(!settings(wiki).await.unwrap().can_change_visibility);
     let refused = change(wiki, ProjectVisibility::Private).await;
-    assert!(refused.contains("same people as alice/tool"), "{refused}");
+    assert_contains(&refused, "same people as alice/tool");
 
     for (visibility, readable) in [
         (ProjectVisibility::Private, false),
@@ -1743,10 +1648,7 @@ async fn project_admins_change_the_visibility_in_the_settings() {
     ] {
         let before = state.live.stamp(path);
         let changed = change(path, visibility).await;
-        assert!(
-            changed.contains("/alice/tool/settings#danger-zone"),
-            "{changed}"
-        );
+        assert_contains(&changed, "/alice/tool/settings#danger-zone");
         assert_eq!(settings(path).await.unwrap().visibility, visibility);
         assert!(state.live.stamp(path) > before);
         for path in [path, wiki] {
@@ -1778,23 +1680,13 @@ async fn an_open_check_stream_ends_when_its_reader_loses_access() {
 
     let fixture = ProjectFixture::new(SECRET).await;
     let (state, app) = (&fixture.state, &fixture.app);
-    let mut objects = Objects::new();
-    let trunk = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
+    let (mut objects, trunk) = Objects::trunk(&[("a.txt", "a\n")]);
     let head = objects.commit_files(2, &[&trunk], "p", &[("a.txt", "b\n")]);
-    let refs = [("main", &trunk), ("p", &head)].map(|(name, id)| update(name, None, Some(id)));
-    fixture.push(objects, refs.to_vec()).await;
+    fixture
+        .push_new(objects, &[("main", &trunk), ("p", &head)])
+        .await;
     let body = json!({ "title": "P", "source": { "bookmark": "p" } });
-    let reply = rest(
-        app,
-        &fixture.alice,
-        "POST",
-        SECRET,
-        "proposals",
-        &[],
-        Some(body),
-    )
-    .await;
-    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.body);
+    fixture.propose(&fixture.alice, body).await;
     let commit = hex::encode(&head);
     let project = rows::project_id(&*fixture.project().await);
     let run = async |status: &str| {

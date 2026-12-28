@@ -262,7 +262,8 @@ async fn a_key_needs_a_proof_of_its_owner() {
     .unwrap();
     let forged = forged.to_pem(LineEnding::LF).unwrap();
     let mut later = text.clone();
-    later.replace_range(text.len() - 70..text.len() - 69, "9");
+    // The first of the ten digits, which is no 9 before the year 2255.
+    later.replace_range(text.len() - 75..text.len() - 74, "9");
     for (caller, body) in [
         // Alice's proof doesn't bind her key to another account.
         (&mallory, good.clone()),

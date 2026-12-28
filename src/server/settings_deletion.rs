@@ -140,12 +140,9 @@ pub(crate) async fn delete_due(
 /// due while the server was down.
 pub fn spawn_due_janitor(state: AppState) {
     let minute = Duration::from_secs(60);
-    state.background.clone().every(minute, move || {
-        let state = state.clone();
-        async move {
-            if let Err(err) = delete_due(&state, now_millis()).await {
-                tracing::warn!("deleting projects on schedule failed: {err}");
-            }
+    state.every(minute, |state| async move {
+        if let Err(err) = delete_due(&state, now_millis()).await {
+            tracing::warn!("deleting projects on schedule failed: {err}");
         }
     });
 }
@@ -207,7 +204,7 @@ mod tests {
         let row = model(&state, "alice/demo").await;
         assert_eq!(deletion_due(&state.db, &row.id).await.unwrap(), None);
 
-        schedule_deletion(&state, projects::storage_id(&row), &user)
+        schedule_deletion(&state, row.id.storage_id(), &user)
             .await
             .unwrap();
         let due = deletion_due(&state.db, &row.id).await.unwrap().unwrap();
@@ -216,20 +213,20 @@ mod tests {
         assert!(due > now);
 
         // A repeated request keeps the date, so the delay isn't extended.
-        let again = schedule_deletion(&state, projects::storage_id(&row), &user)
+        let again = schedule_deletion(&state, row.id.storage_id(), &user)
             .await
             .unwrap();
         assert_eq!(again, due.timestamp_millis());
         assert_eq!(deletion_due(&state.db, &row.id).await.unwrap(), Some(due));
 
-        cancel_deletion(&state, projects::storage_id(&row), &user)
+        cancel_deletion(&state, row.id.storage_id(), &user)
             .await
             .unwrap();
         assert_eq!(deletion_due(&state.db, &row.id).await.unwrap(), None);
         assert!(
             store
                 .storage
-                .project_exists(projects::storage_id(&row))
+                .project_exists(row.id.storage_id())
                 .await
                 .unwrap()
         );
@@ -240,7 +237,7 @@ mod tests {
         let store = TestStore::new().await;
         let (state, _) = demo(&store).await;
         let row = model(&state, "alice/demo").await;
-        let id = projects::storage_id(&row);
+        let id = row.id.storage_id();
 
         store
             .storage
@@ -268,7 +265,7 @@ mod tests {
         let store = TestStore::new().await;
         let (state, user) = demo(&store).await;
         let row = model(&state, "alice/demo").await;
-        schedule_deletion(&state, projects::storage_id(&row), &user)
+        schedule_deletion(&state, row.id.storage_id(), &user)
             .await
             .unwrap();
         let due = deletion_due(&state.db, &row.id).await.unwrap();
@@ -287,7 +284,7 @@ mod tests {
         let store = TestStore::new().await;
         let (state, user) = demo(&store).await;
         let row = model(&state, "alice/demo").await;
-        let id = projects::storage_id(&row);
+        let id = row.id.storage_id();
 
         store
             .storage
@@ -310,7 +307,7 @@ mod tests {
             store.storage.delete_due(id, now_millis()).await.unwrap(),
             [(id, new)]
         );
-        let err = cancel_deletion(&state, projects::storage_id(&row), &user)
+        let err = cancel_deletion(&state, row.id.storage_id(), &user)
             .await
             .unwrap_err();
         assert_eq!(err.status, treat::axum::http::StatusCode::NOT_FOUND);

@@ -30,21 +30,28 @@ use shelter_proto::ObjectKind;
 use shelter_proto::git;
 use shelter_proto::pb;
 use shelter_proto::pb::ref_update_result::Outcome;
+use shelter_testing::assert_contains;
 use treat::axum::Router;
 use treat::axum::http::StatusCode;
 
+use super::Answer as _;
+use super::Refusal as _;
 use super::objects::{Objects, ROOT, change, git_format};
 
 use super::{TestStore, body_bytes, call, create_project, noise};
 use crate::AppState;
 use crate::server::error::ApiError;
+use crate::server::error::ApiResult;
 use crate::server::permits::MemoryShare;
 use crate::server::project::Limits;
 use crate::server::project::Project;
+use crate::server::reads;
 use crate::server::repo::backend::ShelterBackend;
 use crate::server::repo::jj_repo;
 use crate::server::repo::job;
 use crate::server::repo::merges::TooComplex;
+use crate::server::repo::snapshot::CommitInfo;
+use crate::server::repo::snapshot::Page;
 use crate::server::repo::snapshot::ResolveError;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectPath;
@@ -88,8 +95,8 @@ impl Fixture {
     }
 
     /// Publishes an operation that sets the bookmark `name` to the merge `terms`, which pushes
-    /// cannot write; another jj client's view can hold one.
-    async fn set_conflicted_bookmark(&self, name: &str, terms: Vec<Bytes>) {
+    /// cannot write; another jj client's view can hold one. Gives its sequence number.
+    async fn set_conflicted_bookmark(&self, name: &str, terms: Vec<Bytes>) -> u64 {
         let project = self.project().await;
         project.refresh().await.unwrap();
         let current = project.current_op();
@@ -113,13 +120,40 @@ impl Fixture {
             added_packs: vec![],
             ..Default::default()
         };
-        assert!(
-            self.store
-                .storage
-                .publish_op(project.id, &op)
-                .await
-                .unwrap()
-        );
+        let published = self.store.storage.publish_op(project.id, &op).await;
+        assert!(published.unwrap());
+        seq
+    }
+
+    /// Pushes a root commit of `files` as `main`.
+    async fn push_files(&self, files: &[(&str, &[u8])], description: &str) -> Bytes {
+        let mut objects = Objects::new();
+        let tree = objects.tree(files);
+        let commit = objects.commit(1, &[], &tree, description);
+        self.push(objects, &[("main", &commit)], &[]).await;
+        commit
+    }
+
+    async fn flake(&self, rev: Option<&str>) -> Option<reads::FlakeView> {
+        let view = reads::flake(&self.state, &Self::path(), rev).await;
+        view.unwrap()
+    }
+
+    async fn resolve(&self, rev: &str) -> ApiResult<reads::CommitView> {
+        reads::resolve(&self.state, &Self::path(), rev).await
+    }
+
+    async fn log(
+        &self,
+        revset: Option<&str>,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> ApiResult<reads::LogPage> {
+        reads::log(&self.state, &Self::path(), revset, offset, limit).await
+    }
+
+    async fn diff(&self, rev: &str) -> ApiResult<reads::DiffView> {
+        reads::diff(&self.state, &Self::path(), rev).await
     }
 
     async fn snapshot(&self) -> Snapshot {
@@ -155,14 +189,14 @@ impl Fixture {
             client: "test".into(),
             ..Default::default()
         };
-        let (status, body) = call(
+        let body = call(
             &self.app,
             "POST",
             &format!("{PROJECT}/push"),
             request.encode_to_vec(),
         )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body:?}");
+        .await
+        .ok();
         let response = pb::PushResponse::decode(body).unwrap();
         assert!(response.accepted, "{}", response.message);
         for result in &response.results {
@@ -174,6 +208,11 @@ impl Fixture {
 
 fn commit_id(id: &Bytes) -> CommitId {
     CommitId::from_bytes(id)
+}
+
+/// The commits of a page of a revset.
+fn ids(page: &Page<CommitInfo>) -> Vec<CommitId> {
+    page.items.iter().map(|info| info.id.clone()).collect()
 }
 
 /// Runs jj work as a job, where jj's store may wait for the backend.
@@ -235,26 +274,12 @@ async fn resolves_refs_prefixes_and_trunk() {
     let prefix = &info.change_id.reverse_hex()[..info.change_prefix_len];
     assert_eq!(snapshot.resolve(prefix).await.unwrap(), commit_id(&b));
 
-    assert!(matches!(
-        snapshot.resolve("nope").await,
-        Err(ResolveError::NotFound(name)) if name == "nope"
-    ));
-    assert!(matches!(
-        snapshot.resolve("none()").await,
-        Err(ResolveError::NotFound(_))
-    ));
-    assert!(matches!(
-        snapshot.resolve("::main").await,
-        Err(ResolveError::TooMany(_))
-    ));
-    assert!(matches!(
-        snapshot.resolve("main &").await,
-        Err(ResolveError::Parse(_))
-    ));
-    assert!(matches!(
-        snapshot.resolve("nofn()").await,
-        Err(ResolveError::Parse(_))
-    ));
+    let refused = async |revset: &str| snapshot.resolve(revset).await.unwrap_err();
+    assert!(matches!(refused("nope").await, ResolveError::NotFound(name) if name == "nope"));
+    assert!(matches!(refused("none()").await, ResolveError::NotFound(_)));
+    assert!(matches!(refused("::main").await, ResolveError::TooMany(_)));
+    assert!(matches!(refused("main &").await, ResolveError::Parse(_)));
+    assert!(matches!(refused("nofn()").await, ResolveError::Parse(_)));
 }
 
 #[tokio::test]
@@ -335,34 +360,8 @@ async fn conflicted_bookmarks_are_kept_as_merges() {
         .push(objects, &[("main", &left), ("other", &right)], &[])
         .await;
 
-    // Pushes cannot write conflicted targets; another jj client's view can hold one.
-    let project = fixture.state.registry.get(&Fixture::path()).await.unwrap();
-    let current = project.current_op();
-    let seq = current.seq + 1;
-    let mut view = current.view.clone().unwrap();
-    view.op_seq = seq;
-    view.bookmarks[0].target = Some(pb::RefTarget {
-        terms: vec![left.clone(), base.clone(), right.clone()],
-    });
-    let op = pb::StoredOperation {
-        seq,
-        timestamp_millis: now_millis(),
-        description: "conflicted main".into(),
-        client: "test".into(),
-        view: Some(view),
-        packs: current.packs.clone(),
-        changes: vec![],
-        added_packs: vec![],
-        ..Default::default()
-    };
-    assert!(
-        fixture
-            .store
-            .storage
-            .publish_op(project.id, &op)
-            .await
-            .unwrap()
-    );
+    let terms = vec![left.clone(), base.clone(), right.clone()];
+    let seq = fixture.set_conflicted_bookmark("main", terms).await;
 
     let snapshot = fixture.snapshot().await;
     assert_eq!(snapshot.op_seq(), seq);
@@ -408,12 +407,10 @@ async fn evaluate_pages_through_ancestors() {
 
     let snapshot = fixture.snapshot().await;
     let page = snapshot.evaluate("::main", 0, 2).await.unwrap();
-    let ids: Vec<CommitId> = page.items.iter().map(|info| info.id.clone()).collect();
-    assert_eq!(ids, [commit_id(&c), commit_id(&b)]);
+    assert_eq!(ids(&page), [commit_id(&c), commit_id(&b)]);
     assert!(page.more);
     let page = snapshot.evaluate("::main", 2, 2).await.unwrap();
-    let ids: Vec<CommitId> = page.items.iter().map(|info| info.id.clone()).collect();
-    assert_eq!(ids, [commit_id(&a), CommitId::from_bytes(&ROOT)]);
+    assert_eq!(ids(&page), [commit_id(&a), CommitId::from_bytes(&ROOT)]);
     assert!(!page.more);
     let page = snapshot.evaluate("::main", 4, 2).await.unwrap();
     assert!(page.items.is_empty() && !page.more);
@@ -439,35 +436,10 @@ async fn evaluate_pages_through_ancestors() {
 async fn conflicted_commits_read_through_the_backend() {
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
-    let side1 = objects.tree(&[("a.txt", b"left\n")]);
-    let base_tree = objects.tree(&[("a.txt", b"base\n")]);
-    let side2 = objects.tree(&[("a.txt", b"right\n")]);
-    let parent = objects.commit(1, &[], &base_tree, "base");
-    let signature = pb::Signature {
-        name: "Alice".into(),
-        email: "alice@example.com".into(),
-        timestamp_millis: 1_700_000_000_000,
-        tz_offset_minutes: 0,
-    };
-    let labels = vec!["left".to_owned(), "base".to_owned(), "right".to_owned()];
-    let commit = pb::Commit {
-        parents: vec![parent.clone()],
-        root_tree: vec![side1.clone(), base_tree.clone(), side2.clone()],
-        conflict_labels: labels.clone(),
-        change_id: Bytes::from(vec![5; 16]),
-        description: "conflict\n".into(),
-        author: Some(signature.clone()),
-        committer: Some(signature),
-        ..Default::default()
-    };
-    let first = git::decode_tree(&tree_payload("a.txt", b"left\n"), 20).unwrap();
-    let encoded = git::encode_commit(&commit, &git_format(), Some(&first)).unwrap();
-    for (kind, payload) in &encoded.extra_objects {
-        if !payload.is_empty() {
-            objects.raw(*kind, payload);
-        }
-    }
-    let id = objects.raw(ObjectKind::Commit, &encoded.payload);
+    let labels = ["left", "base", "right"];
+    let terms = conflict_terms(&mut objects);
+    let parent = objects.commit(1, &[], &terms[1].0, "base");
+    let id = merge_commit(&mut objects, 5, &parent, &terms.each_ref(), &labels);
     fixture.push(objects, &[("main", &id)], &[]).await;
 
     let snapshot = fixture.snapshot().await;
@@ -475,14 +447,9 @@ async fn conflicted_commits_read_through_the_backend() {
     let read = with_repo(&snapshot, move |repo| repo.store().get_commit(&commit_id)).await;
     let read = read.unwrap();
     assert!(read.has_conflict());
-    assert_eq!(
-        read.tree_ids(),
-        &Merge::from_vec(vec![
-            TreeId::from_bytes(&side1),
-            TreeId::from_bytes(&base_tree),
-            TreeId::from_bytes(&side2),
-        ])
-    );
+    let trees = terms.map(|(tree, _)| TreeId::from_bytes(&tree));
+    assert_eq!(read.tree_ids(), &Merge::from_vec(trees.to_vec()));
+    let labels = labels.map(str::to_owned).to_vec();
     assert_eq!(read.store_commit().conflict_labels, Merge::from_vec(labels));
     assert_eq!(read.change_id(), &ChangeId::new(vec![5; 16]));
     let info = snapshot.commit(read.id()).await.unwrap();
@@ -496,13 +463,6 @@ async fn conflicted_commits_read_through_the_backend() {
         parent.store_commit().conflict_labels,
         Merge::resolved(String::new())
     );
-}
-
-fn tree_payload(name: &str, content: &[u8]) -> Vec<u8> {
-    let file = git::object_id(ObjectKind::File, content, 20).unwrap();
-    let mut payload = format!("100644 {name}\0").into_bytes();
-    payload.extend_from_slice(&file);
-    payload
 }
 
 #[tokio::test]
@@ -714,39 +674,19 @@ const GPGSIG: &str =
 async fn backend_reads_equal_jj_git_backend_reads() {
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
-    let left_tree = objects.tree(&[("a.txt", b"left\n")]);
-    let right_tree = objects.tree(&[("b.txt", b"right\n")]);
-    let base_tree = objects.tree(&[("a.txt", b"base\n")]);
-    let base = objects.commit(1, &[], &left_tree, "base");
-    let left = objects.commit(2, &[&base], &left_tree, "left");
-    let right = objects.commit(3, &[&base], &right_tree, "right");
-    let merge = objects.commit_with(4, &[&left, &right], &right_tree, 1_700_000_100, "", "merge");
-    let signed = objects.commit_with(5, &[&merge], &right_tree, 1_700_000_200, GPGSIG, "signed");
+    let left_tree = entries_tree(&mut objects, &[("a.txt", Entry::File(b"left\n"))]);
+    let right_tree = entries_tree(&mut objects, &[("b.txt", Entry::File(b"right\n"))]);
+    let base_tree = entries_tree(&mut objects, &[("a.txt", Entry::File(b"base\n"))]);
+    let base = objects.commit(1, &[], &left_tree.0, "base");
+    let left = objects.commit(2, &[&base], &left_tree.0, "left");
+    let right = objects.commit(3, &[&base], &right_tree.0, "right");
+    let tree = &right_tree.0;
+    let merge = objects.commit_with(4, &[&left, &right], tree, 1_700_000_100, "", "merge");
+    let signed = objects.commit_with(5, &[&merge], tree, 1_700_000_200, GPGSIG, "signed");
     // A conflicted commit, as jj writes it.
-    let pb_signature = pb::Signature {
-        name: "Alice".into(),
-        email: "alice@example.com".into(),
-        timestamp_millis: 1_700_000_300_000,
-        tz_offset_minutes: 60,
-    };
-    let conflict = pb::Commit {
-        parents: vec![signed.clone()],
-        root_tree: vec![left_tree.clone(), base_tree, right_tree.clone()],
-        conflict_labels: vec!["left".into(), "base".into(), "right".into()],
-        change_id: Bytes::from(vec![6; 16]),
-        description: "conflict\n".into(),
-        author: Some(pb_signature.clone()),
-        committer: Some(pb_signature),
-        ..Default::default()
-    };
-    let first = git::decode_tree(&tree_payload("a.txt", b"left\n"), 20).unwrap();
-    let encoded = git::encode_commit(&conflict, &git_format(), Some(&first)).unwrap();
-    for (kind, payload) in &encoded.extra_objects {
-        if !payload.is_empty() {
-            objects.raw(*kind, payload);
-        }
-    }
-    let conflicted = objects.raw(ObjectKind::Commit, &encoded.payload);
+    let trees = [&left_tree, &base_tree, &right_tree];
+    let labels = ["left", "base", "right"];
+    let conflicted = merge_commit(&mut objects, 6, &signed, &trees, &labels);
     let written = objects.written().to_vec();
     fixture.push(objects, &[("main", &conflicted)], &[]).await;
 
@@ -843,33 +783,12 @@ async fn trunk_falls_back_to_root_and_takes_the_latest_term() {
     let root = CommitId::from_bytes(&ROOT);
     assert_eq!(snapshot.resolve("trunk()").await.unwrap(), root);
     // Tags are immutable heads; `next` is mutable.
-    let mutable = snapshot.evaluate("mutable()", 0, 10).await.unwrap();
-    let ids: Vec<CommitId> = mutable.items.iter().map(|info| info.id.clone()).collect();
-    assert_eq!(ids, [commit_id(&newer)]);
-    assert_eq!(
-        snapshot
-            .resolve("immutable_heads() ~ root()")
-            .await
-            .unwrap(),
-        commit_id(&older)
-    );
-    assert_eq!(
-        snapshot
-            .evaluate("visible()", 0, 10)
-            .await
-            .unwrap()
-            .items
-            .len(),
-        3
-    );
-    assert!(
-        snapshot
-            .evaluate("mine()", 0, 10)
-            .await
-            .unwrap()
-            .items
-            .is_empty()
-    );
+    let evaluate = async |revset: &str| ids(&snapshot.evaluate(revset, 0, 10).await.unwrap());
+    assert_eq!(evaluate("mutable()").await, [commit_id(&newer)]);
+    let immutable = snapshot.resolve("immutable_heads() ~ root()").await;
+    assert_eq!(immutable.unwrap(), commit_id(&older));
+    assert_eq!(evaluate("visible()").await.len(), 3);
+    assert!(evaluate("mine()").await.is_empty());
 
     // A conflicted `main`: trunk() is its latest added term.
     fixture
@@ -903,7 +822,7 @@ async fn removed_terms_and_unreferenced_commits_are_hidden() {
 
     let snapshot = fixture.snapshot().await;
     let page = snapshot.evaluate("all()", 0, 10).await.unwrap();
-    let mut ids: Vec<CommitId> = page.items.iter().map(|info| info.id.clone()).collect();
+    let mut ids = ids(&page);
     ids.sort();
     let mut expected = vec![
         commit_id(&left),
@@ -935,14 +854,10 @@ async fn unknown_commits_and_pruned_operations_are_not_found() {
     fixture.push(objects, &[("main", &b)], &[]).await;
 
     let snapshot = fixture.snapshot().await;
-    let err = snapshot
+    snapshot
         .commit(&CommitId::new(vec![0xab; 20]))
         .await
-        .unwrap_err();
-    assert_eq!(
-        (err.status, err.code),
-        (StatusCode::NOT_FOUND, "object_not_found")
-    );
+        .refused(StatusCode::NOT_FOUND, "object_not_found");
     let err = ApiError::from(snapshot.resolve("nope").await.unwrap_err());
     assert_eq!(err.status, StatusCode::NOT_FOUND);
     drop(snapshot);
@@ -950,17 +865,12 @@ async fn unknown_commits_and_pruned_operations_are_not_found() {
     crate::server::prune::prune(fixture.store.storage.clone(), &Fixture::path(), false)
         .await
         .unwrap();
-    let err = fixture
+    fixture
         .state
         .registry
         .snapshot_at(&Fixture::path(), first)
         .await
-        .err()
-        .unwrap();
-    assert_eq!(
-        (err.status, err.code),
-        (StatusCode::NOT_FOUND, "operation_not_found")
-    );
+        .refused(StatusCode::NOT_FOUND, "operation_not_found");
 }
 
 /// Sets a flag when dropped, at the end of a job.
@@ -979,10 +889,7 @@ async fn timed_out_and_abandoned_jobs_stop_and_free_their_permits() {
         ..Limits::default()
     };
     let fixture = Fixture::with_limits(limits.clone()).await;
-    let mut objects = Objects::new();
-    let tree = objects.tree(&[("a.txt", b"a\n")]);
-    let a = objects.commit(1, &[], &tree, "a");
-    fixture.push(objects, &[("main", &a)], &[]).await;
+    fixture.push_files(&[("a.txt", b"a\n")], "a").await;
     let snapshot = fixture.snapshot().await;
     let project = fixture.project().await;
     let permits = |project: &Project| {
@@ -1055,10 +962,7 @@ async fn scratch_writes_stay_within_one_budget_and_end_with_the_job() {
         ..Limits::default()
     };
     let fixture = Fixture::with_limits(limits).await;
-    let mut objects = Objects::new();
-    let tree = objects.tree(&[("a.txt", b"a\n")]);
-    let a = objects.commit(1, &[], &tree, "a");
-    fixture.push(objects, &[("main", &a)], &[]).await;
+    fixture.push_files(&[("a.txt", b"a\n")], "a").await;
     let snapshot = fixture.snapshot().await;
     let project = fixture.project().await;
     let budget = project.caches().scratch.clone();
@@ -1153,8 +1057,6 @@ async fn rest_get(
 
 #[tokio::test]
 async fn reads_serve_refs_revisions_logs_and_commits() {
-    use crate::server::reads;
-
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
     let tree = objects.tree(&[("a.txt", b"a\n")]);
@@ -1180,7 +1082,7 @@ async fn reads_serve_refs_revisions_logs_and_commits() {
     assert_eq!(split.removes, [Some(hex::encode(ROOT))]);
     assert_eq!(refs.tags[0].adds, [Some(hex::encode(&a))]);
 
-    let view = reads::resolve(&fixture.state, &path, "main").await.unwrap();
+    let view = fixture.resolve("main").await.unwrap();
     let commit = &view.commit;
     assert_eq!(commit.commit_id, hex::encode(&b));
     assert_eq!(commit.change_id, change(2));
@@ -1190,63 +1092,39 @@ async fn reads_serve_refs_revisions_logs_and_commits() {
     assert_eq!(commit.author.timestamp.timestamp(), 1_700_000_000);
     assert_eq!(commit.author.tz_offset_minutes, 60);
     let prefix = &commit.change_id[..usize::try_from(commit.change_prefix_len).unwrap()];
-    assert_eq!(
-        reads::resolve(&fixture.state, &path, prefix)
-            .await
-            .unwrap()
-            .commit,
-        *commit
-    );
-    let err = reads::resolve(&fixture.state, &path, "split")
+    assert_eq!(fixture.resolve(prefix).await.unwrap().commit, *commit);
+    fixture
+        .resolve("split")
         .await
-        .unwrap_err();
-    assert_eq!(
-        (err.status, err.code),
-        (StatusCode::CONFLICT, "conflicted_ref")
-    );
+        .refused(StatusCode::CONFLICT, "conflicted_ref");
 
     // The default log is every visible commit, root included, children first.
-    let page = reads::log(&fixture.state, &path, None, 0, Some(2))
-        .await
-        .unwrap();
+    let page = fixture.log(None, 0, Some(2)).await.unwrap();
     assert_eq!(page.revset, reads::DEFAULT_LOG_REVSET);
     let ids: Vec<&str> = page.commits.iter().map(|c| c.commit_id.as_str()).collect();
     assert_eq!(ids, [hex::encode(&b), hex::encode(&a)]);
     assert!(page.more);
-    let page = reads::log(&fixture.state, &path, Some("::v1"), 1, None)
-        .await
-        .unwrap();
+    let page = fixture.log(Some("::v1"), 1, None).await.unwrap();
     assert_eq!(page.offset, 1);
     assert_eq!(page.commits[0].commit_id, hex::encode(ROOT));
     assert!(!page.more);
-    let err = reads::log(&fixture.state, &path, None, 0, Some(0))
-        .await
-        .unwrap_err();
+    let err = fixture.log(None, 0, Some(0)).await.unwrap_err();
     assert_eq!(err.code, "bad_limit");
 
     let view = reads::commit(&fixture.state, &path, &hex::encode(&a))
         .await
         .unwrap();
     assert_eq!(view.commit.description, "a\n");
-    let err = reads::commit(&fixture.state, &path, &hex::encode(&a)[..12])
+    reads::commit(&fixture.state, &path, &hex::encode(&a)[..12])
         .await
-        .unwrap_err();
-    assert_eq!(
-        (err.status, err.code),
-        (StatusCode::BAD_REQUEST, "bad_commit_id")
-    );
-    let err = reads::commit(&fixture.state, &path, &"ab".repeat(20))
+        .refused(StatusCode::BAD_REQUEST, "bad_commit_id");
+    reads::commit(&fixture.state, &path, &"ab".repeat(20))
         .await
-        .unwrap_err();
-    assert_eq!(
-        (err.status, err.code),
-        (StatusCode::NOT_FOUND, "object_not_found")
-    );
+        .refused(StatusCode::NOT_FOUND, "object_not_found");
 }
 
 #[tokio::test]
 async fn file_logs_follow_one_path_and_logs_count_their_revsets() {
-    use crate::server::reads;
     use crate::server::reads::NoOutline;
     use crate::server::symbols::Kind as SymbolKind;
 
@@ -1274,62 +1152,52 @@ async fn file_logs_follow_one_path_and_logs_count_their_revsets() {
         page.commits.iter().map(|c| c.commit_id.clone()).collect()
     };
     let hex = |id: &Bytes| hex::encode(id);
+    let path_log = async |revset, file: &str, offset, limit| {
+        reads::path_log(state, &path, revset, file, offset, limit).await
+    };
+    let symbols =
+        async |rev: &str, file: &str| reads::file_symbols_at(state, &path, rev, file, None).await;
 
     // A file in three revisions, children first; the count covers pages before and after.
-    let page = reads::path_log(state, &path, None, "a.txt", 0, None)
-        .await
-        .unwrap();
+    let page = path_log(None, "a.txt", 0, None).await.unwrap();
     assert_eq!(page.revset, reads::DEFAULT_LOG_REVSET);
     assert_eq!(ids(&page), [hex(&d), hex(&b), hex(&a)]);
     assert_eq!((page.more, page.count), (false, Some(3)));
-    let page = reads::path_log(state, &path, None, "a.txt", 1, Some(1))
-        .await
-        .unwrap();
+    let page = path_log(None, "a.txt", 1, Some(1)).await.unwrap();
     assert_eq!(ids(&page), [hex(&b)]);
     assert_eq!((page.more, page.count), (true, Some(3)));
     let ancestors = format!("::{}", hex(&c));
-    let page = reads::path_log(state, &path, Some(&ancestors), "/lib.rs", 0, None)
+    let page = path_log(Some(&ancestors), "/lib.rs", 0, None)
         .await
         .unwrap();
     assert_eq!(ids(&page), [hex(&c), hex(&a)]);
     // The root path narrows nothing but the root commit, which changes no path.
-    let page = reads::path_log(state, &path, None, "", 0, None)
-        .await
-        .unwrap();
+    let page = path_log(None, "", 0, None).await.unwrap();
     assert_eq!(page.count, Some(4));
-    let page = reads::path_log(state, &path, None, "missing.txt", 0, None)
-        .await
-        .unwrap();
+    let page = path_log(None, "missing.txt", 0, None).await.unwrap();
     assert!(page.commits.is_empty());
     assert_eq!(page.count, Some(0));
-    let err = reads::path_log(state, &path, None, "../a.txt", 0, None)
+    reads::path_log(state, &path, None, "../a.txt", 0, None)
         .await
-        .unwrap_err();
-    assert_eq!(
-        (err.status, err.code),
-        (StatusCode::BAD_REQUEST, "bad_path")
-    );
-    let err = reads::path_log(state, &path, Some("::("), "a.txt", 0, None)
-        .await
-        .unwrap_err();
+        .refused(StatusCode::BAD_REQUEST, "bad_path");
+    let err = path_log(Some("::("), "a.txt", 0, None).await.unwrap_err();
     assert_eq!(err.code, "bad_revset");
     // `files()` in revset text still needs a workspace the server does not have.
-    let err = reads::log(state, &path, Some("files(a.txt)"), 0, None)
+    let err = fixture
+        .log(Some("files(a.txt)"), 0, None)
         .await
         .unwrap_err();
     assert_eq!(err.code, "bad_revset");
 
     // A plain log counts every commit of its revset, the root included.
-    let page = reads::log(state, &path, None, 0, Some(2)).await.unwrap();
+    let page = fixture.log(None, 0, Some(2)).await.unwrap();
     assert_eq!(
         (page.commits.len(), page.more, page.count),
         (2, true, Some(5))
     );
 
     // Symbols carry the line numbers of the file's text.
-    let outline = reads::file_symbols_at(state, &path, "main", "lib.rs", None)
-        .await
-        .unwrap();
+    let outline = symbols("main", "lib.rs").await.unwrap();
     assert_eq!(outline.language.as_deref(), Some("Rust"));
     assert_eq!(outline.unavailable, None);
     let found: Vec<(SymbolKind, &str, i64)> = outline
@@ -1352,39 +1220,23 @@ async fn file_logs_follow_one_path_and_logs_count_their_revsets() {
     let lines: Vec<&str> = text.split('\n').collect();
     for symbol in &outline.symbols {
         let line = lines[usize::try_from(symbol.line - 1).unwrap()];
-        assert!(
-            line.contains(&symbol.name),
-            "{line:?} has no {}",
-            symbol.name
-        );
+        assert_contains(line, &symbol.name);
     }
-    let old = reads::file_symbols_at(state, &path, &hex(&a), "lib.rs", None)
-        .await
-        .unwrap();
+    let old = symbols(&hex(&a), "lib.rs").await.unwrap();
     assert_eq!(old.symbols.len(), 1);
-    let text = reads::file_symbols_at(state, &path, "main", "a.txt", None)
-        .await
-        .unwrap();
+    let text = symbols("main", "a.txt").await.unwrap();
     assert_eq!(
         (text.language, text.unavailable),
         (None, Some(NoOutline::Language))
     );
-    let binary = reads::file_symbols_at(state, &path, "main", "bin.rs", None)
-        .await
-        .unwrap();
+    let binary = symbols("main", "bin.rs").await.unwrap();
     assert_eq!(binary.unavailable, Some(NoOutline::Binary));
     assert!(binary.symbols.is_empty());
-    let err = reads::file_symbols_at(state, &path, "main", "", None)
-        .await
-        .unwrap_err();
+    let err = symbols("main", "").await.unwrap_err();
     assert_eq!(err.code, "is_directory");
-    let err = reads::file_symbols_at(state, &path, "main", "nope.rs", None)
+    reads::file_symbols_at(state, &path, "main", "nope.rs", None)
         .await
-        .unwrap_err();
-    assert_eq!(
-        (err.status, err.code),
-        (StatusCode::NOT_FOUND, "path_not_found")
-    );
+        .refused(StatusCode::NOT_FOUND, "path_not_found");
 }
 
 /// Files that crash a parser, fill its memory, stall it, or walk slowly.
@@ -1392,7 +1244,7 @@ async fn file_logs_follow_one_path_and_logs_count_their_revsets() {
 async fn a_hostile_source_file_costs_its_own_symbols_only() {
     use std::time::{Duration, Instant};
 
-    use crate::server::reads::{self, NoOutline};
+    use crate::server::reads::NoOutline;
 
     let heredoc = format!("x = <<{0}\n{0}\n", "A".repeat(300));
     let memory = "a%w(%".repeat(1800);
@@ -1403,18 +1255,20 @@ async fn a_hostile_source_file_costs_its_own_symbols_only() {
     let headings = "# a\n".repeat(120_000);
     let fence = format!("{}```\n{}", "- ".repeat(100_000), "\n".repeat(200_000));
     let fixture = Fixture::new().await;
-    let mut objects = Objects::new();
-    let tree = objects.tree(&[
-        ("deep.nix", deep.as_bytes()),
-        ("fence.md", fence.as_bytes()),
-        ("headings.md", headings.as_bytes()),
-        ("heredoc.rb", heredoc.as_bytes()),
-        ("memory.rs", memory.as_bytes()),
-        ("ordinary.rs", b"fn a() {}\n"),
-        ("wide.js", wide.as_bytes()),
-    ]);
-    let commit = objects.commit(1, &[], &tree, "hostile");
-    fixture.push(objects, &[("main", &commit)], &[]).await;
+    fixture
+        .push_files(
+            &[
+                ("deep.nix", deep.as_bytes()),
+                ("fence.md", fence.as_bytes()),
+                ("headings.md", headings.as_bytes()),
+                ("heredoc.rb", heredoc.as_bytes()),
+                ("memory.rs", memory.as_bytes()),
+                ("ordinary.rs", b"fn a() {}\n"),
+                ("wide.js", wide.as_bytes()),
+            ],
+            "hostile",
+        )
+        .await;
     let path = Fixture::path();
     let read = async |file: &str| {
         let start = Instant::now();
@@ -1564,23 +1418,21 @@ async fn rest_serves_json_and_json_errors() {
     let b = objects.commit(2, &[&a], &tree, "b");
     fixture.push(objects, &[("feature/x", &b)], &[]).await;
 
-    let (status, refs) = rest_get(&fixture, "refs", &[]).await;
-    assert_eq!(status, StatusCode::OK);
+    let refs = rest_get(&fixture, "refs", &[]).await.ok();
     assert_eq!(refs["bookmarks"][0]["name"], "feature/x");
     assert_eq!(refs["bookmarks"][0]["adds"][0], hex::encode(&b));
 
     // A bookmark name with a slash: everything after `revisions/` is the revision.
-    let (status, view) = rest_get(&fixture, "revisions/feature/x-", &[]).await;
-    assert_eq!(status, StatusCode::OK);
+    let view = rest_get(&fixture, "revisions/feature/x-", &[]).await.ok();
     assert_eq!(view["commit"]["commitId"], hex::encode(&a));
 
-    let (status, page) = rest_get(
+    let page = rest_get(
         &fixture,
         "log",
         &[("revset", "::feature/x"), ("limit", "1")],
     )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    .await
+    .ok();
     assert_eq!(page["commits"][0]["commitId"], hex::encode(&b));
     assert_eq!(page["more"], true);
 
@@ -1630,7 +1482,6 @@ async fn rest_serves_json_and_json_errors() {
 
 #[tokio::test]
 async fn files_list_directories_and_read_files_readmes_and_raw_bytes() {
-    use crate::server::reads;
     use crate::server::repo::files::EntryKind;
     use shelter_proto::pb::tree_entry::Value;
 
@@ -1717,16 +1568,12 @@ async fn files_list_directories_and_read_files_readmes_and_raw_bytes() {
     let file = browse(None, "link").await.unwrap().file.unwrap();
     assert_eq!(file.kind, EntryKind::Symlink);
     assert_eq!(file.symlink_target.as_deref(), Some("README.md"));
-    let err = browse(None, "nope").await.unwrap_err();
-    assert_eq!(
-        (err.status, err.code),
-        (StatusCode::NOT_FOUND, "path_not_found")
-    );
-    let err = browse(None, "../x").await.unwrap_err();
-    assert_eq!(
-        (err.status, err.code),
-        (StatusCode::BAD_REQUEST, "bad_path")
-    );
+    browse(None, "nope")
+        .await
+        .refused(StatusCode::NOT_FOUND, "path_not_found");
+    browse(None, "../x")
+        .await
+        .refused(StatusCode::BAD_REQUEST, "bad_path");
 
     let readme = reads::readme(&fixture.state, &path).await.unwrap().unwrap();
     assert_eq!(readme.path, "README.md");
@@ -1765,20 +1612,18 @@ async fn files_list_directories_and_read_files_readmes_and_raw_bytes() {
         response.headers()["cache-control"],
         "private, max-age=31536000, immutable"
     );
-    let (status, body) = rest_get(&fixture, "raw/main/docs", &[]).await;
-    assert_eq!(
-        (status, body["code"].as_str()),
-        (StatusCode::BAD_REQUEST, Some("is_directory"))
-    );
-    let (status, body) = rest_get(&fixture, "files/main/docs/guide.md", &[]).await;
-    assert_eq!(status, StatusCode::OK);
+    rest_get(&fixture, "raw/main/docs", &[])
+        .await
+        .refused(StatusCode::BAD_REQUEST, "is_directory");
+    let body = rest_get(&fixture, "files/main/docs/guide.md", &[])
+        .await
+        .ok();
     assert_eq!(body["file"]["text"], "# Guide\n");
     assert_eq!(body["file"]["kind"], "file");
 }
 
 #[tokio::test]
 async fn conflicted_paths_list_and_read_as_conflicts() {
-    use crate::server::reads;
     use crate::server::repo::files::EntryKind;
 
     let fixture = Fixture::new().await;
@@ -1811,39 +1656,20 @@ async fn conflicted_paths_list_and_read_as_conflicts() {
 /// A commit whose `a.txt` is a 3-way conflict (`left` and `right` from `base`, with labels), on
 /// a parent with `a.txt` = `base`.
 fn conflicted_commit(objects: &mut Objects) -> Bytes {
-    let side1 = objects.tree(&[("a.txt", b"left\n")]);
-    let base = objects.tree(&[("a.txt", b"base\n")]);
-    let side2 = objects.tree(&[("a.txt", b"right\n")]);
-    let parent = objects.commit(1, &[], &base, "base");
-    let signature = pb::Signature {
-        name: "Alice".into(),
-        email: "alice@example.com".into(),
-        timestamp_millis: 1_700_000_000_000,
-        tz_offset_minutes: 0,
-    };
-    let commit = pb::Commit {
-        parents: vec![parent],
-        root_tree: vec![side1, base, side2],
-        conflict_labels: vec!["left".into(), "base".into(), "right".into()],
-        change_id: Bytes::from(vec![5; 16]),
-        description: "conflict\n".into(),
-        author: Some(signature.clone()),
-        committer: Some(signature),
-        ..Default::default()
-    };
-    let first = git::decode_tree(&tree_payload("a.txt", b"left\n"), 20).unwrap();
-    let encoded = git::encode_commit(&commit, &git_format(), Some(&first)).unwrap();
-    for (kind, payload) in &encoded.extra_objects {
-        if !payload.is_empty() {
-            objects.raw(*kind, payload);
-        }
-    }
-    objects.raw(ObjectKind::Commit, &encoded.payload)
+    let terms = conflict_terms(objects);
+    let parent = objects.commit(1, &[], &terms[1].0, "base");
+    let labels = ["left", "base", "right"];
+    merge_commit(objects, 5, &parent, &terms.each_ref(), &labels)
+}
+
+/// The trees of a 3-way conflict in `a.txt`: `left`, its base, and `right`.
+fn conflict_terms(objects: &mut Objects) -> [(Bytes, pb::Tree); 3] {
+    let texts: [&[u8]; 3] = [b"left\n", b"base\n", b"right\n"];
+    texts.map(|text| entries_tree(objects, &[("a.txt", Entry::File(text))]))
 }
 
 #[tokio::test]
 async fn diffs_show_commits_against_merged_parents_and_compare_trees() {
-    use crate::server::reads;
     use crate::server::repo::diffs::Change as FileChange;
 
     let fixture = Fixture::new().await;
@@ -1880,12 +1706,10 @@ async fn diffs_show_commits_against_merged_parents_and_compare_trees() {
         .await;
     let path = Fixture::path();
 
-    let view = reads::diff(&fixture.state, &path, &hex::encode(&b))
-        .await
-        .unwrap();
+    let view = fixture.diff(&hex::encode(&b)).await.unwrap();
     assert_eq!(view.commit.commit_id, hex::encode(&b));
     assert!(view.from.is_none());
-    let summary: Vec<(&str, FileChange, bool, i64, i64)> = view
+    let summary: Vec<(&str, FileChange, bool, usize, usize)> = view
         .files
         .iter()
         .map(|file| {
@@ -1931,7 +1755,7 @@ async fn diffs_show_commits_against_merged_parents_and_compare_trees() {
     );
 
     // The merge commit's tree is the merge of its parents': it changes nothing, as in jj.
-    let view = reads::diff(&fixture.state, &path, "main").await.unwrap();
+    let view = fixture.diff("main").await.unwrap();
     assert!(view.files.is_empty() && view.changed == 0);
 
     let view = reads::compare(&fixture.state, &path, &hex::encode(&a), "main")
@@ -1941,20 +1765,19 @@ async fn diffs_show_commits_against_merged_parents_and_compare_trees() {
     let paths: Vec<&str> = view.files.iter().map(|file| file.path.as_str()).collect();
     assert_eq!(paths, ["a.txt", "bin", "c.txt", "gone.txt", "new.txt"]);
 
-    let view = reads::diff(&fixture.state, &path, "conflicted")
-        .await
-        .unwrap();
+    let view = fixture.diff("conflicted").await.unwrap();
     let file = &view.files[0];
     assert!(file.conflicted && view.commit.conflicted);
     let patch = file.patch.as_deref().unwrap();
-    assert!(patch.contains("+<<<<<<<"), "{patch}");
+    assert_contains(patch, "+<<<<<<<");
 
-    let (status, body) = rest_get(&fixture, &format!("diff/{}", hex::encode(&b)), &[]).await;
-    assert_eq!(status, StatusCode::OK);
+    let body = rest_get(&fixture, &format!("diff/{}", hex::encode(&b)), &[])
+        .await
+        .ok();
     assert_eq!(body["files"][0]["change"], "modified");
-    let (status, body) =
-        rest_get(&fixture, &format!("compare/{}/main", hex::encode(&a)), &[]).await;
-    assert_eq!(status, StatusCode::OK);
+    let body = rest_get(&fixture, &format!("compare/{}/main", hex::encode(&a)), &[])
+        .await
+        .ok();
     assert_eq!(body["changed"], 5);
 }
 
@@ -2002,8 +1825,8 @@ fn merge_commit(
     let signature = pb::Signature {
         name: "Alice".into(),
         email: "alice@example.com".into(),
-        timestamp_millis: 1_700_000_000_000,
-        tz_offset_minutes: 0,
+        timestamp_millis: 1_700_000_300_000,
+        tz_offset_minutes: 60,
     };
     let commit = pb::Commit {
         parents: vec![parent.clone()],
@@ -2037,7 +1860,6 @@ fn plain_term(label: &str, lines: &[&str]) -> crate::server::repo::conflicts::Co
 
 #[tokio::test]
 async fn conflicts_are_classified_by_what_their_terms_disagree_about() {
-    use crate::server::reads;
     use crate::server::repo::conflicts::ConflictFileData;
     use crate::server::repo::conflicts::ConflictKind;
     use crate::server::repo::conflicts::ConflictRegion;
@@ -2114,80 +1936,51 @@ async fn conflicts_are_classified_by_what_their_terms_disagree_about() {
             .is_empty()
     );
 
-    let read = |path: &'static str| {
-        let snapshot = &snapshot;
-        let id = id.clone();
-        async move {
-            snapshot
-                .conflict_file(&id, RepoPath::from_internal_string(path).unwrap())
-                .await
-                .unwrap()
-        }
-    };
-    let file = |path: &str, kind, sides, bases| {
-        Some(ConflictFileData {
-            path: path.to_owned(),
-            kind,
-            regions: vec![ConflictRegion::Conflict { sides, bases }],
-            truncated: false,
-        })
+    let read = async |path: &str| {
+        let path = RepoPath::from_internal_string(path).unwrap();
+        snapshot.conflict_file(&id, path).await.unwrap()
     };
     // File-level conflicts describe each term's entry in one line; an absent side of a
-    // modify/delete conflict has none.
-    assert_eq!(
-        read("tool.sh").await,
-        file(
+    // modify/delete conflict has none. An add/add conflict merges its contents against an empty
+    // base, as jj does.
+    let regular: &[&str] = &["Regular file."];
+    let (executable, link): (&[&str], &[&str]) =
+        (&["Executable file."], &["Symbolic link to target."]);
+    for (path, kind, left, base, right) in [
+        (
             "tool.sh",
             ConflictKind::Executable,
-            vec![
-                plain_term("left", &["Executable file."]),
-                plain_term("right", &["Regular file."])
-            ],
-            vec![plain_term("base", &["Absent."])],
-        )
-    );
-    assert_eq!(
-        read("deleted.txt").await,
-        file(
+            executable,
+            &["Absent."][..],
+            regular,
+        ),
+        (
             "deleted.txt",
             ConflictKind::ModifyDelete,
-            vec![
-                plain_term("left", &["Regular file."]),
-                plain_term("right", &[])
-            ],
-            vec![plain_term("base", &["Regular file."])],
-        )
-    );
-    assert_eq!(
-        read("link").await,
-        file(
-            "link",
-            ConflictKind::Type,
-            vec![
-                plain_term("left", &["Symbolic link to target."]),
-                plain_term("right", &["Regular file."])
-            ],
-            vec![plain_term("base", &["Regular file."])],
-        )
-    );
-    // An add/add conflict merges its contents against an empty base, as jj does.
-    assert_eq!(
-        read("added.txt").await,
-        file(
-            "added.txt",
-            ConflictKind::AddAdd,
-            vec![plain_term("left", &["p"]), plain_term("right", &["q"])],
-            vec![plain_term("base", &[])],
-        )
-    );
+            regular,
+            regular,
+            &[],
+        ),
+        ("link", ConflictKind::Type, link, regular, regular),
+        ("added.txt", ConflictKind::AddAdd, &["p"], &[], &["q"]),
+    ] {
+        let sides = vec![plain_term("left", left), plain_term("right", right)];
+        let region = ConflictRegion::conflict(sides, vec![plain_term("base", base)]);
+        let expected = ConflictFileData {
+            path: path.to_owned(),
+            kind,
+            regions: vec![region],
+            truncated: false,
+        };
+        assert_eq!(read(path).await, Some(expected));
+    }
     assert_eq!(read("bin").await.unwrap().kind, ConflictKind::Binary);
     assert_eq!(read("same.txt").await, None);
     assert_eq!(read("nope").await, None);
     assert_eq!(read("").await, None);
 
     // The commit's diff carries the conflict of each conflicted file that has a patch.
-    let path = Fixture::path();
-    let view = reads::diff(&fixture.state, &path, "main").await.unwrap();
+    let view = fixture.diff("main").await.unwrap();
     let conflict = |name: &str| {
         let file = view.files.iter().find(|file| file.path == name).unwrap();
         assert!(file.conflicted);
@@ -2198,8 +1991,7 @@ async fn conflicts_are_classified_by_what_their_terms_disagree_about() {
     assert_eq!(conflict("deleted.txt"), Some(ConflictKind::ModifyDelete));
     assert_eq!(conflict("content.txt"), Some(ConflictKind::Content));
 
-    let (status, body) = rest_get(&fixture, "conflicts/main", &[]).await;
-    assert_eq!(status, StatusCode::OK);
+    let body = rest_get(&fixture, "conflicts/main", &[]).await.ok();
     assert_eq!(body["commit"]["commitId"], hex::encode(&merged));
     assert_eq!(
         body["paths"],
@@ -2212,8 +2004,9 @@ async fn conflicts_are_classified_by_what_their_terms_disagree_about() {
             { "path": "tool.sh", "kind": "executable" },
         ])
     );
-    let (status, body) = rest_get(&fixture, "conflicts/main/content.txt", &[]).await;
-    assert_eq!(status, StatusCode::OK);
+    let body = rest_get(&fixture, "conflicts/main/content.txt", &[])
+        .await
+        .ok();
     assert_eq!(
         body["file"],
         serde_json::json!({
@@ -2233,17 +2026,17 @@ async fn conflicts_are_classified_by_what_their_terms_disagree_about() {
             "truncated": false,
         })
     );
-    let (status, body) = rest_get(&fixture, "conflicts/main/same.txt", &[]).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["code"], "path_not_conflicted");
+    rest_get(&fixture, "conflicts/main/same.txt", &[])
+        .await
+        .refused(StatusCode::NOT_FOUND, "path_not_conflicted");
 }
 
 #[tokio::test]
 async fn content_conflicts_read_as_regions_and_conflicted_commits_are_found() {
-    use crate::server::reads;
     use crate::server::repo::conflicts::ConflictKind;
     use crate::server::repo::conflicts::ConflictRegion;
     use crate::server::repo::conflicts::ConflictTerm;
+    use crate::server::repo::conflicts::RegionKind;
 
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
@@ -2287,9 +2080,9 @@ async fn content_conflicts_read_as_regions_and_conflicted_commits_are_found() {
     assert_eq!(
         data.regions,
         [
-            ConflictRegion::Resolved(lines(&["one", "two"])),
-            ConflictRegion::Conflict {
-                sides: vec![
+            ConflictRegion::resolved(lines(&["one", "two"])),
+            ConflictRegion::conflict(
+                vec![
                     ConflictTerm {
                         label: "qpvuntsm 90bbf324 \"Left change\"".into(),
                         change_id: Some("qpvuntsm".into()),
@@ -2306,9 +2099,9 @@ async fn content_conflicts_read_as_regions_and_conflicted_commits_are_found() {
                     },
                 ],
                 // An empty label falls back to jj's own.
-                bases: vec![plain_term("base", &["three"])],
-            },
-            ConflictRegion::Resolved(lines(&["four", "five"])),
+                vec![plain_term("base", &["three"])],
+            ),
+            ConflictRegion::resolved(lines(&["four", "five"])),
         ]
     );
 
@@ -2321,29 +2114,27 @@ async fn content_conflicts_read_as_regions_and_conflicted_commits_are_found() {
     assert_eq!(
         data.regions,
         [
-            ConflictRegion::Resolved(lines(&["a"])),
-            ConflictRegion::Conflict {
-                sides: vec![
+            ConflictRegion::resolved(lines(&["a"])),
+            ConflictRegion::conflict(
+                vec![
                     plain_term("side #1", &["X1", "z"]),
                     plain_term("side #2", &["X2", "z"]),
                     plain_term("side #3 (no terminating newline)", &["X3", "z"]),
                 ],
-                bases: vec![
+                vec![
                     plain_term("base #1", &["b", "z"]),
                     plain_term("base #2", &["c", "z"]),
                 ],
-            },
+            ),
         ]
     );
 
     // The diff of a conflicted commit carries the conflict's regions.
-    let view = reads::diff(&fixture.state, &Fixture::path(), "three")
-        .await
-        .unwrap();
+    let view = fixture.diff("three").await.unwrap();
     let conflict = view.files[0].conflict.as_ref().unwrap();
     assert_eq!(conflict.kind, ConflictKind::Content);
     assert_eq!(conflict.regions.len(), 3);
-    assert_eq!(conflict.regions[1].kind, reads::RegionKind::Conflict);
+    assert_eq!(conflict.regions[1].kind, RegionKind::Conflict);
     assert_eq!(conflict.regions[1].sides[1].lines, ["three-right\r"]);
     assert_eq!(
         conflict.regions[1].sides[0].change_id.as_deref(),
@@ -2413,17 +2204,9 @@ const FLAKE_LOCK: &[u8] = br#"{
 
 #[tokio::test]
 async fn flakes_read_from_the_root_of_a_revision() {
-    use crate::server::reads;
-
     let fixture = Fixture::new().await;
-    let path = Fixture::path();
     // An empty project: `trunk()` is the root commit, which has no flake.
-    assert!(
-        reads::flake(&fixture.state, &path, None)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(fixture.flake(None).await.is_none());
 
     let mut objects = Objects::new();
     let tree = objects.tree(&[("flake.lock", FLAKE_LOCK), ("flake.nix", FLAKE_NIX)]);
@@ -2434,10 +2217,7 @@ async fn flakes_read_from_the_root_of_a_revision() {
         .push(objects, &[("main", &with_flake), ("plain", &without)], &[])
         .await;
 
-    let view = reads::flake(&fixture.state, &path, None)
-        .await
-        .unwrap()
-        .unwrap();
+    let view = fixture.flake(None).await.unwrap();
     assert_eq!(view.rev, "trunk()");
     assert_eq!(view.commit.commit_id, hex::encode(&with_flake));
     assert!(view.problems.is_empty(), "{:?}", view.problems);
@@ -2471,15 +2251,9 @@ async fn flakes_read_from_the_root_of_a_revision() {
     assert_eq!(keys, ["root", "nixpkgs", "utils"]);
     assert_eq!(lock.nodes[2].inputs[0].target.as_deref(), Some("nixpkgs"));
 
-    assert!(
-        reads::flake(&fixture.state, &path, Some("plain"))
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(fixture.flake(Some("plain")).await.is_none());
 
-    let (status, body) = rest_get(&fixture, "flake/main", &[]).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = rest_get(&fixture, "flake/main", &[]).await.ok();
     assert_eq!(body["rev"], "main");
     assert_eq!(body["commit"]["commitId"], hex::encode(&with_flake));
     assert_eq!(body["nix"]["description"]["string"], "Reads demo");
@@ -2498,17 +2272,13 @@ async fn flakes_read_from_the_root_of_a_revision() {
         "nixpkgs"
     );
     assert_eq!(body["problems"], serde_json::json!([]));
-    let (status, body) = rest_get(&fixture, "flake/plain", &[]).await;
-    assert_eq!(
-        (status, body["code"].as_str()),
-        (StatusCode::NOT_FOUND, Some("no_flake"))
-    );
+    rest_get(&fixture, "flake/plain", &[])
+        .await
+        .refused(StatusCode::NOT_FOUND, "no_flake");
 }
 
 #[tokio::test]
 async fn conflicted_and_unreadable_flake_files_are_problems() {
-    use crate::server::reads;
-
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
     let tree = |objects: &mut Objects, lock: &'static [u8]| {
@@ -2546,12 +2316,8 @@ async fn conflicted_and_unreadable_flake_files_are_problems() {
             &[],
         )
         .await;
-    let path = Fixture::path();
 
-    let view = reads::flake(&fixture.state, &path, Some("main"))
-        .await
-        .unwrap()
-        .unwrap();
+    let view = fixture.flake(Some("main")).await.unwrap();
     assert!(view.commit.conflicted);
     assert_eq!(
         view.problems,
@@ -2563,10 +2329,7 @@ async fn conflicted_and_unreadable_flake_files_are_problems() {
         Some("Reads demo")
     );
 
-    let view = reads::flake(&fixture.state, &path, Some("broken"))
-        .await
-        .unwrap()
-        .unwrap();
+    let view = fixture.flake(Some("broken")).await.unwrap();
     assert!(view.nix.is_none() && view.lock.is_none());
     assert_eq!(
         view.problems,
@@ -2576,10 +2339,7 @@ async fn conflicted_and_unreadable_flake_files_are_problems() {
         ]
     );
 
-    let view = reads::flake(&fixture.state, &path, Some("lock-only"))
-        .await
-        .unwrap()
-        .unwrap();
+    let view = fixture.flake(Some("lock-only")).await.unwrap();
     assert!(view.nix.is_none() && view.lock.is_some());
     assert_eq!(view.problems, ["flake.lock has no flake.nix beside it"]);
 }
@@ -2593,14 +2353,8 @@ fn text_of(len: usize) -> Vec<u8> {
 
 #[tokio::test]
 async fn deep_revsets_are_refused_before_jj_parses_them() {
-    use crate::server::reads;
-
     let fixture = Fixture::new().await;
-    let mut objects = Objects::new();
-    let tree = objects.tree(&[("a.txt", b"a\n")]);
-    let a = objects.commit(1, &[], &tree, "a");
-    fixture.push(objects, &[("main", &a)], &[]).await;
-    let path = Fixture::path();
+    let a = fixture.push_files(&[("a.txt", b"a\n")], "a").await;
     let snapshot = fixture.snapshot().await;
     let started = std::time::Instant::now();
     let deep = [
@@ -2617,38 +2371,26 @@ async fn deep_revsets_are_refused_before_jj_parses_them() {
     ];
     for revset in &deep {
         let start = &revset[..12];
-        let err = reads::resolve(&fixture.state, &path, revset)
-            .await
-            .unwrap_err();
+        let err = fixture.resolve(revset).await.unwrap_err();
         assert_eq!(err.code, "bad_revset", "{start}");
-        let err = reads::log(&fixture.state, &path, Some(revset), 0, None)
-            .await
-            .unwrap_err();
+        let err = fixture.log(Some(revset), 0, None).await.unwrap_err();
         assert_eq!(err.code, "bad_revset", "{start}");
         let found = snapshot.conflicted_commits(revset, 10).await;
         assert!(matches!(found, Err(ResolveError::Parse(_))), "{start}");
     }
-    let (status, body) = rest_get(&fixture, "log", &[("revset", &deep[0])]).await;
-    assert_eq!(
-        (status, body["code"].as_str()),
-        (StatusCode::BAD_REQUEST, Some("bad_revset"))
-    );
+    rest_get(&fixture, "log", &[("revset", &deep[0])])
+        .await
+        .refused(StatusCode::BAD_REQUEST, "bad_revset");
 
     // Revsets within the limits still evaluate, on a job's thread.
     let nested = format!("{}main{}", "heads(".repeat(8), ")".repeat(8));
-    let view = reads::resolve(&fixture.state, &path, &nested)
-        .await
-        .unwrap();
+    let view = fixture.resolve(&nested).await.unwrap();
     assert_eq!(view.commit.commit_id, hex::encode(&a));
     let parents = format!("main{}", "-".repeat(90));
-    let err = reads::resolve(&fixture.state, &path, &parents)
-        .await
-        .unwrap_err();
+    let err = fixture.resolve(&parents).await.unwrap_err();
     assert_eq!(err.code, "revision_not_found");
     let negated = format!("{}main", "~".repeat(90));
-    reads::log(&fixture.state, &path, Some(&negated), 0, None)
-        .await
-        .unwrap();
+    fixture.log(Some(&negated), 0, None).await.unwrap();
     assert!(started.elapsed() < Duration::from_secs(20));
 }
 
@@ -2656,15 +2398,11 @@ async fn deep_revsets_are_refused_before_jj_parses_them() {
 /// a job's thread of 2 MiB, whose overflow would end this process.
 #[tokio::test]
 async fn hostile_patterns_are_refused_before_jj_compiles_them() {
-    use crate::server::reads;
-
     let fixture = Fixture::new().await;
-    let mut objects = Objects::new();
-    let tree = objects.tree(&[("a.txt", b"a\n")]);
-    let a = objects.commit(1, &[], &tree, "feat(web): a {brace}");
-    fixture.push(objects, &[("main", &a)], &[]).await;
-    let path = Fixture::path();
-    let log = async |revset: &str| reads::log(&fixture.state, &path, Some(revset), 0, None).await;
+    fixture
+        .push_files(&[("a.txt", b"a\n")], "feat(web): a {brace}")
+        .await;
+    let log = async |revset: &str| fixture.log(Some(revset), 0, None).await;
     let braces = |open: &str, levels: usize, inner: &str| {
         format!("{}{inner}{}", open.repeat(levels), "}".repeat(levels))
     };
@@ -2703,9 +2441,7 @@ async fn hostile_patterns_are_refused_before_jj_compiles_them() {
         let start: String = revset.chars().take(40).collect();
         let err = log(revset).await.unwrap_err();
         assert_eq!(err.code, "bad_revset", "{start}: {}", err.message);
-        let err = reads::resolve(&fixture.state, &path, revset)
-            .await
-            .unwrap_err();
+        let err = fixture.resolve(revset).await.unwrap_err();
         assert_eq!(err.code, "bad_revset", "{start}: {}", err.message);
     }
 
@@ -2730,13 +2466,8 @@ async fn hostile_patterns_are_refused_before_jj_compiles_them() {
 /// A date can be relative to now, so the same revset can answer differently without an operation.
 #[tokio::test]
 async fn logs_by_date_are_not_kept() {
-    use crate::server::reads;
-
     let fixture = Fixture::new().await;
-    let mut objects = Objects::new();
-    let tree = objects.tree(&[("a.txt", b"a\n")]);
-    let a = objects.commit(1, &[], &tree, "a");
-    fixture.push(objects, &[("main", &a)], &[]).await;
+    fixture.push_files(&[("a.txt", b"a\n")], "a").await;
     let path = Fixture::path();
     let project = fixture.state.registry.get(&path).await.unwrap();
     let state = reads::Memoized::of(&fixture.state, &path).await.unwrap();
@@ -2757,8 +2488,6 @@ async fn logs_by_date_are_not_kept() {
 
 #[tokio::test]
 async fn large_files_are_decoded_only_up_to_the_cap() {
-    use crate::server::reads;
-
     let limits = Limits {
         max_file_text: 1000,
         ..Limits::default()
@@ -2803,8 +2532,6 @@ async fn large_files_are_decoded_only_up_to_the_cap() {
 
 #[tokio::test]
 async fn diffs_stop_at_their_limits_and_quote_paths_as_git_does() {
-    use crate::server::reads;
-
     let limits = Limits {
         max_patch_bytes: 300,
         max_diff_side_bytes: 4096,
@@ -2865,7 +2592,7 @@ async fn diffs_stop_at_their_limits_and_quote_paths_as_git_does() {
 #[tokio::test]
 async fn conflicts_listings_and_kind_conflicts_stay_within_their_limits() {
     use crate::server::reads;
-    use crate::server::reads::RegionKind;
+    use crate::server::repo::conflicts::RegionKind;
     use crate::server::repo::files::EntryKind;
 
     let limits = Limits {
@@ -2934,52 +2661,41 @@ async fn conflicts_listings_and_kind_conflicts_stay_within_their_limits() {
     assert_eq!(root.entries.unwrap().len(), 3);
     assert!(root.entries_truncated);
 
+    let file = async |file: &str| {
+        let view = reads::browse(state, &path, None, file).await;
+        view.unwrap().file.unwrap()
+    };
+    let conflict = async |file: &str| {
+        let view = reads::conflict(state, &path, "main", file).await;
+        view.unwrap().file
+    };
     // The regions stop before they pass 5 lines.
-    let c = reads::conflict(state, &path, "main", "c.txt")
-        .await
-        .unwrap()
-        .file;
+    let c = conflict("c.txt").await;
     assert!(c.truncated);
     assert_eq!(c.regions.len(), 1);
     assert_eq!(
         (c.regions[0].kind, c.regions[0].lines.len()),
         (RegionKind::Resolved, 3)
     );
-    let d = reads::conflict(state, &path, "main", "d.txt")
-        .await
-        .unwrap()
-        .file;
+    let d = conflict("d.txt").await;
     assert!(!d.truncated && d.regions.len() == 1);
     // Files over the side limit are not read.
-    let big = reads::conflict(state, &path, "main", "big.txt")
-        .await
-        .unwrap()
-        .file;
+    let big = conflict("big.txt").await;
     assert!(big.truncated && big.regions.is_empty());
-    let file = reads::browse(state, &path, None, "big.txt")
+    let big = file("big.txt").await;
+    assert!(big.too_large && big.text.is_none() && !big.binary);
+    assert_eq!(big.size, 9000);
+    rest_get(&fixture, "raw/main/big.txt", &[])
         .await
-        .unwrap()
-        .file
-        .unwrap();
-    assert!(file.too_large && file.text.is_none() && !file.binary);
-    assert_eq!(file.size, 9000);
-    let (status, body) = rest_get(&fixture, "raw/main/big.txt", &[]).await;
-    assert_eq!(
-        (status, body["code"].as_str()),
-        (StatusCode::CONFLICT, Some("conflict_too_large"))
-    );
+        .refused(StatusCode::CONFLICT, "conflict_too_large");
 
     // A file and a symlink: the Files view shows jj's description, as the diff does.
-    let t = reads::browse(state, &path, None, "t")
-        .await
-        .unwrap()
-        .file
-        .unwrap();
+    let t = file("t").await;
     assert_eq!(t.kind, EntryKind::Conflict);
     assert!(t.kind_conflict && !t.binary && !t.too_large);
     let description = t.text.unwrap();
     assert!(!description.is_empty());
-    let diff = reads::diff(state, &path, "main").await.unwrap();
+    let diff = fixture.diff("main").await.unwrap();
     let names: Vec<&str> = diff.files.iter().map(|file| file.path.as_str()).collect();
     assert_eq!(names, ["big.txt", "c.txt", "d.txt", "t"]);
     assert!(diff.files[0].too_large);
@@ -3056,8 +2772,6 @@ async fn rest_takes_decoded_segments_guards_callers_and_sandboxes_raw_files() {
 
 #[tokio::test]
 async fn crafted_flakes_are_problems_not_crashes() {
-    use crate::server::reads;
-
     const DEEP: usize = 100_000;
     const HOPS: usize = 20_000;
     let fixture = Fixture::new().await;
@@ -3076,19 +2790,18 @@ async fn crafted_flakes_are_problems_not_crashes() {
             "n": {{"locked": {{"type": "path", "path": "/n"}}}}}}}}"#,
         inputs.join(",")
     );
-    let mut objects = Objects::new();
-    let tree = objects.tree(&[
-        ("flake.lock", lock.as_bytes()),
-        ("flake.nix", nix.as_bytes()),
-    ]);
-    let commit = objects.commit(1, &[], &tree, "crafted flake");
-    fixture.push(objects, &[("main", &commit)], &[]).await;
+    fixture
+        .push_files(
+            &[
+                ("flake.lock", lock.as_bytes()),
+                ("flake.nix", nix.as_bytes()),
+            ],
+            "crafted flake",
+        )
+        .await;
 
     let started = std::time::Instant::now();
-    let view = reads::flake(&fixture.state, &Fixture::path(), Some("main"))
-        .await
-        .unwrap()
-        .unwrap();
+    let view = fixture.flake(Some("main")).await.unwrap();
     let elapsed = started.elapsed();
     assert!(elapsed < std::time::Duration::from_secs(20), "{elapsed:?}");
     assert_eq!(
@@ -3111,8 +2824,6 @@ async fn crafted_flakes_are_problems_not_crashes() {
 
 #[tokio::test]
 async fn tack_pinsets_read_from_dot_tack() {
-    use crate::server::reads;
-
     let fixture = Fixture::new().await;
     let origin = fixture.state.auth_runtime.origin.clone();
     let pins_toml = format!(
@@ -3151,10 +2862,7 @@ url = "shelter:alice/api"
     let commit = objects.commit(1, &[], &root, "tack only");
     fixture.push(objects, &[("main", &commit)], &[]).await;
 
-    let view = reads::flake(&fixture.state, &Fixture::path(), Some("main"))
-        .await
-        .unwrap()
-        .unwrap();
+    let view = fixture.flake(Some("main")).await.unwrap();
     assert!(view.nix.is_none());
     assert!(view.lock.is_none());
     assert!(view.entrypoint.is_none());
@@ -3193,15 +2901,9 @@ url = "shelter:alice/api"
             &[],
         )
         .await;
-    let default_view = reads::flake(&fixture.state, &Fixture::path(), Some("with-default"))
-        .await
-        .unwrap()
-        .unwrap();
+    let default_view = fixture.flake(Some("with-default")).await.unwrap();
     assert_eq!(default_view.entrypoint.as_deref(), Some("default.nix"));
-    let ci_view = reads::flake(&fixture.state, &Fixture::path(), Some("with-ci"))
-        .await
-        .unwrap()
-        .unwrap();
+    let ci_view = fixture.flake(Some("with-ci")).await.unwrap();
     assert_eq!(ci_view.entrypoint.as_deref(), Some("ci.nix"));
 }
 
@@ -3209,13 +2911,11 @@ url = "shelter:alice/api"
 #[tokio::test]
 async fn a_flake_shows_the_binary_cache_as_it_is_now() {
     use crate::server::cache_storage::{BuildArtifact, NewNar};
-    use crate::server::reads;
 
     let fixture = Fixture::new().await;
-    let mut objects = Objects::new();
-    let tree = objects.tree(&[("flake.nix", FLAKE_NIX)]);
-    let commit = objects.commit(1, &[], &tree, "flake");
-    fixture.push(objects, &[("main", &commit)], &[]).await;
+    let commit = fixture
+        .push_files(&[("flake.nix", FLAKE_NIX)], "flake")
+        .await;
     let path = Fixture::path();
     let summary = async || reads::flake(&fixture.state, &path, None).await;
     assert_eq!(
@@ -3270,8 +2970,6 @@ async fn a_flake_shows_the_binary_cache_as_it_is_now() {
 /// A card compares the lock file with the one before, and says so where one can't be read.
 #[tokio::test]
 async fn lock_cards_never_call_every_input_new() {
-    use crate::server::reads;
-
     let fixture = Fixture::new().await;
     let changed = String::from_utf8(FLAKE_LOCK.to_vec())
         .unwrap()
@@ -3292,11 +2990,8 @@ async fn lock_cards_never_call_every_input_new() {
     let heads = [("main", &merge), ("fixed", &fixed)];
     fixture.push(objects, &heads, &[]).await;
 
-    let path = Fixture::path();
     let cards = async |commit: &Bytes| {
-        let view = reads::diff(&fixture.state, &path, &hex::encode(commit))
-            .await
-            .unwrap();
+        let view = fixture.diff(&hex::encode(commit)).await.unwrap();
         assert!(view.files.iter().any(|file| file.path == "flake.lock"));
         (view.lock_diffs.iter())
             .map(|card| {
@@ -3322,11 +3017,8 @@ async fn large_raw_files_arrive_whole() {
     let text = "a line that repeats\n".repeat(400_000).into_bytes();
     let mut binary = text.clone();
     binary[10] = 0;
-    let mut objects = Objects::new();
     let files: [(&str, &[u8]); 3] = [("binary", &binary), ("noise.png", &noisy), ("text", &text)];
-    let tree = objects.tree(&files);
-    let commit = objects.commit(1, &[], &tree, "large");
-    fixture.push(objects, &[("main", &commit)], &[]).await;
+    fixture.push_files(&files, "large").await;
     let project = fixture.project().await;
     let alice = super::user_with_token(&fixture.state, "alice", false).await;
     let types = [
@@ -3353,10 +3045,7 @@ async fn large_raw_files_arrive_whole() {
 #[tokio::test]
 async fn a_damaged_jj_cache_is_rebuilt() {
     let fixture = Fixture::new().await;
-    let mut objects = Objects::new();
-    let tree = objects.tree(&[("a.txt", b"a\n")]);
-    let a = objects.commit(1, &[], &tree, "a");
-    fixture.push(objects, &[("main", &a)], &[]).await;
+    let a = fixture.push_files(&[("a.txt", b"a\n")], "a").await;
     fixture.snapshot().await;
     let repo = fixture
         .store

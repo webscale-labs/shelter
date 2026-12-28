@@ -38,11 +38,11 @@ use crate::server::error::{ApiError, ApiResult};
 use crate::server::fetch_hosts;
 use crate::server::lock_update::auto_merge::only_updates;
 use crate::server::projects;
-use crate::server::query::statement;
+use crate::server::query::{column, exists, scalar, statement};
 use crate::server::repo::files::{EntryKind, PathRead};
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::secrets::{self, ProjectFetchCredentials};
-use crate::server::storage::{ProjectId as StorageProjectId, now_millis};
+use crate::server::storage::now_millis;
 use crate::server::typeid::{ProjectId, UserId};
 
 /// Standard refusal when a flake pins a private Shelter project without an input grant.
@@ -309,7 +309,7 @@ pub(crate) async fn usable_shelter_pins(
 }
 
 async fn snapshot_of(state: &AppState, project: &ProjectId) -> ApiResult<Snapshot> {
-    let id = StorageProjectId::new(*project.uuid().as_bytes());
+    let id = project.storage_id();
     state.registry.snapshot_by_id(id).await
 }
 
@@ -469,14 +469,11 @@ async fn trusted_pins(
         return Ok(SourcePins::default());
     }
     let trunk = snapshot.resolve("trunk()").await.map_err(ApiError::from)?;
-    let was_trunk = async || {
-        // The indexer queues these jobs only for a push to the default bookmark.
-        let sql = "SELECT 1 FROM sandbox_jobs
-                   WHERE project_id = ? AND commit_id = ? AND kind = 'trunk' LIMIT 1";
-        let row = statement(sql, [project.as_str().into(), commit.into()]);
-        Ok::<_, DbErr>(state.db.query_one_raw(row).await?.is_some())
-    };
-    if trunk.hex() == commit || was_trunk().await? {
+    // The indexer queues these jobs only for a push to the default bookmark.
+    let was_trunk = "SELECT 1 FROM sandbox_jobs
+                     WHERE project_id = ? AND commit_id = ? AND kind = 'trunk' LIMIT 1";
+    let key = [project.as_str().into(), commit.into()];
+    if trunk.hex() == commit || exists(&state.db, was_trunk, key).await? {
         return Ok(pins.clone());
     }
     let locked = match commit_pins(state, snapshot, &trunk, extra_hosts).await {
@@ -602,14 +599,9 @@ pub(crate) async fn inputs_approved_by(
     project: &ProjectId,
     commit: &str,
 ) -> Result<Option<String>, DbErr> {
-    let row = db
-        .query_one_raw(statement(
-            "SELECT u.username FROM ci_input_approvals a JOIN users u ON u.id = a.approved_by
-             WHERE a.project_id = ? AND a.commit_id = ? ORDER BY a.id DESC LIMIT 1",
-            [project.as_str().into(), commit.into()],
-        ))
-        .await?;
-    row.map(|row| row.try_get_by_index(0)).transpose()
+    let sql = "SELECT u.username FROM ci_input_approvals a JOIN users u ON u.id = a.approved_by
+               WHERE a.project_id = ? AND a.commit_id = ? ORDER BY a.id DESC LIMIT 1";
+    scalar(db, sql, [project.as_str().into(), commit.into()]).await
 }
 
 async fn approved_inputs(
@@ -617,19 +609,11 @@ async fn approved_inputs(
     project: &ProjectId,
     commit: &str,
 ) -> ApiResult<Vec<SourcePins>> {
-    let rows = state
-        .db
-        .query_all_raw(statement(
-            "SELECT pins FROM ci_input_approvals WHERE project_id = ? AND commit_id = ?",
-            [project.as_str().into(), commit.into()],
-        ))
-        .await?;
-    rows.into_iter()
-        .map(|row| {
-            let pins: String = row.try_get_by_index(0)?;
-            serde_json::from_str(&pins).map_err(ApiError::internal)
-        })
-        .collect()
+    let sql = "SELECT pins FROM ci_input_approvals WHERE project_id = ? AND commit_id = ?";
+    let rows: Vec<String> =
+        column(&state.db, sql, [project.as_str().into(), commit.into()]).await?;
+    let pins = rows.iter().map(|pins| serde_json::from_str(pins));
+    pins.collect::<Result<_, _>>().map_err(ApiError::internal)
 }
 
 /// The pins whose fetch asks a host that one of the credential host `patterns` covers.
@@ -688,22 +672,17 @@ fn describe(pins: &SourcePins) -> Vec<String> {
 /// The `input` of a commit whose sources were fetched with credentials; else it is a project's ID.
 const SOURCE_FETCH: &str = "source_fetch";
 
-/// The inputs of the jobs of each commit that not every reader of the project may read. The locks say
-/// the same until a project moves, or a credential or a fetch host is removed.
-pub(super) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    db.execute_raw(statement(
-        "CREATE TABLE IF NOT EXISTS ci_restricted_inputs (
+pub(crate) const SCHEMA: &[&str] = &[
+    // The inputs of the jobs of each commit that not every reader of the project may read. The locks
+    // say the same until a project moves, or a credential or a fetch host is removed.
+    "CREATE TABLE IF NOT EXISTS ci_restricted_inputs (
              project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
              commit_id TEXT NOT NULL,
              input TEXT NOT NULL,
              PRIMARY KEY (project_id, commit_id, input)
          ) WITHOUT ROWID",
-        [],
-    ))
-    .await?;
     // What maintainers let one commit fetch: see [`approve_inputs`].
-    db.execute_raw(statement(
-        "CREATE TABLE IF NOT EXISTS ci_input_approvals (
+    "CREATE TABLE IF NOT EXISTS ci_input_approvals (
              id INTEGER PRIMARY KEY,
              project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
              commit_id TEXT NOT NULL,
@@ -711,17 +690,9 @@ pub(super) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              approved_at INTEGER NOT NULL,
              pins TEXT NOT NULL
          )",
-        [],
-    ))
-    .await?;
-    db.execute_raw(statement(
-        "CREATE INDEX IF NOT EXISTS ci_input_approvals_commit
+    "CREATE INDEX IF NOT EXISTS ci_input_approvals_commit
          ON ci_input_approvals (project_id, commit_id)",
-        [],
-    ))
-    .await?;
-    Ok(())
-}
+];
 
 /// The code of a refusal to show or start what [`OutputAudience`] hides.
 pub(crate) const OUTPUT_HIDDEN: &str = "ci_output_hidden";
@@ -770,15 +741,10 @@ impl OutputAudience {
             Err(LockError::Unusable(reason)) => audience.unusable = Some(reason),
             Err(LockError::Internal(error)) => return Err(error),
         }
-        let recorded = state
-            .db
-            .query_all_raw(statement(
-                "SELECT input FROM ci_restricted_inputs WHERE project_id = ? AND commit_id = ?",
-                [project.as_str().into(), commit.into()],
-            ))
-            .await?;
-        for row in recorded {
-            let input: String = row.try_get_by_index(0)?;
+        let recorded =
+            "SELECT input FROM ci_restricted_inputs WHERE project_id = ? AND commit_id = ?";
+        let key = [project.as_str().into(), commit.into()];
+        for input in column::<String, Vec<_>>(&state.db, recorded, key).await? {
             if input == SOURCE_FETCH {
                 audience.contributors_only = true;
             } else {

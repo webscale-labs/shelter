@@ -8,11 +8,12 @@ import { FormErrors, useField, useForm } from "@treatjs/react";
 import { toast } from "sonner";
 
 import { WithAccount, hasAccount, useVisiting } from "@/components/shell/visiting";
+import { ActionForm } from "@/components/action-form";
 import { FieldIssues } from "@/components/field-issues";
 import { LiningFigures } from "@/components/lining-figures";
 import { errorMessage } from "@/components/problem";
 import { Time } from "@/components/time";
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
+import { AlertDialog, AlertDialogAction, AlertDialogContent, AlertDialogFooter, AlertDialogHeader } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -145,12 +146,8 @@ function ThreadCard({
       )}
       <AlertDialog open={deleting !== null} onOpenChange={(open) => { if (!open && !remove.pending) setDeleting(null); }}>
         <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete this comment?</AlertDialogTitle>
-            <AlertDialogDescription>This cannot be undone.</AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={remove.pending}>Cancel</AlertDialogCancel>
+          <AlertDialogHeader title="Delete this comment?">This cannot be undone.</AlertDialogHeader>
+          <AlertDialogFooter pending={remove.pending}>
             <AlertDialogAction disabled={remove.pending} onClick={() => {
               if (deleting) void remove.run(() => deleteProposalThreadComment(path, number, thread.id, deleting), () => setDeleting(null));
             }}>Delete comment</AlertDialogAction>
@@ -166,16 +163,9 @@ function ThreadReply({ path, number, thread }: { path: string; number: number; t
     key: `reply#${thread.id}`,
     initial: { path, number, threadId: thread.id, body: "" },
   });
-  const pathField = useField(form.fields.path);
-  const numberField = useField(form.fields.number);
-  const threadId = useField(form.fields.threadId);
   const body = useField(form.fields.body);
   return (
-    <form {...form.props} className="flex flex-col gap-1.5">
-      {form.hidden}
-      <input {...pathField.input({ type: "hidden" })} />
-      <input {...numberField.input({ type: "hidden" })} />
-      <input {...threadId.input({ type: "hidden" })} />
+    <ActionForm form={form} fields={[form.fields.path, form.fields.number, form.fields.threadId]} className="flex flex-col gap-1.5">
       <Textarea
         {...body.textarea({ rows: 2 })}
         onKeyDown={(event) => {
@@ -195,7 +185,7 @@ function ThreadReply({ path, number, thread }: { path: string; number: number; t
           Reply
         </Button>
       </div>
-    </form>
+    </ActionForm>
   );
 }
 
@@ -693,31 +683,25 @@ export function InterdiffControls({
   // One revision has nothing to compare it with.
   const single = versions.length < 2;
   const items = Object.fromEntries(versions.map((version) => [String(version), <LiningFigures key={version}>{`Rev ${version}`}</LiningFigures>]));
+  const revisionSelect = (label: string, value: number, choices: number[], pick: (version: number) => void) => (
+    <Select<string> items={items} value={String(value)} disabled={single} onValueChange={(next) => next !== null && pick(Number(next))}>
+      <SelectTrigger size="sm" aria-label={label}>
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        {(choices.length ? choices : [value]).map((version) => <SelectItem key={version} value={String(version)}>{items[String(version)]}</SelectItem>)}
+      </SelectContent>
+    </Select>
+  );
 
   return (
     <div className="flex flex-wrap items-center gap-2">
       <span className="text-label">Interdiff</span>
-      <Select<string> items={items} value={String(from)} disabled={single}
-        onValueChange={(next) => next !== null && go(Number(next), to, hideRebaseOnly)}>
-        <SelectTrigger size="sm" aria-label="From revision">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          {(older.length ? older : [from]).map((version) => <SelectItem key={version} value={String(version)}>{items[String(version)]}</SelectItem>)}
-        </SelectContent>
-      </Select>
+      {revisionSelect("From revision", from, older, (version) => go(version, to, hideRebaseOnly))}
       <span aria-hidden className="text-caption text-muted-foreground">
         →
       </span>
-      <Select<string> items={items} value={String(to)} disabled={single}
-        onValueChange={(next) => next !== null && go(from, Number(next), hideRebaseOnly)}>
-        <SelectTrigger size="sm" aria-label="To revision">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          {(newer.length ? newer : [to]).map((version) => <SelectItem key={version} value={String(version)}>{items[String(version)]}</SelectItem>)}
-        </SelectContent>
-      </Select>
+      {revisionSelect("To revision", to, newer, (version) => go(from, version, hideRebaseOnly))}
       <label className="ms-auto flex cursor-pointer items-center gap-1.5 text-caption text-muted-foreground has-data-disabled:cursor-default">
         <Checkbox checked={hideRebaseOnly} disabled={single} onCheckedChange={(checked) => go(from, to, checked === true)} />
         Hide rebase-only changes

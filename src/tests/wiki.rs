@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 use shelter_proto::{ObjectKind, pb};
 use treat::axum::http::StatusCode;
 use treat::extract::{Extract, FromTreatRequest as _};
-use treat::form::{ActionError, ValidatedForm};
+use treat::form::ActionError;
 
+use super::Answer as _;
 use super::auth::signed_in_leah;
 use super::fixture::ProjectFixture;
 use super::objects::{COMMIT_TIME, Objects, change};
@@ -24,7 +25,7 @@ use super::{
 };
 use crate::server::auth::SignedIn;
 use crate::server::compare::signers;
-use crate::server::entities::{project_collaborator, user};
+use crate::server::entities::user;
 use crate::server::enums::{ProjectRole, ProjectVisibility};
 use crate::server::error::ApiError;
 use crate::server::project::Limits;
@@ -36,7 +37,6 @@ use crate::server::server_signing::ServerSigner;
 use crate::server::settings::{self, ProjectDeletionForm};
 use crate::server::settings_wiki::{self, SaveWikiSettings};
 use crate::server::storage::{ProjectPath, next_op};
-use crate::server::typeid::ProjectCollaboratorId;
 use crate::server::wiki::{
     self, LinkKind, PageState, SetUpWikiForm, ShownKind, ShownVersion, ShownWiki, VersionProblem,
     Wiki, WikiView,
@@ -71,8 +71,7 @@ impl Fixture {
             .await;
         let mut objects = Objects::new();
         let code = objects.commit_files(100, &[], "code", &[("main.rs", "fn main() {}\n")]);
-        f.push(objects, vec![update("main", None, Some(&code))])
-            .await;
+        f.push_new(objects, &[("main", &code)]).await;
         Self {
             f,
             maintainer,
@@ -154,10 +153,9 @@ impl Fixture {
 
     pub async fn publish(&self, tag: &str, wiki: Value) {
         let body = json!({ "tag": tag, "title": tag, "wiki": wiki, "publish": true });
-        let (status, release) = self
-            .rest(&self.alice, "POST", "releases", &[], Some(body))
-            .await;
-        assert_eq!(status, StatusCode::CREATED, "{release}");
+        self.post(&self.alice, "releases", body)
+            .await
+            .expect(StatusCode::CREATED);
     }
 
     pub(super) async fn sql(&self, statement: &str) {
@@ -563,7 +561,7 @@ async fn a_release_shows_its_pin_and_a_tag_comes_before_an_id() {
 
     // A draft is no version.
     let body = json!({ "tag": "v9", "title": "v9" });
-    f.rest(&f.alice, "POST", "releases", &[], Some(body)).await;
+    f.post(&f.alice, "releases", body).await;
     fails(&f.version("v9").await, VersionProblem::Unknown);
 }
 
@@ -1004,10 +1002,7 @@ async fn an_open_page_refreshes_when_its_version_moves() {
     f.publish("v1", pin("main")).await;
     refreshed("published");
     let body = json!({ "wiki": pin("old") });
-    let (status, _) = f
-        .rest(&f.alice, "PATCH", "releases/v1", &[], Some(body))
-        .await;
-    assert_eq!(status, StatusCode::OK);
+    f.patch(&f.alice, "releases/v1", body).await.ok();
     refreshed("another version of the release");
     let request = pb::UpdateProjectRequest {
         default_bookmark: Some("old".into()),
@@ -1033,13 +1028,7 @@ async fn the_settings_of_a_wiki_follow_the_roles_of_its_project() {
     let page = commit_nested(&mut objects, 1, &[], &[("README.md", "home\n")]);
     let bookmarks = ["main", "next"].map(|name| update(name, None, Some(&page)));
     push_pack(&app, WIKI, objects.finish(), bookmarks.to_vec()).await;
-    let viewer = async || {
-        Extract::for_test(
-            SignedIn::from_treat_request(&context, &state)
-                .await
-                .unwrap(),
-        )
-    };
+    let viewer = async || super::guard::<SignedIn>(&context, &state).await;
     let shown = async || {
         settings_wiki::wiki_settings(&state, viewer().await, PARENT.into())
             .await
@@ -1048,10 +1037,7 @@ async fn the_settings_of_a_wiki_follow_the_roles_of_its_project() {
     let id = project_id(&wiki).into_string();
     let save = async |id: &str, description: &str, bookmark: &str| {
         // As it is now, also for a viewer whom the page would refuse.
-        let row = projects::find_by_path(&state.db, WIKI)
-            .await
-            .unwrap()
-            .unwrap();
+        let row = super::row(&state, WIKI).await;
         let form = SaveWikiSettings {
             path: PARENT.into(),
             project_id: id.into(),
@@ -1059,9 +1045,7 @@ async fn the_settings_of_a_wiki_follow_the_roles_of_its_project() {
             description: description.into(),
             default_bookmark: bookmark.into(),
         };
-        let form = ValidatedForm::validate(form, &state, &context)
-            .await
-            .unwrap();
+        let form = super::valid(form, &state, &context).await;
         match settings_wiki::save_wiki_settings(&state, viewer().await, form).await {
             Ok(()) => Ok(()),
             Err(ActionError::Error(err)) => Err(err.status().as_u16()),
@@ -1104,18 +1088,11 @@ async fn the_settings_of_a_wiki_follow_the_roles_of_its_project() {
     assert!(shown().await.is_none());
     assert_eq!(save(&id, "Mine", "next").await, Err(403));
 
-    let parent = find_by_path(&state.db, PARENT).await.unwrap().unwrap();
-    project_collaborator::ActiveModel {
-        id: Set(ProjectCollaboratorId::new()),
-        project_id: Set(parent.id),
-        user_id: Set(leah.id.clone()),
-        role: Set(ProjectRole::Maintainer),
-        pending_invite: Set(false),
-        created_at: Set(chrono::Utc::now()),
-    }
-    .insert(&state.db)
-    .await
-    .unwrap();
+    let parent = super::row(&state, PARENT).await;
+    super::collaborator(&parent.id, &leah.id, ProjectRole::Maintainer, false)
+        .insert(&state.db)
+        .await
+        .unwrap();
     assert!(!shown().await.unwrap().can_edit_trunk);
     assert_eq!(save(&id, "Mine", "main").await, Err(403));
     save(&id, "Mine", "next").await.unwrap();
@@ -1128,9 +1105,7 @@ async fn the_settings_of_a_wiki_follow_the_roles_of_its_project() {
         confirmation: WIKI.into(),
         cancel: false,
     };
-    let form = ValidatedForm::validate(form, &state, &context)
-        .await
-        .unwrap();
+    let form = super::valid(form, &state, &context).await;
     let done = settings::change_project_deletion(&state, viewer().await, form).await;
     let Err(ActionError::Error(redirect)) = done else {
         panic!("{done:?}");
@@ -1149,9 +1124,7 @@ async fn the_form_sets_up_a_wiki_and_opens_it() {
     let form = SetUpWikiForm {
         path: PARENT.into(),
     };
-    let form = ValidatedForm::validate(form, &state, &context)
-        .await
-        .unwrap();
+    let form = super::valid(form, &state, &context).await;
     let viewer = SignedIn::from_treat_request(&context, &state)
         .await
         .unwrap();
@@ -1165,8 +1138,9 @@ async fn the_form_sets_up_a_wiki_and_opens_it() {
     let mut row = project_row(&state, PARENT).await;
     row.visibility = Set(ProjectVisibility::Members);
     row.update(&state.db).await.unwrap();
-    let reply = rest(&app, &reader, "GET", WIKI, "raw/main/README.md", &[], None).await;
-    assert_eq!(reply.status, StatusCode::OK);
+    rest(&app, &reader, "GET", WIKI, "raw/main/README.md", &[], None)
+        .await
+        .expect(StatusCode::OK);
 }
 
 /// The router of the web app gives the server the version and page that `wikiHref` was given.

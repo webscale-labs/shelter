@@ -8,6 +8,7 @@ import { reproTone } from "@/components/ci/flake-repro";
 import { ScratchStatus } from "@/components/ci/scratch-workbench";
 import { useLoad, useTask } from "@/components/requests";
 import { SettingsError, SettingsSection } from "@/components/settings-nav";
+import { TextField } from "@/components/text-field";
 import { Time } from "@/components/time";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -90,27 +91,23 @@ function Reproducibility({ path, busy, change }: PartProps) {
         </label>
       </div>
 
-      <div className="grid gap-3 sm:grid-cols-3">
-        <div className="space-y-1">
-          <Label htmlFor="repro-selector">Outputs to check</Label>
-          <Input
-            id="repro-selector"
-            value={form.outputs}
-            onChange={(event) => setEdits({ ...edits, outputs: event.target.value })}
-            placeholder="packages"
-          />
-        </div>
-        <div className="space-y-1">
-          <Label htmlFor="repro-hour">Hour (UTC, 0–23)</Label>
-          <Input
-            id="repro-hour"
-            type="number"
-            min={0}
-            max={23}
-            value={form.hour}
-            onChange={(event) => setEdits({ ...edits, hour: event.target.value })}
-          />
-        </div>
+      <div className="grid gap-3 *:content-start sm:grid-cols-3">
+        <TextField
+          id="repro-selector"
+          label="Outputs to check"
+          value={form.outputs}
+          onChange={(outputs) => setEdits({ ...edits, outputs })}
+          placeholder="packages"
+        />
+        <TextField
+          id="repro-hour"
+          label="Hour (UTC, 0–23)"
+          type="number"
+          min={0}
+          max={23}
+          value={form.hour}
+          onChange={(hour) => setEdits({ ...edits, hour })}
+        />
         <div className="space-y-1">
           <Label htmlFor="repro-dow">Cadence</Label>
           <select

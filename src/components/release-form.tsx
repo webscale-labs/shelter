@@ -5,13 +5,14 @@ import { FormErrors, useField, useFieldArray, useForm } from "@treatjs/react";
 import type { WikiVersion } from "$/release_pins";
 import {
   type ReleaseBuild,
+  type ReleaseForm as ReleaseInput,
   type ReleasePackage,
   deleteReleaseDraft,
   releaseBuilds,
   saveRelease,
 } from "$/releases";
 import { FieldIssues } from "@/components/field-issues";
-import { HiddenFields } from "@/components/hidden-fields";
+import { ActionForm, HiddenFields } from "@/components/action-form";
 import { errorMessage } from "@/components/problem";
 import { useLoad } from "@/components/requests";
 import { WikiVersionField } from "@/components/release-wiki";
@@ -33,14 +34,7 @@ export type RevisionPreview = {
   conflicted: boolean;
 };
 
-type Draft = {
-  tag: string;
-  title: string;
-  notes: string;
-  revision: string;
-  packages: ReleasePackage[];
-  wiki: WikiVersion | null;
-};
+type Draft = Pick<ReleaseInput, "tag" | "title" | "notes" | "revision" | "packages"> & { wiki: WikiVersion | null };
 
 const samePackage = (a: ReleasePackage) => (b: ReleasePackage) => a.attr === b.attr && a.system === b.system;
 
@@ -137,8 +131,10 @@ export function ReleaseForm({
 
   const shown = preview && preview.revision === trimmed ? preview : null;
   return (
-    <form
-      {...form.props}
+    <ActionForm
+      form={form}
+      fields={[form.fields.path, form.fields.draft]}
+      checks={[form.fields.publish]}
       onSubmit={(event) => {
         setPublishing(true);
         publish.set(true);
@@ -146,8 +142,6 @@ export function ReleaseForm({
       }}
       className="flex min-w-0 flex-col"
     >
-      {form.hidden}
-      <HiddenFields fields={[form.fields.path, form.fields.draft]} checks={[form.fields.publish]} />
       {packages.items.map((item) => <HiddenFields key={item.key} fields={[item.fields.attr, item.fields.system]} />)}
       <Card className="gap-4 p-[18px]">
         <div className="grid min-w-0 gap-4 md:grid-cols-2">
@@ -304,6 +298,6 @@ export function ReleaseForm({
           </Button>
         </div>
       </Card>
-    </form>
+    </ActionForm>
   );
 }

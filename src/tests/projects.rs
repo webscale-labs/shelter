@@ -9,8 +9,9 @@ use shelter_proto::pb;
 use treat::axum::Router;
 use treat::axum::http::StatusCode;
 
+use super::Answer as _;
 use super::objects::git_commit;
-use super::{call, create_project, push_pack, server, storage_id, temp_project, update};
+use super::{call, create_project, server, storage_id, temp_project};
 use crate::AppState;
 use crate::server::entities::project;
 use crate::server::enums::ProjectVisibility;
@@ -45,7 +46,7 @@ fn row(
 /// Pushes a first commit to `main` of `alice/demo`.
 async fn push_first(app: &Router) {
     let (pack, commit) = git_commit("first", &[], &[("a.txt", b"a\n", None)]);
-    push_pack(app, PATH, pack, vec![update("main", None, Some(&commit))]).await;
+    super::push_main(app, PATH, pack, &commit).await;
 }
 
 #[tokio::test]
@@ -92,8 +93,9 @@ async fn the_table_follows_edits_moves_and_deletes_and_reconciles_at_start() {
         let app = app.clone();
         let uri = super::project_uri(path);
         async move {
-            let (status, body) = call(&app, "PATCH", &uri, request.encode_to_vec()).await;
-            assert_eq!(status, StatusCode::OK, "{body:?}");
+            call(&app, "PATCH", &uri, request.encode_to_vec())
+                .await
+                .ok();
         }
     };
 
@@ -199,8 +201,9 @@ async fn a_project_that_lost_its_row_belongs_to_the_user_it_is_named_after() {
     );
     assert_ne!(rows[1].owner_id.as_ref(), Some(&later.id));
     let app = super::router(restarted);
-    let reply = super::rest(&app, &alice, "GET", PATH, "proposals", &[], None).await;
-    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    super::rest(&app, &alice, "GET", PATH, "proposals", &[], None)
+        .await
+        .expect(StatusCode::OK);
 }
 
 /// Open pages learn that a project moved or is gone, also one without a wiki or linked proposals.
@@ -214,14 +217,14 @@ async fn pages_refresh_when_their_project_moves_or_goes() {
         path: Some("alice/moved".into()),
         ..Default::default()
     };
-    let (status, body) = call(
+    call(
         &app,
         "PATCH",
         &super::project_uri(PATH),
         request.encode_to_vec(),
     )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
+    .await
+    .ok();
     let moved = stamps();
     assert!(moved[0] > before[0] && moved[1] > before[1]);
     super::delete_project(&state, "alice/moved").await;
@@ -237,7 +240,7 @@ async fn a_slow_load_holds_only_its_own_project_up() {
     for path in [PATH, "alice/other"] {
         create_project(&app, path).await;
         let (pack, commit) = git_commit("first", &[], &[("a.txt", path.as_bytes(), None)]);
-        push_pack(&app, path, pack, vec![update("main", None, Some(&commit))]).await;
+        super::push_main(&app, path, pack, &commit).await;
     }
     let slow = ProjectPath::parse(PATH).unwrap();
     let other = ProjectPath::parse("alice/other").unwrap();

@@ -12,7 +12,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { ACCENT_LINK } from "@/components/text-links";
-import { formatSeconds, formatSize, plural, shortId } from "@/lib/format";
+import { formatCount, formatSeconds, formatSize, plural, shortId } from "@/lib/format";
 import { changeHref, commitRev, projectHref, proposalHref } from "@/lib/project-route";
 
 /** While the evaluation of the tip waits or runs, how often to ask for its result. */
@@ -20,8 +20,6 @@ const POLL_MS = 5_000;
 
 /** Smaller changes of the evaluation cost, in percent, are not highlighted. */
 const NOTABLE_PERCENT = 5;
-
-const counts = new Intl.NumberFormat("en-US");
 
 /** How much more or less evaluating the tip costs than evaluating trunk. */
 function EvalCostView({ cost }: { cost: EvalCost }) {
@@ -31,8 +29,8 @@ function EvalCostView({ cost }: { cost: EvalCost }) {
       ? [{ label: "Eval time", before: before.durationMs, after: after.durationMs, format: formatSeconds }]
       : []),
     { label: "Allocated", before: before.allocatedBytes, after: after.allocatedBytes, format: formatSize },
-    { label: "Thunks", before: before.thunks, after: after.thunks, format: counts.format },
-    { label: "Function calls", before: before.functionCalls, after: after.functionCalls, format: counts.format },
+    { label: "Thunks", before: before.thunks, after: after.thunks, format: formatCount },
+    { label: "Function calls", before: before.functionCalls, after: after.functionCalls, format: formatCount },
     ...(before.peakRssBytes !== null && after.peakRssBytes !== null
       ? [{ label: "Peak RSS", before: before.peakRssBytes, after: after.peakRssBytes, format: formatSize }]
       : []),
@@ -62,7 +60,7 @@ function EvalCostView({ cost }: { cost: EvalCost }) {
                       rounded >= NOTABLE_PERCENT ? "warning" : rounded <= -NOTABLE_PERCENT ? "success" : "neutral"
                     }
                   >
-                    <LiningFigures>{`${rounded > 0 ? "+" : "−"}${counts.format(Math.abs(rounded))}%`}</LiningFigures>
+                    <LiningFigures>{`${rounded > 0 ? "+" : "−"}${formatCount(Math.abs(rounded))}%`}</LiningFigures>
                   </Badge>
                 )}
               </dd>

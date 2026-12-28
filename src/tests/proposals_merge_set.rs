@@ -6,21 +6,23 @@ use std::sync::Arc;
 use bytes::Bytes;
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait as _, ActiveValue::Set, ColumnTrait as _, ConnectionTrait as _,
-    EntityTrait as _, IntoActiveModel as _, QueryFilter as _,
+    ActiveModelTrait as _, ActiveValue::Set, ColumnTrait as _, EntityTrait as _,
+    IntoActiveModel as _, QueryFilter as _,
 };
 use serde_json::{Value, json};
 use shelter_proto::{ObjectKind, pb};
+use shelter_testing::assert_contains;
 use ssh_key::PrivateKey;
 use treat::axum::http::StatusCode;
-use treat::extract::{Extract, FromTreatRequest as _};
 
+use super::Answer as _;
 use super::auth::signed_in_leah;
+use super::execute;
 use super::objects::{COMMIT_TIME, Objects, change, commit_body};
-use super::proposals_links::{API, Fixture, WEB, assert_refused};
+use super::proposals_links::{API, Fixture, WEB};
 use super::proposals_merge::{concurrent_pusher, eventually, wait_at};
 use super::signing::{key, public_line, sign};
-use super::{TestStore, TestUser, code, project_row, rest, update};
+use super::{TestStore, TestUser, project_row, rest, update};
 use crate::server::auth::SignedIn;
 use crate::server::entities::{
     issue, project_collaborator, proposal_link, proposal_merge_group, user, work_item,
@@ -29,15 +31,13 @@ use crate::server::enums::{
     IssueState, ProjectRole, ProposalLinkKind, ProposalMergeStrategy, ProposalState, WorkItemKind,
 };
 use crate::server::error::ApiError;
-use crate::server::projects::find_by_path;
 use crate::server::proposals::links::{ConfirmedMerge, MAX_LINKS, MAX_SET};
 use crate::server::proposals::merge::{MergeOptions, hooks};
 use crate::server::proposals::{rows, rpc};
 use crate::server::push;
-use crate::server::query::statement;
 use crate::server::signing_keys;
 use crate::server::storage::ProjectPath;
-use crate::server::typeid::{IssueId, ProjectCollaboratorId, ProposalId, WorkItemId};
+use crate::server::typeid::{IssueId, ProposalId, WorkItemId};
 
 /// The plan of merging proposal `#number` of the project at `path` as `caller`.
 async fn plan(f: &Fixture, caller: &TestUser, path: &str, number: u8) -> Value {
@@ -192,7 +192,7 @@ async fn a_chain_merges_dependencies_first() {
             Some(json!({ "proposals": [] })),
         )
         .await;
-    assert_refused((status, body), StatusCode::CONFLICT, "proposal_merged");
+    (status, body).refused(StatusCode::CONFLICT, "proposal_merged");
 }
 
 #[tokio::test]
@@ -236,9 +236,9 @@ async fn a_set_needs_the_right_to_merge_every_proposal() {
 
     let (status, body) = merge(&f, &f.alice, WEB, 1, &set).await;
     let message = body["message"].as_str().unwrap();
-    assert!(message.contains("bob/api#1"), "{message}");
+    assert_contains(message, "bob/api#1");
     assert_eq!(body["details"]["proposals"], set["proposals"]);
-    assert_refused((status, body), StatusCode::CONFLICT, "not_mergeable");
+    (status, body).refused(StatusCode::CONFLICT, "not_mergeable");
     assert_eq!(mains(&f).await, before);
     assert_eq!(state(&f, WEB, 2).await, "open");
 }
@@ -253,7 +253,7 @@ async fn a_changed_set_merges_nothing_until_it_is_confirmed_again() {
     let before = mains(&f).await;
     let refused = async |set: &Value| {
         let refused = merge(&f, &f.dave, WEB, 1, set).await;
-        assert_refused(refused, StatusCode::CONFLICT, "stale_state");
+        refused.refused(StatusCode::CONFLICT, "stale_state");
         assert_eq!(mains(&f).await, before);
         assert_eq!(state(&f, API, 1).await, "open");
     };
@@ -346,7 +346,7 @@ async fn a_failure_of_the_first_merge_is_the_error_of_the_call() {
     hooks::BEFORE_PUBLISH.lock().remove(api);
     let message = body["message"].as_str().unwrap();
     assert!(message.starts_with("bob/api-first#1: "), "{message}");
-    assert_refused((status, body), StatusCode::CONFLICT, "stale_state");
+    (status, body).refused(StatusCode::CONFLICT, "stale_state");
     assert_eq!(mains(&f).await, before);
     assert_eq!(state(&f, web, 1).await, "open");
 }
@@ -369,14 +369,13 @@ async fn a_conflict_in_the_middle_keeps_what_merged_and_the_rest_merges_later() 
         ["bob/api#1", "bob/api#2", "alice/web#1"]
     );
     let web_main = main_of(&f, WEB).await;
-    let (status, result) = merge(&f, &f.dave, WEB, 1, &set).await;
-    assert_eq!(status, StatusCode::OK, "{result}");
+    let result = merge(&f, &f.dave, WEB, 1, &set).await.ok();
     assert_eq!(names(&result["merged"]), ["bob/api#1"]);
     let failed = &result["failed"];
     assert_eq!(names(&json!([failed["proposal"]])), ["bob/api#2"]);
     assert_eq!(failed["error"]["code"], "merge_conflict");
     let message = failed["error"]["message"].as_str().unwrap();
-    assert!(message.contains("p1.txt"), "{message}");
+    assert_contains(message, "p1.txt");
     assert_eq!(names(&result["not_tried"]), ["alice/web#1"]);
     let states = [
         state(&f, API, 1).await,
@@ -392,7 +391,7 @@ async fn a_conflict_in_the_middle_keeps_what_merged_and_the_rest_merges_later() 
     assert_eq!(names(&set["proposals"]), ["bob/api#2", "alice/web#1"]);
     assert_eq!(errors(&set), ["merge_conflict", ""], "{set}");
     let refused = merge(&f, &f.dave, WEB, 1, &set).await;
-    assert_refused(refused, StatusCode::CONFLICT, "not_mergeable");
+    refused.refused(StatusCode::CONFLICT, "not_mergeable");
     assert_eq!(mains(&f).await, before);
 
     push_again(&f, API, 2, &[("a.txt", "a\n"), ("p1.txt", "both\n")]).await;
@@ -428,11 +427,10 @@ async fn a_closed_dependency_blocks_the_set_until_its_link_is_removed() {
     assert_eq!(names(&gate["unmerged"]), ["bob/api#1"]);
     assert_eq!(gate["unmerged"][0]["state"], "closed");
     let refused = merge(&f, &f.dave, WEB, 1, &set).await;
-    assert_refused(refused, StatusCode::CONFLICT, "not_mergeable");
+    refused.refused(StatusCode::CONFLICT, "not_mergeable");
     assert_eq!(mains(&f).await, before);
 
-    let (status, body) = f.unlink(WEB, &f.alice, 2, "bob/api/1").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    f.unlink(WEB, &f.alice, 2, "bob/api/1").await.ok();
     let set = plan(&f, &f.dave, WEB, 1).await;
     let order = ["alice/web#2", "alice/web#1"];
     assert_all_merged(merge(&f, &f.dave, WEB, 1, &set).await, &order);
@@ -462,8 +460,9 @@ async fn a_stack_lands_each_change_once() {
     super::push_pack(&f.app, WEB, objects.finish(), updates).await;
     for bookmark in ["first", "second"] {
         let body = json!({ "title": bookmark, "source": { "bookmark": bookmark } });
-        let (status, detail) = f.at(WEB, &f.alice, "POST", "proposals", Some(body)).await;
-        assert_eq!(status, StatusCode::CREATED, "{detail}");
+        f.at(WEB, &f.alice, "POST", "proposals", Some(body))
+            .await
+            .expect(StatusCode::CREATED);
     }
     f.linked(WEB, 2, "#1", "depends_on").await;
     let set = plan(&f, &f.dave, WEB, 2).await;
@@ -495,10 +494,9 @@ async fn a_set_on_a_squashed_proposal_lands_each_change_once() {
     f.linked(WEB, 2, "#1", "depends_on").await;
     f.linked(WEB, 3, "#2", "depends_on").await;
     let body = json!({ "head_commit_id": hex::encode(&two), "strategy": "squash" });
-    let (status, merged) = f
-        .at(WEB, &f.dave, "POST", "proposals/1/merge", Some(body))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{merged}");
+    f.at(WEB, &f.dave, "POST", "proposals/1/merge", Some(body))
+        .await
+        .ok();
 
     let set = plan(&f, &f.dave, WEB, 3).await;
     let order = ["alice/web#2", "alice/web#3"];
@@ -519,28 +517,20 @@ async fn a_request_for_another_set_evaluates_nothing() {
     f.open(API, &f.bob, 1).await;
     f.linked(WEB, 1, "bob/api#1", "depends_on").await;
     // An evaluation of the dependency would fail with an internal error.
-    let row = find_by_path(&f.state.db, API).await.unwrap().unwrap();
+    let row = super::row(&f.state, API).await;
     let row = rows::by_number(&f.state.db, &row.id, 1)
         .await
         .unwrap()
         .unwrap();
     let broken = "UPDATE proposal_revisions SET head_commit_id = 'broken' WHERE proposal_id = ?";
-    f.state
-        .db
-        .execute_raw(statement(broken, [row.proposal.id.as_str().into()]))
-        .await
-        .unwrap();
+    execute(&f.state.db, broken, [row.proposal.id.as_str().into()]).await;
     let broken = "UPDATE proposals SET source_ref = 'gone' WHERE id = ?";
-    f.state
-        .db
-        .execute_raw(statement(broken, [row.proposal.id.as_str().into()]))
-        .await
-        .unwrap();
+    execute(&f.state.db, broken, [row.proposal.id.as_str().into()]).await;
     let body = json!({ "proposals": [] });
     let refused = f
         .at(WEB, &f.dave, "POST", "proposals/1/merge-set", Some(body))
         .await;
-    assert_refused(refused, StatusCode::CONFLICT, "stale_state");
+    refused.refused(StatusCode::CONFLICT, "stale_state");
 }
 
 #[tokio::test]
@@ -549,14 +539,14 @@ async fn links_and_sets_have_a_largest_size() {
     f.open(WEB, &f.alice, 1).await;
     f.open(API, &f.bob, 1).await;
     f.open(API, &f.bob, 2).await;
-    let project = find_by_path(&f.state.db, API).await.unwrap().unwrap().id;
+    let project = super::project_id(&f.state, API).await;
     let row = rows::by_number(&f.state.db, &project, 1)
         .await
         .unwrap()
         .unwrap()
         .proposal;
     // Copies of a proposal, each of which the one before depends on.
-    let from = find_by_path(&f.state.db, WEB).await.unwrap().unwrap().id;
+    let from = super::project_id(&f.state, WEB).await;
     let from = rows::by_number(&f.state.db, &from, 1)
         .await
         .unwrap()
@@ -596,7 +586,7 @@ async fn links_and_sets_have_a_largest_size() {
         let resource = "proposals/1/merge-set";
         let reply = rest(&f.app, &f.dave, "POST", WEB, resource, query, body).await;
         let answer = (reply.status, reply.json());
-        assert_refused(answer, StatusCode::UNPROCESSABLE_ENTITY, "set_too_large");
+        answer.refused(StatusCode::UNPROCESSABLE_ENTITY, "set_too_large");
     };
     refused(Value::Null).await;
     refused(json!({ "proposals": [] })).await;
@@ -608,7 +598,7 @@ async fn links_and_sets_have_a_largest_size() {
     let refused = f
         .at(WEB, &f.alice, "POST", "proposals/1/links", Some(body))
         .await;
-    assert_refused(refused, StatusCode::CONFLICT, "too_many_links");
+    refused.refused(StatusCode::CONFLICT, "too_many_links");
 }
 
 async fn link(f: &Fixture, from: &ProposalId, to: &ProposalId, kind: ProposalLinkKind) {
@@ -633,7 +623,7 @@ async fn a_draft_in_the_set_blocks_it() {
     let set = plan(&f, &f.dave, WEB, 1).await;
     assert_eq!(errors(&set), ["not_mergeable", ""], "{set}");
     let refused = merge(&f, &f.dave, WEB, 1, &set).await;
-    assert_refused(refused, StatusCode::CONFLICT, "not_mergeable");
+    refused.refused(StatusCode::CONFLICT, "not_mergeable");
     assert_eq!(mains(&f).await, before);
 }
 
@@ -646,8 +636,7 @@ async fn a_set_lands_all_groups_of_its_proposals() {
     f.merged(API, 1).await;
 
     let cut = format!("proposals/1/cuts/{}", change(21));
-    let (status, body) = f.at(WEB, &f.alice, "DELETE", &cut, None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    f.at(WEB, &f.alice, "DELETE", &cut, None).await.ok();
     let set = plan(&f, &f.dave, WEB, 1).await;
     let groups = |index: usize| {
         let proposal = &set["proposals"][index];
@@ -657,8 +646,7 @@ async fn a_set_lands_all_groups_of_its_proposals() {
     assert_eq!([groups(0), groups(1)], [(1, 1), (0, 1)]);
 
     // The groups change after the plan, but not what merges.
-    let (status, body) = f.at(WEB, &f.alice, "PUT", &cut, None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    f.at(WEB, &f.alice, "PUT", &cut, None).await.ok();
     let order = ["bob/api#1", "alice/web#1"];
     assert_all_merged(merge(&f, &f.dave, WEB, 1, &set).await, &order);
     for path in [WEB, API] {
@@ -741,14 +729,9 @@ async fn a_merge_set_names_every_proposal_with_its_head() {
         None,
         Some(json!({ "proposals": [{ "path": WEB, "number": 1 }] })),
     ] {
-        let (status, body) = f
-            .at(WEB, &f.dave, "POST", "proposals/1/merge-set", body)
-            .await;
-        assert_eq!(
-            (status, code(&body)),
-            (StatusCode::BAD_REQUEST, "bad_json"),
-            "{body}"
-        );
+        f.at(WEB, &f.dave, "POST", "proposals/1/merge-set", body)
+            .await
+            .refused(StatusCode::BAD_REQUEST, "bad_json");
     }
     assert_eq!(mains(&f).await, before);
     // Without dependencies the set is the proposal alone.
@@ -758,7 +741,7 @@ async fn a_merge_set_names_every_proposal_with_its_head() {
 
 /// The ID of proposal `#number` of the project at `path`.
 async fn id_of(f: &Fixture, path: &str, number: i32) -> ProposalId {
-    let project = find_by_path(&f.state.db, path).await.unwrap().unwrap();
+    let project = super::row(&f.state, path).await;
     let row = rows::by_number(&f.state.db, &project.id, number)
         .await
         .unwrap();
@@ -773,8 +756,10 @@ async fn propose(f: &Fixture, path: &str, number: u8, bookmark: &str, to: &str) 
         "source": { "bookmark": bookmark },
         "to_bookmark": to,
     });
-    let (status, detail) = f.at(path, &f.alice, "POST", "proposals", Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED, "{detail}");
+    let detail = f
+        .at(path, &f.alice, "POST", "proposals", Some(body))
+        .await
+        .expect(StatusCode::CREATED);
     assert_eq!(detail["proposal"]["number"], number);
 }
 
@@ -835,8 +820,7 @@ async fn a_dropped_call_of_the_web_stops_neither_a_merge_nor_a_set() {
         let mut row = project_row(&state, path).await;
         row.trunk_merge_approvals_required = Set(0);
         row.update(&state.db).await.unwrap();
-        let mut objects = Objects::new();
-        let trunk = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
+        let (mut objects, trunk) = Objects::trunk(&[("a.txt", "a\n")]);
         head = objects.commit_files(11, &[&trunk], "p", &[("a.txt", "b\n")]);
         let updates = vec![
             update("main", None, Some(&trunk)),
@@ -844,18 +828,13 @@ async fn a_dropped_call_of_the_web_stops_neither_a_merge_nor_a_set() {
         ];
         super::push_pack(&app, path, objects.finish(), updates).await;
         let body = json!({ "title": "P1", "source": { "bookmark": "p1" } });
-        let reply = rest(&app, &leah, "POST", path, "proposals", &[], Some(body)).await;
-        assert_eq!(reply.status, StatusCode::CREATED);
+        rest(&app, &leah, "POST", path, "proposals", &[], Some(body))
+            .await
+            .expect(StatusCode::CREATED);
     }
-    let viewer = async || {
-        Extract::for_test(
-            SignedIn::from_treat_request(&context, &state)
-                .await
-                .unwrap(),
-        )
-    };
+    let viewer = async || super::guard::<SignedIn>(&context, &state).await;
     let merged = async |path: &str| {
-        let project = find_by_path(&state.db, path).await.unwrap().unwrap();
+        let project = super::row(&state, path).await;
         let row = rows::by_number(&state.db, &project.id, 1).await.unwrap();
         row.unwrap().proposal.state == ProposalState::Merged
     };
@@ -1045,15 +1024,8 @@ async fn a_user_who_loses_their_rights_merges_no_more_of_the_set() {
         f.linked(web, 1, "#2", "depends_on").await;
         f.linked(web, 1, &format!("{api}#1"), "depends_on").await;
         // Dave is a server admin; alice owns web, and has a role in api.
-        let project = find_by_path(&f.state.db, api).await.unwrap().unwrap();
-        let collaborator = project_collaborator::ActiveModel {
-            id: Set(ProjectCollaboratorId::new()),
-            project_id: Set(project.id),
-            user_id: Set(f.alice.id.clone()),
-            role: Set(ProjectRole::Admin),
-            pending_invite: Set(false),
-            created_at: Set(Utc::now()),
-        };
+        let project = super::row(&f.state, api).await;
+        let collaborator = super::collaborator(&project.id, &f.alice.id, ProjectRole::Admin, false);
         let collaborator = collaborator.insert(&f.state.db).await.unwrap();
         let caller = if matches!(how, Lost::Role) {
             &f.alice
@@ -1163,7 +1135,7 @@ async fn a_check_does_not_outlive_an_earlier_merge_into_the_same_bookmark() {
         );
         let before = mains(&f).await;
         let refused = merge(&f, &f.dave, web, number, &planned).await;
-        assert_refused(refused, StatusCode::CONFLICT, "not_mergeable");
+        refused.refused(StatusCode::CONFLICT, "not_mergeable");
         assert_eq!(mains(&f).await, before);
     }
 
@@ -1179,7 +1151,7 @@ async fn a_check_does_not_outlive_an_earlier_merge_into_the_same_bookmark() {
         let (status, body) = merge_alone(&f, web, number).await;
         let checks = &body["details"]["groups"][0]["checks"];
         assert_eq!(checks["status"], "missing", "{body}");
-        assert_refused((status, body), StatusCode::CONFLICT, "not_mergeable");
+        (status, body).refused(StatusCode::CONFLICT, "not_mergeable");
     }
     passed_check(&f, web, 3).await;
     assert_all_merged(
@@ -1230,9 +1202,9 @@ async fn a_set_with_user_keys_only_takes_what_lands_without_a_rewrite() {
     let set = plan(&f, &f.dave, web, 3).await;
     assert_eq!(errors(&set), ["", "", "signature_required"], "{set}");
     let why = reason(&set, 2);
-    assert!(why.contains("rebase #3 onto #2"), "{why}");
+    assert_contains(why, "rebase #3 onto #2");
     let refused = merge(&f, &f.dave, web, 3, &set).await;
-    assert_refused(refused, StatusCode::CONFLICT, "not_mergeable");
+    refused.refused(StatusCode::CONFLICT, "not_mergeable");
     assert_eq!(main_of(&f, web).await, trunk);
 
     // #2 is stacked on #1, so both land as they are.
@@ -1242,7 +1214,7 @@ async fn a_set_with_user_keys_only_takes_what_lands_without_a_rewrite() {
     assert_eq!(main_of(&f, web).await, above);
     // And #3 fails, as the plan said.
     let refused = merge_alone(&f, web, 3).await;
-    assert_refused(refused, StatusCode::CONFLICT, "not_mergeable");
+    refused.refused(StatusCode::CONFLICT, "not_mergeable");
 }
 
 #[tokio::test]
@@ -1274,10 +1246,10 @@ async fn proposals_that_need_each_other_are_an_internal_error() {
         let query = [("dry_run", "true")];
         let reply = rest(&f.app, &f.dave, "POST", WEB, &resource, &query, None).await;
         let reply = (reply.status, reply.json());
-        assert_refused(reply, StatusCode::INTERNAL_SERVER_ERROR, "internal");
+        reply.refused(StatusCode::INTERNAL_SERVER_ERROR, "internal");
         let body = json!({ "proposals": proposals });
         let reply = f.at(WEB, &f.dave, "POST", &resource, Some(body)).await;
-        assert_refused(reply, StatusCode::INTERNAL_SERVER_ERROR, "internal");
+        reply.refused(StatusCode::INTERNAL_SERVER_ERROR, "internal");
     }
     assert_eq!(mains(&f).await, before);
     assert_eq!(state(&f, API, 2).await, "open");
@@ -1291,7 +1263,7 @@ async fn a_set_closes_the_issues_of_its_proposals() {
     f.linked(WEB, 1, "bob/api#1", "depends_on").await;
     let mut issues = Vec::new();
     for path in [WEB, API] {
-        let project = find_by_path(&f.state.db, path).await.unwrap().unwrap();
+        let project = super::row(&f.state, path).await;
         for number in [40, 41] {
             let item = work_item::ActiveModel {
                 id: Set(WorkItemId::new()),
@@ -1318,8 +1290,9 @@ async fn a_set_closes_the_issues_of_its_proposals() {
         }
         // Each proposal closes one of the two issues of its project.
         let patch = Some(json!({ "closes": [40] }));
-        let (status, body) = f.at(path, &f.dave, "PATCH", "proposals/1", patch).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        f.at(path, &f.dave, "PATCH", "proposals/1", patch)
+            .await
+            .ok();
     }
 
     let set = plan(&f, &f.dave, WEB, 1).await;

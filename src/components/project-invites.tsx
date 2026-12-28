@@ -2,7 +2,7 @@
 
 import { FormErrors, useForm } from "@treatjs/react";
 import { answerProjectInvite, type ProjectInvite } from "$/collaborators";
-import { HiddenFields } from "@/components/hidden-fields";
+import { ActionForm } from "@/components/action-form";
 import { Time } from "@/components/time";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -38,11 +38,9 @@ function Answer({ invite, accept }: { invite: ProjectInvite; accept: boolean }) 
   const form = useForm(answerProjectInvite, { key: `${invite.id}:${accept}`, initial: { inviteId: invite.id, accept } });
   const label = accept ? "Accept" : "Decline";
   return (
-    <form {...form.props}>
-      {form.hidden}
-      <HiddenFields fields={[form.fields.inviteId]} checks={[form.fields.accept]} />
+    <ActionForm form={form} fields={[form.fields.inviteId]} checks={[form.fields.accept]}>
       <Button type="submit" variant={accept ? undefined : "secondary"} disabled={form.pending} aria-label={`${label} the invite to ${invite.path}`}>{label}</Button>
       <FormErrors form={form} />
-    </form>
+    </ActionForm>
   );
 }

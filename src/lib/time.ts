@@ -20,7 +20,7 @@ const UNITS = [
   [60, "minute"],
 ] as const;
 
-export type RelativeStyle = keyof typeof RELATIVE;
+type RelativeStyle = keyof typeof RELATIVE;
 
 /** "Mar 4, 2026". */
 export function formatDate(value: string): string {

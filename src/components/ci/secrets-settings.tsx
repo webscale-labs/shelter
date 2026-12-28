@@ -14,6 +14,7 @@ import { deleteProjectSecret, projectSecretAudit, projectSecrets, upsertProjectS
 import { setPinUpdatesManualOnly } from "$/settings";
 import { useLoad, useTask } from "@/components/requests";
 import { SettingsError, SettingsSection } from "@/components/settings-nav";
+import { TextField } from "@/components/text-field";
 import { Time } from "@/components/time";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -85,13 +86,15 @@ export function SecretsSettingsSection({
     });
   };
 
+  const removal = (label: string, remove: () => Promise<void>) => (
+    <Button type="button" variant="secondary" size="sm" disabled={busy} onClick={() => void run(remove)}>{label}</Button>
+  );
+
   return (
     <SettingsSection
       id="secrets"
       title="Secrets & Nix inputs"
-      description={
-        <p className="text-caption text-muted-foreground">A saved secret can’t be shown again. HTTP tokens never enter a VM.</p>
-      }
+      description="A saved secret can’t be shown again. HTTP tokens never enter a VM."
     >
       {error && <SettingsError>{error}</SettingsError>}
       {secrets.error && <SettingsError>The secrets could not be loaded: {secrets.error}</SettingsError>}
@@ -127,18 +130,10 @@ export function SecretsSettingsSection({
                     )}
                   </p>
                 </div>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => void run(async () => {
-                    await deleteProjectSecret(path, secret.name);
-                    reloadSecrets();
-                  })}
-                >
-                  Remove
-                </Button>
+                {removal("Remove", async () => {
+                  await deleteProjectSecret(path, secret.name);
+                  reloadSecrets();
+                })}
               </li>
             ))}
           </ul>
@@ -176,18 +171,10 @@ export function SecretsSettingsSection({
                   {host.host}
                   {host.allowPrivate && <Badge size="sm" tone="warning">private IP approved</Badge>}
                 </span>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => void run(async () => {
-                    await deleteProjectFetchHost(path, host.host);
-                    hosts.reload();
-                  })}
-                >
-                  Remove
-                </Button>
+                {removal("Remove", async () => {
+                  await deleteProjectFetchHost(path, host.host);
+                  hosts.reload();
+                })}
               </li>
             ))}
           </ul>
@@ -213,18 +200,10 @@ export function SecretsSettingsSection({
             {grants.data.map((grant) => (
               <li key={grant.consumerProjectId} className="flex items-center justify-between gap-2 px-3 py-2">
                 <span className="font-mono">{grant.consumerPath ?? "A project that you can't read"}</span>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => void run(async () => {
-                    await revokeProjectInput(path, grant.consumerProjectId);
-                    grants.reload();
-                  })}
-                >
-                  Revoke
-                </Button>
+                {removal("Revoke", async () => {
+                  await revokeProjectInput(path, grant.consumerProjectId);
+                  grants.reload();
+                })}
               </li>
             ))}
           </ul>
@@ -296,10 +275,7 @@ function SecretForm({ path, busy, error, run, onSaved }: {
     <form className="grid gap-2.5 rounded-md border p-3" onSubmit={save}>
       <p className="text-caption font-semibold">Add or replace secret</p>
       <div className="grid gap-2 sm:grid-cols-2">
-        <div className="grid gap-1">
-          <Label htmlFor="secret-name">Name</Label>
-          <Input id="secret-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="GITHUB_TOKEN" required />
-        </div>
+        <TextField id="secret-name" label="Name" value={name} onChange={setName} placeholder="GITHUB_TOKEN" required />
         <div className="grid gap-1">
           <Label htmlFor="secret-kind">Kind</Label>
           <select id="secret-kind" className={selectClass} value={kind} onChange={(event) => setKind(event.target.value as ProjectSecretKind)}>
@@ -315,15 +291,13 @@ function SecretForm({ path, busy, error, run, onSaved }: {
           </select>
         </div>
         {kind !== "file" && (
-          <div className="grid gap-1">
-            <Label htmlFor="secret-hosts">Allowed hosts (comma-separated)</Label>
-            <Input
-              id="secret-hosts"
-              value={allowedHosts}
-              onChange={(event) => setAllowedHosts(event.target.value)}
-              placeholder={kind === "ssh_key" ? "web1.example.com" : "github.com:443, api.github.com:443"}
-            />
-          </div>
+          <TextField
+            id="secret-hosts"
+            label="Allowed hosts (comma-separated)"
+            value={allowedHosts}
+            onChange={setAllowedHosts}
+            placeholder={kind === "ssh_key" ? "web1.example.com" : "github.com:443, api.github.com:443"}
+          />
         )}
       </div>
       {availability === "source_fetch" && (
@@ -334,19 +308,12 @@ function SecretForm({ path, busy, error, run, onSaved }: {
       )}
       {kind === "http_header" ? (
         <>
-          <div className="grid gap-1">
-            <Label htmlFor="secret-header">HTTP header name (optional; defaults to authorization)</Label>
-            <Input id="secret-header" value={headerName} onChange={(event) => setHeaderName(event.target.value)} placeholder="authorization" />
-          </div>
+          <TextField id="secret-header" label="HTTP header name (optional; defaults to authorization)"
+            value={headerName} onChange={setHeaderName} placeholder="authorization" />
           <div className="grid gap-2 sm:grid-cols-2">
-            <div className="grid gap-1">
-              <Label htmlFor="secret-value">Secret value (write-only)</Label>
-              <Input id="secret-value" type="password" autoComplete="off" value={value} onChange={(event) => setValue(event.target.value)} required />
-            </div>
-            <div className="grid gap-1">
-              <Label htmlFor="secret-dry-run">Dry-run value for scratch runs (optional)</Label>
-              <Input id="secret-dry-run" autoComplete="off" value={dryRunValue} onChange={(event) => setDryRunValue(event.target.value)} placeholder="Without one, dry runs only record its requests" />
-            </div>
+            <TextField id="secret-value" label="Secret value (write-only)" type="password" autoComplete="off" value={value} onChange={setValue} required />
+            <TextField id="secret-dry-run" label="Dry-run value for scratch runs (optional)" autoComplete="off"
+              value={dryRunValue} onChange={setDryRunValue} placeholder="Without one, dry runs only record its requests" />
           </div>
         </>
       ) : (

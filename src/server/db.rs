@@ -7,6 +7,7 @@ use sea_orm::{
 };
 use treat::assets::sqlx::SqlitePool;
 
+use crate::server::auth::ShelterUsers;
 use crate::server::entities::{
     issue, issue_assignee, issue_type, issue_type_form_field, issue_type_label, issue_upvote,
     label, listed_admin, project, project_collaborator, project_deploy_setting, project_fetch_host,
@@ -18,12 +19,26 @@ use crate::server::entities::{
     server_signing_key, signing_key, thread_comment, user, work_item, work_item_label,
 };
 use crate::server::query::statement;
+use crate::server::storage::Storage;
 use crate::server::typeid::ProjectId;
+use crate::server::{
+    ci_automation, ci_bisect, ci_debug, ci_repro, ci_runners, ci_schedules, ci_scratch,
+    ci_shelter_pins, lock_update, nix_ecosystem, proposals, scip_index,
+};
 
 /// Wraps Shelter's existing SQLite pool (shared with Treat Assets and VCS storage) as a
 /// SeaORM [`DatabaseConnection`].
 pub fn connect_sqlite(pool: SqlitePool) -> DatabaseConnection {
     SqlxSqliteConnector::from_sqlx_sqlite_pool(pool)
+}
+
+/// The database of `storage` for a subcommand, with all tables, also those of Treat Auth, which the
+/// queries about users and runners ask for bans: the server may never have run yet.
+pub(crate) async fn for_command(storage: &Storage) -> anyhow::Result<DatabaseConnection> {
+    let db = connect_sqlite(storage.pool().clone());
+    sync_schema(&db).await?;
+    treat_auth::Auth::<ShelterUsers>::migrate(storage.pool()).await?;
+    Ok(db)
 }
 
 /// A transaction that takes SQLite's write lock up front, for all that read and then write: a deferred
@@ -82,18 +97,25 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         .register(proposal_event::Entity)
         .sync(db)
         .await?;
-    crate::server::ci_automation::sync_schema(db).await?;
-    crate::server::ci_shelter_pins::sync_schema(db).await?;
-    crate::server::ci_runners::sync_schema(db).await?;
-    crate::server::ci_schedules::sync_schema(db).await?;
-    crate::server::ci_scratch::sync_schema(db).await?;
-    crate::server::ci_debug::sync_schema(db).await?;
-    crate::server::ci_repro::sync_schema(db).await?;
-    crate::server::scip_index::sync_schema(db).await?;
-    crate::server::lock_update::schedule::sync_schema(db).await?;
-    crate::server::nix_ecosystem::sync_schema(db).await?;
-    crate::server::proposals::pins::sync_schema(db).await?;
-    crate::server::ci_bisect::sync_schema(db).await?;
+    // The tables without an entity. Their foreign keys lead to tables of entities or of the same module.
+    for tables in [
+        ci_automation::SCHEMA,
+        ci_shelter_pins::SCHEMA,
+        ci_runners::SCHEMA,
+        ci_schedules::SCHEMA,
+        ci_scratch::SCHEMA,
+        ci_debug::SCHEMA,
+        ci_repro::SCHEMA,
+        scip_index::SCHEMA,
+        lock_update::schedule::SCHEMA,
+        nix_ecosystem::SCHEMA,
+        proposals::pins::SCHEMA,
+        ci_bisect::SCHEMA,
+    ] {
+        for sql in tables {
+            db.execute_unprepared(sql).await?;
+        }
+    }
     // `#[sea_orm::model]` only declares single-column indexes; sync leaves non-unique indexes it
     // does not know about in place.
     db.execute(

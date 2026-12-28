@@ -20,7 +20,7 @@ import {
   submitProposalReview,
 } from "$/proposals/rpc";
 import { FieldIssues } from "@/components/field-issues";
-import { HiddenFields } from "@/components/hidden-fields";
+import { ActionForm } from "@/components/action-form";
 import { LiningFigures } from "@/components/lining-figures";
 import { errorMessage } from "@/components/problem";
 import { SingleToggleGroup } from "@/components/ui/single-toggle-group";
@@ -103,22 +103,14 @@ function ProposalEditForm({ path, detail, onDone }: { path: string; detail: Prop
       openedTitle: detail.proposal.title, openedBody: detail.body, openedCloses: closes,
     },
   });
-  const pathField = useField(form.fields.path);
-  const number = useField(form.fields.number);
   const title = useField(form.fields.title);
   const body = useField(form.fields.body);
   const closeList = useFieldArray(form.fields.closes);
   const openedCloses = useFieldArray(form.fields.openedCloses);
   return (
-    <form {...form.props} className="grid gap-3" onSubmit={(event) => {
-      event.preventDefault();
-      void form.submit().then((outcome) => { if (outcome.type === "success") onDone(); });
-    }}>
-      {form.hidden}
-      <input {...pathField.input({ type: "hidden" })} />
-      <input {...number.input({ type: "hidden" })} />
-      <input {...body.input({ type: "hidden" })} />
-      <HiddenFields fields={[form.fields.openedTitle, form.fields.openedBody, ...openedCloses.items.map((item) => item.fields)]} />
+    <ActionForm form={form} className="grid gap-3"
+      fields={[form.fields.path, form.fields.number, form.fields.body, form.fields.openedTitle, form.fields.openedBody, ...openedCloses.items.map((item) => item.fields)]}
+      onOutcome={(outcome) => { if (outcome.type === "success") onDone(); }}>
       <label className="grid gap-1" htmlFor={title.id}>Title<Input {...title.input({ required: true, maxLength: 200 })} /></label>
       <FieldIssues field={title} />
       <MarkdownEditor aria-label="Description" variant="comment" value={body.value} onChange={body.set} />
@@ -129,7 +121,7 @@ function ProposalEditForm({ path, detail, onDone }: { path: string; detail: Prop
         <DialogClose render={<Button type="button" variant="secondary" />}>Cancel</DialogClose>
         <Button type="submit" disabled={form.pending || !title.value.trim()}>Save changes</Button>
       </DialogFooter>
-    </form>
+    </ActionForm>
   );
 }
 
@@ -137,23 +129,17 @@ export function ProposalComposer({ path, detail, progress, pendingCount }: {
   path: string; detail: ProposalDetail; progress: ProposalReviewProgress; pendingCount: number;
 }) {
   const form = useForm(commentOnProposal, { initial: { path, number: detail.proposal.number, body: "" } });
-  const pathField = useField(form.fields.path);
-  const number = useField(form.fields.number);
   const body = useField(form.fields.body);
   const id = React.useId();
   // The review popover holds a form of its own, so the comment form ends before the buttons.
   return (
     <div className="grid gap-2">
-      <form {...form.props} id={id} className="grid gap-2">
-        {form.hidden}
-        <input {...pathField.input({ type: "hidden" })} />
-        <input {...number.input({ type: "hidden" })} />
-        <input {...body.input({ type: "hidden" })} />
+      <ActionForm form={form} fields={[form.fields.path, form.fields.number, form.fields.body]} id={id} className="grid gap-2">
         <MarkdownEditor variant="comment" aria-label="Proposal comment" value={body.value} onChange={body.set}
           placeholder="Leave a comment or start a review…" disabled={form.pending} />
         <FieldIssues field={body} />
         <FormErrors form={form} />
-      </form>
+      </ActionForm>
       <div className="flex flex-wrap justify-end gap-2">
         <Button type="submit" form={id} size="sm" variant="secondary" disabled={!body.value.trim() || form.pending}>Comment</Button>
         {isActiveState(detail.proposal.state)
@@ -171,12 +157,10 @@ function PostHeldComments({ path, number, count }: { path: string; number: numbe
   });
   const { fields } = form;
   return (
-    <form {...form.props}>
-      {form.hidden}
-      <HiddenFields fields={[fields.path, fields.number, fields.reviewState, fields.body, fields.groupId, fields.headCommitId]} />
+    <ActionForm form={form} fields={[fields.path, fields.number, fields.reviewState, fields.body, fields.groupId, fields.headCommitId]}>
       <Button type="submit" size="sm" disabled={form.pending}>Post {count} pending {plural(count, "comment")}</Button>
       <FormErrors form={form} />
-    </form>
+    </ActionForm>
   );
 }
 
@@ -216,13 +200,10 @@ export function ProposalReview({ path, detail, progress, group, pendingCount = 0
       headCommitId: item.head_commit_id ?? "",
     },
   });
-  const pathField = useField(form.fields.path);
-  const number = useField(form.fields.number);
-  const verdict = useField(form.fields.reviewState);
-  const body = useField(form.fields.body);
-  const groupId = useField(form.fields.groupId);
-  const commitList = useFieldArray(form.fields.commitIds);
-  const head = useField(form.fields.headCommitId);
+  const { fields } = form;
+  const verdict = useField(fields.reviewState);
+  const body = useField(fields.body);
+  const commitList = useFieldArray(fields.commitIds);
   if (!isActiveState(item.state) || !item.head_commit_id || !detail.commits.length) return null;
   const needsBody = verdict.value === "commented" && pendingCount === 0;
   const reviewed = new Set(progress.reviewed_changes);
@@ -240,17 +221,9 @@ export function ProposalReview({ path, detail, progress, group, pendingCount = 0
     }}>
       <PopoverTrigger render={<Button size={size} />}><LiningFigures>{scopeName ? `Review ${scopeName}` : "Review"}</LiningFigures> ▾</PopoverTrigger>
       <PopoverContent align="end" className="w-90 max-w-[calc(100vw-2rem)]">
-        <form {...form.props} className="grid gap-3" onSubmit={(event) => {
-          event.preventDefault();
-          void form.submit().then((outcome) => { if (outcome.type === "success") setOpen(false); });
-        }}>
-          {form.hidden}
-          <input {...pathField.input({ type: "hidden" })} />
-          <input {...number.input({ type: "hidden" })} />
-          <input {...verdict.input({ type: "hidden" })} />
-          <input {...groupId.input({ type: "hidden" })} />
-          <HiddenFields fields={commitList.items.map((item) => item.fields)} />
-          <input {...head.input({ type: "hidden" })} />
+        <ActionForm form={form} className="grid gap-3"
+          fields={[fields.path, fields.number, fields.reviewState, fields.groupId, ...commitList.items.map((item) => item.fields), fields.headCommitId]}
+          onOutcome={(outcome) => { if (outcome.type === "success") setOpen(false); }}>
           <div className="grid gap-0.5">
             <h2 className="font-semibold">
               <LiningFigures>{scoped ? `Review ${scopeName}` : grouped ? "Review all unmerged changes" : "Review"}</LiningFigures>
@@ -291,7 +264,7 @@ export function ProposalReview({ path, detail, progress, group, pendingCount = 0
             {pendingCount > 0 && <p className="mr-auto text-caption text-muted-foreground">{pendingCount} pending {plural(pendingCount, "comment")} will be posted</p>}
             <Button type="submit" size="sm" disabled={form.pending || (needsBody && !body.value.trim())}>{VERDICTS.find(([value]) => value === verdict.value)?.[1]}</Button>
           </div>
-        </form>
+        </ActionForm>
       </PopoverContent>
     </Popover>
   );

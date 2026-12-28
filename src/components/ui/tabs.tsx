@@ -5,6 +5,7 @@ import { Tabs as TabsPrimitive } from "@base-ui/react/tabs"
 import { cva, type VariantProps } from "class-variance-authority"
 
 import { AnimatedNumber } from "@/components/ui/animated-number"
+import { part } from "@/components/ui/part"
 import { cn, type WithClassName } from "@/lib/utils"
 
 type TabsVariant = "line" | "segmented"
@@ -198,32 +199,23 @@ function TabsCount({
   )
 }
 
-function TabsContent({ className, ...props }: WithClassName<TabsPrimitive.Panel.Props>) {
-  return (
-    <TabsPrimitive.Panel
-      data-slot="tabs-content"
-      className={cn(
-        "flex-1 rounded-sm outline-2 outline-offset-2 outline-transparent focus-visible:outline-ring",
-        // Forced colours would paint the transparent ring, so it rests at no width there.
-        "forced-colors:not-focus-visible:outline-0",
-        "transition-[opacity,translate,var(--theme-color-properties)] duration-slow ease-out",
-
-        // The incoming panel arrives from the side of the newly picked tab. A first render rises 2px.
-        "data-starting-style:opacity-0",
-        "data-starting-style:data-[activation-direction=none]:translate-y-[2px]",
-        "data-starting-style:data-[activation-direction=right]:translate-x-1.5",
-        "data-starting-style:data-[activation-direction=left]:-translate-x-1.5",
-        "data-starting-style:data-[activation-direction=down]:translate-y-1.5",
-        "data-starting-style:data-[activation-direction=up]:-translate-y-1.5",
-
-        // The outgoing panel leaves at once so it never stacks above the incoming one.
-        "data-ending-style:hidden",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const TabsContent = part(
+  TabsPrimitive.Panel,
+  "tabs-content",
+  "flex-1 rounded-sm outline-2 outline-offset-2 outline-transparent focus-visible:outline-ring",
+  // Forced colours would paint the transparent ring, so it rests at no width there.
+  "forced-colors:not-focus-visible:outline-0",
+  "transition-[opacity,translate,var(--theme-color-properties)] duration-slow ease-out",
+  // The incoming panel arrives from the side of the newly picked tab. A first render rises 2px.
+  "data-starting-style:opacity-0",
+  "data-starting-style:data-[activation-direction=none]:translate-y-[2px]",
+  "data-starting-style:data-[activation-direction=right]:translate-x-1.5",
+  "data-starting-style:data-[activation-direction=left]:-translate-x-1.5",
+  "data-starting-style:data-[activation-direction=down]:translate-y-1.5",
+  "data-starting-style:data-[activation-direction=up]:-translate-y-1.5",
+  // The outgoing panel leaves at once so it never stacks above the incoming one.
+  "data-ending-style:hidden"
+)
 
 export {
   Tabs,

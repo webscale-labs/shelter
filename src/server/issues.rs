@@ -28,7 +28,7 @@ use crate::server::entities::{
 use crate::server::enums::{FormFieldType, IssueState, ProposalState, WorkItemKind};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::projects::{self, can_maintain, maintainer_ids};
-use crate::server::query::{PAGE_SIZE, Page, statement};
+use crate::server::query::{PAGE_SIZE, Page, exists, scalar, statement};
 use crate::server::subprojects;
 use crate::server::typeid::{
     IssueId, IssueTypeId, LabelId, ProjectId, ThreadCommentId, UserId, WorkItemId,
@@ -65,6 +65,7 @@ pub struct IssueTemplate {
 }
 
 #[treat::schema]
+#[derive(FromQueryResult)]
 pub struct IssueSummary {
     pub number: i32,
     pub title: String,
@@ -74,7 +75,11 @@ pub struct IssueSummary {
     pub voted: bool,
     pub replies: i64,
     pub linked_proposals: i64,
+    /// Not in the row: the query that lists issues fills it in.
+    #[sea_orm(skip)]
     pub labels: Vec<IssueLabel>,
+    /// Not in the row: a search fills it in.
+    #[sea_orm(skip)]
     pub snippet: Option<SearchSnippet>,
 }
 
@@ -125,12 +130,15 @@ pub struct RelatedIssue {
 }
 
 #[treat::schema]
+#[derive(FromQueryResult)]
 pub struct IssueComment {
     pub id: String,
     pub author: String,
     pub avatar_url: Option<String>,
     pub body: String,
     pub created_at: DateTime<Utc>,
+    /// Not in the row: the read of the issue fills it in.
+    #[sea_orm(skip)]
     pub is_maintainer: bool,
 }
 
@@ -216,14 +224,8 @@ pub struct IssueDetail {
 
 #[derive(FromQueryResult)]
 struct IssueRow {
-    number: i32,
-    title: String,
-    author: String,
-    created_at: DateTime<Utc>,
-    votes: i64,
-    voted: bool,
-    replies: i64,
-    linked_proposals: i64,
+    #[sea_orm(nested)]
+    summary: IssueSummary,
     labels: String,
     hit_position: Option<i64>,
 }
@@ -354,16 +356,9 @@ impl IssueRow {
             })
             .collect();
         Ok(IssueSummary {
-            number: self.number,
-            title: self.title,
-            author: self.author,
-            created_at: self.created_at,
-            votes: self.votes,
-            voted: self.voted,
-            replies: self.replies,
-            linked_proposals: self.linked_proposals,
             labels,
             snippet,
+            ..self.summary
         })
     }
 }
@@ -601,18 +596,13 @@ fn field(order: i32, label: &str, kind: FormFieldType, required: bool) -> IssueF
 /// The built-in template keys, in the order guided creation offers them.
 pub(crate) const BUILTIN_KEYS: [&str; 3] = ["bug", "feature", "question"];
 
-/// An issue type as guided creation uses it, before mapping to the wire [`IssueTemplate`].
-pub(crate) struct EffectiveTemplate {
-    pub key: String,
+/// An issue type of a project.
+pub(crate) struct EffectiveType {
     /// The saved `issue_types` row, or `None` for an untouched built-in template.
     pub type_id: Option<IssueTypeId>,
-    pub name: String,
-    pub description: String,
-    pub form_title: String,
-    pub form_intro: Option<String>,
     /// Label names attached to new issues of this type.
     pub labels: Vec<String>,
-    pub fields: Vec<IssueField>,
+    pub template: IssueTemplate,
 }
 
 /// The stable ID a built-in template takes when a maintainer edits it, so the row stays
@@ -639,7 +629,7 @@ pub(crate) fn builtin_key_for(project: &ProjectId, id: &IssueTypeId) -> Option<&
         .find(|key| builtin_type_id(project, key) == *id)
 }
 
-fn builtin_template(key: &str) -> EffectiveTemplate {
+fn builtin_type(key: &str) -> EffectiveType {
     use FormFieldType::{LongText, ShortText};
     let (name, description, fields) = match key {
         "bug" => (
@@ -666,15 +656,17 @@ fn builtin_template(key: &str) -> EffectiveTemplate {
             vec![field(0, "What have you tried?", LongText, false)],
         ),
     };
-    EffectiveTemplate {
-        key: key.into(),
+    EffectiveType {
         type_id: None,
-        name: name.into(),
-        description: description.into(),
-        form_title: name.into(),
-        form_intro: None,
         labels: vec![key.into()],
-        fields,
+        template: IssueTemplate {
+            key: key.into(),
+            name: name.into(),
+            description: description.into(),
+            form_title: name.into(),
+            form_intro: None,
+            fields,
+        },
     }
 }
 
@@ -683,7 +675,7 @@ async fn effective_from_model(
     project: &ProjectId,
     model: issue_type::Model,
     builtin_key: Option<&'static str>,
-) -> Result<EffectiveTemplate, DbErr> {
+) -> Result<EffectiveType, DbErr> {
     let fields = issue_type_form_field::Entity::find()
         .filter(issue_type_form_field::Column::IssueTypeId.eq(model.id.clone()))
         .order_by_asc(issue_type_form_field::Column::Order)
@@ -719,26 +711,26 @@ async fn effective_from_model(
         .await?;
     labels.sort_by_key(|name| name.to_lowercase());
     let type_id = model.id;
-    Ok(EffectiveTemplate {
-        key: builtin_key
-            .map(str::to_owned)
-            .unwrap_or_else(|| type_id.as_str().to_owned()),
-        type_id: Some(type_id),
-        name: model.name,
-        description: model.description,
-        form_title: model.form_title,
-        form_intro: model.form_intro,
+    Ok(EffectiveType {
         labels,
-        fields,
+        template: IssueTemplate {
+            key: builtin_key.unwrap_or(type_id.as_str()).to_owned(),
+            name: model.name,
+            description: model.description,
+            form_title: model.form_title,
+            form_intro: model.form_intro,
+            fields,
+        },
+        type_id: Some(type_id),
     })
 }
 
 /// The effective issue types of `project`: every unchanged built-in template in its usual place,
 /// materialized defaults where they were edited, then custom types in creation order.
-pub(crate) async fn effective_templates(
+pub(crate) async fn effective_types(
     db: &impl ConnectionTrait,
     project: &ProjectId,
-) -> Result<Vec<EffectiveTemplate>, DbErr> {
+) -> Result<Vec<EffectiveType>, DbErr> {
     let rows = issue_type::Entity::find()
         .filter(issue_type::Column::ProjectId.eq(project.clone()))
         .order_by_asc(issue_type::Column::CreatedAt)
@@ -760,7 +752,7 @@ pub(crate) async fn effective_templates(
         let id = builtin_type_id(project, key);
         match materialized.remove(&id) {
             Some(model) => result.push(effective_from_model(db, project, model, Some(key)).await?),
-            None => result.push(builtin_template(key)),
+            None => result.push(builtin_type(key)),
         }
     }
     for model in custom {
@@ -773,39 +765,22 @@ pub(crate) async fn templates(
     db: &impl ConnectionTrait,
     project: &ProjectId,
 ) -> Result<Vec<IssueTemplate>, DbErr> {
-    Ok(effective_templates(db, project)
-        .await?
-        .into_iter()
-        .map(|template| IssueTemplate {
-            key: template.key,
-            name: template.name,
-            description: template.description,
-            form_title: template.form_title,
-            form_intro: template.form_intro,
-            fields: template.fields,
-        })
-        .collect())
+    let types = effective_types(db, project).await?;
+    Ok(types.into_iter().map(|found| found.template).collect())
 }
 
 #[derive(FromQueryResult)]
 struct CommentRow {
-    id: String,
-    author: String,
+    #[sea_orm(nested)]
+    comment: IssueComment,
     author_id: UserId,
-    avatar_url: Option<String>,
-    body: String,
-    created_at: DateTime<Utc>,
 }
 
 impl CommentRow {
     fn into_comment(self, maintainers: &HashSet<UserId>) -> IssueComment {
         IssueComment {
             is_maintainer: maintainers.contains(&self.author_id),
-            id: self.id,
-            author: self.author,
-            avatar_url: self.avatar_url,
-            body: self.body,
-            created_at: self.created_at,
+            ..self.comment
         }
     }
 }
@@ -849,8 +824,8 @@ async fn replies(
     ))
     .all(db)
     .await?;
-    let shown = page_length(rows.iter().map(|row| row.body.len()));
-    let earlier = rows.get(shown).map(|row| row.id.clone());
+    let shown = page_length(rows.iter().map(|row| row.comment.body.len()));
+    let earlier = rows.get(shown).map(|row| row.comment.id.clone());
     rows.truncate(shown);
     Ok((rows, earlier))
 }
@@ -883,16 +858,6 @@ async fn issue_type_name(
         .one(db)
         .await?
         .map(|model| model.name))
-}
-
-/// The first column of the row that `sql` gives.
-async fn count(
-    db: &impl ConnectionTrait,
-    sql: &str,
-    values: impl IntoIterator<Item = Value>,
-) -> Result<i64, DbErr> {
-    let row = db.query_one_raw(statement(sql, values)).await?;
-    row.map_or(Ok(0), |row| row.try_get_by_index(0))
 }
 
 /// The issue `number` with its last replies, or with the page that ends with the reply `reply`, if
@@ -933,7 +898,7 @@ pub async fn issue_detail(
     let mut later = false;
     if let Some(reply) = reply
         && earlier.is_some()
-        && page.iter().all(|row| row.id != reply)
+        && page.iter().all(|row| row.comment.id != reply)
     {
         let (older, before) = replies(db, item, Some(&reply)).await?;
         if !older.is_empty() {
@@ -1006,7 +971,7 @@ pub async fn issue_detail(
         // The others are choices for a link.
         proposals.retain(|proposal| proposal.linked);
     }
-    let week_votes = count(
+    let week_votes: i64 = scalar(
         db,
         "SELECT count(*) FROM issue_upvotes WHERE issue_id = ? AND created_at >= ?",
         [
@@ -1014,22 +979,25 @@ pub async fn issue_detail(
             (Utc::now() - Duration::days(7)).into(),
         ],
     )
-    .await?;
-    let open_count = count(
+    .await?
+    .unwrap_or(0);
+    let open_count: i64 = scalar(
         db,
         "SELECT count(*) FROM issues i JOIN work_items w ON w.id = i.work_item_id
          WHERE w.project_id = ? AND i.state = 'open'",
         [project.id.as_str().into()],
     )
-    .await?;
-    let ahead = count(
+    .await?
+    .unwrap_or(0);
+    let ahead: i64 = scalar(
         db,
         "SELECT count(*) FROM issues i JOIN work_items w ON w.id = i.work_item_id
          WHERE w.project_id = ? AND i.state = 'open' AND (
              SELECT count(*) FROM issue_upvotes v WHERE v.issue_id = i.id) > ?",
         [project.id.as_str().into(), summary.votes.into()],
     )
-    .await?;
+    .await?
+    .unwrap_or(0);
     let type_name = issue_type_name(db, &issue).await?;
     let can_change_state =
         viewer.is_some_and(|viewer| issue.author_id == viewer.id) || viewer_maintains;
@@ -1140,7 +1108,7 @@ pub struct CreateIssueForm {
 /// The `(label, value)` pairs of the answers to `template`'s fields, or the message of the first
 /// wrong answer. The form may have changed since the answers were written.
 fn validate_answers(
-    template: &EffectiveTemplate,
+    template: &IssueTemplate,
     answers: &[IssueAnswerInput],
 ) -> Result<Vec<(String, String)>, String> {
     let changed = || "Issue fields changed; reopen the form".to_owned();
@@ -1231,23 +1199,23 @@ async fn insert_issue(
         )
         .into());
     }
-    let template = effective_templates(db, &project.id)
+    let issue_type = effective_types(db, &project.id)
         .await
         .map_err(ApiError::from)?
         .into_iter()
-        .find(|t| t.key == form.template)
+        .find(|found| found.template.key == form.template)
         .ok_or_else(|| {
             field_issue("bad_template", "Choose an issue type from this project")
                 .at(treat::field!(CreateIssueForm.template))
         })?;
-    let answers = validate_answers(&template, &form.answers).map_err(|message| {
+    let answers = validate_answers(&issue_type.template, &form.answers).map_err(|message| {
         field_issue("bad_answer", message).at(treat::field!(CreateIssueForm.answers))
     })?;
     Ok(write_issue(
         db,
         viewer,
         &project,
-        template,
+        issue_type,
         title,
         form.body.trim(),
         answers,
@@ -1259,7 +1227,7 @@ async fn write_issue(
     db: &(impl ConnectionTrait + TransactionTrait),
     viewer: &UserId,
     project: &project::Model,
-    template: EffectiveTemplate,
+    issue_type: EffectiveType,
     title: &str,
     body: &str,
     answers: Vec<(String, String)>,
@@ -1281,7 +1249,7 @@ async fn write_issue(
         id: Set(IssueId::new()),
         work_item_id: Set(work_item_id.clone()),
         author_id: Set(viewer.clone()),
-        issue_type_id: Set(template.type_id),
+        issue_type_id: Set(issue_type.type_id),
         name: Set(title.into()),
         body: Set(body.into()),
         form_values: Set(Some(serde_json::json!(answers))),
@@ -1294,7 +1262,7 @@ async fn write_issue(
     .await?;
     // A default template that was never edited has no saved label yet, so its single label is
     // created on first use; a customized type supplies its own default labels.
-    let labels = label_ids(&tx, &project.id, &template.labels).await?;
+    let labels = label_ids(&tx, &project.id, &issue_type.labels).await?;
     let labels = labels
         .into_iter()
         .map(|label| work_item_label::ActiveModel {
@@ -1616,8 +1584,8 @@ async fn update_assignee(
     }
     let mut values = assignable_values(project, &issue.id, &viewer.id, viewer_maintains).to_vec();
     values.push(assignee.id.as_str().into());
-    let sql = format!("SELECT count(*) FROM ({ASSIGNABLE_IDS}) WHERE owner_id = ?5");
-    if count(db, &sql, values).await? == 0 {
+    let sql = format!("SELECT 1 FROM ({ASSIGNABLE_IDS}) WHERE owner_id = ?5");
+    if !exists(db, sql, values).await? {
         return Err(ApiError::bad_request(
             "bad_assignee",
             "Only project contributors can be assigned",
@@ -2102,7 +2070,9 @@ mod tests {
                 .await
                 .unwrap();
             (
-                rows.into_iter().map(|row| row.id).collect::<Vec<_>>(),
+                rows.into_iter()
+                    .map(|row| row.comment.id)
+                    .collect::<Vec<_>>(),
                 earlier,
             )
         };
@@ -2140,7 +2110,7 @@ mod tests {
 
     #[test]
     fn answers_find_their_question_or_are_refused() {
-        let bug = builtin_template("bug");
+        let bug = builtin_type("bug").template;
         let given = answers(&["steps", "expected", "actual"]);
         let pairs = validate_answers(&bug, &given).unwrap();
         let expected = [
@@ -2152,7 +2122,7 @@ mod tests {
             pairs,
             expected.map(|(label, value)| (label.to_owned(), value.to_owned()))
         );
-        let feature = builtin_template("feature");
+        let feature = builtin_type("feature").template;
         assert!(validate_answers(&feature, &given).is_err());
     }
 
@@ -2241,17 +2211,22 @@ mod tests {
         }
 
         // Answering only applies to questions and only to replies of the same issue.
-        let comment = thread_comment::ActiveModel {
-            id: Set(ThreadCommentId::new()),
-            work_item_id: Set(question.work_item_id.clone()),
-            author_id: Set(owner.id.clone()),
-            content: Set("Yes.".into()),
-            created_at: Set(now),
-            updated_at: Set(now),
-        }
-        .insert(db)
-        .await
-        .unwrap();
+        let reply = async |content: &str| {
+            let reply = thread_comment::ActiveModel {
+                id: Set(ThreadCommentId::new()),
+                work_item_id: Set(question.work_item_id.clone()),
+                author_id: Set(owner.id.clone()),
+                content: Set(content.into()),
+                created_at: Set(now),
+                updated_at: Set(now),
+            };
+            reply.insert(db).await.unwrap()
+        };
+        let answer = async || {
+            let question = find_issue(db, &project.id, 1).await.unwrap();
+            question.unwrap().answer_comment_id
+        };
+        let comment = reply("Yes.").await;
         assert!(
             update_answer(db, &bug, comment.id.as_str(), true)
                 .await
@@ -2260,51 +2235,20 @@ mod tests {
         update_answer(db, &question, comment.id.as_str(), true)
             .await
             .unwrap();
-        assert_eq!(
-            find_issue(db, &project.id, 1)
-                .await
-                .unwrap()
-                .unwrap()
-                .answer_comment_id,
-            Some(comment.id.clone())
-        );
+        assert_eq!(answer().await, Some(comment.id.clone()));
         update_answer(db, &question, comment.id.as_str(), false)
             .await
             .unwrap();
-        assert_eq!(
-            find_issue(db, &project.id, 1)
-                .await
-                .unwrap()
-                .unwrap()
-                .answer_comment_id,
-            None
-        );
+        assert_eq!(answer().await, None);
         // Unmarking the answer that an old page shows leaves the one that somebody chose since.
-        let newer = thread_comment::ActiveModel {
-            id: Set(ThreadCommentId::new()),
-            work_item_id: Set(question.work_item_id.clone()),
-            author_id: Set(owner.id.clone()),
-            content: Set("No.".into()),
-            created_at: Set(now),
-            updated_at: Set(now),
-        }
-        .insert(db)
-        .await
-        .unwrap();
+        let newer = reply("No.").await;
         update_answer(db, &question, newer.id.as_str(), true)
             .await
             .unwrap();
         update_answer(db, &question, comment.id.as_str(), false)
             .await
             .unwrap();
-        assert_eq!(
-            find_issue(db, &project.id, 1)
-                .await
-                .unwrap()
-                .unwrap()
-                .answer_comment_id,
-            Some(newer.id.clone())
-        );
+        assert_eq!(answer().await, Some(newer.id.clone()));
         assert_eq!(
             article_kind(
                 None,

@@ -13,12 +13,12 @@ use serde_json::{Value, json};
 use shelter_proto::pb;
 use treat::axum::http::StatusCode;
 
+use super::Answer as _;
 use super::fixture::ProjectFixture;
 use super::objects::{Objects, change};
-use super::{TestUser, call, code, project_uri, update};
+use super::{TestUser, call, project_uri, update};
 use crate::server::entities::{project, proposal_link, user};
 use crate::server::enums::{ProjectRole, ProjectVisibility, ProposalLinkKind};
-use crate::server::projects;
 use crate::server::proposals::merge::hooks;
 use crate::server::proposals::service::{self, ProposalFilter, ProposalSort};
 use crate::server::query::statement;
@@ -51,10 +51,7 @@ impl Fixture {
         super::create_project(&web.app, api).await;
         super::set_owner(&web.state, api, &web.bob).await;
         for path in [web.path, api] {
-            let row = projects::find_by_path(&web.state.db, path)
-                .await
-                .unwrap()
-                .unwrap();
+            let row = super::row(&web.state, path).await;
             project::ActiveModel {
                 trunk_merge_approvals_required: Set(0),
                 ..row.into()
@@ -62,8 +59,7 @@ impl Fixture {
             .update(&web.state.db)
             .await
             .unwrap();
-            let mut objects = Objects::new();
-            let trunk = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
+            let (mut objects, trunk) = Objects::trunk(&[("a.txt", "a\n")]);
             let mut updates = vec![update("main", None, Some(&trunk))];
             for n in 1..=BOOKMARKS {
                 let file = format!("p{n}.txt");
@@ -96,8 +92,10 @@ impl Fixture {
     /// Opens the proposal `#n` of the project at `path` from its bookmark `pN`, by `author`.
     pub(super) async fn open(&self, path: &str, author: &TestUser, n: u8) {
         let body = json!({ "title": format!("P{n} of {path}"), "source": { "bookmark": format!("p{n}") } });
-        let (status, detail) = self.at(path, author, "POST", "proposals", Some(body)).await;
-        assert_eq!(status, StatusCode::CREATED, "{detail}");
+        let detail = self
+            .at(path, author, "POST", "proposals", Some(body))
+            .await
+            .expect(StatusCode::CREATED);
         assert_eq!(detail["proposal"]["number"], n);
     }
 
@@ -109,8 +107,10 @@ impl Fixture {
             "source": { "bookmark": "stack" },
             "cuts": [change(21)],
         });
-        let (status, detail) = self.at(path, author, "POST", "proposals", Some(body)).await;
-        assert_eq!(status, StatusCode::CREATED, "{detail}");
+        let detail = self
+            .at(path, author, "POST", "proposals", Some(body))
+            .await
+            .expect(StatusCode::CREATED);
         assert_eq!(detail["groups"].as_array().unwrap().len(), 2);
     }
 
@@ -154,8 +154,10 @@ impl Fixture {
     /// The links of proposal `#number` as `(outgoing, incoming)`, each `kind path#N`.
     async fn links(&self, path: &str, number: u8) -> (Vec<String>, Vec<String>) {
         let resource = format!("proposals/{number}/links");
-        let (status, links) = self.at(path, &self.carol, "GET", &resource, None).await;
-        assert_eq!(status, StatusCode::OK, "{links}");
+        let links = self
+            .at(path, &self.carol, "GET", &resource, None)
+            .await
+            .ok();
         (names(&links["outgoing"]), names(&links["incoming"]))
     }
 
@@ -163,18 +165,16 @@ impl Fixture {
     pub(super) async fn set_state(&self, path: &str, number: u8, state: &str) {
         let resource = format!("proposals/{number}");
         let body = json!({ "state": state });
-        let (status, detail) = self
+        let detail = self
             .at(path, &self.dave, "PATCH", &resource, Some(body))
-            .await;
-        assert_eq!(status, StatusCode::OK, "{detail}");
+            .await
+            .ok();
         assert_eq!(detail["proposal"]["state"], state);
     }
 
     pub(super) async fn detail(&self, path: &str, number: u8) -> Value {
         let resource = format!("proposals/{number}");
-        let (status, detail) = self.at(path, &self.dave, "GET", &resource, None).await;
-        assert_eq!(status, StatusCode::OK, "{detail}");
-        detail
+        self.at(path, &self.dave, "GET", &resource, None).await.ok()
     }
 
     /// Merges the next group of proposal `#number` as dave.
@@ -217,12 +217,10 @@ impl Fixture {
     /// dependencies `unmerged`, as is the first group the detail shows.
     async fn assert_blocked(&self, path: &str, number: u8, unmerged: &Value) {
         for dry_run in [true, false] {
-            let (status, body) = self.merge_groups(path, number, 1, dry_run).await;
-            assert_eq!(
-                (status, code(&body)),
-                (StatusCode::CONFLICT, "not_mergeable"),
-                "{body}"
-            );
+            let body = self
+                .merge_groups(path, number, 1, dry_run)
+                .await
+                .refused(StatusCode::CONFLICT, "not_mergeable");
             let gate = &body["details"]["groups"][0]["dependencies"];
             assert_eq!(gate["satisfied"], false);
             assert_eq!(gate["unmerged"], *unmerged);
@@ -247,8 +245,10 @@ impl Fixture {
     /// The `(kind, payload, actor)` of the link events on a proposal's timeline.
     async fn link_events(&self, path: &str, number: u8) -> Vec<(String, Value, String)> {
         let resource = format!("proposals/{number}/timeline");
-        let (status, timeline) = self.at(path, &self.carol, "GET", &resource, None).await;
-        assert_eq!(status, StatusCode::OK, "{timeline}");
+        let timeline = self
+            .at(path, &self.carol, "GET", &resource, None)
+            .await
+            .ok();
         let text = |value: &Value| value.as_str().unwrap().to_owned();
         (timeline["items"].as_array().unwrap().iter())
             .filter(|item| item["kind"] == "event")
@@ -276,16 +276,6 @@ fn names(links: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Asserts that a request failed with `status` and `code`.
-#[track_caller]
-pub(super) fn assert_refused(
-    (status, body): (StatusCode, Value),
-    expected: StatusCode,
-    expected_code: &str,
-) {
-    assert_eq!((status, code(&body)), (expected, expected_code), "{body}");
-}
-
 #[tokio::test]
 async fn links_show_at_both_ends_until_the_linking_side_removes_them() {
     let f = Fixture::new(WEB, API).await;
@@ -294,11 +284,15 @@ async fn links_show_at_both_ends_until_the_linking_side_removes_them() {
     f.open(API, &f.bob, 1).await;
 
     let before = f.stamps();
-    let (status, links) = f.link(WEB, &f.alice, 1, "#2", "related").await;
-    assert_eq!(status, StatusCode::CREATED, "{links}");
+    let links = f
+        .link(WEB, &f.alice, 1, "#2", "related")
+        .await
+        .expect(StatusCode::CREATED);
     assert_eq!(names(&links["outgoing"]), ["related alice/web#2"]);
-    let (status, links) = f.link(WEB, &f.alice, 1, "bob/api#1", "depends_on").await;
-    assert_eq!(status, StatusCode::CREATED, "{links}");
+    let links = f
+        .link(WEB, &f.alice, 1, "bob/api#1", "depends_on")
+        .await
+        .expect(StatusCode::CREATED);
     // Dependencies come first.
     let expected = json!({
         "kind": "depends_on",
@@ -331,10 +325,9 @@ async fn links_show_at_both_ends_until_the_linking_side_removes_them() {
 
     // The link belongs to web#1: api#1 has none to remove, though its author asks.
     let refused = f.unlink(API, &f.bob, 1, "alice/web/1").await;
-    assert_refused(refused, StatusCode::NOT_FOUND, "link_not_found");
+    refused.refused(StatusCode::NOT_FOUND, "link_not_found");
 
-    let (status, links) = f.unlink(WEB, &f.alice, 1, "bob/api/1").await;
-    assert_eq!(status, StatusCode::OK, "{links}");
+    let links = f.unlink(WEB, &f.alice, 1, "bob/api/1").await.ok();
     assert_eq!(names(&links["outgoing"]), ["related alice/web#2"]);
     let removed = f.stamps();
     assert!(
@@ -343,7 +336,7 @@ async fn links_show_at_both_ends_until_the_linking_side_removes_them() {
     );
     assert_eq!(f.links(API, 1).await, (vec![], vec![]));
     let refused = f.unlink(WEB, &f.alice, 1, "bob/api/1").await;
-    assert_refused(refused, StatusCode::NOT_FOUND, "link_not_found");
+    refused.refused(StatusCode::NOT_FOUND, "link_not_found");
 
     // Only the linking proposal's timeline tells of it.
     let event = |event: &str, kind: &str, path: &str, number: u8| {
@@ -422,9 +415,9 @@ async fn links_into_a_private_project_reveal_nothing_of_it() {
     }
 
     let links = async |caller: &TestUser| {
-        let (status, links) = f.at(WEB, caller, "GET", "proposals/1/links", None).await;
-        assert_eq!(status, StatusCode::OK, "{links}");
-        links
+        f.at(WEB, caller, "GET", "proposals/1/links", None)
+            .await
+            .ok()
     };
     let hidden =
         json!({ "outgoing": [], "incoming": [], "hidden": { "depends_on": 1, "related": 1 } });
@@ -435,7 +428,7 @@ async fn links_into_a_private_project_reveal_nothing_of_it() {
     );
 
     // The dependency still blocks, and the plan ends at it, without what only it needs.
-    let (status, refused) = f
+    let refused = f
         .at(
             WEB,
             &f.alice,
@@ -443,11 +436,8 @@ async fn links_into_a_private_project_reveal_nothing_of_it() {
             "proposals/1/merge",
             Some(merge.clone()),
         )
-        .await;
-    assert_eq!(
-        (status, code(&refused)),
-        (StatusCode::CONFLICT, "not_mergeable")
-    );
+        .await
+        .refused(StatusCode::CONFLICT, "not_mergeable");
     let message = refused["message"].as_str().unwrap();
     assert!(
         message.ends_with("not merged: one in a private project"),
@@ -485,12 +475,12 @@ async fn links_into_a_private_project_reveal_nothing_of_it() {
             let refused = f
                 .link(WEB, &f.alice, 2, &format!("bob/api#{number}"), kind)
                 .await;
-            assert_refused(refused, StatusCode::NOT_FOUND, "project_not_found");
+            refused.refused(StatusCode::NOT_FOUND, "project_not_found");
         }
         let refused = f
             .unlink(WEB, &f.alice, 1, &format!("bob/api/{number}"))
             .await;
-        assert_refused(refused, StatusCode::NOT_FOUND, "project_not_found");
+        refused.refused(StatusCode::NOT_FOUND, "project_not_found");
     }
 
     // Who may edit the proposal can still get rid of the links, one kind at a time.
@@ -498,30 +488,21 @@ async fn links_into_a_private_project_reveal_nothing_of_it() {
         let resource = format!("proposals/1/links/hidden/{kind}");
         f.at(WEB, caller, "DELETE", &resource, None).await
     };
-    assert_refused(
-        remove(&f.carol, "depends_on").await,
-        StatusCode::FORBIDDEN,
-        "not_allowed",
-    );
-    assert_refused(
-        remove(&f.alice, "other").await,
-        StatusCode::BAD_REQUEST,
-        "bad_link_kind",
-    );
+    remove(&f.carol, "depends_on")
+        .await
+        .refused(StatusCode::FORBIDDEN, "not_allowed");
+    remove(&f.alice, "other")
+        .await
+        .refused(StatusCode::BAD_REQUEST, "bad_link_kind");
     // An admin sees the links, so none is hidden from them.
-    assert_refused(
-        remove(&f.dave, "depends_on").await,
-        StatusCode::NOT_FOUND,
-        "link_not_found",
-    );
-    let (status, left) = remove(&f.alice, "depends_on").await;
-    assert_eq!(status, StatusCode::OK, "{left}");
+    remove(&f.dave, "depends_on")
+        .await
+        .refused(StatusCode::NOT_FOUND, "link_not_found");
+    let left = remove(&f.alice, "depends_on").await.ok();
     assert_eq!(left["hidden"], json!({ "depends_on": 0, "related": 1 }));
-    assert_refused(
-        remove(&f.alice, "depends_on").await,
-        StatusCode::NOT_FOUND,
-        "link_not_found",
-    );
+    remove(&f.alice, "depends_on")
+        .await
+        .refused(StatusCode::NOT_FOUND, "link_not_found");
     assert_eq!(
         links(&f.dave).await["outgoing"].as_array().unwrap().len(),
         1
@@ -543,10 +524,9 @@ async fn links_into_a_private_project_reveal_nothing_of_it() {
         payload,
         json!({ "kind": "depends_on", "path": API, "number": 1 })
     );
-    let (status, merged) = f
-        .at(WEB, &f.alice, "POST", "proposals/1/merge", Some(merge))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{merged}");
+    f.at(WEB, &f.alice, "POST", "proposals/1/merge", Some(merge))
+        .await
+        .ok();
 }
 
 #[tokio::test]
@@ -560,8 +540,10 @@ async fn links_show_the_check_of_the_latest_head() {
     f.linked(API, 1, "alice/web#1", "related").await;
     // Both ends show checks, each its own.
     let checks = async || {
-        let (status, links) = f.at(WEB, &f.carol, "GET", "proposals/1/links", None).await;
-        assert_eq!(status, StatusCode::OK, "{links}");
+        let links = f
+            .at(WEB, &f.carol, "GET", "proposals/1/links", None)
+            .await
+            .ok();
         assert_eq!(
             links["incoming"][0]["checks"],
             links["outgoing"][0]["checks"]
@@ -624,7 +606,7 @@ async fn references_must_name_an_existing_proposal() {
         );
     }
     let refused = f.link(WEB, &f.alice, 1, "bob/api#1", "blocks").await;
-    assert_refused(refused, StatusCode::BAD_REQUEST, "bad_json");
+    refused.refused(StatusCode::BAD_REQUEST, "bad_json");
     assert_eq!(f.links(WEB, 1).await, (vec![], vec![]));
 }
 
@@ -642,7 +624,7 @@ async fn only_the_author_and_maintainers_of_the_linking_project_change_links() {
     // Bob owns the project linked to, which gives him no say.
     for caller in [&f.bob, &erin] {
         let refused = f.link(WEB, caller, 1, "bob/api#1", "depends_on").await;
-        assert_refused(refused, StatusCode::FORBIDDEN, "not_allowed");
+        refused.refused(StatusCode::FORBIDDEN, "not_allowed");
     }
     assert_eq!(f.links(WEB, 1).await, (vec![], vec![]));
     for caller in [&f.carol, &f.alice, &frank] {
@@ -650,7 +632,7 @@ async fn only_the_author_and_maintainers_of_the_linking_project_change_links() {
         assert_eq!(status, StatusCode::CREATED, "{}: {body}", caller.username);
         for refused in [&f.bob, &erin] {
             let refused = f.unlink(WEB, refused, 1, "bob/api/1").await;
-            assert_refused(refused, StatusCode::FORBIDDEN, "not_allowed");
+            refused.refused(StatusCode::FORBIDDEN, "not_allowed");
         }
         let (status, body) = f.unlink(WEB, caller, 1, "bob/api/1").await;
         assert_eq!(status, StatusCode::OK, "{}: {body}", caller.username);
@@ -665,7 +647,7 @@ async fn self_links_and_second_links_are_refused() {
     for kind in ["depends_on", "related"] {
         for to in ["#1", "alice/web#1"] {
             let refused = f.link(WEB, &f.alice, 1, to, kind).await;
-            assert_refused(refused, StatusCode::BAD_REQUEST, "self_link");
+            refused.refused(StatusCode::BAD_REQUEST, "self_link");
         }
     }
 
@@ -673,7 +655,7 @@ async fn self_links_and_second_links_are_refused() {
     // A pair has one link in a direction, whatever its kind; the first one stays as it is.
     for kind in ["related", "depends_on"] {
         let refused = f.link(WEB, &f.alice, 1, "bob/api#1", kind).await;
-        assert_refused(refused, StatusCode::CONFLICT, "link_exists");
+        refused.refused(StatusCode::CONFLICT, "link_exists");
     }
     assert_eq!(
         f.links(WEB, 1).await,
@@ -702,7 +684,7 @@ async fn a_dependency_that_closes_a_cycle_is_refused() {
     f.linked(WEB, 1, "bob/api#1", "depends_on").await;
     f.linked(API, 1, "alice/web#2", "depends_on").await;
     let refused = f.link(WEB, &f.alice, 2, "#1", "depends_on").await;
-    assert_refused(refused, StatusCode::CONFLICT, "link_cycle");
+    refused.refused(StatusCode::CONFLICT, "link_cycle");
     assert!(f.links(WEB, 2).await.0.is_empty());
 
     // A related link closes no cycle, and leads to none.
@@ -711,10 +693,8 @@ async fn a_dependency_that_closes_a_cycle_is_refused() {
     f.linked(WEB, 2, "bob/api#2", "depends_on").await;
 
     // Without the link in the middle there is no cycle left to close.
-    let (status, body) = f.unlink(API, &f.bob, 1, "alice/web/2").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = f.unlink(WEB, &f.alice, 2, "alice/web/1").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    f.unlink(API, &f.bob, 1, "alice/web/2").await.ok();
+    f.unlink(WEB, &f.alice, 2, "alice/web/1").await.ok();
     f.linked(WEB, 2, "#1", "depends_on").await;
 }
 
@@ -735,7 +715,7 @@ async fn opposite_dependencies_added_at_once_cannot_both_succeed() {
             (_, StatusCode::CREATED) => web,
             _ => panic!("both were refused: {web:?} {api:?}"),
         };
-        assert_refused(refused, StatusCode::CONFLICT, "link_cycle");
+        refused.refused(StatusCode::CONFLICT, "link_cycle");
     }
 }
 
@@ -750,13 +730,12 @@ async fn merged_and_closed_proposals_keep_their_links() {
     f.linked(WEB, 1, "bob/api#1", "related").await;
     f.linked(WEB, 2, "bob/api#1", "related").await;
     f.set_state(WEB, 1, "closed").await;
-    let (status, body) = f.merge(WEB, 2).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    f.merge(WEB, 2).await.ok();
     for (n, code) in [(1, "proposal_closed"), (2, "proposal_merged")] {
         let refused = f.link(WEB, &f.alice, n, "bob/api#2", "related").await;
-        assert_refused(refused, StatusCode::CONFLICT, code);
+        refused.refused(StatusCode::CONFLICT, code);
         let refused = f.unlink(WEB, &f.alice, n, "bob/api/1").await;
-        assert_refused(refused, StatusCode::CONFLICT, code);
+        refused.refused(StatusCode::CONFLICT, code);
         assert_eq!(f.links(WEB, n).await.0, ["related bob/api#1"]);
     }
     // Others may still link to them.
@@ -791,7 +770,7 @@ async fn a_link_waits_for_the_merge_of_its_proposal() {
     hooks::BEFORE_PUBLISH.lock().remove(web);
     assert_eq!(status, StatusCode::OK, "{body}");
     let refused = link.recv().await.unwrap().await.unwrap();
-    assert_refused(refused, StatusCode::CONFLICT, "proposal_merged");
+    refused.refused(StatusCode::CONFLICT, "proposal_merged");
 }
 
 #[tokio::test]
@@ -805,8 +784,9 @@ async fn deleting_a_linked_project_removes_its_links() {
     // The link outlives the account that made it.
     let frank = super::user_with_token(&f.state, "frank", false).await;
     f.collaborate(&frank, ProjectRole::Maintainer, false).await;
-    let (status, body) = f.link(WEB, &frank, 1, "#2", "related").await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    f.link(WEB, &frank, 1, "#2", "related")
+        .await
+        .expect(StatusCode::CREATED);
     user::Entity::delete_by_id(frank.id.clone())
         .exec(&f.state.db)
         .await
@@ -896,8 +876,7 @@ async fn a_link_added_after_a_preview_blocks_until_it_is_removed() {
     f.open(API, &f.bob, 1).await;
     f.open(API, &f.bob, 2).await;
     f.set_state(API, 2, "closed").await;
-    let (status, plan) = f.merge_groups(WEB, 1, 1, true).await;
-    assert_eq!(status, StatusCode::OK, "{plan}");
+    f.merge_groups(WEB, 1, 1, true).await.ok();
 
     f.linked(WEB, 1, "bob/api#2", "depends_on").await;
     f.linked(WEB, 1, "bob/api#1", "depends_on").await;
@@ -912,11 +891,9 @@ async fn a_link_added_after_a_preview_blocks_until_it_is_removed() {
     };
     let (open, closed) = (unmerged(1, "open"), unmerged(2, "closed"));
     f.assert_blocked(WEB, 1, &json!([open, closed])).await;
-    let (status, body) = f.unlink(WEB, &f.alice, 1, "bob/api/1").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    f.unlink(WEB, &f.alice, 1, "bob/api/1").await.ok();
     f.assert_blocked(WEB, 1, &json!([closed])).await;
-    let (status, body) = f.unlink(WEB, &f.alice, 1, "bob/api/2").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    f.unlink(WEB, &f.alice, 1, "bob/api/2").await.ok();
     f.merged(WEB, 1).await;
 }
 
@@ -944,12 +921,11 @@ async fn a_dependency_blocks_every_group_until_its_last_one_lands() {
         // The dependencies block the second group themselves, not through the first one.
         assert_eq!(detail["groups"][1]["gates"]["blocked_above"], false);
         let (status, body) = f.merge_groups(WEB, 1, 2, false).await;
-        assert_refused((status, body), StatusCode::CONFLICT, "not_mergeable");
+        (status, body).refused(StatusCode::CONFLICT, "not_mergeable");
         f.merged(API, 1).await;
     }
     assert_eq!(f.detail(API, 1).await["proposal"]["state"], "merged");
-    let (status, body) = f.merge_groups(WEB, 1, 2, false).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    f.merge_groups(WEB, 1, 2, false).await.ok();
 }
 
 #[tokio::test]
@@ -1047,8 +1023,9 @@ async fn linked_projects_refresh_when_a_title_changes_or_a_project_moves_or_goes
     f.linked(API, 2, "alice/web#1", "related").await;
     let stamp = || f.state.live.stamp(WEB);
     let edit = async |body: Value| {
-        let (status, body) = f.at(API, &f.bob, "PATCH", "proposals/1", Some(body)).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        f.at(API, &f.bob, "PATCH", "proposals/1", Some(body))
+            .await
+            .ok();
     };
 
     let before = stamp();
@@ -1059,9 +1036,9 @@ async fn linked_projects_refresh_when_a_title_changes_or_a_project_moves_or_goes
     assert!(titled > before);
 
     let move_api = async |request: pb::UpdateProjectRequest| {
-        let (status, body) =
-            call(&f.app, "PATCH", &project_uri(API), request.encode_to_vec()).await;
-        assert_eq!(status, StatusCode::OK, "{body:?}");
+        call(&f.app, "PATCH", &project_uri(API), request.encode_to_vec())
+            .await
+            .ok();
     };
     move_api(pb::UpdateProjectRequest {
         description: Some("Links don't show this either.".into()),

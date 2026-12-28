@@ -2,34 +2,20 @@
 
 import * as React from "react"
 import { useRender } from "@base-ui/react/use-render"
+import { part } from "@/components/ui/part"
 import { cn } from "@/lib/utils"
 
 function Breadcrumb({ ...props }: React.ComponentProps<"nav">) {
   return <nav aria-label="breadcrumb" data-slot="breadcrumb" {...props} />
 }
 
-function BreadcrumbList({ className, ...props }: React.ComponentProps<"ol">) {
-  return (
-    <ol
-      data-slot="breadcrumb-list"
-      className={cn(
-        "flex flex-wrap items-center gap-1.5 text-label break-words text-muted-foreground",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const BreadcrumbList = part(
+  "ol",
+  "breadcrumb-list",
+  "flex flex-wrap items-center gap-1.5 text-label break-words text-muted-foreground"
+)
 
-function BreadcrumbItem({ className, ...props }: React.ComponentProps<"li">) {
-  return (
-    <li
-      data-slot="breadcrumb-item"
-      className={cn("inline-flex items-center gap-1", className)}
-      {...props}
-    />
-  )
-}
+const BreadcrumbItem = part("li", "breadcrumb-item", "inline-flex items-center gap-1")
 
 /* Text children sit in inline spans, so `link-underline` draws under the words alone. */
 function BreadcrumbLink({ className, render, children, ...props }: useRender.ComponentProps<"a">) {

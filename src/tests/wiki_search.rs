@@ -8,6 +8,7 @@ use bytes::Bytes;
 use jj_lib::backend::CommitId;
 use sea_orm::ActiveValue::Set;
 use shelter_proto::ObjectKind;
+use shelter_testing::assert_contains;
 use treat::search::SnippetPart;
 
 use super::markdown::run_bun;
@@ -248,9 +249,9 @@ async fn a_match_shows_its_heading_and_a_piece_of_plain_text() {
     );
     let text = marked(&found.text);
     // Markup of the page is text of the snippet.
-    assert!(
-        text.contains(" a <script>alert(1)</script> [needle] in [hay] nothing"),
-        "{text}"
+    assert_contains(
+        &text,
+        " a <script>alert(1)</script> [needle] in [hay] nothing",
     );
     assert!(text.starts_with('…') && text.ends_with('…'), "{text}");
     assert!(text.chars().count() < 200, "{text}");

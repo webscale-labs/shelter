@@ -6425,7 +6425,6 @@ dependencies = [
  "jj-cli",
  "jj-lib",
  "libc",
- "lru 0.18.5",
  "parking_lot",
  "percent-encoding",
  "prost",
@@ -6472,6 +6471,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "shelter-macros"
+version = "0.1.0"
+
+[[package]]
 name = "shelter-proto"
 version = "0.1.0"
 dependencies = [
@@ -6482,6 +6485,8 @@ dependencies = [
  "bytes",
  "hex",
  "libc",
+ "lru 0.18.5",
+ "parking_lot",
  "prost",
  "prost-build",
  "protox",
@@ -6566,6 +6571,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.1",
  "shelter-effects",
+ "shelter-macros",
  "shelter-proto",
  "shelter-runner",
  "shelter-testing",

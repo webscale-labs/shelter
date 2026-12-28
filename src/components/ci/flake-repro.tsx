@@ -14,6 +14,7 @@ import { Card } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { formatSize, plural, shortId } from "@/lib/format";
 import { changeHref } from "@/lib/project-route";
+import { CHANGE_TONES } from "@/lib/sandbox-status";
 
 type Tone = "success" | "warning" | "danger" | "neutral";
 
@@ -29,8 +30,6 @@ export function reproTone(status: string): Tone {
       return "neutral";
   }
 }
-
-const CHANGE_TONES: Record<string, Tone> = { added: "success", removed: "danger", modified: "warning" };
 
 /** The worst result of all: a rebuild that failed proves nothing about its output. */
 function worstTone(results: ReproResultView[]): Tone {
@@ -187,7 +186,7 @@ function DiffTable({ files }: { files: ReproDiffFile[] }) {
           {files.map((file) => (
             <TableRow key={file.path}>
               <TableCell>
-                <Badge size="sm" tone={CHANGE_TONES[file.kind] ?? "neutral"}>
+                <Badge size="sm" tone={CHANGE_TONES[file.kind as keyof typeof CHANGE_TONES] ?? "neutral"}>
                   {file.kind}
                 </Badge>
               </TableCell>

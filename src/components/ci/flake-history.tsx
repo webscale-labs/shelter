@@ -20,7 +20,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { formatSize, formatSizeDelta, plural, shortId } from "@/lib/format";
 import { outputPath } from "@/lib/flake";
 import { commitRev, compareHref, projectHref } from "@/lib/project-route";
-import { SANDBOX_STATUS } from "@/lib/sandbox-status";
+import { isFailed, isPending, SANDBOX_STATUS } from "@/lib/sandbox-status";
 
 /** Rows of the matrix before "Show more". */
 const OUTPUTS_SHOWN = 24;
@@ -90,7 +90,7 @@ export function FlakeHistory({ path }: { path: string }) {
                           className={
                             entry.status === "passed"
                               ? "size-1.5 rounded-full bg-success"
-                              : entry.status === "failed" || entry.status === "error" || entry.status === "timed_out"
+                              : isFailed(entry.status)
                                 ? "size-1.5 rounded-full bg-destructive"
                                 : "size-1.5 rounded-full bg-muted-foreground"
                           }
@@ -207,8 +207,6 @@ export function FlakeHistory({ path }: { path: string }) {
   );
 }
 
-const FAILED = ["failed", "error", "timed_out"];
-
 /** While a bisect waits or runs, how often to look for its next step. */
 const POLL_MS = 1_500;
 
@@ -216,7 +214,7 @@ const POLL_MS = 1_500;
 function defaultRange(chronological: FlakeHistoryEntry[]): { good: string; bad: string } {
   const passed = (entry: FlakeHistoryEntry) => entry.status === "passed";
   const first = chronological.findIndex(passed);
-  const bad = chronological.filter((entry, index) => index > first && FAILED.includes(entry.status)).at(-1);
+  const bad = chronological.filter((entry, index) => index > first && isFailed(entry.status)).at(-1);
   if (first < 0 || bad === undefined) {
     return { good: chronological[Math.max(first, 0)]?.commitId ?? "", bad: chronological.at(-1)?.commitId ?? "" };
   }
@@ -238,7 +236,7 @@ function BisectPanel({
     () => projectBisectRuns(path),
     [path],
     {
-      pollMs: (all) => (all.some(({ status }) => status === "queued" || status === "running") ? POLL_MS : null),
+      pollMs: (all) => (all.some(({ status }) => isPending(status)) ? POLL_MS : null),
     },
   );
   const { running, error: taskError, run: runTask } = useTask();

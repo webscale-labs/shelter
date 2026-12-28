@@ -9,18 +9,18 @@ use anyhow::{Context as _, ensure};
 use playpen::CgroupMode;
 use playpen::egress::{CredentialRule, HostPattern};
 use playpen_nix::{
-    CacheLimits, CacheScope, FetchCredentials, FetchPins, GitPin, GithubPin, GitlabPin, Limits,
-    NixRunner, NixSession, PinnedTree, RebuildStatus, RunnerConfig, ScipIndexer, SessionSpec,
-    SourcehutPin, TarballPin,
+    CacheLimits, CacheScope, CheckStatus, FetchCredentials, FetchPins, GitPin, GithubPin,
+    GitlabPin, Limits, NixRunner, NixSession, PinnedTree, RebuildStatus, RunnerConfig, ScipIndexer,
+    SessionSpec, SourcehutPin, TarballPin,
 };
-use shelter_proto::pins::{ExtraFetchHost, SourcePins};
+use shelter_proto::pins::SourcePins;
 use shelter_proto::runner::{
     CredentialHit, FetchCredentialsRef, ReproOutcome, ReproOutput, ReproStatus, RunnerFileKind,
-    ScipBuild,
+    RunnerJobStatus, ScipBuild,
 };
 use tokio::io::AsyncWriteExt as _;
 
-use crate::{Cgroups, Executor, ExecutorConfig, SandboxConfig};
+use crate::{Cgroups, Executor, ExecutorConfig, SandboxConfig, SessionInputs};
 
 /// Runs the VMs of CI jobs and of effects.
 pub struct Sandbox {
@@ -29,17 +29,6 @@ pub struct Sandbox {
     pub effects: Executor,
     /// For the large files of running jobs. Empty when the sandbox opens.
     pub scratch: PathBuf,
-}
-
-/// What one job's VM gets.
-pub struct SessionInputs<'a> {
-    /// The checkout.
-    pub source: &'a Path,
-    pub pins: &'a SourcePins,
-    pub pinned_trees: &'a [PinnedTree],
-    pub extra_fetch_hosts: &'a [ExtraFetchHost],
-    pub fetch_credentials: Option<&'a FetchCredentialsRef>,
-    pub cache: &'a CacheScope,
 }
 
 impl Sandbox {
@@ -101,6 +90,11 @@ impl Sandbox {
             })
             .collect();
         let credentials = inputs.fetch_credentials.map(proxy_rules).transpose()?;
+        let trees = inputs.pinned_trees.into_iter().map(|tree| PinnedTree {
+            path: tree.path,
+            nar_hash: tree.nar_hash,
+        });
+        let project = inputs.cache.to_owned();
         let spec = SessionSpec {
             source: inputs.source,
             pins: &pins.github,
@@ -108,10 +102,14 @@ impl Sandbox {
             git_pins: &pins.git,
             gitlab_pins: &pins.gitlab,
             sourcehut_pins: &pins.sourcehut,
-            pinned_trees: inputs.pinned_trees,
+            pinned_trees: &trees.collect::<Vec<_>>(),
             extra_fetch_hosts: &hosts,
             fetch_credentials: credentials.as_ref(),
-            cache: inputs.cache,
+            cache: &if inputs.saves_builds {
+                CacheScope::ReadWrite { project }
+            } else {
+                CacheScope::Read { project }
+            },
         };
         Ok(match inputs.fetch_credentials {
             Some(fetch) => {
@@ -175,6 +173,16 @@ fn fetch_pins(pins: &SourcePins) -> FetchPins {
         git: git.collect(),
         gitlab: gitlab.collect(),
         sourcehut: sourcehut.collect(),
+    }
+}
+
+/// `status` as a runner reports it.
+pub fn job_status(status: CheckStatus) -> RunnerJobStatus {
+    match status {
+        CheckStatus::Passed => RunnerJobStatus::Passed,
+        CheckStatus::Failed => RunnerJobStatus::Failed,
+        CheckStatus::TimedOut => RunnerJobStatus::TimedOut,
+        CheckStatus::Error => RunnerJobStatus::Error,
     }
 }
 

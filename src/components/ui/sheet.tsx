@@ -3,19 +3,15 @@
 import type * as React from "react"
 import { Dialog as SheetPrimitive } from "@base-ui/react/dialog"
 
+import { DialogOverlay } from "@/components/ui/dialog"
+import { part } from "@/components/ui/part"
 import { cn, type WithClassName } from "@/lib/utils"
 
-function Sheet({ ...props }: React.ComponentProps<typeof SheetPrimitive.Root>) {
-  return <SheetPrimitive.Root data-slot="sheet" {...props} />
-}
+const Sheet = SheetPrimitive.Root
 
-function SheetTrigger({ ...props }: React.ComponentProps<typeof SheetPrimitive.Trigger>) {
-  return <SheetPrimitive.Trigger data-slot="sheet-trigger" {...props} />
-}
+const SheetTrigger = part(SheetPrimitive.Trigger, "sheet-trigger")
 
-function SheetClose({ ...props }: React.ComponentProps<typeof SheetPrimitive.Close>) {
-  return <SheetPrimitive.Close data-slot="sheet-close" {...props} />
-}
+const SheetClose = part(SheetPrimitive.Close, "sheet-close")
 
 /*
  * The panel lies at the inline end, and parks just past that edge while starting and ending. While
@@ -25,15 +21,7 @@ function SheetClose({ ...props }: React.ComponentProps<typeof SheetPrimitive.Clo
 function SheetContent({ className, ...props }: WithClassName<React.ComponentProps<typeof SheetPrimitive.Popup>>) {
   return (
     <SheetPrimitive.Portal data-slot="sheet-portal">
-      <SheetPrimitive.Backdrop
-        data-slot="sheet-overlay"
-        className={cn(
-          "fixed inset-0 z-50 bg-plum-950/20 supports-backdrop-filter:backdrop-blur-[1px]",
-          "transition-[opacity,var(--theme-color-properties)] duration-slower ease-out",
-          "data-starting-style:opacity-0",
-          "data-ending-style:opacity-0 data-ending-style:duration-slow"
-        )}
-      />
+      <DialogOverlay data-slot="sheet-overlay" className="duration-slower data-ending-style:duration-slow" />
       <SheetPrimitive.Popup
         data-slot="sheet-content"
         className={cn(
@@ -52,14 +40,6 @@ function SheetContent({ className, ...props }: WithClassName<React.ComponentProp
   )
 }
 
-function SheetTitle({ className, ...props }: WithClassName<React.ComponentProps<typeof SheetPrimitive.Title>>) {
-  return (
-    <SheetPrimitive.Title
-      data-slot="sheet-title"
-      className={cn("font-display text-tab text-foreground", className)}
-      {...props}
-    />
-  )
-}
+const SheetTitle = part(SheetPrimitive.Title, "sheet-title", "font-display text-tab text-foreground")
 
 export { Sheet, SheetClose, SheetContent, SheetTitle, SheetTrigger }

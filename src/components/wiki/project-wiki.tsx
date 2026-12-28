@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode } from "react";
+import { Fragment } from "react";
 import PencilEdit02Icon from "@hugeicons/core-free-icons/PencilEdit02Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { visitorUser } from "$/auth";
@@ -32,7 +32,6 @@ import {
 import { Button } from "@/components/ui/button";
 import { ConflictView } from "@/components/ui/conflict-view";
 import { TypographyH1, TypographyLink } from "@/components/ui/typography";
-import { toConflictFile } from "@/lib/conflicts";
 import { commitAuthor, firstLine, formatSize, shortId } from "@/lib/format";
 import { readMarkdown } from "@/lib/markdown";
 import {
@@ -41,7 +40,6 @@ import {
   codeHref,
   commitRev,
   compareHref,
-  projectHref,
   rawHref,
   releaseHref,
   releaseWikiVersion,
@@ -457,7 +455,7 @@ async function ConflictedPage({
   const detail = lines ? await settle(conflictFile(wiki.path, commitRev(commit.commitId), file)) : null;
   const shown =
     detail !== null && !("failed" in detail) && !detail.file.truncated && ["content", "add-add"].includes(detail.file.kind)
-      ? toConflictFile(detail.file)
+      ? detail.file
       : null;
   return (
     <>

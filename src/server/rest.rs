@@ -252,12 +252,20 @@ pub fn error_response(err: ApiError) -> Response {
 }
 
 /// The JSON of a read, or of what a write made.
-fn answer<T: Serialize>(result: Result<T, impl Into<ApiError>>) -> ApiResult<Response> {
+pub fn answer<T: Serialize>(result: Result<T, impl Into<ApiError>>) -> ApiResult<Response> {
     Ok(Json(result.map_err(Into::into)?).into_response())
 }
 
-fn created<T: Serialize>(result: ApiResult<T>) -> ApiResult<Response> {
+pub fn created<T: Serialize>(result: ApiResult<T>) -> ApiResult<Response> {
     Ok((StatusCode::CREATED, answer(result)?).into_response())
+}
+
+/// The answer to a `DELETE`: `404` with `code` and `message` unless it `found` what to delete.
+pub fn deleted(found: bool, code: &'static str, message: String) -> ApiResult<Response> {
+    if !found {
+        return Err(ApiError::not_found(code, message));
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// A `text/plain` response, for the Nix binary cache protocol's metadata reads.
@@ -502,7 +510,9 @@ async fn resource(
         | ["scratch-runs", _]
         | ["reproducibility"]
         | ["reproducibility", _, "nars", _, _]
-        | ["scip", _] => {
+        | ["scip", _]
+        | ["ci", "bisect"]
+        | ["ci", "bisect", _] => {
             let caller = user()?;
             Box::pin(project_get_nix_forge(state, caller, &path, parts, query)).await
         }
@@ -566,35 +576,6 @@ async fn resource(
         }
         ["compare", from, to, "closures"] => {
             answer(ci_evaluations::compare_closures(state, &user()?.id, &path, from, to).await)
-        }
-        ["ci", "bisect"] => {
-            let caller = user()?;
-            let project_row = access::readable(&state.db, &caller.id, path.as_str()).await?;
-            answer(
-                Box::pin(ci_bisect::list_bisect_runs_inner(
-                    state,
-                    caller,
-                    &project_row,
-                    20,
-                ))
-                .await,
-            )
-        }
-        ["ci", "bisect", id] => {
-            let caller = user()?;
-            let run_id: i64 = id.parse().map_err(|_| {
-                ApiError::bad_request("bad_bisect_id", "bisect id must be an integer")
-            })?;
-            let project_row = access::readable(&state.db, &caller.id, path.as_str()).await?;
-            answer(
-                Box::pin(ci_bisect::get_bisect_run_inner(
-                    state,
-                    caller,
-                    &project_row,
-                    run_id,
-                ))
-                .await,
-            )
         }
         ["flake", rev] => match reads::flake(state, &path, Some(*rev)).await? {
             Some(view) => answer(Ok::<_, ApiError>(view)),
@@ -872,9 +853,7 @@ async fn apply(
             )
         }
         (&Method::DELETE, ["ci", "bisect", id]) => {
-            let run_id: i64 = id.parse().map_err(|_| {
-                ApiError::bad_request("bad_bisect_id", "bisect id must be an integer")
-            })?;
+            let run_id = bisect_run_id(id)?;
             let project_row = access::readable(&state.db, &caller.id, path.as_str()).await?;
             answer(
                 Box::pin(ci_bisect::cancel_bisect_run_inner(
@@ -1104,6 +1083,13 @@ async fn project_get_nix_forge(
             }
             Ok(response)
         }
+        ["ci", "bisect"] => {
+            answer(ci_bisect::list_bisect_runs_inner(state, caller, &proj, 20).await)
+        }
+        ["ci", "bisect", id] => {
+            let run_id = bisect_run_id(id)?;
+            answer(ci_bisect::get_bisect_run_inner(state, caller, &proj, run_id).await)
+        }
         ["scip", "status"] => answer(scip_index::project_status(state, &caller.id, &proj).await),
         [
             "scip",
@@ -1146,6 +1132,11 @@ fn scratch_run_id(id: &str) -> ApiResult<i64> {
         .map_err(|_| ApiError::bad_request("bad_id", "Invalid scratch run ID"))
 }
 
+fn bisect_run_id(id: &str) -> ApiResult<i64> {
+    id.parse()
+        .map_err(|_| ApiError::bad_request("bad_bisect_id", "bisect id must be an integer"))
+}
+
 async fn project_write_nix_forge(
     state: &AppState,
     caller: &user::Model,
@@ -1160,26 +1151,19 @@ async fn project_write_nix_forge(
             created(secrets::upsert(state, caller, path.as_str(), input).await)
         }
         (&Method::DELETE, ["secrets", name]) => {
-            if !secrets::delete(state, caller, path.as_str(), name).await? {
-                return Err(ApiError::not_found(
-                    "secret_not_found",
-                    format!("no secret named {name:?}"),
-                ));
-            }
-            Ok(StatusCode::NO_CONTENT.into_response())
+            let found = secrets::delete(state, caller, path.as_str(), name).await?;
+            let missing = format!("no secret named {name:?}");
+            deleted(found, "secret_not_found", missing)
         }
         (&Method::POST, ["fetch-hosts"]) => {
             let input: UpsertProjectFetchHost = from_json(body)?;
             created(fetch_hosts::upsert_fetch_host_inner(state, caller, path.as_str(), input).await)
         }
         (&Method::DELETE, ["fetch-hosts", host]) => {
-            if !fetch_hosts::delete_fetch_host_inner(state, caller, path.as_str(), host).await? {
-                return Err(ApiError::not_found(
-                    "fetch_host_not_found",
-                    format!("no extra fetch host {host:?}"),
-                ));
-            }
-            Ok(StatusCode::NO_CONTENT.into_response())
+            let path = path.as_str();
+            let found = fetch_hosts::delete_fetch_host_inner(state, caller, path, host).await?;
+            let missing = format!("no extra fetch host {host:?}");
+            deleted(found, "fetch_host_not_found", missing)
         }
         (&Method::POST, ["input-grants"]) => {
             #[derive(Deserialize)]
@@ -1195,15 +1179,11 @@ async fn project_write_nix_forge(
         }
         (&Method::DELETE, ["input-grants", consumer @ ..]) if matches!(consumer.len(), 1 | 2) => {
             let consumer = consumer.join("/");
-            if !fetch_hosts::revoke_input_grant_inner(state, caller, path.as_str(), &consumer)
-                .await?
-            {
-                return Err(ApiError::not_found(
-                    "input_grant_not_found",
-                    format!("no input grant for {consumer:?}"),
-                ));
-            }
-            Ok(StatusCode::NO_CONTENT.into_response())
+            let path = path.as_str();
+            let found =
+                fetch_hosts::revoke_input_grant_inner(state, caller, path, &consumer).await?;
+            let missing = format!("no input grant for {consumer:?}");
+            deleted(found, "input_grant_not_found", missing)
         }
         (&Method::POST, ["scratch-runs"]) => {
             let input: CreateScratchRunRequest = from_json(body)?;

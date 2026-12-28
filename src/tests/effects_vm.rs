@@ -12,6 +12,7 @@ use shelter_runner::client::RunnerClient;
 use shelter_runner::worker::{WorkerConfig, WorkerPool};
 use treat::axum::http::StatusCode;
 
+use super::Answer as _;
 use super::ci_debug::vm::{guest_image, local, run_jobs, runner};
 use super::fixture::ProjectFixture;
 use super::git_http::spawn_server;
@@ -153,15 +154,15 @@ async fn check_deploy(f: &ProjectFixture, commit: &str) {
 /// Starts a scratch run of all effects at `commit`. Gives its resource.
 async fn dry_run(f: &ProjectFixture, commit: &str) -> String {
     let input = json!({ "commit_id": commit, "change_id": "01".repeat(16), "run_effects": true });
-    let (status, scratch) = f
-        .rest(&f.alice, "POST", "scratch-runs", &[], Some(input))
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{scratch}");
+    let scratch = f
+        .post(&f.alice, "scratch-runs", input)
+        .await
+        .expect(StatusCode::CREATED);
     format!("scratch-runs/{}", scratch["id"])
 }
 
 async fn check_dry_run(f: &ProjectFixture, resource: &str) {
-    let (_, scratch) = f.rest(&f.alice, "GET", resource, &[], None).await;
+    let (_, scratch) = f.get(&f.alice, resource).await;
     let log = scratch["log"].as_str().unwrap();
     assert_eq!(scratch["status"], "passed", "{log}");
     assert!(

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use shelter_proto::ObjectKind;
 use treat::axum::http::StatusCode;
 
+use super::Answer as _;
 use super::fixture::ProjectFixture;
 use super::objects::{Objects, change};
 use super::{TestUser, code, update};
@@ -45,22 +46,18 @@ impl Fixture {
 
     /// Opens a thread as `caller`; it must succeed.
     async fn open(&self, caller: &TestUser, thread: Value) -> Value {
-        let (status, body) = self
-            .rest(caller, "POST", "proposals/1/threads", &[], Some(thread))
-            .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        body
+        self.post(caller, "proposals/1/threads", thread)
+            .await
+            .expect(StatusCode::CREATED)
     }
 
     /// The threads `caller` sees at `revision` (latest for `None`).
     async fn threads(&self, caller: &TestUser, revision: Option<i64>) -> Value {
         let version = revision.map(|version| version.to_string());
         let query: Vec<(&str, &str)> = version.iter().map(|v| ("revision", v.as_str())).collect();
-        let (status, body) = self
-            .rest(caller, "GET", "proposals/1/threads", &query, None)
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        body
+        self.rest(caller, "GET", "proposals/1/threads", &query, None)
+            .await
+            .ok()
     }
 }
 
@@ -113,11 +110,7 @@ async fn threads_anchor_to_the_change_that_touched_the_line_and_follow_it() {
         &[("f.txt", "1\n2\nA\n3\n4\nB\n5\n"), ("big.txt", &big)],
     );
     f.push_new(objects, &[("main", &t1), ("feature", &b)]).await;
-    f.propose(
-        &f.alice,
-        json!({ "title": "Feature", "source": { "bookmark": "feature" } }),
-    )
-    .await;
+    f.propose_feature().await;
 
     // On B's diff, the line A added anchors to A; a line no change touched anchors to B.
     let on_a = f
@@ -180,20 +173,14 @@ async fn threads_anchor_to_the_change_that_touched_the_line_and_follow_it() {
             "bad_body",
         ),
     ] {
-        let (got, body) = f
-            .rest(&f.bob, "POST", "proposals/1/threads", &[], Some(thread))
-            .await;
+        let (got, body) = f.post(&f.bob, "proposals/1/threads", thread).await;
         assert_eq!((got, code(&body)), (status, expected), "{body}");
     }
     let mut too_large = new_thread(&b, &change(11), "new", 1, "big");
     too_large["file_path"] = json!("big.txt");
-    let (status, body) = f
-        .rest(&f.bob, "POST", "proposals/1/threads", &[], Some(too_large))
-        .await;
-    assert_eq!(
-        (status, code(&body)),
-        (StatusCode::UNPROCESSABLE_ENTITY, "file_too_large")
-    );
+    f.post(&f.bob, "proposals/1/threads", too_large)
+        .await
+        .refused(StatusCode::UNPROCESSABLE_ENTITY, "file_too_large");
 
     // Revision 2 amends A elsewhere in the file: the thread on A moves down a line.
     let mut objects = Objects::new();
@@ -204,8 +191,7 @@ async fn threads_anchor_to_the_change_that_touched_the_line_and_follow_it() {
         "change",
         &[("f.txt", "0\n1\n2\nA\n3\n4\nB\n5\n")],
     );
-    f.push(objects, vec![update("feature", Some(&b), Some(&b2))])
-        .await;
+    f.push_move(objects, "feature", &b, &b2).await;
     let list = f.threads(&f.bob, None).await;
     assert_eq!(list["revision"], 2);
     let moved = thread(&list, &on_a["id"]);
@@ -222,13 +208,9 @@ async fn threads_anchor_to_the_change_that_touched_the_line_and_follow_it() {
     // Revision 1 still shows the original lines.
     let first = f.threads(&f.bob, Some(1)).await;
     assert_eq!(thread(&first, &on_a["id"])["position"]["line"], 3);
-    let (status, body) = f
-        .rest(&f.bob, "GET", "proposals/1/threads?revision=9", &[], None)
-        .await;
-    assert_eq!(
-        (status, code(&body)),
-        (StatusCode::NOT_FOUND, "revision_not_found")
-    );
+    f.get(&f.bob, "proposals/1/threads?revision=9")
+        .await
+        .refused(StatusCode::NOT_FOUND, "revision_not_found");
 
     // Revision 3 only rebases onto a new trunk that changed another file: still current.
     let mut objects = Objects::new();
@@ -281,8 +263,7 @@ async fn threads_anchor_to_the_change_that_touched_the_line_and_follow_it() {
         "change",
         &[("f.txt", "0\n1\n2\nA2\n3\n4\nB\n5\n"), ("g.txt", "g\n")],
     );
-    f.push(objects, vec![update("feature", Some(&b3), Some(&b4))])
-        .await;
+    f.push_move(objects, "feature", &b3, &b4).await;
     let list = f.threads(&f.bob, None).await;
     let rewritten = thread(&list, &on_a["id"]);
     assert_eq!(rewritten["position"], Value::Null);
@@ -293,11 +274,7 @@ async fn threads_anchor_to_the_change_that_touched_the_line_and_follow_it() {
     assert_eq!(thread(&third, &on_a["id"])["position"]["line"], 4);
 
     // Revision 5 abandons B: its threads lose their anchor; the one on A stays addressed in 4.
-    f.push(
-        Objects::new(),
-        vec![update("feature", Some(&b4), Some(&a4))],
-    )
-    .await;
+    f.push_move(Objects::new(), "feature", &b4, &a4).await;
     let list = f.threads(&f.bob, None).await;
     assert_eq!(list["revision"], 5);
     let lost = thread(&list, &on_b["id"]);
@@ -313,11 +290,7 @@ async fn pending_comments_stay_private_and_resolving_is_restricted() {
     let t1 = objects.commit_files(1, &[], "change", &[("f.txt", "1\n2\n")]);
     let a = objects.commit_files(10, &[&t1], "change", &[("f.txt", "1\n2\nA\n")]);
     f.push_new(objects, &[("main", &t1), ("feature", &a)]).await;
-    f.propose(
-        &f.alice,
-        json!({ "title": "Feature", "source": { "bookmark": "feature" } }),
-    )
-    .await;
+    f.propose_feature().await;
 
     // A pending thread exists only for its author.
     let mut pending = new_thread(&a, &change(10), "new", 3, "Draft note");
@@ -333,19 +306,13 @@ async fn pending_comments_stay_private_and_resolving_is_restricted() {
         mine["files"],
         json!([{ "file_path": "f.txt", "threads": 1, "unresolved": 1 }])
     );
-    let (status, body) = f
-        .rest(
-            &f.alice,
-            "POST",
-            &format!("proposals/1/threads/{id}/comments"),
-            &[],
-            Some(json!({ "body": "Hi" })),
-        )
-        .await;
-    assert_eq!(
-        (status, code(&body)),
-        (StatusCode::NOT_FOUND, "thread_not_found")
-    );
+    f.post(
+        &f.alice,
+        &format!("proposals/1/threads/{id}/comments"),
+        json!({ "body": "Hi" }),
+    )
+    .await
+    .refused(StatusCode::NOT_FOUND, "thread_not_found");
 
     // A published thread: others see it, but not the starter's pending replies.
     let open = f
@@ -353,26 +320,18 @@ async fn pending_comments_stay_private_and_resolving_is_restricted() {
         .await;
     let id = open["id"].as_str().unwrap();
     let comments = format!("proposals/1/threads/{id}/comments");
-    let (status, reply) = f
-        .rest(
+    let reply = f
+        .post(
             &f.bob,
-            "POST",
             &comments,
-            &[],
-            Some(json!({ "body": "Pending reply", "pending": true })),
+            json!({ "body": "Pending reply", "pending": true }),
         )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{reply}");
-    let (status, answer) = f
-        .rest(
-            &f.alice,
-            "POST",
-            &comments,
-            &[],
-            Some(json!({ "body": "Answer" })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{answer}");
+        .await
+        .expect(StatusCode::CREATED);
+    let answer = f
+        .post(&f.alice, &comments, json!({ "body": "Answer" }))
+        .await
+        .expect(StatusCode::CREATED);
     assert_eq!(answer["author"], "alice");
     let seen = f.threads(&f.alice, None).await;
     let bodies: Vec<&str> = thread(&seen, &open["id"])["comments"]
@@ -394,49 +353,27 @@ async fn pending_comments_stay_private_and_resolving_is_restricted() {
 
     // Only a comment's author edits or deletes it.
     let own = format!("{comments}/{}", answer["id"].as_str().unwrap());
-    let (status, body) = f
-        .rest(
-            &f.bob,
-            "PATCH",
-            &own,
-            &[],
-            Some(json!({ "body": "Mine now" })),
-        )
-        .await;
-    assert_eq!(
-        (status, code(&body)),
-        (StatusCode::FORBIDDEN, "not_allowed")
-    );
+    f.patch(&f.bob, &own, json!({ "body": "Mine now" }))
+        .await
+        .refused(StatusCode::FORBIDDEN, "not_allowed");
     let hidden = format!("{comments}/{}", reply["id"].as_str().unwrap());
-    let (status, body) = f.rest(&f.alice, "DELETE", &hidden, &[], None).await;
-    assert_eq!(
-        (status, code(&body)),
-        (StatusCode::NOT_FOUND, "comment_not_found")
-    );
-    let (status, edited) = f
-        .rest(
-            &f.alice,
-            "PATCH",
-            &own,
-            &[],
-            Some(json!({ "body": "Edited" })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{edited}");
+    f.remove(&f.alice, &hidden)
+        .await
+        .refused(StatusCode::NOT_FOUND, "comment_not_found");
+    let edited = f
+        .patch(&f.alice, &own, json!({ "body": "Edited" }))
+        .await
+        .ok();
     assert_eq!(edited["body"], "Edited");
-    let (status, deleted) = f.rest(&f.alice, "DELETE", &own, &[], None).await;
-    assert_eq!(status, StatusCode::OK, "{deleted}");
+    let deleted = f.remove(&f.alice, &own).await.ok();
     assert_eq!(deleted["thread_deleted"], false);
 
     // The proposal's author, the thread's starter, or a maintainer resolves.
     let resolved = format!("proposals/1/threads/{id}/resolved");
-    let (status, body) = f.rest(&f.carol, "PUT", &resolved, &[], None).await;
-    assert_eq!(
-        (status, code(&body)),
-        (StatusCode::FORBIDDEN, "not_allowed")
-    );
-    let (status, thread_view) = f.rest(&f.alice, "PUT", &resolved, &[], None).await;
-    assert_eq!(status, StatusCode::OK, "{thread_view}");
+    f.put(&f.carol, &resolved)
+        .await
+        .refused(StatusCode::FORBIDDEN, "not_allowed");
+    let thread_view = f.put(&f.alice, &resolved).await.ok();
     assert_eq!(thread_view["resolved"], true);
     assert_eq!(thread_view["resolved_by"], "alice");
     let counts = f.threads(&f.bob, None).await;
@@ -444,11 +381,9 @@ async fn pending_comments_stay_private_and_resolving_is_restricted() {
         counts["files"],
         json!([{ "file_path": "f.txt", "threads": 2, "unresolved": 1 }])
     );
-    let (status, thread_view) = f.rest(&f.bob, "DELETE", &resolved, &[], None).await;
-    assert_eq!(status, StatusCode::OK);
+    let thread_view = f.remove(&f.bob, &resolved).await.ok();
     assert_eq!(thread_view["resolved"], false);
-    let (status, thread_view) = f.rest(&f.dave, "PUT", &resolved, &[], None).await;
-    assert_eq!(status, StatusCode::OK);
+    let thread_view = f.put(&f.dave, &resolved).await.ok();
     assert_eq!(thread_view["resolved_by"], "dave");
 
     // Deleting a thread's last comment deletes the thread.
@@ -457,36 +392,24 @@ async fn pending_comments_stay_private_and_resolving_is_restricted() {
         draft["id"].as_str().unwrap(),
         draft["comments"][0]["id"].as_str().unwrap()
     );
-    let (status, deleted) = f.rest(&f.bob, "DELETE", &draft_comment, &[], None).await;
-    assert_eq!(status, StatusCode::OK, "{deleted}");
+    let deleted = f.remove(&f.bob, &draft_comment).await.ok();
     assert_eq!(deleted["thread_deleted"], true);
-    let (status, body) = f
-        .rest(
-            &f.bob,
-            "PUT",
-            &format!(
-                "proposals/1/threads/{}/resolved",
-                draft["id"].as_str().unwrap()
-            ),
-            &[],
-            None,
-        )
-        .await;
-    assert_eq!(
-        (status, code(&body)),
-        (StatusCode::NOT_FOUND, "thread_not_found")
-    );
+    f.put(
+        &f.bob,
+        &format!(
+            "proposals/1/threads/{}/resolved",
+            draft["id"].as_str().unwrap()
+        ),
+    )
+    .await
+    .refused(StatusCode::NOT_FOUND, "thread_not_found");
 }
 
 /// Pushes trunk `t1` and bookmark `feature` at `head`, and opens proposal #1 from it.
 async fn propose(f: &Fixture, objects: Objects, t1: &Bytes, head: &Bytes) {
     f.push_new(objects, &[("main", t1), ("feature", head)])
         .await;
-    f.propose(
-        &f.alice,
-        json!({ "title": "Feature", "source": { "bookmark": "feature" } }),
-    )
-    .await;
+    f.propose_feature().await;
 }
 
 /// A reply racing the deletion of a thread's only comment either lands, keeping the thread, or
@@ -508,15 +431,9 @@ async fn replies_racing_the_deletion_of_the_last_comment_are_never_lost() {
         let id = opened["id"].as_str().unwrap();
         let comment = opened["comments"][0]["id"].as_str().unwrap();
         let comments = format!("proposals/1/threads/{id}/comments");
-        let reply = f.rest(
-            &f.alice,
-            "POST",
-            &comments,
-            &[],
-            Some(json!({ "body": "Reply" })),
-        );
+        let reply = f.post(&f.alice, &comments, json!({ "body": "Reply" }));
         let own = format!("{comments}/{comment}");
-        let delete = f.rest(&f.bob, "DELETE", &own, &[], None);
+        let delete = f.remove(&f.bob, &own);
         let ((replied, reply_body), (deleted, delete_body)) = tokio::join!(reply, delete);
         assert_eq!(deleted, StatusCode::OK, "{delete_body}");
         let list = f.threads(&f.alice, None).await;
@@ -582,8 +499,7 @@ async fn symlink_threads_anchor_to_the_change_that_set_the_target() {
     );
 
     // Revision 2 drops B: the thread stays on A.
-    f.push(Objects::new(), vec![update("feature", Some(&b), Some(&a))])
-        .await;
+    f.push_move(Objects::new(), "feature", &b, &a).await;
     let list = f.threads(&f.bob, None).await;
     assert_eq!(list["revision"], 2);
     let kept = thread(&list, &opened["id"]);
@@ -610,12 +526,10 @@ async fn unreadable_revision_stacks_do_not_fail_threads() {
     // Revision 2 keeps the line; revision 3 rewrites it.
     let mut objects = Objects::new();
     let a2 = objects.commit_files(10, &[&t1], "change", &[("f.txt", "1\nA\n2\n3\n4\n")]);
-    f.push(objects, vec![update("feature", Some(&a), Some(&a2))])
-        .await;
+    f.push_move(objects, "feature", &a, &a2).await;
     let mut objects = Objects::new();
     let a3 = objects.commit_files(10, &[&t1], "change", &[("f.txt", "1\nA2\n2\n3\n4\n")]);
-    f.push(objects, vec![update("feature", Some(&a2), Some(&a3))])
-        .await;
+    f.push_move(objects, "feature", &a2, &a3).await;
     // Revision 2's head is gone from the store.
     let revision = proposal_revision::Entity::find()
         .filter(proposal_revision::Column::Version.eq(2))
@@ -651,7 +565,7 @@ async fn held_comments_are_in_nobody_elses_way() {
     let a = objects.commit_files(10, &[&t1], "change", &[("f.txt", "2\n")]);
     f.push_new(objects, &[("main", &t1), ("feature", &a)]).await;
     let create = json!({ "title": "Feature", "source": { "bookmark": "feature" } });
-    let created = f.rest(&f.alice, "POST", "proposals", &[], Some(create));
+    let created = f.post(&f.alice, "proposals", create);
     assert_eq!(created.await.0, StatusCode::CREATED);
     let mut held = new_thread(&a, &change(10), "new", 1, "Held");
     held["pending"] = json!(true);
@@ -697,9 +611,7 @@ async fn held_comments_are_in_nobody_elses_way() {
     };
     copy(MAX_PENDING - 1, &f.carol).await;
     copy(MAX_THREADS, &f.dave).await;
-    let more = f
-        .rest(&f.carol, "POST", "proposals/1/threads", &[], Some(held))
-        .await;
+    let more = f.post(&f.carol, "proposals/1/threads", held).await;
     assert_eq!(
         (more.0, code(&more.1)),
         (StatusCode::CONFLICT, "comment_limit"),
@@ -722,11 +634,11 @@ async fn held_comments_are_in_nobody_elses_way() {
         posted["id"].as_str().unwrap(),
         posted["comments"][0]["id"].as_str().unwrap()
     );
-    let refused = f.rest(&f.carol, "DELETE", &comment, &[], None).await;
+    let refused = f.remove(&f.carol, &comment).await;
     assert_eq!(refused.0, StatusCode::FORBIDDEN);
     let edit = Some(json!({ "body": "Changed" }));
     let refused = f.rest(&f.dave, "PATCH", &comment, &[], edit).await;
     assert_eq!(refused.0, StatusCode::FORBIDDEN);
-    let deleted = f.rest(&f.dave, "DELETE", &comment, &[], None).await;
+    let deleted = f.remove(&f.dave, &comment).await;
     assert_eq!(deleted.0, StatusCode::OK, "{}", deleted.1);
 }

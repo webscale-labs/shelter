@@ -362,9 +362,7 @@ struct Login {
 
 /// Runs `shelter-server user …` on the database of `storage`.
 pub async fn run(storage: Arc<Storage>, args: UserArgs) -> anyhow::Result<()> {
-    let db = db::connect_sqlite(storage.pool().clone());
-    db::sync_schema(&db).await?;
-    Auth::<ShelterUsers>::migrate(storage.pool()).await?;
+    let db = db::for_command(&storage).await?;
     let store = SqlStore::new(storage.pool().clone());
     let (login, wanted) = match args.command {
         UserCommand::List => return list(&db).await,

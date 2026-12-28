@@ -25,7 +25,7 @@ use crate::server::ci_effects::{self, ScheduledEffect};
 use crate::server::ci_manifest::FlakeOutput;
 use crate::server::db::write_txn;
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::query::statement;
+use crate::server::query::{scalar, statement};
 use crate::server::repo::snapshot::ResolveError;
 use crate::server::storage::{ProjectPath, now_millis};
 use crate::server::typeid::ProjectId;
@@ -186,9 +186,8 @@ pub struct CiScheduleSummary {
     pub last_status: Option<String>,
 }
 
-pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    for sql in [
-        "CREATE TABLE IF NOT EXISTS ci_schedules (
+pub(crate) const SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS ci_schedules (
              id INTEGER PRIMARY KEY,
              project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
              kind TEXT NOT NULL CHECK (kind IN ('hercules_effect', 'reproducibility')),
@@ -205,12 +204,8 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              updated_at INTEGER NOT NULL,
              UNIQUE (project_id, kind, target_name, target_system)
          )",
-        "CREATE INDEX IF NOT EXISTS ci_schedules_due ON ci_schedules (enabled, next_run_at) WHERE enabled = 1",
-    ] {
-        db.execute_raw(statement(sql, [])).await?;
-    }
-    Ok(())
-}
+    "CREATE INDEX IF NOT EXISTS ci_schedules_due ON ci_schedules (enabled, next_run_at) WHERE enabled = 1",
+];
 
 /// Creates or changes the reproducibility schedule of a project.
 pub async fn upsert_schedule(
@@ -337,8 +332,7 @@ pub async fn project_ci_schedules(
     viewer: Extract<SignedIn>,
     path: String,
 ) -> ApiResult<Vec<CiScheduleSummary>> {
-    let path = access::project_path(state, &viewer.user().id, &path).await?;
-    let project = access::readable(&state.db, &viewer.user().id, path.as_str()).await?;
+    let project = access::readable_path(state, &viewer.user().id, &path).await?;
     list_for_project(&state.db, &project.id).await
 }
 
@@ -354,22 +348,12 @@ pub async fn set_ci_schedule_enabled(
     let refusal = "Only project maintainers can manage CI schedules.";
     let project = access::maintained(state, viewer.user(), &path, refusal).await?;
     let now = now_millis();
-    let row = state
-        .db
-        .query_one_raw(statement(
-            "SELECT when_json FROM ci_schedules WHERE id = ? AND project_id = ?",
-            [schedule_id.into(), project.id.as_str().into()],
-        ))
-        .await?
-        .ok_or_else(|| ApiError::not_found("schedule_not_found", "Schedule not found"))?;
-    let when_json: String = row.try_get_by_index(0).unwrap_or_else(|_| "{}".into());
-    let next_run = if enabled {
-        serde_json::from_str::<ScheduleWhen>(&when_json)
-            .ok()
-            .and_then(|w| w.next_run_after(now))
-    } else {
-        None
-    };
+    let sql = "SELECT when_json FROM ci_schedules WHERE id = ? AND project_id = ?";
+    let key = [schedule_id.into(), project.id.as_str().into()];
+    let when_json: Option<String> = scalar(&state.db, sql, key).await?;
+    let when_json =
+        when_json.ok_or_else(|| ApiError::not_found("schedule_not_found", "Schedule not found"))?;
+    let next_run = enabled.then(|| next_run(&when_json, now)).flatten();
     state
         .db
         .execute_raw(statement(
@@ -427,12 +411,9 @@ pub(crate) async fn list_for_project(
 
 /// Spawns the periodic background task checking `ci_schedules`.
 pub fn spawn_scheduler(state: AppState) {
-    state.background.clone().every(SCHEDULER_POLL, move || {
-        let state = state.clone();
-        async move {
-            if let Err(err) = run_due_schedules(&state, now_millis()).await {
-                tracing::warn!(%err, "CI scheduler tick failed");
-            }
+    state.every(SCHEDULER_POLL, |state| async move {
+        if let Err(err) = run_due_schedules(&state, now_millis()).await {
+            tracing::warn!(%err, "CI scheduler tick failed");
         }
     });
 }
@@ -536,12 +517,16 @@ pub async fn run_due_schedules(state: &AppState, now_ms: i64) -> ApiResult<usize
     Ok(fired)
 }
 
+/// When a schedule with the stored times `when_json` runs next.
+fn next_run(when_json: &str, now_ms: i64) -> Option<i64> {
+    let when: ScheduleWhen = serde_json::from_str(when_json).ok()?;
+    when.next_run_after(now_ms)
+}
+
 /// Queues what `row` schedules and sets its next time, both or neither. Gives whether it was still due.
 async fn fire(state: &AppState, row: &DueRow, now_ms: i64) -> ApiResult<bool> {
     let commit = latest_passed_trunk(state, &row.project_id, &row.path).await;
-    let next_run = serde_json::from_str::<ScheduleWhen>(&row.when_json)
-        .ok()
-        .and_then(|when| when.next_run_after(now_ms));
+    let next_run = next_run(&row.when_json, now_ms);
     let txn = write_txn(&state.db).await?;
     let claimed = txn
         .execute_raw(statement(
@@ -642,6 +627,7 @@ async fn queue_reproducibility(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::execute;
 
     #[test]
     fn parses_hercules_when_and_computes_next_utc_run() {
@@ -733,8 +719,7 @@ mod tests {
         let tree = objects.tree(&[("flake.nix", b"{ }")]);
         let built = objects.commit(1, &[], &tree, "built");
         let failed = objects.commit(2, &[&built], &tree, "failed");
-        f.push(objects, vec![update("main", None, Some(&failed))])
-            .await;
+        f.push_new(objects, &[("main", &failed)]).await;
         // Bob may only read, and pushes a tag with the bookmark's name.
         let mut objects = Objects::new();
         let tree = objects.tree(&[("flake.nix", b"{ evil }")]);
@@ -812,14 +797,8 @@ mod tests {
             ],
         )
         .await;
-        f.state
-            .db
-            .execute_raw(statement(
-                "UPDATE ci_schedules SET enabled = 0, next_run_at = NULL WHERE target_name = 'schedule.a'",
-                [],
-            ))
-            .await
-            .unwrap();
+        let sql = "UPDATE ci_schedules SET enabled = 0, next_run_at = NULL WHERE target_name = 'schedule.a'";
+        execute(&f.state.db, sql, []).await;
 
         let broken = serde_json::json!({ "hour": 99 });
         sync(

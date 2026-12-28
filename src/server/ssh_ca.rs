@@ -33,7 +33,7 @@ use crate::server::db::write_txn;
 use crate::server::entities::{project, project_deploy_setting, project_ssh_ca_key, user};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::projects;
-use crate::server::query::statement;
+use crate::server::query::scalar;
 use crate::server::release_pins;
 use crate::server::repo::snapshot::CommitInfo;
 use crate::server::secrets::{self, SecretUse};
@@ -725,16 +725,10 @@ async fn save_deploy_settings(
         return Ok(None);
     }
     if let Some(seq) = checked {
-        let latest = txn
-            .query_one_raw(statement(
-                "SELECT MAX(seq) FROM shelter_operations WHERE project_id = ?",
-                [projects::storage_id(project).as_bytes().to_vec().into()],
-            ))
-            .await?
-            .map(|row| row.try_get_by_index::<Option<i64>>(0))
-            .transpose()?
-            .flatten();
-        if latest != i64::try_from(seq).ok() {
+        let sql = "SELECT MAX(seq) FROM shelter_operations WHERE project_id = ?";
+        let id = project.id.uuid().as_bytes().to_vec();
+        let latest: Option<Option<i64>> = scalar(&txn, sql, [id.into()]).await?;
+        if latest.flatten() != i64::try_from(seq).ok() {
             return Ok(None);
         }
     }
@@ -956,7 +950,7 @@ mod tests {
     use crate::server::proposals::rows;
     use crate::tests::fixture::ProjectFixture;
     use crate::tests::objects::Objects;
-    use crate::tests::update;
+
     use ssh_key::Certificate;
 
     #[tokio::test]
@@ -1035,12 +1029,13 @@ mod tests {
         let maintainer = &f.bob.user;
         f.collaborate(maintainer, ProjectRole::Maintainer, false)
             .await;
-        let mut objects = Objects::new();
-        let base = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
+        let (mut objects, base) = Objects::trunk(&[("a.txt", "a\n")]);
         let own = objects.commit_files(2, &[&base], "unseen", &[("a.txt", "b\n")]);
-        let bookmarks = [("main", &base), ("old", &base), ("staging", &own)];
-        let bookmarks = bookmarks.map(|(name, commit)| update(name, None, Some(commit)));
-        f.push(objects, bookmarks.to_vec()).await;
+        f.push_new(
+            objects,
+            &[("main", &base), ("old", &base), ("staging", &own)],
+        )
+        .await;
         let row = projects::find_by_path(&f.state.db, f.path).await;
         let row = row.unwrap().unwrap();
         let opened = effective_deploy_settings(&f.state.db, &row).await.unwrap();

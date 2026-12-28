@@ -3,7 +3,6 @@
 
 use bytes::Bytes;
 use prost::Message as _;
-use sea_orm::ActiveValue::Set;
 use serde_json::{Value, json};
 use shelter_proto::ObjectKind;
 use shelter_proto::git;
@@ -12,6 +11,7 @@ use shelter_proto::pb::RefKind;
 use shelter_proto::walk::{MAX_CONFLICT_SIDES, MAX_PARENTS};
 use treat::axum::http::StatusCode;
 
+use super::Answer as _;
 use super::fixture::ProjectFixture;
 use super::git_http::{run_git, spawn_server};
 use super::objects::{COMMIT_TIME, Objects, commit_body};
@@ -79,8 +79,7 @@ async fn project() -> (ProjectFixture, Bytes) {
     let f = ProjectFixture::new(PATH).await;
     let mut objects = Objects::new();
     let base = base(&mut objects);
-    f.push(objects, vec![update("main", None, Some(&base))])
-        .await;
+    f.push_new(objects, &[("main", &base)]).await;
     (f, base)
 }
 
@@ -117,25 +116,19 @@ async fn a_merge_at_the_limit_works_everywhere() {
     let (f, base) = project().await;
     let mut objects = Objects::new();
     let merge = merge_of(&mut objects, &base, MAX_PARENTS);
-    f.push(objects, vec![update("wide", None, Some(&merge))])
-        .await;
+    f.push_new(objects, &[("wide", &merge)]).await;
     read_merge(&f.app, &f.alice, &merge, MAX_PARENTS).await;
     let mut objects = Objects::new();
     let tree = objects.tree(&[("README", b"base\n"), ("trunk", b"trunk\n")]);
     let trunk = commit(&mut objects, 2_000_000, &[&base], &tree);
-    f.push(objects, vec![update("main", Some(&base), Some(&trunk))])
-        .await;
+    f.push_move(objects, "main", &base, &trunk).await;
 
     // A proposal of it, which a merge rebases with all its parents.
-    f.configure(|row| row.trunk_merge_approvals_required = Set(0))
-        .await;
+    f.require_approvals(0).await;
     let body = json!({ "title": "Wide", "source": { "bookmark": "wide" } });
     f.propose(&f.alice, body).await;
     let body = json!({ "head_commit_id": hex::encode(&merge), "strategy": "rebase" });
-    let (status, merged) = f
-        .rest(&f.dave, "POST", "proposals/1/merge", &[], Some(body))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{merged}");
+    f.post(&f.dave, "proposals/1/merge", body).await.ok();
     let merged = f.target(RefKind::Bookmark, "main").await.unwrap();
     assert_ne!(merged, trunk);
     assert_eq!(parents_of(&f.app, &f.alice, &merged).await, MAX_PARENTS - 1);
@@ -157,14 +150,14 @@ async fn a_merge_at_the_limit_works_everywhere() {
     run_git(&copy, &["fsck", "--full"]).await;
     server.abort();
     let uri = format!("{}/fetch", project_uri(PATH));
-    let (status, _) = call(
+    call(
         &app,
         "POST",
         &uri,
         pb::FetchRequest::default().encode_to_vec(),
     )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    .await
+    .ok();
 }
 
 #[tokio::test]
@@ -184,11 +177,9 @@ async fn a_push_with_one_parent_too_many_is_refused_and_leaves_nothing() {
     let tree = tree(&mut objects, "head\n", 0..0);
     let head = commit(&mut objects, 2_000_000, &[&merge], &tree);
     let request = push_request(objects.finish(), vec![update("main", None, Some(&head))]);
-    let (status, error) = call_err(&f.app, "POST", &uri, request.encode_to_vec()).await;
-    assert_eq!(
-        (status, &error.code[..]),
-        (StatusCode::BAD_REQUEST, "too_many_parents")
-    );
+    let error = call_err(&f.app, "POST", &uri, request.encode_to_vec())
+        .await
+        .refused(StatusCode::BAD_REQUEST, "too_many_parents");
     assert_eq!(error.message, refusal(&merge));
     assert_eq!(state_of(&f).await, before);
 
@@ -218,13 +209,14 @@ async fn a_proposal_with_one_parent_too_many_is_refused_and_leaves_nothing() {
         let source =
             json!({ "head_commit_id": hex::encode(head), "packs": [f.upload(objects).await] });
         let body = json!({ "title": "Wide", "source": { "anonymous": source } });
-        f.rest(&f.alice, "POST", "proposals", &[], Some(body)).await
+        f.post(&f.alice, "proposals", body).await
     };
     // The stack has too many commits as well, which would be found by following the parents.
     let mut objects = Objects::new();
     let merge = merge_of(&mut objects, &base, MAX_PARENTS + 1);
-    let (status, error) = propose(objects, &merge).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    let error = propose(objects, &merge)
+        .await
+        .expect(StatusCode::BAD_REQUEST);
     assert_eq!(error["code"], "too_many_parents", "{error}");
     assert!(
         error["message"]
@@ -239,8 +231,7 @@ async fn a_proposal_with_one_parent_too_many_is_refused_and_leaves_nothing() {
     // At the limit it opens, as the first proposal.
     let mut objects = Objects::new();
     let merge = merge_of(&mut objects, &base, MAX_PARENTS);
-    let (status, detail) = propose(objects, &merge).await;
-    assert_eq!(status, StatusCode::CREATED, "{detail}");
+    propose(objects, &merge).await.expect(StatusCode::CREATED);
     assert_eq!(f.target(RefKind::Proposal, "pr-1").await, Some(merge));
 }
 
@@ -309,8 +300,7 @@ async fn a_parent_that_is_named_again_counts_again() {
     let mut objects = Objects::new();
     let tree_id = tree(&mut objects, "merge\n", 0..0);
     let merge = commit(&mut objects, 1, &[&base; MAX_PARENTS], &tree_id);
-    f.push(objects, vec![update("main", Some(&base), Some(&merge))])
-        .await;
+    f.push_move(objects, "main", &base, &merge).await;
     read_merge(&f.app, &f.alice, &merge, MAX_PARENTS).await;
 
     let mut objects = Objects::new();
@@ -345,8 +335,7 @@ async fn a_conflict_has_a_limit_of_sides() {
     let (f, base) = project().await;
     let mut objects = Objects::new();
     let conflict = conflict_of(&mut objects, &base, MAX_CONFLICT_SIDES);
-    f.push(objects, vec![update("conflict", None, Some(&conflict))])
-        .await;
+    f.push_new(objects, &[("conflict", &conflict)]).await;
     let conflicts = read(&f.app, &f.alice, "conflicts/conflict").await;
     assert_eq!(conflicts["paths"][0]["path"], "README", "{conflicts}");
     read(&f.app, &f.alice, "conflicts/conflict/README").await;
@@ -357,22 +346,16 @@ async fn a_conflict_has_a_limit_of_sides() {
     let next = conflict_of(&mut objects, &conflict, MAX_CONFLICT_SIDES);
     let resolved = tree(&mut objects, "resolved\n", 0..0);
     let last = commit(&mut objects, 1, &[&next], &resolved);
-    f.push(
-        objects,
-        vec![update("conflict", Some(&conflict), Some(&last))],
-    )
-    .await;
+    f.push_move(objects, "conflict", &conflict, &last).await;
 
     let before = state_of(&f).await;
     let mut objects = Objects::new();
     let conflict = conflict_of(&mut objects, &base, MAX_CONFLICT_SIDES + 1);
     let request = push_request(objects.finish(), vec![super::force("conflict", &conflict)]);
     let uri = format!("{}/push", project_uri(PATH));
-    let (status, error) = call_err(&f.app, "POST", &uri, request.encode_to_vec()).await;
-    assert_eq!(
-        (status, &error.code[..]),
-        (StatusCode::BAD_REQUEST, "too_many_sides")
-    );
+    let error = call_err(&f.app, "POST", &uri, request.encode_to_vec())
+        .await
+        .refused(StatusCode::BAD_REQUEST, "too_many_sides");
     let reason = "a conflict of 1001 sides has more than the 1000 allowed";
     assert_eq!(
         error.message,

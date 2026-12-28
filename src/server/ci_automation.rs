@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow, ensure};
 use jj_lib::object_id::ObjectId as _;
-use sea_orm::sea_query::StringLen;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
 use shelter_effects::checkout::NO_FLAKE;
 use shelter_proto::runner::{BuildPlan, JobLimits, ReproOutcome, ReproStatus, RunnerFileKind};
@@ -32,10 +31,11 @@ use crate::server::ci_manifest::{
 use crate::server::db::write_txn;
 use crate::server::nix_diff::ClosureSnapshot;
 use crate::server::project::Project;
-use crate::server::query::statement;
+use crate::server::projects::project_of_job;
+use crate::server::query::{exists, scalar, statement};
 use crate::server::scip_index::{self, ScipResult};
 use crate::server::secrets::{self, SecretUse};
-use crate::server::storage::{ProjectId as StorageProjectId, now_millis};
+use crate::server::storage::now_millis;
 use crate::server::typeid::{ProjectId, ProposalId};
 
 /// The flake output kind CI builds.
@@ -76,7 +76,7 @@ const MAX_QUEUED_EVALUATIONS: i64 = 32;
 /// - `effects_ready`: of a build, that its effects may be queued. Of a check, that it ended because its
 ///   last runner was gone.
 /// - `report`: the test results of a check, see [`CheckReport`](super::ci_report::CheckReport).
-const SANDBOX_JOBS_DDL: &str = "CREATE TABLE IF NOT EXISTS sandbox_jobs (
+pub(crate) const SCHEMA: &[&str] = &["CREATE TABLE IF NOT EXISTS sandbox_jobs (
      id INTEGER PRIMARY KEY AUTOINCREMENT,
      project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
      kind TEXT NOT NULL CHECK (kind IN ('trunk', 'proposal', 'eval', 'effect', 'scratch', 'reproducibility', 'cache', 'deploy')),
@@ -116,11 +116,7 @@ const SANDBOX_JOBS_DDL: &str = "CREATE TABLE IF NOT EXISTS sandbox_jobs (
      effect_cert_key TEXT,
      cache_failures INTEGER NOT NULL DEFAULT 0,
      UNIQUE (project_id, kind, job_key)
- )";
-
-pub(super) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    db.execute_raw(statement(SANDBOX_JOBS_DDL, [])).await?;
-    for index in [
+ )",
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_queued ON sandbox_jobs (kind, id) WHERE status = 'queued'",
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_commit ON sandbox_jobs (project_id, commit_id, kind, id)",
         // A project's newest evaluations, without reading the manifests of all.
@@ -128,11 +124,7 @@ pub(super) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_proposal ON sandbox_jobs (proposal_id, commit_id, id)",
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_bookmark ON sandbox_jobs (project_id, bookmark, kind, status, id)",
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_lease ON sandbox_jobs (status, lease_expires_at) WHERE status = 'running'",
-    ] {
-        db.execute_raw(statement(index, [])).await?;
-    }
-    Ok(())
-}
+];
 
 /// How often a job is started again after a server or a runner disappeared with it.
 pub(super) const MAX_ATTEMPTS: i64 = 2;
@@ -358,12 +350,7 @@ pub(super) fn evaluation_key(commit: &str) -> String {
     format!("fetch-v1:{commit}")
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, sea_orm::EnumIter, sea_orm::DeriveActiveEnum)]
-#[sea_orm(
-    rs_type = "String",
-    db_type = "String(StringLen::None)",
-    rename_all = "snake_case"
-)]
+#[shelter_macros::stored_enum]
 pub(super) enum JobKind {
     Trunk,
     Proposal,
@@ -452,17 +439,13 @@ impl Job {
 
 pub(crate) fn spawn(state: &AppState) {
     let state = state.clone();
-    state.background.every(CACHE_SCAN_INTERVAL, {
-        let state = state.clone();
-        move || {
-            let state = state.clone();
-            async move {
-                if let Err(error) = queue_missing_cache_jobs(&state).await {
-                    tracing::warn!("could not look for packages that binary caches lack: {error}");
-                }
+    state
+        .clone()
+        .every(CACHE_SCAN_INTERVAL, |state| async move {
+            if let Err(error) = queue_missing_cache_jobs(&state).await {
+                tracing::warn!("could not look for packages that binary caches lack: {error}");
             }
-        }
-    });
+        });
     let Some(runner) = state.ci.clone() else {
         return;
     };
@@ -506,8 +489,7 @@ async fn claim_next(db: &DatabaseConnection) -> Result<Option<Job>, DbErr> {
 
 pub(crate) async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr> {
     let waiting = format!("SELECT 1 FROM sandbox_jobs j WHERE {} LIMIT 1", local_job());
-    let waiting = statement(waiting, [local_system().into()]);
-    if state.db.query_one_raw(waiting).await?.is_none() {
+    if !exists(&state.db, waiting, [local_system().into()]).await? {
         return Ok(false);
     }
     // What is most urgent once there is room runs next, unless the server stops: that would only cut
@@ -566,7 +548,7 @@ pub(super) async fn run_while_wanted<T: Send + 'static>(
             tokio::time::sleep(GONE_INTERVAL).await;
             let running = "SELECT 1 FROM sandbox_jobs WHERE id = ? AND status = 'running'";
             // Without an answer the job goes on.
-            if let Ok(None) = db.query_one_raw(statement(running, [id.into()])).await {
+            if let Ok(false) = exists(db, running, [id.into()]).await {
                 return;
             }
         }
@@ -993,10 +975,7 @@ async fn must_make_room(state: &AppState, runner: &Runner, job: &Job) -> bool {
             "SELECT 1 FROM sandbox_jobs j WHERE {} AND {URGENT} LIMIT 1",
             local_job()
         );
-        let waiting = state
-            .db
-            .query_one_raw(statement(sql, [local_system().into()]));
-        Ok::<_, DbErr>(waiting.await?.is_some())
+        exists(&state.db, sql, [local_system().into()]).await
     };
     waits.await.unwrap_or_else(|error| {
         // What the job did so far must not be lost with it.
@@ -1195,7 +1174,11 @@ pub(super) async fn finish_trunk_job(
     }
     let bookmark = match &job.bookmark {
         Some(bookmark) => bookmark.clone(),
-        None => default_bookmark(&state.db, &job.project_id).await?,
+        None => {
+            project_of_job(&state.db, &job.project_id)
+                .await?
+                .default_bookmark
+        }
     };
     // An effect may start before this job has ended, and finds its derivation here.
     state
@@ -1225,15 +1208,6 @@ pub(super) async fn finish_trunk_job(
             .await?;
     }
     Ok(CheckStatus::Passed)
-}
-
-async fn default_bookmark(db: &DatabaseConnection, project: &ProjectId) -> anyhow::Result<String> {
-    let row = db.query_one_raw(statement(
-        "SELECT default_bookmark FROM projects WHERE id = ?",
-        [project.as_str().into()],
-    ));
-    let row = row.await?.context("The project no longer exists")?;
-    Ok(row.try_get_by_index(0)?)
 }
 
 async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Result<Outcome> {
@@ -1267,8 +1241,8 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
     let mut outcome = Outcome::no_flake();
     if builds {
         // The effects that an earlier commit scheduled end here.
-        let project = StorageProjectId::new(*job.project_id.uuid().as_bytes());
-        let snapshot = state.registry.snapshot_by_id(project).await?;
+        let id = job.project_id.storage_id();
+        let snapshot = state.registry.snapshot_by_id(id).await?;
         let (project, nothing) = (snapshot.project(), TrunkArtifacts::default());
         let log = &mut outcome.log;
         outcome.status =
@@ -1508,22 +1482,18 @@ async fn saved_manifest(
     commit: &str,
     image: Option<&str>,
 ) -> anyhow::Result<Option<Manifest>> {
-    let row = db
-        .query_one_raw(statement(
-            "SELECT manifest FROM sandbox_jobs
-             WHERE project_id = ? AND commit_id = ? AND kind IN ('trunk', 'eval')
-             AND status IN ('passed', 'failed', 'timed_out') AND image_id IS coalesce(?, image_id)
-             AND manifest IS NOT NULL
-             ORDER BY id DESC LIMIT 1",
-            [project.into(), commit.into(), image.into()],
-        ))
-        .await?;
-    let Some(row) = row else { return Ok(None) };
-    let json: String = row.try_get_by_index(0)?;
-    let manifest = decode_stored_manifest(&json);
-    manifest
-        .map(Some)
-        .context("Could not read the saved evaluation")
+    let json: Option<String> = scalar(
+        db,
+        "SELECT manifest FROM sandbox_jobs
+         WHERE project_id = ? AND commit_id = ? AND kind IN ('trunk', 'eval')
+         AND status IN ('passed', 'failed', 'timed_out') AND image_id IS coalesce(?, image_id)
+         AND manifest IS NOT NULL
+         ORDER BY id DESC LIMIT 1",
+        [project.into(), commit.into(), image.into()],
+    )
+    .await?;
+    let manifest = json.map(|json| decode_stored_manifest(&json)).transpose();
+    manifest.context("Could not read the saved evaluation")
 }
 
 /// The manifest of `commit` of `project`, the revision before the one a job builds: the saved one if
@@ -1592,7 +1562,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn only_a_finished_evaluation_by_the_same_image_is_reused() {
         let db = database().await;
-        sync_schema(&db).await.unwrap();
+        db.execute_unprepared(&SCHEMA.join(";")).await.unwrap();
         let saved = async |project: &str, commit: &str| {
             let saved = saved_manifest(&db, project, commit, Some("image")).await;
             saved.unwrap().is_some()

@@ -17,7 +17,7 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::ci_debug::{
     self, DebugCaller, ExecRequestBody, PromoteBody, RebuildBody, ResetBody, SessionRequest,
-    WriteFileBody, sessions,
+    WriteFileBody, sessions, to_json,
 };
 use crate::server::ci_evaluations;
 use crate::server::entities::project;
@@ -235,10 +235,6 @@ struct SymbolArgs {
     commit: String,
     symbol: String,
     file: Option<String>,
-}
-
-fn to_json(value: impl serde::Serialize) -> ApiResult<Value> {
-    serde_json::to_value(value).map_err(ApiError::internal)
 }
 
 /// The request of a tool that works in a debug session, if `name` is one.
@@ -517,6 +513,7 @@ mod tests {
     use crate::server::ci_debug::{MintDebugTokenRequest, mint_debug_token, verify_debug_token};
     use crate::server::proposals::rows;
     use crate::server::query::statement;
+    use crate::tests::Answer as _;
     use crate::tests::body_bytes;
     use crate::tests::fixture::ProjectFixture;
     use sea_orm::ConnectionTrait as _;
@@ -604,8 +601,7 @@ mod tests {
         let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
         let batch = json!([ping(json!(1)), initialized, ping(json!("b")), { "id": 3 }]);
         for version in [None, Some("2025-03-26")] {
-            let (status, answers) = post(&f, &alice, version, batch.clone()).await;
-            assert_eq!(status, StatusCode::OK);
+            let answers = post(&f, &alice, version, batch.clone()).await.ok();
             let ids: Vec<_> = answers
                 .as_array()
                 .unwrap()
@@ -623,8 +619,9 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{version}");
             assert_eq!(body["error"]["code"], INVALID_REQUEST);
         }
-        let (status, _) = post(&f, &alice, None, json!([initialized])).await;
-        assert_eq!(status, StatusCode::ACCEPTED);
+        post(&f, &alice, None, json!([initialized]))
+            .await
+            .expect(StatusCode::ACCEPTED);
 
         for (wanted, agreed) in [
             ("2025-03-26", "2025-03-26"),

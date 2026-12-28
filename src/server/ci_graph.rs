@@ -402,17 +402,20 @@ mod tests {
         }
     }
 
+    fn summary(running: u32, succeeded: u32, failed: u32) -> BuildGraphSummary {
+        BuildGraphSummary {
+            total: running + succeeded + failed,
+            running,
+            succeeded,
+            failed,
+            ..BuildGraphSummary::default()
+        }
+    }
+
     #[test]
     fn head_and_round_trip_work_within_limits() {
         let graph = BuildGraph {
-            summary: BuildGraphSummary {
-                total: 1,
-                running: 0,
-                succeeded: 1,
-                failed: 0,
-                substituted: 0,
-                truncated_nodes: false,
-            },
+            summary: summary(0, 1, 0),
             nodes: vec![node(1, BuildNodeStatus::Succeeded, &["ok"])],
             diagnostics: vec![],
         };
@@ -469,14 +472,7 @@ mod tests {
     #[test]
     fn delta_sends_only_changed_nodes_and_new_diagnostics() {
         let prev = BuildGraph {
-            summary: BuildGraphSummary {
-                total: 2,
-                running: 1,
-                succeeded: 1,
-                failed: 0,
-                substituted: 0,
-                truncated_nodes: false,
-            },
+            summary: summary(1, 1, 0),
             nodes: vec![
                 node(1, BuildNodeStatus::Succeeded, &["done"]),
                 node(2, BuildNodeStatus::Running, &["step 1"]),
@@ -484,14 +480,7 @@ mod tests {
             diagnostics: vec!["warn 1".into()],
         };
         let next = BuildGraph {
-            summary: BuildGraphSummary {
-                total: 2,
-                running: 0,
-                succeeded: 1,
-                failed: 1,
-                substituted: 0,
-                truncated_nodes: false,
-            },
+            summary: summary(0, 1, 1),
             nodes: vec![
                 node(1, BuildNodeStatus::Succeeded, &["done"]),
                 node(2, BuildNodeStatus::Failed, &["step 1", "boom"]),

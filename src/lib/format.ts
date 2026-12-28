@@ -8,6 +8,13 @@ export function shortId(id: string): string {
   return id.slice(0, 8);
 }
 
+const COUNTS = new Intl.NumberFormat("en");
+
+/** A number with separators between its thousands: "1,204". */
+export function formatCount(count: number): string {
+  return COUNTS.format(count);
+}
+
 /** A byte count in IEC units: "512 B", "3.2 KiB", "1.4 GiB". */
 export function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;

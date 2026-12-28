@@ -10,14 +10,14 @@ export const cn = createCn({
   extend: {
     theme: {
       shadow: ["floating", "kennel"],
-      animate: ["shimmer", "shake", "indeterminate", "status-pulse", "pop-in", "draw"],
+      animate: ["shake", "status-pulse"],
     },
     classGroups: {
       "font-size": [
         { text: ["display", "title", "tagline-xl", "tagline", "lead", "tab", "body", "label", "caption", "code"] },
       ],
-      duration: [{ duration: ["fast", "base", "slow", "slower", "draw", "progress", "flash"] }],
-      delay: [{ delay: ["draw", "progress-hide", "reveal"] }],
+      duration: [{ duration: ["fast", "base", "slow", "slower", "draw", "flash"] }],
+      delay: [{ delay: ["draw", "reveal"] }],
     },
   },
 })
@@ -37,19 +37,28 @@ export function isEditableTarget(target: EventTarget | null | undefined): boolea
   return target instanceof HTMLElement && (target.isContentEditable || target.closest("input, textarea, select") !== null)
 }
 
+/** Whether a click on a link opens it in this tab: the primary button, without a key that opens another one. */
+export function isPlainClick(event: Pick<MouseEvent, "button" | "metaKey" | "ctrlKey" | "shiftKey" | "altKey">): boolean {
+  return event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey
+}
+
+/** The elements of `selector` that show: a control can have a copy for each size of the window. */
+export function shownElements(selector: string): HTMLElement[] {
+  return Array.from(document.querySelectorAll<HTMLElement>(selector)).filter((element) => element.getClientRects().length > 0)
+}
+
 /** Whether this runs on macOS or iOS, where Command takes Control's role. */
 export function isApplePlatform(): boolean {
   return typeof navigator !== "undefined" && /^(Mac|iP)/.test(navigator.platform)
 }
 
-type DurationToken = "fast" | "base" | "slow" | "slower" | "hold" | "bump" | "flash" | "blink"
+type DurationToken = "fast" | "base" | "slow" | "slower" | "bump" | "flash" | "blink"
 
 const DEFAULT_DURATIONS: Record<DurationToken, number> = {
   fast: 100,
   base: 150,
   slow: 200,
   slower: 260,
-  hold: 1000,
   bump: 240,
   flash: 700,
   blink: 200,

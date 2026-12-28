@@ -284,11 +284,7 @@ export function LockUpdatesSettingsSection({ path }: { path: string }) {
     <SettingsSection
       id="lock-updates"
       title="Nix lockfile updates"
-      description={
-        <p className="text-caption text-muted-foreground">
-          Updates of GitHub and Shelter inputs go into a single proposal.
-        </p>
-      }
+      description="Updates of GitHub and Shelter inputs go into a single proposal."
       action={
         status && (status.hasFlakeLock || status.hasTackLock) ? (
           <Button

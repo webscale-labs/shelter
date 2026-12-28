@@ -5,10 +5,12 @@ import { Menu as MenuPrimitive } from "@base-ui/react/menu"
 import ArrowDown01Icon from "@hugeicons/core-free-icons/ArrowDown01Icon"
 import ArrowUp01Icon from "@hugeicons/core-free-icons/ArrowUp01Icon"
 import { HugeiconsIcon } from "@hugeicons/react"
-import { motion, useReducedMotion } from "motion/react"
 
 import { blinkOnPick, Highlight } from "@/components/ui/highlight"
-import { cn, duration, isSecondaryClick, type WithClassName } from "@/lib/utils"
+import { part } from "@/components/ui/part"
+import { onTriggerMouseDown, POPUP_MOTION } from "@/components/ui/popup"
+import { RadioDot, RadioDotContext } from "@/components/ui/radio-dot"
+import { cn, type WithClassName } from "@/lib/utils"
 
 type PositionerProps = Pick<
   React.ComponentProps<typeof MenuPrimitive.Positioner>,
@@ -19,13 +21,7 @@ const menuSurface = [
   "relative flex min-w-40 flex-col overflow-hidden rounded-md border bg-popover text-label text-popover-foreground shadow-floating outline-hidden",
   "max-h-(--available-height)",
   "origin-(--transform-origin)",
-  /* Grows in from 4px toward the trigger; closing only fades. */
-  "transition-[opacity,scale,translate,var(--theme-color-properties)] duration-base ease-out data-ending-style:duration-fast",
-  "data-starting-style:scale-[0.97] data-starting-style:opacity-0 data-ending-style:opacity-0",
-  "data-starting-style:data-[side=bottom]:-translate-y-1 data-starting-style:data-[side=top]:translate-y-1",
-  "data-starting-style:data-[side=left]:translate-x-1 data-starting-style:data-[side=right]:-translate-x-1",
-  "data-starting-style:data-[side=inline-start]:translate-x-1 data-starting-style:data-[side=inline-end]:-translate-x-1",
-  "rtl:data-starting-style:data-[side=inline-start]:-translate-x-1 rtl:data-starting-style:data-[side=inline-end]:translate-x-1",
+  POPUP_MOTION,
 ]
 
 /*
@@ -167,19 +163,14 @@ const menuRow = [
   "[&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
 ]
 
-function DropdownMenu({ ...props }: React.ComponentProps<typeof MenuPrimitive.Root>) {
-  return <MenuPrimitive.Root {...props} />
-}
+const DropdownMenu = MenuPrimitive.Root
 
 /* Base UI opens a menu on mousedown; a secondary click only brings up the context menu. */
 function DropdownMenuTrigger({ onMouseDown, ...props }: React.ComponentProps<typeof MenuPrimitive.Trigger>) {
   return (
     <MenuPrimitive.Trigger
       data-slot="dropdown-menu-trigger"
-      onMouseDown={(event) => {
-        if (isSecondaryClick(event)) event.preventBaseUIHandler()
-        onMouseDown?.(event)
-      }}
+      onMouseDown={onTriggerMouseDown(onMouseDown)}
       {...props}
     />
   )
@@ -228,9 +219,7 @@ function DropdownMenuContent({
   return <DropdownMenuPopup data-slot="dropdown-menu-content" sideOffset={sideOffset} {...props} />
 }
 
-function DropdownMenuGroup({ ...props }: React.ComponentProps<typeof MenuPrimitive.Group>) {
-  return <MenuPrimitive.Group data-slot="dropdown-menu-group" {...props} />
-}
+const DropdownMenuGroup = part(MenuPrimitive.Group, "dropdown-menu-group")
 
 /* Shared by action and link items, so a link row looks like any other row. */
 const menuItemClassName = [
@@ -280,28 +269,11 @@ function DropdownMenuLinkItem({
 }
 
 /* Caption under an item title. Wrap title + description in one element so they stack. */
-function DropdownMenuItemDescription({ className, ...props }: React.ComponentProps<"span">) {
-  return (
-    <span
-      data-slot="dropdown-menu-item-description"
-      className={cn(
-        "block text-caption text-muted-foreground group-data-disabled/dropdown-menu-item:text-disabled-foreground",
-        className
-      )}
-      {...props}
-    />
-  )
-}
-
-const MenuRadioContext = React.createContext<{ value: unknown; dotId: string; enterFromEmpty: boolean }>({
-  value: undefined,
-  dotId: "dropdown-menu-radio",
-  enterFromEmpty: false,
-})
-
-const dotSpring = { type: "spring", stiffness: 500, damping: 32, mass: 0.6 } as const
-
-const dotEase = [0.23, 1, 0.32, 1] as const
+const DropdownMenuItemDescription = part(
+  "span",
+  "dropdown-menu-item-description",
+  "block text-caption text-muted-foreground group-data-disabled/dropdown-menu-item:text-disabled-foreground"
+)
 
 let radioGroupMounts = 0
 
@@ -317,7 +289,7 @@ function DropdownMenuRadioGroup({
   const context = React.useMemo(() => ({ value, dotId, enterFromEmpty }), [value, dotId, enterFromEmpty])
 
   return (
-    <MenuRadioContext value={context}>
+    <RadioDotContext value={context}>
       <MenuPrimitive.RadioGroup
         data-slot="dropdown-menu-radio-group"
         value={value}
@@ -327,30 +299,7 @@ function DropdownMenuRadioGroup({
         }}
         {...props}
       />
-    </MenuRadioContext>
-  )
-}
-
-/*
- * One dot per group, shared through `layoutId`, so a new pick springs over from the old row.
- * A first pick has nothing to travel from, so it scales in instead.
- */
-function DropdownMenuRadioDot({ value }: { value: unknown }) {
-  const group = React.useContext(MenuRadioContext)
-  const reduceMotion = useReducedMotion()
-
-  if (group.value !== value) return null
-
-  return (
-    <motion.span
-      aria-hidden
-      data-slot="dropdown-menu-radio-indicator"
-      layoutId={`${group.dotId}-dot`}
-      initial={group.enterFromEmpty ? (reduceMotion ? { opacity: 0 } : { opacity: 0, scale: 0.5 }) : false}
-      animate={{ opacity: 1, scale: 1 }}
-      transition={{ layout: reduceMotion ? { duration: 0 } : dotSpring, default: { duration: duration("base"), ease: dotEase } }}
-      className="block size-2 rounded-full bg-primary group-data-disabled/dropdown-menu-radio-item:bg-disabled-foreground"
-    />
+    </RadioDotContext>
   )
 }
 
@@ -372,7 +321,11 @@ function DropdownMenuRadioItem({
       {...props}
     >
       <span className="pointer-events-none absolute start-2 flex size-4 items-center justify-center">
-        <DropdownMenuRadioDot value={value} />
+        <RadioDot
+          value={value}
+          slot="dropdown-menu-radio-indicator"
+          className="block group-data-disabled/dropdown-menu-radio-item:bg-disabled-foreground"
+        />
       </span>
       {children}
     </MenuPrimitive.RadioItem>
@@ -380,31 +333,13 @@ function DropdownMenuRadioItem({
 }
 
 /* Labels its parent `DropdownMenuGroup` or `DropdownMenuRadioGroup`; render it inside one. */
-function DropdownMenuLabel({
-  className,
-  ...props
-}: WithClassName<React.ComponentProps<typeof MenuPrimitive.GroupLabel>>) {
-  return (
-    <MenuPrimitive.GroupLabel
-      data-slot="dropdown-menu-label"
-      className={cn("px-2 pt-1.5 pb-1 text-caption tracking-wide text-muted-foreground uppercase", className)}
-      {...props}
-    />
-  )
-}
+const DropdownMenuLabel = part(
+  MenuPrimitive.GroupLabel,
+  "dropdown-menu-label",
+  "px-2 pt-1.5 pb-1 text-caption tracking-wide text-muted-foreground uppercase"
+)
 
-function DropdownMenuSeparator({
-  className,
-  ...props
-}: WithClassName<React.ComponentProps<typeof MenuPrimitive.Separator>>) {
-  return (
-    <MenuPrimitive.Separator
-      data-slot="dropdown-menu-separator"
-      className={cn("-mx-1 my-1 h-px bg-border", className)}
-      {...props}
-    />
-  )
-}
+const DropdownMenuSeparator = part(MenuPrimitive.Separator, "dropdown-menu-separator", "-mx-1 my-1 h-px bg-border")
 
 export {
   DropdownMenu,

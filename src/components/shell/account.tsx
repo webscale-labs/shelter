@@ -5,6 +5,7 @@ import { useForm } from "@treatjs/react";
 import { signOut } from "$/auth";
 import type { ShellViewer } from "$/viewer";
 
+import { ActionForm } from "@/components/action-form";
 import { useSignOut } from "@/components/sign-out";
 import { SingleToggleGroup } from "@/components/ui/single-toggle-group";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -26,6 +27,7 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { useTheme } from "@/components/ui/theme-switcher";
 import { ViewerContext } from "@/components/wiki/drafts";
+import { shownElements } from "@/lib/utils";
 
 import { siteLinks } from "./links";
 import { MenuSheetRow, MenuSheetSection } from "./menu-sheet";
@@ -67,8 +69,7 @@ const SignOutContext = React.createContext<(() => void) | null>(null);
 
 /** The button of the header that opens the menu with the account: the avatar, or on phones the ☰. */
 function shownMenu(): HTMLElement | null {
-  const buttons = document.querySelectorAll<HTMLElement>("[data-account-menu]");
-  return Array.from(buttons).find((button) => button.getClientRects().length > 0) ?? null;
+  return shownElements("[data-account-menu]")[0] ?? null;
 }
 
 function useSignOutNow() {
@@ -90,9 +91,7 @@ export function AccountProvider({ viewer, children }: { viewer: ShellViewer | nu
   return (
     <SignOutContext value={signOutNow}>
       {viewer && (
-        <form {...form.props} hidden>
-          {form.hidden}
-        </form>
+        <ActionForm form={form} hidden />
       )}
       <ViewerContext value={viewer?.id ?? null}>{children}</ViewerContext>
       {question}

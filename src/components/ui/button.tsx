@@ -5,7 +5,7 @@ import { useRender } from "@base-ui/react/use-render"
 import { cva, type VariantProps } from "class-variance-authority"
 
 import { Spinner } from "@/components/ui/spinner"
-import { TickPath } from "@/components/ui/tick"
+import { StrokeSvg, TickPath } from "@/components/ui/tick"
 import { cn, followPress } from "@/lib/utils"
 
 /* Fill variants flash green on success. `!` beats their hover fill. */
@@ -141,21 +141,14 @@ function ButtonStatusContent({ children }: { children: React.ReactNode }) {
       </span>
       <span aria-hidden className={cn(swap, "inline-flex opacity-0 group-data-[status=success]/button:opacity-100")}>
         {/* One stroke normalised to `pathLength="1"`, so the dash offset draws it, as in Checkbox. */}
-        <svg
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth={2.5}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
+        <StrokeSvg strokeWidth={2.5}>
           <TickPath
             className={cn(
               "[stroke-dasharray:1] [stroke-dashoffset:1] transition-[stroke-dashoffset,var(--theme-color-properties)] duration-draw ease-out",
               "group-data-[status=success]/button:[stroke-dashoffset:0] group-data-[status=success]/button:delay-draw"
             )}
           />
-        </svg>
+        </StrokeSvg>
       </span>
     </span>
   )

@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use shelter_proto::pb;
 use treat::axum::http::StatusCode;
 
+use super::Answer as _;
+use super::Refusal as _;
 use super::auth::signed_in_leah;
 use super::objects::{Objects, change};
 use super::server_signing::{git_verifies, payload};
@@ -24,7 +26,6 @@ use super::{
 use crate::server::entities::user;
 use crate::server::enums::{ProjectRole, ProjectVisibility};
 use crate::server::error::ApiError;
-use crate::server::projects::find_by_path;
 use crate::server::proposals::access::push_context;
 use crate::server::proposals::file_edit::hooks;
 use crate::server::proposals::indexer;
@@ -146,7 +147,7 @@ impl Edits {
 
     /// The draft and open proposals of the wiki.
     async fn open(&self) -> Vec<Row> {
-        let wiki = find_by_path(&self.state.db, WIKI).await.unwrap().unwrap();
+        let wiki = super::row(&self.state, WIKI).await;
         rows::active(&self.state.db, &wiki.id).await.unwrap()
     }
 
@@ -163,9 +164,9 @@ impl Edits {
 
     async fn detail(&self, number: i32) -> Value {
         let resource = format!("proposals/{number}");
-        let (status, detail) = self.wiki_rest(&self.alice, "GET", &resource, None).await;
-        assert_eq!(status, StatusCode::OK, "{detail}");
-        detail
+        self.wiki_rest(&self.alice, "GET", &resource, None)
+            .await
+            .ok()
     }
 
     /// The head of proposal `#number`.
@@ -178,10 +179,9 @@ impl Edits {
         let head = hex::encode(self.head(number).await);
         let body = json!({ "head_commit_id": head, "groups": 1 });
         let resource = format!("proposals/{number}/merge");
-        let (status, body) = self
-            .wiki_rest(&self.alice, "POST", &resource, Some(body))
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        self.wiki_rest(&self.alice, "POST", &resource, Some(body))
+            .await
+            .ok();
     }
 }
 
@@ -499,14 +499,9 @@ async fn an_edit_never_undoes_another_one() {
     // The same page: nothing is written, for a new page as for an old one.
     let before = f.wiki_state().await;
     for (file, by) in [("guide.md", &f.alice), ("README.md", &f.dave)] {
-        let late = f
-            .try_save(by, edit(&base, file, "late\n"), SaveTo::Commit)
+        f.try_save(by, edit(&base, file, "late\n"), SaveTo::Commit)
             .await
-            .unwrap_err();
-        assert_eq!(
-            (late.status, late.code),
-            (StatusCode::CONFLICT, "stale_state")
-        );
+            .refused(StatusCode::CONFLICT, "stale_state");
     }
     f.save(&f.alice, edit(&base, "same.md", "first\n"), SaveTo::Commit)
         .await
@@ -572,7 +567,7 @@ async fn an_edit_never_undoes_another_one() {
 #[tokio::test]
 async fn a_push_in_the_middle_of_a_save_is_noticed() {
     let (f, base) = Edits::new().await;
-    let wiki = find_by_path(&f.state.db, WIKI).await.unwrap().unwrap();
+    let wiki = super::row(&f.state, WIKI).await;
     let project = f
         .state
         .registry
@@ -658,15 +653,16 @@ async fn approved_groups(f: &Edits, base: &Bytes, anonymous: bool) -> i32 {
         json!({ "bookmark": "docs" })
     };
     let body = json!({ "title": "Docs", "source": source, "cuts": [change(10)] });
-    let (status, detail) = f.wiki_rest(&f.bob, "POST", "proposals", Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED, "{detail}");
+    let detail = f
+        .wiki_rest(&f.bob, "POST", "proposals", Some(body))
+        .await
+        .expect(StatusCode::CREATED);
     let number = detail["proposal"]["number"].as_i64().unwrap();
     let body = json!({ "state": "approved", "head_commit_id": hex::encode(&b) });
     let resource = format!("proposals/{number}/reviews");
-    let (status, review) = f
-        .wiki_rest(&f.maintainer, "POST", &resource, Some(body))
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{review}");
+    f.wiki_rest(&f.maintainer, "POST", &resource, Some(body))
+        .await
+        .expect(StatusCode::CREATED);
     i32::try_from(number).unwrap()
 }
 
@@ -742,8 +738,7 @@ async fn an_edit_joins_the_last_group_of_a_proposal_without_its_approval() {
         // Closed and merged proposals take nothing, and the editor doesn't offer them.
         let resource = format!("proposals/{number}");
         let close = Some(json!({ "state": "closed" }));
-        let (status, body) = f.wiki_rest(&f.bob, "PATCH", &resource, close).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        f.wiki_rest(&f.bob, "PATCH", &resource, close).await.ok();
         let closed = edit(&trunk, "guide.md", "x\n");
         assert_eq!(
             f.save(&f.bob, closed, SaveTo::Proposal(number)).await,
@@ -765,8 +760,7 @@ async fn an_edit_joins_the_last_group_of_a_proposal_without_its_approval() {
 #[tokio::test]
 async fn a_merged_or_missing_proposal_takes_no_edit() {
     let (f, base) = Edits::new().await;
-    f.configure(|row| row.trunk_merge_approvals_required = Set(0))
-        .await;
+    f.require_approvals(0).await;
     let number = f.propose(&f.bob, edit(&base, "new.md", "new\n")).await;
     f.merge(number).await;
     let trunk = f.trunk().await;
@@ -789,8 +783,10 @@ async fn a_merged_or_missing_proposal_takes_no_edit() {
     f.move_on("v1", 20, &base, &[FILES[0], FILES[1], ("v1.md", "v1\n")])
         .await;
     let body = json!({ "title": "v1", "source": { "bookmark": "v1" } });
-    let (status, detail) = f.wiki_rest(&f.bob, "POST", "proposals", Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED, "{detail}");
+    let detail = f
+        .wiki_rest(&f.bob, "POST", "proposals", Some(body))
+        .await
+        .expect(StatusCode::CREATED);
     let number = i32::try_from(detail["proposal"]["number"].as_i64().unwrap()).unwrap();
     assert_eq!(f.editor(&f.bob, "trunk", "").await.proposals.len(), 1);
     f.publish("v1", pin("v1")).await;
@@ -1428,8 +1424,7 @@ async fn a_new_name_works_in_a_checkout_on_each_system() {
 #[tokio::test]
 async fn every_display_name_can_sign_an_edit_and_a_merge() {
     let (f, base) = Edits::new().await;
-    f.configure(|row| row.trunk_merge_approvals_required = Set(0))
-        .await;
+    f.require_approvals(0).await;
     for (index, (name, signed)) in [
         ("Carol <3", "Carol 3"),
         ("<Carol>", "Carol"),
@@ -1523,10 +1518,9 @@ async fn an_edit_joins_only_a_proposal_to_its_bookmark() {
 /// Closes proposal `#number` as bob.
 async fn close(f: &Edits, number: i32) {
     let close = Some(json!({ "state": "closed" }));
-    let (status, body) = f
-        .wiki_rest(&f.bob, "PATCH", &format!("proposals/{number}"), close)
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    f.wiki_rest(&f.bob, "PATCH", &format!("proposals/{number}"), close)
+        .await
+        .ok();
 }
 
 #[tokio::test]
@@ -1535,8 +1529,7 @@ async fn a_retry_after_its_proposal_ended_saves_nothing_again() {
         for joins in [false, true] {
             let what = format!("{end}, joins: {joins}");
             let (f, base) = Edits::new().await;
-            f.configure(|row| row.trunk_merge_approvals_required = Set(0))
-                .await;
+            f.require_approvals(0).await;
             let to = if joins {
                 SaveTo::Proposal(f.propose(&f.bob, edit(&base, "first.md", "first\n")).await)
             } else {
@@ -1554,8 +1547,9 @@ async fn a_retry_after_its_proposal_ended_saves_nothing_again() {
                 let head = hex::encode(f.head(number).await);
                 let body = json!({ "head_commit_id": head, "groups": 1, "strategy": end });
                 let resource = format!("proposals/{number}/merge");
-                let (status, body) = f.wiki_rest(&f.alice, "POST", &resource, Some(body)).await;
-                assert_eq!(status, StatusCode::OK, "{body}");
+                f.wiki_rest(&f.alice, "POST", &resource, Some(body))
+                    .await
+                    .ok();
                 // The page changes again, so the text of the edit isn't on trunk any more.
                 let trunk = f.trunk().await;
                 f.move_on(
@@ -1642,7 +1636,7 @@ async fn who_loses_access_while_a_save_waits_saves_nothing() {
         let (f, base) = Edits::new().await;
         f.propose(&f.bob, edit(&base, "first.md", "first\n")).await;
         let before = f.wiki_state().await;
-        let wiki = find_by_path(&f.state.db, WIKI).await.unwrap().unwrap();
+        let wiki = super::row(&f.state, WIKI).await;
         let guard = indexer::lock(&wiki.id).await;
         let save = f.save(&f.bob, edit(&base, "guide.md", "late\n"), to);
         tokio::pin!(save);
@@ -1675,7 +1669,7 @@ async fn a_bookmark_that_became_trunk_during_a_push_takes_only_what_trunk_takes(
         vec![update("docs", None, Some(&docs))],
     )
     .await;
-    let wiki = find_by_path(&f.state.db, WIKI).await.unwrap().unwrap();
+    let wiki = super::row(&f.state, WIKI).await;
     let path = ProjectPath::parse(WIKI).unwrap();
     // Both have loaded the project before.
     let loaded = f.state.registry.get(&path).await.unwrap();
@@ -1700,8 +1694,10 @@ async fn a_bookmark_that_became_trunk_during_a_push_takes_only_what_trunk_takes(
         .insert(wiki.id.as_str().to_owned(), Box::new(hook));
     // Bob's proposal comes from `docs`, which he may push while it isn't trunk.
     let body = json!({ "title": "Docs", "source": { "bookmark": "docs" } });
-    let (status, detail) = f.wiki_rest(&f.bob, "POST", "proposals", Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED, "{detail}");
+    let detail = f
+        .wiki_rest(&f.bob, "POST", "proposals", Some(body))
+        .await
+        .expect(StatusCode::CREATED);
     let number = i32::try_from(detail["proposal"]["number"].as_i64().unwrap()).unwrap();
     let head = f.head(number).await;
     let refused = f

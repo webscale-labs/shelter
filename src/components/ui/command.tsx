@@ -7,20 +7,14 @@ import { Command as CommandPrimitive } from "cmdk"
 
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Highlight } from "@/components/ui/highlight"
+import { part } from "@/components/ui/part"
 import { cn } from "@/lib/utils"
 
-function Command({ className, ...props }: React.ComponentProps<typeof CommandPrimitive>) {
-  return (
-    <CommandPrimitive
-      data-slot="command"
-      className={cn(
-        "flex size-full flex-col overflow-hidden rounded-md bg-popover text-label text-popover-foreground",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const Command = part(
+  CommandPrimitive,
+  "command",
+  "flex size-full flex-col overflow-hidden rounded-md bg-popover text-label text-popover-foreground"
+)
 
 /*
  * People open the palette constantly, so it appears in the fast token with a slight zoom
@@ -102,50 +96,29 @@ function CommandList({ className, children, ...props }: React.ComponentProps<typ
 }
 
 /* Rises in alongside the list's height change, so the message lands as the list settles. */
-function CommandEmpty({ className, ...props }: React.ComponentProps<typeof CommandPrimitive.Empty>) {
-  return (
-    <CommandPrimitive.Empty
-      data-slot="command-empty"
-      className={cn(
-        "py-8 text-center text-label text-muted-foreground",
-        "[animation:dogwoman-rise-in_var(--duration-base)_var(--ease-out)_both]",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const CommandEmpty = part(
+  CommandPrimitive.Empty,
+  "command-empty",
+  "py-8 text-center text-label text-muted-foreground",
+  "[animation:dogwoman-rise-in_var(--duration-base)_var(--ease-out)_both]"
+)
 
-function CommandGroup({ className, ...props }: React.ComponentProps<typeof CommandPrimitive.Group>) {
-  return (
-    <CommandPrimitive.Group
-      data-slot="command-group"
-      className={cn(
-        "overflow-hidden p-1 text-foreground",
-        "**:[[cmdk-group-heading]]:px-2 **:[[cmdk-group-heading]]:pt-1.5 **:[[cmdk-group-heading]]:pb-1",
-        "**:[[cmdk-group-heading]]:text-caption **:[[cmdk-group-heading]]:tracking-wide **:[[cmdk-group-heading]]:text-muted-foreground **:[[cmdk-group-heading]]:uppercase",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const CommandGroup = part(
+  CommandPrimitive.Group,
+  "command-group",
+  "overflow-hidden p-1 text-foreground",
+  "**:[[cmdk-group-heading]]:px-2 **:[[cmdk-group-heading]]:pt-1.5 **:[[cmdk-group-heading]]:pb-1",
+  "**:[[cmdk-group-heading]]:text-caption **:[[cmdk-group-heading]]:tracking-wide **:[[cmdk-group-heading]]:text-muted-foreground **:[[cmdk-group-heading]]:uppercase"
+)
 
-function CommandItem({ className, ...props }: React.ComponentProps<typeof CommandPrimitive.Item>) {
-  return (
-    <CommandPrimitive.Item
-      data-slot="command-item"
-      className={cn(
-        "group/command-item relative flex h-8 cursor-default items-center gap-2 rounded-sm px-2 text-label outline-hidden select-none",
-        "data-[disabled=true]:pointer-events-none data-[disabled=true]:text-disabled-foreground",
-        "[&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 [&_svg:not([class*='text-'])]:text-muted-foreground",
-        "data-[selected=true]:[&_svg:not([class*='text-'])]:text-foreground",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const CommandItem = part(
+  CommandPrimitive.Item,
+  "command-item",
+  "group/command-item relative flex h-8 cursor-default items-center gap-2 rounded-sm px-2 text-label outline-hidden select-none",
+  "data-[disabled=true]:pointer-events-none data-[disabled=true]:text-disabled-foreground",
+  "[&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 [&_svg:not([class*='text-'])]:text-muted-foreground",
+  "data-[selected=true]:[&_svg:not([class*='text-'])]:text-foreground"
+)
 
 export {
   Command,

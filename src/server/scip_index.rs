@@ -24,8 +24,8 @@ use jj_lib::diff::{ContentDiff, DiffHunkKind};
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::RepoPathBuf;
 use sea_orm::{
-    ColumnTrait as _, ConnectionTrait as _, DatabaseConnection, DbErr, EntityTrait as _,
-    FromQueryResult, QueryFilter as _,
+    ColumnTrait as _, ConnectionTrait as _, DbErr, EntityTrait as _, FromQueryResult,
+    QueryFilter as _,
 };
 use shelter_proto::runner::ScipBuild;
 use treat::extract::Extract;
@@ -33,6 +33,7 @@ use treat::extract::Extract;
 use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
+use crate::server::ci_cache;
 use crate::server::ci_manifest::FlakeOutput;
 use crate::server::ci_runners;
 use crate::server::ci_shelter_pins;
@@ -40,13 +41,12 @@ use crate::server::db::write_txn;
 use crate::server::entities::project;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::project_data::ProjectFiles;
-use crate::server::projects::can_maintain;
-use crate::server::query::statement;
+use crate::server::query::{scalar, statement};
 use crate::server::repo::files::{EntryKind, PathRead};
 use crate::server::repo::lines::Work;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::scip_store::{self, Columns, FileIndex, Location, Span, Symbol, Written};
-use crate::server::storage::{ProjectId as StorageProjectId, now_millis};
+use crate::server::storage::now_millis;
 use crate::server::typeid::{ProjectId, UserId};
 
 /// The outputs that one job builds as indices.
@@ -170,10 +170,9 @@ pub struct ScipSymbolSearchMatch {
     pub commit_id: String,
 }
 
-pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    for sql in [
-        // Each system that builds a commit has an index of its own, as its code can differ.
-        "CREATE TABLE IF NOT EXISTS shelter_scip_commits (
+pub(crate) const SCHEMA: &[&str] = &[
+    // Each system that builds a commit has an index of its own, as its code can differ.
+    "CREATE TABLE IF NOT EXISTS shelter_scip_commits (
              project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
              commit_id TEXT NOT NULL,
              system TEXT NOT NULL,
@@ -187,29 +186,25 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              size_bytes INTEGER NOT NULL DEFAULT 0,
              PRIMARY KEY (project_id, commit_id, system)
          ) WITHOUT ROWID",
-        // The projects that maintainers chose for the names of packages.
-        "CREATE TABLE IF NOT EXISTS shelter_scip_packages (
+    // The projects that maintainers chose for the names of packages.
+    "CREATE TABLE IF NOT EXISTS shelter_scip_packages (
              project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
              manager TEXT NOT NULL,
              package_name TEXT NOT NULL,
              target_project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
              PRIMARY KEY (project_id, manager, package_name)
          ) WITHOUT ROWID",
-        // The project that the name of a package stands for, where no pin or override decides:
-        // the first one with an index that defines it.
-        "CREATE TABLE IF NOT EXISTS shelter_scip_owners (
+    // The project that the name of a package stands for, where no pin or override decides:
+    // the first one with an index that defines it.
+    "CREATE TABLE IF NOT EXISTS shelter_scip_owners (
              manager TEXT NOT NULL,
              package_name TEXT NOT NULL,
              project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
              PRIMARY KEY (manager, package_name)
          ) WITHOUT ROWID",
-        "CREATE INDEX IF NOT EXISTS shelter_scip_owners_project
+    "CREATE INDEX IF NOT EXISTS shelter_scip_owners_project
          ON shelter_scip_owners (project_id)",
-    ] {
-        db.execute_raw(statement(sql, [])).await?;
-    }
-    Ok(())
-}
+];
 
 // ---------------------------------------------------------------------------------------------
 // Making an index
@@ -285,7 +280,7 @@ pub(crate) async fn plan_builds(
     let Some(shell) = shell else {
         return Vec::new();
     };
-    let snapshot = match state.registry.snapshot_by_id(storage_id(project)).await {
+    let snapshot = match state.registry.snapshot_by_id(project.storage_id()).await {
         Ok(snapshot) => snapshot,
         Err(error) => {
             tracing::warn!(project = project.as_str(), %error, "could not look for languages to index");
@@ -401,11 +396,11 @@ async fn store(
 ) -> anyhow::Result<Written> {
     let _ingesting = INGESTING.lock().await;
     let root = ProjectFiles::ScipIndices.dir(&state.data_dir, project);
-    let known: HashSet<String> = indexed_commits(&state.db, project)
-        .await?
-        .into_iter()
-        .map(|row| row.dir)
-        .collect();
+    let recorded = async || -> Result<HashSet<String>, DbErr> {
+        let rows = indexed_commits(&state.db, project).await?;
+        Ok(rows.into_iter().map(|row| row.dir).collect())
+    };
+    let known = recorded().await?;
     let name = format!("{commit}-{:08x}", rand_suffix()?);
     let dir = root.join(&name);
     let write = {
@@ -423,11 +418,7 @@ async fn store(
     )
     .await;
     // What the change of the rows left without one: this index if it failed, or replaced ones.
-    let known: HashSet<String> = indexed_commits(&state.db, project)
-        .await?
-        .into_iter()
-        .map(|row| row.dir)
-        .collect();
+    let known = recorded().await?;
     tokio::task::spawn_blocking(move || remove_unknown(&root, &known)).await??;
     row.context("could not record the index")?;
     Ok(written)
@@ -618,10 +609,6 @@ impl Index {
     }
 }
 
-fn storage_id(project: &ProjectId) -> StorageProjectId {
-    StorageProjectId::new(*project.uuid().as_bytes())
-}
-
 /// The index for the commit `rev` of `project`, if there is one and `viewer` may see it.
 async fn index_at(
     state: &AppState,
@@ -635,7 +622,7 @@ async fn index_at(
     }
     let snapshot = state
         .registry
-        .snapshot_by_id(storage_id(&project.id))
+        .snapshot_by_id(project.id.storage_id())
         .await?;
     let commit = snapshot.resolve(rev).await?.hex();
     let mut source = indexed.iter().find(|row| row.commit_id == commit);
@@ -678,10 +665,8 @@ async fn index_at(
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> ApiResult<T> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(|error| ApiError::internal(format!("{error:#}")))
+    let done = ci_cache::blocking(work).await;
+    done.map_err(|error| ApiError::internal(format!("{error:#}")))
 }
 
 /// The regular file `path` of `commit`, unless it is too large.
@@ -1065,7 +1050,7 @@ pub(crate) async fn resolve_symbol(
             Some(index) => index.commit,
             None => state
                 .registry
-                .snapshot_by_id(storage_id(&project.id))
+                .snapshot_by_id(project.id.storage_id())
                 .await?
                 .resolve(commit)
                 .await?
@@ -1107,16 +1092,12 @@ async fn providers(
     commit: &str,
     symbol: &Symbol,
 ) -> ApiResult<Vec<(project::Model, Option<String>)>> {
-    let named =
-        async |sql: &str, values: Vec<sea_orm::Value>| -> Result<Option<ProjectId>, DbErr> {
-            let row = state.db.query_one_raw(statement(sql, values)).await?;
-            row.map(|row| row.try_get_by_index(0)).transpose()
-        };
     let (manager, package) = (symbol.manager.as_str(), symbol.package.as_str());
-    let chosen = named(
+    let chosen: Option<ProjectId> = scalar(
+        &state.db,
         "SELECT target_project_id FROM shelter_scip_packages
          WHERE project_id = ? AND manager = ? AND package_name = ?",
-        vec![project.id.as_str().into(), manager.into(), package.into()],
+        [project.id.as_str().into(), manager.into(), package.into()],
     )
     .await?;
     let pins = ci_shelter_pins::usable_shelter_pins(state, &project.id, commit).await?;
@@ -1133,15 +1114,11 @@ async fn providers(
         .filter(access::readable_by(viewer))
         .all(&state.db)
         .await?;
-    let owner =
-        match &chosen {
-            Some(chosen) => Some(chosen.clone()),
-            None => named(
-                "SELECT project_id FROM shelter_scip_owners WHERE manager = ? AND package_name = ?",
-                vec![manager.into(), package.into()],
-            )
-            .await?,
-        };
+    let owner = "SELECT project_id FROM shelter_scip_owners WHERE manager = ? AND package_name = ?";
+    let owner = match &chosen {
+        Some(chosen) => Some(chosen.clone()),
+        None => scalar(&state.db, owner, [manager.into(), package.into()]).await?,
+    };
     let mut found = Vec::new();
     // The owner first: two pinned projects can both have the package, such as a fork.
     let (owned, others): (Vec<_>, Vec<_>) = pinned
@@ -1341,11 +1318,6 @@ pub(crate) async fn search_symbols(
 // Calls of the browser
 // ---------------------------------------------------------------------------------------------
 
-async fn readable(state: &AppState, viewer: &SignedIn, path: &str) -> ApiResult<project::Model> {
-    let path = access::project_path(state, &viewer.user().id, path).await?;
-    access::readable(&state.db, &viewer.user().id, path.as_str()).await
-}
-
 /// Definitions on trunk whose names match `query`, for the `#symbol` search.
 #[treat::rpc(browser)]
 pub async fn scip_search_symbols(
@@ -1355,7 +1327,7 @@ pub async fn scip_search_symbols(
     query: String,
     limit: Option<u64>,
 ) -> ApiResult<Vec<ScipSymbolSearchMatch>> {
-    let project = readable(state, &viewer, &path).await?;
+    let project = access::readable_path(state, &viewer.user().id, &path).await?;
     let limit = limit.unwrap_or(12) as usize;
     search_symbols(state, &viewer.user().id, &project, &query, limit).await
 }
@@ -1369,7 +1341,7 @@ pub async fn scip_file_occurrences(
     commit_id: String,
     relative_path: String,
 ) -> ApiResult<Option<ScipFileView>> {
-    let project = readable(state, &viewer, &path).await?;
+    let project = access::readable_path(state, &viewer.user().id, &path).await?;
     read_file_occurrences(
         state,
         &viewer.user().id,
@@ -1390,7 +1362,7 @@ pub async fn scip_symbol(
     relative_path: String,
     symbol: String,
 ) -> ApiResult<ScipSymbolView> {
-    let project = readable(state, &viewer, &path).await?;
+    let project = access::readable_path(state, &viewer.user().id, &path).await?;
     let file = Some(relative_path.as_str());
     resolve_symbol(
         state,
@@ -1413,7 +1385,7 @@ pub async fn scip_references(
     relative_path: String,
     symbol: String,
 ) -> ApiResult<ScipReferences> {
-    let project = readable(state, &viewer, &path).await?;
+    let project = access::readable_path(state, &viewer.user().id, &path).await?;
     let file = Some(relative_path.as_str());
     resolve_references(
         state,
@@ -1433,23 +1405,14 @@ pub async fn scip_project_status(
     viewer: Extract<SignedIn>,
     path: String,
 ) -> ApiResult<ScipProjectStatusView> {
-    let project = readable(state, &viewer, &path).await?;
+    let project = access::readable_path(state, &viewer.user().id, &path).await?;
     project_status(state, &viewer.user().id, &project).await
 }
 
 /// The project at `path`, whose package overrides `viewer` may change.
-async fn overridable(
-    state: &AppState,
-    viewer: &Extract<SignedIn>,
-    path: &str,
-) -> ApiResult<project::Model> {
-    let project = readable(state, viewer, path).await?;
-    if !can_maintain(&state.db, &project.id, viewer.user()).await? {
-        return Err(ApiError::forbidden(
-            "Only project maintainers can configure SCIP package overrides",
-        ));
-    }
-    Ok(project)
+async fn overridable(state: &AppState, viewer: &SignedIn, path: &str) -> ApiResult<project::Model> {
+    let refusal = "Only project maintainers can configure SCIP package overrides";
+    access::maintained(state, viewer.user(), path, refusal).await
 }
 
 /// Lets the pins and the owner of a package's name decide again what it stands for.
@@ -1497,7 +1460,8 @@ pub async fn upsert_scip_package_override(
             "A package needs a manager of at most 64 bytes and a name of at most 256",
         ));
     }
-    let target = readable(state, &viewer, target_project_path.trim()).await?;
+    let target = target_project_path.trim();
+    let target = access::readable_path(state, &viewer.user().id, target).await?;
     state
         .db
         .execute_raw(statement(

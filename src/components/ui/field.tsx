@@ -4,6 +4,7 @@ import * as React from "react"
 import Alert02Icon from "@hugeicons/core-free-icons/Alert02Icon"
 import { HugeiconsIcon } from "@hugeicons/react"
 
+import { part } from "@/components/ui/part"
 import { cn } from "@/lib/utils"
 import { Label } from "@/components/ui/label"
 
@@ -23,33 +24,19 @@ function Field({ className, ...props }: React.ComponentProps<"div">) {
   )
 }
 
-function FieldLabel({ className, ...props }: React.ComponentProps<typeof Label>) {
-  return (
-    <Label
-      data-slot="field-label"
-      className={cn(
-        "w-fit group-data-[disabled=true]/field:pointer-events-none group-data-[disabled=true]/field:text-disabled-foreground",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const FieldLabel = part(
+  Label,
+  "field-label",
+  "w-fit group-data-[disabled=true]/field:pointer-events-none group-data-[disabled=true]/field:text-disabled-foreground"
+)
 
-function FieldDescription({ className, ...props }: React.ComponentProps<"p">) {
-  return (
-    <p
-      data-slot="field-description"
-      className={cn(
-        "font-sans text-caption text-pretty text-muted-foreground",
-        "[&_a]:text-accent [&_a]:underline-offset-4 [&_a]:decoration-accent/40 [&_a:hover]:underline",
-        "group-data-[disabled=true]/field:text-disabled-foreground",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const FieldDescription = part(
+  "p",
+  "field-description",
+  "font-sans text-caption text-pretty text-muted-foreground",
+  "[&_a]:text-accent [&_a]:underline-offset-4 [&_a]:decoration-accent/40 [&_a:hover]:underline",
+  "group-data-[disabled=true]/field:text-disabled-foreground"
+)
 
 /*
  * Render FieldError on every pass and let `children` go empty, so the error can collapse out.

@@ -106,7 +106,7 @@ use crate::objects::fetch_and_import;
 use crate::refuse_unintegrated;
 use crate::remotes;
 use crate::remotes::RemoteEntry;
-use crate::runtime::net;
+use crate::runtime::{ask, net};
 use crate::trunk;
 
 #[derive(clap::Args, Clone, Debug)]
@@ -180,9 +180,7 @@ pub async fn cmd_fetch(
     // A server without proposals would omit every requested `pr-N`, which
     // reads as "merged or closed": don't ask it, and keep them tracked.
     if !proposals.is_empty()
-        && !net(entry.client().map_err(user_error)?.supports_proposals())
-            .await
-            .map_err(user_error)?
+        && !ask(entry.client().map_err(user_error)?.supports_proposals()).await?
     {
         writeln!(
             ui.warning_default(),
@@ -1164,8 +1162,7 @@ async fn settle(
     let old_visible_heads = RevsetExpression::commits(import.old_visible_heads.to_vec());
     let old_referenced_heads = RevsetExpression::commits(old_referenced_heads);
     let new_referenced_heads = RevsetExpression::commits(new_referenced_heads);
-    let branches =
-        Branches::new(mut_repo, remote, kind, changes, earlier_changes, import).await?;
+    let branches = Branches::new(mut_repo, remote, kind, changes, earlier_changes, import).await?;
     let mut stayed = vec![];
     let mut replaced = vec![];
     let mut kept_heads = import.kept_heads.to_vec();

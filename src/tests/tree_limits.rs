@@ -3,7 +3,6 @@
 
 use bytes::Bytes;
 use prost::Message as _;
-use sea_orm::ActiveValue::Set;
 use serde_json::json;
 use shelter_proto::ObjectKind;
 use shelter_proto::pb;
@@ -11,6 +10,7 @@ use shelter_proto::pb::RefKind;
 use shelter_proto::walk::MAX_TREE_DEPTH;
 use treat::axum::http::StatusCode;
 
+use super::Answer as _;
 use super::fixture::ProjectFixture;
 use super::git_http::{git_cmd, run_git, spawn_server};
 use super::objects::{Objects, object_id};
@@ -60,8 +60,9 @@ async fn refused(f: &ProjectFixture, objects: Objects, commit: &Bytes) -> pb::Er
     let request = push_request(objects.finish(), vec![super::force("main", commit)]);
     let uri = format!("{}/push", project_uri(PATH));
     let before = state_of(f).await;
-    let (status, error) = call_err(&f.app, "POST", &uri, request.encode_to_vec()).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{error:?}");
+    let error = call_err(&f.app, "POST", &uri, request.encode_to_vec())
+        .await
+        .expect(StatusCode::BAD_REQUEST);
     assert_eq!(state_of(f).await, before);
     error
 }
@@ -77,15 +78,12 @@ async fn a_tree_at_the_limit_works_everywhere() {
     let trunk = objects.commit(2, &[&base], &tree, "trunk");
     let tree = deep_tree(&mut objects, LIMIT, "one", "feature\n");
     let feature = objects.commit(3, &[&base], &tree, "feature");
-    let bookmarks = vec![
-        update("main", None, Some(&trunk)),
-        update("feature", None, Some(&feature)),
-    ];
-    f.push(objects, bookmarks).await;
+    f.push_new(objects, &[("main", &trunk), ("feature", &feature)])
+        .await;
 
     // Browse, and download the file.
     let rest = async |resource: &str| {
-        let (status, body) = f.rest(&f.alice, "GET", resource, &[], None).await;
+        let (status, body) = f.get(&f.alice, resource).await;
         assert_eq!(status, StatusCode::OK, "{resource}: {body}");
         body
     };
@@ -119,15 +117,11 @@ async fn a_tree_at_the_limit_works_everywhere() {
     }
 
     // Merge both sides.
-    f.configure(|row| row.trunk_merge_approvals_required = Set(0))
-        .await;
+    f.require_approvals(0).await;
     let body = json!({ "title": "Deep", "source": { "bookmark": "feature" } });
     f.propose(&f.alice, body).await;
     let body = json!({ "head_commit_id": hex::encode(&feature), "strategy": "rebase" });
-    let (status, merged) = f
-        .rest(&f.dave, "POST", "proposals/1/merge", &[], Some(body))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{merged}");
+    f.post(&f.dave, "proposals/1/merge", body).await.ok();
     let merged = f.target(RefKind::Bookmark, "main").await.unwrap();
     assert_ne!(merged, trunk);
     let file = rest(&format!("files/main/{path}")).await;
@@ -146,18 +140,17 @@ async fn a_tree_at_the_limit_works_everywhere() {
     let headers = format!("jj:trees {}\n", terms.each_ref().map(hex::encode).join(" "));
     let time = super::objects::COMMIT_TIME;
     let conflict = objects.commit_with(4, &[&base], &tree, time, &headers, "conflict");
-    f.push(objects, vec![update("conflict", None, Some(&conflict))])
-        .await;
+    f.push_new(objects, &[("conflict", &conflict)]).await;
     let conflicts = rest("conflicts/conflict").await;
     assert_eq!(conflicts["paths"][0]["path"], path.as_str(), "{conflicts}");
     rest(&format!("conflicts/conflict/{path}")).await;
 
     // The source archive of a release.
     let body = json!({ "tag": "v1", "revision": "main", "title": "One", "publish": true });
-    let (status, release) = f.rest(&f.alice, "POST", "releases", &[], Some(body)).await;
+    let (status, release) = f.post(&f.alice, "releases", body).await;
     assert_eq!(status, StatusCode::CREATED, "{release}");
     let archive = release["downloads"][0]["name"].as_str().unwrap();
-    let reply = f
+    let body = f
         .rest_reply(
             &f.alice,
             "GET",
@@ -165,10 +158,10 @@ async fn a_tree_at_the_limit_works_everywhere() {
             &[],
             None,
         )
-        .await;
-    assert_eq!(reply.status, StatusCode::OK);
+        .await
+        .expect(StatusCode::OK);
     let dir = shelter_testing::temp_dir();
-    std::fs::write(dir.path().join("source.tar.gz"), &reply.body).unwrap();
+    std::fs::write(dir.path().join("source.tar.gz"), &body).unwrap();
     let mut listed = std::process::Command::new("tar");
     let listed = listed
         .args(["-tzf", "source.tar.gz"])
@@ -192,8 +185,7 @@ async fn a_tree_at_the_limit_works_everywhere() {
     server.abort();
     let uri = format!("{}/fetch", project_uri(PATH));
     let request = pb::FetchRequest::default().encode_to_vec();
-    let (status, _) = call(&app, "POST", &uri, request).await;
-    assert_eq!(status, StatusCode::OK);
+    call(&app, "POST", &uri, request).await.ok();
 }
 
 #[tokio::test]
@@ -234,8 +226,7 @@ async fn a_push_one_folder_too_deep_is_refused_and_leaves_nothing() {
     let mut objects = Objects::new();
     let deepest = deep_tree(&mut objects, LIMIT, "one", "x\n");
     let base = objects.commit(1, &[], &deepest, "base");
-    f.push(objects, vec![update("main", None, Some(&base))])
-        .await;
+    f.push_new(objects, &[("main", &base)]).await;
 
     // Everything is new.
     let mut objects = Objects::new();
@@ -314,8 +305,7 @@ async fn a_tree_of_tens_of_thousands_of_folders_does_no_harm() {
     let leaf = objects.tree(&[("f.txt", b"x")]);
     let outer = nest(&mut objects, leaf, 3);
     let outer = objects.commit(3, &[&base], &outer, "outer");
-    f.push(objects, vec![update("main", Some(&base), Some(&outer))])
-        .await;
+    f.push_move(objects, "main", &base, &outer).await;
     let mut objects = Objects::new();
     let leaf = objects.tree(&[("g.txt", b"x")]);
     let tree = nest(&mut objects, leaf, FOLDERS);
@@ -356,10 +346,12 @@ async fn a_stored_tree_that_is_too_deep_fails_only_what_reads_it() {
         (status, &readme["file"]["text"]),
         (StatusCode::OK, &json!("deep"))
     );
-    let (status, _) = rest(&format!("files/main/{}", deep_path(100, "d"))).await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, error) = rest("diff/main").await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    rest(&format!("files/main/{}", deep_path(100, "d")))
+        .await
+        .ok();
+    let error = rest("diff/main")
+        .await
+        .expect(StatusCode::INTERNAL_SERVER_ERROR);
     assert!(
         error["message"]
             .as_str()
@@ -370,14 +362,14 @@ async fn a_stored_tree_that_is_too_deep_fails_only_what_reads_it() {
 
     // Clones, a prune, and pushes beside it keep working.
     let uri = format!("{}/fetch", project_uri(PATH));
-    let (status, _) = call(
+    call(
         &app,
         "POST",
         &uri,
         pb::FetchRequest::default().encode_to_vec(),
     )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    .await
+    .ok();
     let report = prune(f.store.storage.clone(), &f.project_path(), true)
         .await
         .unwrap();
@@ -448,8 +440,7 @@ async fn a_long_chain_of_deltas_in_one_upload_is_decoded() {
     let last = objects.delta(ObjectKind::File, &content(DELTAS + 1), (&base_id, &base));
     let tree = objects.tree_entries(&[("100644", "f", &last)]);
     let commit = objects.commit(1, &[], &tree, "deltas");
-    f.push(objects, vec![update("main", None, Some(&commit))])
-        .await;
+    f.push_new(objects, &[("main", &commit)]).await;
 }
 
 /// With another upload to start from, two objects can each be a delta of the other. The upload is
@@ -487,8 +478,9 @@ async fn deltas_that_name_each_other_are_decoded() {
     let tree = objects.tree_entries(&files);
     let commit = objects.commit(1, &[], &tree, "deltas");
     let uri = format!("{}/packs?base={base}", super::project_uri(PATH));
-    let (status, body) = super::call(&f.app, "POST", &uri, objects.finish()).await;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let body = super::call(&f.app, "POST", &uri, objects.finish())
+        .await
+        .ok();
     let pack = pb::PackUploadResponse::decode(body).unwrap().pack_id;
     // The second upload stands alone.
     let request = pb::PushRequest {
@@ -541,19 +533,16 @@ async fn a_history_of_crossing_merges_is_read() {
         sides = [next, other];
     }
     let merge = objects.commit(4, &[&sides[0], &sides[1]], &trees[0], "merge");
-    f.push(objects, vec![update("main", None, Some(&merge))])
-        .await;
-    let (status, diff) = f.rest(&f.alice, "GET", "diff/main", &[], None).await;
-    assert_eq!(status, StatusCode::OK, "{diff}");
+    f.push_new(objects, &[("main", &merge)]).await;
+    f.get(&f.alice, "diff/main").await.ok();
     // One level more has two terms more than the server merges.
     let [one, two] = &sides;
     let mut objects = Objects::new();
     let next = objects.commit(3, &[one, two], &trees[0], "one more");
     let other = objects.commit(3, &[two, one], &trees[1], "two more");
     let over = objects.commit(4, &[&next, &other], &trees[0], "over");
-    f.push(objects, vec![update("over", None, Some(&over))])
-        .await;
-    let (status, diff) = f.rest(&f.alice, "GET", "diff/over", &[], None).await;
+    f.push_new(objects, &[("over", &over)]).await;
+    let (status, diff) = f.get(&f.alice, "diff/over").await;
     assert_eq!(
         (status, &diff["code"]),
         (StatusCode::UNPROCESSABLE_ENTITY, &"too_complex".into())

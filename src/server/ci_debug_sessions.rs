@@ -30,7 +30,7 @@ use playpen_nix::{
     DebugVm, DebugWorkspaceDiff, MAX_DEBUG_FILE_BYTES, Utf8Stream,
 };
 use sea_orm::{ConnectionTrait as _, DatabaseConnection, DbErr, EntityTrait as _};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, RwLockReadGuard, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -48,7 +48,7 @@ use crate::server::ci_debug::{
     DebugCaller, DebugHub, DebugSessionSummary, ExecRequestBody, JobRow, NoSlot, PromoteBody,
     RebuildBody, ResetBody, SessionRequest, Slot, SnapshotGuard, StartKey, access_ends,
     authorize_path, failed_drvs, failed_nodes, load_snapshot, purge_snapshots, recheck, time,
-    vm_refusal,
+    to_json, vm_refusal,
 };
 use crate::server::ci_effects;
 use crate::server::ci_graph::BuildGraph;
@@ -57,7 +57,7 @@ use crate::server::ci_scratch::{self, CreateScratchRunRequest};
 use crate::server::ci_shelter_pins::ExportedShelterTree;
 use crate::server::entities::{project, user};
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::query::statement;
+use crate::server::query::{scalar, statement};
 use crate::server::server_commit::{self, Entry, NewCommit};
 use crate::server::storage::{ProjectPath, now_millis};
 use crate::server::typeid::ProjectId;
@@ -730,10 +730,6 @@ pub(crate) async fn call(
     }
 }
 
-fn to_json(value: &impl Serialize) -> ApiResult<Value> {
-    serde_json::to_value(value).map_err(ApiError::internal)
-}
-
 fn exec_request(body: ExecRequestBody) -> ApiResult<DebugExecRequest> {
     if body.argv.is_empty() {
         return Err(ApiError::bad_request(
@@ -815,16 +811,9 @@ async fn snapshots_in_use(state: &AppState) -> Result<u64, DbErr> {
     };
     let mut bytes = 0;
     for job_id in used {
-        let size = state
-            .db
-            .query_one_raw(statement(
-                "SELECT size_bytes FROM ci_debug_snapshots WHERE job_id = ?",
-                [job_id.into()],
-            ))
-            .await?;
-        if let Some(size) = size {
-            bytes += u64::try_from(size.try_get_by_index::<i64>(0)?).unwrap_or(0);
-        }
+        let sql = "SELECT size_bytes FROM ci_debug_snapshots WHERE job_id = ?";
+        let size: Option<i64> = scalar(&state.db, sql, [job_id.into()]).await?;
+        bytes += size.map_or(0, |size| u64::try_from(size).unwrap_or(0));
     }
     Ok(bytes)
 }

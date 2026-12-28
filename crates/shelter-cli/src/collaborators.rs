@@ -21,7 +21,7 @@ use crate::project::TargetArg;
 use crate::project::change_error;
 use crate::project::require_prompt;
 use crate::project::resolve_target;
-use crate::runtime::net;
+use crate::runtime::{ask, net};
 
 #[derive(clap::Subcommand, Clone, Debug)]
 pub enum CollaboratorsCommand {
@@ -234,7 +234,7 @@ async fn answer(
     accept: bool,
 ) -> Result<(String, ProjectInvite), CommandError> {
     let client = resolve_target(ui, command, Some(project)).await?.client;
-    let invites = net(client.project_invites()).await.map_err(user_error)?;
+    let invites = ask(client.project_invites()).await?;
     let path = client.project_path();
     let invite = invites
         .into_iter()
@@ -243,9 +243,7 @@ async fn answer(
             user_error(format!("You have no open invite to {}", client.url()))
                 .hinted("List your invites with `shl project invites list`.")
         })?;
-    net(client.answer_project_invite(&invite.id, accept))
-        .await
-        .map_err(user_error)?;
+    ask(client.answer_project_invite(&invite.id, accept)).await?;
     Ok((path.to_owned(), invite))
 }
 
@@ -257,7 +255,7 @@ pub async fn cmd_invites(
     match subcommand {
         InvitesCommand::List { server } => {
             let client = server_client(ui, command, &server).await?;
-            let invites = net(client.project_invites()).await.map_err(user_error)?;
+            let invites = ask(client.project_invites()).await?;
             if invites.is_empty() {
                 writeln!(ui.status(), "No open invites on {}", client.server())?;
             } else {

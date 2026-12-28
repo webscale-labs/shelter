@@ -4,52 +4,19 @@ import * as React from "react"
 import { AlertDialog as AlertDialogPrimitive } from "@base-ui/react/alert-dialog"
 
 import { Button } from "@/components/ui/button"
-import { cn } from "@/lib/utils"
+import { DIALOG_POPUP, DialogDescription, DialogFooter, DialogHeader, DialogOverlay, DialogTitle } from "@/components/ui/dialog"
+import { part } from "@/components/ui/part"
+import { cn, type WithClassName } from "@/lib/utils"
 
-function AlertDialog<Payload = unknown>(props: AlertDialogPrimitive.Root.Props<Payload>) {
-  return <AlertDialogPrimitive.Root {...props} />
-}
+const AlertDialog = AlertDialogPrimitive.Root
 
-function AlertDialogTrigger({ ...props }: React.ComponentProps<typeof AlertDialogPrimitive.Trigger>) {
-  return <AlertDialogPrimitive.Trigger data-slot="alert-dialog-trigger" {...props} />
-}
-
-function AlertDialogPortal({ ...props }: React.ComponentProps<typeof AlertDialogPrimitive.Portal>) {
-  return <AlertDialogPrimitive.Portal data-slot="alert-dialog-portal" {...props} />
-}
-
-function AlertDialogOverlay() {
-  return (
-    <AlertDialogPrimitive.Backdrop
-      data-slot="alert-dialog-overlay"
-      className={cn(
-        "fixed inset-0 z-50 bg-plum-950/20 supports-backdrop-filter:backdrop-blur-[1px]",
-        "transition-[opacity,var(--theme-color-properties)] duration-slow ease-out",
-        "data-starting-style:opacity-0",
-        "data-ending-style:opacity-0 data-ending-style:duration-base"
-      )}
-    />
-  )
-}
+const AlertDialogTrigger = part(AlertDialogPrimitive.Trigger, "alert-dialog-trigger")
 
 function AlertDialogContent({
   className,
-  children,
-  initialFocus,
-  ref,
   ...props
-}: Omit<React.ComponentProps<typeof AlertDialogPrimitive.Popup>, "className"> & {
-  className?: string
-}) {
+}: WithClassName<Omit<React.ComponentProps<typeof AlertDialogPrimitive.Popup>, "ref">>) {
   const popupRef = React.useRef<HTMLDivElement>(null)
-  const setPopupRef = React.useCallback(
-    (node: HTMLDivElement | null) => {
-      popupRef.current = node
-      if (typeof ref === "function") return ref(node)
-      if (ref) ref.current = node
-    },
-    [ref]
-  )
 
   // Never fall back to the destructive action when the cancel control is unavailable.
   const focusCancel = React.useCallback(
@@ -61,75 +28,47 @@ function AlertDialogContent({
   )
 
   return (
-    <AlertDialogPortal>
-      <AlertDialogOverlay />
+    <AlertDialogPrimitive.Portal data-slot="alert-dialog-portal">
+      <DialogOverlay data-slot="alert-dialog-overlay" />
       <AlertDialogPrimitive.Popup
-        ref={setPopupRef}
+        ref={popupRef}
         data-slot="alert-dialog-content"
-        initialFocus={initialFocus ?? focusCancel}
-        className={cn(
-          "fixed top-1/2 left-1/2 z-50 grid w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 gap-3.5 sm:max-w-[420px]",
-          "rounded-lg border bg-popover p-4 text-label text-popover-foreground shadow-floating outline-hidden",
-          "transition-[opacity,transform,scale,var(--theme-color-properties)] duration-slow ease-out",
-          "data-starting-style:opacity-0 data-starting-style:[transform:translateY(0.5rem)_scale(0.97)]",
-          "data-ending-style:opacity-0 data-ending-style:[transform:scale(0.97)] data-ending-style:duration-base",
-          "data-nested-dialog-open:[scale:pow(0.97,var(--nested-dialogs))]",
-          "after:pointer-events-none after:absolute after:inset-0 after:rounded-[inherit] after:bg-plum-950/8 after:opacity-0",
-          "after:transition-[opacity,var(--theme-color-properties)] after:duration-slow after:ease-out data-nested-dialog-open:after:opacity-100",
-          className
-        )}
+        initialFocus={focusCancel}
+        className={cn(DIALOG_POPUP, className)}
         {...props}
-      >
-        {children}
-      </AlertDialogPrimitive.Popup>
-    </AlertDialogPortal>
+      />
+    </AlertDialogPrimitive.Portal>
   )
 }
 
-function AlertDialogHeader({ className, ...props }: React.ComponentProps<"div">) {
-  return <div data-slot="alert-dialog-header" className={cn("flex flex-col gap-1 text-start", className)} {...props} />
-}
-
-function AlertDialogFooter({ className, ...props }: React.ComponentProps<"div">) {
+/** What the dialog asks, and in `children` what the answer does. */
+function AlertDialogHeader({ title, children }: { title: React.ReactNode; children: React.ReactNode }) {
   return (
-    <div
-      data-slot="alert-dialog-footer"
-      className={cn(
-        "-mx-4 flex flex-col-reverse gap-2 border-t px-4 pt-3.5 sm:flex-row sm:items-center sm:justify-end",
-        className
-      )}
-      {...props}
-    />
+    <DialogHeader data-slot="alert-dialog-header">
+      <DialogTitle data-slot="alert-dialog-title">{title}</DialogTitle>
+      <DialogDescription data-slot="alert-dialog-description">{children}</DialogDescription>
+    </DialogHeader>
   )
 }
 
-function AlertDialogTitle({
-  className,
-  ...props
-}: Omit<React.ComponentProps<typeof AlertDialogPrimitive.Title>, "className"> & {
-  className?: string
+/** The answers: a button named `cancel` that closes the dialog, and the action in `children`. */
+function AlertDialogFooter({
+  cancel = "Cancel",
+  pending,
+  children,
+}: {
+  cancel?: string
+  /** The action runs, so the dialog has to stay: disables `cancel`. The action disables itself. */
+  pending?: boolean
+  children: React.ReactNode
 }) {
   return (
-    <AlertDialogPrimitive.Title
-      data-slot="alert-dialog-title"
-      className={cn("font-display text-tab text-foreground", className)}
-      {...props}
-    />
-  )
-}
-
-function AlertDialogDescription({
-  className,
-  ...props
-}: Omit<React.ComponentProps<typeof AlertDialogPrimitive.Description>, "className"> & {
-  className?: string
-}) {
-  return (
-    <AlertDialogPrimitive.Description
-      data-slot="alert-dialog-description"
-      className={cn("text-body text-muted-foreground", className)}
-      {...props}
-    />
+    <DialogFooter data-slot="alert-dialog-footer">
+      <AlertDialogPrimitive.Close data-slot="alert-dialog-cancel" disabled={pending} render={<Button variant="secondary" />}>
+        {cancel}
+      </AlertDialogPrimitive.Close>
+      {children}
+    </DialogFooter>
   )
 }
 
@@ -138,24 +77,4 @@ function AlertDialogAction({ variant = "destructive", type = "button", ...props 
   return <Button data-slot="alert-dialog-action" variant={variant} type={type} {...props} />
 }
 
-function AlertDialogCancel({ render, ...props }: React.ComponentProps<typeof AlertDialogPrimitive.Close>) {
-  return (
-    <AlertDialogPrimitive.Close
-      data-slot="alert-dialog-cancel"
-      render={render ?? <Button variant="secondary" />}
-      {...props}
-    />
-  )
-}
-
-export {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-}
+export { AlertDialog, AlertDialogAction, AlertDialogContent, AlertDialogFooter, AlertDialogHeader, AlertDialogTrigger }

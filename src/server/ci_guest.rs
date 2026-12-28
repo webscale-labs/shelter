@@ -12,11 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use playpen_nix::{
-    CacheScope, CheckOptions, DebugSnapshotMeta, DebugVm, NixRunner, NixSession, PinnedTree,
-};
-use shelter_effects::nix::{self, Sandbox, SessionInputs};
-use shelter_effects::{Executor, SandboxConfig};
+use playpen_nix::{CheckOptions, DebugSnapshotMeta, DebugVm, NixRunner, NixSession};
+use shelter_effects::nix::{self, Sandbox};
+use shelter_effects::{Executor, PinnedTree, SandboxConfig, SessionInputs};
 use shelter_proto::runner::{ReproOutcome, ScipBuild};
 use tokio::io::AsyncWriteExt as _;
 
@@ -158,22 +156,14 @@ pub(super) async fn start(
         let scope = fetch.credentials.cache_scope.clone();
         fetch.for_runner(Some(scope))
     });
-    let build_cache = inputs.cache.clone();
-    let cache = match access {
-        CacheAccess::Read => CacheScope::Read {
-            project: build_cache,
-        },
-        CacheAccess::ReadWrite => CacheScope::ReadWrite {
-            project: build_cache,
-        },
-    };
     let session = SessionInputs {
         source: &checkout.source(),
         pins: &inputs.pins,
-        pinned_trees: &trees.collect::<Vec<_>>(),
+        pinned_trees: trees.collect(),
         extra_fetch_hosts: &inputs.extra_hosts,
         fetch_credentials: credentials.as_ref(),
-        cache: &cache,
+        cache: &inputs.cache,
+        saves_builds: matches!(access, CacheAccess::ReadWrite),
     };
     let started = runner.machine.0.start(session).await;
     let hits = match &started {
@@ -219,12 +209,7 @@ pub(super) async fn start(
 
 impl From<playpen_nix::CheckStatus> for CheckStatus {
     fn from(status: playpen_nix::CheckStatus) -> Self {
-        match status {
-            playpen_nix::CheckStatus::Passed => Self::Passed,
-            playpen_nix::CheckStatus::Failed => Self::Failed,
-            playpen_nix::CheckStatus::TimedOut => Self::TimedOut,
-            playpen_nix::CheckStatus::Error => Self::Error,
-        }
+        nix::job_status(status).into()
     }
 }
 

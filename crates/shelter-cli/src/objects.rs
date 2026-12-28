@@ -11,7 +11,6 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
-use std::hash::Hash;
 use std::io::IsTerminal as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,10 +28,10 @@ use jj_lib::backend::CommitId;
 use jj_lib::git_backend::GitBackend;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::store::Store;
-use lru::LruCache;
 use parking_lot::Mutex;
 use reqwest::StatusCode;
 use shelter_proto::ObjectKind;
+use shelter_proto::byte_lru::ByteLru;
 use shelter_proto::git;
 use shelter_proto::ids::short_hex;
 use shelter_proto::pack;
@@ -93,49 +92,11 @@ fn git_backend(store: &Store) -> anyhow::Result<&GitBackend> {
     })
 }
 
-/// An LRU cache of at most `budget` bytes.
-struct ByteLru<K: Hash + Eq, V> {
-    map: LruCache<K, (V, usize)>,
-    total: usize,
-    budget: usize,
-}
-
-impl<K: Hash + Eq, V: Clone> ByteLru<K, V> {
-    fn new(budget: usize) -> Self {
-        Self {
-            map: LruCache::unbounded(),
-            total: 0,
-            budget,
-        }
-    }
-
-    fn get(&mut self, key: &K) -> Option<V> {
-        self.map.get(key).map(|(value, _)| value.clone())
-    }
-
-    /// Keeps `value`, which takes `size` bytes, unless it would push out most others.
-    fn put(&mut self, key: K, value: V, size: usize) {
-        if size > self.budget / 4 {
-            return;
-        }
-        self.total += size;
-        if let Some((_, old)) = self.map.put(key, (value, size)) {
-            self.total -= old;
-        }
-        while self.total > self.budget {
-            let Some((_, (_, evicted))) = self.map.pop_lru() else {
-                break;
-            };
-            self.total -= evicted;
-        }
-    }
-}
-
 pub struct GitObjects {
     store: Arc<Store>,
     repo: Mutex<gix::Repository>,
     format: pb::ObjectFormat,
-    trees: Mutex<ByteLru<Bytes, Arc<pb::Tree>>>,
+    trees: ByteLru<Bytes, Arc<pb::Tree>>,
 }
 
 impl GitObjects {
@@ -147,7 +108,7 @@ impl GitObjects {
             store: store.clone(),
             repo: Mutex::new(repo),
             format: local_format(store),
-            trees: Mutex::new(ByteLru::new(TREE_CACHE)),
+            trees: ByteLru::new(TREE_CACHE),
         })
     }
 
@@ -244,7 +205,7 @@ impl ObjectSource for GitObjects {
     }
 
     async fn tree(&self, id: &Bytes) -> Result<Arc<pb::Tree>, WalkError> {
-        if let Some(tree) = self.trees.lock().get(id) {
+        if let Some(tree) = self.trees.get(id) {
             return Ok(tree);
         }
         let raw = self.read_raw(ObjectKind::Tree, id)?;
@@ -259,7 +220,7 @@ impl ObjectSource for GitObjects {
         let tree = Arc::new(tree);
         // Decoded, an entry takes a few times its raw size.
         let size = 4 * raw.len() + 64;
-        self.trees.lock().put(id.clone(), tree.clone(), size);
+        self.trees.insert_sized(id.clone(), tree.clone(), size);
         Ok(tree)
     }
 }
@@ -788,7 +749,7 @@ struct Importer<'a> {
     objects: &'a GitObjects,
     /// Whether Git left commits out of this repository.
     shallow: bool,
-    recent: ByteLru<(ObjectKind, Bytes), Bytes>,
+    recent: ByteLru<(ObjectKind, Bytes)>,
     commits: Vec<CommitId>,
     /// Parents of every received commit.
     parents: HashMap<Bytes, Vec<Bytes>>,
@@ -896,8 +857,7 @@ impl<'a> Importer<'a> {
 
     fn finish_object(&mut self, kind: ObjectKind, id: Bytes, payload: Vec<u8>) {
         self.object_count += 1;
-        let size = payload.len();
-        self.recent.put((kind, id), Bytes::from(payload), size);
+        self.recent.insert((kind, id), Bytes::from(payload));
         self.progress.update(self.object_count, self.bytes, false);
     }
 
@@ -1175,19 +1135,6 @@ mod tests {
             packs,
             [(1, vec![]), (1, vec![0]), (1, vec![0]), (1, vec![2])]
         );
-    }
-
-    #[test]
-    fn the_cache_is_limited_by_bytes() {
-        let mut cache = ByteLru::new(100);
-        for n in 0..10 {
-            cache.put(n, n, 25);
-        }
-        assert_eq!((cache.total, cache.map.len()), (100, 4));
-        assert_eq!((cache.get(&5), cache.get(&6)), (None, Some(6)));
-        cache.put(6, 6, 5);
-        cache.put(11, 11, 26);
-        assert_eq!((cache.total, cache.get(&11)), (80, None));
     }
 
     #[test]

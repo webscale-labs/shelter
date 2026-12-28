@@ -18,11 +18,12 @@ use tower::ServiceExt as _;
 use treat::axum::body::Body;
 use treat::axum::http::{Request, StatusCode};
 
+use super::Answer as _;
 use super::fixture::ProjectFixture;
 use super::git_http::{run_git, spawn_server};
 use super::objects::{COMMIT_TIME, Objects, commit_body, git_commit, object_id};
 use super::{
-    call, call_err, create_project, force, hurried, noise, pass, project_uri, push_pack,
+    call, call_err, create_project, force, hurried, noise, pass, project_uri, push_main, push_pack,
     push_request, refuse, send, server, update,
 };
 use crate::server::entities::project_collaborator;
@@ -113,8 +114,7 @@ async fn packs_together_and_a_project_keep_to_the_index_limit() {
     let mut ids = Vec::new();
     for (pack, _) in &packs {
         let uri = format!("{}/packs", project_uri(PATH));
-        let (status, body) = call(&f.app, "POST", &uri, pack.clone()).await;
-        assert_eq!(status, StatusCode::OK);
+        let body = call(&f.app, "POST", &uri, pack.clone()).await.ok();
         ids.push(pb::PackUploadResponse::decode(body).unwrap().pack_id);
     }
     let too_large = (StatusCode::PAYLOAD_TOO_LARGE, "too_large".to_owned());
@@ -182,13 +182,7 @@ async fn projects_that_nobody_uses_make_room_for_others() {
             create_project(&f.app, path).await;
         }
         let (pack, commit) = message(1, 700);
-        push_pack(
-            &f.app,
-            path,
-            pack,
-            vec![update("main", None, Some(&commit))],
-        )
-        .await;
+        push_main(&f.app, path, pack, &commit).await;
     }
     let state = f.store.state(f.state.registry.limits().clone()).await;
     let [first, second, third] = paths.map(|path| ProjectPath::parse(path).unwrap());
@@ -275,13 +269,7 @@ async fn a_pruned_project_without_room_is_loaded_again() {
     })
     .await;
     let (pack, commit) = message(1, 700);
-    push_pack(
-        &f.app,
-        PATH,
-        pack,
-        vec![update("main", None, Some(&commit))],
-    )
-    .await;
+    push_main(&f.app, PATH, pack, &commit).await;
     let (pack, gone) = message(2, 1);
     push_pack(&f.app, PATH, pack, vec![update("gone", None, Some(&gone))]).await;
     push_pack(
@@ -348,13 +336,7 @@ async fn responses_that_a_user_does_not_read_end() {
     })
     .await;
     let (pack, commit) = git_commit("first", &[], &[("a", &noise(3 << 20, 1), None)]);
-    push_pack(
-        &f.app,
-        PATH,
-        pack,
-        vec![update("main", None, Some(&commit))],
-    )
-    .await;
+    push_main(&f.app, PATH, pack, &commit).await;
     let project = f.project().await;
     let held = Arc::strong_count(&project);
     let fetch = || {
@@ -497,7 +479,7 @@ async fn large_files_are_streamed() {
         let uri = format!("{}/objects/file/{id}", project_uri(PATH));
         let headers = [("accept-encoding", encoding)];
         let reply = send(&f.app, "GET", &uri, &headers, Bytes::new()).await;
-        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
         assert_eq!(
             reply.headers["content-length"],
             reply.body.len().to_string()
@@ -527,19 +509,14 @@ async fn clones_that_are_too_large_to_cache_are_built_once() {
     let f = demo(limits(10_000)).await;
     let content = noise(20_000, 1);
     let (pack, commit) = git_commit("first", &[], &[("a.bin", &content, None)]);
-    push_pack(
-        &f.app,
-        PATH,
-        pack,
-        vec![update("main", None, Some(&commit))],
-    )
-    .await;
+    push_main(&f.app, PATH, pack, &commit).await;
     let uri = format!("{}/fetch", project_uri(PATH));
     let fetch = pb::FetchRequest::default().encode_to_vec();
     for _ in 0..2 {
-        let reply = send(&f.app, "POST", &uri, &[], fetch.clone()).await;
-        assert_eq!(reply.status, StatusCode::OK);
-        assert_eq!(super::parse_fetch(&reply.body).1.len(), 3);
+        let body = send(&f.app, "POST", &uri, &[], fetch.clone())
+            .await
+            .expect(StatusCode::OK);
+        assert_eq!(super::parse_fetch(&body).1.len(), 3);
     }
     let project = f.project().await.id;
     assert_eq!(f.store.clone_count(project).await, 0);
@@ -556,8 +533,9 @@ async fn clones_that_are_too_large_to_cache_are_built_once() {
     let request = send(&app, "POST", &uri, &[], fetch.clone());
     let _ = tokio::time::timeout(Duration::from_millis(1), request).await;
     // Fewer than one if the client left before the server saw it.
-    let reply = send(&app, "POST", &uri, &[], fetch).await;
-    assert_eq!(reply.status, StatusCode::SEE_OTHER);
+    send(&app, "POST", &uri, &[], fetch)
+        .await
+        .expect(StatusCode::SEE_OTHER);
     assert_eq!(f.store.clone_count(project).await, 1);
 }
 
@@ -570,15 +548,15 @@ async fn a_clone_does_not_wait_long_for_its_snapshot() {
     .await;
     f.push_files(&[("a", "a\n")]).await;
     let uri = format!("{}/fetch", project_uri(PATH));
-    let reply = send(
+    send(
         &f.app,
         "POST",
         &uri,
         &[],
         pb::FetchRequest::default().encode_to_vec(),
     )
-    .await;
-    assert_eq!(reply.status, StatusCode::OK);
+    .await
+    .expect(StatusCode::OK);
 }
 
 /// Git clients wait for one build, however long it takes, and hear from the server meanwhile.
@@ -750,8 +728,9 @@ async fn many_clones_of_one_user_all_succeed() {
     let has = pb::HasRequest {
         commit_ids: vec![commit.clone()],
     };
-    let reply = post(format!("{}/has", project_uri(PATH)), has.encode_to_vec()).await;
-    assert_eq!(reply.status, StatusCode::OK);
+    post(format!("{}/has", project_uri(PATH)), has.encode_to_vec())
+        .await
+        .expect(StatusCode::OK);
 
     // Shallow clones are made for each client, two at a time.
     let shallow = (0..100).map(|_| post(upload_pack.clone(), git(&line("deepen 1\n")).into()));
@@ -774,9 +753,10 @@ async fn a_clone_whose_snapshot_fails_is_streamed() {
     refuse(&f.state.db, "INSERT ON shelter_clones").await;
     let uri = format!("{}/fetch", project_uri(PATH));
     let fetch = pb::FetchRequest::default().encode_to_vec();
-    let reply = send(&f.app, "POST", &uri, &[], fetch).await;
-    assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(super::parse_fetch(&reply.body).1.len(), 3);
+    let body = send(&f.app, "POST", &uri, &[], fetch)
+        .await
+        .expect(StatusCode::OK);
+    assert_eq!(super::parse_fetch(&body).1.len(), 3);
     let (url, server) = spawn_server(f.app.clone()).await;
     let dir = shelter_testing::temp_dir();
     run_git(
@@ -820,8 +800,7 @@ async fn uploads_that_nobody_publishes_have_a_quota() {
     let mut commits = Vec::new();
     for seed in [1, 2] {
         let (pack, commit) = pack(seed);
-        let (status, body) = call(&f.app, "POST", &uri, pack).await;
-        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let body = call(&f.app, "POST", &uri, pack).await.ok();
         let id = pb::PackUploadResponse::decode(body).unwrap().pack_id;
         commits.push((id, commit));
     }
@@ -829,15 +808,15 @@ async fn uploads_that_nobody_publishes_have_a_quota() {
     assert_eq!(refused(&f, pack(3).0).await, full);
     // Another user has their own.
     let bearer = f.bob.bearer();
-    let theirs = super::send_as(&f.app, "POST", &uri, Some(&bearer), pack(4).0).await;
-    assert_eq!(theirs.status, StatusCode::OK);
+    super::send_as(&f.app, "POST", &uri, Some(&bearer), pack(4).0)
+        .await
+        .expect(StatusCode::OK);
 
     let (id, commit) = commits.swap_remove(0);
     let mut request = push_request(Bytes::new(), vec![update("one", None, Some(&commit))]);
     request.packs = vec![id];
     assert!(super::push(&f.app, PATH, request).await.accepted);
-    let (status, _) = call(&f.app, "POST", &uri, pack(3).0).await;
-    assert_eq!(status, StatusCode::OK);
+    call(&f.app, "POST", &uri, pack(3).0).await.ok();
 }
 
 #[tokio::test]
@@ -975,7 +954,7 @@ async fn every_request_to_a_project_takes_the_guard() {
     let (_store, _, app) = server().await;
     let info = create_project(&app, PATH).await;
     let (pack, commit) = git_commit("first", &[], &[("a", b"a\n", None)]);
-    push_pack(&app, PATH, pack, vec![update("main", None, Some(&commit))]).await;
+    push_main(&app, PATH, pack, &commit).await;
     let other = hex::encode([9; 16]);
     let own = hex::encode(&info.project_id);
     let object = format!("/objects/commit/{}", hex::encode(&commit));
@@ -1164,7 +1143,8 @@ async fn unshallow_completes_a_clone_of_a_rewritten_commit() {
     body.extend_from_slice(b"0000");
     let headers = [("git-protocol", "version=2")];
     let uri = format!("/{PATH}.git/git-upload-pack");
-    let reply = send(&app, "POST", &uri, &headers, body).await;
-    assert_eq!(reply.status, StatusCode::OK);
-    assert!(reply.body.ends_with(b"ERR invalid depth\n"));
+    let body = send(&app, "POST", &uri, &headers, body)
+        .await
+        .expect(StatusCode::OK);
+    assert!(body.ends_with(b"ERR invalid depth\n"));
 }

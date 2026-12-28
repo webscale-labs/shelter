@@ -18,6 +18,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { formatSeconds, plural, shortId } from "@/lib/format";
 import { changeHref } from "@/lib/project-route";
+import { isFailed, isPending } from "@/lib/sandbox-status";
 
 /** While an effect waits or runs, how often to load the runs and the open logs. */
 const POLL_MS = 4_000;
@@ -55,16 +56,12 @@ export function useEffectsChanged(reload: () => void) {
   }, [reload]);
 }
 
-function isActive(run: EffectRunView): boolean {
-  return run.status === "queued" || run.status === "running";
-}
-
 /** The newest effect runs of the project at `path`, loaded again until the last one has ended. */
 export function useEffectRuns(path: string) {
   const { data: runs, error, reload } = useLoad(
     () => projectEffects(path, null, null, 20),
     [path],
-    { pollMs: (all) => (all.some(isActive) ? POLL_MS : null) },
+    { pollMs: (all) => (all.some(({ status }) => isPending(status)) ? POLL_MS : null) },
   );
   useEffectsChanged(reload);
   return { runs, error };
@@ -173,7 +170,6 @@ export function EffectRunList({ path, runs }: { path: string; runs: EffectRunVie
       )}
       <ul className="divide-y divide-border">
         {runs.map((run) => {
-          const retryable = run.status === "failed" || run.status === "timed_out" || run.status === "error";
           const starting = running.has(String(run.id));
           const res = run.result;
           const trigger = run.trigger === null ? undefined : TRIGGERS[run.trigger];
@@ -181,7 +177,7 @@ export function EffectRunList({ path, runs }: { path: string; runs: EffectRunVie
             <li key={run.id} className="flex flex-col gap-2 py-2.5 first:pt-0 last:pb-0">
               <div className="flex flex-wrap items-center gap-2 text-caption">
                 <Badge tone={TONES[run.status as keyof typeof TONES] ?? "neutral"} size="sm">
-                  {isActive(run) && <BadgeDot pulse />}
+                  {isPending(run.status) && <BadgeDot pulse />}
                   {run.status.replace("_", " ")}
                 </Badge>
                 <span className="font-mono font-semibold text-foreground">{run.effectName}</span>
@@ -205,7 +201,7 @@ export function EffectRunList({ path, runs }: { path: string; runs: EffectRunVie
 
                 {run.canStart && (
                   <div className="ms-auto flex items-center gap-1.5">
-                    {retryable && (
+                    {isFailed(run.status) && (
                       <Button
                         type="button"
                         size="sm"

@@ -19,6 +19,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use crate::AppState;
+
 /// How long the port may be closed before the process ends. Of the minute that remote runners wait for
 /// an answer, the next start needs the rest.
 const DRAIN: Duration = Duration::from_secs(20);
@@ -32,6 +34,17 @@ pub struct Background {
     tasks: TaskTracker,
     /// The tasks that keep the port open.
     effects: TaskTracker,
+}
+
+impl AppState {
+    /// [`Background::every`] with the state for each pass.
+    pub(crate) fn every<F>(self, period: Duration, mut pass: impl FnMut(Self) -> F + Send + 'static)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let background = self.background.clone();
+        background.every(period, move || pass(self.clone()));
+    }
 }
 
 impl Background {

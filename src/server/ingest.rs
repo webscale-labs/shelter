@@ -52,6 +52,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use shelter_proto::ObjectKind;
+use shelter_proto::byte_lru::ByteLru;
 use shelter_proto::git;
 use shelter_proto::ids::short_hex;
 use shelter_proto::pack;
@@ -71,7 +72,6 @@ use shelter_proto::pack::parse_single_frame;
 use shelter_proto::pb;
 use shelter_proto::walk::check_labels;
 
-use crate::server::cache::ByteLru;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::index_memory;

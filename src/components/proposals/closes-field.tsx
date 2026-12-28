@@ -5,7 +5,7 @@ import XIcon from "@hugeicons/core-free-icons/Cancel01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import type { ListView } from "@treatjs/react";
 import { FieldIssues } from "@/components/field-issues";
-import { HiddenFields } from "@/components/hidden-fields";
+import { HiddenFields } from "@/components/action-form";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";

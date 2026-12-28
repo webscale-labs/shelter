@@ -12,6 +12,7 @@ import {
   type FileOptions,
 } from "@pierre/diffs/react"
 
+import type { ConflictFileView, ConflictKind, ConflictRegion, ConflictTerm } from "$/reads"
 import { SingleToggleGroup } from "@/components/ui/single-toggle-group"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -31,46 +32,6 @@ import {
 import { plural, shortId } from "@/lib/format"
 import { cn, isEditableTarget, prefersReducedMotion } from "@/lib/utils"
 
-/**
- * One term of a jj conflict: a side (a version that wants to land) or a base (the version
- * a side started from). `label` is jj's own marker text for the term, without the
- * `diff from:` / `to:` framing, e.g. `zsuskuln 3fcbaef9 "Greet by name" (rebase destination)`.
- * When that text names a commit, `changeId`, `commitId` (both as short as jj printed them)
- * and the first line of the `description` are read out of it.
- *
- * `lines` are the term's lines without terminators. A term that ends with a newline does not
- * get a trailing `""`, and an empty term has no lines at all. A carriage return before the
- * newline stays at the end of its line.
- */
-export type Term = {
-  label: string
-  changeId?: string
-  commitId?: string
-  description?: string
-  lines: string[]
-}
-
-/**
- * A stretch of a conflicted file. Resolved regions hold text every side agrees on. Conflict
- * regions keep jj's alternating terms as they are: n + 1 `sides` and n `bases`, so
- * `sides.length === bases.length + 1`.
- */
-export type Region =
-  | { kind: "resolved"; lines: string[] }
-  | { kind: "conflict"; sides: Term[]; bases: Term[] }
-
-/**
- * A conflicted file. `fileConflict` names a conflict about the file itself rather than its
- * lines; `regions` holds the content, which is empty when there is none to show.
- */
-export type ConflictFile = {
-  path: string
-  fileConflict?: "content" | "modify-delete" | "add-add" | "binary" | "executable" | "type"
-  regions: Region[]
-}
-
-type ConflictRegion = Extract<Region, { kind: "conflict" }>
-
 type ConflictMode = "diff" | "sides"
 
 const CONFLICT_MODES = [
@@ -81,7 +42,7 @@ const CONFLICT_MODES = [
 /** Resolved lines kept visible on each side of a conflict. */
 const CONTEXT_LINES = 3
 
-const KIND_LABEL: Record<NonNullable<ConflictFile["fileConflict"]>, string> = {
+const KIND_LABEL: Record<ConflictKind, string> = {
   content: "content conflict",
   "modify-delete": "modified and deleted",
   "add-add": "added on both sides",
@@ -91,7 +52,7 @@ const KIND_LABEL: Record<NonNullable<ConflictFile["fileConflict"]>, string> = {
 }
 
 /* Kinds with nothing line-shaped to show: each term gets one line explaining what it did. */
-const SUMMARY_KINDS: Partial<Record<NonNullable<ConflictFile["fileConflict"]>, true>> = {
+const SUMMARY_KINDS: Partial<Record<ConflictKind, true>> = {
   "modify-delete": true,
   binary: true,
   executable: true,
@@ -133,7 +94,7 @@ function toContents(lines: string[]) {
   return lines.length === 0 ? "" : `${lines.join("\n")}\n`
 }
 
-function TermLabel({ term, title, detail }: { term: Term; title: string; detail?: string }) {
+function TermLabel({ term, title, detail }: { term: ConflictTerm; title: string; detail?: string }) {
   return (
     <div data-slot="conflict-term-label" className="flex min-w-0 items-center gap-2 px-3 py-1.5 text-caption">
       <span className="shrink-0 font-display text-label text-foreground">{title}</span>
@@ -351,12 +312,12 @@ function ResolvedRegionView({
 }
 
 /* modify/delete, binary, executable-bit and type conflicts: one line per term instead of content. */
-function FileLevelSummary({ file }: { file: ConflictFile }) {
-  const region = file.regions.find((item): item is ConflictRegion => item.kind === "conflict")
+function FileLevelSummary({ file }: { file: ConflictFileView }) {
+  const region = file.regions.find((item) => item.kind === "conflict")
   if (!region) return <EmptyTerm>jj recorded no terms for this conflict.</EmptyTerm>
 
-  const explain = (term: Term, isBase: boolean) => {
-    switch (file.fileConflict) {
+  const explain = (term: ConflictTerm, isBase: boolean) => {
+    switch (file.kind) {
       case "modify-delete":
         if (isBase) return "The file before either change."
         return term.lines.length === 0 ? "Deletes the file." : "Modifies the file."
@@ -402,9 +363,9 @@ function Command({ children }: { children: React.ReactNode }) {
  * header's meta and actions, the body, and a keydown handler for n / p; `null` without a file.
  * `changeId` is the conflicted change, which the help line names.
  */
-function useConflictView(file: ConflictFile, changeId: string | undefined): ConflictViewParts
-function useConflictView(file: ConflictFile | null, changeId: string | undefined): ConflictViewParts | null
-function useConflictView(file: ConflictFile | null, changeId: string | undefined): ConflictViewParts | null {
+function useConflictView(file: ConflictFileView, changeId: string | undefined): ConflictViewParts
+function useConflictView(file: ConflictFileView | null, changeId: string | undefined): ConflictViewParts | null
+function useConflictView(file: ConflictFileView | null, changeId: string | undefined): ConflictViewParts | null {
   const [mode, setMode] = React.useState<ConflictMode>("diff")
   const bodyRef = React.useRef<HTMLDivElement>(null)
   const [current, setCurrent] = React.useState(-1)
@@ -418,9 +379,9 @@ function useConflictView(file: ConflictFile | null, changeId: string | undefined
 
   if (!file) return null
 
-  const conflicts = file.regions.filter((region): region is ConflictRegion => region.kind === "conflict")
+  const conflicts = file.regions.filter((region) => region.kind === "conflict")
   const sides = Math.max(0, ...conflicts.map((region) => region.sides.length))
-  const summaryOnly = file.fileConflict != null && SUMMARY_KINDS[file.fileConflict] === true
+  const summaryOnly = SUMMARY_KINDS[file.kind] === true
   const total = summaryOnly ? 0 : conflicts.length
 
   /* Steps to a conflict region. Returns false at either end, so n / p can fall through to the list. */
@@ -446,9 +407,9 @@ function useConflictView(file: ConflictFile | null, changeId: string | undefined
 
   const meta = (
     <>
-      {file.fileConflict && file.fileConflict !== "content" && (
+      {file.kind !== "content" && (
         <Badge tone="outline" size="sm">
-          {KIND_LABEL[file.fileConflict]}
+          {KIND_LABEL[file.kind]}
         </Badge>
       )}
       <span className="text-caption text-muted-foreground">
@@ -553,7 +514,7 @@ function useConflictView(file: ConflictFile | null, changeId: string | undefined
  * landing announced and flashed. Resolving happens in jj, so there are no resolution controls.
  * Inside a DiffView, pass the conflict on the file instead and DiffFile renders this as its body.
  */
-function ConflictView({ file, changeId }: { file: ConflictFile; changeId: string }) {
+function ConflictView({ file, changeId }: { file: ConflictFileView; changeId: string }) {
   const view = useConflictView(file, changeId)
 
   return (

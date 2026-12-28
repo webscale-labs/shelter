@@ -21,10 +21,7 @@ use bytes::Bytes;
 use jj_lib::backend::{ChangeId, CommitId};
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::RepoPathBuf;
-use sea_orm::{
-    ConnectionTrait as _, DatabaseConnection, DbErr, EntityTrait as _, FromQueryResult,
-    TransactionTrait as _,
-};
+use sea_orm::{ConnectionTrait as _, EntityTrait as _, FromQueryResult, TransactionTrait as _};
 use serde_json::{Map, Value as JsonValue};
 use sha2::{Digest as _, Sha256};
 use shelter_proto::pb;
@@ -49,10 +46,10 @@ use crate::server::parse_worker::Worker;
 use crate::server::projects;
 use crate::server::proposals::file_edit::{self, FileEdit, SaveTo};
 use crate::server::proposals::rows;
-use crate::server::query::statement;
+use crate::server::query::{scalar, statement};
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::server_commit::{self, NewCommit};
-use crate::server::storage::{ProjectId as StorageProjectId, ProjectPath, now_millis};
+use crate::server::storage::{ProjectPath, now_millis};
 use crate::server::typeid::{ProjectId, UserId};
 use crate::server::visitors;
 
@@ -112,9 +109,8 @@ pub struct DownstreamDryRunResult {
     pub dependency_commit_id: String,
 }
 
-pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    db.execute_raw(statement(
-        "CREATE TABLE IF NOT EXISTS shelter_input_dependents (
+pub(crate) const SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS shelter_input_dependents (
              dependency_project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
              dependent_project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
              input_name TEXT NOT NULL,
@@ -122,26 +118,14 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              updated_at INTEGER NOT NULL,
              PRIMARY KEY (dependency_project_id, dependent_project_id, input_name)
          ) WITHOUT ROWID",
-        [],
-    ))
-    .await?;
-    db.execute_raw(statement(
-        "CREATE INDEX IF NOT EXISTS idx_shelter_input_dependents_dependent
+    "CREATE INDEX IF NOT EXISTS idx_shelter_input_dependents_dependent
          ON shelter_input_dependents (dependent_project_id)",
-        [],
-    ))
-    .await?;
     // The trunk commit whose lock files the rows of a dependent are of.
-    db.execute_raw(statement(
-        "CREATE TABLE IF NOT EXISTS shelter_lock_index (
+    "CREATE TABLE IF NOT EXISTS shelter_lock_index (
              project_id TEXT PRIMARY KEY REFERENCES projects (id) ON DELETE CASCADE,
              commit_id TEXT NOT NULL
          ) WITHOUT ROWID",
-        [],
-    ))
-    .await?;
-    Ok(())
-}
+];
 
 // ---------- The dependents index ----------
 
@@ -161,11 +145,7 @@ pub(crate) async fn follow_trunk(
 ) -> anyhow::Result<()> {
     let commit = trunk_commit(view, trunk).unwrap_or_default();
     let sql = "SELECT commit_id FROM shelter_lock_index WHERE project_id = ?";
-    let indexed = state
-        .db
-        .query_one_raw(statement(sql, [project_id.as_str().into()]))
-        .await?;
-    let indexed: Option<String> = indexed.map(|row| row.try_get_by_index(0)).transpose()?;
+    let indexed: Option<String> = scalar(&state.db, sql, [project_id.as_str().into()]).await?;
     if indexed.as_ref() != Some(&commit) {
         index_project_dependents(state, project_id, &commit).await?;
     }
@@ -185,8 +165,8 @@ pub fn spawn_backfill(state: AppState) {
 async fn backfill(state: &AppState) -> anyhow::Result<()> {
     for row in project::Entity::find().all(&state.db).await? {
         // The stored view, without loading the project.
-        let id = StorageProjectId::new(*row.id.uuid().as_bytes());
         let indexed = async {
+            let id = row.id.storage_id();
             let stored = state.registry.storage().latest_op(id).await?;
             let view = stored.and_then(|op| op.view).unwrap_or_default();
             follow_trunk(state, &row.id, &view, &row.default_bookmark).await
@@ -209,7 +189,7 @@ async fn index_project_dependents(
     let mut pins: BTreeMap<(String, String), String> = BTreeMap::new();
     if !commit.is_empty() {
         let commit = rows::commit_id(commit)?;
-        let id = StorageProjectId::new(*dependent.uuid().as_bytes());
+        let id = dependent.storage_id();
         let snapshot = state.registry.snapshot_by_id(id).await?;
         // A file that is no lock file pins nothing.
         let read = async |name: &str| {
@@ -276,9 +256,7 @@ pub async fn project_dependents(
     path: String,
 ) -> ApiResult<ProjectDependentsView> {
     let (project_path, _permit) = visitors::page_read(state, &visitor, &path).await?;
-    let Some(dependency) = projects::find_by_path(&state.db, project_path.as_str()).await? else {
-        return Err(ApiError::project_not_found(project_path));
-    };
+    let dependency = projects::require(state, &project_path).await?;
     project_dependents_inner(state, visitor.id(), &project_path, &dependency).await
 }
 
@@ -527,9 +505,7 @@ async fn open_follows_cleanup(
     user: &UserId,
     path: &ProjectPath,
 ) -> ApiResult<FollowsCleanupResult> {
-    let Some(project_row) = projects::find_by_path(&state.db, path.as_str()).await? else {
-        return Err(ApiError::project_not_found(path));
-    };
+    let project_row = projects::require(state, path).await?;
     if !projects::merge_rules(&state.db, &project_row)
         .await?
         .web_commits()
@@ -832,6 +808,7 @@ mod tests {
 
     use super::*;
     use crate::server::enums::ProjectVisibility;
+    use crate::tests::execute;
     use crate::tests::fixture::ProjectFixture;
     use crate::tests::objects::Objects;
     use crate::tests::{create_project, update};
@@ -1115,7 +1092,7 @@ mod tests {
             "DELETE FROM shelter_input_dependents",
             "DELETE FROM shelter_lock_index",
         ] {
-            f.state.db.execute_raw(statement(sql, [])).await.unwrap();
+            execute(&f.state.db, sql, []).await;
         }
         assert!(
             dependents(&f, Some(&f.bob.id), "used/lib")
@@ -1169,17 +1146,15 @@ mod tests {
         let indexed = count().await;
         assert_eq!(indexed, shelter_proto::pins::MAX_LISTED_INPUTS as i64);
 
-        f.state
-            .db
-            .execute_raw(statement(
-                "WITH RECURSIVE n (i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
-                 INSERT INTO shelter_input_dependents
-                 SELECT l.id, a.id, 'more' || i, ?, 0 FROM n
-                 JOIN projects l ON l.path = 'many/lib' JOIN projects a ON a.path = 'many/app'",
-                [hex::encode(&lib).into()],
-            ))
-            .await
-            .unwrap();
+        execute(
+            &f.state.db,
+            "WITH RECURSIVE n (i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+             INSERT INTO shelter_input_dependents
+             SELECT l.id, a.id, 'more' || i, ?, 0 FROM n
+             JOIN projects l ON l.path = 'many/lib' JOIN projects a ON a.path = 'many/app'",
+            [hex::encode(&lib).into()],
+        )
+        .await;
         let view = dependents(&f, Some(&f.alice.id), "many/lib").await;
         assert_eq!((view.dependents.len(), view.more), (MAX_DEPENDENTS, true));
     }

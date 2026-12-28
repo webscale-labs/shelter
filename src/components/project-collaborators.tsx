@@ -5,10 +5,10 @@ import { FormErrors, useField, useForm } from "@treatjs/react";
 import { changeCollaboratorRole, inviteCollaborator, removeCollaborator, type Collaborator, type CollaboratorSettings } from "$/collaborators";
 import type { ProjectRole } from "$/enums";
 import { FieldIssues } from "@/components/field-issues";
-import { HiddenFields } from "@/components/hidden-fields";
+import { ActionForm } from "@/components/action-form";
 import { SettingsSection } from "@/components/settings-nav";
 import { siteLinks } from "@/components/shell/links";
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
+import { AlertDialog, AlertDialogAction, AlertDialogContent, AlertDialogFooter, AlertDialogHeader, AlertDialogTrigger } from "@/components/ui/alert-dialog";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -21,12 +21,10 @@ import { roleNames } from "@/lib/project-roles";
 export function CollaboratorsSection({ path, settings }: { path: string; settings: CollaboratorSettings }) {
   const { projectId, owner, people, canManage } = settings;
   return (
-    <SettingsSection id="collaborators" title="Collaborators" description={
-      <p className="text-caption text-muted-foreground">
-        Contributors can read the project while it is private, maintainers can also change its settings, and admins also trunk rules, visibility, and this list.
-        {!canManage && " Only project admins can change who is here."}
-      </p>
-    }>
+    <SettingsSection id="collaborators" title="Collaborators" description={<>
+      Contributors can read the project while it is private, maintainers can also change its settings, and admins also trunk rules, visibility, and this list.
+      {!canManage && " Only project admins can change who is here."}
+    </>}>
       {canManage && <InviteForm key={people.length} path={path} projectId={projectId} />}
       <ul aria-label="Collaborators" className="divide-y rounded-md border">
         {owner && <Person person={owner}><Badge size="sm">Owner</Badge></Person>}
@@ -96,9 +94,7 @@ function InviteForm({ path, projectId }: { path: string; projectId: string }) {
   const username = useField(form.fields.username);
   const role = useField(form.fields.role);
   return (
-    <form {...form.props} className="flex flex-col gap-1.5">
-      {form.hidden}
-      <HiddenFields fields={[form.fields.path, form.fields.projectId, form.fields.role]} />
+    <ActionForm form={form} fields={[form.fields.path, form.fields.projectId, form.fields.role]} className="flex flex-col gap-1.5">
       <label htmlFor={username.id} className="text-caption font-semibold">Invite by username</label>
       <div className="flex flex-wrap items-start gap-2">
         <Input {...username.input({ required: true, placeholder: "@octocat", autoComplete: "off", autoCapitalize: "none", spellCheck: false })} className="min-w-40 flex-1" />
@@ -108,7 +104,7 @@ function InviteForm({ path, projectId }: { path: string; projectId: string }) {
       <FieldIssues field={username} />
       <FormErrors form={form} />
       <p className="text-caption text-muted-foreground">They accept the invite on their home page. Shelter sends no email.</p>
-    </form>
+    </ActionForm>
   );
 }
 
@@ -116,13 +112,12 @@ function RoleForm({ path, projectId, person }: { path: string; projectId: string
   const form = useForm(changeCollaboratorRole, { key: person.id, initial: { path, projectId, collaboratorId: person.id, role: person.role } });
   const role = useField(form.fields.role);
   return (
-    <form {...form.props} className="flex flex-wrap items-center gap-2">
-      {form.hidden}
-      <HiddenFields fields={[form.fields.path, form.fields.projectId, form.fields.collaboratorId, form.fields.role]} />
+    <ActionForm form={form} fields={[form.fields.path, form.fields.projectId, form.fields.collaboratorId, form.fields.role]}
+      className="flex flex-wrap items-center gap-2">
       <RoleSelect id={`${role.id}-trigger`} label={`Role of @${person.username}`} value={role.value} disabled={form.pending} onChange={(next) => role.set(next)} />
       {role.value !== person.role && <Button type="submit" disabled={form.pending} aria-label={`Save the role of @${person.username}`}>Save</Button>}
       <FormErrors form={form} />
-    </form>
+    </ActionForm>
   );
 }
 
@@ -135,23 +130,17 @@ function Remove({ path, projectId, person }: { path: string; projectId: string; 
         {pendingInvite ? "Cancel invite…" : "Remove…"}
       </AlertDialogTrigger>
       <AlertDialogContent>
-        <form {...form.props} className="flex flex-col gap-3.5">
-          {form.hidden}
-          <HiddenFields fields={[form.fields.path, form.fields.projectId, form.fields.collaboratorId]} />
-          <AlertDialogHeader>
-            <AlertDialogTitle>{pendingInvite ? `Cancel the invite of @${username}?` : `Remove @${username}?`}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {pendingInvite
-                ? "They can no longer accept it. You can invite them again."
-                : "They keep their clones, but lose their role, their assigned issues, and access while the project is private, and the CI runners they registered here stop."}
-            </AlertDialogDescription>
+        <ActionForm form={form} fields={[form.fields.path, form.fields.projectId, form.fields.collaboratorId]} className="flex flex-col gap-3.5">
+          <AlertDialogHeader title={pendingInvite ? `Cancel the invite of @${username}?` : `Remove @${username}?`}>
+            {pendingInvite
+              ? "They can no longer accept it. You can invite them again."
+              : "They keep their clones, but lose their role, their assigned issues, and access while the project is private, and the CI runners they registered here stop."}
           </AlertDialogHeader>
           <FormErrors form={form} />
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={form.pending}>Keep</AlertDialogCancel>
+          <AlertDialogFooter cancel="Keep" pending={form.pending}>
             <AlertDialogAction type="submit" disabled={form.pending}>{pendingInvite ? "Cancel invite" : "Remove"}</AlertDialogAction>
           </AlertDialogFooter>
-        </form>
+        </ActionForm>
       </AlertDialogContent>
     </AlertDialog>
   );

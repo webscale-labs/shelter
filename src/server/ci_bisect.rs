@@ -13,7 +13,6 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use jj_lib::object_id::ObjectId as _;
-use sea_orm::sea_query::StringLen;
 use sea_orm::{ConnectionTrait as _, DatabaseConnection, DbErr, FromQueryResult};
 use serde::Deserialize;
 use treat::extract::Extract;
@@ -35,7 +34,7 @@ use crate::server::entities::{project, user};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::nix_diff::ClosureSnapshot;
 use crate::server::projects;
-use crate::server::query::statement;
+use crate::server::query::{exists, scalar, statement};
 use crate::server::storage::{ProjectPath, now_millis};
 use crate::server::typeid::{ProjectId, UserId};
 use crate::server::vuln_db::VulnDb;
@@ -61,12 +60,7 @@ const MIB: f64 = 1024.0 * 1024.0;
 
 /// What a commit must fulfil to be good.
 #[treat::schema(rename_all = "snake_case")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, sea_orm::EnumIter, sea_orm::DeriveActiveEnum)]
-#[sea_orm(
-    rs_type = "String",
-    db_type = "String(StringLen::None)",
-    rename_all = "snake_case"
-)]
+#[shelter_macros::stored_enum]
 pub enum BisectPredicateKind {
     /// The check or package `predicate_value` succeeds; every check and package without a value.
     Check,
@@ -164,8 +158,7 @@ impl From<StartBisectBody> for StartBisectRequest {
     }
 }
 
-pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    db.execute_raw(statement(
+pub(crate) const SCHEMA: &[&str] = &[
         "CREATE TABLE IF NOT EXISTS ci_bisect_runs (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
              project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
@@ -188,17 +181,9 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              first_bad TEXT,
              culprit_changes TEXT
          )",
-        [],
-    ))
-    .await?;
-    db.execute_raw(statement(
         "CREATE INDEX IF NOT EXISTS idx_ci_bisect_runs_project
          ON ci_bisect_runs (project_id, id DESC)",
-        [],
-    ))
-    .await?;
-    Ok(())
-}
+];
 
 /// Ends the runs that a stopped server left behind: their searches lived in its memory.
 pub async fn mark_interrupted(db: &DatabaseConnection) -> Result<(), DbErr> {
@@ -956,16 +941,9 @@ impl Bisect {
     }
 
     async fn is_cancelled(&self) -> Result<bool, DbErr> {
-        let row = self
-            .state
-            .db
-            .query_one_raw(statement(
-                "SELECT 1 FROM ci_bisect_runs WHERE id = ? AND status = 'running'",
-                [self.run.into()],
-            ))
-            .await?;
+        let running = "SELECT 1 FROM ci_bisect_runs WHERE id = ? AND status = 'running'";
         // Its project may have been deleted.
-        Ok(row.is_none())
+        Ok(!exists(&self.state.db, running, [self.run.into()]).await?)
     }
 
     async fn save_range(&self, low: &str, high: &str) -> Result<(), DbErr> {
@@ -1062,8 +1040,7 @@ async fn idle_slot(
          WHERE j.status = 'queued' AND j.kind <> 'effect' AND j.target_system = ? AND {} LIMIT 1",
         super::ci_runners::local_serves("j.project_id")
     );
-    let waiting = db.query_one_raw(statement(sql, [system.into()])).await?;
-    if waiting.is_some() {
+    if exists(db, sql, [system.into()]).await? {
         return Ok(None);
     }
     Ok(runner.slot.clone().try_acquire_owned().ok())
@@ -1215,19 +1192,15 @@ async fn default_system(state: &AppState, project: &ProjectId, bad: &str) -> Res
     if state.ci.is_some() {
         return Ok(local.to_owned());
     }
-    let row = state
-        .db
-        .query_one_raw(statement(
-            "SELECT target_system FROM sandbox_jobs
-             WHERE project_id = ? AND commit_id = ? AND kind IN ('trunk', 'proposal')
-             ORDER BY target_system = ? DESC, id DESC LIMIT 1",
-            [project.as_str().into(), bad.into(), local.into()],
-        ))
-        .await?;
-    match row {
-        Some(row) => row.try_get_by_index(0),
-        None => Ok(local.to_owned()),
-    }
+    let system = scalar(
+        &state.db,
+        "SELECT target_system FROM sandbox_jobs
+         WHERE project_id = ? AND commit_id = ? AND kind IN ('trunk', 'proposal')
+         ORDER BY target_system = ? DESC, id DESC LIMIT 1",
+        [project.as_str().into(), bad.into(), local.into()],
+    )
+    .await?;
+    Ok(system.unwrap_or_else(|| local.to_owned()))
 }
 
 /// Starts a run and its background search for `caller`, who must be able to see the CI output of

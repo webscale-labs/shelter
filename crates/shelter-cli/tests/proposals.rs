@@ -11,6 +11,7 @@ use common::Shl;
 use common::TOKEN;
 use common::git_ok;
 use common::shelter::*;
+use shelter_testing::assert_contains;
 use tempfile::TempDir;
 
 /// A tracked proposal is fetched as the untracked `pr-1@origin`, survives
@@ -25,8 +26,7 @@ fn tracked_proposal_lifecycle() {
 
     // Bob proposes a change; the server turns it into the anonymous
     // proposal #1 (`pr-1`).
-    shl.ok(tmp.path(), &["clone", &url, "bob"]);
-    let bob = tmp.path().join("bob");
+    let bob = clone(&shl, &tmp, &url);
     shl.ok(&bob, &["new", "main", "-m", "feature"]);
     std::fs::write(bob.join("feature.txt"), "feature\n").unwrap();
     shl.ok(&bob, &["push", "--named", "tmp=@"]);
@@ -36,16 +36,13 @@ fn tracked_proposal_lifecycle() {
     shl.ok(&alice, &["fetch"]);
     assert!(!git_refs(&alice).contains("refs/remotes/origin/pr-1"));
     let stderr = shl.fails(&alice, &["proposal", "fetch", "2"]);
-    assert!(stderr.contains("has no proposal ref pr-2"), "{stderr}");
+    assert_contains(&stderr, "has no proposal ref pr-2");
     assert!(tracked(&alice).is_empty());
 
     // Tracking the proposal brings `pr-1@origin`, untracked, without a
     // local bookmark, mirrored as a Git ref.
     let (_, stderr) = shl.ok(&alice, &["pr", "fetch", "1"]);
-    assert!(
-        stderr.contains("Tracking proposal #1 as pr-1@origin"),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Tracking proposal #1 as pr-1@origin");
     assert_eq!(shl.show(&alice, "pr-1@origin", "description"), "feature\n");
     assert_eq!(
         shl.show(
@@ -106,12 +103,9 @@ fn tracked_proposal_lifecycle() {
     shl.ok(&alice, &["bookmark", "track", "pr-1@origin"]);
     shl.ok(&alice, &["bookmark", "set", "pr-1", "-r", "@"]);
     let (_, stderr) = shl.ok(&alice, &["push", "--tracked"]);
-    assert!(
-        stderr.contains("Won't push bookmark pr-1: the name is reserved"),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Won't push bookmark pr-1: the name is reserved");
     let stderr = shl.fails(&alice, &["push", "-b", "pr-1"]);
-    assert!(stderr.contains("reserved for proposal refs"), "{stderr}");
+    assert_contains(&stderr, "reserved for proposal refs");
     assert_eq!(server.proposal("pr-1").unwrap(), new_head);
     assert!(!server.state.lock().unwrap().bookmarks.contains_key("pr-1"));
     shl.ok(&alice, &["bookmark", "untrack", "pr-1@origin"]);
@@ -121,14 +115,11 @@ fn tracked_proposal_lifecycle() {
     shl.ok(&alice, &["bookmark", "set", "main", "-r", "@"]);
     let local = shl.show(&alice, "@", "commit_id");
     shl.ok(&alice, &["push"]);
-    assert_eq!(
-        hex::encode(&server.state.lock().unwrap().bookmarks["main"]),
-        local
-    );
+    assert_eq!(server.bookmark("main").unwrap(), local);
 
     // Bob untracks the proposal by hand.
     let (_, stderr) = shl.ok(&bob, &["pr", "untrack", "1"]);
-    assert!(stderr.contains("Stopped tracking proposal #1"), "{stderr}");
+    assert_contains(&stderr, "Stopped tracking proposal #1");
     shl.fails(&bob, &["log", "-r", "pr-1@origin"]);
     assert!(!git_refs(&bob).contains("refs/remotes/origin/pr-1"));
     assert!(tracked(&bob).is_empty());
@@ -137,14 +128,11 @@ fn tracked_proposal_lifecycle() {
     // now): the next fetch untracks it and keeps the merged commits.
     server.end_proposal(1, "merged");
     let stderr = shl.fails(&alice, &["pr", "fetch", "1"]);
-    assert!(stderr.contains("`shl fetch` untracks it"), "{stderr}");
+    assert_contains(&stderr, "`shl fetch` untracks it");
     shl.ok(&alice, &["fetch", "-b", "main"]);
     assert!(tracked(&alice).contains_key(&1));
     let (_, stderr) = shl.ok(&alice, &["fetch"]);
-    assert!(
-        stderr.contains("Untracked proposal #1: it was merged."),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Untracked proposal #1: it was merged.");
     shl.fails(&alice, &["log", "-r", "pr-1@origin"]);
     assert!(!git_refs(&alice).contains("refs/remotes/origin/pr-1"));
     assert!(tracked(&alice).is_empty());
@@ -162,8 +150,7 @@ fn local_work_on_a_deleted_proposal() {
     let url = server.project_url();
 
     // Bob proposes #1 to #4.
-    shl.ok(tmp.path(), &["clone", &url, "bob"]);
-    let bob = tmp.path().join("bob");
+    let bob = clone(&shl, &tmp, &url);
     for n in 1..=4 {
         shl.ok(&bob, &["new", "main", "-m", &format!("feature {n}")]);
         std::fs::write(bob.join(format!("{n}.txt")), "x\n").unwrap();
@@ -209,13 +196,10 @@ fn local_work_on_a_deleted_proposal() {
     };
 
     let (_, stderr) = shl.ok(&alice, &["fetch"]);
-    assert!(
-        stderr.contains("Untracked proposal #1: it was merged."),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("Untracked proposal #2: it was closed. Its commits stay here."),
-        "{stderr}"
+    assert_contains(&stderr, "Untracked proposal #1: it was merged.");
+    assert_contains(
+        &stderr,
+        "Untracked proposal #2: it was closed. Its commits stay here.",
     );
     assert!(tracked(&alice).is_empty());
     assert_eq!(
@@ -249,9 +233,9 @@ fn smart_create_and_update() {
     );
     std::fs::write(alice.join("one.txt"), "one\n").unwrap();
     let (stdout, stderr) = shl.ok(&alice, &["pr", "--web"]);
-    assert!(
-        stderr.contains("Created proposal #1: feature one.\nTracking proposal #1 as pr-1@origin."),
-        "{stderr}"
+    assert_contains(
+        &stderr,
+        "Created proposal #1: feature one.\nTracking proposal #1 as pr-1@origin.",
     );
     assert_eq!(stdout, format!("{}/proposals/1\n", server.project_url()));
     let proposal = server.rest_proposal(1);
@@ -276,10 +260,7 @@ fn smart_create_and_update() {
     // Rule 1: the proposal's commit stays mutable; amending it updates #1.
     std::fs::write(alice.join("one.txt"), "one, amended\n").unwrap();
     let (_, stderr) = shl.ok(&alice, &["pr"]);
-    assert!(
-        stderr.contains("Updated proposal #1: feature one (revision 2)."),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Updated proposal #1: feature one (revision 2).");
     let amended = shl.show(&alice, "@", "commit_id");
     assert_ne!(amended, head);
     assert_eq!(server.proposal("pr-1").unwrap(), amended);
@@ -288,17 +269,14 @@ fn smart_create_and_update() {
     shl.ok(&alice, &["new", "-m", "feature two"]);
     std::fs::write(alice.join("two.txt"), "two\n").unwrap();
     let (_, stderr) = shl.ok(&alice, &["pr"]);
-    assert!(
-        stderr.contains("Updated proposal #1: feature one (revision 3)."),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Updated proposal #1: feature one (revision 3).");
     let two = shl.show(&alice, "@", "commit_id");
     assert_eq!(server.proposal("pr-1").unwrap(), two);
 
     // An empty `@` proposes `@-`, which is up to date.
     shl.ok(&alice, &["new"]);
     let (_, stderr) = shl.ok(&alice, &["pr"]);
-    assert!(stderr.contains("Nothing changed."), "{stderr}");
+    assert_contains(&stderr, "Nothing changed.");
 
     // `view` finds the proposal of `@`'s stack; `list` filters.
     let (stdout, _) = shl.ok(&alice, &["pr", "view"]);
@@ -308,9 +286,9 @@ fn smart_create_and_update() {
         ),
         "{stdout}"
     );
-    assert!(stdout.contains("\n    Why it matters.\n"), "{stdout}");
-    assert!(stdout.contains(" feature two\n"), "{stdout}");
-    assert!(stdout.contains("  1. open   2 changes"), "{stdout}");
+    assert_contains(&stdout, "\n    Why it matters.\n");
+    assert_contains(&stdout, " feature two\n");
+    assert_contains(&stdout, "  1. open   2 changes");
     let (stdout, _) = shl.ok(&alice, &["pr", "view", "1", "--web"]);
     assert_eq!(stdout, format!("{}/proposals/1\n", server.project_url()));
     let (stdout, _) = shl.ok(&alice, &["pr", "list", "--mine"]);
@@ -320,13 +298,13 @@ fn smart_create_and_update() {
     );
     let (stdout, stderr) = shl.ok(&alice, &["pr", "list", "--state", "merged"]);
     assert_eq!(stdout, "");
-    assert!(stderr.contains("No proposals."), "{stderr}");
+    assert_contains(&stderr, "No proposals.");
 
     // `--new` opens another proposal although the stack contains #1.
     shl.ok(&alice, &["describe", "-m", "feature three"]);
     std::fs::write(alice.join("three.txt"), "three\n").unwrap();
     let (_, stderr) = shl.ok(&alice, &["pr", "--new", "-t", "Third"]);
-    assert!(stderr.contains("Created proposal #2: Third"), "{stderr}");
+    assert_contains(&stderr, "Created proposal #2: Third");
     let three = shl.show(&alice, "@", "commit_id");
     assert_eq!(server.proposal("pr-2").unwrap(), three);
     assert_eq!(server.proposal("pr-1").unwrap(), two);
@@ -337,17 +315,11 @@ fn smart_create_and_update() {
     shl.ok(&alice, &["new", "-m", "feature four"]);
     std::fs::write(alice.join("four.txt"), "four\n").unwrap();
     let stderr = shl.fails(&alice, &["pr"]);
-    assert!(
-        stderr.contains("Several tracked proposals are in the stack"),
-        "{stderr}"
-    );
-    assert!(stderr.contains("#1, #2"), "{stderr}");
+    assert_contains(&stderr, "Several tracked proposals are in the stack");
+    assert_contains(&stderr, "#1, #2");
     assert_eq!(server.proposal("pr-2").unwrap(), three);
     let (_, stderr) = shl.ok(&alice, &["pr", "2"]);
-    assert!(
-        stderr.contains("Updated proposal #2: Third (revision 2)."),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Updated proposal #2: Third (revision 2).");
     assert_eq!(
         server.proposal("pr-2").unwrap(),
         shl.show(&alice, "@", "commit_id")
@@ -357,10 +329,7 @@ fn smart_create_and_update() {
     shl.ok(&alice, &["new", "main"]);
     std::fs::write(alice.join("untitled.txt"), "x\n").unwrap();
     let stderr = shl.fails(&alice, &["pr"]);
-    assert!(
-        stderr.contains("no description to use as the title"),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "no description to use as the title");
 }
 
 /// Dry runs send nothing; `-b` pushes the bookmark and opens a proposal for
@@ -374,30 +343,23 @@ fn bookmark_proposal_and_dry_run() {
 
     let writes = server.writes();
     let (_, stderr) = shl.ok(&alice, &["pr", "--dry-run"]);
-    assert!(
-        stderr.contains("Would create proposal \"feature\" (1 changes into main)."),
-        "{stderr}"
+    assert_contains(
+        &stderr,
+        "Would create proposal \"feature\" (1 changes into main).",
     );
     let (_, stderr) = shl.ok(&alice, &["pr", "-b", "feat", "--dry-run"]);
-    assert!(
-        stderr
-            .contains("Would create proposal \"feature\" (1 changes of bookmark feat into main)."),
-        "{stderr}"
+    assert_contains(
+        &stderr,
+        "Would create proposal \"feature\" (1 changes of bookmark feat into main).",
     );
     assert_eq!(server.writes(), writes);
     assert!(tracked(&alice).is_empty());
     assert!(server.state.lock().unwrap().rest.is_empty());
 
     let (_, stderr) = shl.ok(&alice, &["pr", "-b", "feat", "-t", "Feature"]);
-    assert!(
-        stderr.contains("Created proposal #1: Feature (bookmark feat)."),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Created proposal #1: Feature (bookmark feat).");
     let head = shl.show(&alice, "feat", "commit_id");
-    assert_eq!(
-        hex::encode(&server.state.lock().unwrap().bookmarks["feat"]),
-        head
-    );
+    assert_eq!(server.bookmark("feat").unwrap(), head);
     let proposal = server.rest_proposal(1);
     assert!(!proposal.anonymous);
     assert_eq!(proposal.source_ref, "feat");
@@ -408,14 +370,11 @@ fn bookmark_proposal_and_dry_run() {
     std::fs::write(alice.join("more.txt"), "more\n").unwrap();
     shl.ok(&alice, &["bookmark", "set", "feat", "-r", "@"]);
     let (_, stderr) = shl.ok(&alice, &["pr", "-b", "feat"]);
-    assert!(stderr.contains("Bookmark feat is proposal #1."), "{stderr}");
-    assert!(
-        stderr.contains("Updated proposal #1: Feature (revision 2)."),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Bookmark feat is proposal #1.");
+    assert_contains(&stderr, "Updated proposal #1: Feature (revision 2).");
     assert_eq!(server.state.lock().unwrap().rest.len(), 1);
     assert_eq!(
-        hex::encode(&server.state.lock().unwrap().bookmarks["feat"]),
+        server.bookmark("feat").unwrap(),
         shl.show(&alice, "feat", "commit_id")
     );
 }
@@ -432,7 +391,7 @@ fn checkout_groups() {
     shl.ok(&alice, &["new", "-m", "two"]);
     std::fs::write(alice.join("two.txt"), "two\n").unwrap();
     let (_, stderr) = shl.ok(&alice, &["pr", "--cut", "@-"]);
-    assert!(stderr.contains("Created proposal #1: one"), "{stderr}");
+    assert_contains(&stderr, "Created proposal #1: one");
     let one = shl.show(&alice, "@-", "commit_id");
     let two = shl.show(&alice, "@", "commit_id");
     assert_eq!(
@@ -440,29 +399,22 @@ fn checkout_groups() {
         [shl.show(&alice, "@-", "change_id")]
     );
 
-    shl.ok(tmp.path(), &["clone", &url, "bob"]);
-    let bob = tmp.path().join("bob");
+    let bob = clone(&shl, &tmp, &url);
     let (_, stderr) = shl.ok(&bob, &["pr", "checkout", "1", "--group", "1"]);
-    assert!(
-        stderr.contains("Tracking proposal #1 as pr-1@origin"),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Tracking proposal #1 as pr-1@origin");
     assert_eq!(shl.show(&bob, "@-", "commit_id"), one);
     assert!(tracked(&bob).contains_key(&1));
     shl.ok(&bob, &["pr", "checkout", "1"]);
     assert_eq!(shl.show(&bob, "@-", "commit_id"), two);
     let stderr = shl.fails(&bob, &["pr", "checkout", "1", "--group", "3"]);
-    assert!(
-        stderr.contains("Proposal #1 has 2 unmerged merge groups"),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Proposal #1 has 2 unmerged merge groups");
 
     shl.ok(
         &bob,
         &["describe", "-r", "pr-1@origin", "-m", "two, reworded"],
     );
     let stderr = shl.fails(&bob, &["describe", "-r", "main", "-m", "nope"]);
-    assert!(stderr.contains("immutable"), "{stderr}");
+    assert_contains(&stderr, "immutable");
 }
 
 /// The number of a proposal that the project's wiki has is refused, naming the
@@ -492,7 +444,7 @@ fn a_proposal_of_the_wiki_is_refused_by_name() {
     assert!(tracked(&alice).is_empty());
     // A number that nobody has names no other project.
     let stderr = shl.fails(&alice, &["pr", "8"]);
-    assert!(stderr.contains("no such proposal"), "{stderr}");
+    assert_contains(&stderr, "no such proposal");
 }
 
 /// `shl pr -b` refuses what `shl push -b` refuses (an untracked remote
@@ -502,8 +454,7 @@ fn a_proposal_of_the_wiki_is_refused_by_name() {
 fn bookmark_proposal_push_checks() {
     let (server, tmp, shl, alice) = published();
     let url = server.project_url();
-    shl.ok(tmp.path(), &["clone", &url, "bob"]);
-    let bob = tmp.path().join("bob");
+    let bob = clone(&shl, &tmp, &url);
     shl.ok(&bob, &["new", "main", "-m", "bob's feature"]);
     std::fs::write(bob.join("bob.txt"), "bob\n").unwrap();
     shl.ok(&bob, &["bookmark", "create", "feature", "-r", "@"]);
@@ -517,19 +468,16 @@ fn bookmark_proposal_push_checks() {
     shl.run(&alice, &["bookmark", "create", "feature", "-r", "@"]);
     let writes = server.writes();
     let stderr = shl.fails(&alice, &["push", "-b", "feature"]);
-    assert!(
-        stderr.contains("Non-tracking remote bookmark feature@origin exists"),
-        "{stderr}"
+    assert_contains(
+        &stderr,
+        "Non-tracking remote bookmark feature@origin exists",
     );
     let stderr = shl.fails(&alice, &["pr", "-b", "feature", "-t", "Alice"]);
-    assert!(
-        stderr.contains("Non-tracking remote bookmark feature@origin exists"),
-        "{stderr}"
+    assert_contains(
+        &stderr,
+        "Non-tracking remote bookmark feature@origin exists",
     );
-    assert!(
-        stderr.contains("jj bookmark track feature@origin"),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "jj bookmark track feature@origin");
     assert_eq!(server.state.lock().unwrap().bookmarks["feature"], bobs);
     assert!(server.state.lock().unwrap().rest.is_empty());
 
@@ -539,10 +487,7 @@ fn bookmark_proposal_push_checks() {
         &["bookmark", "set", "main", "-r", "@", "--allow-backwards"],
     );
     let stderr = shl.fails(&alice, &["pr", "-b", "main"]);
-    assert!(
-        stderr.contains("Bookmark main can't be proposed into itself"),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Bookmark main can't be proposed into itself");
     assert_eq!(server.writes(), writes);
 }
 
@@ -564,14 +509,8 @@ fn target_inside_tracked_proposal() {
     let (stdout, _) = shl.ok(&alice, &["pr", "view"]);
     assert!(stdout.starts_with("#1 one\n"), "{stdout}");
     let (_, stderr) = shl.ok(&alice, &["pr"]);
-    assert!(
-        stderr.contains("is inside proposal #1; proposing its head"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("Updated proposal #1: one (revision 2)."),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "is inside proposal #1; proposing its head");
+    assert_contains(&stderr, "Updated proposal #1: one (revision 2).");
     assert_eq!(
         server.proposal("pr-1").unwrap(),
         shl.show(&alice, "@+", "commit_id")
@@ -582,10 +521,7 @@ fn target_inside_tracked_proposal() {
     std::fs::write(alice.join("one.txt"), "one, amended twice\n").unwrap();
     shl.ok(&alice, &["squash"]);
     let (_, stderr) = shl.ok(&alice, &["pr"]);
-    assert!(
-        stderr.contains("Updated proposal #1: one (revision 3)."),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Updated proposal #1: one (revision 3).");
     assert_eq!(
         server.proposal("pr-1").unwrap(),
         shl.show(&alice, "description(exact:\"two\\n\")", "commit_id")
@@ -610,16 +546,16 @@ fn stack_base_is_the_target_bookmark() {
     shl.ok(&alice, &["new", "main", "-m", "feature"]);
     std::fs::write(alice.join("feature.txt"), "feature\n").unwrap();
     let (_, stderr) = shl.ok(&alice, &["pr", "--dry-run"]);
-    assert!(
-        stderr.contains("Would create proposal \"feature\" (1 changes into main)."),
-        "{stderr}"
+    assert_contains(
+        &stderr,
+        "Would create proposal \"feature\" (1 changes into main).",
     );
     let (_, stderr) = shl.ok(&alice, &["pr"]);
-    assert!(stderr.contains("Created proposal #1: feature."), "{stderr}");
+    assert_contains(&stderr, "Created proposal #1: feature.");
     let stderr = shl.fails(&alice, &["pr", "--new", "--to", "develop"]);
-    assert!(
-        stderr.contains("The target bookmark develop@shelter doesn't exist here"),
-        "{stderr}"
+    assert_contains(
+        &stderr,
+        "The target bookmark develop@shelter doesn't exist here",
     );
 }
 
@@ -651,12 +587,11 @@ fn reserved_bookmark_names_are_skipped() {
     std::fs::write(alice.join("one.txt"), "one\n").unwrap();
     shl.ok(&alice, &["pr"]);
 
-    shl.ok(tmp.path(), &["clone", &url, "bob"]);
-    let bob = tmp.path().join("bob");
+    let bob = clone(&shl, &tmp, &url);
     shl.ok(&bob, &["new", "main", "-m", "fix"]);
     std::fs::write(bob.join("fix.txt"), "fix\n").unwrap();
     let stderr = shl.fails(&bob, &["push", "--named", "pr-1/fix=@"]);
-    assert!(stderr.contains("reserved for proposal refs"), "{stderr}");
+    assert_contains(&stderr, "reserved for proposal refs");
 
     // A server that doesn't reserve the name (or one from before).
     {
@@ -666,12 +601,12 @@ fn reserved_bookmark_names_are_skipped() {
         state.op_seq += 1;
     }
     let (_, stderr) = shl.ok(&alice, &["fetch"]);
-    assert!(
-        stderr.contains("Ignoring bookmark pr-1/fix@origin: the name is reserved"),
-        "{stderr}"
+    assert_contains(
+        &stderr,
+        "Ignoring bookmark pr-1/fix@origin: the name is reserved",
     );
     let refs = git_refs(&alice);
-    assert!(refs.contains("refs/remotes/origin/pr-1\n"), "{refs}");
+    assert_contains(&refs, "refs/remotes/origin/pr-1\n");
     assert!(!refs.contains("pr-1/fix"), "{refs}");
 }
 
@@ -693,11 +628,8 @@ fn folders_nested_too_deep_are_not_sent() {
     shl.ok(&repo, &["commit", "-m", "too deep"]);
     let before = server.writes();
     let stderr = shl.fails(&repo, &["push", "--named", "deep=@-"]);
-    assert!(stderr.contains("Won't push commit"), "{stderr}");
-    assert!(
-        stderr.contains("nested more than 512 folders deep"),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Won't push commit");
+    assert_contains(&stderr, "nested more than 512 folders deep");
     assert_eq!(server.writes(), before);
 }
 
@@ -739,10 +671,7 @@ fn merges_of_too_many_parents_are_not_sent() {
         let stderr = shl.fails(&repo, args);
         let refusal = format!("Won't push commit {}", &wide[..12]);
         assert!(stderr.contains(&refusal), "{stderr}");
-        assert!(
-            stderr.contains("1001 parents are more than the 1000 allowed"),
-            "{stderr}"
-        );
+        assert_contains(&stderr, "1001 parents are more than the 1000 allowed");
         assert_eq!(server.writes(), before);
     }
 }
@@ -759,14 +688,11 @@ fn create_recovers_untracked_proposals() {
     std::fs::write(alice.join("one.txt"), "one\n").unwrap();
     server.state.lock().unwrap().lose_next_create_response = true;
     let (_, stderr) = shl.ok(&alice, &["pr"]);
-    assert!(
-        stderr.contains("The server's answer was lost, but it opened proposal #1."),
-        "{stderr}"
+    assert_contains(
+        &stderr,
+        "The server's answer was lost, but it opened proposal #1.",
     );
-    assert!(
-        stderr.contains("Tracking proposal #1 as pr-1@origin."),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Tracking proposal #1 as pr-1@origin.");
     assert_eq!(server.state.lock().unwrap().rest.len(), 1);
     assert!(tracked(&alice).contains_key(&1));
 
@@ -776,19 +702,13 @@ fn create_recovers_untracked_proposals() {
     std::fs::write(alice.join("two.txt"), "two\n").unwrap();
     git_ok(&alice, &["update-ref", "refs/remotes/origin/pr-2/x", &main]);
     let stderr = shl.fails(&alice, &["pr"]);
-    assert!(stderr.contains("Created proposal #2: two."), "{stderr}");
-    assert!(
-        stderr.contains("Run `shl pr fetch 2` to track it."),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Created proposal #2: two.");
+    assert_contains(&stderr, "Run `shl pr fetch 2` to track it.");
     assert!(!tracked(&alice).contains_key(&2));
     git_ok(&alice, &["update-ref", "-d", "refs/remotes/origin/pr-2/x"]);
     let (_, stderr) = shl.ok(&alice, &["pr"]);
-    assert!(stderr.contains("Proposal #2 already has head"), "{stderr}");
-    assert!(
-        stderr.contains("Tracking proposal #2 as pr-2@origin."),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Proposal #2 already has head");
+    assert_contains(&stderr, "Tracking proposal #2 as pr-2@origin.");
     assert_eq!(server.state.lock().unwrap().rest.len(), 2);
     assert!(tracked(&alice).contains_key(&2));
 }
@@ -819,11 +739,11 @@ fn create_resends_unknown_packs() {
         &["remote", "set-url", "origin", &server2.project_url()],
     );
     let (_, stderr) = shl.ok(&alice, &["pr"]);
-    assert!(
-        stderr.contains("The server no longer has packs uploaded earlier; sending them again."),
-        "{stderr}"
+    assert_contains(
+        &stderr,
+        "The server no longer has packs uploaded earlier; sending them again.",
     );
-    assert!(stderr.contains("Created proposal #1: one."), "{stderr}");
+    assert_contains(&stderr, "Created proposal #1: one.");
     assert_eq!(server2.state.lock().unwrap().rest.len(), 1);
 }
 
@@ -839,8 +759,7 @@ fn untrack_keeps_local_work() {
     let shl = shl
         .with_env("JJ_USER", "Bob")
         .with_env("JJ_EMAIL", "bob@example.com");
-    shl.ok(tmp.path(), &["clone", &url, "bob"]);
-    let bob = tmp.path().join("bob");
+    let bob = clone(&shl, &tmp, &url);
     shl.ok(&bob, &["pr", "checkout", "1"]);
     std::fs::write(bob.join("b.txt"), "bob's work\n").unwrap();
     shl.ok(&bob, &["describe", "-m", "bob local"]);
@@ -855,7 +774,7 @@ fn untrack_keeps_local_work() {
     shl.ok(&bob, &["abandon", "@"]);
     shl.ok(&bob, &["new", "main"]);
     let (_, stderr) = shl.ok(&bob, &["pr", "untrack", "1"]);
-    assert!(stderr.contains("Abandoned 1 commits"), "{stderr}");
+    assert_contains(&stderr, "Abandoned 1 commits");
 }
 
 /// `--group N` and `view` count the unmerged groups: 1 is the next to merge.
@@ -871,16 +790,13 @@ fn group_numbers_skip_merged_groups() {
     server.state.lock().unwrap().rest[0].merged = 1;
 
     let (stdout, _) = shl.ok(&alice, &["pr", "view", "1"]);
-    assert!(stdout.contains("Merge groups (1 of 2 merged):"), "{stdout}");
-    assert!(stdout.contains("  -. merged 1 changes"), "{stdout}");
-    assert!(stdout.contains("  1. open   1 changes"), "{stdout}");
+    assert_contains(&stdout, "Merge groups (1 of 2 merged):");
+    assert_contains(&stdout, "  -. merged 1 changes");
+    assert_contains(&stdout, "  1. open   1 changes");
     shl.ok(&alice, &["pr", "checkout", "1", "--group", "1"]);
     assert_eq!(shl.show(&alice, "@-", "commit_id"), two);
     let stderr = shl.fails(&alice, &["pr", "checkout", "1", "--group", "2"]);
-    assert!(
-        stderr.contains("Proposal #1 has 1 unmerged merge groups"),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Proposal #1 has 1 unmerged merge groups");
 }
 
 /// A repository with a described change to propose, against a server where
@@ -918,21 +834,15 @@ fn links_proposals_of_two_projects() {
         );
     }
     let (_, stderr) = shl.ok(&alice, &["pr", "--depends-on", "bob/api#1", "--dry-run"]);
-    assert!(
-        stderr.contains("Would add a link: depends on bob/api#1."),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Would add a link: depends on bob/api#1.");
     assert_eq!(server.writes(), writes);
 
     let (_, stderr) = shl.ok(
         &alice,
         &["pr", "--depends-on", "bob/api#1", "--related", "bob/api#2"],
     );
-    assert!(stderr.contains("Created proposal #1: one."), "{stderr}");
-    assert!(
-        stderr.contains("Proposal #1 now depends on bob/api#1."),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Created proposal #1: one.");
+    assert_contains(&stderr, "Proposal #1 now depends on bob/api#1.");
     let expected = [
         r#"("alice/demo", 1) depends_on ("bob/api", 1)"#,
         r#"("alice/demo", 1) related ("bob/api", 2)"#,
@@ -942,12 +852,9 @@ fn links_proposals_of_two_projects() {
     // On update, also of an unchanged proposal: the same link again changes
     // nothing, and in the other kind it is refused.
     let (_, stderr) = shl.ok(&alice, &["pr", "--depends-on", "bob/api#1"]);
-    assert!(
-        stderr.contains("Proposal #1 already depends on bob/api#1."),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Proposal #1 already depends on bob/api#1.");
     let stderr = shl.fails(&alice, &["pr", "--related", "bob/api#1"]);
-    assert!(stderr.contains("`link_exists`"), "{stderr}");
+    assert_contains(&stderr, "`link_exists`");
     assert_eq!(links(), expected);
 
     // `#N` is a proposal of the same project, here for a bookmark proposal.
@@ -955,18 +862,12 @@ fn links_proposals_of_two_projects() {
     std::fs::write(alice.join("two.txt"), "two\n").unwrap();
     shl.ok(&alice, &["bookmark", "create", "feat", "-r", "@"]);
     let (_, stderr) = shl.ok(&alice, &["pr", "-b", "feat", "--depends-on", "#1"]);
-    assert!(
-        stderr.contains("Proposal #2 now depends on #1."),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Proposal #2 now depends on #1.");
     let (_, stderr) = shl.ok(
         &alice,
         &["pr", "-b", "feat", "--depends-on=#1", "--related=bob/api#1"],
     );
-    assert!(
-        stderr.contains("Proposal #2 already depends on #1."),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Proposal #2 already depends on #1.");
     assert_eq!(
         links()[2..],
         [
@@ -987,10 +888,7 @@ fn an_existing_link_to_a_wiki_proposal_is_recognized() {
         state.others.insert(7, "Not that one".to_owned());
     }
     let (_, stderr) = shl.ok(&alice, &["pr", "--depends-on", "#7"]);
-    assert!(
-        stderr.contains("Proposal #1 now depends on #7."),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Proposal #1 now depends on #7.");
     for reference in ["#7", "alice/demo#7", "alice/demo+wiki#7"] {
         let (_, stderr) = shl.ok(&alice, &["pr", "--depends-on", reference]);
         let already = format!("Proposal #1 already depends on {reference}.");
@@ -998,12 +896,9 @@ fn an_existing_link_to_a_wiki_proposal_is_recognized() {
     }
     // Another kind is no such link, and neither is one to another project.
     let stderr = shl.fails(&alice, &["pr", "--related", "#7"]);
-    assert!(stderr.contains("`link_exists`"), "{stderr}");
+    assert_contains(&stderr, "`link_exists`");
     let (_, stderr) = shl.ok(&alice, &["pr", "--depends-on", "bob/api#7"]);
-    assert!(
-        stderr.contains("Proposal #1 now depends on bob/api#7."),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Proposal #1 now depends on bob/api#7.");
     let state = server.state.lock().unwrap();
     let linked: Vec<&str> = state.links.iter().map(|link| link.to.0.as_str()).collect();
     assert_eq!(linked, ["alice/demo+wiki", "bob/api"]);
@@ -1035,18 +930,12 @@ fn deleting_a_project_names_its_subprojects() {
     assert!(!out.status.success() && stderr.contains(alone), "{stderr}");
     server.state.lock().unwrap().subprojects = vec!["alice/demo+wiki".to_owned()];
     let stderr = shl.fails(tmp.path(), &delete);
-    assert!(
-        stderr.contains(&format!("Refusing to delete {family}")),
-        "{stderr}"
-    );
+    assert_contains(&stderr, &format!("Refusing to delete {family}"));
     assert_eq!(deletions(), 0);
     let (_, stderr) = shl
         .interactive()
         .ok_with_stdin(tmp.path(), &delete, "alice/demo\n");
-    assert!(
-        stderr.contains(&format!("permanently deletes {family}")),
-        "{stderr}"
-    );
+    assert_contains(&stderr, &format!("permanently deletes {family}"));
     assert_eq!(deletions(), 1);
 }
 
@@ -1067,19 +956,13 @@ fn a_failed_link_keeps_the_new_proposal() {
             "carol/gone#1",
         ],
     );
-    assert!(stderr.contains("Created proposal #1: one."), "{stderr}");
-    assert!(
-        stderr.contains("Proposal #1 was not linked (depends on bob/api#9): refused by"),
-        "{stderr}"
+    assert_contains(&stderr, "Created proposal #1: one.");
+    assert_contains(
+        &stderr,
+        "Proposal #1 was not linked (depends on bob/api#9): refused by",
     );
-    assert!(
-        stderr.contains("Proposal #1 now depends on bob/api#1."),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("could not be linked to bob/api#9, carol/gone#1"),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Proposal #1 now depends on bob/api#1.");
+    assert_contains(&stderr, "could not be linked to bob/api#9, carol/gone#1");
     assert_eq!(server.state.lock().unwrap().links.len(), 1);
     assert!(tracked(&alice).contains_key(&1));
 }
@@ -1134,11 +1017,8 @@ fn view_lists_the_links() {
 
     server.state.lock().unwrap().no_links = true;
     let (stdout, stderr) = shl.ok(&alice, &["pr", "view", "1"]);
-    assert!(stdout.contains("Changes (oldest first):"), "{stdout}");
-    assert!(
-        stderr.contains("Could not load the linked proposals"),
-        "{stderr}"
-    );
+    assert_contains(&stdout, "Changes (oldest first):");
+    assert_contains(&stderr, "Could not load the linked proposals");
 }
 
 /// A title that the server stored before it refused line breaks can't pass for
@@ -1211,7 +1091,7 @@ fn server_without_proposals() {
 
     server.state.lock().unwrap().no_proposals = true;
     let (_, stderr) = shl.ok(&alice, &["fetch"]);
-    assert!(stderr.contains("doesn't support proposals"), "{stderr}");
+    assert_contains(&stderr, "doesn't support proposals");
     assert!(!stderr.contains("Untracked proposal"), "{stderr}");
     assert!(tracked(&alice).contains_key(&1));
     assert_eq!(shl.show(&alice, "pr-1@origin", "commit_id"), head);

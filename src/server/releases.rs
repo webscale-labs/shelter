@@ -84,10 +84,10 @@ use crate::server::nix_diff::{ClosureDiff, ClosureSnapshot};
 use crate::server::nix_store;
 use crate::server::num::saturating_i64;
 use crate::server::project::Project;
-use crate::server::projects::{self, can_maintain, maintains};
+use crate::server::projects::{self, maintains};
 use crate::server::proposals::rows;
 use crate::server::proposals::service::{publish_server, usernames};
-use crate::server::query::{PAGE_SIZE, Page, statement};
+use crate::server::query::{self, PAGE_SIZE, Page};
 use crate::server::reads::CommitSummary;
 use crate::server::release_pins::{self, WikiVersion, WikiVersionKind};
 use crate::server::release_sbom::{
@@ -461,12 +461,6 @@ fn not_found(tag: &str) -> ApiError {
     ApiError::not_found("release_not_found", format!("no release {tag}"))
 }
 
-async fn project_row(state: &AppState, path: &ProjectPath) -> ApiResult<project::Model> {
-    projects::find_by_path(&state.db, path.as_str())
-        .await?
-        .ok_or_else(|| ApiError::project_not_found(path))
-}
-
 /// The project row of `path`, if `caller` may write its releases: it is no subproject
 /// (`400 no_releases`), whose docs the releases of its parent show, and `caller` maintains it.
 async fn writable(
@@ -489,13 +483,8 @@ async fn maintained(
     caller: &user::Model,
     path: &ProjectPath,
 ) -> ApiResult<project::Model> {
-    let row = project_row(state, path).await?;
-    if !can_maintain(&state.db, &row.id, caller).await? {
-        return Err(ApiError::forbidden(format!(
-            "only maintainers of {path} write its releases"
-        )));
-    }
-    Ok(row)
+    let refusal = format!("only maintainers of {path} write its releases");
+    access::maintained(state, caller, path.as_str(), &refusal).await
 }
 
 /// The published releases of the project `row`, newest first.
@@ -551,7 +540,7 @@ pub async fn list(
             "Release search is too long",
         ));
     }
-    let row = project_row(state, path).await?;
+    let row = projects::require(state, path).await?;
     let maintainer = maintains(&state.db, &row.id, caller).await?;
     let known = published_commits(&state.db, &row).await?;
     let mut matching = published(&row);
@@ -645,7 +634,7 @@ pub async fn detail(
     path: &ProjectPath,
     tag: &str,
 ) -> ApiResult<ReleaseView> {
-    let row = project_row(state, path).await?;
+    let row = projects::require(state, path).await?;
     let found = require(state, &row, tag).await?;
     view(state, caller, path, &row, found).await
 }
@@ -1044,18 +1033,14 @@ async fn require_cached(
 ) -> ApiResult<()> {
     for artifact in artifacts {
         let path_hash = nix_store::parse(&artifact.store_path).map_or("", |(hash, _)| hash);
-        let held = txn
-            .query_one_raw(statement(
-                "SELECT 1 FROM shelter_nars
-                 WHERE project_id = ? AND path_hash = ? AND nar_hash = ?",
-                [
-                    project.uuid().as_bytes().to_vec().into(),
-                    path_hash.into(),
-                    artifact.nar_hash.as_str().into(),
-                ],
-            ))
-            .await?;
-        if held.is_none() {
+        let sql =
+            "SELECT 1 FROM shelter_nars WHERE project_id = ? AND path_hash = ? AND nar_hash = ?";
+        let nar = [
+            project.uuid().as_bytes().to_vec().into(),
+            path_hash.into(),
+            artifact.nar_hash.as_str().into(),
+        ];
+        if !query::exists(txn, sql, nar).await? {
             return Err(ApiError::conflict(
                 "build_not_ready",
                 format!(
@@ -1507,7 +1492,7 @@ pub async fn download(
     tag: &str,
     file: &str,
 ) -> ApiResult<Response> {
-    let row = project_row(state, path).await?;
+    let row = projects::require(state, path).await?;
     let found = find(state, &row, tag)
         .await?
         .filter(|found| found.state == ReleaseState::Published)
@@ -1643,7 +1628,7 @@ pub async fn latest_release(
     path: String,
 ) -> ApiResult<Option<ReleaseView>> {
     let (path, permit) = visitors::page_read(state, &visitor, &path).await?;
-    let row = project_row(state, &path).await?;
+    let row = projects::require(state, &path).await?;
     let Some(newest) = published(&row).one(&state.db).await? else {
         return Ok(None);
     };
@@ -1713,7 +1698,7 @@ pub async fn release_wiki_bookmarks(
     path: String,
 ) -> ApiResult<Option<Vec<String>>> {
     let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
-    let row = project_row(state, &path).await?;
+    let row = projects::require(state, &path).await?;
     if !maintains(&state.db, &row.id, visitor.user()).await? {
         return Ok(None);
     }

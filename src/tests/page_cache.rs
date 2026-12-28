@@ -206,8 +206,7 @@ async fn visitors_share_a_page_until_its_project_changes() {
         "render 2"
     );
 
-    let mut objects = Objects::new();
-    let trunk = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
+    let (mut objects, trunk) = Objects::trunk(&[("a.txt", "a\n")]);
     let head = objects.commit_files(2, &[&trunk], "p", &[("a.txt", "b\n")]);
     let refs = vec![
         update("main", None, Some(&trunk)),
@@ -217,7 +216,7 @@ async fn visitors_share_a_page_until_its_project_changes() {
     assert_eq!(pages.body(PAGE).await, "render 3");
     let proposal = json!({ "title": "P", "source": { "bookmark": "p" } });
     let caller = &pages.fixture.alice;
-    let reply = rest(
+    rest(
         &pages.fixture.app,
         caller,
         "POST",
@@ -226,8 +225,8 @@ async fn visitors_share_a_page_until_its_project_changes() {
         &[],
         Some(proposal),
     )
-    .await;
-    assert_eq!(reply.status, StatusCode::CREATED);
+    .await
+    .expect(StatusCode::CREATED);
     assert_eq!(pages.body(PAGE).await, "render 4");
     // The parent of a subproject counts what its pages show of it.
     state.live.touch("alice/demo+wiki").await;

@@ -10,7 +10,7 @@ const MAX_LINKS = 1_000;
 const MAX_LINK_BYTES = 2_048;
 
 /** Where the relative URLs of a page lead, as `wikiLinks` answers. */
-export type LinkChecks = ReadonlyMap<string, WikiLink>;
+type LinkChecks = ReadonlyMap<string, WikiLink>;
 
 /** The relative URLs of a page, to ask `wikiLinks` for. */
 export function linkTargets(document: MarkdownDocument): string[] {

@@ -16,6 +16,7 @@ use common::Shl;
 use common::git;
 use common::git_ok;
 use common::shelter::*;
+use shelter_testing::assert_contains;
 use tempfile::TempDir;
 
 const COMMIT: &str = "commit_id";
@@ -226,7 +227,7 @@ fn edits_during_a_fetch_stay() {
         "the fetch moved the working copy"
     );
     let feature = std::fs::read_to_string(repo.join("feature")).unwrap();
-    assert!(feature.contains("Bob's line"), "{feature}");
+    assert_contains(&feature, "Bob's line");
 }
 
 /// The limit on the time without data from the server doesn't count for uploads that move.
@@ -335,7 +336,7 @@ fn a_clone_waits_out_an_outage() {
     }
     f.server.state.lock().unwrap().down_until = Some(Instant::now() + Duration::from_secs(2));
     let stderr = finish(clone);
-    assert!(stderr.contains("resuming in 2 s (2/6)"), "{stderr}");
+    assert_contains(&stderr, "resuming in 2 s (2/6)");
     let haves = f.server.state.lock().unwrap().haves.clone();
     assert_eq!(haves[0].len(), 0);
     assert!(!haves.last().unwrap().is_empty(), "it started all over");
@@ -385,7 +386,7 @@ fn a_shallow_clone_gets_the_history_it_lacks() {
     f.shl.ok(&f.alice, &["push", "--named", "fork=@"]);
 
     let (_, stderr) = f.shl.ok(&repo, &["fetch"]);
-    assert!(stderr.contains("is shallow"), "{stderr}");
+    assert_contains(&stderr, "is shallow");
     assert_eq!(f.shl.show(&repo, "fork@shelter", TEXT), "fork");
     assert_eq!(f.shl.show(&repo, "fork@shelter-", COMMIT), below);
     git_ok(&repo, &["gc", "-q"]);
@@ -470,16 +471,13 @@ fn an_author_keeps_what_was_proposed() {
     };
     let id = propose(1);
     let (_, stderr) = f.shl.ok(&f.alice, &["pr", "untrack", "1"]);
-    assert!(stderr.contains("Your commits in it stay here."), "{stderr}");
+    assert_contains(&stderr, "Your commits in it stay here.");
     stays(1, &id);
 
     let id = propose(2);
     f.server.end_proposal(2, "closed");
     let (_, stderr) = f.shl.ok(&f.alice, &["fetch"]);
-    assert!(
-        stderr.contains("it was closed. Its commits stay here."),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "it was closed. Its commits stay here.");
     stays(2, &id);
 
     // Also when they are not checked out.
@@ -550,21 +548,15 @@ fn a_new_default_bookmark_is_noticed() {
     f.server.state.lock().unwrap().default_bookmark = Some("develop".into());
     f.change("develop", "feature");
     let (_, stderr) = f.shl.ok(&f.alice, &["pr", "--dry-run"]);
-    assert!(
-        stderr.contains("The default bookmark of origin is now develop."),
-        "{stderr}"
-    );
-    assert!(stderr.contains("(1 changes into develop)"), "{stderr}");
+    assert_contains(&stderr, "The default bookmark of origin is now develop.");
+    assert_contains(&stderr, "(1 changes into develop)");
     f.shl.ok(&f.alice, &["pr"]);
     assert_eq!(f.server.rest_proposal(1).to_bookmark, "develop");
     // `trunk()` follows.
     assert_eq!(f.shl.show(&f.alice, "trunk()", TEXT), "develop");
     let remotes = f.alice.join(".jj/repo/shelter/remotes.toml");
     let remotes = std::fs::read_to_string(remotes).unwrap();
-    assert!(
-        remotes.contains("default-bookmark = \"develop\""),
-        "{remotes}"
-    );
+    assert_contains(&remotes, "default-bookmark = \"develop\"");
     // The bookmark is named even if the server changes its default at the last moment.
     f.shl
         .ok(&f.alice, &["bookmark", "create", "side", "-r", "@"]);
@@ -581,7 +573,7 @@ fn squashing_the_head_updates_the_proposal() {
     f.shl.ok(&f.alice, &["pr"]);
     f.shl.ok(&f.alice, &["squash", "--use-destination-message"]);
     let (_, stderr) = f.shl.ok(&f.alice, &["pr", "-r", "@-"]);
-    assert!(stderr.contains("Updated proposal #1"), "{stderr}");
+    assert_contains(&stderr, "Updated proposal #1");
     let head = f.shl.show(&f.alice, "@-", COMMIT);
     assert_eq!(f.server.proposal("pr-1").unwrap(), head);
 
@@ -590,12 +582,9 @@ fn squashing_the_head_updates_the_proposal() {
     f.shl.ok(&f.alice, &["pr"]);
     f.change("@-", "d");
     let stderr = f.shl.fails(&f.alice, &["pr"]);
-    assert!(
-        stderr.contains("has changes of proposal #1, but not its last one"),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "has changes of proposal #1, but not its last one");
     let (_, stderr) = f.shl.ok(&f.alice, &["pr", "--new"]);
-    assert!(stderr.contains("Created proposal #2"), "{stderr}");
+    assert_contains(&stderr, "Created proposal #2");
 }
 
 /// The head of the upper one of two stacked proposals was squashed.
@@ -610,7 +599,7 @@ fn squashing_the_head_of_a_stacked_proposal() {
     f.shl.ok(&f.alice, &["pr", "--new"]);
     f.shl.ok(&f.alice, &["squash", "--use-destination-message"]);
     let (_, stderr) = f.shl.ok(&f.alice, &["pr", "-r", "@-"]);
-    assert!(stderr.contains("Updated proposal #2"), "{stderr}");
+    assert_contains(&stderr, "Updated proposal #2");
     let head = f.shl.show(&f.alice, "@-", COMMIT);
     assert_eq!(f.server.proposal("pr-2").unwrap(), head);
     assert_eq!(f.server.proposal("pr-1").unwrap(), lower);
@@ -645,7 +634,7 @@ fn a_clone_needs_no_config_folder() {
     let shl = f.shl.with_env("XDG_CONFIG_HOME", file.join("config"));
     let url = f.server.project_url();
     let (_, stderr) = shl.ok(f.tmp.path(), &["clone", &url, "repo"]);
-    assert!(stderr.contains("Couldn't set the revset alias"), "{stderr}");
+    assert_contains(&stderr, "Couldn't set the revset alias");
     assert!(f.tmp.path().join("repo/base.txt").exists());
 }
 
@@ -876,7 +865,7 @@ fn local_work_follows_a_squash_merge() {
         if at == At::Above {
             // The next proposal has the new change only, and its title.
             let (_, stderr) = t.shl.ok(&t.repo, &["pr"]);
-            assert!(stderr.contains("Created proposal #2: local."), "{stderr}");
+            assert_contains(&stderr, "Created proposal #2: local.");
         }
     }
 }
@@ -927,7 +916,7 @@ fn work_that_stays_when_a_tag_is_rewritten_is_reported() {
 
     let (_, stderr) = f.shl.ok(&bob, &["fetch"]);
     assert_eq!(f.shl.show(&bob, "@-", COMMIT), old);
-    assert!(stderr.contains("stays on the old version"), "{stderr}");
+    assert_contains(&stderr, "stays on the old version");
 }
 
 /// `main` is promoted to the diverged bookmark `release` with a proposal. Local `main` stays on its
@@ -1048,7 +1037,7 @@ fn an_amended_bookmark_leaves_main_alone() {
     f.shl.ok(&f.alice, &["push", "-b", "feat"]);
     assert_ne!(f.server.bookmark("feat").unwrap(), fix);
     let (_, stderr) = f.shl.ok(&repo, &["fetch"]);
-    assert!(stderr.contains("Your work stays"), "{stderr}");
+    assert_contains(&stderr, "Your work stays");
     assert_eq!(f.shl.show(&repo, "main", COMMIT), fix);
     assert_eq!(f.shl.show(&repo, "@-", COMMIT), fix);
     moves_main_forward(&f.shl, &repo);
@@ -1084,7 +1073,7 @@ fn work_on_an_open_proposal_does_not_follow_another_one() {
 fn moves_main_forward(shl: &Shl, repo: &Path) {
     shl.ok(repo, &["bookmark", "set", "main", "-r", "@"]);
     let (_, stderr) = shl.ok(repo, &["push", "-b", "main", "--dry-run"]);
-    assert!(stderr.contains("main [move forward"), "{stderr}");
+    assert_contains(&stderr, "main [move forward");
     assert!(!stderr.contains("sideways"), "{stderr}");
 }
 
@@ -1197,7 +1186,7 @@ fn trunk_is_the_default_bookmark() {
     let f = Fixture::new();
     let refuses = |repo: &Path, rev: &str| {
         let stderr = f.shl.fails(repo, &["describe", "-r", rev, "-m", "x"]);
-        assert!(stderr.contains("is immutable"), "{stderr}");
+        assert_contains(&stderr, "is immutable");
     };
     let repo = f.clone(&f.shl, "named", &["--remote", "shelter"]);
     refuses(&repo, "main");
@@ -1319,10 +1308,7 @@ fn an_undone_fetch_is_not_overwritten() {
     f.shl.ok(&f.alice, &["undo"]);
     std::fs::write(f.alice.join("feature"), "from Alice\n").unwrap();
     let stderr = f.shl.fails(&f.alice, &["pr"]);
-    assert!(
-        stderr.contains("proposal pr-1 moved on the server"),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "proposal pr-1 moved on the server");
     assert_eq!(f.server.proposal("pr-1").unwrap(), from_bob);
 }
 
@@ -1353,7 +1339,7 @@ fn a_large_push_goes_pack_by_pack() {
     std::fs::rename(&object, f.tmp.path().join("object")).unwrap();
     let push = ["push", "--named", "large=@"];
     let stderr = f.shl.fails(&f.alice, &push);
-    assert!(stderr.contains("Sent 4 of 6 commits"), "{stderr}");
+    assert_contains(&stderr, "Sent 4 of 6 commits");
     std::fs::rename(f.tmp.path().join("object"), &object).unwrap();
 
     // The answer to the fifth upload gets lost.
@@ -1404,11 +1390,11 @@ fn remotes_added_at_once_are_all_kept() {
     adds.into_iter().for_each(|add| drop(finish(add)));
     let (list, _) = f.shl.ok(&f.alice, &["remote", "list"]);
     for name in &names {
-        assert!(list.contains(&format!("{name} ")), "{list}");
+        assert_contains(&list, &format!("{name} "));
     }
     for name in ["..", "x.lock", "a..b"] {
         let stderr = f.shl.fails(&f.alice, &["remote", "add", name, &url]);
-        assert!(stderr.contains("invalid remote name"), "{stderr}");
+        assert_contains(&stderr, "invalid remote name");
     }
 }
 
@@ -1474,10 +1460,7 @@ fn refusals_and_warnings() {
     }
 
     let (_, stderr) = f.shl.ok(&f.alice, &["fetch", "-b", "main", "-b", "mian"]);
-    assert!(
-        stderr.contains("Shelter remote origin has no bookmark mian\n"),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "Shelter remote origin has no bookmark mian\n");
 
     // The text of the server can't act on the terminal, or look like a hint.
     let forged = "gone\u{1b}[31m\nHint: run this";
@@ -1498,10 +1481,7 @@ fn refusals_and_warnings() {
         let stderr = f
             .shl
             .fails(&f.alice, &[&["push", "--named", "x=@"], args].concat());
-        assert!(
-            stderr.contains("its change ID is only recorded"),
-            "{stderr}"
-        );
+        assert_contains(&stderr, "its change ID is only recorded");
     }
 }
 
@@ -1516,14 +1496,11 @@ fn the_same_target_is_no_change() {
     f.shl.ok(&f.alice, &["pr", "-b", "feat", "--to", "main"]);
     f.shl.ok(&f.alice, &["pr", "-b", "feat", "--to", "main"]);
     let stderr = f.shl.fails(&f.alice, &["pr", "-b", "feat", "--to", "side"]);
-    assert!(
-        stderr.contains("its target can't change to side"),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "its target can't change to side");
     f.change("main", "other");
     f.shl.ok(&f.alice, &["pr"]);
     f.shl
         .ok(&f.alice, &["pr", "--to", "main", "-t", "New title"]);
     let stderr = f.shl.fails(&f.alice, &["pr", "--to", "side"]);
-    assert!(stderr.contains("can't be changed"), "{stderr}");
+    assert_contains(&stderr, "can't be changed");
 }

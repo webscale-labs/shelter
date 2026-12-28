@@ -4,7 +4,6 @@
 use std::ops::Deref;
 
 use bytes::Bytes;
-use chrono::Utc;
 use prost::Message as _;
 use sea_orm::{
     ActiveModelTrait as _, ActiveValue::Set, ActiveValue::Unchanged, ColumnTrait as _,
@@ -12,16 +11,17 @@ use sea_orm::{
 };
 use serde_json::{Value, json};
 use shelter_proto::{ObjectKind, pb};
+use shelter_testing::assert_contains;
 use treat::assets::sqlx;
 use treat::axum::http::StatusCode;
-use treat::extract::{Extract, FromTreatRequest as _};
-use treat::form::{ActionError, ValidatedForm};
+use treat::form::ActionError;
 
-use super::auth::signed_in_leah;
+use super::Answer as _;
 use super::fixture::ProjectFixture;
 use super::objects::{COMMIT_TIME, Objects, change, commit_body};
 use super::signing::{key, public_line, sign};
 use super::subprojects::create_wiki;
+use super::visibility::signed_in_member;
 use super::{
     TestStore, TestUser, code, create_project, error_code, project_row, project_uri, push_request,
     send_as, set_owner, update, user_with_token,
@@ -36,14 +36,9 @@ use crate::server::proposals::dto::ProposalRepo;
 use crate::server::proposals::{indexer, rows, service};
 use crate::server::settings::{self, GeneralSettings, SaveProjectSettings};
 use crate::server::signing_keys;
-use crate::server::typeid::ProjectCollaboratorId;
 
 const PARENT: &str = "nea/shelter";
 const WIKI: &str = "nea/shelter+wiki";
-
-async fn row(state: &AppState, path: &str) -> project::Model {
-    find_by_path(&state.db, path).await.unwrap().unwrap()
-}
 
 /// Makes `user` a collaborator of the project at `path`, also of the wiki itself, which
 /// `ActiveModel::insert` refuses.
@@ -54,14 +49,12 @@ async fn collaborate(
     role: ProjectRole,
     pending: bool,
 ) {
-    project_collaborator::Entity::insert(project_collaborator::ActiveModel {
-        id: Set(ProjectCollaboratorId::new()),
-        project_id: Set(row(state, path).await.id),
-        user_id: Set(user.id.clone()),
-        role: Set(role),
-        pending_invite: Set(pending),
-        created_at: Set(Utc::now()),
-    })
+    project_collaborator::Entity::insert(super::collaborator(
+        &super::row(state, path).await.id,
+        &user.id,
+        role,
+        pending,
+    ))
     .exec(&state.db)
     .await
     .unwrap();
@@ -152,8 +145,7 @@ impl Fixture {
     /// The gates of the first group of proposal `#number`.
     async fn gates(&self, number: i64) -> Value {
         let resource = format!("proposals/{number}");
-        let (status, detail) = self.rest(&self.dave, "GET", &resource, &[], None).await;
-        assert_eq!(status, StatusCode::OK, "{detail}");
+        let detail = self.get(&self.dave, &resource).await.ok();
         detail["groups"][0]["gates"].clone()
     }
 
@@ -181,14 +173,15 @@ impl Fixture {
 
     /// The error code of a merge plan, which must fail.
     async fn blocked(&self, caller: &TestUser, number: i64) -> (String, Value) {
-        let (status, body) = self.merge(caller, number, true).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let body = self
+            .merge(caller, number, true)
+            .await
+            .expect(StatusCode::CONFLICT);
         (code(&body).to_owned(), body)
     }
 
     async fn plans(&self, caller: &TestUser, number: i64) {
-        let (status, body) = self.merge(caller, number, true).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        self.merge(caller, number, true).await.ok();
     }
 
     /// Pushes `request` as `caller`: whether the server took it, and the error code.
@@ -204,7 +197,7 @@ impl Fixture {
 
     /// Moves trunk as `caller` to the one of `commits` where it isn't.
     async fn push_trunk(&self, caller: &TestUser, commits: &[Bytes; 2]) -> (bool, String) {
-        let old = self.target(pb::RefKind::Bookmark, "main").await.unwrap();
+        let old = self.bookmark("main").await.unwrap();
         let new = commits.iter().find(|commit| **commit != old).unwrap();
         let request = push_request(Bytes::new(), vec![update("main", Some(&old), Some(new))]);
         self.try_push(caller, request).await
@@ -230,18 +223,13 @@ impl Deref for Contested {
 impl Contested {
     async fn new() -> Self {
         let f = Fixture::new().await;
-        let mut objects = Objects::new();
-        let t1 = objects.commit_files(1, &[], "trunk", &[("a.md", "a\n")]);
+        let (mut objects, t1) = Objects::trunk(&[("a.md", "a\n")]);
         let t2 = objects.commit_files(2, &[&t1], "more", &[("a.md", "a\n"), ("b.md", "b\n")]);
-        let bookmarks = vec![
-            update("main", None, Some(&t1)),
-            update("spare", None, Some(&t2)),
-        ];
-        f.push(objects, bookmarks).await;
+        f.push_new(objects, &[("main", &t1), ("spare", &t2)]).await;
         let mut objects = Objects::new();
         let p1 = objects.commit_files(10, &[&t1], "docs", &[("a.md", "a\n"), ("c.md", "c\n")]);
         let p2 = objects.commit_files(11, &[&p1], "docs 2", &[("a.md", "a\n"), ("c.md", "d\n")]);
-        f.push(objects, vec![update("next", None, Some(&p2))]).await;
+        f.push_new(objects, &[("next", &p2)]).await;
         let author = f.user("author").await;
         let source = json!({ "anonymous": { "head_commit_id": hex::encode(&p1), "packs": [] } });
         f.propose(&author, source).await;
@@ -293,7 +281,7 @@ impl Contested {
             let body = request.encode_to_vec();
             let uri = project_uri(WIKI);
             let moved = send_as(&self.app, "PATCH", &uri, Some(&user.bearer()), body).await;
-            assert_eq!(moved.status, StatusCode::BAD_REQUEST);
+            assert_eq!(moved.status, StatusCode::BAD_REQUEST, "{:?}", moved.body);
             let error = pb::Error::decode(moved.body).unwrap();
             assert!(
                 error.message.contains("can't be moved by itself"),
@@ -342,7 +330,7 @@ async fn the_wiki_has_the_roles_of_its_parent_and_none_of_its_own() {
     cases.push((f.user("alice").await, Some(ProjectRole::Admin)));
     cases.push((f.user("dave").await, Some(ProjectRole::Admin)));
 
-    let wiki = row(&f.state, WIKI).await;
+    let wiki = super::row(&f.state, WIKI).await;
     let maintainers = maintainer_ids(&f.state.db, &wiki).await.unwrap();
     for (user, role) in &cases {
         let name = &user.username;
@@ -455,8 +443,7 @@ async fn merges_and_pushes_follow_the_rules_of_the_parent() {
     signing_keys::add(&f.state.db, &f.alice, "", &public_line(&alice_key))
         .await
         .unwrap();
-    let mut objects = Objects::new();
-    let t1 = objects.commit_files(1, &[], "trunk", &[("a.md", "a\n")]);
+    let (mut objects, t1) = Objects::trunk(&[("a.md", "a\n")]);
     let t2 = objects.commit_files(2, &[&t1], "trunk 2", &[("a.md", "trunk\n")]);
     let t3 = objects.commit_files(3, &[&t2], "trunk 3", &[("a.md", "trunk 3\n")]);
     let tree = objects.tree(&[("a.md", b"a\n"), ("c.md", b"c\n")]);
@@ -485,11 +472,13 @@ async fn merges_and_pushes_follow_the_rules_of_the_parent() {
     })
     .await;
     let approve = async |user: &TestUser, counts: bool| {
-        let (_, detail) = f.rest(user, "GET", "proposals/1", &[], None).await;
+        let (_, detail) = f.get(user, "proposals/1").await;
         let head = &detail["proposal"]["head_commit_id"];
         let body = Some(json!({ "state": "approved", "head_commit_id": head }));
-        let (status, review) = f.rest(user, "POST", "proposals/1/reviews", &[], body).await;
-        assert_eq!(status, StatusCode::CREATED, "{review}");
+        let review = f
+            .rest(user, "POST", "proposals/1/reviews", &[], body)
+            .await
+            .expect(StatusCode::CREATED);
         assert_eq!(review["counts"], counts, "{review}");
     };
     approve(&f.carol, false).await;
@@ -598,13 +587,12 @@ async fn a_wiki_never_waits_for_checks_and_queues_none() {
     ] {
         f.0.path = path;
         let project = f.project().await;
-        let rules = merge_rules(&f.state.db, &row(&f.state, path).await)
+        let rules = merge_rules(&f.state.db, &super::row(&f.state, path).await)
             .await
             .unwrap();
         assert_eq!(rules.checks_pass, path == PARENT);
 
-        let mut objects = Objects::new();
-        let t1 = objects.commit_files(1, &[], "trunk", &[("a.md", "a\n")]);
+        let (mut objects, t1) = Objects::trunk(&[("a.md", "a\n")]);
         let c = objects.commit_files(10, &[&t1], "docs", &[("a.md", "b\n")]);
         f.push_new(objects, &[("main", &t1), ("docs", &c)]).await;
         let detail = f.propose(&f.alice, json!({ "bookmark": "docs" })).await;
@@ -631,7 +619,7 @@ async fn a_wiki_never_waits_for_checks_and_queues_none() {
             .unwrap();
         assert_eq!(jobs(&f).await, expected, "{path}");
         assert_eq!(f.revisions(number).await.len(), 1, "{path}");
-        let indexed = row(&f.state, path).await.proposals_op_seq;
+        let indexed = super::row(&f.state, path).await.proposals_op_seq;
         assert_eq!(indexed as u64, project.current_op().seq, "{path}");
     }
 
@@ -645,8 +633,7 @@ async fn a_wiki_never_waits_for_checks_and_queues_none() {
         .await
         .unwrap();
     assert_eq!(ready.proposals.len(), 1);
-    let (status, body) = f.merge(&f.alice, numbers[0], false).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    f.merge(&f.alice, numbers[0], false).await.ok();
 }
 
 fn form(path: &str, settings: &GeneralSettings) -> SaveProjectSettings {
@@ -670,18 +657,10 @@ fn form(path: &str, settings: &GeneralSettings) -> SaveProjectSettings {
 #[tokio::test]
 async fn the_settings_of_a_wiki_show_the_rules_of_its_parent_and_cannot_change_them() {
     let store = TestStore::new().await;
-    let (state, leah, context) = signed_in_leah(&store).await;
+    let (state, leah, context) = signed_in_member(&store).await;
     let app = super::router(state.clone());
     create_project(&app, PARENT).await;
     create_wiki(&state, PARENT).await;
-    user::ActiveModel {
-        id: Unchanged(leah.id.clone()),
-        is_admin: Set(false),
-        ..Default::default()
-    }
-    .update(&state.db)
-    .await
-    .unwrap();
     let mut parent = project_row(&state, PARENT).await;
     parent.trunk_merge_role = Set(ProjectRole::Maintainer);
     parent.trunk_merge_approvals_required = Set(3);
@@ -692,22 +671,14 @@ async fn the_settings_of_a_wiki_show_the_rules_of_its_parent_and_cannot_change_t
     parent.trunk_moved_by_admin_push = Set(false);
     parent.update(&state.db).await.unwrap();
 
-    let viewer = async || {
-        Extract::for_test(
-            SignedIn::from_treat_request(&context, &state)
-                .await
-                .unwrap(),
-        )
-    };
+    let viewer = async || super::guard::<SignedIn>(&context, &state).await;
     let load = async |path: &str| {
         settings::general_settings(&state, viewer().await, path.into())
             .await
             .unwrap()
     };
     let save = async |form: SaveProjectSettings| {
-        let form = ValidatedForm::validate(form, &state, &context)
-            .await
-            .unwrap();
+        let form = super::valid(form, &state, &context).await;
         settings::save_project_settings(&state, viewer().await, form).await
     };
 
@@ -729,7 +700,10 @@ async fn the_settings_of_a_wiki_show_the_rules_of_its_parent_and_cannot_change_t
     assert_eq!(flags, (true, false, false, false));
 
     // The owner of the parent may change the wiki's description, and none of the rules.
-    let before = [row(&state, PARENT).await, row(&state, WIKI).await];
+    let before = [
+        super::row(&state, PARENT).await,
+        super::row(&state, WIKI).await,
+    ];
     let changes: [fn(&mut SaveProjectSettings); 8] = [
         |form| form.role = ProjectRole::Contributor,
         |form| form.approvals = 1,
@@ -749,22 +723,25 @@ async fn the_settings_of_a_wiki_show_the_rules_of_its_parent_and_cannot_change_t
         };
         assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "change {index}");
         let message = refused.to_string();
-        assert!(
-            message.contains(&format!("settings of {PARENT}.")),
-            "{message}"
-        );
+        assert_contains(&message, &format!("settings of {PARENT}."));
     }
-    assert_eq!([row(&state, PARENT).await, row(&state, WIKI).await], before);
+    assert_eq!(
+        [
+            super::row(&state, PARENT).await,
+            super::row(&state, WIKI).await
+        ],
+        before
+    );
     let mut described = form(WIKI, &shown);
     described.description = "Docs".into();
     save(described).await.unwrap();
-    let mut saved = row(&state, WIKI).await;
+    let mut saved = super::row(&state, WIKI).await;
     assert_eq!(saved.description, "Docs");
     // Every edit of a project is an operation.
     saved.description = before[1].description.clone();
     saved.op_seq = before[1].op_seq;
     saved.updated_at = before[1].updated_at;
-    assert_eq!([row(&state, PARENT).await, saved], before);
+    assert_eq!([super::row(&state, PARENT).await, saved], before);
 
     // A visit of the wiki's Flake page evaluates nothing, whether or not the server runs CI.
     let evaluation = evaluate_flake(&state, viewer().await, WIKI.into(), "1".repeat(40))
@@ -784,15 +761,12 @@ async fn the_settings_of_a_wiki_show_the_rules_of_its_parent_and_cannot_change_t
 #[tokio::test]
 async fn a_wiki_takes_no_collaborators() {
     let f = Fixture::new().await;
-    let [parent, wiki] = [row(&f.state, PARENT).await.id, row(&f.state, WIKI).await.id];
-    let collaborator = |project| project_collaborator::ActiveModel {
-        id: Set(ProjectCollaboratorId::new()),
-        project_id: Set(project),
-        user_id: Set(f.bob.id.clone()),
-        role: Set(ProjectRole::Maintainer),
-        pending_invite: Set(false),
-        created_at: Set(Utc::now()),
-    };
+    let [parent, wiki] = [
+        super::row(&f.state, PARENT).await.id,
+        super::row(&f.state, WIKI).await.id,
+    ];
+    let collaborator =
+        |project| super::collaborator(&project, &f.bob.id, ProjectRole::Maintainer, false);
     let refused = collaborator(wiki.clone())
         .insert(&f.state.db)
         .await

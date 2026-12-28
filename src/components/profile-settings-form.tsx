@@ -3,6 +3,7 @@
 import { FormErrors, useField, useForm } from "@treatjs/react";
 import type { CurrentUser } from "$/auth";
 import { editProfile } from "$/profiles";
+import { ActionForm } from "@/components/action-form";
 import { FieldIssues } from "@/components/field-issues";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -20,13 +21,8 @@ export function ProfileSettingsForm({ user }: { user: CurrentUser }) {
   return (
     <SettingsSection id="profile" title="Profile"
       badge={<Badge size="sm" tone={user.isAdmin ? "accent" : "neutral"} className="font-normal">{user.isAdmin ? "Server admin" : "Member"}</Badge>}
-      description={
-        <p className="text-caption text-muted-foreground">
-          Your display name and bio are visible to signed-in members. GitHub manages your username, avatar, and private email. Commits that Shelter writes for you have your GitHub noreply address instead.
-        </p>
-      }>
-      <form {...form.props} className="grid min-w-0 gap-3.5">
-        {form.hidden}
+      description="Your display name and bio are visible to signed-in members. GitHub manages your username, avatar, and private email. Commits that Shelter writes for you have your GitHub noreply address instead.">
+      <ActionForm form={form} className="grid min-w-0 gap-3.5">
         <div className="grid gap-3.5 md:grid-cols-2">
           <Field>
             <label htmlFor={displayName.id} className={label}>Display name</label>
@@ -49,7 +45,7 @@ export function ProfileSettingsForm({ user }: { user: CurrentUser }) {
         </Field>
         <FormErrors form={form} />
         <Button type="submit" className="justify-self-end" disabled={form.pending}>Save profile</Button>
-      </form>
+      </ActionForm>
     </SettingsSection>
   );
 }

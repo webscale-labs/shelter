@@ -2,11 +2,11 @@
 //! file count, and the `Viewed` marks.
 
 use bytes::Bytes;
-use sea_orm::ActiveValue::Set;
 use serde_json::{Value, json};
 use treat::axum::http::StatusCode;
 use treat::extract::Extract;
 
+use super::Answer as _;
 use super::fixture::ProjectFixture;
 use super::objects::{Objects, change};
 use super::update;
@@ -20,8 +20,7 @@ use crate::server::reads::DiffView;
 async fn project(path: &'static str) -> ProjectFixture {
     let f = ProjectFixture::new(path).await;
     set_visibility(&f.state, path, ProjectVisibility::Public).await;
-    f.configure(|row| row.trunk_merge_approvals_required = Set(0))
-        .await;
+    f.require_approvals(0).await;
     f
 }
 
@@ -31,7 +30,7 @@ async fn propose(f: &ProjectFixture, cuts: &[String]) {
 }
 
 async fn get(f: &ProjectFixture, resource: &str) -> Value {
-    let (status, body) = f.rest(&f.bob, "GET", resource, &[], None).await;
+    let (status, body) = f.get(&f.bob, resource).await;
     assert_eq!(status, StatusCode::OK, "{resource}: {body}");
     body
 }
@@ -75,8 +74,7 @@ async fn stack_diff(f: &ProjectFixture) -> (DiffView, Value) {
 #[tokio::test]
 async fn what_landed_with_another_proposal_adds_no_files() {
     let f = project("alice/on-squash-files").await;
-    let mut objects = Objects::new();
-    let t1 = objects.commit_files(1, &[], "trunk", &[("t.txt", "t\n")]);
+    let (mut objects, t1) = Objects::trunk(&[("t.txt", "t\n")]);
     let a = objects.commit_files(10, &[&t1], "a", &[("a.txt", "1\n"), ("t.txt", "t\n")]);
     let b = objects.commit_files(11, &[&a], "b", &[("a.txt", "2\n"), ("t.txt", "t\n")]);
     let files = [("a.txt", "2\n"), ("c.txt", "c\n"), ("t.txt", "t\n")];
@@ -89,7 +87,7 @@ async fn what_landed_with_another_proposal_adds_no_files() {
     let body = json!({ "title": "First", "source": { "bookmark": "first" } });
     f.propose(&f.alice, body).await;
     let body = json!({ "head_commit_id": hex::encode(&b), "strategy": "squash" });
-    let merge = f.rest(&f.dave, "POST", "proposals/2/merge", &[], Some(body));
+    let merge = f.post(&f.dave, "proposals/2/merge", body);
     assert_eq!(merge.await.0, StatusCode::OK);
 
     let (diff, detail) = stack_diff(&f).await;
@@ -105,8 +103,7 @@ async fn what_landed_with_another_proposal_adds_no_files() {
 #[tokio::test]
 async fn a_target_that_moves_on_adds_no_files_and_keeps_viewed_marks() {
     let f = project("alice/behind").await;
-    let mut objects = Objects::new();
-    let t1 = objects.commit_files(1, &[], "trunk", &[("a.txt", "1\n2\n3\n4\n5\n6\n")]);
+    let (mut objects, t1) = Objects::trunk(&[("a.txt", "1\n2\n3\n4\n5\n6\n")]);
     let a = objects.commit_files(10, &[&t1], "a", &[("a.txt", "1\n2\n3\n4\n5\nmine\n")]);
     let b = objects.commit_files(
         11,
@@ -125,24 +122,18 @@ async fn a_target_that_moves_on_adds_no_files_and_keeps_viewed_marks() {
             ("y.txt", "y\n"),
         ],
     );
-    let refs = [("main", &t1), ("feature", &b), ("later", &t2)];
-    let refs = refs.map(|(name, id)| update(name, None, Some(id)));
-    f.push(objects, refs.to_vec()).await;
-    propose(&f, &[change(10)]).await;
-    let (status, body) = f
-        .rest(&f.bob, "PUT", "proposals/1/files/viewed/a.txt", &[], None)
+    f.push_new(objects, &[("main", &t1), ("feature", &b), ("later", &t2)])
         .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    propose(&f, &[change(10)]).await;
+    f.put(&f.bob, "proposals/1/files/viewed/a.txt").await.ok();
     let thread = json!({ "change_id": change(10), "commit_id": hex::encode(&a), "file_path": "a.txt",
         "side": "old", "line": 6, "body": "Why?" });
-    let (status, thread) = f
-        .rest(&f.bob, "POST", "proposals/1/threads", &[], Some(thread))
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    f.post(&f.bob, "proposals/1/threads", thread)
+        .await
+        .expect(StatusCode::CREATED);
     let (before, _) = stack_diff(&f).await;
 
-    f.push(Objects::new(), vec![update("main", Some(&t1), Some(&t2))])
-        .await;
+    f.push_move(Objects::new(), "main", &t1, &t2).await;
     let (after, detail) = stack_diff(&f).await;
     assert_eq!(detail["proposal"]["base_commit_id"], hex::encode(&t2));
     assert_eq!(detail["fork_commit_id"], hex::encode(&t1));
@@ -180,8 +171,7 @@ async fn a_target_that_moves_on_adds_no_files_and_keeps_viewed_marks() {
 #[tokio::test]
 async fn merging_the_target_into_a_proposal_adds_no_files() {
     let f = project("alice/updated").await;
-    let mut objects = Objects::new();
-    let t1 = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
+    let (mut objects, t1) = Objects::trunk(&[("a.txt", "a\n")]);
     let x = objects.commit_files(2, &[&t1], "x", &[("a.txt", "a\n"), ("x.txt", "x\n")]);
     let y = objects.commit_files(3, &[&t1], "y", &[("a.txt", "a\n"), ("y.txt", "y\n")]);
     let both = [("a.txt", "a\n"), ("x.txt", "x\n"), ("y.txt", "y\n")];
@@ -196,9 +186,8 @@ async fn merging_the_target_into_a_proposal_adds_no_files() {
     );
     let all = [("a.txt", "mine\n"), ("x.txt", "x\n"), ("y.txt", "y\n")];
     let axy = objects.commit_files(12, &[&ax, &y], "merge y", &all);
-    let refs = [("main", &t2), ("feature", &ax), ("later", &axy)];
-    let refs = refs.map(|(name, id)| update(name, None, Some(id)));
-    f.push(objects, refs.to_vec()).await;
+    f.push_new(objects, &[("main", &t2), ("feature", &ax), ("later", &axy)])
+        .await;
     propose(&f, &[]).await;
 
     let (merged, detail) = stack_diff(&f).await;
@@ -208,11 +197,7 @@ async fn merging_the_target_into_a_proposal_adds_no_files() {
     );
     assert_eq!(detail["fork_commit_id"], hex::encode(&x));
 
-    f.push(
-        Objects::new(),
-        vec![update("feature", Some(&ax), Some(&axy))],
-    )
-    .await;
+    f.push_move(Objects::new(), "feature", &ax, &axy).await;
     let (merged, detail) = stack_diff(&f).await;
     assert_eq!((paths(&merged), start(&merged)), (vec!["a.txt"], None));
     assert_eq!(detail["fork_commit_id"], Value::Null);
@@ -222,8 +207,7 @@ async fn merging_the_target_into_a_proposal_adds_no_files() {
 #[tokio::test]
 async fn merged_groups_leave_out_what_landed_between_them() {
     let f = project("alice/between").await;
-    let mut objects = Objects::new();
-    let t1 = objects.commit_files(1, &[], "trunk", &[("t.txt", "t\n")]);
+    let (mut objects, t1) = Objects::trunk(&[("t.txt", "t\n")]);
     let a = objects.commit_files(10, &[&t1], "a", &[("a.txt", "a\n"), ("t.txt", "t\n")]);
     let b = objects.commit_files(
         11,
@@ -236,10 +220,7 @@ async fn merged_groups_leave_out_what_landed_between_them() {
     let merge = async |groups: Value| {
         let mut body = groups;
         body["head_commit_id"] = get(&f, "proposals/1").await["proposal"]["head_commit_id"].clone();
-        let (status, result) = f
-            .rest(&f.dave, "POST", "proposals/1/merge", &[], Some(body))
-            .await;
-        assert_eq!(status, StatusCode::OK, "{result}");
+        let result = f.post(&f.dave, "proposals/1/merge", body).await.ok();
         result["new_target"].as_str().unwrap().to_owned()
     };
     let landed: Bytes = hex::decode(merge(json!({ "groups": 1 })).await)
@@ -250,8 +231,7 @@ async fn merged_groups_leave_out_what_landed_between_them() {
     let mut objects = Objects::new();
     let files = [("a.txt", "a\n"), ("other.txt", "o\n"), ("t.txt", "t\n")];
     let other = objects.commit_files(2, &[&landed], "other work", &files);
-    f.push(objects, vec![update("main", Some(&landed), Some(&other))])
-        .await;
+    f.push_move(objects, "main", &landed, &other).await;
     let (rest, detail) = stack_diff(&f).await;
     assert_eq!(
         (paths(&rest), start(&rest)),

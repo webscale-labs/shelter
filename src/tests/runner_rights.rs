@@ -13,17 +13,19 @@ use shelter_proto::runner::{
     RunnerFileKind, RunnerJobStatus,
 };
 use shelter_runner::client::{RunnerClient, refused_status};
-use shelter_runner::worker::{WorkerConfig, WorkerPool, execute_job};
+use shelter_runner::worker::execute_job;
+use shelter_testing::assert_contains;
 use treat::axum::body::{Body, Bytes, to_bytes};
 use treat::axum::http::{HeaderMap, StatusCode, header};
 use treat::axum::response::IntoResponse as _;
-use treat::form::ValidatedForm;
 
+use super::Answer as _;
+use super::execute;
 use super::git_http::spawn_server;
 use super::objects::Objects;
-use super::runner::{FakeVm, Runners, SYSTEM, Script, bundle, drv, manifest};
+use super::runner::{FakeVm, Runners, SYSTEM, Script, bundle, drv, manifest, start_pool};
 use super::visibility::signed_in_member;
-use super::{TestUser, guard, update};
+use super::{TestUser, guard};
 use crate::server::ci::{self, CheckStatus, Followed};
 use crate::server::ci_evaluations;
 use crate::server::ci_options::clear_build_cache;
@@ -111,10 +113,9 @@ async fn a_runner_stops_with_the_rights_of_who_registered_it() {
     let shared = enroll(&r, false, &f.dave).await;
     let role = async |role: &str| {
         let body = Some(json!({ "role": role }));
-        let (status, _) = f
-            .rest(&f.alice, "PATCH", "collaborators/bob", &[], body)
-            .await;
-        assert_eq!(status, StatusCode::OK);
+        f.rest(&f.alice, "PATCH", "collaborators/bob", &[], body)
+            .await
+            .ok();
     };
     let admin = async |is_admin| {
         let dave = user::ActiveModel {
@@ -156,10 +157,9 @@ async fn a_runner_stops_with_the_rights_of_who_registered_it() {
     f.state.auth.unban(&f.bob.user.id).await.unwrap();
 
     let lease = job(&own).await;
-    let (status, _) = f
-        .rest(&f.alice, "DELETE", "collaborators/bob", &[], None)
-        .await;
-    assert_eq!(status, StatusCode::OK);
+    f.rest(&f.alice, "DELETE", "collaborators/bob", &[], None)
+        .await
+        .ok();
     after(&own, &lease, true, RunnerStop::NotMaintainer).await;
     // An invite that waits for its answer gives no rights.
     f.collaborate(&f.bob, ProjectRole::Admin, true).await;
@@ -232,13 +232,11 @@ async fn an_upload_that_ends_after_the_rights_publishes_nothing() {
                 .unwrap();
         })
     };
-    let (status, body) = send(&demote).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert!(body.contains("runner_disabled"), "{body}");
+    let body = send(&demote).await.expect(StatusCode::CONFLICT);
+    assert_contains(&body, "runner_disabled");
     let role = "UPDATE project_collaborators SET role = 'maintainer'";
     f.state.db.execute_unprepared(role).await.unwrap();
-    let (status, body) = send(&|| Box::pin(async {})).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = send(&|| Box::pin(async {})).await.ok();
     assert!(body.contains("\"published\":1"), "it is the first: {body}");
 }
 
@@ -486,7 +484,7 @@ async fn a_label_that_no_runner_has_says_why_nothing_runs() {
         group: detail["groups"][0]["id"].as_str().unwrap().to_owned(),
         private_inputs: String::new(),
     };
-    let form = ValidatedForm::validate(form, &web, &context).await.unwrap();
+    let form = super::valid(form, &web, &context).await;
     let run = ci::run_proposal_check(&web, viewer().await, form).await;
     assert!(run.is_err(), "it would queue nothing");
     let page = ci_evaluations::evaluate_flake(&web, viewer().await, path(), tip).await;
@@ -528,12 +526,12 @@ async fn clearing_a_build_cache_reaches_a_runner_that_is_offline() {
     }
     assert_eq!(before[0], before[1]);
     vm.calls();
-    db.execute_raw(statement(
+    execute(
+        db,
         "UPDATE ci_runners SET last_seen_at = 1, name = 'gone' WHERE id = ?",
         [offline.runner.id.as_str().into()],
-    ))
-    .await
-    .unwrap();
+    )
+    .await;
     // This one can only wait for the runner that is gone.
     let paused = "UPDATE ci_runners SET enabled = 0 WHERE name = 'arm'";
     db.execute_unprepared(paused).await.unwrap();
@@ -548,7 +546,7 @@ async fn clearing_a_build_cache_reaches_a_runner_that_is_offline() {
         report.contains("  arm [paused]") && report.contains("  gone [offline]"),
         "{report}"
     );
-    assert!(report.contains("1 queued trunk job"), "{report}");
+    assert_contains(&report, "1 queued trunk job");
     let left = async || {
         let left = ci_runners::runners_to_clear(db, r.project.as_str())
             .await
@@ -560,14 +558,7 @@ async fn clearing_a_build_cache_reaches_a_runner_that_is_offline() {
     assert_eq!(left().await, ["arm", "gone"]);
 
     // The real worker deletes the old cache, says so, and builds in another one.
-    let config = WorkerConfig {
-        labels: Vec::new(),
-        concurrency: 1,
-        poll_wait_secs: 1,
-    };
-    let pool = WorkerPool::new(r.client(&offline), vm.clone(), config);
-    let (stop, stopped) = tokio::sync::watch::channel(false);
-    let pool = tokio::spawn(async move { pool.run(stopped).await });
+    let (stop, pool) = start_pool(r.client(&offline), vm.clone(), 1);
     let done = async {
         while left().await != ["arm"] || r.status(waiting).await != "passed" {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -608,8 +599,7 @@ async fn propose(r: &Runners, base: &str) -> String {
     let mut objects = Objects::new();
     let parent = bytes::Bytes::from(hex::decode(base).unwrap());
     let tip = objects.commit_files(2, &[&parent], "flake", &[("flake.nix", "flake")]);
-    r.f.push(objects, vec![update("feature", None, Some(&tip))])
-        .await;
+    r.f.push_new(objects, &[("feature", &tip)]).await;
     let input =
         json!({ "title": "t", "body": "", "cuts": [], "source": { "bookmark": "feature" } });
     r.f.propose(&r.f.alice, input).await;
@@ -661,10 +651,9 @@ async fn required_checks_stay_required_without_a_runner_that_works() {
 
     // Losing its maintainer switches nothing off either.
     pause(false).await;
-    let (status, _) = f
-        .rest(&f.alice, "DELETE", "collaborators/bob", &[], None)
-        .await;
-    assert_eq!(status, StatusCode::OK);
+    f.rest(&f.alice, "DELETE", "collaborators/bob", &[], None)
+        .await
+        .ok();
     assert_eq!(gate().await, pending());
     assert!(notice().await.1.contains("paused or stopped"));
 
@@ -724,7 +713,7 @@ async fn a_paused_runner_waits_with_the_server_and_an_old_one_is_told_to_update(
         let old = json!({ "protocol": protocol, "systems": [SYSTEM], "wait_secs": 0 });
         let (status, body) = poll_with(&r, &runner.token, Body::from(old.to_string())).await;
         assert_eq!(status, StatusCode::UPGRADE_REQUIRED.as_u16(), "{protocol}");
-        assert!(body.contains("Update shelter-runner"), "{body}");
+        assert_contains(&body, "Update shelter-runner");
     }
     assert_eq!(r.status(job).await, "queued");
     let listed = ci_runners::list_runners(db, Some(&r.project))
@@ -744,15 +733,8 @@ async fn a_runner_does_not_poll_in_a_tight_loop() {
     });
     let app = treat::axum::Router::new().route("/api/v1/runner/poll", route);
     let (url, server) = spawn_server(app).await;
-    let config = WorkerConfig {
-        labels: Vec::new(),
-        concurrency: 1,
-        poll_wait_secs: 25,
-    };
     let client = RunnerClient::new(&url, "shlr_x".into()).unwrap();
-    let pool = WorkerPool::new(client, FakeVm::new(Script::default()), config);
-    let (stop, stopped) = tokio::sync::watch::channel(false);
-    let pool = tokio::spawn(async move { pool.run(stopped).await });
+    let (stop, pool) = start_pool(client, FakeVm::new(Script::default()), 25);
     tokio::time::sleep(Duration::from_millis(500)).await;
     stop.send_replace(true);
     pool.await.unwrap();
@@ -770,8 +752,7 @@ async fn a_commit_with_submodules_is_refused_like_by_the_server() {
         [("100644", "flake.nix", &flake), ("160000", "lib", &[7; 20])];
     let tree = objects.tree_entries(&entries);
     let commit = objects.commit(1, &[], &tree, "submodule");
-    r.f.push(objects, vec![update("main", None, Some(&commit))])
-        .await;
+    r.f.push_new(objects, &[("main", &commit)]).await;
     r.f.state
         .db
         .execute_unprepared("DELETE FROM sandbox_jobs")
@@ -781,7 +762,7 @@ async fn a_commit_with_submodules_is_refused_like_by_the_server() {
     r.run(&runner, &FakeVm::new(Script::default())).await;
     assert_eq!(r.status(job).await, "error");
     let log: String = r.column(job, "log").await;
-    assert!(log.contains("does not fetch submodules"), "{log}");
+    assert_contains(&log, "does not fetch submodules");
 }
 
 #[tokio::test(flavor = "multi_thread")]

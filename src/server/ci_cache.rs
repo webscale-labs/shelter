@@ -27,7 +27,7 @@ use crate::server::nix_store;
 use crate::server::num::saturating_i64;
 use crate::server::project::Project;
 use crate::server::proposals::rows::project_id;
-use crate::server::query::statement;
+use crate::server::query::{exists, scalar, statement};
 use crate::server::storage::{ProjectId as StorageProjectId, Storage, now_millis};
 use crate::server::typeid::ProjectId;
 
@@ -252,18 +252,16 @@ pub(super) struct Published {
 }
 
 impl Published {
-    /// What the binary cache has with the unsigned `narinfo`, whose NAR is the asset `nar`.
-    fn held(narinfo: &str, nar: String) -> anyhow::Result<Self> {
-        let export = nix_cache::Export::from_narinfo(narinfo)?;
-        Ok(Self {
+    /// What the binary cache has as `export`.
+    fn held(export: nix_cache::Export, nar_sha256: String) -> Self {
+        Self {
             store_path: export.store_path,
             nar_hash: export.nar_hash,
-            // An asset is named by the SHA-256 of its bytes.
-            nar_sha256: nar,
+            nar_sha256,
             nar_size: saturating_i64(export.nar_size),
             deriver: export.deriver,
             references: export.references,
-        })
+        }
     }
 }
 
@@ -319,12 +317,8 @@ pub(super) async fn publish_bundle(
         match nix_cache::publish(&project.storage, project.id, &entry).await {
             // What the cache holds, which may be an earlier build of the same path.
             Ok(stored) => published.push(Published {
-                store_path: stored.export.store_path,
-                nar_hash: stored.export.nar_hash,
-                nar_sha256: stored.nar_sha256,
-                nar_size: saturating_i64(stored.export.nar_size),
                 deriver: export.deriver.clone(),
-                references: stored.export.references,
+                ..Published::held(stored.export, stored.nar_sha256)
             }),
             Err(error) => {
                 let _ = writeln!(
@@ -345,7 +339,7 @@ pub(super) async fn publish_bundle(
 }
 
 /// Runs `work`, which hashes or reads files, on a blocking thread.
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> anyhow::Result<T> {
     tokio::task::spawn_blocking(work).await?
@@ -506,7 +500,9 @@ pub(super) async fn missing_from_cache(
     if !unrecorded.is_empty() {
         let mut held = Vec::new();
         for (narinfo, nar) in unrecorded.into_iter().flat_map(|(_, paths)| paths) {
-            held.push(Published::held(&narinfo, nar)?);
+            // An asset is named by the SHA-256 of its bytes.
+            let export = nix_cache::Export::from_narinfo(&narinfo)?;
+            held.push(Published::held(export, nar));
         }
         record_exports((storage, project), of.commit, manifest, &[], &held).await?;
     }
@@ -542,13 +538,8 @@ pub(super) async fn queue_next_cache_job(
     project: &ProjectId,
 ) -> anyhow::Result<()> {
     let newest = "SELECT max(id) FROM sandbox_jobs WHERE project_id = ? AND kind = 'trunk'";
-    let newest = state
-        .db
-        .query_one_raw(statement(newest, [project.as_str().into()]));
-    let newest = newest
-        .await?
-        .map(|row| row.try_get_by_index::<Option<i64>>(0));
-    match newest.transpose()?.flatten() {
+    let newest: Option<Option<i64>> = scalar(&state.db, newest, [project.as_str().into()]).await?;
+    match newest.flatten() {
         Some(id) => queue_cache_jobs(state, project, id, false).await,
         None => Ok(()),
     }
@@ -604,8 +595,7 @@ pub(super) async fn queue_cache_jobs(
         if !wants_cache_job(&state.db, of, built).await? {
             continue;
         }
-        let storage_id = StorageProjectId::new(*project.uuid().as_bytes());
-        let held = (state.registry.storage(), storage_id);
+        let held = (state.registry.storage(), project.storage_id());
         let manifest = decode_stored_manifest(&manifest)?;
         queue_cache_job(state, held, of, built, &manifest).await?;
     }
@@ -639,7 +629,8 @@ async fn wants_cache_job(
     of: CacheTarget<'_>,
     built: bool,
 ) -> Result<bool, DbErr> {
-    let wanted = statement(
+    exists(
+        db,
         "SELECT 1 WHERE ?3 = (SELECT commit_id FROM sandbox_jobs
                               WHERE project_id = ?1 AND kind = 'trunk' AND target_system = ?2
                               ORDER BY id DESC LIMIT 1)
@@ -655,8 +646,8 @@ async fn wants_cache_job(
             built.into(),
             MAX_CACHE_FAILURES.into(),
         ],
-    );
-    Ok(db.query_one_raw(wanted).await?.is_some())
+    )
+    .await
 }
 
 /// Queues a job that adds what the binary cache lacks of the flake `manifest`, if it [may](wants_cache_job).
@@ -782,12 +773,9 @@ pub(super) async fn project_caches_dev_shells(
     db: &DatabaseConnection,
     project_id: &ProjectId,
 ) -> Result<bool, DbErr> {
-    db.query_one_raw(statement(
-        "SELECT cache_dev_shells FROM projects WHERE id = ?",
-        [project_id.as_str().into()],
-    ))
-    .await?
-    .map_or(Ok(false), |row| row.try_get_by_index(0))
+    let sql = "SELECT cache_dev_shells FROM projects WHERE id = ?";
+    let cached = scalar(db, sql, [project_id.as_str().into()]).await?;
+    Ok(cached.unwrap_or(false))
 }
 
 #[treat::schema]
@@ -803,8 +791,7 @@ pub async fn project_dev_shell_cache_setting(
     viewer: Extract<SignedIn>,
     path: String,
 ) -> ApiResult<DevShellCacheSetting> {
-    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
-    let project = access::readable(&state.db, &viewer.user().id, project_path.as_str()).await?;
+    let project = access::readable_path(state, &viewer.user().id, &path).await?;
     let cache_dev_shells = project_caches_dev_shells(&state.db, &project.id).await?;
     let can_maintain =
         crate::server::projects::can_maintain(&state.db, &project.id, viewer.user()).await?;
@@ -822,13 +809,8 @@ pub async fn set_project_dev_shell_cache(
     path: String,
     enabled: bool,
 ) -> ApiResult<DevShellCacheSetting> {
-    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
-    let project = access::readable(&state.db, &viewer.user().id, project_path.as_str()).await?;
-    if !crate::server::projects::can_maintain(&state.db, &project.id, viewer.user()).await? {
-        return Err(ApiError::forbidden(
-            "Only project maintainers can update binary cache settings",
-        ));
-    }
+    let refusal = "Only project maintainers can update binary cache settings";
+    let project = access::maintained(state, viewer.user(), &path, refusal).await?;
     state
         .db
         .execute_raw(statement(
@@ -852,6 +834,7 @@ mod tests {
     use crate::server::ci_manifest::parse_manifest;
     use crate::server::ci_manifest::tests::{hash_of, manifest, path_of};
     use crate::tests::create_project;
+    use crate::tests::execute;
     use crate::tests::fixture::ProjectFixture;
 
     /// An export of one NAR, built by `deriver`.
@@ -998,12 +981,12 @@ mod tests {
         )
         .await
         .unwrap();
-        db.execute_raw(statement(
+        execute(
+            db,
             "UPDATE sandbox_jobs SET status = 'passed', manifest = ? WHERE id = ?",
             [serde_json::to_string(&manifest).unwrap().into(), job.into()],
-        ))
-        .await
-        .unwrap();
+        )
+        .await;
         // Builds are ordered by milliseconds.
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
@@ -1048,9 +1031,7 @@ mod tests {
         // The evaluation of the tip failed.
         let failed = start_trunk(db, &project, 14).await;
         let end = "UPDATE sandbox_jobs SET status = 'failed' WHERE id = ?";
-        db.execute_raw(statement(end, [failed.into()]))
-            .await
-            .unwrap();
+        execute(db, end, [failed.into()]).await;
 
         // The package that trunk no longer has, and the two builds before the last ten.
         let refused = clean_binary_cache(&project, 10, 2).await.err().unwrap();
@@ -1088,9 +1069,7 @@ mod tests {
         let refused = clean_binary_cache(&project, 1, i64::MAX).await.err();
         assert_eq!(refused.unwrap().code, "cache_busy");
         let end = "UPDATE sandbox_jobs SET status = 'error' WHERE id = ?";
-        db.execute_raw(statement(end, [running.into()]))
-            .await
-            .unwrap();
+        execute(db, end, [running.into()]).await;
 
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cleaner = tokio::spawn({
@@ -1372,14 +1351,12 @@ mod tests {
         );
         // Outputs under ever new names are limited too, but not what trunk has.
         let manifest = manifest(&[(BUILD_SYSTEM, "app", &path_of("app.drv"))]);
-        f.state
-            .db
-            .execute_raw(statement(
-                "UPDATE sandbox_jobs SET manifest = ?",
-                [serde_json::to_string(&manifest).unwrap().into()],
-            ))
-            .await
-            .unwrap();
+        execute(
+            &f.state.db,
+            "UPDATE sandbox_jobs SET manifest = ?",
+            [serde_json::to_string(&manifest).unwrap().into()],
+        )
+        .await;
         let many = crate::server::cache_storage::MAX_PROJECT_CLOSURE_SNAPSHOTS;
         let names: Vec<_> = (0..=many)
             .map(|n| {

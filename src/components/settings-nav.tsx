@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { cn, prefersReducedMotion } from "@/lib/utils";
+import { cn, isPlainClick, prefersReducedMotion } from "@/lib/utils";
 
 /**
  * One section of a settings panel; `id` is the anchor the settings nav scrolls to. `badge` sits
@@ -24,7 +24,7 @@ export function SettingsSection({ id, title, badge, description, action, classNa
             <h2 id={`${id}-title`} className="font-semibold">{title}</h2>
             {badge}
           </div>
-          {description}
+          {description && <p className="text-caption text-muted-foreground">{description}</p>}
         </div>
         {action}
       </div>
@@ -105,7 +105,7 @@ export function SettingsNav({ label, base, sections, inPage = true, active }: {
         <a key={id} href={`${base}#${id}`} aria-current={current === id ? "location" : undefined}
           onClick={inPage ? (event) => {
             const section = document.getElementById(id);
-            if (!section || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+            if (!section || !isPlainClick(event)) return;
             event.preventDefault();
             // The click's own pointerdown has released the hold already; hold for this pick.
             held.current = true;

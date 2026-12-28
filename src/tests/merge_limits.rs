@@ -21,6 +21,8 @@ use shelter_proto::git;
 use shelter_proto::pb::RefKind;
 use treat::axum::http::StatusCode;
 
+use super::Answer as _;
+use super::Refusal as _;
 use super::fixture::ProjectFixture;
 use super::objects::{COMMIT_TIME, Objects, commit_body, object_id};
 use super::{router, update};
@@ -511,13 +513,9 @@ async fn large_merges_wait_for_memory() {
         .take(others[0], || true)
         .unwrap();
     let id = large.hex();
-    let refused = reads::diff(&state, &f.project_path(), &id)
+    reads::diff(&state, &f.project_path(), &id)
         .await
-        .unwrap_err();
-    assert_eq!(
-        (refused.status, refused.code),
-        (StatusCode::SERVICE_UNAVAILABLE, "merges_busy")
-    );
+        .refused(StatusCode::SERVICE_UNAVAILABLE, "merges_busy");
     project.caches().large_merges.give_back(others[0]);
     let view = reads::diff(&state, &f.project_path(), &id).await.unwrap();
     assert!(!view.too_complex && view.files.len() == 1);
@@ -595,12 +593,9 @@ async fn a_merge_past_the_limits_is_named_and_the_rest_is_read() {
         f.rest(&f.alice, "GET", resource, query, None).await
     };
     let id = hex::encode(&merge);
-    let (status, body) = read(&format!("diff/{id}"), &[]).await;
-    assert_eq!(
-        (status, &body["code"]),
-        (StatusCode::UNPROCESSABLE_ENTITY, &json!("too_complex")),
-        "{body}"
-    );
+    let body = read(&format!("diff/{id}"), &[])
+        .await
+        .refused(StatusCode::UNPROCESSABLE_ENTITY, "too_complex");
     assert!(
         body["message"].as_str().unwrap().contains("jj diff"),
         "{body}"
@@ -644,8 +639,7 @@ async fn a_merge_past_the_limits_is_named_and_the_rest_is_read() {
         .map(|commit| commit.commit_id)
         .collect();
     assert!(found.contains(&id), "{found:?}");
-    let (status, _) = read("files/hostile/f", &[]).await;
-    assert_eq!(status, StatusCode::OK);
+    read("files/hostile/f", &[]).await.ok();
 }
 
 /// A proposal that the server can't rebase says so in its gates and is refused, and another one in
@@ -676,8 +670,7 @@ async fn a_proposal_past_the_limits_blocks_only_itself() {
         let body = json!({ "title": bookmark, "source": { "bookmark": bookmark } });
         f.propose(&f.alice, body).await;
     }
-    let (status, detail) = f.rest(&f.dave, "GET", "proposals/1", &[], None).await;
-    assert_eq!(status, StatusCode::OK, "{detail}");
+    let detail = f.get(&f.dave, "proposals/1").await.ok();
     let gates = &detail["groups"][0]["gates"];
     assert_eq!(gates["mergeable"], false, "{detail}");
     assert_eq!(gates["complexity"]["satisfied"], false, "{detail}");
@@ -690,7 +683,7 @@ async fn a_proposal_past_the_limits_blocks_only_itself() {
         .find(|commit| commit["commit_id"] == hex::encode(&merge))
         .unwrap();
     assert!(changes.contains(&merge["change_id"]), "{gates}");
-    let (status, list) = f.rest(&f.dave, "GET", "proposals", &[], None).await;
+    let (status, list) = f.get(&f.dave, "proposals").await;
     assert_eq!(
         (status, list["proposals"].as_array().unwrap().len()),
         (StatusCode::OK, 2),
@@ -699,36 +692,23 @@ async fn a_proposal_past_the_limits_blocks_only_itself() {
 
     let land = async |number: u32, head: &Bytes, strategy: &str| {
         let body = json!({ "head_commit_id": hex::encode(head), "strategy": strategy });
-        f.rest(
-            &f.dave,
-            "POST",
-            &format!("proposals/{number}/merge"),
-            &[],
-            Some(body),
-        )
-        .await
+        f.post(&f.dave, &format!("proposals/{number}/merge"), body)
+            .await
     };
     for strategy in ["rebase", "squash"] {
-        let (status, refused) = land(1, &top, strategy).await;
-        assert_eq!(
-            (status, &refused["code"]),
-            (StatusCode::CONFLICT, &json!("not_mergeable")),
-            "{refused}"
-        );
+        let refused = land(1, &top, strategy)
+            .await
+            .refused(StatusCode::CONFLICT, "not_mergeable");
         assert!(
             refused["message"].as_str().unwrap().contains("too complex"),
             "{refused}"
         );
     }
-    let (status, merged) = land(2, &good, "rebase").await;
-    assert_eq!(status, StatusCode::OK, "{merged}");
+    land(2, &good, "rebase").await.ok();
     assert_ne!(f.target(RefKind::Bookmark, "main").await.unwrap(), trunk);
     // Moving on, the refused one can be closed.
     let body = json!({ "state": "closed" });
-    let (status, closed) = f
-        .rest(&f.alice, "PATCH", "proposals/1", &[], Some(body))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{closed}");
+    f.patch(&f.alice, "proposals/1", body).await.ok();
 }
 
 /// That files are too large to merge only shows when it is tried: nothing lands, with the reason. A
@@ -750,8 +730,7 @@ async fn a_rebase_that_turns_out_too_large_leaves_the_squash() {
         update("side", None, Some(&side)),
     ];
     f.push(history.objects, updates).await;
-    f.configure(|row| row.trunk_merge_approvals_required = Set(0))
-        .await;
+    f.require_approvals(0).await;
     let body = json!({ "title": "Side", "source": { "bookmark": "side" } });
     f.propose(&f.alice, body).await;
     let limits = Limits {
@@ -778,8 +757,7 @@ async fn a_rebase_that_turns_out_too_large_leaves_the_squash() {
     }
     assert_eq!(f.target(RefKind::Bookmark, "main").await.unwrap(), trunk);
     for dry_run in ["true", "false"] {
-        let reply = merge("squash", dry_run).await;
-        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        merge("squash", dry_run).await.expect(StatusCode::OK);
     }
     assert_ne!(f.target(RefKind::Bookmark, "main").await.unwrap(), trunk);
 }
@@ -801,8 +779,7 @@ async fn trees_read_ahead_do_not_hold_up_a_file() {
     let root = objects.tree_entries(&entries);
     let commit = objects.commit(1, &[], &root, "all");
     let f = ProjectFixture::new(PATH).await;
-    f.push(objects, vec![update("main", None, Some(&commit))])
-        .await;
+    f.push_new(objects, &[("main", &commit)]).await;
     // Nothing is cached, and every read goes to the store.
     let snapshot = snapshot(&f, |limits| {
         limits.whole_pack_cache_limit = 0;
@@ -849,7 +826,12 @@ async fn a_filter_ends_with_its_job() {
     let reply = tokio::time::timeout(Duration::from_secs(60), read)
         .await
         .expect("the job stops");
-    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{:?}",
+        reply.body
+    );
     assert_eq!(reply.json()["code"], "timeout");
 }
 
@@ -886,7 +868,7 @@ async fn wide_conflicts_of_many_files_are_refused() {
     let started = std::time::Instant::now();
     for (resource, commit) in [("diff", &one), ("conflicts", &one), ("diff", &merge)] {
         let resource = format!("{resource}/{}", hex::encode(commit));
-        let (status, body) = f.rest(&f.alice, "GET", &resource, &[], None).await;
+        let (status, body) = f.get(&f.alice, &resource).await;
         assert_eq!(
             (status, &body["code"]),
             (StatusCode::UNPROCESSABLE_ENTITY, &json!("too_complex")),
@@ -895,8 +877,7 @@ async fn wide_conflicts_of_many_files_are_refused() {
     }
     assert!(started.elapsed() < Duration::from_secs(20));
     let resource = format!("conflicts/{}", hex::encode(&few));
-    let (status, body) = f.rest(&f.alice, "GET", &resource, &[], None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    f.get(&f.alice, &resource).await.ok();
 }
 
 /// A patch shows whole lines, so nothing compares the words in them.
@@ -913,8 +894,7 @@ async fn long_lines_of_hostile_words_are_shown() {
     let top = history.file(&[&base], &new);
     let f = pushed(history, "main", &top).await;
     let resource = format!("diff/{}", hex::encode(&top));
-    let (status, body) = f.rest(&f.alice, "GET", &resource, &[], None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = f.get(&f.alice, &resource).await.ok();
     let file = &body["files"][0];
     assert_eq!(
         (&file["additions"], &file["deletions"]),
@@ -1004,14 +984,15 @@ async fn one_file_takes_bounded_memory() {
     let f = pushed(history, "side", &labeled).await;
     for commit in [&two, &marker, &labeled] {
         let resource = format!("diff/{}", hex::encode(commit));
-        let (status, body) = f.rest(&f.alice, "GET", &resource, &[], None).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        let body = f.get(&f.alice, &resource).await.ok();
         assert_eq!(body["files"][0]["tooLarge"], true, "{resource}");
     }
     let resource = format!("conflicts/{}/f", hex::encode(&labeled));
-    let reply = f.rest_reply(&f.alice, "GET", &resource, &[], None).await;
-    assert_eq!(reply.status, StatusCode::OK);
-    assert!(reply.body.len() < 20 << 20, "{}", reply.body.len());
+    let body = f
+        .rest_reply(&f.alice, "GET", &resource, &[], None)
+        .await
+        .expect(StatusCode::OK);
+    assert!(body.len() < 20 << 20, "{}", body.len());
 }
 
 /// The patches of a diff share one budget. Those after it are only counted.

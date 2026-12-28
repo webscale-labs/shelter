@@ -3,7 +3,7 @@
 import { FormErrors, useForm } from "@treatjs/react";
 import { setUpWiki } from "$/wiki";
 
-import { HiddenFields } from "@/components/hidden-fields";
+import { ActionForm } from "@/components/action-form";
 import { cloneCommand, useProjectAddress } from "@/components/shell/clone";
 import { Button } from "@/components/ui/button";
 import { Snippet } from "@/components/ui/snippet";
@@ -16,14 +16,12 @@ import { shellPath, shellWord } from "@/lib/commands";
 export function SetUpWiki({ path, label }: { path: string; label: string }) {
   const form = useForm(setUpWiki, { initial: { path } });
   return (
-    <form {...form.props} className="flex flex-col items-center gap-2">
-      {form.hidden}
-      <HiddenFields fields={[form.fields.path]} />
+    <ActionForm form={form} fields={[form.fields.path]} className="flex flex-col items-center gap-2">
       <Button type="submit" size="lg" disabled={form.pending} status={form.pending ? "loading" : undefined}>
         {label}
       </Button>
       <FormErrors form={form} className="text-caption text-destructive" />
-    </form>
+    </ActionForm>
   );
 }
 

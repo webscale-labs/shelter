@@ -6,13 +6,15 @@ use shelter_proto::pb;
 use treat::axum::Router;
 use treat::axum::http::StatusCode;
 
+use super::Answer as _;
+use super::Refusal as _;
 use super::fixture::ProjectFixture;
 use super::objects::git_commit;
 use super::subprojects::create_wiki;
 use super::{
     TestUser, call, call_err, commit_count, create_project, delete_project, get, parse_fetch,
-    project_uri, push_pack, push_request, send_as, server, storage_id, update, user_with_token,
-    view,
+    project_uri, push_main, push_pack, push_request, send_as, server, storage_id, update,
+    user_with_token, view,
 };
 use crate::server::accounts::{self, AccountChange};
 use crate::server::enums::ProjectRole;
@@ -24,8 +26,9 @@ use crate::server::settings_deletion::{DELETION_DELAY, delete_due, schedule_dele
 use crate::server::storage::{ProjectPath, now_millis};
 
 async fn patch(app: &Router, path: &str, request: pb::UpdateProjectRequest) -> pb::ProjectInfo {
-    let (status, body) = call(app, "PATCH", &project_uri(path), request.encode_to_vec()).await;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let body = call(app, "PATCH", &project_uri(path), request.encode_to_vec())
+        .await
+        .ok();
     pb::ProjectInfo::decode(body).unwrap()
 }
 
@@ -39,22 +42,20 @@ async fn patch_err(
 }
 
 async fn info(app: &Router, path: &str) -> pb::ProjectInfo {
-    let (status, body) = call(app, "GET", &project_uri(path), Vec::new()).await;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let body = call(app, "GET", &project_uri(path), Vec::new()).await.ok();
     pb::ProjectInfo::decode(body).unwrap()
 }
 
 async fn not_found(app: &Router, path: &str) {
-    let (status, error) = call_err(app, "GET", &project_uri(path), Vec::new()).await;
-    assert_eq!(
-        (status, error.code.as_str()),
-        (StatusCode::NOT_FOUND, "project_not_found")
-    );
+    call_err(app, "GET", &project_uri(path), Vec::new())
+        .await
+        .refused(StatusCode::NOT_FOUND, "project_not_found");
 }
 
 async fn list(app: &Router) -> Vec<String> {
-    let (status, body) = call(app, "GET", "/api/shelter/v1/projects", Vec::new()).await;
-    assert_eq!(status, StatusCode::OK);
+    let body = call(app, "GET", "/api/shelter/v1/projects", Vec::new())
+        .await
+        .ok();
     let list = pb::ProjectList::decode(body).unwrap();
     list.projects
         .into_iter()
@@ -70,8 +71,7 @@ async fn fetch_commits(app: &Router, path: &str, haves: Vec<Bytes>) -> usize {
         ..Default::default()
     };
     let uri = format!("{}/fetch", project_uri(path));
-    let (status, body) = call(app, "POST", &uri, request.encode_to_vec()).await;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let body = call(app, "POST", &uri, request.encode_to_vec()).await.ok();
     commit_count(&parse_fetch(&body).1)
 }
 
@@ -206,13 +206,7 @@ async fn pushes_in_flight_continue_after_an_edit_and_fail_after_a_move() {
     let (_store, state, app) = server().await;
     create_project(&app, "alice/demo").await;
     let (pack, first) = git_commit("first", &[], &[("a.txt", b"a\n", None)]);
-    push_pack(
-        &app,
-        "alice/demo",
-        pack,
-        vec![update("main", None, Some(&first))],
-    )
-    .await;
+    push_main(&app, "alice/demo", pack, &first).await;
     let key = ProjectPath::parse("alice/demo").unwrap();
 
     // A push through the state loaded before an edit lands after the edit's operation.
@@ -244,25 +238,19 @@ async fn pushes_in_flight_continue_after_an_edit_and_fail_after_a_move() {
     };
     assert_eq!(patch(&app, "alice/demo", request).await.op_seq, 4);
     let (pack, third) = git_commit("third", &[], &[("c.txt", b"c\n", None)]);
-    let err = push::push(
+    push::push(
         &project,
         push_request(pack.clone(), vec![update("third", None, Some(&third))]),
         &Default::default(),
     )
     .await
-    .unwrap_err();
-    assert_eq!(
-        (err.status, err.code),
-        (StatusCode::NOT_FOUND, "project_not_found")
-    );
+    .refused(StatusCode::NOT_FOUND, "project_not_found");
     let uri = format!("{}/push", project_uri("alice/demo"));
     let request =
         push_request(pack.clone(), vec![update("third", None, Some(&third))]).encode_to_vec();
-    let (status, error) = call_err(&app, "POST", &uri, request).await;
-    assert_eq!(
-        (status, error.code.as_str()),
-        (StatusCode::NOT_FOUND, "project_not_found")
-    );
+    call_err(&app, "POST", &uri, request)
+        .await
+        .refused(StatusCode::NOT_FOUND, "project_not_found");
     push_pack(
         &app,
         "alice/moved",
@@ -278,13 +266,7 @@ async fn moves_keep_the_project() {
     let (_store, _, app) = server().await;
     let created = create_project(&app, "alice/demo").await;
     let (pack, first) = git_commit("first", &[], &[("a.txt", b"a\n", None)]);
-    push_pack(
-        &app,
-        "alice/demo",
-        pack,
-        vec![update("main", None, Some(&first))],
-    )
-    .await;
+    push_main(&app, "alice/demo", pack, &first).await;
     // A clone snapshot of the view, which the moved project keeps serving.
     assert_eq!(fetch_commits(&app, "alice/demo", vec![]).await, 1);
     let view_before = view(&app, "alice/demo").await;
@@ -425,17 +407,14 @@ async fn guards_protect_updates_and_deletes() {
 
     // Existence is checked first, then the guard's form, then whether it matches, and only
     // then the fields (§5.13.1, §5.14).
-    let (status, error) = call_err(
+    call_err(
         &app,
         "DELETE",
         &format!("{}?project_id=zz", project_uri("alice/missing")),
         vec![],
     )
-    .await;
-    assert_eq!(
-        (status, error.code.as_str()),
-        (StatusCode::NOT_FOUND, "project_not_found")
-    );
+    .await
+    .refused(StatusCode::NOT_FOUND, "project_not_found");
     let malformed = |path: &str, project_id: Bytes| pb::UpdateProjectRequest {
         project_id,
         path: Some(path.into()),
@@ -487,8 +466,9 @@ async fn guards_protect_updates_and_deletes() {
         assert_eq!((status, error.code.as_str()), expected);
     }
     assert_eq!(store.storage.deletion_at(id).await.unwrap(), due);
-    let (status, _) = call(&app, "DELETE", &delete(format!("/deletion{own}")), vec![]).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    call(&app, "DELETE", &delete(format!("/deletion{own}")), vec![])
+        .await
+        .expect(StatusCode::NO_CONTENT);
     assert_eq!(store.storage.deletion_at(id).await.unwrap(), None);
 }
 
@@ -522,11 +502,8 @@ async fn deletes_wait_and_can_be_cancelled() {
     // A maintainer is enough, as in the settings, and so is any role above.
     for user in [&maintainer, &admin, &f.alice, &f.dave] {
         let now = now_millis();
-        let reply = delete(user, "").await;
-        assert_eq!(reply.status, StatusCode::ACCEPTED);
-        let due = pb::ProjectDeletion::decode(reply.body)
-            .unwrap()
-            .delete_at_millis;
+        let body = delete(user, "").await.expect(StatusCode::ACCEPTED);
+        let due = pb::ProjectDeletion::decode(body).unwrap().delete_at_millis;
         assert_eq!(at().await, Some(due));
         let late = due - now - DELETION_DELAY.num_milliseconds();
         assert!((0..60_000).contains(&late), "{late}");
@@ -569,11 +546,10 @@ async fn deletes_wait_and_can_be_cancelled() {
 
     // The wiki by itself leaves the project; the project takes a new wiki along.
     let uri = project_uri("alice/demo+wiki");
-    let reply = send_as(&f.app, "DELETE", &uri, Some(&maintainer.bearer()), vec![]).await;
-    assert_eq!(reply.status, StatusCode::ACCEPTED);
-    let due = pb::ProjectDeletion::decode(reply.body)
-        .unwrap()
-        .delete_at_millis;
+    let body = send_as(&f.app, "DELETE", &uri, Some(&maintainer.bearer()), vec![])
+        .await
+        .expect(StatusCode::ACCEPTED);
+    let due = pb::ProjectDeletion::decode(body).unwrap().delete_at_millis;
     assert_eq!(delete_due(&f.state, due).await.unwrap().len(), 1);
     assert!(info(&f.app, "alice/demo").await.subprojects.is_empty());
     create_wiki(&f.state, "alice/demo").await;
@@ -583,8 +559,9 @@ async fn deletes_wait_and_can_be_cancelled() {
     for path in ["alice/demo", "alice/demo+wiki"] {
         not_found(&f.app, path).await;
     }
-    let gone = delete(&f.alice, "/deletion").await;
-    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    delete(&f.alice, "/deletion")
+        .await
+        .expect(StatusCode::NOT_FOUND);
 }
 
 /// A schedule holds only while who asked for it may still delete the project.
@@ -597,9 +574,10 @@ async fn a_deletion_ends_with_the_rights_of_who_scheduled_it() {
         .await;
     let uri = project_uri("alice/demo");
     let delete = async |user: &TestUser| {
-        let reply = send_as(&f.app, "DELETE", &uri, Some(&user.bearer()), vec![]).await;
-        assert_eq!(reply.status, StatusCode::ACCEPTED);
-        let deletion = pb::ProjectDeletion::decode(reply.body).unwrap();
+        let body = send_as(&f.app, "DELETE", &uri, Some(&user.bearer()), vec![])
+            .await
+            .expect(StatusCode::ACCEPTED);
+        let deletion = pb::ProjectDeletion::decode(body).unwrap();
         deletion.delete_at_millis
     };
     let shown = async |viewer: &TestUser| {
@@ -644,19 +622,12 @@ async fn deletes_release_everything_and_free_the_path() {
     create_project(&app, "bob/tools").await;
     let project = storage_id(&created);
     let (pack, first) = git_commit("first", &[], &[("a.txt", b"a\n", None)]);
-    push_pack(
-        &app,
-        "alice/demo",
-        pack,
-        vec![update("main", None, Some(&first))],
-    )
-    .await;
+    push_main(&app, "alice/demo", pack, &first).await;
     assert_eq!(fetch_commits(&app, "alice/demo", vec![]).await, 1);
     // An upload that no push published yet.
     let (pending, _) = git_commit("pending", &[], &[("p.txt", b"p\n", None)]);
     let packs_uri = format!("{}/packs", project_uri("alice/demo"));
-    let (status, body) = call(&app, "POST", &packs_uri, pending).await;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
+    call(&app, "POST", &packs_uri, pending).await.ok();
     let packs = store.pack_ids(project).await;
     assert_eq!(packs.len(), 2);
     assert_eq!(store.clone_count(project).await, 1);
@@ -670,11 +641,9 @@ async fn deletes_release_everything_and_free_the_path() {
 
     delete_project(&state, "alice/demo").await;
     not_found(&app, "alice/demo").await;
-    let (status, error) = call_err(&app, "DELETE", &project_uri("alice/demo"), vec![]).await;
-    assert_eq!(
-        (status, error.code.as_str()),
-        (StatusCode::NOT_FOUND, "project_not_found")
-    );
+    call_err(&app, "DELETE", &project_uri("alice/demo"), vec![])
+        .await
+        .refused(StatusCode::NOT_FOUND, "project_not_found");
     assert_eq!(list(&app).await, ["bob/tools"]);
 
     // Its records are gone and its packs and snapshots released, published or not.
@@ -708,13 +677,7 @@ async fn requests_in_flight_on_a_deleted_project_fail_with_project_not_found() {
     let (_store, state, app) = server().await;
     create_project(&app, "alice/demo").await;
     let (pack, first) = git_commit("first", &[], &[("a.txt", b"a\n", None)]);
-    push_pack(
-        &app,
-        "alice/demo",
-        pack,
-        vec![update("main", None, Some(&first))],
-    )
-    .await;
+    push_main(&app, "alice/demo", pack, &first).await;
     let (uploaded, second) = git_commit("second", &[], &[("b.txt", b"b\n", None)]);
     let packs_uri = format!("{}/packs", project_uri("alice/demo"));
     let (status, body) = call(&app, "POST", &packs_uri, uploaded).await;
@@ -783,11 +746,9 @@ async fn patch_and_delete_only_apply_to_projects() {
                 "{method} {uri}"
             );
         }
-        let (status, error) = call_err(&app, method, &project_uri("solo"), vec![]).await;
-        assert_eq!(
-            (status, error.code.as_str()),
-            (StatusCode::BAD_REQUEST, "bad_project_path")
-        );
+        call_err(&app, method, &project_uri("solo"), vec![])
+            .await
+            .refused(StatusCode::BAD_REQUEST, "bad_project_path");
     }
     info(&app, "alice/demo").await;
 }
@@ -803,11 +764,9 @@ async fn long_descriptions_are_refused() {
         description: long.clone(),
         ..Default::default()
     };
-    let (status, error) = call_err(&app, "POST", &project_uri(path), create.encode_to_vec()).await;
-    assert_eq!(
-        (status, &*error.code),
-        (StatusCode::BAD_REQUEST, "bad_description")
-    );
+    call_err(&app, "POST", &project_uri(path), create.encode_to_vec())
+        .await
+        .refused(StatusCode::BAD_REQUEST, "bad_description");
     create_project(&app, path).await;
     let describe = |description: &str| pb::UpdateProjectRequest {
         description: Some(description.to_owned()),
@@ -815,9 +774,7 @@ async fn long_descriptions_are_refused() {
     };
     patch(&app, path, describe(&long[1..])).await;
     let body = describe(&long).encode_to_vec();
-    let (status, error) = call_err(&app, "PATCH", &project_uri(path), body).await;
-    assert_eq!(
-        (status, &*error.code),
-        (StatusCode::BAD_REQUEST, "bad_description")
-    );
+    call_err(&app, "PATCH", &project_uri(path), body)
+        .await
+        .refused(StatusCode::BAD_REQUEST, "bad_description");
 }

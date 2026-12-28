@@ -24,7 +24,7 @@ use crate::server::ci_schedules::{self, ScheduleWhen};
 use crate::server::ci_shelter_pins::{OutputAudience, require_ci_output};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::project_data::ProjectFiles;
-use crate::server::query::statement;
+use crate::server::query::{scalar, statement};
 use crate::server::storage::now_millis;
 use crate::server::typeid::{ProjectId, UserId};
 
@@ -126,9 +126,8 @@ pub struct UpdateReproducibilityConfig {
     pub day_of_week: Option<i32>,
 }
 
-pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    for sql in [
-        "CREATE TABLE IF NOT EXISTS shelter_reproducibility_results (
+pub(crate) const SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS shelter_reproducibility_results (
              id INTEGER PRIMARY KEY,
              project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
              commit_id TEXT NOT NULL,
@@ -148,13 +147,9 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              checked_at INTEGER NOT NULL,
              expires_at INTEGER NOT NULL
          )",
-        "CREATE INDEX IF NOT EXISTS shelter_repro_project_output
+    "CREATE INDEX IF NOT EXISTS shelter_repro_project_output
          ON shelter_reproducibility_results (project_id, system, output_name, id)",
-    ] {
-        db.execute_raw(statement(sql, [])).await?;
-    }
-    Ok(())
-}
+];
 
 /// The directory with the NARs of the result `id`, named by [`nar_file`].
 fn result_dir(data_dir: &Path, project: &ProjectId, id: i64) -> PathBuf {
@@ -246,35 +241,33 @@ pub(crate) async fn record(
     }
     let now = now_millis();
     for name in rebuilt.names {
-        let id: i64 = state
-            .db
-            .query_one_raw(statement(
-                "INSERT INTO shelter_reproducibility_results
-                     (project_id, commit_id, system, output_kind, output_name, drv_path, store_path,
-                      status, outputs_json, diff_files_json, diff_truncated, nar_bytes, log,
-                      checked_at, expires_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-                [
-                    rebuilt.project.as_str().into(),
-                    rebuilt.commit.into(),
-                    rebuilt.system.into(),
-                    rebuilt.kind.into(),
-                    name.as_str().into(),
-                    outcome.derivation.as_str().into(),
-                    store_path.into(),
-                    status.into(),
-                    serde_json::to_string(&outputs)?.into(),
-                    serde_json::to_string(&diff)?.into(),
-                    truncated.into(),
-                    bytes.into(),
-                    log.into(),
-                    now.into(),
-                    now.saturating_add(REPRO_NAR_TTL_MS).into(),
-                ],
-            ))
-            .await?
-            .context("the result has no ID")?
-            .try_get_by_index(0)?;
+        let id: Option<i64> = scalar(
+            &state.db,
+            "INSERT INTO shelter_reproducibility_results
+                 (project_id, commit_id, system, output_kind, output_name, drv_path, store_path,
+                  status, outputs_json, diff_files_json, diff_truncated, nar_bytes, log,
+                  checked_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            [
+                rebuilt.project.as_str().into(),
+                rebuilt.commit.into(),
+                rebuilt.system.into(),
+                rebuilt.kind.into(),
+                name.as_str().into(),
+                outcome.derivation.as_str().into(),
+                store_path.into(),
+                status.into(),
+                serde_json::to_string(&outputs)?.into(),
+                serde_json::to_string(&diff)?.into(),
+                truncated.into(),
+                bytes.into(),
+                log.into(),
+                now.into(),
+                now.saturating_add(REPRO_NAR_TTL_MS).into(),
+            ],
+        )
+        .await?;
+        let id = id.context("the result has no ID")?;
         if files.is_empty() {
             continue;
         }
@@ -376,12 +369,9 @@ pub(crate) async fn purge(state: &AppState, now: i64) -> anyhow::Result<usize> {
 
 /// Deletes expired NARs every hour.
 pub(crate) fn spawn_janitor(state: AppState) {
-    state.background.clone().every(PURGE_INTERVAL, move || {
-        let state = state.clone();
-        async move {
-            if let Err(error) = purge(&state, now_millis()).await {
-                tracing::warn!("could not delete expired reproducibility NARs: {error:#}");
-            }
+    state.every(PURGE_INTERVAL, |state| async move {
+        if let Err(error) = purge(&state, now_millis()).await {
+            tracing::warn!("could not delete expired reproducibility NARs: {error:#}");
         }
     });
 }
@@ -414,16 +404,10 @@ pub(crate) async fn open_nar(
     rebuilt: bool,
 ) -> ApiResult<tokio::fs::File> {
     let missing = || ApiError::not_found("nar_not_found", "This NAR is not kept any more");
-    let commit: String = state
-        .db
-        .query_one_raw(statement(
-            "SELECT commit_id FROM shelter_reproducibility_results
-             WHERE id = ? AND project_id = ? AND nar_bytes > 0",
-            [id.into(), project.as_str().into()],
-        ))
-        .await?
-        .ok_or_else(missing)?
-        .try_get_by_index(0)?;
+    let sql = "SELECT commit_id FROM shelter_reproducibility_results
+               WHERE id = ? AND project_id = ? AND nar_bytes > 0";
+    let commit = scalar(&state.db, sql, [id.into(), project.as_str().into()]).await?;
+    let commit: String = commit.ok_or_else(missing)?;
     require_ci_output(state, Some(viewer), project, &commit).await?;
     let path = result_dir(&state.data_dir, project, id).join(nar_file(index, rebuilt));
     match tokio::fs::File::open(path).await {
@@ -611,8 +595,7 @@ pub async fn project_reproducibility(
     viewer: Extract<SignedIn>,
     path: String,
 ) -> ApiResult<ProjectReproducibilityView> {
-    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
-    let project_row = access::readable(&state.db, &viewer.user().id, project_path.as_str()).await?;
+    let project_row = access::readable_path(state, &viewer.user().id, &path).await?;
     get_reproducibility_inner(state, &viewer.user().id, &project_row.id, &project_row.path).await
 }
 
@@ -907,6 +890,7 @@ fn diff_nars(original: impl Read, rebuilt: impl Read) -> anyhow::Result<Vec<Repr
 mod tests {
     use super::*;
     use crate::server::proposals::rows;
+    use crate::tests::execute;
     use crate::tests::fixture::ProjectFixture;
 
     fn text(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -1155,11 +1139,7 @@ mod tests {
             commit.as_str().into(),
             manifest.into(),
         ];
-        f.state
-            .db
-            .execute_raw(statement(trunk, values))
-            .await
-            .unwrap();
+        execute(&f.state.db, trunk, values).await;
         let shown = view().await.results;
         assert_eq!((shown.len(), &*shown[0].output_name), (1, "app"));
     }

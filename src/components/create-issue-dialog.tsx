@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { navigate } from "@treatjs/client";
 import { FormErrors, useField, useFieldArray, useForm, type ValueFields } from "@treatjs/react";
 import { createIssue, relatedIssues, type IssueAnswerInput, type IssueField, type IssueTemplate, type RelatedIssue } from "$/issues";
-import { HiddenFields } from "@/components/hidden-fields";
+import { ActionForm, HiddenFields } from "@/components/action-form";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogEyebrow, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -63,12 +63,10 @@ export function CreateIssueDialog({ path, templates, initial, back }: { path: st
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next && !form.pending) close(); }}>
       <DialogContent className="max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-[480px] overflow-y-auto">
-        <form {...form.props} onSubmit={(event) => {
+        <ActionForm form={form} fields={[form.fields.path, form.fields.template, form.fields.body]} onSubmit={(event) => {
           if (step !== 3) { event.preventDefault(); return; }
           form.props.onSubmit(event);
         }} className="flex flex-col gap-5">
-          {form.hidden}
-          <HiddenFields fields={[form.fields.path, form.fields.template, form.fields.body]} />
           {answers.items.map((item) => (
             <HiddenFields key={item.key} fields={[item.fields.label, item.fields.text]} checks={[item.fields.checked]} />
           ))}
@@ -133,7 +131,7 @@ export function CreateIssueDialog({ path, templates, initial, back }: { path: st
                 : <Button key="continue" type="button" variant="primary" disabled={step === 2 && !canReview} onClick={() => setStep(step + 1)}>Continue</Button>}
             </div>
           </DialogFooter>
-        </form>
+        </ActionForm>
       </DialogContent>
     </Dialog>
   );

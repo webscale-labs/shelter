@@ -12,6 +12,8 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
+use jj_cli::command_error::{CommandError, user_error};
+
 static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -29,6 +31,11 @@ pub async fn net<F: Future>(future: F) -> F::Output {
         future.as_mut().poll(cx)
     })
     .await
+}
+
+/// [`net`] of a request whose failure is the command's.
+pub async fn ask<T>(request: impl Future<Output = anyhow::Result<T>>) -> Result<T, CommandError> {
+    net(request).await.map_err(user_error)
 }
 
 /// Waits for `duration`. A timer made outside [`net`] would panic.

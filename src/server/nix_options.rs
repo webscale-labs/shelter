@@ -27,6 +27,8 @@ use crate::server::repo::backend::ShelterBackend;
 use crate::server::repo::files;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
+use crate::server::symbols::node_text;
+use crate::server::text::truncated;
 use crate::server::typeid::UserId;
 
 const MAX_NIX_FILES: usize = 64;
@@ -341,21 +343,9 @@ fn parse_mk_option_call(
     Some(option)
 }
 
-fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
-    node.utf8_text(source.as_bytes()).unwrap_or("")
-}
-
 fn compact_expr(node: Node<'_>, source: &str, max_len: usize) -> String {
     let words: Vec<&str> = node_text(node, source).split_whitespace().collect();
-    shorten(words.join(" "), max_len)
-}
-
-fn shorten(mut text: String, max_len: usize) -> String {
-    if text.len() > max_len {
-        text.truncate(text.floor_char_boundary(max_len.saturating_sub(3)));
-        text.push_str("...");
-    }
-    text
+    truncated(words.join(" "), max_len)
 }
 
 fn unquote_nix_string(node: Node<'_>, source: &str) -> Option<String> {
@@ -366,7 +356,7 @@ fn unquote_nix_string(node: Node<'_>, source: &str) -> Option<String> {
         None => quoted("\"")?.replace("\\n", " ").replace("\\\"", "\""),
     };
     let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!words.is_empty()).then(|| shorten(words, MAX_DESCRIPTION))
+    (!words.is_empty()).then(|| truncated(words, MAX_DESCRIPTION))
 }
 
 #[cfg(test)]

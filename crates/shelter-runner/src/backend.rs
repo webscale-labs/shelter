@@ -1,37 +1,15 @@
 //! The sandbox that a runner's jobs run in ([`SandboxBackend`], [`SandboxSession`]), and the one with
 //! Playpen's microVMs ([`PlaypenBackend`]). Tests have another one.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use shelter_effects::Executor;
-use shelter_proto::pins::{ExtraFetchHost, SourcePins};
+use shelter_effects::{Executor, SessionInputs};
 #[cfg(doc)]
 use shelter_proto::runner::ReproOutput;
-use shelter_proto::runner::{
-    CacheClear, CredentialHit, FetchCredentialsRef, ReproOutcome, RunnerJobStatus, ScipBuild,
-};
+use shelter_proto::runner::{CacheClear, CredentialHit, ReproOutcome, RunnerJobStatus, ScipBuild};
 use tokio::io::AsyncWrite;
-
-/// A host-exported pinned tree verified against `nar_hash` inside the offline VM.
-pub struct PinnedTreeInput {
-    pub path: PathBuf,
-    pub nar_hash: String,
-}
-
-/// Parameters required to start an isolated sandbox session for a single job.
-pub struct BackendSessionSpec<'a> {
-    pub source: &'a Path,
-    pub pins: &'a SourcePins,
-    pub pinned_trees: &'a [PinnedTreeInput],
-    pub extra_fetch_hosts: &'a [ExtraFetchHost],
-    pub fetch_credentials: Option<&'a FetchCredentialsRef>,
-    /// The project's build cache.
-    pub cache: &'a str,
-    /// Whether the session also saves its builds there.
-    pub saves_builds: bool,
-}
 
 /// Successful flake/Tack manifest evaluation result.
 #[derive(Clone, Debug)]
@@ -79,8 +57,8 @@ pub trait SandboxBackend: Send + Sync {
     /// Deletes the build caches that `clear` covers, once the jobs that use them are over. Blocks.
     fn clear_caches(&self, clear: &CacheClear) -> anyhow::Result<()>;
 
-    /// Starts an isolated session with `spec.source` mounted read-only and locked inputs imported.
-    async fn start(&self, spec: BackendSessionSpec<'_>) -> anyhow::Result<Box<dyn SandboxSession>>;
+    /// Starts an isolated session with the locked inputs imported.
+    async fn start(&self, inputs: SessionInputs<'_>) -> anyhow::Result<Box<dyn SandboxSession>>;
 
     /// Runs effects, in VMs of their own that have a network. `None` if this sandbox cannot.
     fn executor(&self) -> Option<&Executor> {
@@ -155,27 +133,15 @@ mod playpen_backend {
 
     use anyhow::Context as _;
     use async_trait::async_trait;
-    use playpen_nix::{CacheScope, CheckOptions, CheckStatus, NixSession, PinnedTree};
-    use shelter_effects::nix::{self, Sandbox, SessionInputs, credential_hits};
-    use shelter_effects::{Executor, SandboxConfig};
-    use shelter_proto::runner::{
-        CacheClear, CredentialHit, ReproOutcome, RunnerJobStatus, ScipBuild,
-    };
+    use playpen_nix::{CheckOptions, NixSession};
+    use shelter_effects::nix::{self, Sandbox, credential_hits, job_status};
+    use shelter_effects::{Executor, SandboxConfig, SessionInputs};
+    use shelter_proto::runner::{CacheClear, CredentialHit, ReproOutcome, ScipBuild};
     use tokio::io::AsyncWrite;
 
     use super::{
-        BackendSessionSpec, CheckOutcome, EvalFailure, EvalOutput, ProgressCallback,
-        SandboxBackend, SandboxSession,
+        CheckOutcome, EvalFailure, EvalOutput, ProgressCallback, SandboxBackend, SandboxSession,
     };
-
-    fn map_status(status: CheckStatus) -> RunnerJobStatus {
-        match status {
-            CheckStatus::Passed => RunnerJobStatus::Passed,
-            CheckStatus::Failed => RunnerJobStatus::Failed,
-            CheckStatus::TimedOut => RunnerJobStatus::TimedOut,
-            CheckStatus::Error => RunnerJobStatus::Error,
-        }
-    }
 
     pub struct PlaypenBackend {
         sandbox: Sandbox,
@@ -226,28 +192,9 @@ mod playpen_backend {
 
         async fn start(
             &self,
-            spec: BackendSessionSpec<'_>,
+            inputs: SessionInputs<'_>,
         ) -> anyhow::Result<Box<dyn SandboxSession>> {
-            let trees = spec.pinned_trees.iter().map(|tree| PinnedTree {
-                path: tree.path.clone(),
-                nar_hash: tree.nar_hash.clone(),
-            });
-            let trees: Vec<_> = trees.collect();
-            let project = spec.cache.to_owned();
-            let cache = if spec.saves_builds {
-                CacheScope::ReadWrite { project }
-            } else {
-                CacheScope::Read { project }
-            };
-            let session = self.sandbox.start(SessionInputs {
-                source: spec.source,
-                pins: spec.pins,
-                pinned_trees: &trees,
-                extra_fetch_hosts: spec.extra_fetch_hosts,
-                fetch_credentials: spec.fetch_credentials,
-                cache: &cache,
-            });
-            Ok(Box::new(PlaypenSession(session.await?)))
+            Ok(Box::new(PlaypenSession(self.sandbox.start(inputs).await?)))
         }
 
         fn executor(&self) -> Option<&Executor> {
@@ -273,7 +220,7 @@ mod playpen_backend {
                     peak_rss_bytes: eval.eval_peak_rss_bytes,
                 }),
                 Err(fail) => Err(EvalFailure {
-                    status: map_status(fail.status),
+                    status: job_status(fail.status),
                     message: fail.message,
                 }),
             }
@@ -304,7 +251,7 @@ mod playpen_backend {
                 .as_ref()
                 .and_then(|g| serde_json::to_string(g).ok());
             CheckOutcome {
-                status: map_status(outcome.status),
+                status: job_status(outcome.status),
                 log: outcome.log,
                 report_json,
                 graph_json,
@@ -376,10 +323,10 @@ mod no_backend {
     use std::path::Path;
 
     use async_trait::async_trait;
-    use shelter_effects::SandboxConfig;
+    use shelter_effects::{SandboxConfig, SessionInputs};
     use shelter_proto::runner::{CacheClear, CredentialHit};
 
-    use super::{BackendSessionSpec, SandboxBackend, SandboxSession};
+    use super::{SandboxBackend, SandboxSession};
 
     pub enum PlaypenBackend {}
 
@@ -411,10 +358,7 @@ mod no_backend {
             match *self {}
         }
 
-        async fn start(
-            &self,
-            _: BackendSessionSpec<'_>,
-        ) -> anyhow::Result<Box<dyn SandboxSession>> {
+        async fn start(&self, _: SessionInputs<'_>) -> anyhow::Result<Box<dyn SandboxSession>> {
             match *self {}
         }
     }

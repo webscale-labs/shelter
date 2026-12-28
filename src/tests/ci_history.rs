@@ -6,9 +6,12 @@ use std::time::Duration;
 use bytes::Bytes;
 use sea_orm::ConnectionTrait as _;
 use serde_json::{Value, json};
+use shelter_testing::assert_contains;
 use treat::axum::http::StatusCode;
 
+use super::Answer as _;
 use super::ci_debug::vm;
+use super::execute;
 use super::fixture::{ProjectFixture, stored_manifest};
 use super::objects::Objects;
 use super::{TestUser, update};
@@ -111,25 +114,22 @@ impl History {
         let project = rows::project_id(&*self.f.project().await);
         let manifest = json!({ "eval_status": "complete", "outputs": outputs });
         let manifest = (!outputs.is_empty()).then(|| stored_manifest(&manifest));
-        self.f
-            .state
-            .db
-            .execute_raw(statement(
-                "INSERT INTO sandbox_jobs
-                     (project_id, kind, job_key, commit_id, status, target_system, manifest, log)
-                 VALUES (?, ?, 'job-' || (SELECT count(*) FROM sandbox_jobs), ?, ?, ?, ?, ?)",
-                [
-                    project.as_str().into(),
-                    kind.into(),
-                    self.commits[at].as_str().into(),
-                    status.into(),
-                    system.into(),
-                    manifest.into(),
-                    log.into(),
-                ],
-            ))
-            .await
-            .unwrap();
+        execute(
+            &self.f.state.db,
+            "INSERT INTO sandbox_jobs
+                 (project_id, kind, job_key, commit_id, status, target_system, manifest, log)
+             VALUES (?, ?, 'job-' || (SELECT count(*) FROM sandbox_jobs), ?, ?, ?, ?, ?)",
+            [
+                project.as_str().into(),
+                kind.into(),
+                self.commits[at].as_str().into(),
+                status.into(),
+                system.into(),
+                manifest.into(),
+                log.into(),
+            ],
+        )
+        .await;
     }
 
     /// Records the closure that the job of the commit `at` built for the package `attr`.
@@ -190,9 +190,7 @@ impl History {
         body.as_object_mut()
             .unwrap()
             .extend(bisect.as_object().unwrap().clone());
-        self.f
-            .rest(user, "POST", "ci/bisect", &[], Some(body))
-            .await
+        self.f.post(user, "ci/bisect", body).await
     }
 
     /// Runs a bisect to its end.
@@ -205,11 +203,7 @@ impl History {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
             let resource = format!("ci/bisect/{}", run["id"]);
-            run = self
-                .f
-                .rest(&self.f.alice, "GET", &resource, &[], None)
-                .await
-                .1;
+            run = self.f.get(&self.f.alice, &resource).await.1;
         }
         panic!("still running: {run}");
     }
@@ -276,8 +270,7 @@ async fn a_merge_adds_no_inputs_that_its_parents_have() {
     let right = objects.commit_files(3, &[&base], "right", &[("flake.lock", &old), ("x", "")]);
     let files = [("flake.lock", &*other), ("x", "")];
     let merge = objects.commit_files(4, &[&left, &right], "merge", &files);
-    f.push(objects, vec![update("main", None, Some(&merge))])
-        .await;
+    f.push_new(objects, &[("main", &merge)]).await;
     let diff = async |commit: &[u8]| {
         let (path, commit) = (f.project_path(), hex::encode(commit));
         let diff = crate::server::reads::diff(&f.state, &path, &commit).await;
@@ -399,18 +392,16 @@ async fn the_flake_page_compares_a_package_with_the_commit_that_built_it() {
         { "kind": "packages", "system": X86, "name": "app", "change": "modified",
           "closureDiff": null, "drvDiff": null, "drvDiffNote": null }
     ]);
-    h.f.state
-        .db
-        .execute_raw(statement(
-            "UPDATE sandbox_jobs SET before_commit = ?, changes = ? WHERE commit_id = ?",
-            [
-                h.commits[1].as_str().into(),
-                changes.to_string().into(),
-                h.commits[2].as_str().into(),
-            ],
-        ))
-        .await
-        .unwrap();
+    execute(
+        &h.f.state.db,
+        "UPDATE sandbox_jobs SET before_commit = ?, changes = ? WHERE commit_id = ?",
+        [
+            h.commits[1].as_str().into(),
+            changes.to_string().into(),
+            h.commits[2].as_str().into(),
+        ],
+    )
+    .await;
     let user = &h.f.alice.user.id;
     let evaluation = flake_evaluation_inner(&h.f.state, user, PATH, &h.commits[2])
         .await
@@ -421,8 +412,7 @@ async fn the_flake_page_compares_a_package_with_the_commit_that_built_it() {
     assert_eq!(diff.size_delta, 2 << 20);
 
     let compare = format!("compare/{}/{}/closures", h.commits[1], h.commits[2]);
-    let (status, diffs) = h.f.rest(&h.f.alice, "GET", &compare, &[], None).await;
-    assert_eq!(status, StatusCode::OK, "{diffs}");
+    let diffs = h.f.get(&h.f.alice, &compare).await.ok();
     let diffs = diffs.as_array().unwrap();
     assert_eq!(diffs.len(), 1, "an unchanged package: {diffs:?}");
     assert_eq!(diffs[0]["attr"], "app");
@@ -465,7 +455,7 @@ async fn outputs_that_ci_never_builds_are_unknown_but_leave_the_built_ones_judge
     let host = h.impact(1).await;
     assert!(!host.cve_scanned && !host.cve_built_scanned);
     let note = host.cve_note.unwrap();
-    assert!(note.contains("nixosConfigurations.web"), "{note}");
+    assert_contains(&note, "nixosConfigurations.web");
 
     // The package is judged, and the note names the rest.
     let mixed = h.impact(2).await;
@@ -743,9 +733,9 @@ async fn bisect_compares_each_package_with_itself() {
     );
 
     std::fs::remove_file(h.f.state.vuln_db.path()).unwrap();
-    let (status, error) = h.start(&h.f.alice, cve("CVE-2024-3")).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(error["code"], "no_vulnerability_database");
+    h.start(&h.f.alice, cve("CVE-2024-3"))
+        .await
+        .refused(StatusCode::CONFLICT, "no_vulnerability_database");
 }
 
 #[tokio::test]
@@ -780,10 +770,8 @@ async fn runs_end_at_a_restart_and_only_their_owner_or_a_maintainer_cancels_them
         (StatusCode::CONFLICT, &json!("too_many_bisects"))
     );
 
-    let cancel = async |user: &TestUser, run: i64| {
-        h.f.rest(user, "DELETE", &format!("ci/bisect/{run}"), &[], None)
-            .await
-    };
+    let cancel =
+        async |user: &TestUser, run: i64| h.f.remove(user, &format!("ci/bisect/{run}")).await;
     h.f.collaborate(&h.f.carol.user, ProjectRole::Contributor, false)
         .await;
     assert_eq!(cancel(&h.f.carol, first).await.0, StatusCode::FORBIDDEN);
@@ -792,7 +780,7 @@ async fn runs_end_at_a_restart_and_only_their_owner_or_a_maintainer_cancels_them
     assert_eq!(cancel(&h.f.alice, third).await.1["status"], "cancelled");
 
     ci_bisect::mark_interrupted(&h.f.state.db).await.unwrap();
-    let (_, runs) = h.f.rest(&h.f.bob, "GET", "ci/bisect", &[], None).await;
+    let (_, runs) = h.f.get(&h.f.bob, "ci/bisect").await;
     let run = runs
         .as_array()
         .unwrap()
@@ -846,7 +834,7 @@ async fn results_of_a_private_input_are_hidden_from_who_cannot_read_it() {
     assert!(run["culpritChanges"].is_array() && run["detailsHidden"] == false);
 
     let resource = format!("ci/bisect/{}", run["id"]);
-    let (_, seen) = h.f.rest(&h.f.bob, "GET", &resource, &[], None).await;
+    let (_, seen) = h.f.get(&h.f.bob, &resource).await;
     assert_eq!(
         (&seen["status"], &seen["detailsHidden"]),
         (&json!("found"), &json!(true))

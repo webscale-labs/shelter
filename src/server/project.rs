@@ -34,6 +34,7 @@ use parking_lot::Mutex;
 use parking_lot::RwLock;
 use prost::Message as _;
 use shelter_proto::ObjectKind;
+use shelter_proto::byte_lru::ByteLru;
 use shelter_proto::http::MAX_PUSH_PACKS;
 use shelter_proto::http::error_code;
 use shelter_proto::ids::is_lower_hex;
@@ -50,7 +51,6 @@ use shelter_proto::walk::WalkError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use treat::axum::http::StatusCode;
 
-use crate::server::cache::ByteLru;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::fetch::CloneBuilds;

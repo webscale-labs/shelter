@@ -60,9 +60,11 @@ mod wiki_search;
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::fmt::Debug;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -111,6 +113,8 @@ use treat::axum::routing;
 use treat::extract::Context;
 use treat::extract::Extract;
 use treat::extract::FromTreatRequest;
+use treat::form::FormType;
+use treat::form::ValidatedForm;
 use treat_auth::AuthStore as _;
 
 use self::objects::git_format;
@@ -120,16 +124,23 @@ use crate::server::api::protobuf_errors;
 use crate::server::auth::ApiCaller;
 use crate::server::auth::AuthConfig;
 use crate::server::auth::GitHubEndpoints;
-
 use crate::server::auth::ReadCaller;
+use crate::server::auth::RestOrDebugCaller;
 use crate::server::auth::ShelterUsers;
 use crate::server::auth::build_auth;
 use crate::server::db;
 use crate::server::entities::project;
+use crate::server::entities::project_collaborator;
 use crate::server::entities::user;
+use crate::server::enums::ProjectRole;
+use crate::server::error::ApiError;
 use crate::server::nix_cache::Cache;
 use crate::server::project::Limits;
 use crate::server::project::STORAGE_VERSION;
+use crate::server::projects::find_by_path;
+use crate::server::push::Authority;
+use crate::server::push::Publish;
+use crate::server::push::PushContext;
 use crate::server::query::statement;
 use crate::server::registry::Registry;
 use crate::server::server_signing::ServerSigner;
@@ -139,6 +150,8 @@ use crate::server::storage::ProjectPath;
 use crate::server::storage::Storage;
 use crate::server::storage::now_millis;
 use crate::server::tokens;
+use crate::server::typeid;
+use crate::server::typeid::ProjectCollaboratorId;
 use crate::server::typeid::UserId;
 use crate::server::work_item_search::WorkItemSearch;
 
@@ -353,6 +366,19 @@ async fn caller<T: FromTreatRequest<AppState, Rejection = treat::Error>>(
         .map_err(IntoResponse::into_response)
 }
 
+/// Splits a request to `{prefix}/...` into its parts, its body, its caller, and the segments after
+/// the prefix.
+async fn open<T: FromTreatRequest<AppState, Rejection = treat::Error>>(
+    state: &AppState,
+    request: Request,
+    prefix: &str,
+) -> Result<(Parts, Body, Extract<T>, Vec<String>), Response> {
+    let (parts, body) = request.into_parts();
+    let caller = caller(state, &parts).await?;
+    let rest = catch_all(&parts, prefix);
+    Ok((parts, body, caller, rest))
+}
+
 /// The guard `T` of a request with `context`, which the called function's parameter picks: a signed-in
 /// user passes for a visitor too.
 pub(crate) async fn guard<T>(context: &treat::RequestContext, state: &AppState) -> Extract<T>
@@ -490,15 +516,46 @@ pub(crate) async fn user_with_token(state: &AppState, username: &str, is_admin: 
     }
 }
 
+/// A row that gives `user` a `role` in `project`, or with `pending` only an invite to it.
+pub(crate) fn collaborator(
+    project: &typeid::ProjectId,
+    user: &UserId,
+    role: ProjectRole,
+    pending: bool,
+) -> project_collaborator::ActiveModel {
+    project_collaborator::ActiveModel {
+        id: Set(ProjectCollaboratorId::new()),
+        project_id: Set(project.clone()),
+        user_id: Set(user.clone()),
+        role: Set(role),
+        pending_invite: Set(pending),
+        created_at: Set(chrono::Utc::now()),
+    }
+}
+
+/// A form as its RPC gets it, after its checks.
+async fn valid<T: FormType<()>>(
+    form: T,
+    state: &AppState,
+    context: &RequestContext,
+) -> ValidatedForm<T> {
+    let valid = ValidatedForm::validate::<_, (), _>(form, state, context).await;
+    valid.unwrap()
+}
+
+async fn project_id(state: &AppState, path: &str) -> typeid::ProjectId {
+    row(state, path).await.id
+}
+
 /// The row of the project at `path`.
+async fn row(state: &AppState, path: &str) -> project::Model {
+    let row = find_by_path(&state.db, path).await.unwrap();
+    row.expect("the project has its row")
+}
+
+/// [`row`], to change it.
 async fn project_row(state: &AppState, path: &str) -> project::ActiveModel {
-    project::Entity::find()
-        .filter(project::Column::Path.eq(path))
-        .one(&state.db)
-        .await
-        .unwrap()
-        .expect("the project has its row")
-        .into_active_model()
+    row(state, path).await.into_active_model()
 }
 
 /// The Trunk rules of a project that bind direct pushes to its default bookmark.
@@ -544,6 +601,15 @@ async fn default_caller(
         );
     }
     next.run(request).await
+}
+
+/// Runs `sql` with `values`, which must work.
+pub(crate) async fn execute(
+    db: &DatabaseConnection,
+    sql: &str,
+    values: impl IntoIterator<Item = sea_orm::Value>,
+) {
+    db.execute_raw(statement(sql, values)).await.unwrap();
 }
 
 /// Makes the database refuse each `write`, such as `INSERT ON projects`, until [`accept`]. It can
@@ -604,11 +670,8 @@ fn router(state: AppState) -> Router {
                 |State(state): State<Arc<AppState>>,
                  query: Query<QueryPairs>,
                  request: Request| async move {
-                    let (parts, _) = request.into_parts();
-                    let caller = caller(&state, &parts).await?;
-                    let params = protocol_project::Params {
-                        rest: catch_all(&parts, PROTOCOL_PROJECTS),
-                    };
+                    let (parts, _, caller, rest) = open(&state, request, PROTOCOL_PROJECTS).await?;
+                    let params = protocol_project::Params { rest };
                     let headers = parts.headers;
                     Ok::<_, Response>(
                         protocol_project::get::handler(State(state), caller, params, query, headers)
@@ -620,11 +683,8 @@ fn router(state: AppState) -> Router {
                 |State(state): State<Arc<AppState>>,
                  query: Query<QueryPairs>,
                  request: Request| async move {
-                    let (parts, body) = request.into_parts();
-                    let caller = caller(&state, &parts).await?;
-                    let params = protocol_project::Params {
-                        rest: catch_all(&parts, PROTOCOL_PROJECTS),
-                    };
+                    let (_, body, caller, rest) = open(&state, request, PROTOCOL_PROJECTS).await?;
+                    let params = protocol_project::Params { rest };
                     Ok::<_, Response>(
                         protocol_project::post::handler(State(state), caller, params, query, body)
                             .await,
@@ -633,11 +693,8 @@ fn router(state: AppState) -> Router {
             )
             .patch(
                 |State(state): State<Arc<AppState>>, request: Request| async move {
-                    let (parts, body) = request.into_parts();
-                    let caller = caller(&state, &parts).await?;
-                    let params = protocol_project::Params {
-                        rest: catch_all(&parts, PROTOCOL_PROJECTS),
-                    };
+                    let (_, body, caller, rest) = open(&state, request, PROTOCOL_PROJECTS).await?;
+                    let params = protocol_project::Params { rest };
                     Ok::<_, Response>(
                         protocol_project::patch::handler(State(state), caller, params, body).await,
                     )
@@ -647,11 +704,8 @@ fn router(state: AppState) -> Router {
                 |State(state): State<Arc<AppState>>,
                  query: Query<QueryPairs>,
                  request: Request| async move {
-                    let (parts, _) = request.into_parts();
-                    let caller = caller(&state, &parts).await?;
-                    let params = protocol_project::Params {
-                        rest: catch_all(&parts, PROTOCOL_PROJECTS),
-                    };
+                    let (_, _, caller, rest) = open(&state, request, PROTOCOL_PROJECTS).await?;
+                    let params = protocol_project::Params { rest };
                     Ok::<_, Response>(
                         protocol_project::delete::handler(State(state), caller, params, query)
                             .await,
@@ -666,11 +720,8 @@ fn router(state: AppState) -> Router {
                  query: Query<QueryPairs>,
                  ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
                  request: Request| async move {
-                    let (parts, _) = request.into_parts();
-                    let caller = caller(&state, &parts).await?;
-                    let params = rest_project::Params {
-                        rest: catch_all(&parts, REST_PROJECTS),
-                    };
+                    let (parts, _, caller, rest) = open(&state, request, REST_PROJECTS).await?;
+                    let params = rest_project::Params { rest };
                     Ok::<_, Response>(
                         rest_project::get::handler(
                             State(state),
@@ -688,11 +739,9 @@ fn router(state: AppState) -> Router {
                 |State(state): State<Arc<AppState>>,
                  query: Query<QueryPairs>,
                  request: Request| async move {
-                    let (parts, body) = request.into_parts();
-                    let caller = caller::<crate::server::auth::RestOrDebugCaller>(&state, &parts).await?;
-                    let params = rest_project::Params {
-                        rest: catch_all(&parts, REST_PROJECTS),
-                    };
+                    let (parts, body, caller, rest) =
+                        open::<RestOrDebugCaller>(&state, request, REST_PROJECTS).await?;
+                    let params = rest_project::Params { rest };
                     Ok::<_, Response>(
                         rest_project::post::handler(
                             State(state),
@@ -710,11 +759,9 @@ fn router(state: AppState) -> Router {
                 |State(state): State<Arc<AppState>>,
                  query: Query<QueryPairs>,
                  request: Request| async move {
-                    let (parts, body) = request.into_parts();
-                    let caller = caller::<crate::server::auth::RestOrDebugCaller>(&state, &parts).await?;
-                    let params = rest_project::Params {
-                        rest: catch_all(&parts, REST_PROJECTS),
-                    };
+                    let (parts, body, caller, rest) =
+                        open::<RestOrDebugCaller>(&state, request, REST_PROJECTS).await?;
+                    let params = rest_project::Params { rest };
                     Ok::<_, Response>(
                         rest_project::put::handler(
                             State(state),
@@ -732,11 +779,9 @@ fn router(state: AppState) -> Router {
                 |State(state): State<Arc<AppState>>,
                  query: Query<QueryPairs>,
                  request: Request| async move {
-                    let (parts, body) = request.into_parts();
-                    let caller = caller::<ApiCaller>(&state, &parts).await?;
-                    let params = rest_project::Params {
-                        rest: catch_all(&parts, REST_PROJECTS),
-                    };
+                    let (_, body, caller, rest) =
+                        open::<ApiCaller>(&state, request, REST_PROJECTS).await?;
+                    let params = rest_project::Params { rest };
                     Ok::<_, Response>(
                         rest_project::patch::handler(State(state), caller, params, query, body)
                             .await,
@@ -747,11 +792,9 @@ fn router(state: AppState) -> Router {
                 |State(state): State<Arc<AppState>>,
                  query: Query<QueryPairs>,
                  request: Request| async move {
-                    let (parts, _) = request.into_parts();
-                    let caller = caller::<crate::server::auth::RestOrDebugCaller>(&state, &parts).await?;
-                    let params = rest_project::Params {
-                        rest: catch_all(&parts, REST_PROJECTS),
-                    };
+                    let (parts, _, caller, rest) =
+                        open::<RestOrDebugCaller>(&state, request, REST_PROJECTS).await?;
+                    let params = rest_project::Params { rest };
                     Ok::<_, Response>(
                         rest_project::delete::handler(
                             State(state),
@@ -820,6 +863,86 @@ impl Reply {
         } else {
             serde_json::from_slice(&self.body).unwrap()
         }
+    }
+
+    /// The body, once the status is checked to be `status`.
+    #[track_caller]
+    pub fn expect(self, status: StatusCode) -> Bytes {
+        assert_eq!(self.status, status, "{:?}", self.body);
+        self.body
+    }
+
+    /// Checks the status and the code of a protocol error.
+    #[track_caller]
+    pub fn refused(self, status: StatusCode, code: &str) {
+        let refused = (self.status, error_code(&self.headers));
+        assert_eq!(refused, (status, code), "{:?}", self.body);
+    }
+}
+
+/// The status and the body of a reply.
+pub(crate) trait Answer<T>: Sized {
+    /// The body, once the status is checked to be `status`.
+    fn expect(self, status: StatusCode) -> T;
+
+    /// The body of an error, once its status and code are checked.
+    fn refused(self, status: StatusCode, code: &str) -> T
+    where
+        T: ErrorBody;
+
+    #[track_caller]
+    fn ok(self) -> T {
+        self.expect(StatusCode::OK)
+    }
+}
+
+impl<T: Debug> Answer<T> for (StatusCode, T) {
+    #[track_caller]
+    fn expect(self, status: StatusCode) -> T {
+        assert_eq!(self.0, status, "{:?}", self.1);
+        self.1
+    }
+
+    #[track_caller]
+    fn refused(self, status: StatusCode, code: &str) -> T
+    where
+        T: ErrorBody,
+    {
+        assert_eq!((self.0, self.1.code()), (status, code), "{:?}", self.1);
+        self.1
+    }
+}
+
+/// The outcome of a call of the server's own functions that must fail.
+pub(crate) trait Refusal {
+    /// The error, once its status and code are checked.
+    fn refused(self, status: StatusCode, code: &str) -> ApiError;
+}
+
+impl<T> Refusal for Result<T, ApiError> {
+    #[track_caller]
+    fn refused(self, status: StatusCode, code: &str) -> ApiError {
+        let Err(error) = self else {
+            panic!("it worked, instead of {code}");
+        };
+        assert_eq!((error.status, error.code), (status, code), "{error:?}");
+        error
+    }
+}
+
+pub(crate) trait ErrorBody {
+    fn code(&self) -> &str;
+}
+
+impl ErrorBody for Value {
+    fn code(&self) -> &str {
+        self["code"].as_str().unwrap_or_default()
+    }
+}
+
+impl ErrorBody for pb::Error {
+    fn code(&self) -> &str {
+        &self.code
     }
 }
 
@@ -1026,12 +1149,32 @@ pub(crate) async fn push_pack(
     response
 }
 
+/// Creates the bookmark `main` on `commit`, with the `pack` that it needs.
+async fn push_main(app: &Router, path: &str, pack: Bytes, commit: &Bytes) -> pb::PushResponse {
+    push_pack(app, path, pack, vec![update("main", None, Some(commit))]).await
+}
+
 pub(crate) fn push_request(pack: Bytes, bookmarks: Vec<pb::RefUpdate>) -> pb::PushRequest {
     pb::PushRequest {
         pack,
         bookmarks,
         client: "test".into(),
         ..Default::default()
+    }
+}
+
+/// A publish of the update of one ref by the server, with nothing else in it.
+pub(crate) fn server_publish(kind: pb::RefKind, change: pb::RefUpdate) -> Publish<'static> {
+    static CONTEXT: LazyLock<PushContext> = LazyLock::new(PushContext::default);
+    Publish {
+        packs: Vec::new(),
+        pack: Bytes::new(),
+        updates: vec![(kind, change)],
+        pins: Vec::new(),
+        description: String::new(),
+        client: "test".into(),
+        context: &CONTEXT,
+        authority: Authority::Server,
     }
 }
 

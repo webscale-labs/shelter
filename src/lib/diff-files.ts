@@ -1,6 +1,5 @@
 import type { DiffFile } from "$/reads";
 import type { DiffFileData } from "@/components/ui/diff-view";
-import { toConflictFile } from "@/lib/conflicts";
 
 /**
  * A changed file of the reads API for `DiffView`. A patch too large to send, or a side too large
@@ -14,6 +13,6 @@ export function toDiffFile(file: DiffFile, changeId?: string): DiffFileData {
     patch: file.patch ?? undefined,
     meta: file.patchTooLarge || file.tooLarge ? "Too large to show" : file.conflicted ? "Conflicted" : undefined,
     changeId,
-    conflict: file.conflict ? toConflictFile(file.conflict) : undefined,
+    conflict: file.conflict ?? undefined,
   };
 }

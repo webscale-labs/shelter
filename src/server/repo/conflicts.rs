@@ -78,7 +78,7 @@ const LABEL_LINE_BYTES: usize = 256;
 /// jj's note on a conflict term without a final newline.
 const NO_ENDING_EOL_COMMENT: &str = "(no terminating newline)";
 
-/// What a conflicted path disagrees about, as `ConflictView`'s `fileConflict` names it; see the
+/// What a conflicted path disagrees about, as `ConflictView` names it; see the
 /// [module documentation](self) for the rules.
 #[treat::schema(module = "reads", rename_all = "kebab-case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,26 +122,39 @@ pub struct ConflictTerm {
     pub lines: Vec<String>,
 }
 
-/// A stretch of a conflicted file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ConflictRegion {
-    /// Lines every side agrees on.
-    Resolved(Vec<String>),
-    /// jj's alternating terms: n + 1 sides and n bases.
-    Conflict {
-        sides: Vec<ConflictTerm>,
-        bases: Vec<ConflictTerm>,
-    },
+/// Whether a conflict region is text every side agrees on or a conflict.
+#[treat::schema(module = "reads", rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionKind {
+    Resolved,
+    Conflict,
 }
 
-/// A conflicted file: its kind and its content as regions.
+/// A stretch of a conflicted file: `resolved` has the `lines` every side agrees on, `conflict`
+/// has jj's n + 1 `sides` and n `bases`.
+#[treat::schema(module = "reads")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictRegion {
+    pub kind: RegionKind,
+    pub lines: Vec<String>,
+    pub sides: Vec<ConflictTerm>,
+    pub bases: Vec<ConflictTerm>,
+}
+
+/// A conflicted file. A `content` or `add-add` conflict has its content as regions; the other
+/// kinds have one conflict region whose terms describe their entries.
+#[treat::schema(module = "reads", rename = "ConflictFileView")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConflictFileData {
     pub path: String,
     pub kind: ConflictKind,
     pub regions: Vec<ConflictRegion>,
-    /// `regions` is not all of the conflict: its files were too large to read, or it has more
-    /// lines than the limit.
+    /// `regions` is not the whole conflict: its files together are larger than
+    /// [`Limits::max_diff_side_bytes`] (no regions), or it has more than
+    /// [`Limits::max_conflict_lines`] lines (the regions up to there).
+    ///
+    /// [`Limits::max_diff_side_bytes`]: crate::server::project::Limits::max_diff_side_bytes
+    /// [`Limits::max_conflict_lines`]: crate::server::project::Limits::max_conflict_lines
     pub truncated: bool,
 }
 
@@ -150,11 +163,10 @@ impl ConflictFileData {
     pub fn bytes(&self) -> usize {
         let of = |lines: &[String]| lines.iter().map(|line| line.len() + 24).sum::<usize>();
         (self.regions.iter())
-            .map(|region| match region {
-                ConflictRegion::Resolved(lines) => of(lines),
-                ConflictRegion::Conflict { sides, bases } => (sides.iter().chain(bases))
-                    .map(|term| of(&term.lines) + 2 * term.label.len())
-                    .sum(),
+            .map(|region| {
+                let terms = region.sides.iter().chain(&region.bases);
+                let terms = terms.map(|term| of(&term.lines) + 2 * term.label.len());
+                of(&region.lines) + terms.sum::<usize>()
             })
             .sum()
     }
@@ -166,15 +178,29 @@ impl ConflictFileData {
 }
 
 impl ConflictRegion {
+    pub fn resolved(lines: Vec<String>) -> Self {
+        Self {
+            kind: RegionKind::Resolved,
+            lines,
+            sides: Vec::new(),
+            bases: Vec::new(),
+        }
+    }
+
+    pub fn conflict(sides: Vec<ConflictTerm>, bases: Vec<ConflictTerm>) -> Self {
+        Self {
+            kind: RegionKind::Conflict,
+            lines: Vec::new(),
+            sides,
+            bases,
+        }
+    }
+
     fn line_count(&self) -> usize {
-        let lines = match self {
-            Self::Resolved(lines) => lines.len(),
-            // A long label, which each region repeats, counts like the lines it takes the room of.
-            Self::Conflict { sides, bases } => (sides.iter().chain(bases))
-                .map(|term| term.lines.len().max(1) + term.label.len() / LABEL_LINE_BYTES)
-                .sum(),
-        };
-        lines.max(1)
+        // A long label, which each region repeats, counts like the lines it takes the room of.
+        let terms = (self.sides.iter().chain(&self.bases))
+            .map(|term| term.lines.len().max(1) + term.label.len() / LABEL_LINE_BYTES);
+        (self.lines.len() + terms.sum::<usize>()).max(1)
     }
 }
 
@@ -261,28 +287,24 @@ impl Snapshot {
     ) -> Result<Vec<CommitId>, ResolveError> {
         let repo = self.repo.clone();
         let revset = revset.to_owned();
-        job::run(
-            &self.project,
-            Some(self.project.limits().revset_timeout),
-            move || {
-                let expression = snapshot::parse(&repo, &revset)?.intersection(
-                    &ResolvedRevsetExpression::filter(RevsetFilterPredicate::HasConflict),
-                );
-                let evaluated = expression.evaluate(repo.repo.as_ref())?;
-                futures::executor::block_on(async {
-                    let mut stream = evaluated.stream();
-                    let mut ids = Vec::new();
-                    while ids.len() < limit {
-                        let Some(id) = stream.next().await else {
-                            break;
-                        };
-                        job::check()?;
-                        ids.push(id?);
-                    }
-                    Ok(ids)
-                })
-            },
-        )
+        job::run(&self.project, Some(self.timeout()), move || {
+            let expression = snapshot::parse(&repo, &revset)?.intersection(
+                &ResolvedRevsetExpression::filter(RevsetFilterPredicate::HasConflict),
+            );
+            let evaluated = expression.evaluate(repo.repo.as_ref())?;
+            futures::executor::block_on(async {
+                let mut stream = evaluated.stream();
+                let mut ids = Vec::new();
+                while ids.len() < limit {
+                    let Some(id) = stream.next().await else {
+                        break;
+                    };
+                    job::check()?;
+                    ids.push(id?);
+                }
+                Ok(ids)
+            })
+        })
         .await
     }
 }
@@ -426,7 +448,7 @@ fn content_regions(
         MergeResult::Resolved(content) => vec![Merge::resolved(content)],
         MergeResult::Conflict(hunks) => hunks,
     };
-    let mut regions = Vec::new();
+    let mut regions: Vec<ConflictRegion> = Vec::new();
     let mut left = max_lines;
     for hunk in hunks {
         job::check()?;
@@ -439,10 +461,11 @@ fn content_regions(
             new.truncate(left);
             left -= new.len();
             // Neighbouring resolved hunks share one region.
-            if let Some(ConflictRegion::Resolved(lines)) = regions.last_mut() {
-                lines.extend(new);
+            let last = regions.last_mut();
+            if let Some(last) = last.filter(|last| last.kind == RegionKind::Resolved) {
+                last.lines.extend(new);
             } else if !new.is_empty() {
-                regions.push(ConflictRegion::Resolved(new));
+                regions.push(ConflictRegion::resolved(new));
             }
             if cut {
                 return Ok((regions, true));
@@ -484,10 +507,7 @@ fn conflict_region(hunk: Merge<(Vec<String>, bool)>, labels: &ConflictLabels) ->
         let label = label.map_or_else(|| format!("side #{}", index + 1), str::to_owned);
         term(label, no_eol, lines)
     });
-    ConflictRegion::Conflict {
-        sides: sides.collect(),
-        bases: bases.collect(),
-    }
+    ConflictRegion::conflict(sides.collect(), bases.collect())
 }
 
 fn term(mut label: String, no_eol: bool, lines: Vec<String>) -> ConflictTerm {

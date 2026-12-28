@@ -17,6 +17,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { proposalHref } from "@/lib/project-route";
 import { PROPOSAL_STATES } from "@/lib/proposal-states";
+import { isFailed } from "@/lib/sandbox-status";
 import { cn } from "@/lib/utils";
 
 import { RepoTag, repoOf } from "./repo-tag";
@@ -192,7 +193,6 @@ function HiddenRow({ count, remove }: { count: number; remove: Removal | null })
 
 function LinkRow({ path, link, remove }: { path: string; link: ProposalLink; remove: Removal | null }) {
   const ref = proposalRef(path, link);
-  const failed = link.checks === "failed" || link.checks === "timed_out" || link.checks === "error";
   return (
     <li className="flex min-w-0 items-start gap-1.5">
       <div className="grid min-w-0 flex-1 gap-0.5">
@@ -203,7 +203,7 @@ function LinkRow({ path, link, remove }: { path: string; link: ProposalLink; rem
           <RepoTag repo={repoOf(link.path)} />
           <Badge size="sm" tone={PROPOSAL_STATES[link.state].tone}>{PROPOSAL_STATES[link.state].label}</Badge>
           {link.checks
-            ? <span className={cn(failed && "text-destructive")}>{CHECKS[link.checks]}</span>
+            ? <span className={cn(isFailed(link.checks) && "text-destructive")}>{CHECKS[link.checks]}</span>
             : isActiveState(link.state) && <span>No checks</span>}
         </p>
       </div>

@@ -151,11 +151,7 @@ pub fn page_redirect(uri: &Uri) -> treat::Result<Option<String>> {
         return Ok(None);
     };
     let parent = path.root();
-    let base = treat::href!(
-        "/[owner]/[project]",
-        owner = parent.owner(),
-        project = parent.name()
-    )?;
+    let base = projects::page(&parent)?;
     let base = base.as_str();
     let query = uri.query().filter(|query| !query.is_empty());
     let with_query = |mut url: String, mark: char| {

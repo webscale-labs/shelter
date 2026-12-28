@@ -10,30 +10,30 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use chrono::{TimeDelta, Utc};
+use chrono::TimeDelta;
 use prost::Message as _;
-use sea_orm::{
-    ActiveModelTrait as _, ActiveValue::Set, ActiveValue::Unchanged, EntityTrait as _,
-    QueryOrder as _,
-};
+use sea_orm::{ActiveModelTrait as _, ActiveValue::Set, EntityTrait as _, QueryOrder as _};
 use shelter_proto::http::split_subproject_path;
 use shelter_proto::pb;
+use shelter_testing::assert_contains;
 use treat::assets::sqlx;
 use treat::axum::Router;
 use treat::axum::http::StatusCode;
 use treat::extract::{Extract, FromTreatRequest as _};
-use treat::form::{ActionError, ValidatedForm};
+use treat::form::ActionError;
 
+use super::Answer as _;
 use super::auth::signed_in_leah;
 use super::objects::{git_commit, git_format};
 use super::proposals_merge::{eventually, wait_at};
+use super::visibility::signed_in_member;
 use super::{
-    TestStore, call, call_err, create_project, delete_project, project_row, project_uri, push_pack,
-    rest, send, server, set_owner, update, user_with_token, view,
+    TestStore, call, call_err, create_project, delete_project, project_row, project_uri, push_main,
+    rest, send, server, set_owner, user_with_token, view,
 };
 use crate::AppState;
 use crate::server::auth::SignedIn;
-use crate::server::entities::{project, project_collaborator, user};
+use crate::server::entities::{project, project_collaborator};
 use crate::server::enums::ProjectRole;
 use crate::server::error::ApiResult;
 use crate::server::profiles::{ProfileSection, user_profile};
@@ -46,7 +46,7 @@ use crate::server::storage::{
     CloneKind, Listing, ProjectId as StorageProjectId, ProjectPath, Storage, now_millis,
 };
 use crate::server::subprojects;
-use crate::server::typeid::{ProjectCollaboratorId, ProjectId};
+use crate::server::typeid::ProjectId;
 
 const PARENT: &str = "nea/shelter";
 const WIKI: &str = "nea/shelter+wiki";
@@ -170,8 +170,9 @@ async fn assert_gone(store: &TestStore, id: StorageProjectId) {
 }
 
 async fn patch(app: &Router, project: &str, request: pb::UpdateProjectRequest) {
-    let (status, body) = call(app, "PATCH", &project_uri(project), request.encode_to_vec()).await;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
+    call(app, "PATCH", &project_uri(project), request.encode_to_vec())
+        .await
+        .ok();
 }
 
 async fn move_to(app: &Router, project: &str, to: &str) {
@@ -207,13 +208,7 @@ async fn both_spellings_of_the_plus_reach_the_subproject() {
     create_wiki(&state, PARENT).await;
 
     let (pack, commit) = git_commit("first", &[], &[("README.md", b"# Wiki\n", None)]);
-    push_pack(
-        &app,
-        "nea/shelter%2Bwiki",
-        pack,
-        vec![update("main", None, Some(&commit))],
-    )
-    .await;
+    push_main(&app, "nea/shelter%2Bwiki", pack, &commit).await;
     assert!(view(&app, PARENT).await.bookmarks.is_empty());
 
     for path in [WIKI, "nea/shelter%2Bwiki", "nea/shelter%2bwiki"] {
@@ -397,10 +392,7 @@ async fn projects_cannot_move_to_a_subproject_path() {
             (StatusCode::BAD_REQUEST, "bad_project_path"),
             "{from} to {to}"
         );
-        assert!(
-            message.contains("a subproject path of nea/shelter"),
-            "{message}"
-        );
+        assert_contains(&message, "a subproject path of nea/shelter");
     }
     assert_eq!(info(&app, PARENT).await, parent);
     assert_eq!(info(&app, "nea/tools").await, tools);
@@ -420,7 +412,7 @@ async fn a_subproject_cannot_move_by_itself() {
             (StatusCode::BAD_REQUEST, "bad_project_path"),
             "{to}"
         );
-        assert!(message.contains("can't be moved by itself"), "{message}");
+        assert_contains(&message, "can't be moved by itself");
     }
     assert_eq!(info(&app, WIKI).await, before);
 
@@ -431,8 +423,9 @@ async fn a_subproject_cannot_move_by_itself() {
         ..Default::default()
     };
     let uri = project_uri("nea/shelter%2Bwiki");
-    let (status, body) = call(&app, "PATCH", &uri, request.encode_to_vec()).await;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
+    call(&app, "PATCH", &uri, request.encode_to_vec())
+        .await
+        .ok();
     let edited = info(&app, WIKI).await;
     assert_eq!(
         (edited.path.as_str(), edited.description.as_str()),
@@ -641,7 +634,7 @@ async fn a_move_takes_the_wiki_along() {
     create_project(&app, "nea/shelter-tools").await;
     let wiki = create_wiki(&state, PARENT).await;
     let (pack, commit) = git_commit("first", &[], &[("README.md", b"# Wiki\n", None)]);
-    push_pack(&app, WIKI, pack, vec![update("main", None, Some(&commit))]).await;
+    push_main(&app, WIKI, pack, &commit).await;
 
     // An edit is no move: it leaves the wiki as it is.
     let edit = pb::UpdateProjectRequest {
@@ -701,13 +694,7 @@ async fn a_replaced_project_is_loaded_again() {
         new.as_bytes()
     );
     let (pack, commit) = git_commit("first", &[], &[("README.md", b"# Wiki\n", None)]);
-    push_pack(
-        &second_app,
-        WIKI,
-        pack,
-        vec![update("main", None, Some(&commit))],
-    )
-    .await;
+    push_main(&second_app, WIKI, pack, &commit).await;
     assert_eq!(view(&app, WIKI).await.bookmarks.len(), 1);
 }
 
@@ -725,7 +712,7 @@ async fn a_move_onto_a_taken_path_moves_nothing() {
         (status, code.as_str()),
         (StatusCode::CONFLICT, "project_exists")
     );
-    assert!(message.contains("project nea/tools already"), "{message}");
+    assert_contains(&message, "project nea/tools already");
     assert_eq!(families(&state).await, before);
     assert_eq!(families(&restart(&store).await).await, before);
 
@@ -745,10 +732,7 @@ async fn a_move_onto_a_taken_path_moves_nothing() {
         (status, code.as_str()),
         (StatusCode::CONFLICT, "project_exists")
     );
-    assert!(
-        message.contains("project nea/free+wiki already"),
-        "{message}"
-    );
+    assert_contains(&message, "project nea/free+wiki already");
     assert_eq!((stored(&state).await, rows(&state).await), before);
     assert_eq!(info(&app, PARENT).await.op_seq, 0);
 
@@ -766,7 +750,7 @@ async fn deleting_the_parent_deletes_everything_of_the_wiki() {
     }
     let (parent, wiki) = (load(&state, PARENT).await.id, load(&state, WIKI).await.id);
     let (pack, commit) = git_commit("first", &[], &[("README.md", b"# Wiki\n", None)]);
-    push_pack(&app, WIKI, pack, vec![update("main", None, Some(&commit))]).await;
+    push_main(&app, WIKI, pack, &commit).await;
     let storage = &store.storage;
     let pack = store.pack_ids(wiki).await.remove(0);
     let body = Bytes::from_static(b"snapshot");
@@ -804,11 +788,9 @@ async fn deleting_the_parent_deletes_everything_of_the_wiki() {
             .unwrap()
             .is_none()
     );
-    let (status, error) = call_err(&app, "GET", &project_uri(WIKI), Vec::new()).await;
-    assert_eq!(
-        (status, error.code.as_str()),
-        (StatusCode::NOT_FOUND, "project_not_found")
-    );
+    call_err(&app, "GET", &project_uri(WIKI), Vec::new())
+        .await
+        .refused(StatusCode::NOT_FOUND, "project_not_found");
 
     let left = families(&state).await;
     assert_eq!(
@@ -876,16 +858,8 @@ async fn a_scheduled_deletion_of_the_parent_takes_the_wiki_along() {
 #[tokio::test]
 async fn a_maintainer_of_the_parent_can_delete_the_wiki_by_itself() {
     let store = TestStore::new().await;
-    let (state, leah, context) = signed_in_leah(&store).await;
+    let (state, leah, context) = signed_in_member(&store).await;
     let app = super::router(state.clone());
-    user::ActiveModel {
-        id: Unchanged(leah.id.clone()),
-        is_admin: Set(false),
-        ..Default::default()
-    }
-    .update(&state.db)
-    .await
-    .unwrap();
     create_project(&app, PARENT).await;
     let wiki = create_wiki(&state, PARENT).await;
     let storage = &store.storage;
@@ -897,9 +871,7 @@ async fn a_maintainer_of_the_parent_can_delete_the_wiki_by_itself() {
             confirmation: WIKI.into(),
             cancel,
         };
-        let form = ValidatedForm::validate(form, &state, &context)
-            .await
-            .unwrap();
+        let form = super::valid(form, &state, &context).await;
         let viewer = SignedIn::from_treat_request(&context, &state)
             .await
             .unwrap();
@@ -910,14 +882,12 @@ async fn a_maintainer_of_the_parent_can_delete_the_wiki_by_itself() {
     };
     // Not `ActiveModel::insert`, which refuses a collaborator of the wiki.
     let collaborate = async |project: &Project| {
-        project_collaborator::Entity::insert(project_collaborator::ActiveModel {
-            id: Set(ProjectCollaboratorId::new()),
-            project_id: Set(project_id(project)),
-            user_id: Set(leah.id.clone()),
-            role: Set(ProjectRole::Maintainer),
-            pending_invite: Set(false),
-            created_at: Set(Utc::now()),
-        })
+        project_collaborator::Entity::insert(super::collaborator(
+            &project_id(project),
+            &leah.id,
+            ProjectRole::Maintainer,
+            false,
+        ))
         .exec(&state.db)
         .await
         .unwrap();
@@ -1076,8 +1046,7 @@ async fn lists_leave_subprojects_out() {
 
     let list = async |query: &str| {
         let uri = format!("/api/shelter/v1/projects?{query}");
-        let (status, body) = call(&app, "GET", &uri, Vec::new()).await;
-        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let body = call(&app, "GET", &uri, Vec::new()).await.ok();
         let list = pb::ProjectList::decode(body).unwrap();
         let listed: Vec<String> = list.projects.into_iter().map(|info| info.path).collect();
         (listed.join(" "), list.next_after)
@@ -1096,13 +1065,7 @@ async fn lists_leave_subprojects_out() {
         assert_eq!(list(query).await, page, "{query}");
     }
 
-    let viewer = async || {
-        Extract::for_test(
-            SignedIn::from_treat_request(&context, &state)
-                .await
-                .unwrap(),
-        )
-    };
+    let viewer = async || super::guard::<SignedIn>(&context, &state).await;
     let home = all_projects(&state, super::guard(&context, &state).await)
         .await
         .unwrap();

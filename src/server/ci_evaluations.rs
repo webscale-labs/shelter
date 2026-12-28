@@ -14,7 +14,9 @@ use super::ci_shelter_pins::{OutputAudience, require_ci_output};
 use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
-use crate::server::built_closures::{self, BuiltClosure, Closures, OutputKey};
+use crate::server::built_closures::{
+    self, BuiltClosure, Closures, OutputKey, stored_manifest_json,
+};
 use crate::server::ci_automation::{
     DEV_SHELLS, PACKAGES, evaluation_key, local_system, queue_evaluation, queue_trunk,
 };
@@ -37,7 +39,7 @@ use crate::server::nix_store;
 use crate::server::num::saturating_i64;
 use crate::server::project::Project;
 use crate::server::proposals::rows::project_id;
-use crate::server::query::statement;
+use crate::server::query::{exists, statement};
 use crate::server::reads::{self, FlakeFile, project_path};
 use crate::server::repo::files::{EntryKind, PathRead};
 use crate::server::repo::snapshot::Snapshot;
@@ -647,19 +649,9 @@ pub(crate) async fn proposal_nix_impact_inner(
         }
     }
     let load_manifest = async |commit: &str| -> Option<Manifest> {
-        let row = state
-            .db
-            .query_one_raw(statement(
-                "SELECT manifest FROM sandbox_jobs
-                 WHERE project_id = ? AND commit_id = ? AND kind IN ('trunk', 'eval')
-                 AND manifest IS NOT NULL
-                 ORDER BY kind = 'trunk' DESC, id DESC LIMIT 1",
-                [project_id.as_str().into(), commit.into()],
-            ))
-            .await
-            .ok()??;
-        let json: String = row.try_get_by_index(0).ok()?;
-        decode_stored_manifest(&json).ok()
+        let project = project_id.as_str();
+        let json = stored_manifest_json(&state.db, project, commit, "'trunk', 'eval'").await;
+        decode_stored_manifest(&json.ok()??).ok()
     };
     let after = load_manifest(head).await;
     let before = match base {
@@ -714,16 +706,14 @@ pub(crate) async fn proposal_nix_impact_inner(
     }
     // Without a runner, a queued job stays queued: do not make the page wait for it.
     impact.evaluating = after.is_none()
-        && state
-            .db
-            .query_one_raw(statement(
-                "SELECT 1 FROM sandbox_jobs
-                 WHERE project_id = ? AND commit_id = ? AND kind IN ('trunk', 'eval')
-                 AND status IN ('queued', 'running') LIMIT 1",
-                [project_id.as_str().into(), head.into()],
-            ))
-            .await?
-            .is_some()
+        && exists(
+            &state.db,
+            "SELECT 1 FROM sandbox_jobs
+             WHERE project_id = ? AND commit_id = ? AND kind IN ('trunk', 'eval')
+             AND status IN ('queued', 'running') LIMIT 1",
+            [project_id.as_str().into(), head.into()],
+        )
+        .await?
         && no_active_runner(state, &project_id).await?.is_none();
     Ok(impact)
 }
@@ -1243,14 +1233,16 @@ async fn has_evaluable_nix(snapshot: &Snapshot, id: &CommitId) -> ApiResult<bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::ci_automation::BUILD_SYSTEM;
     use crate::server::ci_automation::tests::database;
-    use crate::server::ci_automation::{BUILD_SYSTEM, sync_schema};
+    use crate::server::{ci_automation, ci_runners};
+    use crate::tests::execute;
 
     #[tokio::test]
     async fn costs_are_compared_only_under_equal_conditions() {
         let db = database().await;
-        sync_schema(&db).await.unwrap();
-        super::super::ci_runners::sync_schema(&db).await.unwrap();
+        let schema = [ci_automation::SCHEMA, ci_runners::SCHEMA].concat();
+        db.execute_unprepared(&schema.join(";")).await.unwrap();
         let stats = |count: i64| EvalStats {
             allocated_bytes: count,
             thunks: count,
@@ -1264,9 +1256,11 @@ mod tests {
                             image: &str,
                             system: &str,
                             count| {
-            db.execute_raw(statement(
-                "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, status, image_id, target_system, eval_stats)
-                 VALUES ('one', ?1, ?2 || ?4 || ?5, ?2, ?3, ?4, ?5, ?6)",
+            let sql = "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, status, image_id, target_system, eval_stats)
+                 VALUES ('one', ?1, ?2 || ?4 || ?5, ?2, ?3, ?4, ?5, ?6)";
+            execute(
+                &db,
+                sql,
                 [
                     kind.into(),
                     commit.into(),
@@ -1275,9 +1269,8 @@ mod tests {
                     system.into(),
                     serde_json::to_string(&stats(count)).unwrap().into(),
                 ],
-            ))
-            .await
-            .unwrap();
+            )
+            .await;
         };
         let arm = "aarch64-linux";
         insert("trunk", "base", "failed", "new", BUILD_SYSTEM, 10).await;

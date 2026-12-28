@@ -10,6 +10,8 @@ use sea_orm::DeriveValueType;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::server::storage;
+
 /// Crockford-style lowercase base32 alphabet specified by TypeID v0.3.0.
 const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
@@ -184,6 +186,13 @@ macro_rules! define_typeid {
             }
         }
     };
+}
+
+impl ProjectId {
+    /// The ID of the project in the storage: both stores key a project by the same UUID.
+    pub fn storage_id(&self) -> storage::ProjectId {
+        storage::ProjectId::new(self.uuid().into_bytes())
+    }
 }
 
 define_typeid!(UserId, "user");

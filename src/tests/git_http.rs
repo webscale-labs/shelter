@@ -6,6 +6,7 @@
 
 use super::visibility::set_visibility;
 use crate::server::enums::ProjectVisibility;
+use shelter_testing::assert_contains;
 use std::path::Path;
 
 use bytes::Bytes;
@@ -81,7 +82,7 @@ async fn git_http_status_codes_and_api_isolation() {
 
     // Missing project returns 404 plain text (not protobuf).
     let reply = get("/alice/missing.git/info/refs?service=git-upload-pack").await;
-    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{:?}", reply.body);
     assert_eq!(error_code(&reply.headers), "");
 
     // git-receive-pack is forbidden on both GET info/refs and POST git-receive-pack.
@@ -101,17 +102,18 @@ async fn git_http_status_codes_and_api_isolation() {
     }
 
     // Dumb HTTP (missing ?service=) on .git/info/refs is forbidden.
-    let reply = get("/alice/demo.git/info/refs").await;
-    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    get("/alice/demo.git/info/refs")
+        .await
+        .expect(StatusCode::FORBIDDEN);
 
     // Shelter protocol routes remain untouched and return protobuf errors.
     let reply = get("/api/shelter/v1/info/refs?service=git-upload-pack").await;
-    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{:?}", reply.body);
     assert_eq!(reply.headers["content-type"], "application/x-protobuf");
 
     // The rest of `/api/` is not the protocol's: no protobuf error body there.
     let reply = get("/api/v1/info").await;
-    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{:?}", reply.body);
     assert_eq!(error_code(&reply.headers), "");
 }
 
@@ -121,13 +123,7 @@ async fn real_git_clones_a_subproject_with_both_spellings_of_the_plus() {
     super::create_project(&app, "nea/shelter").await;
     create_wiki(&state, "nea/shelter").await;
     let (pack, commit) = git_commit("first", &[], &[("README.md", b"# Wiki\n", None)]);
-    super::push_pack(
-        &app,
-        "nea/shelter+wiki",
-        pack,
-        vec![update("main", None, Some(&commit))],
-    )
-    .await;
+    super::push_main(&app, "nea/shelter+wiki", pack, &commit).await;
     let (base, server) = spawn_server(app).await;
     let dir = shelter_testing::temp_dir();
     for (project, checkout) in [("shelter+wiki", "plus"), ("shelter%2Bwiki", "escaped")] {
@@ -246,22 +242,10 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
             ],
         )
         .await;
-        assert!(
-            ls.contains(&format!("{}\tHEAD\n", hex::encode(&c2))),
-            "{ls}"
-        );
-        assert!(
-            ls.contains(&format!("{}\trefs/heads/trunk\n", hex::encode(&c2))),
-            "{ls}"
-        );
-        assert!(
-            ls.contains(&format!("{}\trefs/heads/conflict\n", hex::encode(&c3))),
-            "{ls}"
-        );
-        assert!(
-            ls.contains(&format!("{}\trefs/tags/v0.1\n", hex::encode(&c1))),
-            "{ls}"
-        );
+        assert_contains(&ls, &format!("{}\tHEAD\n", hex::encode(&c2)));
+        assert_contains(&ls, &format!("{}\trefs/heads/trunk\n", hex::encode(&c2)));
+        assert_contains(&ls, &format!("{}\trefs/heads/conflict\n", hex::encode(&c3)));
+        assert_contains(&ls, &format!("{}\trefs/tags/v0.1\n", hex::encode(&c1)));
 
         run_git(
             tmp.path(),
@@ -402,22 +386,19 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
         ("content-encoding", "gzip"),
         ("git-protocol", "version=2"),
     ];
-    let reply = send(
+    let body = send(
         &app,
         "POST",
         "/acme/demo.git/git-upload-pack",
         &headers,
         gz_bytes,
     )
-    .await;
-    assert_eq!(reply.status, StatusCode::OK);
-    let resp_str = String::from_utf8_lossy(&reply.body);
-    assert!(
-        resp_str.contains(&format!(
-            "{} HEAD symref-target:refs/heads/trunk\n",
-            hex::encode(&c4)
-        )),
-        "{resp_str}"
+    .await
+    .expect(StatusCode::OK);
+    let resp_str = String::from_utf8_lossy(&body);
+    assert_contains(
+        &resp_str,
+        &format!("{} HEAD symref-target:refs/heads/trunk\n", hex::encode(&c4)),
     );
 
     server_handle.abort();
@@ -540,7 +521,7 @@ async fn real_git_shallow_deltas_and_cached_clones_v1_and_v2() {
             "1" => "Server does not support --shallow-since",
             _ => "remote error: deepen-since is not supported",
         };
-        assert!(stderr.contains(expected), "{stderr}");
+        assert_contains(&stderr, expected);
     }
 
     // Full clones: the first builds the snapshot of the view, the others are
@@ -570,7 +551,7 @@ async fn real_git_shallow_deltas_and_cached_clones_v1_and_v2() {
             .find(|path| path.extension().is_some_and(|ext| ext == "idx"))
             .unwrap();
         let stats = run_git(&repo, &["verify-pack", "-s", pack.to_str().unwrap()]).await;
-        assert!(stats.contains("chain length = 4: 1 object"), "{stats}");
+        assert_contains(&stats, "chain length = 4: 1 object");
     }
 
     // After a push, a new clone sees it (the snapshot of the old view is not
@@ -651,10 +632,7 @@ async fn git_authenticates_with_an_api_token_as_basic_password() {
     drop(taken);
     set_visibility(&state, "alice/demo", ProjectVisibility::Members).await;
     let refs = run_git(dir.path(), &["-c", &anonymous, "ls-remote", &authenticated]).await;
-    assert!(
-        refs.contains(&format!("{}\trefs/heads/main", hex::encode(&commit))),
-        "{refs}"
-    );
+    assert_contains(&refs, &format!("{}\trefs/heads/main", hex::encode(&commit)));
     let wrong = format!("http://git:wrong@{host}/alice/demo.git");
     let output = git_cmd(dir.path(), &["-c", &anonymous, "ls-remote", &wrong]).await;
     assert!(!output.status.success());

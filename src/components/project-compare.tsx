@@ -11,7 +11,7 @@ import { Card, CardTitle } from "@/components/ui/card";
 import { ChangeId } from "@/components/ui/change-id";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { SkeletonBox, SkeletonSuspense } from "@/components/ui/skeleton";
-import { firstLine, plural } from "@/lib/format";
+import { firstLine, formatCount, plural } from "@/lib/format";
 import { changeHref, commitRev, compareHref, projectHref, proposalHref, type SearchParams } from "@/lib/project-route";
 import { isRangeOperand, revsetRefs } from "@/lib/revset";
 import { cn } from "@/lib/utils";
@@ -25,7 +25,7 @@ type CompareTab = "changes" | "files";
  * The search params of the Compare page: `from` and `to` as the user typed them, the full commit
  * IDs they resolved to (`fromId`, `toId`), and the tab.
  */
-export type CompareQuery = {
+type CompareQuery = {
   from: string;
   to: string;
   fromId: string | null;
@@ -327,12 +327,6 @@ function CompareLayout({ main, stats }: { main: ReactNode; stats?: ReactNode }) 
   );
 }
 
-const numbers = new Intl.NumberFormat("en-US");
-
-function count(value: number): string {
-  return numbers.format(value);
-}
-
 /** `12 changes · 3 proposals · 41 files · +1,204 −388 · both ends signed`. */
 function Summary({ data }: { data: CompareChanges }) {
   const signed =
@@ -347,13 +341,13 @@ function Summary({ data }: { data: CompareChanges }) {
     .filter(Boolean)
     .join(", ");
   const parts = [
-    `${count(data.changeCount)}${data.more ? "+" : ""} ${plural(data.changeCount, "change")}`,
-    `${count(data.proposalsMerged)} ${plural(data.proposalsMerged, "proposal")}`,
+    `${formatCount(data.changeCount)}${data.more ? "+" : ""} ${plural(data.changeCount, "change")}`,
+    `${formatCount(data.proposalsMerged)} ${plural(data.proposalsMerged, "proposal")}`,
     ...(data.tooComplex
       ? ["too complex to compare the files here"]
       : [
-          `${count(data.filesChanged)}${data.statsTruncated ? "+" : ""} ${plural(data.filesChanged, "file")}`,
-          `+${count(data.additions)} −${count(data.deletions)}`,
+          `${formatCount(data.filesChanged)}${data.statsTruncated ? "+" : ""} ${plural(data.filesChanged, "file")}`,
+          `+${formatCount(data.additions)} −${formatCount(data.deletions)}`,
         ]),
   ];
   return (
@@ -367,8 +361,8 @@ function Summary({ data }: { data: CompareChanges }) {
 /** The Changes and Files tabs: links that keep the pins and switch `tab`. */
 function CompareTabs({ path, query, data }: { path: string; query: CompareQuery; data: CompareChanges }) {
   const tabs: [CompareTab, string, string | null][] = [
-    ["changes", "Changes", `${count(data.changeCount)}${data.more ? "+" : ""}`],
-    ["files", "Files", data.tooComplex ? null : `${count(data.filesChanged)}${data.statsTruncated ? "+" : ""}`],
+    ["changes", "Changes", `${formatCount(data.changeCount)}${data.more ? "+" : ""}`],
+    ["files", "Files", data.tooComplex ? null : `${formatCount(data.filesChanged)}${data.statsTruncated ? "+" : ""}`],
   ];
   return (
     <nav aria-label="Comparison views" className="inline-flex w-fit gap-0.5 rounded-md bg-secondary p-0.5">
@@ -440,7 +434,7 @@ function ChangeSections({
       })}
       {data.more && (
         <p className="text-caption text-muted-foreground">
-          Only the first {count(data.changeCount)} changes are listed.
+          Only the first {formatCount(data.changeCount)} changes are listed.
         </p>
       )}
     </>
@@ -514,7 +508,7 @@ function SectionCard({
               ⋯
             </span>
             <span className="group-data-panel-open/collapsible-trigger:hidden">
-              {count(rest.length)} more {plural(rest.length, "change")}
+              {formatCount(rest.length)} more {plural(rest.length, "change")}
             </span>
             <span className="hidden group-data-panel-open/collapsible-trigger:inline">Show fewer changes</span>
           </CollapsibleTrigger>
@@ -537,9 +531,9 @@ function ChangeRow({ path, change }: { path: string; change: CompareChange }) {
         <span className="min-w-0 flex-1 text-label wrap-break-word text-foreground md:truncate">{title}</span>
         {(change.additions !== null || change.deletions !== null) && (
           <span className="shrink-0 font-mono text-caption text-muted-foreground">
-            {change.additions !== null && <span className="text-success">+{count(change.additions)}</span>}
+            {change.additions !== null && <span className="text-success">+{formatCount(change.additions)}</span>}
             {change.additions !== null && change.deletions !== null && " "}
-            {change.deletions !== null && <span className="text-destructive">−{count(change.deletions)}</span>}
+            {change.deletions !== null && <span className="text-destructive">−{formatCount(change.deletions)}</span>}
           </span>
         )}
       </a>
@@ -549,8 +543,8 @@ function ChangeRow({ path, change }: { path: string; change: CompareChange }) {
 
 function StatsCard({ data, releases }: { data: CompareChanges; releases: boolean }) {
   const rows: [string, string][] = [
-    ["Proposals merged", count(data.proposalsMerged)],
-    ["Issues closed", count(data.issuesClosed)],
+    ["Proposals merged", formatCount(data.proposalsMerged)],
+    ["Issues closed", formatCount(data.issuesClosed)],
     ["Contributors", data.contributors.join(", ") || "—"],
   ];
   return (

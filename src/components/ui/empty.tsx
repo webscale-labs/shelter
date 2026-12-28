@@ -1,30 +1,16 @@
 import * as React from "react"
 import { cva, type VariantProps } from "class-variance-authority"
 
+import { part } from "@/components/ui/part"
 import { cn } from "@/lib/utils"
 
-function Empty({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="empty"
-      className={cn(
-        "flex min-w-0 flex-1 flex-col items-center justify-center gap-5 rounded-md border-dashed p-8 text-center text-balance",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const Empty = part(
+  "div",
+  "empty",
+  "flex min-w-0 flex-1 flex-col items-center justify-center gap-5 rounded-md border-dashed p-8 text-center text-balance"
+)
 
-function EmptyHeader({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="empty-header"
-      className={cn("flex max-w-sm flex-col items-center gap-1 text-center", className)}
-      {...props}
-    />
-  )
-}
+const EmptyHeader = part("div", "empty-header", "flex max-w-sm flex-col items-center gap-1 text-center")
 
 const emptyMediaVariants = cva(
   "mb-2 flex shrink-0 items-center justify-center [&_svg]:pointer-events-none [&_svg]:shrink-0",
@@ -56,41 +42,19 @@ function EmptyMedia({
   )
 }
 
-function EmptyTitle({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="empty-title"
-      className={cn("font-display text-tab text-foreground", className)}
-      {...props}
-    />
-  )
-}
+const EmptyTitle = part("div", "empty-title", "font-display text-tab text-foreground")
 
-function EmptyDescription({ className, ...props }: React.ComponentProps<"p">) {
-  return (
-    <p
-      data-slot="empty-description"
-      className={cn(
-        "text-label text-muted-foreground",
-        "[&>a]:text-accent [&>a]:underline [&>a]:decoration-accent/40 [&>a]:underline-offset-4",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const EmptyDescription = part(
+  "p",
+  "empty-description",
+  "text-label text-muted-foreground",
+  "[&>a]:text-accent [&>a]:underline [&>a]:decoration-accent/40 [&>a]:underline-offset-4"
+)
 
-function EmptyContent({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="empty-content"
-      className={cn(
-        "flex w-full max-w-sm min-w-0 flex-col items-center gap-3 text-label text-balance",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const EmptyContent = part(
+  "div",
+  "empty-content",
+  "flex w-full max-w-sm min-w-0 flex-col items-center gap-3 text-label text-balance"
+)
 
 export { Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription, EmptyContent }

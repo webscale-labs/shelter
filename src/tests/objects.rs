@@ -91,6 +91,13 @@ impl Objects {
         }
     }
 
+    /// A pack with the root commit `trunk` of `files`, and its ID.
+    pub(crate) fn trunk(files: &[(&str, &str)]) -> (Self, Bytes) {
+        let mut objects = Self::new();
+        let commit = objects.commit_files(1, &[], "trunk", files);
+        (objects, commit)
+    }
+
     pub(crate) fn raw(&mut self, kind: ObjectKind, payload: &[u8]) -> Bytes {
         self.write(kind, payload, None)
     }

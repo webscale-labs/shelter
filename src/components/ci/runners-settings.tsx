@@ -170,13 +170,9 @@ export function CiRunnersSection({ path }: { path: string | null }) {
     <SettingsSection
       id="ci-runners"
       title={path === null ? "Instance CI runners" : "CI runners"}
-      description={
-        <p className="text-caption text-muted-foreground">
-          {path === null
-            ? "These take jobs of all projects."
-            : "These take jobs of this project only. A runner stops when whoever registered it no longer maintains the project."}
-        </p>
-      }
+      description={path === null
+        ? "These take jobs of all projects."
+        : "These take jobs of this project only. A runner stops when whoever registered it no longer maintains the project."}
       action={
         <Button size="sm" onClick={() => setCreating((open) => !open)}>
           {creating ? "Cancel" : "Add runner"}

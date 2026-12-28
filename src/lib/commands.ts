@@ -63,7 +63,7 @@ function flakeInstallable(ref: string, names: readonly string[]): string | null 
 }
 
 /** A flake output, by its kind (`packages`, `deploy.nodes`, …), its system if it has one, and its name. */
-export type OutputName = { kind: string; system: string; name: string };
+type OutputName = { kind: string; system: string; name: string };
 
 /**
  * The command that builds or uses the output of the flake `ref`, or `null` for a kind without one,

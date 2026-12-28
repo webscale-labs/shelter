@@ -6,14 +6,12 @@ import { navigate } from "@treatjs/client";
 import {
   AlertDialog,
   AlertDialogAction,
-  AlertDialogCancel,
   AlertDialogContent,
-  AlertDialogDescription,
   AlertDialogFooter,
   AlertDialogHeader,
-  AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { installLeaveGuard } from "@/lib/leave-guard";
+import { isPlainClick } from "@/lib/utils";
 
 /**
  * Asks before the reader leaves the page while `when` holds: with a dialog that says `children` for a
@@ -47,8 +45,7 @@ export function LeaveGuard({ when, title, onLeave, home, children }: {
 
     // A click that something else handled, or that opens another tab, leaves nothing.
     const onClick = (event: MouseEvent) => {
-      if (left.current || event.defaultPrevented || event.button !== 0) return;
-      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      if (left.current || event.defaultPrevented || !isPlainClick(event)) return;
       const link = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>("a[href]") : null;
       if (link === null || link.hasAttribute("download") || !["", "_self"].includes(link.target)) return;
       const url = new URL(link.href, location.href);
@@ -101,12 +98,8 @@ export function LeaveGuard({ when, title, onLeave, home, children }: {
           return there ? from : (home() ?? true);
         }}
       >
-        <AlertDialogHeader>
-          <AlertDialogTitle>{title}</AlertDialogTitle>
-          <AlertDialogDescription>{children}</AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel>Keep editing</AlertDialogCancel>
+        <AlertDialogHeader title={title}>{children}</AlertDialogHeader>
+        <AlertDialogFooter cancel="Keep editing">
           <AlertDialogAction
             onClick={() => {
               left.current = true;

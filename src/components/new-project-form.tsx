@@ -3,7 +3,7 @@
 import { useField, useForm, FormErrors } from "@treatjs/react";
 import { createProject } from "$/new_project";
 import { FieldIssues } from "@/components/field-issues";
-import { HiddenFields } from "@/components/hidden-fields";
+import { ActionForm, HiddenFields } from "@/components/action-form";
 import { useProjectAddress } from "@/components/shell/clone";
 import { siteLinks } from "@/components/shell/links";
 import { Button } from "@/components/ui/button";
@@ -41,8 +41,7 @@ export function NewProjectForm({ owner }: { owner: string }) {
       <h1 className="font-display text-lead">New repository</h1>
 
       <div className="flex flex-col items-start gap-4 max-sm:pb-16 lg:flex-row">
-        <form {...form.props} className="w-full min-w-0 flex-1">
-          {form.hidden}
+        <ActionForm form={form} className="w-full min-w-0 flex-1">
           {/* Outside the labels, which would otherwise toggle them instead of the visible checkboxes. */}
           <HiddenFields fields={[form.fields.owner]} checks={[form.fields.trunk, form.fields.flake, form.fields.readme]} />
           <Card className="gap-4 p-4 sm:p-5">
@@ -118,7 +117,7 @@ export function NewProjectForm({ owner }: { owner: string }) {
               </Button>
             </div>
           </Card>
-        </form>
+        </ActionForm>
 
         <aside className="w-full shrink-0 lg:w-[300px]">
           <Card className="gap-2 p-3.5">

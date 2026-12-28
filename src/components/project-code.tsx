@@ -5,6 +5,7 @@ import {
   browseFiles,
   type CommitSummary,
   conflictFile,
+  type ConflictFileView,
   fileLog,
   type FileSymbols,
   fileSymbols,
@@ -38,10 +39,9 @@ import {
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { ChangeId } from "@/components/ui/change-id";
-import { type ConflictFile, ConflictView } from "@/components/ui/conflict-view";
+import { ConflictView } from "@/components/ui/conflict-view";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tabs, TabsContent, TabsCount, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { toConflictFile } from "@/lib/conflicts";
 import {
   changeHref,
   codeHref,
@@ -53,7 +53,7 @@ import {
   withSearch,
   type SearchParams,
 } from "@/lib/project-route";
-import { commitAuthor, firstLine } from "@/lib/format";
+import { commitAuthor, firstLine, formatCount } from "@/lib/format";
 import { rangeSides, revsetRefs, type RevsetRefs } from "@/lib/revset";
 import { cn } from "@/lib/utils";
 import { OutlineBar } from "@/components/shell/outline";
@@ -165,7 +165,7 @@ export async function ProjectCode({
   const here = rev === null ? projectHref(path, "/code") : codeHref(path, rev, file);
   // Links into other paths keep the rail's line and page, and open a file on its Symbols.
   const pathSearch = railSearch({ ...state, tab: "symbols" });
-  let read: { view: PathView; conflict: ConflictFile | null };
+  let read: { view: PathView; conflict: ConflictFileView | null };
   try {
     read = await readPath(path, rev, file);
   } catch (error) {
@@ -251,7 +251,7 @@ async function VisitorCode({ path, rev, file }: { path: string; rev: string | nu
 }
 
 /** The file that the page shows, or the sides of its conflict. */
-function FileOrConflict({ path, read: { view, conflict }, search }: { path: string; read: { view: PathView; conflict: ConflictFile | null }; search: URLSearchParams }) {
+function FileOrConflict({ path, read: { view, conflict }, search }: { path: string; read: { view: PathView; conflict: ConflictFileView | null }; search: URLSearchParams }) {
   if (!view.file) return null;
   return conflict ? <ConflictView file={conflict} changeId={view.commit.changeId} /> : <FileContent path={path} view={view} file={view.file} search={search} />;
 }
@@ -284,14 +284,14 @@ async function readPath(
   path: string,
   rev: string | null,
   file: string,
-): Promise<{ view: PathView; conflict: ConflictFile | null }> {
+): Promise<{ view: PathView; conflict: ConflictFileView | null }> {
   const view = await browseFiles(path, rev, file);
   if (view.file?.kind !== "conflict" || view.file.tooLarge || view.file.kindConflict) {
     return { view, conflict: null };
   }
   const detail = await conflictFile(path, commitRev(view.commit.commitId), view.path);
   const lines = detail.file.kind === "content" || detail.file.kind === "add-add";
-  return { view, conflict: lines && !detail.file.truncated ? toConflictFile(detail.file) : null };
+  return { view, conflict: lines && !detail.file.truncated ? detail.file : null };
 }
 
 /**
@@ -476,7 +476,7 @@ function ChangesRail({
       <header className="flex items-baseline justify-between gap-2 px-3 pt-3 pb-2">
         <h2 className="text-label font-bold text-foreground">Changes</h2>
         {count !== null && (
-          <span className="text-caption text-muted-foreground tabular-nums">{count.toLocaleString("en")}</span>
+          <span className="text-caption text-muted-foreground tabular-nums">{formatCount(count)}</span>
         )}
       </header>
       <div className="lg:min-h-0 lg:overflow-y-auto">

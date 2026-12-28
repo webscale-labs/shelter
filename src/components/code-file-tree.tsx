@@ -10,7 +10,7 @@ import type { FileIconName } from "@/components/file-icons.generated";
 import { FileName } from "@/components/file-name";
 import { errorMessage } from "@/components/problem";
 import { codeHref, parentDirs } from "@/lib/project-route";
-import { cn } from "@/lib/utils";
+import { cn, isPlainClick } from "@/lib/utils";
 
 /** An entry of the tree with the names of its icons; `icon` is `null` for a conflict. */
 type TreeItem = { name: string; kind: TreeEntry["kind"]; icon: FileIconName | null; open: FileIconName | null };
@@ -100,8 +100,7 @@ export function CodeFileTree({
   };
 
   const follow = (event: React.MouseEvent<HTMLAnchorElement>) => {
-    if (event.defaultPrevented || event.button !== 0) return;
-    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    if (event.defaultPrevented || !isPlainClick(event)) return;
     event.preventDefault();
     void navigate(event.currentTarget.href, { scroll: false }).then((committed) => {
       if (!committed) return;

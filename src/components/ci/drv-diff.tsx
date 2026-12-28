@@ -1,12 +1,7 @@
 import type { DrvDiff } from "$/nix_drv_diff";
 import { Badge } from "@/components/ui/badge";
 import { plural } from "@/lib/format";
-
-const toneFor = {
-  added: "success",
-  changed: "warning",
-  removed: "danger",
-} as const;
+import { CHANGE_TONES } from "@/lib/sandbox-status";
 
 /**
  * Compact structural `.drv` diff viewer (`nix-diff` in the browser), leading with the change that
@@ -70,7 +65,7 @@ export function DrvDiffView({ diff }: { diff: DrvDiff }) {
             <ul className="flex flex-col gap-0.5">
               {diff.inputDrvChanges.map((input) => (
                 <li key={`${input.kind}:${input.name}`} className="flex flex-wrap items-center gap-1.5">
-                  <Badge tone={toneFor[input.kind]} size="sm">
+                  <Badge tone={CHANGE_TONES[input.kind]} size="sm">
                     {input.kind}
                   </Badge>
                   <span className="font-semibold text-foreground">{input.name}</span>
@@ -90,7 +85,7 @@ export function DrvDiffView({ diff }: { diff: DrvDiff }) {
             <ul className="flex flex-col gap-0.5">
               {diff.envChanges.map((env) => (
                 <li key={`${env.kind}:${env.key}`} className="flex flex-wrap items-baseline gap-1.5">
-                  <Badge tone={toneFor[env.kind]} size="sm">
+                  <Badge tone={CHANGE_TONES[env.kind]} size="sm">
                     {env.kind}
                   </Badge>
                   <span className="font-semibold text-foreground">{env.key}</span>

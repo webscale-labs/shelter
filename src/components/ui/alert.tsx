@@ -1,6 +1,7 @@
 import * as React from "react"
 import { cva, type VariantProps } from "class-variance-authority"
 
+import { part } from "@/components/ui/part"
 import { cn } from "@/lib/utils"
 
 const alertVariants = cva(
@@ -71,32 +72,18 @@ function Alert({
   )
 }
 
-function AlertTitle({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="alert-title"
-      className={cn(
-        "col-start-1 text-label font-bold group-has-[>svg]/alert-body:col-start-2",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const AlertTitle = part(
+  "div",
+  "alert-title",
+  "col-start-1 text-label font-bold group-has-[>svg]/alert-body:col-start-2"
+)
 
-function AlertDescription({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="alert-description"
-      className={cn(
-        "col-start-1 text-caption text-muted-foreground text-pretty group-has-[>svg]/alert-body:col-start-2",
-        "[&_a]:text-accent [&_a]:underline [&_a]:decoration-accent/40 [&_a]:underline-offset-4",
-        "[&_p:not(:last-child)]:mb-2",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const AlertDescription = part(
+  "div",
+  "alert-description",
+  "col-start-1 text-caption text-muted-foreground text-pretty group-has-[>svg]/alert-body:col-start-2",
+  "[&_a]:text-accent [&_a]:underline [&_a]:decoration-accent/40 [&_a]:underline-offset-4",
+  "[&_p:not(:last-child)]:mb-2"
+)
 
 export { Alert, AlertTitle, AlertDescription }

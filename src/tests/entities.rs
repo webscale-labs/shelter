@@ -2,22 +2,19 @@
 //! native active enums, SQL foreign-key/unique constraints, and relation traversal.
 
 use chrono::Utc;
-use http_body_util::BodyExt as _;
 use prost::Message as _;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ConnectionTrait, EntityTrait, IntoActiveModel, ModelTrait,
-    Statement, TransactionTrait,
+    PrimaryKeyTrait, Statement, TransactionTrait,
 };
 use serde_json::json;
 use shelter_proto::http::CONTENT_TYPE_PROTOBUF;
 use shelter_proto::pb;
-use tower::ServiceExt as _;
 use treat::axum::Router;
-use treat::axum::body::Body;
-use treat::axum::http::{Request, StatusCode, header};
+use treat::axum::http::{StatusCode, header};
 use uuid::{Uuid, Version};
 
-use super::{router, server};
+use super::{insert_user, project_uri, router, send, server};
 use crate::AppState;
 use crate::server::entities::{
     issue, issue_assignee, issue_type, issue_type_form_field, issue_type_label, issue_upvote,
@@ -40,19 +37,25 @@ use crate::server::typeid::{
 };
 use crate::server::{db, projects, viewer};
 
-async fn patch_project(app: &Router, path: &str, req: pb::UpdateProjectRequest) -> pb::ProjectInfo {
-    let request = Request::builder()
-        .method("PATCH")
-        .uri(format!("/api/shelter/v1/projects/{path}"))
-        .header(header::CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
-        .body(Body::from(req.encode_to_vec()))
-        .unwrap();
-    let response = app.clone().oneshot(request).await.unwrap();
-    let status = response.status();
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(status, StatusCode::OK, "{body:?}");
-    pb::ProjectInfo::decode(body).unwrap()
+async fn patch_project(app: &Router, path: &str, req: pb::UpdateProjectRequest) {
+    let content_type = (header::CONTENT_TYPE.as_str(), CONTENT_TYPE_PROTOBUF);
+    let request = req.encode_to_vec();
+    let body = send(app, "PATCH", &project_uri(path), &[content_type], request)
+        .await
+        .expect(StatusCode::OK);
+    pb::ProjectInfo::decode(body).unwrap();
 }
+
+/// The row with the key `id`.
+async fn find<E: EntityTrait>(state: &AppState, id: Key<E>) -> Option<E::Model> {
+    E::find_by_id(id).one(&state.db).await.unwrap()
+}
+
+async fn delete<E: EntityTrait>(state: &AppState, id: Key<E>) {
+    E::delete_by_id(id).exec(&state.db).await.unwrap();
+}
+
+type Key<E> = <<E as EntityTrait>::PrimaryKey as PrimaryKeyTrait>::ValueType;
 
 fn active_user(
     id: UserId,
@@ -74,19 +77,14 @@ fn active_user(
     }
 }
 
-fn active_project(
-    id: ProjectId,
-    owner_id: Option<UserId>,
-    path: &str,
-    name: &str,
-) -> project::ActiveModel {
+async fn insert_project(state: &AppState, owner: &UserId, path: &str) -> project::Model {
     let now = Utc::now();
-    project::ActiveModel {
-        id: Set(id),
-        owner_id: Set(owner_id),
+    let project = project::ActiveModel {
+        id: Set(ProjectId::new()),
+        owner_id: Set(Some(owner.clone())),
         parent_id: Set(None),
         path: Set(path.to_owned()),
-        name: Set(name.to_owned()),
+        name: Set(path.rsplit('/').next().unwrap().to_owned()),
         description: Set(String::new()),
         default_bookmark: Set("main".to_owned()),
         visibility: Set(ProjectVisibility::Members),
@@ -103,21 +101,21 @@ fn active_project(
         proposals_op_seq: Set(0),
         created_at: Set(now),
         updated_at: Set(now),
-    }
+    };
+    project.insert(&state.db).await.unwrap()
 }
 
 fn active_proposal(
-    id: ProposalId,
-    work_item_id: WorkItemId,
-    author_id: UserId,
+    work_item_id: &WorkItemId,
+    author_id: &UserId,
     state: ProposalState,
     source_ref: &str,
 ) -> proposal::ActiveModel {
     let now = Utc::now();
     proposal::ActiveModel {
-        id: Set(id),
-        work_item_id: Set(work_item_id),
-        author_id: Set(author_id),
+        id: Set(ProposalId::new()),
+        work_item_id: Set(work_item_id.clone()),
+        author_id: Set(author_id.clone()),
         name: Set("A proposal".to_owned()),
         body: Set(String::new()),
         state: Set(state),
@@ -134,15 +132,14 @@ fn active_proposal(
 }
 
 fn active_review(
-    id: ProposalReviewId,
-    proposal_id: ProposalId,
-    user_id: UserId,
+    proposal_id: &ProposalId,
+    user_id: &UserId,
     state: ProposalReviewState,
 ) -> proposal_review::ActiveModel {
     proposal_review::ActiveModel {
-        id: Set(id),
-        proposal_id: Set(proposal_id),
-        user_id: Set(user_id),
+        id: Set(ProposalReviewId::new()),
+        proposal_id: Set(proposal_id.clone()),
+        user_id: Set(user_id.clone()),
         state: Set(state),
         content: Set(None),
         op_seq: Set(1),
@@ -198,34 +195,35 @@ fn typeid_spec_vector_and_typed_wrappers() {
     assert!(serde_json::from_str::<UserId>("\"user_bad\"").is_err());
     assert!(serde_json::from_str::<UserId>(&json.replace("user_", "issue_")).is_err());
 
-    assert_eq!(
-        UserId::parse(&encoded),
-        Err(TypeIdError::WrongPrefix {
-            expected: "user".to_owned()
-        })
-    );
-    assert_eq!(
-        typeid::parse("other", &encoded),
-        Err(TypeIdError::WrongPrefix {
-            expected: "other".to_owned()
-        })
-    );
-    assert_eq!(
-        typeid::parse("prefix", "prefix_01h455vb4p"),
-        Err(TypeIdError::BadLength { actual: 10 })
-    );
-    assert_eq!(
-        typeid::parse("prefix", "prefix_01h455vb4pex5vsknk084sn02i"),
-        Err(TypeIdError::InvalidCharacter('i'))
-    );
-    assert_eq!(
-        typeid::parse("prefix", "prefix_01h455vb4pex5vsknk084sn02A"),
-        Err(TypeIdError::InvalidCharacter('A'))
-    );
-    assert_eq!(
-        typeid::parse("prefix", "prefix_80000000000000000000000000"),
-        Err(TypeIdError::Overflow)
-    );
+    let wrong_prefix = |expected: &str| TypeIdError::WrongPrefix {
+        expected: expected.to_owned(),
+    };
+    assert_eq!(UserId::parse(&encoded), Err(wrong_prefix("user")));
+    for (prefix, text, error) in [
+        ("other", encoded.as_str(), wrong_prefix("other")),
+        (
+            "prefix",
+            "prefix_01h455vb4p",
+            TypeIdError::BadLength { actual: 10 },
+        ),
+        (
+            "prefix",
+            "prefix_01h455vb4pex5vsknk084sn02i",
+            TypeIdError::InvalidCharacter('i'),
+        ),
+        (
+            "prefix",
+            "prefix_01h455vb4pex5vsknk084sn02A",
+            TypeIdError::InvalidCharacter('A'),
+        ),
+        (
+            "prefix",
+            "prefix_80000000000000000000000000",
+            TypeIdError::Overflow,
+        ),
+    ] {
+        assert_eq!(typeid::parse(prefix, text), Err(error), "{text}");
+    }
 }
 
 #[tokio::test]
@@ -256,59 +254,36 @@ async fn users_and_projects_reconcile_and_foreign_keys() {
     .await
     .unwrap();
 
-    let fetched_alice = user::Entity::find_by_id(alice_id.clone())
-        .one(&state.db)
+    let fetched_alice = find::<user::Entity>(&state, alice_id.clone())
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(fetched_alice.email, "alice@example.org");
     assert_eq!(
         fetched_alice.avatar_url.as_deref(),
         Some("https://example.org/alice.png")
     );
-    let fetched_bob = user::Entity::find_by_id(bob_id.clone())
-        .one(&state.db)
-        .await
-        .unwrap()
-        .unwrap();
+    let fetched_bob = find::<user::Entity>(&state, bob_id).await.unwrap();
     assert_eq!(fetched_bob.avatar_url, None);
 
     // SQL UNIQUE constraints on `username` and `email`.
-    assert!(
-        active_user(
-            UserId::new(),
-            "alice",
-            "Dup Username",
-            "other@example.org",
-            None
-        )
-        .insert(&state.db)
-        .await
-        .is_err()
-    );
-    assert!(
-        active_user(
-            UserId::new(),
-            "other",
-            "Dup Email",
-            "alice@example.org",
-            None
-        )
-        .insert(&state.db)
-        .await
-        .is_err()
-    );
+    for (username, name, email) in [
+        ("alice", "Dup Username", "other@example.org"),
+        ("other", "Dup Email", "alice@example.org"),
+    ] {
+        let user = active_user(UserId::new(), username, name, email, None);
+        assert!(user.insert(&state.db).await.is_err(), "{name}");
+    }
 
     // Create project via HTTP POST and check ERD defaults.
     let storage_project_id: StorageProjectId =
         super::storage_id(&super::create_project(&app, "alice/demo").await);
     let project_id = ProjectId::from_uuid(storage_project_id.uuid());
 
-    let created = project::Entity::find_by_id(project_id.clone())
-        .one(&state.db)
-        .await
-        .unwrap()
-        .unwrap();
+    let project = async |state: &AppState| {
+        let row = find::<project::Entity>(state, project_id.clone()).await;
+        row.unwrap()
+    };
+    let created = project(&state).await;
     assert_eq!(created.path, "alice/demo");
     assert_eq!(created.name, "demo");
     // The protocol create makes its caller, the test router's default caller, the owner.
@@ -347,11 +322,7 @@ async fn users_and_projects_reconcile_and_foreign_keys() {
     )
     .await;
 
-    let after_patch = project::Entity::find_by_id(project_id.clone())
-        .one(&state.db)
-        .await
-        .unwrap()
-        .unwrap();
+    let after_patch = project(&state).await;
     assert_eq!(after_patch.description, "Updated description");
     assert_eq!(after_patch.name, "Demo Custom");
     assert_eq!(after_patch.owner_id, Some(alice_id.clone()));
@@ -365,11 +336,7 @@ async fn users_and_projects_reconcile_and_foreign_keys() {
     // Server restart reconciliation preserves owner_id, custom name, and trunk_merge_*.
     let restarted_state = store.state(Limits::default()).await;
     let restarted_app = router(restarted_state.clone());
-    let after_restart = project::Entity::find_by_id(project_id.clone())
-        .one(&restarted_state.db)
-        .await
-        .unwrap()
-        .unwrap();
+    let after_restart = project(&restarted_state).await;
     assert_eq!(after_restart.description, "Updated description");
     assert_eq!(after_restart.name, "Demo Custom");
     assert_eq!(after_restart.owner_id, Some(alice_id.clone()));
@@ -388,131 +355,61 @@ async fn users_and_projects_reconcile_and_foreign_keys() {
     )
     .await;
 
-    let after_move = project::Entity::find_by_id(project_id.clone())
-        .one(&restarted_state.db)
-        .await
-        .unwrap()
-        .unwrap();
+    let after_move = project(&restarted_state).await;
     assert_eq!(after_move.path, "alice/renamed-repo");
     assert_eq!(after_move.name, "renamed-repo");
     assert_eq!(after_move.owner_id, Some(alice_id.clone()));
     assert_eq!(after_move.trunk_merge_role, ProjectRole::Maintainer);
 
     // ProjectCollaborator: valid insert, DB UNIQUE (project_id, user_id), and invalid FK checks.
-    let collab_id = ProjectCollaboratorId::new();
-    project_collaborator::ActiveModel {
-        id: Set(collab_id.clone()),
-        project_id: Set(project_id.clone()),
-        user_id: Set(alice_id.clone()),
-        role: Set(ProjectRole::Maintainer),
-        pending_invite: Set(true),
-        created_at: Set(Utc::now()),
-    }
-    .insert(&restarted_state.db)
-    .await
-    .unwrap();
+    let collaborator = |user: &UserId, role: ProjectRole, pending: bool| {
+        super::collaborator(&project_id, user, role, pending)
+    };
+    let db = &restarted_state.db;
+    let invited = collaborator(&alice_id, ProjectRole::Maintainer, true);
+    let collab_id = invited.insert(db).await.unwrap().id;
 
     // Duplicate (project_id, user_id) rejected by unique_key index.
-    assert!(
-        project_collaborator::ActiveModel {
-            id: Set(ProjectCollaboratorId::new()),
-            project_id: Set(project_id.clone()),
-            user_id: Set(alice_id.clone()),
-            role: Set(ProjectRole::Contributor),
-            pending_invite: Set(false),
-            created_at: Set(Utc::now()),
-        }
-        .insert(&restarted_state.db)
-        .await
-        .is_err()
-    );
+    let duplicate = collaborator(&alice_id, ProjectRole::Contributor, false);
+    assert!(duplicate.insert(db).await.is_err());
 
     // Invalid user FK rejected by foreign key constraint.
-    assert!(
-        project_collaborator::ActiveModel {
-            id: Set(ProjectCollaboratorId::new()),
-            project_id: Set(project_id.clone()),
-            user_id: Set(UserId::new()),
-            role: Set(ProjectRole::Contributor),
-            pending_invite: Set(false),
-            created_at: Set(Utc::now()),
-        }
-        .insert(&restarted_state.db)
-        .await
-        .is_err()
-    );
+    let unknown = collaborator(&UserId::new(), ProjectRole::Contributor, false);
+    assert!(unknown.insert(db).await.is_err());
 
     // Deleting owner sets Project.owner_id = None (ON DELETE SET NULL) and cascades collaborator.
-    user::Entity::delete_by_id(alice_id)
-        .exec(&restarted_state.db)
-        .await
-        .unwrap();
-
-    let after_owner_delete = project::Entity::find_by_id(project_id)
-        .one(&restarted_state.db)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(after_owner_delete.owner_id, None);
-    assert!(
-        project_collaborator::Entity::find_by_id(collab_id)
-            .one(&restarted_state.db)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    delete::<user::Entity>(&restarted_state, alice_id).await;
+    assert_eq!(project(&restarted_state).await.owner_id, None);
+    let collaborator = find::<project_collaborator::Entity>(&restarted_state, collab_id);
+    assert!(collaborator.await.is_none());
 }
 
 #[tokio::test]
 async fn work_items_composite_pks_constraints_and_relations() {
     let (_store, state, _) = server().await;
+    let db = &state.db;
 
     let now = Utc::now();
-    let alice_id = UserId::new();
-    let bob_id = UserId::new();
-    let project_a = ProjectId::new();
-    let project_b = ProjectId::new();
-
-    active_user(
-        alice_id.clone(),
-        "alice",
-        "Alice",
-        "alice@example.org",
-        None,
-    )
-    .insert(&state.db)
-    .await
-    .unwrap();
-    active_user(bob_id.clone(), "bob", "Bob", "bob@example.org", None)
-        .insert(&state.db)
-        .await
-        .unwrap();
-    active_project(
-        project_a.clone(),
-        Some(alice_id.clone()),
-        "alice/alpha",
-        "alpha",
-    )
-    .insert(&state.db)
-    .await
-    .unwrap();
-    active_project(
-        project_b.clone(),
-        Some(alice_id.clone()),
-        "alice/beta",
-        "beta",
-    )
-    .insert(&state.db)
-    .await
-    .unwrap();
+    let alice_id = insert_user(&state, "alice", false).await.id;
+    let bob_id = insert_user(&state, "bob", false).await.id;
+    let project_a = insert_project(&state, &alice_id, "alice/alpha").await.id;
+    let project_b = insert_project(&state, &alice_id, "alice/beta").await.id;
 
     // Sequential scoped_id allocation per project (#1, #2, #3 in A; #1 in B).
     let wi_a1 = WorkItemId::new();
     let wi_a2 = WorkItemId::new();
     let wi_a3 = WorkItemId::new();
     let wi_b1 = WorkItemId::new();
+    let work_item =
+        |id: &WorkItemId, project: &ProjectId, scoped_id, kind| work_item::ActiveModel {
+            id: Set(id.clone()),
+            project_id: Set(project.clone()),
+            scoped_id: Set(scoped_id),
+            kind: Set(kind),
+            created_at: Set(now),
+        };
 
-    let txn = state.db.begin().await.unwrap();
+    let txn = db.begin().await.unwrap();
     for (wi_id, proj_id, kind, expected_scoped) in [
         (&wi_a1, &project_a, WorkItemKind::Issue, 1),
         (&wi_a2, &project_a, WorkItemKind::Proposal, 2),
@@ -521,551 +418,229 @@ async fn work_items_composite_pks_constraints_and_relations() {
     ] {
         let scoped_id = db::next_work_item_scoped_id(&txn, proj_id).await.unwrap();
         assert_eq!(scoped_id, expected_scoped);
-        work_item::ActiveModel {
-            id: Set(wi_id.clone()),
-            project_id: Set(proj_id.clone()),
-            scoped_id: Set(scoped_id),
-            kind: Set(kind),
-            created_at: Set(now),
-        }
-        .insert(&txn)
-        .await
-        .unwrap();
+        let item = work_item(wi_id, proj_id, scoped_id, kind);
+        item.insert(&txn).await.unwrap();
     }
     txn.commit().await.unwrap();
 
     // DB UNIQUE (project_id, scoped_id) rejects duplicate scoped_id in same project.
-    assert!(
-        work_item::ActiveModel {
-            id: Set(WorkItemId::new()),
-            project_id: Set(project_a.clone()),
-            scoped_id: Set(1),
-            kind: Set(WorkItemKind::Issue),
-            created_at: Set(now),
-        }
-        .insert(&state.db)
-        .await
-        .is_err()
-    );
+    let taken = work_item(&WorkItemId::new(), &project_a, 1, WorkItemKind::Issue);
+    assert!(taken.insert(db).await.is_err());
 
     // Label + UNIQUE (project_id, name).
-    let label_bug = LabelId::new();
-    let label_docs = LabelId::new();
-    label::ActiveModel {
-        id: Set(label_bug.clone()),
+    let label = |name: &str, color: &str| label::ActiveModel {
+        id: Set(LabelId::new()),
         project_id: Set(project_a.clone()),
-        name: Set("bug".to_owned()),
-        color: Set("#d73a4a".to_owned()),
+        name: Set(name.to_owned()),
+        color: Set(color.to_owned()),
         created_at: Set(now),
-    }
-    .insert(&state.db)
-    .await
-    .unwrap();
-    label::ActiveModel {
-        id: Set(label_docs.clone()),
-        project_id: Set(project_a.clone()),
-        name: Set("docs".to_owned()),
-        color: Set("#0075ca".to_owned()),
-        created_at: Set(now),
-    }
-    .insert(&state.db)
-    .await
-    .unwrap();
-
-    assert!(
-        label::ActiveModel {
-            id: Set(LabelId::new()),
-            project_id: Set(project_a.clone()),
-            name: Set("bug".to_owned()),
-            color: Set("#000000".to_owned()),
-            created_at: Set(now),
-        }
-        .insert(&state.db)
-        .await
-        .is_err()
-    );
+    };
+    let label_bug = label("bug", "#d73a4a").insert(db).await.unwrap().id;
+    label("docs", "#0075ca").insert(db).await.unwrap();
+    assert!(label("bug", "#000000").insert(db).await.is_err());
 
     // IssueType + UNIQUE (project_id, name).
-    let issue_type_bug = IssueTypeId::new();
-    issue_type::ActiveModel {
-        id: Set(issue_type_bug.clone()),
-        project_id: Set(project_a.clone()),
-        name: Set("Bug Report".to_owned()),
-        description: Set("Report defects".to_owned()),
-        form_title: Set("File a Bug".to_owned()),
-        form_intro: Set(Some("Provide repro steps.".to_owned())),
-        created_at: Set(now),
-    }
-    .insert(&state.db)
-    .await
-    .unwrap();
-
-    assert!(
-        issue_type::ActiveModel {
+    let issue_type =
+        |description: &str, form_title: &str, form_intro: Option<&str>| issue_type::ActiveModel {
             id: Set(IssueTypeId::new()),
             project_id: Set(project_a.clone()),
             name: Set("Bug Report".to_owned()),
-            description: Set(String::new()),
-            form_title: Set("Dup".to_owned()),
-            form_intro: Set(None),
+            description: Set(description.to_owned()),
+            form_title: Set(form_title.to_owned()),
+            form_intro: Set(form_intro.map(str::to_owned)),
             created_at: Set(now),
-        }
-        .insert(&state.db)
-        .await
-        .is_err()
-    );
+        };
+    let bug_report = issue_type("Report defects", "File a Bug", Some("Provide repro steps."));
+    let issue_type_bug = bug_report.insert(db).await.unwrap().id;
+    assert!(issue_type("", "Dup", None).insert(db).await.is_err());
 
     // Composite PK 1: IssueTypeLabel (issue_type_id, label_id).
-    issue_type_label::ActiveModel {
+    let type_label = |label: &LabelId| issue_type_label::ActiveModel {
         issue_type_id: Set(issue_type_bug.clone()),
-        label_id: Set(label_bug.clone()),
-    }
-    .insert(&state.db)
-    .await
-    .unwrap();
-    assert!(
-        issue_type_label::Entity::find_by_id((issue_type_bug.clone(), label_bug.clone()))
-            .one(&state.db)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        issue_type_label::ActiveModel {
-            issue_type_id: Set(issue_type_bug.clone()),
-            label_id: Set(label_bug.clone()),
-        }
-        .insert(&state.db)
-        .await
-        .is_err()
-    );
-    assert!(
-        issue_type_label::ActiveModel {
-            issue_type_id: Set(issue_type_bug.clone()),
-            label_id: Set(LabelId::new()),
-        }
-        .insert(&state.db)
-        .await
-        .is_err()
-    );
+        label_id: Set(label.clone()),
+    };
+    type_label(&label_bug).insert(db).await.unwrap();
+    let type_label_key = (issue_type_bug.clone(), label_bug.clone());
+    let found = find::<issue_type_label::Entity>(&state, type_label_key.clone());
+    assert!(found.await.is_some());
+    assert!(type_label(&label_bug).insert(db).await.is_err());
+    assert!(type_label(&LabelId::new()).insert(db).await.is_err());
 
     // Composite PK 2: IssueTypeFormField (issue_type_id, order).
-    issue_type_form_field::ActiveModel {
-        issue_type_id: Set(issue_type_bug.clone()),
-        order: Set(0),
-        label: Set("Severity".to_owned()),
+    let form_field =
+        |order: i32, label: &str, kind: FormFieldType| issue_type_form_field::ActiveModel {
+            issue_type_id: Set(issue_type_bug.clone()),
+            order: Set(order),
+            label: Set(label.to_owned()),
+            description: Set(None),
+            required: Set(false),
+            field_type: Set(kind),
+            options: Set(None),
+        };
+    let severity = issue_type_form_field::ActiveModel {
         description: Set(Some("Impact level".to_owned())),
         required: Set(true),
-        field_type: Set(FormFieldType::Select),
         options: Set(Some(json!(["low", "high"]))),
-    }
-    .insert(&state.db)
-    .await
-    .unwrap();
-    issue_type_form_field::ActiveModel {
-        issue_type_id: Set(issue_type_bug.clone()),
-        order: Set(1),
-        label: Set("Repro steps".to_owned()),
-        description: Set(None),
-        required: Set(false),
-        field_type: Set(FormFieldType::LongText),
-        options: Set(None),
-    }
-    .insert(&state.db)
-    .await
-    .unwrap();
+        ..form_field(0, "Severity", FormFieldType::Select)
+    };
+    severity.insert(db).await.unwrap();
+    let steps = form_field(1, "Repro steps", FormFieldType::LongText);
+    steps.insert(db).await.unwrap();
+    let find_field = async |order: i32| {
+        find::<issue_type_form_field::Entity>(&state, (issue_type_bug.clone(), order)).await
+    };
 
-    let fetched_field_0 = issue_type_form_field::Entity::find_by_id((issue_type_bug.clone(), 0))
-        .one(&state.db)
-        .await
-        .unwrap()
-        .unwrap();
+    let fetched_field_0 = find_field(0).await.unwrap();
     assert_eq!(fetched_field_0.field_type, FormFieldType::Select);
     assert_eq!(fetched_field_0.options, Some(json!(["low", "high"])));
-
-    let fetched_field_1 = issue_type_form_field::Entity::find_by_id((issue_type_bug.clone(), 1))
-        .one(&state.db)
-        .await
-        .unwrap()
-        .unwrap();
+    let fetched_field_1 = find_field(1).await.unwrap();
     assert_eq!(fetched_field_1.field_type, FormFieldType::LongText);
     assert_eq!(fetched_field_1.options, None);
 
     // Duplicate composite PK (issue_type_id, order) fails.
-    assert!(
-        issue_type_form_field::ActiveModel {
-            issue_type_id: Set(issue_type_bug.clone()),
-            order: Set(0),
-            label: Set("Dup".to_owned()),
-            description: Set(None),
-            required: Set(false),
-            field_type: Set(FormFieldType::Checkbox),
-            options: Set(None),
-        }
-        .insert(&state.db)
-        .await
-        .is_err()
-    );
+    let duplicate = form_field(0, "Dup", FormFieldType::Checkbox);
+    assert!(duplicate.insert(db).await.is_err());
 
     // Issues (#1 with template & form_values, #3 plain with None form_values).
-    let issue_1_id = IssueId::new();
-    let issue_3_id = IssueId::new();
-    let issue_b1_id = IssueId::new();
-    issue::ActiveModel {
-        id: Set(issue_1_id.clone()),
-        work_item_id: Set(wi_a1.clone()),
-        author_id: Set(alice_id.clone()),
+    let issue = |work_item: &WorkItemId, author: &UserId, name: &str| issue::ActiveModel {
+        id: Set(IssueId::new()),
+        work_item_id: Set(work_item.clone()),
+        author_id: Set(author.clone()),
+        issue_type_id: Set(None),
+        name: Set(name.to_owned()),
+        body: Set(String::new()),
+        form_values: Set(None),
+        answer_comment_id: Set(None),
+        state: Set(IssueState::Open),
+        created_at: Set(now),
+        updated_at: Set(now),
+    };
+    let issue_1 = issue::ActiveModel {
         issue_type_id: Set(Some(issue_type_bug.clone())),
-        name: Set("Crash on empty pack".to_owned()),
         body: Set("Details".to_owned()),
         form_values: Set(Some(json!({ "severity": "high" }))),
-        answer_comment_id: Set(None),
-        state: Set(IssueState::Open),
-        created_at: Set(now),
-        updated_at: Set(now),
-    }
-    .insert(&state.db)
-    .await
-    .unwrap();
-
+        ..issue(&wi_a1, &alice_id, "Crash on empty pack")
+    };
+    let issue_1_id = issue_1.insert(db).await.unwrap().id;
     let issue_3 = issue::ActiveModel {
-        id: Set(issue_3_id.clone()),
-        work_item_id: Set(wi_a3.clone()),
-        author_id: Set(bob_id.clone()),
-        issue_type_id: Set(None),
-        name: Set("Closed plain issue".to_owned()),
-        body: Set(String::new()),
-        form_values: Set(None),
-        answer_comment_id: Set(None),
         state: Set(IssueState::Closed),
-        created_at: Set(now),
-        updated_at: Set(now),
-    }
-    .insert(&state.db)
-    .await
-    .unwrap();
+        ..issue(&wi_a3, &bob_id, "Closed plain issue")
+    };
+    let issue_3 = issue_3.insert(db).await.unwrap();
     assert_eq!(issue_3.form_values, None);
     assert_eq!(issue_3.state, IssueState::Closed);
-
-    issue::ActiveModel {
-        id: Set(issue_b1_id.clone()),
-        work_item_id: Set(wi_b1.clone()),
-        author_id: Set(alice_id.clone()),
-        issue_type_id: Set(None),
-        name: Set("Project B issue".to_owned()),
-        body: Set(String::new()),
-        form_values: Set(None),
-        answer_comment_id: Set(None),
-        state: Set(IssueState::Open),
-        created_at: Set(now),
-        updated_at: Set(now),
-    }
-    .insert(&state.db)
-    .await
-    .unwrap();
+    let issue_b1 = issue(&wi_b1, &alice_id, "Project B issue");
+    let issue_b1_id = issue_b1.insert(db).await.unwrap().id;
 
     // DB UNIQUE (work_item_id) and invalid work_item_id FK.
-    assert!(
-        issue::ActiveModel {
-            id: Set(IssueId::new()),
-            work_item_id: Set(wi_a1.clone()),
-            author_id: Set(alice_id.clone()),
-            issue_type_id: Set(None),
-            name: Set("Dup WI".to_owned()),
-            body: Set(String::new()),
-            form_values: Set(None),
-            answer_comment_id: Set(None),
-            state: Set(IssueState::Open),
-            created_at: Set(now),
-            updated_at: Set(now),
-        }
-        .insert(&state.db)
-        .await
-        .is_err()
-    );
-    assert!(
-        issue::ActiveModel {
-            id: Set(IssueId::new()),
-            work_item_id: Set(WorkItemId::new()),
-            author_id: Set(alice_id.clone()),
-            issue_type_id: Set(None),
-            name: Set("Bad FK".to_owned()),
-            body: Set(String::new()),
-            form_values: Set(None),
-            answer_comment_id: Set(None),
-            state: Set(IssueState::Open),
-            created_at: Set(now),
-            updated_at: Set(now),
-        }
-        .insert(&state.db)
-        .await
-        .is_err()
-    );
+    for (work_item, name) in [(&wi_a1, "Dup WI"), (&WorkItemId::new(), "Bad FK")] {
+        let refused = issue(work_item, &alice_id, name).insert(db).await;
+        assert!(refused.is_err(), "{name}");
+    }
 
     // Composite PK 3: WorkItemLabel (work_item_id, label_id).
-    work_item_label::ActiveModel {
+    let item_label = || work_item_label::ActiveModel {
         work_item_id: Set(wi_a1.clone()),
         label_id: Set(label_bug.clone()),
         created_at: Set(now),
-    }
-    .insert(&state.db)
-    .await
-    .unwrap();
-    assert!(
-        work_item_label::Entity::find_by_id((wi_a1.clone(), label_bug.clone()))
-            .one(&state.db)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        work_item_label::ActiveModel {
-            work_item_id: Set(wi_a1.clone()),
-            label_id: Set(label_bug.clone()),
-            created_at: Set(now),
-        }
-        .insert(&state.db)
-        .await
-        .is_err()
-    );
+    };
+    item_label().insert(db).await.unwrap();
+    let key = (wi_a1.clone(), label_bug.clone());
+    let found = find::<work_item_label::Entity>(&state, key).await;
+    assert!(found.is_some());
+    assert!(item_label().insert(db).await.is_err());
 
     // Composite PK 4: IssueUpvote (issue_id, user_id).
-    issue_upvote::ActiveModel {
+    let upvote = || issue_upvote::ActiveModel {
         issue_id: Set(issue_1_id.clone()),
         user_id: Set(alice_id.clone()),
         created_at: Set(now),
-    }
-    .insert(&state.db)
-    .await
-    .unwrap();
-    assert!(
-        issue_upvote::Entity::find_by_id((issue_1_id.clone(), alice_id.clone()))
-            .one(&state.db)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        issue_upvote::ActiveModel {
-            issue_id: Set(issue_1_id.clone()),
-            user_id: Set(alice_id.clone()),
-            created_at: Set(now),
-        }
-        .insert(&state.db)
-        .await
-        .is_err()
-    );
+    };
+    upvote().insert(db).await.unwrap();
+    let key = (issue_1_id.clone(), alice_id.clone());
+    let found = find::<issue_upvote::Entity>(&state, key).await;
+    assert!(found.is_some());
+    assert!(upvote().insert(db).await.is_err());
 
     // Composite PK 5: IssueAssignee (issue_id, user_id).
-    issue_assignee::ActiveModel {
+    let assignee = || issue_assignee::ActiveModel {
         issue_id: Set(issue_1_id.clone()),
         user_id: Set(bob_id.clone()),
         assigned_by: Set(None),
         created_at: Set(now),
-    }
-    .insert(&state.db)
-    .await
-    .unwrap();
-    assert!(
-        issue_assignee::Entity::find_by_id((issue_1_id.clone(), bob_id.clone()))
-            .one(&state.db)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        issue_assignee::ActiveModel {
-            issue_id: Set(issue_1_id.clone()),
-            user_id: Set(bob_id.clone()),
-            assigned_by: Set(None),
-            created_at: Set(now),
-        }
-        .insert(&state.db)
-        .await
-        .is_err()
-    );
+    };
+    assignee().insert(db).await.unwrap();
+    let key = (issue_1_id.clone(), bob_id.clone());
+    let found = find::<issue_assignee::Entity>(&state, key).await;
+    assert!(found.is_some());
+    assert!(assignee().insert(db).await.is_err());
 
-    let comment_id = ThreadCommentId::new();
-    thread_comment::ActiveModel {
-        id: Set(comment_id.clone()),
+    let comment = thread_comment::ActiveModel {
+        id: Set(ThreadCommentId::new()),
         work_item_id: Set(wi_a1.clone()),
         author_id: Set(alice_id.clone()),
         content: Set("Initial comment".to_owned()),
         created_at: Set(now),
         updated_at: Set(now),
-    }
-    .insert(&state.db)
-    .await
-    .unwrap();
+    };
+    let comment_id = comment.insert(db).await.unwrap().id;
 
     // Proposal + ProposalReview + Composite PK 6: ProposalIssue (proposal_id, issue_id).
-    let proposal_id = ProposalId::new();
     let prop = proposal::ActiveModel {
         name: Set("Fix empty pack panic".to_owned()),
         body: Set("Handles 0-object streams".to_owned()),
-        ..active_proposal(
-            proposal_id.clone(),
-            wi_a2.clone(),
-            alice_id.clone(),
-            ProposalState::Open,
-            "fix/empty-pack",
-        )
-    }
-    .insert(&state.db)
-    .await
-    .unwrap();
+        ..active_proposal(&wi_a2, &alice_id, ProposalState::Open, "fix/empty-pack")
+    };
+    let prop = prop.insert(db).await.unwrap();
     assert_eq!(prop.source_kind, ProposalSourceKind::Bookmark);
     assert_eq!(prop.source_ref, "fix/empty-pack");
+    let proposal_id = prop.id;
+    let second = active_proposal(&wi_a2, &alice_id, ProposalState::Draft, "a");
+    assert!(second.insert(db).await.is_err());
 
-    assert!(
-        active_proposal(
-            ProposalId::new(),
-            wi_a2.clone(),
-            alice_id.clone(),
-            ProposalState::Draft,
-            "a",
-        )
-        .insert(&state.db)
-        .await
-        .is_err()
-    );
-
-    let review_id = ProposalReviewId::new();
-    proposal_review::ActiveModel {
+    let review = proposal_review::ActiveModel {
         content: Set(Some("LGTM".to_owned())),
-        ..active_review(
-            review_id.clone(),
-            proposal_id.clone(),
-            bob_id.clone(),
-            ProposalReviewState::Approved,
-        )
-    }
-    .insert(&state.db)
-    .await
-    .unwrap();
+        ..active_review(&proposal_id, &bob_id, ProposalReviewState::Approved)
+    };
+    let review_id = review.insert(db).await.unwrap().id;
 
-    proposal_issue::ActiveModel {
+    let closes = |issue: &IssueId| proposal_issue::ActiveModel {
         proposal_id: Set(proposal_id.clone()),
-        issue_id: Set(issue_1_id.clone()),
+        issue_id: Set(issue.clone()),
         created_at: Set(now),
-    }
-    .insert(&state.db)
-    .await
-    .unwrap();
-    assert!(
-        proposal_issue::Entity::find_by_id((proposal_id.clone(), issue_1_id.clone()))
-            .one(&state.db)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        proposal_issue::ActiveModel {
-            proposal_id: Set(proposal_id.clone()),
-            issue_id: Set(issue_1_id.clone()),
-            created_at: Set(now),
-        }
-        .insert(&state.db)
-        .await
-        .is_err()
-    );
-    assert!(
-        proposal_issue::ActiveModel {
-            proposal_id: Set(proposal_id.clone()),
-            issue_id: Set(IssueId::new()),
-            created_at: Set(now),
-        }
-        .insert(&state.db)
-        .await
-        .is_err()
-    );
+    };
+    closes(&issue_1_id).insert(db).await.unwrap();
+    let closes_key = (proposal_id.clone(), issue_1_id.clone());
+    let found = find::<proposal_issue::Entity>(&state, closes_key.clone());
+    assert!(found.await.is_some());
+    assert!(closes(&issue_1_id).insert(db).await.is_err());
+    assert!(closes(&IssueId::new()).insert(db).await.is_err());
 
     // Deleting IssueType sets Issue.issue_type_id to None and cascades form fields & label links.
-    issue_type::Entity::delete_by_id(issue_type_bug.clone())
-        .exec(&state.db)
-        .await
-        .unwrap();
-    let issue_1_after_type_del = issue::Entity::find_by_id(issue_1_id.clone())
-        .one(&state.db)
-        .await
-        .unwrap()
-        .unwrap();
+    delete::<issue_type::Entity>(&state, issue_type_bug.clone()).await;
+    let find_issue = async |id: &IssueId| find::<issue::Entity>(&state, id.clone()).await;
+    let issue_1_after_type_del = find_issue(&issue_1_id).await.unwrap();
     assert_eq!(issue_1_after_type_del.issue_type_id, None);
-    assert!(
-        issue_type_form_field::Entity::find_by_id((issue_type_bug.clone(), 0))
-            .one(&state.db)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        issue_type_label::Entity::find_by_id((issue_type_bug, label_bug.clone()))
-            .one(&state.db)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(find_field(0).await.is_none());
+    let found = find::<issue_type_label::Entity>(&state, type_label_key);
+    assert!(found.await.is_none());
 
     // Deleting Proposal cascades ProposalReview and ProposalIssue while leaving Issue #1 intact.
-    proposal::Entity::delete_by_id(proposal_id.clone())
-        .exec(&state.db)
-        .await
-        .unwrap();
-    assert!(
-        proposal_review::Entity::find_by_id(review_id)
-            .one(&state.db)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        proposal_issue::Entity::find_by_id((proposal_id, issue_1_id.clone()))
-            .one(&state.db)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        issue::Entity::find_by_id(issue_1_id.clone())
-            .one(&state.db)
-            .await
-            .unwrap()
-            .is_some()
-    );
+    delete::<proposal::Entity>(&state, proposal_id.clone()).await;
+    let review = find::<proposal_review::Entity>(&state, review_id).await;
+    assert!(review.is_none());
+    let found = find::<proposal_issue::Entity>(&state, closes_key).await;
+    assert!(found.is_none());
+    assert!(find_issue(&issue_1_id).await.is_some());
 
     // Deleting Project A cascades all WorkItems/Issues/Comments/Revisions/Labels in A, keeping B.
-    project::Entity::delete_by_id(project_a)
-        .exec(&state.db)
-        .await
-        .unwrap();
-    assert!(
-        work_item::Entity::find_by_id(wi_a1)
-            .one(&state.db)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        issue::Entity::find_by_id(issue_1_id)
-            .one(&state.db)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        thread_comment::Entity::find_by_id(comment_id)
-            .one(&state.db)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        issue::Entity::find_by_id(issue_b1_id)
-            .one(&state.db)
-            .await
-            .unwrap()
-            .is_some()
-    );
+    delete::<project::Entity>(&state, project_a.clone()).await;
+    let item = find::<work_item::Entity>(&state, wi_a1.clone()).await;
+    assert!(item.is_none());
+    assert!(find_issue(&issue_1_id).await.is_none());
+    let comment = find::<thread_comment::Entity>(&state, comment_id).await;
+    assert!(comment.is_none());
+    assert!(find_issue(&issue_b1_id).await.is_some());
 }
 
 async fn insert_work_item(
@@ -1094,41 +669,15 @@ async fn insert_work_item(
 async fn shell_reads_count_open_work_and_who_maintains() {
     let (_store, state, _) = server().await;
     let now = Utc::now();
-    let alpha = ProjectId::new();
-    let beta = ProjectId::new();
-
-    let alice = active_user(UserId::new(), "alice", "Alice", "alice@example.org", None)
+    let alice = insert_user(&state, "alice", false).await;
+    let bob = insert_user(&state, "bob", false).await;
+    let carol = insert_user(&state, "carol", false).await;
+    let alpha = insert_project(&state, &alice.id, "alice/alpha").await.id;
+    let beta = insert_project(&state, &alice.id, "alice/beta").await.id;
+    super::collaborator(&alpha, &carol.id, ProjectRole::Maintainer, false)
         .insert(&state.db)
         .await
         .unwrap();
-    let bob = active_user(UserId::new(), "bob", "Bob", "bob@example.org", None)
-        .insert(&state.db)
-        .await
-        .unwrap();
-    let carol = active_user(UserId::new(), "carol", "Carol", "carol@example.org", None)
-        .insert(&state.db)
-        .await
-        .unwrap();
-    for (id, path, name) in [
-        (&alpha, "alice/alpha", "alpha"),
-        (&beta, "alice/beta", "beta"),
-    ] {
-        active_project(id.clone(), Some(alice.id.clone()), path, name)
-            .insert(&state.db)
-            .await
-            .unwrap();
-    }
-    project_collaborator::ActiveModel {
-        id: Set(ProjectCollaboratorId::new()),
-        project_id: Set(alpha.clone()),
-        user_id: Set(carol.id.clone()),
-        role: Set(ProjectRole::Maintainer),
-        pending_invite: Set(false),
-        created_at: Set(now),
-    }
-    .insert(&state.db)
-    .await
-    .unwrap();
 
     // Bob is assigned to every issue; three of them are open.
     for (project_id, issue_state) in [
@@ -1175,39 +724,17 @@ async fn shell_reads_count_open_work_and_who_maintains() {
         (&beta, ProposalState::Open, vec![&bob]),
     ] {
         let work_item_id = insert_work_item(&state, project_id, WorkItemKind::Proposal).await;
-        let proposal_id = ProposalId::new();
-        active_proposal(
-            proposal_id.clone(),
-            work_item_id,
-            alice.id.clone(),
-            proposal_state,
-            "feature",
-        )
-        .insert(&state.db)
-        .await
-        .unwrap();
+        let proposal = active_proposal(&work_item_id, &alice.id, proposal_state, "feature");
+        let proposal = proposal.insert(&state.db).await.unwrap();
         for reviewer in reviewers {
-            active_review(
-                ProposalReviewId::new(),
-                proposal_id.clone(),
-                reviewer.id.clone(),
-                ProposalReviewState::Commented,
-            )
-            .insert(&state.db)
-            .await
-            .unwrap();
+            let review = active_review(&proposal.id, &reviewer.id, ProposalReviewState::Commented);
+            review.insert(&state.db).await.unwrap();
         }
     }
 
-    let header = |viewer: &user::Model| {
-        let db = state.db.clone();
-        let viewer = viewer.clone();
-        async move {
-            projects::read_project_header(&db, &viewer, "alice/alpha")
-                .await
-                .unwrap()
-                .unwrap()
-        }
+    let header = async |viewer: &user::Model| {
+        let header = projects::read_project_header(&state.db, viewer, "alice/alpha").await;
+        header.unwrap().unwrap()
     };
     let for_bob = header(&bob).await;
     assert_eq!(for_bob.path, "alice/alpha");
@@ -1271,33 +798,19 @@ async fn proposal_tables_constraints_cascades_and_set_null() {
         .unwrap();
     assert!(index.is_some());
 
-    let alice = active_user(UserId::new(), "alice", "Alice", "alice@example.org", None)
-        .insert(&state.db)
-        .await
-        .unwrap();
-    let bob = active_user(UserId::new(), "bob", "Bob", "bob@example.org", None)
-        .insert(&state.db)
-        .await
-        .unwrap();
-    let project_id = ProjectId::new();
-    let project = active_project(project_id.clone(), Some(alice.id.clone()), "alice/p", "p")
-        .insert(&state.db)
-        .await
-        .unwrap();
+    let alice = insert_user(&state, "alice", false).await;
+    let bob = insert_user(&state, "bob", false).await;
+    let project = insert_project(&state, &alice.id, "alice/p").await;
     assert_eq!(project.proposals_op_seq, 0);
+    let proposal = async |state_: ProposalState, source_ref: &str| {
+        let item = insert_work_item(&state, &project.id, WorkItemKind::Proposal).await;
+        active_proposal(&item, &alice.id, state_, source_ref)
+    };
 
-    let proposal_id = ProposalId::new();
-    let work_item_id = insert_work_item(&state, &project_id, WorkItemKind::Proposal).await;
     let prop = proposal::ActiveModel {
         source_kind: Set(ProposalSourceKind::Anonymous),
         pending_merge: Set(Some(json!({ "targets": ["main"] }))),
-        ..active_proposal(
-            proposal_id.clone(),
-            work_item_id,
-            alice.id.clone(),
-            ProposalState::Open,
-            "pr-1",
-        )
+        ..proposal(ProposalState::Open, "pr-1").await
     }
     .insert(&state.db)
     .await
@@ -1307,31 +820,13 @@ async fn proposal_tables_constraints_cascades_and_set_null() {
         (prop.last_op_seq, prop.merged_at, prop.closed_at),
         (None, None, None)
     );
+    let proposal_id = prop.id;
 
     // `source_ref` is not unique: a closed proposal keeps the bookmark a new one reuses.
-    let other_id = ProposalId::new();
-    let other_work_item = insert_work_item(&state, &project_id, WorkItemKind::Proposal).await;
-    active_proposal(
-        other_id.clone(),
-        other_work_item,
-        alice.id.clone(),
-        ProposalState::Closed,
-        "feature",
-    )
-    .insert(&state.db)
-    .await
-    .unwrap();
-    let reuse_work_item = insert_work_item(&state, &project_id, WorkItemKind::Proposal).await;
-    active_proposal(
-        ProposalId::new(),
-        reuse_work_item,
-        alice.id.clone(),
-        ProposalState::Open,
-        "feature",
-    )
-    .insert(&state.db)
-    .await
-    .unwrap();
+    let other = proposal(ProposalState::Closed, "feature").await;
+    let other_id = other.insert(&state.db).await.unwrap().id;
+    let reuse = proposal(ProposalState::Open, "feature").await;
+    reuse.insert(&state.db).await.unwrap();
 
     // Merge groups: the unmerged tail, a cut point, and a frozen merged group.
     let group =
@@ -1375,20 +870,13 @@ async fn proposal_tables_constraints_cascades_and_set_null() {
     assert_eq!(tail.boundary_change_id, None);
 
     // A review of the cut group, with its reviewed commits (composite PK).
-    let review_id = ProposalReviewId::new();
     let review = proposal_review::ActiveModel {
         target_group_id: Set(Some(cut.id.clone())),
         op_seq: Set(3),
-        ..active_review(
-            review_id.clone(),
-            proposal_id.clone(),
-            alice.id.clone(),
-            ProposalReviewState::Approved,
-        )
-    }
-    .insert(&state.db)
-    .await
-    .unwrap();
+        ..active_review(&proposal_id, &alice.id, ProposalReviewState::Approved)
+    };
+    let review = review.insert(&state.db).await.unwrap();
+    let review_id = review.id.clone();
     let review_commit = |change_id: &str| proposal_review_commit::ActiveModel {
         review_id: Set(review_id.clone()),
         change_id: Set(change_id.to_owned()),
@@ -1450,17 +938,9 @@ async fn proposal_tables_constraints_cascades_and_set_null() {
     file_view("a.rs").insert(&state.db).await.unwrap();
     file_view("b.rs").insert(&state.db).await.unwrap();
     assert!(file_view("a.rs").insert(&state.db).await.is_err());
-    assert!(
-        proposal_file_view::Entity::find_by_id((
-            proposal_id.clone(),
-            alice.id.clone(),
-            "a.rs".to_owned()
-        ))
-        .one(&state.db)
-        .await
-        .unwrap()
-        .is_some()
-    );
+    let key = (proposal_id.clone(), alice.id.clone(), "a.rs".to_owned());
+    let found = find::<proposal_file_view::Entity>(&state, key).await;
+    assert!(found.is_some());
     let change_review = |change_id: &str| proposal_change_review::ActiveModel {
         proposal_id: Set(proposal_id.clone()),
         user_id: Set(alice.id.clone()),
@@ -1505,65 +985,31 @@ async fn proposal_tables_constraints_cascades_and_set_null() {
     .unwrap();
 
     // Deleting Bob nulls every actor column that points at him.
-    user::Entity::delete_by_id(bob.id.clone())
-        .exec(&state.db)
-        .await
-        .unwrap();
-    let merged = proposal_merge_group::Entity::find_by_id(merged.id)
-        .one(&state.db)
-        .await
-        .unwrap()
-        .unwrap();
+    delete::<user::Entity>(&state, bob.id.clone()).await;
+    let merged = find::<proposal_merge_group::Entity>(&state, merged.id).await;
+    let merged = merged.unwrap();
     assert_eq!(merged.merged_by_id, None);
     assert_eq!(merged.merge_strategy, Some(ProposalMergeStrategy::Squash));
-    let thread = proposal_diff_thread::Entity::find_by_id(thread_id.clone())
-        .one(&state.db)
-        .await
-        .unwrap()
-        .unwrap();
+    let thread = find::<proposal_diff_thread::Entity>(&state, thread_id.clone()).await;
+    let thread = thread.unwrap();
     assert_eq!(thread.resolved_by_id, None);
     assert!(thread.resolved_at.is_some());
-    let first_revision = proposal_revision::Entity::find_by_id(first_revision.id)
-        .one(&state.db)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(first_revision.actor_id, None);
-    let event = proposal_event::Entity::find_by_id(event_id.clone())
-        .one(&state.db)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(event.actor_id, None);
+    let first_revision = find::<proposal_revision::Entity>(&state, first_revision.id).await;
+    assert_eq!(first_revision.unwrap().actor_id, None);
+    let event = find::<proposal_event::Entity>(&state, event_id.clone()).await;
+    assert_eq!(event.unwrap().actor_id, None);
 
     // Deleting the cut group unlinks the review; deleting the review keeps its comment.
-    proposal_merge_group::Entity::delete_by_id(cut.id)
-        .exec(&state.db)
-        .await
-        .unwrap();
-    let review = proposal_review::Entity::find_by_id(review_id.clone())
-        .one(&state.db)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(review.target_group_id, None);
-    proposal_review::Entity::delete_by_id(review_id.clone())
-        .exec(&state.db)
-        .await
-        .unwrap();
+    delete::<proposal_merge_group::Entity>(&state, cut.id).await;
+    let review = find::<proposal_review::Entity>(&state, review_id.clone()).await;
+    assert_eq!(review.unwrap().target_group_id, None);
+    delete::<proposal_review::Entity>(&state, review_id.clone()).await;
     assert_eq!(count_rows(&state, "proposal_review_commits").await, 0);
-    let comment = proposal_diff_comment::Entity::find_by_id(comment_id.clone())
-        .one(&state.db)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(comment.review_id, None);
+    let comment = find::<proposal_diff_comment::Entity>(&state, comment_id.clone()).await;
+    assert_eq!(comment.unwrap().review_id, None);
 
     // Deleting the proposal cascades to every proposal table; the other proposals stay.
-    proposal::Entity::delete_by_id(proposal_id.clone())
-        .exec(&state.db)
-        .await
-        .unwrap();
+    delete::<proposal::Entity>(&state, proposal_id.clone()).await;
     for table in [
         "proposal_merge_groups",
         "proposal_reviews",
@@ -1603,18 +1049,9 @@ async fn every_foreign_key_has_an_index() {
 #[tokio::test]
 async fn a_project_with_many_replies_deletes_in_no_time() {
     let (_store, state, _) = server().await;
-    let alice = active_user(UserId::new(), "alice", "Alice", "alice@example.com", None)
-        .insert(&state.db)
-        .await
-        .unwrap();
-    let doomed = ProjectId::new();
-    let kept = ProjectId::new();
-    for (id, path) in [(&doomed, "alice/doomed"), (&kept, "alice/kept")] {
-        active_project(id.clone(), Some(alice.id.clone()), path, path)
-            .insert(&state.db)
-            .await
-            .unwrap();
-    }
+    let alice = insert_user(&state, "alice", false).await;
+    let doomed = insert_project(&state, &alice.id, "alice/doomed").await.id;
+    let kept = insert_project(&state, &alice.id, "alice/kept").await.id;
     // `replies` for each issue.
     for (project, issues, replies) in [(&doomed, 1_000, 10), (&kept, 5_000, 0)] {
         for sql in [

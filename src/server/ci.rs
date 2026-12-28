@@ -20,7 +20,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, bail, ensure};
 use jj_lib::backend::{CommitId, TreeValue};
 use jj_lib::repo::Repo as _;
-use sea_orm::sea_query::StringLen;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
 use shelter_effects::checkout;
 use shelter_proto::runner::{BuildPlan, JobLimits, RunnerJobStatus};
@@ -34,13 +33,13 @@ use crate::server::db::write_txn;
 use crate::server::entities::user;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::project::Project;
-use crate::server::projects::read_project_header;
+use crate::server::projects::can_maintain;
 use crate::server::proposals::rows;
-use crate::server::query::statement;
+use crate::server::query::{column, statement};
 use crate::server::repo::archive::commit_mtime;
 use crate::server::repo::backend::ShelterBackend;
 use crate::server::repo::job;
-use crate::server::storage::{ProjectId as StorageProjectId, now_millis};
+use crate::server::storage::now_millis;
 use crate::server::subprojects::is_wiki;
 use crate::server::typeid::{ProjectId, ProposalId, UserId};
 
@@ -299,12 +298,7 @@ struct LiveCheck {
 }
 
 #[treat::schema(rename_all = "snake_case")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, sea_orm::EnumIter, sea_orm::DeriveActiveEnum)]
-#[sea_orm(
-    rs_type = "String",
-    db_type = "String(StringLen::None)",
-    rename_all = "snake_case"
-)]
+#[shelter_macros::stored_enum]
 pub enum CheckStatus {
     Queued,
     Running,
@@ -506,12 +500,6 @@ pub struct PrivateInputs {
     pub approved_by: Option<String>,
 }
 
-async fn can_maintain(state: &AppState, user: &user::Model, path: &str) -> ApiResult<bool> {
-    Ok(read_project_header(&state.db, user, path)
-        .await?
-        .is_some_and(|header| header.can_maintain))
-}
-
 #[treat::rpc]
 pub async fn proposal_check(
     state: &AppState,
@@ -531,7 +519,7 @@ pub async fn proposal_check(
     } else {
         super::ci_runners::missing_runner(&state.db, &project.id, local).await?
     };
-    let can_run = enabled && can_maintain(state, viewer.user(), &path).await?;
+    let can_run = enabled && can_maintain(&state.db, &project.id, viewer.user()).await?;
     let private_inputs = if can_run {
         let withheld = withheld_inputs(state, &project.id, &commit).await?.names;
         let approved_by =
@@ -1058,12 +1046,12 @@ async fn start_proposal_check(
             "A wiki has no sandbox checks",
         ));
     }
-    if !can_maintain(state, user, &form.path).await? {
+    let project_id = access::readable(&state.db, &user.id, &form.path).await?.id;
+    if !can_maintain(&state.db, &project_id, user).await? {
         return Err(ApiError::forbidden(
             "Only project maintainers can run checks",
         ));
     }
-    let project_id = access::readable(&state.db, &user.id, &form.path).await?.id;
     let detail = crate::server::proposals::service::detail(state, user, &path, form.number).await?;
     let local = state.ci.is_some();
     let systems = super::ci_runners::check_systems(&state.db, &project_id, local).await?;
@@ -1147,11 +1135,7 @@ pub(super) async fn collect_caches(state: &AppState, runner: &Arc<Runner>) {
 }
 
 async fn project_ids(db: &DatabaseConnection) -> Result<HashSet<String>, DbErr> {
-    db.query_all_raw(statement("SELECT id FROM projects", []))
-        .await?
-        .into_iter()
-        .map(|row| row.try_get_by_index(0))
-        .collect()
+    column(db, "SELECT id FROM projects", []).await
 }
 
 /// Opens the live output of the run of `proposal` at `commit`, the only one of this server. A
@@ -1204,14 +1188,9 @@ pub(crate) async fn reported_commits(
     db: &DatabaseConnection,
     proposal: &ProposalId,
 ) -> Result<Vec<String>, DbErr> {
-    db.query_all_raw(statement(
-        "SELECT DISTINCT commit_id FROM sandbox_jobs WHERE proposal_id = ? AND report IS NOT NULL",
-        [proposal.as_str().into()],
-    ))
-    .await?
-    .into_iter()
-    .map(|row| row.try_get_by_index(0))
-    .collect()
+    let sql =
+        "SELECT DISTINCT commit_id FROM sandbox_jobs WHERE proposal_id = ? AND report IS NOT NULL";
+    column(db, sql, [proposal.as_str().into()]).await
 }
 
 /// Clears the reports of the runs of `commits`, which keep their status and log.
@@ -1357,7 +1336,7 @@ async fn export(
 ) -> anyhow::Result<Arc<Project>> {
     let snapshot = state
         .registry
-        .snapshot_by_id(StorageProjectId::new(*project.uuid().as_bytes()))
+        .snapshot_by_id(project.storage_id())
         .await
         .context("Could not open the project")?;
     snapshot
@@ -1563,7 +1542,7 @@ mod tests {
     async fn an_exported_checkout_has_the_time_of_its_commit() {
         use crate::tests::fixture::ProjectFixture;
         use crate::tests::objects::Objects;
-        use crate::tests::update;
+
         use shelter_proto::ids::ObjectKind;
         use std::os::unix::fs::MetadataExt as _;
 
@@ -1575,8 +1554,7 @@ mod tests {
         let inner = objects.tree_entries(&[("100755", "run", &file), ("120000", "link", &link)]);
         let tree = objects.tree_entries(&[("40000", "dir", &inner), ("100644", "file", &file)]);
         let commit = objects.commit_with(1, &[], &tree, TIME, "", "1");
-        f.push(objects, vec![update("main", None, Some(&commit))])
-            .await;
+        f.push_new(objects, &[("main", &commit)]).await;
         let id = rows::project_id(&*f.project().await);
         let commit = hex::encode(commit);
         let checkout = export_source(&f.state, &id, &commit).await.unwrap();
@@ -1599,11 +1577,8 @@ mod tests {
         let base = objects.commit_files(1, &[], "base", &[("a.txt", "a\n")]);
         let first = objects.commit_files(2, &[&base], "first", &[("a.txt", "b\n")]);
         let second = objects.commit_files(3, &[&first], "second", &[("a.txt", "c\n")]);
-        let bookmarks = vec![
-            update("main", None, Some(&base)),
-            update("feature", None, Some(&second)),
-        ];
-        f.push(objects, bookmarks).await;
+        f.push_new(objects, &[("main", &base), ("feature", &second)])
+            .await;
         let body = serde_json::json!({ "title": "t", "cuts": [change(2)],
             "source": { "bookmark": "feature" } });
         f.propose(&f.alice, body).await;
@@ -1636,9 +1611,7 @@ mod tests {
         // It lands: its tip is that of a merged group now.
         report(&amended).await;
         let body = serde_json::json!({ "head_commit_id": hex::encode(&amended), "groups": 1 });
-        let (status, merged) = f
-            .rest(&f.alice, "POST", "proposals/1/merge", &[], Some(body))
-            .await;
+        let (status, merged) = f.post(&f.alice, "proposals/1/merge", body).await;
         assert_eq!(status, 200, "{merged}");
         assert_eq!(reported().await, ids(&[&first, &amended]));
 

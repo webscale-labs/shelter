@@ -17,6 +17,7 @@ use common::Response;
 use common::Shl;
 use common::TOKEN;
 use prost::Message as _;
+use shelter_testing::assert_contains;
 
 const USER_CODE: &str = "WXYZ-1234";
 const CHALLENGE: &str = "https://shelter.example.com alice 1798391000 00ff";
@@ -221,12 +222,9 @@ fn token_login_and_status() {
     let url = mock.server.url.as_str();
 
     let stderr = shl.fails(dir, &["auth", "status", url]);
-    assert!(stderr.contains("Not signed in"), "{stderr}");
+    assert_contains(&stderr, "Not signed in");
     let stderr = shl.fails(dir, &["key", "list", "--server", url]);
-    assert!(
-        stderr.contains(&format!("shl auth login {url}")),
-        "{stderr}"
-    );
+    assert_contains(&stderr, &format!("shl auth login {url}"));
     assert_eq!(mock.refused(), ["GET /api/v1/user/signing-keys"]);
 
     shl.ok_with_stdin(
@@ -235,11 +233,8 @@ fn token_login_and_status() {
         "not-the-token\n",
     );
     let stderr = shl.fails(dir, &["auth", "status", url]);
-    assert!(stderr.contains("401"), "{stderr}");
-    assert!(
-        stderr.contains(&format!("shl auth login {url}")),
-        "{stderr}"
-    );
+    assert_contains(&stderr, "401");
+    assert_contains(&stderr, &format!("shl auth login {url}"));
 
     shl.ok_with_stdin(
         dir,
@@ -247,7 +242,7 @@ fn token_login_and_status() {
         &format!("{TOKEN}\n"),
     );
     let (stdout, _) = shl.ok(dir, &["auth", "status", url]);
-    assert!(stdout.contains("signed in"), "{stdout}");
+    assert_contains(&stdout, "signed in");
     let (stdout, _) = shl.ok(dir, &["auth", "list"]);
     assert_eq!(stdout.trim(), url);
 }
@@ -262,10 +257,10 @@ fn device_login_stores_the_token() {
     let url = mock.server.url.as_str();
 
     let (_, stderr) = shl.ok(dir, &["auth", "login", url, "--no-browser"]);
-    assert!(stderr.contains(USER_CODE), "{stderr}");
-    assert!(stderr.contains(&format!("{url}/device")), "{stderr}");
+    assert_contains(&stderr, USER_CODE);
+    assert_contains(&stderr, &format!("{url}/device"));
     let credentials = std::fs::read_to_string(&shl.credentials).unwrap();
-    assert!(credentials.contains(TOKEN), "{credentials}");
+    assert_contains(&credentials, TOKEN);
     shl.ok(dir, &["auth", "status", url]);
     let requests = mock.state.lock().unwrap().device_requests.clone();
     assert_eq!(requests.len(), 1);
@@ -274,11 +269,11 @@ fn device_login_stores_the_token() {
 
     // A logout ends the token on the server, or says that it stays valid.
     let (_, stderr) = shl.ok(dir, &["auth", "logout", url]);
-    assert!(stderr.contains("Revoked its token"), "{stderr}");
+    assert_contains(&stderr, "Revoked its token");
     let login = ["auth", "login", url, "--with-token"];
     shl.ok_with_stdin(dir, &login, &format!("{TOKEN}\n"));
     let (_, stderr) = shl.ok(dir, &["auth", "logout", url]);
-    assert!(stderr.contains("stays valid"), "{stderr}");
+    assert_contains(&stderr, "stays valid");
     // One that ended on the server needs no warning.
     shl.ok_with_stdin(dir, &login, "ended\n");
     let (_, stderr) = shl.ok(dir, &["auth", "logout", url]);
@@ -308,7 +303,7 @@ fn device_login_checks_the_credentials_file_first() {
     }
     let url = mock.server.url.as_str();
     let stderr = shl.fails(dir, &["auth", "login", url, "--no-browser"]);
-    assert!(stderr.contains("line 2"), "{stderr}");
+    assert_contains(&stderr, "line 2");
     assert!(!stderr.contains("s3cret"), "{stderr}");
     assert!(mock.state.lock().unwrap().device_requests.is_empty());
 }
@@ -331,20 +326,20 @@ fn key_add_list_remove() {
     let public = dir.join("laptop.pub");
     let add = ["key", "add", public.to_str().unwrap(), "--server", url];
     let (_, stderr) = shl.ok(dir, &add);
-    assert!(stderr.contains("Added signing key SHA256:"), "{stderr}");
+    assert_contains(&stderr, "Added signing key SHA256:");
     assert!(mock.keys()[0].title.starts_with("alice@laptop x"));
     assert_eq!(mock.keys()[0].title.len(), 100);
     assert_eq!(mock.keys()[0].fingerprint, laptop);
 
     let stderr = shl.fails(dir, &add);
-    assert!(stderr.contains("key_exists"), "{stderr}");
+    assert_contains(&stderr, "key_exists");
 
     // jj's signing key: a private key path, also without its `.pub` file.
     let private = dir.join("id_desk");
     let desk = make_key(&private, "alice@desk");
     std::fs::remove_file(dir.join("id_desk.pub")).unwrap();
     let stderr = shl.fails(dir, &["key", "add", "--server", url]);
-    assert!(stderr.contains("signing.backend"), "{stderr}");
+    assert_contains(&stderr, "signing.backend");
     std::fs::write(
         &shl.config,
         format!(
@@ -365,7 +360,7 @@ fn key_add_list_remove() {
         dir,
         &["key", "add", other.to_str().unwrap(), "--server", url],
     );
-    assert!(stderr.contains("could not sign"), "{stderr}");
+    assert_contains(&stderr, "could not sign");
     assert_eq!(mock.keys().len(), 2);
 
     let (stdout, _) = shl.ok(dir, &["key", "list", "--server", url]);
@@ -384,6 +379,6 @@ fn key_add_list_remove() {
     shl.ok(dir, &["key", "remove", "sigkey_2", "--server", url]);
     assert!(mock.keys().is_empty());
     let stderr = shl.fails(dir, &["key", "remove", "sigkey_2", "--server", url]);
-    assert!(stderr.contains("No signing key"), "{stderr}");
+    assert_contains(&stderr, "No signing key");
     assert!(mock.refused().is_empty());
 }

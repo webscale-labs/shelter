@@ -3,8 +3,7 @@ import { ClosureDiffView } from "@/components/ci/closure-diff";
 import { DrvDiffView } from "@/components/ci/drv-diff";
 import { Badge } from "@/components/ui/badge";
 import { outputPath } from "@/lib/flake";
-
-const TONES = { added: "success", modified: "warning", removed: "danger" } as const;
+import { CHANGE_TONES } from "@/lib/sandbox-status";
 
 /** The outputs that a commit changed, each with how its closure and its derivation differ. */
 export function OutputChanges({ changes }: { changes: FlakeChange[] }) {
@@ -13,7 +12,7 @@ export function OutputChanges({ changes }: { changes: FlakeChange[] }) {
       {changes.map((change) => (
         <li key={`${change.change}/${outputPath(change)}`} className="flex flex-col gap-1">
           <span>
-            <Badge tone={TONES[change.change]} size="sm">
+            <Badge tone={CHANGE_TONES[change.change]} size="sm">
               {change.change}
             </Badge>{" "}
             {outputPath(change)}

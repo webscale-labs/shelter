@@ -10,7 +10,6 @@ use sea_orm::{ConnectionTrait, DatabaseConnection, FromQueryResult};
 use shelter_effects::Cgroups;
 
 use super::ci::guest;
-use crate::server::auth::ShelterUsers;
 use crate::server::ci_automation::local_system;
 use crate::server::ci_runners::{self, CiRunnerSummary, ONLINE_WINDOW_MS};
 use crate::server::db;
@@ -166,10 +165,7 @@ pub async fn run_clear_build_cache(
 ) -> anyhow::Result<()> {
     let path = ProjectPath::parse(&args.project)
         .with_context(|| format!("invalid project path {:?}", args.project))?;
-    let db = db::connect_sqlite(storage.pool().clone());
-    db::sync_schema(&db).await?;
-    // The queries about runners ask for bans.
-    treat_auth::Auth::<ShelterUsers>::migrate(storage.pool()).await?;
+    let db = db::for_command(&storage).await?;
     let cleared = clear_build_cache(&storage, &db, data, &path).await?;
     print!("{}", cleared.report(&path));
     Ok(())

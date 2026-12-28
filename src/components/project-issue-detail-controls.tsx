@@ -11,8 +11,8 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import { FormErrors, useForm } from "@treatjs/react";
 import type { ProposalState } from "$/enums";
 import { changeIssueState, deleteIssue, updateIssueDetail, type IssueChange } from "$/issues";
-import { HiddenFields } from "@/components/hidden-fields";
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
+import { ActionForm } from "@/components/action-form";
+import { AlertDialog, AlertDialogAction, AlertDialogContent, AlertDialogFooter, AlertDialogHeader } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
@@ -158,9 +158,8 @@ function PickerRow({
   });
   const stateBadge = item.state ? PROPOSAL_STATES[item.state] : undefined;
   return (
-    <form {...form.props} className="w-full">
-      {form.hidden}
-      <HiddenFields fields={[form.fields.path, form.fields.number, form.fields.kind, form.fields.target]} checks={[form.fields.enabled]} />
+    <ActionForm form={form} fields={[form.fields.path, form.fields.number, form.fields.kind, form.fields.target]} checks={[form.fields.enabled]}
+      className="w-full">
       <button
         type="submit"
         aria-pressed={item.selected}
@@ -196,7 +195,7 @@ function PickerRow({
           </span>
         )}
       </button>
-    </form>
+    </ActionForm>
   );
 }
 
@@ -246,10 +245,7 @@ export function IssueDetailActions({
   });
   return (
     <>
-      <form {...form.props} hidden>
-        {form.hidden}
-        <HiddenFields fields={[form.fields.path, form.fields.number]} checks={[form.fields.closed]} />
-      </form>
+      <ActionForm form={form} fields={[form.fields.path, form.fields.number]} checks={[form.fields.closed]} hidden />
       <DropdownMenu>
         <DropdownMenuTrigger render={<Button type="button" variant="secondary" size={mobile ? "icon-lg" : "icon"} aria-label="Issue actions" className={mobile ? undefined : "h-9 w-auto px-3.5"} />}>
           <HugeiconsIcon icon={MoreHorizontalIcon} strokeWidth={2} />
@@ -275,19 +271,13 @@ export function IssueDetailActions({
       {canChangeState && (
         <AlertDialog open={confirmDelete} onOpenChange={(open) => { if (!deletion.pending) setConfirmDelete(open); }}>
           <AlertDialogContent>
-            <form {...deletion.props} className="flex flex-col gap-3.5">
-              {deletion.hidden}
-              <HiddenFields fields={[deletion.fields.path, deletion.fields.number]} />
-              <AlertDialogHeader>
-                <AlertDialogTitle>Delete issue #{number}?</AlertDialogTitle>
-                <AlertDialogDescription>This permanently removes the issue and its discussion. This cannot be undone.</AlertDialogDescription>
-              </AlertDialogHeader>
+            <ActionForm form={deletion} fields={[deletion.fields.path, deletion.fields.number]} className="flex flex-col gap-3.5">
+              <AlertDialogHeader title={`Delete issue #${number}?`}>This permanently removes the issue and its discussion. This cannot be undone.</AlertDialogHeader>
               <FormErrors form={deletion} />
-              <AlertDialogFooter>
-                <AlertDialogCancel disabled={deletion.pending}>Cancel</AlertDialogCancel>
+              <AlertDialogFooter pending={deletion.pending}>
                 <AlertDialogAction type="submit" disabled={deletion.pending}>Delete issue</AlertDialogAction>
               </AlertDialogFooter>
-            </form>
+            </ActionForm>
           </AlertDialogContent>
         </AlertDialog>
       )}
@@ -320,10 +310,7 @@ export function IssueCommentActions({
   });
   return (
     <>
-      <form {...form.props} hidden>
-        {form.hidden}
-        <HiddenFields fields={[form.fields.path, form.fields.number, form.fields.kind, form.fields.target]} checks={[form.fields.enabled]} />
-      </form>
+      <ActionForm form={form} fields={[form.fields.path, form.fields.number, form.fields.kind, form.fields.target]} checks={[form.fields.enabled]} hidden />
       <DropdownMenu>
         <DropdownMenuTrigger
           render={<Button type="button" variant="ghost" size="icon-sm" aria-label="Reply actions" className="text-muted-foreground" />}

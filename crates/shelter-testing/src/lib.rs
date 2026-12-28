@@ -27,6 +27,14 @@ pub fn temp_dir() -> TempDir {
     .expect("a temporary directory")
 }
 
+/// # Panics
+///
+/// If `text` is without `part`.
+#[track_caller]
+pub fn assert_contains(text: &str, part: &str) {
+    assert!(text.contains(part), "no {part:?} in: {text}");
+}
+
 /// The processor time that this thread took so far. A limit on it holds also while other tests have
 /// the machine.
 ///

@@ -112,32 +112,30 @@ impl LockFileDiff {
         }
     }
 
+    /// Parses both versions of the file; one that isn't there is empty. `None` if one can't be read,
+    /// after setting why.
+    fn parse_both<T: Default>(
+        &mut self,
+        old: &FlakeFile,
+        new: &FlakeFile,
+        parse: impl Fn(&str) -> Result<T, String>,
+    ) -> Option<(T, T)> {
+        let read = |file: &FlakeFile, version: &str| match file {
+            FlakeFile::Missing => Ok(T::default()),
+            FlakeFile::Unreadable(problem) => Err(format!("{version}: {problem}")),
+            FlakeFile::Text(text) => {
+                parse(text).map_err(|problem| format!("{version}: {} {problem}", self.path))
+            }
+        };
+        let old = read(old, "Before this change");
+        let both = old.and_then(|old| Ok((old, read(new, "With this change")?)));
+        both.map_err(|problem| self.unreadable = Some(problem)).ok()
+    }
+
     /// `None` if nothing changed.
     fn finish(self) -> Option<Self> {
         (!self.entries.is_empty() || self.unreadable.is_some()).then_some(self)
     }
-}
-
-/// Parses both versions of a lock file, `None` for one that isn't there. The error says why one can't
-/// be read.
-fn parse_both<T>(
-    old: &FlakeFile,
-    new: &FlakeFile,
-    path: &str,
-    parse: impl Fn(&str) -> Result<T, String>,
-) -> Result<(Option<T>, Option<T>), String> {
-    let read = |file: &FlakeFile, version: &str| match file {
-        FlakeFile::Missing => Ok(None),
-        FlakeFile::Unreadable(problem) => Err(format!("{version}: {problem}")),
-        FlakeFile::Text(text) => match parse(text) {
-            Ok(lock) => Ok(Some(lock)),
-            Err(problem) => Err(format!("{version}: {path} {problem}")),
-        },
-    };
-    Ok((
-        read(old, "Before this change")?,
-        read(new, "With this change")?,
-    ))
 }
 
 /// Computes a structural diff between two versions of `flake.lock`. Returns `None` if no inputs
@@ -151,15 +149,9 @@ pub fn diff_flake_lock(
     shelter_origin: &str,
 ) -> Option<LockFileDiff> {
     let mut diff = LockFileDiff::new(LockFileKind::Flake);
-    let parsed = parse_both(old, new, "flake.lock", |text| {
-        FlakeLock::parse(text, usize::MAX)
-    });
-    let (old, new) = match parsed {
-        Ok((old, new)) => (old.unwrap_or_default(), new.unwrap_or_default()),
-        Err(problem) => {
-            diff.unreadable = Some(problem);
-            return diff.finish();
-        }
+    let parse = |text: &str| FlakeLock::parse(text, usize::MAX);
+    let Some((old, new)) = diff.parse_both(old, new, parse) else {
+        return diff.finish();
     };
     let locked = |node: &LockNode| Locked::of_flake(node, shelter_origin);
     // Nodes that several inputs share are compared once.
@@ -239,15 +231,9 @@ pub fn diff_tack_lock(
     shelter_origin: &str,
 ) -> Option<LockFileDiff> {
     let mut diff = LockFileDiff::new(LockFileKind::Tack);
-    let parsed = parse_both(old, new, ".tack/pins.lock.json", |text| {
-        tack::parse_pins_lock(text).map(|(lock, _)| lock.entries)
-    });
-    let (old, new) = match parsed {
-        Ok((old, new)) => (old.unwrap_or_default(), new.unwrap_or_default()),
-        Err(problem) => {
-            diff.unreadable = Some(problem);
-            return diff.finish();
-        }
+    let parse = |text: &str| tack::parse_pins_lock(text).map(|(lock, _)| lock.entries);
+    let Some((old, new)) = diff.parse_both(old, new, parse) else {
+        return diff.finish();
     };
     let config = new_pins_toml.and_then(|text| tack::parse_pins_toml(text).ok());
     let groups: HashMap<String, String> = (config.into_iter())

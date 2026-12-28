@@ -207,9 +207,7 @@ pub(super) struct Target {
 }
 
 pub(super) async fn target(state: &AppState, path: &ProjectPath) -> ApiResult<Target> {
-    let row = projects::find_by_path(&state.db, path.as_str())
-        .await?
-        .ok_or_else(|| ApiError::project_not_found(path))?;
+    let row = projects::require(state, path).await?;
     let project = state.registry.get(path).await?;
     if row.id != rows::project_id(&project) {
         return Err(replaced(path));
@@ -2220,9 +2218,7 @@ pub(super) async fn repositories(
     path: &ProjectPath,
     repo: Option<ProposalRepo>,
 ) -> ApiResult<Vec<project::Model>> {
-    let row = projects::find_by_path(&state.db, path.as_str())
-        .await?
-        .ok_or_else(|| ApiError::project_not_found(path))?;
+    let row = projects::require(state, path).await?;
     let mut family = subprojects::family(&state.db, &row).await?;
     family.retain(|project| repo.is_none_or(|repo| ProposalRepo::of(&project.path) == repo));
     Ok(family)

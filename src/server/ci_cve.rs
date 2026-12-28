@@ -12,7 +12,6 @@ use chrono::{DateTime, NaiveDate, Utc};
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::RepoPathBuf;
-use sea_orm::ConnectionTrait as _;
 use treat::extract::Extract;
 
 use crate::AppState;
@@ -25,7 +24,7 @@ use crate::server::error::{ApiError, ApiResult};
 use crate::server::nix_diff::{ClosureSnapshot, split_drv_name};
 use crate::server::project::Project;
 use crate::server::proposals::rows::project_id;
-use crate::server::query::statement;
+use crate::server::query::scalar;
 use crate::server::repo::files::{EntryKind, PathRead, text};
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectPath;
@@ -497,19 +496,13 @@ async fn evaluated_trunk(
     if let Some(at) = built_closures::derivations(&state.db, id.as_str(), tip).await? {
         return Ok(Some((tip.to_owned(), at)));
     }
-    let row = state
-        .db
-        .query_one_raw(statement(
-            "SELECT commit_id FROM sandbox_jobs
-             WHERE project_id = ? AND kind = 'trunk' AND manifest IS NOT NULL
-             ORDER BY id DESC LIMIT 1",
-            [id.as_str().into()],
-        ))
-        .await?;
-    let Some(row) = row else {
+    let newest = "SELECT commit_id FROM sandbox_jobs
+                  WHERE project_id = ? AND kind = 'trunk' AND manifest IS NOT NULL
+                  ORDER BY id DESC LIMIT 1";
+    let commit: Option<String> = scalar(&state.db, newest, [id.as_str().into()]).await?;
+    let Some(commit) = commit else {
         return Ok(None);
     };
-    let commit: String = row.try_get_by_index(0)?;
     let at = built_closures::derivations(&state.db, id.as_str(), &commit).await?;
     Ok(at.map(|at| (commit, at)))
 }

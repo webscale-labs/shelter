@@ -5,6 +5,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use ed25519_dalek::{Signature, VerifyingKey};
 use treat::axum::http::StatusCode;
 
+use super::Answer as _;
 use super::fixture::ProjectFixture as Fixture;
 use crate::server::nix_cache::{self, Entry, Export};
 use crate::server::project::Limits;
@@ -79,13 +80,13 @@ async fn serves_cache_info_narinfo_and_nar_for_a_published_entry() {
     let key = text(&f, "nix-cache/public-key").await;
     assert!(accepts(&key, &narinfo, &export), "{key}\n{narinfo}");
 
-    let (status, body) = get(&f, &format!("nix-cache/nar/{hash}.nar")).await;
-    assert_eq!(status, StatusCode::OK);
+    let body = get(&f, &format!("nix-cache/nar/{hash}.nar")).await.ok();
     assert_eq!(body, nar);
 
     // An unknown hash is a 404, not an empty body.
-    let (status, _) = get(&f, &format!("nix-cache/{}.narinfo", "0".repeat(32))).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    get(&f, &format!("nix-cache/{}.narinfo", "0".repeat(32)))
+        .await
+        .expect(StatusCode::NOT_FOUND);
 }
 
 /// Whoever may publish to one project must not vouch for paths to the users of another.
@@ -112,8 +113,9 @@ async fn a_path_is_signed_only_by_the_key_of_the_project_that_published_it() {
     assert!(!accepts(&others, &narinfo, &export));
     // Nix looks up a key by its name, and ignores a second one of the same name.
     assert_ne!(own.split(':').next(), others.split(':').next());
-    let (status, _) = other(&format!("nix-cache/{HASH}.narinfo")).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    other(&format!("nix-cache/{HASH}.narinfo"))
+        .await
+        .expect(StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

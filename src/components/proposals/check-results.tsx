@@ -9,7 +9,7 @@ import { errorMessage } from "@/components/problem";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleChevron, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { formatSeconds, plural } from "@/lib/format";
+import { formatCount, formatSeconds, plural } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 const caption = "text-caption text-muted-foreground";
@@ -28,8 +28,6 @@ type Kind = (typeof GROUPS)[number]["kind"];
 function kindOf(result: CheckResult): Kind {
   return result.status === "passed" && result.flaky ? "flaky" : result.status;
 }
-
-const format = (count: number) => count.toLocaleString("en");
 
 /**
  * The test results of a finished run. The page has only their summary; this asks for the tests on
@@ -69,16 +67,16 @@ export function CheckResults({ path, number, commit, head: { id, summary } }: {
       <div className="flex flex-wrap items-center gap-2">
         <h3 id={heading} className="font-semibold">Test results</h3>
         <ul className="flex flex-wrap gap-1.5">
-          {groups.map(({ kind, noun, tone, count }) => <li key={kind}><Badge size="sm" tone={tone}><LiningFigures>{`${format(count)} ${noun(count)}`}</LiningFigures></Badge></li>)}
+          {groups.map(({ kind, noun, tone, count }) => <li key={kind}><Badge size="sm" tone={tone}><LiningFigures>{`${formatCount(count)} ${noun(count)}`}</LiningFigures></Badge></li>)}
         </ul>
       </div>
       {report ? <>
         {cut.length > 0 && <p className={caption}>
-          <LiningFigures>{`Counted but not listed, to keep the report small: ${cut.map(({ missing, noun }) => `${format(missing)} ${noun(missing)}`).join(", ")}.`}</LiningFigures>
+          <LiningFigures>{`Counted but not listed, to keep the report small: ${cut.map(({ missing, noun }) => `${formatCount(missing)} ${noun(missing)}`).join(", ")}.`}</LiningFigures>
         </p>}
         {groups.map(({ kind, title, open, results, missing, count: all }) => {
           if (results.length === 0) return null;
-          const count = missing > 0 ? `${format(results.length)} of ${format(all)}` : format(all);
+          const count = missing > 0 ? `${formatCount(results.length)} of ${formatCount(all)}` : formatCount(all);
           return open ? (
             <div key={kind} className="grid min-w-0 gap-2">
               <h4 className="font-semibold">{title} <span className="font-normal text-muted-foreground"><LiningFigures>{count}</LiningFigures></span></h4>

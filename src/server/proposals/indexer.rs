@@ -100,7 +100,6 @@ use crate::server::error::{ApiError, ApiResult};
 use crate::server::nix_ecosystem;
 use crate::server::num::saturating_i64;
 use crate::server::project::Project;
-use crate::server::projects;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectPath;
 use crate::server::subprojects::is_wiki;
@@ -961,8 +960,11 @@ async fn reconcile_project(
     let pending = rows::pending(&state.db, project_id).await?;
     let finished = rows::merged_after(&state.db, project_id, row.proposals_op_seq).await?;
     // The stored view, without loading the project.
-    let storage_id = projects::storage_id(row);
-    let stored = state.registry.storage().latest_op(storage_id).await?;
+    let stored = state
+        .registry
+        .storage()
+        .latest_op(row.id.storage_id())
+        .await?;
     let stored_view = stored.and_then(|op| op.view).unwrap_or_default();
     let owned = owned_refs(&active, &pending);
     let unowned = !orphans(&stored_view, &owned).is_empty();

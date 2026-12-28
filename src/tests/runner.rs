@@ -10,7 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use shelter_effects::{Cgroups, SandboxConfig};
+use shelter_effects::{Cgroups, SandboxConfig, SessionInputs};
 use shelter_proto::runner::{
     CacheClear, ClaimedJob, CompleteRequest, CredentialHit, HeartbeatRequest, PollAnswer,
     PollRequest, ReproOutcome, ReproOutput, ReproStatus, RunnerJobKind, RunnerJobStatus, ScipBuild,
@@ -18,17 +18,19 @@ use shelter_proto::runner::{
 };
 use shelter_runner::archive::extract_source_tar_gz;
 use shelter_runner::backend::{
-    BackendSessionSpec, CheckOutcome, EvalFailure, EvalOutput, PlaypenBackend, ProgressCallback,
-    SandboxBackend, SandboxSession,
+    CheckOutcome, EvalFailure, EvalOutput, PlaypenBackend, ProgressCallback, SandboxBackend,
+    SandboxSession,
 };
 use shelter_runner::client::RunnerClient;
 use shelter_runner::worker::{WorkerConfig, WorkerPool, execute_job};
+use shelter_testing::assert_contains;
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
+use tokio::task::JoinHandle;
 use treat::axum::Router;
 use treat::axum::routing::{get, post};
-use treat::form::ValidatedForm;
 
 use super::ci_debug::vm;
+use super::execute;
 use super::fixture::{ProjectFixture, stored_manifest};
 use super::git_http::spawn_server;
 use super::objects::Objects;
@@ -123,16 +125,16 @@ impl SandboxBackend for FakeVm {
         Ok(())
     }
 
-    async fn start(&self, spec: BackendSessionSpec<'_>) -> anyhow::Result<Box<dyn SandboxSession>> {
+    async fn start(&self, inputs: SessionInputs<'_>) -> anyhow::Result<Box<dyn SandboxSession>> {
         anyhow::ensure!(!self.script.dead, "the VM does not start");
-        for tree in spec.pinned_trees {
+        for tree in inputs.pinned_trees {
             let mut names: Vec<String> = std::fs::read_dir(&tree.path)?
                 .map(|entry| entry.unwrap().file_name().into_string().unwrap())
                 .collect();
             names.sort();
             self.calls.lock().push(format!("tree {}", names.join(" ")));
         }
-        let flake = std::fs::read_to_string(spec.source.join("flake.nix"))?;
+        let flake = std::fs::read_to_string(inputs.source.join("flake.nix"))?;
         Ok(Box::new(FakeSession {
             manifest: self.script.manifests[&flake].clone(),
             check: self.script.check.unwrap_or(RunnerJobStatus::Passed),
@@ -628,14 +630,12 @@ async fn a_trunk_build_publishes_what_changed_and_deploys_it() {
     let runner = r.enroll(true).await;
     let old = r.commit(1, "old", None).await;
     let new = r.commit(2, "new", Some(&old)).await;
-    r.f.state
-        .db
-        .execute_raw(statement(
-            "UPDATE projects SET cache_dev_shells = 1 WHERE id = ?",
-            [r.project.as_str().into()],
-        ))
-        .await
-        .unwrap();
+    execute(
+        &r.f.state.db,
+        "UPDATE projects SET cache_dev_shells = 1 WHERE id = ?",
+        [r.project.as_str().into()],
+    )
+    .await;
     let script = Script {
         manifests: HashMap::from([
             (
@@ -710,7 +710,7 @@ async fn a_trunk_build_publishes_what_changed_and_deploys_it() {
     let shell = (SYSTEM.to_owned(), "devShells.default".to_owned());
     assert!(closures.await.unwrap().contains_key(&shell));
     let stats: String = r.column(second, "eval_stats").await;
-    assert!(stats.contains(r#""durationMs":1200"#), "{stats}");
+    assert_contains(&stats, r#""durationMs":1200"#);
     assert!(
         r.column::<Option<String>>(second, "build_graph")
             .await
@@ -718,7 +718,7 @@ async fn a_trunk_build_publishes_what_changed_and_deploys_it() {
             .contains("startedMs")
     );
     let changes: String = r.column(second, "changes").await;
-    assert!(changes.contains("app"), "{changes}");
+    assert_contains(&changes, "app");
     // Two effects share a derivation, with another between them. Each has the closure the runner sent.
     for effect in ["deploy", "other"] {
         let derivation = drv(effect);
@@ -911,7 +911,7 @@ async fn trunk_checks_start_again_although_another_system_waits_for_its_runner()
         assert_eq!(r.status(failed).await, expected);
     }
     let log: String = r.column(failed, "log").await;
-    assert!(log.contains("ran 2 times"), "{log}");
+    assert_contains(&log, "ran 2 times");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -925,19 +925,17 @@ async fn a_package_that_the_cache_cannot_get_is_tried_a_few_times() {
         ..Script::default()
     });
     // The commit was evaluated before, so that nothing changed for the build.
-    r.f.state
-        .db
-        .execute_raw(statement(
-            "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, status, manifest)
-             VALUES (?, 'eval', 'e', ?, 'passed', ?)",
-            [
-                r.project.as_str().into(),
-                commit.as_str().into(),
-                stored_manifest(&manifest(&[("packages", "lib", "lib")])).into(),
-            ],
-        ))
-        .await
-        .unwrap();
+    execute(
+        &r.f.state.db,
+        "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, status, manifest)
+         VALUES (?, 'eval', 'e', ?, 'passed', ?)",
+        [
+            r.project.as_str().into(),
+            commit.as_str().into(),
+            stored_manifest(&manifest(&[("packages", "lib", "lib")])).into(),
+        ],
+    )
+    .await;
     let project = r.f.project().await;
     for _ in 0..2 {
         r.queue("trunk", &commit, Some(&commit), None).await;
@@ -1181,10 +1179,7 @@ async fn clearing_the_build_cache_ends_the_additions_to_the_binary_cache() {
     let job = r.claim(&runner).await.unwrap();
     assert_eq!(job.kind, RunnerJobKind::Cache);
     let refusal = clear().await.unwrap_err().to_string();
-    assert!(
-        refusal.contains("1 running job(s) that add packages"),
-        "{refusal}"
-    );
+    assert_contains(&refusal, "1 running job(s) that add packages");
     let active = Arc::new(AtomicU32::new(1));
     execute_job(&r.client(&runner), &vm, &active, job).await;
     let calls = vm.calls();
@@ -1231,7 +1226,7 @@ async fn a_dev_shell_that_does_not_build_fails_no_trunk_but_an_effect_does() {
     r.run(&runner, &FakeVm::new(script("shell"))).await;
     assert_eq!(r.status(job).await, "passed");
     let log: String = r.column(job, "log").await;
-    assert!(log.contains("dev shell is not cached"), "{log}");
+    assert_contains(&log, "dev shell is not cached");
 
     let job = r.queue("trunk", &commit, None, None).await;
     r.run(&runner, &FakeVm::new(script("deploy"))).await;
@@ -1275,10 +1270,7 @@ async fn evaluations_and_rebuilds_are_stored_like_those_of_the_server() {
         r.run(&runner, &vm).await;
         let log: String = r.column(job, "log").await;
         assert_eq!(r.status(job).await, "failed", "{log}");
-        assert!(
-            log.contains("Rebuilt packages.app, default: different"),
-            "{log}"
-        );
+        assert_contains(&log, "Rebuilt packages.app, default: different");
         vm.calls()
     };
     assert_eq!(
@@ -1355,8 +1347,7 @@ async fn a_proposal_check_keeps_its_report_graph_and_closures() {
     let mut objects = Objects::new();
     let parent = bytes::Bytes::from(hex::decode(&base).unwrap());
     let tip = objects.commit_files(2, &[&parent], "new", &[("flake.nix", "new")]);
-    r.f.push(objects, vec![update("feature", None, Some(&tip))])
-        .await;
+    r.f.push_new(objects, &[("feature", &tip)]).await;
     let tip = hex::encode(tip);
     let input =
         json!({ "title": "t", "body": "", "cuts": [], "source": { "bookmark": "feature" } });
@@ -1376,14 +1367,12 @@ async fn a_proposal_check_keeps_its_report_graph_and_closures() {
             .try_get_by_index(0)
             .unwrap();
     let job = r.queue("proposal", &tip, Some(&base), None).await;
-    r.f.state
-        .db
-        .execute_raw(statement(
-            "UPDATE sandbox_jobs SET proposal_id = ? WHERE id = ?",
-            [proposal.as_str().into(), job.into()],
-        ))
-        .await
-        .unwrap();
+    execute(
+        &r.f.state.db,
+        "UPDATE sandbox_jobs SET proposal_id = ? WHERE id = ?",
+        [proposal.as_str().into(), job.into()],
+    )
+    .await;
     let claimed = r.run(&runner, &vm).await;
     assert_eq!(claimed.kind, RunnerJobKind::ProposalCheck);
     // Only what differs from trunk, with a time limit of its own. Nothing is published.
@@ -1501,7 +1490,7 @@ async fn checks_of(
     let path = r.f.path.to_owned();
     let check = ci::proposal_check(state, viewer, path, 1, commit.to_owned());
     let shown = check.await.unwrap().run.unwrap();
-    let (_, detail) = r.f.rest(&r.f.alice, "GET", "proposals/1", &[], None).await;
+    let (_, detail) = r.f.get(&r.f.alice, "proposals/1").await;
     let gate = &detail["groups"][0]["gates"]["checks"]["status"];
     let body = json!({ "head_commit_id": commit, "groups": 1, "strategy": "rebase" });
     let dry = [("dry_run", "true")];
@@ -1535,8 +1524,7 @@ async fn a_proposal_passes_once_the_checks_of_every_system_have() {
     let mut objects = Objects::new();
     let parent = bytes::Bytes::from(hex::decode(&base).unwrap());
     let tip = objects.commit_files(2, &[&parent], "new", &[("flake.nix", "new")]);
-    r.f.push(objects, vec![update("feature", None, Some(&tip))])
-        .await;
+    r.f.push_new(objects, &[("feature", &tip)]).await;
     let tip = hex::encode(tip);
     let input =
         json!({ "title": "t", "body": "", "cuts": [], "source": { "bookmark": "feature" } });
@@ -1585,7 +1573,7 @@ async fn a_proposal_passes_once_the_checks_of_every_system_have() {
     // Checking again checks every system again, once.
     let again = async || {
         let viewer = super::guard(&context, &web).await;
-        let (_, detail) = r.f.rest(&r.f.alice, "GET", "proposals/1", &[], None).await;
+        let (_, detail) = r.f.get(&r.f.alice, "proposals/1").await;
         let form = ci::RunProposalCheckForm {
             path: r.f.path.to_owned(),
             number: 1,
@@ -1593,7 +1581,7 @@ async fn a_proposal_passes_once_the_checks_of_every_system_have() {
             group: detail["groups"][0]["id"].as_str().unwrap().to_owned(),
             private_inputs: String::new(),
         };
-        let form = ValidatedForm::validate(form, &web, &context).await.unwrap();
+        let form = super::valid(form, &web, &context).await;
         ci::run_proposal_check(&web, viewer, form).await
     };
     again().await.unwrap();
@@ -1656,9 +1644,7 @@ async fn a_proposal_passes_once_the_checks_of_every_system_have() {
         ]
     );
     let body = json!({ "head_commit_id": tip, "groups": 1, "strategy": "rebase" });
-    let (status, merged) =
-        r.f.rest(&r.f.alice, "POST", "proposals/1/merge", &[], Some(body))
-            .await;
+    let (status, merged) = r.f.post(&r.f.alice, "proposals/1/merge", body).await;
     assert_eq!(status, 200, "{merged}");
 }
 
@@ -1671,9 +1657,7 @@ async fn an_effect_that_waits_for_another_one_is_not_abandoned() {
     let waiting = r.queue("effect", &commit, Some("main"), Some("b")).await;
     let db = &r.f.state.db;
     let start = "UPDATE sandbox_jobs SET status = 'running' WHERE id = ?";
-    db.execute_raw(statement(start, [running.into()]))
-        .await
-        .unwrap();
+    execute(db, start, [running.into()]).await;
     assert_eq!(end_abandoned_jobs(&r.f.state).await.unwrap(), 0);
     ci_runners::delete_runner(db, &runner.runner.id, Some(&r.project))
         .await
@@ -1778,15 +1762,31 @@ async fn builds_and_evaluations_survive_the_gap_between_two_runners() {
     assert_eq!(visit().await, "Passed");
 
     // The build of a system without a runner doesn't hide what the others found.
-    db.execute_raw(statement(
+    execute(
+        db,
         "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system)
          VALUES (?, 'trunk', '99', ?, 'x86_64-linux')",
         [r.project.as_str().into(), commit.as_str().into()],
-    ))
-    .await
-    .unwrap();
+    )
+    .await;
     assert_eq!(end_abandoned_jobs(state).await.unwrap(), 0);
     assert_eq!(visit().await, "Passed");
+}
+
+/// Starts the real worker, for one job at a time; `true` in the channel stops it.
+pub(super) fn start_pool(
+    client: RunnerClient,
+    vm: Arc<FakeVm>,
+    poll_wait_secs: u64,
+) -> (tokio::sync::watch::Sender<bool>, JoinHandle<()>) {
+    let config = WorkerConfig {
+        labels: Vec::new(),
+        concurrency: 1,
+        poll_wait_secs,
+    };
+    let pool = WorkerPool::new(client, vm, config);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    (stop, tokio::spawn(async move { pool.run(stopped).await }))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1799,14 +1799,7 @@ async fn a_runner_collects_its_caches_when_it_starts_and_after_a_job() {
         ..Script::default()
     });
     r.queue("trunk", &commit, None, None).await;
-    let config = WorkerConfig {
-        labels: Vec::new(),
-        concurrency: 1,
-        poll_wait_secs: 1,
-    };
-    let pool = WorkerPool::new(r.client(&runner), vm.clone(), config);
-    let (stop, stopped) = tokio::sync::watch::channel(false);
-    let pool = tokio::spawn(async move { pool.run(stopped).await });
+    let (stop, pool) = start_pool(r.client(&runner), vm.clone(), 1);
     let collected = || {
         vm.calls
             .lock()
@@ -1849,7 +1842,7 @@ async fn rebuilds_make_room_for_a_build() {
     execute_job(&r.client(&runner), &vm, &active, job).await;
     assert_eq!(vm.calls(), ["branch main", "rebuild app"]);
     let log: String = r.column(rebuilds, "log").await;
-    assert!(log.contains("Other jobs wait; 1 derivation(s)"), "{log}");
+    assert_contains(&log, "Other jobs wait; 1 derivation(s)");
     let next = r.claim(&runner).await.unwrap();
     assert_eq!(next.job_id, trunk.to_string());
 }
@@ -1893,7 +1886,7 @@ async fn a_job_stops_when_its_runner_is_disabled_or_loses_the_lease() {
     // The runner's result, had it sent one, would have come too late.
     assert_eq!(r.status(job).await, "error");
     let log: String = r.column(job, "log").await;
-    assert!(log.contains("stopped answering"), "{log}");
+    assert_contains(&log, "stopped answering");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2013,8 +2006,7 @@ async fn a_pinned_tree_arrives_as_the_runner_unpacks_it() {
     let mut objects = Objects::new();
     let files = [("flake.nix", "flake"), ("flake.lock", &*lock.to_string())];
     let commit = objects.commit_files(2, &[], "web", &files);
-    r.f.push(objects, vec![update("main", None, Some(&commit))])
-        .await;
+    r.f.push_new(objects, &[("main", &commit)]).await;
 
     let runner = r.enroll(false).await;
     let vm = FakeVm::new(Script {
@@ -2049,17 +2041,15 @@ async fn a_pinned_tree_arrives_as_the_runner_unpacks_it() {
 async fn jobs_that_need_secrets_never_block_others_of_an_untrusted_runner() {
     let r = Runners::new("alice/secret").await;
     let commit = r.commit(1, "flake", None).await;
-    r.f.state
-        .db
-        .execute_raw(statement(
-            "INSERT INTO project_secrets
-                 (id, project_id, name, kind, availability, allowed_hosts, ciphertext, version,
-                  created_by_id, created_at, updated_at)
-             VALUES ('secret', ?, 'token', 'http_header', 'source_fetch', '[]', x'00', 1, ?, 0, 0)",
-            [r.project.as_str().into(), r.f.alice.user.id.as_str().into()],
-        ))
-        .await
-        .unwrap();
+    execute(
+        &r.f.state.db,
+        "INSERT INTO project_secrets
+             (id, project_id, name, kind, availability, allowed_hosts, ciphertext, version,
+              created_by_id, created_at, updated_at)
+         VALUES ('secret', ?, 'token', 'http_header', 'source_fetch', '[]', x'00', 1, ?, 0, 0)",
+        [r.project.as_str().into(), r.f.alice.user.id.as_str().into()],
+    )
+    .await;
     for _ in 0..70 {
         r.queue("eval", &commit, None, None).await;
     }
@@ -2068,15 +2058,13 @@ async fn jobs_that_need_secrets_never_block_others_of_an_untrusted_runner() {
     let open = objects.commit_files(1, &[], "open", &[("a.txt", "a")]);
     let request = super::push_request(objects.finish(), vec![update("main", None, Some(&open))]);
     assert!(super::push(&r.f.app, "alice/open", request).await.accepted);
-    r.f.state
-        .db
-        .execute_raw(statement(
-            "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system)
-             SELECT id, 'eval', 'open', ?, ? FROM projects WHERE path = 'alice/open'",
-            [hex::encode(&open).into(), SYSTEM.into()],
-        ))
-        .await
-        .unwrap();
+    execute(
+        &r.f.state.db,
+        "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system)
+         SELECT id, 'eval', 'open', ?, ? FROM projects WHERE path = 'alice/open'",
+        [hex::encode(&open).into(), SYSTEM.into()],
+    )
+    .await;
     let shared = r.enroll(false).await;
     let claimed = r.claim(&shared).await.expect("the open project's job");
     assert_eq!(claimed.project_path, "alice/open");
@@ -2130,25 +2118,19 @@ async fn work(f: &ProjectFixture, run: impl AsyncFn()) -> Left {
     let mut objects = Objects::new();
     let files = [("flake.nix", FLAKE), ("value", "one\n")];
     let base = objects.commit_files(1, &[], "base", &files);
-    f.push(objects, vec![update("main", None, Some(&base))])
-        .await;
+    f.push_new(objects, &[("main", &base)]).await;
     run().await;
 
     let commit = hex::encode(&base);
-    db.execute_raw(statement(
-        "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system, effect_name)
-         VALUES (?, 'reproducibility', 'r', ?, 'x86_64-linux', 'packages')",
-        [id.as_str().into(), commit.as_str().into()],
-    ))
-    .await
-    .unwrap();
+    let sql = "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system, effect_name)
+         VALUES (?, 'reproducibility', 'r', ?, 'x86_64-linux', 'packages')";
+    execute(db, sql, [id.as_str().into(), commit.as_str().into()]).await;
     run().await;
 
     let mut objects = Objects::new();
     let files = [("flake.nix", FLAKE), ("value", "two\n")];
     let tip = objects.commit_files(2, &[&base], "tip", &files);
-    f.push(objects, vec![update("feature", None, Some(&tip))])
-        .await;
+    f.push_new(objects, &[("feature", &tip)]).await;
     let input =
         json!({ "title": "t", "body": "", "cuts": [], "source": { "bookmark": "feature" } });
     f.propose(&f.alice, input).await;
@@ -2168,8 +2150,7 @@ async fn work(f: &ProjectFixture, run: impl AsyncFn()) -> Left {
     let mut objects = Objects::new();
     let files = [("flake.nix", FLAKE), ("value", "three\n")];
     let next = objects.commit_files(3, &[&base], "next", &files);
-    f.push(objects, vec![update("main", Some(&base), Some(&next))])
-        .await;
+    f.push_move(objects, "main", &base, &next).await;
     run().await;
     let next = hex::encode(&next);
     let builds = project.storage.read_all_builds(project.id, &next).await;
@@ -2285,17 +2266,11 @@ async fn a_broken_home_fails_the_check(f: &ProjectFixture, run: impl AsyncFn()) 
         }; };"#,
     );
     let tip = objects.commit_files(2, &[&base], "tip", &[("flake.nix", &broken)]);
-    let moves = vec![
-        update("main", None, Some(&base)),
-        update("feature", None, Some(&tip)),
-    ];
-    f.push(objects, moves).await;
+    f.push_new(objects, &[("main", &base), ("feature", &tip)])
+        .await;
     let log = failed_check_of_feature(f, run).await;
-    assert!(log.contains("The checks passed, but"), "{log}");
-    assert!(
-        log.contains("homeConfigurations.nea does not evaluate"),
-        "{log}"
-    );
+    assert_contains(&log, "The checks passed, but");
+    assert_contains(&log, "homeConfigurations.nea does not evaluate");
     assert!(
         !log.contains("effects") && !log.contains("herculesCI"),
         "{log}"
@@ -2318,13 +2293,10 @@ async fn a_broken_tack_package_fails_the_check(f: &ProjectFixture, run: impl Asy
     let good = r#"derivation { name = "greet"; system = "x86_64-linux"; builder = "/bin/sh"; }"#;
     let base = commit(&mut objects, 1, &[], good);
     let tip = commit(&mut objects, 2, &[&base], "throw \"no\"");
-    let moves = vec![
-        update("main", None, Some(&base)),
-        update("feature", None, Some(&tip)),
-    ];
-    f.push(objects, moves).await;
+    f.push_new(objects, &[("main", &base), ("feature", &tip)])
+        .await;
     let log = failed_check_of_feature(f, run).await;
-    assert!(log.contains("packages.x86_64-linux.greet"), "{log}");
+    assert_contains(&log, "packages.x86_64-linux.greet");
 }
 
 /// Proposes the bookmark `feature`, runs the jobs, and gives the log of its check, which has to fail.

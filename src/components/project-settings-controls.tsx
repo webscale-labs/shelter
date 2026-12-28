@@ -1,18 +1,19 @@
 "use client";
 
-import { Fragment, useState } from "react";
-import { FormErrors, useField, useForm } from "@treatjs/react";
+import { Fragment, type ReactNode, useState } from "react";
+import { type FieldView, FormErrors, useField, useForm } from "@treatjs/react";
 import type { ProjectVisibility } from "$/enums";
 import { changeProjectDeletion, changeProjectVisibility, renameProject, saveProjectSettings, type DangerSettings, type GeneralSettings } from "$/settings";
 import { FieldIssues } from "@/components/field-issues";
-import { HiddenFields } from "@/components/hidden-fields";
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
+import { ActionForm, HiddenFields } from "@/components/action-form";
+import { AlertDialog, AlertDialogAction, AlertDialogContent, AlertDialogFooter, AlertDialogHeader, AlertDialogTrigger } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { SettingsSection } from "@/components/settings-nav";
+import { TextFormField } from "@/components/text-field";
 import { Time } from "@/components/time";
 import { projectHref } from "@/lib/project-route";
 
@@ -44,7 +45,6 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
   const locked = !settings.canEditTrunk;
   // A subproject has the rules of its parent, for project admins too. Its trunk bookmark is its own.
   const rulesLocked = locked || settings.parent !== null;
-  const lockedCaption = locked && <p className="text-caption text-muted-foreground">Only project admins can change trunk rules and the trunk bookmark.</p>;
   const change = <T,>(field: { set: (value: T) => void }) => (value: T | null) => {
     if (value === null) return;
     field.set(value);
@@ -52,41 +52,22 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
   };
 
   return (
-    <form {...form.props} className="flex min-w-0 flex-col divide-y" onChange={() => setSaved(false)}
-      onSubmit={(event) => {
-        event.preventDefault();
-        void form.submit().then((outcome) => setSaved(outcome.type === "success"));
-      }}>
-      {form.hidden}
+    <ActionForm form={form} className="flex min-w-0 flex-col divide-y" onChange={() => setSaved(false)}
+      onOutcome={(outcome) => setSaved(outcome.type === "success")}>
       {/* Outside the labels, which would otherwise toggle them instead of the visible checkboxes. */}
       <HiddenFields
         fields={[form.fields.path, form.fields.projectId, form.fields.opened, form.fields.defaultBookmark, form.fields.role, form.fields.approvals]}
         checks={[form.fields.requireApprovals, form.fields.checks, form.fields.signed, form.fields.serverSigned, form.fields.noConflicts, form.fields.adminPush]}
       />
       <SettingsSection id="general" title="General">
-        <label className="flex flex-col gap-1.5 text-caption font-semibold" htmlFor={description.id}>
-          Description
-          <Input {...description.input({ maxLength: 2048 })} className="font-normal" />
-          <FieldIssues field={description} />
-        </label>
-        <div className="flex flex-col gap-1.5 sm:w-1/2">
-          <label className="text-caption font-semibold" htmlFor={`${bookmark.id}-trigger`}>Trunk bookmark</label>
-          <Select<string> value={bookmark.value} onValueChange={change(bookmark)} disabled={locked}>
-            <SelectTrigger id={`${bookmark.id}-trigger`} className="w-full min-w-0 font-mono">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent position="popper">
-              {settings.bookmarks.map((name) => <SelectItem key={name} value={name} className="font-mono">{name}</SelectItem>)}
-            </SelectContent>
-          </Select>
-          <FieldIssues field={bookmark} />
-        </div>
+        <TextFormField field={description} label="Description" maxLength={2048} />
+        <TrunkBookmark field={bookmark} label="Trunk bookmark" bookmarks={settings.bookmarks} locked={locked} onPick={() => setSaved(false)} />
       </SettingsSection>
       <SettingsSection id="trunk-rules" title="Trunk rules" description={<>
         {settings.parent === null
-          ? <p className="text-caption text-muted-foreground">Direct pushes to trunk follow the signing and conflict rules too.</p>
-          : <p className="text-caption text-muted-foreground">The wiki follows the trunk rules of {settings.parent}, but never requires checks. Change them in the <a className="underline" href={`${projectHref(settings.parent, "/settings")}#trunk-rules`}>settings of {settings.parent}</a>.</p>}
-        {lockedCaption}
+          ? "Direct pushes to trunk follow the signing and conflict rules too."
+          : <>The wiki follows the trunk rules of {settings.parent}, but never requires checks. Change them in the <a className="underline" href={`${projectHref(settings.parent, "/settings")}#trunk-rules`}>settings of {settings.parent}</a>.</>}
+        {locked && <span className="block">Only project admins can change trunk rules and the trunk bookmark.</span>}
       </>}>
         <div className="flex flex-col gap-1.5">
           <div className="flex flex-wrap items-center gap-2 text-label">
@@ -148,7 +129,37 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
           <Button type="submit" size="lg" className="max-sm:w-full" disabled={form.pending}>Save changes</Button>
         </div>
       </SettingsSection>
-    </form>
+    </ActionForm>
+  );
+}
+
+/** The choice of the bookmark that is the trunk of a repository. */
+export function TrunkBookmark({ field, label, bookmarks, locked, onPick, children }: {
+  field: FieldView<"text">;
+  label: string;
+  bookmarks: string[];
+  locked: boolean;
+  onPick: () => void;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="flex flex-col gap-1.5 sm:w-1/2">
+      <label className="text-caption font-semibold" htmlFor={`${field.id}-trigger`}>{label}</label>
+      <Select<string> value={field.value} disabled={locked} onValueChange={(value) => {
+        if (value === null) return;
+        field.set(value);
+        onPick();
+      }}>
+        <SelectTrigger id={`${field.id}-trigger`} className="w-full min-w-0 font-mono">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent position="popper">
+          {bookmarks.map((name) => <SelectItem key={name} value={name} className="font-mono">{name}</SelectItem>)}
+        </SelectContent>
+      </Select>
+      {children}
+      <FieldIssues field={field} />
+    </div>
   );
 }
 
@@ -173,14 +184,9 @@ function Visibility({ path, projectId, visibility }: { path: string; projectId: 
       <AlertDialog>
         <AlertDialogTrigger render={<Button size="sm" variant="secondary" />}>Change visibility…</AlertDialogTrigger>
         <AlertDialogContent>
-          <form {...form.props} className="flex flex-col gap-3.5">
-            {form.hidden}
-            <HiddenFields fields={[form.fields.path, form.fields.projectId, form.fields.visibility]} />
-            <AlertDialogHeader>
-              <AlertDialogTitle>Change visibility</AlertDialogTitle>
-              <AlertDialogDescription>
-                This covers the code, issues, proposals, releases, and wiki of <code className="font-mono break-all">{path}</code>. Clones that people already have stay with them.
-              </AlertDialogDescription>
+          <ActionForm form={form} fields={[form.fields.path, form.fields.projectId, form.fields.visibility]} className="flex flex-col gap-3.5">
+            <AlertDialogHeader title="Change visibility">
+              This covers the code, issues, proposals, releases, and wiki of <code className="font-mono break-all">{path}</code>. Clones that people already have stay with them.
             </AlertDialogHeader>
             <RadioGroup aria-label="Visibility" value={chosen.value} disabled={form.pending} className="gap-2.5"
               onValueChange={(value) => {
@@ -201,11 +207,10 @@ function Visibility({ path, projectId, visibility }: { path: string; projectId: 
             )}
             <FieldIssues field={chosen} />
             <FormErrors form={form} />
-            <AlertDialogFooter>
-              <AlertDialogCancel disabled={form.pending}>Cancel</AlertDialogCancel>
+            <AlertDialogFooter pending={form.pending}>
               <AlertDialogAction type="submit" variant="primary" disabled={form.pending || chosen.value === visibility}>Change visibility</AlertDialogAction>
             </AlertDialogFooter>
-          </form>
+          </ActionForm>
         </AlertDialogContent>
       </AlertDialog>
     </div>
@@ -227,15 +232,10 @@ function RenameProject({ path, projectId, wiki }: { path: string; projectId: str
       <AlertDialog>
         <AlertDialogTrigger render={<Button size="sm" variant="secondary" />}>Rename…</AlertDialogTrigger>
         <AlertDialogContent>
-          <form {...form.props} className="flex flex-col gap-3.5">
-            {form.hidden}
-            <HiddenFields fields={[form.fields.path, form.fields.projectId]} />
-            <AlertDialogHeader>
-              <AlertDialogTitle>Rename project</AlertDialogTitle>
-              <AlertDialogDescription>
-                Links to <code className="font-mono break-all">{path}</code> stop working, and each clone needs its remote changed to the new URL. The old name becomes free for a new project.
-                {wiki !== null && " The wiki moves along, so its clones need the new URL too."}
-              </AlertDialogDescription>
+          <ActionForm form={form} fields={[form.fields.path, form.fields.projectId]} className="flex flex-col gap-3.5">
+            <AlertDialogHeader title="Rename project">
+              Links to <code className="font-mono break-all">{path}</code> stop working, and each clone needs its remote changed to the new URL. The old name becomes free for a new project.
+              {wiki !== null && " The wiki moves along, so its clones need the new URL too."}
             </AlertDialogHeader>
             <label htmlFor={name.id} className="flex flex-col gap-1.5 text-caption">
               <span>New name</span>
@@ -247,11 +247,10 @@ function RenameProject({ path, projectId, wiki }: { path: string; projectId: str
               {wiki !== null && <>, wiki: <code className="font-mono break-all">{owner}/{next || "name"}+wiki</code></>}
             </p>
             <FormErrors form={form} />
-            <AlertDialogFooter>
-              <AlertDialogCancel disabled={form.pending}>Cancel</AlertDialogCancel>
+            <AlertDialogFooter pending={form.pending}>
               <AlertDialogAction type="submit" variant="primary" disabled={form.pending || next === "" || next === current}>Rename</AlertDialogAction>
             </AlertDialogFooter>
-          </form>
+          </ActionForm>
         </AlertDialogContent>
       </AlertDialog>
     </div>
@@ -299,34 +298,26 @@ export function DeletionControls({ path, projectId, deleteAt, title, trigger, sc
         )}
       </div>
       {pending ? (
-        <form {...form.props}>
-          {form.hidden}
-          <HiddenFields fields={[form.fields.path, form.fields.projectId, form.fields.confirmation]} checks={[form.fields.cancel]} />
+        <ActionForm form={form} fields={[form.fields.path, form.fields.projectId, form.fields.confirmation]} checks={[form.fields.cancel]}>
           <Button type="submit" variant="secondary" disabled={form.pending}>Cancel deletion</Button>
           <FormErrors form={form} />
-        </form>
+        </ActionForm>
       ) : (
         <AlertDialog>
           <AlertDialogTrigger render={<Button size="sm" variant="destructive" />}>{trigger}</AlertDialogTrigger>
           <AlertDialogContent>
-            <form {...form.props} className="flex flex-col gap-3.5">
-              {form.hidden}
-              <HiddenFields fields={[form.fields.path, form.fields.projectId]} checks={[form.fields.cancel]} />
-              <AlertDialogHeader>
-                <AlertDialogTitle>Schedule permanent deletion</AlertDialogTitle>
-                <AlertDialogDescription>This removes {scope} after 7 days. You can cancel before then.</AlertDialogDescription>
-              </AlertDialogHeader>
+            <ActionForm form={form} fields={[form.fields.path, form.fields.projectId]} checks={[form.fields.cancel]} className="flex flex-col gap-3.5">
+              <AlertDialogHeader title="Schedule permanent deletion">This removes {scope} after 7 days. You can cancel before then.</AlertDialogHeader>
               <label htmlFor={confirmation.id} className="flex flex-col gap-1.5 text-caption">
                 <span>Type <code className="font-mono">{path}</code> to confirm.</span>
                 <Input {...confirmation.input({ autoComplete: "off", spellCheck: false })} />
                 <FieldIssues field={confirmation} />
               </label>
               <FormErrors form={form} />
-              <AlertDialogFooter>
-                <AlertDialogCancel disabled={form.pending}>Cancel</AlertDialogCancel>
+              <AlertDialogFooter pending={form.pending}>
                 <AlertDialogAction type="submit" disabled={form.pending || confirmation.value !== path}>Schedule deletion</AlertDialogAction>
               </AlertDialogFooter>
-            </form>
+            </ActionForm>
           </AlertDialogContent>
         </AlertDialog>
       )}

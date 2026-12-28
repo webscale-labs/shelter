@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures::StreamExt as _;
 use parking_lot::Mutex;
+use shelter_proto::byte_lru::ByteLru;
 use shelter_proto::http::split_subproject_path;
 use tokio::sync::{Notify, OwnedMutexGuard};
 use treat::axum::body::{Body, BodyDataStream, HttpBody as _};
@@ -44,7 +45,6 @@ use treat::axum::middleware::Next;
 use treat::axum::response::{Html, IntoResponse as _, Response};
 
 use crate::AppState;
-use crate::server::cache::ByteLru;
 use crate::server::storage::ProjectPath;
 use crate::server::{access, api, auth, error, git_http, projects, subprojects, visitors};
 

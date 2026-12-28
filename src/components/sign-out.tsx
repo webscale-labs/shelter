@@ -5,12 +5,9 @@ import * as React from "react";
 import {
   AlertDialog,
   AlertDialogAction,
-  AlertDialogCancel,
   AlertDialogContent,
-  AlertDialogDescription,
   AlertDialogFooter,
   AlertDialogHeader,
-  AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { forgetShapes } from "@/components/ui/skeleton";
 import { forgetAccount } from "@/components/shell/own-page";
@@ -47,15 +44,11 @@ export function useSignOut(submit: () => Promise<{ readonly type: string }>, ope
   const question = (
     <AlertDialog open={asking} onOpenChange={setAsking}>
       <AlertDialogContent finalFocus={opener && (() => opener() ?? true)}>
-        <AlertDialogHeader>
-          <AlertDialogTitle>Sign out without saving?</AlertDialogTitle>
-          <AlertDialogDescription>
-            {unsaved === "elsewhere" ? "Another tab has" : "This tab has"} text that isn’t saved. Signing out deletes it, so that nobody else
-            finds it in this browser.
-          </AlertDialogDescription>
+        <AlertDialogHeader title="Sign out without saving?">
+          {unsaved === "elsewhere" ? "Another tab has" : "This tab has"} text that isn’t saved. Signing out deletes it, so that nobody else
+          finds it in this browser.
         </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel>Stay signed in</AlertDialogCancel>
+        <AlertDialogFooter cancel="Stay signed in">
           <AlertDialogAction
             onClick={() => {
               setAsking(false);

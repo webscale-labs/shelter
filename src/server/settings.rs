@@ -443,7 +443,7 @@ async fn save_details(
         return Ok(());
     }
     let path = projects::storage_path(project).map_err(ApiError::internal)?;
-    let id = Ok(Some(projects::storage_id(project)));
+    let id = Ok(Some(project.id.storage_id()));
     projects::update(state, &path, id, details).await?;
     Ok(())
 }
@@ -522,7 +522,7 @@ pub async fn save_project_issue_type(
 
 /// The settings page of `project`, at its part `section`. The settings of a subproject are the
 /// part of its parent's page that has the name of its slug.
-fn settings_href(project: &project::Model, section: &str) -> treat::Result<String> {
+pub(crate) fn settings_href(project: &project::Model, section: &str) -> treat::Result<String> {
     let path = projects::storage_path(project)?;
     let slug = split_subproject_path(path.as_str()).map(|(_, slug)| slug);
     let section = slug.unwrap_or(section);
@@ -653,7 +653,7 @@ pub async fn rename_project(
         path: Some(to.clone()),
         ..Default::default()
     };
-    let id = Ok(Some(projects::storage_id(&project)));
+    let id = Ok(Some(project.id.storage_id()));
     match projects::update(state, &from, id, request).await {
         Ok(_) => {}
         Err(err) if err.code == error_code::PROJECT_EXISTS => {
@@ -689,7 +689,7 @@ pub async fn change_project_deletion(
     let form = form.into_inner();
     let project = writable_project(state, viewer.user(), &form.path, &form.project_id).await?;
     if form.cancel {
-        cancel_deletion(state, projects::storage_id(&project), &viewer.user().id).await?;
+        cancel_deletion(state, project.id.storage_id(), &viewer.user().id).await?;
     } else if form.confirmation != project.path {
         return Err(field_issue(
             "confirmation_mismatch",
@@ -698,7 +698,7 @@ pub async fn change_project_deletion(
         .at(treat::field!(ProjectDeletionForm.confirmation))
         .into());
     } else {
-        schedule_deletion(state, projects::storage_id(&project), &viewer.user().id).await?;
+        schedule_deletion(state, project.id.storage_id(), &viewer.user().id).await?;
     }
     Err(treat::redirect_local(settings_href(&project, "danger-zone")?).into())
 }
@@ -831,9 +831,6 @@ mod tests {
     /// rule needs a project admin; an admin collaborator may change it.
     #[tokio::test]
     async fn trunk_settings_need_a_project_admin() {
-        use crate::server::entities::project_collaborator;
-        use crate::server::typeid::ProjectCollaboratorId;
-
         let store = TestStore::new().await;
         let path = "alice/example";
         let state = store.state(Limits::default()).await;
@@ -848,17 +845,10 @@ mod tests {
             ("carol", ProjectRole::Admin),
         ] {
             let user = insert_user(&state, name, false).await;
-            project_collaborator::ActiveModel {
-                id: Set(ProjectCollaboratorId::new()),
-                project_id: Set(row.id.clone()),
-                user_id: Set(user.id.clone()),
-                role: Set(role),
-                pending_invite: Set(false),
-                created_at: Set(Utc::now()),
-            }
-            .insert(&state.db)
-            .await
-            .unwrap();
+            crate::tests::collaborator(&row.id, &user.id, role, false)
+                .insert(&state.db)
+                .await
+                .unwrap();
             users.push(user);
         }
         let [maintainer, admin] = &users[..] else {

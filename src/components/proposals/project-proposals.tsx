@@ -24,7 +24,7 @@ import { Snippet } from "@/components/ui/snippet";
 import { shellWord } from "@/lib/commands";
 import { SearchArea } from "@/components/shell/command-palette";
 import { plural, shortId } from "@/lib/format";
-import { changeHref, codeHref, commitRev, projectHref, proposalHref, rawHref, resolveRepoPath, rootPath, scopedNumber, subprojectSlug, withSearch } from "@/lib/project-route";
+import { changeHref, codeHref, commitRev, projectHref, projectPath, proposalHref, rawHref, resolveRepoPath, rootPath, scopedNumber, subprojectSlug, withSearch } from "@/lib/project-route";
 import { PROPOSAL_STATES } from "@/lib/proposal-states";
 import { cn } from "@/lib/utils";
 
@@ -55,27 +55,30 @@ const sideLayout = "grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_3
 const caption = "text-caption text-muted-foreground";
 const sidebar = "gap-2 p-3.5";
 
-export type ProposalTab = (typeof tabs)[number][0];
+type ProposalTab = (typeof tabs)[number][0];
 /** The tabs of a visitor: the others compare any two revisions, or start checks. */
 const VISITOR_TABS: readonly ProposalTab[] = ["conversation", "files", "changes"];
 type TabHrefs = Record<ProposalTab, string>;
 
 /**
- * The page `tab` of the proposal `number` (as the route gives it) of the project at `project` or of
- * one of its subprojects. Everything below takes the path of the repository that has the proposal.
+ * The page `tab` of the proposal that the route `request` names, of its project or of one of the
+ * project's subprojects. Everything below takes the path of the repository that has the proposal.
  */
-export async function ProjectProposal({ path: project, number: id, tab: active, searchParams, notFound }: {
-  path: string; number: string; tab: ProposalTab; searchParams: Query; notFound: () => React.ReactNode;
+export async function ProjectProposal({ request: { params, searchParams }, response, tab: active }: {
+  request: { params: { owner: string; project: string; number: string }; searchParams: Query };
+  response: { notFound: () => React.ReactNode };
+  tab: ProposalTab;
 }) {
-  const number = scopedNumber(id);
-  if (number === null) return notFound();
+  const project = projectPath(params);
+  const number = scopedNumber(params.number);
+  if (number === null) return response.notFound();
   let path: string;
   let detail: ProposalDetail;
   try {
     path = await locateProposal(project, number);
     detail = await proposalDetail(path, number);
   } catch (error) {
-    if (error instanceof TreatServerError && error.code === "proposal-not-found") return notFound();
+    if (error instanceof TreatServerError && error.code === "proposal-not-found") return response.notFound();
     throw error;
   }
   const item = detail.proposal;

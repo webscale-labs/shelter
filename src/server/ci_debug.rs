@@ -52,7 +52,7 @@ use crate::server::error::{ApiError, ApiResult};
 use crate::server::nix_drv_diff::DrvDiff;
 use crate::server::project_data::ProjectFiles;
 use crate::server::projects::{can_maintain, role_of};
-use crate::server::query::statement;
+use crate::server::query::{exists, scalar, statement};
 use crate::server::storage::{ProjectPath, now_millis};
 use crate::server::typeid::{ProjectId, UserId};
 
@@ -366,10 +366,14 @@ impl DebugHub {
     }
 }
 
-/// Synchronizes debug snapshot, token, and session audit tables.
-pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    db.execute_raw(statement(
-        "CREATE TABLE IF NOT EXISTS ci_debug_snapshots (
+/// `value` as the answer of a debug session or an MCP tool.
+pub(super) fn to_json(value: impl Serialize) -> ApiResult<serde_json::Value> {
+    serde_json::to_value(value).map_err(ApiError::internal)
+}
+
+/// The debug snapshot, token, and session audit tables.
+pub(crate) const SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS ci_debug_snapshots (
              job_id INTEGER PRIMARY KEY,
              project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
              commit_id TEXT NOT NULL,
@@ -382,18 +386,9 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              expires_at INTEGER NOT NULL,
              last_used_at INTEGER NOT NULL DEFAULT 0
          )",
-        [],
-    ))
-    .await?;
-    db.execute_raw(statement(
-        "CREATE INDEX IF NOT EXISTS ci_debug_snapshots_expires
+    "CREATE INDEX IF NOT EXISTS ci_debug_snapshots_expires
          ON ci_debug_snapshots (expires_at, created_at)",
-        [],
-    ))
-    .await?;
-
-    db.execute_raw(statement(
-        "CREATE TABLE IF NOT EXISTS ci_debug_tokens (
+    "CREATE TABLE IF NOT EXISTS ci_debug_tokens (
              id TEXT PRIMARY KEY,
              token_hash TEXT NOT NULL UNIQUE,
              project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
@@ -406,18 +401,9 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              revoked_at INTEGER,
              last_used_at INTEGER
          )",
-        [],
-    ))
-    .await?;
-    db.execute_raw(statement(
-        "CREATE INDEX IF NOT EXISTS ci_debug_tokens_job
+    "CREATE INDEX IF NOT EXISTS ci_debug_tokens_job
          ON ci_debug_tokens (project_id, job_id, created_at)",
-        [],
-    ))
-    .await?;
-
-    db.execute_raw(statement(
-        "CREATE TABLE IF NOT EXISTS ci_debug_sessions (
+    "CREATE TABLE IF NOT EXISTS ci_debug_sessions (
              session_id TEXT PRIMARY KEY,
              project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
              job_id INTEGER NOT NULL,
@@ -433,17 +419,9 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              last_activity_at INTEGER NOT NULL,
              ended_at INTEGER
          )",
-        [],
-    ))
-    .await?;
-    db.execute_raw(statement(
-        "CREATE INDEX IF NOT EXISTS ci_debug_sessions_job
+    "CREATE INDEX IF NOT EXISTS ci_debug_sessions_job
          ON ci_debug_sessions (project_id, job_id, created_at)",
-        [],
-    ))
-    .await?;
-    Ok(())
-}
+];
 
 /// Ends debug VMs that are idle, too old, or no longer their user's to use, and deletes failure
 /// snapshots that expired, exceed the disk budget, or belong to nothing any more.
@@ -461,13 +439,10 @@ pub fn spawn_janitor(state: AppState) {
         if let Err(err) = interrupted {
             tracing::warn!(%err, "could not end the debug sessions of an earlier server");
         }
-        state.background.clone().every(JANITOR_INTERVAL, move || {
-            let state = state.clone();
-            async move {
-                sessions::reap(&state).await;
-                if let Err(err) = purge_snapshots(&state, now_millis()).await {
-                    tracing::warn!(%err, "could not purge the debug snapshots");
-                }
+        state.every(JANITOR_INTERVAL, |state| async move {
+            sessions::reap(&state).await;
+            if let Err(err) = purge_snapshots(&state, now_millis()).await {
+                tracing::warn!(%err, "could not purge the debug snapshots");
             }
         });
     });
@@ -597,18 +572,9 @@ async fn delete_snapshot(state: &AppState, job_id: i64) -> Result<(), DbErr> {
     let Some(_guard) = state.debug_hub.write_snapshot(job_id) else {
         return Ok(());
     };
-    let row = state
-        .db
-        .query_one_raw(statement(
-            "SELECT snapshot_dir FROM ci_debug_snapshots WHERE job_id = ?",
-            [job_id.into()],
-        ))
-        .await?;
-    match row {
-        Some(row) => {
-            let dir: String = row.try_get_by_index(0)?;
-            remove_snapshot(&state.db, job_id, dir.into()).await
-        }
+    let sql = "SELECT snapshot_dir FROM ci_debug_snapshots WHERE job_id = ?";
+    match scalar::<String>(&state.db, sql, [job_id.into()]).await? {
+        Some(dir) => remove_snapshot(&state.db, job_id, dir.into()).await,
         None => Ok(()),
     }
 }
@@ -677,14 +643,8 @@ pub async fn purge_snapshots(state: &AppState, now_ms: i64) -> Result<u64, DbErr
         let Some(_guard) = state.debug_hub.write_snapshot(job_id) else {
             continue;
         };
-        let recorded = state
-            .db
-            .query_one_raw(statement(
-                "SELECT 1 FROM ci_debug_snapshots WHERE job_id = ?",
-                [job_id.into()],
-            ))
-            .await?;
-        if recorded.is_none() {
+        let sql = "SELECT 1 FROM ci_debug_snapshots WHERE job_id = ?";
+        if !exists(&state.db, sql, [job_id.into()]).await? {
             remove_dir(dir).await;
             removed += 1;
         }
@@ -1065,14 +1025,10 @@ async fn authorize(
         .ok_or_else(|| job_not_found(job_id))?;
     if job.kind == "scratch" {
         // As the scratch page: others don't learn that there is such a run.
-        let owned = state
-            .db
-            .query_one_raw(statement(
-                "SELECT 1 FROM shelter_scratch_runs WHERE job_id = ? AND user_id = ? LIMIT 1",
-                [job_id.into(), user.id.as_str().into()],
-            ))
-            .await?;
-        if owned.is_none() && !can_maintain(&state.db, &project.id, user).await? {
+        let owned = "SELECT 1 FROM shelter_scratch_runs WHERE job_id = ? AND user_id = ? LIMIT 1";
+        if !exists(&state.db, owned, [job_id.into(), user.id.as_str().into()]).await?
+            && !can_maintain(&state.db, &project.id, user).await?
+        {
             return Err(job_not_found(job_id));
         }
     } else if role_of(&state.db, &project.id, user).await?.is_none() {
@@ -1730,6 +1686,7 @@ pub async fn revoke_job_debug_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::execute;
     use crate::tests::fixture::ProjectFixture;
 
     fn hub(edit: impl FnOnce(&mut DebugOptions)) -> DebugHub {
@@ -1790,7 +1747,7 @@ mod tests {
             let row = "INSERT INTO sandbox_jobs (id, project_id, kind, job_key, commit_id)
                  VALUES (?1, ?2, 'eval', ?1, 'c')";
             let values = [job.into(), project.as_str().into()];
-            state.db.execute_raw(statement(row, values)).await.unwrap();
+            execute(&state.db, row, values).await;
             std::fs::create_dir_all(root.join(job.to_string())).unwrap();
             let dir = root.join(job.to_string()).to_string_lossy().into_owned();
             let insert = "INSERT INTO ci_debug_snapshots
@@ -1804,11 +1761,7 @@ mod tests {
                 last_used.into(),
                 expires.into(),
             ];
-            state
-                .db
-                .execute_raw(statement(insert, values))
-                .await
-                .unwrap();
+            execute(&state.db, insert, values).await;
         };
         let kept = || {
             let mut kept: Vec<i64> =

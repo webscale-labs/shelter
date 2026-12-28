@@ -3,24 +3,13 @@
 import * as React from "react"
 import { Radio as RadioPrimitive } from "@base-ui/react/radio"
 import { RadioGroup as RadioGroupPrimitive } from "@base-ui/react/radio-group"
-import { motion, useReducedMotion } from "motion/react"
 
 import { Highlight } from "@/components/ui/highlight"
-import { cn, duration, followPress } from "@/lib/utils"
+import { RadioDot, RadioDotContext } from "@/components/ui/radio-dot"
+import { cn, followPress } from "@/lib/utils"
 
-const RadioGroupContext = React.createContext<{
-  value: string | null
-  dotId: string
-  enterFromEmpty: boolean
-}>({
-  value: null,
-  dotId: "radio-group",
-  enterFromEmpty: false,
-})
-
-const dotSpring = { type: "spring", stiffness: 500, damping: 32, mass: 0.6 } as const
-
-const dotEase = [0.23, 1, 0.32, 1] as const
+/* Forced colours paint backgrounds as Canvas, so there the dot keeps a system colour of its own. */
+const dotClassName = "pointer-events-none relative z-10 forced-colors:bg-[CanvasText]"
 
 function RadioGroup({
   className,
@@ -37,7 +26,7 @@ function RadioGroup({
   const context = React.useMemo(() => ({ value, dotId, enterFromEmpty }), [value, dotId, enterFromEmpty])
 
   return (
-    <RadioGroupContext value={context}>
+    <RadioDotContext value={context}>
       <RadioGroupPrimitive
         data-slot="radio-group"
         value={value}
@@ -52,35 +41,7 @@ function RadioGroup({
         <Highlight itemSelector="[data-slot=radio-group-card]:not([data-disabled])" className="rounded-md" />
         {children}
       </RadioGroupPrimitive>
-    </RadioGroupContext>
-  )
-}
-
-/*
- * One dot per group, shared through `layoutId`, so a new selection springs over from the old one.
- * A first selection has nothing to travel from, so it scales in instead. Forced colours paint
- * backgrounds as Canvas, so there the dot keeps a system colour of its own.
- */
-function RadioGroupDot({ value, className }: { value: string; className?: string }) {
-  const group = React.useContext(RadioGroupContext)
-  const reduceMotion = useReducedMotion()
-
-  if (group.value !== value) return null
-
-  return (
-    <motion.span
-      aria-hidden
-      data-slot="radio-group-indicator"
-      layoutId={`${group.dotId}-dot`}
-      initial={group.enterFromEmpty ? (reduceMotion ? { opacity: 0 } : { opacity: 0, scale: 0.5 }) : false}
-      animate={{ opacity: 1, scale: 1 }}
-      transition={{ layout: reduceMotion ? { duration: 0 } : dotSpring, default: { duration: duration("base"), ease: dotEase } }}
-      className={cn(
-        "pointer-events-none relative z-10 size-2 rounded-full bg-primary",
-        "forced-colors:bg-[CanvasText]",
-        className
-      )}
-    />
+    </RadioDotContext>
   )
 }
 
@@ -109,9 +70,10 @@ function RadioGroupItem({
       )}
       {...props}
     >
-      <RadioGroupDot
+      <RadioDot
         value={value}
-        className="group-data-disabled/radio:bg-disabled-foreground forced-colors:group-data-disabled/radio:bg-[GrayText]"
+        slot="radio-group-indicator"
+        className={cn(dotClassName, "group-data-disabled/radio:bg-disabled-foreground forced-colors:group-data-disabled/radio:bg-[GrayText]")}
       />
     </RadioPrimitive.Root>
   )
@@ -161,9 +123,10 @@ function RadioGroupCard({
           "group-data-disabled/radio-card:group-active/radio-card:scale-100"
         )}
       >
-        <RadioGroupDot
+        <RadioDot
           value={value}
-          className="group-data-disabled/radio-card:bg-disabled-foreground forced-colors:group-data-disabled/radio-card:bg-[GrayText]"
+          slot="radio-group-indicator"
+          className={cn(dotClassName, "group-data-disabled/radio-card:bg-disabled-foreground forced-colors:group-data-disabled/radio-card:bg-[GrayText]")}
         />
       </span>
       <span data-slot="radio-group-card-content" className="flex min-w-0 flex-1 flex-col gap-0.5">

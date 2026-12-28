@@ -315,12 +315,7 @@ impl Storage {
         project: ProjectId,
         roots: &CacheRoots,
     ) -> ApiResult<CacheCleanup> {
-        let nars: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT path_hash, narinfo, nar_id FROM shelter_nars WHERE project_id = ?",
-        )
-        .bind(project.as_bytes())
-        .fetch_all(&mut *tx)
-        .await?;
+        let HeldPaths(nars) = HeldPaths::read(tx, project).await?;
         let derivers: Vec<(String, String)> = sqlx::query_as(
             "SELECT path_hash, derivation FROM shelter_nar_derivers WHERE project_id = ?",
         )
@@ -366,13 +361,9 @@ impl Storage {
                 .map(|(path, _)| path.clone()),
         );
 
-        let narinfos: HashMap<&str, &str> = nars
-            .iter()
-            .map(|(hash, narinfo, _)| (hash.as_str(), narinfo.as_str()))
-            .collect();
         let mut pending: Vec<String> = kept.iter().cloned().collect();
         while let Some(path) = pending.pop() {
-            let Some(narinfo) = narinfos.get(path.as_str()) else {
+            let Some((narinfo, _)) = nars.get(&path) else {
                 continue;
             };
             for reference in parse_narinfo_references(narinfo) {
@@ -386,8 +377,8 @@ impl Storage {
         let total = nars.len();
         let remove: Vec<(String, String)> = nars
             .into_iter()
-            .filter(|(hash, _, _)| !kept.contains(hash))
-            .map(|(hash, _, nar_id)| (hash, nar_id))
+            .filter(|(hash, _)| !kept.contains(hash))
+            .map(|(hash, (_, nar_id))| (hash, nar_id))
             .collect();
         Ok(CacheCleanup {
             kept: total - remove.len(),

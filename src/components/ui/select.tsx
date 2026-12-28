@@ -7,9 +7,10 @@ import ArrowUp01Icon from "@hugeicons/core-free-icons/ArrowUp01Icon"
 import { HugeiconsIcon } from "@hugeicons/react"
 
 import { blinkOnPick, Highlight } from "@/components/ui/highlight"
-import { TickPath } from "@/components/ui/tick"
+import { onTriggerMouseDown, POPUP_MOTION } from "@/components/ui/popup"
+import { StrokeSvg, TickPath } from "@/components/ui/tick"
 import { naturalWidth, textStyleOf, useFontsVersion } from "@/lib/text-layout"
-import { cn, isSecondaryClick, type WithClassName } from "@/lib/utils"
+import { cn, type WithClassName } from "@/lib/utils"
 
 /*
  * The tick is one stroke normalised to `pathLength="1"`, as in Checkbox. Selecting draws it
@@ -216,10 +217,7 @@ function SelectTrigger({
           ? style
           : (state) => ({ ...(typeof style === "function" ? style(state) : style), "--select-fit-width": `${fitWidth}px` })
       }
-      onMouseDown={(event) => {
-        if (isSecondaryClick(event)) event.preventBaseUIHandler()
-        onMouseDown?.(event)
-      }}
+      onMouseDown={onTriggerMouseDown(onMouseDown)}
       {...props}
     >
       {children}
@@ -308,13 +306,8 @@ function SelectContent({
              * Grows from the selected row when item-aligned; in popper placement it also slides in
              * from 4px toward the trigger. Closing fades and shrinks back.
              */
-            "transition-[opacity,scale,translate,var(--theme-color-properties)] duration-base ease-out data-ending-style:duration-fast",
-            "data-starting-style:scale-[0.97] data-starting-style:opacity-0",
-            "data-ending-style:scale-[0.97] data-ending-style:opacity-0",
-            "data-starting-style:data-[side=bottom]:-translate-y-1 data-starting-style:data-[side=top]:translate-y-1",
-            "data-starting-style:data-[side=left]:translate-x-1 data-starting-style:data-[side=right]:-translate-x-1",
-            "data-starting-style:data-[side=inline-start]:translate-x-1 data-starting-style:data-[side=inline-end]:-translate-x-1",
-            "rtl:data-starting-style:data-[side=inline-start]:-translate-x-1 rtl:data-starting-style:data-[side=inline-end]:translate-x-1",
+            POPUP_MOTION,
+            "data-ending-style:scale-[0.97]",
             className
           )}
           {...props}
@@ -357,17 +350,9 @@ function SelectItem({
       <span data-slot="select-item-indicator" className="absolute end-2 flex size-4 items-center justify-center">
         {/* Always mounted so the tick can animate out as well as in. */}
         <SelectPrimitive.ItemIndicator keepMounted className="grid place-items-center">
-          <svg
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth={2}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            className="size-4"
-          >
+          <StrokeSvg className="size-4">
             <TickPath className={cn(tickClassName)} />
-          </svg>
+          </StrokeSvg>
         </SelectPrimitive.ItemIndicator>
       </span>
       <SelectPrimitive.ItemText data-slot="select-item-text" className="flex min-w-0 items-center gap-2 whitespace-nowrap">

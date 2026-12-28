@@ -5,14 +5,12 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 
-use sea_orm::ConnectionTrait as _;
-
+use super::execute;
 use super::{TestStore, temp_project};
 use crate::server::ci;
 use crate::server::ci_automation;
 use crate::server::ci_options::{cache_project, clear_build_cache, state_dir};
 use crate::server::project::Limits;
-use crate::server::query::statement;
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::ProjectId;
 
@@ -62,12 +60,12 @@ async fn refuses_to_clear_while_a_trunk_job_may_still_save_builds() {
     let clear = async || clear_build_cache(&store.storage, &db, data.path(), &path).await;
     let refusal = async || clear().await.unwrap_err().to_string();
     let set = async |status: &str, seq: &str| {
-        db.execute_raw(statement(
+        execute(
+            &db,
             "UPDATE sandbox_jobs SET status = ? WHERE job_key = ?",
             [status.into(), seq.into()],
-        ))
-        .await
-        .unwrap();
+        )
+        .await;
     };
 
     // The first job of a project has not made its cache yet.
@@ -89,12 +87,8 @@ async fn refuses_to_clear_while_a_trunk_job_may_still_save_builds() {
     assert!(cache.exists());
 
     // Other jobs only read the cache, so they do not count.
-    db.execute_raw(statement(
-        "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id) VALUES (?, 'eval', 'e', 'c')",
-        [id.to_string().into()],
-    ))
-    .await
-    .unwrap();
+    let sql = "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id) VALUES (?, 'eval', 'e', 'c')";
+    execute(&db, sql, [id.to_string().into()]).await;
     set("failed", "1").await;
     set("passed", "2").await;
     assert!(clear().await.unwrap().local);

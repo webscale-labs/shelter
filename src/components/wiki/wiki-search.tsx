@@ -14,6 +14,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { wikiHref } from "@/lib/project-route";
+import { isPlainClick } from "@/lib/utils";
 
 import { MAX_WIKI_QUERY, useWikiSearch } from "./use-wiki-search";
 import { versionLabel } from "./version-label";
@@ -143,7 +144,7 @@ export function WikiSearchFrame({ children }: { children: React.ReactNode }) {
   // A link to the page behind the results commits no other page. It has to show before the browser
   // scrolls to the heading of the link.
   const onClick = (event: React.MouseEvent) => {
-    if (openOn === null || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    if (openOn === null || !isPlainClick(event)) return;
     const link = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>("a[href]") : null;
     if (link === null || link.origin !== location.origin || link.pathname !== location.pathname) return;
     scroll.current = null;

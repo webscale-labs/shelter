@@ -182,8 +182,7 @@ pub async fn read_project_header<'a, C: ConnectionTrait>(
     }))
 }
 
-/// The `projects` row of the project at `path`; a missing one is the caller's
-/// [`ApiError::project_not_found`](crate::server::error::ApiError::project_not_found).
+/// The `projects` row of the project at `path`, if there is one; [`require`] refuses a missing one.
 pub async fn find_by_path<C: ConnectionTrait>(
     db: &C,
     path: &str,
@@ -194,6 +193,22 @@ pub async fn find_by_path<C: ConnectionTrait>(
         .await
 }
 
+/// The `projects` row of the project at `path`, or `project_not_found`.
+pub(crate) async fn require(state: &AppState, path: &ProjectPath) -> ApiResult<project::Model> {
+    find_by_path(&state.db, path.as_str())
+        .await?
+        .ok_or_else(|| ApiError::project_not_found(path))
+}
+
+/// The row of the project `id` of a job, which can outlive its project.
+pub(crate) async fn project_of_job(
+    db: &impl ConnectionTrait,
+    id: &ProjectId,
+) -> anyhow::Result<project::Model> {
+    let row = project::Entity::find_by_id(id.clone()).one(db).await?;
+    row.context("The project no longer exists")
+}
+
 /// The storage path of the row `project`, whose path was valid when it was written.
 pub fn storage_path(project: &project::Model) -> treat::Result<ProjectPath> {
     ProjectPath::parse(&project.path).ok_or_else(|| {
@@ -201,9 +216,13 @@ pub fn storage_path(project: &project::Model) -> treat::Result<ProjectPath> {
     })
 }
 
-/// The storage ID of the row `project`: both stores key a project by the same UUID.
-pub fn storage_id(project: &project::Model) -> StorageProjectId {
-    StorageProjectId::new(project.id.uuid().into_bytes())
+/// The page of the project at `path`, which is no subproject.
+pub(crate) fn page(path: &ProjectPath) -> treat::Result<treat::LocalPath> {
+    treat::href!(
+        "/[owner]/[project]",
+        owner = path.owner(),
+        project = path.name()
+    )
 }
 
 /// The ID of [`governing`]`(project)`, which needs no query.

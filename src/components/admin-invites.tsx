@@ -4,11 +4,11 @@ import { useState } from "react";
 import { FormErrors, useField, useForm } from "@treatjs/react";
 import { type AccountChange, changeAccount } from "$/accounts";
 import { createInvite, revokeInvite, type ContributorAdmin, type ContributorSummary, type ServerInviteSummary } from "$/auth";
-import { HiddenFields } from "@/components/hidden-fields";
+import { ActionForm } from "@/components/action-form";
 import { FieldIssues } from "@/components/field-issues";
 import { siteLinks } from "@/components/shell/links";
 import { Time } from "@/components/time";
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
+import { AlertDialog, AlertDialogAction, AlertDialogContent, AlertDialogFooter, AlertDialogHeader } from "@/components/ui/alert-dialog";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -137,26 +137,17 @@ function ChangeAccount({ person, change, onDone }: { person: ContributorSummary;
   const form = useForm(changeAccount, { key: `${person.id}:${change}`, initial: { userId: person.id, change } });
   const { title, text, action } = CHANGES[change];
   return (
-    <form {...form.props} className="flex flex-col gap-3.5" onSubmit={(event) => {
-      event.preventDefault();
-      void form.submit().then((outcome) => {
-        if (outcome.type === "redirect") onDone();
-      });
+    <ActionForm form={form} fields={[form.fields.userId, form.fields.change]} className="flex flex-col gap-3.5" onOutcome={(outcome) => {
+      if (outcome.type === "redirect") onDone();
     }}>
-      {form.hidden}
-      <HiddenFields fields={[form.fields.userId, form.fields.change]} />
-      <AlertDialogHeader>
-        <AlertDialogTitle>{title} @{person.username}?</AlertDialogTitle>
-        <AlertDialogDescription>{text}</AlertDialogDescription>
-      </AlertDialogHeader>
+      <AlertDialogHeader title={`${title} @${person.username}?`}>{text}</AlertDialogHeader>
       <FormErrors form={form} className="text-caption" />
-      <AlertDialogFooter>
-        <AlertDialogCancel disabled={form.pending}>Cancel</AlertDialogCancel>
+      <AlertDialogFooter pending={form.pending}>
         <AlertDialogAction type="submit" variant={change === "unban" || change === "make_admin" ? "primary" : "destructive"} disabled={form.pending}>
           {action}
         </AlertDialogAction>
       </AlertDialogFooter>
-    </form>
+    </ActionForm>
   );
 }
 
@@ -166,8 +157,7 @@ function InviteContributor() {
   return (
     <Card className={panel}>
       <PanelHeading title="Invite a contributor" />
-      <form {...form.props} className="grid min-w-0 gap-3.5">
-        {form.hidden}
+      <ActionForm form={form} className="grid min-w-0 gap-3.5">
         <Field className="md:max-w-[50%]">
           <label htmlFor={loginField.id} className="text-caption font-bold">GitHub username</label>
           <Input {...loginField.input({ required: true, placeholder: "@octocat", autoComplete: "off", spellCheck: false })} className="bg-background" />
@@ -178,7 +168,7 @@ function InviteContributor() {
           <p className={muted}>They sign in with this GitHub account. Shelter sends no email.</p>
           <Button type="submit" size="sm" className="max-md:h-9 max-md:text-label" disabled={form.pending}>Invite contributor</Button>
         </div>
-      </form>
+      </ActionForm>
     </Card>
   );
 }
@@ -201,14 +191,12 @@ function PendingInvite({ invite }: { invite: ServerInviteSummary }) {
           <span className="md:sr-only">on </span><Time value={createdAt} format="date" />
         </span>
       </div>
-      <form {...form.props} className="mt-1 md:mt-0">
-        {form.hidden}
-        <HiddenFields fields={[form.fields.inviteId]} />
+      <ActionForm form={form} fields={[form.fields.inviteId]} className="mt-1 md:mt-0">
         <Button type="submit" variant="secondary" className="w-full text-destructive" aria-label={`Revoke invite for @${githubLogin}`} disabled={form.pending}>
           Revoke
         </Button>
         <FormErrors form={form} />
-      </form>
+      </ActionForm>
     </li>
   );
 }

@@ -5,10 +5,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use bytes::Bytes;
 use chrono::Utc;
 use http_body_util::BodyExt as _;
 use prost::Message as _;
@@ -21,6 +21,7 @@ use serde_json::json;
 use sha2::Digest as _;
 use shelter_proto::http::DEVICE_SCOPE;
 use shelter_proto::pb;
+use shelter_testing::assert_contains;
 use tokio::net::TcpListener;
 use tower::ServiceExt as _;
 use treat::RequestContext;
@@ -34,7 +35,9 @@ use treat::extract::{Extract, FromTreatRequest};
 use treat::form::{ActionError, ValidatedForm};
 use treat_auth::{AuthStore as _, Callback, NativeResponse, SqlStore};
 
-use super::{TestStore, create_project, router, server, temp_project};
+use super::{
+    Answer as _, Reply, TestStore, create_project, error_code, router, server, temp_project,
+};
 use crate::AppState;
 use crate::server::accounts::{AccountChange, apply};
 use crate::server::auth::{
@@ -43,7 +46,7 @@ use crate::server::auth::{
     create_invite, github_callback, parse_github_logins, sync_github_profile,
 };
 use crate::server::device::CLIENT_NAME;
-use crate::server::entities::{project, project_collaborator, server_invite, user};
+use crate::server::entities::{project, server_invite, user};
 use crate::server::enums::ProjectRole;
 use crate::server::new_project::{self, NewProjectForm};
 use crate::server::page_cache;
@@ -57,7 +60,7 @@ use crate::server::tokens::{
     CreateApiTokenForm, RevokeApiTokenForm, api_tokens, create_api_token, find_user, issue,
     rest_end, revoke_api_token, token_key,
 };
-use crate::server::typeid::{ProjectCollaboratorId, ProjectId, ServerInviteId, UserId};
+use crate::server::typeid::{ProjectId, ServerInviteId, UserId};
 
 #[derive(Clone)]
 struct MockGitHubUser {
@@ -75,6 +78,28 @@ struct MockGitHubState {
     by_code: HashMap<String, MockGitHubUser>,
     by_token: HashMap<String, MockGitHubUser>,
     by_id: HashMap<u64, MockGitHubUser>,
+}
+
+impl MockGitHubState {
+    /// What GitHub answers about the user whose token `headers` have.
+    fn answer(
+        &self,
+        headers: &HeaderMap,
+        about: impl FnOnce(&MockGitHubUser) -> serde_json::Value,
+    ) -> (StatusCode, Json<serde_json::Value>) {
+        let user = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .and_then(|token| self.by_token.get(token));
+        match user {
+            Some(user) => (StatusCode::OK, Json(about(user))),
+            None => (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "message": "bad token" })),
+            ),
+        }
+    }
 }
 
 async fn spawn_mock_github(users: Vec<(&str, MockGitHubUser)>) -> String {
@@ -125,29 +150,17 @@ async fn spawn_mock_github(users: Vec<(&str, MockGitHubUser)>) -> String {
             "/user",
             get(
                 |State(state): State<Arc<MockGitHubState>>, headers: HeaderMap| async move {
-                    let token = headers
-                        .get(header::AUTHORIZATION)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.strip_prefix("Bearer "))
-                        .unwrap_or("");
-                    match state.by_token.get(token) {
-                        Some(u) => (
-                            StatusCode::OK,
-                            // One without a login is an answer that the server can't use.
-                            Json(json!({
-                                "id": u.id,
-                                "login": (!u.login.is_empty()).then_some(&u.login),
-                                "name": u.name,
-                                "avatar_url": u.avatar_url,
-                                "bio": u.bio,
-                                "email": u.email,
-                            })),
-                        ),
-                        None => (
-                            StatusCode::UNAUTHORIZED,
-                            Json(json!({ "message": "bad token" })),
-                        ),
-                    }
+                    // One without a login is an answer that the server can't use.
+                    state.answer(&headers, |u| {
+                        json!({
+                            "id": u.id,
+                            "login": (!u.login.is_empty()).then_some(&u.login),
+                            "name": u.name,
+                            "avatar_url": u.avatar_url,
+                            "bio": u.bio,
+                            "email": u.email,
+                        })
+                    })
                 },
             ),
         )
@@ -155,18 +168,7 @@ async fn spawn_mock_github(users: Vec<(&str, MockGitHubUser)>) -> String {
             "/user/emails",
             get(
                 |State(state): State<Arc<MockGitHubState>>, headers: HeaderMap| async move {
-                    let token = headers
-                        .get(header::AUTHORIZATION)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.strip_prefix("Bearer "))
-                        .unwrap_or("");
-                    match state.by_token.get(token) {
-                        Some(u) => (StatusCode::OK, Json(json!(u.emails))),
-                        None => (
-                            StatusCode::UNAUTHORIZED,
-                            Json(json!({ "message": "bad token" })),
-                        ),
-                    }
+                    state.answer(&headers, |u| json!(u.emails))
                 },
             ),
         )
@@ -256,29 +258,36 @@ fn extract_query_param(url: &str, key: &str) -> String {
         .unwrap()
 }
 
+/// Starts a sign-in that ends at `next`; gives its `state` and the cookies of the browser.
+async fn start_sign_in(state: &AppState, next: &str) -> (String, Vec<String>) {
+    let context = context_with_cookies(state, &[]);
+    let started = NativeResponse::new();
+    let provider = state.auth.provider(GITHUB_PROVIDER).unwrap();
+    let url = provider.start(&context, &started, next, None, &[]).await;
+    let url = url.unwrap();
+    let id = extract_query_param(&url, "state");
+    let cookies = extract_cookies(&started.into_response(treat::redirect(url)));
+    (id, cookies)
+}
+
+/// What GitHub sends the browser back with.
+fn callback(code: &str, state: String) -> Callback {
+    Callback {
+        code: Some(code.to_owned()),
+        state: Some(state),
+        error: None,
+        result: None,
+    }
+}
+
 async fn run_github_oauth_flow(
     state: &AppState,
     code: &str,
 ) -> treat::Result<(user::Model, Vec<String>)> {
-    let start_ctx = context_with_cookies(state, &[]);
-    let start_res = NativeResponse::new();
-    let auth_url = state
-        .auth
-        .provider(GITHUB_PROVIDER)?
-        .start(&start_ctx, &start_res, "/", None, &[])
-        .await?;
-    let state_param = extract_query_param(&auth_url, "state");
-    let start_http = start_res.into_response(treat::redirect(auth_url));
-    let flow_cookies = extract_cookies(&start_http);
-
+    let (id, flow_cookies) = start_sign_in(state, "/").await;
     let cb_ctx = context_with_cookies(state, &flow_cookies);
     let cb_res = NativeResponse::new();
-    let query = Callback {
-        code: Some(code.to_owned()),
-        state: Some(state_param),
-        error: None,
-        result: None,
-    };
+    let query = callback(code, id);
     let signed_in = state
         .auth
         .provider(GITHUB_PROVIDER)?
@@ -323,32 +332,13 @@ async fn github_oauth_admin_invites_email_fallback_and_guards() {
         emails: vec![],
     };
 
-    let mock_base = spawn_mock_github(vec![
+    let store = TestStore::new().await;
+    let users = vec![
         ("code_admin", admin_gh),
         ("code_outsider", outsider_gh),
         ("code_invited", invited_gh),
-    ])
-    .await;
-
-    let store = TestStore::new().await;
-    let state = store
-        .state_with_auth(
-            Limits::default(),
-            AuthConfig {
-                origin: "http://localhost:7070".to_owned(),
-                auth_key: vec![0xAB; 32],
-                github_client_id: Some("gh_client_id".to_owned()),
-                github_client_secret: Some("gh_client_secret".to_owned()),
-                admin_github_logins: parse_github_logins("@LeahAdmin"),
-                github_endpoints: GitHubEndpoints {
-                    authorization_url: format!("{mock_base}/login/oauth/authorize"),
-                    token_url: format!("{mock_base}/login/oauth/access_token"),
-                    api_base: mock_base,
-                },
-                trusted_proxies: Vec::new(),
-            },
-        )
-        .await;
+    ];
+    let state = state_with_accounts(&store, "@LeahAdmin", users).await;
 
     // 1. Signed-out request is rejected by SignedIn guard.
     let anon_ctx = context_with_cookies(&state, &[]);
@@ -513,74 +503,20 @@ async fn rest_reads_take_an_api_token_as_the_basic_password() {
     assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
 }
 
-/// Sends `body` to `uri` through the test API, with `Authorization: Bearer <token>` when
-/// `token` is given and without credentials otherwise, and gives the status, the
-/// `shelter-error-code` header, and the body.
-async fn send(
-    app: &Router,
-    method: &str,
-    uri: &str,
-    token: Option<&str>,
-    body: Vec<u8>,
-) -> (StatusCode, Option<String>, Bytes) {
-    let mut request = Request::builder().method(method).uri(uri);
-    request = match token {
-        Some(token) => request.header(header::AUTHORIZATION, format!("Bearer {token}")),
-        None => request.header(super::ANONYMOUS, "1"),
-    };
-    let response = app
-        .clone()
-        .oneshot(request.body(Body::from(body)).unwrap())
-        .await
-        .unwrap();
-    let status = response.status();
-    let code = response
-        .headers()
-        .get("shelter-error-code")
-        .map(|code| code.to_str().unwrap().to_owned());
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    (status, code, body)
-}
-
-/// The `code` of a REST error body.
-fn rest_code(body: &Bytes) -> String {
-    let error: serde_json::Value = serde_json::from_slice(body).unwrap();
-    error["code"].as_str().unwrap().to_owned()
+/// Sends `body` to `uri` with the API token `token`, or without credentials.
+async fn send(app: &Router, method: &str, uri: &str, token: Option<&str>, body: Vec<u8>) -> Reply {
+    let bearer = token.map(|token| format!("Bearer {token}"));
+    super::send_as(app, method, uri, bearer.as_deref(), body).await
 }
 
 /// A server whose mock GitHub signs in the server admin `leahadmin` with the code `code_leah`.
 async fn state_with_leah(store: &TestStore) -> AppState {
-    let mock_base = spawn_mock_github(vec![(
-        "code_leah",
-        MockGitHubUser {
-            id: 1001,
-            login: "LeahAdmin".to_owned(),
-            name: Some("Leah".to_owned()),
-            avatar_url: None,
-            bio: None,
-            email: Some("leah@example.test".to_owned()),
-            emails: vec![],
-        },
-    )])
-    .await;
-    store
-        .state_with_auth(
-            Limits::default(),
-            AuthConfig {
-                origin: "http://localhost:7070".to_owned(),
-                auth_key: vec![0xAB; 32],
-                github_client_id: Some("gh_client_id".to_owned()),
-                github_client_secret: Some("gh_client_secret".to_owned()),
-                admin_github_logins: parse_github_logins("LeahAdmin"),
-                github_endpoints: GitHubEndpoints {
-                    authorization_url: format!("{mock_base}/login/oauth/authorize"),
-                    token_url: format!("{mock_base}/login/oauth/access_token"),
-                    api_base: mock_base,
-                },
-                trusted_proxies: Vec::new(),
-            },
-        )
-        .await
+    let leah = MockGitHubUser {
+        name: Some("Leah".to_owned()),
+        email: Some("leah@example.test".to_owned()),
+        ..github_user(1001, "LeahAdmin")
+    };
+    state_with_accounts(store, "LeahAdmin", vec![("code_leah", leah)]).await
 }
 
 /// A server, its server admin `leahadmin`, and the context of a request with her session.
@@ -597,21 +533,13 @@ pub(super) async fn signed_in_leah(
 async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
     let store = TestStore::new().await;
     let (state, leah, context) = signed_in_leah(&store).await;
-    let signed_in = || async {
-        Extract::for_test(
-            SignedIn::from_treat_request(&context, &state)
-                .await
-                .unwrap(),
-        )
-    };
+    let signed_in = async || super::guard::<SignedIn>(&context, &state).await;
 
     // A token from the RPC, and one from `shelter-server token create`.
     let name = CreateApiTokenForm {
         name: " laptop ".to_owned(),
     };
-    let form = ValidatedForm::validate(name, &state, &context)
-        .await
-        .unwrap();
+    let form = super::valid(name, &state, &context).await;
     let created = create_api_token(&state, &context, signed_in().await, form)
         .await
         .unwrap();
@@ -633,13 +561,13 @@ async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
 
     // Protocol POSTs: the user with a token passes; anonymous and a wrong token get 401.
     for token in [Some(created.token.as_str()), Some(issued.token.as_str())] {
-        let (status, _, body) = send(&app, "POST", has_uri, token, has.clone()).await;
-        assert_eq!(status, StatusCode::OK, "{token:?}: {body:?}");
+        let reply = send(&app, "POST", has_uri, token, has.clone()).await;
+        assert_eq!(reply.status, StatusCode::OK, "{token:?}: {:?}", reply.body);
     }
     for token in [None, Some("wrong")] {
-        let (status, code, _) = send(&app, "POST", has_uri, token, has.clone()).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{token:?}");
-        assert_eq!(code.as_deref(), Some("unauthorized"));
+        let reply = send(&app, "POST", has_uri, token, has.clone()).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{token:?}");
+        assert_eq!(error_code(&reply.headers), "unauthorized");
     }
     // HTTP Basic whose password is an API token authenticates (the user name is ignored);
     // another password is a wrong token.
@@ -647,16 +575,9 @@ async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
         (format!("anyone:{}", issued.token), StatusCode::OK),
         ("alice:secret".to_owned(), StatusCode::UNAUTHORIZED),
     ] {
-        let basic = Request::builder()
-            .method("POST")
-            .uri(has_uri)
-            .header(
-                header::AUTHORIZATION,
-                format!("Basic {}", BASE64.encode(&credentials)),
-            )
-            .body(Body::from(has.clone()))
-            .unwrap();
-        assert_eq!(app.clone().oneshot(basic).await.unwrap().status(), status);
+        let basic = format!("Basic {}", BASE64.encode(&credentials));
+        let reply = super::send_as(&app, "POST", has_uri, Some(&basic), has.clone()).await;
+        assert_eq!(reply.status, status);
     }
     // A header that isn't visible ASCII can't be read: it fails closed.
     let unreadable = Request::builder()
@@ -679,31 +600,49 @@ async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
     // source is a bad body).
     let rest_uri = "/api/v1/projects/alice/demo/proposals";
     let json = br#"{"title": "A proposal"}"#.to_vec();
-    let (status, _, body) = send(&app, "POST", rest_uri, Some(&created.token), json.clone()).await;
-    assert_eq!(
-        (status, rest_code(&body)),
-        (StatusCode::BAD_REQUEST, "bad_json".to_owned())
-    );
-    let (status, _, body) = send(&app, "PATCH", rest_uri, Some(&issued.token), b"{".to_vec()).await;
-    assert_eq!(
-        (status, rest_code(&body)),
-        (StatusCode::BAD_REQUEST, "bad_json".to_owned())
-    );
-    let too_large = vec![b' '; usize::try_from(MAX_JSON_BODY).unwrap() + 1];
-    let (status, _, _) = send(&app, "POST", rest_uri, Some(&issued.token), too_large).await;
-    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     let missing = "/api/v1/projects/alice/missing/proposals/1";
-    let (status, _, body) = send(&app, "DELETE", missing, Some(&issued.token), vec![]).await;
-    assert_eq!(
-        (status, rest_code(&body)),
-        (StatusCode::NOT_FOUND, "project_not_found".to_owned())
-    );
-    let (status, _, _) = send(&app, "POST", rest_uri, Some("wrong"), json.clone()).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    for (method, uri, token, body, status, code) in [
+        (
+            "POST",
+            rest_uri,
+            &created.token,
+            json.clone(),
+            StatusCode::BAD_REQUEST,
+            "bad_json",
+        ),
+        (
+            "PATCH",
+            rest_uri,
+            &issued.token,
+            b"{".to_vec(),
+            StatusCode::BAD_REQUEST,
+            "bad_json",
+        ),
+        (
+            "DELETE",
+            missing,
+            &issued.token,
+            vec![],
+            StatusCode::NOT_FOUND,
+            "project_not_found",
+        ),
+    ] {
+        println!("{method} {uri}");
+        let reply = send(&app, method, uri, Some(token), body).await;
+        (reply.status, reply.json()).refused(status, code);
+    }
+    let too_large = vec![b' '; usize::try_from(MAX_JSON_BODY).unwrap() + 1];
+    send(&app, "POST", rest_uri, Some(&issued.token), too_large)
+        .await
+        .expect(StatusCode::PAYLOAD_TOO_LARGE);
+    send(&app, "POST", rest_uri, Some("wrong"), json.clone())
+        .await
+        .expect(StatusCode::UNAUTHORIZED);
     // Without credentials the session path rejects it: `401` on a native route. A test request
     // context is not native, so treat-auth answers with its `on_signed_out` redirect instead.
-    let (status, _, _) = send(&app, "POST", rest_uri, None, json.clone()).await;
-    assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+    send(&app, "POST", rest_uri, None, json.clone())
+        .await
+        .expect(StatusCode::TEMPORARY_REDIRECT);
 
     // A revoked token is a wrong token.
     let revoke = || async {
@@ -715,8 +654,9 @@ async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
     };
     assert!(revoke().await);
     assert!(!revoke().await);
-    let (status, _, _) = send(&app, "POST", has_uri, Some(&created.token), has).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    send(&app, "POST", has_uri, Some(&created.token), has)
+        .await
+        .expect(StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -741,21 +681,7 @@ async fn can_maintain_is_admin_owner_or_accepted_maintainer() {
         ("contributor", false),
         ("plain", false),
     ] {
-        let model = user::ActiveModel {
-            id: Set(UserId::new()),
-            display_name: Set(name.to_owned()),
-            username: Set(name.to_owned()),
-            email: Set(format!("{name}@example.test")),
-            bio: Set(String::new()),
-            avatar_url: Set(None),
-            is_admin: Set(is_admin),
-            created_at: Set(Utc::now()),
-            ..Default::default()
-        }
-        .insert(&state.db)
-        .await
-        .unwrap();
-        users.insert(name, model);
+        users.insert(name, super::insert_user(&state, name, is_admin).await);
     }
     project::ActiveModel {
         id: Unchanged(project.id.clone()),
@@ -773,17 +699,10 @@ async fn can_maintain_is_admin_owner_or_accepted_maintainer() {
         ("invited", ProjectRole::Maintainer, true),
         ("contributor", ProjectRole::Contributor, false),
     ] {
-        project_collaborator::ActiveModel {
-            id: Set(ProjectCollaboratorId::new()),
-            project_id: Set(project.id.clone()),
-            user_id: Set(users[name].id.clone()),
-            role: Set(role),
-            pending_invite: Set(pending_invite),
-            created_at: Set(Utc::now()),
-        }
-        .insert(&state.db)
-        .await
-        .unwrap();
+        super::collaborator(&project.id, &users[name].id, role, pending_invite)
+            .insert(&state.db)
+            .await
+            .unwrap();
     }
 
     for (name, expected) in [
@@ -836,74 +755,58 @@ async fn find_user_refuses_ambiguous_logins() {
     }
     assert_eq!(find_user(&state.db, "@BOB").await.unwrap().username, "bob");
     let err = find_user(&state.db, "alice").await.unwrap_err().to_string();
-    assert!(err.contains("matches several users"), "{err}");
+    assert_contains(&err, "matches several users");
     let err = find_user(&state.db, "carol").await.unwrap_err().to_string();
-    assert!(err.contains("no user carol"), "{err}");
+    assert_contains(&err, "no user carol");
+}
+
+/// The error of the form of the web for leah's project `name`, `with_trunk` or empty. It must leave
+/// no project behind.
+async fn refused_project(
+    (state, leah, context): &(AppState, user::Model, Arc<RequestContext>),
+    name: &str,
+    with_trunk: bool,
+) -> ActionError {
+    let form = NewProjectForm {
+        owner: leah.username.clone(),
+        name: name.to_owned(),
+        description: String::new(),
+        trunk: with_trunk,
+        flake: false,
+        readme: with_trunk,
+    };
+    let form = super::valid(form, state, context).await;
+    let viewer = super::guard(context, state).await;
+    let refused = new_project::create_project(state, viewer, form).await;
+    let storage = state.registry.storage();
+    let stored = storage.list_projects(Listing::WithSubprojects, "", "", 10);
+    assert!(stored.await.unwrap().is_empty());
+    refused.unwrap_err()
 }
 
 #[tokio::test]
 async fn the_new_project_form_refuses_a_subproject_path() {
     let store = TestStore::new().await;
-    let (state, leah, context) = signed_in_leah(&store).await;
-    let form = NewProjectForm {
-        owner: leah.username.clone(),
-        name: "tools+wiki".to_owned(),
-        description: String::new(),
-        trunk: false,
-        flake: false,
-        readme: false,
-    };
-    let form = ValidatedForm::validate(form, &state, &context)
-        .await
-        .unwrap();
-    let signed_in = SignedIn::from_treat_request(&context, &state)
-        .await
-        .unwrap();
-    let refused = new_project::create_project(&state, Extract::for_test(signed_in), form).await;
-    let Err(ActionError::Issues(issues)) = refused else {
-        panic!("the form was accepted");
+    let session = signed_in_leah(&store).await;
+    let refused = refused_project(&session, "tools+wiki", false).await;
+    let ActionError::Issues(issues) = refused else {
+        panic!("not an issue of the form: {refused:?}");
     };
     assert_eq!(issues.len(), 1);
     assert_eq!(issues[0].code(), "bad_name");
-    let stored = store
-        .storage
-        .list_projects(Listing::WithSubprojects, "", "", 10)
-        .await;
-    assert!(stored.unwrap().is_empty());
 }
 
 /// A first commit that the server can't sign leaves no project without its trunk behind.
 #[tokio::test]
 async fn a_server_with_a_replaced_signing_key_creates_no_project() {
     let store = TestStore::new().await;
-    let state = state_with_leah(&store).await;
-    let (leah, cookies) = run_github_oauth_flow(&state, "code_leah").await.unwrap();
-    let context = context_with_cookies(&state, &cookies);
+    let session = signed_in_leah(&store).await;
     let dir = shelter_testing::temp_dir();
-    crate::server::server_signing::rotate(dir.path(), &state.db, false)
+    crate::server::server_signing::rotate(dir.path(), &session.0.db, false)
         .await
         .unwrap();
-    let form = NewProjectForm {
-        owner: leah.username.clone(),
-        name: "tools".to_owned(),
-        description: String::new(),
-        trunk: true,
-        flake: false,
-        readme: true,
-    };
-    let form = ValidatedForm::validate(form, &state, &context)
-        .await
-        .unwrap();
-    let signed_in = SignedIn::from_treat_request(&context, &state)
-        .await
-        .unwrap();
-    let refused = new_project::create_project(&state, Extract::for_test(signed_in), form).await;
-    assert!(matches!(refused, Err(ActionError::Error(_))), "{refused:?}");
-    let stored = store
-        .storage
-        .list_projects(Listing::WithSubprojects, "", "", 10)
-        .await;
-    assert!(stored.unwrap().is_empty());
+    let refused = refused_project(&session, "tools", true).await;
+    assert!(matches!(refused, ActionError::Error(_)), "{refused:?}");
 }
 
 /// People who sign in wait for GitHub, but nobody waits for them, and not forever.
@@ -911,16 +814,8 @@ async fn a_server_with_a_replaced_signing_key_creates_no_project() {
 async fn a_slow_github_keeps_no_one_from_signing_in() {
     let store = TestStore::new().await;
     let state = state_with_leah(&store).await;
-    let context = context_with_cookies(&state, &[]);
-    let started = NativeResponse::new();
-    let provider = state.auth.provider(GITHUB_PROVIDER).unwrap();
-    let url = provider.start(&context, &started, "/", None, &[]).await;
-    let url = url.unwrap();
-    let callback = |code: &str| {
-        let state = extract_query_param(&url, "state");
-        format!("{GITHUB_CALLBACK}?code={code}&state={state}")
-    };
-    let cookies = extract_cookies(&started.into_response(treat::redirect(url.clone())));
+    let (id, cookies) = start_sign_in(&state, "/").await;
+    let callback = |code: &str| format!("{GITHUB_CALLBACK}?code={code}&state={id}");
     let ended = async |State((state, cookies)): State<(AppState, Vec<String>)>,
                        Query(query): Query<Callback>| {
         let context = context_with_cookies(&state, &cookies);
@@ -965,13 +860,17 @@ fn github_user(id: u64, login: &str) -> MockGitHubUser {
     }
 }
 
-/// A server that lists `leah` as an admin, with these GitHub accounts by sign-in code.
-async fn state_with_accounts(store: &TestStore, users: Vec<(&str, MockGitHubUser)>) -> AppState {
+/// A server that lists `admin` as one, with these GitHub accounts by sign-in code.
+async fn state_with_accounts(
+    store: &TestStore,
+    admin: &str,
+    users: Vec<(&str, MockGitHubUser)>,
+) -> AppState {
     let api_base = spawn_mock_github(users).await;
     let config = AuthConfig {
         github_client_id: Some("gh_client_id".to_owned()),
         github_client_secret: Some("gh_client_secret".to_owned()),
-        admin_github_logins: parse_github_logins("leah"),
+        admin_github_logins: parse_github_logins(admin),
         github_endpoints: GitHubEndpoints {
             authorization_url: format!("{api_base}/login/oauth/authorize"),
             token_url: format!("{api_base}/login/oauth/access_token"),
@@ -984,21 +883,9 @@ async fn state_with_accounts(store: &TestStore, users: Vec<(&str, MockGitHubUser
 
 /// What the browser gets at the end of a sign-in with `code`.
 async fn finish_sign_in(state: &AppState, code: &str) -> treat::axum::response::Response {
-    let context = context_with_cookies(state, &[]);
-    let started = NativeResponse::new();
-    let provider = state.auth.provider(GITHUB_PROVIDER).unwrap();
-    let url = provider
-        .start(&context, &started, "/a?b=c", None, &[])
-        .await;
-    let url = url.unwrap();
-    let query = Callback {
-        code: Some(code.to_owned()),
-        state: Some(extract_query_param(&url, "state")),
-        error: None,
-        result: None,
-    };
-    let cookies = extract_cookies(&started.into_response(treat::redirect(url)));
-    github_callback(state, &context_with_cookies(state, &cookies), &query).await
+    let (id, cookies) = start_sign_in(state, "/a?b=c").await;
+    let context = context_with_cookies(state, &cookies);
+    github_callback(state, &context, &callback(code, id)).await
 }
 
 fn location(response: &treat::axum::response::Response) -> &str {
@@ -1016,7 +903,7 @@ async fn a_listed_login_belongs_to_its_first_github_account() {
         ("leah", github_user(1, "Leah")),
         ("stranger", github_user(9, "leah")),
     ];
-    let state = state_with_accounts(&store, users).await;
+    let state = state_with_accounts(&store, "leah", users).await;
     let (leah, _) = run_github_oauth_flow(&state, "leah").await.unwrap();
     assert!(leah.is_admin);
 
@@ -1074,7 +961,7 @@ async fn a_failed_sign_in_says_why_and_leaves_no_session() {
         ("leah", github_user(1, "leah")),
         ("uninvited", github_user(2, "mallory")),
     ];
-    let state = state_with_accounts(&store, users).await;
+    let state = state_with_accounts(&store, "leah", users).await;
     let signed_in = finish_sign_in(&state, "leah").await;
     assert_eq!(location(&signed_in), "/a?b=c");
     let leah = find_user(&state.db, "leah").await.unwrap();
@@ -1109,7 +996,7 @@ async fn a_used_invite_can_be_given_again() {
         ("first", github_user(2, "octo")),
         ("second", github_user(3, "octo")),
     ];
-    let state = state_with_accounts(&store, users).await;
+    let state = state_with_accounts(&store, "leah", users).await;
     let (_, cookies) = run_github_oauth_flow(&state, "leah").await.unwrap();
     let context = context_with_cookies(&state, &cookies);
     let invite = async || {
@@ -1117,9 +1004,7 @@ async fn a_used_invite_can_be_given_again() {
         let form = CreateInviteForm {
             github_login: "@Octo".to_owned(),
         };
-        let form = ValidatedForm::validate(form, &state, &context)
-            .await
-            .unwrap();
+        let form = super::valid(form, &state, &context).await;
         // It ends with a redirect.
         let sent = create_invite(&state, Extract::for_test(admin), form).await;
         assert!(matches!(sent, Err(ActionError::Error(_))));
@@ -1161,6 +1046,26 @@ async fn failed_sign_ins_are_limited_per_client() {
     assert!(call(&alice.token).await.is_ok());
 }
 
+/// Adds a session of `user`, who signed in `age` ago; gives its cookie.
+async fn add_session(state: &AppState, user: &user::Model, age: Duration) -> String {
+    let now: u64 = Utc::now().timestamp().try_into().unwrap();
+    let id = "ab".repeat(32);
+    let session = treat_auth::AuthSession {
+        key: treat_auth::SessionKey::from_bytes(sha2::Sha256::digest(&id).into()),
+        user: user.id.to_string(),
+        session_version: treat_auth::SessionVersion::from_bytes([7; 16]),
+        signed_in: now - age.as_secs(),
+        last_use: now,
+        expires: now + 3600,
+        methods: Vec::new(),
+        user_agent: None,
+        client_address: None,
+    };
+    let added = state.auth_runtime.tokens.add_session(&session).await;
+    added.unwrap();
+    format!("{}={id}", treat_auth::SESSION_COOKIE)
+}
+
 /// Every way in ends with a ban, and work that goes on sees it. No admin is left out by accident.
 #[tokio::test]
 async fn a_ban_ends_sessions_tokens_and_open_work() {
@@ -1169,30 +1074,12 @@ async fn a_ban_ends_sessions_tokens_and_open_work() {
         ("leah", github_user(1, "leah")),
         ("octo", github_user(2, "octo")),
     ];
-    let state = state_with_accounts(&store, users).await;
+    let state = state_with_accounts(&store, "leah", users).await;
     let (leah, _) = run_github_oauth_flow(&state, "leah").await.unwrap();
     let octo = super::insert_user(&state, "octo", false).await;
     let token = super::user_with_token(&state, "octo", false).await.token;
-    let now = Utc::now().timestamp().try_into().unwrap();
-    let id = "ab".repeat(32);
-    let session = treat_auth::AuthSession {
-        key: treat_auth::SessionKey::from_bytes(sha2::Sha256::digest(&id).into()),
-        user: octo.id.to_string(),
-        session_version: treat_auth::SessionVersion::from_bytes([7; 16]),
-        signed_in: now,
-        last_use: now,
-        expires: now + 3600,
-        methods: Vec::new(),
-        user_agent: None,
-        client_address: None,
-    };
-    state
-        .auth_runtime
-        .tokens
-        .add_session(&session)
-        .await
-        .unwrap();
-    let cookie = HeaderValue::from_str(&format!("{}={id}", treat_auth::SESSION_COOKIE)).unwrap();
+    let cookie = add_session(&state, &octo, Duration::ZERO).await;
+    let cookie = HeaderValue::from_str(&cookie).unwrap();
     let cookies = HeaderMap::from_iter([(header::COOKIE, cookie)]);
     // What an open terminal checks.
     let open = [Credential::of(&cookies), Credential::of(&bearer(&token))];
@@ -1268,22 +1155,8 @@ async fn a_ban_ends_sessions_tokens_and_open_work() {
 async fn an_old_session_adds_no_signing_key() {
     let (_store, state, _) = server().await;
     let alice = super::insert_user(&state, "alice", false).await;
-    let now: u64 = Utc::now().timestamp().try_into().unwrap();
-    let id = "ef".repeat(32);
-    let session = treat_auth::AuthSession {
-        key: treat_auth::SessionKey::from_bytes(sha2::Sha256::digest(&id).into()),
-        user: alice.id.to_string(),
-        session_version: treat_auth::SessionVersion::from_bytes([7; 16]),
-        signed_in: now - 2 * 3600,
-        last_use: now,
-        expires: now + 3600,
-        methods: Vec::new(),
-        user_agent: None,
-        client_address: None,
-    };
-    let added = state.auth_runtime.tokens.add_session(&session).await;
-    added.unwrap();
-    let context = context_with_cookies(&state, &[format!("{}={id}", treat_auth::SESSION_COOKIE)]);
+    let cookie = add_session(&state, &alice, Duration::from_secs(2 * 3600)).await;
+    let context = context_with_cookies(&state, &[cookie]);
     let caller = ApiCaller::from_treat_request(&context, &state).await;
     let reply = signing_keys::rest_add(&state, &caller.unwrap(), Body::from("{}")).await;
     assert_eq!(reply.status(), StatusCode::FORBIDDEN);
@@ -1292,11 +1165,8 @@ async fn an_old_session_adds_no_signing_key() {
         challenge: String::new(),
         signature: "x".to_owned(),
     };
-    let form = ValidatedForm::validate(form, &state, &context)
-        .await
-        .unwrap();
-    let signed_in = SignedIn::from_treat_request(&context, &state).await;
-    let signed_in = Extract::for_test(signed_in.unwrap());
+    let form = super::valid(form, &state, &context).await;
+    let signed_in = super::guard(&context, &state).await;
     let refused = signing_keys::add_signing_key(&state, signed_in, form).await;
     let Err(ActionError::Error(refused)) = refused else {
         panic!("an old session added a key");

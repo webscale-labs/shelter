@@ -1021,6 +1021,12 @@ pub fn published_repo(shl: &Shl, tmp: &TempDir, url: &str) -> PathBuf {
     alice
 }
 
+/// Bob's clone of the project at `url`.
+pub fn clone(shl: &Shl, tmp: &TempDir, url: &str) -> PathBuf {
+    shl.ok(tmp.path(), &["clone", url, "bob"]);
+    tmp.path().join("bob")
+}
+
 /// A server with [`published_repo`].
 pub fn published() -> (MockServer, TempDir, Shl, PathBuf) {
     let server = MockServer::start();

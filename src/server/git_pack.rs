@@ -32,11 +32,11 @@ use futures::StreamExt as _;
 use futures::stream::BoxStream;
 use sha1::Digest as _;
 use shelter_proto::ObjectKind;
+use shelter_proto::byte_lru::ByteLru;
 use shelter_proto::pack::parse_frame_header;
 use tokio::sync::mpsc;
 use zlib_rs::{Deflate, DeflateFlush};
 
-use crate::server::cache::ByteLru;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::project::ObjLoc;

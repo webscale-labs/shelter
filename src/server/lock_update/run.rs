@@ -33,6 +33,7 @@ use crate::server::proposals::file_edit::{self, FileEdit, SaveTo};
 use crate::server::proposals::rows as proposal_rows;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::{ProjectPath, now_millis};
+use crate::server::text::truncated;
 use crate::server::typeid::{ProjectId, UserId};
 
 /// Most runs at once.
@@ -344,17 +345,9 @@ fn with_reasons(mut message: String, skipped: &[String], failed: &[String]) -> S
 
 fn name_some(inputs: &[String]) -> String {
     let named = inputs.iter().take(MAX_NAMED);
-    let mut named: Vec<String> = named.map(|input| truncated(input, 200)).collect();
+    let mut named: Vec<String> = named.map(|input| truncated(input.clone(), 200)).collect();
     if inputs.len() > MAX_NAMED {
         named.push(format!("{} more", inputs.len() - MAX_NAMED));
     }
     named.join(", ")
-}
-
-/// `text` in at most `max` bytes.
-pub(super) fn truncated(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_owned();
-    }
-    format!("{}...", &text[..text.floor_char_boundary(max - 3)])
 }

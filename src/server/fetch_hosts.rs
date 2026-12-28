@@ -7,7 +7,9 @@ use sea_orm::{
     ActiveModelTrait as _, ColumnTrait as _, DatabaseConnection, DbErr, EntityTrait as _,
     PaginatorTrait as _, QueryFilter as _, QueryOrder as _, Set,
 };
-use shelter_proto::pins::{ExtraFetchHost, MAX_EXTRA_FETCH_HOSTS, parse_fetch_host_port};
+use shelter_proto::pins::{
+    ExtraFetchHost, MAX_EXTRA_FETCH_HOSTS, host_with_port, parse_fetch_host_port,
+};
 use treat::extract::Extract;
 
 use crate::AppState;
@@ -15,7 +17,6 @@ use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::entities::{project, project_fetch_host, project_input_grant, user};
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::projects;
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::ProjectId;
 
@@ -26,6 +27,16 @@ pub struct ProjectFetchHostSummary {
     pub host: String,
     pub allow_private: bool,
     pub created_at: DateTime<Utc>,
+}
+
+impl From<project_fetch_host::Model> for ProjectFetchHostSummary {
+    fn from(row: project_fetch_host::Model) -> Self {
+        Self {
+            host: row.host,
+            allow_private: row.allow_private,
+            created_at: row.created_at,
+        }
+    }
 }
 
 /// Request to add or update an extra source fetch host on a project.
@@ -54,11 +65,7 @@ fn canonicalize_fetch_host(raw: &str) -> ApiResult<String> {
             "Host must be a valid hostname or host:port without scheme, path, or wildcards",
         ));
     };
-    if port == 443 {
-        Ok(host)
-    } else {
-        Ok(format!("{host}:{port}"))
-    }
+    Ok(host_with_port(&host, port))
 }
 
 async fn maintained(
@@ -105,14 +112,7 @@ pub(crate) async fn list_fetch_hosts_inner(
         .order_by_asc(project_fetch_host::Column::Host)
         .all(&state.db)
         .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| ProjectFetchHostSummary {
-            host: row.host,
-            allow_private: row.allow_private,
-            created_at: row.created_at,
-        })
-        .collect())
+    Ok(rows.into_iter().map(Into::into).collect())
 }
 
 pub(crate) async fn upsert_fetch_host_inner(
@@ -140,15 +140,9 @@ pub(crate) async fn upsert_fetch_host_inner(
                 "Only instance admins may change allow_private on a fetch host",
             ));
         }
-        let created_at = row.created_at;
         let mut active: project_fetch_host::ActiveModel = row.into();
         active.allow_private = Set(allow_private);
-        active.update(&state.db).await?;
-        return Ok(ProjectFetchHostSummary {
-            host,
-            allow_private,
-            created_at,
-        });
+        return Ok(active.update(&state.db).await?.into());
     }
 
     let existing_count = project_fetch_host::Entity::find()
@@ -162,22 +156,14 @@ pub(crate) async fn upsert_fetch_host_inner(
         ));
     }
 
-    let now = Utc::now();
-    project_fetch_host::ActiveModel {
+    let row = project_fetch_host::ActiveModel {
         project_id: Set(project.id),
-        host: Set(host.clone()),
+        host: Set(host),
         allow_private: Set(allow_private),
         created_by: Set(Some(viewer.id.clone())),
-        created_at: Set(now),
-    }
-    .insert(&state.db)
-    .await?;
-
-    Ok(ProjectFetchHostSummary {
-        host,
-        allow_private,
-        created_at: now,
-    })
+        created_at: Set(Utc::now()),
+    };
+    Ok(row.insert(&state.db).await?.into())
 }
 
 pub(crate) async fn delete_fetch_host_inner(
@@ -233,15 +219,9 @@ pub(crate) async fn add_input_grant_inner(
     let target = maintained(state, viewer, target_path).await?;
     let parsed_consumer = ProjectPath::parse(consumer_path.trim())
         .ok_or_else(|| ApiError::bad_request("bad_path", "Invalid consumer project path"))?;
-    let consumer = projects::find_by_path(&state.db, parsed_consumer.as_str())
+    let consumer = access::find(&state.db, &viewer.id, parsed_consumer.as_str())
         .await?
         .ok_or_else(|| ApiError::not_found("project_not_found", "Consumer project not found"))?;
-    if !access::may_read(&state.db, &viewer.id, &consumer.id).await? {
-        return Err(ApiError::not_found(
-            "project_not_found",
-            "Consumer project not found",
-        ));
-    }
     let target = grant_target(target);
     if consumer.id == target {
         return Err(ApiError::bad_request(
@@ -249,30 +229,25 @@ pub(crate) async fn add_input_grant_inner(
             "A project can already read its own commits without an input grant",
         ));
     }
-    if let Some(existing) =
-        project_input_grant::Entity::find_by_id((target.clone(), consumer.id.clone()))
-            .one(&state.db)
-            .await?
-    {
-        return Ok(ProjectInputGrantSummary {
-            consumer_project_id: consumer.id.into_string(),
-            consumer_path: Some(consumer.path),
-            created_at: existing.created_at,
-        });
-    }
-    let now = Utc::now();
-    project_input_grant::ActiveModel {
-        target_project_id: Set(target),
-        consumer_project_id: Set(consumer.id.clone()),
-        granted_by_id: Set(Some(viewer.id.clone())),
-        created_at: Set(now),
-    }
-    .insert(&state.db)
-    .await?;
+    let existing = project_input_grant::Entity::find_by_id((target.clone(), consumer.id.clone()))
+        .one(&state.db)
+        .await?;
+    let grant = match existing {
+        Some(grant) => grant,
+        None => {
+            let grant = project_input_grant::ActiveModel {
+                target_project_id: Set(target),
+                consumer_project_id: Set(consumer.id.clone()),
+                granted_by_id: Set(Some(viewer.id.clone())),
+                created_at: Set(Utc::now()),
+            };
+            grant.insert(&state.db).await?
+        }
+    };
     Ok(ProjectInputGrantSummary {
         consumer_project_id: consumer.id.into_string(),
         consumer_path: Some(consumer.path),
-        created_at: now,
+        created_at: grant.created_at,
     })
 }
 

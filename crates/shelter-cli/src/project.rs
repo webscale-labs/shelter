@@ -30,7 +30,7 @@ use crate::refuse_unintegrated;
 use crate::remotes;
 use crate::remotes::RemoteEntry;
 use crate::remotes::RemotesFile;
-use crate::runtime::net;
+use crate::runtime::{ask, net};
 use crate::servers;
 use crate::servers::ListScope;
 use crate::servers::ServersFile;
@@ -196,7 +196,7 @@ pub(crate) async fn resolve_target(
 ) -> Result<Target, CommandError> {
     if let Some(reference) = target.filter(|target| target.contains(['/', ':'])) {
         let url = servers::project_url(reference).map_err(user_error)?;
-        let (client, _) = net(Client::discover(&url)).await.map_err(user_error)?;
+        let (client, _) = ask(Client::discover(&url)).await?;
         return Ok(Target {
             client,
             remote: None,
@@ -240,9 +240,8 @@ pub(crate) fn require_prompt(ui: &Ui, action: &str) -> Result<(), CommandError> 
 }
 
 async fn fetch_info(client: &Client) -> Result<pb::ProjectInfo, CommandError> {
-    net(client.project_info())
-        .await
-        .map_err(user_error)?
+    ask(client.project_info())
+        .await?
         .ok_or_else(|| user_error(format!("Project {} does not exist", client.url())))
 }
 
@@ -397,9 +396,7 @@ async fn resolve_list_scope(
         }
         ListScope::Url(url) => url,
     };
-    let (client, _) = net(Client::discover_server(&url))
-        .await
-        .map_err(user_error)?;
+    let (client, _) = ask(Client::discover_server(&url)).await?;
     let url = normalize_server_url(&url).map_err(user_error)?;
     let owner = url
         .strip_prefix(client.server())
@@ -497,14 +494,13 @@ async fn cmd_create(
         }
         None => remotes::default_git_format(),
     };
-    let (client, server_info) = net(Client::discover(&url)).await.map_err(user_error)?;
-    let info = net(client.create_project(&pb::CreateProjectRequest {
+    let (client, server_info) = ask(Client::discover(&url)).await?;
+    let info = ask(client.create_project(&pb::CreateProjectRequest {
         object_format: Some(format),
         default_bookmark: args.default_bookmark,
         description: args.description,
     }))
-    .await
-    .map_err(user_error)?;
+    .await?;
     writeln!(
         ui.status(),
         "Created project {} at {}",
@@ -532,7 +528,7 @@ async fn cmd_info(
 ) -> Result<(), CommandError> {
     let client = &target.resolve(ui, command).await?.client;
     let info = fetch_info(client).await?;
-    let view = net(client.view()).await.map_err(user_error)?;
+    let view = ask(client.view()).await?;
     let format = info
         .object_format
         .ok_or_else(|| user_error("The server sent no object format for the project"))?;
@@ -582,9 +578,7 @@ async fn cmd_list(
     };
     let mut after = String::new();
     loop {
-        let page = net(client.list_projects(&prefix, &after))
-            .await
-            .map_err(user_error)?;
+        let page = ask(client.list_projects(&prefix, &after)).await?;
         let mut out = ui.stdout();
         for project in &page.projects {
             let path = one_line(&project.path);
@@ -608,7 +602,7 @@ async fn cmd_log(
     limit: u64,
 ) -> Result<(), CommandError> {
     let client = target.resolve(ui, command).await?.client;
-    let log = net(client.ops(limit)).await.map_err(user_error)?;
+    let log = ask(client.ops(limit)).await?;
     let mut out = ui.stdout();
     for op in log.operations {
         writeln!(
@@ -713,7 +707,7 @@ async fn cmd_delete(
 ) -> Result<(), CommandError> {
     let target = args.target.resolve(ui, command).await?;
     let client = &target.client;
-    if !net(client.schedules_deletion()).await.map_err(user_error)? {
+    if !ask(client.schedules_deletion()).await? {
         return Err(user_error(format!(
             "The Shelter server at {} would delete the project at once, for good, so nothing was \
              changed",
@@ -789,7 +783,7 @@ async fn confirm_deletion(
 ) -> Result<(), CommandError> {
     let scope = deletion_scope(info);
     require_prompt(ui, &format!("delete {scope}"))?;
-    let view = net(client.view()).await.map_err(user_error)?;
+    let view = ask(client.view()).await?;
     writeln!(
         ui.warning_default(),
         "This permanently deletes {scope} in 7 days, unless you cancel it:"

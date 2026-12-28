@@ -27,6 +27,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { copyWithToast } from "@/lib/clipboard";
 import { shellWord } from "@/lib/commands";
+import { isFailed } from "@/lib/sandbox-status";
 
 const TOKEN_LIFETIME_SECS = 7200;
 
@@ -36,8 +37,7 @@ export function JobDebugControls({ projectPath, jobId, status }: {
   jobId: number | null | undefined;
   status: string;
 }) {
-  const isFailure = status === "failed" || status === "timed_out" || status === "error";
-  if (!jobId || !isFailure) return null;
+  if (!jobId || !isFailed(status)) return null;
   // The token and the VM belong to one job.
   return <FailedJobControls key={`${projectPath}#${jobId}`} projectPath={projectPath} jobId={jobId} />;
 }

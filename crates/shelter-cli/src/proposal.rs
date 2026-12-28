@@ -92,7 +92,7 @@ use crate::push::Selection;
 use crate::refuse_unintegrated;
 use crate::remotes;
 use crate::remotes::RemoteEntry;
-use crate::runtime::net;
+use crate::runtime::{ask, net};
 
 /// The parser of a proposal or merge group number: 1 or more.
 fn positive() -> clap::builder::RangedU64ValueParser<u64> {
@@ -319,7 +319,7 @@ pub async fn cmd_proposal(
 /// `proposals` capability): it would ignore proposal refs and has no
 /// proposals API.
 async fn require_proposals(client: &Client, remote_name: &str) -> Result<(), CommandError> {
-    if net(client.supports_proposals()).await.map_err(user_error)? {
+    if ask(client.supports_proposals()).await? {
         return Ok(());
     }
     Err(user_error(format!(
@@ -813,9 +813,7 @@ impl Proposer<'_> {
                 author: Some(AUTHOR_CALLER.to_owned()),
                 ..ProposalQuery::default()
             };
-            let proposals = net(self.client.proposals(&query))
-                .await
-                .map_err(user_error)?;
+            let proposals = ask(self.client.proposals(&query)).await?;
             let found = proposals.iter().find(|proposal| {
                 proposal.source_kind == ProposalSourceKind::Anonymous
                     && proposal.head_commit_id.as_deref() == Some(head.as_str())
@@ -967,9 +965,7 @@ impl Proposer<'_> {
         head: CommitId,
     ) -> Result<(), CommandError> {
         if let Some(to) = &self.args.to {
-            let detail = net(self.client.proposal(number))
-                .await
-                .map_err(user_error)?;
+            let detail = ask(self.client.proposal(number)).await?;
             if *detail.proposal.to_bookmark != **to {
                 return Err(user_error(format!(
                     "The target bookmark of proposal #{number}, {}, can't be changed",
@@ -1002,19 +998,13 @@ impl Proposer<'_> {
         }
         let edited = !patch.is_empty() || !self.cuts.is_empty();
         if !patch.is_empty() {
-            net(self.client.patch_proposal(number, &patch))
-                .await
-                .map_err(user_error)?;
+            ask(self.client.patch_proposal(number, &patch)).await?;
         }
         for cut in &self.cuts {
-            net(self.client.set_proposal_cut(number, cut))
-                .await
-                .map_err(user_error)?;
+            ask(self.client.set_proposal_cut(number, cut)).await?;
         }
         if pushed || edited {
-            let detail = net(self.client.proposal(number))
-                .await
-                .map_err(user_error)?;
+            let detail = ask(self.client.proposal(number)).await?;
             writeln!(
                 self.ui.status(),
                 "Updated proposal #{number}: {} ({}).",
@@ -1153,9 +1143,8 @@ impl Proposer<'_> {
             source_ref: Some(bookmark.to_owned()),
             ..ProposalQuery::default()
         };
-        let existing = net(self.client.proposals(&query))
-            .await
-            .map_err(user_error)?
+        let existing = ask(self.client.proposals(&query))
+            .await?
             .into_iter()
             .find(|proposal| {
                 proposal.source_kind == ProposalSourceKind::Bookmark && proposal.state.is_active()
@@ -1233,9 +1222,7 @@ impl Proposer<'_> {
         }
         let source = ProposalSource::Bookmark(bookmark.to_owned());
         let request = self.create_request(title, body, source);
-        let detail = net(self.client.create_proposal(&request))
-            .await
-            .map_err(user_error)?;
+        let detail = ask(self.client.create_proposal(&request)).await?;
         let number = detail.proposal.number;
         writeln!(
             self.ui.status(),
@@ -1503,7 +1490,7 @@ async fn cmd_list(
         author: args.mine.then(|| AUTHOR_CALLER.to_owned()),
         ..ProposalQuery::default()
     };
-    let proposals = net(client.proposals(&query)).await.map_err(user_error)?;
+    let proposals = ask(client.proposals(&query)).await?;
     let mut out = ui.stdout();
     for proposal in &proposals {
         writeln!(
@@ -1782,7 +1769,7 @@ async fn cmd_checkout(
     let mut workspace_command = command.workspace_helper(ui).await?;
     let (remote_name, entry, client) =
         proposal_remote(ui, command, &workspace_command, &args.remote).await?;
-    let detail = net(client.proposal(number)).await.map_err(user_error)?;
+    let detail = ask(client.proposal(number)).await?;
     let (head, label) = match args.group {
         Some(group_number) => {
             let group = usize::try_from(group_number - 1)

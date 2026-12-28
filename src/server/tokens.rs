@@ -21,9 +21,8 @@ use sea_orm::DatabaseConnection;
 use sha2::Digest as _;
 use shelter_proto::http::DEVICE_SCOPE;
 use shelter_proto::rest::EndedToken;
-use treat::axum::Json;
 use treat::axum::http::HeaderMap;
-use treat::axum::response::{IntoResponse as _, Response};
+use treat::axum::response::Response;
 use treat::extract::Extract;
 use treat::form::{ActionResult, ValidatedForm};
 use treat::schema::issue as field_issue;
@@ -31,7 +30,7 @@ use treat::{FailureStatus, RequestContext};
 use treat_auth::{ApiToken, ApiTokenKey, AuthStore as _, IssuedApiToken, NewApiToken, SqlStore};
 
 use crate::AppState;
-use crate::server::auth::{Credential, ShelterUsers, SignedIn};
+use crate::server::auth::{Credential, SignedIn};
 use crate::server::db;
 use crate::server::device::CLIENT_NAME;
 use crate::server::entities::user;
@@ -140,10 +139,8 @@ pub async fn rest_end(state: &AppState, caller: &user::Model, headers: &HeaderMa
         }
         state.auth.api_tokens().revoke(caller, &key).await
     };
-    match ended.await {
-        Ok(revoked) => Json(EndedToken { revoked }).into_response(),
-        Err(err) => rest::error_response(ApiError::internal(err)),
-    }
+    let ended = ended.await.map(|revoked| EndedToken { revoked });
+    rest::answer(ended.map_err(ApiError::internal)).unwrap_or_else(rest::error_response)
 }
 
 /// The form that creates an API token.
@@ -240,9 +237,7 @@ pub struct UserArg {
 
 /// Runs `shelter-server token …` on the database of `storage`.
 pub async fn run(storage: Arc<Storage>, args: TokenArgs) -> anyhow::Result<()> {
-    let db = db::connect_sqlite(storage.pool().clone());
-    db::sync_schema(&db).await?;
-    treat_auth::Auth::<ShelterUsers>::migrate(storage.pool()).await?;
+    let db = db::for_command(&storage).await?;
     let store = SqlStore::new(storage.pool().clone());
     match args.command {
         TokenCommand::Create { user, name } => {

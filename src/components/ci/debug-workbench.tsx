@@ -10,6 +10,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Label } from "@/components/ui/label";
 import { copyWithToast } from "@/lib/clipboard";
 import { scratchHref } from "@/lib/project-route";
+import { CHANGE_TONES } from "@/lib/sandbox-status";
 
 const DebugTerminalPane = React.lazy(() => import("@/components/ci/debug-terminal-pane"));
 
@@ -68,8 +69,6 @@ interface DebugPromotion {
   scratch_run_id: number;
   jj_bring_back_command: string;
 }
-
-const CHANGE_TONE = { added: "success", modified: "warning", removed: "danger" } as const;
 
 /** An error answer of the REST API. */
 class DebugApiError extends Error {
@@ -529,7 +528,7 @@ function WorkspaceDiff({ diff }: { diff: DebugDiff | null }) {
           <ul className="relative flex max-h-64 shrink-0 flex-wrap gap-1.5 overflow-y-auto">
             {diff.changes.map((change) => (
               <li key={change.path}>
-                <Badge size="sm" tone={CHANGE_TONE[change.kind]}>
+                <Badge size="sm" tone={CHANGE_TONES[change.kind]}>
                   <span className="font-mono">
                     <span className="sr-only">{change.kind}: </span>
                     <span aria-hidden>{change.kind[0]} </span>

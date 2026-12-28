@@ -64,6 +64,7 @@ use sea_orm::{
 use serde::Deserialize;
 use treat::axum::http::StatusCode;
 
+use super::evolution;
 use super::ranges;
 use super::rows;
 use super::rows::Row;
@@ -1036,12 +1037,7 @@ async fn list_positioned(
                 .iter()
                 .find(|revision| i64::from(revision.version) == version)
                 .map(|revision| revision.version)
-                .ok_or_else(|| {
-                    ApiError::not_found(
-                        "revision_not_found",
-                        format!("proposal #{number} has no revision {version}"),
-                    )
-                })?,
+                .ok_or_else(|| evolution::revision_not_found(number, version))?,
         ),
         None => revisions.last().map(|revision| revision.version),
     };

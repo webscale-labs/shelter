@@ -6,7 +6,7 @@ import type { FormFieldType } from "$/enums";
 import { saveProjectIssueType } from "$/settings";
 import type { IssueFieldInput, SettingsIssueType } from "$/settings_issue_types";
 import { FieldIssues } from "@/components/field-issues";
-import { HiddenFields } from "@/components/hidden-fields";
+import { ActionForm, HiddenFields } from "@/components/action-form";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -14,6 +14,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { TextFormField } from "@/components/text-field";
 import { BackLink } from "@/components/text-links";
 import { projectHref } from "@/lib/project-route";
 import fieldDots from "./settings-field-dots.svg?url";
@@ -74,9 +75,7 @@ export function IssueTypeEditor({ path, projectId, template, availableLabels }: 
   return (
     <div className="flex min-w-0 flex-col gap-4">
       <BackLink href={back}>← Issue types</BackLink>
-      <form {...form.props} className="flex min-w-0 flex-col gap-4">
-        {form.hidden}
-        <HiddenFields fields={[form.fields.path, form.fields.projectId, form.fields.key]} />
+      <ActionForm form={form} fields={[form.fields.path, form.fields.projectId, form.fields.key]} className="flex min-w-0 flex-col gap-4">
         <div className="grid min-w-0 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(17rem,340px)]">
           <div className="flex min-w-0 flex-col gap-4">
             <Card className="gap-3.5 p-4 lg:p-[18px]">
@@ -85,11 +84,7 @@ export function IssueTypeEditor({ path, projectId, template, availableLabels }: 
                 <p className="text-caption text-muted-foreground">Name and description appear in the type picker when someone opens a new issue.</p>
               </div>
               <div className="grid min-w-0 gap-3 sm:grid-cols-2">
-                <label className="flex min-w-0 flex-col gap-1.5 text-caption font-semibold" htmlFor={name.id}>
-                  Name
-                  <Input {...name.input({ required: true, maxLength: 80 })} className="font-normal" />
-                  <FieldIssues field={name} />
-                </label>
+                <TextFormField field={name} label="Name" required maxLength={80} />
                 <div className="row-start-3 flex min-w-0 flex-col gap-1.5 sm:row-start-auto">
                   <label htmlFor="issue-type-label-entry" className="flex flex-wrap items-center justify-between gap-1 text-caption font-semibold">
                     Default labels <span className="font-normal text-muted-foreground">Added to every new issue of this type</span>
@@ -110,21 +105,10 @@ export function IssueTypeEditor({ path, projectId, template, availableLabels }: 
                   </div>
                   <FieldIssues field={labelList} />
                 </div>
-                <label className="flex min-w-0 flex-col gap-1.5 text-caption font-semibold sm:col-span-2" htmlFor={description.id}>
-                  Description
-                  <Input {...description.input({ maxLength: 240 })} className="font-normal" />
-                  <FieldIssues field={description} />
-                </label>
-                <label className="flex min-w-0 flex-col gap-1.5 text-caption font-semibold" htmlFor={title.id}>
-                  Form title
-                  <Input {...title.input({ required: true, maxLength: 120 })} className="font-normal" />
-                  <FieldIssues field={title} />
-                </label>
-                <label className="flex min-w-0 flex-col gap-1.5 text-caption font-semibold" htmlFor={intro.id}>
-                  <span className="flex justify-between gap-1">Form intro <span className="font-normal text-muted-foreground">Optional</span></span>
-                  <Input {...intro.input({ maxLength: 500 })} className="font-normal" />
-                  <FieldIssues field={intro} />
-                </label>
+                <TextFormField field={description} label="Description" maxLength={240} className="sm:col-span-2" />
+                <TextFormField field={title} label="Form title" required maxLength={120} />
+                <TextFormField field={intro} maxLength={500}
+                  label={<span className="flex justify-between gap-1">Form intro <span className="font-normal text-muted-foreground">Optional</span></span>} />
               </div>
             </Card>
             <Card className="gap-3.5 p-4 lg:p-[18px]">
@@ -184,7 +168,7 @@ export function IssueTypeEditor({ path, projectId, template, availableLabels }: 
           <Button size="lg" className="max-sm:flex-1" variant="secondary" render={<a href={back} />}>Cancel</Button>
           <Button size="lg" className="max-sm:flex-1" type="submit" disabled={form.pending}>Save changes</Button>
         </div>
-      </form>
+      </ActionForm>
     </div>
   );
 }

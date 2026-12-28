@@ -35,7 +35,7 @@ use crate::display::date;
 use crate::display::print_table;
 use crate::project::has_workspace;
 use crate::remotes::RemotesFile;
-use crate::runtime::net;
+use crate::runtime::{ask, net};
 use crate::servers;
 
 #[derive(clap::Args, Clone, Debug)]
@@ -288,10 +288,7 @@ pub async fn cmd_key(
                 .get_string("signing.backends.ssh.program")
                 .optional()?;
             let client = server_client(ui, command, &server).await?;
-            let challenge = net(client.signing_key_challenge())
-                .await
-                .map_err(user_error)?
-                .challenge;
+            let challenge = ask(client.signing_key_challenge()).await?.challenge;
             check_challenge(client.server(), &challenge).map_err(user_error)?;
             let program = program.as_deref().unwrap_or("ssh-keygen");
             let added = AddSigningKey {
@@ -319,7 +316,7 @@ pub async fn cmd_key(
         }
         KeyCommand::List { server } => {
             let client = server_client(ui, command, &server).await?;
-            let keys = net(client.signing_keys()).await.map_err(user_error)?;
+            let keys = ask(client.signing_keys()).await?;
             if keys.is_empty() {
                 writeln!(ui.status(), "No signing keys on {}", client.server())?;
                 writeln!(
@@ -332,7 +329,7 @@ pub async fn cmd_key(
         }
         KeyCommand::Remove { key, server } => {
             let client = server_client(ui, command, &server).await?;
-            let keys = net(client.signing_keys()).await.map_err(user_error)?;
+            let keys = ask(client.signing_keys()).await?;
             let Some(found) = keys
                 .iter()
                 .find(|candidate| *candidate.id == *key || *candidate.fingerprint == *key)
@@ -342,9 +339,7 @@ pub async fn cmd_key(
                         .hinted("List your keys with `shl key list`."),
                 );
             };
-            net(client.remove_signing_key(&found.id))
-                .await
-                .map_err(user_error)?;
+            ask(client.remove_signing_key(&found.id)).await?;
             writeln!(
                 ui.status(),
                 "Removed signing key {} \"{}\"",

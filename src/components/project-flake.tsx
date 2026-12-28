@@ -27,6 +27,7 @@ import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
 import { shortId } from "@/lib/format";
 import { codeHref, commitRev } from "@/lib/project-route";
 import { unixDate } from "@/lib/time";
+import { cn } from "@/lib/utils";
 
 /**
  * The Flake section: `/{owner}/{project}/flake[/{rev}]`, what `flake.nix` and `flake.lock` in the root
@@ -69,6 +70,9 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
   const hasFlake = nix !== null || view.lock !== null;
   const description = nix?.description?.string ?? null;
   const lockedAt = latestInputDate(view.lock, tack);
+  const fileButton = (file: string, label: string) => (
+    <Button variant="secondary" render={<a href={codeHref(path, view.rev, file)} />}>{label}</Button>
+  );
   return (
     // The cards keep what they loaded, which is not that of another project.
     <div key={path} className="flex min-w-0 flex-col gap-3">
@@ -95,31 +99,11 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
           </p>
         </div>
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          {tack?.lock && (
-            <Button variant="secondary" render={<a href={codeHref(path, view.rev, ".tack/pins.lock.json")} />}>
-              pins.lock.json
-            </Button>
-          )}
-          {tack?.config && (
-            <Button variant="secondary" render={<a href={codeHref(path, view.rev, ".tack/pins.toml")} />}>
-              View pins.toml
-            </Button>
-          )}
-          {nix === null && view.entrypoint !== null && (
-            <Button variant="secondary" render={<a href={codeHref(path, view.rev, view.entrypoint)} />}>
-              View {view.entrypoint}
-            </Button>
-          )}
-          {view.lock !== null && (
-            <Button variant="secondary" render={<a href={codeHref(path, view.rev, "flake.lock")} />}>
-              flake.lock
-            </Button>
-          )}
-          {nix !== null && (
-            <Button variant="secondary" render={<a href={codeHref(path, view.rev, "flake.nix")} />}>
-              View flake.nix
-            </Button>
-          )}
+          {tack?.lock && fileButton(".tack/pins.lock.json", "pins.lock.json")}
+          {tack?.config && fileButton(".tack/pins.toml", "View pins.toml")}
+          {nix === null && view.entrypoint !== null && fileButton(view.entrypoint, `View ${view.entrypoint}`)}
+          {view.lock !== null && fileButton("flake.lock", "flake.lock")}
+          {nix !== null && fileButton("flake.nix", "View flake.nix")}
         </div>
         <div className="w-full">
           <FlakeRevisionBar
@@ -239,43 +223,16 @@ function TackSettings({ config }: { config: TackConfig }) {
     config.omitInputs.length > 0 ||
     config.signers.length > 0;
   if (!hasExtra) return null;
+  const setting = "font-mono text-muted-foreground";
   return (
     <details className="text-caption">
       <summary className="cursor-pointer text-muted-foreground">Tack settings</summary>
       <div className="mt-2 flex flex-col gap-3">
         {config.allFollow.length > 0 && (
-          <div className="flex min-w-0 flex-col gap-1.5">
-            <SectionTitle>all_follow</SectionTitle>
-            <Table>
-              <TableBody>
-                {config.allFollow.map((rule) => (
-                  <TableRow key={`${rule.target}:${rule.aliases.join(",")}`}>
-                    <TableCell className="w-0 align-top font-mono">{rule.target}</TableCell>
-                    <TableCell className="align-top font-mono text-muted-foreground whitespace-normal">
-                      {rule.aliases.join(", ")}
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
+          <Names title="all_follow" valueClass={setting} rows={config.allFollow.map(({ target, aliases }) => [target, aliases.join(", ")])} />
         )}
         {config.shorturls.length > 0 && (
-          <div className="flex min-w-0 flex-col gap-1.5">
-            <SectionTitle>shorturls</SectionTitle>
-            <Table>
-              <TableBody>
-                {config.shorturls.map((entry) => (
-                  <TableRow key={entry.key}>
-                    <TableCell className="w-0 align-top font-mono">{entry.key}</TableCell>
-                    <TableCell className="align-top font-mono text-muted-foreground whitespace-normal">
-                      {entry.value}
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
+          <Names title="shorturls" valueClass={setting} rows={config.shorturls.map(({ key, value }) => [key, value])} />
         )}
         {config.omitInputs.length > 0 && (
           <p className="text-caption text-muted-foreground">
@@ -316,17 +273,20 @@ function Dynamic({ source }: { source: string }) {
 }
 
 function Attrs({ title, attrs }: { title: string; attrs: NixAttr[] }) {
+  return <Names title={title} rows={attrs.map(({ name, value }) => [name, <Value value={value} />])} />;
+}
+
+/** A table of names and what they stand for. */
+function Names({ title, rows, valueClass }: { title: string; rows: [name: string, value: React.ReactNode][]; valueClass?: string }) {
   return (
     <div className="flex min-w-0 flex-col gap-1.5">
       <SectionTitle>{title}</SectionTitle>
       <Table>
         <TableBody>
-          {attrs.map((attr) => (
-            <TableRow key={attr.name}>
-              <TableCell className="w-0 align-top font-mono">{attr.name}</TableCell>
-              <TableCell className="align-top whitespace-normal">
-                <Value value={attr.value} />
-              </TableCell>
+          {rows.map(([name, value], index) => (
+            <TableRow key={index}>
+              <TableCell className="w-0 align-top font-mono">{name}</TableCell>
+              <TableCell className={cn("align-top whitespace-normal", valueClass)}>{value}</TableCell>
             </TableRow>
           ))}
         </TableBody>

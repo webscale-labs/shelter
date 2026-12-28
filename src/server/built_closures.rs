@@ -6,13 +6,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use sea_orm::{ConnectionTrait as _, DatabaseConnection};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr};
 
 use crate::server::ci_manifest::FlakeOutput;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::project::Project;
 use crate::server::proposals::rows::project_id;
-use crate::server::query::statement;
+use crate::server::query::scalar;
 
 /// The system and attribute of an output, as its closure is recorded: `default` for a package,
 /// `devShells.default` for the dev shell.
@@ -44,6 +44,25 @@ pub(crate) async fn derivations(
     evaluated(db, project, commit, "'trunk', 'eval'").await
 }
 
+/// The JSON of the last manifest that a job of one of `kinds`, a list in SQL, evaluated `commit` to:
+/// that of a trunk job if there is one.
+pub(super) async fn stored_manifest_json(
+    db: &impl ConnectionTrait,
+    project: &str,
+    commit: &str,
+    kinds: &str,
+) -> Result<Option<String>, DbErr> {
+    // Sorts the IDs alone, as a manifest can have megabytes.
+    let sql = format!(
+        "SELECT manifest FROM sandbox_jobs WHERE id = (
+             SELECT id FROM sandbox_jobs
+             WHERE project_id = ? AND commit_id = ? AND kind IN ({kinds})
+             AND manifest IS NOT NULL
+             ORDER BY kind = 'trunk' DESC, id DESC LIMIT 1)"
+    );
+    scalar(db, sql, [project.into(), commit.into()]).await
+}
+
 /// [`derivations`] by a job of one of `kinds`.
 async fn evaluated(
     db: &DatabaseConnection,
@@ -64,21 +83,9 @@ async fn evaluated(
         name: String,
         derivation: Option<String>,
     }
-    let row = db
-        .query_one_raw(statement(
-            format!(
-                "SELECT manifest FROM sandbox_jobs
-                 WHERE project_id = ? AND commit_id = ? AND kind IN ({kinds})
-                 AND manifest IS NOT NULL
-                 ORDER BY kind = 'trunk' DESC, id DESC LIMIT 1"
-            ),
-            [project.into(), commit.into()],
-        ))
-        .await?;
-    let Some(row) = row else {
+    let Some(json) = stored_manifest_json(db, project, commit, kinds).await? else {
         return Ok(None);
     };
-    let json: String = row.try_get_by_index(0)?;
     let manifest: Manifest = serde_json::from_str(&json)
         .map_err(|error| ApiError::internal(format!("saved manifest of {commit}: {error}")))?;
     let outputs = manifest.outputs.into_iter();

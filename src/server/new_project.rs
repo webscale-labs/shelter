@@ -130,12 +130,7 @@ pub async fn create_project(
         Err(err) => return Err(err.into()),
     }
     tracing::info!(project = %path, user = %viewer.id, "created project");
-    let href = treat::href!(
-        "/[owner]/[project]",
-        owner = path.owner(),
-        project = path.name()
-    )?;
-    Err(treat::redirect_local(href).into())
+    Err(treat::redirect_local(projects::page(&path)?).into())
 }
 
 /// Creates the project at `path` for `owner`, with a first commit of `files` if there are any to

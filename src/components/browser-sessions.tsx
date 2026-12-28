@@ -2,7 +2,7 @@
 
 import { FormErrors, useForm } from "@treatjs/react";
 import { signOutBrowserSession, type BrowserSessionSummary } from "$/browser_sessions";
-import { HiddenFields } from "@/components/hidden-fields";
+import { ActionForm } from "@/components/action-form";
 import { EmptyNote } from "@/components/empty-state";
 import { Time } from "@/components/time";
 import { Badge } from "@/components/ui/badge";
@@ -13,7 +13,7 @@ import { SettingsSection } from "@/components/settings-nav";
 export function BrowserSessionsSection({ sessions }: { readonly sessions: BrowserSessionSummary[] }) {
   return (
     <SettingsSection id="browser-sessions" title="Browser sessions"
-      description={<p className="text-caption text-muted-foreground">Browsers signed in to your Shelter account.</p>}>
+      description="Browsers signed in to your Shelter account.">
       {sessions.length === 0 ? (
         <EmptyNote>No active browser sessions.</EmptyNote>
       ) : (
@@ -32,8 +32,9 @@ function BrowserSessionRow({ session }: { readonly session: BrowserSessionSummar
   const keyPrefix = session.key.slice(0, 12);
   return (
     <li className="px-3 py-3 md:px-3.5">
-      <form
-        {...form.props}
+      <ActionForm
+        form={form}
+        fields={[form.fields.sessionKey]}
         className="flex flex-col gap-2"
         onSubmit={(event) => {
           if (session.current) {
@@ -44,8 +45,6 @@ function BrowserSessionRow({ session }: { readonly session: BrowserSessionSummar
           }
         }}
       >
-        {form.hidden}
-        <HiddenFields fields={[form.fields.sessionKey]} />
         <div className="flex items-center gap-3">
           <div className="flex min-w-0 flex-1 flex-col gap-1 lg:flex-row lg:items-center lg:justify-between lg:gap-3">
             <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-label">
@@ -69,7 +68,7 @@ function BrowserSessionRow({ session }: { readonly session: BrowserSessionSummar
           </Button>
         </div>
         <FormErrors form={form} />
-      </form>
+      </ActionForm>
       {question}
     </li>
   );

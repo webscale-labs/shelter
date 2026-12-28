@@ -3,7 +3,7 @@
 import { TreatServerError } from "@treatjs/client";
 import { FormErrors, useForm } from "@treatjs/react";
 import { approveDevice, denyDevice } from "$/device";
-import { HiddenFields } from "@/components/hidden-fields";
+import { ActionForm } from "@/components/action-form";
 import { Button } from "@/components/ui/button";
 
 /** The text of a failed approval or denial, for the codes treat-auth gives. */
@@ -32,20 +32,16 @@ export function DeviceDecisionForms({ userCode }: { readonly userCode: string })
       <FormErrors form={approve} formatError={decisionError} />
       <FormErrors form={deny} formatError={decisionError} />
       <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-        <form {...deny.props}>
-          {deny.hidden}
-          <HiddenFields fields={[deny.fields.userCode]} />
+        <ActionForm form={deny} fields={[deny.fields.userCode]}>
           <Button type="submit" variant="secondary" size="lg" className="w-full" disabled={pending}>
             Deny
           </Button>
-        </form>
-        <form {...approve.props}>
-          {approve.hidden}
-          <HiddenFields fields={[approve.fields.userCode]} />
+        </ActionForm>
+        <ActionForm form={approve} fields={[approve.fields.userCode]}>
           <Button type="submit" variant="primary" size="lg" className="w-full" disabled={pending}>
             Approve
           </Button>
-        </form>
+        </ActionForm>
       </div>
     </div>
   );

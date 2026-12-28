@@ -7,6 +7,7 @@ import { HugeiconsIcon } from "@hugeicons/react"
 import { cva, type VariantProps } from "class-variance-authority"
 
 import { Highlight } from "@/components/ui/highlight"
+import { part } from "@/components/ui/part"
 import { cn } from "@/lib/utils"
 
 /*
@@ -137,54 +138,25 @@ function ItemMedia({
   )
 }
 
-function ItemContent({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="item-content"
-      className={cn(
-        "flex min-w-0 flex-1 flex-col gap-0.5 [&+[data-slot=item-content]]:flex-none",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const ItemContent = part(
+  "div",
+  "item-content",
+  "flex min-w-0 flex-1 flex-col gap-0.5 [&+[data-slot=item-content]]:flex-none"
+)
 
-function ItemTitle({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="item-title"
-      className={cn(
-        "flex w-fit min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-label font-bold",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const ItemTitle = part(
+  "div",
+  "item-title",
+  "flex w-fit min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-label font-bold"
+)
 
-function ItemDescription({ className, ...props }: React.ComponentProps<"p">) {
-  return (
-    <p
-      data-slot="item-description"
-      className={cn(
-        "line-clamp-2 text-caption text-muted-foreground [&>a]:underline [&>a]:underline-offset-4 [&>a:hover]:text-accent",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const ItemDescription = part(
+  "p",
+  "item-description",
+  "line-clamp-2 text-caption text-muted-foreground [&>a]:underline [&>a]:underline-offset-4 [&>a:hover]:text-accent"
+)
 
-function ItemActions({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="item-actions"
-      className={cn("flex shrink-0 items-center gap-2", className)}
-      {...props}
-    />
-  )
-}
+const ItemActions = part("div", "item-actions", "flex shrink-0 items-center gap-2")
 
 /*
  * The chevron trails a link or button row and nudges 2px toward the inline end while

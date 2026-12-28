@@ -1,6 +1,5 @@
 "use client"
 
-import * as React from "react"
 import ArrowUp01Icon from "@hugeicons/core-free-icons/ArrowUp01Icon"
 import { HugeiconsIcon } from "@hugeicons/react"
 import { Toggle as TogglePrimitive } from "@base-ui/react/toggle"

@@ -46,13 +46,10 @@ use crate::server::project::Caches;
 use crate::server::project::Project;
 use crate::server::proposals::rows::project_id;
 use crate::server::repo::backend::ShelterBackend;
-use crate::server::repo::conflicts;
 use crate::server::repo::conflicts::ConflictFileData;
-use crate::server::repo::conflicts::ConflictKind;
 use crate::server::repo::conflicts::ConflictSummary;
-use crate::server::repo::conflicts::ConflictTerm;
-use crate::server::repo::diffs::Change;
 use crate::server::repo::diffs::CommitRange;
+use crate::server::repo::diffs::FileDiff;
 use crate::server::repo::diffs::TreeDiff;
 use crate::server::repo::files;
 use crate::server::repo::files::FileData;
@@ -879,33 +876,6 @@ fn outline_input(
     Ok((language, text.to_owned()))
 }
 
-/// One changed path. `patch` is a unified diff with a `diff --git` header (its paths quoted as
-/// Git quotes them); a binary or `too_large` file, and a patch over [`Limits::max_patch_bytes`]
-/// (`patch_too_large`), have none.
-///
-/// [`Limits::max_patch_bytes`]: crate::server::project::Limits::max_patch_bytes
-#[treat::schema]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DiffFile {
-    pub path: String,
-    pub change: Change,
-    pub binary: bool,
-    /// The new side is a conflict; its patch shows jj's conflict markers, and `conflict` has
-    /// its regions while they fit the diff's limit of conflict lines.
-    pub conflicted: bool,
-    /// Added and deleted lines; 0 for a binary or `too_large` file.
-    pub additions: i64,
-    pub deletions: i64,
-    pub patch: Option<String>,
-    /// The patch is longer than the limit; the line counts are kept.
-    pub patch_too_large: bool,
-    /// A side's content is larger than [`Limits::max_diff_side_bytes`], so it was not read.
-    ///
-    /// [`Limits::max_diff_side_bytes`]: crate::server::project::Limits::max_diff_side_bytes
-    pub too_large: bool,
-    pub conflict: Option<ConflictFileView>,
-}
-
 /// The changes of a commit (from the merge of its parents), between two commits (`from`), or of a
 /// proposal ([`combined`]).
 #[treat::schema]
@@ -919,7 +889,7 @@ pub struct DiffView {
     /// At most [`Limits::max_diff_files`] files, in path order.
     ///
     /// [`Limits::max_diff_files`]: crate::server::project::Limits::max_diff_files
-    pub files: Vec<DiffFile>,
+    pub files: Vec<FileDiff>,
     /// Changed paths, also those past the listed files.
     pub changed: i64,
     /// The diff stopped before its last changed path, out of time; `changed` counts the paths
@@ -946,32 +916,16 @@ pub(crate) fn diff_view(
         Err(err) if merges::is_too_complex(&err) => (TreeDiff::default(), true),
         diff => (diff?, false),
     };
-    let files: Vec<DiffFile> = diff
-        .files
-        .into_iter()
-        .map(|file| DiffFile {
-            path: file.path,
-            change: file.change,
-            binary: file.binary,
-            conflicted: file.conflicted,
-            additions: saturating_i64(file.additions),
-            deletions: saturating_i64(file.deletions),
-            patch: file.patch,
-            patch_too_large: file.patch_too_large,
-            too_large: file.too_large,
-            conflict: file.conflict.map(ConflictFileView::from),
-        })
-        .collect();
     Ok(DiffView {
         op_seq: saturating_i64(op_seq),
         from,
         commit,
-        additions: files.iter().map(|file| file.additions).sum(),
-        deletions: files.iter().map(|file| file.deletions).sum(),
+        additions: saturating_i64(diff.additions),
+        deletions: saturating_i64(diff.deletions),
         changed: saturating_i64(diff.changed),
         truncated: diff.truncated,
         too_complex,
-        files,
+        files: diff.files,
         lock_diffs: Vec::new(),
     })
 }
@@ -992,7 +946,7 @@ async fn lock_diffs(
     snapshot: &Snapshot,
     from: DiffBase<'_>,
     to: &CommitId,
-    files: &[DiffFile],
+    files: &[FileDiff],
 ) -> ApiResult<Vec<LockFileDiff>> {
     let both = async |name: &str| {
         if !files.iter().any(|file| file.path == name) {
@@ -1110,71 +1064,6 @@ pub(crate) async fn combined(
     .await
 }
 
-/// Whether a conflict region is text every side agrees on or a conflict.
-#[treat::schema(rename_all = "snake_case")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RegionKind {
-    Resolved,
-    Conflict,
-}
-
-/// A stretch of a conflicted file: `resolved` has the `lines` every side agrees on, `conflict`
-/// has jj's n + 1 `sides` and n `bases`.
-#[treat::schema]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConflictRegion {
-    pub kind: RegionKind,
-    pub lines: Vec<String>,
-    pub sides: Vec<ConflictTerm>,
-    pub bases: Vec<ConflictTerm>,
-}
-
-/// A conflicted file. A `content` or `add-add` conflict has its content as regions; the other
-/// kinds have one conflict region whose terms describe their entries.
-#[treat::schema]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConflictFileView {
-    pub path: String,
-    pub kind: ConflictKind,
-    pub regions: Vec<ConflictRegion>,
-    /// `regions` is not the whole conflict: its files together are larger than
-    /// [`Limits::max_diff_side_bytes`] (no regions), or it has more than
-    /// [`Limits::max_conflict_lines`] lines (the regions up to there).
-    ///
-    /// [`Limits::max_diff_side_bytes`]: crate::server::project::Limits::max_diff_side_bytes
-    /// [`Limits::max_conflict_lines`]: crate::server::project::Limits::max_conflict_lines
-    pub truncated: bool,
-}
-
-impl From<ConflictFileData> for ConflictFileView {
-    fn from(data: ConflictFileData) -> Self {
-        let regions = data
-            .regions
-            .into_iter()
-            .map(|region| match region {
-                conflicts::ConflictRegion::Resolved(lines) => ConflictRegion {
-                    kind: RegionKind::Resolved,
-                    lines,
-                    sides: Vec::new(),
-                    bases: Vec::new(),
-                },
-                conflicts::ConflictRegion::Conflict { sides, bases } => ConflictRegion {
-                    kind: RegionKind::Conflict,
-                    lines: Vec::new(),
-                    sides,
-                    bases,
-                },
-            })
-            .collect();
-        Self {
-            path: data.path,
-            kind: data.kind,
-            regions,
-            truncated: data.truncated,
-        }
-    }
-}
-
 /// The conflicted paths of a commit, in path order.
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1199,7 +1088,7 @@ pub struct ConflictDetail {
     /// The revision as asked for.
     pub rev: String,
     pub commit: CommitSummary,
-    pub file: ConflictFileView,
+    pub file: ConflictFileData,
 }
 
 /// The conflicted paths of the one commit `rev` names.
@@ -1252,7 +1141,7 @@ pub async fn conflict(
             op_seq: saturating_i64(snapshot.op_seq()),
             rev: rev.to_owned(),
             commit: CommitSummary::from(&info),
-            file: file.into(),
+            file,
         })
     })
     .await

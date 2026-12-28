@@ -8,10 +8,12 @@ use shelter_proto::runner::{
     BuildPlan, ClaimedJob, CompleteRequest, PlanRequest, PollRequest, RunnerJobKind,
     RunnerJobStatus, ScipBuild,
 };
+use shelter_testing::assert_contains;
 use treat::axum::body::{Body, to_bytes};
 use treat::axum::http::{HeaderMap, StatusCode, header};
 use treat::axum::response::IntoResponse;
 
+use super::Answer as _;
 use super::TestUser;
 use super::fixture::ProjectFixture;
 use super::objects::Objects;
@@ -113,7 +115,7 @@ async fn ingest(f: &ProjectFixture, project: &ProjectId, commit: &str, index: &I
         vec![built(Ok(file))],
     )
     .await;
-    assert!(log.contains("indexed"), "{log}");
+    assert_contains(&log, "indexed");
 }
 
 fn built(index: Result<std::path::PathBuf, String>) -> ScipResult {
@@ -146,16 +148,16 @@ impl ProjectFixture {
             super::push_request(objects.finish(), vec![update("main", before, Some(tip))]);
         let uri = format!("{}/push", super::project_uri(path));
         let token = self.alice.bearer();
-        let reply = super::send_as(
+        let body = super::send_as(
             &self.app,
             "POST",
             &uri,
             Some(&token),
             request.encode_to_vec(),
         )
-        .await;
-        assert_eq!(reply.status, StatusCode::OK);
-        let answer = shelter_proto::pb::PushResponse::decode(reply.body).unwrap();
+        .await
+        .expect(StatusCode::OK);
+        let answer = shelter_proto::pb::PushResponse::decode(body).unwrap();
         assert!(answer.accepted, "{answer:?}");
     }
 
@@ -193,8 +195,7 @@ impl ProjectFixture {
         file: &str,
     ) -> Vec<(String, String, String, i64)> {
         let query = [("commit", commit), ("symbol", symbol), ("path", file)];
-        let (status, answer) = self.scip(caller, path, "definition", &query).await;
-        assert_eq!(status, StatusCode::OK, "{answer}");
+        let answer = self.scip(caller, path, "definition", &query).await.ok();
         links(&answer["definitions"])
     }
 }
@@ -585,8 +586,9 @@ async fn a_local_symbol_stays_in_its_file() {
         assert_eq!(links(&answer["references"]).len(), uses, "{answer}");
     }
     let query = [("commit", commit.as_str()), ("symbol", "local 0")];
-    let (status, _) = f.scip(&f.alice, "alice/web", "definition", &query).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    f.scip(&f.alice, "alice/web", "definition", &query)
+        .await
+        .expect(StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -621,7 +623,7 @@ async fn a_new_index_replaces_the_old_one_and_a_failed_one_does_not() {
     ] {
         let log =
             scip_index::ingest(&f.state, &web, &commit, "x86_64-linux", vec![built(result)]).await;
-        assert!(log.contains(reason), "{log}");
+        assert_contains(&log, reason);
         assert_eq!(kept(), 1);
     }
     let found = f
@@ -818,7 +820,7 @@ async fn the_index_of_another_system_adds_to_the_one_of_a_commit() {
         let mut results = vec![built(Ok(file))];
         results.extend(failed.iter().map(|error| built(Err((*error).to_owned()))));
         let log = scip_index::ingest(&f.state, &web, &commit, system, results).await;
-        assert!(log.contains("indexed"), "{log}");
+        assert_contains(&log, "indexed");
     };
     let b = || document("b.rs", &[(0, 0, 1, rust, true), (1, 0, 1, rust, false)]);
     let both = || vec![document("a.go", &[(0, 0, 1, go, true)]), b()];
@@ -902,5 +904,5 @@ async fn a_dev_shell_makes_no_index_for_a_flake_that_does() {
     // Without a runner for the other system, nothing else would say why there is no index.
     let (_, status) = f.scip(&f.alice, "alice/web", "status", &[]).await;
     let message = status["message"].as_str().unwrap();
-    assert!(message.contains("for x86_64-linux only"), "{message}");
+    assert_contains(message, "for x86_64-linux only");
 }

@@ -22,9 +22,7 @@ use jj_lib::backend::{CommitId, TreeValue};
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPathBuf;
-use sea_orm::{
-    ConnectionTrait as _, DatabaseConnection, DbErr, FromQueryResult, TransactionTrait as _,
-};
+use sea_orm::{ConnectionTrait as _, DatabaseConnection, FromQueryResult, TransactionTrait as _};
 use serde::{Deserialize, Serialize};
 use shelter_proto::ObjectKind;
 use treat::IntoError as _;
@@ -49,15 +47,13 @@ use crate::server::proposals::service::{
     self as proposal_service, AnonymousSource, CreateProposal, ProposalSource,
 };
 use crate::server::push;
-use crate::server::query::statement;
+use crate::server::query::{scalar, statement};
 use crate::server::repo::backend::ShelterBackend;
 use crate::server::repo::files::{self, EntryKind, PathRead};
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
 use crate::server::server_commit::{self, NewCommit};
-use crate::server::storage::{
-    HiddenRef, MAX_PUBLISH_ATTEMPTS, ProjectId as StorageProjectId, ProjectPath, now_millis,
-};
+use crate::server::storage::{HiddenRef, MAX_PUBLISH_ATTEMPTS, ProjectPath, now_millis};
 use crate::server::subprojects::is_wiki;
 use crate::server::typeid::{ProjectId, UserId};
 
@@ -146,7 +142,8 @@ pub struct ScratchRunWorkbench {
 }
 
 /// `AUTOINCREMENT`, so that who follows a run that is deleted never sees a later one instead.
-const RUNS_DDL: &str = "CREATE TABLE IF NOT EXISTS shelter_scratch_runs (
+pub(crate) const SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS shelter_scratch_runs (
      id INTEGER PRIMARY KEY AUTOINCREMENT,
      project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
      user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
@@ -159,20 +156,12 @@ const RUNS_DDL: &str = "CREATE TABLE IF NOT EXISTS shelter_scratch_runs (
      pack_bytes INTEGER NOT NULL DEFAULT 0,
      created_at INTEGER NOT NULL,
      expires_at INTEGER NOT NULL
- )";
-
-pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    for sql in [
-        RUNS_DDL,
-        "CREATE INDEX IF NOT EXISTS shelter_scratch_user_proj
+ )",
+    "CREATE INDEX IF NOT EXISTS shelter_scratch_user_proj
          ON shelter_scratch_runs (project_id, user_id, change_id, id)",
-        "CREATE INDEX IF NOT EXISTS shelter_scratch_expires ON shelter_scratch_runs (expires_at)",
-        "CREATE INDEX IF NOT EXISTS shelter_scratch_job ON shelter_scratch_runs (job_id)",
-    ] {
-        db.execute_raw(statement(sql, [])).await?;
-    }
-    Ok(())
-}
+    "CREATE INDEX IF NOT EXISTS shelter_scratch_expires ON shelter_scratch_runs (expires_at)",
+    "CREATE INDEX IF NOT EXISTS shelter_scratch_job ON shelter_scratch_runs (job_id)",
+];
 
 /// What [`remove_runs`] needs of a run.
 #[derive(FromQueryResult)]
@@ -188,17 +177,13 @@ struct Stored {
 const STORED: &str =
     "SELECT id, project_id, change_id, ref_name, job_id, pack_bytes FROM shelter_scratch_runs";
 
-fn storage_id(project: &ProjectId) -> StorageProjectId {
-    StorageProjectId::new(*project.uuid().as_bytes())
-}
-
 /// Removes `runs` with their hidden refs, jobs, logs, and all there is to debug them. A check that is
 /// running stops ([`run`]), and so do debug VMs.
 async fn remove_runs(state: &AppState, runs: &[Stored]) -> ApiResult<()> {
     let storage = state.registry.storage();
     for run in runs {
         // The ref goes first: without its row, nothing would find it again before it expires.
-        let project = storage_id(&run.project_id);
+        let project = run.project_id.storage_id();
         storage.drop_hidden_ref(project, &run.ref_name).await?;
         let tx = state.db.begin().await?;
         tx.execute_raw(statement(
@@ -259,12 +244,9 @@ pub(crate) async fn purge_expired(state: &AppState, now_ms: i64) -> ApiResult<us
 /// Removes expired runs now and every hour.
 pub fn spawn_expiry_janitor(state: AppState) {
     let hour = Duration::from_secs(3600);
-    state.background.clone().every(hour, move || {
-        let state = state.clone();
-        async move {
-            if let Err(err) = purge_expired(&state, now_millis()).await {
-                tracing::warn!(%err, "failed to purge expired scratch runs");
-            }
+    state.every(hour, |state| async move {
+        if let Err(err) = purge_expired(&state, now_millis()).await {
+            tracing::warn!(%err, "failed to purge expired scratch runs");
         }
     });
 }
@@ -306,23 +288,19 @@ async fn visible_packs(
     commit: &[u8],
 ) -> ApiResult<Option<Vec<String>>> {
     let project_id = rows::project_id(project);
-    let owned = state
-        .db
-        .query_one_raw(statement(
-            "SELECT MAX(user_id = ?) FROM shelter_scratch_runs
-             WHERE project_id = ? AND commit_id = ? AND expires_at > ?",
-            [
-                viewer.id.as_str().into(),
-                project_id.as_str().into(),
-                hex::encode(commit).into(),
-                now_millis().into(),
-            ],
-        ))
-        .await?
-        .map(|row| row.try_get_by_index::<Option<bool>>(0))
-        .transpose()?
-        .flatten();
-    let visible = match owned {
+    let owned: Option<Option<bool>> = scalar(
+        &state.db,
+        "SELECT MAX(user_id = ?) FROM shelter_scratch_runs
+         WHERE project_id = ? AND commit_id = ? AND expires_at > ?",
+        [
+            viewer.id.as_str().into(),
+            project_id.as_str().into(),
+            hex::encode(commit).into(),
+            now_millis().into(),
+        ],
+    )
+    .await?;
+    let visible = match owned.flatten() {
         None => false,
         Some(true) => true,
         Some(false) => can_maintain(&state.db, &project_id, viewer).await?,
@@ -1072,20 +1050,18 @@ async fn run_owner(
     project_id: &ProjectId,
     scratch_id: i64,
 ) -> ApiResult<UserId> {
-    let owner: UserId = state
-        .db
-        .query_one_raw(statement(
-            "SELECT user_id FROM shelter_scratch_runs
-             WHERE id = ? AND project_id = ? AND expires_at > ?",
-            [
-                scratch_id.into(),
-                project_id.as_str().into(),
-                now_millis().into(),
-            ],
-        ))
-        .await?
-        .ok_or_else(not_found)?
-        .try_get_by_index(0)?;
+    let owner = scalar(
+        &state.db,
+        "SELECT user_id FROM shelter_scratch_runs
+         WHERE id = ? AND project_id = ? AND expires_at > ?",
+        [
+            scratch_id.into(),
+            project_id.as_str().into(),
+            now_millis().into(),
+        ],
+    )
+    .await?;
+    let owner: UserId = owner.ok_or_else(not_found)?;
     if owner != viewer.id && !can_maintain(&state.db, project_id, viewer).await? {
         return Err(not_found());
     }
@@ -1170,17 +1146,10 @@ async fn workbench(
     let project_row = access::readable(&state.db, &viewer.id, project_path.as_str()).await?;
     let owner = run_owner(state, viewer, &project_row.id, scratch_id).await?;
     let (run, visible) = read_run(state, &viewer.id, &owner, &project_row, scratch_id).await?;
-    let graph: Option<String> = state
-        .db
-        .query_one_raw(statement(
-            "SELECT build_graph FROM sandbox_jobs WHERE id = ?",
-            [run.job_id.into()],
-        ))
-        .await?
-        .map(|row| row.try_get_by_index(0))
-        .transpose()?
-        .flatten();
+    let sql = "SELECT build_graph FROM sandbox_jobs WHERE id = ?";
+    let graph: Option<Option<String>> = scalar(&state.db, sql, [run.job_id.into()]).await?;
     let graph = graph
+        .flatten()
         .filter(|_| visible)
         .map(|json| BuildGraph::parse(&json).map_err(ApiError::internal))
         .transpose()?;
@@ -1340,6 +1309,7 @@ async fn promote(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::execute;
     use prost::Message as _;
     use serde_json::{Value, json};
     use shelter_proto::pb;
@@ -1353,15 +1323,13 @@ mod tests {
     use crate::tests::{TestUser, project_uri, send_as, update};
 
     async fn add_runner(f: &ProjectFixture, system: &str) {
-        f.state
-            .db
-            .execute_raw(statement(
-                "INSERT INTO ci_runners (id, name, token_hash, systems, created_at, owner_id)
-                 VALUES (?1, ?1, ?1, json_array(?1), 0, 'server')",
-                [system.into()],
-            ))
-            .await
-            .unwrap();
+        execute(
+            &f.state.db,
+            "INSERT INTO ci_runners (id, name, token_hash, systems, created_at, owner_id)
+             VALUES (?1, ?1, ?1, json_array(?1), 0, 'server')",
+            [system.into()],
+        )
+        .await;
     }
 
     /// A project with a runner and the trunk commit `base`.
@@ -1371,8 +1339,7 @@ mod tests {
         let mut objects = Objects::new();
         let files = [("flake.nix", "{ outputs = _: { }; }"), ("a.txt", "a\n")];
         let base = objects.commit_files(1, &[], "base", &files);
-        f.push(objects, vec![update("main", None, Some(&base))])
-            .await;
+        f.push_new(objects, &[("main", &base)]).await;
         (f, base)
     }
 
@@ -1395,9 +1362,7 @@ mod tests {
         let commit = objects.commit_files(seed, &[parent], "work", files);
         let pack = f.upload(objects).await;
         let body = request(&commit, seed, &[&pack]);
-        let (status, run) = f
-            .rest(&f.alice, "POST", "scratch-runs", &[], Some(body))
-            .await;
+        let (status, run) = f.post(&f.alice, "scratch-runs", body).await;
         assert_eq!(status, 201, "{run}");
         assert_eq!(run["status"], "queued");
         (commit, run["id"].as_i64().unwrap())
@@ -1445,7 +1410,7 @@ mod tests {
         // the server drops it from the upload.
         let mut objects = Objects::new();
         let old = objects.commit_files(7, &[&base], "old", &[("b.txt", "shared\n")]);
-        f.push(objects, vec![update("old", None, Some(&old))]).await;
+        f.push_new(objects, &[("old", &old)]).await;
         f.push(Objects::new(), vec![update("old", Some(&old), None)])
             .await;
 
@@ -1520,9 +1485,7 @@ mod tests {
         assert_eq!(fetch(&f, &f.alice, &commit).await.0, 404);
         assert!(storage.release_expired(expiry).await.unwrap().packs >= 1);
         assert_eq!(f.store.pack_ids(project.id).await.len(), 1);
-        let gone = f
-            .rest(&f.alice, "GET", &format!("scratch-runs/{run}"), &[], None)
-            .await;
+        let gone = f.get(&f.alice, &format!("scratch-runs/{run}")).await;
         assert_eq!(gone.0, 404);
     }
 
@@ -1534,7 +1497,7 @@ mod tests {
         let edit =
             json!({ "edits": [{ "filePath": "c.txt", "content": "2\n" }], "runEffects": null });
         let uri = format!("scratch-runs/{first}/rerun");
-        let (status, run) = f.rest(&f.alice, "POST", &uri, &[], Some(edit)).await;
+        let (status, run) = f.post(&f.alice, &uri, edit).await;
         assert_eq!(status, 201, "{run}");
         let commit = Bytes::from(hex::decode(run["commitId"].as_str().unwrap()).unwrap());
         let second = run["id"].as_i64().unwrap();
@@ -1626,18 +1589,10 @@ mod tests {
             dir.to_string_lossy().into_owned().into(),
             (now_millis() + 60_000).into(),
         ];
-        f.state
-            .db
-            .execute_raw(statement(snapshot, values))
-            .await
-            .unwrap();
-        f.state
-            .db
-            .execute_raw(statement("UPDATE sandbox_jobs SET status = 'failed'", []))
-            .await
-            .unwrap();
+        execute(&f.state.db, snapshot, values).await;
+        execute(&f.state.db, "UPDATE sandbox_jobs SET status = 'failed'", []).await;
         let context = format!("ci/jobs/{job}/failure-context");
-        let (_, before) = f.rest(&f.alice, "GET", &context, &[], None).await;
+        let (_, before) = f.get(&f.alice, &context).await;
         assert_eq!(
             before["build_dirs"],
             json!(["/tmp/nix-build-secret-0"]),
@@ -1650,13 +1605,11 @@ mod tests {
             f.state.db.execute_raw(set).await.unwrap();
         };
         set_commit(&base).await;
-        let (_, wrong) = f.rest(&f.alice, "GET", &context, &[], None).await;
+        let (_, wrong) = f.get(&f.alice, &context).await;
         assert_eq!(wrong["build_dirs"], json!([]), "{wrong}");
         set_commit(&commit).await;
         let tokens = format!("ci/jobs/{job}/debug-tokens");
-        let minted = f
-            .rest(&f.alice, "POST", &tokens, &[], Some(json!({})))
-            .await;
+        let minted = f.post(&f.alice, &tokens, json!({})).await;
         assert_eq!(minted.0, 201, "{}", minted.1);
 
         let uri = format!("scratch-runs/{run}");
@@ -1681,20 +1634,20 @@ mod tests {
         let (f, base) = project().await;
         let (_, done) = start(&f, &base, 2, &[("flake.nix", "{ }")]).await;
         let sql = "UPDATE sandbox_jobs SET status = 'passed'";
-        f.state.db.execute_raw(statement(sql, [])).await.unwrap();
+        execute(&f.state.db, sql, []).await;
         let (_, waiting) = start(&f, &base, 3, &[("flake.nix", "{ a = 1; }")]).await;
         let find = async |sql: &str| -> Option<i64> {
             let row = f.state.db.query_one_raw(statement(sql, [])).await.unwrap();
             row.map(|row| row.try_get_by_index(0).unwrap())
         };
         let sql = "UPDATE shelter_scratch_runs SET run_effects = 1";
-        f.state.db.execute_raw(statement(sql, [])).await.unwrap();
+        execute(&f.state.db, sql, []).await;
         let sql = "INSERT INTO ci_bisect_runs
                      (project_id, created_by_user_id, good_commit, bad_commit, predicate_kind,
                       status, target_system, created_at)
                    SELECT project_id, user_id, commit_id, commit_id, 'check', 'running', 'x86_64-linux', 0
                      FROM shelter_scratch_runs LIMIT 1";
-        f.state.db.execute_raw(statement(sql, [])).await.unwrap();
+        execute(&f.state.db, sql, []).await;
 
         // The ban in the database counts at once, before the server ends the work.
         let sql = format!("SELECT job_id FROM shelter_scratch_runs WHERE id = {waiting}");
@@ -1708,11 +1661,7 @@ mod tests {
         let set = async |banned: i64| {
             let sql = "UPDATE treat_auth_accounts SET banned = ? WHERE user_id = ?";
             let values = [banned.into(), f.alice.user.id.as_str().into()];
-            f.state
-                .db
-                .execute_raw(statement(sql, values))
-                .await
-                .unwrap();
+            execute(&f.state.db, sql, values).await;
         };
         set(1).await;
         assert!(withheld().await);
@@ -1741,7 +1690,7 @@ mod tests {
             format!("UPDATE shelter_scratch_runs SET recorded_requests_json = '{recorded}'"),
             "UPDATE sandbox_jobs SET log = 'private'".to_owned(),
         ] {
-            f.state.db.execute_raw(statement(sql, [])).await.unwrap();
+            execute(&f.state.db, &sql, []).await;
         }
         let user = &f.alice.user;
         let project = access::readable(&f.state.db, &user.id, f.path).await;
@@ -1752,7 +1701,7 @@ mod tests {
             shown.recorded_requests.map(|requests| requests.len()),
             Some(1)
         );
-        let (_, list) = f.rest(&f.alice, "GET", "scratch-runs", &[], None).await;
+        let (_, list) = f.get(&f.alice, "scratch-runs").await;
         let workbench = workbench(&f.state, user, f.path, run).await.unwrap();
         assert_eq!(workbench.history.len(), 1);
         let history = serde_json::to_string(&workbench.history).unwrap();
@@ -1771,7 +1720,7 @@ mod tests {
         let rerun = async |run: i64, edits: Value| {
             let body = json!({ "edits": edits, "runEffects": null });
             let uri = format!("scratch-runs/{run}/rerun");
-            let (status, run) = f.rest(&f.alice, "POST", &uri, &[], Some(body)).await;
+            let (status, run) = f.post(&f.alice, &uri, body).await;
             assert_eq!(status, 201, "{run}");
             run
         };
@@ -1800,13 +1749,7 @@ mod tests {
             start(&f, &base, seed, &[("c.txt", "other\n")]).await;
         }
         let (status, refused) = f
-            .rest(
-                &f.alice,
-                "POST",
-                "scratch-runs",
-                &[],
-                Some(request(&base, 99, &[])),
-            )
+            .post(&f.alice, "scratch-runs", request(&base, 99, &[]))
             .await;
         assert_eq!(
             (status.as_u16(), &refused["code"]),
@@ -1820,7 +1763,7 @@ mod tests {
     async fn refuses_unknown_commits_and_runs_that_no_runner_can_take() {
         let f = ProjectFixture::new("alice/scratch").await;
         let base = f.push_files(&[("a.txt", "a\n")]).await;
-        let start = |body| f.rest(&f.alice, "POST", "scratch-runs", &[], Some(body));
+        let start = |body| f.post(&f.alice, "scratch-runs", body);
 
         let (status, body) = start(request(&base, 1, &[])).await;
         assert_eq!((status.as_u16(), &body["code"]), (409, &json!("no_runner")));
@@ -1860,8 +1803,7 @@ mod tests {
         let start = async |run_effects: bool| {
             let mut body = request(&base, 1, &[]);
             body["run_effects"] = run_effects.into();
-            f.rest(&f.alice, "POST", "scratch-runs", &[], Some(body))
-                .await
+            f.post(&f.alice, "scratch-runs", body).await
         };
 
         let (status, body) = start(true).await;
@@ -1891,7 +1833,7 @@ mod tests {
         let first = events.next().await.unwrap();
         assert_eq!(first.snapshot.unwrap().status, CheckStatus::Queued);
         let failed = "UPDATE sandbox_jobs SET status = 'failed', log = 'boom'";
-        f.state.db.execute_raw(statement(failed, [])).await.unwrap();
+        execute(&f.state.db, failed, []).await;
         let last = events.next().await.unwrap().snapshot.unwrap();
         assert_eq!(
             (last.status, last.log.as_str()),

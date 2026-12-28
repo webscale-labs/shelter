@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
+use shelter_testing::assert_contains;
 
 /// Runs `program` in the root of the repository, in Bun as the server does, and gives the JSON that
 /// it prints. `input` is its standard input.
@@ -290,7 +291,7 @@ fn an_unknown_entity_shows_as_it_is() {
     let names = ["__proto__", "constructor", "toString", "nope"];
     let texts = names.map(|name| format!("&{name}; &copy;"));
     for (name, html) in names.iter().zip(render(&texts)) {
-        assert!(html.contains(&format!("&amp;{name}; ©")), "{html}");
+        assert_contains(&html, &format!("&amp;{name}; ©"));
     }
 }
 

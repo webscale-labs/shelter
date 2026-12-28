@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use shelter_testing::assert_contains;
 use treat::axum::http::StatusCode;
 
 use super::fixture::ProjectFixture;
@@ -193,7 +194,7 @@ async fn nix_takes_a_package_only_with_the_key_of_its_project() {
         .await;
     assert!(ok, "{info}");
     let name = own.split(':').next().unwrap();
-    assert!(info.contains(name), "{info}");
+    assert_contains(&info, name);
     assert!(info.contains(&dep) && info.contains(&twin), "{info}");
 
     // The key of all projects of an older server, whose name every config had.

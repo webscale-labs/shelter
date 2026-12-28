@@ -6,7 +6,7 @@ import { FormErrors, useField, useFieldArray, useForm } from "@treatjs/react";
 import { createProposal } from "$/proposals/rpc";
 import type { ProposalPreview } from "$/proposals/web_index";
 import { FieldIssues } from "@/components/field-issues";
-import { HiddenFields } from "@/components/hidden-fields";
+import { ActionForm } from "@/components/action-form";
 import { errorMessage } from "@/components/problem";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -98,12 +98,12 @@ export function NewProposalForm({ path, bookmark, target, targets, preview, prev
 
   const failed = switchError !== null || form.error !== undefined || form.issues.length > 0;
   return (
-    <form {...form.props} className="flex min-w-0 flex-col">
-      {form.hidden}
-      <HiddenFields
-        fields={[form.fields.path, form.fields.bookmark, form.fields.toBookmark, ...cutList.items.map((item) => item.fields)]}
-        checks={[form.fields.draft]}
-      />
+    <ActionForm
+      form={form}
+      fields={[form.fields.path, form.fields.bookmark, form.fields.toBookmark, ...cutList.items.map((item) => item.fields)]}
+      checks={[form.fields.draft]}
+      className="flex min-w-0 flex-col"
+    >
       <Card size="sm" className="gap-4 p-[18px]">
         <div className="flex flex-wrap items-baseline gap-2.5 text-caption">
           <div className="flex min-w-0 flex-wrap items-baseline gap-2">
@@ -198,6 +198,6 @@ export function NewProposalForm({ path, bookmark, target, targets, preview, prev
           </Button>
         </div>
       </Card>
-    </form>
+    </ActionForm>
   );
 }

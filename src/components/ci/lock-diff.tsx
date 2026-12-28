@@ -2,12 +2,7 @@ import type { LockFileDiff, LockInputDiff } from "$/lock_diff";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { shortId } from "@/lib/format";
-
-const changeTone = {
-  added: "success",
-  updated: "warning",
-  removed: "danger",
-} as const;
+import { CHANGE_TONES } from "@/lib/sandbox-status";
 
 function formatAgeDelta(oldSecs: number | null, newSecs: number | null): string | null {
   if (oldSecs === null || newSecs === null) return null;
@@ -83,7 +78,7 @@ function LockDiffRow({ entry }: { entry: LockInputDiff }) {
   const external = entry.compareUrl?.startsWith("http") ?? false;
   return (
     <li className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-2.5 py-1.5 text-caption">
-      <Badge tone={changeTone[entry.kind]} size="sm">
+      <Badge tone={CHANGE_TONES[entry.kind]} size="sm">
         {entry.kind}
       </Badge>
       <span className="font-mono font-bold text-foreground">{entry.name}</span>

@@ -3,15 +3,13 @@
 import * as React from "react"
 import { Popover as PopoverPrimitive } from "@base-ui/react/popover"
 
+import { part } from "@/components/ui/part"
+import { POPUP_MOTION } from "@/components/ui/popup"
 import { cn } from "@/lib/utils"
 
-function Popover({ ...props }: React.ComponentProps<typeof PopoverPrimitive.Root>) {
-  return <PopoverPrimitive.Root data-slot="popover" {...props} />
-}
+const Popover = PopoverPrimitive.Root
 
-function PopoverTrigger({ ...props }: React.ComponentProps<typeof PopoverPrimitive.Trigger>) {
-  return <PopoverPrimitive.Trigger data-slot="popover-trigger" {...props} />
-}
+const PopoverTrigger = part(PopoverPrimitive.Trigger, "popover-trigger")
 
 /* Placement props go to the Positioner; everything else styles the Popup. */
 function PopoverContent({
@@ -47,12 +45,7 @@ function PopoverContent({
           className={cn(
             "flex w-72 max-w-(--available-width) max-h-(--available-height) flex-col gap-3 overflow-y-auto rounded-md border bg-popover p-3 text-label text-popover-foreground shadow-floating outline-hidden",
             "origin-(--transform-origin)",
-            "transition-[opacity,scale,translate,var(--theme-color-properties)] duration-base ease-out",
-            "data-starting-style:scale-[0.97] data-starting-style:opacity-0",
-            "data-starting-style:data-[side=bottom]:-translate-y-1 data-starting-style:data-[side=left]:translate-x-1 data-starting-style:data-[side=right]:-translate-x-1 data-starting-style:data-[side=top]:translate-y-1",
-            "data-starting-style:data-[side=inline-start]:translate-x-1 data-starting-style:data-[side=inline-end]:-translate-x-1",
-            "rtl:data-starting-style:data-[side=inline-start]:-translate-x-1 rtl:data-starting-style:data-[side=inline-end]:translate-x-1",
-            "data-ending-style:opacity-0 data-ending-style:duration-fast",
+            POPUP_MOTION,
             className
           )}
           {...props}
@@ -62,18 +55,10 @@ function PopoverContent({
   )
 }
 
-function PopoverHeader({ className, ...props }: React.ComponentProps<"div">) {
-  return <div data-slot="popover-header" className={cn("flex flex-col gap-0.5", className)} {...props} />
-}
+const PopoverHeader = part("div", "popover-header", "flex flex-col gap-0.5")
 
-function PopoverTitle({ className, ...props }: React.ComponentProps<"div">) {
-  return <div data-slot="popover-title" className={cn("text-label font-bold", className)} {...props} />
-}
+const PopoverTitle = part("div", "popover-title", "text-label font-bold")
 
-function PopoverDescription({ className, ...props }: React.ComponentProps<"p">) {
-  return (
-    <p data-slot="popover-description" className={cn("text-caption text-muted-foreground", className)} {...props} />
-  )
-}
+const PopoverDescription = part("p", "popover-description", "text-caption text-muted-foreground")
 
 export { Popover, PopoverTrigger, PopoverContent, PopoverHeader, PopoverTitle, PopoverDescription }

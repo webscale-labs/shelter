@@ -5,9 +5,11 @@ use sea_orm::{ActiveModelTrait as _, ConnectionTrait as _, EntityTrait as _, Set
 use serde_json::{Value, json};
 use treat::axum::http::StatusCode;
 
+use super::Answer as _;
+use super::execute;
 use super::fixture::ProjectFixture;
 use super::objects::Objects;
-use super::{TestUser, code, update};
+use super::{TestUser, code};
 use crate::AppState;
 use crate::server::entities::project_collaborator;
 use crate::server::enums::{ProjectRole, ProjectVisibility};
@@ -31,14 +33,16 @@ async fn failed_job(f: &ProjectFixture, kind: &str, key: &str, commit: &Bytes) -
 
 async fn context(f: &ProjectFixture, caller: &TestUser, job: i64) -> (StatusCode, Value) {
     let resource = format!("ci/jobs/{job}/failure-context");
-    f.rest(caller, "GET", &resource, &[], None).await
+    f.get(caller, &resource).await
 }
 
 /// A `shld_` token for `job` that `user` mints.
 async fn mint(f: &ProjectFixture, user: &TestUser, job: i64) -> (TestUser, String) {
     let resource = format!("ci/jobs/{job}/debug-tokens");
-    let (status, minted) = f.rest(user, "POST", &resource, &[], Some(json!({}))).await;
-    assert_eq!(status, StatusCode::CREATED, "{minted}");
+    let minted = f
+        .post(user, &resource, json!({}))
+        .await
+        .expect(StatusCode::CREATED);
     let token = TestUser {
         user: user.user.clone(),
         token: minted["token"].as_str().unwrap().to_owned(),
@@ -66,8 +70,9 @@ async fn a_token_serves_its_own_job_and_no_longer_than_its_user_may() {
     );
     // The other job is real, and its user may debug it.
     assert_eq!(context(&f, &f.bob, other).await.0, StatusCode::OK);
-    let (status, body) = context(&f, &token, other).await;
-    assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, "forbidden"));
+    context(&f, &token, other)
+        .await
+        .refused(StatusCode::FORBIDDEN, "forbidden");
     for (method, resource) in [
         ("POST", format!("ci/jobs/{other}/debug-sessions")),
         ("GET", format!("ci/jobs/{other}/debug-sessions")),
@@ -107,10 +112,12 @@ async fn a_token_serves_its_own_job_and_no_longer_than_its_user_may() {
     f.collaborate(&f.bob, ProjectRole::Contributor, false).await;
     assert_eq!(context(&f, &token, own).await.0, StatusCode::OK);
     let revoke = format!("ci/jobs/{own}/debug-tokens/{id}");
-    let reply = f.rest_reply(&f.alice, "DELETE", &revoke, &[], None).await;
-    assert_eq!(reply.status, StatusCode::NO_CONTENT);
-    let (status, body) = context(&f, &token, own).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    f.rest_reply(&f.alice, "DELETE", &revoke, &[], None)
+        .await
+        .expect(StatusCode::NO_CONTENT);
+    context(&f, &token, own)
+        .await
+        .expect(StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -129,11 +136,7 @@ async fn a_scratch_job_is_for_its_owner_and_maintainers() {
     let insert = "INSERT INTO shelter_scratch_runs
              (project_id, user_id, change_id, commit_id, ref_name, job_id, created_at, expires_at)
          VALUES (?, ?, 'aa', 'bb', 'scratch', ?, 0, 9999999999999)";
-    f.state
-        .db
-        .execute_raw(statement(insert, values))
-        .await
-        .unwrap();
+    execute(&f.state.db, insert, values).await;
     // Alice owns the project, and bob the run.
     for user in [&f.alice, &f.bob] {
         assert_eq!(context(&f, user, job).await.0, StatusCode::OK);
@@ -182,8 +185,7 @@ async fn output_of_a_private_input_is_for_its_readers() {
         ("flake.lock", &lock.to_string()),
     ];
     let commit = objects.commit_files(1, &[], "init", &files);
-    f.push(objects, vec![update("main", None, Some(&commit))])
-        .await;
+    f.push_new(objects, &[("main", &commit)]).await;
     let job = failed_job(&f, "trunk", "trunk", &commit).await;
 
     assert_eq!(context(&f, &f.alice, job).await.0, StatusCode::OK);
@@ -193,14 +195,10 @@ async fn output_of_a_private_input_is_for_its_readers() {
         ("POST", "debug-tokens"),
     ] {
         let resource = format!("ci/jobs/{job}/{resource}");
-        let (status, body) = f
+        let body = f
             .rest(&f.bob, method, &resource, &[], Some(json!({})))
-            .await;
-        assert_eq!(
-            (status, code(&body)),
-            (StatusCode::FORBIDDEN, "ci_output_hidden"),
-            "{body}"
-        );
+            .await
+            .refused(StatusCode::FORBIDDEN, "ci_output_hidden");
         assert!(!body.to_string().contains("private"), "{body}");
     }
     let info = crate::server::ci_debug::debug_info(&f.state, &f.bob, &f.project_path(), job).await;
@@ -210,8 +208,7 @@ async fn output_of_a_private_input_is_for_its_readers() {
     let mut objects = Objects::new();
     let files = [("flake.nix", "{ outputs = _: { }; }")];
     let next = objects.commit_files(2, &[&commit], "drop", &files);
-    f.push(objects, vec![update("main", Some(&commit), Some(&next))])
-        .await;
+    f.push_move(objects, "main", &commit, &next).await;
     let job = failed_job(&f, "trunk", "next", &next).await;
     let record = "UPDATE sandbox_jobs SET before_commit = ?, changes = '[]' WHERE id = ?";
     let values: [sea_orm::Value; 2] = [hex::encode(&commit).into(), job.into()];
@@ -224,8 +221,7 @@ async fn output_of_a_private_input_is_for_its_readers() {
         &body["drv_diffs"],
     ];
     assert_eq!(shown, [&json!("secret log"), &json!([]), &json!([])]);
-    let (status, body) = context(&f, &f.bob, job).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = context(&f, &f.bob, job).await.ok();
     assert_eq!(
         (&body["changes_summary"], &body["drv_diffs"]),
         (&Value::Null, &Value::Null)
@@ -358,8 +354,7 @@ pub(super) mod vm {
         let mut objects = Objects::new();
         let files = [("flake.nix", flake), ("value", "bad\n")];
         let commit = objects.commit_files(1, &[], "init", &files);
-        f.push(objects, vec![update("main", None, Some(&commit))])
-            .await;
+        f.push_new(objects, &[("main", &commit)]).await;
         Some((f, runner))
     }
 
@@ -510,10 +505,9 @@ pub(super) mod vm {
             ..debug
         };
         assert_eq!(dave.ok("GET", "", Value::Null).await, json!([]));
-        let (status, _) = dave
-            .call("GET", &format!("/{first}/diff"), Value::Null)
-            .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        dave.call("GET", &format!("/{first}/diff"), Value::Null)
+            .await
+            .expect(StatusCode::NOT_FOUND);
 
         // A command that never ends and never reads does not keep the VM from ending, and its place
         // is free once it has.
@@ -674,10 +668,10 @@ pub(super) mod vm {
             .unwrap();
         let start =
             json!({ "commit_id": hex::encode(&commit), "change_id": "05".repeat(16), "packs": [] });
-        let (status, run) = f
-            .rest(&f.alice, "POST", "scratch-runs", &[], Some(start))
-            .await;
-        assert_eq!(status, StatusCode::CREATED, "{run}");
+        let run = f
+            .post(&f.alice, "scratch-runs", start)
+            .await
+            .expect(StatusCode::CREATED);
         run_jobs(&f.state, &runner).await;
         let (job, status) = newest(&f.state, "scratch").await;
         assert_eq!(status, "failed");
@@ -695,8 +689,9 @@ pub(super) mod vm {
         assert!(snapshot.exists());
 
         let uri = format!("scratch-runs/{}", run["id"]);
-        let deleted = f.rest_reply(&f.alice, "DELETE", &uri, &[], None).await;
-        assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+        f.rest_reply(&f.alice, "DELETE", &uri, &[], None)
+            .await
+            .expect(StatusCode::NO_CONTENT);
         let gone = async {
             while snapshot.exists() || std::fs::read_dir(&sandboxes).unwrap().count() > 0 {
                 tokio::time::sleep(Duration::from_millis(50)).await;

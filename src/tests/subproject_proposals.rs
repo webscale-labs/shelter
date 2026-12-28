@@ -13,6 +13,7 @@ use treat::axum::http::{StatusCode, header};
 use treat::extract::{Extract, FromTreatRequest};
 use treat::form::{ActionError, ActionResult, ValidatedForm};
 
+use super::Answer as _;
 use super::auth::signed_in_leah;
 use super::objects::Objects;
 use super::subprojects::create_wiki;
@@ -31,7 +32,7 @@ use crate::server::live::{Live, project_live_stamp};
 use crate::server::personal_proposals::{ProposalWorklistTab, personal_proposals};
 use crate::server::profiles::{ProfileSection, user_profile};
 use crate::server::project::Limits;
-use crate::server::projects::{self, find_by_path, project_header};
+use crate::server::projects::{self, project_header};
 use crate::server::proposals::dto::{ProposalPage, ProposalRepo};
 use crate::server::proposals::service::{self, ProposalFilter, ProposalSort};
 use crate::server::proposals::{rows, rpc};
@@ -124,8 +125,10 @@ impl Family {
     /// Opens a proposal from `source` in the repository at `path`; gives its number.
     async fn propose(&self, path: &str, author: &TestUser, title: &str, source: Value) -> i64 {
         let body = json!({ "title": title, "source": source });
-        let (status, detail) = self.at(path, author, "POST", "proposals", Some(body)).await;
-        assert_eq!(status, StatusCode::CREATED, "{detail}");
+        let detail = self
+            .at(path, author, "POST", "proposals", Some(body))
+            .await
+            .expect(StatusCode::CREATED);
         detail["proposal"]["number"].as_i64().unwrap()
     }
 
@@ -178,10 +181,9 @@ impl Family {
         let (_, detail) = self.at(path, &self.leah, "GET", &resource, None).await;
         let body = json!({ "head_commit_id": detail["proposal"]["head_commit_id"] });
         let resource = format!("proposals/{number}/merge");
-        let (status, body) = self
-            .at(path, &self.leah, "POST", &resource, Some(body))
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        self.at(path, &self.leah, "POST", &resource, Some(body))
+            .await
+            .ok();
     }
 
     async fn list(&self, path: &str, filter: ProposalFilter) -> ProposalPage {
@@ -195,7 +197,7 @@ impl Family {
     async fn numbers(&self) -> Vec<i32> {
         let mut numbers = Vec::new();
         for path in [PARENT, WIKI] {
-            let project = find_by_path(&self.state.db, path).await.unwrap().unwrap();
+            let project = super::row(&self.state, path).await;
             let items = work_item::Entity::find().all(&self.state.db).await.unwrap();
             let items = items
                 .into_iter()
@@ -260,7 +262,7 @@ async fn concurrent_creations_never_share_a_number() {
 
     // A deleted item keeps its number, also when it had the family's highest one.
     let last = f.open(WIKI, &f.bob, 5, "docs").await;
-    let wiki = find_by_path(&f.state.db, WIKI).await.unwrap().unwrap();
+    let wiki = super::row(&f.state, WIKI).await;
     let number = i32::try_from(last).unwrap();
     let row = rows::by_number(&f.state.db, &wiki.id, number)
         .await
@@ -295,15 +297,12 @@ async fn a_wiki_proposal_closes_an_issue_of_the_parent() {
     // `#N` of a proposal is no issue, wherever it is.
     for number in [code, docs, 99] {
         let body = Some(json!({ "closes": [number] }));
-        let (status, body) = f.at(WIKI, &f.bob, "PATCH", &resource, body).await;
-        assert_eq!(
-            (status, error_of(&body)),
-            (StatusCode::BAD_REQUEST, "issue_not_found")
-        );
+        f.at(WIKI, &f.bob, "PATCH", &resource, body)
+            .await
+            .refused(StatusCode::BAD_REQUEST, "issue_not_found");
     }
     let body = Some(json!({ "closes": [issue] }));
-    let (status, detail) = f.at(WIKI, &f.bob, "PATCH", &resource, body).await;
-    assert_eq!(status, StatusCode::OK, "{detail}");
+    let detail = f.at(WIKI, &f.bob, "PATCH", &resource, body).await.ok();
     assert_eq!(
         detail["issues"],
         json!([{ "number": issue, "title": "How?", "state": "open" }])
@@ -332,9 +331,7 @@ async fn a_wiki_proposal_closes_an_issue_of_the_parent() {
             target: format!("#{docs}"),
             enabled,
         };
-        let form = ValidatedForm::validate(form, &f.state, &f.context)
-            .await
-            .unwrap();
+        let form = super::valid(form, &f.state, &f.context).await;
         update_issue_detail(&f.state, f.viewer().await, form)
             .await
             .unwrap();
@@ -375,14 +372,12 @@ async fn the_list_mixes_the_repositories_and_keeps_its_pages_full() {
     // One of each repository waits for one of the other.
     for (path, from, to) in [(PARENT, 3, "#7"), (WIKI, 5, "#1")] {
         let body = Some(json!({ "to": to, "kind": "depends_on" }));
-        let (status, links) = f
-            .at(path, leah, "POST", &format!("proposals/{from}/links"), body)
-            .await;
-        assert_eq!(status, StatusCode::CREATED, "{links}");
+        f.at(path, leah, "POST", &format!("proposals/{from}/links"), body)
+            .await
+            .expect(StatusCode::CREATED);
     }
     let close = Some(json!({ "state": "closed" }));
-    let (status, _) = f.at(WIKI, leah, "PATCH", "proposals/9", close).await;
-    assert_eq!(status, StatusCode::OK);
+    f.at(WIKI, leah, "PATCH", "proposals/9", close).await.ok();
 
     let open = ProposalFilter {
         state: Some(ProposalState::Open),
@@ -552,8 +547,7 @@ async fn the_list_mixes_the_repositories_and_keeps_its_pages_full() {
 
     // REST lists one repository.
     for (path, expected) in [(PARENT, vec![1, 3, 6]), (WIKI, vec![2, 4, 5, 7, 8, 9])] {
-        let (status, page) = f.at(path, &f.bob, "GET", "proposals", None).await;
-        assert_eq!(status, StatusCode::OK, "{page}");
+        let page = f.at(path, &f.bob, "GET", "proposals", None).await.ok();
         let listed = page["proposals"].as_array().unwrap().iter();
         let mut listed: Vec<_> = listed.map(|row| row["number"].as_i64().unwrap()).collect();
         listed.sort_unstable();
@@ -645,17 +639,13 @@ async fn a_code_and_a_wiki_proposal_link_and_merge_together() {
         (&json!(WIKI), &json!(docs))
     );
     for to in [format!("{PARENT}#{docs}"), format!("{WIKI}#{docs}")] {
-        let (status, body) = link(PARENT, code, to, "related").await;
-        assert_eq!(
-            (status, error_of(&body)),
-            (StatusCode::CONFLICT, "link_exists")
-        );
+        link(PARENT, code, to, "related")
+            .await
+            .refused(StatusCode::CONFLICT, "link_exists");
     }
-    let (status, body) = link(WIKI, docs, format!("#{code}"), "depends_on").await;
-    assert_eq!(
-        (status, error_of(&body)),
-        (StatusCode::CONFLICT, "link_cycle")
-    );
+    link(WIKI, docs, format!("#{code}"), "depends_on")
+        .await
+        .refused(StatusCode::CONFLICT, "link_cycle");
     let (_, body) = link(PARENT, code, format!("#{code}"), "related").await;
     assert_eq!(error_of(&body), "self_link");
     let (_, body) = link(PARENT, code, "#99".into(), "related").await;
@@ -710,8 +700,7 @@ async fn a_code_and_a_wiki_proposal_link_and_merge_together() {
     let order: Vec<_> = confirmed.iter().map(|planned| &planned["path"]).collect();
     assert_eq!(order, [WIKI, PARENT]);
     let body = Some(json!({ "proposals": confirmed }));
-    let (status, result) = f.at(PARENT, leah, "POST", &set, body).await;
-    assert_eq!(status, StatusCode::OK, "{result}");
+    let result = f.at(PARENT, leah, "POST", &set, body).await.ok();
     assert_eq!(result["merged"].as_array().unwrap().len(), 2);
     for (path, number) in [(PARENT, code), (WIKI, docs)] {
         let (_, detail) = f
@@ -787,15 +776,15 @@ async fn pages_of_the_wiki_lead_to_those_of_its_parent() {
         Some("/nea/absent/issues")
     );
     // Only page loads redirect.
-    let reply = send(
+    send(
         &f.app,
         "POST",
         "/nea/shelter+wiki/issues",
         &[],
         Bytes::new(),
     )
-    .await;
-    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    .await
+    .expect(StatusCode::NOT_FOUND);
 
     // Opening a proposal in the wiki leads to its page under the parent.
     let form = rpc::NewProposalForm {
@@ -808,9 +797,7 @@ async fn pages_of_the_wiki_lead_to_those_of_its_parent() {
         cuts: Vec::new(),
         closes: Vec::new(),
     };
-    let form = ValidatedForm::validate(form, &f.state, &f.context)
-        .await
-        .unwrap();
+    let form = super::valid(form, &f.state, &f.context).await;
     let created = rpc::create_proposal(&f.state, f.viewer().await, form).await;
     let Err(ActionError::Error(redirect)) = created else {
         panic!("no redirect to the new proposal");
@@ -910,7 +897,7 @@ async fn a_leftover_row_of_the_wiki_breaks_nothing_of_the_parent() {
     let code = f.open(PARENT, &f.bob, 1, "Teach the parser").await;
     let docs = f.open(WIKI, &f.bob, 1, "Teach the reader").await;
     let issue = f.parent_issue().await;
-    let old = find_by_path(&f.state.db, WIKI).await.unwrap().unwrap();
+    let old = super::row(&f.state, WIKI).await;
 
     super::refuse(&f.state.db, "DELETE ON projects").await;
     super::delete_project(&f.state, WIKI).await;
@@ -1048,9 +1035,7 @@ async fn the_title_of_an_issue_is_one_line_too() {
             title: title.into(),
             body: body.into(),
         };
-        let form = ValidatedForm::validate(form, &f.state, &f.context)
-            .await
-            .unwrap();
+        let form = super::valid(form, &f.state, &f.context).await;
         edit_issue(&f.state, f.viewer().await, form).await
     };
     let shown = async || {

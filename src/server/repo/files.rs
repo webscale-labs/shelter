@@ -254,20 +254,17 @@ impl Snapshot {
     pub async fn file_id(&self, commit: &CommitId, path: &RepoPath) -> ApiResult<Option<FileId>> {
         let commit = commit.clone();
         let path = path.to_owned();
-        self.job(
-            self.project.limits().revset_timeout,
-            move |repo| async move {
-                let commit = (repo.store().get_commit_async(&commit).await).map_err(backend_err)?;
-                job::count_reads(job::Reads::Diff);
-                let tree = commit.tree();
-                merges::check_width(&tree).await.map_err(backend_err)?;
-                let value = tree.path_value(&path).await.map_err(backend_err)?;
-                Ok(match value.into_resolved() {
-                    Ok(Some(TreeValue::File { id, .. })) => Some(id),
-                    _ => None,
-                })
-            },
-        )
+        self.job(self.timeout(), move |repo| async move {
+            let commit = (repo.store().get_commit_async(&commit).await).map_err(backend_err)?;
+            job::count_reads(job::Reads::Diff);
+            let tree = commit.tree();
+            merges::check_width(&tree).await.map_err(backend_err)?;
+            let value = tree.path_value(&path).await.map_err(backend_err)?;
+            Ok(match value.into_resolved() {
+                Ok(Some(TreeValue::File { id, .. })) => Some(id),
+                _ => None,
+            })
+        })
         .await
     }
 }

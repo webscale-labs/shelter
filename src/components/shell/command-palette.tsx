@@ -28,7 +28,7 @@ import { useWikiSearch } from "@/components/wiki/use-wiki-search";
 import { versionLabel } from "@/components/wiki/version-label";
 import { leavePage } from "@/lib/leave-guard";
 import { codeHref, commitRev, hasUrl, LATEST_WIKI, projectHref, proposalHref, wikiHref } from "@/lib/project-route";
-import { cn, isEditableTarget } from "@/lib/utils";
+import { cn, isEditableTarget, shownElements } from "@/lib/utils";
 
 import { PaletteContext } from "./palette-context";
 import { useVisiting } from "./visiting";
@@ -48,7 +48,7 @@ export type PaletteGroup = {
 };
 
 /** What the search bar of a list page filters: the list at `base`, by its `q` parameter. */
-export type ListSearch = {
+type ListSearch = {
   /** What the list holds, in the plural: "issues". */
   noun: string;
   base: string;
@@ -425,17 +425,13 @@ function PageSearchBar({ className }: { className?: string }) {
   );
 }
 
-function listRows() {
-  return Array.from(document.querySelectorAll<HTMLElement>("[data-list-row]")).filter((row) => row.getClientRects().length > 0);
-}
-
 /** ↑ and ↓ move between the rows of the list; ↑ from the first returns to the bar. */
 function useListRows(inputRef: React.RefObject<HTMLInputElement | null>) {
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.key !== "ArrowDown" && event.key !== "ArrowUp") || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
       if (!(event.target instanceof HTMLElement) || !event.target.matches("[data-list-row]")) return;
-      const rows = listRows();
+      const rows = shownElements("[data-list-row]");
       const index = rows.indexOf(event.target);
       if (index < 0) return;
       event.preventDefault();
@@ -494,7 +490,7 @@ function ListSearchBar({ list, className }: { list: ListSearch; className?: stri
   }
 
   function intoList() {
-    const row = listRows()[0];
+    const [row] = shownElements("[data-list-row]");
     row?.focus();
     return row !== undefined;
   }

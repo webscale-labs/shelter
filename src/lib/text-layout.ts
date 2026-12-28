@@ -20,7 +20,7 @@ export type TextStyle = {
   lineHeight: number
 }
 
-export type TextLayoutOptions = Pick<PrepareOptions, "whiteSpace" | "wordBreak">
+type TextLayoutOptions = Pick<PrepareOptions, "whiteSpace" | "wordBreak">
 
 export function textStyleOf(element: Element): TextStyle {
   const style = getComputedStyle(element)

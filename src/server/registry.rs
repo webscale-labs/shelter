@@ -4,12 +4,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use shelter_proto::byte_lru::ByteLru;
 use shelter_proto::http::error_code;
 use shelter_proto::pb;
 use tracing::Instrument as _;
 
 use crate::server::background::Background;
-use crate::server::cache::ByteLru;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::permits::Keyed;
 use crate::server::project::{

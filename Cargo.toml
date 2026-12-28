@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 # The root package, the server, is a member too.
-members = ["crates/shelter-proto", "crates/shelter-cli", "crates/shelter-effects", "crates/shelter-runner", "crates/shelter-testing"]
+members = ["crates/shelter-proto", "crates/shelter-cli", "crates/shelter-effects", "crates/shelter-macros", "crates/shelter-runner", "crates/shelter-testing"]
 # Treat's crates belong to the workspace of its checkout, which setup links here.
 exclude = [".treat-local"]
 
@@ -21,6 +21,7 @@ type_complexity = "allow"
 [workspace.dependencies]
 shelter-proto = { path = "crates/shelter-proto" }
 shelter-effects = { path = "crates/shelter-effects" }
+shelter-macros = { path = "crates/shelter-macros" }
 shelter-testing = { path = "crates/shelter-testing" }
 
 anyhow = "1"
@@ -80,6 +81,7 @@ workspace = true
 treat = { package = "treat-rs", path = ".treat-local/source/crates/treat-rs", version = "=0.1.0", features = ["assets-s3", "assets-sqlite", "chrono", "reactive", "search-sqlite", "stream"] }
 treat-auth = { path = ".treat-local/source/crates/treat-auth", version = "=0.1.0", features = ["device", "identity", "oidc", "sqlite", "token"] }
 shelter-effects.workspace = true
+shelter-macros.workspace = true
 shelter-proto.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true

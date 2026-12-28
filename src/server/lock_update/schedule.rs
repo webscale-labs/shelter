@@ -4,25 +4,23 @@
 use std::time::Duration;
 
 use jj_lib::repo_path::RepoPathBuf;
-use sea_orm::sea_query::StringLen;
-use sea_orm::{
-    ConnectionTrait as _, DatabaseConnection, DbErr, DeriveActiveEnum, EntityTrait as _, EnumIter,
-    FromQueryResult,
-};
+use sea_orm::{ConnectionTrait as _, DatabaseConnection, DbErr, EntityTrait as _, FromQueryResult};
+use shelter_macros::stored_enum;
 use treat::extract::Extract;
 
 use super::github::{GitHub, UpstreamResolver};
 use super::inputs::TACK_LOCK;
-use super::run::{RUNS_ALREADY, execute_lock_update, open_proposal, truncated};
+use super::run::{RUNS_ALREADY, execute_lock_update, open_proposal};
 use crate::AppState;
 use crate::server::access;
 use crate::server::auth::{self, SignedIn};
 use crate::server::entities::{project, user};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::projects;
-use crate::server::query::statement;
+use crate::server::query::{column, statement};
 use crate::server::repo::files::PathRead;
 use crate::server::storage::now_millis;
+use crate::server::text::truncated;
 use crate::server::typeid::{ProjectId, UserId};
 
 /// How often the background task checks for due schedules.
@@ -34,12 +32,8 @@ pub(super) const RETRY: i64 = DAY_MS;
 const DAY_MS: i64 = 86_400_000;
 
 #[treat::schema(rename_all = "snake_case")]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
-#[sea_orm(
-    rs_type = "String",
-    db_type = "String(StringLen::None)",
-    rename_all = "snake_case"
-)]
+#[stored_enum]
+#[derive(Default)]
 pub enum LockUpdateCadence {
     Daily,
     #[default]
@@ -60,12 +54,8 @@ impl LockUpdateCadence {
 }
 
 #[treat::schema(rename_all = "snake_case")]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
-#[sea_orm(
-    rs_type = "String",
-    db_type = "String(StringLen::None)",
-    rename_all = "snake_case"
-)]
+#[stored_enum]
+#[derive(Default)]
 pub enum LockUpdateTarget {
     #[default]
     Auto,
@@ -143,9 +133,8 @@ pub(super) struct Schedule {
     pub last_message: Option<String>,
 }
 
-pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    for sql in [
-        "CREATE TABLE IF NOT EXISTS lock_update_schedules (
+pub(crate) const SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS lock_update_schedules (
              project_id TEXT PRIMARY KEY REFERENCES projects (id) ON DELETE CASCADE,
              enabled INTEGER NOT NULL DEFAULT 0,
              cadence TEXT NOT NULL DEFAULT 'weekly',
@@ -159,31 +148,24 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              last_status TEXT,
              last_message TEXT
          ) WITHOUT ROWID",
-        // The commits that the updater wrote.
-        "CREATE TABLE IF NOT EXISTS lock_update_commits (
+    // The commits that the updater wrote.
+    "CREATE TABLE IF NOT EXISTS lock_update_commits (
              project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
              commit_id TEXT NOT NULL,
              PRIMARY KEY (project_id, commit_id)
          ) WITHOUT ROWID",
-        // The proposals whose text shows the impact of their commits.
-        "CREATE TABLE IF NOT EXISTS lock_update_proposals (
+    // The proposals whose text shows the impact of their commits.
+    "CREATE TABLE IF NOT EXISTS lock_update_proposals (
              proposal_id TEXT PRIMARY KEY REFERENCES proposals (id) ON DELETE CASCADE
          ) WITHOUT ROWID",
-    ] {
-        db.execute_raw(statement(sql, [])).await?;
-    }
-    Ok(())
-}
+];
 
 /// Spawns the periodic background task that runs due lockfile update schedules.
 pub fn spawn_scheduler(state: AppState) {
-    state.background.clone().every(SCHEDULER_POLL, move || {
-        let state = state.clone();
-        async move {
-            let github = GitHub::new(&state.data_dir);
-            if let Err(err) = run_due_schedules(&state, now_millis(), &github).await {
-                tracing::warn!("scheduled lockfile updates failed: {err}");
-            }
+    state.every(SCHEDULER_POLL, |state| async move {
+        let github = GitHub::new(&state.data_dir);
+        if let Err(err) = run_due_schedules(&state, now_millis(), &github).await {
+            tracing::warn!("scheduled lockfile updates failed: {err}");
         }
     });
 }
@@ -195,11 +177,8 @@ pub(super) async fn run_due_schedules(
     resolver: &dyn UpstreamResolver,
 ) -> ApiResult<()> {
     let sql = "SELECT project_id FROM lock_update_schedules WHERE enabled = 1 AND next_run_at <= ?";
-    for row in (state.db)
-        .query_all_raw(statement(sql, [now.into()]))
-        .await?
-    {
-        let id: ProjectId = row.try_get_by_index(0)?;
+    let due: Vec<ProjectId> = column(&state.db, sql, [now.into()]).await?;
+    for id in due {
         // An error of one project doesn't keep the others waiting.
         if let Err(err) = run_schedule(state, &id, now, resolver).await {
             tracing::warn!(project = %id, "a scheduled lockfile update failed: {err}");
@@ -251,7 +230,7 @@ async fn run_schedule(
         Err(err) if err.code == RUNS_ALREADY => {}
         Err(err) => {
             tracing::warn!(project = project.path, error = %err, "scheduled lockfile update failed");
-            let message = truncated(&err.to_string(), 300);
+            let message = truncated(err.to_string(), 300);
             record_outcome(db, id, now, "error", &message, None).await;
         }
     }
@@ -366,9 +345,7 @@ pub async fn lock_update_status(
     viewer: Extract<SignedIn>,
     path: String,
 ) -> ApiResult<LockUpdateStatus> {
-    let user = &viewer.user().id;
-    let path = access::project_path(state, user, &path).await?;
-    let project = access::readable(&state.db, user, path.as_str()).await?;
+    let project = access::readable_path(state, &viewer.user().id, &path).await?;
     status_of(state, viewer.user(), &project).await
 }
 
@@ -443,6 +420,7 @@ mod tests {
     use super::super::run::Running;
     use super::*;
     use crate::tests::create_project;
+    use crate::tests::execute;
     use crate::tests::fixture::ProjectFixture;
 
     #[tokio::test]
@@ -524,21 +502,19 @@ mod tests {
         // Now schedule a due run with an even newer nixpkgs rev and verify it updates the SAME
         // open proposal in place instead of opening a duplicate.
         let now = now_millis();
-        f.state
-            .db
-            .execute_raw(statement(
-                "UPDATE lock_update_schedules
-                 SET enabled = 1, cadence = 'daily', target = 'tack',
-                     actor_user_id = ?, next_run_at = ?
-                 WHERE project_id = ?",
-                [
-                    f.alice.id.as_str().into(),
-                    (now - 1000).into(),
-                    project.id.as_str().into(),
-                ],
-            ))
-            .await
-            .unwrap();
+        execute(
+            &f.state.db,
+            "UPDATE lock_update_schedules
+             SET enabled = 1, cadence = 'daily', target = 'tack',
+                 actor_user_id = ?, next_run_at = ?
+             WHERE project_id = ?",
+            [
+                f.alice.id.as_str().into(),
+                (now - 1000).into(),
+                project.id.as_str().into(),
+            ],
+        )
+        .await;
 
         run_due_schedules(&f.state, now, &NewCommits::new("b"))
             .await
@@ -592,11 +568,7 @@ mod tests {
             f.alice.id.as_str().into(),
             (now - 1).into(),
         ];
-        f.state
-            .db
-            .execute_raw(statement(sql, values))
-            .await
-            .unwrap();
+        execute(&f.state.db, sql, values).await;
         let github = NewCommits::new("2");
         run_due_schedules(&f.state, now, &github).await.unwrap();
         let schedule = read_schedule(&f.state.db, &project.id).await.unwrap();

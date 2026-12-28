@@ -3,6 +3,7 @@
 import * as React from "react"
 import { useRender } from "@base-ui/react/use-render"
 
+import { part } from "@/components/ui/part"
 import { cn } from "@/lib/utils"
 
 /*
@@ -11,95 +12,38 @@ import { cn } from "@/lib/utils"
  * Each part leaves its top margin off when it comes first, so it sits flush in a card.
  */
 
-function TypographyH1({ className, ...props }: React.ComponentProps<"h1">) {
-  return (
-    <h1
-      data-slot="typography-h1"
-      className={cn("scroll-m-20 font-display text-title text-balance text-foreground", className)}
-      {...props}
-    />
-  )
-}
+const TypographyH1 = part("h1", "typography-h1", "scroll-m-20 font-display text-title text-balance text-foreground")
 
-function TypographyH2({ className, ...props }: React.ComponentProps<"h2">) {
-  return (
-    <h2
-      data-slot="typography-h2"
-      className={cn(
-        "mt-10 scroll-m-20 border-b pb-2 font-display text-tagline font-light tracking-tight text-foreground first:mt-0",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const TypographyH2 = part(
+  "h2",
+  "typography-h2",
+  "mt-10 scroll-m-20 border-b pb-2 font-display text-tagline font-light tracking-tight text-foreground first:mt-0"
+)
 
-function TypographyH3({ className, ...props }: React.ComponentProps<"h3">) {
-  return (
-    <h3
-      data-slot="typography-h3"
-      className={cn("mt-8 scroll-m-20 font-display text-lead text-foreground first:mt-0", className)}
-      {...props}
-    />
-  )
-}
+const TypographyH3 = part("h3", "typography-h3", "mt-8 scroll-m-20 font-display text-lead text-foreground first:mt-0")
 
-function TypographyH4({ className, ...props }: React.ComponentProps<"h4">) {
-  return (
-    <h4
-      data-slot="typography-h4"
-      className={cn("mt-6 scroll-m-20 font-display text-tab text-foreground first:mt-0", className)}
-      {...props}
-    />
-  )
-}
+const TypographyH4 = part("h4", "typography-h4", "mt-6 scroll-m-20 font-display text-tab text-foreground first:mt-0")
 
-function TypographyP({ className, ...props }: React.ComponentProps<"p">) {
-  return (
-    <p
-      data-slot="typography-p"
-      className={cn("text-body text-pretty text-foreground not-first:mt-4", className)}
-      {...props}
-    />
-  )
-}
+const TypographyP = part("p", "typography-p", "text-body text-pretty text-foreground not-first:mt-4")
 
 /* Inika has no italic, so a quote reads through its accent rule and muted color instead. */
-function TypographyBlockquote({ className, ...props }: React.ComponentProps<"blockquote">) {
-  return (
-    <blockquote
-      data-slot="typography-blockquote"
-      className={cn("mt-6 border-s-2 border-accent ps-4 text-body text-muted-foreground first:mt-0", className)}
-      {...props}
-    />
-  )
-}
+const TypographyBlockquote = part(
+  "blockquote",
+  "typography-blockquote",
+  "mt-6 border-s-2 border-accent ps-4 text-body text-muted-foreground first:mt-0"
+)
 
-function TypographyList({ className, ...props }: React.ComponentProps<"ul">) {
-  return (
-    <ul
-      data-slot="typography-list"
-      className={cn(
-        "my-4 ms-6 list-disc text-body text-foreground marker:text-muted-foreground [&>li]:mt-2 [&>li]:ps-1",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const TypographyList = part(
+  "ul",
+  "typography-list",
+  "my-4 ms-6 list-disc text-body text-foreground marker:text-muted-foreground [&>li]:mt-2 [&>li]:ps-1"
+)
 
-function TypographyInlineCode({ className, ...props }: React.ComponentProps<"code">) {
-  return (
-    <code
-      data-slot="typography-inline-code"
-      className={cn(
-        "relative rounded-sm bg-secondary px-[0.3em] py-[0.15em] font-mono text-[0.875em] text-foreground",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const TypographyInlineCode = part(
+  "code",
+  "typography-inline-code",
+  "relative rounded-sm bg-secondary px-[0.3em] py-[0.15em] font-mono text-[0.875em] text-foreground"
+)
 
 /*
  * A link inside running text. It draws its underline in from the start on hover, like `link`

@@ -1,13 +1,13 @@
 //! The files that remote runners send and get with a lease: store paths for the binary cache (`/artifacts`), and
 //! those of effects, indices, reports and rebuilds (`/files`).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use futures::StreamExt as _;
-use sea_orm::ConnectionTrait as _;
 use shelter_proto::runner::{
     ArtifactUploadResponse, CompleteRequest, JobLimits, RunnerFileKind, derivation_file_name,
     is_file_name,
@@ -32,7 +32,7 @@ use crate::server::nix_cache::Bundle;
 use crate::server::permits::Keyed;
 use crate::server::project::Project;
 use crate::server::project_data::ProjectFiles;
-use crate::server::query::statement;
+use crate::server::query::column;
 use crate::server::scip_index::ScipResult;
 
 /// Maximum raw NAR tar bundle size accepted by `/artifacts` (2 GiB, matching `playpen-nix`).
@@ -464,18 +464,9 @@ pub(super) async fn remove_uploads(state: &AppState, job: &Job) {
 
 /// Deletes uploads of jobs that no runner has any more, which a server that stopped left.
 pub(super) async fn sweep_uploads(state: &AppState) -> anyhow::Result<()> {
-    let rows = state
-        .db
-        .query_all_raw(statement(
-            "SELECT id || '-' || attempt FROM sandbox_jobs
-             WHERE status = 'running' AND runner_id IS NOT NULL",
-            [],
-        ))
-        .await?;
-    let running = rows
-        .into_iter()
-        .map(|row| row.try_get_by_index::<String>(0))
-        .collect::<Result<std::collections::HashSet<_>, _>>()?;
+    let running = "SELECT id || '-' || attempt FROM sandbox_jobs
+                   WHERE status = 'running' AND runner_id IS NOT NULL";
+    let running: HashSet<String> = column(&state.db, running, []).await?;
     let root = ProjectFiles::RunnerUploads.root(&state.data_dir);
     tokio::task::spawn_blocking(move || {
         let projects = match std::fs::read_dir(root) {

@@ -7,26 +7,12 @@ import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon"
 import { HugeiconsIcon } from "@hugeicons/react"
 import { cva, type VariantProps } from "class-variance-authority"
 
+import { part } from "@/components/ui/part"
 import { cn } from "@/lib/utils"
 
-function Collapsible({ ...props }: React.ComponentProps<typeof CollapsiblePrimitive.Root>) {
-  return <CollapsiblePrimitive.Root data-slot="collapsible" {...props} />
-}
+const Collapsible = part(CollapsiblePrimitive.Root, "collapsible")
 
-function CollapsibleTrigger({
-  className,
-  ...props
-}: Omit<React.ComponentProps<typeof CollapsiblePrimitive.Trigger>, "className"> & {
-  className?: string
-}) {
-  return (
-    <CollapsiblePrimitive.Trigger
-      data-slot="collapsible-trigger"
-      className={cn("group/collapsible-trigger", className)}
-      {...props}
-    />
-  )
-}
+const CollapsibleTrigger = part(CollapsiblePrimitive.Trigger, "collapsible-trigger", "group/collapsible-trigger")
 
 const collapsibleChevronVariants = cva(
   "size-4 shrink-0 text-muted-foreground transition-[rotate,var(--theme-color-properties)] duration-base ease-out",
@@ -85,28 +71,15 @@ function CollapsibleChevron({
   )
 }
 
-function CollapsibleContent({
-  className,
-  ...props
-}: Omit<React.ComponentProps<typeof CollapsiblePrimitive.Panel>, "className"> & {
-  className?: string
-}) {
-  return (
-    <CollapsiblePrimitive.Panel
-      data-slot="collapsible-content"
-      className={cn(
-        "h-(--collapsible-panel-height) overflow-hidden ease-out",
-        "[&[hidden]:not([hidden=until-found])]:hidden",
-
-        // Height follows Base UI's measured var; opacity fades alongside it.
-        "transition-[height,opacity,var(--theme-color-properties)] duration-slow",
-        "data-starting-style:h-0 data-starting-style:opacity-0",
-        "data-ending-style:h-0 data-ending-style:opacity-0 data-ending-style:duration-base",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const CollapsibleContent = part(
+  CollapsiblePrimitive.Panel,
+  "collapsible-content",
+  "h-(--collapsible-panel-height) overflow-hidden ease-out",
+  "[&[hidden]:not([hidden=until-found])]:hidden",
+  // Height follows Base UI's measured var; opacity fades alongside it.
+  "transition-[height,opacity,var(--theme-color-properties)] duration-slow",
+  "data-starting-style:h-0 data-starting-style:opacity-0",
+  "data-ending-style:h-0 data-ending-style:opacity-0 data-ending-style:duration-base"
+)
 
 export { Collapsible, CollapsibleTrigger, CollapsibleChevron, CollapsibleContent }

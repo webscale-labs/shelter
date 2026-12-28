@@ -237,7 +237,7 @@ fn walk_tree(language: Language, tree: &Tree, source: &str, max: usize) -> (Vec<
     (out.symbols, out.truncated)
 }
 
-fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
+pub(super) fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
     node.utf8_text(source.as_bytes()).unwrap_or("")
 }
 
@@ -682,14 +682,13 @@ fn markdown_outline(text: &str, max: usize) -> (Vec<Symbol>, bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, Language, outline};
+    use super::{Language, Symbol, outline};
 
-    fn symbols(language: Language, text: &str) -> Vec<(Kind, String, usize)> {
-        outline(language, text, 100)
-            .0
-            .into_iter()
-            .map(|symbol| (symbol.kind, symbol.name, symbol.line))
-            .collect()
+    /// The kind, name and line of each symbol.
+    fn symbols(language: Language, text: &str) -> Vec<String> {
+        let (symbols, _) = outline(language, text, 100);
+        let show = |symbol: Symbol| format!("{:?} {} {}", symbol.kind, symbol.name, symbol.line);
+        symbols.into_iter().map(show).collect()
     }
 
     #[test]
@@ -736,19 +735,19 @@ mod tests {
         assert_eq!(
             symbols(Language::Rust, text),
             [
-                (Kind::Struct, "S3Store".into(), 4),
-                (Kind::Impl, "Display for Wrapper<T>".into(), 8),
-                (Kind::Fn, "presign_upload".into(), 9),
-                (Kind::Fn, "limit".into(), 10),
-                (Kind::Enum, "Kind".into(), 14),
-                (Kind::Const, "MAX_SIZE".into(), 15),
-                (Kind::Const, "COUNTER".into(), 17),
-                (Kind::Trait, "Store".into(), 18),
-                (Kind::Impl, "Send for S3Store".into(), 19),
-                (Kind::Module, "tests".into(), 20),
-                (Kind::Type, "Result".into(), 21),
-                (Kind::Fn, "callback".into(), 22),
-                (Kind::Fn, "match".into(), 23),
+                "Struct S3Store 4",
+                "Impl Display for Wrapper<T> 8",
+                "Fn presign_upload 9",
+                "Fn limit 10",
+                "Enum Kind 14",
+                "Const MAX_SIZE 15",
+                "Const COUNTER 17",
+                "Trait Store 18",
+                "Impl Send for S3Store 19",
+                "Module tests 20",
+                "Type Result 21",
+                "Fn callback 22",
+                "Fn match 23",
             ]
         );
     }
@@ -778,18 +777,18 @@ mod tests {
         assert_eq!(
             symbols(Language::TypeScript, text),
             [
-                (Kind::Fn, "load".into(), 2),
-                (Kind::Interface, "Props".into(), 3),
-                (Kind::Type, "Row".into(), 4),
-                (Kind::Enum, "Mode".into(), 5),
-                (Kind::Class, "Shape".into(), 6),
-                (Kind::Const, "PAGE_ROWS".into(), 7),
-                (Kind::Fn, "handler".into(), 8),
-                (Kind::Fn, "step".into(), 9),
-                (Kind::Fn, "walk".into(), 10),
-                (Kind::Fn, "nested".into(), 11),
-                (Kind::Module, "Tools".into(), 14),
-                (Kind::Const, "str".into(), 18),
+                "Fn load 2",
+                "Interface Props 3",
+                "Type Row 4",
+                "Enum Mode 5",
+                "Class Shape 6",
+                "Const PAGE_ROWS 7",
+                "Fn handler 8",
+                "Fn step 9",
+                "Fn walk 10",
+                "Fn nested 11",
+                "Module Tools 14",
+                "Const str 18",
             ]
         );
     }
@@ -800,11 +799,7 @@ mod tests {
             "class Store:\n    async def put(self):\n        pass\ndef main():\n    pass\n";
         assert_eq!(
             symbols(Language::Python, python),
-            [
-                (Kind::Class, "Store".into(), 1),
-                (Kind::Fn, "put".into(), 2),
-                (Kind::Fn, "main".into(), 4),
-            ]
+            ["Class Store 1", "Fn put 2", "Fn main 4",]
         );
         let go = "package store\n\
                   type Store struct {\n\
@@ -820,12 +815,12 @@ mod tests {
         assert_eq!(
             symbols(Language::Go, go),
             [
-                (Kind::Struct, "Store".into(), 2),
-                (Kind::Interface, "Reader".into(), 4),
-                (Kind::Type, "ID".into(), 6),
-                (Kind::Fn, "Put".into(), 7),
-                (Kind::Fn, "New".into(), 9),
-                (Kind::Const, "Limit".into(), 11),
+                "Struct Store 2",
+                "Interface Reader 4",
+                "Type ID 6",
+                "Fn Put 7",
+                "Fn New 9",
+                "Const Limit 11",
             ]
         );
     }
@@ -844,10 +839,10 @@ mod tests {
                    \x20   };\n\
                    }\n";
         let nix_syms = symbols(Language::Nix, nix);
-        assert!(nix_syms.contains(&(Kind::Const, "description".into(), 2)));
-        assert!(nix_syms.contains(&(Kind::Fn, "outputs".into(), 3)));
-        assert!(nix_syms.contains(&(Kind::Fn, "helper".into(), 5)));
-        assert!(nix_syms.contains(&(Kind::Module, "packages".into(), 7)));
+        assert!(nix_syms.contains(&"Const description 2".to_owned()));
+        assert!(nix_syms.contains(&"Fn outputs 3".to_owned()));
+        assert!(nix_syms.contains(&"Fn helper 5".to_owned()));
+        assert!(nix_syms.contains(&"Module packages 7".to_owned()));
 
         let cpp = "namespace core {\n\
                    class Engine {\n\
@@ -857,12 +852,7 @@ mod tests {
                    }\n";
         assert_eq!(
             symbols(Language::Cpp, cpp),
-            [
-                (Kind::Module, "core".into(), 1),
-                (Kind::Class, "Engine".into(), 2),
-                (Kind::Fn, "run".into(), 3),
-                (Kind::Type, "Size".into(), 5),
-            ]
+            ["Module core 1", "Class Engine 2", "Fn run 3", "Type Size 5",]
         );
 
         let zig = "pub const Point = struct {\n\
@@ -871,38 +861,25 @@ mod tests {
                    pub fn main() void {}\n";
         assert_eq!(
             symbols(Language::Zig, zig),
-            [
-                (Kind::Struct, "Point".into(), 1),
-                (Kind::Fn, "norm".into(), 2),
-                (Kind::Fn, "main".into(), 4),
-            ]
+            ["Struct Point 1", "Fn norm 2", "Fn main 4",]
         );
 
         let sh = "#!/usr/bin/env bash\nbuild_all() {\n  echo hi\n}\nfunction deploy {\n  :\n}\n";
         assert_eq!(
             symbols(Language::Bash, sh),
-            [
-                (Kind::Fn, "build_all".into(), 2),
-                (Kind::Fn, "deploy".into(), 5),
-            ]
+            ["Fn build_all 2", "Fn deploy 5",]
         );
 
         let toml = "[package]\nname = \"demo\"\n[inputs.nixpkgs]\nurl = \"x\"\n";
         assert_eq!(
             symbols(Language::Toml, toml),
-            [
-                (Kind::Module, "package".into(), 1),
-                (Kind::Module, "inputs.nixpkgs".into(), 3),
-            ]
+            ["Module package 1", "Module inputs.nixpkgs 3",]
         );
 
         let md = "# Title\n```md\n# Not a heading\n```\n## Section Two\n";
         assert_eq!(
             symbols(Language::Markdown, md),
-            [
-                (Kind::Module, "Title".into(), 1),
-                (Kind::Module, "Section Two".into(), 5),
-            ]
+            ["Module Title 1", "Module Section Two 5",]
         );
     }
 
@@ -911,52 +888,34 @@ mod tests {
         let java = "public class App {\n  void start() {}\n}\ninterface Repo {}\n";
         assert_eq!(
             symbols(Language::Java, java),
-            [
-                (Kind::Class, "App".into(), 1),
-                (Kind::Fn, "start".into(), 2),
-                (Kind::Interface, "Repo".into(), 4),
-            ]
+            ["Class App 1", "Fn start 2", "Interface Repo 4",]
         );
 
         let cs = "namespace Demo;\npublic struct Vec2 {}\npublic class Runner {\n  public void Go() {}\n}\n";
         assert_eq!(
             symbols(Language::CSharp, cs),
             [
-                (Kind::Module, "Demo".into(), 1),
-                (Kind::Struct, "Vec2".into(), 2),
-                (Kind::Class, "Runner".into(), 3),
-                (Kind::Fn, "Go".into(), 4),
+                "Module Demo 1",
+                "Struct Vec2 2",
+                "Class Runner 3",
+                "Fn Go 4",
             ]
         );
 
         let ruby = "module Net\n  class Client\n    def fetch\n    end\n  end\nend\n";
         assert_eq!(
             symbols(Language::Ruby, ruby),
-            [
-                (Kind::Module, "Net".into(), 1),
-                (Kind::Class, "Client".into(), 2),
-                (Kind::Fn, "fetch".into(), 3),
-            ]
+            ["Module Net 1", "Class Client 2", "Fn fetch 3",]
         );
 
         let lua = "local function helper(x)\n  return x\nend\nfunction M.run()\nend\n";
-        assert_eq!(
-            symbols(Language::Lua, lua),
-            [
-                (Kind::Fn, "helper".into(), 1),
-                (Kind::Fn, "M.run".into(), 4),
-            ]
-        );
+        assert_eq!(symbols(Language::Lua, lua), ["Fn helper 1", "Fn M.run 4",]);
 
         let elixir =
             "defmodule Demo.Worker do\n  def start(arg), do: arg\n  defp step(x), do: x\nend\n";
         assert_eq!(
             symbols(Language::Elixir, elixir),
-            [
-                (Kind::Module, "Demo.Worker".into(), 1),
-                (Kind::Fn, "start".into(), 2),
-                (Kind::Fn, "step".into(), 3),
-            ]
+            ["Module Demo.Worker 1", "Fn start 2", "Fn step 3",]
         );
     }
 

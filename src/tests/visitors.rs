@@ -94,12 +94,10 @@ async fn visitors_read_only_what_is_public_now() {
     let f = public_project(Limits::default()).await;
     let secret = [("a.txt", "the password\n"), ("flake.nix", "{ }\n")];
     let clean = [("a.txt", "clean\n"), ("flake.nix", "{ }\n")];
-    let mut objects = Objects::new();
-    let trunk = objects.commit_files(1, &[], "trunk", &clean);
+    let (mut objects, trunk) = Objects::trunk(&clean);
     let removed = objects.commit_files(2, &[&trunk], "oops", &secret);
     let removed_tree = objects.tree(&secret.map(|(name, text)| (name, text.as_bytes())));
-    f.push(objects, vec![update("main", None, Some(&removed))])
-        .await;
+    f.push_new(objects, &[("main", &removed)]).await;
     let mut objects = Objects::new();
     let fixed = objects.commit_files(2, &[&trunk], "fixed", &clean);
     f.push(objects, vec![force("main", &fixed)]).await;
@@ -200,8 +198,9 @@ async fn visitors_read_only_what_is_public_now() {
         object("commit", &hex::encode(&fixed)).await.status,
         StatusCode::OK
     );
-    let tree = object("tree", &hex::encode(&removed_tree)).await;
-    assert_eq!(tree.status, StatusCode::UNAUTHORIZED);
+    object("tree", &hex::encode(&removed_tree))
+        .await
+        .expect(StatusCode::UNAUTHORIZED);
     let fetch = async |id: &[u8], reader: Option<&TestUser>| {
         let request = pb::FetchRequest {
             wants: vec![Bytes::copy_from_slice(id)],
@@ -265,22 +264,24 @@ async fn visitors_read_only_what_is_public_now() {
 #[tokio::test]
 async fn visitors_read_the_commits_of_releases_and_proposals() {
     let f = public_project(Limits::default()).await;
-    let mut objects = Objects::new();
-    let trunk = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
+    let (mut objects, trunk) = Objects::trunk(&[("a.txt", "a\n")]);
     let released = objects.commit_files(2, &[&trunk], "one", &[("a.txt", "one\n")]);
     let first = objects.commit_files(3, &[&trunk], "first try", &[("a.txt", "try\n")]);
     let drafted = objects.commit_files(4, &[&trunk], "draft", &[("a.txt", "draft\n")]);
-    let refs = [
-        ("main", &trunk),
-        ("next", &released),
-        ("p", &first),
-        ("d", &drafted),
-    ];
-    let refs = refs.map(|(name, id)| update(name, None, Some(id)));
-    f.push(objects, refs.to_vec()).await;
+    f.push_new(
+        objects,
+        &[
+            ("main", &trunk),
+            ("next", &released),
+            ("p", &first),
+            ("d", &drafted),
+        ],
+    )
+    .await;
     let post = async |resource: &str, body: Value| {
-        let reply = rest(&f.app, &f.alice, "POST", PATH, resource, &[], Some(body)).await;
-        assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.body);
+        rest(&f.app, &f.alice, "POST", PATH, resource, &[], Some(body))
+            .await
+            .expect(StatusCode::CREATED);
     };
     for (tag, revision, publish) in [("v1", "next", true), ("v2", "d", false)] {
         let body = json!({ "tag": tag, "revision": revision, "title": tag, "publish": publish });
@@ -304,7 +305,7 @@ async fn visitors_read_the_commits_of_releases_and_proposals() {
     let second = objects.commit_files(3, &[&trunk], "second try", &[("a.txt", "done\n")]);
     f.push(objects, vec![force("p", &second)]).await;
     let close = json!({ "state": "closed" });
-    let closed = rest(
+    rest(
         &f.app,
         &f.alice,
         "PATCH",
@@ -313,8 +314,8 @@ async fn visitors_read_the_commits_of_releases_and_proposals() {
         &[],
         Some(close),
     )
-    .await;
-    assert_eq!(closed.status, StatusCode::OK, "{:?}", closed.body);
+    .await
+    .expect(StatusCode::OK);
     let gone = [("next", &released), ("p", &second), ("d", &drafted)];
     let request = pb::PushRequest {
         bookmarks: gone.map(|(name, id)| update(name, Some(id), None)).to_vec(),
@@ -474,8 +475,7 @@ async fn visitors_give_everything_back() {
     let mut objects = Objects::new();
     let tree = objects.tree(&[("a.txt", b"a\n"), ("large.bin", &large[..])]);
     let trunk = objects.commit(1, &[], &tree, "trunk");
-    f.push(objects, vec![update("main", None, Some(&trunk))])
-        .await;
+    f.push_new(objects, &[("main", &trunk)]).await;
     let id = hex::encode(&trunk);
     let resources = [
         format!("{REST}/raw/main/a.txt"),
@@ -584,8 +584,9 @@ async fn users_are_apart_from_the_limits_of_visitors() {
             let reply = send_as(&f.app, "GET", &uri, Some(caller), Vec::new()).await;
             assert_eq!(reply.status, StatusCode::OK, "{uri}");
         }
-        let clone = git_fetch(&f, Some(&f.bob), want(&hex::encode(&trunk))).await;
-        assert_eq!(clone.status, StatusCode::OK);
+        git_fetch(&f, Some(&f.bob), want(&hex::encode(&trunk)))
+            .await
+            .expect(StatusCode::OK);
     }
 
     // A visitor's read that finds no place to send its answer doesn't keep the others waiting.
@@ -596,8 +597,9 @@ async fn users_are_apart_from_the_limits_of_visitors() {
         .await;
     let refs = format!("{REST}/refs");
     let refused = tokio::time::timeout(Duration::from_millis(1900), visit(&f, &refs)).await;
-    let refused = refused.expect("it holds its read while it waits");
-    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    refused
+        .expect("it holds its read while it waits")
+        .expect(StatusCode::SERVICE_UNAVAILABLE);
     drop(all);
 }
 
@@ -616,8 +618,7 @@ async fn stalled_visitors_hold_up_no_user() {
     let mut objects = Objects::new();
     let tree = objects.tree(&[("large.bin", &large[..])]);
     let trunk = objects.commit(1, &[], &tree, "trunk");
-    f.push(objects, vec![update("main", None, Some(&trunk))])
-        .await;
+    f.push_new(objects, &[("main", &trunk)]).await;
     let raw = format!("{REST}/raw/main/large.bin");
     let limit = f.state.registry.caches().visitor_transfers.clone();
 
@@ -637,13 +638,13 @@ async fn stalled_visitors_hold_up_no_user() {
     }
     let bob = Some(f.bob.basic());
     let refs = send_as(&f.app, "GET", INFO_REFS, bob.as_deref(), Vec::new()).await;
-    assert_eq!(refs.status, StatusCode::OK);
+    assert_eq!(refs.status, StatusCode::OK, "{:?}", refs.body);
     let pack = git_fetch(&f, Some(&f.bob), want).await;
-    assert_eq!(pack.status, StatusCode::OK);
+    assert_eq!(pack.status, StatusCode::OK, "{:?}", pack.body);
     assert!(pack.body.len() > large.len());
     // What isn't public says so whatever the others do.
     let hidden = visit(&f, "/alice/none.git/info/refs?service=git-upload-pack").await;
-    assert_eq!(hidden.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(hidden.status, StatusCode::UNAUTHORIZED, "{:?}", hidden.body);
     assert!(!hidden.headers.contains_key(header::RETRY_AFTER));
 
     // They lose their place, and see that the file isn't complete.
@@ -668,8 +669,7 @@ async fn slow_visitors_get_all_of_a_file() {
     let mut objects = Objects::new();
     let tree = objects.tree(&[("large.bin", &large[..])]);
     let trunk = objects.commit(1, &[], &tree, "trunk");
-    f.push(objects, vec![update("main", None, Some(&trunk))])
-        .await;
+    f.push_new(objects, &[("main", &trunk)]).await;
     let raw = format!("{REST}/raw/main/large.bin");
     let limit = f.state.registry.caches().visitor_transfers.clone();
     let all = limit.available_permits();
@@ -811,8 +811,9 @@ async fn visitors_leave_jobs_of_each_project_to_users() {
     let read = format!("{REST}/files/main");
     let waits = tokio::time::timeout(Duration::from_millis(200), visit(&f, &read)).await;
     assert!(waits.is_err());
-    let user = send_as(&f.app, "GET", &read, Some(&f.bob.bearer()), Vec::new()).await;
-    assert_eq!(user.status, StatusCode::OK);
+    send_as(&f.app, "GET", &read, Some(&f.bob.bearer()), Vec::new())
+        .await
+        .expect(StatusCode::OK);
     // A wiki shares the limit of its project, and other projects have their own.
     let admitted = async |path: &str| {
         let path = reads::project_path(path).unwrap();
@@ -867,8 +868,7 @@ async fn answers_say_that_they_are_private() {
 #[tokio::test]
 async fn large_answers_are_held_as_json_too() {
     let f = public_project(Limits::default()).await;
-    let mut objects = Objects::new();
-    let trunk = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
+    let (objects, trunk) = Objects::trunk(&[("a.txt", "a\n")]);
     let refs = (0..3000).map(|at| update(&format!("{at:0>200}"), None, Some(&trunk)));
     f.push(objects, refs.collect()).await;
     let request = Request::get(format!("{PROTOCOL}/view"))

@@ -105,7 +105,7 @@ use crate::pending::PendingUpload;
 use crate::remotes;
 use crate::remotes::RemoteEntry;
 use crate::remotes::RemotesFile;
-use crate::runtime::net;
+use crate::runtime::{ask, net};
 
 /// Push bookmarks to a Shelter remote
 ///
@@ -661,7 +661,7 @@ impl<'a> Delivery<'a> {
     async fn retry(&mut self, err: anyhow::Error, plan: &PushPlan) -> Result<(), CommandError> {
         if is_server_error(&err, error_code::TOO_LARGE) && !self.retried_too_large {
             self.retried_too_large = true;
-            let info = net(self.client.server_info()).await.map_err(user_error)?;
+            let info = ask(self.client.server_info()).await?;
             self.entry.set_limits(&info);
             RemotesFile::update(self.workspace_command.repo_path(), |remotes| {
                 if let Some(stored) = remotes.remotes.get_mut(self.remote_name) {
@@ -1837,7 +1837,7 @@ async fn server_present_commits(
         .cloned()
         .collect_vec();
     let ids = query.iter().map(convert::id_bytes).collect_vec();
-    let has = net(client.has(&ids)).await.map_err(user_error)?;
+    let has = ask(client.has(&ids)).await?;
     let present: HashSet<CommitId> = query
         .into_iter()
         .zip(has)

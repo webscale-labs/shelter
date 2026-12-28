@@ -5,7 +5,7 @@ import { FormErrors, type ValueFields, useField, useForm } from "@treatjs/react"
 import type { WikiVersion, WikiVersionKind } from "$/release_pins";
 import { type WikiPreview, previewReleaseWiki, saveReleaseWiki } from "$/releases";
 import { FieldIssues } from "@/components/field-issues";
-import { HiddenFields } from "@/components/hidden-fields";
+import { ActionForm, HiddenFields } from "@/components/action-form";
 import { errorMessage } from "@/components/problem";
 import { Button } from "@/components/ui/button";
 import {
@@ -301,16 +301,15 @@ function WikiVersionForm({
   }
 
   return (
-    <form
-      {...form.props}
+    <ActionForm
+      form={form}
+      fields={[form.fields.path, form.fields.tag]}
       onSubmit={(event) => {
         event.preventDefault();
         void save();
       }}
       className="flex min-w-0 flex-col gap-3.5"
     >
-      {form.hidden}
-      <HiddenFields fields={[form.fields.path, form.fields.tag]} />
       <DialogHeader>
         <DialogTitle>Wiki version of {tag}</DialogTitle>
         <DialogDescription>
@@ -333,6 +332,6 @@ function WikiVersionForm({
           Save
         </Button>
       </DialogFooter>
-    </form>
+    </ActionForm>
   );
 }

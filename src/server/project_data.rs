@@ -215,8 +215,7 @@ mod tests {
         // A job that still ran wrote more, and the server stopped before it deleted the jj cache.
         let late = fill(&state, &projects[0].0);
         let jj = |id: &ProjectId| {
-            let id = crate::server::storage::ProjectId::new(*id.uuid().as_bytes());
-            let dir = state.registry.storage().jj_dir(id);
+            let dir = state.registry.storage().jj_dir(id.storage_id());
             std::fs::create_dir_all(dir.join("repo")).unwrap();
             dir
         };

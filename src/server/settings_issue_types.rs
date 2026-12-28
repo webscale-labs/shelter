@@ -19,7 +19,7 @@ use crate::AppState;
 use crate::server::db::write_txn;
 use crate::server::entities::{issue_type, issue_type_form_field, issue_type_label, project};
 use crate::server::enums::FormFieldType;
-use crate::server::issues::{self, BUILTIN_KEYS, EffectiveTemplate, IssueField};
+use crate::server::issues::{self, BUILTIN_KEYS, EffectiveType, IssueField, IssueTemplate};
 use crate::server::settings::SaveProjectIssueType;
 use crate::server::typeid::{IssueTypeId, ProjectId};
 
@@ -48,15 +48,19 @@ pub struct SettingsIssueType {
     pub fields: Vec<IssueField>,
 }
 
-impl From<EffectiveTemplate> for SettingsIssueType {
-    fn from(template: EffectiveTemplate) -> Self {
+impl From<EffectiveType> for SettingsIssueType {
+    fn from(
+        EffectiveType {
+            labels, template, ..
+        }: EffectiveType,
+    ) -> Self {
         Self {
             key: template.key,
             name: template.name,
             description: template.description,
             form_title: template.form_title,
             form_intro: template.form_intro,
-            labels: template.labels,
+            labels,
             fields: template.fields,
         }
     }
@@ -81,7 +85,7 @@ pub(crate) async fn issue_types(
     state: &AppState,
     project: &project::Model,
 ) -> treat::Result<Vec<SettingsIssueType>> {
-    Ok(issues::effective_templates(&state.db, &project.id)
+    Ok(issues::effective_types(&state.db, &project.id)
         .await?
         .into_iter()
         .map(SettingsIssueType::from)
@@ -328,13 +332,13 @@ pub(crate) async fn save_issue_type(
     let tx = write_txn(&state.db).await.map_err(treat::Error::from)?;
     let (effective_key, target_id, exists) = resolve_target(&tx, project, form.key.trim()).await?;
 
-    let effective = issues::effective_templates(&tx, &project.id)
+    let effective = issues::effective_types(&tx, &project.id)
         .await
         .map_err(treat::Error::from)?;
-    if effective
-        .iter()
-        .any(|template| template.key != effective_key && template.name.eq_ignore_ascii_case(name))
-    {
+    let taken = |template: &IssueTemplate| {
+        template.key != effective_key && template.name.eq_ignore_ascii_case(name)
+    };
+    if effective.iter().any(|found| taken(&found.template)) {
         let taken = issue("name_taken", "An issue type with this name already exists");
         return Err(taken.at(treat::field!(SaveProjectIssueType.name)).into());
     }

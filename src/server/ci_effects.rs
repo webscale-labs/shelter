@@ -37,6 +37,7 @@ use super::ci_manifest::FlakeOutput;
 use crate::AppState;
 use crate::server::access;
 use crate::server::auth::{SignedIn, not_banned};
+use crate::server::built_closures::stored_manifest_json;
 use crate::server::ci_cache;
 use crate::server::ci_manifest;
 use crate::server::db::write_txn;
@@ -44,8 +45,8 @@ use crate::server::entities::{project, project_secret, user};
 use crate::server::enums::ProjectSecretKind;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::project_data::ProjectFiles;
-use crate::server::projects::can_maintain;
-use crate::server::query::statement;
+use crate::server::projects::{can_maintain, project_of_job};
+use crate::server::query::{column, exists, scalar, statement};
 use crate::server::secrets::{self, DecryptedSecret, SecretUse};
 use crate::server::ssh_ca::{self, EffectiveDeploySettings, SignedEffectCert};
 use crate::server::storage::now_millis;
@@ -84,10 +85,7 @@ async fn project_and_settings(
     state: &AppState,
     project: &ProjectId,
 ) -> anyhow::Result<(project::Model, EffectiveDeploySettings)> {
-    let project = project::Entity::find_by_id(project.clone())
-        .one(&state.db)
-        .await?
-        .context("The project no longer exists")?;
+    let project = project_of_job(&state.db, project).await?;
     let settings = ssh_ca::effective_deploy_settings(&state.db, &project)
         .await
         .map_err(|error| anyhow!("The deploy settings cannot be read: {}", error.message))?;
@@ -319,15 +317,8 @@ pub(super) async fn scratch_requester(
     state: &AppState,
     job_id: i64,
 ) -> Result<Option<UserId>, DbErr> {
-    state
-        .db
-        .query_one_raw(statement(
-            "SELECT user_id FROM shelter_scratch_runs WHERE job_id = ? AND run_effects = 1",
-            [job_id.into()],
-        ))
-        .await?
-        .map(|row| row.try_get_by_index(0))
-        .transpose()
+    let sql = "SELECT user_id FROM shelter_scratch_runs WHERE job_id = ? AND run_effects = 1";
+    scalar(&state.db, sql, [job_id.into()]).await
 }
 
 /// Signs the certificate of an effect job's attempt for `public_key`, the only key that gets one, or a
@@ -451,10 +442,7 @@ pub(crate) async fn repository_info(
     commit: &str,
     bookmark: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
-    let project = project::Entity::find_by_id(project.clone())
-        .one(&state.db)
-        .await?
-        .context("The project no longer exists")?;
+    let project = project_of_job(&state.db, project).await?;
     let branch = bookmark.unwrap_or(&project.default_bookmark);
     let (owner, name) = project.path.split_once('/').unwrap_or(("", &project.path));
     let url = format!(
@@ -531,21 +519,17 @@ async fn prune_closures(
     commit: &str,
     max: u64,
 ) -> anyhow::Result<()> {
-    let needed = state
-        .db
-        .query_all_raw(statement(
-            "SELECT commit_id FROM sandbox_jobs WHERE project_id = ?1 AND (
-                 (kind IN ('effect', 'trunk', 'deploy') AND status IN ('queued', 'running'))
-                 OR id = (SELECT max(id) FROM sandbox_jobs WHERE project_id = ?1 AND kind = 'trunk')
-                 OR id = (SELECT max(id) FROM sandbox_jobs
-                          WHERE project_id = ?1 AND kind = 'trunk' AND status = 'passed'))
-             UNION SELECT ?2",
-            [project.as_str().into(), commit.into()],
-        ))
-        .await?
-        .into_iter()
-        .map(|row| row.try_get_by_index::<String>(0))
-        .collect::<Result<Vec<_>, _>>()?;
+    let needed: Vec<String> = column(
+        &state.db,
+        "SELECT commit_id FROM sandbox_jobs WHERE project_id = ?1 AND (
+             (kind IN ('effect', 'trunk', 'deploy') AND status IN ('queued', 'running'))
+             OR id = (SELECT max(id) FROM sandbox_jobs WHERE project_id = ?1 AND kind = 'trunk')
+             OR id = (SELECT max(id) FROM sandbox_jobs
+                      WHERE project_id = ?1 AND kind = 'trunk' AND status = 'passed'))
+         UNION SELECT ?2",
+        [project.as_str().into(), commit.into()],
+    )
+    .await?;
     let root = ProjectFiles::EffectClosures.dir(&state.data_dir, project);
     tokio::task::spawn_blocking(move || {
         // Another job can delete the same ones at the same time.
@@ -656,7 +640,8 @@ struct NewJob<'a> {
 /// Queues `job`, unless its key exists, or one of the same effect, commit and trigger is waiting or
 /// running. Gives its ID if it was queued.
 async fn insert(db: &impl ConnectionTrait, job: NewJob<'_>) -> Result<Option<i64>, DbErr> {
-    db.query_one_raw(statement(
+    scalar(
+        db,
         "INSERT INTO sandbox_jobs
              (project_id, kind, job_key, commit_id, target_system, bookmark, effect_name, effect_trigger,
               no_supersede, trunk_seq, effect_hosts, effect_timeout_secs, effect_derivation)
@@ -682,10 +667,8 @@ async fn insert(db: &impl ConnectionTrait, job: NewJob<'_>) -> Result<Option<i64
             job.timeout_secs.into(),
             job.derivation.into(),
         ],
-    ))
-    .await?
-    .map(|row| row.try_get_by_index(0))
-    .transpose()
+    )
+    .await
 }
 
 pub(super) fn hosts_json(meta: &EffectMeta) -> Option<String> {
@@ -761,27 +744,17 @@ pub(crate) async fn enqueue_effects_for_push(
            AND (?4 IS NULL OR j.bookmark = ?4) AND j.effects_ready = 0 AND NOT {} LIMIT 1",
         ci_runners::abandoned(state.ci.is_some())
     );
-    let waits = txn
-        .query_one_raw(statement(waiting, group))
-        .await?
-        .is_some();
-    if waits {
+    if exists(&txn, waiting, group).await? {
         txn.commit().await?;
         return Ok(0);
     }
 
     if build.kind == "trunk" {
         // A build that took longer than that of a later push has nothing to say about schedules.
-        let newer = txn
-            .query_one_raw(statement(
-                "SELECT 1 FROM sandbox_jobs
-                 WHERE project_id = ? AND kind = 'trunk' AND effects_ready = 1 AND status IN ('running', 'passed')
-                   AND CAST(job_key AS INTEGER) > ? LIMIT 1",
-                [project_id.as_str().into(), seq.into()],
-            ))
-            .await?
-            .is_some();
-        if !newer {
+        let newer = "SELECT 1 FROM sandbox_jobs
+             WHERE project_id = ? AND kind = 'trunk' AND effects_ready = 1 AND status IN ('running', 'passed')
+               AND CAST(job_key AS INTEGER) > ? LIMIT 1";
+        if !exists(&txn, newer, [project_id.as_str().into(), seq.into()]).await? {
             ci_schedules::sync_effects(&txn, project_id, &effects, now_millis()).await?;
         }
     }
@@ -805,15 +778,14 @@ pub(crate) async fn enqueue_effects_for_push(
         ))
         .await?;
         // The other way round: this push is not the last whose build has finished.
-        let superseded = txn
-            .query_one_raw(statement(
-                "SELECT 1 FROM sandbox_jobs
-                 WHERE project_id = ? AND kind = 'effect' AND bookmark = ? AND effect_trigger = 'push'
-                   AND trunk_seq > ? LIMIT 1",
-                [project_id.as_str().into(), bookmark.into(), seq.into()],
-            ))
-            .await?
-            .is_some();
+        let superseded = exists(
+            &txn,
+            "SELECT 1 FROM sandbox_jobs
+             WHERE project_id = ? AND kind = 'effect' AND bookmark = ? AND effect_trigger = 'push'
+               AND trunk_seq > ? LIMIT 1",
+            [project_id.as_str().into(), bookmark.into(), seq.into()],
+        )
+        .await?;
         for (output, meta) in &effects {
             if meta.trigger != Trigger::Push || (superseded && !meta.no_supersede) {
                 continue;
@@ -952,15 +924,11 @@ pub(super) async fn enqueue_scheduled_effect(
         timeout_secs,
         derivation,
     } = effect;
-    let busy = db
-        .query_one_raw(statement(
-            "SELECT 1 FROM sandbox_jobs
-             WHERE project_id = ? AND kind = 'effect' AND effect_name = ? AND target_system = ?
-               AND effect_trigger = 'schedule' AND status IN ('queued', 'running') LIMIT 1",
-            [project.as_str().into(), name.into(), system.into()],
-        ))
-        .await?;
-    if busy.is_some() {
+    let busy = "SELECT 1 FROM sandbox_jobs
+                WHERE project_id = ? AND kind = 'effect' AND effect_name = ? AND target_system = ?
+                  AND effect_trigger = 'schedule' AND status IN ('queued', 'running') LIMIT 1";
+    let values = [project.as_str().into(), name.into(), system.into()];
+    if exists(db, busy, values).await? {
         return Ok(false);
     }
     let job = NewJob {
@@ -1037,16 +1005,7 @@ pub(crate) async fn evaluated_effects(
     project: &ProjectId,
     commit: &str,
 ) -> anyhow::Result<Vec<(FlakeOutput, EffectMeta)>> {
-    let manifest: Option<String> = db
-        .query_one_raw(statement(
-            "SELECT manifest FROM sandbox_jobs
-             WHERE project_id = ? AND commit_id = ? AND kind = 'trunk' AND manifest IS NOT NULL
-             ORDER BY id DESC LIMIT 1",
-            [project.as_str().into(), commit.into()],
-        ))
-        .await?
-        .map(|row| row.try_get_by_index(0))
-        .transpose()?;
+    let manifest = stored_manifest_json(db, project.as_str(), commit, "'trunk'").await?;
     let Some(manifest) = manifest else {
         return Ok(Vec::new());
     };
@@ -1507,11 +1466,6 @@ async fn find_run(db: &impl ConnectionTrait, project: &ProjectId, id: i64) -> Ap
         })
 }
 
-async fn readable(state: &AppState, viewer: &SignedIn, path: &str) -> ApiResult<project::Model> {
-    let path = access::project_path(state, &viewer.user().id, path).await?;
-    access::readable(&state.db, &viewer.user().id, path.as_str()).await
-}
-
 async fn maintained(state: &AppState, viewer: &SignedIn, path: &str) -> ApiResult<project::Model> {
     let refusal = "Only project maintainers can start effects";
     access::maintained(state, viewer.user(), path, refusal).await
@@ -1527,7 +1481,7 @@ pub async fn project_effects(
     commit: Option<String>,
     limit: Option<u64>,
 ) -> ApiResult<Vec<EffectRunView>> {
-    let project = readable(state, &viewer, &path).await?;
+    let project = access::readable_path(state, &viewer.user().id, &path).await?;
     let maintainer = can_maintain(&state.db, &project.id, viewer.user()).await?;
     let limit = limit.unwrap_or(30);
     list_effects_for_project(
@@ -1564,7 +1518,7 @@ pub async fn commit_effects(
     path: String,
     commits: Vec<String>,
 ) -> ApiResult<Vec<CommitEffects>> {
-    let project = readable(state, &viewer, &path).await?;
+    let project = access::readable_path(state, &viewer.user().id, &path).await?;
     if commits.len() > MAX_STATUS_COMMITS {
         return Err(ApiError::bad_request(
             "too_many_commits",
@@ -1618,7 +1572,7 @@ pub async fn project_effect_run(
     path: String,
     job_id: i64,
 ) -> ApiResult<EffectRunView> {
-    let project = readable(state, &viewer, &path).await?;
+    let project = access::readable_path(state, &viewer.user().id, &path).await?;
     let mut row = find_run(&state.db, &project.id, job_id).await?;
     let viewer = viewer.user();
     if !super::ci_shelter_pins::may_see_ci_output(state, Some(&viewer.id), &project, &row.commit_id)
@@ -1777,6 +1731,7 @@ mod tests {
     use super::*;
     use crate::server::proposals::{indexer, rows};
     use crate::server::{proposals, push};
+    use crate::tests::execute;
     use crate::tests::fixture::ProjectFixture;
     use crate::tests::objects::Objects;
     use crate::tests::{push_request, update};
@@ -2050,9 +2005,7 @@ mod tests {
         };
         let status = async |id: i64, status: &str| {
             let sql = "UPDATE sandbox_jobs SET status = ? WHERE id = ?";
-            db.execute_raw(statement(sql, [status.into(), id.into()]))
-                .await
-                .unwrap();
+            execute(db, sql, [status.into(), id.into()]).await;
         };
         // An effect that waits, trunk's last passing build, its newest one, and nothing else.
         for (kind, key, ended) in [
@@ -2185,12 +2138,12 @@ mod tests {
             (x86, "running", "x86_64-linux", Some(manifest)),
             (arm, "queued", "aarch64-linux", None),
         ] {
-            db.execute_raw(statement(
+            execute(
+                db,
                 "UPDATE sandbox_jobs SET status = ?, target_system = ?, manifest = ? WHERE id = ?",
                 [status.into(), system.into(), manifest.into(), id.into()],
-            ))
-            .await
-            .unwrap();
+            )
+            .await;
         }
         assert_eq!(q.enqueue(x86, "main", "c7", &outputs).await, 0);
         release_waiting_pushes(&q.f.state).await.unwrap();
@@ -2216,12 +2169,12 @@ mod tests {
             q.build("trunk", "7:aarch64-linux", None).await,
         );
         let set = async |id: i64, status: &str, system: &str| {
-            db.execute_raw(statement(
+            execute(
+                db,
                 "UPDATE sandbox_jobs SET status = ?, target_system = ? WHERE id = ?",
                 [status.into(), system.into(), id.into()],
-            ))
-            .await
-            .unwrap();
+            )
+            .await;
         };
         set(x86, "failed", "x86_64-linux").await;
         set(arm, "queued", "aarch64-linux").await;
@@ -2251,17 +2204,10 @@ mod tests {
 
     /// Makes `staging` a deploy bookmark beside `main`.
     async fn deploy_staging(state: &AppState, project: &ProjectId) {
-        state
-            .db
-            .execute_raw(statement(
-                "INSERT INTO project_deploy_settings
+        execute(&state.db, "INSERT INTO project_deploy_settings
                          (project_id, deploy_bookmarks, ssh_principals, known_hosts, allowed_deploy_hosts,
                           effect_timeout_secs, dry_run_ssh_enabled, dry_run_ssh_principals, updated_at)
-                     VALUES (?, '[\"main\",\"staging\"]', '[]', '', '[]', 600, 0, '[]', '2026-01-01 00:00:00+00:00')",
-                [project.as_str().into()],
-            ))
-            .await
-            .unwrap();
+                     VALUES (?, '[\"main\",\"staging\"]', '[]', '', '[]', 600, 0, '[]', '2026-01-01 00:00:00+00:00')", [project.as_str().into()]).await;
     }
 
     #[tokio::test]
@@ -2273,8 +2219,7 @@ mod tests {
         let tree = objects.tree(&[("flake.nix", b"{ }")]);
         let first = objects.commit(1, &[], &tree, "first");
         let second = objects.commit(2, &[&first], &tree, "second");
-        f.push(objects, vec![update("main", None, Some(&first))])
-            .await;
+        f.push_new(objects, &[("main", &first)]).await;
         // A reader may move `staging` as long as it deploys nothing. What was pushed then never does.
         let request =
             |old, new: &Bytes| push_request(Bytes::new(), vec![update("staging", old, Some(new))]);
