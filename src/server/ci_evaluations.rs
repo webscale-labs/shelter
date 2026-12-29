@@ -290,9 +290,8 @@ impl Revision {
             if let Some(built) = key.and_then(|key| new_closures.get(&key))
                 && let Ok(closure) = ClosureSnapshot::parse(&built.json)
             {
-                let view = closure.to_view();
-                output.closure_size = Some(view.total_size);
-                output.closure_paths = Some(view.path_count);
+                output.closure_size = Some(closure.total_size());
+                output.closure_paths = Some(closure.closure.len() as i64);
             }
         }
         if let (Some(before), Some(changes)) = (row.before_commit.as_deref(), changes.as_mut())
@@ -494,7 +493,10 @@ pub(super) async fn closure_view(
     let Ok(mut snapshot) = ClosureSnapshot::parse(json) else {
         return Ok(None);
     };
-    if (snapshot.closure.iter()).all(|entry| entry.references.is_empty()) {
+    let mut complete = true;
+    if snapshot.closure.len() > 1
+        && (snapshot.closure.iter()).all(|entry| entry.references.is_empty())
+    {
         let hashes: Vec<&str> = (snapshot.closure.iter())
             .filter_map(|entry| Some(nix_store::parse(&entry.path)?.0))
             .collect();
@@ -503,10 +505,12 @@ pub(super) async fn closure_view(
             let hash = nix_store::parse(&entry.path).map(|(hash, _)| hash);
             if let Some(narinfo) = hash.and_then(|hash| narinfos.get(hash)) {
                 entry.references = parse_narinfo_references(narinfo);
+            } else {
+                complete = false;
             }
         }
     }
-    Ok(Some(snapshot.to_view()))
+    Ok(Some(snapshot.to_view(complete)))
 }
 
 /// The evaluation cost of a proposal commit and of trunk, by the same guest image and for the same
@@ -907,12 +911,11 @@ pub async fn flake_history(
             .into_iter()
             .filter_map(|((system, attr), json)| {
                 let snap = ClosureSnapshot::parse(&json).ok()?;
-                let view = snap.to_view();
                 Some(FlakeHistoryClosure {
                     attr,
                     system,
-                    total_size: view.total_size,
-                    path_count: view.path_count,
+                    total_size: snap.total_size(),
+                    path_count: snap.closure.len() as i64,
                 })
             })
             .collect();

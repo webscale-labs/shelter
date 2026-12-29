@@ -127,6 +127,11 @@ transaction that writes the release.
 `shelter_closure_snapshots` has the runtime closure of each package that a trunk or proposal job built.
 Recording one keeps the newest 64 of that output, the newest that trunk built, and those of releases.
 
+The closure explorer shows for each path what it frees: the size of all paths that leave the closure if
+nothing refers to this one (`ClosureSnapshot::freed`). It is counted from the package's own output. The
+references come from the snapshot, or from the cache for a large closure. If one is unknown or can't be
+right, such as a cycle, no path has a number.
+
 ## Cleanup
 
 `run_binary_cache_gc` removes the NARs that nothing reaches through the `References` of these roots

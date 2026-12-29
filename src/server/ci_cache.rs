@@ -1155,15 +1155,31 @@ mod tests {
         let json = serde_json::json!({
             "version": 1, "path": path_of("root"), "closure": closure, "selected": [],
         });
-        let view = closure_view(&project, &json.to_string()).await;
-        let view = view.unwrap().unwrap();
-        let leaf = view
-            .entries
-            .iter()
-            .find(|entry| entry.path == path_of("leaf"));
-        let leaf = leaf.unwrap();
-        assert_eq!(leaf.why_path, ["root", "mid", "leaf"].map(path_of));
-        assert_eq!(leaf.referenced_by, 1);
+        // How many paths go with `mid` and `leaf`.
+        let freed = async || {
+            let view = closure_view(&project, &json.to_string()).await;
+            let view = view.unwrap().unwrap();
+            let entry = |name: &str| {
+                let mut entries = view.entries.iter();
+                entries.find(|entry| entry.path == path_of(name)).unwrap()
+            };
+            let leaf = entry("leaf");
+            assert_eq!(leaf.why_path, ["root", "mid", "leaf"].map(path_of));
+            assert_eq!(leaf.referenced_by, 1);
+            [entry("mid").freed_paths, leaf.freed_paths]
+        };
+        assert_eq!(freed().await, [Some(2), Some(1)]);
+
+        // What a path refers to that the cache doesn't have is unknown, so no number is certain.
+        let leaf = path_of("leaf");
+        let (hash, _) = nix_store::parse(&leaf).unwrap();
+        execute(
+            &f.state.db,
+            "DELETE FROM shelter_nars WHERE path_hash = ?",
+            [hash.into()],
+        )
+        .await;
+        assert_eq!(freed().await, [None, None]);
     }
 
     #[tokio::test]

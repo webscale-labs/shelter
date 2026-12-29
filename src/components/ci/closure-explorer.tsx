@@ -8,10 +8,16 @@ import { FilterField } from "@/components/text-field";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { CopyTextButton, useCopied } from "@/components/ui/copy-button";
+import { SingleToggleGroup } from "@/components/ui/single-toggle-group";
 import { shellWord } from "@/lib/commands";
 import { closureAttr } from "@/lib/flake";
 import { formatSize, plural } from "@/lib/format";
 import { projectCacheHref } from "@/lib/project-route";
+
+const SORTS = [
+  ["size", "Size"],
+  ["frees", "Frees"],
+] as const;
 
 function shortStoreLabel(storePath: string): string {
   const prefix = "/nix/store/";
@@ -22,8 +28,8 @@ function shortStoreLabel(storePath: string): string {
 }
 
 /**
- * The runtime closure of a cached output: its store paths by size, a filter, why each one is in it,
- * and a `nix copy` command. Loading it needs an account.
+ * The runtime closure of a cached output: its store paths by their own size or by what goes with
+ * them, a filter, why each one is in it, and a `nix copy` command. Loading it needs an account.
  */
 export function ClosureExplorer({
   path,
@@ -49,6 +55,7 @@ export function ClosureExplorer({
     [path, commit, kind, attr, system],
   );
   const [query, setQuery] = React.useState("");
+  const [sort, setSort] = React.useState<"size" | "frees">("size");
   const [copied, markCopied] = useCopied(1800);
   const [selectedPath, setSelectedPath] = React.useState<string | null>(null);
 
@@ -58,12 +65,17 @@ export function ClosureExplorer({
       ? `nix copy --from ${shellWord(`${origin}${projectCacheHref(path)}`)} ${shellWord(effectiveStorePath)}`
       : null;
 
+  // The server sorts by size.
+  const sorted = React.useMemo(() => {
+    const entries = snapshot?.entries ?? [];
+    return sort === "size" ? entries : [...entries].sort((a, b) => (b.freedSize ?? 0) - (a.freedSize ?? 0));
+  }, [snapshot, sort]);
   const filtered = React.useMemo(() => {
     const needle = query.trim().toLowerCase();
-    return (snapshot?.entries ?? []).filter((entry) =>
+    return sorted.filter((entry) =>
       [entry.name, entry.version, entry.path].some((text) => text?.toLowerCase().includes(needle)),
     );
-  }, [snapshot, query]);
+  }, [sorted, query]);
 
   const maxSize = snapshot?.entries[0]?.narSize ?? 1;
 
@@ -112,8 +124,13 @@ export function ClosureExplorer({
 
       {snapshot && (
         <>
-          <FilterField label="Filter runtime closure paths"
-            value={query} onChange={setQuery} placeholder="Filter closure paths (e.g. python, openssl, gcc)…" />
+          <div className="flex min-w-0 items-center gap-2">
+            <FilterField label="Filter runtime closure paths"
+              value={query} onChange={setQuery} placeholder="Filter closure paths (e.g. python, openssl, gcc)…" />
+            {snapshot.entries.some((entry) => entry.freedSize !== null) && (
+              <SingleToggleGroup label="Sort by" size="sm" options={SORTS} value={sort} onValueChange={setSort} className="shrink-0" />
+            )}
+          </div>
           {filtered.length === 0 ? (
             <p className="text-muted-foreground">No store paths match “{query.trim()}”.</p>
           ) : (
@@ -124,6 +141,10 @@ export function ClosureExplorer({
                 const barWidth = Math.max(2, Math.round((entry.narSize / Math.max(maxSize, 1)) * 100));
                 const expanded = selectedPath === entry.path;
                 const whyCmd = `nix why-depends ${shellWord(snapshot.root)} ${shellWord(entry.path)}`;
+                const facts = [
+                  entry.referencedBy > 0 && `${entry.referencedBy} ${plural(entry.referencedBy, "ref")}`,
+                  entry.freedSize !== null && `frees ${formatSize(entry.freedSize)}`,
+                ].filter(Boolean);
                 return (
                   <li key={entry.path} className="flex flex-col gap-1 px-2.5 py-1.5" title={entry.path}>
                     <button
@@ -132,16 +153,24 @@ export function ClosureExplorer({
                       className="flex min-w-0 flex-col gap-1 text-start"
                     >
                       <div className="flex min-w-0 items-baseline gap-2">
-                        <span className="truncate font-mono font-semibold text-foreground">{entry.name}</span>
-                        {entry.version && (
-                          <span className="shrink-0 font-mono text-muted-foreground">{entry.version}</span>
-                        )}
-                        {entry.referencedBy > 0 && (
-                          <span className="shrink-0 text-[11px] text-muted-foreground">
-                            · {entry.referencedBy} {plural(entry.referencedBy, "ref")}
+                        <span className="flex min-w-0 flex-1 flex-col sm:flex-row sm:items-baseline sm:gap-2">
+                          <span className="flex min-w-0 gap-2 font-mono">
+                            <span className="truncate font-semibold text-foreground">{entry.name}</span>
+                            {entry.version && <span className="shrink-0 text-muted-foreground">{entry.version}</span>}
                           </span>
-                        )}
-                        <div className="flex-1" />
+                          {facts.length > 0 && (
+                            <span
+                              className="shrink-0 text-[11px] text-muted-foreground"
+                              title={
+                                entry.freedPaths === null
+                                  ? undefined
+                                  : `Removing it takes ${entry.freedPaths} ${plural(entry.freedPaths, "path")} out of the closure`
+                              }
+                            >
+                              {facts.join(" · ")}
+                            </span>
+                          )}
+                        </span>
                         <span className="shrink-0 font-mono tabular-nums text-foreground">
                           {formatSize(entry.narSize)}
                         </span>

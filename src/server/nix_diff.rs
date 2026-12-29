@@ -201,6 +201,11 @@ pub struct ClosureNodeView {
     pub why_path: Vec<String>,
     /// Number of other store paths in the closure that directly reference this path.
     pub referenced_by: i64,
+    /// Size of the paths, this one included, that leave the closure if nothing refers to this one,
+    /// or `None` if the references aren't all known.
+    pub freed_size: Option<i64>,
+    /// How many paths these are.
+    pub freed_paths: Option<i64>,
 }
 
 /// Full runtime closure breakdown of a single built package output, sorted largest-first.
@@ -274,23 +279,100 @@ impl ClosureSnapshot {
         (chains, incoming)
     }
 
+    /// The size and number of the paths that only `closure[i]` keeps in the closure, itself
+    /// included: those that every reference chain from the root leads through it to, which it
+    /// dominates.
+    ///
+    /// `None` if the references can't be those of a whole closure, as any number could be wrong then:
+    /// a path twice, a reference that leads out, a path that the root doesn't reach, or a cycle.
+    /// The project's code may have written them.
+    fn freed(&self) -> Option<Vec<(u64, usize)>> {
+        let count = self.closure.len();
+        let index: HashMap<&str, usize> = (self.closure.iter().enumerate())
+            .map(|(at, entry)| (entry.path.as_str(), at))
+            .collect();
+        if index.len() != count {
+            return None;
+        }
+        let root = *index.get(self.path.as_str())?;
+        let mut references = Vec::with_capacity(count);
+        let mut waiting_for = vec![0_usize; count];
+        for (at, entry) in self.closure.iter().enumerate() {
+            let mut targets = Vec::with_capacity(entry.references.len());
+            for reference in &entry.references {
+                let target = *index.get(reference.as_str())?;
+                if target != at {
+                    waiting_for[target] += 1;
+                    targets.push(target);
+                }
+            }
+            references.push(targets);
+        }
+        if waiting_for[root] != 0 {
+            return None;
+        }
+
+        // A bit set for each path of those that dominate it: itself and what dominates all that
+        // refer to it. In an order where these come first, one pass is enough.
+        let words = count.div_ceil(64);
+        let mut dominators = vec![u64::MAX; count * words];
+        dominators[root * words..][..words].fill(0);
+        let mut own = vec![0; words];
+        let mut freed = vec![(0_u64, 0_usize); count];
+        let mut ready = vec![root];
+        let mut done = 0;
+        while let Some(at) = ready.pop() {
+            done += 1;
+            own.copy_from_slice(&dominators[at * words..][..words]);
+            own[at / 64] |= 1 << (at % 64);
+            for (word, &bits) in own.iter().enumerate() {
+                let mut bits = bits;
+                while bits != 0 {
+                    let (size, paths) = &mut freed[word * 64 + bits.trailing_zeros() as usize];
+                    *size = size.saturating_add(self.closure[at].nar_size);
+                    *paths += 1;
+                    bits &= bits - 1;
+                }
+            }
+            for &target in &references[at] {
+                for (kept, bits) in dominators[target * words..][..words].iter_mut().zip(&own) {
+                    *kept &= bits;
+                }
+                waiting_for[target] -= 1;
+                if waiting_for[target] == 0 {
+                    ready.push(target);
+                }
+            }
+        }
+        (done == count).then_some(freed)
+    }
+
+    pub fn total_size(&self) -> i64 {
+        let sizes = self.closure.iter().map(|entry| entry.nar_size);
+        saturating_i64(sizes.fold(0, u64::saturating_add))
+    }
+
     /// Converts this validated snapshot into a largest-first [`ClosureSnapshotView`] for the UI.
-    pub fn to_view(&self) -> ClosureSnapshotView {
+    /// `complete` is whether the references of all its paths are known.
+    pub fn to_view(&self, complete: bool) -> ClosureSnapshotView {
         let has_refs = self.closure.iter().any(|e| !e.references.is_empty());
         let (chains, incoming) = if has_refs {
             self.shortest_why_paths()
         } else {
             (HashMap::new(), HashMap::new())
         };
+        let freed = if complete { self.freed() } else { None };
         let mut entries: Vec<ClosureNodeView> = self
             .closure
             .iter()
-            .map(|entry| {
+            .enumerate()
+            .map(|(at, entry)| {
                 let (name, version) = split_drv_name(&entry.path);
                 let why_path = chains.get(entry.path.as_str()).cloned().unwrap_or_default();
                 let referenced_by = incoming
                     .get(entry.path.as_str())
                     .map_or(0, |count| *count as i64);
+                let freed = freed.as_ref().map(|freed| freed[at]);
                 ClosureNodeView {
                     path: entry.path.clone(),
                     name: name.to_owned(),
@@ -298,6 +380,8 @@ impl ClosureSnapshot {
                     nar_size: saturating_i64(entry.nar_size),
                     why_path,
                     referenced_by,
+                    freed_size: freed.map(|(size, _)| saturating_i64(size)),
+                    freed_paths: freed.map(|(_, paths)| paths as i64),
                 }
             })
             .collect();
@@ -308,7 +392,7 @@ impl ClosureSnapshot {
         });
         ClosureSnapshotView {
             root: self.path.clone(),
-            total_size: total_size(&self.closure),
+            total_size: self.total_size(),
             path_count: self.closure.len() as i64,
             entries,
         }
@@ -362,7 +446,7 @@ impl ClosureDiff {
             list.truncate(MAX_DIFF_ITEMS);
         }
 
-        let (size_before, size_after) = (total_size(&before.closure), total_size(&after.closure));
+        let (size_before, size_after) = (before.total_size(), after.total_size());
         let (count_before, count_after) = (before.closure.len() as i64, after.closure.len() as i64);
         let [total_added, total_removed, total_changed] = totals;
         Self {
@@ -380,11 +464,6 @@ impl ClosureDiff {
             total_changed,
         }
     }
-}
-
-fn total_size(entries: &[ClosureEntry]) -> i64 {
-    let sizes = entries.iter().map(|entry| entry.nar_size);
-    saturating_i64(sizes.fold(0, u64::saturating_add))
 }
 
 fn group_packages(entries: &[ClosureEntry]) -> BTreeMap<String, PackageBucket> {
@@ -652,7 +731,7 @@ mod tests {
         let json = snap.to_json().unwrap();
         assert_eq!(ClosureSnapshot::parse(&json).unwrap(), snap);
 
-        let view = snap.to_view();
+        let view = snap.to_view(true);
         assert_eq!(view.total_size, 3500);
         assert_eq!(view.path_count, 3);
         assert_eq!(view.entries[0].name, "glibc");
@@ -668,5 +747,166 @@ mod tests {
             path('d', "glibc-2.40").trim_start_matches("/nix/store/"),
         );
         assert_eq!(parse_narinfo_references(&narinfo).len(), 2);
+    }
+
+    fn numbered(at: usize) -> String {
+        format!("/nix/store/{at:032}-p{at}")
+    }
+
+    /// A closure of the paths `0..references.len()` with the root 0. Path `i` has the size `1 << i`,
+    /// so a sum tells which paths are in it.
+    fn graph(references: &[&[usize]]) -> ClosureSnapshot {
+        let closure = references.iter().enumerate().map(|(at, targets)| {
+            let targets = targets.iter().map(|&target| numbered(target));
+            ClosureEntry {
+                path: numbered(at),
+                nar_size: 1 << at,
+                references: targets.collect(),
+            }
+        });
+        ClosureSnapshot {
+            version: 1,
+            path: numbered(0),
+            closure: closure.collect(),
+            selected: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_path_frees_what_only_it_keeps() {
+        let chain = graph(&[&[1], &[2], &[]]);
+        assert_eq!(chain.freed().unwrap(), [(0b111, 3), (0b110, 2), (0b100, 1)]);
+        let diamond = graph(&[&[1, 2], &[3], &[3], &[]]);
+        assert_eq!(
+            diamond.freed().unwrap(),
+            [(0b1111, 4), (0b10, 1), (0b100, 1), (0b1000, 1)]
+        );
+        // 3 and 4 are shared, but only below 1. 5 is also kept by the root.
+        let shared = graph(&[&[1, 5], &[2, 3], &[4], &[4, 5], &[], &[]]);
+        assert_eq!(
+            shared.freed().unwrap(),
+            [
+                (0b11_1111, 6),
+                (0b1_1110, 4),
+                (0b100, 1),
+                (0b1000, 1),
+                (0b1_0000, 1),
+                (0b10_0000, 1)
+            ]
+        );
+        let alone = graph(&[&[]]);
+        assert_eq!(alone.freed().unwrap(), [(1, 1)]);
+        // Itself and the same reference twice change nothing.
+        let repeated = graph(&[&[0, 1, 1], &[1, 2, 2], &[2]]);
+        assert_eq!(repeated.freed(), chain.freed());
+
+        let mut huge = chain;
+        huge.closure[1].nar_size = u64::MAX;
+        let view = huge.to_view(true);
+        let root = view.entries.iter().find(|entry| entry.path == view.root);
+        assert_eq!(root.unwrap().freed_size, Some(i64::MAX));
+    }
+
+    #[test]
+    fn a_closure_with_wrong_references_has_no_freed_sizes() {
+        let cycle = graph(&[&[1], &[2], &[1]]);
+        let cycle_with_root = graph(&[&[1], &[0]]);
+        let unreachable = graph(&[&[1], &[], &[1]]);
+        let unreachable_cycle = graph(&[&[], &[2], &[1]]);
+        let without_references = graph(&[&[], &[]]);
+        let leads_out = graph(&[&[1, 7], &[]]);
+        let mut twice = graph(&[&[1], &[]]);
+        twice.closure.push(twice.closure[1].clone());
+        let mut without_root = graph(&[&[1], &[]]);
+        without_root.path = numbered(7);
+        let empty = graph(&[]);
+        for closure in [
+            cycle,
+            cycle_with_root,
+            unreachable,
+            unreachable_cycle,
+            without_references,
+            leads_out,
+            twice,
+            without_root,
+            empty,
+        ] {
+            assert_eq!(closure.freed(), None, "{closure:?}");
+        }
+        let view = graph(&[&[1], &[]]).to_view(false);
+        assert!(view.entries.iter().all(|entry| entry.freed_size.is_none()));
+    }
+
+    #[test]
+    fn freed_sizes_are_what_removing_the_path_makes_unreachable() {
+        /// The size and number of the paths that the root reaches without `removed`.
+        fn reached(references: &[Vec<usize>], removed: Option<usize>) -> (u64, usize) {
+            let mut seen = vec![false; references.len()];
+            let mut pending = vec![0];
+            let mut sum = (0, 0);
+            while let Some(at) = pending.pop() {
+                if removed == Some(at) || std::mem::replace(&mut seen[at], true) {
+                    continue;
+                }
+                sum = (sum.0 + (1 << at), sum.1 + 1);
+                pending.extend(&references[at]);
+            }
+            sum
+        }
+
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as usize % limit
+        };
+        for _ in 0..2_000 {
+            let count = 1 + below(24);
+            // In a random order, as a real closure is sorted by its hashes.
+            let mut order: Vec<usize> = (0..count).collect();
+            for at in (2..count).rev() {
+                order.swap(at, 1 + below(at));
+            }
+            let mut references = vec![Vec::new(); count];
+            for at in 1..count {
+                for _ in 0..=below(3) {
+                    references[order[below(at)]].push(order[at]);
+                }
+            }
+            let slices: Vec<&[usize]> = references.iter().map(Vec::as_slice).collect();
+            let all = reached(&references, None);
+            let expected: Vec<(u64, usize)> = (0..count)
+                .map(|at| {
+                    let left = reached(&references, Some(at));
+                    (all.0 - left.0, all.1 - left.1)
+                })
+                .collect();
+            assert_eq!(graph(&slices).freed(), Some(expected), "{references:?}");
+        }
+    }
+
+    /// Every path refers to all later ones, which is more than any real closure has.
+    #[test]
+    fn a_dense_closure_is_fast() {
+        let paths: Vec<String> = (0..MAX_CLOSURE_ENTRIES).map(numbered).collect();
+        let closure = (0..paths.len()).map(|at| ClosureEntry {
+            path: paths[at].clone(),
+            nar_size: 1,
+            references: paths[at + 1..].to_vec(),
+        });
+        let snapshot = ClosureSnapshot {
+            version: 1,
+            path: paths[0].clone(),
+            closure: closure.collect(),
+            selected: Vec::new(),
+        };
+        let before = shelter_testing::thread_time();
+        let freed = snapshot.freed().unwrap();
+        let took = shelter_testing::thread_time() - before;
+        // The root refers to every path itself, so no other one keeps any.
+        assert_eq!(freed[0], (2_048, 2_048));
+        assert!(freed[1..].iter().all(|freed| *freed == (1, 1)));
+        assert!(took.as_secs() < 5, "{took:?}");
     }
 }
