@@ -456,6 +456,11 @@ async fn only_trusted_runners_build_production() {
     h.run().await;
     h.shows("site-1").await;
 
+    // The binary cache keeps the first package it gets, so that is no job for it either.
+    h.r.queue("cache", &first, None, None).await;
+    assert!(h.r.claim(&other).await.is_none());
+    h.sql("DELETE FROM sandbox_jobs WHERE kind = 'cache'").await;
+
     // Trust that ends after the upload counts for nothing.
     trust(true).await;
     let second = h.push(2, "v2", Some(&first)).await;

@@ -56,7 +56,7 @@ use crate::server::nar::testing::{directory, file, nar};
 use crate::server::nix_cache;
 use crate::server::project_data::ProjectFiles;
 use crate::server::proposals::rows;
-use crate::server::query::statement;
+use crate::server::query::{column, statement};
 use crate::server::storage::now_millis;
 use crate::server::typeid::ProjectId;
 use sea_orm::{ConnectionTrait as _, Set, TryGetable};
@@ -73,8 +73,10 @@ pub(super) struct Script {
     pub(super) endless: bool,
     /// The derivations whose rebuild differs.
     pub(super) unstable: Vec<String>,
-    /// What does not build.
+    /// What does not build on its own.
     pub(super) broken: Vec<String>,
+    /// What fails the checks that build it.
+    pub(super) failing: Vec<String>,
     /// The NARs of sites, by derivation. The page of another one is the name of its derivation.
     pub(super) sites: HashMap<String, Vec<u8>>,
     /// No VM starts.
@@ -144,6 +146,7 @@ impl SandboxBackend for FakeVm {
             endless: self.script.endless,
             unstable: self.script.unstable.clone(),
             broken: self.script.broken.clone(),
+            failing: self.script.failing.clone(),
             sites: self.script.sites.clone(),
             calls: self.calls.clone(),
         }))
@@ -156,6 +159,7 @@ struct FakeSession {
     endless: bool,
     unstable: Vec<String>,
     broken: Vec<String>,
+    failing: Vec<String>,
     sites: HashMap<String, Vec<u8>>,
     calls: Arc<Mutex<Vec<String>>>,
 }
@@ -216,8 +220,15 @@ impl SandboxSession for FakeSession {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
+        let breaks = packages
+            .iter()
+            .any(|drv| self.failing.iter().any(|failing| failing == drv));
         CheckOutcome {
-            status: self.check,
+            status: if breaks {
+                RunnerJobStatus::Failed
+            } else {
+                self.check
+            },
             log: "checked\n".into(),
             report_json: Some(
                 json!({ "summary": { "passed": 1, "failed": 0, "skipped": 0, "error": 0, "flaky": 0 },
@@ -769,6 +780,301 @@ async fn a_trunk_build_publishes_what_changed_and_deploys_it() {
     }
     let uploads = ProjectFiles::RunnerUploads.dir(&r.f.state.data_dir, &r.project);
     assert_eq!(std::fs::read_dir(uploads).unwrap().count(), 0);
+}
+
+/// A project whose pushes evaluate to `flakes`, and its commits, each with one of them.
+async fn pushes(
+    path: &'static str,
+    flakes: &[&[(&str, &str, &str)]],
+    failing: &[&str],
+) -> (Runners, CreatedCiRunner, Arc<FakeVm>, Vec<String>) {
+    let r = Runners::new(path).await;
+    let runner = r.enroll(true).await;
+    let mut commits: Vec<String> = Vec::new();
+    let mut manifests = HashMap::new();
+    for (seed, outputs) in (1..).zip(flakes) {
+        let flake = format!("flake {seed}");
+        let parent = commits.last().map(String::as_str);
+        let commit = r.commit(seed, &flake, parent).await;
+        commits.push(commit);
+        manifests.insert(flake, manifest(outputs));
+    }
+    let vm = FakeVm::new(Script {
+        manifests,
+        failing: failing.iter().map(|name| drv(name)).collect(),
+        ..Script::default()
+    });
+    (r, runner, vm, commits)
+}
+
+impl Runners {
+    /// Runs the build of the push of `commits[at]`. Gives its status and what it built.
+    async fn build(
+        &self,
+        (runner, vm): (&CreatedCiRunner, &Arc<FakeVm>),
+        kind: &str,
+        commits: &[String],
+        at: usize,
+    ) -> (String, String) {
+        let before = at.checked_sub(1).map(|at| commits[at].as_str());
+        let job = self.queue(kind, &commits[at], before, None).await;
+        self.run(runner, vm).await;
+        let checks = vm.calls().into_iter().find(|call| call.starts_with("check"));
+        (self.status(job).await, checks.unwrap())
+    }
+
+    async fn effects(&self) -> Vec<String> {
+        let sql = "SELECT commit_id FROM sandbox_jobs WHERE kind = 'effect' ORDER BY id";
+        column(&self.f.state.db, sql, []).await.unwrap()
+    }
+}
+
+fn ended(status: &str, checks: &str) -> (String, String) {
+    (status.to_owned(), checks.to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_package_keeps_trunk_failing_until_it_builds() {
+    const DEPLOY: (&str, &str, &str) = ("effects", "deploy", "deploy");
+    const LIB: (&str, &str, &str) = ("packages", "lib", "lib-1");
+    let broken = [("packages", "app", "app-2"), LIB, DEPLOY];
+    let flakes: [&[_]; 8] = [
+        &[("packages", "app", "app-1"), LIB, DEPLOY],
+        &broken,
+        // Pushes of something else.
+        &broken,
+        &[("packages", "app", "app-2"), ("packages", "lib", "lib-2"), DEPLOY],
+        // What failed is gone, but the last change of the other package has no build that passed.
+        &[("packages", "lib", "lib-2"), DEPLOY],
+        &[("packages", "lib", "lib-2"), DEPLOY],
+        &broken,
+        &[("packages", "app", "app-1"), ("packages", "lib", "lib-2"), DEPLOY],
+    ];
+    let (r, runner, vm, commits) = pushes("alice/red", &flakes, &["app-2"]).await;
+    let mut deployed = Vec::new();
+    for (at, (status, checks)) in [
+        ("passed", "check app-1 lib-1"),
+        ("failed", "check app-2"),
+        ("failed", "check app-2"),
+        ("failed", "check app-2 lib-2"),
+        ("passed", "check lib-2"),
+        ("passed", "check "),
+        ("failed", "check app-2 lib-1"),
+        ("passed", "check app-1 lib-2"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let built = r.build((&runner, &vm), "trunk", &commits, at).await;
+        assert_eq!(sorted(built), ended(status, checks), "push {at}");
+        if status == "passed" {
+            deployed.push(commits[at].clone());
+        }
+        // Only a build that passes deploys.
+        assert_eq!(r.effects().await, deployed, "push {at}");
+        let done = "UPDATE sandbox_jobs SET status = 'passed' WHERE kind = 'effect'";
+        r.f.state.db.execute_unprepared(done).await.unwrap();
+    }
+}
+
+/// With the names of what it built in order.
+fn sorted((status, checks): (String, String)) -> (String, String) {
+    let mut names: Vec<&str> = checks.strip_prefix("check ").unwrap().split(' ').collect();
+    names.sort_unstable();
+    (status, format!("check {}", names.join(" ")))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_makes_up_for_every_earlier_one_that_has_not_passed() {
+    let old = [("packages", "app", "app-1"), ("packages", "lib", "lib-1")];
+    let new = [("packages", "app", "app-2"), ("packages", "lib", "lib-1")];
+    let flakes: [&[_]; 3] = [&old, &new, &new];
+    // How the second push stands when the third is built, and whether that builds the package too.
+    for (path, status, ready, again) in [
+        ("alice/late", "timed_out", 0, true),
+        ("alice/lost", "error", 0, true),
+        ("alice/slow", "running", 0, true),
+        ("alice/gone", "superseded", 0, true),
+        ("alice/good", "passed", 1, false),
+        // It passed, and then someone ran it again.
+        ("alice/rerun", "failed", 1, false),
+    ] {
+        let (r, runner, vm, commits) = pushes(path, &flakes, &[]).await;
+        r.build((&runner, &vm), "trunk", &commits, 0).await;
+        let second = r.queue("trunk", &commits[1], Some(&commits[0]), None).await;
+        execute(
+            &r.f.state.db,
+            "UPDATE sandbox_jobs SET status = ?, effects_ready = ? WHERE id = ?",
+            [status.into(), ready.into(), second.into()],
+        )
+        .await;
+        // The push before was evaluated, as its proposal or a visit to its page does.
+        let evaluated = r.queue("eval", &commits[1], None, None).await;
+        r.run(&runner, &vm).await;
+        assert_eq!(r.status(evaluated).await, "passed");
+        vm.calls();
+        let checks = if again { "check app-2" } else { "check " };
+        let built = r.build((&runner, &vm), "trunk", &commits, 2).await;
+        assert_eq!(built, ended("passed", checks), "{status} {ready}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_bookmark_makes_up_for_its_own_builds() {
+    let old = [("packages", "app", "app-1")];
+    let new = [("packages", "app", "app-2"), ("effects", "deploy", "deploy")];
+    let (r, runner, vm, commits) =
+        pushes("alice/branches", &[&old, &new, &new], &["app-2"]).await;
+    let vm = (&runner, &vm);
+    r.build(vm, "trunk", &commits, 0).await;
+    for commit in &commits[1..] {
+        r.queue("eval", commit, None, None).await;
+        r.run(vm.0, vm.1).await;
+    }
+    vm.1.calls();
+    let failed = ended("failed", "check app-2");
+    assert_eq!(r.build(vm, "deploy", &commits, 1).await, failed);
+    assert_eq!(r.build(vm, "deploy", &commits, 2).await, failed);
+    assert_eq!(r.effects().await, [""; 0]);
+    // Trunk is there now, and has not built the package since its own last build passed.
+    assert_eq!(r.build(vm, "trunk", &commits, 2).await, failed);
+    // Another deploy bookmark has no builds yet.
+    let bookmark = async |name: &str| {
+        let sql = "UPDATE sandbox_jobs SET bookmark = ? WHERE kind = 'deploy' AND bookmark IS NULL";
+        execute(&r.f.state.db, sql, [name.into()]).await;
+    };
+    bookmark("live").await;
+    let other = r.queue("deploy", &commits[2], Some(&commits[1]), None).await;
+    bookmark("other").await;
+    r.run(vm.0, vm.1).await;
+    assert_eq!(r.status(other).await, "passed");
+    assert!(vm.1.calls().contains(&"check ".to_owned()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_package_that_broke_in_a_push_without_a_build_fails_the_next_one() {
+    let old = [("packages", "app", "app-1"), ("packages", "lib", "lib-1")];
+    let new = [("packages", "app", "app-2"), ("packages", "lib", "lib-1")];
+    let (r, runner, vm, commits) = pushes("alice/gap", &[&old, &new, &new], &["app-2"]).await;
+    let vm = (&runner, &vm);
+    r.build(vm, "trunk", &commits, 0).await;
+    // The runner was paused then, but someone looked at the page.
+    r.queue("eval", &commits[1], None, None).await;
+    r.run(vm.0, vm.1).await;
+    vm.1.calls();
+    let built = r.build(vm, "trunk", &commits, 2).await;
+    assert_eq!(built, ended("failed", "check app-2"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_bookmark_builds_only_what_changed_since_its_last_good_build() {
+    let old = [("packages", "app", "app-1"), ("packages", "lib", "lib-1")];
+    let new = [("packages", "app", "app-2"), ("packages", "lib", "lib-1")];
+    let (r, runner, vm, commits) = pushes("alice/own", &[&old, &new, &new], &["app-2"]).await;
+    let vm = (&runner, &vm);
+    // Its commits were never on trunk.
+    let mut before = None;
+    for (commit, status, built) in [
+        (&commits[0], "passed", "check app-1 lib-1"),
+        (&commits[1], "failed", "check app-2"),
+        (&commits[2], "failed", "check app-2"),
+    ] {
+        let job = r.queue("deploy", commit, before.replace(&**commit), None).await;
+        let sql = "UPDATE sandbox_jobs SET bookmark = 'live' WHERE id = ?";
+        execute(&r.f.state.db, sql, [job.into()]).await;
+        r.run(vm.0, vm.1).await;
+        let checks = vm.1.calls().into_iter().find(|call| call.starts_with("check "));
+        assert_eq!(sorted((r.status(job).await, checks.unwrap())), ended(status, built));
+    }
+}
+
+impl Runners {
+    /// Runs the cache jobs that wait, and gives what they tried to build.
+    async fn fill_cache(&self, (runner, vm): (&CreatedCiRunner, &Arc<FakeVm>)) -> Vec<String> {
+        let waits = "SELECT id FROM sandbox_jobs WHERE kind = 'cache' AND status = 'queued'";
+        let mut built = Vec::new();
+        for _ in 0..10 {
+            let waiting: Vec<i64> = column(&self.f.state.db, waits, []).await.unwrap();
+            if waiting.is_empty() {
+                return built;
+            }
+            assert_eq!(self.run(runner, vm).await.kind, RunnerJobKind::Cache);
+            let calls = vm.calls().into_iter();
+            built.extend(calls.filter_map(|call| Some(call.strip_prefix("build ")?.to_owned())));
+        }
+        panic!("cache jobs have no end: {built:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cache_gets_the_good_packages_of_a_trunk_that_fails() {
+    const APP: (&str, &str, &str) = ("packages", "app", "app-2");
+    let lib = |name| ("packages", "lib", name);
+    let flakes: [&[_]; 5] = [
+        &[("packages", "app", "app-1"), lib("lib-1")],
+        &[APP, lib("lib-1")],
+        &[APP, lib("lib-2")],
+        &[APP, lib("lib-2")],
+        &[lib("lib-2")],
+    ];
+    let (r, runner, _, commits) = pushes("alice/good", &flakes, &[]).await;
+    let manifests = (1..).zip(flakes);
+    let vm = FakeVm::new(Script {
+        manifests: manifests
+            .map(|(seed, outputs)| (format!("flake {seed}"), manifest(outputs)))
+            .collect(),
+        broken: vec![drv("app-2")],
+        failing: vec![drv("app-2")],
+        ..Script::default()
+    });
+    let vm = (&runner, &vm);
+    let mut tries = 0;
+    for at in 0..4 {
+        r.build(vm, "trunk", &commits, at).await;
+        let built = r.fill_cache(vm).await;
+        tries += built.iter().filter(|name| *name == "app-2").count();
+        assert_eq!(built.contains(&"lib-2".to_owned()), at == 2, "push {at}: {built:?}");
+        // Later pushes don't start over with what is broken.
+        assert_eq!(tries, if at == 0 { 0 } else { 3 }, "push {at}");
+    }
+    assert!(r.is_cached("lib-2").await && !r.is_cached("app-2").await);
+
+    // A release takes only packages of a commit that passed.
+    let project = r.f.project().await;
+    let builds = async |commit: &str| {
+        let builds = project.storage.read_builds(project.id, commit).await;
+        let builds = builds.unwrap().into_iter().map(|build| build.attr);
+        builds.collect::<Vec<_>>()
+    };
+    assert_eq!(builds(&commits[2]).await, [""; 0]);
+    // But its page knows the closure.
+    let closures = project.storage.read_closure_snapshots(project.id, &commits[2]);
+    assert_eq!(closures.await.unwrap().len(), 1);
+    let built = r.build(vm, "trunk", &commits, 4).await;
+    assert_eq!(built, ended("passed", "check lib-2"));
+    assert_eq!(builds(&commits[4]).await, ["lib"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_package_that_takes_too_long_for_a_build_gets_a_job_of_its_own() {
+    let old = [("packages", "app", "app-1")];
+    let new = [("packages", "app", "app-2")];
+    let (r, runner, fast, commits) = pushes("alice/slow", &[&old, &new], &[]).await;
+    r.build((&runner, &fast), "trunk", &commits, 0).await;
+    for (status, built) in [
+        // The machine may be at fault.
+        (RunnerJobStatus::Error, &[][..]),
+        (RunnerJobStatus::TimedOut, &["app-2"][..]),
+    ] {
+        let slow = FakeVm::new(Script {
+            manifests: HashMap::from([("flake 2".into(), manifest(&new))]),
+            check: Some(status),
+            ..Script::default()
+        });
+        r.build((&runner, &slow), "trunk", &commits, 1).await;
+        assert_eq!(r.fill_cache((&runner, &slow)).await, built, "{status:?}");
+    }
+    assert!(r.is_cached("app-2").await);
 }
 
 impl Runners {

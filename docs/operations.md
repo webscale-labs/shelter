@@ -647,8 +647,8 @@ never had a runner, on a server without sandbox CI, merges without checks.
 * A job that takes secrets only goes to a runner that may have them: one of the project's own, or one that an
   admin allows to run effects. This is also true for every job of a project with a secret for private flake inputs.
   Without such a runner, these projects get no jobs for that system.
-* While a project's production site is on, only such a runner, or the server's own, builds trunk for the system that the
-  site is built on. Without one, these builds wait. A runner that loses that right while it builds loses the job.
+* While a project's production site is on, only such a runner, or the server's own, builds trunk, and adds to its binary cache, for the system that the
+  site is built on. Without one, the builds of trunk wait. A runner that loses that right while it builds loses the job.
 * When the last runner for a waiting job is removed, or may no longer have it:
   * Builds of a push stay queued until there is a runner for that system again. The push deploys without them.
   * Evaluations go to another system. Without one, a visit to the Flake page starts them again later.
@@ -661,6 +661,15 @@ never had a runner, on a server without sandbox CI, merges without checks.
   without the production site, for example because production went on meanwhile, runs once more. So does a check of a
   proposal that passed without its preview. Effects are
   the exception, as they may have changed something: they end with an error and don't run again by themselves.
+* A build of a push builds the packages that changed since the last build that passed for that system, also those of
+  earlier pushes. So trunk stays failing until a broken package builds or is gone, also after a push that
+  changes something else, and nothing of such a push deploys. The package is tried once for each push. A deploy bookmark
+  goes by its own builds. If none has passed yet, the build takes what changed since the revision before the first
+  one, or everything if there is none or it was never evaluated. Other packages aren't built until they change.
+* All these packages have to build within the time limit of one job: 5 minutes, or what `--ci-check-timeout-secs` of
+  the server or `--check-timeout-secs` of the runner says. One that takes longer keeps trunk failing until a job for
+  [missing packages](#project-binary-caches), which has 10 minutes for each, has built it. The next build of trunk
+  then takes it from the build cache, if it runs on the same machine.
 * If someone takes over a runner that runs an effect, the next effect of that bookmark waits up to a minute and a
   quarter, as the old machine may only notice then.
 * A runner that gets SIGTERM or Ctrl-C takes no new jobs and stops once its running ones have ended, so that a
@@ -791,7 +800,7 @@ The [binary caches of the projects](#project-binary-caches) are separate.
 
 Passing trunk jobs publish the packages they built, with what those need at run
 time, in the project's [Nix binary cache](../agent-docs/nix-cache.md) for its
-users. The files are stored with the pack files. Builds of proposals are never published.
+users. If trunk fails, a job of its own [adds those that build](#project-binary-caches). The files are stored with the pack files. Builds of proposals are never published.
 
 A release can offer packages from this cache. Its page shows how to install them, but `nix profile install`
 refuses some outputs, such as a single file. Use these from the store path, or unpack their NAR.
@@ -817,9 +826,9 @@ The cleanup refuses to run while a trunk job of the project runs, before CI has
 evaluated trunk once, and when it would remove more than the page showed. The server
 then deletes the files in the background.
 
-**Missing packages.** Each build of trunk adds what it changed. Afterwards, a job of its own adds packages that
-didn't change if the cache lacks them: because the build that made them failed its checks, or because a cleanup
-of an older version removed them although trunk still had them. Deployments of the push come first, and it makes
+**Missing packages.** Each build of trunk that passes adds what it built. Afterwards, also if the build failed or
+ran out of time, a job of its own adds the other packages of trunk that the cache lacks. So one broken package keeps no
+other out of the cache, but a release only offers packages of a commit that passed. Deployments of the push come first, and it makes
 room after the package at hand when builds, checks or deployments wait for the runner. It takes at most half an
 hour; another one adds the rest. So does one after a job that was interrupted, or whose virtual machine didn't
 start. After three such jobs in a row there is no other until the next build of trunk, and the Flake page

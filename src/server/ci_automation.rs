@@ -1107,6 +1107,45 @@ pub(super) fn fail_on_eval_errors(
     }
 }
 
+/// The packages of `manifest` that changed since the last build of the bookmark of `job` that passed, or since
+/// the revision before the first one if none did. A build in between may have failed on any of them, or there
+/// was none, so this one can't pass without them.
+///
+/// Nothing tells which of them a build that didn't pass has built, so this gives all. A cache that has them
+/// makes that cheap: builds of trunk and cache jobs fill one, those of a deploy bookmark only read it.
+async fn unbuilt_packages(
+    db: &DatabaseConnection,
+    job: &Job,
+    manifest: &Manifest,
+) -> anyhow::Result<Vec<String>> {
+    let base = "WITH earlier AS (
+             SELECT CAST(j.job_key AS INTEGER) AS seq, j.commit_id, j.before_commit,
+                    j.status = 'passed' OR j.effects_ready = 1 AS passed
+             FROM sandbox_jobs own JOIN sandbox_jobs j
+                 ON j.project_id = own.project_id AND j.kind = own.kind AND j.bookmark IS own.bookmark
+                 AND j.target_system = own.target_system
+                 AND CAST(j.job_key AS INTEGER) < CAST(own.job_key AS INTEGER)
+             WHERE own.id = ?)
+         SELECT CASE WHEN passed THEN commit_id ELSE before_commit END FROM earlier
+         WHERE seq >= coalesce((SELECT max(seq) FROM earlier WHERE passed), -1)
+         ORDER BY seq LIMIT 1";
+    let base: Option<Option<String>> = scalar(db, base, [job.id.into()]).await?;
+    let base = match base {
+        None => return Ok(Vec::new()),
+        // What the push itself changed.
+        Some(commit) if commit.is_some() && commit == job.before_commit => return Ok(Vec::new()),
+        // The first push of the bookmark: everything was new.
+        Some(None) => None,
+        Some(Some(commit)) => {
+            saved_manifest_for_commit(db, job.project_id.as_str(), &commit).await?
+        }
+    };
+    // Without an evaluation of the base, everything may have changed since.
+    let changes = base.map(|base| compare(&base, manifest));
+    let packages = packages_to_build(manifest, changes.as_deref(), &job.target_system, false);
+    Ok(packages.into_iter().map(str::to_owned).collect())
+}
+
 /// What `job` builds of `manifest`, whoever runs it. `changes` are those since the revision that its
 /// bookmark had before, if that was evaluated; without them everything is built. `effects` says whether
 /// the runner may stage closures of effects.
@@ -1124,6 +1163,15 @@ pub(super) async fn plan_builds(
     match job.kind {
         JobKind::Trunk | JobKind::Deploy => {
             plan.packages = owned(packages_to_build(manifest, changes, system, false));
+            let mut unbuilt = unbuilt_packages(&state.db, job, manifest).await?;
+            unbuilt.retain(|drv| !plan.packages.contains(drv));
+            if !unbuilt.is_empty() {
+                plan.note = format!(
+                    "Also building {} package(s) that changed before this push, as no build has passed since.\n",
+                    unbuilt.len()
+                );
+                plan.packages.append(&mut unbuilt);
+            }
             if effects {
                 // Effects can share a derivation.
                 for derivation in effects_of(manifest, system) {
@@ -1238,7 +1286,7 @@ pub(super) async fn finish_trunk_job(
     }
     if job.kind == JobKind::Trunk {
         // A release of this commit can pin what is recorded here as package downloads.
-        let commit = &job.commit_id;
+        let commit = (&*job.commit_id, true);
         let held = (&*project.storage, project.id);
         let recorded = record_exports(held, commit, manifest, &[], &artifacts.published);
         if let Err(error) = recorded.await {
@@ -1591,7 +1639,7 @@ pub(super) async fn saved_manifest_for_commit(
 /// Like [`saved_manifest_for_commit`], but only one of the guest image `image`, if that is given. It
 /// depends on nothing else, so it equals what a new evaluation would give, whether or not the
 /// job's builds then passed. A job that ended in an error may have had a broken guest, so its
-/// manifest does not count.
+/// manifest does not count. One of a deploy bookmark comes last, as effects can differ by bookmark.
 async fn saved_manifest(
     db: &DatabaseConnection,
     project: &str,
@@ -1601,10 +1649,10 @@ async fn saved_manifest(
     let json: Option<String> = scalar(
         db,
         "SELECT manifest FROM sandbox_jobs
-         WHERE project_id = ? AND commit_id = ? AND kind IN ('trunk', 'eval')
+         WHERE project_id = ? AND commit_id = ? AND kind IN ('trunk', 'eval', 'deploy')
          AND status IN ('passed', 'failed', 'timed_out') AND image_id IS coalesce(?, image_id)
          AND manifest IS NOT NULL
-         ORDER BY id DESC LIMIT 1",
+         ORDER BY kind = 'deploy', id DESC LIMIT 1",
         [project.into(), commit.into(), image.into()],
     )
     .await?;
@@ -1698,6 +1746,7 @@ pub(super) mod tests {
             ("trunk", "queued", Some("image"), true, false),
             ("trunk", "running", Some("image"), true, false),
             ("proposal", "passed", Some("image"), true, false),
+            ("deploy", "passed", Some("image"), true, true),
         ]
         .into_iter()
         .enumerate()

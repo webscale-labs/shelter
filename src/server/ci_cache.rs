@@ -358,10 +358,11 @@ pub(super) fn is_main_output(drv: &str, path: &str) -> bool {
 /// Records the outputs of `manifest`'s packages in `published` as this commit's builds, keyed by
 /// attribute and system. Only a top-level package output is recorded: its deriver is the
 /// manifest output's derivation, so runtime-closure entries (which share no such deriver) are
-/// skipped.
+/// skipped. Without `passed`, the checks of the commit did not pass: that records only the closures,
+/// as a release takes what is recorded as a build.
 pub(super) async fn record_published(
     (storage, project): (&Storage, StorageProjectId),
-    commit: &str,
+    (commit, passed): (&str, bool),
     manifest: &Manifest,
     published: &[Published],
 ) -> anyhow::Result<()> {
@@ -398,10 +399,12 @@ pub(super) async fn record_published(
         return Ok(());
     }
     let now = now_millis();
-    storage
-        .record_builds(project, commit, &builds, now)
-        .await
-        .context("record the build's outputs")?;
+    if passed {
+        storage
+            .record_builds(project, commit, &builds, now)
+            .await
+            .context("record the build's outputs")?;
+    }
     let graph: std::collections::HashMap<&str, (u64, &[String])> = published
         .iter()
         .filter_map(|entry| {
@@ -436,14 +439,15 @@ pub(super) async fn record_published(
 
 /// Records what a job of `commit` published, and which derivations are in the binary cache with all their
 /// outputs now. Those of `attempted` that are not have failed once more. Gives whether there was any.
+/// `passed` is as in [`record_published`].
 pub(super) async fn record_exports(
     (storage, project): (&Storage, StorageProjectId),
-    commit: &str,
+    (commit, passed): (&str, bool),
     manifest: &Manifest,
     attempted: &[CacheAttempt],
     published: &[Published],
 ) -> anyhow::Result<bool> {
-    record_published((storage, project), commit, manifest, published).await?;
+    record_published((storage, project), (commit, passed), manifest, published).await?;
     let held: HashSet<&str> = published
         .iter()
         .map(|entry| entry.store_path.as_str())
@@ -505,7 +509,8 @@ pub(super) async fn missing_from_cache(
             let export = nix_cache::Export::from_narinfo(&narinfo)?;
             held.push(Published::held(export, nar));
         }
-        record_exports((storage, project), of.commit, manifest, &[], &held).await?;
+        let commit = (of.commit, of.has_passed(&state.db).await?);
+        record_exports((storage, project), commit, manifest, &[], &held).await?;
     }
     Ok(missing)
 }
@@ -588,7 +593,13 @@ pub(super) async fn queue_cache_jobs(
         };
         let Some(manifest) = build
             .manifest
-            .filter(|_| build.status == CheckStatus::Passed)
+            // One package that is broken or slow keeps no other out, and a slow one gets more time.
+            .filter(|_| {
+                matches!(
+                    build.status,
+                    CheckStatus::Passed | CheckStatus::Failed | CheckStatus::TimedOut
+                )
+            })
         else {
             continue;
         };
@@ -609,6 +620,21 @@ pub(super) struct CacheTarget<'a> {
     project_id: &'a ProjectId,
     commit: &'a str,
     system: &'a str,
+}
+
+impl CacheTarget<'_> {
+    /// Whether a build of trunk passed for this commit and system.
+    async fn has_passed(self, db: &DatabaseConnection) -> Result<bool, DbErr> {
+        let sql = "SELECT 1 FROM sandbox_jobs
+             WHERE project_id = ? AND commit_id = ? AND target_system = ? AND kind = 'trunk'
+               AND (status = 'passed' OR effects_ready = 1) LIMIT 1";
+        let of = [
+            self.project_id.as_str().into(),
+            self.commit.into(),
+            self.system.into(),
+        ];
+        exists(db, sql, of).await
+    }
 }
 
 impl<'a> From<&'a Job> for CacheTarget<'a> {
@@ -705,6 +731,7 @@ async fn queue_cache_job(
 /// them counts. Another job follows for the rest once this one is over. That ends, as a derivation counts only
 /// a few times, and so do jobs in which none does.
 pub(super) async fn finish_cache_job(
+    db: &DatabaseConnection,
     project: &Project,
     job: &Job,
     manifest: &Manifest,
@@ -713,7 +740,11 @@ pub(super) async fn finish_cache_job(
     log: &mut String,
 ) -> anyhow::Result<bool> {
     let held = (&*project.storage, project.id);
-    let progress = record_exports(held, &job.commit_id, manifest, attempted, published).await?;
+    let commit = (
+        &*job.commit_id,
+        CacheTarget::from(job).has_passed(db).await?,
+    );
+    let progress = record_exports(held, commit, manifest, attempted, published).await?;
     let _ = writeln!(log, "Tried {} derivation(s).", attempted.len());
     Ok(progress)
 }
@@ -762,8 +793,10 @@ pub(super) async fn fill_cache(
             error,
         });
     }
-    let progress =
-        finish_cache_job(project, job, manifest, &attempted, &published, &mut log).await?;
+    let progress = finish_cache_job(
+        &state.db, project, job, manifest, &attempted, &published, &mut log,
+    )
+    .await?;
     Ok(Outcome {
         progress,
         ..Outcome::without_manifest(CheckStatus::Passed, log)
@@ -888,7 +921,7 @@ mod tests {
                 publish_bundle(&checkout.project, bundle(&store_path, &derivation)).await;
             record_published(
                 (&checkout.project.storage, checkout.project.id),
-                &commit,
+                (&commit, true),
                 &manifest,
                 &published,
             )
@@ -976,7 +1009,7 @@ mod tests {
         assert_eq!(published.len(), paths.len(), "{log}");
         record_published(
             (&project.storage, project.id),
-            &format!("{n:040x}"),
+            (&format!("{n:040x}"), true),
             &manifest,
             &published,
         )
@@ -1216,6 +1249,13 @@ mod tests {
             attempt: 1,
             earlier_attempts: 0,
         };
+        execute(
+            &f.state.db,
+            "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system, status)
+             VALUES (?, 'trunk', '1', '01', ?, 'passed')",
+            [job.project_id.as_str().into(), BUILD_SYSTEM.into()],
+        )
+        .await;
         let missing = async || {
             missing_from_cache(
                 &f.state,
@@ -1240,7 +1280,7 @@ mod tests {
         let (_, published) = publish_bundle(&project, export(&paths)).await;
         record_exports(
             (&project.storage, project.id),
-            "01",
+            ("01", true),
             &flake,
             &[],
             &published,

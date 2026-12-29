@@ -479,10 +479,11 @@ pub(crate) async fn delete_runner(
 pub(crate) const TRUSTED: &str = "(r.trusted_for_effects = 1 OR r.scope_project_id IS NOT NULL)";
 
 /// The condition that the job in the row `job` builds the production site of its project, whose runner says
-/// what the site shows. The jobs of a server that hosts none are like any others.
+/// what the site shows, or adds packages of the same flake to the binary cache, which keeps the first it gets.
+/// The jobs of a server that hosts none are like any others.
 fn builds_site(job: &str) -> String {
     format!(
-        "({job}.kind = 'trunk' AND EXISTS (
+        "({job}.kind IN ('trunk', 'cache') AND EXISTS (
              SELECT 1 FROM site_environments e WHERE e.project_id = {job}.project_id
                  AND e.proposal_id IS NULL AND e.hosted AND e.system = {job}.target_system))"
     )

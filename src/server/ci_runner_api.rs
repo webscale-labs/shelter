@@ -1231,9 +1231,10 @@ async fn outcome_of(
             if status == CheckStatus::Passed && req.manifest_json.is_some() {
                 let published = read_published(&uploads).await?;
                 let attempted = &req.attempted;
-                progress =
-                    ci_cache::finish_cache_job(project, job, &manifest, attempted, &published, log)
-                        .await?;
+                progress = ci_cache::finish_cache_job(
+                    &state.db, project, job, &manifest, attempted, &published, log,
+                )
+                .await?;
             }
             return Ok(Outcome {
                 progress,

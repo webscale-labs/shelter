@@ -70,7 +70,7 @@ read ([operations](../docs/operations.md#caches-and-disk-use)):
 
 | | This cache | Build cache | Public cache |
 | --- | --- | --- | --- |
-| Holds | the packages of passing trunk jobs, with their runtime closure | everything trunk jobs built, passing or failing, such as compiled dependencies | downloads from public caches and sources |
+| Holds | the packages of trunk that build, with their runtime closure | everything trunk jobs built, passing or failing, such as compiled dependencies | downloads from public caches and sources |
 | For | users of the project, over HTTP | later CI jobs of the project | CI jobs of every project |
 | Trust | signed with the project's key | unsigned; imported without signature checks | the signatures of its origin |
 | Removed | by a maintainer's [cleanup](#cleanup), and with the project | when full, or with `shelter-server clear-build-cache <project>` | when full |
@@ -91,12 +91,13 @@ derivation that a path was published as an output of; the narinfo names only the
 A passing trunk build also records the outputs it published in
 `shelter_builds(project_id, commit_id, kind, attr, system, store_path, nar_hash, nar_sha256,
 nar_size, created_at)`, keyed by the exact commit, so a release can pin them as package
-downloads (see [releases.md](releases.md)). `attr`/`system` are the flake output's attribute and
+downloads (see [releases.md](releases.md)). For a commit that didn't pass, a cache job records only the closures. `attr`/`system` are the flake output's attribute and
 Nix system; the output's deriver is matched to the build manifest to tell a top-level package
 output from its runtime closure.
 
-A trunk job adds what its push changed. If the cache then lacks other packages of trunk (or the cached dev
-shell), a job of the kind `cache` follows once no trunk job of the push waits or runs, so that its effects are
+A trunk job that passes adds what changed since the last build that passed (`unbuilt_packages` in
+`ci_automation.rs`). If the cache then lacks other packages of trunk (or the cached dev shell), also after a build
+that failed or timed out, a job of the kind `cache` follows once no trunk job of the push waits or runs, so that its effects are
 queued first (`queue_cache_jobs`). It adds them one by one, each in an export of its own. Such a job starts
 after everything but reproducibility checks, gives way like those when a build, check or effect waits, also one
 that runs already and waits for this server's slot (`Runner::urgent_slot`), and
