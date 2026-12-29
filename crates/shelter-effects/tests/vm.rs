@@ -1,8 +1,8 @@
 //! Runs effects in microVMs. Needs KVM and what Playpen's VM tests need:
 //!
 //! ```text
-//! PLAYPEN_TEST_NIX_IMAGE=$(nix build --no-link --print-out-paths ../playpen#image-nix) \
-//! PLAYPEN_VMM=$(nix build --no-link --print-out-paths ../playpen#vmm)/bin/playpen-vmm \
+//! PLAYPEN_TEST_NIX_IMAGE=$(nix build --no-link --print-out-paths .#ci-guest.image) \
+//! PLAYPEN_VMM=$(nix build --no-link --print-out-paths .#ci-guest.vmm)/bin/playpen-vmm \
 //!     cargo test -p shelter-effects --test vm
 //! ```
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]

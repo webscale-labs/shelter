@@ -2,8 +2,6 @@
 
 Date: 2026-12-28. Status: 9A is being built. 9B and 9C are outlines. 9D is on hold.
 
-Before 9A, slice 3: commit the open work in Playpen and raise its pin. Shelter pins `52719e8` (`Cargo.toml:190`, `flake.nix:9`) but builds against `../playpen` (`Cargo.toml:218`). Remote runners get the pinned one.
-
 ## Decided
 
 | Topic | Decision |

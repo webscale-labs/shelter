@@ -26,7 +26,7 @@ tracing-subscriber.workspace = true
 zlib-rs = "0.6"
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-playpen-nix = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "52719e8aa7cb0b28a7a4c16a00318689ff587704" }
+playpen-nix = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "c793682f451e706255d53174ffdbb1af14b794d4" }
 
 [dev-dependencies]
 shelter-testing.workspace = true
