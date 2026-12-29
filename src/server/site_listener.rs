@@ -1,0 +1,1025 @@
+//! The second listener, which serves the hosted sites ([`sites`]) and nothing else: it has no route,
+//! session, or page cache of Shelter. The first one refuses the hosts of this one ([`refuse_sites`]).
+//!
+//! The host of each request picks the site, as browsers share a connection between the hosts below one
+//! wildcard certificate. `X-Forwarded-Host` doesn't count. A file is a byte range of the stored NAR,
+//! and only the index of the NAR says which one: no path of a file system is made of a request.
+//!
+//! A site that not everyone may open answers as if it didn't exist.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, ensure};
+use clap::Args;
+use futures::TryStreamExt as _;
+use shelter_proto::byte_lru::ByteLru;
+use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::timeout;
+use tower_http::trace::TraceLayer;
+use treat::assets::{AssetPart, ByteRange};
+use treat::axum::body::Body;
+use treat::axum::extract::{ConnectInfo, Request, State};
+use treat::axum::http::request::Parts;
+use treat::axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
+use treat::axum::middleware::{Next, from_fn_with_state};
+use treat::axum::response::{IntoResponse as _, Response};
+use treat::axum::serve::ListenerExt as _;
+use treat::axum::{self, Router};
+
+use crate::AppState;
+use crate::server::api::if_none_match;
+use crate::server::background::Background;
+use crate::server::client_address::TrustedProxies;
+use crate::server::error::{ApiError, ApiResult};
+use crate::server::permits::Keyed;
+use crate::server::site_files::{Answer, File, Index};
+use crate::server::sites::{self, Address, Content, Site};
+use crate::server::storage::{self, SITES};
+use crate::server::{data_lock, visitors};
+
+/// Responses over [`visitors::PIECE`] bytes that all sites together send at once.
+const DOWNLOADS: usize = 256;
+
+/// Those of one site.
+const SITE_DOWNLOADS: usize = 64;
+
+/// Those of one client address.
+const CLIENT_DOWNLOADS: usize = 32;
+
+/// How long such a response waits for a place.
+const DOWNLOAD_WAIT: Duration = Duration::from_secs(30);
+
+/// Indexes that are read from the database at once: one takes up to 7 MB meanwhile.
+const INDEX_READS: usize = 4;
+
+/// Bytes of the indexes that stay in memory.
+const INDEX_BYTES: usize = 32 << 20;
+
+/// How long a server in a development session waits before it tries to take the port again.
+const REBIND: Duration = Duration::from_millis(100);
+
+/// How long it waits before it says so. The last process ends sooner.
+const REBIND_QUIET: Duration = Duration::from_secs(10);
+
+/// The answer of a host without a site, or with one that the caller may not open.
+const UNKNOWN: &str = "No site at this address.";
+
+/// The path that belongs to Shelter on every site.
+const OWN: &str = "_shelter";
+
+const SERVICE_WORKER: HeaderName = HeaderName::from_static("service-worker");
+
+/// Hosting of static sites: all three options, or none.
+#[derive(Args, Debug)]
+pub struct SiteArgs {
+    /// Address on which the hosted sites are served.
+    #[arg(
+        long,
+        env = "SHELTER_SITES_LISTEN",
+        requires = "preview_domain",
+        requires = "site_domain"
+    )]
+    sites_listen: Option<SocketAddr>,
+
+    /// Domain below which the previews of proposals are hosted.
+    #[arg(long, env = "SHELTER_PREVIEW_DOMAIN", requires = "sites_listen", value_parser = domain)]
+    preview_domain: Option<String>,
+
+    /// Domain below which the production sites are hosted.
+    #[arg(long, env = "SHELTER_SITE_DOMAIN", requires = "sites_listen", value_parser = domain)]
+    site_domain: Option<String>,
+}
+
+impl SiteArgs {
+    /// Takes the port, if sites are hosted, for a server with the public `origin` behind
+    /// `trusted_proxies`.
+    pub async fn listen(
+        self,
+        origin: &str,
+        trusted_proxies: &[String],
+    ) -> anyhow::Result<Option<Hosting>> {
+        let (Some(address), Some(preview), Some(production)) =
+            (self.sites_listen, self.preview_domain, self.site_domain)
+        else {
+            return Ok(None);
+        };
+        let domains = Domains::new(preview, production, origin)?;
+        let proxies = TrustedProxies::parse(trusted_proxies)?;
+        let listener = match TcpListener::bind(address).await {
+            Ok(listener) => Some(listener),
+            // The last process ends when this one answers.
+            Err(err) if in_use(&err) && data_lock::in_dev_session() => None,
+            Err(err) => return Err(err).with_context(|| format!("failed to listen on {address}")),
+        };
+        Ok(Some(Hosting {
+            domains,
+            proxies,
+            address,
+            listener,
+        }))
+    }
+}
+
+fn in_use(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::AddrInUse
+}
+
+/// A domain name with two parts or more, in lower case. A label of a site must fit before it.
+fn domain(text: &str) -> Result<String, String> {
+    let name = text.to_ascii_lowercase();
+    let valid = |part: &str| {
+        (1..=63).contains(&part.len())
+            && !part.starts_with('-')
+            && !part.ends_with('-')
+            && (part.bytes()).all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    };
+    let address = (name.rsplit('.').next()).is_some_and(|last| last.parse::<u64>().is_ok());
+    if name.contains('.') && name.len() <= 253 - 64 && name.split('.').all(valid) && !address {
+        Ok(name)
+    } else {
+        Err("not a domain name such as sites.example.com".to_owned())
+    }
+}
+
+/// The hosting domains.
+#[derive(Clone, Debug)]
+pub struct Domains {
+    preview: String,
+    production: String,
+}
+
+/// Whether `host` is `domain` or below it.
+fn is_in(host: &str, domain: &str) -> bool {
+    (host.strip_suffix(domain)).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+
+impl Domains {
+    /// Refuses domains that contain one another or the host of `origin`: a site could then set cookies
+    /// for the other one.
+    pub fn new(preview: String, production: String, origin: &str) -> anyhow::Result<Self> {
+        let uri: Uri = (origin.parse()).with_context(|| format!("{origin} is not an origin"))?;
+        let own = (uri.host().and_then(host_name))
+            .with_context(|| format!("the origin {origin} has no host"))?;
+        for (a, b) in [
+            (&own, &preview),
+            (&own, &production),
+            (&preview, &production),
+        ] {
+            // Browsers keep no cookies for all of `localhost`, as for a top-level domain.
+            let local = a == "localhost" && a != b;
+            ensure!(
+                local || !(is_in(a, b) || is_in(b, a)),
+                "{a} and {b} must not contain one another: Shelter, previews and sites need \
+                 domains of their own"
+            );
+            let last_two = |name: &str| {
+                let mut parts = name.rsplitn(3, '.');
+                Some((parts.next()?.to_owned(), parts.next()?.to_owned()))
+            };
+            if last_two(a) == last_two(b) && !b.ends_with(".localhost") {
+                tracing::warn!(
+                    "{a} and {b} may be the same site for browsers; use different domains"
+                );
+            }
+        }
+        Ok(Self {
+            preview,
+            production,
+        })
+    }
+
+    fn address<'a>(&self, host: &'a str) -> Address<'a> {
+        let label = |domain: &str| {
+            let rest = host.strip_suffix(domain).filter(|_| is_in(host, domain))?;
+            Some(rest.strip_suffix('.').unwrap_or(rest))
+        };
+        if let Some(label) = label(&self.preview) {
+            Address::Preview(label)
+        } else if let Some(label) = label(&self.production) {
+            Address::Production(label)
+        } else {
+            Address::Custom(host)
+        }
+    }
+}
+
+/// The name in a `Host` header or an authority: in lower case, without the port and one final dot.
+fn host_name(text: &str) -> Option<String> {
+    let (name, port) = match text.rsplit_once(':') {
+        Some(split) if !text.ends_with(']') => split,
+        _ => (text, ""),
+    };
+    let name = name.strip_suffix('.').unwrap_or(name);
+    let valid = !name.is_empty()
+        && (name.bytes()).all(|byte| byte.is_ascii_alphanumeric() || b"-._:[]".contains(&byte))
+        && port.bytes().all(|byte| byte.is_ascii_digit());
+    valid.then(|| name.to_ascii_lowercase())
+}
+
+/// The names of all hosts that a request gives: the authority of its target, as HTTP/2 has it, and its
+/// `Host` headers. `None` stands for one that is no name.
+fn host_names(uri: &Uri, headers: &HeaderMap) -> Vec<Option<String>> {
+    let authority = uri.authority().map(|authority| authority.as_str());
+    let hosts = headers.get_all(header::HOST).iter();
+    (authority.map(Some).into_iter())
+        .chain(hosts.map(|host| host.to_str().ok()))
+        .map(|host| host.and_then(host_name))
+        .collect()
+}
+
+/// The host of a request: `None` if it has none, more than one `Host`, or an authority that differs.
+fn host(parts: &Parts) -> Option<String> {
+    if parts.headers.get_all(header::HOST).iter().count() > 1 {
+        return None;
+    }
+    let mut names = host_names(&parts.uri, &parts.headers).into_iter();
+    let host = names.next()??;
+    names
+        .all(|name| name.as_ref() == Some(&host))
+        .then_some(host)
+}
+
+/// Lets `router`, which serves Shelter, answer `421` to a request for a host of the sites.
+pub fn refuse_sites(router: Router, domains: Domains) -> Router {
+    router.layer(from_fn_with_state(
+        domains,
+        async |State(domains): State<Domains>, request: Request, next: Next| {
+            let hosts = host_names(request.uri(), request.headers());
+            let hosted = |host: &String| !matches!(domains.address(host), Address::Custom(_));
+            if hosts.iter().flatten().any(hosted) {
+                return StatusCode::MISDIRECTED_REQUEST.into_response();
+            }
+            next.run(request).await
+        },
+    ))
+}
+
+/// The hosting of a server that starts.
+pub struct Hosting {
+    domains: Domains,
+    proxies: TrustedProxies,
+    address: SocketAddr,
+    /// `None` while the last process of a development session has the port.
+    listener: Option<TcpListener>,
+}
+
+impl Hosting {
+    pub fn domains(&self) -> &Domains {
+        &self.domains
+    }
+
+    /// Serves the sites until `background` closes the ports and the open requests end.
+    pub async fn serve(self, state: AppState, background: &Background) -> std::io::Result<()> {
+        let bind = async {
+            if let Some(listener) = self.listener {
+                return Ok(listener);
+            }
+            let start = Instant::now();
+            let mut quiet = true;
+            loop {
+                match TcpListener::bind(self.address).await {
+                    Err(err) if in_use(&err) => tokio::time::sleep(REBIND).await,
+                    bound => return bound,
+                }
+                if quiet && start.elapsed() > REBIND_QUIET {
+                    quiet = false;
+                    let address = self.address;
+                    tracing::warn!("no sites are served: another program still has {address}");
+                }
+            }
+        };
+        let Some(listener) = background.until_close(bind).await.transpose()? else {
+            return Ok(());
+        };
+        tracing::info!("serving hosted sites on http://{}", listener.local_addr()?);
+        let listener = listener.tap_io(|connection| {
+            // Else the last piece of a file waits for the client. A failure only costs that time.
+            let _ = connection.set_nodelay(true);
+        });
+        let service = router(state, self.domains, self.proxies)
+            .into_make_service_with_connect_info::<SocketAddr>();
+        axum::serve(listener, service)
+            .with_graceful_shutdown(background.closed())
+            .await
+    }
+}
+
+/// The places of the large responses that are sent at once.
+struct Places {
+    all: Arc<Semaphore>,
+    sites: Keyed<i64>,
+    clients: Keyed<Option<IpAddr>>,
+}
+
+/// A place, until it is dropped.
+type Place = [OwnedSemaphorePermit; 3];
+
+impl Places {
+    fn new() -> Self {
+        Self {
+            all: Arc::new(Semaphore::new(DOWNLOADS)),
+            sites: Keyed::new(SITE_DOWNLOADS),
+            clients: Keyed::new(CLIENT_DOWNLOADS),
+        }
+    }
+
+    /// Waits for a place for the site `environment`; `None` if there is none within
+    /// [`DOWNLOAD_WAIT`].
+    ///
+    /// The order matters: who waits for the places of a client or a site takes none that others could
+    /// have.
+    async fn take(&self, environment: i64, client: Option<IpAddr>) -> Option<Place> {
+        let take = async {
+            let client = self.clients.of(client).acquire_owned().await.ok()?;
+            let site = self.sites.of(environment).acquire_owned().await.ok()?;
+            let all = self.all.clone().acquire_owned().await.ok()?;
+            Some([client, site, all])
+        };
+        timeout(DOWNLOAD_WAIT, take).await.ok()?
+    }
+}
+
+struct Server {
+    state: AppState,
+    domains: Domains,
+    proxies: TrustedProxies,
+    /// The indexes of the NARs that were asked for last.
+    indexes: ByteLru<IndexKey, Arc<Index>>,
+    /// One index is read once at a time.
+    index_reads: Keyed<IndexKey>,
+    all_index_reads: Semaphore,
+    /// Of requests without an account.
+    visitor_places: Places,
+}
+
+/// A project and the asset ID of a NAR.
+type IndexKey = (storage::ProjectId, String);
+
+impl Server {
+    fn new(state: AppState, domains: Domains, proxies: TrustedProxies) -> Self {
+        Self {
+            state,
+            domains,
+            proxies,
+            indexes: ByteLru::new(INDEX_BYTES),
+            index_reads: Keyed::new(1),
+            all_index_reads: Semaphore::new(INDEX_READS),
+            visitor_places: Places::new(),
+        }
+    }
+}
+
+pub fn router(state: AppState, domains: Domains, proxies: TrustedProxies) -> Router {
+    let server = Arc::new(Server::new(state, domains, proxies));
+    let trace = TraceLayer::new_for_http().make_span_with(|request: &Request| {
+        // Without the query, which may hold a secret.
+        tracing::debug_span!("site", method = %request.method(), path = request.uri().path())
+    });
+    Router::new()
+        .fallback(answer)
+        .with_state(server)
+        .layer(trace)
+}
+
+async fn answer(State(server): State<Arc<Server>>, request: Request) -> Response {
+    let (parts, _) = request.into_parts();
+    let Some(host) = host(&parts) else {
+        return finish(page(StatusCode::BAD_REQUEST, "Bad request"), None);
+    };
+    let (response, site) = server.answer(&host, &parts).await;
+    finish(response, site.as_ref())
+}
+
+fn page(status: StatusCode, text: &'static str) -> Response {
+    (status, text).into_response()
+}
+
+fn not_found() -> Response {
+    page(StatusCode::NOT_FOUND, "Not found")
+}
+
+fn failed(host: &str, err: ApiError) -> Response {
+    tracing::error!(
+        host,
+        code = err.code,
+        "a site can't answer: {}",
+        err.message
+    );
+    page(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+}
+
+/// `response` with the headers that every answer of `site` has. `None` is a host without a site.
+fn finish(mut response: Response, site: Option<&Site>) -> Response {
+    let headers = response.headers_mut();
+    let mut set = |name, value| headers.insert(name, HeaderValue::from_static(value));
+    set(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    let everyone = site.is_some_and(|site| site.everyone);
+    if everyone {
+        set(header::CACHE_CONTROL, "public, max-age=0, must-revalidate");
+    } else {
+        set(header::CACHE_CONTROL, "private, no-cache");
+        set(
+            HeaderName::from_static("cross-origin-resource-policy"),
+            "same-origin",
+        );
+        set(header::X_FRAME_OPTIONS, "SAMEORIGIN");
+        set(header::REFERRER_POLICY, "same-origin");
+    }
+    if !everyone || site.is_some_and(|site| site.preview) {
+        set(HeaderName::from_static("x-robots-tag"), "noindex");
+    }
+    response
+}
+
+/// Whether `site` refuses a request because of what the browser says about it.
+///
+/// Previews are the same site as their neighbours for a browser, so one could load the scripts of
+/// another with the cookie of a reader. And a service worker could show a page after its reader lost
+/// access, or after the next commit.
+fn refuses(site: &Site, method: &Method, headers: &HeaderMap) -> bool {
+    let is = |name: &str, value: &str| headers.get(name).is_some_and(|given| given == value);
+    let foreign = (headers.get_all("sec-fetch-site").iter())
+        .any(|from| from != "same-origin" && from != "none");
+    let opens_page = method == Method::GET
+        && is("sec-fetch-mode", "navigate")
+        && is("sec-fetch-dest", "document");
+    let worker = headers.contains_key(SERVICE_WORKER);
+    (!site.everyone && foreign && !opens_page) || (worker && (site.preview || !site.everyone))
+}
+
+/// Whether the raw `path` of a request is one of Shelter's own.
+fn is_own(path: &str) -> bool {
+    let path = percent_encoding::percent_decode_str(path).collect::<Vec<u8>>();
+    let first = path
+        .split(|byte| *byte == b'/')
+        .find(|part| !part.is_empty());
+    first == Some(OWN.as_bytes())
+}
+
+/// The part of a file of `size` bytes that a `GET` with `headers` asks for. Like a header that is no
+/// range, several ranges get the whole file, and so does the range of another version.
+fn asked_part(headers: &HeaderMap, etag: &str, size: u64) -> AssetPart {
+    let range = || {
+        let mut ranges = headers.get_all(header::RANGE).iter();
+        let range = ranges.next().filter(|_| ranges.next().is_none())?;
+        let (unit, range) = range.to_str().ok()?.split_once('=')?;
+        let (first, last) = range.trim().split_once('-')?;
+        let number = |text: &str| {
+            let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+            // One that doesn't fit is past the end of every file.
+            digits.then(|| text.parse().unwrap_or(u64::MAX))
+        };
+        let range = match (first, last) {
+            ("", count) => size.saturating_sub(number(count)?)..size,
+            (first, "") => number(first)?..size,
+            (first, last) => {
+                let (first, last) = (number(first)?, number(last)?);
+                if first > last {
+                    return None;
+                }
+                first..last.saturating_add(1).min(size)
+            }
+        };
+        unit.eq_ignore_ascii_case("bytes").then_some(range)
+    };
+    let mut versions = headers.get_all(header::IF_RANGE).iter();
+    match range().filter(|_| versions.all(|version| version == etag)) {
+        None => AssetPart::Whole,
+        Some(range) if range.is_empty() => AssetPart::Unsatisfiable,
+        Some(range) => AssetPart::Range(range),
+    }
+}
+
+/// The `Content-Type` of the file `name`.
+fn content_type(name: &str) -> String {
+    let mime = mime_guess::from_path(name).first_or_octet_stream();
+    match mime.type_() {
+        mime_guess::mime::TEXT => format!("{}; charset=utf-8", mime.essence_str()),
+        _ => mime.essence_str().to_owned(),
+    }
+}
+
+impl Server {
+    /// The answer of `host`, and its site if the caller may open that.
+    async fn answer(&self, host: &str, parts: &Parts) -> (Response, Option<Site>) {
+        let mut gone = None;
+        loop {
+            let site = match sites::find(&self.state.db, self.domains.address(host)).await {
+                Ok(site) => site.filter(|site| site.everyone),
+                Err(err) => return (failed(host, err.into()), None),
+            };
+            let Some(site) = site else {
+                return (page(StatusCode::NOT_FOUND, UNKNOWN), None);
+            };
+            match self.respond(&site, parts).await {
+                Ok(Some(response)) => return (response, Some(site)),
+                Err(err) => return (failed(host, err), Some(site)),
+                // Another deployment came online meanwhile, and a clean-up took the files of this one.
+                Ok(None) => {}
+            }
+            let Content::Files { nar_id, .. } = site.content else {
+                return (not_found(), Some(site));
+            };
+            if gone.as_ref() == Some(&nar_id) {
+                // The deletion of a project takes the files first.
+                tracing::warn!(host, nar_id, "the files of a site are gone");
+                return (page(StatusCode::NOT_FOUND, UNKNOWN), None);
+            }
+            gone = Some(nar_id);
+        }
+    }
+
+    /// The answer of `site`, which the caller may open. `None` if its files are gone.
+    async fn respond(&self, site: &Site, parts: &Parts) -> ApiResult<Option<Response>> {
+        if ![Method::GET, Method::HEAD].contains(&parts.method) {
+            let mut response = page(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed");
+            let allow = HeaderValue::from_static("GET, HEAD");
+            response.headers_mut().insert(header::ALLOW, allow);
+            return Ok(Some(response));
+        }
+        if refuses(site, &parts.method, &parts.headers) {
+            return Ok(Some(page(StatusCode::FORBIDDEN, "Forbidden")));
+        }
+        let (nar_id, spa) = match &site.content {
+            Content::Nothing => {
+                let text = "Nothing is deployed here yet.";
+                return Ok(Some(page(StatusCode::NOT_FOUND, text)));
+            }
+            Content::Ended => {
+                let text = "This preview has ended.";
+                return Ok(Some(page(StatusCode::NOT_FOUND, text)));
+            }
+            Content::Files { nar_id, spa } => (nar_id, *spa),
+        };
+        let path = parts.uri.path();
+        if is_own(path) {
+            return Ok(Some(not_found()));
+        }
+        let Some(index) = self.index(site, nar_id).await? else {
+            return Ok(None);
+        };
+        match index.lookup(path, spa) {
+            Answer::File(file) => self.file(site, nar_id, &file, StatusCode::OK, parts).await,
+            Answer::Redirect(location) => {
+                let to = [(header::LOCATION, location)];
+                Ok(Some((StatusCode::PERMANENT_REDIRECT, to).into_response()))
+            }
+            Answer::NotFound(Some(file)) => {
+                let status = StatusCode::NOT_FOUND;
+                self.file(site, nar_id, &file, status, parts).await
+            }
+            Answer::NotFound(None) => Ok(Some(not_found())),
+        }
+    }
+
+    async fn index(&self, site: &Site, nar_id: &str) -> ApiResult<Option<Arc<Index>>> {
+        let key = (site.project.storage_id(), nar_id.to_owned());
+        if let Some(index) = self.indexes.get(&key) {
+            return Ok(Some(index));
+        }
+        let turn = self.index_reads.of(key.clone()).acquire_owned().await;
+        let _turn = turn.map_err(ApiError::internal)?;
+        if let Some(index) = self.indexes.get(&key) {
+            return Ok(Some(index));
+        }
+        let read = self.all_index_reads.acquire().await;
+        let _read = read.map_err(ApiError::internal)?;
+        let storage = self.state.registry.storage();
+        let Some(index) = storage.site_index(key.0, nar_id).await? else {
+            return Ok(None);
+        };
+        let (size, index) = (index.memory(), Arc::new(index));
+        self.indexes.insert_sized(key, index.clone(), size);
+        Ok(Some(index))
+    }
+
+    /// Waits for a place of a large response of `site`, but not when the server stops.
+    async fn place(&self, site: &Site, parts: &Parts) -> Option<Place> {
+        let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>();
+        let client = peer.map(|peer| self.proxies.client(peer.0.ip(), &parts.headers));
+        let place = self.visitor_places.take(site.environment, client);
+        self.state.background.until_close(place).await?
+    }
+
+    /// The answer with `file` of the NAR `nar_id`. Conditions and ranges count only with `200`.
+    /// `None` if the NAR is gone.
+    async fn file(
+        &self,
+        site: &Site,
+        nar_id: &str,
+        file: &File,
+        status: StatusCode,
+        parts: &Parts,
+    ) -> ApiResult<Option<Response>> {
+        let etag = format!("\"{}\"", file.sha256);
+        let get = parts.method == Method::GET;
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = status;
+        let headers = response.headers_mut();
+        let value = |text: String| HeaderValue::try_from(text).map_err(ApiError::internal);
+        let mut range = 0..file.size;
+        if status == StatusCode::OK {
+            headers.insert(header::ETAG, value(etag.clone())?);
+            headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            if if_none_match(&parts.headers, &etag) {
+                *response.status_mut() = StatusCode::NOT_MODIFIED;
+                return Ok(Some(response));
+            }
+            let part = match get {
+                true => asked_part(&parts.headers, &etag, file.size),
+                false => AssetPart::Whole,
+            };
+            match part {
+                AssetPart::Whole => {}
+                AssetPart::Range(part) => {
+                    let text = format!("bytes {}-{}/{}", part.start, part.end - 1, file.size);
+                    headers.insert(header::CONTENT_RANGE, value(text)?);
+                    *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+                    range = part;
+                }
+                AssetPart::Unsatisfiable => {
+                    let text = format!("bytes */{}", file.size);
+                    headers.insert(header::CONTENT_RANGE, value(text)?);
+                    *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+                    return Ok(Some(response));
+                }
+            }
+        }
+        let length = range.end - range.start;
+        let headers = response.headers_mut();
+        headers.insert(header::CONTENT_TYPE, value(content_type(&file.name))?);
+        headers.insert(header::CONTENT_LENGTH, length.into());
+        if !get || length == 0 {
+            return Ok(Some(response));
+        }
+        let large = length > visitors::PIECE as u64;
+        let place = if large {
+            let Some(place) = self.place(site, parts).await else {
+                let text = "Too many downloads at once";
+                let mut response = page(StatusCode::SERVICE_UNAVAILABLE, text);
+                let headers = response.headers_mut();
+                headers.insert(header::RETRY_AFTER, visitors::RETRY_AFTER);
+                return Ok(Some(response));
+            };
+            Some(place)
+        } else {
+            None
+        };
+        let start = file.offset + range.start;
+        let asked = ByteRange::Closed(start, start + length - 1);
+        let storage = self.state.registry.storage();
+        let project = site.project.storage_id();
+        let Some(read) = (storage.read_asset(project, nar_id, SITES, Some(asked))).await? else {
+            return Ok(None);
+        };
+        if *read.part() != AssetPart::Range(start..start + length) {
+            let text = format!("the site {nar_id} is not stored whole");
+            return Err(ApiError::internal(text));
+        }
+        if !large {
+            *response.body_mut() = storage::read_all(read).await?.into();
+            return Ok(Some(response));
+        }
+        let pieces = storage::pieces(read)
+            .inspect_err(|err| tracing::error!("a download of a site broke off: {err}"));
+        *response.body_mut() = Body::from_stream(pieces);
+        Ok(Some(visitors::hold(&self.state, response, None, place)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpStream;
+
+    use super::*;
+    use crate::server::background::Signals;
+    use crate::server::enums::ProjectVisibility::Public;
+    use crate::server::nar::testing::file;
+    use crate::server::typeid::ProjectId;
+    use crate::tests::server;
+    use crate::tests::sites::{domains, put_site};
+
+    #[test]
+    fn hosting_needs_all_three_options() {
+        #[derive(clap::Parser)]
+        struct Command {
+            #[command(flatten)]
+            _sites: SiteArgs,
+        }
+        let options = [
+            "--sites-listen=127.0.0.1:0",
+            "--preview-domain=example.net",
+            "--site-domain=example.org",
+        ];
+        for given in 0..8 {
+            let chosen = (0..3)
+                .filter(|at| given >> at & 1 == 1)
+                .map(|at| options[at]);
+            let parsed =
+                <Command as clap::Parser>::try_parse_from(["test"].into_iter().chain(chosen));
+            assert_eq!(parsed.is_ok(), given == 0 || given == 7, "{given:03b}");
+        }
+    }
+
+    #[test]
+    fn a_domain_is_a_plain_name() {
+        for (text, name) in [
+            ("sites.example.com", Some("sites.example.com")),
+            ("Preview.LocalHost", Some("preview.localhost")),
+            ("localhost", None),
+            ("example.com.", None),
+            (".example.com", None),
+            ("*.example.com", None),
+            ("example.com:80", None),
+            ("https://example.com", None),
+            ("-a.example.com", None),
+            ("127.0.0.1", None),
+            ("", None),
+        ] {
+            assert_eq!(domain(text).ok().as_deref(), name, "{text}");
+        }
+        // The longest label of a site and a dot fit before the longest domain.
+        let long = |last: usize| format!("{0}.{0}.{1}", "a".repeat(63), "b".repeat(last));
+        assert_eq!(long(61).len(), 189);
+        assert!(domain(&long(61)).is_ok());
+        assert!(domain(&long(62)).is_err());
+    }
+
+    #[test]
+    fn domains_must_not_contain_one_another() {
+        for (preview, production, origin, works) in [
+            (
+                "example.net",
+                "example.org",
+                "https://shelter.example.com",
+                true,
+            ),
+            (
+                "previews.example.com",
+                "sites.example.com",
+                "https://shelter.example.com",
+                true,
+            ),
+            (
+                "preview.localhost",
+                "site.localhost",
+                "http://localhost:7070",
+                true,
+            ),
+            (
+                "preview.localhost",
+                "site.localhost",
+                "http://127.0.0.1:7070",
+                true,
+            ),
+            (
+                "previews.example.com",
+                "sites.example.com",
+                "https://example.com",
+                false,
+            ),
+            (
+                "example.com",
+                "example.org",
+                "https://Shelter.Example.com",
+                false,
+            ),
+            ("example.net", "example.com", "https://example.com", false),
+            ("example.net", "example.net", "https://example.com", false),
+            ("a.example.net", "example.net", "https://example.com", false),
+            ("example.net", "a.example.net", "https://example.com", false),
+            ("a.localhost", "b.a.localhost", "http://localhost", false),
+            ("example.net", "example.org", "shelter", true),
+            ("example.net", "example.org", "/", false),
+        ] {
+            let domains = Domains::new(preview.to_owned(), production.to_owned(), origin);
+            assert_eq!(domains.is_ok(), works, "{preview} {production} {origin}");
+        }
+    }
+
+    fn site(preview: bool, everyone: bool) -> Site {
+        Site {
+            environment: 1,
+            project: ProjectId::new(),
+            preview,
+            everyone,
+            content: Content::Nothing,
+        }
+    }
+
+    #[test]
+    fn a_neighbour_gets_nothing_of_a_site_for_some() {
+        let load = |from: &'static str, mode: &'static str, dest: &'static str| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in [
+                ("sec-fetch-site", from),
+                ("sec-fetch-mode", mode),
+                ("sec-fetch-dest", dest),
+            ] {
+                headers.insert(name, HeaderValue::from_static(value));
+            }
+            headers
+        };
+        for (method, headers, refused) in [
+            (Method::GET, HeaderMap::new(), false),
+            (Method::GET, load("same-origin", "no-cors", "script"), false),
+            (Method::GET, load("none", "navigate", "document"), false),
+            (
+                Method::GET,
+                load("same-site", "navigate", "document"),
+                false,
+            ),
+            (
+                Method::GET,
+                load("cross-site", "navigate", "document"),
+                false,
+            ),
+            (Method::GET, load("same-site", "no-cors", "script"), true),
+            (Method::GET, load("cross-site", "cors", "empty"), true),
+            (Method::GET, load("same-site", "navigate", "iframe"), true),
+            (Method::GET, load("unheard-of", "no-cors", "image"), true),
+            (
+                Method::HEAD,
+                load("same-site", "navigate", "document"),
+                true,
+            ),
+        ] {
+            for preview in [false, true] {
+                let given = refuses(&site(preview, false), &method, &headers);
+                assert_eq!(given, refused, "{method} {headers:?}");
+                assert!(!refuses(&site(preview, true), &method, &headers));
+            }
+        }
+        let worker = HeaderMap::from_iter([(SERVICE_WORKER, HeaderValue::from_static("script"))]);
+        for (preview, everyone, refused) in [
+            (false, true, false),
+            (true, true, true),
+            (false, false, true),
+            (true, false, true),
+        ] {
+            let given = refuses(&site(preview, everyone), &Method::GET, &worker);
+            assert_eq!(given, refused, "{preview} {everyone}");
+        }
+        let response = finish(not_found(), Some(&site(false, false)));
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-cache"
+        );
+        assert_eq!(
+            response.headers()["cross-origin-resource-policy"],
+            "same-origin"
+        );
+        assert_eq!(response.headers()["x-robots-tag"], "noindex");
+    }
+
+    #[tokio::test]
+    async fn four_indexes_are_read_at_once() {
+        let (_store, state, _) = server().await;
+        put_site(&state, "alice/a", Public, "a", &[("a", file(b"a"))]).await;
+        let server = Server::new(state, domains(), TrustedProxies::default());
+        let (parts, ()) = Request::get("/a").body(()).unwrap().into_parts();
+        let ask = async || server.answer("a.sites.test", &parts).await.0.status();
+        let others = server.all_index_reads.acquire_many(4).await.unwrap();
+        let mut waiting = Box::pin(ask());
+        assert!(
+            timeout(Duration::from_millis(50), &mut waiting)
+                .await
+                .is_err()
+        );
+        drop(others);
+        let _others = server.all_index_reads.acquire_many(3).await.unwrap();
+        assert_eq!(waiting.await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn the_next_process_gets_the_port_once_the_last_one_ends() {
+        let (_store, state, _) = server().await;
+        let last = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = last.local_addr().unwrap();
+        let hosting = || Hosting {
+            domains: domains(),
+            proxies: TrustedProxies::default(),
+            address,
+            listener: None,
+        };
+        let background = Background::default();
+        let ask = async {
+            tokio::time::sleep(REBIND / 2).await;
+            drop(last);
+            loop {
+                match reqwest::get(format!("http://{address}")).await {
+                    Ok(reply) => break assert_eq!(reply.status(), StatusCode::NOT_FOUND),
+                    Err(_) => tokio::time::sleep(REBIND / 10).await,
+                }
+            }
+            background.stop();
+        };
+        let signals = Signals::new().unwrap();
+        let limit = Duration::from_secs(60);
+        let served = hosting().serve(state.clone(), &background);
+        let (served, ()) = tokio::join!(background.serve(served, signals, limit), ask);
+        served.unwrap();
+
+        // One that is stopped while it waits ends, too.
+        let _last = until_some(async || TcpListener::bind(address).await.ok()).await;
+        let background = Background::default();
+        let served = hosting().serve(state, &background);
+        background.stop();
+        let signals = Signals::new().unwrap();
+        let served = tokio::time::timeout(limit, background.serve(served, signals, limit));
+        served.await.unwrap().unwrap();
+    }
+
+    /// Tries again for a while: a process that another test starts has a copy of a closed listener
+    /// until its `exec`.
+    async fn until_some<T>(mut get: impl AsyncFnMut() -> Option<T>) -> T {
+        let tries = async {
+            loop {
+                match get().await {
+                    Some(got) => break got,
+                    None => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            }
+        };
+        timeout(Duration::from_secs(10), tries).await.unwrap()
+    }
+
+    /// Reads up to the end of the head of a response.
+    async fn read_head(client: &mut TcpStream) -> String {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(client.read_u8().await.unwrap());
+        }
+        String::from_utf8(head).unwrap()
+    }
+
+    #[tokio::test]
+    async fn both_servers_end_after_their_open_downloads() {
+        // More than the buffers of a connection take.
+        const SIZE: usize = 24 << 20;
+        let (_store, state, _) = server().await;
+        let files = [("large", file(&vec![7; SIZE]))];
+        put_site(&state, "alice/a", Public, "a", &files).await;
+        // Whether the clients go on to read, and how long the server may take.
+        for (reads, limit) in [
+            (true, Duration::from_secs(60)),
+            (false, Duration::from_millis(500)),
+        ] {
+            let background = Background::default();
+            let main = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addresses = [main.local_addr().unwrap(), listener.local_addr().unwrap()];
+            let hosting = Hosting {
+                domains: domains(),
+                proxies: TrustedProxies::default(),
+                address: addresses[1],
+                listener: Some(listener),
+            };
+            let shelter = Router::new().fallback(async || vec![7; SIZE]);
+            let main = axum::serve(main, refuse_sites(shelter, domains()))
+                .with_graceful_shutdown(background.closed());
+            let servers = async {
+                tokio::try_join!(
+                    main.into_future(),
+                    hosting.serve(state.clone(), &background)
+                )
+            };
+            let clients = async {
+                let mut open = Vec::new();
+                for (address, host) in addresses.into_iter().zip(["shelter", "a.sites.test"]) {
+                    let mut client = TcpStream::connect(address).await.unwrap();
+                    let ask = format!("GET /large HTTP/1.1\r\nHost: {host}\r\n\r\n");
+                    client.write_all(ask.as_bytes()).await.unwrap();
+                    let head = read_head(&mut client).await;
+                    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+                    open.push(client);
+                }
+                background.stop();
+                background.closed().await;
+                if reads {
+                    for client in &mut open {
+                        let mut body = Vec::new();
+                        client.read_to_end(&mut body).await.unwrap();
+                        assert_eq!(body.len(), SIZE);
+                    }
+                }
+                open
+            };
+            let signals = Signals::new().unwrap();
+            let started = std::time::Instant::now();
+            let (served, _open) = tokio::join!(
+                background.serve(async { servers.await.map(drop) }, signals, limit),
+                clients
+            );
+            served.unwrap();
+            assert!(started.elapsed() < Duration::from_secs(20));
+            for address in addresses {
+                until_some(async || TcpStream::connect(address).await.err()).await;
+            }
+        }
+    }
+}

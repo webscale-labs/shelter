@@ -24,6 +24,7 @@ use crate::server::disconnects::Disconnects;
 use crate::server::project::Limits;
 use crate::server::projects;
 use crate::server::registry::Registry;
+use crate::server::site_listener::{self, SiteArgs};
 use crate::server::storage::Blobs;
 use crate::server::storage::Storage;
 use crate::server::vuln_feed::Feeds;
@@ -252,6 +253,9 @@ struct ServeArgs {
 
     #[command(flatten)]
     auth: AuthArgs,
+
+    #[command(flatten)]
+    sites: SiteArgs,
 }
 
 /// Authentication configuration for `treat-auth` and GitHub OAuth2.
@@ -417,6 +421,9 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     let listener = treat::bind(args.listen)
         .await
         .with_context(|| format!("failed to listen on {}", args.listen))?;
+    let mut trusted_proxies = args.auth.trusted_proxies;
+    trusted_proxies.retain(|proxy| !proxy.trim().is_empty());
+    let hosting = (args.sites.listen(&args.auth.origin, &trusted_proxies)).await?;
     let background = Background::default();
     let defaults = Limits::for_memory(machine_memory(), args.cache_mib << 20);
     let limits = Limits {
@@ -459,7 +466,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         github_client_id,
         github_client_secret,
         admin_github_logins,
-        trusted_proxies,
+        ..
     } = args.auth;
     let auth_config = AuthConfig {
         origin,
@@ -468,10 +475,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         github_client_secret,
         admin_github_logins: auth::parse_github_logins(&admin_github_logins),
         github_endpoints: GitHubEndpoints::from_env(),
-        trusted_proxies: trusted_proxies
-            .into_iter()
-            .filter(|proxy| !proxy.trim().is_empty())
-            .collect(),
+        trusted_proxies,
     };
     let (auth_service, auth_runtime) =
         auth::build_auth(db.clone(), storage.pool().clone(), auth_config)
@@ -556,11 +560,15 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         .layer(treat::axum::middleware::from_fn(api::private_answers))
         .layer(treat::axum::middleware::from_fn(deny_framing))
         .layer(TraceLayer::new_for_http());
+    let router = match &hosting {
+        Some(hosting) => site_listener::refuse_sites(router, hosting.domains().clone()),
+        None => router,
+    };
     // Until here, a signal ends the process at once.
     let signals = Signals::new().context("failed to install the handlers of SIGINT and SIGTERM")?;
     // Last, so that a start that fails has claimed no job.
     start_loops(
-        state,
+        state.clone(),
         Duration::from_secs(args.project_idle_secs),
         vuln_feeds,
     );
@@ -570,10 +578,19 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         storage.description()
     );
     let server = treat::serve(listener, router, app).with_graceful_shutdown(background.closed());
-    background
-        .serve(server.into_future(), signals, shutdown)
-        .await?;
-    Ok(())
+    let servers = async {
+        let sites = async {
+            match hosting {
+                Some(hosting) => (hosting.serve(state, &background).await)
+                    .context("the server of the hosted sites failed"),
+                None => Ok(()),
+            }
+        };
+        let server = async { server.await.map_err(anyhow::Error::from) };
+        tokio::try_join!(server, sites)?;
+        Ok(())
+    };
+    background.serve(servers, signals, shutdown).await
 }
 
 /// Starts the loops of the serving process, which end with `state.background`.

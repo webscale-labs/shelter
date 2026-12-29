@@ -504,7 +504,7 @@ pub fn hold(
     state: &AppState,
     response: Response,
     user: Option<&UserId>,
-    permit: Option<OwnedSemaphorePermit>,
+    permit: impl Send + 'static,
 ) -> Response {
     if user.is_some() {
         return keep(response, permit, state.registry.limits().visitor_idle);
@@ -522,7 +522,7 @@ pub fn hold(
 }
 
 /// [`hold`] for a client that may take nothing for `idle`.
-fn keep(response: Response, permit: Option<OwnedSemaphorePermit>, idle: Duration) -> Response {
+fn keep(response: Response, permit: impl Send + 'static, idle: Duration) -> Response {
     let (mut parts, body) = response.into_parts();
     let size = body.size_hint().exact();
     // The connection takes that much at once.
@@ -569,12 +569,7 @@ impl AsRef<[u8]> for Unsent {
 
 /// Sends `body` in pieces to a response, and gives up when its client takes none for `idle`, or makes
 /// it wait longer than that in all, and the time that [`SLOWEST`] takes for what it got.
-async fn send(
-    body: Body,
-    to: mpsc::Sender<Sent>,
-    permit: Option<OwnedSemaphorePermit>,
-    idle: Duration,
-) {
+async fn send(body: Body, to: mpsc::Sender<Sent>, permit: impl Send + 'static, idle: Duration) {
     let mut body = body.into_data_stream();
     let (mut waited, mut sent) = (Duration::ZERO, 0);
     let slots = Arc::new(Semaphore::new(PIECES));

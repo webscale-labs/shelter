@@ -10,7 +10,7 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::{Context as _, ensure};
 use chrono::{DateTime, Utc};
 use sea_orm::{ConnectionTrait as _, DatabaseConnection, DbErr, FromQueryResult};
 use sha2::Digest as _;
@@ -23,6 +23,7 @@ use crate::server::auth::SignedIn;
 use crate::server::ci_schedules::{self, ScheduleWhen};
 use crate::server::ci_shelter_pins::{OutputAudience, require_ci_output};
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::nar::{NarEvent, NarNode, NarReader};
 use crate::server::project_data::ProjectFiles;
 use crate::server::query::{scalar, statement};
 use crate::server::storage::now_millis;
@@ -658,11 +659,7 @@ pub async fn update_reproducibility_schedule(
 
 /// Limits on what a guest may make this process hold. Real packages stay far below them.
 const MAX_NAR_ENTRIES: usize = 500_000;
-const MAX_NAR_DEPTH: usize = 256;
 const MAX_NAR_PATH_BYTES: usize = 64 << 20;
-/// Nix allows no longer names either. Tokens of the format are shorter.
-const MAX_NAR_NAME: u64 = 255;
-const MAX_NAR_TARGET: u64 = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct NarEntryMeta {
@@ -672,195 +669,82 @@ struct NarEntryMeta {
     digest: [u8; 32],
 }
 
-/// Reads a NAR front to back, holding one entry at a time.
-struct NarReader<R> {
-    input: R,
-}
-
-impl<R: Read> NarReader<R> {
-    fn length(&mut self) -> anyhow::Result<u64> {
-        let mut bytes = [0; 8];
-        self.input.read_exact(&mut bytes).context("truncated NAR")?;
-        Ok(u64::from_le_bytes(bytes))
-    }
-
-    /// The zero bytes after `len` bytes, up to a multiple of 8.
-    fn padding(&mut self, len: u64) -> anyhow::Result<()> {
-        let mut bytes = [0; 8];
-        let padding = &mut bytes[..len.wrapping_neg() as usize % 8];
-        self.input.read_exact(padding).context("truncated NAR")?;
-        ensure!(padding.iter().all(|byte| *byte == 0), "bad NAR padding");
-        Ok(())
-    }
-
-    fn bytes(&mut self, max: u64) -> anyhow::Result<Vec<u8>> {
-        let len = self.length()?;
-        ensure!(len <= max, "a NAR string has {len} bytes");
-        let mut bytes = vec![0; usize::try_from(len)?];
-        self.input.read_exact(&mut bytes).context("truncated NAR")?;
-        self.padding(len)?;
-        Ok(bytes)
-    }
-
-    fn token(&mut self) -> anyhow::Result<Vec<u8>> {
-        self.bytes(MAX_NAR_NAME)
-    }
-
-    fn expect(&mut self, expected: &str) -> anyhow::Result<()> {
-        let token = self.token()?;
-        ensure!(
-            token == expected.as_bytes(),
-            "expected {expected:?} in a NAR"
-        );
-        Ok(())
-    }
-
-    /// The size and the hash of a file's contents.
-    fn contents(&mut self) -> anyhow::Result<(u64, [u8; 32])> {
-        let len = self.length()?;
-        let mut hash = sha2::Sha256::new();
-        let mut buffer = vec![0; 64 << 10];
-        let mut left = len;
-        while left > 0 {
-            let part = usize::try_from(left).map_or(buffer.len(), |left| left.min(buffer.len()));
-            let part = &mut buffer[..part];
-            self.input.read_exact(part).context("truncated NAR")?;
-            hash.update(&*part);
-            left -= part.len() as u64;
-        }
-        self.padding(len)?;
-        Ok((len, hash.finalize().into()))
-    }
-
-    /// Every file, symlink and empty directory by its path; the archive itself is `.` when it is one.
-    fn entries(mut self) -> anyhow::Result<BTreeMap<String, NarEntryMeta>> {
-        self.expect("nix-archive-1")?;
-        let mut found = BTreeMap::new();
-        let mut path_bytes = 0;
-        let mut directories = 0usize;
-        // The open directories: each with its path and the last name in it.
-        let mut open: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut path = String::new();
-        loop {
-            self.expect("(")?;
-            self.expect("type")?;
-            let kind = self.token()?;
-            let meta = match &*kind {
-                b"regular" => {
-                    let mut token = self.token()?;
-                    let executable = token == b"executable";
-                    if executable {
-                        self.expect("")?;
-                        token = self.token()?;
-                    }
-                    ensure!(token == b"contents", "a NAR file has no contents");
-                    let (size, digest) = self.contents()?;
-                    Some(NarEntryMeta {
-                        kind: "regular",
-                        executable,
-                        size,
-                        digest,
-                    })
-                }
-                b"symlink" => {
-                    self.expect("target")?;
-                    let target = self.bytes(MAX_NAR_TARGET)?;
-                    Some(NarEntryMeta {
-                        kind: "symlink",
-                        executable: false,
-                        size: target.len() as u64,
-                        digest: sha2::Sha256::digest(&target).into(),
-                    })
-                }
-                b"directory" => {
-                    directories += 1;
-                    open.push((std::mem::take(&mut path), Vec::new()));
-                    ensure!(open.len() <= MAX_NAR_DEPTH, "a NAR is nested too deeply");
-                    None
-                }
-                _ => bail!("unknown kind of NAR entry"),
-            };
-            if let Some(meta) = meta {
-                self.expect(")")?;
-                if open.is_empty() {
-                    path = ".".into();
-                } else {
-                    self.expect(")")?;
-                }
+/// Every file, symlink and empty directory of a NAR by its path; the archive itself is `.` when it is one.
+fn nar_entries(input: Box<dyn Read + '_>) -> anyhow::Result<BTreeMap<String, NarEntryMeta>> {
+    let mut reader = NarReader::new(input);
+    let mut found = BTreeMap::new();
+    let mut path_bytes = 0;
+    let mut directories = 0usize;
+    // The open directories: the path of each, and whether it is empty.
+    let mut open: Vec<(String, bool)> = Vec::new();
+    while let Some(event) = reader.read_event()? {
+        let NarEvent::Entry { name, node } = event else {
+            if let Some((path, true)) = open.pop() {
+                let path = if path.is_empty() { ".".into() } else { path };
                 path_bytes += path.len();
-                found.insert(std::mem::take(&mut path), meta);
-            }
-            ensure!(
-                found.len() + directories <= MAX_NAR_ENTRIES && path_bytes <= MAX_NAR_PATH_BYTES,
-                "a NAR has too many entries"
-            );
-            // The next entry of the innermost directory that has one.
-            loop {
-                let Some((directory, last)) = open.last_mut() else {
-                    let end = self.input.read(&mut [0])?;
-                    ensure!(end == 0, "a NAR has more after its end");
-                    return Ok(found);
+                directories -= 1;
+                let meta = NarEntryMeta {
+                    kind: "directory",
+                    executable: false,
+                    size: 0,
+                    digest: [0; 32],
                 };
-                match &*self.token()? {
-                    b"entry" => {
-                        self.expect("(")?;
-                        self.expect("name")?;
-                        let name = self.token()?;
-                        ensure!(
-                            !name.is_empty()
-                                && name != b"."
-                                && name != b".."
-                                && !name.contains(&b'/')
-                                && !name.contains(&0),
-                            "bad name in a NAR"
-                        );
-                        // As Nix writes them, so no two are equal.
-                        ensure!(*last < name, "the names in a NAR are not sorted");
-                        self.expect("node")?;
-                        let text = String::from_utf8_lossy(&name);
-                        path = if directory.is_empty() {
-                            text.into_owned()
-                        } else {
-                            format!("{directory}/{text}")
-                        };
-                        *last = name;
-                        break;
-                    }
-                    b")" => {
-                        if last.is_empty() {
-                            let mut path = std::mem::take(directory);
-                            if path.is_empty() {
-                                path.push('.');
-                            }
-                            path_bytes += path.len();
-                            directories -= 1;
-                            found.insert(
-                                path,
-                                NarEntryMeta {
-                                    kind: "directory",
-                                    executable: false,
-                                    size: 0,
-                                    digest: [0; 32],
-                                },
-                            );
-                        }
-                        open.pop();
-                        if !open.is_empty() {
-                            self.expect(")")?;
-                        }
-                    }
-                    _ => bail!("expected an entry in a NAR"),
+                found.insert(path, meta);
+            }
+            continue;
+        };
+        let name = String::from_utf8_lossy(&name);
+        let path = match open.last_mut() {
+            Some((directory, empty)) => {
+                *empty = false;
+                if directory.is_empty() {
+                    name.into_owned()
+                } else {
+                    format!("{directory}/{name}")
                 }
             }
+            None => String::new(),
+        };
+        let meta = match node {
+            NarNode::File {
+                executable,
+                size,
+                sha256,
+                ..
+            } => Some(NarEntryMeta {
+                kind: "regular",
+                executable,
+                size,
+                digest: sha256,
+            }),
+            NarNode::Link(target) => Some(NarEntryMeta {
+                kind: "symlink",
+                executable: false,
+                size: target.len() as u64,
+                digest: sha2::Sha256::digest(&target).into(),
+            }),
+            NarNode::Folder => None,
+        };
+        if let Some(meta) = meta {
+            let path = if open.is_empty() { ".".into() } else { path };
+            path_bytes += path.len();
+            found.insert(path, meta);
+        } else {
+            directories += 1;
+            open.push((path, true));
         }
+        ensure!(
+            found.len() + directories <= MAX_NAR_ENTRIES && path_bytes <= MAX_NAR_PATH_BYTES,
+            "a NAR has too many entries"
+        );
     }
+    Ok(found)
 }
 
 /// Every file path that differs between two NARs.
 fn diff_nars(original: impl Read, rebuilt: impl Read) -> anyhow::Result<Vec<ReproDiffFile>> {
-    let read = |input| NarReader { input }.entries();
-    let before = read(Box::new(original) as Box<dyn Read>).context("read the original NAR")?;
-    let after = read(Box::new(rebuilt) as Box<dyn Read>).context("read the rebuilt NAR")?;
+    let before = nar_entries(Box::new(original)).context("read the original NAR")?;
+    let after = nar_entries(Box::new(rebuilt)).context("read the rebuilt NAR")?;
     let size = |meta: Option<&NarEntryMeta>| {
         let meta = meta.filter(|meta| meta.kind != "directory")?;
         i64::try_from(meta.size).ok()
@@ -889,47 +773,13 @@ fn diff_nars(original: impl Read, rebuilt: impl Read) -> anyhow::Result<Vec<Repr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::nar::testing::{directory, file, link, nar, texts};
     use crate::server::proposals::rows;
     use crate::tests::execute;
     use crate::tests::fixture::ProjectFixture;
 
-    fn text(out: &mut Vec<u8>, bytes: &[u8]) {
-        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        out.extend_from_slice(bytes);
-        out.resize(out.len().next_multiple_of(8), 0);
-    }
-
-    fn texts(items: &[&[u8]]) -> Vec<u8> {
-        let mut out = Vec::new();
-        items.iter().for_each(|item| text(&mut out, item));
-        out
-    }
-
-    /// The tokens of a directory with `files`, whose names are sorted.
-    fn directory(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
-        let mut out = texts(&[b"(", b"type", b"directory"]);
-        for (name, node) in files {
-            out.extend(texts(&[b"entry", b"(", b"name", name.as_bytes(), b"node"]));
-            out.extend(node);
-            text(&mut out, b")");
-        }
-        text(&mut out, b")");
-        out
-    }
-
-    fn file(body: &[u8]) -> Vec<u8> {
-        texts(&[b"(", b"type", b"regular", b"contents", body, b")"])
-    }
-
-    fn nar(node: Vec<u8>) -> Vec<u8> {
-        let mut out = texts(&[b"nix-archive-1"]);
-        out.extend(node);
-        out
-    }
-
     #[test]
     fn differing_files_are_found_in_nested_directories() {
-        let link = |target: &[u8]| texts(&[b"(", b"type", b"symlink", b"target", target, b")"]);
         let script = texts(&[
             b"(",
             b"type",
@@ -940,12 +790,13 @@ mod tests {
             b"same",
             b")",
         ]);
+        let empty = || directory::<&str>(&[]);
         let original = nar(directory(&[
             (
                 "bin",
                 directory(&[("app", file(b"old")), ("tool", file(b"same"))]),
             ),
-            ("empty", directory(&[])),
+            ("empty", empty()),
             ("gone", file(b"123")),
             ("link", link(b"bin/app")),
         ]));
@@ -954,10 +805,10 @@ mod tests {
                 "bin",
                 directory(&[("app", file(b"newer")), ("tool", script)]),
             ),
-            ("empty", directory(&[])),
+            ("empty", empty()),
             ("link", link(b"bin/app")),
             ("new", file(b"4567")),
-            ("spare", directory(&[("log", directory(&[]))])),
+            ("spare", directory(&[("log", empty())])),
         ]));
         let diff = diff_nars(&*original, &*rebuilt).unwrap();
         let found: Vec<_> = diff
@@ -982,58 +833,11 @@ mod tests {
             ]
         );
         // An empty directory in place of a file, and nothing else.
-        let empty = diff_nars(&*nar(directory(&[])), &*nar(file(b""))).unwrap();
-        assert_eq!((&*empty[0].path, empty.len()), (".", 1));
+        let emptied = diff_nars(&*nar(empty()), &*nar(file(b""))).unwrap();
+        assert_eq!((&*emptied[0].path, emptied.len()), (".", 1));
         assert_eq!(diff_nars(&*original, &*original).unwrap(), []);
         let single = diff_nars(&*nar(file(b"a")), &*nar(file(b"b"))).unwrap();
         assert_eq!(single[0].path, ".");
-    }
-
-    #[test]
-    fn a_forged_nar_is_an_error_and_not_a_crash() {
-        let good = nar(directory(&[("a", file(b"x"))]));
-        let read = |nar: &[u8]| NarReader { input: nar }.entries();
-        assert_eq!(read(&good).unwrap().len(), 1);
-        for end in 0..good.len() {
-            assert!(read(&good[..end]).is_err(), "cut at {end}");
-        }
-        let huge = {
-            let mut nar = nar(texts(&[b"(", b"type", b"regular", b"contents"]));
-            nar.extend(u64::MAX.to_le_bytes());
-            nar
-        };
-        let long_token = [texts(&[b"nix-archive-1"]), u64::MAX.to_le_bytes().to_vec()].concat();
-        let mut deep = texts(&[b"nix-archive-1"]);
-        for _ in 0..100_000 {
-            let open: &[&[u8]] = &[
-                b"(",
-                b"type",
-                b"directory",
-                b"entry",
-                b"(",
-                b"name",
-                b"d",
-                b"node",
-            ];
-            deep.extend(texts(open));
-        }
-        let mut padded = good.clone();
-        let x = padded.iter().rposition(|byte| *byte == b'x').unwrap();
-        padded[x + 1] = 1;
-        let named = |name: &str| nar(directory(&[(name, file(b""))]));
-        let twice = nar(directory(&[("a", file(b"")), ("a", file(b""))]));
-        for (what, bad) in [
-            ("huge", huge),
-            ("long token", long_token),
-            ("deep", deep),
-            ("padding", padded),
-            ("slash", named("a/b")),
-            ("parent", named("..")),
-            ("twice", twice),
-            ("trailing", [good.clone(), vec![0; 8]].concat()),
-        ] {
-            assert!(read(&bad).is_err(), "{what}");
-        }
     }
 
     fn output(name: &str, original: &str, rebuilt: &str) -> ReproOutput {

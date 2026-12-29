@@ -43,6 +43,9 @@ const SERVER_OPTIONS = {
   "--github-client-secret": "GITHUB_CLIENT_SECRET",
   "--admin-github-logins": "SHELTER_ADMIN_GITHUB_LOGINS",
   "--trusted-proxies": "SHELTER_TRUSTED_PROXIES",
+  "--sites-listen": "SHELTER_SITES_LISTEN",
+  "--preview-domain": "SHELTER_PREVIEW_DOMAIN",
+  "--site-domain": "SHELTER_SITE_DOMAIN",
 };
 
 /** Splits the server options, as `--name value` or `--name=value`, from the `treat dev` options. */

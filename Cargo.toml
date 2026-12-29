@@ -102,6 +102,8 @@ http-body-util = "0.1"
 jj-lib.workspace = true
 lru.workspace = true
 memchr = "2"
+# The types of the files of hosted sites.
+mime_guess = { version = "2", default-features = false }
 parking_lot.workspace = true
 percent-encoding.workspace = true
 # Blocks inside jj's revset filters, as jj does there.

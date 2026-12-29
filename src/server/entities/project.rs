@@ -48,6 +48,9 @@ pub struct Model {
     /// Cache `devShells.<system>.default` inputs on trunk builds for instant `nix develop` / `shl dev`.
     #[sea_orm(default_value = true)]
     pub cache_dev_shells: bool,
+    /// Host a preview of the site of each open proposal.
+    #[sea_orm(default_value = false)]
+    pub site_previews: bool,
     #[sea_orm(default_value = 0)]
     pub op_seq: i64,
     /// Last operation the proposal operation-log indexer has processed.

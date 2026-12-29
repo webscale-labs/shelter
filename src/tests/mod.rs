@@ -48,6 +48,7 @@ mod runner_rights;
 pub(crate) mod scip;
 mod server_signing;
 mod signing;
+pub(crate) mod sites;
 mod subproject_proposals;
 mod subproject_roles;
 mod subprojects;

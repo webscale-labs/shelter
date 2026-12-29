@@ -1,16 +1,21 @@
 //! The records and NARs of the projects' Nix binary caches in the [`Storage`]: what trunk jobs built,
-//! exported and tried to export, and the closure snapshots of their outputs.
+//! exported and tried to export, and the closure snapshots of their outputs. Also the NARs of the
+//! projects' hosted sites, which the caches have no part in.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use tokio::io::{AsyncRead, AsyncReadExt as _};
 use treat::assets::sqlx::{self, SqliteConnection};
 use treat::assets::{AssetBytes, ByteRange};
 use treat::sqlite::WriteTx;
 
+use crate::server::ci_cache::blocking;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::nix_diff::parse_narinfo_references;
 use crate::server::nix_store;
-use crate::server::storage::{NARS, ProjectId, Storage, written};
+use crate::server::num::saturating_i64;
+use crate::server::site_files::Index;
+use crate::server::storage::{NARS, ProjectId, SITES, Storage, written};
 
 /// How many closure snapshots of one output a project keeps, each at most 512 KiB.
 pub const MAX_CLOSURE_SNAPSHOTS: i64 = 64;
@@ -21,6 +26,9 @@ pub const MAX_PROJECT_CLOSURE_SNAPSHOTS: i64 = 1024;
 /// How often a derivation may fail to get into the binary cache before the next jobs leave it alone, such
 /// as one whose closure is too large.
 const MAX_EXPORT_TRIES: i64 = 3;
+
+/// The NARs of a project's sites and their indexes may have this many bytes together: 2 GiB.
+pub const MAX_PROJECT_SITE_BYTES: i64 = 2 << 30;
 
 /// A flake output a trunk CI build produced at a commit: its identity for a release manifest,
 /// and the NAR the cache holds for it.
@@ -780,5 +788,301 @@ impl Storage {
         .bind(project.row_id())
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    /// Stores the NAR of a site, which has the files `index`. Fails unless it has exactly `size` bytes.
+    /// Gives its asset ID, and the open transaction that lists it, for the caller to record its
+    /// deployment in: a [`Self::trim_sites`] in between would remove it. Until that transaction ends, a
+    /// write on any other connection waits for it.
+    pub async fn put_site(
+        &self,
+        project: ProjectId,
+        nar: impl AsyncRead + Unpin,
+        size: u64,
+        index: &Index,
+    ) -> ApiResult<(WriteTx, String)> {
+        let files = serde_json::to_string(index).map_err(ApiError::internal)?;
+        let namespace = project.namespace();
+        let mut nar = nar.take(size.saturating_add(1));
+        let id = self.put(&namespace, &mut nar).await?;
+        if nar.limit() != 1 {
+            return Err(ApiError::internal(format!(
+                "the NAR of a site doesn't have the {size} bytes that it should"
+            )));
+        }
+        let nar_id = id.to_string();
+        let mut tx = self.queue.begin().await?;
+        let inserted = sqlx::query(
+            "INSERT INTO shelter_site_nars (project_id, nar_id, size, files) VALUES (?, ?, ?, ?) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(project.as_bytes())
+        .bind(&nar_id)
+        .bind(saturating_i64(size.saturating_add(files.len() as u64)))
+        .bind(files)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| written(err, project))?
+        .rows_affected();
+        if inserted == 1 {
+            self.assets
+                .reference(&mut tx, &namespace, &id, SITES)
+                .await?;
+        }
+        Ok((tx, nar_id))
+    }
+
+    /// The files of the site in the NAR `nar_id`. `None` if the project has no such site.
+    pub async fn site_index(&self, project: ProjectId, nar_id: &str) -> ApiResult<Option<Index>> {
+        let files: Option<String> = sqlx::query_scalar(
+            "SELECT files FROM shelter_site_nars WHERE project_id = ? AND nar_id = ?",
+        )
+        .bind(project.as_bytes())
+        .bind(nar_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(files) = files else {
+            return Ok(None);
+        };
+        Ok(Some(
+            blocking(move || Ok(serde_json::from_str(&files)?)).await?,
+        ))
+    }
+
+    /// Keeps the NARs `wanted` of the project's sites, the most important first, up to the first one
+    /// that no longer fits into [`MAX_PROJECT_SITE_BYTES`]. Removes all its others, and gives their
+    /// asset IDs, for the caller to delete the deployments that had them.
+    ///
+    /// Read `wanted` in this same `tx`, with the NARs of all deployments, also the `pending` ones: any
+    /// other that a job stored meanwhile loses its bytes.
+    pub async fn trim_sites(
+        &self,
+        tx: &mut WriteTx,
+        project: ProjectId,
+        wanted: &[&str],
+    ) -> ApiResult<HashSet<String>> {
+        let rows: Vec<(String, i64)> =
+            sqlx::query_as("SELECT nar_id, size FROM shelter_site_nars WHERE project_id = ?")
+                .bind(project.as_bytes())
+                .fetch_all(&mut **tx)
+                .await?;
+        let sizes: HashMap<&str, i64> = rows.iter().map(|(id, size)| (&**id, *size)).collect();
+        let mut kept = HashSet::new();
+        let mut total = 0i64;
+        for id in wanted {
+            // Several deployments can have the same bytes.
+            if kept.contains(id) {
+                continue;
+            }
+            total = total.saturating_add(sizes.get(id).copied().unwrap_or(0));
+            if total > MAX_PROJECT_SITE_BYTES {
+                break;
+            }
+            kept.insert(*id);
+        }
+        let mut removed = HashSet::new();
+        for (id, _) in &rows {
+            if kept.contains(&**id) {
+                continue;
+            }
+            sqlx::query("DELETE FROM shelter_site_nars WHERE project_id = ? AND nar_id = ?")
+                .bind(project.as_bytes())
+                .bind(id)
+                .execute(&mut **tx)
+                .await?;
+            self.unreference(tx, project, id, SITES).await?;
+            removed.insert(id.clone());
+        }
+        Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::TryStreamExt as _;
+
+    use super::*;
+    use crate::server::nar::testing::{directory, file, nar};
+    use crate::server::nix_cache::{self, Entry, Export};
+    use crate::server::site_files::Answer;
+    use crate::server::storage::pieces;
+    use crate::tests::execute;
+    use crate::tests::fixture::ProjectFixture;
+
+    const STORE_PATH: &str = "/nix/store/754mnxiiif3q5jm5qvczm0a0d50bp9zf-site";
+
+    async fn store(storage: &Storage, project: ProjectId, nar: &[u8]) -> String {
+        let size = nar.len() as u64;
+        let index = Index::read(nar, size, STORE_PATH, "site").unwrap();
+        let (tx, id) = storage.put_site(project, nar, size, &index).await.unwrap();
+        tx.commit().await.unwrap();
+        id
+    }
+
+    /// The file that the site in `nar_id` has for `path`, if the site is there.
+    async fn read(
+        storage: &Storage,
+        project: ProjectId,
+        nar_id: &str,
+        path: &str,
+    ) -> Option<Vec<u8>> {
+        let index = storage.site_index(project, nar_id).await.unwrap()?;
+        let Answer::File(file) = index.lookup(path, false) else {
+            panic!("{path} is no file");
+        };
+        let range = ByteRange::Closed(file.offset, file.offset + file.size - 1);
+        let read = storage.read_asset(project, nar_id, SITES, Some(range));
+        let pieces: Vec<_> = pieces(read.await.unwrap()?).try_collect().await.unwrap();
+        Some(pieces.concat())
+    }
+
+    #[tokio::test]
+    async fn sites_and_the_binary_cache_leave_each_other_alone() {
+        let f = ProjectFixture::new("alice/site").await;
+        let project = f.project().await;
+        let (storage, id) = (&project.storage, project.id);
+        let page = "a page\n".repeat(20_000);
+        let nar = nar(directory(&[
+            ("a.txt", file(b"other")),
+            ("index.html", file(page.as_bytes())),
+        ]));
+        let export = Export {
+            nar_hash: nix_cache::nar_hash(&nar),
+            store_path: STORE_PATH.into(),
+            nar_size: nar.len() as u64,
+            references: Vec::new(),
+            deriver: None,
+        };
+        let publish = async || {
+            let entry = Entry::new(export.clone(), nar.clone()).unwrap();
+            nix_cache::publish(storage, id, &entry).await.unwrap();
+        };
+        let is_cached = async || {
+            let read = storage.read_nar(id, &export.nar_hash, None).await;
+            read.unwrap().is_some()
+        };
+
+        publish().await;
+        let site = store(storage, id, &nar).await;
+        assert_eq!(store(storage, id, &nar).await, site);
+        let mut tx = storage.write_tx().await.unwrap();
+        let roots = CacheRoots::default();
+        let cleanup = Storage::plan_cache_cleanup(&mut tx, id, &roots).await;
+        let cleanup = cleanup.unwrap();
+        assert_eq!(cleanup.remove.len(), 1);
+        storage.clean_cache(&mut tx, id, &cleanup).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(!is_cached().await);
+        let served = read(storage, id, &site, "/").await;
+        assert_eq!(served.as_deref(), Some(page.as_bytes()));
+
+        publish().await;
+        let mut tx = storage.write_tx().await.unwrap();
+        let removed = storage.trim_sites(&mut tx, id, &[]).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(removed, HashSet::from([site.clone()]));
+        assert_eq!(read(storage, id, &site, "/").await, None);
+        let asset = storage.read_asset(id, &site, SITES, None).await;
+        assert!(asset.unwrap().is_none());
+        assert!(is_cached().await);
+
+        // A deleted project leaves nothing that keeps the bytes.
+        store(storage, id, &nar).await;
+        assert_eq!(storage.delete_project(id).await.unwrap().len(), 1);
+        let left = "SELECT (SELECT count(*) FROM shelter_site_nars) \
+             + (SELECT count(*) FROM treat_asset_references WHERE namespace = ?)";
+        let left: i64 = sqlx::query_scalar(left)
+            .bind(hex::encode(id.as_bytes()))
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[tokio::test]
+    async fn a_site_counts_with_its_index_and_must_have_its_size() {
+        let f = ProjectFixture::new("alice/size").await;
+        let project = f.project().await;
+        let (storage, id) = (&project.storage, project.id);
+        // JSON writes each such byte as six.
+        let name = "\u{1}".repeat(250);
+        let nar = nar(directory(&[(name, file(b"x"))]));
+        let size = nar.len() as u64;
+        let index = Index::read(&*nar, size, STORE_PATH, "site").unwrap();
+        for wrong in [size - 1, size + 1] {
+            let stored = storage.put_site(id, &*nar, wrong, &index).await;
+            assert!(stored.is_err(), "{wrong}");
+        }
+        store(storage, id, &nar).await;
+        let counted = "SELECT size, length(CAST(files AS BLOB)) FROM shelter_site_nars";
+        let counted: Vec<(i64, i64)> = sqlx::query_as(counted)
+            .fetch_all(storage.pool())
+            .await
+            .unwrap();
+        let [(counted, files)] = counted[..] else {
+            panic!("not one site: {counted:?}");
+        };
+        assert!(files > 6 * 250);
+        assert_eq!(counted, saturating_i64(size) + files);
+    }
+
+    /// SQLite reads all of a row to compare keys in a table `WITHOUT ROWID`, and up to the last column
+    /// that it needs in others.
+    #[tokio::test]
+    async fn searches_do_not_read_the_large_columns() {
+        let f = ProjectFixture::new("alice/tables").await;
+        let project = f.project().await;
+        for (table, large) in [
+            ("shelter_site_nars", "files"),
+            ("shelter_closure_snapshots", "snapshot_json"),
+        ] {
+            let shape = "SELECT wr, (SELECT name FROM pragma_table_info(?1) ORDER BY cid DESC LIMIT 1) \
+                 FROM pragma_table_list WHERE name = ?1";
+            let shape: (bool, String) = sqlx::query_as(shape)
+                .bind(table)
+                .fetch_one(project.storage.pool())
+                .await
+                .unwrap();
+            assert_eq!(shape, (false, large.to_owned()), "{table}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_least_important_sites_go_when_a_project_has_too_much() {
+        let f = ProjectFixture::new("alice/sites").await;
+        let project = f.project().await;
+        let (storage, id) = (&project.storage, project.id);
+        let mut sites = Vec::new();
+        for body in ["live", "old", "preview"] {
+            let nar = nar(directory(&[("index.html", file(body.as_bytes()))]));
+            sites.push(store(storage, id, &nar).await);
+        }
+        let [live, old, preview] = &sites[..] else {
+            unreachable!()
+        };
+        let resize = async |site: &str, size: i64| {
+            let sql = "UPDATE shelter_site_nars SET size = ? WHERE nar_id = ?";
+            execute(&f.state.db, sql, [size.into(), site.into()]).await;
+        };
+        let trim = async |wanted: &[&str]| {
+            let mut tx = storage.write_tx().await.unwrap();
+            let removed = storage.trim_sites(&mut tx, id, wanted).await.unwrap();
+            tx.commit().await.unwrap();
+            removed
+        };
+        // Two deployments have the bytes of `live`, which count once.
+        let wanted = [&**live, old, live, preview];
+        resize(live, MAX_PROJECT_SITE_BYTES - 200).await;
+        resize(old, 100).await;
+        resize(preview, 100).await;
+        assert_eq!(trim(&wanted).await, HashSet::new());
+        // One byte too many. The small one after it goes, too: it matters less.
+        resize(old, 201).await;
+        let gone = HashSet::from([old.clone(), preview.clone()]);
+        assert_eq!(trim(&wanted).await, gone);
+        let served = read(storage, id, live, "/").await;
+        assert_eq!(served.as_deref(), Some(&b"live"[..]));
+        resize(live, MAX_PROJECT_SITE_BYTES + 1).await;
+        assert_eq!(trim(&wanted).await, HashSet::from([live.clone()]));
     }
 }

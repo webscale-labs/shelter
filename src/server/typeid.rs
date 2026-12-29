@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::server::storage;
 
 /// Crockford-style lowercase base32 alphabet specified by TypeID v0.3.0.
-const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+pub(super) const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
 /// Total length of the base32 suffix encoding 130 bits (2 zero padding bits + 128-bit UUID).
 const SUFFIX_LEN: usize = 26;

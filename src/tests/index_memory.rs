@@ -14,9 +14,11 @@ use super::fixture::ProjectFixture;
 use super::objects::{Objects, object_id};
 use super::{noise, push_request, update};
 use crate::server::ingest::{Contents, Upload, receive_pack};
+use crate::server::nar::testing::{directory, file, nar};
 use crate::server::pack_file::IndexHead;
 use crate::server::project::Limits;
 use crate::server::push::{self, PushContext};
+use crate::server::site_files::Index;
 
 /// Counts what is allocated, for [`measure`]. It has a process of its own, as other tests would
 /// count too.
@@ -241,6 +243,26 @@ fn indexes_take_no_more_memory_than_their_estimate() {
     }
 }
 
+/// The index of a hosted site as the server reads it from its database, against its estimate.
+fn site_index() {
+    // Just more than a power of two, where a vector has just grown.
+    for (name, count) in [("short", 16_400), ("a longer name of a file", 16_400)] {
+        let files = (0..count).map(|n| (format!("{name} {n:05}"), file(b"x")));
+        let nar = nar(directory(&files.collect::<Vec<_>>()));
+        let store_path = "/nix/store/754mnxiiif3q5jm5qvczm0a0d50bp9zf-site";
+        let index = Index::read(&*nar, nar.len() as u64, store_path, "site").unwrap();
+        let json = serde_json::to_string(&index).unwrap();
+        ENABLED.store(true, Relaxed);
+        let before = LIVE.load(Relaxed);
+        let index: Index = serde_json::from_str(&json).unwrap();
+        let taken = (LIVE.load(Relaxed) - before) as usize;
+        ENABLED.store(false, Relaxed);
+        let estimate = index.memory();
+        println!("site index: estimate {estimate}, taken {taken}");
+        assert!(taken <= estimate && estimate < taken * 5 / 4);
+    }
+}
+
 /// The variable that tells a process which third of the work of [`measure`] it does.
 const PART: &str = "INDEX_MEMORY_PART";
 
@@ -257,6 +279,9 @@ async fn measure() {
     let mib = |bytes: u64| bytes as f64 / f64::from(1 << 20);
     let mut failed = Vec::new();
     let part: usize = std::env::var(PART).unwrap().parse().unwrap();
+    if part == 0 {
+        site_index();
+    }
     for (name, objects, head) in packs(part) {
         let f = ProjectFixture::with_limits(PATH, limits.clone()).await;
         let project = f.project().await;

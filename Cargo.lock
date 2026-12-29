@@ -6552,6 +6552,7 @@ dependencies = [
  "libc",
  "lru 0.18.5",
  "memchr",
+ "mime_guess",
  "parking_lot",
  "percent-encoding",
  "playpen",

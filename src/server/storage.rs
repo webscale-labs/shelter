@@ -14,6 +14,7 @@
 //! shelter_nars         the NAR bytes and metadata of a project's Nix binary cache
 //! shelter_exports      which derivations trunk jobs added to the binary cache, or tried to
 //! shelter_nar_derivers which derivations each path of the binary cache is an output of
+//! shelter_site_nars    the NARs of a project's hosted sites, each with the index of its files
 //! Assets               pack files, clone snapshots, release archives, and NARs, one namespace per project
 //!
 //! A pack file is an Asset whose ID, the SHA-256 of its bytes, is the pack ID. Each project has
@@ -26,8 +27,9 @@
 //! the referrer [`CLONES`]; each snapshot has a `kind`, the protocol it answers ([`CloneKind`]). A
 //! release archive is referenced by [`ARCHIVES`], and the NAR bytes of the binary cache by
 //! [`NARS`], for as long as the project lives or until the cache is cleaned
-//! ([`Storage::clean_cache`]). The collection of the asset service then removes
-//! the bytes that nothing references.
+//! ([`Storage::clean_cache`]). [`SITES`] references the NARs of hosted sites until
+//! [`Storage::trim_sites`], so neither removes what the other keeps. The collection of the asset
+//! service then removes the bytes that nothing references.
 //!
 //! Publishing an operation is an insert of `(project_id, seq)`: exactly one writer creates a
 //! given sequence number, and a writer that loses the race reloads and retries (at most
@@ -97,6 +99,7 @@ pub const PACKS: &str = "packs";
 pub const CLONES: &str = "clones";
 pub const ARCHIVES: &str = "archives";
 pub const NARS: &str = "nars";
+pub const SITES: &str = "sites";
 
 /// How many times a writer tries to publish an operation while other writers take its sequence
 /// number first.
@@ -284,15 +287,29 @@ CREATE TABLE IF NOT EXISTS shelter_exports (
     error TEXT,
     PRIMARY KEY (project_id, derivation)
 ) WITHOUT ROWID;
+-- The NARs of hosted sites, each referenced by `SITES`. Not `WITHOUT ROWID`, where a search by the key
+-- reads whole rows.
+CREATE TABLE IF NOT EXISTS shelter_site_nars (
+    project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
+    -- The asset ID of the NAR bytes.
+    nar_id TEXT NOT NULL,
+    -- The bytes of the NAR and of `files`.
+    size INTEGER NOT NULL,
+    -- Its `site_files::Index`, JSON. Last, so that the others are read without it.
+    files TEXT NOT NULL,
+    PRIMARY KEY (project_id, nar_id)
+);
+-- Not `WITHOUT ROWID` either.
 CREATE TABLE IF NOT EXISTS shelter_closure_snapshots (
     project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
     commit_id TEXT NOT NULL,
     attr TEXT NOT NULL,
     system TEXT NOT NULL,
-    snapshot_json TEXT NOT NULL,
     created_at INTEGER NOT NULL,
+    -- Up to 512 KiB. Last, so that the others are read without it.
+    snapshot_json TEXT NOT NULL,
     PRIMARY KEY (project_id, commit_id, system, attr)
-) WITHOUT ROWID;
+);
 CREATE INDEX IF NOT EXISTS shelter_closure_snapshots_by_commit ON shelter_closure_snapshots (project_id, commit_id);
 CREATE INDEX IF NOT EXISTS shelter_closure_snapshots_by_output ON shelter_closure_snapshots (project_id, system, attr, created_at);
 CREATE TABLE IF NOT EXISTS shelter_deletions (
@@ -900,6 +917,10 @@ impl Storage {
             (
                 NARS,
                 "DELETE FROM shelter_nars WHERE project_id = ? RETURNING nar_id",
+            ),
+            (
+                SITES,
+                "DELETE FROM shelter_site_nars WHERE project_id = ? RETURNING nar_id",
             ),
         ] {
             let ids: Vec<String> = sqlx::query_scalar(delete)
@@ -1944,7 +1965,7 @@ pub fn stored_response(read: AssetBytes) -> Response {
     (length, Body::from_stream(pieces)).into_response()
 }
 
-async fn read_all(read: AssetBytes) -> ApiResult<Bytes> {
+pub(super) async fn read_all(read: AssetBytes) -> ApiResult<Bytes> {
     let mut pieces: Vec<Bytes> = pieces(read).try_collect().await?;
     if pieces.len() == 1 {
         return Ok(pieces.remove(0));

@@ -1,164 +1,586 @@
-# Shelter Phase 9 Plan: Hosted Static & Pausable MicroVM Deployments + Deep Nix UX
+# Shelter Phase 9 plan: hosted sites and apps, more Nix help
 
-Date: 2026-12-26 · Status: Plan (continues [nix-forge-ux-plan.md](nix-forge-ux-plan.md); Phases 5–8 landed at Shelter `ouokkuok` and Playpen `f7e47b0`, with their gaps closed by the review fixes that follow them. Phase 9 builds on their effects, scratch, and debug code, so those fixes come first).
+Date: 2026-12-28. Status: 9A is being built. 9B and 9C are outlines. 9D is on hold.
 
-## Locked Decisions
+Before 9A, slice 3: commit the open work in Playpen and raise its pin. Shelter pins `52719e8` (`Cargo.toml:190`, `flake.nix:9`) but builds against `../playpen` (`Cargo.toml:218`). Remote runners get the pinned one.
+
+## Decided
 
 | Topic | Decision |
 | --- | --- |
-| Routing & domains | **Custom domain per production deployment** + **wildcard subdomain for proposal previews** (`pr-<n>--<owner>-<project>.<SHELTER_PREVIEW_DOMAIN>`, with `*.localhost` dev fallback). |
-| TLS termination | Shelter routes by `Host` header on a dedicated deploy listener (`SHELTER_DEPLOY_LISTEN`, or main listener in dev) and exposes a **Caddy `on_demand_tls` ask endpoint** (`GET /api/v1/deploy/tls-ask?domain=...`) validating registered custom prod domains and active preview subdomains. |
-| Configuration split | **Repo declares non-secret deploy spec** (`flake.nix` `shelterDeploy` or `shelter.toml`: kind `static` / `microvm`, flake output attr, port, healthcheck path, SPA fallback); **Project Settings controls privileged policy** (enable toggle, custom prod domain, public/private toggle, CPU/RAM caps, pause/snapshot idle timers, persistent `/data` toggle, secrets & egress bindings). |
-| Private repo access control | **Private repo previews require Shelter auth** (short-lived signed ticket handoff to an HttpOnly cookie scoped strictly to the preview host); **production has an explicit Public toggle** so a private repo can serve a public site/app. |
-| State & secrets isolation | **Opt-in persistent `/data` RW mount for production**; **proposal previews always get fresh ephemeral `/data`** and only receive secrets explicitly marked preview-safe. |
-| Proposal auto-deploy guard | **Auto-deploy a commit only when a project collaborator/maintainer pushed it**. The proposal's author is not enough, because every reader can push to a bookmark that isn't protected. Any other commit requires a **one-click maintainer "Approve preview"**, which covers **that commit only**: a later push goes back to `pending_approval` and the preview keeps serving the approved commit. |
-| Bundled single-repo Nix UX | Exclusive Retained Closure Size · One-click & Agent FOD Hash Auto-Fix + `tree-sitter-nix` AST rewrites · NixOS Option Provenance · macOS Remote Linux Builder (`ssh-ng://`) · `nixosTest` structured timeline & README SVG badges. |
+| Domains | One for previews, one for production, and custom domains on top. All of it is configuration, also Shelter's own origin. Domains of their own are the recommendation, such as `example.net` and `example.org` next to `shelter.example.com`. One domain is enough: `previews.example.com` and `sites.example.com` work, with [weaker isolation](#one-domain-for-everything). |
+| Self-hosting | Any reverse proxy works, and any DNS provider with an API that an ACME client knows. With another one, a CNAME from `_acme-challenge` to a provider that has one is enough. Shelter speaks plain HTTP and needs only [what a proxy has to do](#what-the-proxy-has-to-do). |
+| Certificates | One wildcard certificate for each hosting domain, by DNS challenge. Custom domains have certificates of their own, set up by hand or on demand. |
+| Addresses | A host belongs to an **environment** (production, or the preview of one proposal). The environment points to its active deployment. |
+| Who decides what | The repository says what the site is (`shelter.toml`). The project's settings say whether it is hosted, who can open it, and under which domain. |
+| Custom domains | Only server admins set them. Letting maintainers do it needs a proof by DNS record and a DNS client. |
+| Private projects | Previews need a Shelter sign-in. Production has a switch "Everyone". |
+| Public projects | Everyone may open their previews, also without an account: the commits are public, and those of outsiders wait for a maintainer. |
+| Commits of outsiders | A commit that no collaborator pushed needs a maintainer's click. It counts for that commit only. |
+| Data and secrets (9B) | `/data` for production only, if switched on. Previews start empty and get only secrets marked for previews. |
+| Starts of apps (9B) | Cold or half-cold. No snapshots of running apps, so no secrets on disk. |
+| Old data | None. No upgrade code. |
+
+In the code, "deploy" already means effects (`project_deploy_settings`, job kind `deploy`, "Deploy & effects"). So the new names are **site** and **environment**, and the settings section is **Hosting**.
+
+## Order
+
+| Part | Gives |
+| --- | --- |
+| 9A | Static sites: production, previews, custom domains |
+| 9B | Apps in microVMs that sleep when nobody uses them |
+| 9C | Four separate improvements for Nix projects |
 
 ---
 
-## Suggested Sub-Phase Order
+# 9A: static sites
 
-- **Phase 9A — Hosted Static Deployments & Routing Foundation:** Deploy spec parser, Project Settings & custom domain registry, Caddy `tls-ask` endpoint, Host-header router, auth ticket handoff for private previews, content-addressed static file server from the binary cache, Proposal preview card & Production Deployments UI.
-- **Phase 9B — Pausable MicroVM Deployments (Previews + Production):** Playpen closure-mounted service VM wrapper, wake-on-request HTTP/WebSocket reverse proxy over `sandbox.connect_port(port)`, two-tier scale-to-zero (`pause()` → `snapshot()`/stop), crash-safe persistent `/data` handling, atomic blue/green prod swap + 1-click rollback, live logs & Ghostty console.
-- **Phase 9C — High-Leverage Single-Repo Nix UX:** Exclusive Retained Closure Size (dominator tree), FOD Hash Auto-Fix + `tree-sitter-nix` AST edits, NixOS Option Provenance, and `nixosTest` structured timeline + SVG badges.
-- **Phase 9D — macOS Remote Linux Builder (`ssh-ng://`):** Authenticated `ssh-ng` Nix remote-builder endpoint backed by ephemeral Playpen VMs, wired automatically into `shl nix build --remote` / `nix.conf` snippet.
+## How it works
+
+1. CI builds the package `site` of the flake, like any other package.
+2. If the job passes, the runner also sends **the NAR of that one output**, without its closure.
+3. Shelter checks the NAR, writes an index of its files, and keeps it as an asset of the project.
+4. The end of the job and the switch to the new deployment are one database transaction.
+5. A second listener serves the files. It reads each one as a byte range of the stored NAR. Nothing is unpacked.
+
+NARs are stored uncompressed (`nix_cache.rs:240`), and assets can be read by range (`Storage::read_asset`). So a file costs one index lookup and one range read, on disk and on S3.
+
+**No pins are needed.** The site's NAR has its own asset reference, `SITES`, next to `NARS` of the binary cache. The cache cleanup removes only `NARS` references, so it can't take a deployed site away. Equal bytes are still stored once per project.
+
+## `shelter.toml`
+
+Optional, at the root of the commit. Without it, the package is `site`.
+
+```toml
+[site]
+package = "site"   # packages.<system>.site
+spa = true         # unknown paths without a dot give index.html
+```
+
+At most 64 KiB, a regular file, unknown keys are errors. It is read on the server from the commit, not in the VM. It can't change who sees the site, its domain, or its headers.
+
+## Who may deploy what
+
+| | Production | Preview |
+| --- | --- | --- |
+| Built from | the default bookmark, after its job passed | the head of an open or draft proposal, after its check passed |
+| Runner | the server, the project's own runners, or one that an admin allowed to run effects (`ci_runners::TRUSTED`) | any runner of the project |
+| Goes live | by itself | by itself if a collaborator pushed the commit, else after "Show preview" |
+| Bytes come from | that job's own upload | that job's own upload |
+
+* **Production never uses the bytes of the binary cache.** The cache keeps the first NAR of a store path (`put_nar`, `cache_storage.rs:122`), whichever runner sent it.
+* While production is on, trunk jobs for the site's system go only to trusted runners. This is one more condition in `may_take_job` (`ci_runners.rs:497`), like the one for private inputs. Without a trusted runner, production can't be switched on. If the last one goes away, trunk jobs wait, as they do today when a system loses its runner.
+* The trust is checked again when the job ends.
+* Who pushed is `proposal_revisions.actor_id` of a revision with that head. An unknown actor counts as an outsider. A collaborator who pushes on top of an outsider's commits vouches for all of them.
+* The other deploy bookmarks and wikis have no site. A wiki has no CI, and hosting refuses every subproject.
+
+## Data
+
+SQL constants in `sites.rs`, added to the list in `db::sync_schema`. Each foreign key gets an index (`every_foreign_key_has_an_index`).
+
+```sql
+CREATE TABLE IF NOT EXISTS site_environments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+  proposal_id TEXT UNIQUE REFERENCES proposals (id) ON DELETE CASCADE, -- NULL: production
+  label TEXT NOT NULL UNIQUE,          -- first part of the host; the domain is configuration
+  domain TEXT UNIQUE,                  -- custom, production only
+  system TEXT NOT NULL,                -- whose job builds the site
+  everyone INTEGER NOT NULL DEFAULT 0,
+  open_inputs TEXT NOT NULL DEFAULT '[]', -- private inputs that a maintainer allowed for everyone
+  active_id INTEGER REFERENCES site_deployments (id) ON DELETE SET NULL,
+  last_job_id INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS site_production
+  ON site_environments (project_id) WHERE proposal_id IS NULL;
+
+CREATE TABLE IF NOT EXISTS site_deployments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  environment_id INTEGER NOT NULL REFERENCES site_environments (id) ON DELETE CASCADE,
+  job_id INTEGER NOT NULL,
+  commit_id TEXT NOT NULL,
+  store_path TEXT NOT NULL,
+  nar_id TEXT,                         -- NULL if it failed
+  spa INTEGER NOT NULL,
+  private_inputs TEXT NOT NULL,        -- JSON: project IDs and `source_fetch`
+  state TEXT NOT NULL CHECK (state IN ('pending', 'waiting', 'ready', 'failed')),
+  reason TEXT,                         -- why it waits or failed
+  approved_by TEXT REFERENCES users (id) ON DELETE SET NULL,
+  created_at INTEGER NOT NULL
+);
+
+-- In storage.rs, like shelter_nars. Owns the asset reference SITES.
+CREATE TABLE IF NOT EXISTS shelter_site_nars (
+  project_id BLOB NOT NULL, nar_id TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  files TEXT NOT NULL,  -- the index, JSON; last, so that size is read without it
+  PRIMARY KEY (project_id, nar_id)
+);
+```
+
+`shelter_site_nars` is not `WITHOUT ROWID`, because SQLite then reads whole rows, with their index, to compare keys; `size` counts the NAR and its index.
+
+Plus `projects.site_previews` (`bool`, off).
+
+"Active" is only `active_id`. There is no second flag that could disagree. `job_id` alone gives the order: a later push always has a later job, whenever its build ends.
+
+**Labels.** `<project>-<number>-<id>` for a preview, `<project>-<id>` for production. `<project>` is the name in `a-z0-9-` without double hyphens, cut to 40 characters. `<id>` is 10 random characters. That is at most 62, below the DNS limit of 63. A label never changes with a rename or a move, and is never used again.
+
+## States
+
+| State | Meaning | Next |
+| --- | --- | --- |
+| `pending` | the NAR is stored, its job has not ended | `ready`, `waiting`, `failed`, or deleted if the job didn't pass |
+| `waiting` | needs a maintainer | `ready` by approval; deleted when a newer one comes |
+| `ready` | can be served | stays until it is cleaned up |
+| `failed` | the output is no site, or too large | stays until the next one |
+
+* **At the end of a job** (`try_store_outcome`, `ci_automation.rs:638`), `sites::settle` runs in the same transaction:
+  1. If the job didn't pass, or is older than `last_job_id`, its row goes.
+  2. Else `last_job_id` becomes this job, also when the site didn't change. So an older build that ends late can't replace a newer one.
+  3. The row becomes `waiting` or `ready`. A `ready` one becomes `active_id`.
+* **Unchanged site.** If the newest `ready` deployment has the same store path, the job sends no NAR and nothing changes. A proposal that doesn't change the site gets no preview.
+* **Rollback** sets `active_id` to an older `ready` deployment. It holds until a push changes the site.
+* **A failed site doesn't fail the job.** The packages are fine. The card and the preview show the reason.
+
+## Who can open a site
+
+One function, `site_access::may_view`:
+
+| | Rule |
+| --- | --- |
+| Production, public project or "Everyone" on | everyone |
+| Production, otherwise | who can read the project (`access::may_read`) |
+| Preview | who can read the project **and** may see the CI output of that commit (`OutputAudience::refusal`). For public projects without private inputs, everyone. |
+
+* **Private inputs.** A site that everyone can open may hold the source of a private input. A new deployment with a private input that is not in `open_inputs` becomes `waiting`, and the old one stays live. A maintainer who can read that input allows it by name. If they can't read it, the page says so without its name.
+* The same check runs on each request. If a project becomes public, a site with an input that nobody allowed stays with its readers.
+* Readers of the project get no such check. They can already download the same bytes from the binary cache (`agent-docs/nix-cache.md`).
+* An answer of `may_view` is kept for 30 seconds. So a lost role, a ban, or a private project closes the site within 30 seconds.
+
+## Sign-in handoff
+
+The Shelter session never reaches a hosted domain.
+
+1. The browser opens `https://H/page` without a site session. The site listener sets `__Host-shelter-state=S` (random, 10 minutes, kept if it is there already, so that several tabs work). It redirects to `<origin>/api/v1/sites/sign-in?host=H&next=/page&state=SHA256(S)`.
+2. Shelter looks `H` up in the database. Signed-out people go to `/sign-in?next=…` first. If `may_view` allows it, Shelter keeps a random ticket in memory for 60 seconds, with the environment, the user, their session key, the state, and `next`. It redirects to the environment's own host, not to the text in the URL.
+3. `https://H/_shelter/session?ticket=…` takes the ticket out of memory. The environment and the state cookie must match. Then it sets `__Host-shelter-site` and redirects to the stored `next`.
+
+| Risk | Answer |
+| --- | --- |
+| Ticket used twice | Taking it removes it. A restart drops all tickets, and the browser starts again. |
+| Ticket for another host or user | It names one environment and one user. |
+| Login CSRF: someone else's ticket in my browser | The ticket needs the state cookie of the browser that started. |
+| Open redirect | The host comes from the database. `next` must start with one `/`, not `//` or `/\`, have no control characters, and at most 2 KiB. |
+| Ticket in logs or referrers | The site listener logs paths without the query. The answers have `Referrer-Policy: no-referrer` and `no-store`. |
+| Sign-out, ban, lost role | The site cookie is signed, names the Shelter session, and lasts 8 hours. Each request checks that the session is still live, and `may_view`. |
+
+The cookie is signed with a key derived from the auth key, like `challenge_key` in `AuthRuntime`. Nothing is stored for it. Only page loads are redirected. Other requests without a session get `401`.
+
+Development uses the same cookies without `Secure` and `__Host-`, as Treat does for its own.
+
+## The two listeners
+
+| | Main (`--listen`) | Sites (`--sites-listen`) |
+| --- | --- | --- |
+| Serves | Shelter | sites only: no Shelter route, session, or page cache |
+| Host below a hosting domain | `421`, before anything else | looked up |
+| Any other host | as today | custom domain, else `404` |
+
+Reading the host, in `site_listener.rs`:
+
+* Exactly one `Host`, or the HTTP/2 authority. If a request has both and they differ: `400`.
+* Lower case, without port and one final dot. Then an exact lookup by label and domain, or by custom domain. There is no pattern to confuse.
+* `X-Forwarded-Host` and `X-Forwarded-Proto` are ignored. The scheme is known from the configuration. `X-Forwarded-For` counts only for the limit of downloads.
+* The host is read for each request, not for each connection: browsers share HTTP/2 connections below one wildcard certificate.
+* Shelter's own name must not be in a certificate of a hosting domain.
+
+The server refuses to start if one of the hosting domains and the host of `--origin` contains another. It warns if two of them have the same last two parts, as they are then the same site for a browser. For names below `localhost` there is no warning, and the origin may be `localhost` itself.
+
+## Answers
+
+| Request | Answer |
+| --- | --- |
+| A file | the file |
+| A folder without `/` | `308` to the folder. The `Location` comes from the index, not from the request, so `//evil.example` can't get into it. |
+| A folder with `/` | its `index.html` |
+| Unknown, `spa`, no dot in the last part | `/index.html` with `200` |
+| Unknown | the site's `/404.html` with `404`, else a plain "Not found" |
+| `/_shelter/…` | Shelter's own; hides files of that name |
+| Not `GET` or `HEAD` | `405` |
+
+* The path is decoded once and looked up in the index. No file system path is ever made of it.
+* `ETag` is the SHA-256 of the file. `If-None-Match`, `If-Range`, and one byte range work.
+* Types come from `mime_guess`, which is in the lock file already. Text gets `charset=utf-8`.
+* The reverse proxy may compress. Shelter doesn't.
+
+**Headers.** A repository can't set any in 9A. Shelter sends:
+
+| Header | When |
+| --- | --- |
+| `X-Content-Type-Options: nosniff` | always |
+| `Cache-Control: public, max-age=0, must-revalidate` | everyone may open it |
+| `Cache-Control: private, no-cache` | otherwise |
+| `Cross-Origin-Resource-Policy: same-origin`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: same-origin` | otherwise |
+| `X-Robots-Tag: noindex` | previews, and production that not everyone may open |
+
+**Neighbours.** All previews share a domain, so for a browser they are the same site, and `SameSite` doesn't separate them. A site that not everyone may open therefore refuses requests with `Sec-Fetch-Site: same-site` or `cross-site`, unless they load a page in a tab (`navigate`, `document`, `GET`). Otherwise one preview could load the scripts of another with the reader's cookie.
+
+**Service workers.** Only production that everyone may open gets them. Others answer `403` to requests with `Service-Worker: script`. A worker could show a page after the reader lost access, or an old commit.
+
+## What a NAR may hold
+
+`NarReader` in `ci_repro.rs:676` moves to `src/server/nar.rs`. It then also gives each file's offset and each link's target. The reproducibility check goes on using it.
+
+* The output must be a folder. NARs only have files, folders, and links, so there are no devices or sockets.
+* A link must stay inside the output. One to its own store path counts as inside. At most 40 hops.
+* A link to another store path is an error. A site is one output, and serving its closure would publish more than anyone asked for.
+* Names must be UTF-8. The executable bit means nothing.
+
+## Limits
+
+| What | Limit | Beyond it |
+| --- | --- | --- |
+| NAR of a site | 256 MiB, like a rebuild's | `failed` |
+| Files, folders and links | 20,000 | `failed` |
+| A path | 1,024 bytes | `failed` |
+| Sites of a project together | 2 GiB | waiting ones go first, then old production ones, then the previews built longest ago. The active production site stays. If that is not enough: `failed` |
+| Kept for rollback | 10 production deployments | the oldest go |
+| Kept for a preview | the active one, and the newest that waits or failed | |
+| Previews of a project | 50 | the one built longest ago goes |
+| Preview of a closed or merged proposal | offline at once, deleted after 7 days | |
+| Responses over 64 KiB at once, to visitors | 256 in all, 64 for each site, 32 for each client address (IPv6: each /64 network) | wait up to 30 seconds, then `503`, `Retry-After: 10` |
+| The same, to signed-in readers (slice 4) | places of their own | the same |
+| Indexes read from the database at once | 4 | wait |
+| Slow clients | those of `visitors::hold` | the download breaks off |
+| Indexes in memory | 32 MiB (`ByteLru`) | the least used go |
+| Tickets in memory | 10,000 | the oldest go |
+
+Fixed, not options. The client address is that of the sign-in limits: `X-Forwarded-For` from `--trusted-proxies`. Limits on the rate of requests belong in the reverse proxy: nginx has `limit_req`, Caddy needs a module. The examples below have none.
+
+## Project changes
+
+| Change | Effect |
+| --- | --- |
+| Rename or move | Addresses stay. |
+| Deletion | The site is online until the project is really deleted, after its seven days. Then rows cascade, and `Storage::delete_records` drops the `SITES` references, too. |
+| Private | Production closes to visitors unless "Everyone" is on. The dialog says so if it is. |
+| Public | Production opens to everyone, apart from the private inputs above. |
+| Hosting off | The environment is deleted after a confirmation, with its address and domain. |
+| Admin takedown | A server admin maintains every project, and switches hosting off. |
+
+## Settings
+
+Server, all three or none. Without them, there is no hosting and no Hosting section.
+
+| Option | Variable | Example |
+| --- | --- | --- |
+| `--sites-listen` | `SHELTER_SITES_LISTEN` | `127.0.0.1:7071` |
+| `--preview-domain` | `SHELTER_PREVIEW_DOMAIN` | `example.net` |
+| `--site-domain` | `SHELTER_SITE_DOMAIN` | `example.org` |
+
+Project, section **Hosting**, for maintainers:
+
+| Control | Text |
+| --- | --- |
+| Switch | Production |
+| Link | `https://web-k3f9x2ab7q.example.org` |
+| Choice | Open to: Readers of the project · Everyone |
+| Field, for server admins | Custom domain |
+| Under it, once saved | CNAME to `web-k3f9x2ab7q.example.org` |
+| Switch | Previews |
+
+Switching production on starts trunk's checks (`run_trunk_checks`), which builds the site.
+
+Everything else:
+
+| Place | Text |
+| --- | --- |
+| Flake page, card **Site** | the link, the commit, the time; earlier ones with "Roll back"; "Deploy trunk" |
+| Proposal header | "Preview" (link); "Preview of `1a2b3c4d`" if the head is newer; "Preview failed" with the reason |
+| Proposal, outsider's commit | "Preview waits for a maintainer"; maintainers get "Show preview" |
+| Waiting for inputs | "Contains private inputs: `alice/secret-lib`"; button "Publish anyway" |
+| Hosting off, dialog | "Turn off hosting? The site goes offline and its address is given up." |
+| Visibility dialog, added line | "Its site stays open to everyone." |
+
+A change calls `state.live.touch`, so that open pages update.
+
+## Errors
+
+| Where | Text |
+| --- | --- |
+| No such package | Trunk has no package `site`. |
+| Not a folder | The package `site` is a file, not a folder. |
+| Outside link | `assets/logo.svg` links to another store path. Copy the file into the output, for example with `cp -L`. |
+| Too large | The site has 310 MiB. The limit is 256 MiB. |
+| Too many files | The site has 24,112 files and folders. The limit is 20,000. |
+| Space | The project's sites have no room for this one. |
+| `shelter.toml` | `shelter.toml`: unknown key `sites`. |
+| Switching on | No runner of this project may deploy. Allow one to run effects, or add one for the project. |
+| Approval too late | The proposal has a newer commit. Look at it first. |
+| Domain taken | This domain belongs to another site. |
+| Domain not allowed | Use a full domain name that is not below Shelter's own domains. |
+| Page: unknown host | No site at this address. |
+| Page: nothing yet | Nothing is deployed here yet. |
+| Page: closed proposal | This preview has ended. |
+| Page: ticket failed | Signing in didn't work. Open the page again. |
+
+"Nothing is deployed here yet." and "This preview has ended." are only for people who may open the site. Others are sent to sign in, or get "No site at this address."
+
+## API and CLI
+
+| Route | For |
+| --- | --- |
+| `GET /api/v1/projects/{o}/{p}/sites` | readers: production, its deployments, previews |
+| `POST …/sites/rollback` `{ "deployment": 12 }` | maintainers |
+| `POST …/sites/deploy` | maintainers |
+| `GET /api/v1/sites/sign-in` | browsers |
+| `GET /api/v1/sites/custom-domain?domain=` | a reverse proxy that asks before it gets a certificate |
+
+```
+shl site status [--json]
+shl site rollback [DEPLOYMENT]     # default: the one before
+shl site deploy
+```
+
+`shl proposal view` shows the preview's address. Approvals are on the web only.
+
+## Slices
+
+Each one can land by itself. Hosting is off until the server has its three options.
+
+### 1. NARs as file trees
+
+* `src/server/nar.rs` (from `ci_repro.rs`), `src/server/site_files.rs` (index, limits, path lookup), `storage.rs` (`SITES`, table, `delete_records`), `cache_storage.rs` (`put_site`, `trim_sites`).
+* **Check:** unit tests with small NARs: links inside, outside, in a loop, and to the own store path; a file as root; names that aren't UTF-8; each limit; `..`, `%2e%2e`, `%00`, `//` and backslashes in a request path. A file read by range has the same bytes as in the NAR. A cache cleanup and a cleaned site with the same NAR leave each other alone. Time the index of 20,000 files.
+
+### 2. The site listener
+
+* `src/main.rs` (options, second listener, `421` layer), `src/server/site_listener.rs`, `src/server/sites.rs` (tables, labels), `db.rs`.
+* A plain Axum router. Both servers end with `background.closed()` and are joined in `Background::serve`.
+* In a `treat dev` session, the old process still has the port when the new one starts. The second bind tries again until it is free, under the same condition as `data_lock::take`.
+* **Check:** `src/tests/sites.rs` sends requests with each kind of host to both routers: right, unknown, with port, final dot, upper case, two hosts, authority that differs, preview host on the main listener, Shelter's host on the site listener. Tests for the whole table of answers.
+
+### 3. Production from CI
+
+* Playpen `session.rs`: `NixSession::export_nar(drv, out, max)`, which builds the output `out` and prints `nix-store --dump`. Modeled on `build_scip`; no new image.
+* `shelter-proto/src/runner.rs`: `BuildPlan::site`, `RunnerFileKind::SiteNar` (256 MiB), `RUNNER_PROTOCOL` 5. `shelter-effects/src/nix.rs`, `shelter-runner` (`worker.rs`, `backend.rs`), `ci_guest.rs`.
+* `ci_automation.rs`: `plan_builds` sets `site`; `build_bookmark` and `finish_trunk_job` hand the file to `sites::ingest`; `try_store_outcome` calls `sites::settle`. `ci_runner_files.rs`: only trusted runners may send one for a trunk job. `ci_runners.rs`: the claim rule.
+* Settings section, Flake card, REST, CLI. Until slice 4, a production site that not everyone may open answers `404`.
+* **Check:** `FakeVm` tests as in `src/tests/runner.rs`: a push deploys; an unchanged one doesn't; an older job that ends late changes nothing; a failed job leaves the old site; an untrusted runner gets no trunk job and can't upload; a rollback holds until the next change; a server stop between upload and end leaves nothing live. Then one real push on a development server, opened in a browser at `*.site.localhost`.
+
+### 4. Private sites
+
+* `src/server/site_access.rs`, `src/routes/api/v1/sites/sign-in/get.rs`, `auth.rs` (derived key, a public form of `is_live`), `ci_shelter_pins.rs` (`OutputAudience::private_inputs`).
+* **Check:** tests for each row of the risk table: second use, other host, other browser, late, bad `next`, sign-out, ban, lost role, project made private. A request with `Sec-Fetch-Site: same-site` gets no file. A service worker script gets `403`. A new private input waits, and the old site stays. A browser test with two users.
+
+### 5. Previews
+
+* `plan_proposal`, `ci::check_proposal` and `Worker::proposal` export the site after a passed check. `sites.rs`: approval, cleaning (hourly, and after each deployment). `proposals/dto.rs` and the proposal header.
+* **Check:** a collaborator's commit goes live; an outsider's waits; the next push waits again while the approved one is served; an approval of an older commit is refused; a commit without site changes gives no preview; closing ends it at once, reopening brings it back; the limits remove the right ones.
+
+### 6. Custom domains and operations
+
+* `src/routes/api/v1/sites/custom-domain/get.rs`: `200` only for the custom domain of an environment, else `404`. One indexed lookup. Preview and default hosts get `404`, since they have the wildcard certificates. The route is optional: nothing else relies on it.
+* Docs: `docs/operations.md` ("Hosted sites"), `README.md` (options), `docs/cli.md`, `agent-docs/README.md`, `agent-docs/database-schemas.md`.
+* **Check:** tests for `custom-domain` and for refused domains. One run each with a local Caddy and a local nginx, with the documented files and a CA of their own: a site, a preview, a custom domain, and a WebSocket of Shelter.
+
+## Operations
+
+| Record | Value |
+| --- | --- |
+| `*.example.net` A, AAAA | the server |
+| `*.example.org` A, AAAA | the server |
+| Custom domain | CNAME to the default address, or A and AAAA |
+
+### What the proxy has to do
+
+| Topic | Rule |
+| --- | --- |
+| Hosts | Shelter's origin goes to the port of `--listen`. The hosting domains and all custom domains go to that of `--sites-listen`. |
+| Host name | Pass the original `Host`, or the authority of HTTP/2 and HTTP/3, as `Host`. The site listener picks the site by it. |
+| HTTPS | HTTPS outside, plain HTTP to Shelter. A wildcard certificate for each hosting domain. No certificate has both Shelter's name and a hosting domain. |
+| WebSockets | Pass upgrades to the port of `--listen`. |
+| Answers | Don't cache or buffer private ones. |
+| Request headers | Pass them unchanged. Without `Sec-Fetch-*` and `Service-Worker`, Shelter can't refuse what [neighbours and service workers](#answers) must not get. |
+| `X-Forwarded-For` | Add the client's address, for both ports. Shelter believes it only from `--trusted-proxies`. Without it, all visitors share the limits of one address. |
+| Compression | Optional. `ETag`s may become weak. |
+| Unlisted names | They go to the port of `--sites-listen`, never to Shelter. |
+
+Without a proxy, public sites work over HTTP. Signing in, and so private sites, needs HTTPS or `localhost`.
+
+A proxy that gets certificates on demand can ask `/api/v1/sites/custom-domain?domain=` first: `200` for the custom domain of a site, else `404`. Without that, set up the certificates of custom domains by hand.
+
+### Caddy
+
+`<provider>` is the module of the DNS provider, which Caddy has to be built with. Its token can change the zone, so give it only the hosting domains.
+
+```caddyfile
+{
+	on_demand_tls {
+		ask http://127.0.0.1:7070/api/v1/sites/custom-domain
+	}
+}
+
+shelter.example.com {
+	reverse_proxy 127.0.0.1:7070
+}
+
+*.example.net, *.example.org {
+	tls {
+		dns <provider> {env.DNS_API_TOKEN}
+	}
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:7071
+}
+
+https:// {
+	tls {
+		on_demand
+	}
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:7071
+}
+```
+
+### nginx
+
+Inside `http`. The certificates come from any ACME client with a DNS challenge.
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    listen 443 quic;
+    listen [::]:443 quic;
+    http2 on;
+    server_name shelter.example.com;
+    ssl_certificate     /etc/ssl/shelter/fullchain.pem;
+    ssl_certificate_key /etc/ssl/shelter/key.pem;
+    add_header Alt-Svc 'h3=":443"; ma=86400' always;
+
+    client_max_body_size 0;
+    location / {
+        proxy_pass http://127.0.0.1:7070;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 1h;
+        proxy_set_header Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}
+
+server {
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    listen 443 quic reuseport default_server;
+    listen [::]:443 quic reuseport default_server;
+    http2 on;
+    server_name *.example.net *.example.org;
+    ssl_certificate     /etc/ssl/sites/fullchain.pem;
+    ssl_certificate_key /etc/ssl/sites/key.pem;
+    add_header Alt-Svc 'h3=":443"; ma=86400' always;
+
+    gzip on;
+    gzip_vary on;
+    gzip_types text/css text/javascript text/plain application/json application/wasm image/svg+xml;
+    location / {
+        proxy_pass http://127.0.0.1:7071;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}
+```
+
+`$host`, because `$http_host` is empty over HTTP/3. It has no port, so on another port than 443 the main server needs `$host:$server_port`.
+
+A custom domain gets a `server` like the last one, with its own certificate and without `default_server` and `reuseport`.
+
+`docs/operations.md` gets both files and the NixOS module for nginx, each after a run with it.
+
+### Cloudflare as DNS provider
+
+One example of a provider.
+
+* In Caddy: the module [caddy-dns/cloudflare](https://github.com/caddy-dns/cloudflare) and `dns cloudflare {env.CF_API_TOKEN}`. The token needs `Zone.Zone:Read` and `Zone.DNS:Edit` for the hosting domains only. On NixOS, `caddy.withPlugins` adds the module (not checked).
+* Set the wildcard records to "DNS only", not "Proxied". TLS then ends at your own proxy, which sees the addresses of visitors. A custom domain in another Cloudflare account can point there by CNAME, which a proxied target refuses with [error 1014](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-1xxx-errors/error-1014).
+* A custom domain on Cloudflare should be "DNS only" too. Else a certificate on demand may fail there (not checked).
+
+### One domain for everything
+
+With `shelter.example.com`, `previews.example.com` and `sites.example.com`, all three are the same site for a browser. A hosted page can then set cookies for `example.com`, which Shelter gets too, and `SameSite` doesn't keep its requests from Shelter. Shelter's `__Host-` cookies can't be replaced. Still, use domains of their own if you host pages of people you don't trust.
+
+### Development
+
+`npm run dev -- --sites-listen 127.0.0.1:7071 --preview-domain preview.localhost --site-domain site.localhost`. Links then use `http` and the port. Browsers that don't resolve `*.localhost` need entries in `/etc/hosts`.
+
+## Risks that stay
+
+* **Neighbouring previews.** A preview can set cookies for the whole preview domain. It can't replace `__Host-` cookies, but it can set so many that other previews fail until the cookies are cleared. An entry in the Public Suffix List would end this. The list asks for two more years of registration, and says that projects without thousands of users are likely to be declined. So plan without it.
+* **Bad content.** One phishing preview can get the preview domain blocked in browsers. Approvals and the separate domain limit that to previews.
+* **30 seconds** of access after it ended.
+* **CI trust.** Whoever moves trunk decides what production shows. A bad build cache reaches the site, too (`docs/operations.md`, "After a bad trunk commit").
+
+## Left out of 9A
+
+`shelterDeploy` in the flake, an output chosen in the settings, response headers from the repository, clean URLs (`/about` for `about.html`), expiry times of previews, a secret for `custom-domain`, sites on the main listener, unpacked copies on disk, a host for each deployment, bandwidth limits, sites of other bookmarks, MCP tools for sites.
 
 ---
 
-## Phase 9A: Hosted Static Deployments & Routing Foundation
+# 9B: apps in microVMs
 
-### 9A.1 Repo Deploy Spec (`shelter.toml` / `flake.nix` `shelterDeploy`)
-- Add `src/server/deploy_spec.rs`:
-  - Parses an optional `shelter.toml` at repo root (fast static read without booting a VM) and/or an optional `shelterDeploy` manifest section emitted by `playpen/nix/scripts/lib/manifest.nix`:
-    ```toml
-    [deploy]
-    kind = "static"          # or "microvm"
-    output = "packages.x86_64-linux.site"   # or "apps.x86_64-linux.server"
-    spa_fallback = true      # static only: serve index.html on 404
-    port = 8080              # microvm only
-    health_path = "/healthz" # microvm only
-    ```
-  - Strictly validates output attribute syntax, port (`1024..=65535`), relative `health_path`, and optional response headers (allowlisted safe headers like `Cache-Control`, `Content-Security-Policy`—never `Set-Cookie` or CORS wildcards overriding auth).
-  - Repo spec can **never** grant itself custom domains, extra RAM/CPU, secrets, egress hosts, or public visibility—all privileged settings live strictly in SQLite (`project_hosted_deploy_settings`).
+`[app]` in `shelter.toml`: `package`, `port` (1024 to 65535), `health`. Environments, hosts, access, approval and rollback are those of 9A.
 
-### 9A.2 Database Schema & Project Settings (`src/server/hosted_deploy.rs`)
-- New tables (synced via `db::sync_schema`):
-  - `project_hosted_deploy_settings`:
-    - `project_id TEXT PRIMARY KEY`, `enabled INTEGER`, `kind TEXT` (`'static' | 'microvm'`), `output_override TEXT`, `prod_domain TEXT UNIQUE` (lowercased, validated FQDN, never matching Shelter's own host or preview suffix), `prod_public INTEGER NOT NULL DEFAULT 0`, `preview_enabled INTEGER NOT NULL DEFAULT 1`, `memory_mib INTEGER NOT NULL DEFAULT 512`, `vcpus INTEGER NOT NULL DEFAULT 1`, `idle_pause_secs INTEGER NOT NULL DEFAULT 60`, `idle_snapshot_secs INTEGER NOT NULL DEFAULT 600`, `prod_always_on INTEGER NOT NULL DEFAULT 0`, `persistent_data INTEGER NOT NULL DEFAULT 0`, `persistent_data_quota_mib INTEGER NOT NULL DEFAULT 1024`, `updated_at INTEGER`.
-  - `hosted_deployments`:
-    - `id INTEGER PRIMARY KEY AUTOINCREMENT`, `project_id TEXT`, `env_kind TEXT` (`'production' | 'preview'`), `proposal_id TEXT`, `proposal_number INTEGER`, `commit_id TEXT`, `host TEXT UNIQUE`, `kind TEXT` (`'static' | 'microvm'`), `output_attr TEXT`, `system TEXT`, `store_path TEXT`, `nar_hash TEXT`, `state TEXT` (`'pending_approval' | 'building' | 'starting' | 'running' | 'paused' | 'snapshotted' | 'static_ready' | 'failed' | 'stopped'`), `active INTEGER NOT NULL DEFAULT 0`, `snapshot_dir TEXT`, `last_request_at INTEGER`, `last_error TEXT`, `created_at INTEGER`, `updated_at INTEGER`, `expires_at INTEGER`.
-- **Per-secret preview scoping:** Add `allow_in_previews INTEGER NOT NULL DEFAULT 0` column on `project_secrets` (additive migration) so production secrets are **never** injected into proposal microVMs unless explicitly opted in.
+## Corrections
 
-### 9A.3 Host-Header Router, Caddy `tls-ask` & Private Auth Handoff (`src/server/deploy_proxy.rs`)
-- **Dedicated listener (`SHELTER_DEPLOY_LISTEN`, e.g. `:8081`) + dev fallback:**
-  - In production, Caddy (or any reverse proxy) routes `*.<SHELTER_PREVIEW_DOMAIN>` and custom prod domains to `SHELTER_DEPLOY_LISTEN` (keeping deployment traffic isolated from Shelter's app cookies and API routes).
-  - In local dev (`*.localhost`), Shelter's main Axum router checks the `Host` header first: if it matches a hosted deployment host (and not Shelter's primary `origin` host), it dispatches to `deploy_proxy::handle`.
-- **Caddy `on_demand_tls` ask endpoint:**
-  - `GET /api/v1/deploy/tls-ask?domain=<host>` (optionally guarded by `SHELTER_TLS_ASK_SECRET` header or loopback-only bind):
-    - Returns `200 OK` iff `<host>` is either an active registered `prod_domain` for an enabled project OR a valid active `hosted_deployments.host` preview subdomain under `SHELTER_PREVIEW_DOMAIN`.
-    - Returns `404 Not Found` for everything else (preventing cert-issuance DoS against arbitrary subdomains).
-- **Private deployment auth handoff (separate origin, zero Shelter cookie leakage):**
-  - If the deployment is not public (`prod_public == 0` on a private repo, or any preview of a private repo):
-    1. Browser hits `https://pr-42--alice-app.preview.example/dashboard` without a valid host-scoped `_shl_deploy_auth` HttpOnly cookie.
-    2. `deploy_proxy` redirects to `https://<shelter-origin>/api/v1/deploy/auth?host=<host>&next=<path>`.
-    3. Shelter checks the user's normal session + `access::readable` on the project. If allowed, mints a single-use 30-second HMAC/DB ticket bound to `(user_id, deployment_host)` and redirects back to `https://<host>/_shelter/auth-callback?ticket=...&next=...`.
-    4. `deploy_proxy` consumes the ticket and sets an `HttpOnly; Secure; SameSite=Lax` cookie scoped strictly to that single deployment host (TTL 8 hours, revocable if user loses project read access).
+* **Where.** Not in `playpen-nix`. `shelter_effects::Executor` already owns a Playpen runtime and starts exported closures. Apps get a runtime of their own like it, with its own state directory: a runtime locks its directory. They run on the server only.
+* **Closure.** From the same job as the site, with `NixSession::export`, from a trusted runner for production. It is kept as an asset, like a site.
+* **Restarts.** A VM dies with the server process. So each restart of Shelter stops every app, and the next request starts it cold. The plan must live with that.
+* **Snapshots.** One of a running app holds its secrets, keys and random state. Playpen gives the guest's kernel new randomness after a restore, but not the program's own generator, and two copies would share it. So there is no snapshot of a running app. The only snapshot is of a VM with the closure in its store, **before** the app starts and before it gets any secret. The old plan had this for apps with `/data`; now it is for all.
+* A snapshot fits only its image and CPU, and works only on x86-64. A cold start must always work. While one is written, the VM's memory limit rises by eight times its RAM.
+* **Pause** saves CPU, not memory. The budget therefore counts the memory of paused VMs.
+* **`/data`** is a virtio-fs share, which only the guest's root can write. PostgreSQL refuses to run as root, so it doesn't work there. SQLite needs a test with a killed VM before anyone is promised anything.
+* **Blue and green** doesn't work with `/data`: the new VM can't be checked while the old one has the directory. Such a change stops the old VM, starts the new one, and goes back if it isn't healthy. A rollback doesn't undo changes to the data.
+* The old plan's wake times are guesses. Measure them.
 
-### 9A.4 Static File Server Directly from the Binary Cache
-- When a static deployment's Nix output builds (trunk or approved proposal), Shelter extracts a compact directory index (or unpacks the NAR into `<data_dir>/static-deploys/<nar_hash>/`, deduplicated across identical outputs and cleaned up by GC when no active deployment references it).
-- Serves files with strict path canonicalization (no symlink escape outside the store output), MIME detection, `ETag: "<nar_hash>-<path_hash>"`, `Cache-Control`, optional `spa_fallback` (`/index.html`), and `X-Content-Type-Options: nosniff`.
-- **Proposal & Flake UI:**
-  - Proposal header gets a live **"Preview"** pill (with URL, state badge, and for external contributors a **"Approve & deploy preview"** button for maintainers).
-  - Flake page gets a **Deployments** card showing Production (custom domain, active commit, rollback list) and active Proposal Previews.
+## Slices
+
+1. **Apps without data.** Cold start, health check, proxy with WebSockets, logs (last 256 KiB), stop when idle, limits. One start for all waiting requests. The proxy sets `X-Forwarded-*` itself and removes `__Host-shelter-*` cookies in both directions. No network by default.
+2. **Sleep.** Pause after 60 seconds, stop after 10 minutes, the clean snapshot for faster starts. An open WebSocket counts as use. Ships only if it is measurably faster than a cold start.
+3. **Secrets and hosts.** HTTP secrets stay on the host (`EgressPolicy`), as for effects. `project_secrets` gets the availability "apps" and a mark for previews. A `file` secret enters the VM.
+4. **`/data`.** One directory for each production environment, one writer, a quota, a backup note. In `ProjectFiles`, so that it goes with the project.
+
+First limits: 512 MiB and 1 CPU for each app, 8 VMs and 4 GiB for all, 100 requests at once for each app.
+
+**Open risks:** memory shared with CI and debug VMs; untrusted code that runs for days instead of minutes; `/data` quotas on virtio-fs.
 
 ---
 
-## Phase 9B: Pausable MicroVM Deployments (Proposals + Production)
+# 9C: Nix projects
 
-### 9B.1 Playpen Additions (`playpen-nix`)
-- Add `ServiceVm` in `playpen/crates/playpen-nix/src/service.rs` (built directly on `playpen::Sandbox`, `Runtime::restore`, `pause`, `resume`, `snapshot`, and `connect_port`):
-  - **Preparation (`prepare_service_vm`):** Boots an offline or egress-allowlisted VM with the built Nix output's runtime closure imported into `/nix/store`, optional RW `/data` virtio-fs mount, optional host-side secret substitution (`EgressPolicy` from Phase 1), and memory/CPU cgroup limits.
-  - **Clean pre-start warm snapshot (for stateful prod apps with `/data`):** Captures a snapshot *right after* `/nix/store` is populated and *before* the app opens mutable files on `/data`. That guarantees 100% SQLite/Postgres crash safety when scaling stateful production apps to 0 RAM (`SIGTERM` → flush `/data` → stop VM; next request restores the warm closure snapshot with `/data` attached and `exec`s the binary in ~100–250 ms).
-  - **Post-ready running snapshot (for stateless previews & stateless prod):** Starts the app binary, waits until `sandbox.connect_port(port)` responds to `health_path` (2xx/3xx), and snapshots the already-running process directly—waking on request in **~30–100 ms** with zero app startup time.
-  - **In-place `pause()` / `resume()`:** Used as Idle Tier 1 for *both* stateless and stateful VMs (~1–2 ms wake, keeps `/data` FDs consistent in RAM).
-  - **Ring-buffered stdout/stderr capture:** Keeps the last 256 KiB of live app logs in memory + broadcast channel for streaming to Shelter's Deployment UI and CLI.
+Each item ships alone.
 
-### 9B.2 Deployment Orchestrator & Wake-on-Request Reverse Proxy (`src/server/deploy_vm_manager.rs`)
-- **In-memory supervisor (`DeployVmManager` on `AppState`):**
-  - Tracks live/paused `ServiceVm` handles keyed by `deployment_id`, with global concurrency & RAM budgets (e.g., configurable `SHELTER_MAX_LIVE_DEPLOY_VMS`, LRU-evicting paused previews to disk snapshots when RAM pressure hits).
-  - **Single-flight wake lock per `deployment_id`:** If 20 concurrent HTTP requests hit a paused or snapshotted deployment simultaneously, exactly one `resume()` or `Runtime::restore()` runs while the other 19 wait on a `tokio::sync::Notify` and then all proxy cleanly—never double-booting.
-  - **HTTP/1.1 + WebSocket streaming proxy:** Opens a fresh vsock connection per request via `sandbox.connect_port(port)`, forwards headers (`Host`, `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Request-Id`), strips `_shl_deploy_auth` before forwarding to untrusted guest code so apps never see Shelter's auth cookie, and handles `Upgrade: websocket` and `text/event-stream` transparently.
-  - **Idle reaper (every 15 s):**
-    - `running` + idle > `idle_pause_secs` (unless `prod_always_on`) → `sandbox.pause()` (`state = 'paused'`).
-    - `paused` + idle > `idle_snapshot_secs` → stateless: `snapshot()` + stop (`state = 'snapshotted'`); stateful `/data`: graceful `SIGTERM` (10 s grace) + stop (`state = 'snapshotted'`, keeping warm closure snapshot).
-    - Proposal merged/closed or expired → stop VM, delete preview snapshot, mark `stopped`.
-- **Atomic Production Swaps & 1-Click Rollback:**
-  - On trunk push: build output → boot new VM (staging) → pass `health_path` check → atomically flip `active = 1` in SQLite & swap `DeployVmManager`'s route table → gracefully drain & pause/snapshot the old production deployment (retaining the last 3 production snapshots for instant 1-click rollback).
-  - For stateful `/data` production deploys: enforce a strict single-writer handoff during the brief drain window so two live VMs never mount the same RW `/data` directory concurrently.
-- **UI & CLI:**
-  - Deployment detail drawer/page: live status (`Running` / `Paused · ~1 ms wake` / `Snapshotted · 0 B RAM`), live streaming logs, manual **Wake / Pause / Restart / Rollback** buttons, and maintainer **Open Ghostty Console** (reusing Phase 6's `ghostty-web` terminal pane).
-  - CLI: `shl deploy status`, `shl deploy logs [prod|pr-N] [-f]`, `shl deploy rollback <id>`.
+1. **What a package really costs.** For each path of a closure, the size that would go with it (dominator tree over `ClosureSnapshot`, `nix_diff.rs`). Two fields in `ClosureNodeView`, one sort in the closure explorer. Closures over 2,048 paths have no snapshot and so no answer.
+2. **Fix a wrong hash.** Smaller than planned. CI fetches only sources whose URL it knows (GitHub, crates.io, Rust), with the hash that the flake names. A wrong one shows as `Source fetch rejected for …`, and only the last three are kept. `vendorHash` or `npmDepsHash` can't fail this way, as their builders have no network. So Playpen first has to report the name, the wanted and the found hash as data. Then `failure-context` gets the list, and the page a button that uses `file_edit::save`. The file is found with `tree-sitter-nix`, and changed only if the hash is there once.
+3. **Where a NixOS option comes from.** A new evaluation next to `NixSession::eval_attr`, with files, values and priority. Limits and audience are those of `nix_eval.rs`. A file of an input that the viewer can't read has no link.
+4. **NixOS test timeline**, read from the build log, and **badges** (CI, closure, reproducibility, CVEs) as SVG under REST, with the access of the page that they stand for. Two separate changes.
+
+The `follows` clean-up is done: `flake_edit::add_follows` already edits `flake.nix`.
 
 ---
 
-## Phase 9C: High-Leverage Single-Repo Nix UX
+# 9D: remote builder for macOS (on hold)
 
-### 9C.1 Exclusive Retained Closure Size (Dominator Tree)
-- **Backend (`src/server/nix_diff.rs`):**
-  - Given `ClosureSnapshot` (which already stores `ClosureEntry.references`), compute for every store path `u` its **exclusive retained set**: the set of paths reachable from `root` ONLY through `u` (computed cleanly via a standard dominator tree from `root` in O(V·E) — bounded by `MAX_CLOSURE_ENTRIES = 2048`).
-  - Extend `ClosureNodeView` with `exclusive_size: i64` and `exclusive_count: i64` (including `u` itself).
-- **UI (`src/components/ci/closure-explorer.tsx`, `src/components/proposals/nix-impact.tsx`):**
-  - Add sort toggle: **Self size** vs. **Exclusive retained size ("If dropped")**.
-  - Render inline hint on top heavyweights: *"Dropping `graphviz` removes 43 paths and saves **187 MiB**."*
-
-### 9C.2 One-Click & Agent FOD Hash Auto-Fix + `tree-sitter-nix` AST Rewrites
-- **FOD mismatch detector (`src/server/nix_fod_fix.rs`):**
-  - Parses standard Nix fixed-output derivation hash mismatch errors (`specified: sha256-...` / `got: sha256-...` + derivation name) from failed CI / scratch logs.
-  - Uses `tree-sitter-nix` (already a direct dependency of `shelter-server`) to locate exact string-literal spans matching `specified` (or `lib.fakeHash` / `sha256-AAAA...=`) in `flake.nix` and `*.nix` files at that commit.
-  - Exposes structured `fod_mismatches: Vec<FodHashMismatch>` (`drv_name`, `specified`, `got`, `file_path`, `line`) on `GET .../failure-context` (so MCP/CLI agents fix hashes in 1 turn without booting a VM) and a one-click **"Apply new hash"** button on failed proposals and `/scratch/[id]` (calling `file_edit::save` or `edit_and_rerun_scratch`).
-- **`tree-sitter-nix` AST rewrites for 8.1 `follows` cleanup:**
-  - Upgrade `open_follows_cleanup_proposal` in `src/server/nix_ecosystem.rs` to also cleanly patch `flake.nix` using `tree-sitter-nix` byte-range edits when an unambiguous `inputs` attrset is present, committing both `flake.nix` and `flake.lock` together so future `nix flake update` runs stay deduplicated.
-
-### 9C.3 NixOS Option Provenance (`definitionsWithLocations` + Priority Stack)
-- **Playpen (`playpen-nix/src/session.rs`):**
-  - Add `NixSession::eval_option_provenance(host, option_path)` running offline `nix eval` against `nixosConfigurations.<host>.options.<option_path>` to extract `{ type, default, description, value, highestPrio, definitionsWithLocations: [{ file, value }] }`.
-- **Shelter (`src/server/nix_eval.rs`, `src/components/ci/flake-attr-inspector.tsx`, `src/components/ci/nix-options.tsx`):**
-  - Map `/nix/store/<source-hash>-source/<relpath>` back to `/{owner}/{project}/code/{rev}/{relpath}` and pinned Shelter dependency store paths back to `/{dep_owner}/{dep_project}/code/{pinned_rev}/{relpath}` (reusing the same lockfile-pin resolver as SCIP).
-  - Show priority badges (`mkForce` = 50, normal = 100, `mkDefault` = 1000) so developers see *which module won* and click straight to the defining file.
-
-### 9C.4 Structured `nixosTest` Timeline & README SVG Badges
-- **`nixosTest` log parser (`src/server/ci_test_timeline.rs`):**
-  - Detects NixOS test driver lines (`starting all VMs`, `subtest: <name>`, `machine: must succeed: ...`, per-subtest durations & pass/fail) inside `BuildNode` logs and renders a structured collapsible subtest timeline in `src/components/ci/build-log.tsx`.
-- **Dynamic SVG badges (`src/server/badges.rs` + `rest.rs`):**
-  - Public/readable endpoints (cacheable with short `max-age=60`):
-    - `GET /api/v1/projects/{owner}/{project}/badges/ci.svg`
-    - `GET /api/v1/projects/{owner}/{project}/badges/closure.svg`
-    - `GET /api/v1/projects/{owner}/{project}/badges/repro.svg`
-    - `GET /api/v1/projects/{owner}/{project}/badges/cves.svg`
-  - Add copyable Markdown badge snippet to the Flake page.
-
----
-
-## Phase 9D: macOS Remote Linux Builder (`ssh-ng://`)
-
-- **Why:** Lets macOS (`aarch64-darwin`) developers run `nix build .#nixosConfigurations.prod...` or `shl nix build --remote` natively while offloading `x86_64-linux` / `aarch64-linux` derivations transparently to Shelter's Playpen VMs and sharing the project's signed binary cache.
-- **How it fits Shelter + Playpen:**
-  - Add an opt-in embedded SSH server listener (`SHELTER_BUILDER_SSH_LISTEN`, e.g. `:2222`, using `russh`) authenticating users against their registered Shelter SSH keys (`signing_keys` table) with username `<owner>+<project>` (or `builder` with project-scoped token).
-  - When `nix` connects over `ssh-ng://` and invokes `nix-daemon --stdio`:
-    - Shelter verifies the user has write/collaborator access to the target project (and enforces per-user concurrency + build time/RAM quotas).
-    - Boots (or grabs from warm pool) an offline Playpen VM with the project's read/write build cache attached and bridges the SSH channel's stdin/stdout directly to `nix-daemon --stdio` inside the guest over Playpen's exec stream.
-    - On disconnect, flushes newly built derivations back to the project's build cache so subsequent CI runs and teammates benefit immediately.
-  - CLI & UI:
-    - `shl nix build [target] --remote` automatically passes `--builders "ssh-ng://<user>@<shelter-builder-host> x86_64-linux - 4 1 ..."` + Shelter's binary cache flags.
-    - Flake page shows a 1-click copyable `nix.conf` / `--builders` snippet when the remote builder listener is enabled.
-
----
-
-## Security & Operational Guardrails
-
-- **Origin isolation:** Hosted deployments never share an origin with Shelter's main app; `deploy_proxy` always strips `_shl_deploy_auth` before forwarding to guest VMs.
-- **Single-writer `/data` invariant:** Production deployments with persistent `/data` enforce an exclusive lock so two VMs never mount the same RW `/data` directory simultaneously during blue/green swaps or restarts.
-- **Untrusted proposal containment:** A commit that no collaborator pushed stays in `pending_approval` until a maintainer approves that exact commit ID (`hosted_deployments.commit_id`); approval never carries over to a later push. Even approved previews get `Network::None` by default, zero production secrets (only `allow_in_previews = true` secrets), ephemeral `/data`, strict cgroup RAM/CPU limits, and aggressive idle snapshotting.
-- **Private inputs:** A deployment can serve content of a private flake input. A preview is shown only to viewers who may see the CI output of its commit (`ci_shelter_pins::may_see_ci_output`), and making production public requires the maintainer to confirm each private input by name.
-- **Access is re-checked:** The `_shl_deploy_auth` cookie names a user and a host. The proxy checks that the user can still read the project on each request (cached for at most a minute) and closes open WebSockets when access ends.
-- **Remote builder isolation:** Every `ssh-ng://` builder session runs inside a fresh Playpen microVM (`Network::None`), never on the host's own `/nix/store`.
+`nix build` on a Mac would send Linux derivations to Shelter over `ssh-ng://`, each connection to a fresh VM without network. Not planned until someone needs it. If it comes back: nothing that a user uploads or builds may be kept, as the user picks the store paths and could poison later trunk builds. A derivation that downloads fails. Signing keys need a switch before they may log in. The first version has x86-64 only, as the protocol doesn't go through runners. The Mac needs a trusted user for `--builders`. It also opens a second public port.
