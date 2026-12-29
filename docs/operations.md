@@ -1624,7 +1624,8 @@ health = "/healthz"                   # a path that answers 200 to 399 once the 
 
 **Log.** The Flake page and the proposal have a button **Log** with what the program printed last, and the card
 **Site** says what the app does. So does [`shl site`](cli.md#sites). Only people with a role in the project see the
-log, as it can hold what visitors sent. Maintainers can press **Restart**, which also ends a pause.
+log, as it can hold what visitors sent. If a new app doesn't start, the end of its log is below the reason, for the
+same people. Maintainers can press **Restart**, which also ends a pause.
 
 | What | Limit |
 | --- | --- |

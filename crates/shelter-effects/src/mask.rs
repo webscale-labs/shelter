@@ -1,8 +1,12 @@
-//! Keeps the secret values that a job got out of its log, which everyone who can read the project may
-//! open. Only those: for any other secret, a mask would confirm the guess of whoever wrote the job's code.
+//! Keeps the secret values that a job or an app got out of its log, which others may read. Only those: for
+//! any other secret, a mask would confirm the guess of whoever wrote the code.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 
+use aho_corasick::Anchored;
+use aho_corasick::automaton::{Automaton as _, StateID};
+use aho_corasick::nfa::noncontiguous::NFA;
 use base64::Engine as _;
 use shelter_proto::runner::EffectJobConfig;
 
@@ -18,12 +22,146 @@ const MIN_LINE: usize = 16;
 /// The same for the value in a line like `KEY=value`: an effect prints it without the key.
 const MIN_VALUE: usize = 8;
 
+/// Replaces secrets in the output of a program, however that is cut into pieces.
+pub struct Mask {
+    automaton: NFA,
+    /// By the ID of a state of the automaton.
+    ends: Vec<End>,
+    state: StateID,
+    /// The end of the output that may be the start of a secret. It isn't passed on yet.
+    pending: Vec<u8>,
+    /// The secrets in `pending`, in order. Those that overlap are one.
+    found: Vec<Range<usize>>,
+    /// The first of `found` began before `pending`, and its mask is passed on.
+    is_masked: bool,
+}
+
+/// What the output ends with in a state.
+#[derive(Clone, Copy, Default)]
+struct End {
+    /// The bytes that may be the start of a secret.
+    start: u32,
+    /// Those of the longest secret, or 0.
+    secret: u32,
+}
+
+impl Mask {
+    /// For the `values` that a program got, in all the forms that it easily turns them into.
+    pub fn new<'a>(values: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut secrets = BTreeSet::new();
+        for value in values {
+            add(&mut secrets, value);
+        }
+        Self::of(&secrets)
+    }
+
+    fn of(secrets: &BTreeSet<String>) -> Self {
+        let automaton = NFA::new(secrets).expect("secrets have far less than 2 GiB");
+        let first = automaton.start_state(Anchored::No);
+        let first = first.expect("this automaton can always start anywhere");
+        let mut ends = vec![End::default(); first.as_usize() + 1];
+        for secret in secrets {
+            let mut state = first;
+            for (start, byte) in (1..).zip(secret.bytes()) {
+                state = automaton.next_state(Anchored::No, state, byte);
+                let id = state.as_usize();
+                if id >= ends.len() {
+                    ends.resize(id + 1, End::default());
+                }
+                if ends[id].start == 0 {
+                    let matches = if automaton.is_match(state) {
+                        automaton.match_len(state)
+                    } else {
+                        0
+                    };
+                    let matches = (0..matches).map(|index| automaton.match_pattern(state, index));
+                    let lengths = matches.map(|secret| automaton.pattern_len(secret) as u32);
+                    ends[id] = End {
+                        start,
+                        secret: lengths.max().unwrap_or(0),
+                    };
+                }
+            }
+        }
+        Self {
+            automaton,
+            ends,
+            state: first,
+            pending: Vec::new(),
+            found: Vec::new(),
+            is_masked: false,
+        }
+    }
+
+    /// Gives `out` the output up to `bytes` without secrets, but for an end that may be the start of one.
+    pub fn push(&mut self, bytes: &[u8], mut out: impl FnMut(&[u8])) {
+        if self.automaton.patterns_len() == 0 {
+            return out(bytes);
+        }
+        let before = self.pending.len();
+        self.pending.extend_from_slice(bytes);
+        for (end, byte) in (before + 1..).zip(bytes) {
+            self.state = self.automaton.next_state(Anchored::No, self.state, *byte);
+            let secret = self.ends[self.state.as_usize()].secret;
+            if secret > 0 {
+                self.mark(end, secret);
+            }
+        }
+        let held = self.ends[self.state.as_usize()].start as usize;
+        self.pass_on(self.pending.len() - held, out);
+    }
+
+    /// Gives `out` the rest of the output, which has ended. Nothing may follow.
+    fn finish(&mut self, out: impl FnMut(&[u8])) {
+        self.pass_on(self.pending.len(), out);
+    }
+
+    /// The same for output that may have been cut anywhere, also within a secret.
+    pub fn cut(&mut self, out: impl FnMut(&[u8])) {
+        let held = self.ends[self.state.as_usize()].start;
+        if held as usize >= MIN_SECRET {
+            self.mark(self.pending.len(), held);
+        }
+        self.finish(out);
+    }
+
+    /// Notes a secret of `length` bytes that ends at `end` of `pending`, after all others.
+    fn mark(&mut self, end: usize, length: u32) {
+        let mut start = end - length as usize;
+        while let Some(last) = self.found.pop_if(|last| last.end > start) {
+            start = start.min(last.start);
+        }
+        self.found.push(start..end);
+    }
+
+    /// Gives `out` the first `count` bytes of `pending`. No secret that is found later begins there.
+    fn pass_on(&mut self, count: usize, mut out: impl FnMut(&[u8])) {
+        let mut done = 0;
+        for secret in &self.found {
+            if secret.start > count {
+                break;
+            }
+            if !std::mem::take(&mut self.is_masked) {
+                out(&self.pending[done..secret.start]);
+                out(MASK);
+            }
+            done = secret.end;
+        }
+        if done < count {
+            out(&self.pending[done..count]);
+        }
+        self.is_masked = done > count;
+        self.pending.drain(..count);
+        self.found.retain_mut(|secret| {
+            *secret = secret.start.saturating_sub(count)..secret.end.saturating_sub(count);
+            secret.end > 0
+        });
+    }
+}
+
 /// The end of a log without the secrets of an effect.
 pub(crate) struct MaskedLog {
-    /// Longest first, so that a secret containing another one is replaced as a whole.
-    secrets: Vec<Vec<u8>>,
-    /// Output that may end in the start of a secret.
-    pending: Vec<u8>,
+    mask: Mask,
     tail: Vec<u8>,
     truncated: bool,
 }
@@ -45,33 +183,26 @@ impl MaskedLog {
         for key in &config.ssh_keys {
             add(&mut secrets, &key.private_key);
         }
-        Self::of(secrets)
+        Self::of(&secrets)
     }
 
-    fn of(secrets: BTreeSet<String>) -> Self {
-        let mut secrets: Vec<Vec<u8>> = secrets.into_iter().map(String::into_bytes).collect();
-        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    fn of(secrets: &BTreeSet<String>) -> Self {
         Self {
-            secrets,
-            pending: Vec::new(),
+            mask: Mask::of(secrets),
             tail: Vec::new(),
             truncated: false,
         }
     }
 
     pub(crate) fn push(&mut self, bytes: &[u8]) {
-        self.pending.extend_from_slice(bytes);
-        self.replace();
-        let held = self
-            .secrets
-            .iter()
-            .map(|secret| cut_secret(&self.pending, secret))
-            .max();
-        self.keep(self.pending.len() - held.unwrap_or(0));
+        let tail = &mut self.tail;
+        self.mask.push(bytes, |text| tail.extend_from_slice(text));
+        self.trim();
     }
 
     pub(crate) fn line(&mut self, text: &str) {
         if self
+            .mask
             .pending
             .last()
             .or(self.tail.last())
@@ -94,24 +225,13 @@ impl MaskedLog {
     }
 
     pub(crate) fn finish(mut self) -> String {
-        self.keep(self.pending.len());
+        let tail = &mut self.tail;
+        self.mask.finish(|text| tail.extend_from_slice(text));
+        self.trim();
         self.render()
     }
 
-    fn replace(&mut self) {
-        for secret in &self.secrets {
-            let mut from = 0;
-            while let Some(at) = find(&self.pending[from..], secret) {
-                let start = from + at;
-                self.pending
-                    .splice(start..start + secret.len(), MASK.iter().copied());
-                from = start + MASK.len();
-            }
-        }
-    }
-
-    fn keep(&mut self, count: usize) {
-        self.tail.extend(self.pending.drain(..count));
+    fn trim(&mut self) {
         let overflow = self.tail.len().saturating_sub(MAX_LOG_BYTES);
         if overflow > 0 {
             self.tail.drain(..overflow);
@@ -127,7 +247,7 @@ pub fn mask_fetch_error<'a>(message: &str, values: impl IntoIterator<Item = &'a 
     for value in values {
         add_header(&mut secrets, value);
     }
-    let mut log = MaskedLog::of(secrets);
+    let mut log = MaskedLog::of(&secrets);
     log.push(message.as_bytes());
     log.finish()
 }
@@ -138,21 +258,6 @@ fn add_header(secrets: &mut BTreeSet<String>, value: &str) {
     if let Some((_, token)) = value.split_once(' ') {
         add(secrets, token);
     }
-}
-
-/// How much of the end of `text` may be the start of `secret`.
-fn cut_secret(text: &[u8], secret: &[u8]) -> usize {
-    let longest = text.len().min(secret.len() - 1);
-    (1..=longest)
-        .rev()
-        .find(|&length| text.ends_with(&secret[..length]))
-        .unwrap_or(0)
-}
-
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
 }
 
 fn strings(value: &serde_json::Value, each: &mut impl FnMut(&str)) {
@@ -241,6 +346,41 @@ mod tests {
                 .as_bytes(),
         );
         assert_eq!(log.finish(), "password=*** placeholder\n***\n***");
+    }
+
+    #[test]
+    fn secrets_that_overlap_are_masked_as_a_whole() {
+        for (secrets, pieces, masked) in [
+            (
+                &["abcdefgh", "ghijklmn"][..],
+                &["abcdefgh", "ijkl", "mn."][..],
+                "***.",
+            ),
+            (&["abcdefgh", "cdef"], &["abcdefgh abcdef"], "*** ab***"),
+            // The shorter one is there first.
+            (
+                &["hunter22", "hunter22-too"],
+                &["hunter22", "-too."],
+                "***.",
+            ),
+            (
+                &["hunter22", "hunter22-too"],
+                &["hunter22-t", "wo"],
+                "***-two",
+            ),
+            (
+                &["hunter22"],
+                &["hunter22hunt", "er22hunter"],
+                "******hunter",
+            ),
+        ] {
+            let mut log = log(secrets);
+            for piece in pieces {
+                log.push(piece.as_bytes());
+                assert!(masked.starts_with(&log.render()), "{}", log.render());
+            }
+            assert_eq!(log.finish(), masked);
+        }
     }
 
     #[test]

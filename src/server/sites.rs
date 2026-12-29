@@ -1459,7 +1459,8 @@ pub(crate) async fn sites_of(
         if row.active && row.is_app {
             app = site_app(state, viewer, &project.id, row.id, &row.commit_id).await?;
         }
-        let reason = reason_for(state, viewer, &project.id, &row.commit_id, row.reason).await?;
+        let (commit, is_app) = (&row.commit_id, row.is_app);
+        let reason = reason_for(state, viewer, &project.id, commit, is_app, row.reason).await?;
         let inputs = match row.state {
             SiteDeploymentState::Waiting => {
                 let (inputs, open) = (&row.private_inputs, &row.open_inputs);
@@ -1621,20 +1622,30 @@ pub(crate) async fn restart(
 }
 
 /// Why the deployment of `commit` failed, as `viewer` may see it. That can show what the build printed, so
-/// visitors without an account don't learn it, as with the output of checks.
+/// visitors without an account don't learn it, as with the output of checks. After the first line, that of an
+/// app has a part of its log, for those who may read that ([`log_refusal`]).
 pub(super) async fn reason_for(
     state: &AppState,
     viewer: Option<&user::Model>,
     project: &ProjectId,
     commit: &str,
+    is_app: bool,
     reason: Option<String>,
 ) -> ApiResult<Option<String>> {
-    let (Some(viewer), Some(reason)) = (viewer, reason) else {
+    let (Some(viewer), Some(mut reason)) = (viewer, reason) else {
         return Ok(None);
     };
     let audience = OutputAudience::of(state, project, commit).await?;
-    let refusal = audience.refusal(&state.db, Some(&viewer.id));
-    Ok(Some(refusal.await?.unwrap_or(reason)))
+    if let Some(refusal) = audience.refusal(&state.db, Some(&viewer.id)).await? {
+        return Ok(Some(refusal));
+    }
+    if is_app
+        && let Some(end) = reason.find('\n')
+        && role_of(&state.db, project, viewer).await?.is_none()
+    {
+        reason.truncate(end);
+    }
+    Ok(Some(reason))
 }
 
 /// The inputs that keep a deployment from everyone, as [`closed_input`] finds them.

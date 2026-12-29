@@ -198,10 +198,34 @@ async fn an_app_that_does_not_start_leaves_the_old_deployment() {
     let second = h.configure(2, "a2", APP, Some(&first)).await;
     h.run().await;
     assert_eq!(h.statuses().await, ["passed", "passed"]);
-    let why = "The program ended with code 3 before it answered.\nno \u{1b}[31mdatabase";
+    // As bob sees it, who reads the project as everyone does: without the log.
+    let why = "The program ended with code 3 before it answered.";
     let failed = ("failed".to_owned(), why.to_owned());
     assert_eq!(h.deployments().await, [vec![failed], ready(1)].concat());
     assert_eq!(h.count("shelter_site_nars").await, 1);
+
+    let f = &h.r.f;
+    f.collaborate(&f.carol.user, ProjectRole::Contributor, false)
+        .await;
+    let reason = async |user| {
+        let sites = f.get(user, "sites").await.1;
+        let reason = &sites["production"]["deployments"][0]["reason"];
+        reason.as_str().unwrap().to_owned()
+    };
+    let with_log = format!("{why}\nno \u{1b}[31mdatabase");
+    assert_eq!(reason(&f.carol).await, with_log);
+    // Nor does a role help who can't see the output of the checks.
+    super::create_project(&f.app, "alice/secret").await;
+    set_visibility(&f.state, "alice/secret", Private).await;
+    let restrict = "INSERT INTO ci_restricted_inputs (project_id, commit_id, input)
+                    SELECT e.project_id, d.commit_id, (SELECT id FROM projects WHERE path = 'alice/secret')
+                    FROM site_deployments d JOIN site_environments e ON e.id = d.environment_id
+                    WHERE d.state = 'failed'";
+    h.sql(restrict).await;
+    for user in [&f.carol, &f.bob] {
+        let hidden = reason(user).await;
+        assert!(hidden.starts_with("This output is hidden"), "{hidden}");
+    }
     assert_eq!(h.apps.machines.now(), 0);
     h.apps.behave(Behaviour::default());
     assert_eq!(h.visit().await, ("1".to_owned(), 8080));

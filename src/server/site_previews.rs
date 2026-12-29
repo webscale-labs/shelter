@@ -291,7 +291,8 @@ pub(crate) async fn of_proposal(
         let commit = &row.commit_id;
         preview.next = Some(NextPreview {
             deployment: row.id,
-            reason: sites::reason_for(state, viewer, &project.id, commit, row.reason).await?,
+            reason: sites::reason_for(state, viewer, &project.id, commit, row.is_app, row.reason)
+                .await?,
             commit_id: row.commit_id,
             waiting: row.waiting,
             // Also if nothing is in the way any more: the inputs alone are no reason then.

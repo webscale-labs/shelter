@@ -31,13 +31,13 @@ use futures::future::{BoxFuture, Fuse};
 use futures::{StreamExt as _, TryStreamExt as _};
 use parking_lot::Mutex;
 use sea_orm::DatabaseConnection;
-use shelter_effects::Cgroups;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 use shelter_effects::app::AppRuntime;
 use shelter_effects::app::{App, AppEnd, AppOutput, AppVm, PLACE_MIB, START_LIMIT, healthy};
+use shelter_effects::{Cgroups, Mask};
 use shelter_proto::pack::DEFAULT_COMPRESSION_LEVEL;
 use shelter_proto::runner::RunnerFileKind;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -515,6 +515,19 @@ impl Drop for Waits<'_> {
     }
 }
 
+/// Where the output of a program goes.
+struct Output {
+    log: Log,
+    mask: Mask,
+}
+
+impl Drop for Output {
+    /// However the reading ends, the log gets the rest.
+    fn drop(&mut self) {
+        self.mask.cut(|text| self.log.push(text));
+    }
+}
+
 /// An app whose program was started, with what reads its output.
 struct Booted {
     vm: Arc<dyn AppVm>,
@@ -523,13 +536,18 @@ struct Booted {
 }
 
 impl Booted {
-    fn new(vm: Arc<dyn AppVm>, log: Log) -> Self {
+    /// The `log` gets the output through the `mask`, but the lines of Shelter without it, so that none
+    /// comes between the parts of a secret.
+    fn new(vm: Arc<dyn AppVm>, log: Log, mask: Mask) -> Self {
         let output = {
             let vm = vm.clone();
+            let mut output = Output { log, mask };
             async move {
                 loop {
                     match vm.next_output().await {
-                        AppOutput::Text(text) => log.push(&text),
+                        AppOutput::Text(text) => {
+                            output.mask.push(&text, |text| output.log.push(text))
+                        }
                         AppOutput::Ended(end) => return end,
                     }
                 }
@@ -562,6 +580,8 @@ impl Booted {
             () = &mut stop => {}
             _ = &mut self.output => stop.await,
         }
+        // Drops the [`Output`].
+        self.output = Fuse::terminated();
     }
 }
 
@@ -930,7 +950,8 @@ impl Inner {
         let started = timeout_at(deadline, self.host.start(app, package, closure)).await;
         let started = started.unwrap_or_else(|_| Err(anyhow::anyhow!("it took too long")));
         match started {
-            Ok(vm) => Ok(Booted::new(vm, log.clone())),
+            // Apps get no secrets.
+            Ok(vm) => Ok(Booted::new(vm, log.clone(), Mask::new([]))),
             Err(error) => {
                 tracing::error!(package, "could not start an app: {error:#}");
                 Err(OWN_FAULT.to_owned())
@@ -1377,6 +1398,54 @@ mod tests {
     use clap::Parser as _;
 
     use super::*;
+    use crate::tests::fake_apps::FakeApps;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_log_has_no_part_of_a_secret() {
+        let (host, log) = (FakeApps::new(), Log::default());
+        let app = App {
+            command: vec!["bin/app".into()],
+            port: 8080,
+            health: None,
+        };
+        let boot = async || {
+            let started = host.start(&app, "app", Closure::Sent(PathBuf::new()));
+            let mask = Mask::new(["hunter2-hunter2"]);
+            let booted = Booted::new(started.await.unwrap(), log.clone(), mask);
+            (booted, host.last())
+        };
+        // Until it is healthy, and with what it printed before.
+        let read = async |booted: &mut Booted| {
+            let healthy = booted.healthy(&app, Instant::now() + START_LIMIT);
+            healthy.await.unwrap();
+        };
+
+        let (mut booted, vm) = boot().await;
+        vm.print("password=hunter2-");
+        read(&mut booted).await;
+        assert_eq!(log.text(), "password=");
+        log.line("The app runs.");
+        vm.print("hunter2 and hunter2-hunter2");
+        vm.end(AppEnd::Exited(1));
+        assert_eq!((&mut booted.output).await, AppEnd::Exited(1));
+        log.line("The end.");
+        let text = log.text();
+        let lines: Vec<&str> = (text.lines())
+            .map(|line| line.split_once(" UTC] ").map_or(line, |(_, line)| line))
+            .collect();
+        let expected = ["password=", "The app runs.", "*** and ***", "The end."];
+        assert_eq!(lines, expected);
+
+        // One that is stopped may have printed a part, but an end this short says nothing.
+        for (printed, end) in [("a hunter2-hu", "\na ***"), ("a hun", "\na hun")] {
+            let (mut booted, vm) = boot().await;
+            log.line("The app starts.");
+            vm.print(printed);
+            read(&mut booted).await;
+            booted.stop().await;
+            assert!(log.text().ends_with(end), "{}", log.text());
+        }
+    }
 
     #[derive(clap::Parser, Debug)]
     struct Options {

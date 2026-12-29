@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 shelter-proto.workspace = true
+aho-corasick = { version = "1", default-features = false, features = ["std"] }
 anyhow.workspace = true
 async-trait.workspace = true
 base64 = "0.22"

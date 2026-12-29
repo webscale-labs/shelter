@@ -39,7 +39,7 @@ pub use dry_run::{DRY_RUN_LIMIT, DryRunReport, EffectSource, dry_run, export};
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub use executor::{ENVIRONMENT, Executor, ExecutorConfig, FILES, debug_files};
-pub use mask::mask_fetch_error;
+pub use mask::{Mask, mask_fetch_error};
 pub use services::{MAX_STATE_BYTES, RecordedRequest, STATE_HOST, valid_state_name};
 
 /// The most log text an effect keeps, like every other job: the newest output wins.
