@@ -1,0 +1,64 @@
+[Earlier output truncated]
+vm-test-run-web-asserts> [16.44s] machine: waiting for TCP port 80 on localhost
+vm-test-run-web-asserts> machine # Connection to localhost (::1) 80 port [tcp/http] succeeded!
+vm-test-run-web-asserts> [16.46s] machine: (finished: waiting for TCP port 80 on localhost, in 0.02 seconds)
+vm-test-run-web-asserts> [16.46s] (finished: subtest: boots, in 15.16 seconds)
+vm-test-run-web-asserts> [16.46s] subtest: serves the start page
+vm-test-run-web-asserts> [16.46s] machine: must succeed: curl -s localhost
+vm-test-run-web-asserts> [16.48s] machine: (finished: must succeed: curl -s localhost, in 0.02 seconds)
+vm-test-run-web-asserts> [16.48s] !!! Test "serves the start page" failed with error: "another page"
+vm-test-run-web-asserts> [16.48s] cleanup
+vm-test-run-web-asserts> [16.48s] kill QemuMachine (pid 47)
+vm-test-run-web-asserts> machine # qemu-system-x86_64: terminating on signal 15 from pid 47 (/nix/store/bya4ansy58az5133kryqp2cvrxbnz8qy-python3-3.14.10/bin/python3.14)
+vm-test-run-web-asserts> machine # [2026-12-29T09:40:32Z INFO  virtiofsd] Client disconnected, shutting down
+vm-test-run-web-asserts> machine # [2026-12-29T09:40:32Z INFO  virtiofsd] Client disconnected, shutting down
+vm-test-run-web-asserts> machine # [2026-12-29T09:40:32Z INFO  virtiofsd] Client disconnected, shutting down
+vm-test-run-web-asserts> [16.73s] (finished: cleanup, in 0.26 seconds)
+vm-test-run-web-asserts> Traceback (most recent call last):
+vm-test-run-web-asserts>   File "/nix/store/pdqvyl6c9rkv2xa1mjk70aq6zkz2s239-nixos-test-driver-1.1/bin/.nixos-test-driver-wrapped", line 9, in <module>
+vm-test-run-web-asserts>     sys.exit(main())
+vm-test-run-web-asserts>              ~~~~^^
+vm-test-run-web-asserts>   File "/nix/store/pdqvyl6c9rkv2xa1mjk70aq6zkz2s239-nixos-test-driver-1.1/lib/python3.14/site-packages/test_driver/__init__.py", line 195, in main
+vm-test-run-web-asserts>     driver.run_tests()
+vm-test-run-web-asserts>     ~~~~~~~~~~~~~~~~^^
+vm-test-run-web-asserts>   File "/nix/store/pdqvyl6c9rkv2xa1mjk70aq6zkz2s239-nixos-test-driver-1.1/lib/python3.14/site-packages/test_driver/driver.py", line 466, in run_tests
+vm-test-run-web-asserts>     self.test_script()
+vm-test-run-web-asserts>     ~~~~~~~~~~~~~~~~^^
+vm-test-run-web-asserts>   File "/nix/store/pdqvyl6c9rkv2xa1mjk70aq6zkz2s239-nixos-test-driver-1.1/lib/python3.14/site-packages/test_driver/driver.py", line 424, in test_script
+vm-test-run-web-asserts>     exec(self.tests, symbols, None)
+vm-test-run-web-asserts>     ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^
+vm-test-run-web-asserts>   File "<string>", line 7, in <module>
+vm-test-run-web-asserts> AssertionError: another page
+builder for '/nix/store/yn12yryqh1kxacgazwbz9p32d6nvfnqp-vm-test-run-web-asserts.drv' failed with exit code 1;
+last 25 log lines:
+> [16.46s] machine: must succeed: curl -s localhost
+> [16.48s] machine: (finished: must succeed: curl -s localhost, in 0.02 seconds)
+> [16.48s] !!! Test "serves the start page" failed with error: "another page"
+> [16.48s] cleanup
+> [16.48s] kill QemuMachine (pid 47)
+> machine # qemu-system-x86_64: terminating on signal 15 from pid 47 (/nix/store/bya4ansy58az5133kryqp2cvrxbnz8qy-python3-3.14.10/bin/python3.14)
+> machine # [2026-12-29T09:40:32Z INFO  virtiofsd] Client disconnected, shutting down
+> machine # [2026-12-29T09:40:32Z INFO  virtiofsd] Client disconnected, shutting down
+> machine # [2026-12-29T09:40:32Z INFO  virtiofsd] Client disconnected, shutting down
+> [16.73s] (finished: cleanup, in 0.26 seconds)
+> Traceback (most recent call last):
+>   File "/nix/store/pdqvyl6c9rkv2xa1mjk70aq6zkz2s239-nixos-test-driver-1.1/bin/.nixos-test-driver-wrapped", line 9, in <module>
+>     sys.exit(main())
+>              ~~~~^^
+>   File "/nix/store/pdqvyl6c9rkv2xa1mjk70aq6zkz2s239-nixos-test-driver-1.1/lib/python3.14/site-packages/test_driver/__init__.py", line 195, in main
+>     driver.run_tests()
+>     ~~~~~~~~~~~~~~~~^^
+>   File "/nix/store/pdqvyl6c9rkv2xa1mjk70aq6zkz2s239-nixos-test-driver-1.1/lib/python3.14/site-packages/test_driver/driver.py", line 466, in run_tests
+>     self.test_script()
+>     ~~~~~~~~~~~~~~~~^^
+>   File "/nix/store/pdqvyl6c9rkv2xa1mjk70aq6zkz2s239-nixos-test-driver-1.1/lib/python3.14/site-packages/test_driver/driver.py", line 424, in test_script
+>     exec(self.tests, symbols, None)
+>     ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^
+>   File "<string>", line 7, in <module>
+> AssertionError: another page
+For full logs, run:
+	nix log /nix/store/yn12yryqh1kxacgazwbz9p32d6nvfnqp-vm-test-run-web-asserts.drv
+─ Builds  ⏱ 18s  ✔ 3 completed  ✗ 1 failed
+  ✗ vm-test-run-web-asserts
+Exited with 1 failed build(s) after 18s
+Error: Build failed

@@ -194,6 +194,11 @@ export function projectCacheHref(path: string): string {
   return href("/api/v1/projects/[...rest]", { rest: [...path.split("/"), "nix-cache"] });
 }
 
+/** The URL of a badge image of the project, such as `checks.svg`. */
+export function badgeHref(path: string, file: string): string {
+  return href("/api/v1/projects/[...rest]", { rest: [...path.split("/"), "badges", file] });
+}
+
 /**
  * The URL of the Compare page from `from` to `to` (revisions as typed). With both commit IDs
  * (`fromId`, `toId`) the link is pinned; otherwise the page pins the sides it lacks to the

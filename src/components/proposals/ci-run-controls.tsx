@@ -138,7 +138,7 @@ export function CiRunControls({ path, number, commit, group, scope, wiki, enable
         <BuildLog
           graph={graph}
           log={run.log}
-          running={running}
+          status={run.status}
           downloadName={`proposal-${number}-${commit.slice(0, 8)}.log`}
           projectPath={path}
           commit={commit}

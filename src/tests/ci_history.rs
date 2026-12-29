@@ -23,13 +23,14 @@ use crate::server::ci_evaluations::{
 use crate::server::enums::{ProjectRole, ProjectVisibility};
 use crate::server::lock_diff::LockChangeKind;
 use crate::server::nix_diff::{ClosureEntry, ClosureSnapshot};
+use crate::server::project::Limits;
 use crate::server::proposals::rows;
 use crate::server::query::statement;
 use crate::server::storage::now_millis;
 use crate::server::vuln_db;
 
-const PATH: &str = "alice/history";
-const X86: &str = "x86_64-linux";
+pub(super) const PATH: &str = "alice/history";
+pub(super) const X86: &str = "x86_64-linux";
 
 fn store_path(name: &str) -> String {
     let hash = hex::encode(blake3::hash(name.as_bytes()).as_bytes());
@@ -41,7 +42,7 @@ fn drv(name: &str) -> String {
 }
 
 /// A closure of `name` and the packages `deps` (`name-version`), each of `mib` MiB.
-fn closure(name: &str, deps: &[&str], mib: u64) -> String {
+pub(super) fn closure(name: &str, deps: &[&str], mib: u64) -> String {
     let entry = |name: &str, references: Vec<String>| ClosureEntry {
         path: store_path(name),
         nar_size: mib << 20,
@@ -59,7 +60,7 @@ fn closure(name: &str, deps: &[&str], mib: u64) -> String {
     snapshot.to_json().unwrap()
 }
 
-fn package(name: &str, derivation: &str) -> Value {
+pub(super) fn package(name: &str, derivation: &str) -> Value {
     json!({ "kind": "packages", "system": X86, "name": name, "derivation": drv(derivation) })
 }
 
@@ -67,16 +68,20 @@ fn check(name: &str, derivation: &str) -> Value {
     json!({ "kind": "checks", "system": X86, "name": name, "derivation": drv(derivation) })
 }
 
-struct History {
-    f: ProjectFixture,
+pub(super) struct History {
+    pub f: ProjectFixture,
     /// Trunk's commits, oldest first.
-    commits: Vec<String>,
+    pub commits: Vec<String>,
 }
 
 impl History {
     /// `count` commits on trunk, the last with the files `last` too.
     async fn new(count: u8, last: &[(&str, &str)]) -> Self {
-        let f = ProjectFixture::new(PATH).await;
+        Self::with_limits(count, last, Limits::default()).await
+    }
+
+    pub async fn with_limits(count: u8, last: &[(&str, &str)], limits: Limits) -> Self {
+        let f = ProjectFixture::with_limits(PATH, limits).await;
         let mut objects = Objects::new();
         let mut commits = Vec::new();
         for seed in 1..=count {
@@ -97,7 +102,7 @@ impl History {
     }
 
     /// Records a finished job of the commit `at`.
-    async fn job(&self, at: usize, kind: &str, status: &str, system: &str, outputs: &[Value]) {
+    pub async fn job(&self, at: usize, kind: &str, status: &str, system: &str, outputs: &[Value]) {
         self.job_with_log(at, kind, status, system, outputs, "")
             .await;
     }
@@ -133,7 +138,7 @@ impl History {
     }
 
     /// Records the closure that the job of the commit `at` built for the package `attr`.
-    async fn built(&self, at: usize, attr: &str, closure: String) {
+    pub async fn built(&self, at: usize, attr: &str, closure: String) {
         let project = self.f.project().await;
         let snapshot = [(attr.to_owned(), X86.to_owned(), closure)];
         project
@@ -144,7 +149,7 @@ impl History {
     }
 
     /// Gives the server a database from NVD criteria: `(CVE, product, versionEndExcluding)`.
-    fn advisories(&self, advisories: &[(&str, &str, &str)]) {
+    pub fn advisories(&self, advisories: &[(&str, &str, &str)]) {
         let cve = |(id, product, end): &(&str, &str, &str)| {
             json!({ "cve": {
                 "id": id, "vulnStatus": "Analyzed",
@@ -161,7 +166,7 @@ impl History {
     }
 
     /// Registers a remote runner for x86_64, so that this is what CI builds.
-    async fn runner(&self) {
+    pub async fn runner(&self) {
         self.f
             .state
             .db

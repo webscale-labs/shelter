@@ -47,7 +47,8 @@ available offline. Only `x86_64-linux` outputs are built.
 - **`changes`** compares outputs against the previous tip of the default bookmark, not the
   commit's first parent. It is empty if none changed and `null` for on-demand evaluation or
   an unavailable baseline. If the baseline fails, CI builds all current local packages rather
-  than guessing what changed.
+  than guessing what changed. After builds that didn't pass, CI also builds what changed since the first of them, which
+  `changes` doesn't list.
 - **Queued and running** are shown as pending, with a badge and a note; the table asks again every few seconds and
   stops when the status is terminal. `failed`, `timed_out` and `error` show the captured `log` instead, keep all
   static sections above it, and never block the page. `disabled` says evaluation is off on the server. A failed
@@ -90,6 +91,51 @@ stored, so a new advisory also shows for old builds. `docs/operations.md` has ho
 - **Whitelist:** `.vulnix.toml` or `vulnix-whitelist.toml` in the root, in `vulnix`'s format: a table for each package
   (`["openssl"]`, `["openssl-3.4.1"]`, `["*"]`) with `cve` (a list), `until` (a date, the last day it holds), `comment`,
   `issue_url`. A table with anything else, such as a misspelled key, is ignored and reported.
+
+## Subtests of NixOS tests
+
+`src/lib/nixos-test.ts` reads the subtests of `nixosTest` builds out of a log in the browser, and `BuildLog` shows them
+with their time and outcome above the log: on the Checks tab, the Flake page, and scratch runs. Debug sessions have none,
+as their output goes to the build graph only.
+
+- **Format.** It is that of the test driver in nixpkgs (`nixos/lib/test-driver`), behind the `vm-test-run-NAME> ` or
+  `container-test-run-NAME> ` of the derivation. Drivers from autumn 2026 on put the time since their start before each
+  line. `tests/nixos-tests/` has the ends of logs of real runs with both: look there first when nixpkgs changes its driver.
+- **Outcome.** A test can fail without the driver's marks, by a plain `assert` or a machine that can't be stopped, so its
+  outcome comes from its step in the build graph. That is right only once the job itself passed or failed: Nix names the
+  builds that failed when all are done, and until then the graph has them as `succeeded`. So the card shows no outcome
+  while the job runs, after a timeout or an error, for a graph that left out steps, and if the log has an exception but the
+  graph no failure. The reason stays. For the same cause the steps of such a job say "done", without a tick.
+- **Two tests with one name** have mixed lines, so they show no card. If the graph left out steps, that may go unnoticed:
+  then one card without an outcome can have lines of both. A test that is built twice, as a package and as a check, shows
+  its last run.
+- **Cut logs.** Only the last 64 KiB of a log are stored, and the serial console of a machine fills that in one boot. So
+  the first subtests are often missing, and the card says so. `serial_stdout_off()` in the test script keeps more.
+- **Limits.** The project controls the log: the constants in the file and the card bound tests, subtests, depth, and
+  lengths.
+
+## Badges
+
+`src/server/badges.rs` serves `GET /api/v1/projects/{owner}/{name}/badges/{file}` as SVG, and the **Badges** card copies
+the Markdown.
+
+| File | Good or neutral | Otherwise, for example |
+| --- | --- | --- |
+| `checks.svg` | `passing`: the last trunk job of the tip passed on every system that has a runner, also a paused one | `failing`, `error`, `running`, `queued`, `not run on aarch64-linux`, `none` without a flake |
+| `closure.svg` | the size of the runtime closure of the package `default`, or of `?package=NAME` | `not recorded`: not built, or too large for a snapshot |
+| `reproducible.svg` | `5 of 5`: each output of the kinds that were rebuilt, such as packages, came out the same when its derivation was built again | `3 of 5`, or `2 not rebuilt` if none differs |
+| `cves.svg` | `none known`: every package was scanned | `3 known`, or `2 not scanned` |
+
+- **Only what was checked.** A badge is about the tip of trunk. It says something good only if all that it stands for was
+  checked there, on the systems that have a runner or a job; else it says what is missing, or `not evaluated`. Outputs of
+  other systems and, for CVEs, the dev shell don't count.
+- **Access.** Everyone who reads the project sees `checks`. The others count what CI evaluated and built, so they need
+  `may_see_ci_output` for the commit. Another site loads a README's images without a session, so there only badges of
+  public projects have values.
+- **"unknown"** is the answer for an unreadable project, a missing one, and one without a value, in every byte and header.
+  Never give one of them an answer of its own.
+- **Caching.** The server works a value out once in a minute (`ReadCache`, with the minute in place of the operation) and
+  checks access on each request. The answer is `private, max-age=60` with an `ETag`.
 
 ## Reproducibility
 

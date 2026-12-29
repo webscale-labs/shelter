@@ -486,15 +486,28 @@ pub(crate) async fn proposal_cves(
     })
 }
 
-/// The commit whose evaluation stands for trunk: its tip, or the newest that has one.
-async fn evaluated_trunk(
+/// What stands for trunk in a report.
+pub(super) struct EvaluatedTrunk {
+    /// The tip, or the newest commit that was evaluated.
+    commit: String,
+    /// Whether it isn't the tip.
+    behind: bool,
+    derivations: built_closures::Derivations,
+}
+
+/// The evaluation of the trunk, whose tip is `tip`.
+pub(super) async fn evaluated_trunk(
     state: &AppState,
     project: &Project,
     tip: &str,
-) -> ApiResult<Option<(String, built_closures::Derivations)>> {
+) -> ApiResult<Option<EvaluatedTrunk>> {
     let id = project_id(project);
-    if let Some(at) = built_closures::derivations(&state.db, id.as_str(), tip).await? {
-        return Ok(Some((tip.to_owned(), at)));
+    if let Some(derivations) = built_closures::derivations(&state.db, id.as_str(), tip).await? {
+        return Ok(Some(EvaluatedTrunk {
+            commit: tip.to_owned(),
+            behind: false,
+            derivations,
+        }));
     }
     let newest = "SELECT commit_id FROM sandbox_jobs
                   WHERE project_id = ? AND kind = 'trunk' AND manifest IS NOT NULL
@@ -503,8 +516,12 @@ async fn evaluated_trunk(
     let Some(commit) = commit else {
         return Ok(None);
     };
-    let at = built_closures::derivations(&state.db, id.as_str(), &commit).await?;
-    Ok(at.map(|at| (commit, at)))
+    let derivations = built_closures::derivations(&state.db, id.as_str(), &commit).await?;
+    Ok(derivations.map(|derivations| EvaluatedTrunk {
+        commit,
+        behind: true,
+        derivations,
+    }))
 }
 
 /// The CVEs of what the trunk of the project at `path` builds, for `viewer`, who may read it.
@@ -514,6 +531,21 @@ pub(crate) async fn trunk_cves(
     path: &ProjectPath,
 ) -> ApiResult<TrunkCveReport> {
     let row = access::readable(&state.db, viewer, path.as_str()).await?;
+    let snapshot = state.registry.snapshot(path).await?;
+    let tip = snapshot.resolve("trunk()").await?.hex();
+    let trunk = evaluated_trunk(state, snapshot.project(), &tip).await?;
+    if let Some(trunk) = &trunk {
+        ci_shelter_pins::require_ci_output(state, viewer, &row.id, &trunk.commit).await?;
+    }
+    scan_trunk(state, &snapshot, trunk).await
+}
+
+/// The CVEs of `trunk`, for those who may see the output of its jobs.
+pub(super) async fn scan_trunk(
+    state: &AppState,
+    snapshot: &Snapshot,
+    trunk: Option<EvaluatedTrunk>,
+) -> ApiResult<TrunkCveReport> {
     let mut report = TrunkCveReport {
         state: CveScanState::NothingBuilt,
         commit_id: None,
@@ -523,14 +555,15 @@ pub(crate) async fn trunk_cves(
         database_updated_at: None,
         whitelist_problems: Vec::new(),
     };
-    let snapshot = state.registry.snapshot(path).await?;
-    let project = snapshot.project();
-    let tip = snapshot.resolve("trunk()").await?.hex();
-    let Some((commit, derivations)) = evaluated_trunk(state, project, &tip).await? else {
+    let Some(trunk) = trunk else {
         return Ok(report);
     };
-    ci_shelter_pins::require_ci_output(state, viewer, &row.id, &commit).await?;
-    report.behind = commit != tip;
+    let EvaluatedTrunk {
+        commit,
+        behind,
+        derivations,
+    } = trunk;
+    report.behind = behind;
     report.commit_id = Some(commit.clone());
     let db = match state.vuln_db.get().await {
         DbState::Ready(db) => db,
@@ -545,8 +578,9 @@ pub(crate) async fn trunk_cves(
     };
     report.database_updated_at = db.updated_at;
     let closures =
-        built_closures::closures(&state.db, project, &commit, Some(&derivations)).await?;
-    let whitelist = CveWhitelist::of_commit(&snapshot, &commit).await?;
+        built_closures::closures(&state.db, snapshot.project(), &commit, Some(&derivations))
+            .await?;
+    let whitelist = CveWhitelist::of_commit(snapshot, &commit).await?;
     report.whitelist_problems.clone_from(&whitelist.problems);
     let mut scans = scan_all(db, closures, whitelist).await?;
     let mut cves = BTreeSet::new();

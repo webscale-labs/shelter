@@ -699,6 +699,12 @@ async fn read_proposal_system_runs(
 const RUNNER_NAME: &str = "coalesce(r.name, CASE WHEN j.runner_id IS NULL AND j.status <> 'queued'
          AND j.attempt > 0 THEN 'local' END)";
 
+/// SQL for which job `j` stands for the checks on all systems, the least one first. The status and the output
+/// that a page shows are of the same one.
+const RUN_ORDER: &str =
+    "CASE j.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'failed' THEN 2
+                                       WHEN 'timed_out' THEN 3 WHEN 'passed' THEN 5 ELSE 4 END";
+
 /// The checks of `commit` on all systems together: until they are over, one that runs or waits, whose live
 /// output comes from elsewhere. Then the last one that failed, or without that the last one.
 async fn read_run_with_graph(
@@ -719,9 +725,7 @@ async fn read_run_with_graph(
                     iif(?4, NULL, j.build_graph) AS build_graph, j.target_system,
                     {RUNNER_NAME} AS runner_name, j.id AS job_id
              FROM (SELECT j.* {}) j LEFT JOIN ci_runners r ON r.id = j.runner_id
-             ORDER BY j.effects_ready,
-                 CASE j.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'passed' THEN 3 ELSE 2 END,
-                 j.finished_at DESC, j.id DESC LIMIT 1",
+             ORDER BY j.effects_ready, {RUN_ORDER}, j.finished_at DESC, j.id DESC LIMIT 1",
             counted_checks("?1", "?2", "?3")
         ),
         [
@@ -798,9 +802,7 @@ pub(crate) fn run_status_sql(proposal: &str, commit: &str, local: &str) -> Strin
     let checks = counted_checks(proposal, commit, local);
     format!(
         "(SELECT j.status {checks}
-          ORDER BY j.effects_ready, CASE j.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'failed' THEN 2
-                                 WHEN 'timed_out' THEN 3 WHEN 'passed' THEN 5 ELSE 4 END
-          LIMIT 1)"
+          ORDER BY j.effects_ready, {RUN_ORDER} LIMIT 1)"
     )
 }
 

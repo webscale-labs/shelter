@@ -211,7 +211,7 @@ function Workbench({ path, scratchId }: { path: string; scratchId: number }) {
             <BuildLog
               graph={graph}
               log={run.log ? run.log : activeRun ? "Waiting for sandbox runner…" : "No log output captured."}
-              running={activeRun}
+              status={run.status}
               downloadName={`scratch-${run.id}.log`}
             />
           </Card>

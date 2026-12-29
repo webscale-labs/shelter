@@ -1,0 +1,64 @@
+[Earlier output truncated]
+vm-test-run-web-command> [15.85s] machine: waiting for TCP port 80 on localhost
+vm-test-run-web-command> machine # Connection to localhost (::1) 80 port [tcp/http] succeeded!
+vm-test-run-web-command> [15.88s] machine: (finished: waiting for TCP port 80 on localhost, in 0.03 seconds)
+vm-test-run-web-command> [15.88s] (finished: subtest: boots, in 14.67 seconds)
+vm-test-run-web-command> [15.88s] subtest: serves the site
+vm-test-run-web-command> [15.88s] machine: must succeed: 
+vm-test-run-web-command>         curl -sf localhost/missing |
+vm-test-run-web-command>           grep nginx
+vm-test-run-web-command>     
+vm-test-run-web-command> machine # [   13.994064] nginx[720]: 2026/12/29 09:40:53 [error] 720#720: *2 open() "/nix/store/wsli3rkp80lqfi04aw2diaip902jawmy-nginx-1.30.6/html/missing" failed (2: No such file or directory), client: ::1, server: localhost, request: "GET /missing HTTP/1.1", host: "localhost"
+vm-test-run-web-command> [15.91s] machine: output: 
+vm-test-run-web-command> [15.91s] !!! Test "serves the site" failed with error: "command `
+vm-test-run-web-command>         curl -sf localhost/missing |
+vm-test-run-web-command>           grep nginx
+vm-test-run-web-command>     ` failed (exit code 1)"
+vm-test-run-web-command> [15.91s] !!! Traceback (most recent call last):
+vm-test-run-web-command> [15.91s] !!!   File "<string>", line 6, in <module>
+vm-test-run-web-command> [15.91s] !!!     machine.succeed("""
+vm-test-run-web-command> [15.91s] !!! 
+vm-test-run-web-command> [15.91s] !!! RequestedAssertionFailed: command `
+vm-test-run-web-command> [15.91s] !!!         curl -sf localhost/missing |
+vm-test-run-web-command> [15.91s] !!!           grep nginx
+vm-test-run-web-command> [15.91s] !!!     ` failed (exit code 1)
+vm-test-run-web-command> [15.91s] cleanup
+vm-test-run-web-command> [15.91s] kill QemuMachine (pid 47)
+vm-test-run-web-command> machine # qemu-system-x86_64: terminating on signal 15 from pid 47 (/nix/store/bya4ansy58az5133kryqp2cvrxbnz8qy-python3-3.14.10/bin/python3.14)
+vm-test-run-web-command> machine # [2026-12-29T09:40:54Z INFO  virtiofsd] Client disconnected, shutting down
+vm-test-run-web-command> machine # [2026-12-29T09:40:54Z INFO  virtiofsd] Client disconnected, shutting down
+vm-test-run-web-command> machine # [2026-12-29T09:40:54Z INFO  virtiofsd] Client disconnected, shutting down
+vm-test-run-web-command> [16.07s] (finished: cleanup, in 0.16 seconds)
+builder for '/nix/store/9dagsk7s28lfwz9bmsiir91db3v5lws6-vm-test-run-web-command.drv' failed with exit code 1;
+last 25 log lines:
+> [15.88s] machine: must succeed: 
+>         curl -sf localhost/missing |
+>           grep nginx
+>     
+> machine # [   13.994064] nginx[720]: 2026/12/29 09:40:53 [error] 720#720: *2 open() "/nix/store/wsli3rkp80lqfi04aw2diaip902jawmy-nginx-1.30.6/html/missing" failed (2: No such file or directory), client: ::1, server: localhost, request: "GET /missing HTTP/1.1", host: "localhost"
+> [15.91s] machine: output: 
+> [15.91s] !!! Test "serves the site" failed with error: "command `
+>         curl -sf localhost/missing |
+>           grep nginx
+>     ` failed (exit code 1)"
+> [15.91s] !!! Traceback (most recent call last):
+> [15.91s] !!!   File "<string>", line 6, in <module>
+> [15.91s] !!!     machine.succeed("""
+> [15.91s] !!! 
+> [15.91s] !!! RequestedAssertionFailed: command `
+> [15.91s] !!!         curl -sf localhost/missing |
+> [15.91s] !!!           grep nginx
+> [15.91s] !!!     ` failed (exit code 1)
+> [15.91s] cleanup
+> [15.91s] kill QemuMachine (pid 47)
+> machine # qemu-system-x86_64: terminating on signal 15 from pid 47 (/nix/store/bya4ansy58az5133kryqp2cvrxbnz8qy-python3-3.14.10/bin/python3.14)
+> machine # [2026-12-29T09:40:54Z INFO  virtiofsd] Client disconnected, shutting down
+> machine # [2026-12-29T09:40:54Z INFO  virtiofsd] Client disconnected, shutting down
+> machine # [2026-12-29T09:40:54Z INFO  virtiofsd] Client disconnected, shutting down
+> [16.07s] (finished: cleanup, in 0.16 seconds)
+For full logs, run:
+	nix log /nix/store/9dagsk7s28lfwz9bmsiir91db3v5lws6-vm-test-run-web-command.drv
+─ Builds  ⏱ 17s  ✔ 3 completed  ✗ 1 failed
+  ✗ vm-test-run-web-command
+Exited with 1 failed build(s) after 17s
+Error: Build failed

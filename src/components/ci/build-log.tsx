@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import type { BuildGraph, BuildNode, BuildPhase } from "$/ci_graph";
+import { NixosTests } from "@/components/ci/nixos-tests";
 import { LiningFigures } from "@/components/lining-figures";
 import { Badge, BadgeDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -9,6 +10,7 @@ import { Collapsible, CollapsibleChevron, CollapsibleContent, CollapsibleTrigger
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { formatSeconds, plural } from "@/lib/format";
 import { codeHref, commitRev, resolveRepoPath } from "@/lib/project-route";
+import { isPending, isSettled } from "@/lib/sandbox-status";
 import { cn } from "@/lib/utils";
 
 const caption = "text-caption text-muted-foreground";
@@ -33,17 +35,21 @@ function isCached(node: BuildNode): boolean {
 }
 
 /**
- * The log of a Nix build, as steps per derivation with their phases, as a timeline, and as text.
- * Without a `graph` it is only the text. With `projectPath` and `commit`, the files it names are links.
+ * The log of a Nix build, as steps per derivation with their phases, as a timeline, and as text, below the
+ * subtests of its NixOS tests. Without a `graph` the text has no tabs. With `projectPath` and `commit`, the
+ * files it names are links.
  */
-export function BuildLog({ graph, log, running = false, downloadName, projectPath, commit }: {
+export function BuildLog({ graph, log, status, downloadName, projectPath, commit }: {
   graph: BuildGraph | null;
   log: string;
-  running?: boolean;
+  /** That of the job, as in `SANDBOX_STATUS`. */
+  status: string;
   downloadName: string;
   projectPath?: string;
   commit?: string;
 }) {
+  const running = isPending(status);
+  const settled = isSettled(status);
   const [hideSubstituted, setHideSubstituted] = React.useState(false);
   const [tab, setTab] = React.useState("steps");
   const [focusedDrv, setFocusedDrv] = React.useState<string | null>(null);
@@ -58,9 +64,12 @@ export function BuildLog({ graph, log, running = false, downloadName, projectPat
 
   if (graph === null || (graph.nodes.length === 0 && graph.diagnostics.length === 0)) {
     return (
-      <pre className={rawLogClass}>
-        <LinkedLogText text={log} links={links} />
-      </pre>
+      <div className="grid min-w-0 gap-2.5">
+        <NixosTests log={log} graph={graph} status={status} />
+        <pre className={rawLogClass}>
+          <LinkedLogText text={log} links={links} />
+        </pre>
+      </div>
     );
   }
 
@@ -75,7 +84,7 @@ export function BuildLog({ graph, log, running = false, downloadName, projectPat
   const counts = [
     { count: summary.running, tone: "warning", label: "running" },
     { count: summary.failed, tone: "danger", label: "failed" },
-    { count: builtCount, tone: "success", label: "built" },
+    { count: builtCount, tone: settled ? "success" : "neutral", label: settled ? "built" : "done" },
     { count: summary.substituted, tone: "neutral", label: "substituted" },
   ] as const;
 
@@ -134,6 +143,8 @@ export function BuildLog({ graph, log, running = false, downloadName, projectPat
         </div>
       </div>
 
+      <NixosTests log={log} graph={graph} status={status} />
+
       <TabsContent value="steps" className="grid min-w-0 gap-2">
         {diagnostics.length > 0 && (
           <div
@@ -157,6 +168,7 @@ export function BuildLog({ graph, log, running = false, downloadName, projectPat
               <BuildStepRow
                 key={node.id}
                 node={node}
+                settled={settled}
                 focused={focusedDrv !== null && node.drvPath === focusedDrv}
                 links={links}
               />
@@ -176,7 +188,7 @@ export function BuildLog({ graph, log, running = false, downloadName, projectPat
       </TabsContent>
 
       <TabsContent value="timeline" className="grid min-w-0 gap-2">
-        <BuildWaterfall nodes={visibleNodes} onSelectDrv={jumpToDrv} />
+        <BuildWaterfall nodes={visibleNodes} settled={settled} onSelectDrv={jumpToDrv} />
       </TabsContent>
 
       <TabsContent value="raw">
@@ -192,6 +204,9 @@ export function BuildLog({ graph, log, running = false, downloadName, projectPat
   );
 }
 
+/** A build that ended, before it is known whether it succeeded. */
+const DONE_COLOR = "bg-foreground/50";
+
 const LEGEND = [
   ["Local build", "bg-success"],
   ["Slowest or running", "bg-warning"],
@@ -200,7 +215,7 @@ const LEGEND = [
 ] as const;
 
 /** When each derivation ran, as a bar on a common time axis. */
-function BuildWaterfall({ nodes, onSelectDrv }: { nodes: BuildNode[]; onSelectDrv: (drvPath: string) => void }) {
+function BuildWaterfall({ nodes, settled, onSelectDrv }: { nodes: BuildNode[]; settled: boolean; onSelectDrv: (drvPath: string) => void }) {
   if (nodes.length === 0) {
     return <p className={caption}>No build timeline entries to display.</p>;
   }
@@ -219,7 +234,7 @@ function BuildWaterfall({ nodes, onSelectDrv }: { nodes: BuildNode[]; onSelectDr
     if (node.status === "running") return "bg-warning";
     if (isCached(node)) return "bg-muted-foreground/35";
     const slow = node.kind === "build" && longestLocalMs > 1000 && duration >= longestLocalMs * 0.75;
-    return slow ? "bg-warning/90" : "bg-success/85";
+    return slow ? "bg-warning/90" : settled ? "bg-success/85" : DONE_COLOR;
   };
 
   return (
@@ -228,7 +243,7 @@ function BuildWaterfall({ nodes, onSelectDrv }: { nodes: BuildNode[]; onSelectDr
         <div className="flex flex-wrap items-center gap-3">
           {LEGEND.map(([label, color]) => (
             <span key={label} className="inline-flex items-center gap-1.5">
-              <span className={cn("inline-block size-2.5 rounded-xs", color)} />
+              <span className={cn("inline-block size-2.5 rounded-xs", color === "bg-success" && !settled ? DONE_COLOR : color)} />
               {label}
             </span>
           ))}
@@ -328,7 +343,8 @@ function LinkedLogText({ text, links: { projectPath, commit, drvIds, onJumpDrv }
   return parts;
 }
 
-function BuildStepRow({ node, focused, links }: { node: BuildNode; focused: boolean; links: LogLinks }) {
+/** One step. Until the job is `settled`, one that ended may have failed. */
+function BuildStepRow({ node, settled, focused, links }: { node: BuildNode; settled: boolean; focused: boolean; links: LogLinks }) {
   const rowRef = React.useRef<HTMLLIElement | null>(null);
   React.useEffect(() => {
     if (focused) {
@@ -349,6 +365,10 @@ function BuildStepRow({ node, focused, links }: { node: BuildNode; focused: bool
     ) : isCached(node) ? (
       <span className="text-muted-foreground" aria-label="Substituted">
         ↓
+      </span>
+    ) : !settled ? (
+      <span className="text-muted-foreground" role="img" aria-label="Done">
+        •
       </span>
     ) : (
       <span className="font-bold text-success" aria-label="Succeeded">
@@ -418,6 +438,7 @@ function BuildStepRow({ node, focused, links }: { node: BuildNode; focused: bool
                       phase={phase}
                       failed={isLast && node.status === "failed"}
                       running={isLast && node.status === "running"}
+                      done={isLast && !settled}
                       links={links}
                     />
                   );
@@ -441,10 +462,12 @@ function BuildStepRow({ node, focused, links }: { node: BuildNode; focused: bool
 }
 
 /** One phase of a derivation, open when it is the one that failed or runs. */
-function BuildPhaseRow({ phase, failed, running, links }: {
+function BuildPhaseRow({ phase, failed, running, done, links }: {
   phase: BuildPhase;
   failed: boolean;
   running: boolean;
+  /** It ended, but maybe with a failure. */
+  done: boolean;
   links: LogLinks;
 }) {
   const hasLines = phase.logLines.length > 0 || phase.logTruncated;
@@ -460,8 +483,8 @@ function BuildPhaseRow({ phase, failed, running, links }: {
       >
         {phase.name}
       </span>
-      <Badge size="sm" tone={failed ? "danger" : running ? "warning" : "success"}>
-        {failed ? "failed" : running ? "running" : "ok"}
+      <Badge size="sm" tone={failed ? "danger" : running ? "warning" : done ? "neutral" : "success"}>
+        {failed ? "failed" : running ? "running" : done ? "done" : "ok"}
       </Badge>
       <span className="flex-1" />
       {duration && (

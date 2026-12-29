@@ -1,0 +1,60 @@
+[Earlier output truncated]
+vm-test-run-web-fails> machine # [   13.971227] systemd[1]: Reached target Multi-User System.
+vm-test-run-web-fails> machine # [   13.972419] systemd[1]: Startup finished in 848ms (kernel) + 4.039s (initrd) + 9.083s (userspace) = 13.972s.
+vm-test-run-web-fails> machine: (finished: waiting for unit multi-user.target, in 15.19 seconds)
+vm-test-run-web-fails> (finished: subtest: boots, in 15.19 seconds)
+vm-test-run-web-fails> subtest: serves the site
+vm-test-run-web-fails> machine: waiting for TCP port 80 on localhost
+vm-test-run-web-fails> machine # Connection to localhost (::1) 80 port [tcp/http] succeeded!
+vm-test-run-web-fails> machine: (finished: waiting for TCP port 80 on localhost, in 0.01 seconds)
+vm-test-run-web-fails> subtest: finds the page
+vm-test-run-web-fails> machine: must succeed: curl -sf localhost/missing
+vm-test-run-web-fails> machine # [   14.567968] nginx[724]: 2026/12/29 08:23:08 [error] 724#724: *2 open() "/nix/store/x5hvdrw00f34fzcc2z9hpz41fnswp3nr-nginx-1.30.5/html/missing" failed (2: No such file or directory), client: ::1, server: localhost, request: "GET /missing HTTP/1.1", host: "localhost"
+vm-test-run-web-fails> machine: output: 
+vm-test-run-web-fails> !!! Test "finds the page" failed with error: "command `curl -sf localhost/missing` failed (exit code 22)"
+vm-test-run-web-fails> !!! Test "serves the site" failed with error: "command `curl -sf localhost/missing` failed (exit code 22)"
+vm-test-run-web-fails> !!! Traceback (most recent call last):
+vm-test-run-web-fails> !!!   File "<string>", line 7, in <module>
+vm-test-run-web-fails> !!!     machine.succeed("curl -sf localhost/missing")
+vm-test-run-web-fails> !!! 
+vm-test-run-web-fails> !!! RequestedAssertionFailed: command `curl -sf localhost/missing` failed (exit code 22)
+vm-test-run-web-fails> cleanup
+vm-test-run-web-fails> kill QemuMachine (pid 47)
+vm-test-run-web-fails> machine # qemu-system-x86_64: terminating on signal 15 from pid 41 (/nix/store/lb41b0anx1f98y9y5s9mdv97gjgsq740-python3-3.14.7/bin/python3.14)
+vm-test-run-web-fails> machine # [2026-12-29T08:23:08Z INFO  virtiofsd] Client disconnected, shutting down
+vm-test-run-web-fails> machine # [2026-12-29T08:23:08Z INFO  virtiofsd] Client disconnected, shutting down
+vm-test-run-web-fails> machine # [2026-12-29T08:23:08Z INFO  virtiofsd] Client disconnected, shutting down
+vm-test-run-web-fails> (finished: cleanup, in 0.14 seconds)
+builder for '/nix/store/ac9ragkp79c6g5lsb6n8j1d7xpvm7rmv-vm-test-run-web-fails.drv' failed with exit code 1;
+last 25 log lines:
+> machine # [   13.972419] systemd[1]: Startup finished in 848ms (kernel) + 4.039s (initrd) + 9.083s (userspace) = 13.972s.
+> machine: (finished: waiting for unit multi-user.target, in 15.19 seconds)
+> (finished: subtest: boots, in 15.19 seconds)
+> subtest: serves the site
+> machine: waiting for TCP port 80 on localhost
+> machine # Connection to localhost (::1) 80 port [tcp/http] succeeded!
+> machine: (finished: waiting for TCP port 80 on localhost, in 0.01 seconds)
+> subtest: finds the page
+> machine: must succeed: curl -sf localhost/missing
+> machine # [   14.567968] nginx[724]: 2026/12/29 08:23:08 [error] 724#724: *2 open() "/nix/store/x5hvdrw00f34fzcc2z9hpz41fnswp3nr-nginx-1.30.5/html/missing" failed (2: No such file or directory), client: ::1, server: localhost, request: "GET /missing HTTP/1.1", host: "localhost"
+> machine: output: 
+> !!! Test "finds the page" failed with error: "command `curl -sf localhost/missing` failed (exit code 22)"
+> !!! Test "serves the site" failed with error: "command `curl -sf localhost/missing` failed (exit code 22)"
+> !!! Traceback (most recent call last):
+> !!!   File "<string>", line 7, in <module>
+> !!!     machine.succeed("curl -sf localhost/missing")
+> !!! 
+> !!! RequestedAssertionFailed: command `curl -sf localhost/missing` failed (exit code 22)
+> cleanup
+> kill QemuMachine (pid 47)
+> machine # qemu-system-x86_64: terminating on signal 15 from pid 41 (/nix/store/lb41b0anx1f98y9y5s9mdv97gjgsq740-python3-3.14.7/bin/python3.14)
+> machine # [2026-12-29T08:23:08Z INFO  virtiofsd] Client disconnected, shutting down
+> machine # [2026-12-29T08:23:08Z INFO  virtiofsd] Client disconnected, shutting down
+> machine # [2026-12-29T08:23:08Z INFO  virtiofsd] Client disconnected, shutting down
+> (finished: cleanup, in 0.14 seconds)
+For full logs, run:
+	nix log /nix/store/ac9ragkp79c6g5lsb6n8j1d7xpvm7rmv-vm-test-run-web-fails.drv
+─ Builds  ⏱ 16s  ✔ 2 completed  ✗ 1 failed
+  ✗ vm-test-run-web-fails
+Exited with 1 failed build(s) after 16s
+Error: Build failed

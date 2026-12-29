@@ -1,0 +1,52 @@
+[Earlier output truncated]
+vm-test-run-web-outside> machine # [   14.490231] systemd[1]: Reached target Multi-User System.
+vm-test-run-web-outside> machine # [   14.491476] systemd[1]: Startup finished in 846ms (kernel) + 3.940s (initrd) + 9.704s (userspace) = 14.491s.
+vm-test-run-web-outside> machine: (finished: waiting for unit multi-user.target, in 16.14 seconds)
+vm-test-run-web-outside> (finished: subtest: boots, in 16.14 seconds)
+vm-test-run-web-outside> machine: must succeed: false
+vm-test-run-web-outside> machine: output: 
+vm-test-run-web-outside> !!! Traceback (most recent call last):
+vm-test-run-web-outside> !!!   File "<string>", line 4, in <module>
+vm-test-run-web-outside> !!!     machine.succeed("false")
+vm-test-run-web-outside> !!! 
+vm-test-run-web-outside> !!! RequestedAssertionFailed: command `false` failed (exit code 1)
+vm-test-run-web-outside> cleanup
+vm-test-run-web-outside> kill QemuMachine (pid 47)
+vm-test-run-web-outside> machine # qemu-system-x86_64: terminating on signal 15 from pid 41 (/nix/store/lb41b0anx1f98y9y5s9mdv97gjgsq740-python3-3.14.7/bin/python3.14)
+vm-test-run-web-outside> machine # [2026-12-29T08:23:46Z INFO  virtiofsd] Client disconnected, shutting down
+vm-test-run-web-outside> machine # [2026-12-29T08:23:46Z INFO  virtiofsd] Client disconnected, shutting down
+vm-test-run-web-outside> machine # [2026-12-29T08:23:46Z INFO  virtiofsd] Client disconnected, shutting down
+vm-test-run-web-outside> (finished: cleanup, in 0.14 seconds)
+builder for '/nix/store/dkmy582jg1smhczimwprnk7xyq0xyl9y-vm-test-run-web-outside.drv' failed with exit code 1;
+last 25 log lines:
+> machine # [    9.340128] NET: Registered PF_PACKET protocol family
+> machine # [    9.175315] dhcpcd[689]: eth0: offered 10.0.2.15 from 10.0.2.2
+> machine # [    9.178202] dhcpcd[689]: eth0: probing address 10.0.2.15/24
+> machine # [   14.436897] dhcpcd[689]: eth0: leased 10.0.2.15 for 86400 seconds
+> machine # [   14.437831] dhcpcd[689]: eth0: adding route to 10.0.2.0/24
+> machine # [   14.438637] dhcpcd[689]: eth0: adding default route via 10.0.2.2
+> machine # [   14.488233] systemd[1]: Started DHCP Client.
+> machine # [   14.490231] systemd[1]: Reached target Multi-User System.
+> machine # [   14.491476] systemd[1]: Startup finished in 846ms (kernel) + 3.940s (initrd) + 9.704s (userspace) = 14.491s.
+> machine: (finished: waiting for unit multi-user.target, in 16.14 seconds)
+> (finished: subtest: boots, in 16.14 seconds)
+> machine: must succeed: false
+> machine: output: 
+> !!! Traceback (most recent call last):
+> !!!   File "<string>", line 4, in <module>
+> !!!     machine.succeed("false")
+> !!! 
+> !!! RequestedAssertionFailed: command `false` failed (exit code 1)
+> cleanup
+> kill QemuMachine (pid 47)
+> machine # qemu-system-x86_64: terminating on signal 15 from pid 41 (/nix/store/lb41b0anx1f98y9y5s9mdv97gjgsq740-python3-3.14.7/bin/python3.14)
+> machine # [2026-12-29T08:23:46Z INFO  virtiofsd] Client disconnected, shutting down
+> machine # [2026-12-29T08:23:46Z INFO  virtiofsd] Client disconnected, shutting down
+> machine # [2026-12-29T08:23:46Z INFO  virtiofsd] Client disconnected, shutting down
+> (finished: cleanup, in 0.14 seconds)
+For full logs, run:
+	nix log /nix/store/dkmy582jg1smhczimwprnk7xyq0xyl9y-vm-test-run-web-outside.drv
+─ Builds  ⏱ 17s  ✔ 3 completed  ✗ 1 failed
+  ✗ vm-test-run-web-outside
+Exited with 1 failed build(s) after 17s
+Error: Build failed

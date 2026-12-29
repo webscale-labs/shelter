@@ -444,6 +444,31 @@ async fn trunk_outputs(
     Ok(outputs)
 }
 
+/// The last rebuild of a flake output.
+#[derive(FromQueryResult)]
+pub(super) struct LastRebuild {
+    pub system: String,
+    pub output_kind: String,
+    pub output_name: String,
+    pub drv_path: String,
+    pub reproducible: bool,
+}
+
+pub(super) async fn last_rebuilds(
+    db: &DatabaseConnection,
+    project: &ProjectId,
+) -> Result<Vec<LastRebuild>, DbErr> {
+    LastRebuild::find_by_statement(statement(
+        "SELECT system, output_kind, output_name, drv_path, status = 'reproducible' AS reproducible
+         FROM shelter_reproducibility_results
+         WHERE id IN (SELECT max(id) FROM shelter_reproducibility_results
+                      WHERE project_id = ? GROUP BY system, output_kind, output_name)",
+        [project.as_str().into()],
+    ))
+    .all(db)
+    .await
+}
+
 pub(crate) async fn get_reproducibility_inner(
     state: &AppState,
     viewer: &UserId,

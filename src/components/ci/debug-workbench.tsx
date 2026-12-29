@@ -486,7 +486,7 @@ export function DebugWorkbench({
                       {outcome.status}
                     </Badge>
                   </div>
-                  <BuildLog graph={outcome.graph} log={outcome.log} downloadName={`debug-vm-${jobId}.log`} />
+                  <BuildLog graph={outcome.graph} log={outcome.log} status={outcome.status} downloadName={`debug-vm-${jobId}.log`} />
                 </div>
               )}
 

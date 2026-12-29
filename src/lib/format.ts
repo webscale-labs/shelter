@@ -39,6 +39,11 @@ export function formatSeconds(ms: number): string {
   return `${(ms / 1_000).toFixed(ms < 10_000 ? 1 : 0)}s`;
 }
 
+/** A duration that may be short: "12ms", else in seconds. */
+export function formatDuration(ms: number): string {
+  return ms < 1_000 ? `${ms}ms` : formatSeconds(ms);
+}
+
 /** The items of a list as typed into a field, with commas or spaces between them. */
 export function splitList(text: string): string[] {
   return text.split(/[,\s]+/).filter(Boolean);

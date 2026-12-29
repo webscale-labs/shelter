@@ -3,6 +3,7 @@ import { projectLiveStamp } from "$/live";
 import { flakeInfo, projectRefs, resolveRevision } from "$/reads";
 import type { TackConfig, TackView } from "$/tack";
 import { FlakeAttrInspectorCard } from "@/components/ci/flake-attr-inspector";
+import { FlakeBadgesCard } from "@/components/ci/flake-badges";
 import { FlakeCveCard } from "@/components/ci/flake-cves";
 import { FlakeDependentsCard } from "@/components/ci/flake-dependents";
 import { FlakeEffectsCard } from "@/components/ci/flake-effects";
@@ -195,6 +196,7 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
             />
           )}
           <FlakeBinaryCache path={path} publicKey={view.cachePublicKey} summary={view.cacheSummary} />
+          <FlakeBadgesCard path={path} />
           <FlakeScratchCard path={path} />
           {(view.lock !== null || tack?.lock !== null) && <LockUpdatesCard path={path} />}
         </aside>

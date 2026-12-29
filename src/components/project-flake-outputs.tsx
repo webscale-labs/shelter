@@ -334,6 +334,7 @@ export function FlakeOutputs({ path, commit, evaluate, hasFlake, staticDescripti
               <BuildLog
                 graph={evaluation.graph}
                 log={evaluation.log ?? ""}
+                status={evaluation.status}
                 downloadName={`flake-${shortId(commit)}.log`}
                 projectPath={path}
                 commit={commit}

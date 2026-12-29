@@ -9,7 +9,7 @@ import { errorMessage } from "@/components/problem";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleChevron, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { formatCount, formatSeconds, plural } from "@/lib/format";
+import { formatCount, formatDuration, plural } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 const caption = "text-caption text-muted-foreground";
@@ -123,7 +123,7 @@ function Test({ result }: { result: CheckResult }) {
   // off screen, the browser would take their block for one that does, and stop the Tab key at it.
   const long = details !== null && (details.length > 400 || details.split("\n").length > 12);
   const place = file && (line === null ? file : `${file}:${line}`);
-  const duration = durationMs === null ? null : durationMs < 1_000 ? `${durationMs}ms` : formatSeconds(durationMs);
+  const duration = durationMs === null ? null : formatDuration(durationMs);
   const facts = [`check ${check}`, suite, place, duration].filter((fact) => fact !== null);
   return (
     <li className="grid min-w-0 gap-1 px-3 py-2 [contain-intrinsic-size:auto_40px] [content-visibility:auto]">

@@ -6,6 +6,7 @@
 
 mod api;
 mod auth;
+mod badges;
 mod ci_debug;
 mod ci_history;
 mod ci_options;

@@ -1,0 +1,41 @@
+[Earlier output truncated]
+vm-test-run-web-passes> machine # [   13.186315] systemd[1]: Reached target Multi-User System.
+vm-test-run-web-passes> machine # [   13.187421] systemd[1]: Startup finished in 846ms (kernel) + 3.112s (initrd) + 9.228s (userspace) = 13.187s.
+vm-test-run-web-passes> machine: (finished: waiting for unit multi-user.target, in 14.32 seconds)
+vm-test-run-web-passes> (finished: subtest: boots, in 14.32 seconds)
+vm-test-run-web-passes> subtest: serves the start page
+vm-test-run-web-passes> machine: waiting for TCP port 80 on localhost
+vm-test-run-web-passes> machine # Connection to localhost (::1) 80 port [tcp/http] succeeded!
+vm-test-run-web-passes> machine: (finished: waiting for TCP port 80 on localhost, in 0.04 seconds)
+vm-test-run-web-passes> subtest: with its headers
+vm-test-run-web-passes> machine: must succeed: curl -sI localhost | grep -i nginx
+vm-test-run-web-passes> machine: (finished: must succeed: curl -sI localhost | grep -i nginx, in 0.03 seconds)
+vm-test-run-web-passes> (finished: subtest: with its headers, in 0.03 seconds)
+vm-test-run-web-passes> machine: must succeed: curl -s localhost | grep nginx
+vm-test-run-web-passes> machine: (finished: must succeed: curl -s localhost | grep nginx, in 0.01 seconds)
+vm-test-run-web-passes> (finished: subtest: serves the start page, in 0.09 seconds)
+vm-test-run-web-passes> subtest: restarts, in time
+vm-test-run-web-passes> machine: must succeed: systemctl restart nginx
+vm-test-run-web-passes> machine # [   13.768567] systemd[1]: Stopping Nginx Web Server...
+vm-test-run-web-passes> machine # [   13.774512] systemd[1]: nginx.service: Deactivated successfully.
+vm-test-run-web-passes> machine # [   13.776152] systemd[1]: Stopped Nginx Web Server.
+vm-test-run-web-passes> machine # [   13.776949] systemd[1]: nginx.service: Consumed 54ms CPU time over 7.093s wall clock time, 11.5M memory peak, 1.2K incoming IP traffic, 2K outgoing IP traffic.
+vm-test-run-web-passes> machine # [   13.781793] systemd[1]: Starting Nginx Web Server...
+vm-test-run-web-passes> machine # [   13.807399] nginx-pre-start[871]: nginx: the configuration file /nix/store/zi85sxia44pdffq3s31aks9bd6q243n0-nginx.conf syntax is ok
+vm-test-run-web-passes> machine # [   13.809331] nginx-pre-start[871]: nginx: configuration file /nix/store/zi85sxia44pdffq3s31aks9bd6q243n0-nginx.conf test is successful
+vm-test-run-web-passes> machine # [   13.813103] systemd[1]: Started Nginx Web Server.
+vm-test-run-web-passes> machine: (finished: must succeed: systemctl restart nginx, in 0.06 seconds)
+vm-test-run-web-passes> machine: waiting for unit nginx.service
+vm-test-run-web-passes> machine: (finished: waiting for unit nginx.service, in 0.03 seconds)
+vm-test-run-web-passes> (finished: subtest: restarts, in time, in 0.09 seconds)
+vm-test-run-web-passes> (finished: run the VM test script, in 14.63 seconds)
+vm-test-run-web-passes> test script finished in 14.73s
+vm-test-run-web-passes> cleanup
+vm-test-run-web-passes> kill QemuMachine (pid 47)
+vm-test-run-web-passes> machine # qemu-system-x86_64: terminating on signal 15 from pid 41 (/nix/store/lb41b0anx1f98y9y5s9mdv97gjgsq740-python3-3.14.7/bin/python3.14)
+vm-test-run-web-passes> machine # [2026-12-29T08:22:50Z INFO  virtiofsd] Client disconnected, shutting down
+vm-test-run-web-passes> machine # [2026-12-29T08:22:50Z INFO  virtiofsd] Client disconnected, shutting down
+vm-test-run-web-passes> machine # [2026-12-29T08:22:50Z INFO  virtiofsd] Client disconnected, shutting down
+vm-test-run-web-passes> (finished: cleanup, in 0.09 seconds)
+─ Builds  ⏱ 17s  ✔ 13 completed
+Finished after 17s

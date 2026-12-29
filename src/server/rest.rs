@@ -37,6 +37,7 @@
 //! | `releases/{tag}/{file}` | the bytes of a published release's file: its source archive, or the NAR of a pinned package |
 //! | `collaborators` | [`CollaboratorSettings`](crate::server::collaborators::CollaboratorSettings): the owner, the collaborators, and the open invites, for a maintainer. Like the writes below it, it takes the guard `?project_id=HEX` (`project_id_mismatch`, 409) |
 //! | `sites` | [`ProjectSites`](crate::server::sites::ProjectSites): the production site and its deployments, newest first, and the previews of draft and open proposals |
+//! | `badges/{checks,closure,reproducible,cves}.svg` | a small image for a README ([`badges`](crate::server::badges)); `closure.svg?package=NAME` takes the `default` package without it |
 //! | `nix-cache`, `nix-cache/nix-cache-info` | the `nix-cache-info` of the project's Nix binary cache ([`nix_cache`](crate::server::nix_cache)) |
 //! | `nix-cache/{hash}.narinfo` | the `.narinfo` of a NAR the cache holds (`narinfo_not_found`, 404) |
 //! | `nix-cache/nar/{hash}.nar` | the NAR's bytes (`nar_not_found`, 404) |
@@ -48,7 +49,8 @@
 //! A repeated query parameter takes its first value ([`api::param`]).
 //!
 //! Visitors without an account read the releases, the Nix cache, the refs, and single commits and
-//! their files of a public project; anything else answers them `401 unauthorized`. Every other
+//! their files of a public project; anything else answers them `401 unauthorized`. Only a badge says
+//! "unknown" instead, to users too, whether the project is unreadable, missing, or without one. Every other
 //! request needs a caller ([`ApiCaller`](crate::server::auth::ApiCaller): a browser
 //! session or a bearer token; reads also take an API token as the HTTP Basic password,
 //! [`ReadCaller`](crate::server::auth::ReadCaller), for `netrc`), who is also the viewer of a
@@ -183,6 +185,7 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::api;
 use crate::server::api::{IMMUTABLE_PRIVATE, QueryPairs, attachment, param};
+use crate::server::badges;
 use crate::server::ci_bisect;
 use crate::server::ci_cve;
 use crate::server::ci_debug::{self, DebugCaller};
@@ -320,13 +323,21 @@ pub async fn project_get_with_debug(
     ws: Option<WebSocketUpgrade>,
 ) -> Response {
     let Some((path, job, tail)) = debug_job(segments) else {
-        return match caller {
-            Some(DebugCaller::DebugToken(_)) => debug_token_scope(),
-            Some(DebugCaller::User(user, _)) => {
-                project_get(state, Some(user), segments, query).await
-            }
-            None => project_get(state, None, segments, query).await,
+        let user = match caller {
+            Some(DebugCaller::DebugToken(_)) => return debug_token_scope(),
+            Some(DebugCaller::User(user, _)) => Some(user),
+            None => None,
         };
+        // Not in `project_get`, which tells an unreadable project from one without a badge.
+        if let [owner, name, badges, file] = segments
+            && badges == "badges"
+        {
+            let path = format!("{owner}/{name}");
+            let user = user.map(|user| &user.id);
+            let badge = Box::pin(badges::get(state, user, &path, file, query, headers));
+            return badge.await.unwrap_or_else(error_response);
+        }
+        return project_get(state, user, segments, query).await;
     };
     let answer = async {
         // Browsers can't send an `Authorization` header with a WebSocket.

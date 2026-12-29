@@ -14,6 +14,12 @@ type Status = string | null | undefined;
 /** Whether a sandbox job with this status has yet to end. */
 export const isPending = (status: Status) => status === "queued" || status === "running";
 
+/**
+ * Whether a sandbox job with this status ended by itself. Only then does its build graph say which builds
+ * succeeded: before, one that ended may have failed.
+ */
+export const isSettled = (status: Status) => status === "passed" || status === "failed";
+
 /** Whether a sandbox job with this status has ended and didn't pass. */
 export const isFailed = (status: Status) => status === "failed" || status === "timed_out" || status === "error";
 

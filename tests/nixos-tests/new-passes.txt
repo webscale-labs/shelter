@@ -1,0 +1,22 @@
+[Earlier output truncated]
+vm-test-run-web-passes> [15.81s] machine: waiting for TCP port 80 on localhost
+vm-test-run-web-passes> machine # Connection to localhost (::1) 80 port [tcp/http] succeeded!
+vm-test-run-web-passes> [15.83s] machine: (finished: waiting for TCP port 80 on localhost, in 0.02 seconds)
+vm-test-run-web-passes> [15.83s] (finished: subtest: boots, in 14.62 seconds)
+vm-test-run-web-passes> [15.83s] subtest: serves the start page
+vm-test-run-web-passes> [15.83s] subtest: with its headers 
+vm-test-run-web-passes> [15.83s] machine: must succeed: curl -sI localhost | grep -i nginx
+vm-test-run-web-passes> [15.85s] machine: (finished: must succeed: curl -sI localhost | grep -i nginx, in 0.02 seconds)
+vm-test-run-web-passes> [15.85s] (finished: subtest: with its headers , in 0.02 seconds)
+vm-test-run-web-passes> [15.85s] (finished: subtest: serves the start page, in 0.02 seconds)
+vm-test-run-web-passes> [15.85s] (finished: run the VM test script, in 15.85 seconds)
+vm-test-run-web-passes> [16.04s] test script finished in 16.04s
+vm-test-run-web-passes> [16.04s] cleanup
+vm-test-run-web-passes> [16.04s] kill QemuMachine (pid 47)
+vm-test-run-web-passes> machine # qemu-system-x86_64: terminating on signal 15 from pid 47 (/nix/store/bya4ansy58az5133kryqp2cvrxbnz8qy-python3-3.14.10/bin/python3.14)
+vm-test-run-web-passes> machine # [2026-12-29T09:40:10Z INFO  virtiofsd] Client disconnected, shutting down
+vm-test-run-web-passes> machine # [2026-12-29T09:40:10Z INFO  virtiofsd] Client disconnected, shutting down
+vm-test-run-web-passes> machine # [2026-12-29T09:40:10Z INFO  virtiofsd] Client disconnected, shutting down
+vm-test-run-web-passes> [16.29s] (finished: cleanup, in 0.25 seconds)
+─ Builds  ⏱ 31s  ✔ 219 completed
+Finished after 31s
