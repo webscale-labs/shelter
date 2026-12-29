@@ -135,9 +135,8 @@ fn in_use(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::AddrInUse
 }
 
-/// A domain name with two parts or more, in lower case. A label of a site must fit before it.
-fn domain(text: &str) -> Result<String, String> {
-    let name = text.to_ascii_lowercase();
+/// Whether `name` is a domain name in ASCII with two parts or more, of any length.
+pub(crate) fn is_domain(name: &str) -> bool {
     let valid = |part: &str| {
         (1..=63).contains(&part.len())
             && !part.starts_with('-')
@@ -145,7 +144,13 @@ fn domain(text: &str) -> Result<String, String> {
             && (part.bytes()).all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
     };
     let address = (name.rsplit('.').next()).is_some_and(|last| last.parse::<u64>().is_ok());
-    if name.contains('.') && name.len() <= 253 - 64 && name.split('.').all(valid) && !address {
+    name.contains('.') && name.split('.').all(valid) && !address
+}
+
+/// A domain name in lower case. A label of a site must fit before it.
+fn domain(text: &str) -> Result<String, String> {
+    let name = text.to_ascii_lowercase();
+    if name.len() <= 253 - 64 && is_domain(&name) {
         Ok(name)
     } else {
         Err("not a domain name such as sites.example.com".to_owned())
@@ -155,6 +160,8 @@ fn domain(text: &str) -> Result<String, String> {
 /// The hosting domains, and how browsers reach them.
 #[derive(Clone, Debug)]
 pub struct Domains {
+    /// The host of Shelter itself.
+    own: String,
     preview: String,
     production: String,
     scheme: &'static str,
@@ -197,6 +204,7 @@ impl Domains {
             }
         }
         Ok(Self {
+            own,
             preview,
             production,
             scheme: match uri.scheme_str() {
@@ -210,6 +218,13 @@ impl Domains {
     /// Whether browsers reach the sites, and Shelter, over HTTPS.
     pub fn is_https(&self) -> bool {
         self.scheme == "https"
+    }
+
+    /// Whether `host` is the host of Shelter or a hosting domain, or below one. All other names below
+    /// `localhost` are free, as in [`Domains::new`].
+    pub(crate) fn has(&self, host: &str) -> bool {
+        let below_own = self.own != "localhost" && is_in(host, &self.own);
+        host == self.own || below_own || !matches!(self.address(host), Address::Custom(_))
     }
 
     /// The URL of the site at `address`, without a `/` at the end.
@@ -584,7 +599,7 @@ impl Server {
                 .unwrap_or_else(|err| failed(host, err));
             return (response, None);
         }
-        let pass = access.pass(&parts.headers, https);
+        let pass = access.pass(&parts.headers, https, host);
         let mut gone = None;
         loop {
             let checked = Instant::now();
@@ -776,7 +791,10 @@ impl Server {
                 if checked.elapsed() >= RECHECK {
                     checked = Instant::now();
                     let open = server.open(&host, pass.as_ref(), Some(&shown)).await?;
-                    if open.is_none_or(|(site, _)| site.environment != environment) {
+                    let is_over = |site: &Site| {
+                        site.environment != environment || matches!(site.content, Content::Ended)
+                    };
+                    if open.is_none_or(|(site, _)| is_over(&site)) {
                         let text = "the reader may no longer open the site";
                         return Err(ApiError::forbidden(text));
                     }

@@ -414,6 +414,7 @@ pub(super) async fn land(
                 let actor = indexer::Actor {
                     op_seq: seq,
                     user: caller.id.clone(),
+                    by_hand: false,
                 };
                 service::index(state, &target.project, &project_id, Some(&actor)).await;
                 state.live.touch(path.as_str()).await;

@@ -46,6 +46,7 @@ use crate::server::ci_manifest::{FlakeChange, Manifest};
 use crate::server::ci_report::read_report;
 use crate::server::ci_runner_files::{
     Uploads, read_published, remove_uploads, sweep_uploads, upload_dir, uploaded_artifacts,
+    uploaded_site,
 };
 use crate::server::ci_runners::{self, RunnerRow};
 use crate::server::ci_scratch;
@@ -1203,6 +1204,10 @@ async fn outcome_of(
                 }
             }
             ci_automation::fail_on_eval_errors(&manifest, &job.target_system, &mut status, log);
+            let site = uploaded_site(req, &uploads);
+            let site = site.as_ref();
+            ci_automation::finish_proposal_job(state, project, job, &manifest, status, site, log)
+                .await;
             return Ok(ended(status));
         }
         JobKind::Reproducibility => {

@@ -60,6 +60,7 @@ Here is how the finished app compares to the End of Semester MVP and tech stack 
 - Proposals and merge groups for both named bookmarks and anonymous proposal-owned refs (`pr-N`), with cut points for stacked merges, inline diff comments that survive rewrites, and server-side auto-rebasing after partial merges.
 - Code, changes, issues, and releases: browse files, symbols, diffs, and conflict regions; search and filter issues and proposals from the `⌘K` / `Ctrl+K` palette; publish immutable releases with deterministic `.tar.gz` source archives and pinned Nix package downloads.
 - Nix flakes, sandboxed CI, and binary cache: inspect `flake.nix` and `flake.lock`, run sandboxed Nix CI checks inside [Playpen](https://github.com/webscale-labs/playpen) VMs on proposals and trunk pushes, and serve a signed per-project Nix binary cache populated by passing trunk builds.
+- Hosted static sites: publish the package `site` of a flake from trunk, with previews of proposals, custom domains, and sites that only readers of the project can open. It works behind [any reverse proxy](docs/operations.md#hosted-sites).
 - Access control and signing: invite-only GitHub OAuth2 sign-in, device-flow API tokens for CLI and Git access, SSH commit signature verification, and configurable trunk protection rules.
 - Read-only Git Smart HTTP (protocol v1 and v2, including `--depth` shallow clones) so plain `git` clients can clone and fetch any project.
 
@@ -210,7 +211,8 @@ For private caches, authenticate with a Shelter API token through Nix's `netrc-f
 | `--github-client-id` | `GITHUB_CLIENT_ID` | *(unset)* | GitHub OAuth App client ID |
 | `--github-client-secret` | `GITHUB_CLIENT_SECRET` | *(unset)* | GitHub OAuth App client secret |
 | `--admin-github-logins` | `SHELTER_ADMIN_GITHUB_LOGINS` | `""` | Comma-separated GitHub logins; the first account that signs in with each becomes an admin |
-| `--trusted-proxies` | `SHELTER_TRUSTED_PROXIES` | `127.0.0.0/8,::1` | Reverse proxies whose `X-Forwarded-For` names the client, for the [sign-in limits](docs/operations.md#sign-in-limits) |
+| `--trusted-proxies` | `SHELTER_TRUSTED_PROXIES` | `127.0.0.0/8,::1` | Reverse proxies whose `X-Forwarded-For` names the client, for the [sign-in limits](docs/operations.md#sign-in-limits) and the download limits of hosted sites |
+| `--sites-listen`, `--preview-domain`, `--site-domain` | `SHELTER_SITES_LISTEN`, `SHELTER_PREVIEW_DOMAIN`, `SHELTER_SITE_DOMAIN` | *(unset)* | Listen address and domains of [hosted static sites](docs/operations.md#hosted-sites): all three, or none |
 | `--s3-bucket`, `--s3-endpoint`, `--s3-region` | `SHELTER_S3_BUCKET`, `SHELTER_S3_ENDPOINT`, `SHELTER_S3_REGION` | *(unset)*, *(unset)*, `us-east-1` | Store pack files and clone snapshots in S3 (uses `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) |
 | `--ci-vmm`, `--ci-image` | `SHELTER_CI_VMM`, `SHELTER_CI_IMAGE` | *(unset)* | Paths to the Playpen VMM binary and CI guest image |
 | `--ci-cpus`, `--ci-memory-mib` | `SHELTER_CI_CPUS`, `SHELTER_CI_MEMORY_MIB` | `2`, `4096` | Virtual CPUs (1 to 16) and memory in MiB (at least 512) of each CI virtual machine |
@@ -246,7 +248,7 @@ shelter-server token revoke --user <github-login> <key>
 - [docs/architecture.md](docs/architecture.md): system architecture and key design decisions
 - [docs/cli.md](docs/cli.md): complete `shl` CLI guide
 - [docs/storage.md](docs/storage.md): pack storage, operation log, caches, compaction, and pruning
-- [docs/operations.md](docs/operations.md): running Shelter in production, access control, tokens, sandbox CI, and upgrades
+- [docs/operations.md](docs/operations.md): running Shelter in production, access control, tokens, sandbox CI, hosted sites, and upgrades
 - [docs/protocol/specification.md](docs/protocol/specification.md): normative Shelter protocol specification ([conformance vectors](conformance/README.md))
 - [agent-docs/README.md](agent-docs/README.md): internal contributor and agent docs (database schema, auth, proposals, releases, Nix cache)
 

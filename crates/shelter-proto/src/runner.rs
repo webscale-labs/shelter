@@ -33,7 +33,7 @@ pub const RUNNER_API_PREFIX: &str = "/api/v1/runner";
 /// The version of this protocol. A server refuses the polls of a runner with another one, with
 /// `426 runner_outdated` and a message that says which of the two to update. Raise it with every change
 /// that one side can't ignore.
-pub const RUNNER_PROTOCOL: u32 = 5;
+pub const RUNNER_PROTOCOL: u32 = 6;
 
 /// Default lease lifetime in seconds before the server reaps a silent runner.
 pub const DEFAULT_LEASE_TTL_SECS: u64 = 60;

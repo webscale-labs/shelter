@@ -16,7 +16,7 @@ use crate::runtime::ask;
 
 #[derive(clap::Subcommand, Clone, Debug)]
 pub(crate) enum SiteCommand {
-    /// Show the address of the site and its deployments
+    /// Show the address of the site and its deployments, and the previews of proposals
     Status {
         /// Emit raw JSON output
         #[arg(long)]
@@ -41,6 +41,19 @@ pub(crate) enum SiteCommand {
 #[derive(Deserialize)]
 struct Sites {
     production: Option<Production>,
+    previews: Vec<Preview>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Preview {
+    /// Of the proposal.
+    number: i64,
+    url: Option<Text>,
+    /// Of what is online.
+    commit_id: Option<Text>,
+    /// What became of the head of the proposal, if that isn't online.
+    next: Option<Text>,
 }
 
 #[derive(Deserialize)]
@@ -63,12 +76,61 @@ struct Deployment {
     created_at: Text,
 }
 
+fn parse(sites: Value) -> Result<Sites, CommandError> {
+    serde_json::from_value(sites)
+        .map_err(|err| user_error(format!("The server sent malformed sites: {err}")))
+}
+
+fn no_site() -> CommandError {
+    user_error("This project has no site")
+}
+
 fn production(sites: Value) -> Result<Production, CommandError> {
-    let sites: Sites = serde_json::from_value(sites)
-        .map_err(|err| user_error(format!("The server sent malformed sites: {err}")))?;
-    sites
-        .production
-        .ok_or_else(|| user_error("This project has no site"))
+    parse(sites)?.production.ok_or_else(no_site)
+}
+
+fn print_production(ui: &mut Ui, site: &Production) -> Result<(), CommandError> {
+    writeln!(ui.stdout(), "{}", for_stdout(&site.url))?;
+    if let Some(problem) = &site.problem {
+        writeln!(ui.stdout(), "{}", for_stdout(problem))?;
+    }
+    let rows = site.deployments.iter().map(|deployment| {
+        let state = if deployment.active {
+            "online"
+        } else {
+            &deployment.state
+        };
+        [
+            deployment.id.to_string(),
+            state.to_owned(),
+            short(&deployment.commit_id).to_owned(),
+            date(&deployment.created_at),
+        ]
+    });
+    print_table(ui, ["ID", "STATE", "COMMIT", "DATE"], rows)?;
+    for deployment in &site.deployments {
+        if let Some(reason) = &deployment.reason {
+            writeln!(ui.stdout(), "{}: {}", deployment.id, for_stdout(reason))?;
+        }
+    }
+    Ok(())
+}
+
+fn print_previews(ui: &mut Ui, previews: &[Preview]) -> Result<(), CommandError> {
+    let rows = previews.iter().map(|preview| {
+        let state = [
+            preview.url.as_ref().map(|_| "online"),
+            preview.next.as_deref(),
+        ];
+        [
+            format!("#{}", preview.number),
+            state.into_iter().flatten().collect::<Vec<_>>().join(", "),
+            short(preview.commit_id.as_deref().unwrap_or_default()).to_owned(),
+            for_stdout(preview.url.as_deref().unwrap_or_default()).to_string(),
+        ]
+    });
+    print_table(ui, ["PROPOSAL", "STATE", "COMMIT", "PREVIEW"], rows)?;
+    Ok(())
 }
 
 /// Says which deployment of `sites` is online.
@@ -105,29 +167,15 @@ pub(crate) async fn cmd_site(
             if json {
                 return print_json(ui, &sites);
             }
-            let site = production(sites)?;
-            writeln!(ui.stdout(), "{}", for_stdout(&site.url))?;
-            if let Some(problem) = &site.problem {
-                writeln!(ui.stdout(), "{}", for_stdout(problem))?;
+            let sites = parse(sites)?;
+            if sites.production.is_none() && sites.previews.is_empty() {
+                return Err(no_site());
             }
-            let rows = site.deployments.iter().map(|deployment| {
-                let state = if deployment.active {
-                    "online"
-                } else {
-                    &deployment.state
-                };
-                [
-                    deployment.id.to_string(),
-                    state.to_owned(),
-                    short(&deployment.commit_id).to_owned(),
-                    date(&deployment.created_at),
-                ]
-            });
-            print_table(ui, ["ID", "STATE", "COMMIT", "DATE"], rows)?;
-            for deployment in &site.deployments {
-                if let Some(reason) = &deployment.reason {
-                    writeln!(ui.stdout(), "{}: {}", deployment.id, for_stdout(reason))?;
-                }
+            if let Some(site) = &sites.production {
+                print_production(ui, site)?;
+            }
+            if !sites.previews.is_empty() {
+                print_previews(ui, &sites.previews)?;
             }
         }
         SiteCommand::Rollback { deployment, .. } => {

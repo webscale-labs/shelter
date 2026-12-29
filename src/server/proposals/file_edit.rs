@@ -107,6 +107,9 @@ pub struct FileEdit {
     /// The lock updater made it, so its commit may fetch private inputs and merge by itself
     /// ([`auto_merge::only_updates`]).
     pub updater: bool,
+    /// The user wrote it themselves, so that they vouch for the proposal as with a push
+    /// ([`indexer::Actor::by_hand`]).
+    pub by_hand: bool,
 }
 
 /// Where an edit goes.
@@ -477,6 +480,7 @@ impl Save<'_> {
         let actor = indexer::Actor {
             op_seq: response.op_seq,
             user: self.caller.id.clone(),
+            by_hand: self.edit.by_hand,
         };
         service::index(self.state, project, &self.target.row.id, Some(&actor)).await;
         Ok(Some(id))
@@ -523,6 +527,7 @@ impl Save<'_> {
             self.target,
             input,
             push::Proof::Own,
+            self.edit.by_hand,
         )
         .await?;
         Ok(Saved {

@@ -880,6 +880,7 @@ impl Consumer<'_> {
             message,
             key,
             updater: false,
+            by_hand: false,
         };
         let to = SaveTo::Proposal {
             number: self.proposal.number,

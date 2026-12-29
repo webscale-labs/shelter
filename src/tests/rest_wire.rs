@@ -14,8 +14,8 @@ use crate::server::enums::{
     ProjectRole, ProposalGroupState, ProposalLinkKind, ProposalSourceKind, ProposalState,
 };
 use crate::server::proposals::dto::{
-    GateError, ProposalCommit, ProposalDetail, ProposalGroup, ProposalPage, ProposalRepo,
-    ProposalSummary,
+    GateError, OnlinePreview, ProposalCommit, ProposalDetail, ProposalGroup, ProposalPage,
+    ProposalRepo, ProposalSummary, SitePreview,
 };
 use crate::server::proposals::links::{self, ProposalLink, ProposalLinks};
 use crate::server::proposals::service::{self, ProposalSource};
@@ -158,7 +158,18 @@ fn responses_read_as_the_client_types() {
         valid_cuts: vec![],
         can_edit: true,
         viewer_is_author: false,
+        site_preview: Some(SitePreview {
+            online: Some(OnlinePreview {
+                url: "https://web-7-x.example.net".into(),
+                commit_id: "ab".repeat(20),
+            }),
+            next: None,
+            can_maintain: false,
+        }),
     });
+    let preview = detail.site_preview.unwrap().online.unwrap();
+    assert_eq!(&*preview.url, "https://web-7-x.example.net");
+    assert_eq!(&*preview.commit_id, "ab".repeat(20));
     assert_eq!(&*detail.body, "Body");
     assert_eq!(&*detail.commits[0].description, "First line");
     assert_eq!(detail.groups[0].state, rest::ProposalGroupState::Open);

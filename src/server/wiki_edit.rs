@@ -363,6 +363,7 @@ pub async fn save(
         message,
         key: edit.key,
         updater: false,
+        by_hand: true,
     };
     let path = projects::storage_path(&wiki.row).map_err(ApiError::internal)?;
     let saved = file_edit::save(state, &caller.id, &path, edit, to).await?;

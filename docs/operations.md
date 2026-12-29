@@ -658,7 +658,8 @@ never had a runner, on a server without sandbox CI, merges without checks.
 * A runner that gets no answer from the server for a minute stops its job, and so does one that is paused, stopped or
   deleted. A result that the server could not store before that doesn't count either. The job then goes to another
   runner, but starts at most twice. A build of a push starts again however often you pause its runner. A build of trunk that passed
-  without the production site, for example because production went on meanwhile, runs once more. Effects are
+  without the production site, for example because production went on meanwhile, runs once more. So does a check of a
+  proposal that passed without its preview. Effects are
   the exception, as they may have changed something: they end with an error and don't run again by themselves.
 * If someone takes over a runner that runs an effect, the next effect of that bookmark waits up to a minute and a
   quarter, as the old machine may only notice then.
@@ -1057,6 +1058,547 @@ ecosystems that it can't tell apart by name (npm, crates.io, Go, Maven) or whose
 versions are a distribution's own (Debian, Alpine). It doesn't know which patches
 nixpkgs applied to a version. Accept such findings in the project's
 [whitelist](../agent-docs/flake-page.md#cve-reports).
+
+## Hosted sites
+
+Shelter can host the static site of a project: its documentation, a web page, or a
+web app that needs no server. It builds the package `site` of the project's flake, and
+serves the files of that package. Hosting is off until you set it up.
+
+There are two kinds of sites:
+
+| Site | Shows | Address |
+| --- | --- | --- |
+| Production | what trunk built last | `https://web-k3f9x2ab7q.example.org`, and a [custom domain](#custom-domains) if you like |
+| Preview | what a proposal would change | `https://web-7-m2c8d4w1zt.example.net` |
+
+The last part of an address is random. It stays the same when the project gets another
+name.
+
+**What you need**
+
+* A server with [sandbox CI](#sandbox-ci), or [remote runners](#remote-runners). They
+  build the sites.
+* One domain or more. [One or several domains](#one-or-several-domains) helps you to
+  choose.
+* A reverse proxy with HTTPS. Examples for [Caddy](#caddy) and [nginx](#nginx) are below.
+* A DNS provider with an API that your ACME client knows. The wildcard certificates need
+  it. If yours has none, see [Certificates](#certificates).
+
+In the examples, Shelter is at `shelter.example.com`. Previews are below `example.net`, and
+production sites below `example.org`. Put your own names in their place.
+
+### One or several domains
+
+Use a domain of its own for previews and one for production, next to that of Shelter. A
+browser then keeps them apart: a hosted page can't set cookies for Shelter, and a bad
+preview can't give the other two a bad name.
+
+One domain is enough if you trust everyone who can publish a site, for example with
+`shelter.example.com`, `previews.example.com` and `sites.example.com`. It is weaker:
+
+* For a browser, all three are the same site. A hosted page can set cookies for all of
+  `example.com`, and so also for Shelter. It can't replace Shelter's own cookies, but it
+  can sign people out of Shelter.
+* Browsers block bad sites by their domain. One phishing page can get all of
+  `example.com` blocked.
+
+The names must not contain one another. `example.com` for Shelter and
+`sites.example.com` for sites don't work together, and the server refuses to start. If
+two of them share their last two parts, it only warns.
+
+### The three options
+
+Shelter serves the sites on a port of their own. Set all three options, or none:
+
+| Option | Variable | Example |
+| --- | --- | --- |
+| `--sites-listen` | `SHELTER_SITES_LISTEN` | `127.0.0.1:7071` |
+| `--preview-domain` | `SHELTER_PREVIEW_DOMAIN` | `example.net` |
+| `--site-domain` | `SHELTER_SITE_DOMAIN` | `example.org` |
+
+With the [systemd unit](#running-under-systemd) below, add this to `/etc/shelter.env`:
+
+```sh
+SHELTER_ORIGIN=https://shelter.example.com
+SHELTER_LISTEN=127.0.0.1:7070
+SHELTER_SITES_LISTEN=127.0.0.1:7071
+SHELTER_PREVIEW_DOMAIN=example.net
+SHELTER_SITE_DOMAIN=example.org
+```
+
+`SHELTER_ORIGIN` is the address that people type. It must begin with `https`, or nobody
+can sign in to a private site. If the proxy runs on another machine, let both ports listen
+on an address that only the proxy reaches, and set `SHELTER_TRUSTED_PROXIES` to the
+address of the proxy.
+
+If you change a hosting domain later, all sites move to it at once, and their old addresses
+end. A CNAME of a custom domain then has to change too. If you remove the options, no site is
+served, but the settings of the projects stay.
+
+### DNS
+
+| Name | Type | Value |
+| --- | --- | --- |
+| `shelter.example.com` | A, AAAA | your server |
+| `*.example.net` | A, AAAA | your server |
+| `*.example.org` | A, AAAA | your server |
+
+Leave AAAA out if your server has no IPv6. If your DNS provider can put its own proxy in
+front of a record, turn that off for the two wildcards. Their TLS has to end at your proxy.
+
+### Certificates
+
+You need one wildcard certificate for each hosting domain: `*.example.net` and
+`*.example.org`. One certificate with both names works too. Certificate authorities such as
+Let's Encrypt give wildcards only through the DNS challenge. Your ACME client sets a TXT
+record `_acme-challenge.example.net` to prove that the domain is yours, and does so again at
+each renewal. So it needs a token for the API of your DNS provider. Give that token the
+hosting domains only.
+
+If your provider has no API, make `_acme-challenge.example.net` a CNAME to a name at a
+provider that has one. Most ACME clients can follow it.
+
+**Shelter's name must not be in a certificate with a hosting domain.** Browsers reuse a
+connection for all names in its certificate, and would send requests for Shelter to the
+sites.
+
+### What the proxy has to do
+
+Any reverse proxy works if it does this:
+
+| Topic | Rule |
+| --- | --- |
+| Hosts | `shelter.example.com` goes to the port of `--listen`. The two wildcards and all custom domains go to the port of `--sites-listen`. |
+| Other names | They go to the port of `--sites-listen` too, or get no answer. Never send them to Shelter. |
+| Host name | Pass the name that the browser asked for in the `Host` header. Shelter picks the site by it. With HTTP/2 and HTTP/3, that is the `:authority`. |
+| HTTPS | HTTPS outside, plain HTTP to Shelter. |
+| WebSockets | Pass them to the port of `--listen`. The sites need none. |
+| Request headers | Pass them unchanged. Without `Sec-Fetch-Site`, `Sec-Fetch-Mode`, `Sec-Fetch-Dest` and `Service-Worker`, Shelter can't keep the sites apart. |
+| `X-Forwarded-For` | Add the address of the client, for both ports. Shelter believes it only from `--trusted-proxies`. Without it, all visitors share the limits of one address. |
+| Caching | Follow `Cache-Control`. Never keep an answer that says `private`. |
+| Buffers | Don't collect whole answers or uploads before you pass them on. |
+| Compression | Optional. |
+
+Shelter ignores `X-Forwarded-Host` and `X-Forwarded-Proto`. It doesn't limit how many requests a
+client may send. That belongs in the proxy, and the examples below don't do it.
+
+The files below ran with HTTP/1.1, HTTP/2 and HTTP/3, on Caddy 2.11 and nginx 1.30. The
+certificates came from a local authority instead of a public one.
+
+### Caddy
+
+Caddy gets the certificates by itself. For the wildcards, it has to be built with the
+[module of your DNS provider](https://caddyserver.com/docs/modules/). Put its name in place of
+`<provider>`. Some modules want other settings than a token.
+
+```caddyfile
+{
+	on_demand_tls {
+		ask http://127.0.0.1:7070/api/v1/sites/custom-domain
+	}
+}
+
+# Shelter
+shelter.example.com {
+	reverse_proxy 127.0.0.1:7070
+}
+
+# Previews and production sites
+*.example.net, *.example.org {
+	tls {
+		dns <provider> {env.DNS_API_TOKEN}
+	}
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:7071
+}
+
+# Custom domains
+https:// {
+	tls {
+		on_demand
+	}
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:7071
+}
+```
+
+Open the ports 80 and 443 for TCP, and 443 for UDP too if you want HTTP/3. Without custom
+domains, leave out the first and the last block.
+
+For example, with Cloudflare as DNS provider, the module is
+[caddy-dns/cloudflare](https://github.com/caddy-dns/cloudflare), and the line in the file becomes
+`dns cloudflare {env.DNS_API_TOKEN}`. The token needs the rights `Zone.Zone:Read` and
+`Zone.DNS:Edit` for the hosting domains. On NixOS, this builds Caddy with it:
+
+```nix
+{ pkgs, ... }:
+{
+  networking.firewall.allowedTCPPorts = [ 80 443 ];
+  networking.firewall.allowedUDPPorts = [ 443 ];
+
+  services.caddy = {
+    enable = true;
+    package = pkgs.caddy.withPlugins {
+      plugins = [ "github.com/caddy-dns/cloudflare@v0.2.4" ];
+      hash = ""; # the first build says which one belongs here
+    };
+    configFile = ./Caddyfile;
+    environmentFile = "/var/lib/secrets/dns.env"; # DNS_API_TOKEN=...
+  };
+}
+```
+
+Caddy accepts the file with this module. Getting a certificate through Cloudflare is not checked.
+
+### nginx
+
+nginx gets no certificates by itself. Use any ACME client that knows your DNS provider. With
+[lego](https://go-acme.github.io/lego/) 5, it looks like this (not checked, as it needs a real
+domain):
+
+```sh
+lego run --accept-tos --email you@example.com --dns <provider> \
+  --domains '*.example.net' --domains '*.example.org'
+```
+
+Run your client from a timer, and let it reload nginx after each renewal. The file below expects the
+certificates in `/etc/ssl/sites` and `/etc/ssl/shelter`.
+
+This file belongs into the `http` block, for example as `/etc/nginx/conf.d/shelter.conf`. It
+needs nginx 1.25.1 or later, built with HTTP/3. Without HTTP/3, leave out the `quic` and
+`Alt-Svc` lines.
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    location /.well-known/acme-challenge/ {
+        root /var/lib/acme-challenge;
+    }
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+# Shelter
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    listen 443 quic;
+    listen [::]:443 quic;
+    http2 on;
+    server_name shelter.example.com;
+    ssl_certificate     /etc/ssl/shelter/fullchain.pem;
+    ssl_certificate_key /etc/ssl/shelter/key.pem;
+    add_header Alt-Svc 'h3=":443"; ma=86400' always;
+
+    client_max_body_size 0;
+    location / {
+        proxy_pass http://127.0.0.1:7070;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 1h;
+        proxy_set_header Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}
+
+# Previews, production sites, and all names that no other server has
+server {
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    listen 443 quic reuseport default_server;
+    listen [::]:443 quic reuseport default_server;
+    http2 on;
+    server_name *.example.net *.example.org;
+    ssl_certificate     /etc/ssl/sites/fullchain.pem;
+    ssl_certificate_key /etc/ssl/sites/key.pem;
+    add_header Alt-Svc 'h3=":443"; ma=86400' always;
+
+    gzip on;
+    gzip_vary on;
+    gzip_types text/css text/javascript text/plain application/json application/wasm image/svg+xml;
+    location / {
+        proxy_pass http://127.0.0.1:7071;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}
+```
+
+Use `$host`, not `$http_host`, which is empty with HTTP/3. `$host` has no port. If people reach
+Shelter at another port than 443, the first `Host` line needs `$host:$server_port`.
+
+#### nginx on NixOS
+
+The same as a NixOS module. It also gets the certificates. Shelter has no NixOS module of its
+own yet, so run it with a [systemd unit](#running-under-systemd).
+
+```nix
+{
+  networking.firewall.allowedTCPPorts = [ 80 443 ];
+  networking.firewall.allowedUDPPorts = [ 443 ];
+
+  security.acme = {
+    acceptTerms = true;
+    defaults.email = "you@example.com";
+    certs."sites" = {
+      domain = "*.example.net";
+      extraDomainNames = [ "*.example.org" ];
+      dnsProvider = "<provider>"; # its name in lego
+      environmentFile = "/var/lib/secrets/dns.env"; # the token, as lego wants it
+      group = "nginx";
+    };
+  };
+
+  services.nginx = {
+    enable = true;
+
+    # Shelter
+    virtualHosts."shelter.example.com" = {
+      enableACME = true;
+      forceSSL = true;
+      quic = true;
+      extraConfig = ''
+        add_header Alt-Svc 'h3=":443"; ma=86400' always;
+        client_max_body_size 0;
+      '';
+      locations."/" = {
+        proxyPass = "http://127.0.0.1:7070";
+        proxyWebsockets = true;
+        extraConfig = ''
+          proxy_buffering off;
+          proxy_request_buffering off;
+          proxy_read_timeout 1h;
+          proxy_set_header Host $host;
+          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        '';
+      };
+    };
+
+    # Previews, production sites, and all names that no other host has
+    virtualHosts."*.example.net" = {
+      serverAliases = [ "*.example.org" ];
+      default = true;
+      useACMEHost = "sites";
+      forceSSL = true;
+      quic = true;
+      reuseport = true;
+      extraConfig = ''
+        add_header Alt-Svc 'h3=":443"; ma=86400' always;
+        gzip on;
+        gzip_vary on;
+        gzip_types text/css text/javascript text/plain application/json application/wasm image/svg+xml;
+      '';
+      locations."/" = {
+        proxyPass = "http://127.0.0.1:7071";
+        extraConfig = ''
+          proxy_http_version 1.1;
+          proxy_buffering off;
+          proxy_set_header Host $host;
+          proxy_set_header Connection "";
+          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        '';
+      };
+    };
+  };
+}
+```
+
+### Custom domains
+
+A production site can have one domain of its own, such as `www.example.edu`. Its old address goes
+on working. Every maintainer sees the domain in the settings, but only a server admin can set it:
+
+1. Point the domain to your server. Make it a CNAME to the address of the site, such as
+   `web-k3f9x2ab7q.example.org`. A name like `example.edu`, without a part before it, can't be a
+   CNAME at most providers. Give it A and AAAA records.
+2. Open the project's settings, section **Hosting**, and save the domain under **Custom domain**.
+3. Let your proxy have a certificate for it, in one of the two ways below.
+
+You can type names with other letters, such as `bücher.example`. Shelter stores and shows them as
+DNS has them: `xn--bcher-kva.example`. A wildcard, an IP address, a port and a name below Shelter's
+own domains don't work.
+
+**With certificates on demand.** Some proxies can get a certificate when the first visitor comes.
+They must not do so for every name, so they ask Shelter first:
+
+```sh
+curl -i 'http://127.0.0.1:7070/api/v1/sites/custom-domain?domain=www.example.edu'
+```
+
+The answer is `200` if the name is the custom domain of a site, and `404` for all others. The Caddy
+file above does this. A new domain then needs no change to the proxy. Everyone can ask, also through
+`https://shelter.example.com`. The answer doesn't say who can open the site.
+
+**By hand.** Get a certificate for the name with your ACME client. As the domain points to your
+server, the HTTP challenge is enough. Then add the name to the proxy. In nginx, copy the last
+`server` block, set `server_name` and the two certificate lines, and leave out `default_server` and
+`reuseport`. In the NixOS module, that is:
+
+```nix
+{
+  services.nginx.virtualHosts."www.example.edu" = {
+    enableACME = true;
+    forceSSL = true;
+    quic = true;
+    extraConfig = ''
+      add_header Alt-Svc 'h3=":443"; ma=86400' always;
+      gzip on;
+      gzip_vary on;
+      gzip_types text/css text/javascript text/plain application/json application/wasm image/svg+xml;
+    '';
+    locations."/" = {
+      proxyPass = "http://127.0.0.1:7071";
+      extraConfig = ''
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      '';
+    };
+  };
+}
+```
+
+Before you set a domain, know this:
+
+* **Remove it in Shelter before you give it up.** Whoever controls the DNS of a custom domain can
+  sign in to a private site as the readers who open it, as long as Shelter has the domain. After you
+  remove it, or give it to another project, all sign-ins on it end at once.
+* **Mind the domain of Shelter.** A page on `www.example.com` can set cookies for all of
+  `example.com`, and so for `shelter.example.com` too. Give such a name only to a site that you
+  trust.
+* A sign-in on a custom domain clears what the browser stored for that name. Another server may have
+  used it before.
+
+### Hosting a project
+
+The flake needs a package `site` whose output is a folder with an `index.html`. It must not link to
+other store paths. To use another package, or for an app that handles its paths itself, add
+`shelter.toml` to the repository:
+
+```toml
+[site]
+package = "docs"   # instead of `site`
+spa = true         # unknown paths without a dot give index.html
+```
+
+Then a maintainer opens the project's settings, section **Hosting**:
+
+* **Production** builds trunk and puts its site online. From then on, each push to trunk updates the
+  site once its checks pass. A runner that may deploy has to build it: the server itself, a runner of
+  the project, or one that an admin [allowed to run effects](#who-answers-for-a-runner).
+* **Open to** says who can open the site of a project that is not public.
+* **Previews** gives each proposal that changes the site a preview, once its checks pass. Switching it
+  on builds nothing by itself: a proposal gets its preview with its next check. Switching it off gives
+  up the addresses of all previews. Any runner that may take the project's jobs can build one.
+
+The proposal has a link to its preview. While a newer commit is being checked, or if it has no preview
+yet, the link goes on showing the last one and names its commit.
+
+The Flake page of the project shows the deployments, and rolls back to an earlier one. So does
+[`shl site`](cli.md#sites).
+
+| Site | Who can open it |
+| --- | --- |
+| Production of a public project | everyone |
+| Production of another project | its readers, after they sign in, or everyone if **Open to** says so |
+| Preview in a public project | everyone |
+| Preview in another project | its readers, after they sign in, if they may also see the output of its checks |
+
+* **Commits of outsiders.** A preview goes online by itself only if someone who has a role in the project
+  pushed exactly this commit, or wrote it on the web. Shelter looks at the roles when the check ends.
+  All others wait until a maintainer presses **Show preview**, also commits that Shelter made itself,
+  such as after a merge of a part of the proposal. The approval counts for that commit only. A preview
+  that waits stays that way if the author gets a role later.
+* **Private inputs.** A site may contain the source of a private flake input. If everyone could open the
+  site, it waits until a maintainer who can read that input presses **Publish anyway**. Until then, the
+  last site stays online, and nobody sees the new one. For production, this also counts for later sites
+  with that input. For a proposal it counts for that commit only, so the next one waits again.
+* **Someone who loses access** can open a site for up to 30 seconds more.
+
+| What | Limit |
+| --- | --- |
+| One site | 256 MiB, 20,000 files and folders |
+| All sites of a project | 2 GiB. Waiting previews go first, then those of closed proposals, older production sites, and the other previews, but never the production site that is online |
+| Kept for a rollback | 10 production sites |
+| Previews of a project | 50. Those that are offline go first, then those built longest ago. The address stays |
+| Preview of a closed or merged proposal | offline at once, deleted after 7 days. If the proposal opens again before that, it comes back, with what a check built meanwhile |
+| Large downloads at once | 256 in all, 64 for each site, 32 for each client address |
+
+### Check that it works
+
+Go from the inside to the outside. Each step needs the ones before it.
+
+1. **Shelter serves sites.** On the server, ask for a site that doesn't exist:
+
+   ```sh
+   curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: test.example.org' http://127.0.0.1:7071/
+   ```
+
+   This prints `401`. It is the same answer as for a private site, so that nobody can find those.
+2. **DNS leads to your server.** Both print its address:
+
+   ```sh
+   dig +short test.example.net
+   dig +short test.example.org
+   ```
+3. **The certificate and the proxy work.** From another machine:
+
+   ```sh
+   curl -s -o /dev/null -w '%{http_version} %{http_code}\n' https://test.example.net/
+   curl -s -o /dev/null -w '%{http_version} %{http_code}\n' https://test.example.org/
+   curl -s -o /dev/null -w '%{http_version} %{http_code}\n' https://shelter.example.com/healthz
+   ```
+
+   The first two print `2 401`, the last one `2 200`.
+4. **Sign-in works.** Open `https://test.example.org/` in a browser. It goes to Shelter, asks you to
+   sign in if you haven't, and then says "No site at this address."
+5. **A site works.** Switch on **Production** in a project whose flake has a package `site`. When the
+   checks of trunk have passed, open the link in the settings.
+
+### If it doesn't work
+
+| What you see | Reason and remedy |
+| --- | --- |
+| The settings have no section **Hosting** | The server runs without the three options, or the project is a wiki, or you don't maintain it. |
+| The server stops with "must not contain one another" | Choose names that are not below each other. |
+| "No runner of this project may deploy." | Allow a runner to run effects, or add one for the project. |
+| "Nothing is deployed here yet." | The checks of trunk still run, or they failed. The Flake page shows why. |
+| "Trunk has no package `site`." or "The proposal has no package `site`." | Add the package, or name another one in `shelter.toml`. |
+| A proposal has no preview | It doesn't change the site, its checks haven't passed, or they passed before previews were on, or it had to make room for others. Run the checks again. |
+| `421` on every site | The proxy sends the hosting domains to the port of `--listen`. Send them to that of `--sites-listen`. |
+| A custom domain shows Shelter | The same, for this domain. |
+| `421` only now and then | One certificate has the name of Shelter and a hosting domain. |
+| Each site gives "No site at this address." after a sign-in | The proxy doesn't pass the `Host` of the browser, or `--site-domain` is another domain. You see the same if you may not open the site. |
+| A certificate warning on every site | The wildcard certificate is missing. `*.example.org` covers `a.example.org`, but neither `example.org` nor `a.b.example.org`. |
+| A custom domain gives no secure connection | Ask the route above for it. If it answers `404`, save the domain in the settings. If `200`, look into the log of the proxy: often the DNS record doesn't lead to your server yet. |
+| "This domain belongs to another site." | Remove it from the settings of the other project first. A project that waits for its deletion keeps its domain until then. |
+| "Signing in didn't work. Open the page again." | The browser keeps no cookies for the site, or `--origin` has no `https`. |
+| "Too many downloads at once" for everyone | The proxy is not in `--trusted-proxies`, or adds no `X-Forwarded-For`. All visitors then count as one. |
+| A `502` from nginx on a sign-in | An answer has headers over 4 KiB. Add `proxy_buffer_size 16k;` next to `proxy_pass`. |
+
+**Without HTTPS**, for a try on your own machine, use names below `localhost`. The cookies then work
+without it. Open Shelter at `http://localhost:3000`:
+
+```sh
+npm run dev -- --origin http://localhost:3000 --sites-listen 127.0.0.1:7071 \
+  --preview-domain preview.localhost --site-domain site.localhost
+```
 
 ## Crawlers, CI and heavy read traffic
 

@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context as _, ensure};
 use futures::StreamExt as _;
 use shelter_proto::runner::{
-    ArtifactUploadResponse, CompleteRequest, JobLimits, RunnerFileKind, SITE_NAR,
+    ArtifactUploadResponse, CompleteRequest, JobLimits, RunnerFileKind, SITE_NAR, SiteExport,
     derivation_file_name, is_file_name,
 };
 use tokio::io::AsyncWriteExt as _;
@@ -184,11 +184,12 @@ async fn file_request(
         ));
     };
     // The closure of an effect runs with secrets later, so only who may have those may write it. The same
-    // runners may say what a production site shows.
-    let needs_trust = matches!(
-        kind,
-        RunnerFileKind::EffectClosure | RunnerFileKind::EffectState | RunnerFileKind::SiteNar
-    );
+    // runners may say what a production site shows. A preview may come from any runner.
+    let needs_trust = match kind {
+        RunnerFileKind::EffectClosure | RunnerFileKind::EffectState => true,
+        RunnerFileKind::SiteNar => job.kind != JobKind::Proposal,
+        RunnerFileKind::Scip | RunnerFileKind::ReproNar => false,
+    };
     let allowed = match (kind, upload) {
         (RunnerFileKind::EffectClosure, true) => job.builds_bookmark(),
         (RunnerFileKind::EffectClosure, false) => job.kind == JobKind::Effect,
@@ -201,7 +202,10 @@ async fn file_request(
                         .map_err(internal)?
                         .is_some())
         }
-        (RunnerFileKind::Scip | RunnerFileKind::SiteNar, true) => job.kind == JobKind::Trunk,
+        (RunnerFileKind::Scip, true) => job.kind == JobKind::Trunk,
+        (RunnerFileKind::SiteNar, true) => {
+            matches!(job.kind, JobKind::Trunk | JobKind::Proposal)
+        }
         (RunnerFileKind::ReproNar, true) => job.kind == JobKind::Reproducibility,
         (RunnerFileKind::Scip | RunnerFileKind::ReproNar | RunnerFileKind::SiteNar, false) => false,
     };
@@ -451,11 +455,19 @@ pub(super) async fn uploaded_artifacts(
         };
         artifacts.scip.push(ScipResult { build, index });
     }
+    artifacts.site = uploaded_site(req, uploads);
+    Ok(artifacts)
+}
+
+/// What the runner says became of the site, and where its NAR is.
+pub(super) fn uploaded_site(
+    req: &CompleteRequest,
+    uploads: &Path,
+) -> Option<(SiteExport, PathBuf)> {
     let site = uploads
         .join(RunnerFileKind::SiteNar.as_str())
         .join(SITE_NAR);
-    artifacts.site = req.site.clone().map(|export| (export, site));
-    Ok(artifacts)
+    req.site.clone().map(|export| (export, site))
 }
 
 pub(super) async fn remove_uploads(state: &AppState, job: &Job) {

@@ -1,0 +1,593 @@
+//! The previews of proposals: whose commits go online by themselves, and what a maintainer allows. How a
+//! preview is built and served is the same as for production ([`sites`]).
+//!
+//! A preview shows the head of a draft or open proposal. The commit goes online by itself only if someone
+//! who has a role in the project now pushed it by hand ([`note_pushes`]). Any other waits until a maintainer
+//! approves exactly that commit ([`show_preview`]): `proposal_revisions.actor_id` is no such word, as it also
+//! names who opened a proposal from someone else's bookmark, who merged a part of it, and for whom this
+//! server wrote a commit.
+//!
+//! A preview, like production, also waits if everyone could open it and it may hold the source of a private
+//! input, until a maintainer who can read the input allows it by name ([`publish_site`]).
+
+use std::time::Duration;
+
+use chrono::Utc;
+use sea_orm::{ConnectionTrait, DbErr, FromQueryResult};
+use shelter_proto::pb;
+use treat::assets::sqlx;
+use treat::axum::http::StatusCode;
+use treat::extract::Extract;
+
+use crate::AppState;
+use crate::server::auth::SignedIn;
+use crate::server::ci_automation::{BUILD_SYSTEM, local_system};
+use crate::server::ci_shelter_pins::OutputAudience;
+use crate::server::db::write_txn;
+use crate::server::entities::{project, user};
+use crate::server::error::{ApiError, ApiResult};
+use crate::server::projects::can_maintain;
+use crate::server::proposals::dto::{NextPreview, OnlinePreview, SitePreview};
+use crate::server::query::{column, scalar, statement};
+use crate::server::sites::{
+    self, Address, ClosingInputs, HostingSettings, NO_ROOM, OPEN, ProjectSites,
+    SiteDeploymentState, closed_input, closes, maintained, no_site,
+};
+use crate::server::typeid::{ProjectId, ProposalId, UserId};
+
+/// The previews of a project whose files are kept.
+const MAX_PREVIEWS: i64 = 50;
+
+/// How long the preview of a closed or merged proposal is kept, offline.
+const ENDED_KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// How often [`clean_up`] runs.
+const CLEAN_UP: Duration = Duration::from_secs(60 * 60);
+
+/// Notes that `user` wrote the operation `op` of `project` by hand: they pushed the commits to which it moved
+/// bookmarks and proposals, and vouch for all that these have.
+pub(super) async fn note_pushes(
+    db: &impl ConnectionTrait,
+    project: &ProjectId,
+    op: &pb::StoredOperation,
+    user: &UserId,
+) -> Result<(), DbErr> {
+    let targets = op.changes.iter().filter_map(|change| {
+        let moved = [pb::RefKind::Bookmark, pb::RefKind::Proposal].contains(&change.kind());
+        let target = change.new_target.as_ref().filter(|_| moved)?;
+        Some(hex::encode(target.as_normal()?))
+    });
+    let commits: Vec<String> = targets.collect();
+    if commits.is_empty() {
+        return Ok(());
+    }
+    let sql = "INSERT INTO site_pushes (project_id, commit_id, user_id)
+               SELECT ?, value, ? FROM json_each(?) WHERE true ON CONFLICT DO NOTHING";
+    let values = [
+        project.as_str().into(),
+        user.as_str().into(),
+        serde_json::json!(commits).to_string().into(),
+    ];
+    db.execute_raw(statement(sql, values)).await?;
+    Ok(())
+}
+
+/// An SQL condition: a maintainer approved the commit of the deployment `d` for its environment, or someone
+/// pushed it who has a role in the project now, as [`role_of`](crate::server::projects::role_of) says, and no
+/// ban.
+const TRUSTED: &str = "(EXISTS (SELECT 1 FROM site_deployments approved
+        WHERE approved.environment_id = d.environment_id AND approved.commit_id = d.commit_id
+            AND approved.approved_by IS NOT NULL)
+    OR EXISTS (SELECT 1 FROM site_pushes push JOIN users ON users.id = push.user_id
+        WHERE push.project_id = e.project_id AND push.commit_id = d.commit_id
+            AND NOT EXISTS (SELECT 1 FROM treat_auth_accounts ban
+                WHERE ban.user_id = users.id AND ban.banned)
+            AND (users.is_admin OR users.id = p.owner_id
+                OR EXISTS (SELECT 1 FROM project_collaborators role
+                    WHERE role.project_id = e.project_id AND role.user_id = users.id
+                        AND NOT role.pending_invite))))";
+
+/// An SQL condition: the deployment `d` of the environment `e` of the project `p` needs a maintainer.
+pub(super) fn waits() -> String {
+    format!(
+        "((e.proposal_id IS NOT NULL AND NOT {TRUSTED}) OR {})",
+        closes("d.private_inputs")
+    )
+}
+
+/// The SQL expression of the head of the proposal whose ID is the expression `proposal`.
+fn head(proposal: &str) -> String {
+    format!(
+        "(SELECT head.head_commit_id FROM proposal_revisions head
+          WHERE head.proposal_id = {proposal} ORDER BY head.version DESC LIMIT 1)"
+    )
+}
+
+/// An SQL condition: the job whose ID is the expression `job` builds the preview of a proposal. Its project
+/// has previews, the proposal is not merged (a closed one may open again), the commit is its head, and the job
+/// is the one for the site among those that check the commit on several systems. `also` is another condition,
+/// about its row `j`.
+///
+/// The site is that of production's system, else of this server's own, else of the first one.
+pub(super) fn is_current(job: &str, also: &str) -> String {
+    let run = format!(
+        "CASE j.target_system WHEN '{BUILD_SYSTEM}' THEN j.job_key
+         ELSE substr(j.job_key, 1, length(j.job_key) - length(j.target_system) - 1) END"
+    );
+    format!(
+        "EXISTS (SELECT 1 FROM sandbox_jobs j
+             JOIN projects site_p ON site_p.id = j.project_id AND site_p.site_previews
+                 AND site_p.parent_id IS NULL
+             JOIN proposals site_q ON site_q.id = j.proposal_id AND site_q.state <> 'merged'
+             WHERE j.id = {job} AND j.kind = 'proposal' AND j.commit_id = {}
+                 AND j.target_system = (SELECT o.target_system FROM sandbox_jobs o
+                     LEFT JOIN site_environments site_e
+                         ON site_e.project_id = o.project_id AND site_e.proposal_id IS NULL
+                     WHERE o.kind = 'proposal' AND o.proposal_id = j.proposal_id
+                         AND o.commit_id = j.commit_id
+                         AND o.job_key IN ({run}, {run} || ':' || o.target_system)
+                     ORDER BY o.target_system IS site_e.system DESC,
+                         o.target_system = '{}' DESC, o.target_system LIMIT 1)
+                 AND {also})",
+        head("j.proposal_id"),
+        local_system()
+    )
+}
+
+/// Removes the files of the previews of `project` beyond [`MAX_PREVIEWS`], and keeps their addresses: first
+/// those of previews that aren't online, then those built longest ago. If that takes `new`, a deployment
+/// that waits, it says so.
+pub(super) async fn limit(
+    txn: &impl ConnectionTrait,
+    project: &ProjectId,
+    new: Option<i64>,
+) -> Result<(), DbErr> {
+    let sql = "SELECT e.id FROM site_environments e JOIN proposals q ON q.id = e.proposal_id
+                   JOIN site_deployments d ON d.environment_id = e.id
+               WHERE e.project_id = ? AND d.nar_id IS NOT NULL AND d.state <> 'pending'
+               GROUP BY e.id
+               ORDER BY e.active_id IS NOT NULL AND q.state IN ('draft', 'open') DESC, max(d.id) DESC
+               LIMIT -1 OFFSET ?";
+    let over = [project.as_str().into(), MAX_PREVIEWS.into()];
+    let over: Vec<i64> = column(txn, sql, over).await?;
+    if over.is_empty() {
+        return Ok(());
+    }
+    let over = serde_json::json!(over).to_string();
+    // The jobs of pending ones still run.
+    let remove = "DELETE FROM site_deployments WHERE state <> 'pending' AND id IS NOT ?1
+                      AND environment_id IN (SELECT value FROM json_each(?2))";
+    txn.execute_raw(statement(remove, [new.into(), over.as_str().into()]))
+        .await?;
+    let refuse = "UPDATE site_deployments SET state = 'failed', nar_id = NULL, reason = ?
+                  WHERE id = ? AND environment_id IN (SELECT value FROM json_each(?))";
+    txn.execute_raw(statement(refuse, [NO_ROOM.into(), new.into(), over.into()]))
+        .await?;
+    Ok(())
+}
+
+/// Every hour, removes what is left of the previews of proposals that are over.
+pub(crate) fn spawn_janitor(state: AppState) {
+    if state.hosting.is_none() {
+        return;
+    }
+    state.every(CLEAN_UP, |state| async move {
+        if let Err(err) = clean_up(&state).await {
+            tracing::warn!("could not remove old previews: {err}");
+        }
+    });
+}
+
+/// Removes the previews of the proposals that were closed or merged longer than [`ENDED_KEPT`] ago. An error
+/// in one project leaves that one for the next time.
+pub(crate) async fn clean_up(state: &AppState) -> ApiResult<()> {
+    const ENDED: &str = "FROM site_environments e JOIN proposals q ON q.id = e.proposal_id
+                         WHERE q.state IN ('merged', 'closed') AND coalesce(q.merged_at, q.closed_at) <= ?";
+    let since = Utc::now() - ENDED_KEPT;
+    let sql = format!("SELECT DISTINCT e.project_id {ENDED}");
+    let projects: Vec<ProjectId> = column(&state.db, sql, [since.into()]).await?;
+    for project in projects {
+        let removed = async {
+            let mut tx = state.registry.storage().write_tx().await?;
+            let sql = format!(
+                "DELETE FROM site_environments WHERE id IN (SELECT e.id {ENDED} AND e.project_id = ?)"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(since)
+                .bind(project.as_str())
+                .execute(&mut *tx)
+                .await?;
+            sites::commit_change(state, tx, &project).await
+        };
+        if let Err(err) = removed.await {
+            tracing::warn!(%project, "could not remove old previews: {err}");
+        }
+    }
+    Ok(())
+}
+
+/// The preview of the `proposal` of `project`, as `viewer` may see it, who may read the project. `None` if it
+/// has none, or if the proposal is over.
+pub(crate) async fn of_proposal(
+    state: &AppState,
+    viewer: Option<&user::Model>,
+    project: &project::Model,
+    proposal: &ProposalId,
+) -> ApiResult<Option<SitePreview>> {
+    let Some(domains) = &state.hosting else {
+        return Ok(None);
+    };
+    #[derive(FromQueryResult)]
+    struct Row {
+        id: i64,
+        label: String,
+        commit_id: String,
+        active: bool,
+        everyone: bool,
+        waiting: bool,
+        trusted: bool,
+        closed: bool,
+        reason: Option<String>,
+        private_inputs: String,
+        open_inputs: String,
+    }
+    // What waits or failed counts for the head alone: nobody can approve another commit.
+    let sql = format!(
+        "SELECT d.id, e.label, d.commit_id, d.id IS e.active_id AS active,
+             {OPEN} AND NOT {} AS everyone, d.state = 'waiting' AS waiting, {TRUSTED} AS trusted, {} AS closed,
+             d.reason, d.private_inputs, e.open_inputs
+         FROM site_deployments d JOIN site_environments e ON e.id = d.environment_id
+             JOIN projects p ON p.id = e.project_id AND p.site_previews
+             JOIN proposals q ON q.id = e.proposal_id AND q.state IN ('draft', 'open')
+         WHERE e.proposal_id = ? AND (d.id IS e.active_id
+             OR (d.state IN ('waiting', 'failed') AND d.commit_id = {}))",
+        closed_input("d.private_inputs"),
+        closes("d.private_inputs"),
+        head("q.id")
+    );
+    let rows = Row::find_by_statement(statement(sql, [proposal.as_str().into()]));
+    let rows = rows.all(&state.db).await?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let can_maintain = match viewer {
+        Some(viewer) => can_maintain(&state.db, &project.id, viewer).await?,
+        None => false,
+    };
+    let mut preview = SitePreview {
+        online: None,
+        next: None,
+        can_maintain,
+    };
+    for row in rows {
+        if row.active {
+            let mut may_open = row.everyone;
+            if !may_open && let Some(viewer) = viewer {
+                let audience = OutputAudience::of(state, &project.id, &row.commit_id).await?;
+                let refusal = audience.refusal(&state.db, Some(&viewer.id)).await?;
+                may_open = refusal.is_none();
+            }
+            preview.online = may_open.then(|| OnlinePreview {
+                url: domains.url(Address::Preview(&row.label)),
+                commit_id: row.commit_id,
+            });
+            continue;
+        }
+        let inputs = if row.waiting {
+            let (inputs, open) = (&row.private_inputs, &row.open_inputs);
+            ClosingInputs::of(&state.db, viewer, &project.id, inputs, open).await?
+        } else {
+            ClosingInputs::default()
+        };
+        let commit = &row.commit_id;
+        preview.next = Some(NextPreview {
+            deployment: row.id,
+            reason: sites::reason_for(state, viewer, &project.id, commit, row.reason).await?,
+            commit_id: row.commit_id,
+            waiting: row.waiting,
+            // Also if nothing is in the way any more: the inputs alone are no reason then.
+            needs_approval: row.waiting && !(row.trusted && row.closed),
+            private_inputs: inputs.named,
+            hidden_inputs: inputs.hidden,
+        });
+    }
+    Ok(Some(preview))
+}
+
+/// The preview of a proposal, in the list of a project.
+#[treat::schema]
+pub struct ProposalSite {
+    /// The number of the proposal.
+    pub number: i64,
+    /// The address and the commit of what is online, if the viewer may open it.
+    pub url: Option<String>,
+    pub commit_id: Option<String>,
+    /// What became of the head of the proposal, if that isn't online.
+    pub next: Option<SiteDeploymentState>,
+    /// Why that failed, or why the viewer can't see that.
+    pub reason: Option<String>,
+}
+
+impl ProposalSite {
+    fn new(number: i64, preview: SitePreview) -> Self {
+        let (url, commit_id) = preview
+            .online
+            .map(|online| (online.url, online.commit_id))
+            .unzip();
+        let next = preview.next.as_ref().map(|next| match next.waiting {
+            true => SiteDeploymentState::Waiting,
+            false => SiteDeploymentState::Failed,
+        });
+        Self {
+            number,
+            url,
+            commit_id,
+            next,
+            reason: preview.next.and_then(|next| next.reason),
+        }
+    }
+}
+
+/// The previews of `project`, those of the newest proposals first, as `viewer` may see them.
+pub(super) async fn all(
+    state: &AppState,
+    viewer: &user::Model,
+    project: &project::Model,
+) -> ApiResult<Vec<ProposalSite>> {
+    #[derive(FromQueryResult)]
+    struct Row {
+        proposal_id: ProposalId,
+        number: i64,
+    }
+    let sql = "SELECT e.proposal_id, w.scoped_id AS number FROM site_environments e
+                   JOIN proposals q ON q.id = e.proposal_id JOIN work_items w ON w.id = q.work_item_id
+               WHERE e.project_id = ? ORDER BY w.scoped_id DESC";
+    let rows = Row::find_by_statement(statement(sql, [project.id.as_str().into()]));
+    let mut previews = Vec::new();
+    for Row {
+        proposal_id,
+        number,
+    } in rows.all(&state.db).await?
+    {
+        let preview = of_proposal(state, Some(viewer), project, &proposal_id).await?;
+        previews.extend(preview.map(|preview| ProposalSite::new(number, preview)));
+    }
+    Ok(previews)
+}
+
+/// A deployment that waits for a maintainer.
+#[derive(FromQueryResult)]
+struct Waiting {
+    id: i64,
+    environment: i64,
+    private_inputs: String,
+    open_inputs: String,
+    /// Of a preview: the proposal is a draft or open.
+    active: bool,
+    /// Of a preview: its commit is the head of the proposal.
+    is_head: bool,
+}
+
+impl Waiting {
+    /// The one for which `condition` holds, about the deployment `d`, its environment `e` and its proposal `q`.
+    async fn find(
+        txn: &impl ConnectionTrait,
+        project: &ProjectId,
+        condition: &str,
+        values: impl IntoIterator<Item = sea_orm::Value>,
+    ) -> Result<Option<Self>, DbErr> {
+        let sql = format!(
+            "SELECT d.id, e.id AS environment, d.private_inputs, e.open_inputs,
+                 q.id IS NULL OR (q.state IN ('draft', 'open') AND p.site_previews) AS active,
+                 q.id IS NULL OR d.commit_id IS {} AS is_head
+             FROM site_deployments d JOIN site_environments e ON e.id = d.environment_id
+                 JOIN projects p ON p.id = e.project_id LEFT JOIN proposals q ON q.id = e.proposal_id
+             WHERE d.state = 'waiting' AND e.project_id = ? AND {condition}",
+            head("q.id")
+        );
+        let values = std::iter::once(project.as_str().into()).chain(values);
+        let found = Self::find_by_statement(statement(sql, values));
+        found.one(txn).await
+    }
+
+    /// Refuses to show a preview of a proposal that is over or has another head.
+    fn check(&self) -> ApiResult<()> {
+        if !self.active {
+            return Err(ended());
+        }
+        if !self.is_head {
+            return Err(newer_commit());
+        }
+        Ok(())
+    }
+
+    /// Puts it online, unless it still waits for something else.
+    async fn release(&self, txn: &impl ConnectionTrait) -> Result<(), DbErr> {
+        let ready = format!(
+            "UPDATE site_deployments SET state = 'ready'
+             WHERE id = ? AND NOT (SELECT {} FROM site_deployments d
+                 JOIN site_environments e ON e.id = d.environment_id
+                 JOIN projects p ON p.id = e.project_id WHERE d.id = site_deployments.id)",
+            waits()
+        );
+        let ready = txn.execute_raw(statement(ready, [self.id.into()])).await?;
+        if ready.rows_affected() == 0 {
+            return Ok(());
+        }
+        let online = "UPDATE site_environments SET active_id = ?, renew = 0 WHERE id = ?";
+        let of = [self.id.into(), self.environment.into()];
+        txn.execute_raw(statement(online, of)).await?;
+        // A preview keeps no older ones.
+        let older = "DELETE FROM site_deployments WHERE state = 'ready' AND id <> ? AND environment_id = (
+                         SELECT id FROM site_environments WHERE id = ? AND proposal_id IS NOT NULL)";
+        let of = [self.id.into(), self.environment.into()];
+        txn.execute_raw(statement(older, of)).await?;
+        Ok(())
+    }
+}
+
+fn ended() -> ApiError {
+    ApiError::conflict("preview_ended", "This preview has ended.")
+}
+
+fn no_longer_waits() -> ApiError {
+    let text = "This site no longer waits. Look at the newest one.";
+    ApiError::conflict("stale_state", text)
+}
+
+fn newer_commit() -> ApiError {
+    let text = "The proposal has a newer commit. Look at it first.";
+    ApiError::conflict("stale_state", text)
+}
+
+/// Approves `commit`, the head of proposal `#number` that the maintainer was shown, and no other one: its
+/// preview goes online, unless it also waits for private inputs.
+#[treat::rpc(browser)]
+pub async fn show_preview(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    number: i32,
+    commit: String,
+) -> ApiResult<()> {
+    approve(state, viewer.user(), &path, number, &commit).await
+}
+
+pub(crate) async fn approve(
+    state: &AppState,
+    user: &user::Model,
+    path: &str,
+    number: i32,
+    commit: &str,
+) -> ApiResult<()> {
+    let project = maintained(state, user, path).await?;
+    if state.hosting.is_none() {
+        return Err(no_site());
+    }
+    let txn = write_txn(&state.db).await?;
+    let of = "q.work_item_id = (SELECT w.id FROM work_items w
+                  WHERE w.project_id = e.project_id AND w.scoped_id = ?) AND d.commit_id = ?";
+    let values = [number.into(), commit.into()];
+    let Some(waiting) = Waiting::find(&txn, &project.id, of, values).await? else {
+        let sql = format!(
+            "SELECT CASE WHEN EXISTS (
+                     SELECT 1 FROM site_environments e JOIN site_deployments d ON d.id = e.active_id
+                     WHERE e.proposal_id = q.id AND d.commit_id = ?1) THEN 1
+                 WHEN {} = ?1 THEN 0 END
+             FROM proposals q JOIN work_items w ON w.id = q.work_item_id
+             WHERE w.project_id = ?2 AND w.scoped_id = ?3",
+            head("q.id")
+        );
+        let of = [commit.into(), project.id.as_str().into(), number.into()];
+        return match scalar::<Option<bool>>(&txn, sql, of).await?.flatten() {
+            // Another maintainer was faster.
+            Some(true) => Ok(()),
+            // It had to make room, for example.
+            Some(false) => Err(no_longer_waits()),
+            None => Err(newer_commit()),
+        };
+    };
+    waiting.check()?;
+    let approve = "UPDATE site_deployments SET approved_by = ? WHERE id = ?";
+    let of = [user.id.as_str().into(), waiting.id.into()];
+    txn.execute_raw(statement(approve, of)).await?;
+    waiting.release(&txn).await?;
+    txn.commit().await?;
+    tracing::info!(project = path, number, commit, user = %user.id, "approved a preview");
+    sites::changed(state, &project.id).await
+}
+
+/// Lets everyone open the site of `deployment` although it has `inputs`, the private inputs that the maintainer
+/// was shown. They have to be able to read all of them. For production, that also counts for later sites, as
+/// people review what lands on trunk. The next commit of a proposal may be of someone who can't read them.
+#[treat::rpc(browser)]
+pub async fn publish_site(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    deployment: i64,
+    inputs: Vec<String>,
+) -> ApiResult<ProjectSites> {
+    publish(state, viewer.user(), &path, deployment, &inputs).await
+}
+
+pub(crate) async fn publish(
+    state: &AppState,
+    user: &user::Model,
+    path: &str,
+    deployment: i64,
+    inputs: &[String],
+) -> ApiResult<ProjectSites> {
+    let project = maintained(state, user, path).await?;
+    if state.hosting.is_none() {
+        return Err(no_site());
+    }
+    let txn = write_txn(&state.db).await?;
+    let waiting = Waiting::find(&txn, &project.id, "d.id = ?", [deployment.into()]).await?;
+    let waiting = waiting.ok_or_else(no_longer_waits)?;
+    waiting.check()?;
+    let (private, open) = (&waiting.private_inputs, &waiting.open_inputs);
+    let closing = ClosingInputs::of(&txn, Some(user), &project.id, private, open).await?;
+    if closing.hidden {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "private_inputs",
+            "Contains private inputs that you can't read.",
+        ));
+    }
+    if closing.named != inputs {
+        let text = "The private inputs of the site changed. Look at them again.";
+        return Err(ApiError::conflict("stale_state", text));
+    }
+    let allowed = serde_json::json!(closing.ids).to_string();
+    let production = "UPDATE site_environments SET open_inputs = (SELECT json_group_array(value) FROM (
+                          SELECT value FROM json_each(open_inputs) UNION SELECT value FROM json_each(?)))
+                      WHERE id = ? AND proposal_id IS NULL";
+    let of = [allowed.as_str().into(), waiting.environment.into()];
+    txn.execute_raw(statement(production, of)).await?;
+    let preview = "UPDATE site_deployments SET private_inputs = (
+                       SELECT json_group_array(value) FROM json_each(private_inputs)
+                       WHERE value NOT IN (SELECT value FROM json_each(?)))
+                   WHERE id = ? AND environment_id IN (
+                       SELECT id FROM site_environments WHERE proposal_id IS NOT NULL)";
+    let of = [allowed.into(), waiting.id.into()];
+    txn.execute_raw(statement(preview, of)).await?;
+    waiting.release(&txn).await?;
+    txn.commit().await?;
+    tracing::info!(project = path, deployment, ?inputs, user = %user.id, "published private inputs");
+    sites::changed(state, &project.id).await?;
+    sites::sites_of(state, user, &project).await
+}
+
+/// Switches the previews of the project at `path` on or off. Off gives their addresses up. On changes nothing
+/// by itself: a proposal gets a preview with its next check.
+#[treat::rpc(browser)]
+pub async fn set_previews(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    on: bool,
+) -> ApiResult<HostingSettings> {
+    let user = viewer.user();
+    let project = maintained(state, user, &path).await?;
+    if state.hosting.is_none() || project.parent_id.is_some() {
+        return Err(no_site());
+    }
+    let mut tx = state.registry.storage().write_tx().await?;
+    sqlx::query("UPDATE projects SET site_previews = ? WHERE id = ?")
+        .bind(on)
+        .bind(project.id.as_str())
+        .execute(&mut *tx)
+        .await?;
+    if !on {
+        let previews =
+            "DELETE FROM site_environments WHERE project_id = ? AND proposal_id IS NOT NULL";
+        sqlx::query(previews)
+            .bind(project.id.as_str())
+            .execute(&mut *tx)
+            .await?;
+    }
+    sites::commit_change(state, tx, &project.id).await?;
+    tracing::info!(project = path, user = %user.id, on, "switched previews");
+    sites::settings_of(state, user, &project).await
+}

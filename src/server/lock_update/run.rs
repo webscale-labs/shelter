@@ -143,6 +143,7 @@ pub(super) async fn execute_lock_update(
             contents: text,
             more: Vec::new(),
             updater: true,
+            by_hand: false,
         };
         let count = updated.len();
         let inputs = if count == 1 { "input" } else { "inputs" };

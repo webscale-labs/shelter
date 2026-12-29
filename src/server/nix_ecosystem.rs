@@ -569,6 +569,7 @@ async fn open_follows_cleanup(
         message,
         key,
         updater: false,
+        by_hand: true,
     };
     let to = SaveTo::NewProposal(project_row.default_bookmark.clone());
     let saved = file_edit::save(state, user, path, edit, to).await?;

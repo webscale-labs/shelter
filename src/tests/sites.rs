@@ -498,9 +498,8 @@ async fn only_what_everyone_may_open_is_online() {
     make_preview(&h.state, h.environment).await;
     assert!(h.is_unknown(PRODUCTION).await);
     assert_eq!(h.get(PREVIEW, "/").await, (200, "hello".to_owned()));
-    // What production may allow, a preview may not.
-    h.sql("UPDATE site_environments SET everyone = 1, open_inputs = '[\"a\"]'")
-        .await;
+    // The switch of production doesn't count for a preview.
+    h.sql("UPDATE site_environments SET everyone = 1").await;
     h.sql("UPDATE site_deployments SET private_inputs = '[\"a\"]'")
         .await;
     assert!(h.is_unknown(PREVIEW).await);

@@ -8,7 +8,8 @@
 //!    first step, and sets the cookie of a [`Pass`].
 //!
 //! A pass only says which session of Shelter the browser has. Each request looks up whether that is
-//! still live and may open the site.
+//! still live and may open the site. It works on the host that set it only: the browser gives it to
+//! whoever has the custom domain of a site later, who could else use it on the site's other host.
 //!
 //! Whoever may not open a site must not learn that there is one. So the first step looks the same for
 //! a host without a site, and the second one for a user who may not open it, also in time
@@ -31,7 +32,7 @@ use crate::AppState;
 use crate::server::ci_shelter_pins::OutputAudience;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::site_listener::host_name;
-use crate::server::sites::{self, Site};
+use crate::server::sites::{self, Address, Site};
 use crate::server::typeid::UserId;
 use crate::server::{access, api, auth};
 
@@ -177,7 +178,8 @@ struct Ticket {
     /// The SHA-256 of [`Attempt::secret`], in hex.
     state: String,
     next: String,
-    /// Whether the browser may have a worker or data of the time when everyone could open the site.
+    /// Whether the browser may have a worker or data of the host from before: of the time when everyone
+    /// could open the site, or of whatever a custom domain showed then.
     was_open: bool,
     made: Instant,
 }
@@ -214,22 +216,23 @@ impl SiteAccess {
         ticket.filter(|ticket| ticket.made.elapsed() < TICKET_KEPT)
     }
 
-    fn sign(&self, text: &str) -> blake3::Hash {
-        blake3::keyed_hash(&self.key, text.as_bytes())
+    /// The signature of `text` for `host`, which has no space.
+    fn sign(&self, host: &str, text: &str) -> blake3::Hash {
+        blake3::keyed_hash(&self.key, format!("{host} {text}").as_bytes())
     }
 
-    /// The value of the cookie of `pass`, made at the Unix time `now`.
-    fn seal(&self, pass: Pass, now: i64) -> String {
+    /// The value of the cookie of `pass` for `host`, made at the Unix time `now`.
+    fn seal(&self, pass: Pass, host: &str, now: i64) -> String {
         let ends = now + PASS_KEPT.as_secs() as i64;
         let text = format!("{}.{}.{ends}", pass.environment, pass.session);
-        format!("{text}.{}", self.sign(&text).to_hex())
+        format!("{text}.{}", self.sign(host, &text).to_hex())
     }
 
-    /// The pass that `sealed` holds, if it works at the Unix time `now`.
-    fn unseal(&self, sealed: &str, now: i64) -> Option<Pass> {
+    /// The pass that `sealed` holds, if it works on `host` at the Unix time `now`.
+    fn unseal(&self, sealed: &str, host: &str, now: i64) -> Option<Pass> {
         let (text, signature) = sealed.rsplit_once('.')?;
         // This comparison takes the same time for all signatures.
-        if self.sign(text) != blake3::Hash::from_hex(signature).ok()? {
+        if self.sign(host, text) != blake3::Hash::from_hex(signature).ok()? {
             return None;
         }
         let mut parts = text.split('.');
@@ -243,10 +246,10 @@ impl SiteAccess {
         })
     }
 
-    /// The pass of a request with `headers`.
-    pub(crate) fn pass(&self, headers: &HeaderMap, https: bool) -> Option<Pass> {
+    /// The pass of a request to `host` with `headers`.
+    pub(crate) fn pass(&self, headers: &HeaderMap, https: bool, host: &str) -> Option<Pass> {
         let sealed = cookie(headers, cookie_name(PASS_COOKIE, https))?;
-        self.unseal(sealed, unix_now())
+        self.unseal(sealed, host, unix_now())
     }
 }
 
@@ -544,13 +547,14 @@ async fn ticket(
         && may_view(state, &site, user).await?
     {
         // The host is exactly one of the database.
-        let url = domains.url(domains.address(&host));
+        let address = domains.address(&host);
+        let url = domains.url(address);
         let ticket = state.auth_runtime.site_access.keep(Ticket {
             environment: site.environment,
             session,
             state: asked.state.clone(),
             next: asked.next.clone(),
-            was_open: site.was_open,
+            was_open: site.was_open || matches!(address, Address::Custom(_)),
             made: Instant::now(),
             host,
         })?;
@@ -589,7 +593,7 @@ pub(crate) fn finish_sign_in(
             environment: ticket.environment,
             session: ticket.session,
         };
-        let sealed = access.seal(pass, unix_now());
+        let sealed = access.seal(pass, host, unix_now());
         set_cookie(&mut response, PASS_COOKIE, &sealed, PASS_KEPT, https)?;
         if ticket.was_open {
             let storage = HeaderValue::from_static("\"storage\"");
@@ -649,7 +653,7 @@ mod tests {
             session: SessionKey::from_bytes([3; 32]),
         };
         let (access, made) = (access(), 1_800_000_000);
-        let sealed = access.seal(pass, made);
+        let sealed = access.seal(pass, "a.test", made);
         let hours = 8 * 60 * 60;
         for (now, works) in [
             (made, true),
@@ -660,10 +664,12 @@ mod tests {
             (made - 61, false),
             (0, false),
         ] {
-            let given = access.unseal(&sealed, now);
+            let given = access.unseal(&sealed, "a.test", now);
             assert_eq!(given, works.then_some(pass), "{now}");
         }
-        assert_eq!(SiteAccess::new(&[2; 32]).unseal(&sealed, made), None);
+        assert_eq!(access.unseal(&sealed, "b.test", made), None);
+        let other = SiteAccess::new(&[2; 32]);
+        assert_eq!(other.unseal(&sealed, "a.test", made), None);
     }
 
     /// A new ticket of the session with the number `session`.
@@ -731,10 +737,11 @@ mod tests {
             environment: 7,
             session: SessionKey::from_bytes([3; 32]),
         };
-        let sealed = access.seal(pass, unix_now());
+        let sealed = access.seal(pass, "a.test", unix_now());
         let read = |cookies: String| {
             let value = HeaderValue::from_bytes(cookies.as_bytes()).unwrap();
-            access.pass(&HeaderMap::from_iter([(header::COOKIE, value)]), true)
+            let headers = HeaderMap::from_iter([(header::COOKIE, value)]);
+            access.pass(&headers, true, "a.test")
         };
         let ours = format!("{PASS_COOKIE}={sealed}");
         assert_eq!(

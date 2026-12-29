@@ -762,6 +762,7 @@ async fn index_push(
     let actor = wrote.then(|| proposals::indexer::Actor {
         op_seq: response.op_seq,
         user: caller.clone(),
+        by_hand: true,
     });
     if let Err(err) = proposals::indexer::index_project(state, project, actor).await {
         tracing::warn!(project = %project.key, "proposal indexing failed: {err}");

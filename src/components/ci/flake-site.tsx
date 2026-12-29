@@ -1,8 +1,10 @@
 "use client";
 
 import { type Reactive, useReactive } from "@treatjs/reactive";
+import { publishSite } from "$/site_previews";
 import { deploySite, projectSites, rollBackSite, type SiteDeployment } from "$/sites";
 import { useLoad, useTask } from "@/components/requests";
+import { ClosingInputs, FailureReason } from "@/components/site-notes";
 import { Time } from "@/components/time";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -85,26 +87,27 @@ export function FlakeSiteCard({ path, live }: { path: string; live: Reactive<num
                 )}
               </div>
               {deployment.state === "waiting" && (
-                <p>
-                  Contains private inputs
-                  {deployment.privateInputs.length > 0 && <>: <code className="font-mono">{deployment.privateInputs.join(", ")}</code></>}
-                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <ClosingInputs named={deployment.privateInputs} hidden={deployment.hiddenInputs} />
+                  {sites.canMaintain && !deployment.hiddenInputs && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      disabled={busy}
+                      onClick={() => void run(async () => setData(await publishSite(path, deployment.id, deployment.privateInputs)))}
+                    >
+                      Publish anyway
+                    </Button>
+                  )}
+                </div>
               )}
-              {deployment.reason !== null && <Reason text={deployment.reason} />}
+              {deployment.reason !== null && <FailureReason text={deployment.reason} />}
             </li>
           ))}
         </ul>
       )}
     </Card>
-  );
-}
-
-/** Why a deployment failed, with its `code`. */
-function Reason({ text }: { text: string }) {
-  return (
-    <p className="whitespace-pre-wrap wrap-anywhere">
-      {text.split("`").map((part, index) => (index % 2 === 1 ? <code key={index} className="font-mono">{part}</code> : part))}
-    </p>
   );
 }
 

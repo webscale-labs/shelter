@@ -1594,6 +1594,10 @@ fn write_detail(
         revision_label(proposal)
     )?;
     writeln!(out, "{url}")?;
+    let preview = detail.site_preview.as_ref();
+    if let Some(online) = preview.and_then(|preview| preview.online.as_ref()) {
+        writeln!(out, "Preview of {:.12}: {}", online.commit_id, online.url)?;
+    }
     if !detail.body.is_empty() {
         writeln!(out)?;
         for line in detail.body.lines() {

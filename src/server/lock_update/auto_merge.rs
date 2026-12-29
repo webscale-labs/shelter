@@ -555,6 +555,7 @@ mod tests {
                 message: "mine".into(),
                 key: file.into(),
                 updater: false,
+                by_hand: true,
             };
             let to = SaveTo::Proposal {
                 number,
@@ -708,6 +709,7 @@ mod tests {
             message: "more".into(),
             key: "more".into(),
             updater: false,
+            by_hand: true,
         };
         let to = SaveTo::Proposal {
             number,

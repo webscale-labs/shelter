@@ -3,6 +3,7 @@
 use super::ci_automation::{self as automation, Job, JobVm};
 pub(crate) use super::ci_automation::{queue_proposal, queue_trunk};
 use super::ci_graph::{BuildGraph, BuildGraphDelta, BuildGraphHead};
+use super::ci_manifest::Manifest;
 use super::ci_options::CiOptions;
 use super::ci_report::{CheckReport, CheckReportHead};
 use super::ci_shelter_pins::{self, OutputAudience, require_ci_output, withheld_inputs};
@@ -22,7 +23,7 @@ use jj_lib::backend::{CommitId, TreeValue};
 use jj_lib::repo::Repo as _;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
 use shelter_effects::checkout;
-use shelter_proto::runner::{BuildPlan, JobLimits, RunnerJobStatus};
+use shelter_proto::runner::{BuildPlan, JobLimits, RunnerJobStatus, SITE_NAR};
 use treat::extract::Extract;
 use treat::form::{ActionResult, ValidatedForm};
 
@@ -121,7 +122,7 @@ pub(super) mod guest {
     use std::path::Path;
     use std::time::Duration;
 
-    use shelter_proto::runner::{ReproOutcome, ScipBuild};
+    use shelter_proto::runner::{ReproOutcome, ScipBuild, SiteBuild, SiteExport};
 
     use super::{CacheAccess, CheckStatus, Checked, CiOptions, RunUpdates, Runner};
 
@@ -182,6 +183,10 @@ pub(super) mod guest {
         _: &str,
         _: &Path,
     ) -> anyhow::Result<()> {
+        match *guest {}
+    }
+
+    pub(crate) async fn export_site(guest: &PreparedGuest, _: &SiteBuild, _: &Path) -> SiteExport {
         match *guest {}
     }
 
@@ -1169,11 +1174,11 @@ pub(super) async fn run(
     let started = JobVm::start(state, runner, job, commit, access, Some(&updates)).await;
     let result = match started {
         Ok(Some(vm)) => {
-            let result = check_proposal(state, &vm, job, &updates).await;
+            let result = check_proposal(state, runner, &vm, job, &updates).await;
             vm.close().await;
             result
         }
-        Ok(None) => Ok(automation::Outcome::no_flake()),
+        Ok(None) => without_flake(state, job).await,
         Err(error) => Err(error),
     };
     // Without the updates' sender, who follows the run waits for what is stored.
@@ -1209,20 +1214,33 @@ pub(crate) async fn clear_reports(
     Ok(())
 }
 
+/// The end of the check `job` of a commit without a flake, which has no site either.
+async fn without_flake(state: &AppState, job: &Job) -> anyhow::Result<automation::Outcome> {
+    let mut outcome = automation::Outcome::no_flake();
+    let id = job.project_id.storage_id();
+    let snapshot = state.registry.snapshot_by_id(id).await?;
+    let (project, nothing) = (snapshot.project(), Manifest::default());
+    let (status, log) = (outcome.status, &mut outcome.log);
+    automation::finish_proposal_job(state, project, job, &nothing, status, None, log).await;
+    Ok(outcome)
+}
+
 /// Runs the checks, and builds the packages that the proposal changes to compare their closures
-/// with trunk's.
+/// with trunk's, and its site.
 async fn check_proposal(
     state: &AppState,
+    runner: &Runner,
     vm: &JobVm,
     job: &Job,
     updates: &RunUpdates,
 ) -> anyhow::Result<automation::Outcome> {
     let (guest, project) = (&vm.guest, &vm.checkout.project);
-    let (project_id, commit, system) = (&job.project_id, &job.commit_id, &*job.target_system);
+    let (commit, system) = (&job.commit_id, &*job.target_system);
     let evaluated = automation::evaluate(guest).await;
     let plan = match &evaluated {
         Ok((manifest, _)) => {
-            automation::plan_proposal(state, project, project_id, commit, manifest, system).await
+            let plan = || automation::plan_proposal(state, project, job, manifest);
+            automation::persist(plan).await?
         }
         Err(_) => BuildPlan::default(),
     };
@@ -1253,6 +1271,19 @@ async fn check_proposal(
     match evaluated {
         Ok((manifest, _)) => {
             automation::fail_on_eval_errors(&manifest, system, &mut checked.status, log);
+            let files = tempfile::Builder::new()
+                .prefix("proposal-")
+                .tempdir_in(runner.machine.scratch())?;
+            let mut site = None;
+            if let Some(build) = &plan.site
+                && checked.status == CheckStatus::Passed
+            {
+                let file = files.path().join(SITE_NAR);
+                site = Some((guest::export_site(guest, build, &file).await, file));
+            }
+            let (status, site) = (checked.status, site.as_ref());
+            automation::finish_proposal_job(state, project, job, &manifest, status, site, log)
+                .await;
         }
         // Nobody knows then whether trunk could be built.
         Err((status, message)) if checked.status == CheckStatus::Passed => {

@@ -670,7 +670,7 @@ fn describe(pins: &SourcePins) -> Vec<String> {
 }
 
 /// The `input` of a commit whose sources were fetched with credentials; else it is a project's ID.
-const SOURCE_FETCH: &str = "source_fetch";
+pub(crate) const SOURCE_FETCH: &str = "source_fetch";
 
 /// Stands in [`OutputAudience::private_inputs`] for an input that can't be told. It is no project's
 /// ID, and nobody can allow it.

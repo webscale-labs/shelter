@@ -50,6 +50,24 @@ quint run models/ci_jobs.qnt --max-samples 200000 --max-steps 40 \
 
 A new invariant needs a try with its rule broken in a copy of the model: if the simulation doesn't find that, it proves nothing.
 
+## Hosted sites
+
+[operations.md](../docs/operations.md#hosted-sites) is the guide for operators, and [nix-forge-phase9-plan.md](nix-forge-phase9-plan.md) has the design. In `src/server`:
+
+| Module | Has |
+| --- | --- |
+| `sites.rs` | environments and deployments: what a job deploys, what is online, the settings |
+| `site_previews.rs` | previews of proposals: whose commits go online by themselves, approvals, private inputs, limits |
+| `site_domains.rs` | custom domains: which names are allowed, and the answer to a proxy |
+| `site_listener.rs` | the second listener: which host gets which site, and each answer |
+| `site_access.rs` | who may open a site, and the sign-in on its host |
+| `site_files.rs`, `nar.rs` | the index of the files in a NAR, and the lookup of a path |
+
+- **Hosts:** the site listener has no route or session of Shelter, and the main listener refuses all hosts below the hosting domains. Decide what a host is with `Domains::address` only.
+- **Unknown and private look the same.** A host without a site must answer like one with a site that the caller may not open, also in time.
+- **A session of a site works on one host.** The cookie is signed for the host that set it. A custom domain can go to another server, which then gets the cookies of its readers.
+- **Proxies:** the examples in operations.md are for copying. After a change to one, run it: a private network namespace (`unshare -Urnm`) with a hosts file of its own lets the file run unchanged on port 443, with a local authority for the certificates.
+
 ## Database & Treat Sync Workflow
 
 Shelter defines its database models directly with SeaORM 2.0 (`#[sea_orm::model]`) under `src/server/entities/*.rs` and synchronizes tables non-destructively at server startup via `crate::server::db::sync_schema`.

@@ -25,7 +25,9 @@ shelter_hidden_packs the packs of each hidden ref
 shelter_clones       cached full-clone responses and the view each one answers
 shelter_large_clones full clones that are too large to cache
 shelter_archives     (project_id, archive_id): the source archives of releases
-Assets               pack files, clone snapshots, and release archives, one namespace per project
+shelter_site_nars    (project_id, nar_id): the hosted sites, with the size and the index of each
+Assets               pack files, clone snapshots, release archives, and hosted sites, one namespace
+                     per project
 ```
 
 * Storage is keyed by the project's 16-byte random `project_id`, not by its
@@ -38,6 +40,10 @@ Assets               pack files, clone snapshots, and release archives, one name
 * The rows of the SeaORM `projects` table follow each of these changes, also
   when the client has gone away. A project whose row can't be written is
   deleted again. After a stop in between, the next start repairs the rows.
+* A hosted site is one uncompressed NAR. Its index says where each file is, so a request reads a byte
+  range of the NAR, and nothing is unpacked. The NAR has a reference of its own (`SITES`), so a cleanup
+  of the binary cache never removes it. The tables `site_environments` and `site_deployments` say which
+  NAR is online at which address.
 * `ProjectConfig` holds the storage version (2), the object format, the
   default bookmark and description, the creation time and the `project_id`
   reported in `ProjectInfo`.

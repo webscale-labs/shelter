@@ -86,6 +86,8 @@ const MAX_QUEUED_EVALUATIONS: i64 = 32;
 ///   effects of its push up no more, as it has no runner. Of a check, that it ended because its last runner
 ///   was gone.
 /// - `report`: the test results of a check, see [`CheckReport`](super::ci_report::CheckReport).
+/// - `site_as_trunk`: of the check of a proposal, whether its plan found that it leaves the hosted site as trunk
+///   has it.
 pub(crate) const SCHEMA: &[&str] = &["CREATE TABLE IF NOT EXISTS sandbox_jobs (
      id INTEGER PRIMARY KEY AUTOINCREMENT,
      project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
@@ -127,6 +129,7 @@ pub(crate) const SCHEMA: &[&str] = &["CREATE TABLE IF NOT EXISTS sandbox_jobs (
      effect_secrets TEXT,
      effect_cert_key TEXT,
      cache_failures INTEGER NOT NULL DEFAULT 0,
+     site_as_trunk INTEGER,
      UNIQUE (project_id, kind, job_key)
  )",
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_queued ON sandbox_jobs (kind, id) WHERE status = 'queued'",
@@ -734,7 +737,7 @@ async fn try_store_outcome(
                 .await?;
             }
         }
-        if job.kind == JobKind::Trunk && state.hosting.is_some() {
+        if matches!(job.kind, JobKind::Trunk | JobKind::Proposal) && state.hosting.is_some() {
             sites::settle(&txn, job, outcome.status == CheckStatus::Passed).await?;
         }
     }
@@ -755,8 +758,8 @@ pub(super) async fn finished(state: &AppState, job: &Job) {
         )
         .await;
     }
-    if job.kind == JobKind::Trunk
-        && let Err(error) = sites::finished(state, &job.project_id).await
+    if matches!(job.kind, JobKind::Trunk | JobKind::Proposal)
+        && let Err(error) = sites::finished(state, job).await
     {
         // The next deployment removes what is left.
         tracing::warn!(
@@ -1145,13 +1148,10 @@ pub(super) async fn plan_builds(
                     &manifest.outputs,
                 )
                 .await;
-                plan.site = sites::plan_build(state, project, job, manifest).await?;
+                plan.site = sites::plan_build(state, project, job, manifest, None).await?;
             }
         }
-        JobKind::Proposal => {
-            let (id, commit) = (&job.project_id, &job.commit_id);
-            return Ok(plan_proposal(state, project, id, commit, manifest, system).await);
-        }
+        JobKind::Proposal => return plan_proposal(state, project, job, manifest).await,
         JobKind::Reproducibility => {
             let kind = job.effect_name.as_deref().unwrap_or(PACKAGES);
             let last = ci_repro::last_checks(&state.db, &job.project_id, system, kind).await?;
@@ -1281,6 +1281,30 @@ pub(super) async fn finish_trunk_job(
     .await
     .context("Could not keep the site")?;
     Ok(CheckStatus::Passed)
+}
+
+/// What follows the check `job` of a proposal that ended as `status`, on whichever runner: stores the site,
+/// which has no say in the status, and adds to the `log` why it couldn't.
+pub(super) async fn finish_proposal_job(
+    state: &AppState,
+    project: &Project,
+    job: &Job,
+    manifest: &Manifest,
+    status: CheckStatus,
+    site: Option<&(SiteExport, PathBuf)>,
+    log: &mut String,
+) {
+    if status != CheckStatus::Passed {
+        return;
+    }
+    let kept = persist(async || Ok(sites::ingest(state, project, job, manifest, site).await?));
+    if let Err(error) = kept.await {
+        let reason = format!("The site could not be stored: {error:#}");
+        let _ = write!(log, "\n\n{reason}");
+        if let Err(error) = sites::store_failure(state, job, &reason).await {
+            tracing::warn!(job = job.id, "could not say why a preview failed: {error}");
+        }
+    }
 }
 
 async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Result<Outcome> {
@@ -1448,25 +1472,37 @@ async fn build_bookmark(
 /// keeping proposal check runtime bounded.
 const MAX_PROPOSAL_PACKAGES: usize = 16;
 
-/// What a check of a proposal with `manifest` builds: the packages for `system` that differ from
-/// trunk's, in the order of the flake.
+/// The commit of trunk that the commit of `job` branched off, and what it evaluated to, if that is known.
+pub(super) async fn impact_manifest(
+    state: &AppState,
+    project: &Project,
+    job: &Job,
+) -> Option<(String, Manifest)> {
+    let snapshot = state.registry.snapshot(&project.key).await.ok()?;
+    let commit = snapshot.resolve(&job.commit_id).await.ok()?;
+    let base = impact_base(&snapshot, &commit).await.ok()?.hex();
+    // Also of a job that runs again: it has the evaluation of its last run, which holds for the commit.
+    let sql = "SELECT manifest FROM sandbox_jobs
+               WHERE project_id = ? AND commit_id = ? AND kind IN ('trunk', 'eval')
+                 AND status NOT IN ('error', 'superseded') AND manifest IS NOT NULL
+               ORDER BY id DESC LIMIT 1";
+    let of = [job.project_id.as_str().into(), base.as_str().into()];
+    let saved: Option<String> = scalar(&state.db, sql, of).await.ok()?;
+    Some((base, decode_stored_manifest(&saved?).ok()?))
+}
+
+/// What the check `job` of a proposal with `manifest` builds: the packages for its system that differ from
+/// trunk's, in the order of the flake, and the site if the proposal changes it.
 pub(super) async fn plan_proposal(
     state: &AppState,
     project: &Project,
-    project_id: &ProjectId,
-    commit: &str,
+    job: &Job,
     manifest: &Manifest,
-    system: &str,
-) -> BuildPlan {
-    let base = async {
-        let snapshot = state.registry.snapshot(&project.key).await.ok()?;
-        let commit = snapshot.resolve(commit).await.ok()?;
-        let base = impact_base(&snapshot, &commit).await.ok()?.hex();
-        let saved = saved_manifest_for_commit(&state.db, project_id.as_str(), &base).await;
-        saved.ok()?
-    };
+) -> anyhow::Result<BuildPlan> {
+    let system = job.target_system.as_str();
+    let base = impact_manifest(state, project, job).await;
     // Without the evaluation of the base, every package may have changed.
-    let changes = base.await.map(|before| compare(&before, manifest));
+    let changes = (base.as_ref()).map(|(_, before)| compare(before, manifest));
     let changed: HashSet<&str> = packages_to_build(manifest, changes.as_deref(), system, false)
         .into_iter()
         .collect();
@@ -1494,7 +1530,8 @@ pub(super) async fn plan_proposal(
             skipped.join(", ")
         );
     }
-    plan
+    plan.site = sites::plan_build(state, project, job, manifest, base.as_ref()).await?;
+    Ok(plan)
 }
 
 /// Stores the runtime closures of packages that a proposal check built, from what

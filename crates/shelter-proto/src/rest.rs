@@ -332,6 +332,21 @@ pub struct ProposalDetail {
     pub commits: Vec<ProposalCommit>,
     /// Merged groups in merge order, then the unmerged groups in merge order.
     pub groups: Vec<ProposalGroup>,
+    /// The hosted preview, if there is one.
+    pub site_preview: Option<SitePreview>,
+}
+
+/// The hosted preview of a proposal.
+#[derive(Clone, Debug, Deserialize)]
+pub struct SitePreview {
+    /// What is online, if the caller may open it.
+    pub online: Option<OnlinePreview>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct OnlinePreview {
+    pub url: Text,
+    pub commit_id: Text,
 }
 
 /// A commit of a proposal's stack.

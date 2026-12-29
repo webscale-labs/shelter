@@ -250,4 +250,42 @@ pub struct ProposalDetail {
     pub can_edit: bool,
     /// The caller wrote the proposal, so a review of theirs can only comment.
     pub viewer_is_author: bool,
+    /// The hosted preview of a draft or open proposal, if there is one.
+    pub site_preview: Option<SitePreview>,
+}
+
+/// The hosted preview of a proposal ([`site_previews`](crate::server::site_previews)).
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SitePreview {
+    /// What is online, if the caller may open it.
+    pub online: Option<OnlinePreview>,
+    /// What became of the head, if that isn't online.
+    pub next: Option<NextPreview>,
+    pub can_maintain: bool,
+}
+
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnlinePreview {
+    pub url: String,
+    pub commit_id: String,
+}
+
+/// A preview of the head that waits for a maintainer, or failed.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NextPreview {
+    pub deployment: i64,
+    pub commit_id: String,
+    pub waiting: bool,
+    /// It waits as no collaborator pushed the commit. Otherwise only its private inputs are in the way.
+    pub needs_approval: bool,
+    /// Why it failed, or why the caller can't see that. Visitors without an account get neither.
+    pub reason: Option<String>,
+    /// The private inputs that keep it from everyone and that the caller can read: projects, and
+    /// `source_fetch` for what the project's credentials fetched.
+    pub private_inputs: Vec<String>,
+    /// Whether there are others.
+    pub hidden_inputs: bool,
 }

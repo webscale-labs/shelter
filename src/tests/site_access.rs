@@ -911,6 +911,76 @@ async fn nothing_from_the_time_when_a_site_was_open_reads_it_later() {
     }
 }
 
+/// Alice may open both sites. Whoever controls the DNS of a custom domain later gets the cookies that her
+/// browser has for it.
+#[tokio::test]
+async fn a_sign_in_on_a_custom_domain_ends_with_it() {
+    const CUSTOM: &str = "www.example.com";
+    let h = Hosted::new().await;
+    let files = [("index.html", file(b"other"))];
+    let other = put_site(&h.f.state, "alice/other", Private, "other", &files).await;
+    set_owner(&h.f.state, "alice/other", &h.f.alice).await;
+    let assign = async |environment: i64| {
+        h.sql("UPDATE site_environments SET domain = NULL").await;
+        let sql = "UPDATE site_environments SET domain = ? WHERE id = ?";
+        execute(&h.f.state.db, sql, [CUSTOM.into(), environment.into()]).await;
+    };
+    assign(h.environment).await;
+    let url = format!("https://{CUSTOM}/");
+    let mut browser = h.browser_of(&h.f.alice).await;
+    let ticket = browser.ticket(&h, &url).await;
+    assert!(ticket.starts_with(&url), "{ticket}");
+    // Another server may have had the name before, and left a worker there.
+    let reply = browser.ask(&h, "GET", &ticket, PAGE).await;
+    assert_eq!(reply.headers["clear-site-data"], "\"storage\"");
+    assert_eq!(browser.open(&h, &url).await, secret());
+
+    let sealed = browser.cookie(CUSTOM, PASS).unwrap();
+    let script = async |host: &str, sealed: &str| {
+        let mut thief = Browser::default();
+        thief.put(host, PASS, sealed);
+        let url = format!("https://{host}/index.html");
+        thief.ask(&h, "GET", &url, SCRIPT).await.status.as_u16()
+    };
+    assert_eq!(script(CUSTOM, &sealed).await, 200);
+    // The site itself is still at its own host, for which this cookie is not.
+    assert_eq!(script(SITE, &sealed).await, 401);
+    let mut direct = h.browser_of(&h.f.alice).await;
+    assert_eq!(direct.open(&h, &page("/")).await, secret());
+    let own = direct.cookie(SITE, PASS).unwrap();
+    assert_eq!(script(SITE, &own).await, 200);
+    assert_eq!(script(CUSTOM, &own).await, 401);
+
+    // The domain moves to another site while a sign-in and a download are under way.
+    let large = download(&h, &browser, &format!("{url}large"), "203.0.113.1").await;
+    browser.cookies.get_mut(CUSTOM).unwrap().remove(PASS);
+    let late = browser.ticket(&h, &url).await;
+    assert_eq!(large.status(), StatusCode::OK);
+    let mut large = large.into_body().into_data_stream();
+    large.next().await.unwrap().unwrap();
+    assign(other).await;
+    assert_eq!(script(CUSTOM, &sealed).await, 401);
+    let opened = browser.open(&h, &late).await;
+    assert_eq!(opened, (200, "other".to_owned()));
+    pass(Duration::from_secs(2)).await;
+    let broken = async {
+        while let Some(piece) = large.next().await {
+            if piece.is_err() {
+                return true;
+            }
+        }
+        false
+    };
+    assert!(broken.await);
+
+    // Without a site, the name is like any other.
+    let sealed = browser.cookie(CUSTOM, PASS).unwrap();
+    assert_eq!(script(CUSTOM, &sealed).await, 200);
+    h.sql("UPDATE site_environments SET domain = NULL").await;
+    assert_eq!(script(CUSTOM, &sealed).await, 401);
+    assert_eq!(browser.open(&h, &url).await, unknown());
+}
+
 /// Behind nginx, all headers of an answer have to fit into 4 KiB.
 #[tokio::test]
 async fn every_step_of_a_sign_in_has_small_headers() {

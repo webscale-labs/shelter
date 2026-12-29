@@ -40,18 +40,18 @@ use crate::server::sites::{self, HostingSettings};
 use crate::server::storage::now_millis;
 
 /// A project whose site is hosted, a runner of its own, and what builds it.
-struct Hosted {
-    r: Runners,
-    runner: CreatedCiRunner,
-    vm: Arc<FakeVm>,
-    listener: Router,
+pub(super) struct Hosted {
+    pub(super) r: Runners,
+    pub(super) runner: CreatedCiRunner,
+    pub(super) vm: Arc<FakeVm>,
+    pub(super) listener: Router,
     /// The server as leah, an admin, uses it in a browser.
-    web: AppState,
-    context: Arc<treat::RequestContext>,
+    pub(super) web: AppState,
+    pub(super) context: Arc<treat::RequestContext>,
 }
 
 /// The flakes that the tests push, by the contents of `flake.nix`, with the derivation of their site.
-fn script() -> Script {
+pub(super) fn script() -> Script {
     let site = |name| manifest(&[("packages", "site", name)]);
     let mut manifests: HashMap<String, Value> = (1..=12)
         .map(|n| (format!("v{n}"), site(&*format!("site-{n}").leak())))
@@ -72,7 +72,7 @@ fn script() -> Script {
 }
 
 /// Hosts the sites of the server of `f`, whose project becomes public.
-async fn hosting(f: &mut ProjectFixture) -> Router {
+pub(super) async fn hosting(f: &mut ProjectFixture) -> Router {
     set_visibility(&f.state, f.path, Public).await;
     f.state.hosting = Some(domains());
     f.app = super::router(f.state.clone());
@@ -81,7 +81,7 @@ async fn hosting(f: &mut ProjectFixture) -> Router {
 
 /// The status and the page at `/` of the production site.
 async fn page(f: &ProjectFixture, listener: &Router) -> (u16, String) {
-    let label = "SELECT label FROM site_environments";
+    let label = "SELECT label FROM site_environments WHERE proposal_id IS NULL";
     let label: Option<String> = scalar(&f.state.db, label, []).await.unwrap();
     let host = format!("{}.sites.test", label.unwrap_or("none".into()));
     let reply = send(listener, "GET", "/", &[("host", &host)], Body::empty()).await;
@@ -90,11 +90,11 @@ async fn page(f: &ProjectFixture, listener: &Router) -> (u16, String) {
 }
 
 impl Hosted {
-    async fn new(path: &'static str) -> Self {
+    pub(super) async fn new(path: &'static str) -> Self {
         Self::with(path, script()).await
     }
 
-    async fn with(path: &'static str, script: Script) -> Self {
+    pub(super) async fn with(path: &'static str, script: Script) -> Self {
         let mut f = ProjectFixture::new(path).await;
         let listener = hosting(&mut f).await;
         let (mut web, _, context) = super::auth::signed_in_leah(&f.store).await;
@@ -110,7 +110,7 @@ impl Hosted {
         }
     }
 
-    async fn switch(&self, on: bool) -> ApiResult<HostingSettings> {
+    pub(super) async fn switch(&self, on: bool) -> ApiResult<HostingSettings> {
         let viewer = super::guard(&self.context, &self.web).await;
         sites::set_production(&self.web, viewer, self.r.f.path.into(), on).await
     }
@@ -123,7 +123,7 @@ impl Hosted {
     }
 
     /// Pushes a commit with `flake` to trunk, which queues its job.
-    async fn push(&self, seed: u8, flake: &str, parent: Option<&str>) -> String {
+    pub(super) async fn push(&self, seed: u8, flake: &str, parent: Option<&str>) -> String {
         self.push_files(seed, &[("flake.nix", flake)], parent).await
     }
 
@@ -138,7 +138,7 @@ impl Hosted {
     }
 
     /// Runs the next job of trunk, and those that only fill the cache. Gives what the VM did.
-    async fn run(&self) -> Vec<String> {
+    pub(super) async fn run(&self) -> Vec<String> {
         while let Some(job) = self.r.claim(&self.runner).await {
             self.execute(&self.runner, job, &self.vm).await;
         }
@@ -147,7 +147,12 @@ impl Hosted {
         calls
     }
 
-    async fn execute(&self, runner: &CreatedCiRunner, job: ClaimedJob, vm: &Arc<FakeVm>) {
+    pub(super) async fn execute(
+        &self,
+        runner: &CreatedCiRunner,
+        job: ClaimedJob,
+        vm: &Arc<FakeVm>,
+    ) {
         let active = Arc::new(AtomicU32::new(1));
         execute_job(&self.r.client(runner), vm, &active, job).await;
     }
@@ -156,12 +161,12 @@ impl Hosted {
         page(&self.r.f, &self.listener).await
     }
 
-    async fn shows(&self, text: &str) {
+    pub(super) async fn shows(&self, text: &str) {
         assert_eq!(self.page().await, (200, text.to_owned()));
     }
 
     /// Production as `GET sites` gives it.
-    async fn production(&self) -> Value {
+    pub(super) async fn production(&self) -> Value {
         let (status, sites) = self.r.f.get(&self.r.f.bob, "sites").await;
         assert_eq!(status, StatusCode::OK, "{sites}");
         sites["production"].clone()
@@ -178,12 +183,12 @@ impl Hosted {
             .collect()
     }
 
-    async fn count(&self, table: &str) -> i64 {
+    pub(super) async fn count(&self, table: &str) -> i64 {
         let sql = format!("SELECT count(*) FROM {table}");
         scalar(&self.r.f.state.db, sql, []).await.unwrap().unwrap()
     }
 
-    async fn sql(&self, sql: &str) {
+    pub(super) async fn sql(&self, sql: &str) {
         execute(&self.r.f.state.db, sql, []).await;
     }
 
@@ -766,7 +771,7 @@ async fn ten_deployments_stay_and_the_oldest_go_first() {
 }
 
 /// The result of a job whose flake evaluated to `manifest`.
-fn passed(manifest: &Value) -> CompleteRequest {
+pub(super) fn passed(manifest: &Value) -> CompleteRequest {
     let mut passed = CompleteRequest::new(RunnerJobStatus::Passed, String::new());
     passed.manifest_json = Some(manifest.to_string());
     passed
@@ -1267,7 +1272,7 @@ async fn a_config_has_at_most_64_kib() {
 }
 
 /// A static x86-64 program that makes a directory, as the sandbox's shell can only write files.
-const MKDIR: &[u8] =
+pub(super) const MKDIR: &[u8] =
     b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x02\0\x3e\0\x01\0\0\0\x78\0\x40\0\0\0\0\0\
     \x40\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x40\0\x38\0\x01\0\0\0\0\0\0\0\
     \x01\0\0\0\x05\0\0\0\0\0\0\0\0\0\0\0\0\0\x40\0\0\0\0\0\0\0\x40\0\0\0\0\0\

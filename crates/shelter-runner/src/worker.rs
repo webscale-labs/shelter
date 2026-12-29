@@ -766,8 +766,15 @@ impl Run<'_> {
             status = failure.status;
             let _ = write!(log, "\n\nThe checks passed, but: {}", failure.message);
         }
+        let mut site = None;
+        if let Some(build) = &plan.site
+            && status == RunnerJobStatus::Passed
+        {
+            site = Some(self.site(build).await);
+        }
         Ok(CompleteRequest {
             status,
+            site,
             log_tail: log,
             report_json: check.report_json,
             graph_json: check.graph_json,

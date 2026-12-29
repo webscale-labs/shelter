@@ -63,13 +63,15 @@ At most 64 KiB, a regular file, unknown keys are errors. It is read on the serve
 | --- | --- | --- |
 | Built from | the default bookmark, after its job passed | the head of an open or draft proposal, after its check passed |
 | Runner | the server, the project's own runners, or one that an admin allowed to run effects (`ci_runners::TRUSTED`) | any runner of the project |
-| Goes live | by itself | by itself if a collaborator pushed the commit, else after "Show preview" |
+| Goes live | by itself | by itself if someone who has a role when the check ends pushed the commit, else after "Show preview" |
 | Bytes come from | that job's own upload | that job's own upload |
 
 * **Production never uses the bytes of the binary cache.** The cache keeps the first NAR of a store path (`put_nar`, `cache_storage.rs:122`), whichever runner sent it.
 * While production is on, trunk jobs for the site's system go only to trusted runners. This is one more condition in `may_take_job` (`ci_runners.rs:497`), like the one for private inputs. Without a trusted runner, production can't be switched on. If the last one goes away, trunk jobs wait, as they do today when a system loses its runner.
 * The trust is checked again when the job ends.
-* Who pushed is `proposal_revisions.actor_id` of a revision with that head. An unknown actor counts as an outsider. A collaborator who pushes on top of an outsider's commits vouches for all of them.
+* Who pushed is in the table `site_pushes`, which has only pushes and edits made by hand. `proposal_revisions.actor_id` is no proof: it also names who opened a proposal from an outsider's bookmark, who merged a part, and for whom the server updated a pin. Without a row, the commit is an outsider's. A collaborator who pushes on top of an outsider's commits vouches for all of them.
+* A preview that waits never goes online by itself, even if whoever pushed it gets a role later. Only the head gets a preview: a late check of an older commit shows nothing.
+* On several systems, the preview is that of production's system, else of the server's own, else of the first one.
 * The other deploy bookmarks and wikis have no site. A wiki has no CI, and hosting refuses every subproject.
 
 ## Data
@@ -85,7 +87,7 @@ CREATE TABLE IF NOT EXISTS site_environments (
   domain TEXT UNIQUE,                  -- custom, production only
   system TEXT NOT NULL,                -- whose job builds the site
   everyone INTEGER NOT NULL DEFAULT 0,
-  open_inputs TEXT NOT NULL DEFAULT '[]', -- private inputs that a maintainer allowed for everyone
+  open_inputs TEXT NOT NULL DEFAULT '[]', -- private inputs that a maintainer allowed for production
   active_id INTEGER REFERENCES site_deployments (id) ON DELETE SET NULL,
   was_open INTEGER NOT NULL DEFAULT 0, -- everyone could open it once, so browsers may have a worker
   hosted INTEGER NOT NULL DEFAULT 1,   -- whether this server hosts sites, set when it starts
@@ -110,6 +112,14 @@ CREATE TABLE IF NOT EXISTS site_deployments (
   approved_by TEXT REFERENCES users (id) ON DELETE SET NULL,
   created_at INTEGER NOT NULL
 );
+
+-- Who pushed a commit by hand, and so vouches for its preview.
+CREATE TABLE IF NOT EXISTS site_pushes (
+  project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+  commit_id TEXT NOT NULL,
+  user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  PRIMARY KEY (project_id, commit_id, user_id)
+) WITHOUT ROWID;
 
 -- In storage.rs, like shelter_nars. Owns the asset reference SITES.
 CREATE TABLE IF NOT EXISTS shelter_site_nars (
@@ -139,11 +149,11 @@ Plus `projects.site_previews` (`bool`, off).
 
 * **At the end of a job** (`try_store_outcome`, `ci_automation.rs:638`), `sites::settle` runs in the same transaction:
   1. If the job didn't pass, or a newer push has passed (`ci_effects::newer_push`), its row goes. So an older build that ends late can't replace a newer one.
-  2. A job that passed without its site, for example because production went on meanwhile, runs once more. If it still has none, a failed deployment says so.
+  2. A job that passed without its site, for example because production went on meanwhile, runs once more. If it still has none, a failed deployment says so. For a preview, two checks of the same head share that one extra run. A site that could not be stored fails at once, with the reason.
   3. The row becomes `waiting` or `ready`. A `ready` one becomes `active_id`.
-* **Unchanged site.** If the newest `ready` deployment has the same store path and the same `spa`, the job sends no NAR and nothing changes. Two exceptions: "Deploy trunk" always takes a new upload, and a site that a private input closes to everyone is sent again, as the input may be gone. A proposal that doesn't change the site gets no preview.
+* **Unchanged site.** If the newest `ready` deployment has the same store path and the same `spa`, the job sends no NAR and nothing changes. Two exceptions: "Deploy trunk" always takes a new upload, and a site that a private input closes to everyone is sent again, as the input may be gone. A proposal that doesn't change the site gets no preview. Its plan decides that once, and the job keeps it in `sandbox_jobs.site_as_trunk`, as trunk may move or be evaluated again before the check ends.
 * **Rollback** sets `active_id` to an older `ready` deployment. It holds until a push changes the site or someone presses "Deploy trunk", and ends a "Deploy trunk" that still runs.
-* **A failed site doesn't fail the job.** The packages are fine. The card and the preview show the reason.
+* **A failed site doesn't fail the job.** The packages are fine. The card and the preview show the reason. It can have what the build printed, so visitors without an account see only that the preview failed.
 
 ## Who can open a site
 
@@ -153,9 +163,9 @@ One function, `site_access::may_view`:
 | --- | --- |
 | Production, public project or "Everyone" on | everyone |
 | Production, otherwise | who can read the project (`access::may_read`) |
-| Preview | who can read the project **and** may see the CI output of that commit (`OutputAudience::refusal`). For public projects without private inputs, everyone. |
+| Preview | who can read the project **and** may see the CI output of that commit (`OutputAudience::refusal`). For public projects, everyone, if the site has no private input or a maintainer published it anyway. |
 
-* **Private inputs.** A site that everyone can open may hold the source of a private input. If everyone could otherwise open the site, a new deployment with a private input that is not in `open_inputs` becomes `waiting`, and the old one stays live. A maintainer who can read that input allows it by name. If they can't read it, the page says so without its name.
+* **Private inputs.** A site that everyone can open may hold the source of a private input. If everyone could otherwise open the site, a new deployment with a private input that is not in `open_inputs` becomes `waiting`, and the old one stays live. Until then, nobody sees the new one, also not those who can read the input. A maintainer who can read that input allows it by name. If they can't read it, the page says so without its name. For production, that also counts for later deployments, as people review what lands on trunk. For a proposal it counts for that commit only, which its deployment keeps by leaving the input out of its `private_inputs`: whoever pushes the next one may not be able to read the input.
 * A deployment keeps all pinned projects. Which of them are private now is looked up on each request and at the end of a job, so a site also closes when its input becomes private or is deleted. A new deployment that still pins a deleted input waits until the lock file changes, because nobody can allow an unknown input. If a project becomes public, a site with an input that nobody allowed stays with its readers.
 * Readers of the project get no such check. They can already download the same bytes from the binary cache (`agent-docs/nix-cache.md`).
 * An answer of `may_view` is kept for 30 seconds. So a lost role, a ban, or a private project closes the site within 30 seconds.
@@ -177,7 +187,7 @@ The Shelter session never reaches a hosted domain.
 | Ticket in logs or referrers | The site listener logs paths without the query. The answers have `Referrer-Policy: no-referrer` and `no-store`. |
 | Sign-out, ban, lost role | The site cookie is signed, names the Shelter session, and lasts 8 hours. Each request checks that the session is still live, and `may_view`. |
 
-The cookie is signed with a key derived from the auth key, like `challenge_key` in `AuthRuntime`. Nothing is stored for it. Only page loads are redirected. Other requests without a session get `401`.
+The cookie is signed with a key derived from the auth key, like `challenge_key` in `AuthRuntime`. Nothing is stored for it. It works only on the host that set it: whoever gets a custom domain later also gets the cookies that browsers have for it. Only page loads are redirected. Other requests without a session get `401`.
 
 If `--origin` has no `https`, as in development, the same cookies come without `Secure` and `__Host-`.
 
@@ -228,7 +238,7 @@ The server refuses to start if one of the hosting domains and the host of `--ori
 
 **Neighbours.** All previews share a domain, so for a browser they are the same site, and `SameSite` doesn't separate them. A site that not everyone may open therefore refuses requests with `Sec-Fetch-Site: same-site` or `cross-site`, unless they load a page in a tab (`navigate`, `document`, `GET`). Otherwise one preview could load the scripts of another with the reader's cookie.
 
-**Service workers.** Only production that everyone may open gets them. A worker could show a page after the reader lost access, or an old commit. So all other hosts answer requests with `Service-Worker: script` with a script that unregisters the worker. That ends one from the time when a site was open. It could still read files before that, with the reader's cookie. So a sign-in to a site that was ever open to everyone (`site_environments.was_open`) also sends `Clear-Site-Data: "storage"`, and a site that is open now ends the site session of a browser.
+**Service workers.** Only production that everyone may open gets them. A worker could show a page after the reader lost access, or an old commit. So all other hosts answer requests with `Service-Worker: script` with a script that unregisters the worker. That ends one from the time when a site was open. It could still read files before that, with the reader's cookie. So a sign-in to a site that was ever open to everyone (`site_environments.was_open`), and each sign-in on a custom domain, which another server may have had before, also sends `Clear-Site-Data: "storage"`, and a site that is open now ends the site session of a browser.
 
 ## What a NAR may hold
 
@@ -246,10 +256,10 @@ The server refuses to start if one of the hosting domains and the host of `--ori
 | NAR of a site | 256 MiB, like a rebuild's | `failed` |
 | Files, folders and links | 20,000 | `failed` |
 | A path | 1,024 bytes | `failed` |
-| Sites of a project together | 2 GiB | waiting ones go first, then old production ones, then the previews built longest ago. The active production site stays. If that is not enough: `failed` |
+| Sites of a project together | 2 GiB | waiting ones go first, then old production ones, then previews, those that are offline first and then those built longest ago. The active production site stays. If that is not enough: `failed` |
 | Kept for rollback | 10 production deployments | the oldest go |
 | Kept for a preview | the active one, and the newest that waits or failed | |
-| Previews of a project | 50 | the one built longest ago goes |
+| Previews of a project | 50 | offline ones go first, then the one built longest ago. Its address stays. An outsider's waiting preview replaces none that is online |
 | Preview of a closed or merged proposal | offline at once, deleted after 7 days | |
 | Responses over 64 KiB at once, to visitors | 256 in all, 64 for each site, 32 for each client address (IPv6: each /64 network) | wait up to 30 seconds, then `503`, `Retry-After: 10` |
 | The same, to signed-in readers (slice 4) | places of their own | the same |
@@ -288,21 +298,22 @@ Project, section **Hosting**, for maintainers:
 | Switch | Production |
 | Link | `https://web-k3f9x2ab7q.example.org` |
 | Choice | Open to: Readers of the project · Everyone |
-| Field, for server admins | Custom domain |
+| Field for server admins, read only for other maintainers | Custom domain |
 | Under it, once saved | CNAME to `web-k3f9x2ab7q.example.org` |
 | Switch | Previews |
 
-Switching production on starts trunk's checks (`run_trunk_checks`), which builds the site.
+Switching production on starts trunk's checks (`run_trunk_checks`), which builds the site. Switching previews on builds nothing: a proposal gets one with its next check. Off asks first.
 
 Everything else:
 
 | Place | Text |
 | --- | --- |
-| Flake page, card **Site** | the link, the commit, the time; earlier ones with "Roll back"; "Deploy trunk" |
+| Flake page, card **Site** | the link, to the custom domain if there is one, the commit, the time; earlier ones with "Roll back"; "Deploy trunk" |
 | Proposal header | "Preview" (link); "Preview of `1a2b3c4d`" if the head is newer; "Preview failed" with the reason |
 | Proposal, outsider's commit | "Preview waits for a maintainer"; maintainers get "Show preview" |
 | Waiting for inputs | "Contains private inputs: `alice/secret-lib`"; button "Publish anyway" |
-| Hosting off, dialog | "Turn off hosting? The site goes offline and its address is given up." |
+| Hosting off, dialog | "Turn off hosting? The site goes offline and its address is given up." With a custom domain: "… its address and example.org are given up." |
+| Previews off, dialog | "Turn off hosting? The previews go offline and their addresses are given up." |
 | Visibility dialog, added line | "Its site stays open to everyone." |
 
 A change calls `state.live.touch`, so that open pages update.
@@ -311,7 +322,7 @@ A change calls `state.live.touch`, so that open pages update.
 
 | Where | Text |
 | --- | --- |
-| No such package | Trunk has no package `site`. |
+| No such package | Trunk has no package `site`. Or: The proposal has no package `site`. |
 | Not a folder | The package `site` is a file, not a folder. |
 | Outside link | `assets/logo.svg` links to another store path. Copy the file into the output, for example with `cp -L`. |
 | Too large | The site has 310 MiB. The limit is 256 MiB. |
@@ -320,6 +331,8 @@ A change calls `state.live.touch`, so that open pages update.
 | `shelter.toml` | `shelter.toml`: unknown key `sites`. |
 | Switching on | No runner of this project may deploy. Allow one to run effects, or add one for the project. |
 | Approval too late | The proposal has a newer commit. Look at it first. |
+| Inputs that the maintainer can't read | Contains private inputs that you can't read. |
+| Stale page | This site no longer waits. Look at the newest one. Or: The private inputs of the site changed. Look at them again. |
 | Domain taken | This domain belongs to another site. |
 | Domain not allowed | Use a full domain name that is not below Shelter's own domains. |
 | Page: unknown host, or no right to open the site, after a sign-in to Shelter | No site at this address. |
@@ -378,7 +391,7 @@ Each one can land by itself. Hosting is off until the server has its three optio
 
 ### 5. Previews
 
-* `plan_proposal`, `ci::check_proposal` and `Worker::proposal` export the site after a passed check. `sites.rs`: approval, cleaning (hourly, and after each deployment). `proposals/dto.rs` and the proposal header.
+* `plan_proposal`, `ci::check_proposal` and `Worker::proposal` export the site after a passed check. `RUNNER_PROTOCOL` 6, as an older runner would never send a preview. `site_previews.rs`: approval, cleaning (hourly, and after each deployment). `proposals/dto.rs` and the proposal header.
 * **Check:** a collaborator's commit goes live; an outsider's waits; the next push waits again while the approved one is served; an approval of an older commit is refused; a commit without site changes gives no preview; closing ends it at once, reopening brings it back; the limits remove the right ones.
 
 ### 6. Custom domains and operations
@@ -525,7 +538,7 @@ With `shelter.example.com`, `previews.example.com` and `sites.example.com`, all 
 
 ### Development
 
-`npm run dev -- --sites-listen 127.0.0.1:7071 --preview-domain preview.localhost --site-domain site.localhost`. Links then use `http` and the port. Browsers that don't resolve `*.localhost` need entries in `/etc/hosts`.
+`npm run dev -- --origin http://localhost:3000 --sites-listen 127.0.0.1:7071 --preview-domain preview.localhost --site-domain site.localhost`. Links then use `http` and the port. Browsers that don't resolve `*.localhost` need entries in `/etc/hosts`.
 
 ## Risks that stay
 

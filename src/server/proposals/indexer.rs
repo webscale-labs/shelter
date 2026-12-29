@@ -101,6 +101,7 @@ use crate::server::nix_ecosystem;
 use crate::server::num::saturating_i64;
 use crate::server::project::Project;
 use crate::server::repo::snapshot::Snapshot;
+use crate::server::site_previews;
 use crate::server::storage::ProjectPath;
 use crate::server::subprojects::is_wiki;
 use crate::server::typeid::{ProjectId, ProposalId, ProposalRevisionId, UserId};
@@ -120,6 +121,10 @@ pub async fn lock(project_id: &ProjectId) -> tokio::sync::OwnedMutexGuard<()> {
 pub struct Actor {
     pub op_seq: u64,
     pub user: UserId,
+    /// They moved the refs of the operation themselves, with a push or an edit, and so vouch for the
+    /// commits ([`site_previews::note_pushes`]). Not for a merge, which rebases the rest of a proposal, nor for
+    /// what this server wrote in their name.
+    pub by_hand: bool,
 }
 
 /// Indexes the operations of `project` after its cursor (see the module documentation).
@@ -245,6 +250,19 @@ async fn index_locked_with(
     project.refresh().await?;
     merge::recover(state, project, project_id).await?;
     let current = project.current_op();
+    // First, so that no check of the commits ends before. Whatever indexed the operation already.
+    if let Some(actor) = actor.filter(|actor| actor.by_hand)
+        && state.hosting.is_some()
+        && !is_wiki(project.key.as_str())
+    {
+        let op = match actor.op_seq == current.seq {
+            true => Some(current.clone()),
+            false => project.read_op(actor.op_seq).await?.map(Arc::new),
+        };
+        if let Some(op) = op {
+            site_previews::note_pushes(&state.db, project_id, &op, &actor.user).await?;
+        }
+    }
     let Some(row) = project::Entity::find_by_id(project_id.clone())
         .one(&state.db)
         .await?

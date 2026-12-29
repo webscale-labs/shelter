@@ -609,6 +609,7 @@ fn start_loops(state: AppState, project_idle: Duration, vuln_feeds: Option<Feeds
     server::ci_debug::spawn_janitor(state.clone());
     server::ci_runner_api::spawn_lease_reaper(state.clone());
     server::ci_repro::spawn_janitor(state.clone());
+    server::site_previews::spawn_janitor(state.clone());
     server::settings_deletion::spawn_due_janitor(state.clone());
     server::lock_update::schedule::spawn_scheduler(state.clone());
     server::proposals::pins::spawn_updater(state.clone());

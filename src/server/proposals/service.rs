@@ -91,6 +91,7 @@ use crate::server::push::{Authority, Checked, Proof, PushContext};
 use crate::server::reads;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::signing::{CommitSignature, KeyRing};
+use crate::server::site_previews;
 use crate::server::storage::ProjectPath;
 use crate::server::subprojects;
 use crate::server::typeid::{
@@ -521,7 +522,7 @@ pub(crate) async fn advance_projects_row(state: &AppState, project: &Project) {
 
 /// Moves the proposal ref `name` from `expected` to `head` (`None`: deletes it), with `pins` and
 /// `packs`. A failed publish may still have written its operation: when the ref is at `head`
-/// anyway, that operation is the result.
+/// anyway, the operation that moved it there is the result, and not a later one of someone else.
 async fn publish_ref(
     state: &AppState,
     project: &Project,
@@ -533,6 +534,7 @@ async fn publish_ref(
     description: String,
 ) -> ApiResult<u64> {
     let update = rows::ref_update(pb::RefKind::Proposal, name, expected, head);
+    let before = project.current_op().seq;
     match publish_packs(state, project, vec![update], pins, packs, description).await {
         Ok(seq) => Ok(seq),
         Err(err) => {
@@ -542,11 +544,21 @@ async fn publish_ref(
             let current = project.current_op();
             let view = current.view.clone().unwrap_or_default();
             let at = rows::view_target(&view, pb::RefKind::Proposal, name);
-            if at == head.map(rows::normal).as_ref() {
-                Ok(current.seq)
-            } else {
-                Err(err)
+            if at != head.map(rows::normal).as_ref() {
+                return Err(err);
             }
+            for seq in (before + 1..=current.seq).rev() {
+                let op = project.read_op(seq).await?;
+                let moved = op.is_some_and(|op| {
+                    let mut changes = op.changes.iter();
+                    changes
+                        .any(|change| change.kind() == pb::RefKind::Proposal && change.name == name)
+                });
+                if moved {
+                    return Ok(seq);
+                }
+            }
+            Err(err)
         }
     }
 }
@@ -832,7 +844,7 @@ pub async fn create(
                 }
                 let caller = auth::active_user(&state, &caller.id).await?;
                 let proof = Proof::Checked(checked.as_ref());
-                let created = create_locked(&state, &caller, &target, input, proof).await;
+                let created = create_locked(&state, &caller, &target, input, proof, true).await;
                 created.map(Some)
             })
             .await?
@@ -846,13 +858,15 @@ pub async fn create(
 
 /// [`create`] for a caller that holds the [`indexer::lock`] of `target`, with packs that `proof` is
 /// for; gives the number of the proposal. An error means that there is none, unless its rows couldn't be deleted either; then
-/// the next run of the indexer deletes them.
+/// the next run of the indexer deletes them. `by_hand` says whether the caller vouches for the commits that they
+/// bring ([`indexer::Actor::by_hand`]).
 pub(super) async fn create_locked(
     state: &AppState,
     caller: &user::Model,
     target: &Target,
     input: CreateProposal,
     proof: Proof<'_>,
+    by_hand: bool,
 ) -> ApiResult<i32> {
     let name = title(&input.title)?;
     let body = description(input.body)?;
@@ -923,6 +937,8 @@ pub(super) async fn create_locked(
     let actor = Actor {
         op_seq: seq,
         user: caller.id.clone(),
+        // Someone else may have pushed the bookmark, with the current operation.
+        by_hand: by_hand && proposal.source_kind == ProposalSourceKind::Anonymous,
     };
     index(state, project, &target.row.id, Some(&actor)).await;
     pin_latest(state, project, &proposal.id, number).await;
@@ -2298,6 +2314,7 @@ pub async fn detail<'a>(
         })
         .unwrap_or_default();
     let cut_issues = evaluation.partition.iter().flat_map(|found| &found.issues);
+    let site_preview = site_previews::of_proposal(state, caller, &target.row, &proposal.id).await?;
     Ok(ProposalDetail {
         proposal: summary(&target.row.path, &inputs.rules, &loaded, &names, &issues),
         fork_commit_id,
@@ -2324,6 +2341,7 @@ pub async fn detail<'a>(
         valid_cuts,
         can_edit,
         viewer_is_author: caller.is_some_and(|caller| proposal.author_id == caller.id),
+        site_preview,
     })
 }
 

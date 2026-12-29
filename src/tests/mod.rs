@@ -50,6 +50,8 @@ mod server_signing;
 mod signing;
 mod site_access;
 mod site_deployments;
+mod site_domains;
+mod site_previews;
 pub(crate) mod sites;
 mod subproject_proposals;
 mod subproject_roles;
@@ -169,6 +171,7 @@ use crate::routes::route_5c9c9d4901ff4309 as server_signing_keys;
 use crate::routes::route_9ae973036ae869cc as rest_project;
 use crate::routes::route_68c094e6538192c1 as site_sign_in;
 use crate::routes::route_02809f5bc2684887 as protocol_projects;
+use crate::routes::route_df4d138fe04a3c50 as site_custom_domain;
 use crate::routes::route_f0511d686b7de4b2 as healthz;
 
 const DATABASE: &str = "shelter.db";
@@ -846,6 +849,10 @@ fn router(state: AppState) -> Router {
                 let caller = caller::<ReadCaller>(&state, &parts).await?;
                 Ok::<_, Response>(server_signing_keys::get::handler(State(state), caller).await)
             }),
+        )
+        .route(
+            "/api/v1/sites/custom-domain",
+            routing::get(site_custom_domain::get::handler),
         )
         .route(
             "/api/v1/sites/sign-in",

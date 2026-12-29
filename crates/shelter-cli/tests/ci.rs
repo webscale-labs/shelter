@@ -90,7 +90,12 @@ impl Server {
             "deployments": deployments.map(|(id, state)| deployment(id, state)),
         });
         let production = Some(production).filter(|_| self.online != 0);
-        json!({ "production": production, "canMaintain": true })
+        let previews = json!([
+            { "number": 7, "url": "https://web-7-x.example.net", "commitId": "7".repeat(40),
+              "next": "waiting", "reason": null },
+            { "number": 4, "url": null, "commitId": null, "next": "failed", "reason": "No room." },
+        ]);
+        json!({ "production": production, "previews": previews, "canMaintain": true })
     }
 
     fn rest(&mut self, method: &str, resource: &str, body: &[u8]) -> (&'static str, Value) {
@@ -347,6 +352,10 @@ fn a_site_is_rolled_back_to_the_deployment_before() {
         .map(|line| line.split_whitespace().take(2).collect())
         .collect();
     assert_eq!(rows[..2], [["9", "online"], ["8", "failed"]]);
+    let row = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let previews: Vec<String> = status.lines().rev().take(2).map(row).collect();
+    let online = "#7 online, waiting 777777777777 https://web-7-x.example.net";
+    assert_eq!(previews, ["#4 failed", online]);
     // One that failed is none to go back to.
     for (args, online) in [
         (&["rollback"][..], 5),

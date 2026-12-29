@@ -58,6 +58,7 @@ shl ci debug start JOB | list JOB
 shl ci debug exec SESSION [--drv NAME] [--cwd DIR] [--timeout SECS] -- COMMAND…
 shl ci debug read | write | ls | rebuild | checkpoint | reset | diff SESSION …
 shl ci debug apply | promote | shell | stop SESSION …
+shl site status [--json] | rollback [DEPLOYMENT] | deploy [--remote R]
 shl dev [TARGET[#ATTR]] [--rev REV] [--no-cache] [--remote R] [-- COMMAND…]
 shl nix develop | run [TARGET[#ATTR]] [--rev REV] [--no-cache] [--remote R] [-- ARGS…]
 shl nix eval ATTR_PATH [-r REV] [--project PROJECT] [--json]          alias: shl flake
@@ -465,6 +466,26 @@ CVE. It ends with exit code 0 only if it found one.
 * On a terminal, output of a server or a VM is printed without control
   characters and escape sequences, except in `ci debug shell`. Redirected output
   is unchanged, so `shl ci debug diff SESSION > fix.patch` gives the exact diff.
+
+## Sites
+
+If the server [hosts sites](operations.md#hosted-sites) and a project has one, `shl site` shows and
+changes what it has online:
+
+```sh
+shl site status        # its address or custom domain, its deployments, and the previews
+shl site rollback      # puts the deployment before the current one online
+shl site rollback 12   # puts deployment 12 online
+shl site deploy        # builds trunk again and puts its site online
+```
+
+* Everyone who can read the project can use `status`. The others need a maintainer.
+* A rollback holds until a push changes the site, or until someone runs `deploy`.
+* `deploy` starts the checks of trunk and doesn't wait for them. It works with an unchanged site too.
+* `status` also says why a deployment failed, or why no runner can build the site. It lists the previews of
+  proposals, also if production is off.
+* `shl proposal view` shows the address of a proposal's preview. Approving a preview, publishing
+  private inputs, custom domains, and switching hosting on or off work on the web only.
 
 ## Nix
 
