@@ -11,7 +11,7 @@ use sea_orm::ConnectionTrait as _;
 use serde_json::{Value, json};
 use shelter_proto::ObjectKind;
 use shelter_proto::runner::{
-    ClaimedJob, CompleteRequest, RunnerFileKind, RunnerJobStatus, SITE_NAR, SiteExport,
+    ClaimedJob, CompleteRequest, RunnerFileKind, RunnerJobStatus, SITE_FILE, SiteExport,
 };
 use shelter_runner::client::refused_status;
 use shelter_runner::worker::execute_job;
@@ -20,6 +20,7 @@ use treat::axum::body::Body;
 use treat::axum::http::StatusCode;
 
 use super::ci_debug::vm;
+use super::fake_apps::FakeApps;
 use super::fixture::ProjectFixture;
 use super::objects::Objects;
 use super::runner::{FakeVm, RemoteVms, Runners, Script, drv, manifest, output_of};
@@ -35,6 +36,7 @@ use crate::server::enums::ProjectVisibility::{Members, Private, Public};
 use crate::server::error::ApiResult;
 use crate::server::nar::testing::{directory, file, link, nar};
 use crate::server::query::{column, scalar};
+use crate::server::site_apps::Apps;
 use crate::server::site_listener;
 use crate::server::sites::{self, HostingSettings};
 use crate::server::storage::now_millis;
@@ -48,6 +50,8 @@ pub(super) struct Hosted {
     /// The server as leah, an admin, uses it in a browser.
     pub(super) web: AppState,
     pub(super) context: Arc<treat::RequestContext>,
+    /// The machines of its apps.
+    pub(super) apps: Arc<FakeApps>,
 }
 
 /// The flakes that the tests push, by the contents of `flake.nix`, with the derivation of their site.
@@ -80,7 +84,7 @@ pub(super) async fn hosting(f: &mut ProjectFixture) -> Router {
 }
 
 /// The status and the page at `/` of the production site.
-async fn page(f: &ProjectFixture, listener: &Router) -> (u16, String) {
+pub(super) async fn page(f: &ProjectFixture, listener: &Router) -> (u16, String) {
     let label = "SELECT label FROM site_environments WHERE proposal_id IS NULL";
     let label: Option<String> = scalar(&f.state.db, label, []).await.unwrap();
     let host = format!("{}.sites.test", label.unwrap_or("none".into()));
@@ -95,10 +99,24 @@ impl Hosted {
     }
 
     pub(super) async fn with(path: &'static str, script: Script) -> Self {
+        Self::with_apps(path, script, None).await
+    }
+
+    pub(super) async fn with_apps(
+        path: &'static str,
+        script: Script,
+        system: Option<&'static str>,
+    ) -> Self {
         let mut f = ProjectFixture::new(path).await;
+        let apps = FakeApps::of(&f.state.db);
+        f.state.apps = system.map(|system| {
+            let background = f.state.background.clone();
+            Apps::new(system, 4, apps.clone(), background)
+        });
         let listener = hosting(&mut f).await;
         let (mut web, _, context) = super::auth::signed_in_leah(&f.store).await;
         web.hosting = Some(domains());
+        web.apps = f.state.apps.clone();
         let r = Runners::of(f).await;
         Self {
             runner: r.enroll(true).await,
@@ -107,6 +125,7 @@ impl Hosted {
             listener,
             web,
             context,
+            apps,
         }
     }
 
@@ -127,7 +146,12 @@ impl Hosted {
         self.push_files(seed, &[("flake.nix", flake)], parent).await
     }
 
-    async fn push_files(&self, seed: u8, files: &[(&str, &str)], parent: Option<&str>) -> String {
+    pub(super) async fn push_files(
+        &self,
+        seed: u8,
+        files: &[(&str, &str)],
+        parent: Option<&str>,
+    ) -> String {
         let mut objects = Objects::new();
         let parent = parent.map(|parent| bytes::Bytes::from(hex::decode(parent).unwrap()));
         let parents: Vec<&bytes::Bytes> = parent.iter().collect();
@@ -157,7 +181,7 @@ impl Hosted {
         execute_job(&self.r.client(runner), vm, &active, job).await;
     }
 
-    async fn page(&self) -> (u16, String) {
+    pub(super) async fn page(&self) -> (u16, String) {
         page(&self.r.f, &self.listener).await
     }
 
@@ -173,7 +197,7 @@ impl Hosted {
     }
 
     /// The state of each deployment, newest first, with its reason.
-    async fn deployments(&self) -> Vec<(String, String)> {
+    pub(super) async fn deployments(&self) -> Vec<(String, String)> {
         let production = self.production().await;
         let deployments = production["deployments"].as_array().unwrap();
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
@@ -224,13 +248,13 @@ impl Hosted {
         assert_eq!(reap_expired_leases(state, now_millis()).await.unwrap(), 1);
     }
 
-    async fn statuses(&self) -> Vec<String> {
+    pub(super) async fn statuses(&self) -> Vec<String> {
         let sql = "SELECT status FROM sandbox_jobs WHERE kind = 'trunk' ORDER BY id";
         column(&self.r.f.state.db, sql, []).await.unwrap()
     }
 }
 
-fn ready(count: usize) -> Vec<(String, String)> {
+pub(super) fn ready(count: usize) -> Vec<(String, String)> {
     vec![("ready".to_owned(), String::new()); count]
 }
 
@@ -280,6 +304,23 @@ async fn a_push_deploys_its_site_unless_that_is_unchanged() {
     assert_eq!(h.count("shelter_site_nars").await, 0);
     let again = h.switch(true).await.unwrap().production;
     assert_ne!(again, Some(url));
+}
+
+/// The server's own runner has both in one directory.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_site_and_a_code_index_of_that_name_have_files_of_their_own() {
+    let h = Hosted::new("alice/index").await;
+    h.switch(true).await.unwrap();
+    h.push(1, "v1", None).await;
+    let job = h.r.start(&h.runner).await;
+    let evaluated = manifest(&[("packages", "site", "site-1"), ("scip", "site", "index")]);
+    let client = h.r.client(&h.runner);
+    let plan = client.plan(&job, &evaluated.to_string()).await.unwrap();
+    assert!(plan.site.is_some());
+    let [index] = &plan.scip[..] else {
+        panic!("{:?}", plan.scip);
+    };
+    assert_ne!(index.name, SITE_FILE);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -401,8 +442,8 @@ async fn a_site_whose_job_never_ended_is_never_online() {
     let client = h.r.client(&h.runner);
     let late = client.upload_file(
         &job,
-        RunnerFileKind::SiteNar,
-        SITE_NAR,
+        RunnerFileKind::Site,
+        SITE_FILE,
         std::path::Path::new("Cargo.toml"),
     );
     assert_eq!(
@@ -444,8 +485,8 @@ async fn only_trusted_runners_build_production() {
     let forged = nar(directory(&[("index.html", file(b"forged"))]));
     std::fs::write(&nar_file, forged).unwrap();
     let upload = async |job: &ClaimedJob| {
-        let kind = RunnerFileKind::SiteNar;
-        let sent = client.upload_file(job, kind, SITE_NAR, &nar_file).await;
+        let kind = RunnerFileKind::Site;
+        let sent = client.upload_file(job, kind, SITE_FILE, &nar_file).await;
         sent.map_err(|error| refused_status(&error).unwrap())
     };
     assert_eq!(upload(&job).await, Err(StatusCode::CONFLICT));
@@ -491,22 +532,22 @@ async fn an_upload_ends_at_the_limit() {
     h.switch(true).await.unwrap();
     h.push(1, "v1", None).await;
     let job = h.r.start(&h.runner).await;
-    let max = RunnerFileKind::SiteNar.max_bytes();
-    assert_eq!(max, crate::server::site_files::MAX_SITE_BYTES);
+    let max = RunnerFileKind::Site.max_bytes();
+    assert_eq!(max, 512 << 20);
     let dir = shelter_testing::temp_dir();
     let path = dir.path().join("large");
     let large = std::fs::File::create(&path).unwrap();
     let client = h.r.client(&h.runner);
     large.set_len(max + 1).unwrap();
-    let kind = RunnerFileKind::SiteNar;
-    let sent = client.upload_file(&job, kind, SITE_NAR, &path).await;
+    let kind = RunnerFileKind::Site;
+    let sent = client.upload_file(&job, kind, SITE_FILE, &path).await;
     let status = refused_status(&sent.unwrap_err());
     assert_eq!(status, Some(StatusCode::PAYLOAD_TOO_LARGE));
     // Another name gives no more room.
     large.set_len(1).unwrap();
     client.upload_file(&job, kind, "a", &path).await.unwrap();
     large.set_len(max).unwrap();
-    let sent = client.upload_file(&job, kind, SITE_NAR, &path).await;
+    let sent = client.upload_file(&job, kind, SITE_FILE, &path).await;
     let status = refused_status(&sent.unwrap_err());
     assert_eq!(status, Some(StatusCode::PAYLOAD_TOO_LARGE));
     client.upload_file(&job, kind, "a", &path).await.unwrap();
@@ -618,7 +659,7 @@ async fn a_rerun_shows_what_trunk_is_now() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_site_that_is_none_does_not_fail_the_job() {
     let mut script = script();
-    let large = usize::try_from(crate::server::site_files::MAX_SITE_BYTES).unwrap() + 1;
+    let large = usize::try_from(shelter_proto::runner::MAX_SITE_BYTES).unwrap() + 1;
     script.sites = HashMap::from([
         (drv("site-2"), nar(file(b"a file"))),
         (
@@ -817,9 +858,9 @@ async fn the_site_of_a_runner_that_lost_its_job_never_goes_online() {
         let client = h.r.client(&other);
         let evaluated = script().manifests["v1 and more"].clone();
         let (_dir, forged) = page_nar("forged");
-        let kind = RunnerFileKind::SiteNar;
+        let kind = RunnerFileKind::Site;
         client
-            .upload_file(&job, kind, SITE_NAR, &forged)
+            .upload_file(&job, kind, SITE_FILE, &forged)
             .await
             .unwrap();
         let mut result = passed(&evaluated);
@@ -843,13 +884,21 @@ async fn the_site_of_a_runner_that_lost_its_job_never_goes_online() {
             }
             accept(db).await;
         };
-        // The runner would send its result again for a minute.
+        // The runner would send its result again for a minute, or gets an answer as soon as it lost its job.
+        let send = async {
+            let _ = client.complete(&job, &result).await;
+            std::future::pending::<()>().await;
+        };
         tokio::select! {
-            biased;
             () = lose => {}
-            _ = client.complete(&job, &result) => panic!("the result has counted"),
+            () = send => {}
         }
-        while h.statuses().await[2] != "queued" {
+        loop {
+            let status = h.statuses().await.remove(2);
+            assert_ne!(status, "passed", "the result has counted");
+            if status == "queued" {
+                break;
+            }
             let ends = "UPDATE sandbox_jobs SET lease_expires_at = 0
                         WHERE id = (SELECT max(id) FROM sandbox_jobs) AND status = 'running'";
             h.sql(ends).await;
@@ -1276,7 +1325,8 @@ async fn a_config_has_at_most_64_kib() {
     assert_eq!(h.deployments().await[0], ("failed".to_owned(), reason));
 }
 
-/// A static x86-64 program that makes a directory, as the sandbox's shell can only write files.
+/// A static x86-64 program that makes a directory, or with two arguments a link to the first one, as the
+/// sandbox's shell can only write files.
 pub(super) const MKDIR: &[u8] =
     b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x02\0\x3e\0\x01\0\0\0\x78\0\x40\0\0\0\0\0\
     \x40\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x40\0\x38\0\x01\0\0\0\0\0\0\0\

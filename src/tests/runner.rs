@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use shelter_effects::{Cgroups, SandboxConfig, SessionInputs};
 use shelter_proto::runner::{
     CacheClear, ClaimedJob, CompleteRequest, CredentialHit, HeartbeatRequest, PollAnswer,
-    PollRequest, ReproOutcome, ReproOutput, ReproStatus, RunnerFileKind, RunnerJobKind,
-    RunnerJobStatus, ScipBuild, SiteBuild, SiteExport, SshSignRef,
+    PollRequest, ReproOutcome, ReproOutput, ReproStatus, RunnerJobKind, RunnerJobStatus, ScipBuild,
+    SiteBuild, SiteExport, SshSignRef,
 };
 use shelter_runner::archive::extract_source_tar_gz;
 use shelter_runner::backend::{
@@ -52,7 +52,7 @@ use crate::server::ci_repro;
 use crate::server::ci_runner_api::{end_abandoned_jobs, reap_expired_leases};
 use crate::server::ci_runners::{self, CreatedCiRunner};
 use crate::server::lock_update::auto_merge::finished_checks_passed;
-use crate::server::nar::testing::{directory, file, nar};
+use crate::server::nar::testing::{directory, file, nar, program};
 use crate::server::nix_cache;
 use crate::server::project_data::ProjectFiles;
 use crate::server::proposals::rows;
@@ -77,7 +77,8 @@ pub(super) struct Script {
     pub(super) broken: Vec<String>,
     /// What fails the checks that build it.
     pub(super) failing: Vec<String>,
-    /// The NARs of sites, by derivation. The page of another one is the name of its derivation.
+    /// The NARs of sites and the closures of apps, by derivation. The page of another one is the name of its
+    /// derivation, and an app is that of [`app_closure`].
     pub(super) sites: HashMap<String, Vec<u8>>,
     /// No VM starts.
     pub(super) dead: bool,
@@ -345,11 +346,14 @@ impl SandboxSession for FakeSession {
             let error = "it is broken".to_owned();
             return SiteExport::Failed { error };
         }
-        let page = || nar(directory(&[("index.html", file(name.as_bytes()))]));
+        let made = || match site.closure {
+            true => app_closure(&name),
+            false => nar(directory(&[("index.html", file(name.as_bytes()))])),
+        };
         let nar = self.sites.get(&site.derivation).cloned();
-        let nar = nar.unwrap_or_else(page);
+        let nar = nar.unwrap_or_else(made);
         let bytes = nar.len() as u64;
-        if bytes > RunnerFileKind::SiteNar.max_bytes() {
+        if bytes > site.max_bytes() {
             return SiteExport::TooLarge { bytes };
         }
         std::fs::write(target, nar).unwrap();
@@ -398,19 +402,39 @@ fn nar_of(body: &str) -> Vec<u8> {
 
 /// What `NixSession::export` writes for `packages`.
 pub(super) fn bundle(packages: &[&str]) -> Vec<u8> {
-    let nars: Vec<(String, Vec<u8>)> = packages
-        .iter()
-        .map(|drv| nar_of(drv))
-        .map(|nar| (nix_cache::nar_hash(&nar), nar))
+    let packages = packages.iter();
+    let paths: Vec<_> = packages
+        .map(|drv| (output_of(drv), Vec::new(), Some(*drv), nar_of(drv)))
         .collect();
-    let entries: Vec<Value> = packages
-        .iter()
-        .zip(&nars)
-        .map(|(drv, (hash, nar))| {
-            json!({ "nar_hash": hash, "store_path": output_of(drv), "nar_size": nar.len(),
-                    "references": [], "deriver": drv })
-        })
-        .collect();
+    export_of(&paths)
+}
+
+/// The closure of the app that the derivation [`drv`] of `name` builds: its program `bin/app`, and a store
+/// path that it refers to.
+pub(super) fn app_closure(name: &str) -> Vec<u8> {
+    let app = nar(directory(&[(
+        "bin",
+        directory(&[("app", program(name.as_bytes()))]),
+    )]));
+    let library = output_of(&drv("library"));
+    export_of(&[
+        (library.clone(), Vec::new(), None, nar_of("library")),
+        (output_of(&drv(name)), vec![library], None, app),
+    ])
+}
+
+/// What `NixSession::export` writes for store paths: the path, its references, its deriver and its NAR.
+pub(super) fn export_of(paths: &[(String, Vec<String>, Option<&str>, Vec<u8>)]) -> Vec<u8> {
+    let mut nars = std::collections::BTreeMap::new();
+    let mut entries = Vec::new();
+    for (path, references, deriver, nar) in paths {
+        let hash = nix_cache::nar_hash(nar);
+        entries.push(
+            json!({ "nar_hash": hash, "store_path": path, "nar_size": nar.len(),
+                               "references": references, "deriver": deriver }),
+        );
+        nars.insert(hash, nar);
+    }
     let manifest = json!({ "entries": entries }).to_string().into_bytes();
     let mut tar = tar::Builder::new(Vec::new());
     let mut add = |name: String, bytes: &[u8]| {

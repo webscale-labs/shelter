@@ -15,6 +15,7 @@ use crate::server::enums::{
     ProposalSourceKind, ProposalState,
 };
 use crate::server::server_signing::ServerSignature;
+use crate::server::sites::SiteApp;
 use crate::server::typeid::UserId;
 use crate::server::work_item_search::SearchSnippet;
 
@@ -270,6 +271,8 @@ pub struct SitePreview {
 pub struct OnlinePreview {
     pub url: String,
     pub commit_id: String,
+    /// If it is an app that this server runs.
+    pub app: Option<SiteApp>,
 }
 
 /// A preview of the head that waits for a maintainer, or failed.

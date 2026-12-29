@@ -18,8 +18,8 @@ ed25519-dalek = { version = "2", default-features = false, features = ["std", "z
 filetime = "0.2"
 getrandom = "0.4"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+hyper.workspace = true
+hyper-util.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -35,7 +35,7 @@ playpen-nix = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "c
 
 [dev-dependencies]
 shelter-testing.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 
 [lints]
 workspace = true

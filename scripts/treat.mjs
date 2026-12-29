@@ -46,6 +46,7 @@ const SERVER_OPTIONS = {
   "--sites-listen": "SHELTER_SITES_LISTEN",
   "--preview-domain": "SHELTER_PREVIEW_DOMAIN",
   "--site-domain": "SHELTER_SITE_DOMAIN",
+  "--apps-memory-mib": "SHELTER_APPS_MEMORY_MIB",
 };
 
 /** Splits the server options, as `--name value` or `--name=value`, from the `treat dev` options. */

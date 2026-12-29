@@ -162,6 +162,7 @@ fn responses_read_as_the_client_types() {
             online: Some(OnlinePreview {
                 url: "https://web-7-x.example.net".into(),
                 commit_id: "ab".repeat(20),
+                app: None,
             }),
             next: None,
             can_maintain: false,

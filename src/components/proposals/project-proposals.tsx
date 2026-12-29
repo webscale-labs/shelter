@@ -39,6 +39,7 @@ import { RepoTag } from "./repo-tag";
 import { CHECKS, COMPLEXITY, conflictsLabel, groupCommits, groupNumber, hiddenProposals, isActiveState, pendingCommentCount, proposalRef, signaturesLabel, unmergedGroups } from "./review-data";
 import { ProposalChanges, ProposalEvolution, ProposalFiles } from "./review-tabs";
 import { CommitSignature } from "./signature";
+import { AppLogButton } from "@/components/site-app";
 import { PreviewLink, PreviewNotice } from "./site-preview";
 
 type Query = { get(name: string): string | null };
@@ -123,6 +124,7 @@ export async function ProjectProposal({ request: { params, searchParams }, respo
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {detail.site_preview && <PreviewLink preview={detail.site_preview} head={item.head_commit_id} />}
+            {detail.site_preview?.online?.app?.log && <AppLogButton path={path} proposal={item.number} />}
             <ProposalCheckout path={path} detail={detail} />
             <ProposalMenu path={path} detail={detail} />
           </div>

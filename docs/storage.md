@@ -25,7 +25,7 @@ shelter_hidden_packs the packs of each hidden ref
 shelter_clones       cached full-clone responses and the view each one answers
 shelter_large_clones full clones that are too large to cache
 shelter_archives     (project_id, archive_id): the source archives of releases
-shelter_site_nars    (project_id, nar_id): the hosted sites, with the size and the index of each
+shelter_site_nars    (project_id, nar_id): the hosted sites with the size and the index of each, and the apps
 Assets               pack files, clone snapshots, release archives, and hosted sites, one namespace
                      per project
 ```
@@ -44,6 +44,9 @@ Assets               pack files, clone snapshots, release archives, and hosted s
   range of the NAR, and nothing is unpacked. The NAR has a reference of its own (`SITES`), so a cleanup
   of the binary cache never removes it. The tables `site_environments` and `site_deployments` say which
   NAR is online at which address.
+* An app is there in place of a site, as the zstd-compressed tar of its package and all that this needs. Ten
+  deployments of an app hold ten such files. While an app runs, its files and what it writes are in
+  `playpen/apps/` in the data directory, which a start of the server empties.
 * `ProjectConfig` holds the storage version (2), the object format, the
   default bookmark and description, the creation time and the `project_id`
   reported in `ProjectInfo`.

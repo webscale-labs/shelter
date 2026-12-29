@@ -36,7 +36,8 @@
 //! | `releases/{tag}` | [`ReleaseView`](crate::server::releases::ReleaseView) (`release_not_found`, 404) |
 //! | `releases/{tag}/{file}` | the bytes of a published release's file: its source archive, or the NAR of a pinned package |
 //! | `collaborators` | [`CollaboratorSettings`](crate::server::collaborators::CollaboratorSettings): the owner, the collaborators, and the open invites, for a maintainer. Like the writes below it, it takes the guard `?project_id=HEX` (`project_id_mismatch`, 409) |
-//! | `sites` | [`ProjectSites`](crate::server::sites::ProjectSites): the production site and its deployments, newest first, and the previews of draft and open proposals |
+//! | `sites` | [`ProjectSites`](crate::server::sites::ProjectSites): the production site and its deployments, newest first, and the previews of draft and open proposals. `app` is there if an app is online: `state` (`running`, `starting`, `asleep`, `failed`), `reason`, `since`, and whether the caller may read its `log` |
+//! | `sites/log?proposal=N\|deployment=N` | the newest output of an app as text, of production without a parameter, for those with a role who may see the output of its checks (`app_not_found`, 404; `no_apps`, 409) |
 //! | `badges/{checks,closure,reproducible,cves}.svg` | a small image for a README ([`badges`](crate::server::badges)); `closure.svg?package=NAME` takes the `default` package without it |
 //! | `nix-cache`, `nix-cache/nix-cache-info` | the `nix-cache-info` of the project's Nix binary cache ([`nix_cache`](crate::server::nix_cache)) |
 //! | `nix-cache/{hash}.narinfo` | the `.narinfo` of a NAR the cache holds (`narinfo_not_found`, 404) |
@@ -131,8 +132,9 @@
 //!
 //! | Write | Body | Effect |
 //! | --- | --- | --- |
-//! | `POST sites/rollback` | `{ "deployment": 12 }` | puts an older deployment online (`404 deployment_not_found`, `409 private_inputs` if everyone may open the site and not all its inputs) |
+//! | `POST sites/rollback` | `{ "deployment": 12 }` | puts an older deployment online (`404 deployment_not_found`, `409 private_inputs` if everyone may open the site and not all its inputs, `409 no_apps` if it is an app and this server runs none) |
 //! | `POST sites/deploy` | — | starts the checks of trunk, which build its site and put it online (`409 ci_busy` while they run, `400 no_trusted_runner` if no runner may build it) |
+//! | `POST sites/restart` | `{}` or `{ "proposal": 7 }` | stops the app of production or of a preview and ends its pause; its next visitor starts it (`404 app_not_found`, `409 no_apps`) |
 //!
 //! The `wiki` of a release ([`WikiVersion`](crate::server::release_pins::WikiVersion)) is
 //! `{ "kind": "tag" }` (the default), `{ "kind": "bookmark", "name": "v1" }`,
@@ -228,7 +230,7 @@ use crate::server::repo::job::MERGES_BUSY;
 use crate::server::repo::merges;
 use crate::server::scip_index;
 use crate::server::secrets::{self, UpsertProjectSecret};
-use crate::server::sites;
+use crate::server::sites::{self, Which};
 use crate::server::ssh_ca;
 use crate::server::storage::ProjectPath;
 use crate::server::visitors;
@@ -533,6 +535,7 @@ async fn resource(
         | ["reproducibility", _, "nars", _, _]
         | ["scip", _]
         | ["sites"]
+        | ["sites", "log"]
         | ["ci", "bisect"]
         | ["ci", "bisect", _] => {
             let caller = user()?;
@@ -899,6 +902,15 @@ async fn apply(
         (&Method::POST, ["sites", "deploy"]) => {
             answer(boxed(|| sites::deploy_trunk(state, caller, path.as_str())).await)
         }
+        (&Method::POST, ["sites", "restart"]) => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Restart {
+                proposal: Option<i64>,
+            }
+            let app: Restart = from_json(body)?;
+            answer(sites::restart(state, caller, path.as_str(), Which::of(app.proposal)).await)
+        }
         (&Method::POST, ["flake", "eval"]) => {
             let req: nix_eval::EvalAttrRestBody = from_json(body)?;
             let project_row = access::readable(&state.db, &caller.id, path.as_str()).await?;
@@ -1125,6 +1137,24 @@ async fn project_get_nix_forge(
             answer(ci_bisect::get_bisect_run_inner(state, caller, &proj, run_id).await)
         }
         ["sites"] => answer(sites::sites_of(state, caller, &proj).await),
+        ["sites", "log"] => {
+            let id = |name| number(query, name).map(|id| id.map(|id| id as i64));
+            let which = match (id("proposal")?, id("deployment")?) {
+                (Some(_), Some(_)) => {
+                    let text = "Give a proposal or a deployment, not both";
+                    return Err(ApiError::bad_request("bad_parameter", text));
+                }
+                (proposal, None) => Which::of(proposal),
+                (None, Some(deployment)) => Which::Deployment(deployment),
+            };
+            let log = sites::app_log_of(state, caller, &proj, which).await?;
+            let mut response = plain(log);
+            let private = HeaderValue::from_static("private, no-store");
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, private);
+            Ok(response)
+        }
         ["scip", "status"] => answer(scip_index::project_status(state, &caller.id, &proj).await),
         [
             "scip",

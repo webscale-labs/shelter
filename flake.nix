@@ -48,6 +48,10 @@
       # The program of a remote CI runner: nix build .#shelter-runner
       packages = nixpkgs.lib.genAttrs runnerSystems (runnerSystem: {
         shelter-runner = runnerFor runnerSystem;
+        # The app of the tests with microVMs, as SHELTER_TEST_APP.
+        test-app = nixpkgs.legacyPackages.${runnerSystem}.writers.writeRustBin "test-app"
+          { rustcArgs = [ "--edition=2024" ]; }
+          (builtins.readFile ./nix/test-app.rs);
       });
 
       # With the runner, the VMM and the guest image that belong together.

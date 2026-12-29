@@ -684,8 +684,8 @@ async fn an_outsider_does_not_notice_a_private_site() {
         ("GET", "/app.js", &foreign, 403),
         ("GET", "/app.js", &worker, 200),
         ("GET", "/_shelter/session?ticket=x", PAGE, 403),
-        ("POST", "/", &[], 405),
-        ("DELETE", "/app.js", PAGE, 405),
+        ("POST", "/", &[], 401),
+        ("DELETE", "/app.js", PAGE, 401),
     ];
     let hosts = [
         SITE,

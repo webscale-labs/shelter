@@ -59,6 +59,7 @@ shl ci debug exec SESSION [--drv NAME] [--cwd DIR] [--timeout SECS] -- COMMAND�
 shl ci debug read | write | ls | rebuild | checkpoint | reset | diff SESSION …
 shl ci debug apply | promote | shell | stop SESSION …
 shl site status [--json] | rollback [DEPLOYMENT] | deploy [--remote R]
+shl site log [DEPLOYMENT | --preview PROPOSAL] | restart [--preview PROPOSAL]
 shl dev [TARGET[#ATTR]] [--rev REV] [--no-cache] [--remote R] [-- COMMAND…]
 shl nix develop | run [TARGET[#ATTR]] [--rev REV] [--no-cache] [--remote R] [-- ARGS…]
 shl nix eval ATTR_PATH [-r REV] [--project PROJECT] [--json]          alias: shl flake
@@ -477,9 +478,16 @@ shl site status        # its address or custom domain, its deployments, and the 
 shl site rollback      # puts the deployment before the current one online
 shl site rollback 12   # puts deployment 12 online
 shl site deploy        # builds trunk again and puts its site online
+shl site log           # the newest output of the app that is online
+shl site log 12        # that of deployment 12
+shl site log --preview 7      # that of the preview of proposal 7
+shl site restart --preview 7  # stops that app and ends its pause; its next visitor starts it
 ```
 
-* Everyone who can read the project can use `status`. The others need a maintainer.
+* Everyone who can read the project can use `status`. The others need a maintainer, but for `log`: it needs a
+  role in the project, and the right to see the output of the checks of that commit.
+* `log` and `restart` are for [apps](operations.md#apps). On a terminal, `log` leaves out what would act on
+  it, such as escape sequences.
 * A rollback holds until a push changes the site, or until someone runs `deploy`.
 * `deploy` starts the checks of trunk and doesn't wait for them. It works with an unchanged site too.
 * `status` also says why a deployment failed, or why no runner can build the site. It lists the previews of

@@ -14,7 +14,8 @@
 //! shelter_nars         the NAR bytes and metadata of a project's Nix binary cache
 //! shelter_exports      which derivations trunk jobs added to the binary cache, or tried to
 //! shelter_nar_derivers which derivations each path of the binary cache is an output of
-//! shelter_site_nars    the NARs of a project's hosted sites, each with the index of its files
+//! shelter_site_nars    the NARs of a project's hosted sites, each with the index of its files, and the
+//!                      compressed closures of its apps
 //! Assets               pack files, clone snapshots, release archives, and NARs, one namespace per project
 //!
 //! A pack file is an Asset whose ID, the SHA-256 of its bytes, is the pack ID. Each project has
@@ -287,15 +288,15 @@ CREATE TABLE IF NOT EXISTS shelter_exports (
     error TEXT,
     PRIMARY KEY (project_id, derivation)
 ) WITHOUT ROWID;
--- The NARs of hosted sites, each referenced by `SITES`. Not `WITHOUT ROWID`, where a search by the key
--- reads whole rows.
+-- The NARs of hosted sites and the compressed closures of apps, each referenced by `SITES`. Not
+-- `WITHOUT ROWID`, where a search by the key reads whole rows.
 CREATE TABLE IF NOT EXISTS shelter_site_nars (
     project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
-    -- The asset ID of the NAR bytes.
+    -- The asset ID of the bytes.
     nar_id TEXT NOT NULL,
-    -- The bytes of the NAR and of `files`.
+    -- Their number, with those of `files`.
     size INTEGER NOT NULL,
-    -- Its `site_files::Index`, JSON. Last, so that the others are read without it.
+    -- The `site_files::Index` of a site, JSON. `{}` for an app. Last, so that the others are read without it.
     files TEXT NOT NULL,
     PRIMARY KEY (project_id, nar_id)
 );
@@ -1341,7 +1342,7 @@ impl Storage {
     }
 
     /// Opens the asset `id`, or `range` of it. `None` if `referrer` has none with that ID.
-    pub(super) async fn read_asset(
+    pub(crate) async fn read_asset(
         &self,
         project: ProjectId,
         id: &str,
@@ -1965,7 +1966,7 @@ pub fn stored_response(read: AssetBytes) -> Response {
     (length, Body::from_stream(pieces)).into_response()
 }
 
-pub(super) async fn read_all(read: AssetBytes) -> ApiResult<Bytes> {
+pub(crate) async fn read_all(read: AssetBytes) -> ApiResult<Bytes> {
     let mut pieces: Vec<Bytes> = pieces(read).try_collect().await?;
     if pieces.len() == 1 {
         return Ok(pieces.remove(0));

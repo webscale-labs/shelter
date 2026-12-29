@@ -5,6 +5,7 @@
 //! artifact that the Treat application needs to start.
 
 mod api;
+mod app_starts;
 mod auth;
 mod badges;
 mod ci_debug;
@@ -19,6 +20,7 @@ mod crud;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod effects_vm;
 mod entities;
+pub(crate) mod fake_apps;
 pub(crate) mod fixture;
 mod git_http;
 mod index_memory;
@@ -50,9 +52,11 @@ pub(crate) mod scip;
 mod server_signing;
 mod signing;
 mod site_access;
+mod site_apps;
 mod site_deployments;
 mod site_domains;
 mod site_previews;
+mod site_proxy;
 pub(crate) mod sites;
 mod subproject_proposals;
 mod subproject_roles;
@@ -257,6 +261,7 @@ impl TestStore {
             auth_runtime,
             live: crate::server::live::Live::new(),
             hosting: None,
+            apps: None,
         };
         crate::server::projects::reconcile(&state).await.unwrap();
         state

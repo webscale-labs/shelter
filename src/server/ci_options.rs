@@ -11,6 +11,7 @@ use shelter_effects::Cgroups;
 
 use super::ci::guest;
 use crate::server::ci_automation::local_system;
+use crate::server::ci_effects::LOCAL_EFFECTS;
 use crate::server::ci_runners::{self, CiRunnerSummary, ONLINE_WINDOW_MS};
 use crate::server::db;
 use crate::server::db::write_txn;
@@ -70,6 +71,15 @@ pub struct CiOptions {
 
     #[command(flatten)]
     pub debug: DebugOptions,
+}
+
+impl CiOptions {
+    /// The memory of all virtual machines of CI that can run at once, in MiB: a job and one that fetches for
+    /// it, effects, and debug sessions.
+    pub fn memory_mib(&self) -> u64 {
+        let machines = 2 + LOCAL_EFFECTS + self.debug.ci_debug_sessions;
+        u64::from(self.ci_memory_mib).saturating_mul(machines as u64)
+    }
 }
 
 /// The limits of debug VMs, and of the snapshots of failed builds that they start from.

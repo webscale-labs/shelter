@@ -1,5 +1,6 @@
 //! The hosted sites of projects: which **environment** a host belongs to (production, or the preview of
-//! one proposal), and which **deployment** it shows.
+//! one proposal), and which **deployment** it shows. A commit can have an app in place of a site, a server
+//! program: see [`site_apps`].
 //!
 //! `site_environments.active_id` alone says what is online. [`site_listener`] serves it.
 //!
@@ -12,6 +13,7 @@
 //!
 //! [`site_listener`]: crate::server::site_listener
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
@@ -20,10 +22,13 @@ use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::RepoPathBuf;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
+use shelter_effects::app::App;
 use shelter_proto::runner::{SiteBuild, SiteExport};
 use shelter_proto::toml_text;
+use tokio::sync::{OnceCell, OwnedSemaphorePermit};
 use toml::{Table, Value};
 use treat::assets::sqlx;
+use treat::axum::http::Uri;
 use treat::extract::Extract;
 use treat::sqlite::WriteTx;
 
@@ -41,13 +46,15 @@ use crate::server::db::write_txn;
 use crate::server::entities::{project, user};
 use crate::server::enums::ProjectVisibility;
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::nix_cache::Bundle;
 use crate::server::nix_store;
 use crate::server::project::Project;
 use crate::server::projects::{can_maintain, find_by_path, role_of};
-use crate::server::query::{exists, scalar, statement};
+use crate::server::query::{column, exists, scalar, statement};
 use crate::server::repo::files::{EntryKind, PathRead, text};
 use crate::server::repo::snapshot::Snapshot;
-use crate::server::site_files::{Index, too_large};
+use crate::server::site_apps::{self, AppPhase, Deployed};
+use crate::server::site_files::{self, Index};
 use crate::server::site_previews::{self, ProposalSite, is_current, waits};
 use crate::server::storage::now_millis;
 use crate::server::text::{tail, truncated};
@@ -82,6 +89,7 @@ pub(crate) const SCHEMA: &[&str] = &[
          store_path TEXT NOT NULL,
          nar_id TEXT,                         -- NULL if it failed
          spa INTEGER NOT NULL,
+         app TEXT,                            -- JSON of `App`. NULL: a site
          private_inputs TEXT NOT NULL,        -- JSON: all pinned projects and `source_fetch`, for a preview without what a maintainer allowed
          state TEXT NOT NULL CHECK (state IN ('pending', 'waiting', 'ready', 'failed')),
          reason TEXT,                         -- why it waits or failed
@@ -205,6 +213,8 @@ pub enum Content {
     Ended,
     /// The files in the NAR with this asset ID.
     Files { nar_id: String, spa: bool },
+    /// An app, which runs while someone uses it.
+    App(Deployed),
 }
 
 /// The site at `address`.
@@ -234,6 +244,9 @@ pub async fn find_for(
         private_inputs: Option<String>,
         nar_id: Option<String>,
         spa: Option<bool>,
+        deployment: Option<i64>,
+        store_path: Option<String>,
+        app: Option<String>,
     }
     let (at, value) = match address {
         Address::Preview(label) => ("e.label = ?1 AND e.proposal_id IS NOT NULL", label),
@@ -244,7 +257,7 @@ pub async fn find_for(
     let closed = closed_input("coalesce(?2, d.private_inputs)");
     let sql = format!(
         "SELECT e.id, e.project_id, e.proposal_id IS NOT NULL AS preview, e.was_open,
-             d.commit_id, d.private_inputs, d.nar_id, d.spa,
+             d.commit_id, d.private_inputs, d.nar_id, d.spa, d.id AS deployment, d.store_path, d.app,
              coalesce(q.state NOT IN ('draft', 'open'), 0) AS ended,
              {OPEN} AND NOT {closed} AS everyone
          FROM site_environments e
@@ -255,7 +268,28 @@ pub async fn find_for(
          WHERE {at} AND (e.proposal_id IS NULL OR p.site_previews)"
     );
     let row = Row::find_by_statement(statement(sql, [value.into(), inputs.into()]));
-    Ok(row.one(db).await?.map(|row| Site {
+    let Some(row) = row.one(db).await? else {
+        return Ok(None);
+    };
+    let content = match (row.nar_id, row.deployment, row.store_path) {
+        _ if row.ended => Content::Ended,
+        (Some(nar_id), Some(id), Some(package)) => match row.app {
+            Some(app) => Content::App(Deployed {
+                id,
+                project: row.project_id.storage_id(),
+                preview: row.preview,
+                nar_id,
+                package,
+                app: serde_json::from_str(&app).map_err(|err| DbErr::Json(err.to_string()))?,
+            }),
+            None => Content::Files {
+                nar_id,
+                spa: row.spa.unwrap_or_default(),
+            },
+        },
+        _ => Content::Nothing,
+    };
+    Ok(Some(Site {
         environment: row.id,
         project: row.project_id,
         preview: row.preview,
@@ -265,12 +299,21 @@ pub async fn find_for(
             commit: row.commit_id,
             inputs: row.private_inputs,
         }),
-        content: match (row.ended, row.nar_id, row.spa) {
-            (true, ..) => Content::Ended,
-            (false, Some(nar_id), Some(spa)) => Content::Files { nar_id, spa },
-            _ => Content::Nothing,
-        },
+        content,
     }))
+}
+
+/// Those of `deployments` that are online, as [`find`] finds them.
+pub async fn online(db: &DatabaseConnection, deployments: &[i64]) -> Result<HashSet<i64>, DbErr> {
+    let sql = "SELECT d.id FROM site_deployments d
+                   JOIN site_environments e ON e.id = d.environment_id AND e.active_id = d.id
+                   JOIN projects p ON p.id = e.project_id AND p.parent_id IS NULL
+                   LEFT JOIN proposals q ON q.id = e.proposal_id
+               WHERE d.id IN (SELECT value FROM json_each(?)) AND d.state = 'ready'
+                   AND (e.proposal_id IS NULL OR (p.site_previews AND q.state IN ('draft', 'open')))";
+    let of = [serde_json::json!(deployments).to_string().into()];
+    let online: Vec<i64> = column(db, sql, of).await?;
+    Ok(online.into_iter().collect())
 }
 
 /// What the repository says about its site.
@@ -293,42 +336,137 @@ pub(super) const NO_ROOM: &str = "The project's sites have no room for this one.
 /// The `store_path` of a pending deployment that says that the proposal doesn't change the site.
 const AS_TRUNK: &str = "trunk";
 
+/// The parts of an app's command, and their bytes together: 8 KiB.
+const MAX_COMMAND_PARTS: usize = 64;
+const MAX_COMMAND_BYTES: usize = 8 << 10;
+
+/// The bytes of the path at which an app says that it is healthy: 1 KiB.
+const MAX_HEALTH_BYTES: usize = 1 << 10;
+
+/// Where an app listens, if [`CONFIG`] doesn't say.
+const APP_PORT: u16 = 8080;
+
 /// The contents of [`CONFIG`].
 #[derive(Debug, PartialEq, Eq)]
 struct Config {
     /// The attribute below `packages.<system>`.
     package: String,
     spa: bool,
+    /// The package is that of an app, not of a site.
+    app: Option<App>,
+}
+
+fn unknown_key(key: &str) -> String {
+    format!("`{CONFIG}`: unknown key `{key}`.")
+}
+
+fn wrong_value(key: &str, kind: &str) -> String {
+    format!("`{CONFIG}`: `{key}` must be {kind}.")
 }
 
 impl Config {
     /// The error says to people what is wrong.
     fn parse(toml: &str) -> Result<Self, String> {
         let table = toml_text::parse(toml).map_err(|error| format!("`{CONFIG}` {error}."))?;
-        let unknown = |key: &str| format!("`{CONFIG}`: unknown key `{key}`.");
-        let wrong = |key: &str, kind: &str| format!("`{CONFIG}`: `{key}` must be {kind}.");
-        let mut config = Self {
-            package: "site".to_owned(),
-            spa: false,
-        };
+        if table.contains_key("site") && table.contains_key("app") {
+            return Err(format!("`{CONFIG}`: use `site` or `app`, not both."));
+        }
         let mut site = Table::new();
+        let mut app = None;
         for (key, value) in table {
             match (key.as_str(), value) {
                 ("site", Value::Table(table)) => site = table,
-                ("site", _) => return Err(wrong("site", "a table")),
-                (key, _) => return Err(unknown(key)),
+                ("app", Value::Table(table)) => app = Some(table),
+                (key @ ("site" | "app"), _) => return Err(wrong_value(key, "a table")),
+                (key, _) => return Err(unknown_key(key)),
             }
         }
-        for (key, value) in site {
+        match app {
+            Some(app) => Self::parse_app(app),
+            None => Self::parse_site(site),
+        }
+    }
+
+    fn parse_site(table: Table) -> Result<Self, String> {
+        let mut config = Self {
+            package: "site".to_owned(),
+            spa: false,
+            app: None,
+        };
+        for (key, value) in table {
             match (key.as_str(), value) {
                 ("package", Value::String(package)) => config.package = package,
-                ("package", _) => return Err(wrong("site.package", "a string")),
+                ("package", _) => return Err(wrong_value("site.package", "a string")),
                 ("spa", Value::Boolean(spa)) => config.spa = spa,
-                ("spa", _) => return Err(wrong("site.spa", "true or false")),
-                (key, _) => return Err(unknown(&format!("site.{key}"))),
+                ("spa", _) => return Err(wrong_value("site.spa", "true or false")),
+                (key, _) => return Err(unknown_key(&format!("site.{key}"))),
             }
         }
         Ok(config)
+    }
+
+    fn parse_app(table: Table) -> Result<Self, String> {
+        let mut package = "app".to_owned();
+        let mut command = None;
+        let mut port = APP_PORT;
+        let mut health = None;
+        for (key, value) in table {
+            match (key.as_str(), value) {
+                ("package", Value::String(name)) => package = name,
+                ("package", _) => return Err(wrong_value("app.package", "a string")),
+                ("command", value) => {
+                    let parts = value.try_into::<Vec<String>>();
+                    let strings = "a list of strings";
+                    command = Some(parts.map_err(|_| wrong_value("app.command", strings))?);
+                }
+                ("port", value) => {
+                    let number = value.as_integer().and_then(|port| u16::try_from(port).ok());
+                    let number = number.filter(|port| *port >= 1024);
+                    let range = "a number from 1024 to 65535";
+                    port = number.ok_or_else(|| wrong_value("app.port", range))?;
+                }
+                ("health", value) => {
+                    let path = value.as_str().filter(|path| {
+                        // A part after `#` would get lost.
+                        let is_whole = |uri: Uri| {
+                            uri.path_and_query()
+                                .is_some_and(|whole| whole.as_str() == *path)
+                        };
+                        path.starts_with('/')
+                            && path.len() <= MAX_HEALTH_BYTES
+                            && path.bytes().all(|byte| byte.is_ascii_graphic())
+                            && path.parse().is_ok_and(is_whole)
+                    });
+                    let kind =
+                        "the path of a URL such as `/healthz`, at most 1 KiB and without `#`";
+                    let path = path.ok_or_else(|| wrong_value("app.health", kind))?;
+                    health = Some(path.to_owned());
+                }
+                (key, _) => return Err(unknown_key(&format!("app.{key}"))),
+            }
+        }
+        let command = command.unwrap_or_else(|| vec![format!("bin/{package}")]);
+        let bytes: usize = command.iter().map(String::len).sum();
+        if command.len() > MAX_COMMAND_PARTS || bytes > MAX_COMMAND_BYTES {
+            let limit = "at most 64 strings with 8 KiB together";
+            return Err(wrong_value("app.command", limit));
+        }
+        if !(command.first()).is_some_and(|program| site_apps::is_program(program)) {
+            let program = "a list that starts with a relative path without `..`";
+            return Err(wrong_value("app.command", program));
+        }
+        if command.iter().any(|part| part.contains('\0')) {
+            return Err(wrong_value("app.command", "a list of strings without NUL"));
+        }
+        Ok(Self {
+            package,
+            spa: false,
+            app: Some(App {
+                command,
+                port,
+                health,
+            }),
+        })
     }
 
     /// That of `commit`. The outer error is one of this server.
@@ -353,13 +491,19 @@ impl Config {
     }
 }
 
-/// The site of a commit.
+/// The site or app of a commit.
 struct Wanted {
     package: String,
     spa: bool,
+    app: Option<App>,
     build: SiteBuild,
     /// `None` if Nix doesn't know it before the build.
     store_path: Option<String>,
+}
+
+/// As `site_deployments.app` has it. Equal apps have equal texts.
+fn app_json(app: Option<&App>) -> Option<String> {
+    app.map(|app| serde_json::json!(app).to_string())
 }
 
 /// Stores whether this server hosts sites. Without that, no job builds one, and any runner may take those of
@@ -445,6 +589,17 @@ async fn wanted(
         Ok(config) => config,
         Err(reason) => return Ok(Err(reason)),
     };
+    if config.app.is_some() {
+        let Some(apps) = &state.apps else {
+            return Ok(Err(site_apps::REFUSAL.to_owned()));
+        };
+        if apps.system != job.target_system {
+            return Ok(Err(format!(
+                "This server runs apps for `{}`, not for `{}`.",
+                apps.system, job.target_system
+            )));
+        }
+    }
     let package = manifest.outputs.iter().find(|output| {
         output.kind == PACKAGES
             && output.name == config.package
@@ -461,7 +616,9 @@ async fn wanted(
         build: SiteBuild {
             derivation: derivation.to_owned(),
             output: output.to_owned(),
+            closure: config.app.is_some(),
         },
+        app: config.app,
         store_path: store_path.map(str::to_owned),
     }))
 }
@@ -482,7 +639,7 @@ async fn is_as_trunk(
     Ok(match (&old, new) {
         (Ok(old), Ok(new)) => {
             let same_path = old.store_path.is_some() && old.store_path == new.store_path;
-            old.spa == new.spa && (same_path || old.build == new.build)
+            old.spa == new.spa && old.app == new.app && (same_path || old.build == new.build)
         }
         (Err(old), Err(new)) => old == new,
         _ => false,
@@ -518,13 +675,14 @@ async fn is_unchanged(
     let sql = format!(
         "SELECT 1 FROM site_environments e JOIN site_deployments d ON d.id = {NEWEST}
              JOIN projects p ON p.id = e.project_id
-         WHERE e.id = ? AND NOT e.renew AND d.store_path = ? AND d.spa = ? AND NOT {}",
+         WHERE e.id = ? AND NOT e.renew AND d.store_path = ? AND d.spa = ? AND d.app IS ? AND NOT {}",
         closes("d.private_inputs")
     );
     let same = [
         environment.into(),
         store_path.as_str().into(),
         wanted.spa.into(),
+        app_json(wanted.app.as_ref()).into(),
     ];
     exists(db, sql, same).await
 }
@@ -570,6 +728,7 @@ struct Pending<'a> {
     /// `None` if it failed, or if the job says that the site is unchanged.
     nar_id: Option<&'a str>,
     spa: bool,
+    app: Option<&'a App>,
     private_inputs: &'a [String],
     /// Why it failed.
     reason: Option<&'a str>,
@@ -624,9 +783,9 @@ impl Pending<'_> {
             Target::Preview(_) => is_current("?2", "j.status = 'running' AND j.attempt = ?10"),
         };
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO site_deployments (environment_id, job_id, commit_id, store_path, nar_id, spa,
+            "INSERT INTO site_deployments (environment_id, job_id, commit_id, store_path, nar_id, spa, app,
                  private_inputs, state, reason, created_at)
-             SELECT id, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9 FROM site_environments
+             SELECT id, ?2, ?3, ?4, ?5, ?6, ?11, ?7, 'pending', ?8, ?9 FROM site_environments
              WHERE id = ?1 AND {holds}"
         )))
         .bind(environment)
@@ -639,6 +798,7 @@ impl Pending<'_> {
         .bind(self.reason.map(|reason| truncated(reason.to_owned(), MAX_REASON_BYTES)))
         .bind(now_millis())
         .bind(self.job.attempt)
+        .bind(app_json(self.app))
         .execute(&mut **tx)
         .await?;
         trim(state, tx, &self.job.project_id).await
@@ -656,6 +816,7 @@ pub(super) async fn store_failure(state: &AppState, job: &Job, reason: &str) -> 
         store_path: "",
         nar_id: None,
         spa: false,
+        app: None,
         private_inputs: &[],
         reason: Some(reason),
     };
@@ -665,13 +826,15 @@ pub(super) async fn store_failure(state: &AppState, job: &Job, reason: &str) -> 
 }
 
 /// Stores the site of `job`, which has passed but not ended, for [`settle`]. `export` is what became of
-/// [`plan_build`], and the file with the NAR. A site that is none doesn't fail the job.
+/// [`plan_build`], and the file that came with it. A site or app that is none doesn't fail the job, nor does an
+/// app for production that doesn't start: it runs here once, however often this is called with `tried`.
 pub(super) async fn ingest(
     state: &AppState,
     project: &Project,
     job: &Job,
     manifest: &Manifest,
     export: Option<&(SiteExport, PathBuf)>,
+    tried: &Tried,
 ) -> ApiResult<()> {
     let Some(target) = Target::of(state, job).await? else {
         return Ok(());
@@ -682,6 +845,7 @@ pub(super) async fn ingest(
         store_path: "",
         nar_id: None,
         spa: false,
+        app: None,
         private_inputs: &[],
         reason: None,
     };
@@ -718,58 +882,148 @@ pub(super) async fn ingest(
         }
     };
     pending.spa = wanted.spa;
+    pending.app = wanted.app.as_ref();
     let (built, checked) = match export {
         // `settle` knows whether it is unchanged, or missing.
         None => (None, None),
-        Some((SiteExport::TooLarge { bytes }, _)) => (None, Some(Err(too_large(*bytes)))),
+        Some((SiteExport::TooLarge { bytes }, _)) => {
+            let too_large = match wanted.app {
+                Some(_) => site_apps::too_large(*bytes),
+                None => site_files::too_large(*bytes),
+            };
+            (None, Some(Err(too_large)))
+        }
         Some((SiteExport::Failed { error }, _)) => {
             (None, Some(Err(tail(error, MAX_REASON_BYTES).to_owned())))
         }
         Some((SiteExport::Sent { store_path }, file)) => {
-            let read = read_site(file, &wanted, store_path).await;
+            let read = read_sent(state, file, &wanted, store_path).await;
             let read = read.map_err(|error| format!("{error:#}"));
-            (Some(store_path), Some(read.map(|site| (site, file))))
+            (Some(store_path), Some(read.map(|sent| (sent, file))))
         }
     };
-    let store_path = wanted.store_path.or(built.cloned()).unwrap_or_default();
+    let store_path = (wanted.store_path.as_ref().or(built)).cloned();
+    let store_path = store_path.unwrap_or_default();
     pending.store_path = &store_path;
-    match checked {
-        Some(Ok(((size, index), file))) => {
+    let stored = match checked {
+        Some(Ok((Sent::App(closure, turn), file))) => {
+            let dir = file.parent().context("an upload has no folder");
+            let compressed = site_apps::compress(closure, dir.map_err(ApiError::internal)?);
+            let (closure, size) = compressed.await.map_err(ApiError::internal)?;
+            drop(turn);
+            // Nobody may have approved a preview yet.
+            let healthy = match (&target, &wanted.app, &state.apps) {
+                (Target::Production(environment), Some(app), Some(apps)) => {
+                    let run = async {
+                        tokio::select! {
+                            tried = apps.try_out(project.id, app, &store_path, file) => Some(tried),
+                            () = switched_off(state, *environment) => None,
+                        }
+                    };
+                    match tried.get_or_init(|| run).await {
+                        Some(tried) => tried.clone(),
+                        None => return Ok(()),
+                    }
+                }
+                _ => Ok(()),
+            };
+            healthy.map(|()| Stored::App(closure, size)).map_err(Some)
+        }
+        Some(Ok((Sent::Site(size, index), file))) => Ok(Stored::Site(file, size, index)),
+        Some(Err(reason)) => Err(Some(reason)),
+        None => Err(None),
+    };
+    let private;
+    let nar_id;
+    let reason;
+    let mut tx = match stored {
+        Ok(stored) => {
             let audience = OutputAudience::of(state, &job.project_id, &job.commit_id).await?;
-            let private = audience.private_inputs();
-            let file = tokio::fs::File::open(file).await?;
-            // Whatever is written until the commit has to go through `tx`.
-            let (mut tx, nar_id) = storage.put_site(project.id, file, size, &index).await?;
-            pending.nar_id = Some(&nar_id);
+            private = audience.private_inputs();
             pending.private_inputs = &private;
-            pending.add(state, &mut tx).await?;
-            tx.commit().await?;
+            // Whatever is written until the commit has to go through `tx`.
+            let (tx, id) = match stored {
+                Stored::Site(file, size, index) => {
+                    let file = tokio::fs::File::open(file).await?;
+                    storage.put_site(project.id, file, size, &index).await?
+                }
+                Stored::App(closure, size) => {
+                    let closure = tokio::fs::File::from_std(closure);
+                    storage.put_app(project.id, closure, size).await?
+                }
+            };
+            nar_id = id;
+            pending.nar_id = Some(&nar_id);
+            tx
         }
-        failed => {
-            let reason = failed.and_then(Result::err);
+        Err(why) => {
+            reason = why;
             pending.reason = reason.as_deref();
-            let mut tx = storage.write_tx().await?;
-            pending.add(state, &mut tx).await?;
-            tx.commit().await?;
+            storage.write_tx().await?
         }
-    }
-    Ok(())
+    };
+    pending.add(state, &mut tx).await?;
+    Ok(tx.commit().await?)
 }
 
-/// The size and the files of the NAR in `file`, which a job sent as `store_path`. The error says to people why
-/// it is no site.
-async fn read_site(file: &Path, wanted: &Wanted, store_path: &str) -> anyhow::Result<(u64, Index)> {
+/// What became of the try of a job's app ([`Apps::try_out`](site_apps::Apps::try_out)). `None` if production
+/// was switched off meanwhile.
+pub(super) type Tried = OnceCell<Option<Result<(), String>>>;
+
+/// Ends once there is no `environment` any more.
+async fn switched_off(state: &AppState, environment: i64) {
+    let there = "SELECT 1 FROM site_environments WHERE id = ?";
+    // An error says nothing about it.
+    while exists(&state.db, there, [environment.into()])
+        .await
+        .unwrap_or(true)
+    {
+        tokio::time::sleep(site_apps::CHECK).await;
+    }
+}
+
+/// What a job sent, all of it checked.
+enum Sent {
+    /// The size and the files of its NAR.
+    Site(u64, Index),
+    /// With its place among the bundles in memory.
+    App(Bundle, OwnedSemaphorePermit),
+}
+
+/// What of it is to be stored.
+enum Stored<'a> {
+    /// The file of the NAR, with its size and files.
+    Site(&'a Path, u64, Index),
+    /// The compressed closure and its size.
+    App(std::fs::File, u64),
+}
+
+/// Reads `file`, which a job sent as `store_path`. The error says to people why it is not what is `wanted`.
+async fn read_sent(
+    state: &AppState,
+    file: &Path,
+    wanted: &Wanted,
+    store_path: &str,
+) -> anyhow::Result<Sent> {
+    let kind = if wanted.app.is_some() { "app" } else { "site" };
     anyhow::ensure!(
         nix_store::is_store_path(store_path),
-        "The runner sent no site."
+        "The runner sent no {kind}."
     );
     let store_path = wanted.store_path.as_deref().unwrap_or(store_path);
+    if let Some(app) = &wanted.app {
+        let turn = state.runner_hub.uploads.check_bundle().await;
+        let program = &app.command[0];
+        let closure = site_apps::check(file, &wanted.package, store_path, program);
+        return Ok(Sent::App(closure.await?, turn));
+    }
     let (file, package) = (file.to_owned(), wanted.package.clone());
     let store_path = store_path.to_owned();
     blocking(move || {
         let file = std::fs::File::open(file).context("The runner sent no site.")?;
         let size = file.metadata()?.len();
-        Ok((size, Index::read(file, size, &store_path, &package)?))
+        let index = Index::read(file, size, &store_path, &package)?;
+        Ok(Sent::Site(size, index))
     })
     .await
 }
@@ -825,6 +1079,18 @@ pub(super) async fn trim(state: &AppState, tx: &mut WriteTx, project: &ProjectId
     .bind(&removed)
     .execute(&mut **tx)
     .await?;
+    Ok(())
+}
+
+/// Puts `deployment`, one that is ready, online in `environment`.
+pub(super) async fn put_online(
+    txn: &impl ConnectionTrait,
+    environment: i64,
+    deployment: i64,
+) -> Result<(), DbErr> {
+    let online = "UPDATE site_environments SET active_id = ?, renew = 0 WHERE id = ?";
+    let of = [deployment.into(), environment.into()];
+    txn.execute_raw(statement(online, of)).await?;
     Ok(())
 }
 
@@ -892,7 +1158,8 @@ pub(super) async fn settle(
         format!(
             "SELECT d.id, d.reason IS NOT NULL AS failed, d.nar_id IS NOT NULL AS stored,
                  NOT e.renew AND EXISTS (SELECT 1 FROM site_deployments n WHERE n.id = {NEWEST}
-                     AND n.store_path = d.store_path AND n.spa = d.spa AND NOT {}) AS unchanged,
+                     AND n.store_path = d.store_path AND n.spa = d.spa AND n.app IS d.app
+                     AND NOT {}) AS unchanged,
                  d.store_path = '{AS_TRUNK}' AND d.reason IS NULL AS as_trunk, {} AS waits
              FROM site_deployments d JOIN site_environments e ON e.id = d.environment_id
                  JOIN projects p ON p.id = e.project_id
@@ -963,8 +1230,8 @@ pub(super) async fn settle(
     if pending.failed || !pending.unchanged {
         // Under a new ID, as jobs may end in another order than they stored their sites in.
         let insert = "INSERT INTO site_deployments (environment_id, job_id, commit_id, store_path, nar_id,
-                           spa, private_inputs, state, reason, approved_by, created_at)
-                       SELECT d.environment_id, d.job_id, d.commit_id, d.store_path, d.nar_id, d.spa,
+                           spa, app, private_inputs, state, reason, approved_by, created_at)
+                       SELECT d.environment_id, d.job_id, d.commit_id, d.store_path, d.nar_id, d.spa, d.app,
                            d.private_inputs, ?, d.reason,
                            (SELECT a.approved_by FROM site_deployments a
                             WHERE a.environment_id = d.environment_id AND a.commit_id = d.commit_id
@@ -972,9 +1239,8 @@ pub(super) async fn settle(
                        FROM site_deployments d WHERE d.id = ? RETURNING id";
         let values = [state.into(), now_millis().into(), pending.id.into()];
         settled = scalar(txn, insert, values).await?;
-        if state == "ready" {
-            let online = "UPDATE site_environments SET active_id = ?, renew = 0 WHERE id = ?";
-            run(online, vec![settled.into(), environment.id.into()]).await?;
+        if let Some(settled) = settled.filter(|_| state == "ready") {
+            put_online(txn, environment.id, settled).await?;
         }
     }
     // Those of other jobs that still run stay.
@@ -1069,12 +1335,27 @@ pub struct SiteDeployment {
     pub created_at: DateTime<Utc>,
 }
 
+/// The app of a deployment that is online, as someone sees it.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SiteApp {
+    pub state: AppPhase,
+    /// Why it doesn't start, for those who may read its log.
+    pub reason: Option<String>,
+    /// `None` if nobody opened it since the server started.
+    pub since: Option<DateTime<Utc>>,
+    /// Whether the viewer may read its log.
+    pub log: bool,
+}
+
 #[treat::schema]
 pub struct ProductionSite {
     /// At the custom domain, if there is one.
     pub url: String,
     /// Why no job can build it.
     pub problem: Option<String>,
+    /// If an app is online that this server runs.
+    pub app: Option<SiteApp>,
     /// Newest first.
     pub deployments: Vec<SiteDeployment>,
 }
@@ -1158,21 +1439,26 @@ pub(crate) async fn sites_of(
         commit_id: String,
         state: SiteDeploymentState,
         active: bool,
+        is_app: bool,
         reason: Option<String>,
         private_inputs: String,
         open_inputs: String,
         created_at: i64,
     }
     let rows = Row::find_by_statement(statement(
-        "SELECT d.id, d.commit_id, d.state, d.id IS e.active_id AS active, d.reason, d.private_inputs,
-             e.open_inputs, d.created_at
+        "SELECT d.id, d.commit_id, d.state, d.id IS e.active_id AS active,
+             d.app IS NOT NULL AS is_app, d.reason, d.private_inputs, e.open_inputs, d.created_at
          FROM site_deployments d JOIN site_environments e ON e.id = d.environment_id
          WHERE e.project_id = ? AND e.proposal_id IS NULL AND d.state <> 'pending' ORDER BY d.id DESC",
         [project.id.as_str().into()],
     ));
     let mut deployments = Vec::new();
+    let mut app = None;
     for row in rows.all(db).await? {
         let viewer = Some(viewer);
+        if row.active && row.is_app {
+            app = site_app(state, viewer, &project.id, row.id, &row.commit_id).await?;
+        }
         let reason = reason_for(state, viewer, &project.id, &row.commit_id, row.reason).await?;
         let inputs = match row.state {
             SiteDeploymentState::Waiting => {
@@ -1196,9 +1482,142 @@ pub(crate) async fn sites_of(
     sites.production = Some(ProductionSite {
         url,
         problem: problem(state, &project.id).await?.map(str::to_owned),
+        app,
         deployments,
     });
     Ok(sites)
+}
+
+/// The app of `deployment`, which is online and of `commit`. `None` if this server runs no apps.
+pub(super) async fn site_app(
+    state: &AppState,
+    viewer: Option<&user::Model>,
+    project: &ProjectId,
+    deployment: i64,
+    commit: &str,
+) -> ApiResult<Option<SiteApp>> {
+    let Some(apps) = &state.apps else {
+        return Ok(None);
+    };
+    let log = log_refusal(state, viewer, project, commit).await?.is_none();
+    let status = apps.status(deployment);
+    Ok(Some(SiteApp {
+        state: status.state,
+        reason: status.reason.filter(|_| log),
+        since: status.since,
+        log,
+    }))
+}
+
+const NO_ROLE: &str = "Only people with a role in the project can read the log of its app.";
+
+/// Why `viewer`, who may read `project`, may not read the log of its app of `commit`, if so. It can hold what
+/// visitors sent, so it takes a role, and what the program was built from, so it is like the output of checks.
+async fn log_refusal(
+    state: &AppState,
+    viewer: Option<&user::Model>,
+    project: &ProjectId,
+    commit: &str,
+) -> ApiResult<Option<String>> {
+    let role = match viewer {
+        Some(viewer) => role_of(&state.db, project, viewer).await?,
+        None => None,
+    };
+    if role.is_none() {
+        return Ok(Some(NO_ROLE.to_owned()));
+    }
+    let audience = OutputAudience::of(state, project, commit).await?;
+    audience
+        .refusal(&state.db, viewer.map(|viewer| &viewer.id))
+        .await
+}
+
+/// Which app of a project someone means.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Which {
+    /// The one that is online in production.
+    Production,
+    /// The one that is online in the preview of the proposal with this number.
+    Preview(i64),
+    /// That of a deployment, also if it is no longer online.
+    Deployment(i64),
+}
+
+impl Which {
+    pub(crate) fn of(proposal: Option<i64>) -> Self {
+        proposal.map_or(Self::Production, Self::Preview)
+    }
+
+    /// The ID and the commit of its deployment.
+    async fn find(self, state: &AppState, project: &ProjectId) -> ApiResult<(i64, String)> {
+        #[derive(FromQueryResult)]
+        struct Row {
+            id: i64,
+            commit_id: String,
+        }
+        if state.apps.is_none() {
+            return Err(ApiError::conflict("no_apps", site_apps::REFUSAL));
+        }
+        let (of, value) = match self {
+            Self::Production => (
+                "d.id = e.active_id AND e.proposal_id IS NULL AND ? IS NULL",
+                None,
+            ),
+            Self::Preview(number) => (
+                "d.id = e.active_id AND e.proposal_id = (SELECT q.id FROM proposals q
+                     JOIN work_items w ON w.id = q.work_item_id
+                     WHERE w.project_id = e.project_id AND w.scoped_id = ?)",
+                Some(number),
+            ),
+            Self::Deployment(id) => ("d.id = ?", Some(id)),
+        };
+        let sql = format!(
+            "SELECT d.id, d.commit_id FROM site_deployments d
+                 JOIN site_environments e ON e.id = d.environment_id
+             WHERE d.app IS NOT NULL AND e.project_id = ? AND {of}"
+        );
+        let row = Row::find_by_statement(statement(sql, [project.as_str().into(), value.into()]));
+        let row = row.one(&state.db).await?;
+        let row =
+            row.ok_or_else(|| ApiError::not_found("app_not_found", "There is no such app."))?;
+        Ok((row.id, row.commit_id))
+    }
+}
+
+/// The newest output of an app of `project`, which `viewer` may read. Empty if it didn't run since the server
+/// started.
+pub(crate) async fn app_log_of(
+    state: &AppState,
+    viewer: &user::Model,
+    project: &project::Model,
+    which: Which,
+) -> ApiResult<String> {
+    // First, so that the refusal says nothing about what there is.
+    if role_of(&state.db, &project.id, viewer).await?.is_none() {
+        return Err(ApiError::forbidden(NO_ROLE));
+    }
+    let (deployment, commit) = which.find(state, &project.id).await?;
+    if let Some(refusal) = log_refusal(state, Some(viewer), &project.id, &commit).await? {
+        return Err(ApiError::forbidden(refusal));
+    }
+    let log = state.apps.as_ref().and_then(|apps| apps.log(deployment));
+    Ok(log.unwrap_or_default())
+}
+
+/// Stops an app and ends its pause, so that its next visitor starts it.
+pub(crate) async fn restart(
+    state: &AppState,
+    user: &user::Model,
+    path: &str,
+    which: Which,
+) -> ApiResult<ProjectSites> {
+    let project = maintained(state, user, path).await?;
+    let (deployment, _) = which.find(state, &project.id).await?;
+    if let Some(apps) = &state.apps {
+        apps.restart(deployment);
+    }
+    tracing::info!(project = path, user = %user.id, deployment, "restarted an app");
+    sites_of(state, user, &project).await
 }
 
 /// Why the deployment of `commit` failed, as `viewer` may see it. That can show what the build printed, so
@@ -1294,7 +1713,7 @@ pub(super) fn no_site() -> ApiError {
 }
 
 /// Puts an older site of production online, until a push changes the site. Not for everyone if it has private
-/// inputs that nobody allowed.
+/// inputs that nobody allowed, and no app if this server runs none.
 pub(crate) async fn roll_back(
     state: &AppState,
     user: &user::Model,
@@ -1309,12 +1728,14 @@ pub(crate) async fn roll_back(
     // Its private inputs, if they are in the way.
     #[derive(FromQueryResult)]
     struct Found {
+        environment: i64,
+        is_app: bool,
         closed: bool,
         private_inputs: String,
         open_inputs: String,
     }
     let sql = format!(
-        "SELECT {} AS closed, d.private_inputs, e.open_inputs
+        "SELECT e.id AS environment, d.app IS NOT NULL AS is_app, {} AS closed, d.private_inputs, e.open_inputs
          FROM site_deployments d JOIN site_environments e ON e.id = d.environment_id
              JOIN projects p ON p.id = e.project_id
          WHERE d.id = ? AND d.state = 'ready' AND p.id = ? AND e.proposal_id IS NULL",
@@ -1328,6 +1749,9 @@ pub(crate) async fn roll_back(
             format!("The site has no deployment {deployment} to roll back to."),
         )
     })?;
+    if found.is_app && state.apps.is_none() {
+        return Err(ApiError::conflict("no_apps", site_apps::REFUSAL));
+    }
     if found.closed {
         let (inputs, open) = (&found.private_inputs, &found.open_inputs);
         let closing = ClosingInputs::of(&txn, Some(user), &project.id, inputs, open).await?;
@@ -1344,10 +1768,7 @@ pub(crate) async fn roll_back(
         return Err(ApiError::conflict("private_inputs", refusal));
     }
     // Also instead of what "Deploy trunk" started.
-    let online = "UPDATE site_environments SET active_id = ?, renew = 0
-                  WHERE project_id = ? AND proposal_id IS NULL";
-    let of = [deployment.into(), project.id.as_str().into()];
-    txn.execute_raw(statement(online, of)).await?;
+    put_online(&txn, found.environment, deployment).await?;
     txn.commit().await?;
     tracing::info!(project = path, user = %user.id, deployment, "rolled a site back");
     sites_of(state, user, &project).await
@@ -1587,6 +2008,29 @@ pub async fn deploy_site(
     Ok(sites)
 }
 
+/// The log of the app that is online in production of the project at `path`, or in the preview of `proposal`.
+#[treat::rpc(browser)]
+pub async fn app_log(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    proposal: Option<i32>,
+) -> ApiResult<String> {
+    let project = access::readable_path(state, &viewer.user().id, &path).await?;
+    let which = Which::of(proposal.map(i64::from));
+    app_log_of(state, viewer.user(), &project, which).await
+}
+
+/// Restarts the app that is online in production of the project at `path`.
+#[treat::rpc(browser)]
+pub async fn restart_app(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+) -> ApiResult<ProjectSites> {
+    restart(state, viewer.user(), &path, Which::Production).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1595,7 +2039,8 @@ mod tests {
     fn a_config_has_only_known_keys() {
         let config = |package: &str, spa| {
             let package = package.to_owned();
-            Ok(Config { package, spa })
+            let app = None;
+            Ok(Config { package, spa, app })
         };
         for (toml, parsed) in [
             ("", config("site", false)),
@@ -1617,6 +2062,79 @@ mod tests {
             ),
         ] {
             assert_eq!(Config::parse(toml), parsed.map_err(str::to_owned), "{toml}");
+        }
+        let app = |package: &str, command: &[&str], port, health: Option<&str>| Config {
+            package: package.to_owned(),
+            spa: false,
+            app: Some(App {
+                command: command.iter().map(|part| (*part).to_owned()).collect(),
+                port,
+                health: health.map(str::to_owned),
+            }),
+        };
+        let long = format!("/{}", "x".repeat(MAX_HEALTH_BYTES - 1));
+        let parts = vec!["a"; MAX_COMMAND_PARTS];
+        let bytes = "a".repeat(MAX_COMMAND_BYTES - 1);
+        for (toml, parsed) in [
+            ("[app]", app("app", &["bin/app"], 8080, None)),
+            (
+                "[app]\npackage = 'web'\nport = 1024\nhealth = '/healthz?a=%20'",
+                app("web", &["bin/web"], 1024, Some("/healthz?a=%20")),
+            ),
+            (
+                "[app]\ncommand = ['bin/web', '--public', '', '../x']\nport = 65535",
+                app("app", &["bin/web", "--public", "", "../x"], 65535, None),
+            ),
+            (
+                &*format!("[app]\ncommand = {parts:?}\nhealth = '{long}'"),
+                app("app", &parts, 8080, Some(&long)),
+            ),
+            (
+                &*format!("[app]\ncommand = ['a', '{bytes}']"),
+                app("app", &["a", &bytes], 8080, None),
+            ),
+        ] {
+            assert_eq!(Config::parse(toml), Ok(parsed), "{toml}");
+        }
+        let port = "`app.port` must be a number from 1024 to 65535.";
+        let health = "`app.health` must be the path of a URL such as `/healthz`, at most 1 KiB and without `#`.";
+        let program = "`app.command` must be a list that starts with a relative path without `..`.";
+        let limit = "`app.command` must be at most 64 strings with 8 KiB together.";
+        for (toml, refusal) in [
+            ("[app]\n[site]", "use `site` or `app`, not both."),
+            ("app = 1", "`app` must be a table."),
+            ("[app]\nmemory = 1", "unknown key `app.memory`."),
+            ("[app]\npackage = 1", "`app.package` must be a string."),
+            ("[app]\nport = 1023", port),
+            ("[app]\nport = 65536", port),
+            ("[app]\nport = '8080'", port),
+            ("[app]\nhealth = 'healthz'", health),
+            ("[app]\nhealth = '/a b'", health),
+            ("[app]\nhealth = '/a#b'", health),
+            ("[app]\nhealth = '/<a>'", health),
+            ("[app]\nhealth = '/é'", health),
+            (&*format!("[app]\nhealth = '{long}x'"), health),
+            (
+                "[app]\ncommand = 'bin/web'",
+                "`app.command` must be a list of strings.",
+            ),
+            ("[app]\ncommand = []", program),
+            ("[app]\ncommand = ['']", program),
+            ("[app]\ncommand = ['/bin/sh']", program),
+            ("[app]\ncommand = ['bin/../../x']", program),
+            ("[app]\npackage = '../x'", program),
+            (
+                "[app]\ncommand = ['a', \"b\\u0000\"]",
+                "`app.command` must be a list of strings without NUL.",
+            ),
+            (&*format!("[app]\ncommand = ['{bytes}', 'aa']"), limit),
+            (
+                &*format!("[app]\ncommand = {:?}", [&parts[..], &["a"]].concat()),
+                limit,
+            ),
+        ] {
+            let refusal = format!("`shelter.toml`: {refusal}");
+            assert_eq!(Config::parse(toml), Err(refusal), "{toml}");
         }
         let broken = Config::parse("[site").unwrap_err();
         assert!(

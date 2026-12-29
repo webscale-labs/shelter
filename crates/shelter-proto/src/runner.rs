@@ -33,7 +33,7 @@ pub const RUNNER_API_PREFIX: &str = "/api/v1/runner";
 /// The version of this protocol. A server refuses the polls of a runner with another one, with
 /// `426 runner_outdated` and a message that says which of the two to update. Raise it with every change
 /// that one side can't ignore.
-pub const RUNNER_PROTOCOL: u32 = 6;
+pub const RUNNER_PROTOCOL: u32 = 7;
 
 /// Default lease lifetime in seconds before the server reaps a silent runner.
 pub const DEFAULT_LEASE_TTL_SECS: u64 = 60;
@@ -126,12 +126,13 @@ pub enum RunnerFileKind {
     ReproNar,
     /// A Hercules CI state file of the project of an effect job, which may read and write it.
     EffectState,
-    /// The NAR of the project's site ([`BuildPlan::site`]), named [`SITE_NAR`].
-    SiteNar,
+    /// The project's site or app ([`BuildPlan::site`]), named [`SITE_FILE`].
+    Site,
 }
 
-/// The name of the one [`RunnerFileKind::SiteNar`] of a job.
-pub const SITE_NAR: &str = "site.nar";
+/// The name of the one [`RunnerFileKind::Site`] of a job. The dot keeps it apart from a [`ScipBuild::name`],
+/// as the server's own jobs have both files in one directory.
+pub const SITE_FILE: &str = "site.export";
 
 impl RunnerFileKind {
     pub const fn as_str(self) -> &'static str {
@@ -140,7 +141,7 @@ impl RunnerFileKind {
             Self::Scip => "scip",
             Self::ReproNar => "repro-nar",
             Self::EffectState => "effect-state",
-            Self::SiteNar => "site-nar",
+            Self::Site => "site",
         }
     }
 
@@ -150,7 +151,7 @@ impl RunnerFileKind {
             Self::Scip,
             Self::ReproNar,
             Self::EffectState,
-            Self::SiteNar,
+            Self::Site,
         ]
         .into_iter()
         .find(|kind| kind.as_str() == raw)
@@ -163,7 +164,7 @@ impl RunnerFileKind {
             Self::Scip => 256 << 20,
             Self::ReproNar => 256 << 20,
             Self::EffectState => 16 << 20,
-            Self::SiteNar => 256 << 20,
+            Self::Site => 512 << 20,
         }
     }
 }
@@ -506,23 +507,39 @@ pub struct ScipBuild {
     pub indexer: Option<String>,
 }
 
-/// The output of the project's site.
+/// The output of the project's site or app.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteBuild {
     pub derivation: String,
     /// Such as `out`.
     pub output: String,
+    /// It is an app: the job sends the NARs of the output and of all that it needs at runtime, in the tar that
+    /// `/artifacts` takes. Else it sends the NAR of the output alone.
+    pub closure: bool,
+}
+
+/// The bytes of a site's NAR: 256 MiB, like a rebuild's.
+pub const MAX_SITE_BYTES: u64 = 256 << 20;
+
+impl SiteBuild {
+    /// The largest file that the job may send.
+    pub const fn max_bytes(&self) -> u64 {
+        match self.closure {
+            true => RunnerFileKind::Site.max_bytes(),
+            false => MAX_SITE_BYTES,
+        }
+    }
 }
 
 /// What became of [`BuildPlan::site`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SiteExport {
-    /// The server has the NAR of this store path.
+    /// The server has the file for this store path.
     Sent {
         store_path: String,
     },
-    /// The NAR has this many bytes, which is too many to send it.
+    /// The file has this many bytes, which is too many to send it.
     TooLarge {
         bytes: u64,
     },

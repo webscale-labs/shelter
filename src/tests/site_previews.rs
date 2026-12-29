@@ -6,7 +6,7 @@ use jj_lib::backend::CommitId;
 use serde_json::{Value, json};
 use shelter_proto::ObjectKind;
 use shelter_proto::pb::RefUpdate;
-use shelter_proto::runner::{ClaimedJob, RunnerFileKind, RunnerJobStatus, SITE_NAR, SiteExport};
+use shelter_proto::runner::{ClaimedJob, RunnerFileKind, RunnerJobStatus, SITE_FILE, SiteExport};
 use treat::axum::Router;
 use treat::axum::body::Body;
 use treat::axum::http::StatusCode;
@@ -901,9 +901,9 @@ async fn any_runner_builds_a_preview_and_only_one_of_several_systems() {
     let dir = shelter_testing::temp_dir();
     let file = dir.path().join("nar");
     std::fs::write(&file, "no NAR").unwrap();
-    let kind = RunnerFileKind::SiteNar;
+    let kind = RunnerFileKind::Site;
     client
-        .upload_file(&job, kind, SITE_NAR, &file)
+        .upload_file(&job, kind, SITE_FILE, &file)
         .await
         .unwrap();
     let mut result = passed(&evaluated);

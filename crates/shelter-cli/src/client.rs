@@ -1256,6 +1256,34 @@ impl Client {
             .await
     }
 
+    /// The newest output of an app (`GET …/sites/log`): of a deployment, of the preview of a proposal, or of
+    /// production.
+    pub async fn app_log(
+        &self,
+        preview: Option<i64>,
+        deployment: Option<i64>,
+    ) -> anyhow::Result<String> {
+        let mut url = self.rest_url("sites/log");
+        if let Some(number) = preview {
+            url.push_str(&format!("?proposal={number}"));
+        } else if let Some(id) = deployment {
+            url.push_str(&format!("?deployment={id}"));
+        }
+        let log = self.send(self.request(Method::GET, &url), &url).await?;
+        log.text().await.context("failed to read the log")
+    }
+
+    /// Stops the app of production or of the preview of a proposal, so that its next visitor starts it
+    /// (`POST …/sites/restart`).
+    pub async fn restart_app(&self, preview: Option<i64>) -> anyhow::Result<Value> {
+        let body = match preview {
+            Some(number) => serde_json::json!({ "proposal": number }),
+            None => serde_json::json!({}),
+        };
+        self.rest_json(Method::POST, &self.rest_url("sites/restart"), &body)
+            .await
+    }
+
     /// The commit that the revision `rev` names (`GET …/revisions/{rev}`).
     pub async fn resolve(&self, rev: &str) -> anyhow::Result<Value> {
         self.rest_get(&with_segments(&self.rest_url("revisions"), rev.split('/'))?)

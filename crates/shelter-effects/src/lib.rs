@@ -1,11 +1,12 @@
 //! What the Shelter server's own CI runner and remote runners share: the sandbox of jobs ([`nix`]), their
-//! [`checkout`]s, and running Hercules CI effects.
+//! [`checkout`]s, and running Hercules CI effects. And the microVMs of [`app`]s, which only the server runs.
 //!
 //! [`Executor`] boots a microVM for one effect. What the VM can reach is on the host's side: an egress
 //! proxy that puts secrets in place of placeholders, an SSH agent ([`agent`]), and the state API and the
 //! dry run's recorder ([`services`]). Whoever runs the effect supplies the rest with [`EffectHost`].
 
 pub mod agent;
+pub mod app;
 pub mod checkout;
 mod dry_run;
 #[cfg(all(
@@ -58,6 +59,20 @@ pub enum Cgroups {
     SelfGroup,
     /// In this directory of the cgroup file system.
     Path(PathBuf),
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl From<Cgroups> for playpen::CgroupMode {
+    fn from(cgroups: Cgroups) -> Self {
+        match cgroups {
+            Cgroups::Off => Self::Off,
+            Cgroups::SelfGroup => Self::FromSelf,
+            Cgroups::Path(path) => Self::Path(path),
+        }
+    }
 }
 
 /// The virtual machines of CI jobs and their caches.

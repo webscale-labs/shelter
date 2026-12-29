@@ -24,6 +24,7 @@ use crate::server::disconnects::Disconnects;
 use crate::server::project::Limits;
 use crate::server::projects;
 use crate::server::registry::Registry;
+use crate::server::site_apps::{AppArgs, Apps, MicroVms};
 use crate::server::site_listener::{self, SiteArgs};
 use crate::server::storage::Blobs;
 use crate::server::storage::Storage;
@@ -60,6 +61,8 @@ pub struct AppState {
     pub live: server::live::Live,
     /// The domains of the hosted sites. `None` if this server hosts none.
     pub(crate) hosting: Option<site_listener::Domains>,
+    /// `None` if this server runs no apps.
+    pub(crate) apps: Option<Apps>,
 }
 
 #[treat::treat(AppState)]
@@ -258,6 +261,9 @@ struct ServeArgs {
 
     #[command(flatten)]
     sites: SiteArgs,
+
+    #[command(flatten)]
+    apps: AppArgs,
 }
 
 /// Authentication configuration for `treat-auth` and GitHub OAuth2.
@@ -398,6 +404,31 @@ async fn run() -> anyhow::Result<()> {
     }
 }
 
+/// Files that the server may have open next to those of the hosted sites.
+const OTHER_FILES: u64 = 1024;
+
+/// Lets this process have as many files open as the system allows at all, and returns how many. Most systems
+/// start programs with 1,024.
+fn raise_file_limit() -> u64 {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid `rlimit` for the time of the call.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return 0;
+    }
+    let raised = libc::rlimit {
+        rlim_cur: limit.rlim_max,
+        ..limit
+    };
+    // SAFETY: as above.
+    match unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } {
+        0 => raised.rlim_cur,
+        _ => limit.rlim_cur,
+    }
+}
+
 /// Bytes of memory that this process may use: that of the machine, or less if its cgroup says so.
 fn machine_memory() -> u64 {
     let read = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
@@ -417,7 +448,11 @@ fn machine_memory() -> u64 {
 }
 
 async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyhow::Result<()> {
+    let files = raise_file_limit();
     let vuln_feeds = args.vuln_feed.feeds()?;
+    let app_places = args
+        .apps
+        .places(&args.ci.ci_cgroup, cfg!(debug_assertions))?;
     let shutdown = Duration::from_secs(args.shutdown_secs);
     // Before the repairs below: another server may have the port.
     let listener = treat::bind(args.listen)
@@ -457,6 +492,38 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
             "CI virtual machines run without cgroup limits, so when memory runs out the kernel may \
              kill the server instead of a virtual machine; set --ci-cgroup (docs/operations.md)"
         );
+    }
+    let apps = match (app_places, &args.ci_vmm, &args.ci_image) {
+        (Some(places), Some(vmm), Some(image)) => {
+            let memory = args.ci.memory_mib() + u64::from(places * shelter_effects::app::PLACE_MIB);
+            let machine = machine_memory() >> 20;
+            if memory > machine {
+                tracing::warn!(
+                    "the virtual machines of CI and apps may take {memory} MiB together, but there are only \
+                     {machine} MiB; lower --ci-memory-mib, --ci-debug-sessions or --apps-memory-mib"
+                );
+            }
+            let dir = ci_options::state_dir(data_dir);
+            let cgroups = args.ci.ci_cgroup.clone();
+            let host = MicroVms::open(vmm, image, &dir, cgroups, storage.clone(), db.clone())?;
+            let system = server::ci_automation::local_system();
+            Some(Apps::new(
+                system,
+                places as usize,
+                Arc::new(host),
+                background.clone(),
+            ))
+        }
+        _ => None,
+    };
+    if hosting.is_some() {
+        let needed = site_listener::open_files(apps.is_some()) + OTHER_FILES;
+        if files < needed {
+            tracing::warn!(
+                "the server may have {files} files open, but its visitors can need {needed}; raise the \
+                 limit, such as with LimitNOFILE= in a systemd unit (docs/operations.md)"
+            );
+        }
     }
     server::ci_automation::recover(&db).await?;
     server::sites::set_hosted(&db, hosting.is_some()).await?;
@@ -515,6 +582,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         auth_runtime,
         live: server::live::Live::new(),
         hosting: hosting.as_ref().map(|hosting| hosting.domains().clone()),
+        apps,
     };
     projects::reconcile(&state).await?;
     server::proposals::indexer::reconcile(&state).await?;
@@ -610,6 +678,9 @@ fn start_loops(state: AppState, project_idle: Duration, vuln_feeds: Option<Feeds
     server::ci_runner_api::spawn_lease_reaper(state.clone());
     server::ci_repro::spawn_janitor(state.clone());
     server::site_previews::spawn_janitor(state.clone());
+    if let Some(apps) = &state.apps {
+        apps.spawn_checks();
+    }
     server::settings_deletion::spawn_due_janitor(state.clone());
     server::lock_update::schedule::spawn_scheduler(state.clone());
     server::proposals::pins::spawn_updater(state.clone());

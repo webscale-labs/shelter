@@ -30,7 +30,7 @@ use crate::server::projects::can_maintain;
 use crate::server::proposals::dto::{NextPreview, OnlinePreview, SitePreview};
 use crate::server::query::{column, scalar, statement};
 use crate::server::sites::{
-    self, Address, ClosingInputs, HostingSettings, NO_ROOM, OPEN, ProjectSites,
+    self, Address, ClosingInputs, HostingSettings, NO_ROOM, OPEN, ProjectSites, SiteApp,
     SiteDeploymentState, closed_input, closes, maintained, no_site,
 };
 use crate::server::typeid::{ProjectId, ProposalId, UserId};
@@ -223,6 +223,7 @@ pub(crate) async fn of_proposal(
         label: String,
         commit_id: String,
         active: bool,
+        is_app: bool,
         everyone: bool,
         waiting: bool,
         trusted: bool,
@@ -233,7 +234,7 @@ pub(crate) async fn of_proposal(
     }
     // What waits or failed counts for the head alone: nobody can approve another commit.
     let sql = format!(
-        "SELECT d.id, e.label, d.commit_id, d.id IS e.active_id AS active,
+        "SELECT d.id, e.label, d.commit_id, d.id IS e.active_id AS active, d.app IS NOT NULL AS is_app,
              {OPEN} AND NOT {} AS everyone, d.state = 'waiting' AS waiting, {TRUSTED} AS trusted, {} AS closed,
              d.reason, d.private_inputs, e.open_inputs
          FROM site_deployments d JOIN site_environments e ON e.id = d.environment_id
@@ -267,10 +268,18 @@ pub(crate) async fn of_proposal(
                 let refusal = audience.refusal(&state.db, Some(&viewer.id)).await?;
                 may_open = refusal.is_none();
             }
-            preview.online = may_open.then(|| OnlinePreview {
-                url: domains.url(Address::Preview(&row.label)),
-                commit_id: row.commit_id,
-            });
+            if may_open {
+                let (deployment, commit) = (row.id, &row.commit_id);
+                let app = match row.is_app {
+                    true => sites::site_app(state, viewer, &project.id, deployment, commit).await?,
+                    false => None,
+                };
+                preview.online = Some(OnlinePreview {
+                    url: domains.url(Address::Preview(&row.label)),
+                    commit_id: row.commit_id,
+                    app,
+                });
+            }
             continue;
         }
         let inputs = if row.waiting {
@@ -302,6 +311,8 @@ pub struct ProposalSite {
     /// The address and the commit of what is online, if the viewer may open it.
     pub url: Option<String>,
     pub commit_id: Option<String>,
+    /// If that is an app that this server runs.
+    pub app: Option<SiteApp>,
     /// What became of the head of the proposal, if that isn't online.
     pub next: Option<SiteDeploymentState>,
     /// Why that failed, or why the viewer can't see that.
@@ -310,10 +321,10 @@ pub struct ProposalSite {
 
 impl ProposalSite {
     fn new(number: i64, preview: SitePreview) -> Self {
-        let (url, commit_id) = preview
-            .online
-            .map(|online| (online.url, online.commit_id))
-            .unzip();
+        let (url, commit_id, app) = match preview.online {
+            Some(online) => (Some(online.url), Some(online.commit_id), online.app),
+            None => (None, None, None),
+        };
         let next = preview.next.as_ref().map(|next| match next.waiting {
             true => SiteDeploymentState::Waiting,
             false => SiteDeploymentState::Failed,
@@ -322,6 +333,7 @@ impl ProposalSite {
             number,
             url,
             commit_id,
+            app,
             next,
             reason: preview.next.and_then(|next| next.reason),
         }
@@ -414,9 +426,7 @@ impl Waiting {
         if ready.rows_affected() == 0 {
             return Ok(());
         }
-        let online = "UPDATE site_environments SET active_id = ?, renew = 0 WHERE id = ?";
-        let of = [self.id.into(), self.environment.into()];
-        txn.execute_raw(statement(online, of)).await?;
+        sites::put_online(txn, self.environment, self.id).await?;
         // A preview keeps no older ones.
         let older = "DELETE FROM site_deployments WHERE state = 'ready' AND id <> ? AND environment_id = (
                          SELECT id FROM site_environments WHERE id = ? AND proposal_id IS NOT NULL)";

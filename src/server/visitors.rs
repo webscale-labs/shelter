@@ -521,6 +521,11 @@ pub fn hold(
     keep(response, permit, idle)
 }
 
+/// [`hold`] for an answer of an app, whose headers say themselves who may keep it.
+pub fn hold_answer(state: &AppState, response: Response) -> Response {
+    keep(response, (), state.registry.limits().visitor_idle)
+}
+
 /// [`hold`] for a client that may take nothing for `idle`.
 fn keep(response: Response, permit: impl Send + 'static, idle: Duration) -> Response {
     let (mut parts, body) = response.into_parts();

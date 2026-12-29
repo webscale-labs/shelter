@@ -2,8 +2,9 @@
 
 import { type Reactive, useReactive } from "@treatjs/reactive";
 import { publishSite } from "$/site_previews";
-import { deploySite, projectSites, rollBackSite, type SiteDeployment } from "$/sites";
+import { deploySite, type ProjectSites, projectSites, restartApp, rollBackSite, type SiteDeployment } from "$/sites";
 import { useLoad, useTask } from "@/components/requests";
+import { AppFailure, AppLogButton, AppState } from "@/components/site-app";
 import { ClosingInputs, FailureReason } from "@/components/site-notes";
 import { Time } from "@/components/time";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -13,14 +14,18 @@ import { Card } from "@/components/ui/card";
 import { shortId } from "@/lib/format";
 import { changeHref } from "@/lib/project-route";
 
+/** How soon the card asks again what an app does: nothing else tells that it started or stopped. */
+const askAgain = ({ production }: ProjectSites) =>
+  production?.app ? (production.app.state === "starting" ? 2000 : 10_000) : null;
+
 /**
  * The production site of the project at `path`: its address, what is online, and for maintainers the way
- * back to earlier deployments and to trunk. `live` changes with each deployment. Shows nothing without a
+ * back to earlier deployments and to trunk. For an app also what it does, and its log. `live` changes with each deployment. Shows nothing without a
  * site.
  */
 export function FlakeSiteCard({ path, live }: { path: string; live: Reactive<number> }) {
   const { data: stamp } = useReactive(live);
-  const { data: sites, error: loadError, setData } = useLoad(() => projectSites(path), [path], { refreshOn: [stamp] });
+  const { data: sites, error: loadError, setData } = useLoad(() => projectSites(path), [path], { refreshOn: [stamp], pollMs: askAgain });
   const { busy, error, run } = useTask();
 
   if (loadError !== null && sites === undefined) {
@@ -33,6 +38,7 @@ export function FlakeSiteCard({ path, live }: { path: string; live: Reactive<num
   }
   const production = sites?.production;
   if (!production) return null;
+  const { app } = production;
 
   return (
     <Card className="min-w-0 gap-3">
@@ -41,19 +47,34 @@ export function FlakeSiteCard({ path, live }: { path: string; live: Reactive<num
         <a href={production.url} className="min-w-0 font-mono text-caption break-all text-accent hover:text-accent-hover hover:underline">
           {production.url}
         </a>
-        {sites.canMaintain && (
-          <Button
-            type="button"
-            size="sm"
-            variant="secondary"
-            className="ms-auto"
-            disabled={busy}
-            onClick={() => void run(async () => setData(await deploySite(path)))}
-          >
-            Deploy trunk
-          </Button>
-        )}
+        {app && <AppState app={app} />}
+        <div className="ms-auto flex flex-wrap items-center gap-2">
+          {app?.log && <AppLogButton path={path} />}
+          {app && sites.canMaintain && (
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              disabled={busy}
+              onClick={() => void run(async () => setData(await restartApp(path)))}
+            >
+              Restart
+            </Button>
+          )}
+          {sites.canMaintain && (
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              disabled={busy}
+              onClick={() => void run(async () => setData(await deploySite(path)))}
+            >
+              Deploy trunk
+            </Button>
+          )}
+        </div>
       </div>
+      {app && <AppFailure app={app} />}
       {error && (
         <p role="alert" className="text-caption text-destructive">
           {error}

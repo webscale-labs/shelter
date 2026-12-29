@@ -1,0 +1,1431 @@
+//! Apps: server programs of projects, which take the place of a site ([`sites`](crate::server::sites)).
+//!
+//! A job sends an app as the closure of its package, the tar that [`Bundle`] reads. [`check`] looks at all of
+//! it before [`compress`] makes what is stored. One for production runs once before it goes online
+//! ([`Apps::try_out`]).
+//!
+//! An app runs only while someone uses it: [`Apps::open`] starts it for a visitor. One task has the virtual
+//! machine and its place from the start to the end ([`Inner::run`]). All others only see the [`State`], whose
+//! lock nobody holds while a machine starts or stops. The database knows nothing of this, but every
+//! [`CHECK`] it says which deployments are still online.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::io::Seek as _;
+use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use anyhow::{Context as _, bail, ensure};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use futures::FutureExt as _;
+use futures::future::{BoxFuture, Fuse};
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use futures::{StreamExt as _, TryStreamExt as _};
+use parking_lot::Mutex;
+use sea_orm::DatabaseConnection;
+use shelter_effects::Cgroups;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use shelter_effects::app::AppRuntime;
+use shelter_effects::app::{App, AppEnd, AppOutput, AppVm, PLACE_MIB, START_LIMIT, healthy};
+use shelter_proto::pack::DEFAULT_COMPRESSION_LEVEL;
+use shelter_proto::runner::RunnerFileKind;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::UnixStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::time::{Instant, timeout_at};
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use tokio_util::io::{StreamReader, SyncIoBridge};
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
+
+use crate::server::background::Background;
+use crate::server::ci_cache::blocking;
+use crate::server::nar::{NarEvent, NarNode, NarReader};
+use crate::server::nix_cache::Bundle;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use crate::server::sites;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use crate::server::storage::{self, SITES};
+use crate::server::storage::{ProjectId, Storage};
+use crate::server::text::tail;
+
+/// Why there is no app without [`AppArgs`].
+pub const REFUSAL: &str = "This server runs no apps.";
+
+/// The bytes of the NARs of an app's closure together: 512 MiB.
+const MAX_APP_BYTES: u64 = RunnerFileKind::Site.max_bytes();
+
+/// Whether this server runs apps.
+#[derive(clap::Args, Debug)]
+pub struct AppArgs {
+    /// Memory for the apps of projects, in MiB. Each one that runs takes 768. Without this option, the
+    /// server runs no apps.
+    #[arg(
+        long,
+        env = "SHELTER_APPS_MEMORY_MIB",
+        requires = "sites_listen",
+        requires = "ci_vmm",
+        value_parser = clap::value_parser!(u32).range(768..)
+    )]
+    apps_memory_mib: Option<u32>,
+}
+
+impl AppArgs {
+    /// How many apps run at once on a server whose virtual machines have `cgroups`. Without them, only a
+    /// build for `development` runs apps.
+    pub fn places(&self, cgroups: &Cgroups, development: bool) -> anyhow::Result<Option<u32>> {
+        let Some(memory) = self.apps_memory_mib else {
+            return Ok(None);
+        };
+        if *cgroups == Cgroups::Off {
+            let text = "--apps-memory-mib needs --ci-cgroup, which limits the memory of each app";
+            ensure!(development, "{text}");
+            tracing::warn!("{text}");
+        }
+        Ok(Some(memory / PLACE_MIB))
+    }
+}
+
+/// How often the running apps are checked: whether they are still online, and whether someone uses them.
+pub(super) const CHECK: Duration = Duration::from_secs(5);
+
+/// An app stops when no byte went to or from it for this long. An open connection alone is no use of it.
+const IDLE: Duration = Duration::from_secs(15 * 60);
+
+/// How long an app that stops may go on with its open requests.
+const GRACE: Duration = Duration::from_secs(10);
+
+/// The apps that start at once.
+const STARTS: usize = 2;
+
+/// The previews of one project that run at once.
+const PROJECT_PREVIEWS: usize = 2;
+
+/// How long an app doesn't start again after it failed. Doubles with each failure up to [`MAX_PAUSE`].
+const PAUSE: Duration = Duration::from_secs(2);
+const MAX_PAUSE: Duration = Duration::from_secs(5 * 60);
+
+/// Failures longer ago than this don't count.
+const FORGET_FAILURES: Duration = Duration::from_secs(10 * 60);
+
+/// How long [`Apps::try_out`] waits for a place and its turn. With the start, that makes two minutes.
+const TRY_WAIT: Duration = Duration::from_secs(30);
+
+/// The bytes that the log of an app keeps, the newest ones: 256 KiB.
+const MAX_LOG_BYTES: usize = 256 << 10;
+
+/// The logs of apps that don't run which are kept.
+const MAX_LOGS: usize = 32;
+
+/// The bytes of the log that say why a deployment failed.
+const REASON_LOG_BYTES: usize = 1 << 10;
+
+/// Why an app didn't start if that is the fault of this server.
+const OWN_FAULT: &str = "Shelter could not start the app.";
+
+/// The app of a deployment.
+#[derive(Clone, Debug)]
+pub struct Deployed {
+    /// The ID of the deployment.
+    pub id: i64,
+    pub project: ProjectId,
+    pub preview: bool,
+    /// The asset with the closure.
+    pub nar_id: String,
+    /// Its store path.
+    pub package: String,
+    pub app: App,
+}
+
+/// Where the closure of an app is.
+#[derive(Clone, Debug)]
+pub enum Closure {
+    /// In the storage, as [`compress`] made it.
+    Stored { project: ProjectId, nar_id: String },
+    /// In the file that a job sent.
+    Sent(PathBuf),
+}
+
+/// What apps need from the rest of the server.
+#[async_trait]
+pub trait Host: Send + Sync {
+    /// Boots a virtual machine and starts the program in it. Leaves nothing if it fails or is dropped.
+    async fn start(
+        &self,
+        app: &App,
+        package: &str,
+        closure: Closure,
+    ) -> anyhow::Result<Arc<dyn AppVm>>;
+
+    /// Those of `deployments` that are online now.
+    async fn online(&self, deployments: Vec<i64>) -> anyhow::Result<HashSet<i64>>;
+}
+
+/// Why there is no connection to an app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unavailable {
+    /// It didn't run in time, and goes on starting. Or its deployment is no longer online.
+    Starting,
+    /// It didn't start, or ended by itself. The first visitor after this time starts it again.
+    Failed { retry_after: Duration },
+    /// Too many others run.
+    NoPlace,
+    /// It runs, but took no connection.
+    NoAnswer,
+}
+
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppPhase {
+    Running,
+    Starting,
+    /// Starts with its next visitor.
+    Asleep,
+    /// It didn't start, or ended by itself.
+    Failed,
+}
+
+/// What an app does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub state: AppPhase,
+    /// Why it failed.
+    pub reason: Option<String>,
+    /// `None` if nobody opened it since the server started.
+    pub since: Option<DateTime<Utc>>,
+}
+
+/// A server that runs apps.
+#[derive(Clone)]
+pub struct Apps {
+    /// The one Nix system that it runs programs of.
+    pub(crate) system: &'static str,
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    host: Arc<dyn Host>,
+    background: Background,
+    places: usize,
+    starts: Arc<Semaphore>,
+    state: Mutex<State>,
+    /// Says that a place may have become free, or an app idle.
+    changed: watch::Sender<()>,
+}
+
+#[derive(Default)]
+struct State {
+    /// By the ID of the deployment.
+    entries: HashMap<i64, Entry>,
+    /// Who has the places, by the ticket of the run.
+    held: HashMap<u64, Holder>,
+    /// Who waits for a place that becomes free. It is theirs, not of those who come later.
+    waiting: BTreeMap<u64, Holder>,
+    last_ticket: u64,
+}
+
+/// Who has a place, or wants one.
+#[derive(Clone, Copy)]
+struct Holder {
+    project: ProjectId,
+    preview: bool,
+    /// It gives the place back soon.
+    leaving: bool,
+}
+
+/// What is known of the app of a deployment.
+struct Entry {
+    phase: Phase,
+    /// The failures that count, and the last one.
+    failures: u32,
+    failed_at: Option<Instant>,
+    /// Why it failed last, for people.
+    reason: Option<String>,
+    log: Log,
+    /// When it ran last.
+    seen: Instant,
+    /// When its phase changed.
+    since: DateTime<Utc>,
+}
+
+enum Phase {
+    /// Starts with the next visitor.
+    Asleep,
+    /// Starts with the first visitor after this time.
+    Paused(Instant),
+    Live(Live),
+}
+
+/// One run of an app, from its start to its end.
+#[derive(Clone)]
+struct Live {
+    ticket: u64,
+    holder: Holder,
+    /// `None` until it is healthy.
+    vm: Option<Arc<dyn AppVm>>,
+    started: watch::Receiver<Start>,
+    usage: Arc<Usage>,
+    /// Fires when it has to stop.
+    stop: CancellationToken,
+    /// Fires when it has stopped.
+    gone: CancellationToken,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Start {
+    Pending,
+    /// It runs, or it failed, as the entry says.
+    Settled,
+    NoPlace,
+    /// Its deployment is no longer online, or the server stops.
+    Withdrawn,
+}
+
+/// Who uses an app: visitors who wait for its start, and open connections.
+struct Usage {
+    users: AtomicUsize,
+    /// When a byte last went to or from it.
+    last: Mutex<Instant>,
+    changed: watch::Sender<()>,
+}
+
+/// One of the users of a [`Usage`]. New ones are made only under the lock of the [`State`], so that an app
+/// without users there has none until it is unlocked.
+struct User(Arc<Usage>);
+
+impl User {
+    fn new(usage: &Arc<Usage>) -> Self {
+        usage.users.fetch_add(1, Ordering::Relaxed);
+        Self(usage.clone())
+    }
+}
+
+impl Drop for User {
+    fn drop(&mut self) {
+        if self.0.users.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.0.changed.send_replace(());
+        }
+    }
+}
+
+impl Usage {
+    fn is_idle(&self) -> bool {
+        self.users.load(Ordering::Relaxed) == 0
+    }
+
+    fn mark(&self) {
+        *self.last.lock() = Instant::now();
+    }
+}
+
+/// The output of an app, with a line for each start and end.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<VecDeque<u8>>>);
+
+impl Log {
+    fn push(&self, text: &[u8]) {
+        let mut log = self.0.lock();
+        log.extend(text);
+        let over = log.len().saturating_sub(MAX_LOG_BYTES);
+        log.drain(..over);
+    }
+
+    fn line(&self, text: &str) {
+        let start = match self.0.lock().back() {
+            Some(byte) if *byte != b'\n' => "\n",
+            _ => "",
+        };
+        let now = Utc::now().format("%Y-%m-%d %H:%M:%S");
+        self.push(format!("{start}[{now} UTC] {text}\n").as_bytes());
+    }
+
+    fn text(&self) -> String {
+        let bytes: Vec<u8> = self.0.lock().iter().copied().collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+impl Entry {
+    fn new() -> Self {
+        Self {
+            phase: Phase::Asleep,
+            failures: 0,
+            failed_at: None,
+            reason: None,
+            log: Log::default(),
+            seen: Instant::now(),
+            since: Utc::now(),
+        }
+    }
+
+    fn turn(&mut self, phase: Phase) {
+        self.phase = phase;
+        self.since = Utc::now();
+    }
+
+    fn live(&self) -> Option<&Live> {
+        match &self.phase {
+            Phase::Live(live) => Some(live),
+            _ => None,
+        }
+    }
+
+    /// Whether its last failure still counts.
+    fn has_failed(&self) -> bool {
+        self.failed_at
+            .is_some_and(|failed| failed.elapsed() < FORGET_FAILURES)
+    }
+}
+
+impl State {
+    /// Whether there is a place for `new`, if those of which `gone` says so were free.
+    fn fits(
+        &self,
+        places: usize,
+        (ticket, new): (u64, &Holder),
+        gone: impl Fn(u64, &Holder) -> bool,
+    ) -> bool {
+        let held = || {
+            let held = (self.held.iter()).filter(|(ticket, holder)| !gone(**ticket, holder));
+            held.chain(self.waiting.range(..ticket))
+        };
+        let previews = || held().filter(|(_, holder)| holder.preview);
+        let of_project = previews().filter(|(_, holder)| holder.project == new.project);
+        held().count() < places
+            && (!new.preview
+                || (previews().count() < (places / 2).max(1)
+                    && of_project.count() < PROJECT_PREVIEWS))
+    }
+
+    /// The deployment whose app makes room for `new`: one that nobody uses, previews first, then the one
+    /// that was idle longest. A preview never takes the place of production.
+    fn victim(&self, places: usize, (own, new): (u64, &Holder)) -> Option<i64> {
+        let live = (self.entries.iter()).filter_map(|(id, entry)| Some((*id, entry.live()?)));
+        live.filter(|(_, live)| {
+            live.vm.is_some()
+                && live.usage.is_idle()
+                && (live.holder.preview || !new.preview)
+                && self.fits(places, (own, new), |ticket, holder| {
+                    holder.leaving || ticket == live.ticket
+                })
+        })
+        .min_by_key(|(id, live)| (!live.holder.preview, *live.usage.last.lock(), *id))
+        .map(|(id, _)| id)
+    }
+
+    /// Lets the app of `deployment` stop. The next visitor starts another run.
+    fn retire(&mut self, deployment: i64) {
+        let Some(entry) = self.entries.get_mut(&deployment) else {
+            return;
+        };
+        if let Some(live) = entry.live() {
+            live.stop.cancel();
+            if let Some(holder) = self.held.get_mut(&live.ticket) {
+                holder.leaving = true;
+            }
+            entry.turn(Phase::Asleep);
+            entry.seen = Instant::now();
+        }
+    }
+
+    /// [`Self::retire`] if the run is still the one with `ticket`.
+    fn retire_run(&mut self, deployment: i64, ticket: u64) {
+        if self.run_of(deployment, ticket).is_some() {
+            self.retire(deployment);
+        }
+    }
+
+    /// The entry of `deployment`, if its run is still the one with `ticket`.
+    fn run_of(&mut self, deployment: i64, ticket: u64) -> Option<&mut Entry> {
+        let entry = self.entries.get_mut(&deployment)?;
+        let is_run = entry.live().is_some_and(|live| live.ticket == ticket);
+        is_run.then_some(entry)
+    }
+
+    /// Forgets what is old: logs beyond [`MAX_LOGS`], and entries without one.
+    fn clean_up(&mut self) {
+        // Of an app that never got a place, for example.
+        self.entries.retain(|_, entry| {
+            entry.live().is_some() || entry.has_failed() || !entry.log.0.lock().is_empty()
+        });
+        let mut rest: Vec<(Instant, i64)> = (self.entries.iter())
+            .filter(|(_, entry)| entry.live().is_none() && !entry.log.0.lock().is_empty())
+            .map(|(id, entry)| (entry.seen, *id))
+            .collect();
+        rest.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, id) in rest.into_iter().skip(MAX_LOGS) {
+            let entry = self.entries.get_mut(&id).expect("it was there");
+            entry.log = Log::default();
+            if !entry.has_failed() {
+                self.entries.remove(&id);
+            }
+        }
+    }
+}
+
+/// A place, until it is dropped.
+struct Place {
+    inner: Arc<Inner>,
+    ticket: u64,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.inner.state.lock().held.remove(&self.ticket);
+        self.inner.changed.send_replace(());
+    }
+}
+
+/// [`State::retire_run`] once it is dropped.
+struct Ended<'a>(&'a Inner, i64, u64);
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().retire_run(self.1, self.2);
+    }
+}
+
+/// Someone among [`State::waiting`], until it is dropped.
+struct Waits<'a>(&'a Inner, u64);
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        if self.0.state.lock().waiting.remove(&self.1).is_some() {
+            self.0.changed.send_replace(());
+        }
+    }
+}
+
+/// An app whose program was started, with what reads its output.
+struct Booted {
+    vm: Arc<dyn AppVm>,
+    /// Ends with the program.
+    output: Fuse<BoxFuture<'static, AppEnd>>,
+}
+
+impl Booted {
+    fn new(vm: Arc<dyn AppVm>, log: Log) -> Self {
+        let output = {
+            let vm = vm.clone();
+            async move {
+                loop {
+                    match vm.next_output().await {
+                        AppOutput::Text(text) => log.push(&text),
+                        AppOutput::Ended(end) => return end,
+                    }
+                }
+            }
+        };
+        Self {
+            vm,
+            output: output.boxed().fuse(),
+        }
+    }
+
+    /// Waits until the app is healthy. The error says to people why it isn't.
+    async fn healthy(&mut self, app: &App, deadline: Instant) -> Result<(), String> {
+        tokio::select! {
+            biased;
+            end = &mut self.output => Err(match end {
+                AppEnd::Exited(code) => {
+                    format!("The program ended with code {code} before it answered.")
+                }
+                end => end_text(&end),
+            }),
+            healthy = healthy(&*self.vm, app, deadline) => healthy.map_err(|why| why.to_string()),
+        }
+    }
+
+    /// Stops the program and its virtual machine, and reads the output until then.
+    async fn stop(&mut self) {
+        let mut stop = self.vm.stop();
+        tokio::select! {
+            () = &mut stop => {}
+            _ = &mut self.output => stop.await,
+        }
+    }
+}
+
+/// How a program ended by itself.
+fn end_text(end: &AppEnd) -> String {
+    match end {
+        AppEnd::Exited(code) => format!("The program ended with code {code}."),
+        AppEnd::Killed(9) => {
+            "The program was killed. It may have used more than 512 MiB.".to_owned()
+        }
+        AppEnd::Killed(signal) => format!("The program was ended by signal {signal}."),
+        AppEnd::Lost(error) => {
+            tracing::error!("the virtual machine of an app is gone: {error}");
+            "The virtual machine of the app ended.".to_owned()
+        }
+    }
+}
+
+/// Why a run ended before it was healthy.
+enum Failure {
+    NoPlace,
+    Withdrawn,
+    /// For people.
+    Failed(String),
+}
+
+impl Apps {
+    /// Runs up to `places` apps at once, programs of `system`.
+    pub fn new(
+        system: &'static str,
+        places: usize,
+        host: Arc<dyn Host>,
+        background: Background,
+    ) -> Self {
+        Self {
+            system,
+            inner: Arc::new(Inner {
+                host,
+                background,
+                places,
+                starts: Arc::new(Semaphore::new(STARTS)),
+                state: Mutex::default(),
+                changed: watch::Sender::new(()),
+            }),
+        }
+    }
+
+    /// Stops apps that are idle or no longer online, until the server stops.
+    pub fn spawn_checks(&self) {
+        let inner = self.inner.clone();
+        self.inner.background.spawn(async move {
+            // Requests go on until the port closes.
+            while !inner.background.is_closing() {
+                inner.check().await;
+                let pause = tokio::time::sleep(CHECK);
+                inner.background.until_close(pause).await;
+            }
+        });
+    }
+
+    /// Connects a visitor, who may open it, to `deployed`, and starts that if it doesn't run. The start goes
+    /// on after `deadline`, or if the visitor leaves.
+    pub async fn open(
+        &self,
+        deployed: &Deployed,
+        deadline: Instant,
+    ) -> Result<AppConnection, Unavailable> {
+        // Kept until the next one is there, so that the app always has a user meanwhile.
+        let mut _waits;
+        loop {
+            let (user, mut live) = self.inner.live(deployed)?;
+            if let Some(vm) = live.vm {
+                let stream = match timeout_at(deadline, vm.connect()).await {
+                    Ok(Ok(stream)) => stream,
+                    Ok(Err(_)) | Err(_) => return Err(Unavailable::NoAnswer),
+                };
+                user.0.mark();
+                return Ok(AppConnection {
+                    stream,
+                    user,
+                    gone: Box::pin(live.gone.cancelled_owned()),
+                });
+            }
+            _waits = user;
+            let started = live.started.wait_for(|start| *start != Start::Pending);
+            let start = match timeout_at(deadline, started).await {
+                Ok(Ok(start)) => *start,
+                Ok(Err(_)) => Start::Withdrawn,
+                Err(_) => return Err(Unavailable::Starting),
+            };
+            match start {
+                Start::Pending | Start::Settled => {}
+                Start::NoPlace => return Err(Unavailable::NoPlace),
+                Start::Withdrawn => return Err(Unavailable::Starting),
+            }
+        }
+    }
+
+    /// Runs `app`, whose closure is the file `sent`, until it is healthy. The error says to people why it
+    /// isn't. If there is no place for it in time, it counts as healthy.
+    pub async fn try_out(
+        &self,
+        project: ProjectId,
+        app: &App,
+        package: &str,
+        sent: &Path,
+    ) -> Result<(), String> {
+        let inner = &self.inner;
+        let wait = Instant::now() + TRY_WAIT;
+        let holder = Holder {
+            project,
+            preview: false,
+            leaving: false,
+        };
+        let ticket = inner.ticket();
+        let Some((_place, turn)) = inner.enter(ticket, holder, Some(wait)).await else {
+            tracing::info!(
+                package,
+                "an app goes online untried, as it got no place or no turn in time"
+            );
+            return Ok(());
+        };
+        let log = Log::default();
+        let deadline = Instant::now() + START_LIMIT;
+        let closure = Closure::Sent(sent.to_owned());
+        let tried = async {
+            let mut booted = inner.boot(app, package, closure, &log, deadline).await?;
+            drop(turn);
+            let healthy = booted.healthy(app, deadline).await;
+            booted.stop().await;
+            healthy
+        };
+        let tried = tried.await;
+        tried.map_err(|why| {
+            let log = log.text();
+            let log = tail(log.trim_end(), REASON_LOG_BYTES);
+            let line = if log.is_empty() { "" } else { "\n" };
+            format!("{why}{line}{log}")
+        })
+    }
+
+    /// What the app of `deployment` does. The reason of a failure is for those who may read its log.
+    pub fn status(&self, deployment: i64) -> Status {
+        let state = self.inner.state.lock();
+        let Some(entry) = state.entries.get(&deployment) else {
+            return Status {
+                state: AppPhase::Asleep,
+                reason: None,
+                since: None,
+            };
+        };
+        let (phase, reason) = match &entry.phase {
+            Phase::Asleep => (AppPhase::Asleep, None),
+            // Also after its pause: only the next visitor starts it.
+            Phase::Paused(_) => (AppPhase::Failed, entry.reason.clone()),
+            Phase::Live(Live { vm: None, .. }) => (AppPhase::Starting, None),
+            Phase::Live(_) => (AppPhase::Running, None),
+        };
+        Status {
+            state: phase,
+            reason,
+            since: Some(entry.since),
+        }
+    }
+
+    /// Stops the app of `deployment`, and ends its pause. The next visitor starts it.
+    pub fn restart(&self, deployment: i64) {
+        let mut state = self.inner.state.lock();
+        state.retire(deployment);
+        if let Some(entry) = state.entries.get_mut(&deployment) {
+            if let Phase::Paused(_) = entry.phase {
+                entry.turn(Phase::Asleep);
+            }
+            entry.failed_at = None;
+        }
+    }
+
+    /// The newest output of the app of `deployment`, as far as this process has it. The caller has to ask
+    /// who may read it.
+    pub fn log(&self, deployment: i64) -> Option<String> {
+        let state = self.inner.state.lock();
+        let log = state.entries.get(&deployment)?.log.clone();
+        drop(state);
+        Some(log.text())
+    }
+}
+
+impl Inner {
+    fn ticket(&self) -> u64 {
+        let mut state = self.state.lock();
+        state.last_ticket += 1;
+        state.last_ticket
+    }
+
+    /// The run of `deployed`, with the caller as one of its users. Starts one if there is none.
+    fn live(self: &Arc<Self>, deployed: &Deployed) -> Result<(User, Live), Unavailable> {
+        let mut state = self.state.lock();
+        let ticket = state.last_ticket + 1;
+        let entry = (state.entries.entry(deployed.id)).or_insert_with(Entry::new);
+        match &entry.phase {
+            Phase::Live(live) => {
+                live.usage.mark();
+                return Ok((User::new(&live.usage), live.clone()));
+            }
+            Phase::Paused(until) => {
+                let retry_after = until.saturating_duration_since(Instant::now());
+                if !retry_after.is_zero() {
+                    return Err(Unavailable::Failed { retry_after });
+                }
+            }
+            Phase::Asleep => {}
+        }
+        if self.background.is_closing() {
+            return Err(Unavailable::Starting);
+        }
+        let (start, started) = watch::channel(Start::Pending);
+        let live = Live {
+            ticket,
+            holder: Holder {
+                project: deployed.project,
+                preview: deployed.preview,
+                leaving: false,
+            },
+            vm: None,
+            started,
+            usage: Arc::new(Usage {
+                users: AtomicUsize::new(0),
+                last: Mutex::new(Instant::now()),
+                changed: self.changed.clone(),
+            }),
+            stop: CancellationToken::new(),
+            gone: CancellationToken::new(),
+        };
+        let user = User::new(&live.usage);
+        entry.turn(Phase::Live(live.clone()));
+        let log = entry.log.clone();
+        state.last_ticket = ticket;
+        drop(state);
+        let run = (self.clone()).run(deployed.clone(), live.clone(), start, log);
+        self.background.spawn(run);
+        Ok((user, live))
+    }
+
+    /// Runs `deployed` until it ends or has to stop.
+    async fn run(
+        self: Arc<Self>,
+        deployed: Deployed,
+        live: Live,
+        start: watch::Sender<Start>,
+        log: Log,
+    ) {
+        // Ends the connections, and the run for its visitors, however this ends.
+        let _gone = live.gone.clone().drop_guard();
+        let _ended = Ended(&self, deployed.id, live.ticket);
+        let closing = self.background.closed();
+        let stopped = async {
+            tokio::select! {
+                () = live.stop.cancelled() => {}
+                () = closing => {}
+            }
+        };
+        tokio::pin!(stopped);
+
+        let begun = tokio::select! {
+            biased;
+            () = &mut stopped => Err(Failure::Withdrawn),
+            begun = self.begin(&deployed, &live, &log) => begun,
+        };
+        let (place, turn, mut booted, deadline) = match begun {
+            Ok(begun) => begun,
+            Err(failure) => return self.failed(&deployed, &live, &start, &log, failure),
+        };
+        // A program that never answers must not keep others from starting.
+        drop(turn);
+        let healthy = tokio::select! {
+            biased;
+            () = &mut stopped => Err(Failure::Withdrawn),
+            healthy = booted.healthy(&deployed.app, deadline) => healthy.map_err(Failure::Failed),
+        };
+        if let Err(failure) = healthy {
+            self.failed(&deployed, &live, &start, &log, failure);
+            booted.stop().await;
+            drop(place);
+            return;
+        }
+        log.line("The app runs.");
+        live.usage.mark();
+        if let Some(entry) = self.state.lock().run_of(deployed.id, live.ticket)
+            && let Phase::Live(live) = &mut entry.phase
+        {
+            live.vm = Some(booted.vm.clone());
+            entry.since = Utc::now();
+        }
+        start.send_replace(Start::Settled);
+        // Its visitors may be gone already.
+        self.changed.send_replace(());
+
+        tokio::select! {
+            biased;
+            end = &mut booted.output => {
+                let failure = Failure::Failed(end_text(&end));
+                self.failed(&deployed, &live, &start, &log, failure);
+                // Its open requests end now.
+                live.gone.cancel();
+                booted.stop().await;
+            }
+            () = &mut stopped => {
+                self.state.lock().retire_run(deployed.id, live.ticket);
+                let mut changed = self.changed.subscribe();
+                let finished = async {
+                    while !live.usage.is_idle() {
+                        // The sender lives as long as `self`.
+                        let _ = changed.changed().await;
+                    }
+                };
+                tokio::select! {
+                    () = finished => {}
+                    () = tokio::time::sleep(GRACE) => {}
+                    _ = &mut booted.output => {}
+                }
+                booted.stop().await;
+                log.line("The app was stopped.");
+            }
+        }
+        drop(place);
+    }
+
+    /// Gets the app of a run as far as its program.
+    async fn begin(
+        self: &Arc<Self>,
+        deployed: &Deployed,
+        live: &Live,
+        log: &Log,
+    ) -> Result<(Place, OwnedSemaphorePermit, Booted, Instant), Failure> {
+        // The visitor may have asked for what was online a moment ago.
+        match self.host.online(vec![deployed.id]).await {
+            Ok(online) if online.contains(&deployed.id) => {}
+            Ok(_) => return Err(Failure::Withdrawn),
+            Err(error) => {
+                tracing::error!("could not look whether an app is online: {error:#}");
+                return Err(Failure::Withdrawn);
+            }
+        }
+        let entered = self.enter(live.ticket, live.holder, None).await;
+        let (place, turn) = entered.ok_or(Failure::NoPlace)?;
+        log.line("The app starts.");
+        let deadline = Instant::now() + START_LIMIT;
+        let closure = Closure::Stored {
+            project: deployed.project,
+            nar_id: deployed.nar_id.clone(),
+        };
+        let booted = self.boot(&deployed.app, &deployed.package, closure, log, deadline);
+        let booted = booted.await.map_err(Failure::Failed)?;
+        Ok((place, turn, booted, deadline))
+    }
+
+    /// Starts the program. The error is for people.
+    async fn boot(
+        &self,
+        app: &App,
+        package: &str,
+        closure: Closure,
+        log: &Log,
+        deadline: Instant,
+    ) -> Result<Booted, String> {
+        let started = timeout_at(deadline, self.host.start(app, package, closure)).await;
+        let started = started.unwrap_or_else(|_| Err(anyhow::anyhow!("it took too long")));
+        match started {
+            Ok(vm) => Ok(Booted::new(vm, log.clone())),
+            Err(error) => {
+                tracing::error!(package, "could not start an app: {error:#}");
+                Err(OWN_FAULT.to_owned())
+            }
+        }
+    }
+
+    /// Notes that a run ended by itself, or never began, and tells those who wait for it.
+    fn failed(
+        &self,
+        deployed: &Deployed,
+        live: &Live,
+        start: &watch::Sender<Start>,
+        log: &Log,
+        failure: Failure,
+    ) {
+        let outcome = {
+            let mut state = self.state.lock();
+            if let Some(holder) = state.held.get_mut(&live.ticket) {
+                holder.leaving = true;
+            }
+            // Without an entry, the run was to stop anyway.
+            let entry = state.run_of(deployed.id, live.ticket);
+            if let Some(entry) = entry {
+                entry.turn(Phase::Asleep);
+                entry.seen = Instant::now();
+                if let Failure::Failed(why) = &failure {
+                    if !entry.has_failed() {
+                        entry.failures = 0;
+                    }
+                    let pause = PAUSE.saturating_mul(1 << entry.failures.min(16));
+                    entry.failures += 1;
+                    entry.failed_at = Some(Instant::now());
+                    entry.reason = Some(why.clone());
+                    entry.phase = Phase::Paused(Instant::now() + pause.min(MAX_PAUSE));
+                }
+            }
+            match failure {
+                Failure::NoPlace => Start::NoPlace,
+                Failure::Withdrawn => Start::Withdrawn,
+                Failure::Failed(why) => {
+                    log.line(&why);
+                    Start::Settled
+                }
+            }
+        };
+        start.send_replace(outcome);
+    }
+
+    /// Waits for a place, and then for a turn to start. `None` if there is no place, or if with `until`
+    /// there was none until then.
+    async fn enter(
+        self: &Arc<Self>,
+        ticket: u64,
+        new: Holder,
+        until: Option<Instant>,
+    ) -> Option<(Place, OwnedSemaphorePermit)> {
+        let place = self.place(ticket, new, until).await?;
+        let turn = self.starts.clone().acquire_owned();
+        let turn = match until {
+            Some(until) => timeout_at(until, turn).await.ok()?,
+            None => turn.await,
+        };
+        Some((place, turn.ok()?))
+    }
+
+    async fn place(
+        self: &Arc<Self>,
+        ticket: u64,
+        new: Holder,
+        until: Option<Instant>,
+    ) -> Option<Place> {
+        let _waits = Waits(self, ticket);
+        let mut changed = self.changed.subscribe();
+        let mut looked = false;
+        loop {
+            changed.borrow_and_update();
+            let mut comes = false;
+            {
+                let mut state = self.state.lock();
+                if state.fits(self.places, (ticket, &new), |_, _| false) {
+                    state.waiting.remove(&ticket);
+                    state.held.insert(ticket, new);
+                    drop(state);
+                    return Some(Place {
+                        inner: self.clone(),
+                        ticket,
+                    });
+                }
+                if looked {
+                    comes = state.fits(self.places, (ticket, &new), |_, holder| holder.leaving);
+                    if !comes && let Some(victim) = state.victim(self.places, (ticket, &new)) {
+                        state.retire(victim);
+                        comes = true;
+                    }
+                    if comes {
+                        state.waiting.insert(ticket, new);
+                    }
+                }
+            }
+            if !looked {
+                // An app whose deployment went offline makes room first.
+                self.retire_offline().await;
+                looked = true;
+                continue;
+            }
+            match until {
+                Some(until) => timeout_at(until, changed.changed()).await.ok()?.ok()?,
+                None if comes => changed.changed().await.ok()?,
+                None => return None,
+            }
+        }
+    }
+
+    async fn check(&self) {
+        self.retire_offline().await;
+        let mut state = self.state.lock();
+        let idle: Vec<i64> = (state.entries.iter())
+            .filter(|(_, entry)| {
+                entry.live().is_some_and(|live| {
+                    live.vm.is_some() && live.usage.last.lock().elapsed() >= IDLE
+                })
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in idle {
+            state.retire(id);
+        }
+        state.clean_up();
+    }
+
+    /// Stops the apps whose deployments are no longer online.
+    async fn retire_offline(&self) {
+        let live: Vec<(i64, u64)> = (self.state.lock().entries.iter())
+            .filter_map(|(id, entry)| Some((*id, entry.live()?.ticket)))
+            .collect();
+        if live.is_empty() {
+            return;
+        }
+        let online = self.host.online(live.iter().map(|(id, _)| *id).collect());
+        let online = match online.await {
+            Ok(online) => online,
+            Err(error) => {
+                tracing::warn!("could not look which apps are online: {error:#}");
+                return;
+            }
+        };
+        let mut state = self.state.lock();
+        for (id, ticket) in live {
+            if !online.contains(&id) {
+                state.retire_run(id, ticket);
+            }
+        }
+    }
+}
+
+/// A connection to an app. It counts as an open request while it lives, its bytes as use, and it ends when
+/// the app stops.
+pub struct AppConnection {
+    stream: UnixStream,
+    user: User,
+    gone: Pin<Box<WaitForCancellationFutureOwned>>,
+}
+
+impl AppConnection {
+    /// The result of `io`, which gives how many bytes went, unless the app is gone.
+    fn poll<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        io: impl FnOnce(Pin<&mut UnixStream>, &mut Context<'_>) -> Poll<std::io::Result<T>>,
+        bytes: impl FnOnce(&T) -> usize,
+    ) -> Poll<std::io::Result<T>> {
+        // First, so that the last bytes of an app that ended still arrive.
+        let done = io(Pin::new(&mut self.stream), cx);
+        if let Poll::Ready(Ok(done)) = &done
+            && bytes(done) > 0
+        {
+            self.user.0.mark();
+        }
+        if done.is_pending() && self.gone.as_mut().poll(cx).is_ready() {
+            let error = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "the app stopped");
+            return Poll::Ready(Err(error));
+        }
+        done
+    }
+}
+
+impl AsyncRead for AppConnection {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let read = self.poll(
+            cx,
+            |stream, cx| {
+                let read = stream.poll_read(cx, buf);
+                read.map_ok(|()| buf.filled().len() - before)
+            },
+            |read| *read,
+        );
+        read.map_ok(drop)
+    }
+}
+
+impl AsyncWrite for AppConnection {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.poll(cx, |stream, cx| stream.poll_write(cx, buf), |size| *size)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.poll(cx, |stream, cx| stream.poll_flush(cx), |()| 0)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.poll(cx, |stream, cx| stream.poll_shutdown(cx), |()| 0)
+    }
+}
+
+/// Why a closure of `size` bytes, which are too many, is no app.
+pub fn too_large(size: u64) -> String {
+    format!(
+        "The app and what it needs have {} MiB. The limit is {} MiB.",
+        size.div_ceil(1 << 20),
+        MAX_APP_BYTES >> 20
+    )
+}
+
+/// Whether `program` is a relative path that stays in its folder.
+pub(super) fn is_program(program: &str) -> bool {
+    let inside = |part| matches!(part, Component::Normal(_) | Component::CurDir);
+    !program.is_empty() && !program.contains('\0') && Path::new(program).components().all(inside)
+}
+
+/// The closure in `file`, which a job sent for `package`, whose output is `store_path`. The error says to
+/// people why it is not that of an app with `program`.
+pub(super) async fn check(
+    file: &Path,
+    package: &str,
+    store_path: &str,
+    program: &str,
+) -> anyhow::Result<Bundle> {
+    let (file, package) = (file.to_owned(), package.to_owned());
+    let (store_path, program) = (store_path.to_owned(), program.to_owned());
+    blocking(move || {
+        let file = File::open(file).context("The runner sent no app.")?;
+        let bundle = Bundle::open(file).context("The app can't be read")?;
+        let size = bundle.nar_bytes();
+        ensure!(size <= MAX_APP_BYTES, too_large(size));
+        bundle.check_references().context("The app can't be read")?;
+        let nar = bundle.nar(&store_path)?;
+        let nar = nar.with_context(|| format!("The runner sent no `{store_path}`."))?;
+        find_program(NarReader::new(nar), &package, &program)?;
+        Ok(bundle)
+    })
+    .await
+}
+
+/// Looks for `program` in the package `package`. A link on the way may lead to another store path, so it
+/// counts as if the program was there.
+fn find_program(
+    mut nar: NarReader<impl std::io::Read>,
+    package: &str,
+    program: &str,
+) -> anyhow::Result<()> {
+    let mut wanted = Path::new(program)
+        .components()
+        .filter(|part| matches!(part, Component::Normal(_)))
+        .map(|part| part.as_os_str().as_encoded_bytes())
+        .peekable();
+    // The folders that are open, and those of them on the way to the program.
+    let (mut open, mut on_way) = (0, 0);
+    while let Some(event) = nar.read_event()? {
+        let NarEvent::Entry { name, node } = event else {
+            open -= 1;
+            if open < on_way {
+                break;
+            }
+            continue;
+        };
+        let is_folder = matches!(node, NarNode::Folder);
+        // The first one is the package.
+        let is_next = open == on_way && (open == 0 || wanted.next_if_eq(&&*name).is_some());
+        open += usize::from(is_folder);
+        if !is_next {
+            continue;
+        }
+        match node {
+            NarNode::Link(_) => return Ok(()),
+            NarNode::Folder if wanted.peek().is_some() => on_way += 1,
+            NarNode::File { executable, .. } if open > 0 && wanted.peek().is_none() => {
+                ensure!(
+                    executable,
+                    "`{program}` of the package `{package}` is not executable."
+                );
+                return Ok(());
+            }
+            NarNode::File { .. } | NarNode::Folder => break,
+        }
+    }
+    bail!("The package `{package}` has no `{program}`.")
+}
+
+/// The closure `bundle` as it is stored, compressed, in a file in `dir` without a name, and its size.
+pub(super) async fn compress(bundle: Bundle, dir: &Path) -> anyhow::Result<(File, u64)> {
+    let dir = dir.to_owned();
+    blocking(move || {
+        let mut closure = bundle.into_file();
+        closure.rewind()?;
+        let compressed = tempfile::tempfile_in(dir)?;
+        let mut encoder = zstd::Encoder::new(compressed, DEFAULT_COMPRESSION_LEVEL)?;
+        std::io::copy(&mut closure, &mut encoder)?;
+        let mut compressed = encoder.finish()?;
+        let size = compressed.stream_position()?;
+        compressed.rewind()?;
+        Ok((compressed, size))
+    })
+    .await
+}
+
+/// Runs the apps of a server with this storage and database in microVMs.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub struct MicroVms {
+    runtime: AppRuntime,
+    storage: Arc<Storage>,
+    db: DatabaseConnection,
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl MicroVms {
+    /// The machines have a directory of their own in `state_dir`, that of CI.
+    pub fn open(
+        vmm: &Path,
+        image: &Path,
+        state_dir: &Path,
+        cgroups: Cgroups,
+        storage: Arc<Storage>,
+        db: DatabaseConnection,
+    ) -> anyhow::Result<Self> {
+        let runtime = AppRuntime::open(vmm.to_owned(), image, &state_dir.join("apps"), cgroups);
+        Ok(Self {
+            runtime: runtime.context("could not start the runtime of apps")?,
+            storage,
+            db,
+        })
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[async_trait]
+impl Host for MicroVms {
+    async fn start(
+        &self,
+        app: &App,
+        package: &str,
+        closure: Closure,
+    ) -> anyhow::Result<Arc<dyn AppVm>> {
+        // Ends the reading if this future is dropped.
+        let dropped = CancellationToken::new();
+        let _dropped = dropped.clone().drop_guard();
+        let vm = match closure {
+            Closure::Sent(file) => {
+                let unpack = move |dir: &Path| Bundle::open(File::open(file)?)?.write_cache(dir);
+                self.runtime.start(app, package, unpack).await?
+            }
+            Closure::Stored { project, nar_id } => {
+                let read = self.storage.read_asset(project, &nar_id, SITES, None).await;
+                let read = read.map_err(anyhow::Error::from)?;
+                let pieces = storage::pieces(read.context("its closure is gone")?);
+                let pieces = pieces.map_err(std::io::Error::other);
+                let stored = StreamReader::new(pieces.take_until(dropped.cancelled_owned()));
+                let unpack = move |dir: &Path| {
+                    let mut closure = tempfile::tempfile_in(dir)?;
+                    let stored = SyncIoBridge::new(Box::pin(stored));
+                    zstd::stream::copy_decode(stored, &mut closure)?;
+                    Bundle::open(closure)?.write_cache(dir)
+                };
+                self.runtime.start(app, package, unpack).await?
+            }
+        };
+        Ok(Arc::new(vm))
+    }
+
+    async fn online(&self, deployments: Vec<i64>) -> anyhow::Result<HashSet<i64>> {
+        Ok(sites::online(&self.db, &deployments).await?)
+    }
+}
+
+/// Elsewhere there are no virtual machines, so no apps.
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+pub enum MicroVms {}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+impl MicroVms {
+    pub fn open(
+        _: &Path,
+        _: &Path,
+        _: &Path,
+        _: Cgroups,
+        _: Arc<Storage>,
+        _: DatabaseConnection,
+    ) -> anyhow::Result<Self> {
+        bail!("Apps require x86_64 or aarch64 Linux")
+    }
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+#[async_trait]
+impl Host for MicroVms {
+    async fn start(&self, _: &App, _: &str, _: Closure) -> anyhow::Result<Arc<dyn AppVm>> {
+        match *self {}
+    }
+
+    async fn online(&self, _: Vec<i64>) -> anyhow::Result<HashSet<i64>> {
+        match *self {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::*;
+
+    #[derive(clap::Parser, Debug)]
+    struct Options {
+        #[command(flatten)]
+        _ci: Ci,
+        #[command(flatten)]
+        _sites: crate::server::site_listener::SiteArgs,
+        #[command(flatten)]
+        apps: AppArgs,
+    }
+
+    #[derive(clap::Args, Debug)]
+    struct Ci {
+        #[arg(long, requires = "ci_image")]
+        ci_vmm: Option<String>,
+        #[arg(long, requires = "ci_vmm")]
+        ci_image: Option<String>,
+    }
+
+    #[test]
+    fn apps_need_hosting_ci_and_a_limit_of_their_memory() {
+        let sites = [
+            "--sites-listen=127.0.0.1:0",
+            "--preview-domain=preview.test",
+            "--site-domain=site.test",
+        ];
+        let ci = ["--ci-vmm=/vmm", "--ci-image=/image"];
+        let parse = |options: &[&[&str]]| {
+            let options = options.concat();
+            Options::try_parse_from([&["server"], &options[..]].concat())
+        };
+        let memory = &["--apps-memory-mib=768"][..];
+        for refused in [
+            &[memory][..],
+            &[memory, &sites],
+            &[memory, &ci],
+            &[&["--apps-memory-mib=767"], &sites, &ci],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
+        let off = parse(&[&sites, &ci]).unwrap().apps;
+        assert_eq!(off.places(&Cgroups::Off, false).unwrap(), None);
+        for (memory, places) in [("768", 1), ("1535", 1), ("6144", 8)] {
+            let memory = format!("--apps-memory-mib={memory}");
+            let on = parse(&[&[&memory], &sites, &ci]).unwrap().apps;
+            assert!(on.places(&Cgroups::Off, false).is_err());
+            for (cgroups, development) in [(Cgroups::Off, true), (Cgroups::SelfGroup, false)] {
+                assert_eq!(on.places(&cgroups, development).unwrap(), Some(places));
+            }
+        }
+    }
+}

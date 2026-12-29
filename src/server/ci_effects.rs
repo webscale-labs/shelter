@@ -55,7 +55,7 @@ use crate::server::typeid::{ProjectId, UserId};
 use crate::server::{ci_runners, ci_schedules};
 
 /// How many effects of different bookmarks this server runs at once.
-const LOCAL_EFFECTS: usize = 2;
+pub(super) const LOCAL_EFFECTS: usize = 2;
 const LOCAL_POLL: Duration = Duration::from_secs(2);
 /// The newest commits of a project whose staged closures are kept. An effect without one builds it
 /// again.

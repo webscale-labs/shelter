@@ -6551,6 +6551,8 @@ dependencies = [
  "hashbrown 0.17.1",
  "hex",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "jj-lib",
  "libc",
  "lru 0.18.5",

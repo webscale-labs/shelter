@@ -31,6 +31,8 @@ bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 futures = "0.3"
 hex = "0.4"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 itertools = "0.15"
 lru = "0.18"
 parking_lot = "0.12"
@@ -98,6 +100,9 @@ getrandom = "0.4"
 hashbrown = "0.17"
 hex.workspace = true
 http-body-util = "0.1"
+# Speaks HTTP to the apps of projects (`src/server/site_proxy.rs`).
+hyper.workspace = true
+hyper-util.workspace = true
 # jj semantics for project reads (revsets, diffs, conflicts), through `src/server/repo/`.
 jj-lib.workspace = true
 lru.workspace = true
@@ -173,7 +178,7 @@ tar = "0.4"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "process"] }
 tokio-stream.workspace = true
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { version = "0.7", features = ["io", "io-util", "rt"] }
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -185,7 +190,7 @@ uuid = { version = "1", default-features = false, features = ["v7"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(unix)'.dependencies]
-# Limits the processes that parse files (`src/server/parse_worker.rs`).
+# Limits the processes that parse files (`src/server/parse_worker.rs`), and lets the server open enough.
 libc = "0.2"
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]

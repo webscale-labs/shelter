@@ -350,7 +350,7 @@ pub(crate) async fn build_scip(
     nix::build_scip(&guest.session, build, target).await
 }
 
-/// Builds `site` and writes its NAR to `target`, unless that is too large.
+/// Builds `site`, see [`nix::export_site`].
 pub(crate) async fn export_site(
     guest: &PreparedGuest,
     site: &SiteBuild,

@@ -58,6 +58,17 @@ pub struct Executor {
     files: PathBuf,
 }
 
+/// The directory `files` in the state directory of a runtime, which has locked that. So what was in it is
+/// of a process that is gone.
+pub(crate) fn empty_files(state_dir: &Path) -> anyhow::Result<PathBuf> {
+    let files = state_dir.join("files");
+    if files.try_exists()? {
+        std::fs::remove_dir_all(&files)?;
+    }
+    std::fs::DirBuilder::new().mode(0o700).create(&files)?;
+    Ok(files)
+}
+
 /// How the builder ended.
 struct Ended {
     status: RunnerJobStatus,
@@ -89,16 +100,10 @@ impl Executor {
         spec.cpus = config.cpus;
         spec.memory_mib = config.memory_mib;
         let runtime = Runtime::new(runtime).context("start the effects runtime")?;
-        // The runtime has locked the directory, so these are of a process that is gone.
-        let files = config.state_dir.join("files");
-        if files.try_exists()? {
-            std::fs::remove_dir_all(&files)?;
-        }
-        std::fs::DirBuilder::new().mode(0o700).create(&files)?;
         Ok(Self {
             runtime,
             spec,
-            files,
+            files: empty_files(&config.state_dir)?,
         })
     }
 

@@ -1071,7 +1071,7 @@ nixpkgs applied to a version. Accept such findings in the project's
 ## Hosted sites
 
 Shelter can host the static site of a project: its documentation, a web page, or a
-web app that needs no server. It builds the package `site` of the project's flake, and
+web app that needs no server. For a program that does, see [Apps](#apps). Shelter builds the package `site` of the project's flake, and
 serves the files of that package. Hosting is off until you set it up.
 
 There are two kinds of sites:
@@ -1182,11 +1182,11 @@ Any reverse proxy works if it does this:
 | Other names | They go to the port of `--sites-listen` too, or get no answer. Never send them to Shelter. |
 | Host name | Pass the name that the browser asked for in the `Host` header. Shelter picks the site by it. With HTTP/2 and HTTP/3, that is the `:authority`. |
 | HTTPS | HTTPS outside, plain HTTP to Shelter. |
-| WebSockets | Pass them to the port of `--listen`. The sites need none. |
+| WebSockets | Pass them, to both ports. The sites need none, but apps do. |
 | Request headers | Pass them unchanged. Without `Sec-Fetch-Site`, `Sec-Fetch-Mode`, `Sec-Fetch-Dest` and `Service-Worker`, Shelter can't keep the sites apart. |
 | `X-Forwarded-For` | Add the address of the client, for both ports. Shelter believes it only from `--trusted-proxies`. Without it, all visitors share the limits of one address. |
 | Caching | Follow `Cache-Control`. Never keep an answer that says `private`. |
-| Buffers | Don't collect whole answers or uploads before you pass them on. |
+| Buffers | Don't collect whole answers or uploads before you pass them on. An app can answer with a stream of events, and gets uploads of up to 64 MiB. |
 | Compression | Optional. |
 
 Shelter ignores `X-Forwarded-Host` and `X-Forwarded-Proto`. It doesn't limit how many requests a
@@ -1333,6 +1333,7 @@ server {
     ssl_certificate_key /etc/ssl/sites/key.pem;
     add_header Alt-Svc 'h3=":443"; ma=86400' always;
 
+    client_max_body_size 64m;
     gzip on;
     gzip_vary on;
     gzip_types text/css text/javascript text/plain application/json application/wasm image/svg+xml;
@@ -1340,8 +1341,15 @@ server {
         proxy_pass http://127.0.0.1:7071;
         proxy_http_version 1.1;
         proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_buffer_size 16k;
+        proxy_buffers 8 16k;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 100s;
+        client_body_timeout 100s;
         proxy_set_header Host $host;
-        proxy_set_header Connection "";
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     }
 }
@@ -1407,17 +1415,23 @@ own yet, so run it with a [systemd unit](#running-under-systemd).
       reuseport = true;
       extraConfig = ''
         add_header Alt-Svc 'h3=":443"; ma=86400' always;
+        client_max_body_size 64m;
         gzip on;
         gzip_vary on;
         gzip_types text/css text/javascript text/plain application/json application/wasm image/svg+xml;
       '';
       locations."/" = {
         proxyPass = "http://127.0.0.1:7071";
+        proxyWebsockets = true;
         extraConfig = ''
-          proxy_http_version 1.1;
           proxy_buffering off;
+          proxy_request_buffering off;
+          proxy_buffer_size 16k;
+          proxy_buffers 8 16k;
+          proxy_read_timeout 1h;
+          proxy_send_timeout 100s;
+          client_body_timeout 100s;
           proxy_set_header Host $host;
-          proxy_set_header Connection "";
           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         '';
       };
@@ -1465,17 +1479,23 @@ server, the HTTP challenge is enough. Then add the name to the proxy. In nginx, 
     quic = true;
     extraConfig = ''
       add_header Alt-Svc 'h3=":443"; ma=86400' always;
+      client_max_body_size 64m;
       gzip on;
       gzip_vary on;
       gzip_types text/css text/javascript text/plain application/json application/wasm image/svg+xml;
     '';
     locations."/" = {
       proxyPass = "http://127.0.0.1:7071";
+      proxyWebsockets = true;
       extraConfig = ''
-        proxy_http_version 1.1;
         proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_buffer_size 16k;
+        proxy_buffers 8 16k;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 100s;
+        client_body_timeout 100s;
         proxy_set_header Host $host;
-        proxy_set_header Connection "";
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
       '';
     };
@@ -1549,6 +1569,77 @@ The Flake page of the project shows the deployments, and rolls back to an earlie
 | Preview of a closed or merged proposal | offline at once, deleted after 7 days. If the proposal opens again before that, it comes back, with what a check built meanwhile |
 | Large downloads at once | 256 in all, 64 for each site, 32 for each client address |
 
+### Apps
+
+An app is a server program of a project. It takes the place of the site, in production and in previews, with
+the same addresses, access and approvals. This server runs it in a virtual machine of its own, which starts
+when someone opens the address and stops after 15 minutes without a request.
+
+Apps are off until you say how much memory they may take:
+
+| Option | Variable | Example |
+| --- | --- | --- |
+| `--apps-memory-mib` | `SHELTER_APPS_MEMORY_MIB` | `6144`, for 8 apps at once |
+
+It needs [hosting](#the-three-options), `--ci-vmm`, `--ci-image`, and a [cgroup](#cgroups) (`--ci-cgroup`),
+which limits the memory of each app. The smallest value is 768, for one app.
+
+> With this option, the server runs programs of its projects for as long as people use them. Only a virtual
+> machine separates such a program from Shelter and from the other projects. It has no network. Whoever can
+> push to trunk of a project with hosting picks the program, and so does everyone whose preview goes online.
+> Leave the option out if you don't want that.
+
+**Memory.** CI and apps don't wait for each other. Leave room for all of them at once: with the default options,
+CI can take 32 GiB, half of that for [debugging](#debugging-failed-builds). At its start, the server warns if the
+limits together are more than the machine has.
+
+**In the project.** The flake needs a package with a server program for the system of this server.
+`shelter.toml` says that it is an app:
+
+```toml
+[app]                                 # this line alone is enough for a package `app` with `bin/app`
+package = "web"                       # another package. Its program is `bin/web`
+command = ["bin/web", "--public"]     # another program in the package, with arguments
+port = 8080                           # where it listens, from 1024 to 65535
+health = "/healthz"                   # a path that answers 200 to 399 once the program is ready
+```
+
+* The program gets the port as `PORT`. It has to listen on `127.0.0.1` or on all addresses.
+* It runs as a user without rights in the folder `/home/agent`, where it can write. **What it writes is gone
+  when it stops.** It has no network and no secrets.
+* For production, the server starts a new app once before it goes online. If it doesn't start, the old one
+  stays, and the Flake page shows why. This can add up to two minutes to the checks of trunk. If no place
+  is free within 30 seconds, the new app goes online without this test.
+
+**Starts and stops**
+
+| What happens | What the app does |
+| --- | --- |
+| Someone opens its address | It starts, which takes a second or a few. A browser shows "Starting…" if it takes longer |
+| Nobody uses it for 15 minutes | It stops. An open but silent connection is no use |
+| A deploy, a rollback, a closed proposal, hosting switched off | The old one stops within 20 seconds. The new one starts with its next visitor |
+| It ends by itself, or doesn't start in 90 seconds | It starts again with the next visitor after 2 seconds, then 4, and so on up to 5 minutes |
+| All places are taken | The app that nobody used for longest makes room, previews first. A preview never stops a production app |
+| The server restarts | All apps end, and start with their next visitors |
+
+**Log.** The Flake page and the proposal have a button **Log** with what the program printed last, and the card
+**Site** says what the app does. So does [`shl site`](cli.md#sites). Only people with a role in the project see the
+log, as it can hold what visitors sent. Maintainers can press **Restart**, which also ends a pause.
+
+| What | Limit |
+| --- | --- |
+| One app | 512 MiB for the package and all that it needs, 512 MiB of memory, one processor, 2 GiB of disk |
+| Previews that run at once | half of the places, but at least one; 2 for each project |
+| Starts at once | 2 |
+| Log | the last 256 KiB, for the last 32 apps that ran. In memory only |
+
+On disk, a running app has its files and what it writes in `playpen/apps/` in the data directory, up to 3 GiB.
+A start of the server empties that. It needs no backup.
+
+If a program runs wild, switch **Production** or **Previews** of its project off. That stops its apps within
+20 seconds. To stop all apps, take the option away and restart the server. The settings and addresses stay, and
+an app's address then says "This server runs no apps."
+
 ### Check that it works
 
 Go from the inside to the outside. Each step needs the ones before it.
@@ -1590,6 +1681,10 @@ Go from the inside to the outside. Each step needs the ones before it.
 | "Nothing is deployed here yet." | The checks of trunk still run, or they failed. The Flake page shows why. |
 | "Trunk has no package `site`." or "The proposal has no package `site`." | Add the package, or name another one in `shelter.toml`. |
 | A proposal has no preview | It doesn't change the site, its checks haven't passed, or they passed before previews were on, or it had to make room for others. Run the checks again. |
+| "This server runs no apps." | `shelter.toml` has `[app]`, and the server has no `--apps-memory-mib`. See [Apps](#apps). |
+| "The app doesn't start. Try again later." | Its log says why: button **Log** on the Flake page, or `shl site log`. |
+| "All places for apps are taken." | All apps that run are in use. Raise `--apps-memory-mib` if the machine has the memory. A preview also says this if production apps hold the places, or if two previews of its project are in use. |
+| "Shelter could not start the app." | That is the server's fault. Its own log has the details. |
 | `421` on every site | The proxy sends the hosting domains to the port of `--listen`. Send them to that of `--sites-listen`. |
 | A custom domain shows Shelter | The same, for this domain. |
 | `421` only now and then | One certificate has the name of Shelter and a hosting domain. |
@@ -1599,7 +1694,7 @@ Go from the inside to the outside. Each step needs the ones before it.
 | "This domain belongs to another site." | Remove it from the settings of the other project first. A project that waits for its deletion keeps its domain until then. |
 | "Signing in didn't work. Open the page again." | The browser keeps no cookies for the site, or `--origin` has no `https`. |
 | "Too many downloads at once" for everyone | The proxy is not in `--trusted-proxies`, or adds no `X-Forwarded-For`. All visitors then count as one. |
-| A `502` from nginx on a sign-in | An answer has headers over 4 KiB. Add `proxy_buffer_size 16k;` next to `proxy_pass`. |
+| A `502` from nginx on a sign-in | An answer has headers over 4 KiB. Add `proxy_buffer_size 16k;` and `proxy_buffers 8 16k;` next to `proxy_pass`. |
 
 **Without HTTPS**, for a try on your own machine, use names below `localhost`. The cookies then work
 without it. Open Shelter at `http://localhost:3000`:
@@ -1687,6 +1782,7 @@ is cut off. A second signal ends the server at once.
 | --- | --- |
 | A build or check on the server's own runner | It runs again after the start, once |
 | An effect on the server's own runner, such as a deployment | It ends with an error and doesn't run again by itself: it may have changed something |
+| An app | Its requests end. It starts again with its next visitor |
 | A job on a remote runner | Nothing, if the server answers again within about half a minute after it closed its port |
 | A push, clone or other request | The client gets an error. A push is accepted as a whole or not at all |
 
@@ -1721,6 +1817,7 @@ StateDirectory=shelter
 StateDirectoryMode=0700
 Delegate=yes
 KillMode=mixed
+LimitNOFILE=65536
 TimeoutStopSec=630
 Restart=on-failure
 
@@ -1730,6 +1827,9 @@ WantedBy=multi-user.target
 
 * `KillMode=mixed` sends SIGTERM to the server alone. With the default, the
   virtual machines get it too, so a deployment is cut off at once.
+* `LimitNOFILE=` is the number of files and connections that the server may have
+  open. Hosting with apps can need about 4,000. The server warns at its start if
+  it may have fewer than it can need.
 * `TimeoutStopSec=` must be a few seconds longer than `--shutdown-secs`. Its
   default is 90 seconds.
 * The server does not read the checkout's `.env`; only `npm start` does.

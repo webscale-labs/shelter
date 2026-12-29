@@ -27,7 +27,7 @@ This directory documents Shelter's SeaORM database architecture, entity relation
 
 `cargo test --workspace` runs all Rust tests, and `cargo test -p shelter-server <part of a name>` some of the server's.
 
-- **VMs:** tests with real microVMs skip themselves unless `PLAYPEN_TEST_NIX_IMAGE` (a Playpen Nix image) and `PLAYPEN_VMM` (the `playpen-vmm` program) are set.
+- **VMs:** tests with real microVMs skip themselves unless `PLAYPEN_TEST_NIX_IMAGE` (a Playpen Nix image) and `PLAYPEN_VMM` (the `playpen-vmm` program) are set. Those of apps also need `SHELTER_TEST_APP`, the output of `nix build .#test-app`.
 - **Setup:** `server()` in `src/tests/mod.rs` gives an empty server, and `ProjectFixture` in `src/tests/fixture.rs` a project with users, pushes and proposals. Each test has its own database, a copy of one with all tables.
 - **Limits:** a test never waits for a real limit of the server. Set a lower one in `Limits`, or let the time pass with `pass` and `hurried` in `src/tests/mod.rs`.
 - **Time:** a test must hold on a busy machine. Measure parsers with `shelter_testing::thread_time`, not with the clock.
@@ -61,11 +61,14 @@ A new invariant needs a try with its rule broken in a copy of the model: if the 
 | `site_domains.rs` | custom domains: which names are allowed, and the answer to a proxy |
 | `site_listener.rs` | the second listener: which host gets which site, and each answer |
 | `site_access.rs` | who may open a site, and the sign-in on its host |
+| `site_apps.rs` | apps: when one starts and stops, places, pauses, logs, and the check of what a job sends. The virtual machine is `shelter_effects::app` |
 | `site_files.rs`, `nar.rs` | the index of the files in a NAR, and the lookup of a path |
 
 - **Hosts:** the site listener has no route or session of Shelter, and the main listener refuses all hosts below the hosting domains. Decide what a host is with `Domains::address` only.
 - **Unknown and private look the same.** A host without a site must answer like one with a site that the caller may not open, also in time.
 - **A session of a site works on one host.** The cookie is signed for the host that set it. A custom domain can go to another server, which then gets the cookies of its readers.
+- **Apps:** one task has the virtual machine of an app and its place, from the start to the end. All others see only the state, whose lock nobody holds while a machine starts or stops. `src/tests/app_starts.rs` checks the rules with fake machines; `SHELTER_APP_ROUNDS=1000 cargo test -p shelter-server random_visits` searches longer.
+- **The log of an app** can hold what its visitors sent. Only `sites::app_log_of` gives it out, as it asks who may read it.
 - **Proxies:** the examples in operations.md are for copying. After a change to one, run it: a private network namespace (`unshare -Urnm`) with a hosts file of its own lets the file run unchanged on port 443, with a local authority for the certificates.
 
 ## Database & Treat Sync Workflow

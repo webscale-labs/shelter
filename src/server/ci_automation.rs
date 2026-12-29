@@ -11,7 +11,7 @@ use jj_lib::object_id::ObjectId as _;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
 use shelter_effects::checkout::NO_FLAKE;
 use shelter_proto::runner::{
-    BuildPlan, JobLimits, ReproOutcome, ReproStatus, RunnerFileKind, SITE_NAR, SiteExport,
+    BuildPlan, JobLimits, ReproOutcome, ReproStatus, RunnerFileKind, SITE_FILE, SiteExport,
 };
 
 use super::ci::guest::{self, PreparedGuest};
@@ -59,7 +59,7 @@ const MAX_STORE_PAUSE: Duration = Duration::from_secs(30);
 const GONE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Native Nix system of this server's in-process runner.
-pub(super) fn local_system() -> &'static str {
+pub(crate) fn local_system() -> &'static str {
     if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         "aarch64-linux"
     } else {
@@ -1265,7 +1265,7 @@ pub(super) struct TrunkArtifacts {
     /// The exported closure of each effect, by its derivation. The files are moved.
     pub(super) effects: Vec<(String, PathBuf)>,
     pub(super) scip: Vec<ScipResult>,
-    /// What became of the site that the plan had, and where its NAR is.
+    /// What became of the site or app that the plan had, and where its file is.
     pub(super) site: Option<(SiteExport, PathBuf)>,
 }
 
@@ -1323,8 +1323,10 @@ pub(super) async fn finish_trunk_job(
         .await
         .with_context(|| format!("Could not keep the closure of the effect {derivation}"))?;
     }
+    let tried = sites::Tried::new();
     persist(async || {
-        Ok(sites::ingest(state, project, job, manifest, artifacts.site.as_ref()).await?)
+        let site = artifacts.site.as_ref();
+        Ok(sites::ingest(state, project, job, manifest, site, &tried).await?)
     })
     .await
     .context("Could not keep the site")?;
@@ -1345,7 +1347,9 @@ pub(super) async fn finish_proposal_job(
     if status != CheckStatus::Passed {
         return;
     }
-    let kept = persist(async || Ok(sites::ingest(state, project, job, manifest, site).await?));
+    let tried = sites::Tried::new();
+    let kept =
+        persist(async || Ok(sites::ingest(state, project, job, manifest, site, &tried).await?));
     if let Err(error) = kept.await {
         let reason = format!("The site could not be stored: {error:#}");
         let _ = write!(log, "\n\n{reason}");
@@ -1508,7 +1512,7 @@ async fn build_bookmark(
         if let Some(site) = &plan.site
             && status == CheckStatus::Passed
         {
-            let file = files.path().join(SITE_NAR);
+            let file = files.path().join(SITE_FILE);
             artifacts.site = Some((guest::export_site(vm, site, &file).await, file));
         }
     }

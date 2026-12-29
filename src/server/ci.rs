@@ -23,7 +23,7 @@ use jj_lib::backend::{CommitId, TreeValue};
 use jj_lib::repo::Repo as _;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
 use shelter_effects::checkout;
-use shelter_proto::runner::{BuildPlan, JobLimits, RunnerJobStatus, SITE_NAR};
+use shelter_proto::runner::{BuildPlan, JobLimits, RunnerJobStatus, SITE_FILE};
 use treat::extract::Extract;
 use treat::form::{ActionResult, ValidatedForm};
 
@@ -1280,7 +1280,7 @@ async fn check_proposal(
             if let Some(build) = &plan.site
                 && checked.status == CheckStatus::Passed
             {
-                let file = files.path().join(SITE_NAR);
+                let file = files.path().join(SITE_FILE);
                 site = Some((guest::export_site(guest, build, &file).await, file));
             }
             let (status, site) = (checked.status, site.as_ref());

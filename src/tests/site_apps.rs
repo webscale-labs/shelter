@@ -1,0 +1,1004 @@
+//! Apps ([`crate::server::site_apps`]) from a push to the stored closure, with the real runner and a virtual
+//! machine that is none.
+
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::time::Duration;
+
+use sea_orm::ConnectionTrait as _;
+use serde_json::{Value, json};
+use shelter_effects::Cgroups;
+use shelter_effects::app::AppEnd;
+use shelter_proto::ObjectKind;
+use shelter_proto::runner::{ClaimedJob, RunnerFileKind, SITE_FILE, SiteBuild, SiteExport};
+use shelter_runner::client::refused_status;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::time::Instant;
+use treat::axum::body::Body;
+use treat::axum::http::{StatusCode, header};
+
+use super::ci_debug::vm;
+use super::fake_apps::{Behaviour, FakeApps};
+use super::fixture::ProjectFixture;
+use super::objects::Objects;
+use super::runner::{
+    RemoteVms, Runners, SYSTEM, Script, app_closure, drv, export_of, manifest, output_of,
+};
+use super::site_deployments::{Hosted, MKDIR, hosting, passed, ready, script};
+use super::sites::domains;
+use super::visibility::set_visibility;
+use super::{accept, execute, hurried, push_request, refuse, send, send_as, update};
+use crate::AppState;
+use crate::server::client_address::TrustedProxies;
+use crate::server::enums::ProjectRole;
+use crate::server::enums::ProjectVisibility::{Members, Private};
+use crate::server::nar::testing::{directory, file, link, nar, program};
+use crate::server::nix_cache::Bundle;
+use crate::server::query::scalar;
+use crate::server::site_apps::{Apps, Deployed, MicroVms, Unavailable};
+use crate::server::sites::{self, Address, Content};
+use crate::server::storage::{ProjectId, SITES, Storage, read_all};
+use crate::server::{site_listener, site_previews};
+
+const APPS: Option<&str> = Some(SYSTEM);
+const REFUSAL: &str = "This server runs no apps.";
+const APP: &str = "[app]\n";
+
+/// [`script`], and `a1` to `a30` with the packages `app` and `site`.
+fn apps() -> Script {
+    let mut script = script();
+    for n in 1..=30 {
+        let app = &*format!("app-{n}").leak();
+        let outputs = [("packages", "site", "site-1"), ("packages", "app", app)];
+        script.manifests.insert(format!("a{n}"), manifest(&outputs));
+    }
+    script
+}
+
+impl Hosted {
+    async fn runs_apps(path: &'static str, script: Script) -> Self {
+        let h = Self::with_apps(path, script, APPS).await;
+        h.switch(true).await.unwrap();
+        h
+    }
+
+    /// Pushes a commit with `flake` and `config`.
+    async fn configure(&self, seed: u8, flake: &str, config: &str, parent: Option<&str>) -> String {
+        let files = [("flake.nix", flake), ("shelter.toml", config)];
+        self.push_files(seed, &files, parent).await
+    }
+}
+
+/// The app that is online for the environment for which `condition` holds.
+async fn online(state: &AppState, condition: &str) -> Option<Deployed> {
+    let label = format!("SELECT label FROM site_environments WHERE {condition}");
+    let label: String = scalar(&state.db, label, []).await.unwrap()?;
+    let address = match condition {
+        PREVIEW => Address::Preview(&label),
+        _ => Address::Production(&label),
+    };
+    match sites::find(&state.db, address).await.unwrap()?.content {
+        Content::App(app) => Some(app),
+        _ => None,
+    }
+}
+
+const PREVIEW: &str = "proposal_id IS NOT NULL";
+const PRODUCTION: &str = "proposal_id IS NULL";
+
+impl Hosted {
+    /// Opens the app that is online in production, and gives the flake that built it with its port.
+    async fn visit(&self) -> (String, u16) {
+        let state = &self.r.f.state;
+        let app = online(state, PRODUCTION).await.expect("no app is online");
+        let apps = state.apps.as_ref().unwrap();
+        let opened = apps.open(&app, Instant::now() + Duration::from_secs(60));
+        assert!(opened.await.is_ok());
+        let runs =
+            self.apps.vms.lock().iter().any(|vm| {
+                vm.is_there() && !vm.tried && vm.app == app.app && vm.package == app.package
+            });
+        assert!(runs, "{app:?}");
+        let name = app.package.rsplit_once('-').unwrap().1.to_owned();
+        (name, app.app.port)
+    }
+
+    /// How many apps were tried before they went online.
+    fn tried(&self) -> usize {
+        self.apps.vms.lock().iter().filter(|vm| vm.tried).count()
+    }
+
+    /// Waits until no app has a machine.
+    async fn all_stop(&self) {
+        hurried(async {
+            while self.apps.machines.now() > 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+    }
+}
+
+/// The closure of the newest deployment, as the job sent it, and `site_deployments.app`.
+async fn stored(storage: &Storage, project: ProjectId) -> (Vec<u8>, Value) {
+    let newest = "SELECT nar_id, app FROM site_deployments WHERE state = 'ready' ORDER BY id DESC";
+    let (id, app): (String, String) = treat::assets::sqlx::query_as(newest)
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+    let read = storage.read_asset(project, &id, SITES, None).await;
+    let compressed = read_all(read.unwrap().unwrap()).await.unwrap();
+    let closure = zstd::decode_all(&compressed[..]).unwrap();
+    (closure, serde_json::from_str(&app).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_puts_an_app_online_in_place_of_a_site() {
+    let h = Hosted::runs_apps("alice/app", apps()).await;
+    let first = h.push(1, "v1", None).await;
+    h.run().await;
+    h.shows("site-1").await;
+
+    let app = h.configure(2, "a1", APP, Some(&first)).await;
+    assert_eq!(h.run().await, ["check app-1", "site app-1"]);
+    assert_eq!(h.deployments().await, ready(2));
+    let project = h.r.f.project().await;
+    let (closure, app_row) = stored(&project.storage, project.id).await;
+    assert!(closure == app_closure("app-1"));
+    let expected = json!({ "command": ["bin/app"], "port": 8080, "health": null });
+    assert_eq!(app_row, expected);
+    // It ran once, and starts again with its first visitor.
+    assert_eq!((h.tried(), h.apps.starts()), (1, 1));
+    assert_eq!(h.apps.machines.now(), 0);
+    assert_eq!(h.visit().await, ("1".to_owned(), 8080));
+    assert_eq!(h.apps.starts(), 2);
+
+    // A new port alone is a change, and has the same files.
+    let port = "[app]\nport = 9000\n";
+    let same = h.configure(3, "a1", port, Some(&app)).await;
+    assert_eq!(h.run().await, ["check ", "site app-1"]);
+    assert_eq!(h.deployments().await, ready(3));
+    assert_eq!(h.count("shelter_site_nars").await, 2);
+    assert_eq!(h.visit().await, ("1".to_owned(), 9000));
+    // The same app again is none.
+    let config = format!("{port}command = ['bin/app']\n");
+    let same = h.configure(4, "a1", &config, Some(&same)).await;
+    assert_eq!(h.run().await, ["check "]);
+    assert_eq!(h.deployments().await, ready(3));
+    assert_eq!(h.tried(), 2);
+
+    // A rollback to the site holds, also with a push that doesn't change the app.
+    let roll_back = async |index: usize| {
+        let deployment = h.production().await["deployments"][index]["id"].clone();
+        let body = json!({ "deployment": deployment });
+        h.r.f.post(&h.r.f.alice, "sites/rollback", body).await
+    };
+    assert_eq!(roll_back(2).await.0, StatusCode::OK);
+    h.shows("site-1").await;
+    let next = h.configure(5, "a1", port, Some(&same)).await;
+    assert_eq!(h.run().await, ["check "]);
+    h.shows("site-1").await;
+    assert_eq!(roll_back(1).await.0, StatusCode::OK);
+    assert_eq!(h.visit().await, ("1".to_owned(), 8080));
+    h.configure(6, "a2", port, Some(&next)).await;
+    h.run().await;
+    assert_eq!(h.visit().await, ("2".to_owned(), 9000));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_does_not_start_leaves_the_old_deployment() {
+    let h = Hosted::runs_apps("alice/broken", apps()).await;
+    let first = h.configure(1, "a1", APP, None).await;
+    h.run().await;
+    h.apps.behave(Behaviour {
+        prints: "no \u{1b}[31mdatabase\n",
+        ends: Some(AppEnd::Exited(3)),
+        ..Behaviour::default()
+    });
+    let second = h.configure(2, "a2", APP, Some(&first)).await;
+    h.run().await;
+    assert_eq!(h.statuses().await, ["passed", "passed"]);
+    let why = "The program ended with code 3 before it answered.\nno \u{1b}[31mdatabase";
+    let failed = ("failed".to_owned(), why.to_owned());
+    assert_eq!(h.deployments().await, [vec![failed], ready(1)].concat());
+    assert_eq!(h.count("shelter_site_nars").await, 1);
+    assert_eq!(h.apps.machines.now(), 0);
+    h.apps.behave(Behaviour::default());
+    assert_eq!(h.visit().await, ("1".to_owned(), 8080));
+    h.configure(3, "a3", APP, Some(&second)).await;
+    h.run().await;
+    assert_eq!(h.visit().await, ("3".to_owned(), 8080));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_is_tried_once_however_often_it_is_stored() {
+    let h = Hosted::runs_apps("alice/once", apps()).await;
+    let first = h.configure(1, "a1", APP, None).await;
+    h.run().await;
+    h.configure(2, "a2", APP, Some(&first)).await;
+    let job = h.r.start(&h.runner).await;
+    let db = &h.r.f.state.db;
+    refuse(db, "INSERT ON site_deployments").await;
+    tokio::join!(h.execute(&h.runner, job, &h.vm), async {
+        while h.tried() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        accept(db).await;
+    });
+    assert_eq!(h.visit().await, ("2".to_owned(), 8080));
+    assert_eq!(h.tried(), 2);
+}
+
+#[tokio::test]
+async fn a_try_ends_when_hosting_is_switched_off() {
+    let h = Hosted::runs_apps("alice/tries", apps()).await;
+    h.apps.behave(Behaviour {
+        deaf: true,
+        ..Behaviour::default()
+    });
+    h.configure(1, "a1", APP, None).await;
+    let job = h.r.start(&h.runner).await;
+    let started = Instant::now();
+    hurried(async {
+        tokio::join!(h.execute(&h.runner, job, &h.vm), async {
+            while h.apps.machines.now() == 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            h.switch(false).await.unwrap();
+        });
+    })
+    .await;
+    assert!(started.elapsed() < Duration::from_secs(60));
+    assert_eq!(h.apps.machines.now(), 0);
+    assert_eq!(h.statuses().await, ["passed"]);
+    assert_eq!(h.count("site_deployments").await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn people_with_a_role_read_the_log_and_maintainers_restart() {
+    let h = Hosted::runs_apps("alice/log", apps()).await;
+    let f = &h.r.f;
+    f.collaborate(&f.carol.user, ProjectRole::Contributor, false)
+        .await;
+    let first = h.configure(1, "a1", APP, None).await;
+    h.run().await;
+    let app = async |user| h.r.f.get(user, "sites").await.1["production"]["app"].clone();
+    let log = async |user, query: &[(&str, &str)]| {
+        let reply = f.rest_reply(user, "GET", "sites/log", query, None).await;
+        let kind = reply.headers[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let text = String::from_utf8(reply.body.to_vec()).unwrap();
+        (reply.status, kind, text)
+    };
+    // alice owns the project, carol is a collaborator, and bob reads it as everyone does.
+    let asleep = json!({ "state": "asleep", "reason": null, "since": null, "log": true });
+    assert_eq!(app(&f.carol).await, asleep);
+    assert_eq!(log(&f.carol, &[]).await.2, "");
+    h.visit().await;
+    h.apps.last().print("a visitor: \u{1b}[31mred <b>\n");
+    h.apps.last().end(AppEnd::Exited(3));
+    while app(&f.alice).await["state"] == "running" {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for user in [&f.alice, &f.carol] {
+        let failed = app(user).await;
+        assert_eq!(failed["state"], "failed");
+        assert_eq!(failed["reason"], "The program ended with code 3.");
+        assert!(failed["since"].is_string());
+        let (status, kind, text) = log(user, &[]).await;
+        assert_eq!(
+            (status, &*kind),
+            (StatusCode::OK, "text/plain; charset=utf-8")
+        );
+        assert!(text.contains("\na visitor: \u{1b}[31mred <b>\n["), "{text}");
+    }
+    let seen = app(&f.bob).await;
+    assert_eq!(
+        (&seen["state"], &seen["log"]),
+        (&json!("failed"), &json!(false))
+    );
+    assert_eq!(seen["reason"], Value::Null);
+    let deployment = h.production().await["deployments"][0]["id"].to_string();
+    for query in [
+        &[][..],
+        &[("deployment", &*deployment)],
+        &[("deployment", "999")],
+    ] {
+        let (status, _, text) = log(&f.bob, query).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            text.contains("Only people with a role in the project"),
+            "{text}"
+        );
+    }
+
+    // An older deployment keeps its log, and one of another project has none here.
+    h.configure(2, "a2", APP, Some(&first)).await;
+    h.run().await;
+    assert_eq!(log(&f.carol, &[]).await.2, "");
+    let old = log(&f.carol, &[("deployment", &deployment)]).await;
+    assert!(old.2.contains("a visitor"));
+    super::create_project(&f.app, "alice/other").await;
+    let other = format!("/api/v1/projects/alice/other/sites/log?deployment={deployment}");
+    let foreign = send_as(&f.app, "GET", &other, Some(&f.dave.bearer()), Body::empty()).await;
+    assert_eq!(foreign.status, StatusCode::NOT_FOUND);
+    for query in [&[("proposal", "1")][..], &[("deployment", "999")]] {
+        assert_eq!(log(&f.carol, query).await.0, StatusCode::NOT_FOUND);
+    }
+    let both = [("proposal", "1"), ("deployment", "1")];
+    assert_eq!(log(&f.carol, &both).await.0, StatusCode::BAD_REQUEST);
+
+    // Who can't read an input of the commit can't see the output of its checks, nor this one.
+    super::create_project(&f.app, "alice/secret").await;
+    set_visibility(&f.state, "alice/secret", Private).await;
+    let restrict = "INSERT INTO ci_restricted_inputs (project_id, commit_id, input)
+                    SELECT e.project_id, d.commit_id, (SELECT id FROM projects WHERE path = 'alice/secret')
+                    FROM site_deployments d JOIN site_environments e ON e.active_id = d.id";
+    h.sql(restrict).await;
+    let (status, _, text) = log(&f.carol, &[]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(text.contains("This output is hidden"), "{text}");
+    assert_eq!(app(&f.carol).await["log"], false);
+    assert_eq!(log(&f.dave, &[]).await.0, StatusCode::OK);
+
+    // A restart ends the pause.
+    h.apps.behave(Behaviour {
+        broken: true,
+        ..Behaviour::default()
+    });
+    let state = &f.state;
+    let online = online(state, PRODUCTION).await.unwrap();
+    let apps = state.apps.as_ref().unwrap();
+    let open = async || {
+        apps.open(&online, Instant::now() + Duration::from_secs(60))
+            .await
+    };
+    assert!(matches!(
+        open().await.err(),
+        Some(Unavailable::Failed { .. })
+    ));
+    h.apps.behave(Behaviour::default());
+    assert!(matches!(
+        open().await.err(),
+        Some(Unavailable::Failed { .. })
+    ));
+    for (user, expected) in [
+        (&f.bob, StatusCode::FORBIDDEN),
+        (&f.carol, StatusCode::FORBIDDEN),
+        (&f.alice, StatusCode::OK),
+    ] {
+        let (status, sites) = f.post(user, "sites/restart", json!({})).await;
+        assert_eq!(status, expected, "{sites}");
+    }
+    assert!(open().await.is_ok());
+    let missing = f
+        .post(&f.alice, "sites/restart", json!({ "proposal": 7 }))
+        .await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+}
+
+/// Without the option, what was deployed with it stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_lost_the_option_says_so_at_the_address() {
+    let mut h = Hosted::runs_apps("alice/first", apps()).await;
+    let first = h.configure(1, "a1", APP, None).await;
+    h.run().await;
+    let second = h.push(2, "v2", Some(&first)).await;
+    h.run().await;
+    h.r.f.state.apps = None;
+    let (state, path) = (h.r.f.state.clone(), h.r.f.path);
+    let alice = &h.r.f.alice.user;
+    let app: i64 = scalar(&state.db, "SELECT min(id) FROM site_deployments", [])
+        .await
+        .unwrap()
+        .unwrap();
+    let refused = sites::roll_back(&state, alice, path, app).await;
+    assert_eq!(refused.err().unwrap().code, "no_apps");
+    h.shows("site-2").await;
+    h.sql(&format!("UPDATE site_environments SET active_id = {app}"))
+        .await;
+    h.listener = site_listener::router(state.clone(), domains(), TrustedProxies::default());
+    assert_eq!(h.page().await, (404, REFUSAL.to_owned()));
+    // Who may not open it learns nothing.
+    set_visibility(&state, path, Members).await;
+    assert_eq!(h.page().await, (401, "Unauthorized".to_owned()));
+    assert_ne!(second, first);
+}
+
+#[tokio::test]
+async fn an_app_stops_with_whatever_takes_it_offline() {
+    let h = Hosted::runs_apps("alice/off", apps()).await;
+    let f = &h.r.f;
+    let apps = f.state.apps.clone().unwrap();
+    apps.spawn_checks();
+    let first = h.configure(1, "a1", APP, None).await;
+    h.run().await;
+    h.visit().await;
+    h.configure(2, "a2", APP, Some(&first)).await;
+    h.run().await;
+    h.all_stop().await;
+    h.visit().await;
+    h.switch(false).await.unwrap();
+    h.all_stop().await;
+
+    // The preview of a proposal: a push, the switch, a closed proposal, and the end of the project.
+    execute(&f.state.db, "UPDATE projects SET site_previews = 1", []).await;
+    let trunk = bytes::Bytes::from(hex::decode(&first).unwrap());
+    let mut objects = Objects::new();
+    let files = [("flake.nix", "a3"), ("shelter.toml", APP)];
+    let commit = objects.commit_files(3, &[&trunk], "a3", &files);
+    let request = push_request(objects.finish(), vec![update("x", None, Some(&commit))]);
+    assert!(f.push_as(&f.alice, request).await.accepted);
+    let proposal = json!({ "title": "x", "source": { "bookmark": "x" } });
+    f.propose(&f.alice, proposal).await;
+    h.run().await;
+    let tried = h.tried();
+    let start = async || {
+        let app = online(&f.state, PREVIEW).await.expect("no preview");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        assert!(app.preview && apps.open(&app, deadline).await.is_ok());
+        assert_eq!(h.apps.machines.now(), 1);
+        app
+    };
+    // Nobody may have approved it, so it is not tried.
+    assert_eq!(tried, 2);
+    for (off, on) in [
+        (
+            "UPDATE proposals SET state = 'closed'",
+            "UPDATE proposals SET state = 'open'",
+        ),
+        (
+            "UPDATE projects SET site_previews = 0",
+            "UPDATE projects SET site_previews = 1",
+        ),
+    ] {
+        start().await;
+        h.sql(off).await;
+        h.all_stop().await;
+        h.sql(on).await;
+    }
+    let app = start().await;
+    h.sql("DELETE FROM site_environments").await;
+    h.all_stop().await;
+    let starts = h.apps.starts();
+    let late = apps.open(&app, Instant::now() + Duration::from_secs(60));
+    assert_eq!(late.await.err(), Some(Unavailable::Starting));
+    assert_eq!(h.apps.starts(), starts);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_no_app_leaves_the_old_deployment() {
+    let path = |n: u8| output_of(&drv(&format!("app-{n}")));
+    let one = |n: u8, node: Vec<u8>| export_of(&[(path(n), Vec::new(), None, nar(node))]);
+    let bin = |name: &str, node: Vec<u8>| directory(&[("bin", directory(&[(name, node)]))]);
+    let library = output_of(&drv("library"));
+    let lacks_library = vec![library.clone()];
+    let mut forged = app_closure("app-9");
+    let body = forged
+        .windows(5)
+        .rposition(|bytes| bytes == b"app-9")
+        .unwrap();
+    forged[body] = b'b';
+    // Its store paths share one NAR of 128 KiB, and all together have 512 MiB. The last one has a little more.
+    let shared = nar(bin("app", program(&vec![b'x'; (128 << 10) - 512])));
+    let full = |n: u8, extra: usize| {
+        let size = 128 << 10;
+        let padded = |extra| {
+            let rest = size + extra - shared.len();
+            nar(bin("app", program(&vec![b'x'; (128 << 10) - 512 + rest])))
+        };
+        let same = padded(0);
+        assert_eq!(same.len(), size);
+        let hashed = |index: usize| format!("/nix/store/{index:032}-x");
+        let mut paths: Vec<_> = (1..4096)
+            .map(|index| (hashed(index), Vec::new(), None, same.clone()))
+            .collect();
+        paths.push((path(n), Vec::new(), None, padded(extra)));
+        export_of(&paths)
+    };
+    let no_program = "The package `app` has no `bin/app`.";
+    // Each flake `a<n>` with its closure, and why it is none.
+    let cases: Vec<(u8, Vec<u8>, String)> = vec![
+        (2, one(2, bin("other", program(b"x"))), no_program.into()),
+        (
+            3,
+            one(3, bin("app", directory::<&str>(&[]))),
+            no_program.into(),
+        ),
+        (4, one(4, program(b"x")), no_program.into()),
+        (
+            5,
+            one(5, directory(&[("app", program(b"x"))])),
+            no_program.into(),
+        ),
+        (
+            6,
+            one(6, bin("app", file(b"x"))),
+            "`bin/app` of the package `app` is not executable.".into(),
+        ),
+        (
+            7,
+            export_of(&[(path(7), lacks_library, None, nar(bin("app", program(b"x"))))]),
+            format!("The app can't be read: the bundle lacks {library}"),
+        ),
+        (
+            8,
+            export_of(&[(
+                library.clone(),
+                Vec::new(),
+                None,
+                nar(bin("app", program(b"x"))),
+            )]),
+            format!("The runner sent no `{}`.", path(8)),
+        ),
+        (
+            9,
+            forged,
+            format!(
+                "The app can't be read: the NAR of {} does not hash to ",
+                path(9)
+            ),
+        ),
+        (10, b"no tar".to_vec(), "The app can't be read: ".into()),
+        (
+            11,
+            full(11, 8),
+            "The app and what it needs have 513 MiB. The limit is 512 MiB.".into(),
+        ),
+        (12, full(12, 0), String::new()),
+        // A link counts as the program, wherever it leads to.
+        (
+            13,
+            one(13, bin("app", link(b"/nix/store/x"))),
+            String::new(),
+        ),
+        (
+            14,
+            one(14, directory(&[("bin", link(b"other"))])),
+            String::new(),
+        ),
+        (15, one(15, link(b"/nix/store/x")), String::new()),
+    ];
+    let mut script = apps();
+    script.sites = cases
+        .iter()
+        .map(|(n, closure, _)| (drv(&format!("app-{n}")), closure.clone()))
+        .collect();
+    script.broken = vec![drv("app-16")];
+    let h = Hosted::runs_apps("alice/none", script).await;
+    let mut last = h.push(1, "v1", None).await;
+    h.run().await;
+    let mut good = 0;
+    let stored = |count: usize| ready(count + 1);
+    let refused = async |count: usize, reason: &str, n: u8| {
+        assert_eq!(h.statuses().await.last().unwrap(), "passed", "a{n}");
+        let mut deployments = h.deployments().await;
+        let (state, why) = deployments.remove(0);
+        assert_eq!(state, "failed", "a{n}");
+        assert!(why.starts_with(reason), "a{n}: {why}");
+        assert_eq!(deployments, stored(count), "a{n}");
+        match count {
+            0 => h.shows("site-1").await,
+            // The one that was good last.
+            _ => assert_eq!(h.visit().await.0, (11 + count).to_string()),
+        }
+    };
+    for (n, _, reason) in &cases {
+        last = h.configure(*n, &format!("a{n}"), APP, Some(&last)).await;
+        h.run().await;
+        if reason.is_empty() {
+            good += 1;
+            assert_eq!(h.deployments().await, stored(good), "a{n}");
+        } else {
+            refused(good, reason, *n).await;
+        }
+    }
+    let both = "`shelter.toml`: use `site` or `app`, not both.";
+    let docs = "[app]\npackage = 'docs'\n";
+    for (n, config, reason) in [
+        (16, APP, "it is broken"),
+        (17, "[app]\n[site]\n", both),
+        (18, docs, "Trunk has no package `docs`."),
+    ] {
+        last = h.configure(n, &format!("a{n}"), config, Some(&last)).await;
+        h.run().await;
+        refused(good, reason, n).await;
+    }
+
+    // What the runner says.
+    h.configure(19, "a19", APP, Some(&last)).await;
+    let job = h.r.start(&h.runner).await;
+    let client = h.r.client(&h.runner);
+    let evaluated = apps().manifests["a19"].clone();
+    let planned = client.plan(&job, &evaluated.to_string()).await.unwrap();
+    assert_eq!(
+        planned.site,
+        Some(SiteBuild {
+            derivation: drv("app-19"),
+            output: "out".into(),
+            closure: true,
+        })
+    );
+    let mut result = passed(&evaluated);
+    let bytes = (734 << 20) - 1;
+    result.site = Some(SiteExport::TooLarge { bytes });
+    client.complete(&job, &result).await.unwrap();
+    let reason = "The app and what it needs have 734 MiB. The limit is 512 MiB.";
+    refused(good, reason, 19).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_for_another_system_fails() {
+    let h = Hosted::with_apps("alice/system", apps(), Some("x86_64-linux")).await;
+    h.switch(true).await.unwrap();
+    let first = h.push(1, "v1", None).await;
+    h.run().await;
+    h.configure(2, "a1", APP, Some(&first)).await;
+    assert_eq!(h.run().await, ["check app-1"]);
+    assert_eq!(h.statuses().await, ["passed", "passed"]);
+    let reason = "This server runs apps for `x86_64-linux`, not for `aarch64-linux`.";
+    let failed = ("failed".to_owned(), reason.to_owned());
+    assert_eq!(h.deployments().await, [vec![failed], ready(1)].concat());
+    h.shows("site-1").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_without_the_option_has_no_apps() {
+    let h = Hosted::with("alice/without", apps()).await;
+    h.switch(true).await.unwrap();
+    let first = h.push(1, "v1", None).await;
+    h.run().await;
+    let second = h.configure(2, "a1", APP, Some(&first)).await;
+    // The job builds none, and passes.
+    assert_eq!(h.run().await, ["check app-1"]);
+    assert_eq!(h.statuses().await, ["passed", "passed"]);
+    let failed = ("failed".to_owned(), REFUSAL.to_owned());
+    assert_eq!(h.deployments().await, [vec![failed], ready(1)].concat());
+    h.shows("site-1").await;
+    let site = "[site]\nspa = true\n";
+    h.configure(3, "v2", site, Some(&second)).await;
+    assert_eq!(h.run().await, ["check site-2", "site site-2"]);
+    h.shows("site-2").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_trusted_runners_send_an_app_for_trunk() {
+    let h = Hosted::with_apps("alice/trust", apps(), APPS).await;
+    let other = h.r.enroll(false).await;
+    // It got the job before production went on.
+    let first = h.configure(1, "a1", APP, None).await;
+    let job = h.r.start(&other).await;
+    h.switch(true).await.unwrap();
+    let dir = shelter_testing::temp_dir();
+    let forged = dir.path().join("closure");
+    std::fs::write(&forged, app_closure("app-1")).unwrap();
+    let client = h.r.client(&other);
+    let upload = async |job: &ClaimedJob| {
+        let sent = client.upload_file(job, RunnerFileKind::Site, SITE_FILE, &forged);
+        sent.await.map_err(|error| refused_status(&error).unwrap())
+    };
+    let evaluated = apps().manifests["a1"].clone();
+    let sent = SiteExport::Sent {
+        store_path: output_of(&drv("app-1")),
+    };
+    assert_eq!(upload(&job).await, Err(StatusCode::CONFLICT));
+    let mut result = passed(&evaluated);
+    result.site = Some(sent);
+    let _refused = client.complete(&job, &result).await;
+    assert_eq!(h.statuses().await, ["queued"]);
+    assert_eq!(h.count("site_deployments").await, 0);
+    assert!(h.r.claim(&other).await.is_none());
+    h.run().await;
+    assert_eq!(h.deployments().await, ready(1));
+
+    // For trunk of a project without production, it may never send one.
+    h.switch(false).await.unwrap();
+    h.configure(2, "a2", APP, Some(&first)).await;
+    let job = h.r.start(&other).await;
+    assert_eq!(upload(&job).await, Err(StatusCode::FORBIDDEN));
+}
+
+/// Checking one takes much memory.
+#[tokio::test(flavor = "multi_thread")]
+async fn closures_wait_while_two_bundles_are_checked() {
+    let h = Hosted::runs_apps("alice/turns", apps()).await;
+    let first = h.configure(1, "a1", APP, None).await;
+    h.run().await;
+    // This job has nothing for the binary cache, whose bundles wait, too.
+    let port = "[app]\nport = 9000\n";
+    h.configure(2, "a1", port, Some(&first)).await;
+    let job = h.r.start(&h.runner).await;
+    let uploads = &h.r.f.state.runner_hub.uploads;
+    let others = (uploads.check_bundle().await, uploads.check_bundle().await);
+    tokio::join!(h.execute(&h.runner, job, &h.vm), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(h.count("site_deployments").await, 1);
+        assert_eq!(h.statuses().await, ["passed", "running"]);
+        drop(others);
+    });
+    assert_eq!(h.statuses().await, ["passed", "passed"]);
+    let stored = "site_deployments WHERE state = 'ready' AND app IS NOT NULL";
+    assert_eq!(h.count(stored).await, 2);
+}
+
+/// The status and the page of the preview of the only proposal.
+async fn preview(h: &Hosted) -> (u16, String) {
+    let label = "SELECT label FROM site_environments WHERE proposal_id IS NOT NULL";
+    let label: Option<String> = scalar(&h.r.f.state.db, label, []).await.unwrap();
+    let host = format!("{}.previews.test", label.unwrap());
+    let reply = send(&h.listener, "GET", "/", &[("host", &host)], Body::empty()).await;
+    let text = String::from_utf8(reply.body.to_vec()).unwrap();
+    (reply.status.as_u16(), text)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proposal_gets_a_preview_of_its_app() {
+    let h = Hosted::with_apps("alice/preview", apps(), APPS).await;
+    let f = &h.r.f;
+    let trunk = h.configure(1, "a1", APP, None).await;
+    h.run().await;
+    execute(&f.state.db, "UPDATE projects SET site_previews = 1", []).await;
+    let trunk = bytes::Bytes::from(hex::decode(trunk).unwrap());
+    let mut last = None;
+    let mut push = async |seed: u8, flake: &str, config: &str| {
+        let files = [("flake.nix", flake), ("shelter.toml", config)];
+        let mut objects = Objects::new();
+        let commit = objects.commit_files(seed, &[&trunk], flake, &files);
+        let moved = update("x", last.as_ref(), Some(&commit));
+        let request = push_request(objects.finish(), vec![moved]);
+        assert!(f.push_as(&f.bob, request).await.accepted);
+        last = Some(commit.clone());
+        hex::encode(commit)
+    };
+    push(2, "a1", "[app]\npackage = 'app'\n").await;
+    let proposal = json!({ "title": "x", "source": { "bookmark": "x" } });
+    let detail = f.propose(&f.bob, proposal).await;
+    let number = i32::try_from(detail["proposal"]["number"].as_i64().unwrap()).unwrap();
+    // It is the app of trunk.
+    assert_eq!(h.run().await, ["check limited "]);
+    assert_eq!(h.count("site_environments").await, 0);
+
+    // A runner that nobody trusts may send another one. bob is an outsider.
+    let approve = async |commit: &str| {
+        site_previews::approve(&f.state, &f.alice.user, f.path, number, commit).await
+    };
+    let other = h.r.enroll(false).await;
+    let site = push(3, "v2", "").await;
+    let job = h.r.start(&other).await;
+    h.execute(&other, job, &h.vm).await;
+    approve(&site).await.unwrap();
+    assert_eq!(preview(&h).await, (200, "site-2".to_owned()));
+    let app = push(4, "a1", "[app]\nport = 9000\n").await;
+    let job = h.r.start(&other).await;
+    h.execute(&other, job, &h.vm).await;
+    let waiting =
+        "site_deployments WHERE state = 'waiting' AND app IS NOT NULL AND nar_id IS NOT NULL";
+    assert_eq!(h.count(waiting).await, 1);
+    assert_eq!(preview(&h).await, (200, "site-2".to_owned()));
+    // It takes the place of the site once it is approved, and only its visitors start it.
+    approve(&app).await.unwrap();
+    assert_eq!(h.count("site_deployments").await, 1);
+    let shown = online(&f.state, PREVIEW).await.unwrap();
+    assert_eq!((shown.preview, shown.app.port), (true, 9000));
+    assert_eq!(h.apps.starts(), h.tried());
+    let (_, detail) = f.get(&f.bob, &format!("proposals/{number}")).await;
+    assert_eq!(detail["site_preview"]["online"]["commit_id"], app);
+    assert_eq!(detail["site_preview"]["next"], Value::Null);
+    // Its log is for people with a role.
+    assert_eq!(detail["site_preview"]["online"]["app"]["log"], false);
+    let query = [("proposal", &*number.to_string())];
+    for (user, status) in [(&f.bob, StatusCode::FORBIDDEN), (&f.alice, StatusCode::OK)] {
+        let reply = f.rest_reply(user, "GET", "sites/log", &query, None).await;
+        assert_eq!(reply.status, status);
+    }
+    let restarted = f
+        .post(&f.alice, "sites/restart", json!({ "proposal": number }))
+        .await;
+    assert_eq!(restarted.0, StatusCode::OK);
+}
+
+/// Pushes a flake with an app to `f`, and checks what is stored once `run` has run the jobs.
+async fn a_real_app(f: &ProjectFixture, run: impl AsyncFn()) {
+    let sql = "INSERT INTO site_environments (project_id, label, system, created_at)
+               SELECT id, 'real', 'x86_64-linux', 0 FROM projects WHERE path = ?";
+    execute(&f.state.db, sql, [f.path.into()]).await;
+    let flake = r#"{ outputs = { self }: { packages.x86_64-linux.web = derivation {
+        name = "web"; system = "x86_64-linux"; builder = "/bin/sh";
+        args = [ "-c" "p=${self}/mkdir; $p $out; $p $out/bin; $p $p $out/bin/web" ];
+    }; }; }"#;
+    let mut objects = Objects::new();
+    let files: [(&str, &str, &[u8]); 3] = [
+        ("100644", "flake.nix", flake.as_bytes()),
+        ("100755", "mkdir", MKDIR),
+        ("100644", "shelter.toml", b"[app]\npackage = \"web\"\n"),
+    ];
+    let files = files.map(|(mode, name, body)| (mode, name, objects.raw(ObjectKind::File, body)));
+    let entries = files
+        .each_ref()
+        .map(|(mode, name, id)| (*mode, *name, &id[..]));
+    let tree = objects.tree_entries(&entries);
+    let commit = objects.commit(1, &[], &tree, "app");
+    f.push_new(objects, &[("main", &commit)]).await;
+    run().await;
+    let log = "SELECT coalesce(max(reason), '') || max(j.log) FROM sandbox_jobs j
+               LEFT JOIN site_deployments d ON d.job_id = j.id";
+    let log: Option<String> = scalar(&f.state.db, log, []).await.unwrap();
+    assert!(online(&f.state, PRODUCTION).await.is_some(), "{log:?}");
+    let project = f.project().await;
+    let (closure, app) = stored(&project.storage, project.id).await;
+    assert_eq!(app["command"], json!(["bin/web"]));
+    let mut tar = tempfile::tempfile().unwrap();
+    tar.write_all(&closure).unwrap();
+    let bundle = Bundle::open(tar).unwrap();
+    let paths: Vec<String> = (0..bundle.count())
+        .map(|index| bundle.entry(index).unwrap().export().store_path.clone())
+        .collect();
+    // The program is a link to the source.
+    let names: HashMap<&str, usize> = ["-source", "-web"]
+        .map(|name| {
+            (
+                name,
+                paths.iter().filter(|path| path.ends_with(name)).count(),
+            )
+        })
+        .into();
+    assert_eq!(
+        names,
+        HashMap::from([("-source", 1), ("-web", 1)]),
+        "{paths:?}"
+    );
+    assert_eq!(paths.len(), 2);
+}
+
+/// Needs what the tests of playpen-nix need, and skips itself without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_comes_out_of_a_real_vm() {
+    let Some((mut local, runner)) = vm::local("alice/here", vm::runner).await else {
+        return;
+    };
+    let mut remote = ProjectFixture::new("alice/there").await;
+    for state in [&mut local.state, &mut remote.state] {
+        let (vms, background) = (FakeApps::of(&state.db), state.background.clone());
+        state.apps = Some(Apps::new("x86_64-linux", 1, vms, background));
+    }
+    let _ = hosting(&mut local).await;
+    let _ = hosting(&mut remote).await;
+    let r = Runners::of(remote).await;
+    let vms = RemoteVms::new(&r).await;
+    // It serves all projects, so it needs an admin's word.
+    r.f.state
+        .db
+        .execute_unprepared("UPDATE ci_runners SET trusted_for_effects = 1")
+        .await
+        .unwrap();
+    tokio::join!(
+        a_real_app(&local, async || vm::run_jobs(&local.state, &runner).await),
+        a_real_app(&r.f, async || vms.run_jobs(&r).await),
+    );
+}
+
+/// One real push of an app that goes online, and one of an app that doesn't start. Needs `SHELTER_TEST_APP`,
+/// too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_app_answers_and_a_broken_one_never_goes_online() {
+    let Some(program) = std::env::var_os("SHELTER_TEST_APP") else {
+        eprintln!("skipped: SHELTER_TEST_APP not set");
+        return;
+    };
+    let Some((mut f, runner)) = vm::local("alice/real", vm::runner).await else {
+        return;
+    };
+    let (vmm, image) = vm::guest_image().unwrap();
+    let state_dir = f.state.data_dir.join("playpen");
+    let (storage, db) = (f.store.storage.clone(), f.state.db.clone());
+    let vms = MicroVms::open(&vmm, &image, &state_dir, Cgroups::Off, storage, db).unwrap();
+    let background = f.state.background.clone();
+    let apps = Apps::new("x86_64-linux", 1, std::sync::Arc::new(vms), background);
+    f.state.apps = Some(apps.clone());
+    let _ = hosting(&mut f).await;
+    let environment = "INSERT INTO site_environments (project_id, label, system, created_at)
+                       SELECT id, 'real', 'x86_64-linux', 0 FROM projects";
+    execute(&f.state.db, environment, []).await;
+
+    // The sandbox of the build is offline, so the program comes with its libraries.
+    let program = std::path::PathBuf::from(program);
+    let closure = std::process::Command::new("nix-store")
+        .arg("-qR")
+        .arg(&program)
+        .output()
+        .unwrap();
+    let closure = String::from_utf8(closure.stdout).unwrap();
+    let library = |name: &str| {
+        let mut paths = closure.lines().map(|path| format!("{path}/lib/{name}"));
+        let path = paths.find(|path| std::path::Path::new(path).exists());
+        std::fs::read(path.expect(name)).unwrap()
+    };
+    let libraries = ["ld-linux-x86-64.so.2", "libc.so.6", "libgcc_s.so.1"];
+    let libraries = libraries.map(|name| (name, library(name)));
+    let program = std::fs::read(program.join("bin/test-app")).unwrap();
+    let flake = r#"{ outputs = { self }: { packages.x86_64-linux.web = derivation {
+        name = "web"; system = "x86_64-linux"; builder = "/bin/sh";
+        args = [ "-c" "p=${self}/mkdir; $p $out; $p $out/bin; $p ${self}/web $out/bin/web" ];
+    }; }; }"#;
+    let web = "#!/bin/sh\nd=$(/bin/readlink -f \"$0\"); d=${d%/*}\n\
+               exec \"$d/ld-linux-x86-64.so.2\" --library-path \"$d\" \"$d/test-app\" \"$@\"\n";
+    let mut parent: Option<bytes::Bytes> = None;
+    let mut push = async |seed: u8, config: &str| {
+        let mut objects = Objects::new();
+        let mut files: Vec<(&str, &str, &[u8])> = vec![
+            ("100644", "flake.nix", flake.as_bytes()),
+            ("100755", "mkdir", MKDIR),
+            ("100644", "shelter.toml", config.as_bytes()),
+            ("100755", "test-app", &program),
+            ("100755", "web", web.as_bytes()),
+        ];
+        files.extend(
+            libraries
+                .iter()
+                .map(|(name, body)| ("100755", *name, &body[..])),
+        );
+        files.sort_by_key(|(_, name, _)| *name);
+        let files: Vec<_> = files
+            .into_iter()
+            .map(|(mode, name, body)| (mode, name, objects.raw(ObjectKind::File, body)))
+            .collect();
+        let entries: Vec<_> = (files.iter())
+            .map(|(mode, name, id)| (*mode, *name, &id[..]))
+            .collect();
+        let tree = objects.tree_entries(&entries);
+        let parents: Vec<&bytes::Bytes> = parent.iter().collect();
+        let commit = objects.commit(seed, &parents, &tree, "app");
+        let moved = update("main", parent.as_ref(), Some(&commit));
+        f.push(objects, vec![moved]).await;
+        vm::run_jobs(&f.state, &runner).await;
+        parent = Some(commit);
+    };
+    let left = || {
+        ["files", "sandboxes"].map(|name| {
+            let dir = state_dir.join("apps").join(name);
+            std::fs::read_dir(dir).unwrap().count()
+        })
+    };
+    push(1, "[app]\npackage = 'web'\nhealth = '/'\n").await;
+    let log = "SELECT coalesce(max(reason), '') || max(j.log) FROM sandbox_jobs j
+               LEFT JOIN site_deployments d ON d.job_id = j.id";
+    let log: Option<String> = scalar(&f.state.db, log, []).await.unwrap();
+    let app = online(&f.state, PRODUCTION).await;
+    let app = app.unwrap_or_else(|| panic!("{log:?}"));
+    // The try left nothing.
+    assert_eq!(left(), [0, 0]);
+    let hello = async || {
+        let opened = apps.open(&app, Instant::now() + Duration::from_secs(90));
+        let mut connection = opened.await.unwrap();
+        let request = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+        connection.write_all(request).await.unwrap();
+        let mut answer = String::new();
+        connection.read_to_string(&mut answer).await.unwrap();
+        assert!(
+            answer.ends_with("\r\n\r\nHello from a microVM.\n"),
+            "{answer}"
+        );
+    };
+    hello().await;
+
+    push(
+        2,
+        "[app]\npackage = 'web'\ncommand = ['bin/web', '--exit', '7']\n",
+    )
+    .await;
+    let reason = "SELECT reason FROM site_deployments WHERE state = 'failed'";
+    let reason: Option<String> = scalar(&f.state.db, reason, []).await.unwrap();
+    let reason = reason.unwrap();
+    let why = "The program ended with code 7 before it answered.\n";
+    assert!(reason.starts_with(why), "{reason}");
+    assert!(reason.ends_with("to standard error"), "{reason}");
+    assert_eq!(online(&f.state, PRODUCTION).await.unwrap().id, app.id);
+    // The try took the only place, so this starts the old one again.
+    assert_eq!(left(), [0, 0]);
+    hello().await;
+    let log = apps.log(app.id).unwrap();
+    assert_eq!(log.matches("The app runs.").count(), 2, "{log}");
+}

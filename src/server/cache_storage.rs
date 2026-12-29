@@ -802,12 +802,33 @@ impl Storage {
         index: &Index,
     ) -> ApiResult<(WriteTx, String)> {
         let files = serde_json::to_string(index).map_err(ApiError::internal)?;
+        self.put_deployed(project, nar, size, files).await
+    }
+
+    /// [`Self::put_site`] for an app: `closure` is what [`compress`](crate::server::site_apps::compress) gave.
+    pub async fn put_app(
+        &self,
+        project: ProjectId,
+        closure: impl AsyncRead + Unpin,
+        size: u64,
+    ) -> ApiResult<(WriteTx, String)> {
+        self.put_deployed(project, closure, size, "{}".to_owned())
+            .await
+    }
+
+    async fn put_deployed(
+        &self,
+        project: ProjectId,
+        body: impl AsyncRead + Unpin,
+        size: u64,
+        files: String,
+    ) -> ApiResult<(WriteTx, String)> {
         let namespace = project.namespace();
-        let mut nar = nar.take(size.saturating_add(1));
-        let id = self.put(&namespace, &mut nar).await?;
-        if nar.limit() != 1 {
+        let mut body = body.take(size.saturating_add(1));
+        let id = self.put(&namespace, &mut body).await?;
+        if body.limit() != 1 {
             return Err(ApiError::internal(format!(
-                "the NAR of a site doesn't have the {size} bytes that it should"
+                "a site or app doesn't have the {size} bytes that it should"
             )));
         }
         let nar_id = id.to_string();

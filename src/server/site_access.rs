@@ -23,6 +23,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use sha2::Digest as _;
 use tokio::time::Instant;
+use treat::axum::http::header::Entry;
 use treat::axum::http::request::Parts;
 use treat::axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use treat::axum::response::{IntoResponse as _, Response};
@@ -275,10 +276,9 @@ fn cookie_name(name: &'static str, https: bool) -> &'static str {
     }
 }
 
-/// The value of the first cookie `name` of `headers`. A page can add cookies with any bytes, also for the
-/// hosts of its neighbours: they must not hide this one. Only plain spaces are no part of a name, as
+/// The name and the value of a part of a `Cookie` header. Only plain spaces are no part of a name, as
 /// browsers let a page set a name that begins with another space.
-fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+fn split_cookie(cookie: &[u8]) -> Option<(&[u8], &[u8])> {
     fn trimmed(mut text: &[u8]) -> &[u8] {
         while let Some(rest) = text.strip_prefix(b" ") {
             text = rest;
@@ -288,14 +288,65 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         }
         text
     }
+    let at = cookie.iter().position(|byte| *byte == b'=')?;
+    Some((trimmed(&cookie[..at]), trimmed(&cookie[at + 1..])))
+}
+
+/// The value of the first cookie `name` of `headers`. A page can add cookies with any bytes, also for the
+/// hosts of its neighbours: they must not hide this one.
+fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let cookies = headers.get_all(header::COOKIE).iter();
     let value = cookies
         .flat_map(|cookies| cookies.as_bytes().split(|byte| *byte == b';'))
-        .find_map(|cookie| {
-            let at = cookie.iter().position(|byte| *byte == b'=')?;
-            (trimmed(&cookie[..at]) == name.as_bytes()).then(|| trimmed(&cookie[at + 1..]))
-        })?;
+        .filter_map(split_cookie)
+        .find_map(|(given, value)| (given == name.as_bytes()).then_some(value))?;
     std::str::from_utf8(value).ok()
+}
+
+/// Whether the cookies `name` are this server's own.
+fn is_own_cookie(name: &[u8], https: bool) -> bool {
+    [PASS_COOKIE, ATTEMPT_COOKIE]
+        .iter()
+        .any(|own| cookie_name(own, https).as_bytes() == name)
+}
+
+/// The cookies of `headers` in one header, without this server's own: an app must not learn those. The bytes
+/// of the others stay.
+pub(crate) fn foreign_cookies(headers: &HeaderMap, https: bool) -> Option<HeaderValue> {
+    let is_foreign =
+        |cookie: &&[u8]| !split_cookie(cookie).is_some_and(|(name, _)| is_own_cookie(name, https));
+    let values = headers.get_all(header::COOKIE).iter();
+    let kept: Vec<Vec<u8>> = values
+        .map(|cookies| {
+            let cookies = cookies.as_bytes().split(|byte| *byte == b';');
+            let kept: Vec<&[u8]> = cookies.filter(is_foreign).collect();
+            kept.join(&b';').trim_ascii().to_vec()
+        })
+        .filter(|cookies| !cookies.is_empty())
+        .collect();
+    let kept = kept.join(&b"; "[..]);
+    (!kept.is_empty()).then(|| HeaderValue::from_bytes(&kept).ok())?
+}
+
+/// Removes each `Set-Cookie` of an app that would replace a cookie of this server.
+pub(crate) fn keep_foreign_cookies(headers: &mut HeaderMap, https: bool) {
+    let is_foreign = |cookie: &HeaderValue| {
+        let pair = cookie.as_bytes().split(|byte| *byte == b';').next();
+        // A browser sends a cookie without a name, `=a=b`, as `a=b`.
+        let mut pair = pair.unwrap_or_default().trim_ascii();
+        while let Some(rest) = pair.strip_prefix(b"=") {
+            pair = rest.trim_ascii();
+        }
+        let name = pair.split(|byte| *byte == b'=').next();
+        !is_own_cookie(name.unwrap_or_default().trim_ascii(), https)
+    };
+    if let Entry::Occupied(cookies) = headers.entry(header::SET_COOKIE) {
+        let (name, all) = cookies.remove_entry_mult();
+        let kept: Vec<HeaderValue> = all.filter(is_foreign).collect();
+        for cookie in kept {
+            headers.append(name.clone(), cookie);
+        }
+    }
 }
 
 /// Adds the cookie `name` with `value` to `response`. It goes to this host only, and to no script.

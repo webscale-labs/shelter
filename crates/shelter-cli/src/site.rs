@@ -36,6 +36,25 @@ pub(crate) enum SiteCommand {
         #[command(flatten)]
         remote: RemoteArg,
     },
+    /// Print the newest output of the app that is online
+    Log {
+        /// Deployment ID, as `status` shows it (default: the one that is online)
+        #[arg(conflicts_with = "preview")]
+        deployment: Option<i64>,
+        /// Number of a proposal, for the app of its preview
+        #[arg(long, value_name = "PROPOSAL")]
+        preview: Option<i64>,
+        #[command(flatten)]
+        remote: RemoteArg,
+    },
+    /// Stop the app that is online, so that its next visitor starts it again
+    Restart {
+        /// Number of a proposal, for the app of its preview
+        #[arg(long, value_name = "PROPOSAL")]
+        preview: Option<i64>,
+        #[command(flatten)]
+        remote: RemoteArg,
+    },
 }
 
 #[derive(Deserialize)]
@@ -52,8 +71,26 @@ struct Preview {
     url: Option<Text>,
     /// Of what is online.
     commit_id: Option<Text>,
+    app: Option<App>,
     /// What became of the head of the proposal, if that isn't online.
     next: Option<Text>,
+}
+
+/// The app that is online.
+#[derive(Deserialize)]
+struct App {
+    state: Text,
+    /// Why it doesn't start.
+    reason: Option<Text>,
+}
+
+impl App {
+    fn state(&self) -> &str {
+        match &*self.state {
+            "failed" => "doesn't start",
+            state => state,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -61,6 +98,7 @@ struct Production {
     url: Text,
     /// Why no job can build it.
     problem: Option<Text>,
+    app: Option<App>,
     /// Newest first.
     deployments: Vec<Deployment>,
 }
@@ -94,6 +132,12 @@ fn print_production(ui: &mut Ui, site: &Production) -> Result<(), CommandError> 
     if let Some(problem) = &site.problem {
         writeln!(ui.stdout(), "{}", for_stdout(problem))?;
     }
+    if let Some(app) = &site.app {
+        writeln!(ui.stdout(), "App: {}", for_stdout(app.state()))?;
+        if let Some(reason) = &app.reason {
+            writeln!(ui.stdout(), "{}", for_stdout(reason))?;
+        }
+    }
     let rows = site.deployments.iter().map(|deployment| {
         let state = if deployment.active {
             "online"
@@ -120,6 +164,7 @@ fn print_previews(ui: &mut Ui, previews: &[Preview]) -> Result<(), CommandError>
     let rows = previews.iter().map(|preview| {
         let state = [
             preview.url.as_ref().map(|_| "online"),
+            preview.app.as_ref().map(App::state),
             preview.next.as_deref(),
         ];
         [
@@ -159,7 +204,9 @@ pub(crate) async fn cmd_site(
 ) -> Result<(), CommandError> {
     let (SiteCommand::Status { remote, .. }
     | SiteCommand::Rollback { remote, .. }
-    | SiteCommand::Deploy { remote }) = &subcommand;
+    | SiteCommand::Deploy { remote }
+    | SiteCommand::Log { remote, .. }
+    | SiteCommand::Restart { remote, .. }) = &subcommand;
     let client = project_client(ui, command, None, remote).await?;
     match subcommand {
         SiteCommand::Status { json, .. } => {
@@ -200,6 +247,24 @@ pub(crate) async fn cmd_site(
                 ui.status(),
                 "Started the checks of trunk, which build the site"
             )?;
+        }
+        SiteCommand::Log {
+            deployment,
+            preview,
+            ..
+        } => {
+            let log = ask(client.app_log(preview, deployment)).await?;
+            if log.is_empty() {
+                writeln!(
+                    ui.status(),
+                    "Nobody has opened the app since the server started"
+                )?;
+            }
+            write!(ui.stdout(), "{}", for_stdout(&log))?;
+        }
+        SiteCommand::Restart { preview, .. } => {
+            ask(client.restart_app(preview)).await?;
+            writeln!(ui.status(), "The app starts again with its next visitor")?;
         }
     }
     Ok(())

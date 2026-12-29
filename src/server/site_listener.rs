@@ -7,6 +7,9 @@
 //!
 //! A site that not everyone may open answers those who may not as if it didn't exist: a page asks them to
 //! sign in ([`site_access`]), as on every host without a site, and anything else gets `401`.
+//!
+//! The requests to an app go on to its program ([`site_proxy`]), once all of this is checked. One that Shelter
+//! refuses never reaches it, and doesn't start it.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -16,6 +19,7 @@ use anyhow::{Context as _, ensure};
 use bytes::Bytes;
 use clap::Args;
 use futures::{Stream, TryStreamExt as _};
+use hyper::upgrade::OnUpgrade;
 use shelter_proto::byte_lru::ByteLru;
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -38,7 +42,9 @@ use crate::server::client_address::TrustedProxies;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::permits::Keyed;
 use crate::server::site_access::{self, Pass, UNKNOWN};
+use crate::server::site_apps::{self, Deployed, Unavailable};
 use crate::server::site_files::{Answer, File, Index};
+use crate::server::site_proxy::{self, Front, Leave, Sent};
 use crate::server::sites::{self, Address, Content, Shown, Site};
 use crate::server::storage::{self, SITES};
 use crate::server::typeid::UserId;
@@ -55,6 +61,37 @@ const CLIENT_DOWNLOADS: usize = 32;
 
 /// How long such a response waits for a place.
 const DOWNLOAD_WAIT: Duration = Duration::from_secs(30);
+
+/// Requests and WebSockets that all apps together have at once.
+const APP_REQUESTS: usize = 512;
+
+/// Those of one app.
+const ONE_APP_REQUESTS: usize = 100;
+
+/// Those of one client address.
+const CLIENT_REQUESTS: usize = 32;
+
+/// The files that all of these have open at most, with the places of readers: a connection to the client, and
+/// one to the app or a file.
+pub fn open_files(apps: bool) -> u64 {
+    let requests = DOWNLOADS + if apps { APP_REQUESTS } else { 0 };
+    2 * 2 * requests as u64
+}
+
+/// How long such a request waits for a place.
+const REQUEST_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a page waits for an app that starts, before it says so.
+const PAGE_START: Duration = Duration::from_secs(3);
+
+/// How long any other request waits for that.
+const START: Duration = Duration::from_secs(90);
+
+/// How long a request waits before it looks for the next deployment, if its app went offline.
+const OFFLINE_WAIT: Duration = Duration::from_millis(250);
+
+/// How often a request to an app checks that its reader may still open the site.
+const APP_RECHECK: Duration = Duration::from_secs(5);
 
 /// Indexes that are read from the database at once: one takes up to 7 MB meanwhile.
 const INDEX_READS: usize = 4;
@@ -354,27 +391,37 @@ impl Hosting {
     }
 }
 
-/// The places of the large responses that are sent at once.
+/// The places of the large responses that are sent at once, or of the requests to apps.
 struct Places {
     all: Arc<Semaphore>,
     sites: Keyed<i64>,
     clients: Keyed<Option<IpAddr>>,
+    wait: Duration,
 }
 
 /// A place, until it is dropped.
 type Place = [OwnedSemaphorePermit; 3];
 
 impl Places {
-    fn new() -> Self {
+    fn of_downloads() -> Self {
         Self {
             all: Arc::new(Semaphore::new(DOWNLOADS)),
             sites: Keyed::new(SITE_DOWNLOADS),
             clients: Keyed::new(CLIENT_DOWNLOADS),
+            wait: DOWNLOAD_WAIT,
         }
     }
 
-    /// Waits for a place for the site `environment`; `None` if there is none within
-    /// [`DOWNLOAD_WAIT`].
+    fn of_apps() -> Self {
+        Self {
+            all: Arc::new(Semaphore::new(APP_REQUESTS)),
+            sites: Keyed::new(ONE_APP_REQUESTS),
+            clients: Keyed::new(CLIENT_REQUESTS),
+            wait: REQUEST_WAIT,
+        }
+    }
+
+    /// Waits for a place for the site `environment`; `None` if there is none in time.
     ///
     /// The order matters: who waits for the places of a client or a site takes none that others could
     /// have.
@@ -385,7 +432,7 @@ impl Places {
             let all = self.all.clone().acquire_owned().await.ok()?;
             Some([client, site, all])
         };
-        timeout(DOWNLOAD_WAIT, take).await.ok()?
+        timeout(self.wait, take).await.ok()?
     }
 }
 
@@ -402,6 +449,9 @@ struct Server {
     visitor_places: Places,
     /// Of readers who signed in, so that visitors can't keep them waiting.
     reader_places: Places,
+    /// The same for requests to apps.
+    app_visitor_places: Places,
+    app_reader_places: Places,
 }
 
 /// A request to a site that its caller may open.
@@ -416,6 +466,13 @@ struct Visit<'a> {
     checked: Instant,
 }
 
+/// What only an app gets of a request.
+struct Rest {
+    body: Sent,
+    /// The connection to the client, if it may become one for another protocol.
+    upgrade: Option<OnUpgrade>,
+}
+
 /// A project and the asset ID of a NAR.
 type IndexKey = (storage::ProjectId, String);
 
@@ -428,18 +485,24 @@ impl Server {
             indexes: ByteLru::new(INDEX_BYTES),
             index_reads: Keyed::new(1),
             all_index_reads: Semaphore::new(INDEX_READS),
-            visitor_places: Places::new(),
-            reader_places: Places::new(),
+            visitor_places: Places::of_downloads(),
+            reader_places: Places::of_downloads(),
+            app_visitor_places: Places::of_apps(),
+            app_reader_places: Places::of_apps(),
         }
     }
 }
 
 pub fn router(state: AppState, domains: Domains, proxies: TrustedProxies) -> Router {
     let server = Arc::new(Server::new(state, domains, proxies));
-    let trace = TraceLayer::new_for_http().make_span_with(|request: &Request| {
-        // Without the query, which may hold a secret.
-        tracing::debug_span!("site", method = %request.method(), path = request.uri().path())
-    });
+    let trace = TraceLayer::new_for_http()
+        .make_span_with(|request: &Request| {
+            // Without the query, which may hold a secret.
+            tracing::debug_span!("site", method = %request.method(), path = request.uri().path())
+        })
+        // An app may answer 500 as it likes, and one that starts answers 503. What fails here has a line
+        // of its own.
+        .on_failure(());
     Router::new()
         .fallback(answer)
         .with_state(server)
@@ -447,12 +510,20 @@ pub fn router(state: AppState, domains: Domains, proxies: TrustedProxies) -> Rou
 }
 
 async fn answer(State(server): State<Arc<Server>>, request: Request) -> Response {
-    let (parts, _) = request.into_parts();
-    let Some(host) = host(&parts) else {
-        return finish(page(StatusCode::BAD_REQUEST, "Bad request"), None);
+    let (mut parts, body) = request.into_parts();
+    let mut rest = Some(Rest {
+        body: Sent::new(body, &server.state.background),
+        upgrade: parts.extensions.remove(),
+    });
+    let (response, site) = match host(&parts) {
+        Some(host) => server.answer(&host, &parts, &mut rest).await,
+        None => (page(StatusCode::BAD_REQUEST, "Bad request"), None),
     };
-    let (response, site) = server.answer(&host, &parts).await;
-    finish(response, site.as_ref())
+    let response = finish(response, site.as_ref());
+    match rest {
+        Some(rest) => rest.body.read_after(response),
+        None => response,
+    }
 }
 
 fn page(status: StatusCode, text: &'static str) -> Response {
@@ -519,14 +590,23 @@ fn wants_worker(site: Option<&Site>, headers: &HeaderMap) -> bool {
     headers.contains_key(SERVICE_WORKER) && !allowed
 }
 
-/// The answer to a request that `site` refuses, whatever it has.
+fn wrong_method(allow: &'static str) -> Response {
+    let mut response = page(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed");
+    let allow = HeaderValue::from_static(allow);
+    response.headers_mut().insert(header::ALLOW, allow);
+    response
+}
+
+/// The answer to a request that a site with files refuses, whatever it has.
 fn refusal(site: Option<&Site>, parts: &Parts) -> Option<Response> {
     if ![Method::GET, Method::HEAD].contains(&parts.method) {
-        let mut response = page(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed");
-        let allow = HeaderValue::from_static("GET, HEAD");
-        response.headers_mut().insert(header::ALLOW, allow);
-        return Some(response);
+        return Some(wrong_method("GET, HEAD"));
     }
+    refusal_to_neighbour(site, parts)
+}
+
+/// The answer to a request that `site` refuses because of who makes it, or for a service worker.
+fn refusal_to_neighbour(site: Option<&Site>, parts: &Parts) -> Option<Response> {
     if refuses(site, &parts.method, &parts.headers) {
         return Some(page(StatusCode::FORBIDDEN, "Forbidden"));
     }
@@ -586,8 +666,13 @@ fn content_type(name: &str) -> String {
 }
 
 impl Server {
-    /// The answer of `host`, and its site if the caller may open that.
-    async fn answer(self: &Arc<Self>, host: &str, parts: &Parts) -> (Response, Option<Site>) {
+    /// The answer of `host`, and its site if the caller may open that. An app takes `rest`.
+    async fn answer(
+        self: &Arc<Self>,
+        host: &str,
+        parts: &Parts,
+        rest: &mut Option<Rest>,
+    ) -> (Response, Option<Site>) {
         let https = self.domains.is_https();
         let access = &self.state.auth_runtime.site_access;
         if parts.uri.path() == site_access::SESSION {
@@ -601,6 +686,7 @@ impl Server {
         }
         let pass = access.pass(&parts.headers, https, host);
         let mut gone = None;
+        let mut starts_until = None;
         loop {
             let checked = Instant::now();
             let (site, reader) = match self.open(host, pass.as_ref(), None).await {
@@ -626,7 +712,10 @@ impl Server {
                 reader,
                 checked,
             };
-            let response = self.respond(&visit).await;
+            let response = match &visit.site.content {
+                Content::App(app) => self.app(&visit, app, rest, &mut starts_until).await,
+                _ => self.respond(&visit).await,
+            };
             let site = visit.site;
             match response {
                 Ok(Some(mut response)) => {
@@ -643,8 +732,10 @@ impl Server {
                 // Another deployment came online meanwhile, and a clean-up took the files of this one.
                 Ok(None) => {}
             }
-            let Content::Files { nar_id, .. } = site.content else {
-                return (not_found(), Some(site));
+            let nar_id = match site.content {
+                Content::Files { nar_id, .. } => nar_id,
+                Content::App(_) => continue,
+                _ => return (not_found(), Some(site)),
             };
             if gone.as_ref() == Some(&nar_id) {
                 // The deletion of a project takes the files first.
@@ -684,7 +775,8 @@ impl Server {
     /// The answer of `host` to a caller who may open no site there, if there is one: it is the same for
     /// all hosts.
     fn closed(&self, host: &str, parts: &Parts) -> Response {
-        if let Some(refusal) = refusal(None, parts) {
+        // Not what the method says, which an app might allow.
+        if let Some(refusal) = refusal_to_neighbour(None, parts) {
             return refusal;
         }
         // The rest of a file must not become a page.
@@ -712,6 +804,9 @@ impl Server {
             Content::Ended => {
                 let text = "This preview has ended.";
                 return Ok(Some(page(StatusCode::NOT_FOUND, text)));
+            }
+            Content::App(_) => {
+                return Ok(Some(page(StatusCode::NOT_FOUND, site_apps::REFUSAL)));
             }
             Content::Files { nar_id, spa } => (nar_id, *spa),
         };
@@ -757,17 +852,159 @@ impl Server {
         Ok(Some(index))
     }
 
-    /// Waits for a place of a large response to `visit`, but not when the server stops.
-    async fn place(&self, visit: &Visit<'_>) -> Option<Place> {
-        let parts = visit.parts;
-        let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>();
-        let client = peer.map(|peer| self.proxies.client(peer.0.ip(), &parts.headers));
-        let places = match visit.reader {
-            Some(_) => &self.reader_places,
-            None => &self.visitor_places,
+    /// The answer to `visit` from `app`, which takes `rest`. `None` if it went offline meanwhile: another
+    /// deployment may be online. All of that ends at `starts_until`.
+    async fn app(
+        self: &Arc<Self>,
+        visit: &Visit<'_>,
+        app: &Deployed,
+        rest: &mut Option<Rest>,
+        starts_until: &mut Option<Instant>,
+    ) -> ApiResult<Option<Response>> {
+        let (parts, site) = (visit.parts, &visit.site);
+        if is_own(parts.uri.path()) {
+            return Ok(Some(not_found()));
+        }
+        if [Method::CONNECT, Method::TRACE].contains(&parts.method) {
+            let allow = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS";
+            return Ok(Some(wrong_method(allow)));
+        }
+        let url = self.domains.url(self.domains.address(visit.host));
+        let front = Front {
+            client: self.client(parts),
+            everyone: site.everyone,
+            preview: site.preview,
+            origin: url,
         };
-        let place = places.take(visit.site.environment, client);
+        if !site.everyone && front.is_foreign(&parts.headers) {
+            return Ok(Some(page(StatusCode::FORBIDDEN, "Forbidden")));
+        }
+        if let Some(refusal) = refusal_to_neighbour(Some(site), parts) {
+            return Ok(Some(refusal));
+        }
+        if let Some(refusal) = site_proxy::wrong_coding(&parts.headers) {
+            return Ok(Some(refusal));
+        }
+        if (rest.as_ref()).is_some_and(|rest| rest.body.least() > site_proxy::MAX_BODY) {
+            return Ok(Some(site_proxy::too_large()));
+        }
+        let Some(apps) = &self.state.apps else {
+            return Ok(Some(page(StatusCode::NOT_FOUND, site_apps::REFUSAL)));
+        };
+        let unavailable = |text| site_proxy::page(StatusCode::SERVICE_UNAVAILABLE, text);
+        let retry = |text, after: HeaderValue| {
+            let mut response = unavailable(text);
+            response.headers_mut().insert(header::RETRY_AFTER, after);
+            Ok(Some(response))
+        };
+        let places = match visit.reader {
+            Some(_) => &self.app_reader_places,
+            None => &self.app_visitor_places,
+        };
+        let Some(place) = self.place(visit, places).await else {
+            return retry("Too many requests at once", visitors::RETRY_AFTER);
+        };
+        let is_page = site_access::opens_page(&parts.method, &parts.headers);
+        let wait = if is_page { PAGE_START } else { START };
+        let until = *starts_until.get_or_insert_with(|| Instant::now() + wait);
+        let leave = Leave::after(self.clone().closes(visit));
+        let Some(opened) = leave.until(apps.open(app, until)).await else {
+            return Ok(Some(site_proxy::page(
+                StatusCode::BAD_GATEWAY,
+                site_proxy::STOPPED,
+            )));
+        };
+        let connection = match opened {
+            Ok(connection) => connection,
+            Err(Unavailable::Starting) if Instant::now() < until => {
+                tokio::time::sleep(OFFLINE_WAIT).await;
+                return Ok(None);
+            }
+            Err(Unavailable::Starting) => {
+                let mut response = unavailable("Starting…");
+                let headers = response.headers_mut();
+                let soon = HeaderValue::from_static("2");
+                headers.insert(header::RETRY_AFTER, soon.clone());
+                if is_page {
+                    headers.insert(header::REFRESH, soon);
+                }
+                return Ok(Some(response));
+            }
+            Err(Unavailable::Failed { retry_after }) => {
+                let after = retry_after.as_secs_f64().ceil().max(1.0) as u64;
+                return retry("The app doesn't start. Try again later.", after.into());
+            }
+            Err(Unavailable::NoPlace) => {
+                let text = "All places for apps are taken. Try again soon.";
+                return retry(text, visitors::RETRY_AFTER);
+            }
+            Err(Unavailable::NoAnswer) => {
+                let response = site_proxy::page(StatusCode::BAD_GATEWAY, site_proxy::INVALID);
+                return Ok(Some(response));
+            }
+        };
+        let rest = rest
+            .take()
+            .ok_or_else(|| ApiError::internal("a request went to two apps"))?;
+        let passed = site_proxy::pass(
+            &self.state,
+            &front,
+            parts,
+            (rest.body, rest.upgrade),
+            connection,
+            leave,
+            place,
+        );
+        Ok(Some(passed.await))
+    }
+
+    /// Completes when the caller of `visit` may no longer open what they saw, or when the server stops.
+    fn closes(self: Arc<Self>, visit: &Visit<'_>) -> impl Future<Output = ()> + Send + 'static {
+        let (host, pass) = (visit.host.to_owned(), visit.pass);
+        let shown = visit.site.shown.clone();
+        let environment = visit.site.environment;
+        async move {
+            let closed = async {
+                loop {
+                    tokio::time::sleep(APP_RECHECK).await;
+                    let open = self.still_open(&host, pass.as_ref(), &shown, environment);
+                    match open.await {
+                        Ok(true) => {}
+                        Ok(false) => return,
+                        Err(err) => {
+                            return tracing::error!(host, "a request to an app ends: {err}");
+                        }
+                    }
+                }
+            };
+            self.state.background.until_close(closed).await;
+        }
+    }
+
+    /// The address that the limits count for.
+    fn client(&self, parts: &Parts) -> Option<IpAddr> {
+        let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>();
+        peer.map(|peer| self.proxies.client(peer.0.ip(), &parts.headers))
+    }
+
+    /// Waits for one of `places` for `visit`, but not when the server stops.
+    async fn place(&self, visit: &Visit<'_>, places: &Places) -> Option<Place> {
+        let place = places.take(visit.site.environment, self.client(visit.parts));
         self.state.background.until_close(place).await?
+    }
+
+    /// Whether a caller with `pass` may still open what they were `shown` of `environment` at `host`.
+    async fn still_open(
+        &self,
+        host: &str,
+        pass: Option<&Pass>,
+        shown: &Shown,
+        environment: i64,
+    ) -> ApiResult<bool> {
+        let open = self.open(host, pass, Some(shown)).await?;
+        Ok(open.is_some_and(|(site, _)| {
+            site.environment == environment && !matches!(site.content, Content::Ended)
+        }))
     }
 
     /// `pieces` of a response to `visit`, as long as the caller may open the site: the rest of a large
@@ -790,11 +1027,8 @@ impl Server {
                 };
                 if checked.elapsed() >= RECHECK {
                     checked = Instant::now();
-                    let open = server.open(&host, pass.as_ref(), Some(&shown)).await?;
-                    let is_over = |site: &Site| {
-                        site.environment != environment || matches!(site.content, Content::Ended)
-                    };
-                    if open.is_none_or(|(site, _)| is_over(&site)) {
+                    let open = server.still_open(&host, pass.as_ref(), &shown, environment);
+                    if !open.await? {
                         let text = "the reader may no longer open the site";
                         return Err(ApiError::forbidden(text));
                     }
@@ -857,7 +1091,11 @@ impl Server {
         }
         let large = length > visitors::PIECE as u64;
         let place = if large {
-            let Some(place) = self.place(visit).await else {
+            let places = match visit.reader {
+                Some(_) => &self.reader_places,
+                None => &self.visitor_places,
+            };
+            let Some(place) = self.place(visit, places).await else {
                 let text = "Too many downloads at once";
                 let mut response = page(StatusCode::SERVICE_UNAVAILABLE, text);
                 let headers = response.headers_mut();
@@ -1112,7 +1350,10 @@ mod tests {
         put_site(&state, "alice/a", Public, "a", &[("a", file(b"a"))]).await;
         let server = Arc::new(Server::new(state, domains(), TrustedProxies::default()));
         let (parts, ()) = Request::get("/a").body(()).unwrap().into_parts();
-        let ask = async || server.answer("a.sites.test", &parts).await.0.status();
+        let ask = async || {
+            let (response, _) = server.answer("a.sites.test", &parts, &mut None).await;
+            response.status()
+        };
         let others = server.all_index_reads.acquire_many(4).await.unwrap();
         let mut waiting = Box::pin(ask());
         assert!(

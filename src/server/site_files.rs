@@ -6,13 +6,11 @@ use std::io::{BufReader, Read};
 use anyhow::{Context as _, bail, ensure};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
+use shelter_proto::runner::MAX_SITE_BYTES;
 
 use crate::server::nar::{NarEvent, NarNode, NarReader};
 
 const MIB: u64 = 1 << 20;
-
-/// The bytes of a site's NAR: 256 MiB, like a rebuild's.
-pub const MAX_SITE_BYTES: u64 = 256 * MIB;
 
 /// The files, folders and links of a site.
 pub const MAX_SITE_ENTRIES: usize = 20_000;

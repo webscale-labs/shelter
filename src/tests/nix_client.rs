@@ -1,6 +1,7 @@
 //! A project's binary cache as a real Nix client sees it. The client gets a store, a home and a
 //! configuration of its own.
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 use shelter_testing::assert_contains;
@@ -230,4 +231,23 @@ async fn nix_takes_a_package_only_with_the_key_of_its_project() {
     let (ok, answer) = client.run(&verify).await;
     assert!(ok, "{answer}");
     server.abort();
+
+    // The same from a directory that Nix may only read, as in the VM of an app.
+    let dir = client.dir.path().join("cache");
+    std::fs::create_dir(&dir).unwrap();
+    bundle.write_cache(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let (cache, store) = (format!("file://{}", dir.display()), client.store("app"));
+    let copy = ["copy", "--no-check-sigs", "--from", &cache, "--to", &store];
+    let (ok, answer) = client.run(&[&copy[..], &[&app]].concat()).await;
+    assert!(ok, "{answer}");
+    for (path, content) in [
+        (&app, "the app"),
+        (&dep, "a dependency"),
+        (&twin, "a dependency"),
+    ] {
+        let installed = installed(&client, "app", path);
+        assert_eq!(std::fs::read_to_string(installed).unwrap(), content);
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 }

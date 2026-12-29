@@ -121,7 +121,8 @@ pub trait SandboxSession: Send + Sync {
     /// `target`. The error has the build's log.
     async fn export_effect(&self, derivation: &str, target: &Path) -> anyhow::Result<()>;
 
-    /// Builds `site` and writes its NAR to `target`, unless that is too large.
+    /// Builds `site` and writes its NAR to `target`, or that of an app with its closure. What is written
+    /// counts only if it is [`SiteExport::Sent`].
     async fn export_site(&self, site: &SiteBuild, target: &Path) -> SiteExport;
 
     /// Tears down the sandbox cleanly and releases its resources.

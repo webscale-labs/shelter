@@ -93,7 +93,7 @@ pub struct CiRunnerHub {
     live: Arc<Mutex<BTreeMap<i64, LiveJob>>>,
     /// A lock for each job that `/complete` works on. The reaper leaves these alone.
     completing: Arc<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>>,
-    pub(super) uploads: Arc<Uploads>,
+    pub(crate) uploads: Arc<Uploads>,
 }
 
 impl CiRunnerHub {

@@ -1,8 +1,9 @@
-//! Runs effects in microVMs. Needs KVM and what Playpen's VM tests need:
+//! Runs effects and apps in microVMs. Needs KVM and what Playpen's VM tests need:
 //!
 //! ```text
 //! PLAYPEN_TEST_NIX_IMAGE=$(nix build --no-link --print-out-paths .#ci-guest.image) \
 //! PLAYPEN_VMM=$(nix build --no-link --print-out-paths .#ci-guest.vmm)/bin/playpen-vmm \
+//! SHELTER_TEST_APP=$(nix build --no-link --print-out-paths .#test-app) \
 //!     cargo test -p shelter-effects --test vm
 //! ```
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -10,17 +11,24 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use playpen_nix::{
     CacheLimits, CacheScope, Limits, NixRunner, NixSession, RunnerConfig, SessionSpec,
 };
+use shelter_effects::app::{
+    App, AppEnd, AppOutput, AppRuntime, AppVm, RunningApp, START_LIMIT, healthy,
+};
 use shelter_effects::{
-    Certificate, DRY_RUN_LIMIT, EffectHost, EffectSource, Executor, ExecutorConfig, STATE_HOST,
-    STATE_RULE,
+    Certificate, Cgroups, DRY_RUN_LIMIT, EffectHost, EffectSource, Executor, ExecutorConfig,
+    STATE_HOST, STATE_RULE,
 };
 use shelter_proto::runner::{EffectCredentialRuleRef, EffectJobConfig, RunnerJobStatus};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::UnixStream;
+use tokio::time::Instant;
 
 const SYSTEM: &str = "x86_64-linux";
 
@@ -277,7 +285,7 @@ async fn an_effect_runs_its_own_builder_and_a_dry_run_sends_nothing() {
             .iter()
             .any(|log| log.contains("started"))
         {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
     let report = executor
@@ -345,7 +353,7 @@ async fn an_effect_runs_its_own_builder_and_a_dry_run_sends_nothing() {
         dry_run: true,
         ..config("slow")
     };
-    let limit = std::time::Duration::from_secs(8);
+    let limit = Duration::from_secs(8);
     let report = shelter_effects::dry_run(
         &executor,
         &session,
@@ -366,4 +374,307 @@ async fn an_effect_runs_its_own_builder_and_a_dry_run_sends_nothing() {
         report.log
     );
     session.0.close().await;
+}
+
+/// The apps of a test, all with the package in `SHELTER_TEST_APP`.
+struct Apps {
+    runtime: AppRuntime,
+    package: String,
+    dir: tempfile::TempDir,
+}
+
+impl Apps {
+    fn open() -> Option<Self> {
+        let Some(image) = std::env::var_os("PLAYPEN_TEST_NIX_IMAGE").map(PathBuf::from) else {
+            eprintln!("skipped: PLAYPEN_TEST_NIX_IMAGE not set");
+            return None;
+        };
+        let package = std::env::var("SHELTER_TEST_APP").expect("SHELTER_TEST_APP");
+        let vmm = std::env::var_os("PLAYPEN_VMM").expect("PLAYPEN_VMM").into();
+        let dir = shelter_testing::temp_dir();
+        // As after a crash.
+        std::fs::create_dir_all(dir.path().join("files/old")).unwrap();
+        std::fs::create_dir_all(dir.path().join("sandboxes/old")).unwrap();
+        let runtime = AppRuntime::open(vmm, &image, dir.path(), Cgroups::Off).unwrap();
+        let apps = Self {
+            runtime,
+            package,
+            dir,
+        };
+        assert_eq!(apps.left(), 0);
+        Some(apps)
+    }
+
+    /// Writes the closure of the package as `Bundle::write_cache` of the server does.
+    fn unpack(&self) -> impl FnOnce(&Path) -> anyhow::Result<()> + Send + 'static {
+        let package = self.package.clone();
+        move |dir| {
+            let status = std::process::Command::new("nix")
+                .args([
+                    "--extra-experimental-features",
+                    "nix-command",
+                    "copy",
+                    "--quiet",
+                ])
+                .arg("--to")
+                .arg(format!("file://{}?compression=none", dir.display()))
+                .arg(package)
+                .status()?;
+            anyhow::ensure!(status.success(), "nix copy failed");
+            for part in ["log", "realisations"] {
+                std::fs::create_dir_all(dir.join(part))?;
+            }
+            Ok(())
+        }
+    }
+
+    async fn start(&self, app: &App) -> RunningApp {
+        let start = self.runtime.start(app, &self.package, self.unpack());
+        start.await.unwrap()
+    }
+
+    /// How many VMs and closures are on the host.
+    fn left(&self) -> usize {
+        ["files", "sandboxes"]
+            .map(|name| {
+                std::fs::read_dir(self.dir.path().join(name))
+                    .unwrap()
+                    .count()
+            })
+            .iter()
+            .sum()
+    }
+
+    async fn nothing_is_left(&self) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while self.left() > 0 {
+            assert!(Instant::now() < deadline, "{} left", self.left());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+fn app(arguments: &[&str]) -> App {
+    let command = std::iter::once(&"bin/test-app").chain(arguments);
+    App {
+        command: command.map(ToString::to_string).collect(),
+        port: 4321,
+        health: Some("/".into()),
+    }
+}
+
+/// Sends a `GET` for `target` with more header lines.
+async fn request(vm: &RunningApp, target: &str, headers: &str) -> UnixStream {
+    let mut stream = vm.connect().await.unwrap();
+    let head = format!("GET {target} HTTP/1.1\r\nHost: x\r\n{headers}\r\n");
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream
+}
+
+/// The whole answer to a `GET`.
+async fn get(vm: &RunningApp, target: &str) -> String {
+    let mut answer = String::new();
+    let mut stream = request(vm, target, "").await;
+    stream.read_to_string(&mut answer).await.unwrap();
+    answer
+}
+
+/// All output until the end, and the end.
+async fn output(vm: &RunningApp) -> (String, AppEnd) {
+    let mut all = Vec::new();
+    loop {
+        match vm.next_output().await {
+            AppOutput::Text(text) => all.extend(text),
+            AppOutput::Ended(end) => return (String::from_utf8(all).unwrap(), end),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_answers_as_a_user_without_network_and_ends_on_sigterm() {
+    let Some(apps) = Apps::open() else { return };
+    // The words of its command reach it as they are.
+    let app = app(&["--public", "a b $HOME;"]);
+    let vm = apps.start(&app).await;
+    let host = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = host.local_addr().unwrap().port();
+    let visit = async {
+        healthy(&vm, &app, Instant::now() + START_LIMIT)
+            .await
+            .unwrap();
+        let about = get(&vm, "/about").await;
+        let (_, about) = about.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            about,
+            format!(
+                "env HOME=/home/agent\nenv IS_SANDBOX=1\nenv LANG=C.UTF-8\nenv LOGNAME=agent\n\
+                 env PATH={}/bin\nenv PORT=4321\nenv SHELL=/bin/sh\nenv TERM=dumb\nenv USER=agent\n\
+                 argument --public\nargument a b $HOME;\n\
+                 Uid:\t1000\t1000\t1000\t1000\nGroups:\t1000 \n\
+                 directory /home/agent\nhome Ok(\"x\")\n",
+                apps.package
+            )
+        );
+        assert!(get(&vm, "/reach?4321").await.ends_with("\ntrue\n"));
+        let reach = format!("/reach?{host}");
+        assert!(get(&vm, &reach).await.ends_with("\nfalse\n"));
+
+        // The first event arrives before the last one is made.
+        let mut events = request(&vm, "/stream", "").await;
+        let (mut seen, mut piece) = (String::new(), [0; 1024]);
+        while !seen.contains("data: 1") {
+            let read = events.read(&mut piece).await.unwrap();
+            assert_ne!(read, 0, "{seen}");
+            seen.push_str(std::str::from_utf8(&piece[..read]).unwrap());
+        }
+        assert!(!seen.contains("data: 4"), "{seen}");
+        events.read_to_string(&mut seen).await.unwrap();
+        assert!(seen.ends_with("data: 4\n\n"), "{seen}");
+
+        let key = "Upgrade: websocket\r\nConnection: Upgrade\r\n\
+                   Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+        let mut socket = request(&vm, "/websocket", key).await;
+        // "hey" and then a close, with the mask 1 2 3 4.
+        let sent = b"\x81\x83\x01\x02\x03\x04igz\x88\x80\x01\x02\x03\x04";
+        socket.write_all(sent).await.unwrap();
+        let mut answer = Vec::new();
+        socket.read_to_end(&mut answer).await.unwrap();
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        assert!(answer.starts_with("HTTP/1.1 101 "), "{answer}");
+        assert!(answer.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "{answer}");
+        assert!(answer.contains("\u{3}hey"), "{answer}");
+
+        // One that hangs doesn't keep the VM.
+        let mut hanging = request(&vm, "/hang", "").await;
+        vm.stop().await;
+        assert_eq!(apps.left(), 0);
+        assert_eq!(hanging.read(&mut piece).await.unwrap_or(0), 0);
+        assert!(vm.connect().await.is_err());
+        vm.stop().await;
+    };
+    let ((), (output, end)) = tokio::join!(visit, output(&vm));
+    assert_eq!(end, AppEnd::Exited(0), "{output}");
+    assert_eq!(vm.next_output().await, AppOutput::Ended(end));
+    for part in [
+        "argument a b $HOME;",
+        "to standard error\n",
+        "got SIGTERM\n",
+    ] {
+        assert!(output.contains(part), "{part} is not in {output}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_prints_without_end_waits_and_is_killed() {
+    let Some(apps) = Apps::open() else { return };
+    let app = app(&[]);
+    let vm = apps.start(&app).await;
+    let deadline = Instant::now() + START_LIMIT;
+    healthy(&vm, &app, deadline).await.unwrap();
+    get(&vm, "/ignore-sigterm").await;
+    let mut printing = request(&vm, "/print?1073741824", "").await;
+
+    // It is read at a rate, however much there is.
+    let started = Instant::now();
+    let mut read = 0;
+    while started.elapsed() < Duration::from_secs(3) {
+        match vm.next_output().await {
+            AppOutput::Text(text) => read += text.len(),
+            AppOutput::Ended(end) => panic!("{end:?}"),
+        }
+    }
+    let most = started.elapsed().as_secs_f64() * f64::from(1 << 20) + f64::from(1 << 17);
+    assert!(read > 1 << 20 && (read as f64) < most, "{read} bytes");
+    // Without a reader the program waits.
+    let waits = tokio::time::timeout(Duration::from_secs(1), printing.read_u8()).await;
+    assert!(waits.is_err());
+
+    // It doesn't end by itself.
+    let started = Instant::now();
+    vm.stop().await;
+    assert!(started.elapsed() >= Duration::from_secs(5));
+    assert_eq!(apps.left(), 0);
+    assert!(matches!(output(&vm).await.1, AppEnd::Lost(_)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_logs_short_lines_does_not_wait_for_its_log() {
+    let Some(apps) = Apps::open() else { return };
+    let app = app(&[]);
+    let vm = apps.start(&app).await;
+    let visit = async {
+        let deadline = Instant::now() + START_LIMIT;
+        healthy(&vm, &app, deadline).await.unwrap();
+        let answer = get(&vm, "/log?3000").await;
+        let slowest = answer.trim_end().rsplit_once('\n').unwrap().1;
+        assert!(slowest.parse::<u64>().unwrap() < 500, "{slowest} ms");
+        let started = Instant::now();
+        vm.stop().await;
+        assert!(started.elapsed() < Duration::from_secs(3));
+    };
+    let ((), (output, end)) = tokio::join!(visit, output(&vm));
+    assert_eq!(end, AppEnd::Exited(0));
+    let line = "x".repeat(99);
+    assert_eq!(output.lines().filter(|text| *text == line).count(), 9000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_end_of_an_app_says_how_it_came() {
+    let Some(apps) = Apps::open() else { return };
+    let missing = App {
+        command: vec!["bin/missing".into()],
+        ..app(&[])
+    };
+    let exiting = app(&["--exit", "7"]);
+    let (vm, exits) = tokio::join!(apps.start(&missing), apps.start(&exiting));
+    let (text, end) = output(&vm).await;
+    assert_eq!(end, AppEnd::Exited(126));
+    assert!(text.contains("bin/missing: No such file"), "{text}");
+    vm.stop().await;
+    assert_eq!(output(&exits).await.1, AppEnd::Exited(7));
+    // Without `stop`.
+    drop(exits);
+    apps.nothing_is_left().await;
+
+    let app = app(&[]);
+    let vm = apps.start(&app).await;
+    let deadline = Instant::now() + START_LIMIT;
+    healthy(&vm, &app, deadline).await.unwrap();
+    let fill = async { request(&vm, "/fill?4096", "").await.read_u8().await };
+    let (answer, (_, end)) = tokio::join!(fill, output(&vm));
+    assert!(answer.is_err());
+    assert_eq!(end, AppEnd::Killed(9));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_fails_or_is_cancelled_leaves_nothing() {
+    let Some(apps) = Apps::open() else { return };
+    let app = app(&[]);
+    let start = async |unpack: fn(&Path) -> anyhow::Result<()>| {
+        let started = apps.runtime.start(&app, &apps.package, unpack).await;
+        let error = started.err().expect("it started").to_string();
+        apps.nothing_is_left().await;
+        error
+    };
+    let error = start(|dir| {
+        std::fs::write(dir.join("half"), "x")?;
+        anyhow::bail!("no space")
+    });
+    assert_eq!(error.await, "unpack the closure");
+    let error = start(|_| Ok(())).await;
+    assert!(error.starts_with("import the closure: "), "{error}");
+
+    // At any point of it.
+    let started = Instant::now();
+    drop(apps.start(&app).await);
+    let whole = started.elapsed();
+    apps.nothing_is_left().await;
+    let mut cancelled = 0;
+    for step in 0..12 {
+        let start = apps.runtime.start(&app, &apps.package, apps.unpack());
+        let limit = whole * step / 12;
+        cancelled += usize::from(tokio::time::timeout(limit, start).await.is_err());
+        apps.nothing_is_left().await;
+    }
+    assert!(cancelled >= 6, "{cancelled} of 12");
 }

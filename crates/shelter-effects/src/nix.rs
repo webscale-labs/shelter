@@ -20,7 +20,7 @@ use shelter_proto::runner::{
 };
 use tokio::io::AsyncWriteExt as _;
 
-use crate::{Cgroups, Executor, ExecutorConfig, SandboxConfig, SessionInputs};
+use crate::{Executor, ExecutorConfig, SandboxConfig, SessionInputs};
 
 /// Runs the VMs of CI jobs and of effects.
 pub struct Sandbox {
@@ -33,11 +33,7 @@ pub struct Sandbox {
 
 impl Sandbox {
     pub fn open(config: SandboxConfig) -> anyhow::Result<Self> {
-        let cgroups = match config.cgroups {
-            Cgroups::Off => CgroupMode::Off,
-            Cgroups::SelfGroup => CgroupMode::FromSelf,
-            Cgroups::Path(path) => CgroupMode::Path(path),
-        };
+        let cgroups = CgroupMode::from(config.cgroups);
         let nix = NixRunner::open(RunnerConfig {
             vmm: config.vmm.clone(),
             image: config.image.clone(),
@@ -243,27 +239,43 @@ pub async fn build_scip(
     Ok(())
 }
 
-/// Builds `site` and writes its NAR to `target`, unless that is too large.
+/// Builds `site` and writes its NAR to `target`, or that of an app with its closure. What is written counts
+/// only if it is [`SiteExport::Sent`].
 pub async fn export_site(session: &NixSession, site: &SiteBuild, target: &Path) -> SiteExport {
-    let max = RunnerFileKind::SiteNar.max_bytes();
+    let max = site.max_bytes();
     let export = async {
         let mut file = tokio::fs::File::create(target).await?;
         let (derivation, output) = (&site.derivation, &site.output);
+        // For a closure, this only builds the output and names it.
+        let max_nar = if site.closure { 0 } else { max };
         let nar = session
-            .export_nar(derivation, output, &mut file, max)
+            .export_nar(derivation, output, &mut file, max_nar)
             .await?;
+        let exported = match site.closure {
+            true => session.export(&[&nar.store_path], &mut file).await,
+            false => Ok(nar.size),
+        };
         file.flush().await?;
-        anyhow::Ok(nar)
+        let bytes = match exported {
+            Ok(bytes) => bytes,
+            // The session ends an export that is far too large.
+            Err(error) => match file.metadata().await?.len() {
+                written if written > max => written,
+                _ => return Err(error.into()),
+            },
+        };
+        Ok(match bytes > max {
+            true => SiteExport::TooLarge { bytes },
+            false => SiteExport::Sent {
+                store_path: nar.store_path,
+            },
+        })
     };
-    match export.await {
-        Ok(nar) if nar.size > max => SiteExport::TooLarge { bytes: nar.size },
-        Ok(nar) => SiteExport::Sent {
-            store_path: nar.store_path,
-        },
-        Err(error) => SiteExport::Failed {
+    export
+        .await
+        .unwrap_or_else(|error: anyhow::Error| SiteExport::Failed {
             error: format!("{error:#}"),
-        },
-    }
+        })
 }
 
 /// Builds `derivation` again and compares every output with its first build. Writes the NARs of

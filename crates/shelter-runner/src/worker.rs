@@ -14,7 +14,7 @@ use shelter_proto::pins::extract_source_pins;
 use shelter_proto::runner::{
     BuildPlan, CacheAttempt, CacheClear, ClaimedJob, CompleteRequest, HeartbeatRequest, PollAnswer,
     PollRequest, ProgressRequest, RUNNER_PROTOCOL, ReproOutcome, ReproOutput, RunnerFileKind,
-    RunnerJobKind, RunnerJobStatus, SITE_NAR, ScipBuild, SiteBuild, SiteExport,
+    RunnerJobKind, RunnerJobStatus, SITE_FILE, ScipBuild, SiteBuild, SiteExport,
     derivation_file_name,
 };
 use tokio::io::AsyncWriteExt as _;
@@ -893,11 +893,11 @@ impl Run<'_> {
 
     /// Uploads the project's site. The build passed, so a failure is only reported.
     async fn site(&self, site: &SiteBuild) -> SiteExport {
-        let file = self.files.join(SITE_NAR);
+        let file = self.files.join(SITE_FILE);
         let mut export = self.session.export_site(site, &file).await;
         if let SiteExport::Sent { .. } = export {
-            let kind = RunnerFileKind::SiteNar;
-            let sent = self.client.upload_file(self.job, kind, SITE_NAR, &file);
+            let kind = RunnerFileKind::Site;
+            let sent = self.client.upload_file(self.job, kind, SITE_FILE, &file);
             if let Err(error) = sent.await {
                 let error = format!("{error:#}");
                 export = SiteExport::Failed { error };

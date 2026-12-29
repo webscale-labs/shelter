@@ -1,6 +1,6 @@
 # Shelter Phase 9 plan: hosted sites and apps, more Nix help
 
-Date: 2026-12-28. Status: 9A is being built. 9B and 9C are outlines. 9D is on hold.
+Date: 2026-12-29. Status: 9A is built. Step 1 of 9B is being built, its other steps are outlines. 9C is being built. 9D is on hold.
 
 ## Decided
 
@@ -16,7 +16,7 @@ Date: 2026-12-28. Status: 9A is being built. 9B and 9C are outlines. 9D is on ho
 | Public projects | Everyone may open their previews, also without an account: the commits are public, and those of outsiders wait for a maintainer. |
 | Commits of outsiders | A commit that no collaborator pushed needs a maintainer's click. It counts for that commit only. |
 | Data and secrets (9B) | `/data` for production only, if switched on. Previews start empty and get only secrets marked for previews. |
-| Starts of apps (9B) | Cold or half-cold. No snapshots of running apps, so no secrets on disk. |
+| Starts of apps (9B) | Cold or half-cold. No snapshots of running apps, so no memory of an app on disk. What an app writes is on the host's disk while it runs. |
 | Old data | None. No upgrade code. |
 
 In the code, "deploy" already means effects (`project_deploy_settings`, job kind `deploy`, "Deploy & effects"). So the new names are **site** and **environment**, and the settings section is **Hosting**.
@@ -219,7 +219,7 @@ The server refuses to start if one of the hosting domains and the host of `--ori
 | Unknown, `spa`, no dot in the last part | `/index.html` with `200` |
 | Unknown | the site's `/404.html` with `404`, else a plain "Not found" |
 | `/_shelter/…` | Shelter's own; hides files of that name |
-| Not `GET` or `HEAD` | `405` |
+| Not `GET` or `HEAD` | `405`, but only to who may open the site. Others get what they get for every request (from 9B, slice 4) |
 
 * The path is decoded once and looked up in the index. No file system path is ever made of it.
 * `ETag` is the SHA-256 of the file. `If-None-Match`, `If-Range`, and one byte range work.
@@ -415,7 +415,7 @@ Each one can land by itself. Hosting is off until the server has its three optio
 | Hosts | Shelter's origin goes to the port of `--listen`. The hosting domains and all custom domains go to that of `--sites-listen`. |
 | Host name | Pass the original `Host`, or the authority of HTTP/2 and HTTP/3, as `Host`. The site listener picks the site by it. |
 | HTTPS | HTTPS outside, plain HTTP to Shelter. A wildcard certificate for each hosting domain. No certificate has both Shelter's name and a hosting domain. |
-| WebSockets | Pass upgrades to the port of `--listen`. |
+| WebSockets | Pass upgrades, to both ports. The sites need none, but apps do. |
 | Answers | Don't cache or buffer private ones. |
 | Request headers | Pass them unchanged. Without `Sec-Fetch-*` and `Service-Worker`, Shelter can't refuse what [neighbours and service workers](#answers) must not get. |
 | `X-Forwarded-For` | Add the client's address, for both ports. Shelter believes it only from `--trusted-proxies`. Without it, all visitors share the limits of one address. |
@@ -427,6 +427,8 @@ Without a proxy, public sites work over HTTP. Signing in, and so private sites, 
 A proxy that gets certificates on demand can ask `/api/v1/sites/custom-domain?domain=` first: `200` for the custom domain of a site, else `404`. Without that, set up the certificates of custom domains by hand.
 
 ### Caddy
+
+`encode` compresses a stream of events of an app too, but doesn't hold it back.
 
 `<provider>` is the module of the DNS provider, which Caddy has to be built with. Its token can change the zone, so give it only the hosting domains.
 
@@ -504,6 +506,7 @@ server {
     ssl_certificate_key /etc/ssl/sites/key.pem;
     add_header Alt-Svc 'h3=":443"; ma=86400' always;
 
+    client_max_body_size 64m;
     gzip on;
     gzip_vary on;
     gzip_types text/css text/javascript text/plain application/json application/wasm image/svg+xml;
@@ -511,8 +514,15 @@ server {
         proxy_pass http://127.0.0.1:7071;
         proxy_http_version 1.1;
         proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_buffer_size 16k;
+        proxy_buffers 8 16k;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 100s;
+        client_body_timeout 100s;
         proxy_set_header Host $host;
-        proxy_set_header Connection "";
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     }
 }
@@ -556,30 +566,424 @@ With `shelter.example.com`, `previews.example.com` and `sites.example.com`, all 
 
 # 9B: apps in microVMs
 
-`[app]` in `shelter.toml`: `package`, `port` (1024 to 65535), `health`. Environments, hosts, access, approval and rollback are those of 9A.
+An app is a server program of a project. It runs in a Playpen microVM on the Shelter server, starts when someone opens its address, and stops when nobody uses it.
 
-## Corrections
+| Step | Gives | State |
+| --- | --- | --- |
+| 1 | Apps without stored data | planned below, off by default |
+| 2 | Sleep instead of stop | outline |
+| 3 | Secrets and hosts that an app may reach | outline |
+| 4 | `/data` | outline |
 
-* **Where.** Not in `playpen-nix`. `shelter_effects::Executor` already owns a Playpen runtime and starts exported closures. Apps get a runtime of their own like it, with its own state directory: a runtime locks its directory. They run on the server only.
-* **Closure.** From the same job as the site, with `NixSession::export`, from a trusted runner for production. It is kept as an asset, like a site.
-* **Restarts.** A VM dies with the server process. So each restart of Shelter stops every app, and the next request starts it cold. The plan must live with that.
-* **Snapshots.** One of a running app holds its secrets, keys and random state. Playpen gives the guest's kernel new randomness after a restore, but not the program's own generator, and two copies would share it. So there is no snapshot of a running app. The only snapshot is of a VM with the closure in its store, **before** the app starts and before it gets any secret. The old plan had this for apps with `/data`; now it is for all.
-* A snapshot fits only its image and CPU, and works only on x86-64. A cold start must always work. While one is written, the VM's memory limit rises by eight times its RAM.
-* **Pause** saves CPU, not memory. The budget therefore counts the memory of paused VMs.
-* **`/data`** is a virtio-fs share, which only the guest's root can write. PostgreSQL refuses to run as root, so it doesn't work there. SQLite needs a test with a killed VM before anyone is promised anything.
-* **Blue and green** doesn't work with `/data`: the new VM can't be checked while the old one has the directory. Such a change stops the old VM, starts the new one, and goes back if it isn't healthy. A rollback doesn't undo changes to the data.
-* The old plan's wake times are guesses. Measure them.
+Hosts, access, approval, previews and rollback are those of 9A. An app takes the place of the site: an environment shows one or the other. Step 1 needs no change in Playpen (checked at `c793682`).
+
+## The switch
+
+One option turns apps on and says how much memory they may take. Without it there is no runtime, no VM, no route and no button for apps.
+
+| Option | Variable | Example |
+| --- | --- | --- |
+| `--apps-memory-mib` | `SHELTER_APPS_MEMORY_MIB` | `6144`, for 8 apps at once |
+
+* It has no default. It needs the three hosting options, `--ci-vmm` and `--ci-image`. The smallest value is 768, one app.
+* A release build refuses it with `--ci-cgroup off`. A debug build only warns, as `npm run dev` can't use `self`.
+* Without it, a commit with `[app]` gives a failed deployment: "This server runs no apps." The checks still pass.
+* If it is taken away later, the app's address says the same to those who may open it, and the settings stay.
+
+For `docs/operations.md`:
+
+> With `--apps-memory-mib`, this server runs programs of its projects for as long as people use them. Only a virtual machine separates such a program from Shelter and from the other projects. It has no network. Whoever can push to trunk of a project with hosting picks the program, and so does everyone whose preview goes online. Leave the option out if you don't want that.
+
+It stays off until the audit of Playpen's isolation is done. This plan takes that isolation as given.
+
+### What 9B relies on
+
+| Playpen gives | 9B uses it for |
+| --- | --- |
+| Root in the guest can't leave the VM or the jailed VMM | everything here |
+| `Network::None`: no way to the host, the network, or another VM | step 1 has no other network |
+| A read-only mount can't be written, nothing outside it can be read | the closure |
+| Two VMs of one runtime can't see each other's files or sockets | apps of different projects |
+| The cgroup limits memory, CPU time and processes of a VM from outside | the memory of all apps together |
+| `scratch_mib` limits the disk of a VM, and its logs on the host stop growing | VMs that run for days |
+| `kill` always ends the VM. All VMs end with the server | takedown, limits, restart |
+| The host's client stands a hostile guest for days: output and forwarded connections have bounds | logs and proxy |
+
+**For the audit:** apps are the first in Shelter to use `Sandbox::connect_port`. So vsock port 1025, `forward.sock` and `run_forward` in the agent carry bytes of strangers for the first time.
+
+## `shelter.toml`
+
+```toml
+[app]
+package = "web"                       # packages.<system>.web. Without it: app
+command = ["bin/web", "--public"]     # the program in the package. Without it: bin/<package>
+port = 8080                           # 1024 to 65535. Without it: 8080
+health = "/healthz"                   # optional
+```
+
+* `[app]` or `[site]`, not both. With neither, the package is `site`, as in 9A. An empty `[app]` is enough for a package `app` with `bin/app`.
+* `command`: the first part is a relative path without `..`. The rest are arguments, as they are. At most 64 parts and 8 KiB. There is no shell.
+* `health` starts with `/`, has at most 1 KiB, and only visible ASCII.
+* Memory, disk, limits, access and domain are not in the file.
+
+An app runs on the server, so its package must be for the server's own system. A deployment for another system fails with a text that says so; the job still passes. `switch_on` already prefers the server's system.
+
+## From the commit to the VM
+
+```
+CI job ── export_nar(drv, out, sink, 0)   builds it, names the store path
+       └─ export([path])                  tar: manifest.json, nar/<hash>.nar
+             │  own job, or PUT /files/site/site.export from a remote runner
+             ▼
+server ── Bundle::open checks every path, hash, size and reference
+       └─ zstd ─▶ asset with the reference SITES
+             │  at a start
+             ▼
+host dir ─ nix-cache-info, *.narinfo, nar/   mounted read-only
+             ▼
+guest ──── nix copy --from file://… (root) ─▶ the program (user agent)
+```
+
+**In the job.** `NixSession::export` builds nothing and has a fixed limit of 2 GiB. So `export_site` first calls `export_nar` with a limit of 0. That builds the output and gives its store path, but no bytes. Then `export` writes the closure.
+
+| Part | Change |
+| --- | --- |
+| `SiteBuild` | `closure: bool`, and `max_bytes()`: 256 MiB for a site, 512 MiB for an app |
+| `RunnerFileKind::SiteNar`, `SITE_NAR` | become `Site` and `SITE_FILE`, up to 512 MiB. The rights stay: trusted runners only for trunk, any runner for a preview |
+| `RUNNER_PROTOCOL` | 7. An older runner would send one NAR instead of a closure |
+| `SiteExport` | stays |
+
+**On the server.** `ingest` reads the tar with `nix_cache::Bundle::open`, the same check as for the binary cache. The package must be in it. `NarReader` looks whether the program is there: a missing one fails at once, and a link on the way counts as there. Then the tar is compressed and stored like a site.
+
+* Production never uses bytes of the binary cache, as in 9A. The bytes come from the job's own upload.
+* The tar holds the whole closure, so ten deployments hold glibc ten times. One tar needs no second table and no garbage collection. Compression makes up for a part of it. Sites and apps of a project share the 2 GiB of 9A.
+* `SITES` is the reference for both. Cleaning, deleting a project and `trim_sites` work unchanged.
+
+**Try before going online.** For production, `ingest` starts the new app once, before it stores the deployment, and stops it when it is healthy. If it doesn't start, the deployment is `failed` with the end of its log as the reason, and the old one stays online. So a broken push can't take production down. The try has two minutes, which a remote runner waits for anyway (`COMPLETE` in its `client.rs` is five). It waits for a place for 30 seconds at most, as the start may need 90. Without one, the app goes online untried. A preview is not tried: nobody may have approved it yet.
+
+**At a start.** The server unpacks the asset into a new directory in `playpen/apps/files/` with `Bundle::write_cache`. It has the layout that `playpen-nix` uses: `nar/`, `log/`, `realisations/`, `nix-cache-info`, and one `narinfo` for each path from `Export::narinfo`. Nix can't create a missing folder on a read-only mount. The directory goes with the VM.
+
+## The VM
+
+`shelter_effects::app::AppRuntime` has a runtime of its own with the state directory `playpen/apps`, as a runtime locks its directory. It starts with the server and empties `files/`.
+
+| Setting | Value | Why |
+| --- | --- | --- |
+| Image | that of CI | no new image. It has Nix for the import |
+| `fs_slots` | one, read-only | the closure |
+| `enable_ssh_agent` | off | effects only |
+| Network | `Network::None` | also `localhost` of the host is out of reach |
+| CPU, memory | 1, 512 MiB | |
+| `memory_overhead_mib` | 256 | so at most 768 MiB on the host |
+| `scratch_mib` | 2048 | the unpacked closure and what the app writes |
+
+Two commands run in it:
+
+1. As root: `nix --offline copy --no-check-sigs --from file:///run/shelter-app <path>`, and then `chown agent /home/agent`. The image makes that folder root's.
+2. As `User::Agent` (1000): the program, in `/home/agent`. The working directory must be given, else it is root's `/workspace`.
+
+It isn't root because many programs refuse that or are not made for it. The VM is what separates, not the user.
+
+| Variable | Value |
+| --- | --- |
+| `PORT` | the port from `shelter.toml` |
+| `PATH` | `bin` of the package, so that a tool that only the image has can't be used by mistake |
+| `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `TERM`, `IS_SANDBOX` | Playpen's |
+
+Nothing else, so no secret and no name of a user. The app must listen on `127.0.0.1` or on all addresses: Playpen connects to IPv4 `127.0.0.1` only.
+
+**Healthy** means: the port takes a connection, and with `health` a `GET` there answers `200` to `399`. The server asks every 100 ms. After that, only the end of the program counts. A program that hangs stays up, and its requests end with `504`.
+
+What an app writes is in `scratch.img` in the server's data directory while it runs. It goes with the VM, or at the next start of the server after a crash.
+
+## Starts and stops
+
+The state is in memory, in `site_apps.rs`, one entry for each deployment. The database only knows the deployment.
+
+| State | Meaning | Next |
+| --- | --- | --- |
+| asleep | no VM | starting, with the first request |
+| starting | one start for all who wait | running, or failed |
+| running | takes requests | asleep, or failed |
+| failed | the start failed or the program ended by itself, also with code 0 | starting, with the first request after the pause |
+
+* **One start.** The first request starts a task of its own. All others wait for its result on a `watch` channel. The start goes on if the visitor leaves.
+* **Time.** 90 seconds for everything: unpack, boot, import, program, health. Two starts at once on the server, more wait.
+* **Idle.** The app stops when no byte went through the proxy for 15 minutes. An open but silent connection doesn't count, or one forgotten tab would keep it up for days.
+* **Crash.** Running requests end. The next request starts the app again, after a pause of 2 seconds that doubles with each failure up to 5 minutes. It is 2 seconds again after 10 minutes without a failure. Nothing starts an app without a request.
+* **Every 5 seconds** one query asks which of the running deployments are still online. The others take no new request, and stop. This covers a deploy, a rollback, hosting switched off, a closed proposal, and a deleted project.
+* **Stop.** Open requests get 10 seconds, then the program gets `SIGTERM`, and 5 seconds later the VM is killed.
+* **Deploy.** The next request starts the new version, so visitors see one cold start. The old one takes no more requests. The old app goes first if its place is needed.
+* **Rollback** makes an older deployment active, which then starts like any other.
+* **Server restart.** All VMs end with the process, and each app starts cold with its next request. When the port closes, the proxy ends all its connections, also WebSockets, and the VMs are killed within the 20 seconds of `Background`.
+
+### Places
+
+Each app takes a place of 768 MiB. `--apps-memory-mib` divided by that gives the number.
+
+1. A start takes a free place.
+2. Else it stops the app that was idle longest, previews first. An app with an open request is never stopped for another one.
+3. A preview never stops a production app. Previews get at most half of the places, but at least one, and at most two for each project.
+4. If nothing is free, the visitor gets "All places for apps are taken."
+
+### Memory next to CI
+
+There is no common budget. With the default options, this can run at once:
+
+| VMs | Guest memory |
+| --- | --- |
+| CI: one job, and one that fetches for it | 2 × 4 GiB |
+| Effects | 2 × 4 GiB |
+| Debug VMs | 4 × 4 GiB |
+| Apps with `6144` | 8 × 0.5 GiB, at most 6 GiB on the host |
+
+Apps don't wait for CI and don't stop for it. At the start, the server adds up all these limits and warns if they are more than `machine_memory()`.
+
+## What a visitor sees
+
+A page load is what `site_access::opens_page` says. Who may not open the app gets the same as on any other host, and starts nothing.
+
+| Case | Page load | Any other request |
+| --- | --- | --- |
+| Starting | after 3 seconds `503`, "Starting…", `Refresh: 2` | waits until it runs, at most 90 seconds |
+| Doesn't start, or in its pause | `503`, "The app doesn't start. Try again later.", `Retry-After` | the same |
+| No place | `503`, "All places for apps are taken. Try again soon." | the same |
+| Too many requests | waits 10 seconds, then `503`, "Too many requests at once" | the same |
+| Program ended during the request | `502`, "The app stopped." | the same, or the answer breaks off |
+| No valid answer, or it takes no connection | `502`, "The app gave no valid answer." | the same |
+| No answer for 60 seconds | `504`, "The app took too long." | the same |
+
+No page says why. That may show output of the program.
+
+## The proxy
+
+`site_proxy.rs`, with `hyper`'s HTTP/1.1 client. `hyper` and `hyper-util` are in `Cargo.lock` already. Each request gets a connection of its own from `connect_port`, which is dropped after the answer. So one visitor's bytes can never become the answer of another. The app isn't told so with `Connection: close`: many programs would then close right after an early answer to an upload, and the answer could get lost. Pooling can come later, if a measurement asks for it.
+
+**Order of checks:** host, access, `/_shelter/`, method, neighbours, service worker, size, place, start, send. An app never gets a request that Shelter refuses, and `100 Continue` is only sent once Shelter reads the body for the app.
+
+### Requests
+
+| Topic | Rule |
+| --- | --- |
+| Methods | all but `CONNECT` and `TRACE` |
+| Path and query | as they came, not decoded. `/_shelter/…` stays Shelter's |
+| Framing | `hyper` reads the request and writes a new one. `Content-Length` and `Transfer-Encoding` come from the body, never from the client. Trailers are dropped. Any `Transfer-Encoding` but `chunked` gets `501`, and a body that breaks these rules `400` |
+| An answer before the body has ended | `401` or `413`, for example, from the app or from Shelter. It goes out at once. The rest of the body is read and dropped, at most 64 MiB and until 60 seconds pass without a byte. An app that takes no more bytes still has its time to answer |
+| Hop by hop | `Connection` and all that it names, `Keep-Alive`, `Proxy-*`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`, `HTTP2-Settings` are removed |
+| `Expect` | removed. Shelter answers it itself |
+| `Host` | the host of the site, in the form that links have |
+| `X-Forwarded-For`, `-Host`, `-Proto` | set by Shelter, after the removal above. The address is that of the limits, for IPv6 its /64 network |
+| `Forwarded`, other `X-Forwarded-*`, `X-Real-IP`, `Proxy` | removed, also with `_` for `-`, as CGI and WSGI mix the two up |
+| `Cookie` | without Shelter's two cookies: `__Host-shelter-site` and `__Host-shelter-state`, or without `__Host-` if the origin has no HTTPS. All other bytes stay. The names are compared like in `site_access::cookie` |
+| `Authorization` | stays, it is the app's |
+
+### Answers
+
+| Topic | Rule |
+| --- | --- |
+| Hop by hop | removed as above. Other `1xx` answers are dropped. Any `Transfer-Encoding` but `chunked` is no valid answer |
+| `HEAD` and `304` | say a length only if the app does |
+| `Set-Cookie` with one of Shelter's names | removed |
+| `Clear-Site-Data` | removed. Its `cookies` [clears the whole registrable domain](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Clear-Site-Data), so one preview could sign people out of the others, and with one domain for everything out of Shelter |
+| `X-Accel-*`, `X-Sendfile`, `X-Reproxy-URL` | removed. They are orders to the reverse proxy: [nginx](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_ignore_headers) would serve its internal files |
+| Body | passed on piece by piece, through `visitors::hold`, so a client that doesn't read ends |
+
+Headers of `finish`, by who may open the app:
+
+| Header | Not everyone | Everyone |
+| --- | --- | --- |
+| `Cache-Control` | `private, no-cache`, or `private, no-store` if the app says `no-store` | the app's, else `private, no-cache` |
+| `X-Frame-Options`, `Cross-Origin-Resource-Policy`, `Referrer-Policy` | those of 9A, in place of the app's | the app's |
+| `X-Robots-Tag: noindex` | always | previews, in place of the app's |
+| `X-Content-Type-Options: nosniff` | if the app sets none | the same |
+
+Service workers are as in 9A: only production that everyone may open gets them.
+
+### Neighbours
+
+An app that not everyone may open refuses what 9A refuses by `Sec-Fetch-Site`. That is not enough any more:
+
+* **WebSockets.** Chromium [sends no `Sec-Fetch-*` with them](https://github.com/mdn/browser-compat-data/pull/31557). Another preview could open one with the reader's cookie.
+* **Writes** of browsers without these headers.
+
+So such an app also refuses a request whose `Origin` is not its own. `null` is allowed only with `Sec-Fetch-Site: same-origin`. An app that everyone may open gets everything and has to protect its own sessions.
+
+Without the right to open it, every request but a page load gets `401`, on all hosts. Today a `POST` gets `405` before that check, which is wrong for an app whose reader was signed out.
+
+### WebSockets
+
+`GET` with HTTP/1.1, `Connection: upgrade` and `Upgrade: websocket`. Shelter sends exactly these two again, and all `Sec-WebSocket-*`. Any other upgrade, such as `h2c`, is dropped, and the request goes on without it. The app must answer `101` with `Upgrade: websocket`. A `101` that nobody asked for is a `502`. Then bytes go both ways, unread. Once one side has ended, the other has 10 seconds: many programs never notice that a client left. WebSockets over HTTP/2 are not supported: the reverse proxy speaks HTTP/1.1 to Shelter.
+
+### Answers that never end
+
+Streams of events and WebSockets may run as long as the app does. They end when the app stops, when the server stops, or when their reader may no longer open the app. Every 5 seconds the server asks that again, also if no byte flows, with the 30 seconds of `may_view`.
+
+## Limits
+
+| What | Limit | Beyond it |
+| --- | --- | --- |
+| Closure | 512 MiB unpacked, 4,096 store paths | `failed` |
+| Requests and WebSockets at once | 512 in all, 100 for each app, 32 for each client address. Readers have places of their own, as in 9A | wait 10 seconds, then `503` |
+| Body of a request | 64 MiB, and 60 seconds without a byte | `413` and `408`, or it breaks off |
+| Head of an answer | 64 KiB, 100 headers | `502` |
+| Head of a request | that of `hyper` | |
+| Slow readers | those of `visitors::hold` | the answer breaks off |
+| Output of a program | read at 1 MiB a second | the program waits |
+| Disk of an app | 2 GiB | writes fail in the VM |
+
+Fixed, not options. At the start, the server raises its limit of open files as far as it may, and warns if that is less than all of these need.
+
+## Log
+
+* The last 256 KiB of what the program prints, standard output and errors together, with a line for each start and end. For each deployment, the last 32 of them. In memory only: a restart of the server empties them.
+* **Who.** Everyone with a role in the project who may see the CI output of that commit (`OutputAudience::refusal`). Readers of a public project don't, as the log can hold what visitors sent.
+* Step 1 gives no secrets to an app, so there is nothing to mask. Shelter's own two cookies never reach it.
+* Nothing of it goes into the server's log. The web shows it as text. The CLI removes control characters on a terminal (`display::plain`).
+
+## Data
+
+One column in `site_deployments`:
+
+```sql
+  app TEXT,   -- JSON of [app]: command, port, health. NULL: a site
+```
+
+| 9A has | For an app |
+| --- | --- |
+| `nar_id` | the asset with the compressed closure |
+| `store_path` | the package |
+| `spa` | 0 |
+| `shelter_site_nars.files` | `{}` |
+| `Content::Files` | next to it `Content::App { deployment, nar_id, app }` |
+
+`is_unchanged`, `settle` and `is_as_trunk` compare `app` too, so a new port alone is a change.
+
+There is no upgrade code. A database that already has 9A's tables needs this once: `ALTER TABLE site_deployments ADD COLUMN app TEXT`.
+
+## Previews and private inputs
+
+As in 9A, with nothing added. A preview starts only when it is online, so an outsider's commit runs after "Show preview" and not before. A private input that not everyone may read keeps the app from everyone. Although the closure isn't served, the program can print what is in it.
+
+## Settings, texts, API and CLI
+
+The settings get no new control. "Production" and "Previews" switch apps as well.
+
+| Place | Text |
+| --- | --- |
+| Card **Site**, next to the address | Running · Starting · Asleep · Doesn't start |
+| Under it, if it doesn't start | the reason, for those who may read the log |
+| Buttons | "Log", and for maintainers "Restart" |
+| Proposal header | "Preview" as today, and "Log" |
+
+| Error | Text |
+| --- | --- |
+| Both tables | `shelter.toml`: use `site` or `app`, not both. |
+| Option missing | This server runs no apps. |
+| Other system | This server runs apps for `x86_64-linux`, not for `aarch64-linux`. |
+| No program | The package `web` has no `bin/web`. Or: `bin/web` of the package `web` is not executable. |
+| Broken closure | The app can't be read: … |
+| Too large | The app and what it needs have 734 MiB. The limit is 512 MiB. |
+| Ended early | The program ended with code 1 before it answered. |
+| Killed | The program was killed. It may have used more than 512 MiB. |
+| No port | Nothing answered on port 8080 within 90 seconds. |
+| Health | `/healthz` answered `500`. |
+| Shelter's own fault | Shelter could not start the app. (The details are in the server's log.) |
+
+| Route | For |
+| --- | --- |
+| `GET …/sites` | also `app`, for production and for each preview: state, reason, since when, and whether the caller may read its log |
+| `GET …/sites/log` with `?proposal=7` or `?deployment=12` | those who may read it, as `text/plain` |
+| `POST …/sites/restart` with `{ "proposal": 7 }` or `{}` | maintainers. Stops the app and ends its pause; the next request starts it |
+
+```
+shl site status                      # with the state of the app
+shl site log [--preview 7 | DEPLOYMENT]
+shl site restart [--preview 7]
+```
 
 ## Slices
 
-1. **Apps without data.** Cold start, health check, proxy with WebSockets, logs (last 256 KiB), stop when idle, limits. One start for all waiting requests. The proxy sets `X-Forwarded-*` itself and removes `__Host-shelter-*` cookies in both directions. No network by default.
-2. **Sleep.** Pause after 60 seconds, stop after 10 minutes, the clean snapshot for faster starts. An open WebSocket counts as use. Ships only if it is measurably faster than a cold start.
-3. **Secrets and hosts.** HTTP secrets stay on the host (`EgressPolicy`), as for effects. `project_secrets` gets the availability "apps" and a mark for previews. A `file` secret enters the VM.
-4. **`/data`.** One directory for each production environment, one writer, a quota, a backup note. In `ProjectFiles`, so that it goes with the project.
+Each one can land by itself. Without the option nothing changes for a project. No slice needs a change in Playpen.
 
-First limits: 512 MiB and 1 CPU for each app, 8 VMs and 4 GiB for all, 100 requests at once for each app.
+### 1. From the commit to a stored closure
 
-**Open risks:** memory shared with CI and debug VMs; untrusted code that runs for days instead of minutes; `/data` quotas on virtio-fs.
+* `crates/shelter-proto/src/runner.rs`, `crates/shelter-effects/src/nix.rs`, `crates/shelter-runner`, `ci_runner_files.rs`: `SiteBuild::closure`, the new names, protocol 7.
+* `sites.rs`: `[app]`, the column, the comparisons. `cache_storage.rs`: `put_app`. `site_apps.rs`: the option and the check of the closure. `main.rs`.
+* **Check:** the table of texts for `shelter.toml`. With `FakeVm`: a push stores a closure; a new port alone deploys; a missing program, a tar with a wrong hash, one over 512 MiB, and another system fail with their text while the old deployment stays; an untrusted runner can't send one for trunk; without the option there is the one text, and `[site]` works as before.
+
+### 2. One app in a real VM
+
+* `crates/shelter-effects/src/app.rs`: `AppRuntime`, and the trait `AppVm` (`connect`, `next_output`, `stop`) for a fake one. `nix_cache.rs`: `Bundle::write_cache`.
+* `flake.nix`: `test-app`, a small Rust server that prints its environment and user, streams, echoes a WebSocket, exits, and hangs. The tests get it through `SHELTER_TEST_APP`, like the image.
+* **Check** in `crates/shelter-effects/tests/vm.rs`: it answers; user 1000, a home that it can write, `PORT`, no other variable; no way to the host's `localhost`; `SIGTERM` arrives; a killed VM leaves no file. Then **measure** and write down: unpack, boot, import and first answer for closures of 40, 200 and 500 MiB, and the memory of an idle app. If 200 MiB take more than 5 seconds, look at the largest part before slice 3, for example by keeping the unpacked directory.
+
+### 3. Starts, stops and places
+
+* `site_apps.rs`: the states, places, pauses, the query every 5 seconds, the log. `sites.rs`: the try in `ingest`. `main.rs`: the runtime, the sum of memory.
+* **Check** with a fake `AppVm` and paused time: 50 requests at once give one start; a start goes on without its visitor; idle, deploy, rollback, closed proposal, deleted project and hosting off stop it; the pauses grow and end; the rules for places, each one; a start that fails before going online leaves the old deployment; the server stops in time with a running app.
+
+### 4. The proxy
+
+* `site_proxy.rs`, `site_listener.rs` (the body, which it drops today, and the order of checks), `Cargo.toml`.
+* `docs/operations.md`, in three places: what this plan says under [What the proxy has to do](#what-the-proxy-has-to-do) and nginx.
+* **Check** in `src/tests/site_proxy.rs`: a raw TCP client on one side and a raw server on the other, so that bytes count. Both tables of headers, each row. `Content-Length` with `Transfer-Encoding`, two lengths, `Connection: cookie, x-forwarded-for`, `Upgrade: h2c`, `Expect` with a refused and an allowed request, a `101` that nobody asked for, a head without end. A stream shows its first piece before its last one is made, both ways. A WebSocket works, ends when its reader loses the role, and is refused for a foreign `Origin`. Who may not open the app starts nothing. Then one run each with the documented Caddy and nginx files: a WebSocket, a stream of events, an upload of 50 MiB.
+
+### 5. Log, controls and docs
+
+* `sites.rs`, `rest.rs`, `flake-site.tsx`, `site-preview.tsx`, `crates/shelter-cli/src/site.rs`.
+* `docs/operations.md` ("Apps", the option, the directory `playpen/apps/`), `README.md`, `docs/cli.md`, `docs/storage.md`, `agent-docs/README.md`, `agent-docs/database-schemas.md`.
+* **Check:** who may read the log, for each kind of reader and with a private input; escape sequences in a terminal; restart ends a pause. Then one real push of an app on a development server, opened in a browser: start page, answer, log, restart, a broken push, rollback.
+
+## Operations
+
+* `playpen/apps/` in the data directory: `sandboxes/` with the disks of running apps, `files/` with their unpacked closures. A server that starts empties both. Up to 3 GiB for each place.
+* No backup is needed for apps: they keep nothing.
+* **Something runs wild:** a server admin switches hosting of the project off, which stops its apps within 20 seconds. To stop all apps, take the option away and restart.
+
+## Steps 2 to 4
+
+### 2. Sleep
+
+* Pause after 60 seconds, resume with the next request. A pause saves CPU, not memory, so paused apps keep their place.
+* There is no snapshot of a running app. It would hold its secrets and random state, and two copies would share the state of the program's own generator.
+* The only snapshot is one with the closure imported, before the program starts. It works on x86-64 only, fits one image and CPU, and needs a mount with the same contents at the same place. While it is written, the memory limit of the VM rises by eight times its memory. A cold start must always work.
+* Ships only if it is measurably faster than what slice 2 measured. Cold boot itself takes 160 to 190 ms (Playpen's README); the import is likely the larger part.
+
+### 3. Secrets and hosts
+
+* Network through `EgressPolicy`, as for effects: HTTP and HTTPS to hosts that a maintainer allowed. It is a proxy at `127.0.0.1:3128` in the guest, so that port is taken, and a program must know `HTTP_PROXY`. A database that speaks another protocol needs a client that can use `CONNECT`.
+* HTTP secrets stay on the host. A `file` secret enters the VM. From then on the log goes through `MaskedLog`.
+* `SecretAvailability` gets `apps`, and a secret a mark for previews. A changed secret restarts the app.
+
+### 4. `/data`
+
+* A virtio-fs share that only root in the guest can write. The programs of step 1 are not root. So an app with `/data` either runs as root, or Playpen has to map users first (`docs/DESIGN.md`, "Not done yet"). PostgreSQL refuses to run as root. SQLite needs a test with a killed VM before anyone is promised anything.
+* One directory for each production environment, on the local disk also with S3, one writer. In `ProjectFiles`, so that it goes with the project, after the app stopped.
+* No new version can be tried while the old one has the directory. A deploy stops the old VM, starts the new one, and goes back if that isn't healthy. A rollback doesn't undo changes to the data.
+* Virtio-fs has no quota. That needs one of the host's file system, or a second disk in Playpen.
+
+## Risks that stay
+
+* **Isolation.** Unknown code runs for days instead of minutes, and gets input from strangers.
+* **Memory** has no common budget with CI. If the host runs out, the kernel picks what dies.
+* **Waking.** Anyone can wake an app that everyone may open, also a crawler. Places and starts are limited, but busy previews can keep others waiting.
+* **Neighbouring previews** of apps with accounts of their own: `SameSite` doesn't separate previews, so an app has to check `Origin` itself.
+* **Bad content.** An app can answer each visitor differently, so a reviewer may not see what others get.
+* **Logs** can hold what visitors sent, and everyone with a role can read them.
+* **A cold start** hits the first visitor after 15 quiet minutes, after each deploy, and after each restart of the server.
+
+## Left out of step 1
+
+Any network of the app, secrets, `/data`, sizes chosen by the project, several copies of an app, apps that run without requests or on a schedule, checks of health after the start, a warm start at a deploy, remote runners that run apps, a header that names the reader, API tokens for private apps, gRPC and WebSockets over HTTP/2, pooled connections, static files next to an app, `shl site log --follow`, metrics, logs on disk.
+
+## Decisions
+
+| Topic | Decision |
+| --- | --- |
+| Sleep in production | Yes. The first visitor after 15 quiet minutes waits for a cold start. There is no "always on". |
+| Previews of public projects | People without an account may wake them, as they may open a site preview, within half of the places and two for each project. |
+| Size of an app | 512 MiB for all. A size set by a server admin can follow. |
+| Next step | Secrets and hosts (3), as apps without a network can do little. Sleep (2) comes last. |
 
 ---
 

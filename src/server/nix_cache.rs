@@ -25,7 +25,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{Read as _, Seek as _};
+use std::io::{Read as _, Seek as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, FileExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -530,6 +530,38 @@ impl Bundle {
         self.entries.len()
     }
 
+    /// The size of the NARs of all store paths together, also of those that share theirs.
+    pub fn nar_bytes(&self) -> u64 {
+        self.entries.iter().map(|(export, _)| export.nar_size).sum()
+    }
+
+    /// Fails if a store path refers to one that the export doesn't hold.
+    pub fn check_references(&self) -> anyhow::Result<()> {
+        let exports = || self.entries.iter().map(|(export, _)| export);
+        let held: HashSet<&str> = exports().map(|export| &*export.store_path).collect();
+        for reference in exports().flat_map(|export| &export.references) {
+            ensure!(held.contains(&**reference), "the bundle lacks {reference}");
+        }
+        Ok(())
+    }
+
+    /// The NAR of `store_path`, if the export holds it.
+    pub fn nar(&self, store_path: &str) -> std::io::Result<Option<impl std::io::Read>> {
+        let mut entries = self.entries.iter();
+        let Some((export, offset)) = entries.find(|(export, _)| export.store_path == store_path)
+        else {
+            return Ok(None);
+        };
+        let mut file = &self.file;
+        file.seek(std::io::SeekFrom::Start(*offset))?;
+        Ok(Some(std::io::BufReader::new(file.take(export.nar_size))))
+    }
+
+    /// The tar.
+    pub fn into_file(self) -> File {
+        self.file
+    }
+
     /// Reads the entry `index` with its NAR, and validates it again.
     pub fn entry(&self, index: usize) -> anyhow::Result<Entry> {
         let (export, offset) = &self.entries[index];
@@ -538,6 +570,34 @@ impl Bundle {
             .read_exact_at(&mut nar, *offset)
             .with_context(|| format!("read the NAR of {}", export.store_path))?;
         Entry::new(export.clone(), nar)
+    }
+
+    /// Writes it all into the empty directory `dir` as a `file://` cache for Nix, without signatures. Nix
+    /// can't make a missing part itself where it may only read.
+    pub fn write_cache(&self, dir: &Path) -> anyhow::Result<()> {
+        for part in ["nar", "log", "realisations"] {
+            std::fs::create_dir(dir.join(part))?;
+        }
+        let info = format!("StoreDir: {STORE_DIR}\n");
+        std::fs::write(dir.join("nix-cache-info"), info)?;
+        let mut buffer = vec![0; 256 << 10];
+        let mut written = HashSet::new();
+        for (export, offset) in &self.entries {
+            let narinfo = dir.join(export.path_hash()).with_extension("narinfo");
+            std::fs::write(narinfo, export.narinfo())?;
+            if !written.insert(&export.nar_hash) {
+                continue;
+            }
+            let mut nar = File::create_new(dir.join(format!("nar/{}.nar", export.nar_hash)))?;
+            let (mut offset, end) = (*offset, offset + export.nar_size);
+            while offset < end {
+                let size = buffer.len().min(usize::try_from(end - offset)?);
+                self.file.read_exact_at(&mut buffer[..size], offset)?;
+                nar.write_all(&buffer[..size])?;
+                offset += size as u64;
+            }
+        }
+        Ok(())
     }
 }
 

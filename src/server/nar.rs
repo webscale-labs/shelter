@@ -242,6 +242,12 @@ pub(crate) mod testing {
         texts(&[b"(", b"type", b"regular", b"contents", body, b")"])
     }
 
+    /// A file that can be run.
+    pub fn program(body: &[u8]) -> Vec<u8> {
+        let kind: [&[u8]; 5] = [b"(", b"type", b"regular", b"executable", b""];
+        [&texts(&kind)[..], &texts(&[b"contents", body, b")"])].concat()
+    }
+
     pub fn link(target: &[u8]) -> Vec<u8> {
         texts(&[b"(", b"type", b"symlink", b"target", target, b")"])
     }

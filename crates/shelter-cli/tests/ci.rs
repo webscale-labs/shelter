@@ -43,6 +43,8 @@ struct Server {
     failure: Value,
     /// The deployment that is online.
     online: i64,
+    /// The bodies of the restarts of apps.
+    restarts: Vec<Value>,
 }
 
 impl Server {
@@ -87,12 +89,14 @@ impl Server {
         let deployments = [(9, "ready"), (8, "failed"), (5, "ready"), (3, "ready")];
         let production = json!({
             "url": "https://web.example.org", "problem": null,
+            "app": { "state": "failed", "reason": "The program ended with code 1.", "since": null, "log": true },
             "deployments": deployments.map(|(id, state)| deployment(id, state)),
         });
         let production = Some(production).filter(|_| self.online != 0);
         let previews = json!([
             { "number": 7, "url": "https://web-7-x.example.net", "commitId": "7".repeat(40),
-              "next": "waiting", "reason": null },
+              "next": "waiting", "reason": null,
+              "app": { "state": "running", "reason": null, "since": null, "log": true } },
             { "number": 4, "url": null, "commitId": null, "next": "failed", "reason": "No room." },
         ]);
         json!({ "production": production, "previews": previews, "canMaintain": true })
@@ -126,6 +130,10 @@ impl Server {
             ("POST", "sites/rollback") => {
                 let body: Value = serde_json::from_slice(body).unwrap();
                 self.online = body["deployment"].as_i64().unwrap();
+                ("200 OK", self.sites())
+            }
+            ("POST", "sites/restart") => {
+                self.restarts.push(serde_json::from_slice(body).unwrap());
                 ("200 OK", self.sites())
             }
             ("POST", "sites/deploy") => ("200 OK", self.sites()),
@@ -179,6 +187,13 @@ impl Server {
         if let Some(resource) = target.strip_prefix(&rest) {
             if resource == "nix-cache/public-key" {
                 return ("200 OK", "text/plain", b"cache:key".to_vec());
+            }
+            if let Some(app) = resource.strip_prefix("sites/log") {
+                let log = match app {
+                    "?proposal=4" => String::new(),
+                    app => format!("\u{1b}[31mlog of {app}\n"),
+                };
+                return ("200 OK", "text/plain", log.into_bytes());
             }
             let (status, body) = self.rest(method, resource, &request.body);
             return (
@@ -348,13 +363,17 @@ fn a_site_is_rolled_back_to_the_deployment_before() {
     assert_contains(&status, "8: No room.");
     let rows: Vec<Vec<&str>> = status
         .lines()
-        .skip(2)
+        .skip(4)
         .map(|line| line.split_whitespace().take(2).collect())
         .collect();
     assert_eq!(rows[..2], [["9", "online"], ["8", "failed"]]);
     let row = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ");
     let previews: Vec<String> = status.lines().rev().take(2).map(row).collect();
-    let online = "#7 online, waiting 777777777777 https://web-7-x.example.net";
+    assert_contains(
+        &status,
+        "\nApp: doesn't start\nThe program ended with code 1.\n",
+    );
+    let online = "#7 online, running, waiting 777777777777 https://web-7-x.example.net";
     assert_eq!(previews, ["#4 failed", online]);
     // One that failed is none to go back to.
     for (args, online) in [
@@ -372,6 +391,31 @@ fn a_site_is_rolled_back_to_the_deployment_before() {
     site(&["rollback", "3"]);
     let none = f.shl.fails(&f.repo, &["site", "rollback"]);
     assert_contains(&none, "There is no earlier deployment");
+}
+
+#[test]
+fn the_log_and_the_restart_of_an_app_are_of_the_one_that_is_named() {
+    let f = Fixture::new(Server {
+        online: 9,
+        ..Server::default()
+    });
+    let site = |args: &[&str]| f.shl.ok(&f.repo, &[&["site"], args].concat());
+    // As it is, for a program that reads it.
+    assert_eq!(site(&["log"]).0, "\u{1b}[31mlog of \n");
+    let of = |args: &[&str]| site(&[&["log"], args].concat());
+    assert_eq!(of(&["12"]).0, "\u{1b}[31mlog of ?deployment=12\n");
+    assert_eq!(of(&["--preview", "7"]).0, "\u{1b}[31mlog of ?proposal=7\n");
+    let (log, said) = of(&["--preview", "4"]);
+    assert_eq!(log, "");
+    assert_contains(&said, "Nobody has opened the app");
+    f.shl
+        .fails(&f.repo, &["site", "log", "12", "--preview", "7"]);
+    site(&["restart"]);
+    site(&["restart", "--preview", "7"]);
+    assert_eq!(
+        f.server.lock().unwrap().restarts,
+        [json!({}), json!({ "proposal": 7 })]
+    );
 }
 
 #[test]

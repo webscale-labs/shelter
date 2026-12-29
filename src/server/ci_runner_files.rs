@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context as _, ensure};
 use futures::StreamExt as _;
 use shelter_proto::runner::{
-    ArtifactUploadResponse, CompleteRequest, JobLimits, RunnerFileKind, SITE_NAR, SiteExport,
+    ArtifactUploadResponse, CompleteRequest, JobLimits, RunnerFileKind, SITE_FILE, SiteExport,
     derivation_file_name, is_file_name,
 };
 use tokio::io::AsyncWriteExt as _;
@@ -97,7 +97,7 @@ impl Lane {
 }
 
 /// Limits what uploads take of this server.
-pub(super) struct Uploads {
+pub(crate) struct Uploads {
     /// One at a time for a job, since each counts what the job has sent before.
     jobs: Keyed<i64>,
     files: Lane,
@@ -113,6 +113,13 @@ impl Default for Uploads {
             states: Lane::new(MAX_STATE_UPLOADS, MAX_OWN_STATE_UPLOADS),
             bundles: Arc::new(Semaphore::new(MAX_BUNDLES)),
         }
+    }
+}
+
+impl Uploads {
+    /// Waits until a bundle may be checked. Its manifest alone can take 200 MiB of memory.
+    pub(crate) async fn check_bundle(&self) -> OwnedSemaphorePermit {
+        acquire(self.bundles.clone()).await
     }
 }
 
@@ -184,10 +191,10 @@ async fn file_request(
         ));
     };
     // The closure of an effect runs with secrets later, so only who may have those may write it. The same
-    // runners may say what a production site shows. A preview may come from any runner.
+    // runners may say what production shows or runs. A preview may come from any runner.
     let needs_trust = match kind {
         RunnerFileKind::EffectClosure | RunnerFileKind::EffectState => true,
-        RunnerFileKind::SiteNar => job.kind != JobKind::Proposal,
+        RunnerFileKind::Site => job.kind != JobKind::Proposal,
         RunnerFileKind::Scip | RunnerFileKind::ReproNar => false,
     };
     let allowed = match (kind, upload) {
@@ -203,11 +210,11 @@ async fn file_request(
                         .is_some())
         }
         (RunnerFileKind::Scip, true) => job.kind == JobKind::Trunk,
-        (RunnerFileKind::SiteNar, true) => {
+        (RunnerFileKind::Site, true) => {
             matches!(job.kind, JobKind::Trunk | JobKind::Proposal)
         }
         (RunnerFileKind::ReproNar, true) => job.kind == JobKind::Reproducibility,
-        (RunnerFileKind::Scip | RunnerFileKind::ReproNar | RunnerFileKind::SiteNar, false) => false,
+        (RunnerFileKind::Scip | RunnerFileKind::ReproNar | RunnerFileKind::Site, false) => false,
     };
     let trusted = !needs_trust
         || ci_runners::is_trusted(&state.db, &lease.runner, &job.project_id)
@@ -230,7 +237,7 @@ fn upload_quota(kind: RunnerFileKind) -> u64 {
         RunnerFileKind::Scip => 2 * kind.max_bytes(),
         RunnerFileKind::ReproNar => JobLimits::default().rebuild_nar_bytes,
         RunnerFileKind::EffectState => u64::MAX,
-        RunnerFileKind::SiteNar => kind.max_bytes(),
+        RunnerFileKind::Site => kind.max_bytes(),
     }
 }
 
@@ -314,7 +321,7 @@ pub async fn handle_get_file(
                 .map_err(|error| bad_request("bad_state", error))?
                 .map(Body::from)
         }
-        RunnerFileKind::Scip | RunnerFileKind::ReproNar | RunnerFileKind::SiteNar => None,
+        RunnerFileKind::Scip | RunnerFileKind::ReproNar | RunnerFileKind::Site => None,
     };
     let body = body.ok_or_else(|| {
         json_error(
@@ -363,7 +370,7 @@ pub async fn handle_artifacts(
     let file = file.await.map_err(internal)?;
     save_body(body, file.path(), MAX_ARTIFACT_BYTES).await?;
     drop(permit);
-    let _bundle = acquire(limits.bundles.clone()).await;
+    let _bundle = limits.check_bundle().await;
     // Host-side strict validation of every NAR hash, size, store path, and reference.
     let bundle = match tokio::task::spawn_blocking(move || Bundle::open(file.reopen()?)).await {
         Ok(Ok(bundle)) => Arc::new(bundle),
@@ -459,14 +466,12 @@ pub(super) async fn uploaded_artifacts(
     Ok(artifacts)
 }
 
-/// What the runner says became of the site, and where its NAR is.
+/// What the runner says became of the site or app, and where its file is.
 pub(super) fn uploaded_site(
     req: &CompleteRequest,
     uploads: &Path,
 ) -> Option<(SiteExport, PathBuf)> {
-    let site = uploads
-        .join(RunnerFileKind::SiteNar.as_str())
-        .join(SITE_NAR);
+    let site = uploads.join(RunnerFileKind::Site.as_str()).join(SITE_FILE);
     req.site.clone().map(|export| (export, site))
 }
 
