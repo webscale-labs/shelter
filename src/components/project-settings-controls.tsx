@@ -171,7 +171,7 @@ const VISIBILITIES: Record<ProjectVisibility, { title: string; who: string }> = 
 
 const OFFERED_VISIBILITIES = ["public", "members", "private"] as const;
 
-function Visibility({ path, projectId, visibility }: { path: string; projectId: string; visibility: ProjectVisibility }) {
+function Visibility({ path, projectId, visibility, openSite }: { path: string; projectId: string; visibility: ProjectVisibility; openSite: boolean }) {
   const form = useForm(changeProjectVisibility, { initial: { path, projectId, visibility } });
   const chosen = useField(form.fields.visibility);
 
@@ -204,6 +204,9 @@ function Visibility({ path, projectId, visibility }: { path: string; projectId: 
               <p className="text-caption text-muted-foreground">
                 All commits become public with the names and email addresses of their authors, also those of closed proposals. So does the project’s Nix binary cache.
               </p>
+            )}
+            {chosen.value !== "public" && chosen.value !== visibility && openSite && (
+              <p className="text-caption text-muted-foreground">Its site stays open to everyone.</p>
             )}
             <FieldIssues field={chosen} />
             <FormErrors form={form} />
@@ -262,7 +265,7 @@ export function DangerSettingsSection({ path, settings }: { path: string; settin
   return (
     <SettingsSection id="danger-zone" title="Danger zone">
     {/* The keys close the dialogs when a change lands on this page again. */}
-    {settings.canChangeVisibility && <Visibility key={settings.visibility} path={path} projectId={settings.projectId} visibility={settings.visibility} />}
+    {settings.canChangeVisibility && <Visibility key={settings.visibility} path={path} projectId={settings.projectId} visibility={settings.visibility} openSite={settings.openSite} />}
     {settings.canRename && <RenameProject key={path} path={path} projectId={settings.projectId} wiki={settings.wiki} />}
     <DeletionControls path={path} projectId={settings.projectId} deleteAt={settings.deleteAt} title="Delete permanently" trigger="Delete repository…"
       scope={settings.wiki === null ? "the repository, its issues, and its other project data" : "the repository, its issues, its wiki, and its other project data"} />

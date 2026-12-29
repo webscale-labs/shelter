@@ -45,6 +45,7 @@ use crate::server::repo::files::{EntryKind, PathRead};
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectPath;
 use crate::server::subprojects::is_wiki;
+use crate::server::text::tail;
 use crate::server::typeid::{ProjectId, UserId};
 
 #[treat::schema(rename_all = "snake_case")]
@@ -335,11 +336,9 @@ impl Revision {
         rows.into_iter()
             .map(|row| {
                 let log: String = row.try_get_by_index(1)?;
-                // The end of a log says most.
-                let start = log.len().saturating_sub(MAX_EXPORT_ERROR_BYTES);
                 Ok(CacheJobFailure {
                     system: row.try_get_by_index(0)?,
-                    log: log[log.ceil_char_boundary(start)..].trim().to_owned(),
+                    log: tail(&log, MAX_EXPORT_ERROR_BYTES).trim().to_owned(),
                 })
             })
             .collect()
@@ -947,7 +946,7 @@ pub async fn flake_evaluation(
     Ok(Some(evaluation))
 }
 
-/// The trunk jobs of a commit.
+/// The jobs of a commit for the default bookmark.
 struct TrunkRuns {
     /// The systems with a runner for the project on which no job of the commit waits or runs. A job
     /// that waits for the runner of another system doesn't hold these up.
@@ -977,7 +976,8 @@ impl TrunkRuns {
         let runs = Run::find_by_statement(statement(
             "SELECT CAST(job_key AS INTEGER) AS seq, before_commit, target_system,
                     status IN ('queued', 'running') AS pending
-             FROM sandbox_jobs WHERE project_id = ? AND kind = 'trunk' AND commit_id = ?
+             FROM sandbox_jobs WHERE project_id = ?1 AND kind = 'trunk' AND commit_id = ?2
+                 AND bookmark = (SELECT default_bookmark FROM projects WHERE id = ?1)
              ORDER BY seq DESC",
             [project.as_str().into(), commit.into()],
         ))
@@ -1044,6 +1044,9 @@ async fn can_run_trunk_checks(
         .is_ok_and(|trunk| trunk.hex() == commit))
 }
 
+/// The code of a refusal to start checks of trunk that wait or run.
+pub(crate) const CHECKS_RUN: &str = "ci_busy";
+
 /// Runs the trunk job of `commit` again, for a maintainer, on every system that has a runner
 /// and no such job already. `commit` has to be the tip of trunk still.
 ///
@@ -1081,12 +1084,27 @@ pub async fn run_trunk_checks(
         ));
     }
     require_ci_output(state, Some(&user.id), &project_id, &commit).await?;
+    start_trunk_checks(state, &project, &commit, false).await?;
+    tracing::info!(project = %path, commit, user = %user.id, "started the checks of trunk again");
+    Ok(())
+}
+
+/// What [`run_trunk_checks`] does once the caller may do that and `commit` is known to be the tip of trunk.
+/// Fails with [`CHECKS_RUN`] if there is nothing to start as all of them wait or run.
+/// `new_site` says that production takes a new upload of its site even if that is unchanged.
+pub(crate) async fn start_trunk_checks(
+    state: &AppState,
+    project: &Project,
+    commit: &str,
+    new_site: bool,
+) -> ApiResult<()> {
+    let project_id = project_id(project);
     let latest = project.storage.latest_seq(project.id).await?;
     let local = state.ci.is_some();
     project.storage.retry_exports(project.id).await?;
     // Two at once must not both find that nothing runs.
     let txn = write_txn(&state.db).await?;
-    let runs = TrunkRuns::of(&txn, &project_id, &commit, local).await?;
+    let runs = TrunkRuns::of(&txn, &project_id, commit, local).await?;
     if !runs.has_runner {
         return Err(ApiError::bad_request(
             "ci_disabled",
@@ -1095,17 +1113,18 @@ pub async fn run_trunk_checks(
     }
     if runs.startable.is_empty() {
         return Err(ApiError::conflict(
-            "ci_busy",
+            CHECKS_RUN,
             "The checks of trunk are queued or running already",
         ));
     }
     let bookmark = "SELECT default_bookmark FROM projects WHERE id = ?";
     let bookmark: Option<String> = scalar(&txn, bookmark, [project_id.as_str().into()]).await?;
-    let bookmark = bookmark.ok_or_else(|| ApiError::project_not_found(&path))?;
+    let bookmark = bookmark.ok_or_else(|| ApiError::project_not_found(&project.key))?;
     let sql = "SELECT max(CAST(job_key AS INTEGER)) FROM sandbox_jobs
                  WHERE project_id = ? AND kind = 'trunk' AND bookmark = ?";
     let newest = [project_id.as_str().into(), bookmark.as_str().into()];
-    let newest: Option<i64> = scalar(&txn, sql, newest).await?;
+    // Without a job, the maximum is NULL.
+    let newest: Option<i64> = scalar(&txn, sql, newest).await?.flatten();
     // Trunk moved here while no runner took jobs, if it has no job, or if one of a later push has. Its effects
     // must then replace those of that push.
     let (seq, before) = runs
@@ -1114,29 +1133,33 @@ pub async fn run_trunk_checks(
         .unwrap_or_else(|| (saturating_i64(latest.unwrap_or(0)), None));
     txn.execute_raw(statement(
         "UPDATE sandbox_jobs
-         SET status = 'queued', bookmark = ?5, runner_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL,
+         SET status = 'queued', runner_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL,
              finished_at = NULL, earlier_attempts = attempt, unconfirmed = 0
          WHERE project_id = ?1 AND kind = 'trunk' AND commit_id = ?2
            AND CAST(job_key AS INTEGER) = ?3
            AND target_system IN (SELECT value FROM json_each(?4))",
         [
             project_id.as_str().into(),
-            commit.as_str().into(),
+            commit.into(),
             seq.into(),
             serde_json::to_string(&runs.startable)
                 .map_err(ApiError::internal)?
                 .into(),
-            bookmark.as_str().into(),
         ],
     ))
     .await?;
     // The systems that had no runner at the time of the push.
     let push = u64::try_from(seq).map_err(ApiError::internal)?;
     let before = before.as_deref();
-    queue_trunk(&txn, &project_id, push, &bookmark, before, &commit, local).await?;
+    queue_trunk(&txn, &project_id, push, &bookmark, before, commit, local).await?;
+    if new_site {
+        let renew =
+            "UPDATE site_environments SET renew = 1 WHERE project_id = ? AND proposal_id IS NULL";
+        txn.execute_raw(statement(renew, [project_id.as_str().into()]))
+            .await?;
+    }
     txn.commit().await?;
     state.runner_hub.notify_jobs();
-    tracing::info!(project = %path, commit, user = %user.id, "started the checks of trunk again");
     Ok(())
 }
 

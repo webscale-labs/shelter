@@ -5,19 +5,21 @@
 //! wildcard certificate. `X-Forwarded-Host` doesn't count. A file is a byte range of the stored NAR,
 //! and only the index of the NAR says which one: no path of a file system is made of a request.
 //!
-//! A site that not everyone may open answers as if it didn't exist.
+//! A site that not everyone may open answers those who may not as if it didn't exist: a page asks them to
+//! sign in ([`site_access`]), as on every host without a site, and anything else gets `401`.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
+use bytes::Bytes;
 use clap::Args;
-use futures::TryStreamExt as _;
+use futures::{Stream, TryStreamExt as _};
 use shelter_proto::byte_lru::ByteLru;
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use tower_http::trace::TraceLayer;
 use treat::assets::{AssetPart, ByteRange};
 use treat::axum::body::Body;
@@ -35,10 +37,12 @@ use crate::server::background::Background;
 use crate::server::client_address::TrustedProxies;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::permits::Keyed;
+use crate::server::site_access::{self, Pass, UNKNOWN};
 use crate::server::site_files::{Answer, File, Index};
-use crate::server::sites::{self, Address, Content, Site};
+use crate::server::sites::{self, Address, Content, Shown, Site};
 use crate::server::storage::{self, SITES};
-use crate::server::{data_lock, visitors};
+use crate::server::typeid::UserId;
+use crate::server::{auth, data_lock, visitors};
 
 /// Responses over [`visitors::PIECE`] bytes that all sites together send at once.
 const DOWNLOADS: usize = 256;
@@ -64,8 +68,8 @@ const REBIND: Duration = Duration::from_millis(100);
 /// How long it waits before it says so. The last process ends sooner.
 const REBIND_QUIET: Duration = Duration::from_secs(10);
 
-/// The answer of a host without a site, or with one that the caller may not open.
-const UNKNOWN: &str = "No site at this address.";
+/// How often a download checks that its reader may still open the site.
+const RECHECK: Duration = Duration::from_secs(1);
 
 /// The path that belongs to Shelter on every site.
 const OWN: &str = "_shelter";
@@ -106,7 +110,11 @@ impl SiteArgs {
         else {
             return Ok(None);
         };
-        let domains = Domains::new(preview, production, origin)?;
+        let mut domains = Domains::new(preview, production, origin)?;
+        if !domains.is_https() && domains.port.is_some() {
+            // Without a proxy, each listener is reached at its own port.
+            domains.port = Some(address.port());
+        }
         let proxies = TrustedProxies::parse(trusted_proxies)?;
         let listener = match TcpListener::bind(address).await {
             Ok(listener) => Some(listener),
@@ -144,11 +152,14 @@ fn domain(text: &str) -> Result<String, String> {
     }
 }
 
-/// The hosting domains.
+/// The hosting domains, and how browsers reach them.
 #[derive(Clone, Debug)]
 pub struct Domains {
     preview: String,
     production: String,
+    scheme: &'static str,
+    /// `None` for the default one of the scheme.
+    port: Option<u16>,
 }
 
 /// Whether `host` is `domain` or below it.
@@ -188,10 +199,31 @@ impl Domains {
         Ok(Self {
             preview,
             production,
+            scheme: match uri.scheme_str() {
+                Some("https") => "https",
+                _ => "http",
+            },
+            port: uri.port_u16(),
         })
     }
 
-    fn address<'a>(&self, host: &'a str) -> Address<'a> {
+    /// Whether browsers reach the sites, and Shelter, over HTTPS.
+    pub fn is_https(&self) -> bool {
+        self.scheme == "https"
+    }
+
+    /// The URL of the site at `address`, without a `/` at the end.
+    pub fn url(&self, address: Address<'_>) -> String {
+        let host = match address {
+            Address::Preview(label) => format!("{label}.{}", self.preview),
+            Address::Production(label) => format!("{label}.{}", self.production),
+            Address::Custom(host) => host.to_owned(),
+        };
+        let port = self.port.map(|port| format!(":{port}")).unwrap_or_default();
+        format!("{}://{host}{port}", self.scheme)
+    }
+
+    pub(crate) fn address<'a>(&self, host: &'a str) -> Address<'a> {
         let label = |domain: &str| {
             let rest = host.strip_suffix(domain).filter(|_| is_in(host, domain))?;
             Some(rest.strip_suffix('.').unwrap_or(rest))
@@ -207,7 +239,7 @@ impl Domains {
 }
 
 /// The name in a `Host` header or an authority: in lower case, without the port and one final dot.
-fn host_name(text: &str) -> Option<String> {
+pub(crate) fn host_name(text: &str) -> Option<String> {
     let (name, port) = match text.rsplit_once(':') {
         Some(split) if !text.ends_with(']') => split,
         _ => (text, ""),
@@ -353,6 +385,20 @@ struct Server {
     all_index_reads: Semaphore,
     /// Of requests without an account.
     visitor_places: Places,
+    /// Of readers who signed in, so that visitors can't keep them waiting.
+    reader_places: Places,
+}
+
+/// A request to a site that its caller may open.
+struct Visit<'a> {
+    parts: &'a Parts,
+    host: &'a str,
+    pass: Option<Pass>,
+    site: Site,
+    /// Who signed in, unless everyone may open the site.
+    reader: Option<UserId>,
+    /// Before the check that they may.
+    checked: Instant,
 }
 
 /// A project and the asset ID of a NAR.
@@ -368,6 +414,7 @@ impl Server {
             index_reads: Keyed::new(1),
             all_index_reads: Semaphore::new(INDEX_READS),
             visitor_places: Places::new(),
+            reader_places: Places::new(),
         }
     }
 }
@@ -411,10 +458,14 @@ fn failed(host: &str, err: ApiError) -> Response {
     page(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }
 
-/// `response` with the headers that every answer of `site` has. `None` is a host without a site.
+/// `response` with the headers that every answer of `site` has, except where it has stricter ones.
+/// `None` is a host without a site, or with one that the caller may not open.
 fn finish(mut response: Response, site: Option<&Site>) -> Response {
     let headers = response.headers_mut();
-    let mut set = |name, value| headers.insert(name, HeaderValue::from_static(value));
+    let mut set = |name: HeaderName, value| {
+        let value = HeaderValue::from_static(value);
+        headers.entry(name).or_insert(value);
+    };
     set(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     let everyone = site.is_some_and(|site| site.everyone);
     if everyone {
@@ -434,20 +485,37 @@ fn finish(mut response: Response, site: Option<&Site>) -> Response {
     response
 }
 
-/// Whether `site` refuses a request because of what the browser says about it.
+/// Whether `site` refuses a request because another site makes it. `None` refuses what any site for some
+/// does.
 ///
 /// Previews are the same site as their neighbours for a browser, so one could load the scripts of
-/// another with the cookie of a reader. And a service worker could show a page after its reader lost
-/// access, or after the next commit.
-fn refuses(site: &Site, method: &Method, headers: &HeaderMap) -> bool {
-    let is = |name: &str, value: &str| headers.get(name).is_some_and(|given| given == value);
+/// another with the cookie of a reader.
+fn refuses(site: Option<&Site>, method: &Method, headers: &HeaderMap) -> bool {
+    let everyone = site.is_some_and(|site| site.everyone);
     let foreign = (headers.get_all("sec-fetch-site").iter())
         .any(|from| from != "same-origin" && from != "none");
-    let opens_page = method == Method::GET
-        && is("sec-fetch-mode", "navigate")
-        && is("sec-fetch-dest", "document");
-    let worker = headers.contains_key(SERVICE_WORKER);
-    (!site.everyone && foreign && !opens_page) || (worker && (site.preview || !site.everyone))
+    !everyone && foreign && !site_access::opens_page(method, headers)
+}
+
+/// Whether a request wants the script of a service worker that `site` must not have: it could show a page
+/// after its reader lost access, or after the next commit.
+fn wants_worker(site: Option<&Site>, headers: &HeaderMap) -> bool {
+    let allowed = site.is_some_and(|site| site.everyone && !site.preview);
+    headers.contains_key(SERVICE_WORKER) && !allowed
+}
+
+/// The answer to a request that `site` refuses, whatever it has.
+fn refusal(site: Option<&Site>, parts: &Parts) -> Option<Response> {
+    if ![Method::GET, Method::HEAD].contains(&parts.method) {
+        let mut response = page(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed");
+        let allow = HeaderValue::from_static("GET, HEAD");
+        response.headers_mut().insert(header::ALLOW, allow);
+        return Some(response);
+    }
+    if refuses(site, &parts.method, &parts.headers) {
+        return Some(page(StatusCode::FORBIDDEN, "Forbidden"));
+    }
+    wants_worker(site, &parts.headers).then(site_access::no_worker)
 }
 
 /// Whether the raw `path` of a request is one of Shelter's own.
@@ -504,18 +572,58 @@ fn content_type(name: &str) -> String {
 
 impl Server {
     /// The answer of `host`, and its site if the caller may open that.
-    async fn answer(&self, host: &str, parts: &Parts) -> (Response, Option<Site>) {
+    async fn answer(self: &Arc<Self>, host: &str, parts: &Parts) -> (Response, Option<Site>) {
+        let https = self.domains.is_https();
+        let access = &self.state.auth_runtime.site_access;
+        if parts.uri.path() == site_access::SESSION {
+            let response = refusal(None, parts)
+                .map_or_else(
+                    || site_access::finish_sign_in(&self.state, https, host, parts),
+                    Ok,
+                )
+                .unwrap_or_else(|err| failed(host, err));
+            return (response, None);
+        }
+        let pass = access.pass(&parts.headers, https);
         let mut gone = None;
         loop {
-            let site = match sites::find(&self.state.db, self.domains.address(host)).await {
-                Ok(site) => site.filter(|site| site.everyone),
-                Err(err) => return (failed(host, err.into()), None),
+            let checked = Instant::now();
+            let (site, reader) = match self.open(host, pass.as_ref(), None).await {
+                Ok(Some(open)) => open,
+                Ok(None) => {
+                    let response = self.closed(host, parts);
+                    site_access::even_out(checked).await;
+                    return (response, None);
+                }
+                Err(err) => return (failed(host, err), None),
             };
-            let Some(site) = site else {
-                return (page(StatusCode::NOT_FOUND, UNKNOWN), None);
+            if site.everyone && !site.preview && !site.was_open {
+                let noted = sites::opened(&self.state.db, site.environment).await;
+                if let Err(err) = noted {
+                    return (failed(host, err.into()), None);
+                }
+            }
+            let visit = Visit {
+                parts,
+                host,
+                pass,
+                site,
+                reader,
+                checked,
             };
-            match self.respond(&site, parts).await {
-                Ok(Some(response)) => return (response, Some(site)),
+            let response = self.respond(&visit).await;
+            let site = visit.site;
+            match response {
+                Ok(Some(mut response)) => {
+                    let mut noted = site_access::let_in(&mut response, &parts.headers, https);
+                    if noted.is_ok() && visit.reader.is_none() {
+                        noted = site_access::end_pass(&mut response, &parts.headers, https);
+                    }
+                    if let Err(err) = noted {
+                        return (failed(host, err), Some(site));
+                    }
+                    return (response, Some(site));
+                }
                 Err(err) => return (failed(host, err), Some(site)),
                 // Another deployment came online meanwhile, and a clean-up took the files of this one.
                 Ok(None) => {}
@@ -532,16 +640,54 @@ impl Server {
         }
     }
 
-    /// The answer of `site`, which the caller may open. `None` if its files are gone.
-    async fn respond(&self, site: &Site, parts: &Parts) -> ApiResult<Option<Response>> {
-        if ![Method::GET, Method::HEAD].contains(&parts.method) {
-            let mut response = page(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed");
-            let allow = HeaderValue::from_static("GET, HEAD");
-            response.headers_mut().insert(header::ALLOW, allow);
-            return Ok(Some(response));
+    /// The site of `host`, if a caller with `pass` may open it, and who that is, unless everyone may. For
+    /// one who already gets files, `shown` says of which deployment.
+    async fn open(
+        &self,
+        host: &str,
+        pass: Option<&Pass>,
+        shown: Option<&Shown>,
+    ) -> ApiResult<Option<(Site, Option<UserId>)>> {
+        let state = &self.state;
+        let site = sites::find_for(&state.db, self.domains.address(host), shown).await?;
+        let Some(site) = site else {
+            return Ok(None);
+        };
+        if site.everyone {
+            return Ok(Some((site, None)));
         }
-        if refuses(site, &parts.method, &parts.headers) {
-            return Ok(Some(page(StatusCode::FORBIDDEN, "Forbidden")));
+        let Some(pass) = pass.filter(|pass| pass.environment == site.environment) else {
+            return Ok(None);
+        };
+        let Some(user) = auth::session_user(state, &pass.session).await? else {
+            return Ok(None);
+        };
+        let may = site_access::may_view(state, &site, &user).await?;
+        Ok(may.then_some((site, Some(user))))
+    }
+
+    /// The answer of `host` to a caller who may open no site there, if there is one: it is the same for
+    /// all hosts.
+    fn closed(&self, host: &str, parts: &Parts) -> Response {
+        if let Some(refusal) = refusal(None, parts) {
+            return refusal;
+        }
+        // The rest of a file must not become a page.
+        if !site_access::opens_page(&parts.method, &parts.headers)
+            || parts.headers.contains_key(header::RANGE)
+        {
+            return page(StatusCode::UNAUTHORIZED, "Unauthorized");
+        }
+        let https = self.domains.is_https();
+        site_access::ask_to_sign_in(&self.state, https, host, parts)
+            .unwrap_or_else(|err| failed(host, err))
+    }
+
+    /// The answer to `visit`. `None` if the files of its site are gone.
+    async fn respond(self: &Arc<Self>, visit: &Visit<'_>) -> ApiResult<Option<Response>> {
+        let Visit { parts, site, .. } = visit;
+        if let Some(refusal) = refusal(Some(site), parts) {
+            return Ok(Some(refusal));
         }
         let (nar_id, spa) = match &site.content {
             Content::Nothing => {
@@ -562,14 +708,14 @@ impl Server {
             return Ok(None);
         };
         match index.lookup(path, spa) {
-            Answer::File(file) => self.file(site, nar_id, &file, StatusCode::OK, parts).await,
+            Answer::File(file) => self.file(visit, nar_id, &file, StatusCode::OK).await,
             Answer::Redirect(location) => {
                 let to = [(header::LOCATION, location)];
                 Ok(Some((StatusCode::PERMANENT_REDIRECT, to).into_response()))
             }
             Answer::NotFound(Some(file)) => {
                 let status = StatusCode::NOT_FOUND;
-                self.file(site, nar_id, &file, status, parts).await
+                self.file(visit, nar_id, &file, status).await
             }
             Answer::NotFound(None) => Ok(Some(not_found())),
         }
@@ -596,24 +742,60 @@ impl Server {
         Ok(Some(index))
     }
 
-    /// Waits for a place of a large response of `site`, but not when the server stops.
-    async fn place(&self, site: &Site, parts: &Parts) -> Option<Place> {
+    /// Waits for a place of a large response to `visit`, but not when the server stops.
+    async fn place(&self, visit: &Visit<'_>) -> Option<Place> {
+        let parts = visit.parts;
         let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>();
         let client = peer.map(|peer| self.proxies.client(peer.0.ip(), &parts.headers));
-        let place = self.visitor_places.take(site.environment, client);
+        let places = match visit.reader {
+            Some(_) => &self.reader_places,
+            None => &self.visitor_places,
+        };
+        let place = places.take(visit.site.environment, client);
         self.state.background.until_close(place).await?
+    }
+
+    /// `pieces` of a response to `visit`, as long as the caller may open the site: the rest of a large
+    /// file would else go on for hours after a role or a session ended.
+    fn while_open(
+        self: &Arc<Self>,
+        visit: &Visit<'_>,
+        pieces: impl Stream<Item = ApiResult<Bytes>> + Send + 'static,
+    ) -> impl Stream<Item = ApiResult<Bytes>> + Send + 'static {
+        let server = self.clone();
+        let (host, pass) = (visit.host.to_owned(), visit.pass);
+        let shown = visit.site.shown.clone();
+        let environment = visit.site.environment;
+        let start = (Box::pin(pieces), visit.checked);
+        futures::stream::try_unfold(start, move |(mut pieces, mut checked)| {
+            let (server, host, shown) = (server.clone(), host.clone(), shown.clone());
+            async move {
+                let Some(piece) = pieces.try_next().await? else {
+                    return Ok(None);
+                };
+                if checked.elapsed() >= RECHECK {
+                    checked = Instant::now();
+                    let open = server.open(&host, pass.as_ref(), Some(&shown)).await?;
+                    if open.is_none_or(|(site, _)| site.environment != environment) {
+                        let text = "the reader may no longer open the site";
+                        return Err(ApiError::forbidden(text));
+                    }
+                }
+                Ok(Some((piece, (pieces, checked))))
+            }
+        })
     }
 
     /// The answer with `file` of the NAR `nar_id`. Conditions and ranges count only with `200`.
     /// `None` if the NAR is gone.
     async fn file(
-        &self,
-        site: &Site,
+        self: &Arc<Self>,
+        visit: &Visit<'_>,
         nar_id: &str,
         file: &File,
         status: StatusCode,
-        parts: &Parts,
     ) -> ApiResult<Option<Response>> {
+        let parts = visit.parts;
         let etag = format!("\"{}\"", file.sha256);
         let get = parts.method == Method::GET;
         let mut response = Response::new(Body::empty());
@@ -657,7 +839,7 @@ impl Server {
         }
         let large = length > visitors::PIECE as u64;
         let place = if large {
-            let Some(place) = self.place(site, parts).await else {
+            let Some(place) = self.place(visit).await else {
                 let text = "Too many downloads at once";
                 let mut response = page(StatusCode::SERVICE_UNAVAILABLE, text);
                 let headers = response.headers_mut();
@@ -671,7 +853,7 @@ impl Server {
         let start = file.offset + range.start;
         let asked = ByteRange::Closed(start, start + length - 1);
         let storage = self.state.registry.storage();
-        let project = site.project.storage_id();
+        let project = visit.site.project.storage_id();
         let Some(read) = (storage.read_asset(project, nar_id, SITES, Some(asked))).await? else {
             return Ok(None);
         };
@@ -685,8 +867,9 @@ impl Server {
         }
         let pieces = storage::pieces(read)
             .inspect_err(|err| tracing::error!("a download of a site broke off: {err}"));
-        *response.body_mut() = Body::from_stream(pieces);
-        Ok(Some(visitors::hold(&self.state, response, None, place)))
+        *response.body_mut() = Body::from_stream(self.while_open(visit, pieces));
+        let reader = visit.reader.as_ref();
+        Ok(Some(visitors::hold(&self.state, response, reader, place)))
     }
 }
 
@@ -801,12 +984,40 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn links_have_the_scheme_and_port_that_browsers_use() {
+        for (origin, scheme, port) in [
+            ("https://shelter.example.com", "https", None),
+            ("https://shelter.example.com:8443", "https", Some(8443)),
+            ("http://shelter.example.com", "http", None),
+            ("http://localhost:7070", "http", Some(0)),
+        ] {
+            let args = SiteArgs {
+                sites_listen: Some("127.0.0.1:0".parse().unwrap()),
+                preview_domain: Some("preview.localhost".to_owned()),
+                site_domain: Some("site.localhost".to_owned()),
+            };
+            let hosting = args.listen(origin, &[]).await.unwrap().unwrap();
+            let port = port.map(|port: u16| format!(":{port}")).unwrap_or_default();
+            for (address, host) in [
+                (Address::Preview("a"), "a.preview.localhost"),
+                (Address::Production("a"), "a.site.localhost"),
+                (Address::Custom("www.example.com"), "www.example.com"),
+            ] {
+                let url = hosting.domains().url(address);
+                assert_eq!(url, format!("{scheme}://{host}{port}"));
+            }
+        }
+    }
+
     fn site(preview: bool, everyone: bool) -> Site {
         Site {
             environment: 1,
             project: ProjectId::new(),
             preview,
             everyone,
+            was_open: false,
+            shown: Shown::default(),
             content: Content::Nothing,
         }
     }
@@ -849,9 +1060,10 @@ mod tests {
             ),
         ] {
             for preview in [false, true] {
-                let given = refuses(&site(preview, false), &method, &headers);
+                let given = refuses(Some(&site(preview, false)), &method, &headers);
                 assert_eq!(given, refused, "{method} {headers:?}");
-                assert!(!refuses(&site(preview, true), &method, &headers));
+                assert_eq!(refuses(None, &method, &headers), refused);
+                assert!(!refuses(Some(&site(preview, true)), &method, &headers));
             }
         }
         let worker = HeaderMap::from_iter([(SERVICE_WORKER, HeaderValue::from_static("script"))]);
@@ -861,7 +1073,7 @@ mod tests {
             (false, false, true),
             (true, false, true),
         ] {
-            let given = refuses(&site(preview, everyone), &Method::GET, &worker);
+            let given = wants_worker(Some(&site(preview, everyone)), &worker);
             assert_eq!(given, refused, "{preview} {everyone}");
         }
         let response = finish(not_found(), Some(&site(false, false)));
@@ -880,7 +1092,7 @@ mod tests {
     async fn four_indexes_are_read_at_once() {
         let (_store, state, _) = server().await;
         put_site(&state, "alice/a", Public, "a", &[("a", file(b"a"))]).await;
-        let server = Server::new(state, domains(), TrustedProxies::default());
+        let server = Arc::new(Server::new(state, domains(), TrustedProxies::default()));
         let (parts, ()) = Request::get("/a").body(()).unwrap().into_parts();
         let ask = async || server.answer("a.sites.test", &parts).await.0.status();
         let others = server.all_index_reads.acquire_many(4).await.unwrap();
@@ -912,7 +1124,7 @@ mod tests {
             drop(last);
             loop {
                 match reqwest::get(format!("http://{address}")).await {
-                    Ok(reply) => break assert_eq!(reply.status(), StatusCode::NOT_FOUND),
+                    Ok(reply) => break assert_eq!(reply.status(), StatusCode::UNAUTHORIZED),
                     Err(_) => tokio::time::sleep(REBIND / 10).await,
                 }
             }

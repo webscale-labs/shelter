@@ -169,7 +169,9 @@ async fn credentials_serve_only_pins_that_trunk_locks() {
 /// `web`, which everyone here reads, pins the private `api`, which allowed it. Gives their IDs and the
 /// commits of `web`: the one of trunk, and the tip of proposal #1. Each has a finished job whose every
 /// field quotes `api`.
-async fn web_with_private_input(f: &ProjectFixture) -> (ProjectId, ProjectId, String, String) {
+pub(super) async fn web_with_private_input(
+    f: &ProjectFixture,
+) -> (ProjectId, ProjectId, String, String) {
     let state = &f.state;
     create_project(&f.app, "alice/api").await;
     set_owner(state, "alice/api", &f.alice).await;
@@ -418,16 +420,27 @@ async fn the_inputs_of_a_job_stay_private_when_their_project_moves_or_goes() {
     };
     assert!(sees(&f.alice.user.id).await);
     assert!(!sees(&f.bob.user.id).await);
+    let inputs = async || {
+        let audience = OutputAudience::of(state, &web, &trunk).await.unwrap();
+        audience.private_inputs()
+    };
+    // Also while everyone may read it, as that can change.
+    for visibility in [ProjectVisibility::Public, ProjectVisibility::Private] {
+        set_visibility(state, "alice/api", visibility).await;
+        assert_eq!(inputs().await, [api.as_str()]);
+    }
 
     // Another project takes the path, which bob may read.
     let sql = format!("UPDATE projects SET path = 'alice/moved' WHERE id = '{api}'");
     state.db.execute_unprepared(&sql).await.unwrap();
     assert!(!sees(&f.alice.user.id).await, "the lock names no project");
+    assert_eq!(inputs().await, [api.as_str(), "unknown"]);
     let sql = "UPDATE projects SET path = 'alice/api' WHERE path = 'alice/moved'";
     state.db.execute_unprepared(sql).await.unwrap();
     super::delete_project(state, "alice/api").await;
     create_project(&f.app, "alice/api").await;
     assert!(!sees(&f.bob.user.id).await);
+    assert!(inputs().await.contains(&api.to_string()));
 }
 
 #[tokio::test]

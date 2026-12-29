@@ -109,12 +109,7 @@ impl Index {
         store_path: &str,
         package: &str,
     ) -> anyhow::Result<Self> {
-        ensure!(
-            size <= MAX_SITE_BYTES,
-            "The site has {} MiB. The limit is {} MiB.",
-            size.div_ceil(MIB),
-            MAX_SITE_BYTES / MIB
-        );
+        ensure!(size <= MAX_SITE_BYTES, too_large(size));
         let mut reader = NarReader::new(BufReader::new(nar.take(size)));
         let Some(NarEvent::Entry {
             node: NarNode::Folder,
@@ -405,6 +400,15 @@ impl Index {
             name: name.to_owned(),
         })
     }
+}
+
+/// Why a NAR of `size` bytes, which are too many, is no site.
+pub fn too_large(size: u64) -> String {
+    format!(
+        "The site has {} MiB. The limit is {} MiB.",
+        size.div_ceil(MIB),
+        MAX_SITE_BYTES / MIB
+    )
 }
 
 /// `number` with a comma after each thousand.

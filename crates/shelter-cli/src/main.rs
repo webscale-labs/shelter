@@ -29,6 +29,7 @@ mod push;
 mod remotes;
 mod runtime;
 mod servers;
+mod site;
 mod trunk;
 
 use std::io::Write as _;
@@ -89,6 +90,9 @@ enum ShelterCommand {
     /// Run ephemeral scratch CI checks, inspect failures, and debug in isolated VMs
     #[command(subcommand)]
     Ci(ci::CiCommand),
+    /// Show and change what a project's hosted site shows
+    #[command(subcommand)]
+    Site(site::SiteCommand),
     /// Enter a project's Nix devShell with Shelter's binary cache and scoped netrc wired in
     Dev(dev::DevArgs),
     /// Run Nix commands (`develop`, `run`, `eval`) with Shelter's binary cache and scoped netrc wired in
@@ -247,6 +251,7 @@ async fn run_shelter_command(
         ShelterCommand::Push(args) => push::cmd_push(ui, command, &args).await,
         ShelterCommand::Proposal(args) => proposal::cmd_proposal(ui, command, &args).await,
         ShelterCommand::Ci(subcommand) => ci::cmd_ci(ui, command, subcommand).await,
+        ShelterCommand::Site(subcommand) => site::cmd_site(ui, command, subcommand).await,
         ShelterCommand::Dev(args) => dev::cmd_dev(ui, command, &args).await,
         ShelterCommand::Nix(subcommand) => dev::cmd_nix(ui, command, subcommand).await,
         ShelterCommand::Mcp(args) => mcp::cmd_mcp(ui, command, &args).await,

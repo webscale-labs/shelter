@@ -89,7 +89,10 @@ CREATE TABLE IF NOT EXISTS site_environments (
   everyone INTEGER NOT NULL DEFAULT 0,
   open_inputs TEXT NOT NULL DEFAULT '[]', -- private inputs that a maintainer allowed for everyone
   active_id INTEGER REFERENCES site_deployments (id) ON DELETE SET NULL,
-  last_job_id INTEGER NOT NULL DEFAULT 0,
+  was_open INTEGER NOT NULL DEFAULT 0, -- everyone could open it once, so browsers may have a worker
+  hosted INTEGER NOT NULL DEFAULT 1,   -- whether this server hosts sites, set when it starts
+  renew INTEGER NOT NULL DEFAULT 0,    -- the next site goes online even if it is unchanged
+  rerun_job_id INTEGER,                -- the job that ran again as it passed without the site
   created_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS site_production
@@ -103,7 +106,7 @@ CREATE TABLE IF NOT EXISTS site_deployments (
   store_path TEXT NOT NULL,
   nar_id TEXT,                         -- NULL if it failed
   spa INTEGER NOT NULL,
-  private_inputs TEXT NOT NULL,        -- JSON: project IDs and `source_fetch`
+  private_inputs TEXT NOT NULL,        -- JSON: all pinned projects and `source_fetch`
   state TEXT NOT NULL CHECK (state IN ('pending', 'waiting', 'ready', 'failed')),
   reason TEXT,                         -- why it waits or failed
   approved_by TEXT REFERENCES users (id) ON DELETE SET NULL,
@@ -123,7 +126,7 @@ CREATE TABLE IF NOT EXISTS shelter_site_nars (
 
 Plus `projects.site_previews` (`bool`, off).
 
-"Active" is only `active_id`. There is no second flag that could disagree. `job_id` alone gives the order: a later push always has a later job, whenever its build ends.
+"Active" is only `active_id`. There is no second flag that could disagree. The push that a job belongs to gives the order, whenever its build ends.
 
 **Labels.** `<project>-<number>-<id>` for a preview, `<project>-<id>` for production. `<project>` is the name in `a-z0-9-` without double hyphens, cut to 40 characters. `<id>` is 10 random characters. That is at most 62, below the DNS limit of 63. A label never changes with a rename or a move, and is never used again.
 
@@ -137,11 +140,11 @@ Plus `projects.site_previews` (`bool`, off).
 | `failed` | the output is no site, or too large | stays until the next one |
 
 * **At the end of a job** (`try_store_outcome`, `ci_automation.rs:638`), `sites::settle` runs in the same transaction:
-  1. If the job didn't pass, or is older than `last_job_id`, its row goes.
-  2. Else `last_job_id` becomes this job, also when the site didn't change. So an older build that ends late can't replace a newer one.
+  1. If the job didn't pass, or a newer push has passed (`ci_effects::newer_push`), its row goes. So an older build that ends late can't replace a newer one.
+  2. A job that passed without its site, for example because production went on meanwhile, runs once more. If it still has none, a failed deployment says so.
   3. The row becomes `waiting` or `ready`. A `ready` one becomes `active_id`.
-* **Unchanged site.** If the newest `ready` deployment has the same store path, the job sends no NAR and nothing changes. A proposal that doesn't change the site gets no preview.
-* **Rollback** sets `active_id` to an older `ready` deployment. It holds until a push changes the site.
+* **Unchanged site.** If the newest `ready` deployment has the same store path and the same `spa`, the job sends no NAR and nothing changes. Two exceptions: "Deploy trunk" always takes a new upload, and a site that a private input closes to everyone is sent again, as the input may be gone. A proposal that doesn't change the site gets no preview.
+* **Rollback** sets `active_id` to an older `ready` deployment. It holds until a push changes the site or someone presses "Deploy trunk", and ends a "Deploy trunk" that still runs.
 * **A failed site doesn't fail the job.** The packages are fine. The card and the preview show the reason.
 
 ## Who can open a site
@@ -154,8 +157,8 @@ One function, `site_access::may_view`:
 | Production, otherwise | who can read the project (`access::may_read`) |
 | Preview | who can read the project **and** may see the CI output of that commit (`OutputAudience::refusal`). For public projects without private inputs, everyone. |
 
-* **Private inputs.** A site that everyone can open may hold the source of a private input. A new deployment with a private input that is not in `open_inputs` becomes `waiting`, and the old one stays live. A maintainer who can read that input allows it by name. If they can't read it, the page says so without its name.
-* The same check runs on each request. If a project becomes public, a site with an input that nobody allowed stays with its readers.
+* **Private inputs.** A site that everyone can open may hold the source of a private input. If everyone could otherwise open the site, a new deployment with a private input that is not in `open_inputs` becomes `waiting`, and the old one stays live. A maintainer who can read that input allows it by name. If they can't read it, the page says so without its name.
+* A deployment keeps all pinned projects. Which of them are private now is looked up on each request and at the end of a job, so a site also closes when its input becomes private or is deleted. A new deployment that still pins a deleted input waits until the lock file changes, because nobody can allow an unknown input. If a project becomes public, a site with an input that nobody allowed stays with its readers.
 * Readers of the project get no such check. They can already download the same bytes from the binary cache (`agent-docs/nix-cache.md`).
 * An answer of `may_view` is kept for 30 seconds. So a lost role, a ban, or a private project closes the site within 30 seconds.
 
@@ -163,7 +166,7 @@ One function, `site_access::may_view`:
 
 The Shelter session never reaches a hosted domain.
 
-1. The browser opens `https://H/page` without a site session. The site listener sets `__Host-shelter-state=S` (random, 10 minutes, kept if it is there already, so that several tabs work). It redirects to `<origin>/api/v1/sites/sign-in?host=H&next=/page&state=SHA256(S)`.
+1. The browser opens `https://H/page` without a site session. The site listener sets `__Host-shelter-state=S` (random, 10 minutes, kept if it is there already, so that several tabs work; it also counts how often the browser came back without being let in). It redirects to `<origin>/api/v1/sites/sign-in?host=H&next=/page&state=SHA256(S)`.
 2. Shelter looks `H` up in the database. Signed-out people go to `/sign-in?next=…` first. If `may_view` allows it, Shelter keeps a random ticket in memory for 60 seconds, with the environment, the user, their session key, the state, and `next`. It redirects to the environment's own host, not to the text in the URL.
 3. `https://H/_shelter/session?ticket=…` takes the ticket out of memory. The environment and the state cookie must match. Then it sets `__Host-shelter-site` and redirects to the stored `next`.
 
@@ -172,13 +175,13 @@ The Shelter session never reaches a hosted domain.
 | Ticket used twice | Taking it removes it. A restart drops all tickets, and the browser starts again. |
 | Ticket for another host or user | It names one environment and one user. |
 | Login CSRF: someone else's ticket in my browser | The ticket needs the state cookie of the browser that started. |
-| Open redirect | The host comes from the database. `next` must start with one `/`, not `//` or `/\`, have no control characters, and at most 2 KiB. |
+| Open redirect | The host comes from the database. `next` must start with one `/`, not `//` or `/\`, have no control characters, and at most 2 KiB. One whose escaped form would need a larger header buffer in a proxy loses its query, or becomes `/`. |
 | Ticket in logs or referrers | The site listener logs paths without the query. The answers have `Referrer-Policy: no-referrer` and `no-store`. |
 | Sign-out, ban, lost role | The site cookie is signed, names the Shelter session, and lasts 8 hours. Each request checks that the session is still live, and `may_view`. |
 
 The cookie is signed with a key derived from the auth key, like `challenge_key` in `AuthRuntime`. Nothing is stored for it. Only page loads are redirected. Other requests without a session get `401`.
 
-Development uses the same cookies without `Secure` and `__Host-`, as Treat does for its own.
+If `--origin` has no `https`, as in development, the same cookies come without `Secure` and `__Host-`.
 
 ## The two listeners
 
@@ -227,7 +230,7 @@ The server refuses to start if one of the hosting domains and the host of `--ori
 
 **Neighbours.** All previews share a domain, so for a browser they are the same site, and `SameSite` doesn't separate them. A site that not everyone may open therefore refuses requests with `Sec-Fetch-Site: same-site` or `cross-site`, unless they load a page in a tab (`navigate`, `document`, `GET`). Otherwise one preview could load the scripts of another with the reader's cookie.
 
-**Service workers.** Only production that everyone may open gets them. Others answer `403` to requests with `Service-Worker: script`. A worker could show a page after the reader lost access, or an old commit.
+**Service workers.** Only production that everyone may open gets them. A worker could show a page after the reader lost access, or an old commit. So all other hosts answer requests with `Service-Worker: script` with a script that unregisters the worker. That ends one from the time when a site was open. It could still read files before that, with the reader's cookie. So a sign-in to a site that was ever open to everyone (`site_environments.was_open`) also sends `Clear-Site-Data: "storage"`, and a site that is open now ends the site session of a browser.
 
 ## What a NAR may hold
 
@@ -255,7 +258,7 @@ The server refuses to start if one of the hosting domains and the host of `--ori
 | Indexes read from the database at once | 4 | wait |
 | Slow clients | those of `visitors::hold` | the download breaks off |
 | Indexes in memory | 32 MiB (`ByteLru`) | the least used go |
-| Tickets in memory | 10,000 | the oldest go |
+| Tickets in memory | 10,000, 100 for each session of Shelter | the oldest go |
 
 Fixed, not options. The client address is that of the sign-in limits: `X-Forwarded-For` from `--trusted-proxies`. Limits on the rate of requests belong in the reverse proxy: nginx has `limit_req`, Caddy needs a module. The examples below have none.
 
@@ -321,12 +324,12 @@ A change calls `state.live.touch`, so that open pages update.
 | Approval too late | The proposal has a newer commit. Look at it first. |
 | Domain taken | This domain belongs to another site. |
 | Domain not allowed | Use a full domain name that is not below Shelter's own domains. |
-| Page: unknown host | No site at this address. |
+| Page: unknown host, or no right to open the site, after a sign-in to Shelter | No site at this address. |
 | Page: nothing yet | Nothing is deployed here yet. |
 | Page: closed proposal | This preview has ended. |
 | Page: ticket failed | Signing in didn't work. Open the page again. |
 
-"Nothing is deployed here yet." and "This preview has ended." are only for people who may open the site. Others are sent to sign in, or get "No site at this address."
+"Nothing is deployed here yet." and "This preview has ended." are only for people who may open the site. Everyone else gets the same as on a host without a site, so that nobody learns of a private one: a page load goes to the sign-in, and Shelter says "No site at this address." after it. Any other request gets `401`.
 
 ## API and CLI
 
@@ -367,13 +370,13 @@ Each one can land by itself. Hosting is off until the server has its three optio
 * Playpen `session.rs`: `NixSession::export_nar(drv, out, max)`, which builds the output `out` and prints `nix-store --dump`. Modeled on `build_scip`; no new image.
 * `shelter-proto/src/runner.rs`: `BuildPlan::site`, `RunnerFileKind::SiteNar` (256 MiB), `RUNNER_PROTOCOL` 5. `shelter-effects/src/nix.rs`, `shelter-runner` (`worker.rs`, `backend.rs`), `ci_guest.rs`.
 * `ci_automation.rs`: `plan_builds` sets `site`; `build_bookmark` and `finish_trunk_job` hand the file to `sites::ingest`; `try_store_outcome` calls `sites::settle`. `ci_runner_files.rs`: only trusted runners may send one for a trunk job. `ci_runners.rs`: the claim rule.
-* Settings section, Flake card, REST, CLI. Until slice 4, a production site that not everyone may open answers `404`.
+* Settings section, Flake card, REST, CLI.
 * **Check:** `FakeVm` tests as in `src/tests/runner.rs`: a push deploys; an unchanged one doesn't; an older job that ends late changes nothing; a failed job leaves the old site; an untrusted runner gets no trunk job and can't upload; a rollback holds until the next change; a server stop between upload and end leaves nothing live. Then one real push on a development server, opened in a browser at `*.site.localhost`.
 
 ### 4. Private sites
 
 * `src/server/site_access.rs`, `src/routes/api/v1/sites/sign-in/get.rs`, `auth.rs` (derived key, a public form of `is_live`), `ci_shelter_pins.rs` (`OutputAudience::private_inputs`).
-* **Check:** tests for each row of the risk table: second use, other host, other browser, late, bad `next`, sign-out, ban, lost role, project made private. A request with `Sec-Fetch-Site: same-site` gets no file. A service worker script gets `403`. A new private input waits, and the old site stays. A browser test with two users.
+* **Check:** tests for each row of the risk table: second use, other host, other browser, late, bad `next`, sign-out, ban, lost role, project made private. A request with `Sec-Fetch-Site: same-site` gets no file. A service worker script gets one that unregisters the worker. A new private input waits, and the old site stays. A browser test with two users.
 
 ### 5. Previews
 
@@ -520,7 +523,7 @@ One example of a provider.
 
 ### One domain for everything
 
-With `shelter.example.com`, `previews.example.com` and `sites.example.com`, all three are the same site for a browser. A hosted page can then set cookies for `example.com`, which Shelter gets too, and `SameSite` doesn't keep its requests from Shelter. Shelter's `__Host-` cookies can't be replaced. Still, use domains of their own if you host pages of people you don't trust.
+With `shelter.example.com`, `previews.example.com` and `sites.example.com`, all three are the same site for a browser. A hosted page can then set cookies for `example.com`, which Shelter gets too, and `SameSite` doesn't keep its requests from Shelter. Shelter's `__Host-` cookies can't be replaced, but until Treat reads them byte by byte, one cookie with a letter outside ASCII signs people out of Shelter. So use domains of their own if you host pages of people you don't trust.
 
 ### Development
 
@@ -531,6 +534,7 @@ With `shelter.example.com`, `previews.example.com` and `sites.example.com`, all 
 * **Neighbouring previews.** A preview can set cookies for the whole preview domain. It can't replace `__Host-` cookies, but it can set so many that other previews fail until the cookies are cleared. An entry in the Public Suffix List would end this. The list asks for two more years of registration, and says that projects without thousands of users are likely to be declined. So plan without it.
 * **Bad content.** One phishing preview can get the preview domain blocked in browsers. Approvals and the separate domain limit that to previews.
 * **30 seconds** of access after it ended.
+* **Hostile service workers.** One from the time when a site was open can go on for about a minute after a reader signs in, in Firefox, and read files with their cookie. In Chromium it ends at the sign-in.
 * **CI trust.** Whoever moves trunk decides what production shows. A bad build cache reaches the site, too (`docs/operations.md`, "After a bad trunk commit").
 
 ## Left out of 9A

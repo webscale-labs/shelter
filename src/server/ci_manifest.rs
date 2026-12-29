@@ -150,9 +150,16 @@ impl Manifest {
     /// The store path of `derivation` that stands for the package: `out`, or the first by name if it has
     /// none. `None` if the manifest doesn't say.
     pub(super) fn main_output(&self, derivation: &str) -> Option<&str> {
+        self.main_output_name(derivation)?.1
+    }
+
+    /// The name of that output, too. Its path is `None` if Nix doesn't know it before the build.
+    pub(super) fn main_output_name(&self, derivation: &str) -> Option<(&str, Option<&str>)> {
         let outputs = self.drv_outputs.get(derivation)?;
-        let main = outputs.get("out").or_else(|| outputs.values().next())?;
-        main.as_deref()
+        let (name, path) = outputs
+            .get_key_value("out")
+            .or_else(|| outputs.first_key_value())?;
+        Some((name, path.as_deref()))
     }
 
     /// Adds what the host measured of the evaluation.

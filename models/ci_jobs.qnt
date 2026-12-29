@@ -39,7 +39,9 @@
  * order in which queued jobs start is left open. Uploads, caches, live output and the times of schedules
  * are not here, and neither is a manual retry of an effect, which is another job. There are only two pushes,
  * so these rules have only tests: after pushes of X, Y and X with `noSupersede`, X is deployed last again,
- * and a rerun of what trunk moved back to counts as the newest push.
+ * and a rerun of what trunk moved back to counts as the newest push. Hosted sites are not here either: only a
+ * runner that may have secrets takes the build of trunk that makes a site, and such a build runs once more, with
+ * new starts, if it passed without the site.
  *
  * Each action takes its choices as parameters. `src/server/ci_model.rs` does the same to the server, for
  * traces of `driverStep` that `scripts/ci-traces.mjs` keeps in `ci_jobs.traces.json`.

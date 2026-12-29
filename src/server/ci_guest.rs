@@ -15,7 +15,7 @@ use anyhow::Context as _;
 use playpen_nix::{CheckOptions, DebugSnapshotMeta, DebugVm, NixRunner, NixSession};
 use shelter_effects::nix::{self, Sandbox};
 use shelter_effects::{Executor, PinnedTree, SandboxConfig, SessionInputs};
-use shelter_proto::runner::{ReproOutcome, ScipBuild};
+use shelter_proto::runner::{ReproOutcome, ScipBuild, SiteBuild, SiteExport};
 use tokio::io::AsyncWriteExt as _;
 
 use super::ci::{
@@ -348,6 +348,15 @@ pub(crate) async fn build_scip(
     target: &Path,
 ) -> anyhow::Result<()> {
     nix::build_scip(&guest.session, build, target).await
+}
+
+/// Builds `site` and writes its NAR to `target`, unless that is too large.
+pub(crate) async fn export_site(
+    guest: &PreparedGuest,
+    site: &SiteBuild,
+    target: &Path,
+) -> SiteExport {
+    nix::export_site(&guest.session, site, target).await
 }
 
 /// Rebuilds `derivation`, see [`nix::rebuild`].

@@ -33,7 +33,7 @@ pub const RUNNER_API_PREFIX: &str = "/api/v1/runner";
 /// The version of this protocol. A server refuses the polls of a runner with another one, with
 /// `426 runner_outdated` and a message that says which of the two to update. Raise it with every change
 /// that one side can't ignore.
-pub const RUNNER_PROTOCOL: u32 = 4;
+pub const RUNNER_PROTOCOL: u32 = 5;
 
 /// Default lease lifetime in seconds before the server reaps a silent runner.
 pub const DEFAULT_LEASE_TTL_SECS: u64 = 60;
@@ -126,7 +126,12 @@ pub enum RunnerFileKind {
     ReproNar,
     /// A Hercules CI state file of the project of an effect job, which may read and write it.
     EffectState,
+    /// The NAR of the project's site ([`BuildPlan::site`]), named [`SITE_NAR`].
+    SiteNar,
 }
+
+/// The name of the one [`RunnerFileKind::SiteNar`] of a job.
+pub const SITE_NAR: &str = "site.nar";
 
 impl RunnerFileKind {
     pub const fn as_str(self) -> &'static str {
@@ -135,6 +140,7 @@ impl RunnerFileKind {
             Self::Scip => "scip",
             Self::ReproNar => "repro-nar",
             Self::EffectState => "effect-state",
+            Self::SiteNar => "site-nar",
         }
     }
 
@@ -144,6 +150,7 @@ impl RunnerFileKind {
             Self::Scip,
             Self::ReproNar,
             Self::EffectState,
+            Self::SiteNar,
         ]
         .into_iter()
         .find(|kind| kind.as_str() == raw)
@@ -156,6 +163,7 @@ impl RunnerFileKind {
             Self::Scip => 256 << 20,
             Self::ReproNar => 256 << 20,
             Self::EffectState => 16 << 20,
+            Self::SiteNar => 256 << 20,
         }
     }
 }
@@ -498,6 +506,31 @@ pub struct ScipBuild {
     pub indexer: Option<String>,
 }
 
+/// The output of the project's site.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteBuild {
+    pub derivation: String,
+    /// Such as `out`.
+    pub output: String,
+}
+
+/// What became of [`BuildPlan::site`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteExport {
+    /// The server has the NAR of this store path.
+    Sent {
+        store_path: String,
+    },
+    /// The NAR has this many bytes, which is too many to send it.
+    TooLarge {
+        bytes: u64,
+    },
+    Failed {
+        error: String,
+    },
+}
+
 /// What a job builds. The server picks the derivations from the manifest, for its own jobs too.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildPlan {
@@ -510,6 +543,8 @@ pub struct BuildPlan {
     pub scip: Vec<ScipBuild>,
     /// Effects whose closures a trunk job uploads.
     pub effects: Vec<String>,
+    /// The site to upload once all else has passed. A failure is reported in [`CompleteRequest::site`].
+    pub site: Option<SiteBuild>,
     /// What was left out and why, for the log.
     pub note: String,
 }
@@ -650,6 +685,8 @@ pub struct CompleteRequest {
     pub attempted: Vec<CacheAttempt>,
     /// Why an index of the plan was not made, by its name.
     pub scip_errors: BTreeMap<String, String>,
+    /// Set if the plan had a site and the job passed.
+    pub site: Option<SiteExport>,
     /// Uses of the fetch credentials and of the effect's rules, also of a job that failed.
     pub credential_hits: Vec<CredentialHit>,
     /// Signatures of the effect's SSH agent.
@@ -679,6 +716,7 @@ impl CompleteRequest {
             repro: Vec::new(),
             attempted: Vec::new(),
             scip_errors: BTreeMap::new(),
+            site: None,
             credential_hits: Vec::new(),
             ssh_signs: Vec::new(),
             eval_duration_ms: None,

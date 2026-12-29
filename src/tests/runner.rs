@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use shelter_effects::{Cgroups, SandboxConfig, SessionInputs};
 use shelter_proto::runner::{
     CacheClear, ClaimedJob, CompleteRequest, CredentialHit, HeartbeatRequest, PollAnswer,
-    PollRequest, ReproOutcome, ReproOutput, ReproStatus, RunnerJobKind, RunnerJobStatus, ScipBuild,
-    SshSignRef,
+    PollRequest, ReproOutcome, ReproOutput, ReproStatus, RunnerFileKind, RunnerJobKind,
+    RunnerJobStatus, ScipBuild, SiteBuild, SiteExport, SshSignRef,
 };
 use shelter_runner::archive::extract_source_tar_gz;
 use shelter_runner::backend::{
@@ -52,6 +52,7 @@ use crate::server::ci_repro;
 use crate::server::ci_runner_api::{end_abandoned_jobs, reap_expired_leases};
 use crate::server::ci_runners::{self, CreatedCiRunner};
 use crate::server::lock_update::auto_merge::finished_checks_passed;
+use crate::server::nar::testing::{directory, file, nar};
 use crate::server::nix_cache;
 use crate::server::project_data::ProjectFiles;
 use crate::server::proposals::rows;
@@ -74,6 +75,8 @@ pub(super) struct Script {
     pub(super) unstable: Vec<String>,
     /// What does not build.
     pub(super) broken: Vec<String>,
+    /// The NARs of sites, by derivation. The page of another one is the name of its derivation.
+    pub(super) sites: HashMap<String, Vec<u8>>,
     /// No VM starts.
     pub(super) dead: bool,
 }
@@ -141,6 +144,7 @@ impl SandboxBackend for FakeVm {
             endless: self.script.endless,
             unstable: self.script.unstable.clone(),
             broken: self.script.broken.clone(),
+            sites: self.script.sites.clone(),
             calls: self.calls.clone(),
         }))
     }
@@ -152,6 +156,7 @@ struct FakeSession {
     endless: bool,
     unstable: Vec<String>,
     broken: Vec<String>,
+    sites: HashMap<String, Vec<u8>>,
     calls: Arc<Mutex<Vec<String>>>,
 }
 
@@ -320,6 +325,26 @@ impl SandboxSession for FakeSession {
         );
         std::fs::write(target, format!("closure of {derivation}"))?;
         Ok(())
+    }
+
+    async fn export_site(&self, site: &SiteBuild, target: &Path) -> SiteExport {
+        let name = names(&[&site.derivation]);
+        self.calls.lock().push(format!("site {name}"));
+        if self.broken.contains(&site.derivation) {
+            let error = "it is broken".to_owned();
+            return SiteExport::Failed { error };
+        }
+        let page = || nar(directory(&[("index.html", file(name.as_bytes()))]));
+        let nar = self.sites.get(&site.derivation).cloned();
+        let nar = nar.unwrap_or_else(page);
+        let bytes = nar.len() as u64;
+        if bytes > RunnerFileKind::SiteNar.max_bytes() {
+            return SiteExport::TooLarge { bytes };
+        }
+        std::fs::write(target, nar).unwrap();
+        SiteExport::Sent {
+            store_path: output_of(&site.derivation),
+        }
     }
 
     async fn close(self: Box<Self>) {}
@@ -498,7 +523,10 @@ pub(super) fn routes(state: AppState) -> Router {
 
 impl Runners {
     pub(super) async fn new(path: &'static str) -> Self {
-        let f = ProjectFixture::new(path).await;
+        Self::of(ProjectFixture::new(path).await).await
+    }
+
+    pub(super) async fn of(f: ProjectFixture) -> Self {
         let project = rows::project_id(&*f.project().await);
         let (url, server) = spawn_server(routes(f.state.clone())).await;
         Self {
@@ -2210,14 +2238,14 @@ async fn work(f: &ProjectFixture, run: impl AsyncFn()) -> Left {
 }
 
 /// A runner of its own that boots VMs. Needs the variables that [`super::ci_debug::vm::runner`] checks.
-struct RemoteVms {
+pub(super) struct RemoteVms {
     created: CreatedCiRunner,
     backend: Arc<PlaypenBackend>,
     _state: tempfile::TempDir,
 }
 
 impl RemoteVms {
-    async fn new(r: &Runners) -> Self {
+    pub(super) async fn new(r: &Runners) -> Self {
         let systems = ["x86_64-linux".to_owned()];
         let server = ci_runners::SERVER;
         let created =
@@ -2241,7 +2269,7 @@ impl RemoteVms {
         }
     }
 
-    async fn run_jobs(&self, r: &Runners) {
+    pub(super) async fn run_jobs(&self, r: &Runners) {
         let client = r.client(&self.created);
         let request = PollRequest {
             systems: vec!["x86_64-linux".to_owned()],

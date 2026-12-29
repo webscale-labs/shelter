@@ -774,7 +774,8 @@ pub(crate) async fn enqueue_effects_for_push(
         .bookmark
         .ok_or_else(|| ApiError::internal("a build has no bookmark"))?;
     let newer = format!(
-        "SELECT 1 FROM (SELECT ? AS project_id, ? AS bookmark, ? AS trunk_seq) e WHERE {NEWER_PUSH}"
+        "SELECT 1 FROM (SELECT ? AS project_id, ? AS bookmark, ? AS trunk_seq) e WHERE {}",
+        newer_push(false)
     );
     let push = [
         project_id.as_str().into(),
@@ -837,10 +838,20 @@ pub(crate) async fn enqueue_effects_for_push(
     Ok(queued)
 }
 
-/// The condition that a push to the bookmark of `e` after its `trunk_seq` has passed its builds.
-const NEWER_PUSH: &str = "EXISTS (
-    SELECT 1 FROM sandbox_jobs b
-    WHERE b.project_id = e.project_id AND b.bookmark = e.bookmark AND b.trunk_seq > e.trunk_seq)";
+/// The condition that a push to the bookmark of `e` after the one of `e` has passed its builds: those for all
+/// systems, or with `one_system` that for the system of `e`, which is then a build itself.
+pub(super) fn newer_push(one_system: bool) -> String {
+    let passed = if one_system {
+        "b.kind = 'trunk' AND b.target_system = e.target_system AND b.effects_ready = 1
+         AND CAST(b.job_key AS INTEGER) > CAST(e.job_key AS INTEGER)"
+    } else {
+        "b.trunk_seq > e.trunk_seq"
+    };
+    format!(
+        "EXISTS (SELECT 1 FROM sandbox_jobs b
+                 WHERE b.project_id = e.project_id AND b.bookmark = e.bookmark AND {passed})"
+    )
+}
 
 /// Ends the waiting push effects of `project` that a newer push replaces.
 pub(super) async fn supersede_replaced(
@@ -850,7 +861,8 @@ pub(super) async fn supersede_replaced(
     let sql = format!(
         "UPDATE sandbox_jobs AS e SET status = 'superseded', finished_at = ?
          WHERE e.project_id = ? AND e.kind = 'effect' AND e.effect_trigger = 'push'
-           AND e.status = 'queued' AND e.no_supersede = 0 AND {NEWER_PUSH}"
+           AND e.status = 'queued' AND e.no_supersede = 0 AND {}",
+        newer_push(false)
     );
     let values = [now_millis().into(), project.as_str().into()];
     txn.execute_raw(statement(sql, values)).await?;
@@ -915,7 +927,7 @@ async fn release_push(state: &AppState, job: &Waiting) -> ApiResult<()> {
     enqueue_effects_for_push(&txn, built, state.ci.is_some()).await?;
     // From now on it holds nothing up, however it ends. It still builds if a runner comes back.
     txn.execute_raw(statement(
-        "UPDATE sandbox_jobs SET effects_ready = 1 WHERE id = ? AND status = 'queued'",
+        "UPDATE sandbox_jobs SET effects_ready = 2 WHERE id = ? AND status = 'queued'",
         [job.id.into()],
     ))
     .await?;

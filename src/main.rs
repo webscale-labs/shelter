@@ -58,6 +58,8 @@ pub struct AppState {
     pub auth_runtime: AuthRuntime,
     /// The live stamps of the projects' proposal and issue pages.
     pub live: server::live::Live,
+    /// The domains of the hosted sites. `None` if this server hosts none.
+    pub(crate) hosting: Option<site_listener::Domains>,
 }
 
 #[treat::treat(AppState)]
@@ -457,6 +459,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         );
     }
     server::ci_automation::recover(&db).await?;
+    server::sites::set_hosted(&db, hosting.is_some()).await?;
     server::ci_bisect::mark_interrupted(&db).await?;
     treat_auth::Auth::<ShelterUsers>::migrate(storage.pool()).await?;
 
@@ -511,6 +514,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         auth: auth_service,
         auth_runtime,
         live: server::live::Live::new(),
+        hosting: hosting.as_ref().map(|hosting| hosting.domains().clone()),
     };
     projects::reconcile(&state).await?;
     server::proposals::indexer::reconcile(&state).await?;

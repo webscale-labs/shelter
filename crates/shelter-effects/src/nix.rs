@@ -16,7 +16,7 @@ use playpen_nix::{
 use shelter_proto::pins::SourcePins;
 use shelter_proto::runner::{
     CredentialHit, FetchCredentialsRef, ReproOutcome, ReproOutput, ReproStatus, RunnerFileKind,
-    RunnerJobStatus, ScipBuild,
+    RunnerJobStatus, ScipBuild, SiteBuild, SiteExport,
 };
 use tokio::io::AsyncWriteExt as _;
 
@@ -123,9 +123,10 @@ impl Sandbox {
 
 fn proxy_rules(credentials: &FetchCredentialsRef) -> anyhow::Result<FetchCredentials> {
     let rules = credentials.rules.iter().map(|rule| {
-        let host = rule.host.parse::<HostPattern>().with_context(|| {
-            format!("the credential rule {} has an invalid host", rule.rule_id)
-        })?;
+        let host = rule
+            .host
+            .parse::<HostPattern>()
+            .with_context(|| format!("the credential rule {} has an invalid host", rule.rule_id))?;
         let inject = CredentialRule::inject(host, rule.header.clone(), rule.value.clone());
         anyhow::Ok(inject.with_id(rule.rule_id.clone()))
     });
@@ -240,6 +241,29 @@ pub async fn build_scip(
     }
     file.flush().await?;
     Ok(())
+}
+
+/// Builds `site` and writes its NAR to `target`, unless that is too large.
+pub async fn export_site(session: &NixSession, site: &SiteBuild, target: &Path) -> SiteExport {
+    let max = RunnerFileKind::SiteNar.max_bytes();
+    let export = async {
+        let mut file = tokio::fs::File::create(target).await?;
+        let (derivation, output) = (&site.derivation, &site.output);
+        let nar = session
+            .export_nar(derivation, output, &mut file, max)
+            .await?;
+        file.flush().await?;
+        anyhow::Ok(nar)
+    };
+    match export.await {
+        Ok(nar) if nar.size > max => SiteExport::TooLarge { bytes: nar.size },
+        Ok(nar) => SiteExport::Sent {
+            store_path: nar.store_path,
+        },
+        Err(error) => SiteExport::Failed {
+            error: format!("{error:#}"),
+        },
+    }
 }
 
 /// Builds `derivation` again and compares every output with its first build. Writes the NARs of

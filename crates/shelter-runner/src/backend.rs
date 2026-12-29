@@ -8,7 +8,9 @@ use async_trait::async_trait;
 use shelter_effects::{Executor, SessionInputs};
 #[cfg(doc)]
 use shelter_proto::runner::ReproOutput;
-use shelter_proto::runner::{CacheClear, CredentialHit, ReproOutcome, RunnerJobStatus, ScipBuild};
+use shelter_proto::runner::{
+    CacheClear, CredentialHit, ReproOutcome, RunnerJobStatus, ScipBuild, SiteBuild, SiteExport,
+};
 use tokio::io::AsyncWrite;
 
 /// Successful flake/Tack manifest evaluation result.
@@ -119,6 +121,9 @@ pub trait SandboxSession: Send + Sync {
     /// `target`. The error has the build's log.
     async fn export_effect(&self, derivation: &str, target: &Path) -> anyhow::Result<()>;
 
+    /// Builds `site` and writes its NAR to `target`, unless that is too large.
+    async fn export_site(&self, site: &SiteBuild, target: &Path) -> SiteExport;
+
     /// Tears down the sandbox cleanly and releases its resources.
     async fn close(self: Box<Self>);
 }
@@ -136,7 +141,9 @@ mod playpen_backend {
     use playpen_nix::{CheckOptions, NixSession};
     use shelter_effects::nix::{self, Sandbox, credential_hits, job_status};
     use shelter_effects::{Executor, SandboxConfig, SessionInputs};
-    use shelter_proto::runner::{CacheClear, CredentialHit, ReproOutcome, ScipBuild};
+    use shelter_proto::runner::{
+        CacheClear, CredentialHit, ReproOutcome, ScipBuild, SiteBuild, SiteExport,
+    };
     use tokio::io::AsyncWrite;
 
     use super::{
@@ -300,6 +307,10 @@ mod playpen_backend {
 
         async fn export_effect(&self, derivation: &str, target: &Path) -> anyhow::Result<()> {
             nix::export_effect(&self.0, derivation, target).await
+        }
+
+        async fn export_site(&self, site: &SiteBuild, target: &Path) -> SiteExport {
+            nix::export_site(&self.0, site, target).await
         }
 
         async fn close(self: Box<Self>) {

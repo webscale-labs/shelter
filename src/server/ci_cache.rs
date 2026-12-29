@@ -29,6 +29,7 @@ use crate::server::project::Project;
 use crate::server::proposals::rows::project_id;
 use crate::server::query::{exists, scalar, statement};
 use crate::server::storage::{ProjectId as StorageProjectId, Storage, now_millis};
+use crate::server::text::tail;
 use crate::server::typeid::ProjectId;
 
 /// The end of the reason why a package is not in the binary cache.
@@ -471,10 +472,10 @@ pub(super) async fn record_exports(
         .map(|attempt| {
             let error = attempt.error.as_deref();
             let error = error.unwrap_or("It was added, but maybe not with all of its outputs.");
-            let start = error.len().saturating_sub(MAX_EXPORT_ERROR_BYTES);
-            // The end of a log says most.
-            let error = &error[error.ceil_char_boundary(start)..];
-            (attempt.derivation.as_str(), error)
+            (
+                attempt.derivation.as_str(),
+                tail(error, MAX_EXPORT_ERROR_BYTES),
+            )
         })
         .collect();
     storage

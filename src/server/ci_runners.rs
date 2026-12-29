@@ -478,6 +478,16 @@ pub(crate) async fn delete_runner(
 /// takes no jobs of others.
 pub(crate) const TRUSTED: &str = "(r.trusted_for_effects = 1 OR r.scope_project_id IS NOT NULL)";
 
+/// The condition that the job in the row `job` builds the production site of its project, whose runner says
+/// what the site shows. The jobs of a server that hosts none are like any others.
+fn builds_site(job: &str) -> String {
+    format!(
+        "({job}.kind = 'trunk' AND EXISTS (
+             SELECT 1 FROM site_environments e WHERE e.project_id = {job}.project_id
+                 AND e.proposal_id IS NULL AND e.hosted AND e.system = {job}.target_system))"
+    )
+}
+
 /// The condition that the runner `r` takes jobs of the project that the SQL expression `project` names.
 fn serves(project: &str) -> String {
     format!("{} AND {}", active(), may_serve(project))
@@ -514,8 +524,9 @@ pub(crate) fn may_take_job() -> String {
         "{}
          AND EXISTS (SELECT 1 FROM json_each(r.systems) s WHERE s.value = j.target_system)
          AND ({TRUSTED} OR NOT (j.kind = 'effect' OR (j.kind = 'scratch' AND EXISTS (
-             SELECT 1 FROM shelter_scratch_runs t WHERE t.job_id = j.id AND t.run_effects = 1))))",
-        may_serve("j.project_id")
+             SELECT 1 FROM shelter_scratch_runs t WHERE t.job_id = j.id AND t.run_effects = 1)) OR {}))",
+        may_serve("j.project_id"),
+        builds_site("j")
     )
 }
 
@@ -533,8 +544,9 @@ pub(crate) fn local_serves(project: &str) -> String {
 pub(crate) fn keeps_job() -> String {
     format!(
         "EXISTS (SELECT 1 FROM ci_runners r WHERE r.id = runner_id AND {}
-                 AND (kind <> 'effect' OR {TRUSTED}))",
-        active()
+                 AND ({TRUSTED} OR NOT (kind = 'effect' OR {})))",
+        active(),
+        builds_site("sandbox_jobs")
     )
 }
 

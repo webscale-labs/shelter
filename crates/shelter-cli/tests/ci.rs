@@ -1,4 +1,4 @@
-//! End-to-end tests of `shl ci`, `shl fetch --commit`, and `shl dev` against an in-process mock of
+//! End-to-end tests of `shl ci`, `shl site`, `shl fetch --commit`, and `shl dev` against an in-process mock of
 //! the Shelter protocol and its REST API, and a stand-in for `nix`.
 
 mod common;
@@ -41,6 +41,8 @@ struct Server {
     exec: Value,
     /// The failure context of job 3.
     failure: Value,
+    /// The deployment that is online.
+    online: i64,
 }
 
 impl Server {
@@ -74,6 +76,23 @@ impl Server {
         })
     }
 
+    fn sites(&self) -> Value {
+        let deployment = |id: i64, state: &str| {
+            json!({
+                "id": id, "commitId": id.to_string().repeat(40), "state": state,
+                "active": id == self.online, "reason": (state == "failed").then_some("No room."),
+                "privateInputs": [], "createdAt": "2026-12-28T10:00:00Z",
+            })
+        };
+        let deployments = [(9, "ready"), (8, "failed"), (5, "ready"), (3, "ready")];
+        let production = json!({
+            "url": "https://web.example.org", "problem": null,
+            "deployments": deployments.map(|(id, state)| deployment(id, state)),
+        });
+        let production = Some(production).filter(|_| self.online != 0);
+        json!({ "production": production, "canMaintain": true })
+    }
+
     fn rest(&mut self, method: &str, resource: &str, body: &[u8]) -> (&'static str, Value) {
         let (resource, query) = resource.split_once('?').unwrap_or((resource, ""));
         match (method, resource) {
@@ -98,6 +117,13 @@ impl Server {
                 "200 OK",
                 json!({ "commit": { "commitId": "ab".repeat(20) } }),
             ),
+            ("GET", "sites") => ("200 OK", self.sites()),
+            ("POST", "sites/rollback") => {
+                let body: Value = serde_json::from_slice(body).unwrap();
+                self.online = body["deployment"].as_i64().unwrap();
+                ("200 OK", self.sites())
+            }
+            ("POST", "sites/deploy") => ("200 OK", self.sites()),
             ("GET", "scratch-runs/7") => {
                 let run = self.run();
                 self.polled += 1;
@@ -303,6 +329,40 @@ fn a_failed_scratch_run_fails_the_command() {
         "{}",
         text(&out.stderr)
     );
+}
+
+#[test]
+fn a_site_is_rolled_back_to_the_deployment_before() {
+    let f = Fixture::new(Server {
+        online: 9,
+        ..Server::default()
+    });
+    let site = |args: &[&str]| f.shl.ok(&f.repo, &[&["site"], args].concat());
+    let (status, _) = site(&["status"]);
+    assert!(status.starts_with("https://web.example.org\n"), "{status}");
+    assert_contains(&status, "8: No room.");
+    let rows: Vec<Vec<&str>> = status
+        .lines()
+        .skip(2)
+        .map(|line| line.split_whitespace().take(2).collect())
+        .collect();
+    assert_eq!(rows[..2], [["9", "online"], ["8", "failed"]]);
+    // One that failed is none to go back to.
+    for (args, online) in [
+        (&["rollback"][..], 5),
+        (&["rollback"], 3),
+        (&["rollback", "5"], 5),
+    ] {
+        let (_, said) = site(args);
+        assert_contains(&said, &format!("shows deployment {online} "));
+    }
+    let (_, said) = site(&["deploy"]);
+    assert_contains(&said, "Started the checks of trunk");
+    let json: Value = serde_json::from_slice(site(&["status", "--json"]).0.as_bytes()).unwrap();
+    assert_eq!(json["production"]["deployments"][2]["active"], true);
+    site(&["rollback", "3"]);
+    let none = f.shl.fails(&f.repo, &["site", "rollback"]);
+    assert_contains(&none, "There is no earlier deployment");
 }
 
 #[test]

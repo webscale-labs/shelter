@@ -672,6 +672,10 @@ fn describe(pins: &SourcePins) -> Vec<String> {
 /// The `input` of a commit whose sources were fetched with credentials; else it is a project's ID.
 const SOURCE_FETCH: &str = "source_fetch";
 
+/// Stands in [`OutputAudience::private_inputs`] for an input that can't be told. It is no project's
+/// ID, and nobody can allow it.
+const UNKNOWN_INPUT: &str = "unknown";
+
 pub(crate) const SCHEMA: &[&str] = &[
     // The inputs of the jobs of each commit that not every reader of the project may read. The locks
     // say the same until a project moves, or a credential or a fetch host is removed.
@@ -802,6 +806,23 @@ impl OutputAudience {
             }
         }
         Ok(None)
+    }
+
+    /// The inputs whose source the output can show and that may be private, now or later: the IDs of all
+    /// pinned projects, `source_fetch` for what the project's credentials fetch, and
+    /// [`UNKNOWN_INPUT`]. Sorted. Which of them not everyone may read,
+    /// [`sites::closed_input`](crate::server::sites::closed_input) says.
+    pub(crate) fn private_inputs(&self) -> Vec<String> {
+        let others = self.targets.iter().filter(|id| **id != self.project);
+        let mut inputs: Vec<String> = others.map(ToString::to_string).collect();
+        if self.contributors_only {
+            inputs.push(SOURCE_FETCH.to_owned());
+        }
+        if self.missing_target || self.unusable.is_some() {
+            inputs.push(UNKNOWN_INPUT.to_owned());
+        }
+        inputs.sort_unstable();
+        inputs
     }
 
     /// Whether everyone who reads the project may see the output, so that it can go into a text that

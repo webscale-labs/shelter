@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use serde_json::json;
-use sha2::Digest as _;
 use tokio::sync::Notify;
 use treat::axum::Router;
 use treat::axum::body::Body;
@@ -15,7 +14,6 @@ use treat::axum::http::{HeaderMap, StatusCode, header};
 use treat::axum::middleware::from_fn_with_state;
 use treat::axum::response::{IntoResponse as _, Response};
 use treat::{IntoError as _, RequestContext};
-use treat_auth::{AuthSession, AuthStore as _, SessionKey};
 
 use super::fixture::ProjectFixture;
 use super::objects::Objects;
@@ -159,24 +157,7 @@ impl Pages {
 
     /// The cookie of a new session of `user` that ends at `expires`.
     async fn session(&self, user: &TestUser, expires: i64) -> String {
-        let mut id = [0; 32];
-        getrandom::fill(&mut id).unwrap();
-        let id = hex::encode(id);
-        let store = &self.fixture.state.auth_runtime.tokens;
-        let version = store.session_version(user.id.as_str()).await.unwrap();
-        let session = AuthSession {
-            key: SessionKey::from_bytes(sha2::Sha256::digest(&id).into()),
-            user: user.id.to_string(),
-            session_version: version.unwrap(),
-            signed_in: 0,
-            last_use: 0,
-            expires: expires.try_into().unwrap(),
-            methods: Vec::new(),
-            user_agent: None,
-            client_address: None,
-        };
-        store.add_session(&session).await.unwrap();
-        format!("__Host-treat-auth={id}")
+        super::session_cookie(&self.fixture.state, &user.id, expires).await
     }
 
     /// The cookie of a session of alice.

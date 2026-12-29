@@ -10,7 +10,9 @@ use anyhow::{Context as _, anyhow, ensure};
 use jj_lib::object_id::ObjectId as _;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
 use shelter_effects::checkout::NO_FLAKE;
-use shelter_proto::runner::{BuildPlan, JobLimits, ReproOutcome, ReproStatus, RunnerFileKind};
+use shelter_proto::runner::{
+    BuildPlan, JobLimits, ReproOutcome, ReproStatus, RunnerFileKind, SITE_NAR, SiteExport,
+};
 
 use super::ci::guest::{self, PreparedGuest};
 use super::ci::{
@@ -35,6 +37,7 @@ use crate::server::project::Project;
 use crate::server::query::{column, exists, scalar, statement};
 use crate::server::scip_index::{self, ScipResult};
 use crate::server::secrets::{self, SecretUse};
+use crate::server::sites;
 use crate::server::storage::now_millis;
 use crate::server::typeid::{ProjectId, ProposalId};
 
@@ -79,8 +82,9 @@ const MAX_QUEUED_EVALUATIONS: i64 = 32;
 /// - `effect_cert_key`: the public key that has the certificate of `effect_cert_issued_attempt`.
 /// - `cache_failures`: the additions to the binary cache in a row that came to nothing, with this one once
 ///   it is over.
-/// - `effects_ready`: of a build, that its effects may be queued. Of a check, that it ended because its
-///   last runner was gone.
+/// - `effects_ready`: of a build, 1 once it passed, also if it runs again and fails, and 2 if it only holds the
+///   effects of its push up no more, as it has no runner. Of a check, that it ended because its last runner
+///   was gone.
 /// - `report`: the test results of a check, see [`CheckReport`](super::ci_report::CheckReport).
 pub(crate) const SCHEMA: &[&str] = &["CREATE TABLE IF NOT EXISTS sandbox_jobs (
      id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -629,7 +633,7 @@ pub(super) enum Holder<'a> {
 /// Ends `job` with `outcome`, if `holder` still has it. Gives whether it did. Tries until the database
 /// takes it: a job that stays `running` holds up others, and nothing else would end it. After
 /// [`STORE_TRIES`], an error is tried too. The effects of a push that passed are queued in the same
-/// transaction, as they must not run if the build ends otherwise.
+/// transaction, as they must not run if the build ends otherwise, and its site goes online in it.
 pub(super) async fn store_outcome(
     state: &AppState,
     job: &Job,
@@ -730,6 +734,9 @@ async fn try_store_outcome(
                 .await?;
             }
         }
+        if job.kind == JobKind::Trunk && state.hosting.is_some() {
+            sites::settle(&txn, job, outcome.status == CheckStatus::Passed).await?;
+        }
     }
     txn.commit().await?;
     Ok(stored)
@@ -747,6 +754,16 @@ pub(super) async fn finished(state: &AppState, job: &Job) {
             &job.commit_id,
         )
         .await;
+    }
+    if job.kind == JobKind::Trunk
+        && let Err(error) = sites::finished(state, &job.project_id).await
+    {
+        // The next deployment removes what is left.
+        tracing::warn!(
+            project = job.project_id.as_str(),
+            job = job.id,
+            "could not clean up the project's sites: {error}"
+        );
     }
     let queued = match job.kind {
         JobKind::Trunk => queue_cache_jobs(state, &job.project_id, job.id, true).await,
@@ -1128,6 +1145,7 @@ pub(super) async fn plan_builds(
                     &manifest.outputs,
                 )
                 .await;
+                plan.site = sites::plan_build(state, project, job, manifest).await?;
             }
         }
         JobKind::Proposal => {
@@ -1199,11 +1217,13 @@ pub(super) struct TrunkArtifacts {
     /// The exported closure of each effect, by its derivation. The files are moved.
     pub(super) effects: Vec<(String, PathBuf)>,
     pub(super) scip: Vec<ScipResult>,
+    /// What became of the site that the plan had, and where its NAR is.
+    pub(super) site: Option<(SiteExport, PathBuf)>,
 }
 
 /// What follows a trunk or deploy build that ended as `status`, on whichever runner: records the
-/// outputs, stages the closures of effects, and stores the code index. Gives the job's status, and adds to
-/// its `log`. The effects are queued with the end of the job, see [`store_outcome`].
+/// outputs, stages the closures of effects, and stores the code index and the site. Gives the job's status,
+/// and adds to its `log`. The effects are queued with the end of the job, see [`store_outcome`].
 pub(super) async fn finish_trunk_job(
     state: &AppState,
     project: &Project,
@@ -1255,6 +1275,11 @@ pub(super) async fn finish_trunk_job(
         .await
         .with_context(|| format!("Could not keep the closure of the effect {derivation}"))?;
     }
+    persist(async || {
+        Ok(sites::ingest(state, project, job, manifest, artifacts.site.as_ref()).await?)
+    })
+    .await
+    .context("Could not keep the site")?;
     Ok(CheckStatus::Passed)
 }
 
@@ -1407,6 +1432,12 @@ async fn build_bookmark(
                 break;
             }
             artifacts.effects.push((effect.clone(), file));
+        }
+        if let Some(site) = &plan.site
+            && status == CheckStatus::Passed
+        {
+            let file = files.path().join(SITE_NAR);
+            artifacts.site = Some((guest::export_site(vm, site, &file).await, file));
         }
     }
     let status = finish_trunk_job(state, project, job, manifest, status, artifacts, log).await?;

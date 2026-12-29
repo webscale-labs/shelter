@@ -48,6 +48,8 @@ mod runner_rights;
 pub(crate) mod scip;
 mod server_signing;
 mod signing;
+mod site_access;
+mod site_deployments;
 pub(crate) mod sites;
 mod subproject_proposals;
 mod subproject_roles;
@@ -129,6 +131,7 @@ use crate::server::auth::GitHubEndpoints;
 use crate::server::auth::ReadCaller;
 use crate::server::auth::RestOrDebugCaller;
 use crate::server::auth::ShelterUsers;
+use crate::server::auth::Visitor;
 use crate::server::auth::build_auth;
 use crate::server::db;
 use crate::server::entities::project;
@@ -146,6 +149,7 @@ use crate::server::push::PushContext;
 use crate::server::query::statement;
 use crate::server::registry::Registry;
 use crate::server::server_signing::ServerSigner;
+use crate::server::site_access::SignIn;
 use crate::server::storage::Blobs;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
@@ -163,6 +167,7 @@ use crate::routes::route_0b521e4c124e7ff6 as protocol_project;
 use crate::routes::route_3dc8cb06b4760635 as protocol_info;
 use crate::routes::route_5c9c9d4901ff4309 as server_signing_keys;
 use crate::routes::route_9ae973036ae869cc as rest_project;
+use crate::routes::route_68c094e6538192c1 as site_sign_in;
 use crate::routes::route_02809f5bc2684887 as protocol_projects;
 use crate::routes::route_f0511d686b7de4b2 as healthz;
 
@@ -247,6 +252,7 @@ impl TestStore {
             auth,
             auth_runtime,
             live: crate::server::live::Live::new(),
+            hosting: None,
         };
         crate::server::projects::reconcile(&state).await.unwrap();
         state
@@ -516,6 +522,29 @@ pub(crate) async fn user_with_token(state: &AppState, username: &str, is_admin: 
         user,
         token: issued.token,
     }
+}
+
+/// The cookie of a new session of `user` that ends at the Unix time `expires`.
+pub(crate) async fn session_cookie(state: &AppState, user: &UserId, expires: i64) -> String {
+    let mut id = [0; 32];
+    getrandom::fill(&mut id).unwrap();
+    let id = hex::encode(id);
+    let store = &state.auth_runtime.tokens;
+    let version = store.session_version(user.as_str()).await.unwrap();
+    let now = chrono::Utc::now().timestamp().try_into().unwrap();
+    let session = treat_auth::AuthSession {
+        key: treat_auth::SessionKey::from_bytes(sha2::Sha256::digest(&id).into()),
+        user: user.to_string(),
+        session_version: version.unwrap(),
+        signed_in: now,
+        last_use: now,
+        expires: expires.try_into().unwrap(),
+        methods: Vec::new(),
+        user_agent: None,
+        client_address: None,
+    };
+    store.add_session(&session).await.unwrap();
+    format!("{}={id}", treat_auth::SESSION_COOKIE)
 }
 
 /// A row that gives `user` a `role` in `project`, or with `pending` only an invite to it.
@@ -817,6 +846,21 @@ fn router(state: AppState) -> Router {
                 let caller = caller::<ReadCaller>(&state, &parts).await?;
                 Ok::<_, Response>(server_signing_keys::get::handler(State(state), caller).await)
             }),
+        )
+        .route(
+            "/api/v1/sites/sign-in",
+            routing::get(
+                |State(state): State<Arc<AppState>>,
+                 query: Query<SignIn>,
+                 request: Request| async move {
+                    let (parts, _) = request.into_parts();
+                    let visitor = caller::<Visitor>(&state, &parts).await?;
+                    let headers = parts.headers;
+                    Ok::<_, Response>(
+                        site_sign_in::get::handler(State(state), visitor, headers, query).await,
+                    )
+                },
+            ),
         )
         .fallback(|| async { StatusCode::NOT_FOUND })
         .layer(from_fn(subproject_pages_middleware))

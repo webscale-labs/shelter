@@ -1,4 +1,5 @@
 import type { FlakeLock, NixAttr, NixOutputs, NixValue } from "$/flake";
+import { projectLiveStamp } from "$/live";
 import { flakeInfo, projectRefs, resolveRevision } from "$/reads";
 import type { TackConfig, TackView } from "$/tack";
 import { FlakeAttrInspectorCard } from "@/components/ci/flake-attr-inspector";
@@ -9,6 +10,7 @@ import { FlakeFleetCard } from "@/components/ci/flake-fleet";
 import { FlakeHistory } from "@/components/ci/flake-history";
 import { FlakeReproducibilityCard } from "@/components/ci/flake-repro";
 import { FlakeScratchCard } from "@/components/ci/flake-scratch";
+import { FlakeSiteCard } from "@/components/ci/flake-site";
 import { LockUpdatesCard } from "@/components/ci/lock-updates";
 import { NixModuleOptionsCard } from "@/components/ci/nix-options";
 import { EmptyState } from "@/components/empty-state";
@@ -38,9 +40,10 @@ import { cn } from "@/lib/utils";
  * static read.
  */
 export async function ProjectFlake({ path, rev }: { path: string; rev: string | null }) {
-  const [view, refs] = await Promise.all([
+  const [view, refs, live] = await Promise.all([
     settle(flakeInfo(path, rev)),
     projectRefs(path).catch(() => null),
+    projectLiveStamp.reactive(path),
   ]);
   if (view !== null && "failed" in view) return <Problem message={view.failed} />;
   if (view === null) {
@@ -161,6 +164,7 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
           {nix !== null && (
             <FlakeAttrInspectorCard key={view.commit.commitId} path={path} rev={view.commit.commitId} />
           )}
+          <FlakeSiteCard path={path} live={live} />
           <FlakeFleetCard path={path} />
           <FlakeDependentsCard key={`${path} ${rev ?? ""}`} path={path} rev={rev} />
           <FlakeEffectsCard path={path} />

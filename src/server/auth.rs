@@ -39,6 +39,7 @@ use crate::server::db::write_txn;
 use crate::server::entities::{listed_admin, server_invite, user};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::page_cache::Fill;
+use crate::server::site_access::SiteAccess;
 use crate::server::tokens;
 use crate::server::typeid::{ServerInviteId, UserId};
 
@@ -279,6 +280,8 @@ pub struct AuthRuntime {
     pub streams: Streams,
     /// Signs the challenges of [`signing_keys`](crate::server::signing_keys).
     pub(crate) challenge_key: [u8; 32],
+    /// The sign-ins to hosted sites.
+    pub(crate) site_access: Arc<SiteAccess>,
 }
 
 /// How long GitHub may take for one answer.
@@ -347,6 +350,7 @@ pub fn build_auth(
             "shelter 2026-12-27 signing key challenge",
             &config.auth_key,
         ),
+        site_access: Arc::new(SiteAccess::new(&config.auth_key)),
     };
     Ok((auth, runtime))
 }
@@ -453,15 +457,44 @@ pub async fn has_user(state: &AppState, headers: &HeaderMap) -> bool {
 
 /// Whether the session with `key` has not ended, and its user has no ban.
 async fn is_live(store: &SqlStore, key: &SessionKey) -> treat::Result<bool> {
+    Ok(live_user(store, key).await?.is_some())
+}
+
+/// The user of the session with `key`, unless it has ended or its user has a ban.
+async fn live_user(store: &SqlStore, key: &SessionKey) -> treat::Result<Option<String>> {
     let Some(session) = store.session(key).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     let now = Utc::now().timestamp();
     if i64::try_from(session.expires).is_ok_and(|end| end <= now) {
-        return Ok(false);
+        return Ok(None);
     }
     // `None` for a user with a ban.
-    Ok(store.session_version(&session.user).await? == Some(session.session_version))
+    let version = store.session_version(&session.user).await?;
+    Ok((version == Some(session.session_version)).then_some(session.user))
+}
+
+/// The user of the session with `key` now, as long as it is live. For the hosted sites, which get no
+/// session cookie ([`site_access`](crate::server::site_access)).
+pub(crate) async fn session_user(state: &AppState, key: &SessionKey) -> ApiResult<Option<UserId>> {
+    let user = live_user(&state.auth_runtime.tokens, key).await;
+    let user = user.map_err(ApiError::internal)?;
+    user.map(|user| user.parse().map_err(ApiError::internal))
+        .transpose()
+}
+
+/// The key of the live session of `user` that a cookie of `headers` names.
+pub(crate) async fn session_of(
+    state: &AppState,
+    headers: &HeaderMap,
+    user: &UserId,
+) -> ApiResult<Option<SessionKey>> {
+    for key in session_keys(headers) {
+        if session_user(state, &key).await?.as_ref() == Some(user) {
+            return Ok(Some(key));
+        }
+    }
+    Ok(None)
 }
 
 /// The keys of the sessions that the cookies of `headers` name.

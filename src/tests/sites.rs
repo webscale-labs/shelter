@@ -25,7 +25,7 @@ use crate::server::visitors::PIECE;
 
 const STORE_PATH: &str = "/nix/store/754mnxiiif3q5jm5qvczm0a0d50bp9zf-site";
 const PRODUCTION: &str = "web-k3f9x2ab7q.sites.test";
-const PREVIEW: &str = "web-7-k3f9x2ab7q.previews.test";
+pub(super) const PREVIEW: &str = "web-7-k3f9x2ab7q.previews.test";
 const UNKNOWN: &str = "No site at this address.";
 
 pub(crate) fn domains() -> Domains {
@@ -38,7 +38,7 @@ pub(crate) fn domains() -> Domains {
 }
 
 /// The proxy at 10.0.0.1.
-fn proxies() -> TrustedProxies {
+pub(super) fn proxies() -> TrustedProxies {
     TrustedProxies::parse(&["10.0.0.1".to_owned()]).unwrap()
 }
 
@@ -53,6 +53,16 @@ pub(crate) async fn put_site(
 ) -> i64 {
     create_project(&super::router(state.clone()), path).await;
     set_visibility(state, path, visibility).await;
+    host(state, path, label, files).await
+}
+
+/// [`put_site`] of a project that exists.
+pub(super) async fn host(
+    state: &AppState,
+    path: &str,
+    label: &str,
+    files: &[(&str, Vec<u8>)],
+) -> i64 {
     let project = row(state, path).await.id;
     let nar = nar(directory(files));
     let size = nar.len() as u64;
@@ -88,7 +98,7 @@ pub(crate) async fn put_site(
 }
 
 /// Makes the environment the preview of a new proposal of its project, with the host [`PREVIEW`].
-async fn make_preview(state: &AppState, environment: i64) {
+pub(super) async fn make_preview(state: &AppState, environment: i64) {
     let alice = super::user_with_token(state, "alice", false).await;
     let author = alice.id.as_str();
     for (sql, values) in [
@@ -154,8 +164,9 @@ impl Hosted {
         (reply.status.as_u16(), text)
     }
 
+    /// Whether `host` answers as one without a site.
     async fn is_unknown(&self, host: &str) -> bool {
-        self.get(host, "/").await == (404, UNKNOWN.to_owned())
+        self.get(host, "/").await == (401, "Unauthorized".to_owned())
     }
 }
 
@@ -189,18 +200,18 @@ async fn each_host_gets_its_site_on_the_right_listener_only() {
         (&[&both], 200, 421),
         (&[&upper], 200, 421),
         (&["www.custom.test"], 200, 200),
-        (&["shelter.example"], 404, 200),
-        (&["127.0.0.1:7071"], 404, 200),
-        (&["[::1]:7071"], 404, 200),
-        (&["other.sites.test"], 404, 421),
-        (&["sites.test"], 404, 421),
-        (&["x.web-k3f9x2ab7q.sites.test"], 404, 421),
+        (&["shelter.example"], 401, 200),
+        (&["127.0.0.1:7071"], 401, 200),
+        (&["[::1]:7071"], 401, 200),
+        (&["other.sites.test"], 401, 421),
+        (&["sites.test"], 401, 421),
+        (&["x.web-k3f9x2ab7q.sites.test"], 401, 421),
         // The label of a production site is none of a preview.
-        (&["web-k3f9x2ab7q.previews.test"], 404, 421),
+        (&["web-k3f9x2ab7q.previews.test"], 401, 421),
         // Only looks like it.
-        (&["web-k3f9x2ab7qsites.test"], 404, 200),
-        (&["web-k3f9x2ab7q.sites.test.evil.example"], 404, 200),
-        (&["web-k3f9x2ab7q.sites.test.."], 404, 200),
+        (&["web-k3f9x2ab7qsites.test"], 401, 200),
+        (&["web-k3f9x2ab7q.sites.test.evil.example"], 401, 200),
+        (&["web-k3f9x2ab7q.sites.test.."], 401, 200),
         (&["%"], 400, 200),
         (&["user@web-k3f9x2ab7q.sites.test"], 400, 200),
         (&["web-k3f9x2ab7q.sites.test:80a"], 400, 200),
@@ -219,7 +230,7 @@ async fn each_host_gets_its_site_on_the_right_listener_only() {
         (PRODUCTION, &[&*port], 200, 421),
         (PRODUCTION, &["shelter.example"], 400, 421),
         ("shelter.example", &[PRODUCTION], 400, 421),
-        ("shelter.example", &[], 404, 200),
+        ("shelter.example", &[], 401, 200),
     ] {
         let given = on(&h.sites, &target(authority, "/"), hosts).await;
         assert_eq!(given, site, "{authority} {hosts:?}");
@@ -232,10 +243,10 @@ async fn each_host_gets_its_site_on_the_right_listener_only() {
         ("x-forwarded-host", PRODUCTION),
     ];
     let reply = send(&h.sites, "GET", "/", &forwarded, Body::empty()).await;
-    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
     assert!(!h.is_unknown(PRODUCTION).await);
     assert_eq!(h.get(PRODUCTION, healthz).await.0, 404);
-    assert_eq!(h.get("shelter.example", healthz).await.1, UNKNOWN);
+    assert_eq!(h.get("shelter.example", healthz).await.0, 401);
 }
 
 #[tokio::test]
@@ -542,12 +553,13 @@ async fn the_headers_say_who_may_keep_and_use_an_answer() {
     make_preview(&h.state, h.environment).await;
     let preview = ask(PREVIEW, "/app.js", &[]).await;
     let refused = ask(PREVIEW, "/app.js", &worker).await;
-    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    let refused_worker = std::str::from_utf8(&refused.body).unwrap();
+    assert!(refused_worker.contains("unregister()"));
     let public = "public, max-age=0, must-revalidate";
     for (reply, cache, robots, closed) in [
         (production, public, false, false),
         (preview, public, true, false),
-        (refused, public, true, false),
+        (refused, "private, no-store", true, false),
         (unknown, "private, no-cache", true, true),
     ] {
         let headers = &reply.headers;
@@ -660,6 +672,8 @@ async fn a_page_with_100_large_files_loads_also_beside_an_idle_client() {
 async fn a_request_during_a_clean_up_gets_the_next_deployment() {
     let old = [("large", file(&vec![1; PIECE + 1]))];
     let h = Hosted::new(Public, &old).await;
+    // The first answer writes to the database, which the clean-up below keeps.
+    h.get(PRODUCTION, "/").await;
     let project = row(&h.state, "alice/web").await.id.storage_id();
     let storage = h.state.registry.storage();
     let next = nar(directory(&[("large", file(&vec![2; PIECE + 1]))]));

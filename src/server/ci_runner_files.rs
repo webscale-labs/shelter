@@ -1,5 +1,5 @@
 //! The files that remote runners send and get with a lease: store paths for the binary cache (`/artifacts`), and
-//! those of effects, indices, reports and rebuilds (`/files`).
+//! those of effects, indices, reports, rebuilds and sites (`/files`).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -9,8 +9,8 @@ use std::time::Duration;
 use anyhow::{Context as _, ensure};
 use futures::StreamExt as _;
 use shelter_proto::runner::{
-    ArtifactUploadResponse, CompleteRequest, JobLimits, RunnerFileKind, derivation_file_name,
-    is_file_name,
+    ArtifactUploadResponse, CompleteRequest, JobLimits, RunnerFileKind, SITE_NAR,
+    derivation_file_name, is_file_name,
 };
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -183,10 +183,11 @@ async fn file_request(
             "There are no such files",
         ));
     };
-    // The closure of an effect runs with secrets later, so only who may have those may write it.
-    let secret = matches!(
+    // The closure of an effect runs with secrets later, so only who may have those may write it. The same
+    // runners may say what a production site shows.
+    let needs_trust = matches!(
         kind,
-        RunnerFileKind::EffectClosure | RunnerFileKind::EffectState
+        RunnerFileKind::EffectClosure | RunnerFileKind::EffectState | RunnerFileKind::SiteNar
     );
     let allowed = match (kind, upload) {
         (RunnerFileKind::EffectClosure, true) => job.builds_bookmark(),
@@ -200,11 +201,11 @@ async fn file_request(
                         .map_err(internal)?
                         .is_some())
         }
-        (RunnerFileKind::Scip, true) => job.kind == JobKind::Trunk,
+        (RunnerFileKind::Scip | RunnerFileKind::SiteNar, true) => job.kind == JobKind::Trunk,
         (RunnerFileKind::ReproNar, true) => job.kind == JobKind::Reproducibility,
-        (RunnerFileKind::Scip | RunnerFileKind::ReproNar, false) => false,
+        (RunnerFileKind::Scip | RunnerFileKind::ReproNar | RunnerFileKind::SiteNar, false) => false,
     };
-    let trusted = !secret
+    let trusted = !needs_trust
         || ci_runners::is_trusted(&state.db, &lease.runner, &job.project_id)
             .await
             .map_err(internal)?;
@@ -225,6 +226,7 @@ fn upload_quota(kind: RunnerFileKind) -> u64 {
         RunnerFileKind::Scip => 2 * kind.max_bytes(),
         RunnerFileKind::ReproNar => JobLimits::default().rebuild_nar_bytes,
         RunnerFileKind::EffectState => u64::MAX,
+        RunnerFileKind::SiteNar => kind.max_bytes(),
     }
 }
 
@@ -308,7 +310,7 @@ pub async fn handle_get_file(
                 .map_err(|error| bad_request("bad_state", error))?
                 .map(Body::from)
         }
-        RunnerFileKind::Scip | RunnerFileKind::ReproNar => None,
+        RunnerFileKind::Scip | RunnerFileKind::ReproNar | RunnerFileKind::SiteNar => None,
     };
     let body = body.ok_or_else(|| {
         json_error(
@@ -449,6 +451,10 @@ pub(super) async fn uploaded_artifacts(
         };
         artifacts.scip.push(ScipResult { build, index });
     }
+    let site = uploads
+        .join(RunnerFileKind::SiteNar.as_str())
+        .join(SITE_NAR);
+    artifacts.site = req.site.clone().map(|export| (export, site));
     Ok(artifacts)
 }
 

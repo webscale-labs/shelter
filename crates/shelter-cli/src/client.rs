@@ -1238,6 +1238,24 @@ impl Client {
             .await
     }
 
+    /// The project's sites (`GET …/sites`).
+    pub async fn sites(&self) -> anyhow::Result<Value> {
+        self.rest_get(&self.rest_url("sites")).await
+    }
+
+    /// Puts an older deployment online (`POST …/sites/rollback`).
+    pub async fn roll_back_site(&self, deployment: i64) -> anyhow::Result<Value> {
+        let body = serde_json::json!({ "deployment": deployment });
+        self.rest_json(Method::POST, &self.rest_url("sites/rollback"), &body)
+            .await
+    }
+
+    /// Puts the site of trunk online, or starts to build it (`POST …/sites/deploy`).
+    pub async fn deploy_site(&self) -> anyhow::Result<Value> {
+        self.rest_json(Method::POST, &self.rest_url("sites/deploy"), &())
+            .await
+    }
+
     /// The commit that the revision `rev` names (`GET …/revisions/{rev}`).
     pub async fn resolve(&self, rev: &str) -> anyhow::Result<Value> {
         self.rest_get(&with_segments(&self.rest_url("revisions"), rev.split('/'))?)

@@ -1,12 +1,14 @@
 import type { ReactNode } from "react";
 import type { CollaboratorSettings } from "$/collaborators";
 import type { DangerSettings, GeneralSettings, IssueTypeSettings } from "$/settings";
+import type { HostingSettings } from "$/sites";
 import type { WikiSettings } from "$/settings_wiki";
 import { DeploySettingsSection } from "@/components/ci/deploy-settings";
 import { LockUpdatesSettingsSection } from "@/components/ci/lock-updates";
 import { ReproducibilitySettingsSection } from "@/components/ci/reproducibility-settings";
 import { CiRunnersSection } from "@/components/ci/runners-settings";
 import { SecretsSettingsSection } from "@/components/ci/secrets-settings";
+import { HostingSettingsSection } from "@/components/hosting-settings";
 import { CollaboratorsSection } from "@/components/project-collaborators";
 import { DangerSettingsSection, GeneralSettingsForm } from "@/components/project-settings-controls";
 import { SettingsNav, SettingsSection } from "@/components/settings-nav";
@@ -26,17 +28,22 @@ const sections = [
   ["lock-updates", "Lockfile updates"],
   ["secrets", "Secrets & inputs"],
   ["deploy", "Deploy & effects"],
+  ["hosting", "Hosting"],
   ["reproducibility-scip", "Repro, SCIP & scratch"],
   ["ci-runners", "CI runners"],
   ["danger-zone", "Danger zone"],
 ] as const;
 
+const unhosted = sections.filter(([id]) => id !== "hosting");
+
 /**
  * The settings page of the project at `path` around `children`: the panel of every section, or
- * the editor of one issue type (`editingIssueType`), which marks Issue types in the nav.
+ * the editor of one issue type (`editingIssueType`), which marks Issue types in the nav. `hosting` says
+ * whether the project has the Hosting section.
  */
-export function ProjectSettings({ path, editingIssueType = false, children }: {
+export function ProjectSettings({ path, hosting, editingIssueType = false, children }: {
   path: string;
+  hosting: boolean;
   editingIssueType?: boolean;
   children: ReactNode;
 }) {
@@ -46,7 +53,7 @@ export function ProjectSettings({ path, editingIssueType = false, children }: {
         <h1 id="project-settings-title" className="font-display text-tab">Project settings</h1>
       </header>
       <div className="grid min-w-0 items-start gap-4 md:grid-cols-[11rem_minmax(0,1fr)] lg:grid-cols-[15rem_minmax(0,1fr)] lg:gap-6">
-        <SettingsNav label="Project settings sections" base={projectHref(path, "/settings")} sections={sections}
+        <SettingsNav label="Project settings sections" base={projectHref(path, "/settings")} sections={hosting ? sections : unhosted}
           inPage={!editingIssueType} active={editingIssueType ? "issue-types" : undefined} />
         <div className="min-w-0">{children}</div>
       </div>
@@ -54,7 +61,7 @@ export function ProjectSettings({ path, editingIssueType = false, children }: {
   );
 }
 
-export function SettingsPanel({ path, general, collaborators, issueTypes, wiki, danger }: {
+export function SettingsPanel({ path, general, collaborators, issueTypes, wiki, hosting, danger }: {
   path: string;
   general: GeneralSettings;
   /** `null` for a subproject, which has the people of its project. */
@@ -62,6 +69,8 @@ export function SettingsPanel({ path, general, collaborators, issueTypes, wiki, 
   issueTypes: IssueTypeSettings;
   /** `null` without a wiki. */
   wiki: WikiSettings | null;
+  /** `null` if the project can't have a site. */
+  hosting: HostingSettings | null;
   danger: DangerSettings;
 }) {
   return (
@@ -74,6 +83,7 @@ export function SettingsPanel({ path, general, collaborators, issueTypes, wiki, 
       <LockUpdatesSettingsSection path={path} />
       <SecretsSettingsSection path={path} initialManualOnly={general.pinUpdatesManualOnly} />
       <DeploySettingsSection path={path} />
+      {hosting && <HostingSettingsSection path={path} settings={hosting} />}
       <ReproducibilitySettingsSection path={path} />
       <CiRunnersSection path={path} />
       <DangerSettingsSection key={danger.deleteAt ?? danger.projectId} path={path} settings={danger} />

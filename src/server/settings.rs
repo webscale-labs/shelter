@@ -28,6 +28,7 @@ use crate::server::projects::{self, MergeRules, can_maintain};
 use crate::server::proposals::links;
 use crate::server::settings_deletion::{cancel_deletion, deletion_due, schedule_deletion};
 use crate::server::settings_issue_types::{self, IssueFieldInput, SettingsIssueType};
+use crate::server::sites;
 use crate::server::subprojects;
 use crate::server::typeid::ProjectId;
 
@@ -126,6 +127,8 @@ pub struct DangerSettings {
     pub delete_at: Option<DateTime<Utc>>,
     /// The path of the project's wiki, which moves and goes with it.
     pub wiki: Option<String>,
+    /// The project's site is open to everyone, whoever can read the project.
+    pub open_site: bool,
 }
 
 async fn authorized_project(
@@ -555,6 +558,7 @@ pub async fn danger_settings(
         can_change_visibility,
         wiki: wiki.map(|wiki| wiki.path),
         delete_at: deletion_due(&state.db, &project.id).await?,
+        open_site: state.hosting.is_some() && sites::is_open(&state.db, &project.id).await?,
         project_id: project.id.into_string(),
     }))
 }

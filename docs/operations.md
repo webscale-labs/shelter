@@ -647,6 +647,8 @@ never had a runner, on a server without sandbox CI, merges without checks.
 * A job that takes secrets only goes to a runner that may have them: one of the project's own, or one that an
   admin allows to run effects. This is also true for every job of a project with a secret for private flake inputs.
   Without such a runner, these projects get no jobs for that system.
+* While a project's production site is on, only such a runner, or the server's own, builds trunk for the system that the
+  site is built on. Without one, these builds wait. A runner that loses that right while it builds loses the job.
 * When the last runner for a waiting job is removed, or may no longer have it:
   * Builds of a push stay queued until there is a runner for that system again. The push deploys without them.
   * Evaluations go to another system. Without one, a visit to the Flake page starts them again later.
@@ -655,7 +657,8 @@ never had a runner, on a server without sandbox CI, merges without checks.
   system are paused or stopped, new proposals still get checks for it, which wait, but new pushes get no builds.
 * A runner that gets no answer from the server for a minute stops its job, and so does one that is paused, stopped or
   deleted. A result that the server could not store before that doesn't count either. The job then goes to another
-  runner, but starts at most twice. A build of a push starts again however often you pause its runner. Effects are
+  runner, but starts at most twice. A build of a push starts again however often you pause its runner. A build of trunk that passed
+  without the production site, for example because production went on meanwhile, runs once more. Effects are
   the exception, as they may have changed something: they end with an error and don't run again by themselves.
 * If someone takes over a runner that runs an effect, the next effect of that bookmark waits up to a minute and a
   quarter, as the old machine may only notice then.

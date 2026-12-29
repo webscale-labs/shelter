@@ -36,6 +36,7 @@
 //! | `releases/{tag}` | [`ReleaseView`](crate::server::releases::ReleaseView) (`release_not_found`, 404) |
 //! | `releases/{tag}/{file}` | the bytes of a published release's file: its source archive, or the NAR of a pinned package |
 //! | `collaborators` | [`CollaboratorSettings`](crate::server::collaborators::CollaboratorSettings): the owner, the collaborators, and the open invites, for a maintainer. Like the writes below it, it takes the guard `?project_id=HEX` (`project_id_mismatch`, 409) |
+//! | `sites` | [`ProjectSites`](crate::server::sites::ProjectSites): the production site and its deployments, newest first |
 //! | `nix-cache`, `nix-cache/nix-cache-info` | the `nix-cache-info` of the project's Nix binary cache ([`nix_cache`](crate::server::nix_cache)) |
 //! | `nix-cache/{hash}.narinfo` | the `.narinfo` of a NAR the cache holds (`narinfo_not_found`, 404) |
 //! | `nix-cache/nar/{hash}.nar` | the NAR's bytes (`nar_not_found`, 404) |
@@ -122,6 +123,14 @@
 //! | `POST releases` | [`ReleaseBody`](crate::server::releases::ReleaseBody) | saves a draft, or publishes with `publish` (`201`) |
 //! | `PATCH releases/{tag}` | [`ReleasePatch`](crate::server::releases::ReleasePatch) | edits a draft, and publishes it with `publish`; with only `wiki`, sets the wiki version of a published release |
 //! | `DELETE releases/{tag}` | — | deletes a draft (`204`) |
+//!
+//! Site writes ([`sites`](crate::server::sites)) need a maintainer (`403 forbidden`) and a project with a
+//! site (`404 site_not_found`), and answer with its [`ProjectSites`](crate::server::sites::ProjectSites):
+//!
+//! | Write | Body | Effect |
+//! | --- | --- | --- |
+//! | `POST sites/rollback` | `{ "deployment": 12 }` | puts an older deployment online (`404 deployment_not_found`, `409 private_inputs` if everyone may open the site and not all its inputs) |
+//! | `POST sites/deploy` | — | starts the checks of trunk, which build its site and put it online (`409 ci_busy` while they run, `400 no_trusted_runner` if no runner may build it) |
 //!
 //! The `wiki` of a release ([`WikiVersion`](crate::server::release_pins::WikiVersion)) is
 //! `{ "kind": "tag" }` (the default), `{ "kind": "bookmark", "name": "v1" }`,
@@ -216,6 +225,7 @@ use crate::server::repo::job::MERGES_BUSY;
 use crate::server::repo::merges;
 use crate::server::scip_index;
 use crate::server::secrets::{self, UpsertProjectSecret};
+use crate::server::sites;
 use crate::server::ssh_ca;
 use crate::server::storage::ProjectPath;
 use crate::server::visitors;
@@ -511,6 +521,7 @@ async fn resource(
         | ["reproducibility"]
         | ["reproducibility", _, "nars", _, _]
         | ["scip", _]
+        | ["sites"]
         | ["ci", "bisect"]
         | ["ci", "bisect", _] => {
             let caller = user()?;
@@ -865,6 +876,18 @@ async fn apply(
                 .await,
             )
         }
+        (&Method::POST, ["sites", "rollback"]) => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Rollback {
+                deployment: i64,
+            }
+            let to: Rollback = from_json(body)?;
+            answer(sites::roll_back(state, caller, path.as_str(), to.deployment).await)
+        }
+        (&Method::POST, ["sites", "deploy"]) => {
+            answer(boxed(|| sites::deploy_trunk(state, caller, path.as_str())).await)
+        }
         (&Method::POST, ["flake", "eval"]) => {
             let req: nix_eval::EvalAttrRestBody = from_json(body)?;
             let project_row = access::readable(&state.db, &caller.id, path.as_str()).await?;
@@ -1090,6 +1113,7 @@ async fn project_get_nix_forge(
             let run_id = bisect_run_id(id)?;
             answer(ci_bisect::get_bisect_run_inner(state, caller, &proj, run_id).await)
         }
+        ["sites"] => answer(sites::sites_of(state, caller, &proj).await),
         ["scip", "status"] => answer(scip_index::project_status(state, &caller.id, &proj).await),
         [
             "scip",

@@ -14,7 +14,8 @@ use shelter_proto::pins::extract_source_pins;
 use shelter_proto::runner::{
     BuildPlan, CacheAttempt, CacheClear, ClaimedJob, CompleteRequest, HeartbeatRequest, PollAnswer,
     PollRequest, ProgressRequest, RUNNER_PROTOCOL, ReproOutcome, ReproOutput, RunnerFileKind,
-    RunnerJobKind, RunnerJobStatus, ScipBuild, derivation_file_name,
+    RunnerJobKind, RunnerJobStatus, SITE_NAR, ScipBuild, SiteBuild, SiteExport,
+    derivation_file_name,
 };
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::{Mutex, Semaphore, watch};
@@ -41,6 +42,7 @@ const CLEAR_RETRY: Duration = Duration::from_secs(60);
 const MAX_LOG_BYTES: usize = 256 << 10;
 const MAX_REBUILD_LOG_BYTES: usize = 16 << 10;
 const MAX_SCIP_ERROR_BYTES: usize = 1 << 10;
+const MAX_SITE_ERROR_BYTES: usize = 1 << 10;
 
 /// Configuration for [`WorkerPool`].
 #[derive(Clone, Debug)]
@@ -874,7 +876,30 @@ impl Run<'_> {
             self.client.upload_file(self.job, kind, name, &file).await?;
             tokio::fs::remove_file(&file).await?;
         }
+        if let Some(site) = &plan.site
+            && request.status == RunnerJobStatus::Passed
+        {
+            request.site = Some(self.site(site).await);
+        }
         Ok(request)
+    }
+
+    /// Uploads the project's site. The build passed, so a failure is only reported.
+    async fn site(&self, site: &SiteBuild) -> SiteExport {
+        let file = self.files.join(SITE_NAR);
+        let mut export = self.session.export_site(site, &file).await;
+        if let SiteExport::Sent { .. } = export {
+            let kind = RunnerFileKind::SiteNar;
+            let sent = self.client.upload_file(self.job, kind, SITE_NAR, &file);
+            if let Err(error) = sent.await {
+                let error = format!("{error:#}");
+                export = SiteExport::Failed { error };
+            }
+        }
+        if let SiteExport::Failed { error } = &mut export {
+            keep_end(error, MAX_SITE_ERROR_BYTES);
+        }
+        export
     }
 
     /// Sends `packages` and their closures to the project's binary cache. The build passed, so a failure
