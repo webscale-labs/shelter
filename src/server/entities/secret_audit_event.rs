@@ -24,14 +24,15 @@ pub struct Model {
     /// Lowercase header name (HTTP), `"ssh_sign"` (SSH agent), `"file_mount"` (File secret), or
     /// `"use_unknown"`: a run had it that never said what it used. `"app_start"`: an app got it, with a row for
     /// each day, commit and environment. `"secret_set"`, `"secret_replaced"` and `"secret_deleted"`: `actor_id`
-    /// did that.
+    /// did that. `"preview_allowed"` and `"preview_withdrawn"`: they allowed it for the preview of `commit_id`, or
+    /// took that back.
     pub action: String,
     pub hit_count: i64,
     pub created_at: DateTimeUtc,
     /// Who changed the secret.
     #[sea_orm(indexed)]
     pub actor_id: Option<UserId>,
-    /// Of the app that got the secret.
+    /// Of the app that got the secret, or for which someone allowed it.
     pub commit_id: Option<String>,
     /// That of a secret of apps.
     pub environment: Option<AppEnvironment>,

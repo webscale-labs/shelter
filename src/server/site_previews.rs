@@ -8,7 +8,8 @@
 //! server wrote a commit.
 //!
 //! An app gets the secrets of previews only if someone with a role now made each push to the proposal so far
-//! ([`all_pushed`]): on top of an outsider's commits, a push lets their program run, but gives it nothing.
+//! ([`all_pushed`]): on top of an outsider's commits, a push lets their program run, but gives it nothing. A
+//! maintainer can allow that to exactly the commit that they were shown ([`allow_preview_data`]).
 //!
 //! A preview, like production, also waits if everyone could open it and it may hold the source of a private
 //! input, until a maintainer who can read the input allows it by name ([`publish_site`]).
@@ -23,17 +24,19 @@ use treat::axum::http::StatusCode;
 use treat::extract::Extract;
 
 use crate::AppState;
+use crate::server::app_access::{self, Allowed};
 use crate::server::auth::SignedIn;
 use crate::server::ci_automation::{BUILD_SYSTEM, local_system};
 use crate::server::ci_shelter_pins::OutputAudience;
 use crate::server::db::write_txn;
 use crate::server::entities::{project, user};
-use crate::server::enums::ProposalSourceKind;
+use crate::server::enums::{AppEnvironment, ProposalSourceKind};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
 use crate::server::projects::can_maintain;
-use crate::server::proposals::dto::{NextPreview, OnlinePreview, SitePreview};
+use crate::server::proposals::dto::{NextPreview, OnlinePreview, PreviewData, SitePreview};
 use crate::server::query::{column, scalar, statement};
+use crate::server::secrets::{self, SecretChange};
 use crate::server::sites::{
     self, Address, ClosingInputs, HostingSettings, NO_ROOM, OPEN, ProjectSites, SiteApp,
     SiteDeploymentState, closed_input, closes, maintained, no_site,
@@ -114,22 +117,54 @@ fn pushed(commit: &str) -> String {
     )
 }
 
-/// An SQL condition: [`pushed`], and the same goes for whatever the proposal of the environment `e` had so far,
-/// each time from someone who has a role now, too. If nobody knows who moved it, or if this server did, nobody
-/// did. Only a merge into trunk doesn't count, as it brings nothing but what is there: another bookmark can have
-/// the commits of outsiders. After a failure, the next push records what someone else opened, so the first one has
-/// to be of the author.
+/// An SQL condition: [`pushed`], and no revision that the proposal of the environment `e` had so far is
+/// [`from_outside`].
 pub(super) fn all_pushed(commit: &str) -> String {
     format!(
         "({} AND NOT EXISTS (SELECT 1 FROM proposal_revisions had
              JOIN proposals opened ON opened.id = had.proposal_id
-             WHERE had.proposal_id = e.proposal_id
-                 AND NOT (had.\"trigger\" = 'group_merged' AND opened.to_bookmark = p.default_bookmark)
-                 AND NOT ({} AND {} AND (had.version > 1 OR had.actor_id = opened.author_id))))",
+             WHERE had.proposal_id = e.proposal_id AND {}))",
         pushed(commit),
+        from_outside()
+    )
+}
+
+/// An SQL condition: nobody who has a role in the project `p` now moved the proposal `opened` to its revision
+/// `had`, or nobody who has one pushed that. If nobody knows who it was, or if it was this server, nobody did.
+/// Only a merge into trunk doesn't count, as it brings nothing but what is there: another bookmark can have the
+/// commits of outsiders. After a failure, the next push records what someone else opened, so the first one has to
+/// be of the author.
+fn from_outside() -> String {
+    format!(
+        "(NOT (had.\"trigger\" = 'group_merged' AND opened.to_bookmark = p.default_bookmark)
+             AND NOT ({} AND {} AND (had.version > 1 OR had.actor_id = opened.author_id)))",
         has_role("had.actor_id"),
         pushed("had.head_commit_id")
     )
+}
+
+/// Why the proposal of `deployment` is not [`all_pushed`]: the users without a role who pushed to it, and whether
+/// there are changes that they didn't push.
+pub(super) async fn outsiders(
+    db: &impl ConnectionTrait,
+    deployment: i64,
+) -> Result<(Vec<String>, bool), DbErr> {
+    let sql = format!(
+        "SELECT DISTINCT outsider.username
+         FROM site_deployments d JOIN site_environments e ON e.id = d.environment_id
+             JOIN projects p ON p.id = e.project_id
+             JOIN proposals opened ON opened.id = e.proposal_id
+             JOIN proposal_revisions had ON had.proposal_id = opened.id AND {}
+             LEFT JOIN users outsider ON outsider.id IN (
+                 SELECT had.actor_id UNION ALL SELECT push.user_id FROM site_pushes push
+                 WHERE push.project_id = p.id AND push.commit_id = had.head_commit_id) AND NOT {}
+         WHERE d.id = ? ORDER BY outsider.username",
+        from_outside(),
+        has_role("outsider.id")
+    );
+    let found: Vec<Option<String>> = column(db, sql, [deployment.into()]).await?;
+    let unknown = found.is_empty() || found.contains(&None);
+    Ok((found.into_iter().flatten().collect(), unknown))
 }
 
 /// An SQL condition: a maintainer approved the commit of the deployment `d` for its environment, or it is
@@ -314,6 +349,13 @@ pub(crate) async fn of_proposal(
         Some(viewer) => can_maintain(&state.db, &project.id, viewer).await?,
         None => false,
     };
+    let data_of = async |deployment: i64, is_app: bool| -> ApiResult<Option<PreviewData>> {
+        let Some(maintainer) = viewer.filter(|_| can_maintain && is_app) else {
+            return Ok(None);
+        };
+        let data = app_access::preview_data(&state.db, maintainer, deployment).await?;
+        Ok(data.map(|(data, _)| data))
+    };
     let mut preview = SitePreview {
         online: None,
         next: None,
@@ -335,6 +377,7 @@ pub(crate) async fn of_proposal(
                 };
                 preview.online = Some(OnlinePreview {
                     url: domains.url(Address::Preview(&row.label)),
+                    data: data_of(deployment, app.is_some()).await?,
                     commit_id: row.commit_id,
                     app,
                 });
@@ -358,6 +401,7 @@ pub(crate) async fn of_proposal(
             needs_approval: row.waiting && !(row.trusted && row.closed),
             private_inputs: inputs.named,
             hidden_inputs: inputs.hidden,
+            data: data_of(row.id, row.waiting && row.is_app).await?,
         });
     }
     Ok(Some(preview))
@@ -499,6 +543,11 @@ impl Waiting {
     }
 }
 
+fn unreadable_inputs() -> ApiError {
+    let text = "Contains private inputs that you can't read.";
+    ApiError::new(StatusCode::FORBIDDEN, "private_inputs", text)
+}
+
 fn ended() -> ApiError {
     ApiError::conflict("preview_ended", "This preview has ended.")
 }
@@ -603,11 +652,7 @@ pub(crate) async fn publish(
     let (private, open) = (&waiting.private_inputs, &waiting.open_inputs);
     let closing = ClosingInputs::of(&txn, Some(user), &project.id, private, open).await?;
     if closing.hidden {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "private_inputs",
-            "Contains private inputs that you can't read.",
-        ));
+        return Err(unreadable_inputs());
     }
     if closing.named != inputs {
         let text = "The private inputs of the site changed. Look at them again.";
@@ -633,6 +678,171 @@ pub(crate) async fn publish(
     tracing::info!(project = path, deployment, ?inputs, user = %user.id, "published private inputs");
     sites::changed(state, &project.id).await?;
     sites::sites_of(state, user, &project).await
+}
+
+/// Lets the app of `commit`, a preview of proposal `#number`, use the secrets `names` of previews, and no other. The
+/// maintainer was shown them with `private_inputs`, all of which they have to be able to read. It says nothing of
+/// any other commit, and doesn't put this one online.
+#[treat::rpc(browser)]
+pub async fn allow_preview_data(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    number: i64,
+    commit: String,
+    names: Vec<String>,
+    private_inputs: Vec<String>,
+) -> ApiResult<()> {
+    let shown = Shown {
+        names: &names,
+        private_inputs: &private_inputs,
+    };
+    allow_data(state, viewer.user(), &path, number, &commit, shown).await
+}
+
+/// What a maintainer was shown before they allowed it.
+pub(crate) struct Shown<'a> {
+    pub names: &'a [String],
+    pub private_inputs: &'a [String],
+}
+
+pub(crate) async fn allow_data(
+    state: &AppState,
+    user: &user::Model,
+    path: &str,
+    number: i64,
+    commit: &str,
+    shown: Shown<'_>,
+) -> ApiResult<()> {
+    #[derive(FromQueryResult)]
+    struct Preview {
+        id: i64,
+        environment_id: i64,
+    }
+    let project = maintained(state, user, path).await?;
+    if state.hosting.is_none() {
+        return Err(no_site());
+    }
+    let txn = write_txn(&state.db).await?;
+    // What is online may be older than the head.
+    let sql = format!(
+        "SELECT d.id, d.environment_id FROM site_deployments d
+             JOIN site_environments e ON e.id = d.environment_id
+             JOIN projects p ON p.id = e.project_id AND p.site_previews
+             JOIN proposals q ON q.id = e.proposal_id AND q.state IN ('draft', 'open')
+             JOIN work_items w ON w.id = q.work_item_id
+         WHERE e.project_id = ? AND w.scoped_id = ? AND d.commit_id = ?
+             AND (d.id IS e.active_id OR (d.state = 'waiting' AND d.commit_id = {}))
+         ORDER BY d.id DESC LIMIT 1",
+        head("q.id")
+    );
+    let of = [project.id.as_str().into(), number.into(), commit.into()];
+    let preview = Preview::find_by_statement(statement(sql, of));
+    let changed = || {
+        let text = "What this preview can use changed. Look at it again.";
+        ApiError::conflict("stale_state", text)
+    };
+    let preview = preview.one(&txn).await?.ok_or_else(changed)?;
+    let data = app_access::preview_data(&txn, user, preview.id).await?;
+    let (data, allowed) = data.ok_or_else(changed)?;
+    if data.hidden_inputs {
+        return Err(unreadable_inputs());
+    }
+    if data.untrusted_build {
+        let text = "A runner built this preview that may not have secrets.";
+        return Err(ApiError::conflict("untrusted_build", text));
+    }
+    if data.names != shown.names || data.private_inputs != shown.private_inputs {
+        return Err(changed());
+    }
+    // Another maintainer was faster.
+    if data.allowed == data.names {
+        return Ok(());
+    }
+    let allow =
+        "UPDATE site_deployments SET allowed_access = ? WHERE environment_id = ? AND commit_id = ?";
+    let of = [
+        serde_json::json!(allowed).to_string().into(),
+        preview.environment_id.into(),
+        commit.into(),
+    ];
+    txn.execute_raw(statement(allow, of)).await?;
+    let change = SecretChange::Allowed(commit);
+    note_change(&txn, &project.id, &data.names, change, &user.id).await?;
+    txn.commit().await?;
+    tracing::info!(project = path, number, commit, secrets = ?data.names, user = %user.id, "allowed preview data");
+    sites::changed(state, &project.id).await
+}
+
+/// Takes back what a maintainer allowed `commit` of proposal `#number`. Its app stops.
+#[treat::rpc(browser)]
+pub async fn withdraw_preview_data(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    number: i64,
+    commit: String,
+) -> ApiResult<()> {
+    withdraw_data(state, viewer.user(), &path, number, &commit).await
+}
+
+pub(crate) async fn withdraw_data(
+    state: &AppState,
+    user: &user::Model,
+    path: &str,
+    number: i64,
+    commit: &str,
+) -> ApiResult<()> {
+    #[derive(FromQueryResult)]
+    struct Word {
+        environment_id: i64,
+        allowed_access: String,
+    }
+    let project = maintained(state, user, path).await?;
+    if state.hosting.is_none() {
+        return Err(no_site());
+    }
+    let txn = write_txn(&state.db).await?;
+    let sql = "SELECT d.environment_id, d.allowed_access FROM site_deployments d
+                   JOIN site_environments e ON e.id = d.environment_id
+                   JOIN proposals q ON q.id = e.proposal_id JOIN work_items w ON w.id = q.work_item_id
+               WHERE e.project_id = ? AND w.scoped_id = ? AND d.commit_id = ?
+                   AND d.allowed_access IS NOT NULL LIMIT 1";
+    let of = [project.id.as_str().into(), number.into(), commit.into()];
+    let word = Word::find_by_statement(statement(sql, of));
+    let Some(word) = word.one(&txn).await? else {
+        return Ok(());
+    };
+    let allowed: Allowed =
+        serde_json::from_str(&word.allowed_access).map_err(ApiError::internal)?;
+    let withdraw = "UPDATE site_deployments SET allowed_access = NULL
+                    WHERE environment_id = ? AND commit_id = ?";
+    let of = [word.environment_id.into(), commit.into()];
+    txn.execute_raw(statement(withdraw, of)).await?;
+    let names = "SELECT name FROM project_app_secrets
+                 WHERE id IN (SELECT value FROM json_each(?)) ORDER BY name";
+    let of = [serde_json::json!(allowed.secrets).to_string().into()];
+    let names: Vec<String> = column(&txn, names, of).await?;
+    let change = SecretChange::Withdrawn(commit);
+    note_change(&txn, &project.id, &names, change, &user.id).await?;
+    txn.commit().await?;
+    tracing::info!(project = path, number, commit, user = %user.id, "took preview data back");
+    sites::changed(state, &project.id).await
+}
+
+/// Writes a row to the audit log for each of `secrets`.
+async fn note_change(
+    txn: &impl ConnectionTrait,
+    project: &ProjectId,
+    secrets: &[String],
+    change: SecretChange<'_>,
+    user: &UserId,
+) -> Result<(), DbErr> {
+    for name in secrets {
+        let of = Some(AppEnvironment::Preview);
+        secrets::record_change(txn, project, of, name, change, user).await?;
+    }
+    Ok(())
 }
 
 /// Switches the previews of the project at `path` on or off. Off gives their addresses up. On changes nothing

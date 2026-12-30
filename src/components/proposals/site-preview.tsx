@@ -1,8 +1,10 @@
 "use client";
 
-import type { SitePreview } from "$/proposals/dto";
-import { publishSite, showPreview } from "$/site_previews";
+import * as React from "react";
+import type { PreviewData, SitePreview } from "$/proposals/dto";
+import { allowPreviewData, publishSite, showPreview, withdrawPreviewData } from "$/site_previews";
 import { ClosingInputs, FailureReason } from "@/components/site-notes";
+import { AlertDialog, AlertDialogAction, AlertDialogContent, AlertDialogFooter, AlertDialogHeader } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { shortId } from "@/lib/format";
 
@@ -53,6 +55,100 @@ export function PreviewNotice({ path, number, preview, head }: {
         </Button>
       )}
       {error && <p role="alert" className="text-destructive">{error}</p>}
+      {next.data && <DataControls key={next.commit_id} path={path} number={number} commit={next.commit_id} data={next.data} subject="It" />}
+    </div>
+  );
+}
+
+/** What the preview that is online, of `commit`, can use of the secrets of previews. */
+export function OnlineData({ commit, ...props }: Omit<DataProps, "subject">) {
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-caption">
+      <DataControls key={commit} commit={commit} {...props} subject={<>Preview of <code className="font-mono">{shortId(commit)}</code></>} />
+    </div>
+  );
+}
+
+type DataProps = {
+  path: string;
+  number: number;
+  commit: string;
+  data: PreviewData;
+  /** What the sentence calls the preview. */
+  subject: React.ReactNode;
+};
+
+/** What the preview of `commit` can use of the secrets of previews, and the ways to allow that and to take it back. */
+function DataControls({ path, number, commit, data, subject }: DataProps) {
+  const { pending, error, run } = useAction();
+  const [open, setOpen] = React.useState(false);
+  // The dialog keeps what it opened with, also if the page learns of something else meanwhile. The server refuses
+  // that if it is out of date.
+  const [shown, setShown] = React.useState({ commit, ...data });
+  const { allowed } = data;
+  const allowable = !data.untrusted_build && !data.hidden_inputs && data.names.some((name) => !allowed.includes(name));
+  const why = data.untrusted_build
+    ? ", as a runner built it that may not have them"
+    : data.hidden_inputs ? ", as it contains private inputs that you can’t read" : "";
+  return (
+    <>
+      <p className="min-w-0 wrap-anywhere">
+        {subject} {allowed.length > 0 && !data.untrusted_build ? <>can use <Names names={allowed} /></> : `gets no secrets${why}`}
+      </p>
+      {allowable && (
+        <Button type="button" size="sm" variant="secondary" disabled={pending} onClick={() => { setShown({ commit, ...data }); setOpen(true); }}>
+          Allow preview data
+        </Button>
+      )}
+      {allowed.length > 0 && (
+        <Button type="button" size="sm" variant="secondary" disabled={pending}
+          onClick={() => void run(() => withdrawPreviewData(path, number, commit))}>
+          Take back
+        </Button>
+      )}
+      {error && <p role="alert" className="text-destructive">{error}</p>}
+      <AlertDialog open={open} onOpenChange={setOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader title="Allow preview data?">
+            The app of commit <code className="font-mono">{shortId(shown.commit)}</code> can then use these secrets of
+            previews in any way, and show them to whoever opens it. This counts for no other commit.
+          </AlertDialogHeader>
+          <ul className="grid gap-1 rounded-md border px-3 py-2 text-caption">
+            {shown.names.map((name) => <li key={name} className="font-mono wrap-anywhere">{name}</li>)}
+          </ul>
+          <Outsiders names={shown.outsiders} unknown={shown.unknown_changes} />
+          {shown.private_inputs.length > 0 && (
+            <div className="text-caption"><ClosingInputs named={shown.private_inputs} hidden={false} /></div>
+          )}
+          <AlertDialogFooter pending={pending}>
+            <AlertDialogAction variant="primary" disabled={pending}
+              onClick={() => void run(() => allowPreviewData(path, number, shown.commit, shown.names, shown.private_inputs).finally(() => setOpen(false)))}>
+              Allow
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
+  );
+}
+
+function Names({ names }: { names: readonly string[] }) {
+  return names.map((name, index) => (
+    <span key={name}>{index > 0 && ", "}<code className="font-mono">{name}</code></span>
+  ));
+}
+
+/** Who changed the proposal without a role in the project, if someone did. */
+function Outsiders({ names, unknown }: { names: readonly string[]; unknown: boolean }) {
+  if (names.length === 0 && !unknown) return null;
+  return (
+    <div className="grid gap-1 text-caption">
+      {names.length > 0 && (
+        <p className="wrap-anywhere">
+          Pushed to this proposal without a role in the project: <strong>{names.join(", ")}</strong>
+        </p>
+      )}
+      {unknown && <p>Some of its changes are from Shelter itself or from someone unknown.</p>}
     </div>
   );
 }

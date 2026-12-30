@@ -1632,15 +1632,21 @@ other, and the secrets of effects are separate, also if they have the same name.
   outsider's commits, although both show the preview. An update by the server itself, such as one of pins, ends them
   too, and so does landing a part of the proposal, unless it lands in the default bookmark. A contributor who
   reviewed the commits can open a proposal of their own with them, and so vouches for them.
+* **Allow preview data** gives them to one commit anyway. Maintainers find it in the proposal, once its app was built.
+  It names the secrets and who pushed without a role, and counts for that commit and those secrets only: neither for
+  the next push, nor for a secret that is saved later, also under the name of one that was deleted. For a private input, the maintainer has to be able to read it.
+  **Take back** stops the app within 20 seconds. Review the commit first: it can send visitors what it gets.
 * As for production, this server has to have built it, or a runner that [may run effects](#who-answers-for-a-runner)
   when its job ends. A preview from any other runner has no secrets until such a one checks the proposal again.
 * A preview also starts without them, and its log says what is missing. So a program must not take a missing key for
   "no sign-in needed". Each preview has `SHELTER_PREVIEW=1`, so that it can use example data.
 * **To replace a value**, save the new one, wait until the app has stopped, which takes up to 20 seconds, and then
-  revoke the old one where it came from. Old values are not kept: a rollback gets the ones of today.
+  revoke the old one where it came from. Old values are not kept: a rollback gets the ones of today. A preview that
+  was allowed the old value gets the new one, too. If it is the reason, press **Take back** first.
 * The log shows `***` for a value, as for [effects](#effects-and-deployments). That stops accidents, but not a program that
   writes it in another way.
-* The audit log in the settings says who changed a secret, and which commits got it, with one row for the starts of a day.
+* The audit log in the settings says who changed a secret, who allowed it for which preview, and which commits got it,
+  with one row for the starts of a day.
 * An HTTP secret can be saved, but no app gets it yet, as apps have no network. One that names it fails in production.
 
 **Starts and stops**

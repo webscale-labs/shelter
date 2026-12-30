@@ -68,6 +68,7 @@ use crate::server::settings::{
     self, ProjectDeletionForm, ProjectVisibilityForm, RenameProjectForm,
 };
 use crate::server::settings_wiki::{self, SaveWikiSettings};
+use crate::server::site_previews;
 use crate::server::ssh_ca::{ProjectDeploySettingsView, UpdateProjectDeploySettings};
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::{IssueId, ProjectCollaboratorId, ProjectId, UserId, WorkItemId};
@@ -1188,6 +1189,8 @@ async fn every_other_rpc_hides_a_private_project() {
             scip_index::scip_references(path(), id(), none(), none());
             scip_index::scip_project_status(path());
             scip_index::upsert_scip_package_override(path(), none(), none(), "alice/other".into());
+            site_previews::allow_preview_data(path(), 1, id(), vec!["TOKEN".into()], Vec::new());
+            site_previews::withdraw_preview_data(path(), 1, id());
             app_access::app_secrets(path());
             app_access::upsert_app_secret(path(), UpsertAppSecret {
                 name: "TOKEN".into(),

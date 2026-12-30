@@ -40,7 +40,7 @@ import { CHECKS, COMPLEXITY, conflictsLabel, groupCommits, groupNumber, hiddenPr
 import { ProposalChanges, ProposalEvolution, ProposalFiles } from "./review-tabs";
 import { CommitSignature } from "./signature";
 import { AppLogButton } from "@/components/site-app";
-import { PreviewLink, PreviewNotice } from "./site-preview";
+import { OnlineData, PreviewLink, PreviewNotice } from "./site-preview";
 
 type Query = { get(name: string): string | null };
 const tabs = [["conversation", "Conversation"], ["files", "Files"], ["changes", "Changes"], ["evolution", "Evolution"], ["checks", "Checks"]] as const;
@@ -130,6 +130,7 @@ export async function ProjectProposal({ request: { params, searchParams }, respo
           </div>
         </div>
         {detail.site_preview && <PreviewNotice path={path} number={item.number} preview={detail.site_preview} head={item.head_commit_id} />}
+        {detail.site_preview?.online?.data && <OnlineData path={path} number={item.number} commit={detail.site_preview.online.commit_id} data={detail.site_preview.online.data} />}
       </header>
       <nav aria-label="Proposal sections" className="flex gap-3 overflow-x-auto border-b sm:gap-4">
         {tabs.map(([tab, label]) => (

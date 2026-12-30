@@ -45,6 +45,8 @@ function auditText(entry: SecretAuditSummary): string {
     case "secret_set": return `set${where}${who}`;
     case "secret_replaced": return `replaced${where}${who}`;
     case "secret_deleted": return `removed${where}${who}`;
+    case "preview_allowed": return `allowed for the preview of ${shortId(entry.commitId ?? "")}${who}`;
+    case "preview_withdrawn": return `taken back from the preview of ${shortId(entry.commitId ?? "")}${who}`;
     case "app_start": return `given to the app of ${shortId(entry.commitId ?? "")}${where} (${entry.hitCount}×)`;
     case "use_unknown": return "available to a lost run, use unknown";
     default: return `${entry.action} → ${entry.host}:${entry.port} (${entry.hitCount}×)`;

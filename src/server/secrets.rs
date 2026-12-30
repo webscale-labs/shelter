@@ -255,7 +255,7 @@ pub struct SecretAuditSummary {
     pub created_at: DateTime<Utc>,
     /// The username of who changed the secret.
     pub actor: Option<String>,
-    /// Of the app that got the secret.
+    /// Of the app that got the secret, or for which someone allowed it.
     pub commit_id: Option<String>,
     /// That of a secret of apps.
     pub environment: Option<AppEnvironment>,
@@ -610,10 +610,14 @@ pub(crate) async fn list_audit(
 
 /// What someone did with a secret.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum SecretChange {
+pub(crate) enum SecretChange<'a> {
     Set,
     Replaced,
     Deleted,
+    /// They allowed it for the preview of this commit.
+    Allowed(&'a str),
+    /// They took that back.
+    Withdrawn(&'a str),
 }
 
 /// Writes to the audit log that `actor` changed the secret `name`, that of `environment` if it is one of apps.
@@ -623,13 +627,15 @@ pub(crate) async fn record_change(
     project: &ProjectId,
     environment: Option<AppEnvironment>,
     name: &str,
-    change: SecretChange,
+    change: SecretChange<'_>,
     actor: &UserId,
 ) -> Result<(), DbErr> {
-    let action = match change {
-        SecretChange::Set => "secret_set",
-        SecretChange::Replaced => "secret_replaced",
-        SecretChange::Deleted => "secret_deleted",
+    let (action, commit) = match change {
+        SecretChange::Set => ("secret_set", None),
+        SecretChange::Replaced => ("secret_replaced", None),
+        SecretChange::Deleted => ("secret_deleted", None),
+        SecretChange::Allowed(commit) => ("preview_allowed", Some(commit.to_owned())),
+        SecretChange::Withdrawn(commit) => ("preview_withdrawn", Some(commit.to_owned())),
     };
     secret_audit_event::ActiveModel {
         id: Set(SecretAuditId::new()),
@@ -643,7 +649,7 @@ pub(crate) async fn record_change(
         hit_count: Set(1),
         created_at: Set(Utc::now()),
         actor_id: Set(Some(actor.clone())),
-        commit_id: Set(None),
+        commit_id: Set(commit),
         environment: Set(environment),
     }
     .insert(txn)

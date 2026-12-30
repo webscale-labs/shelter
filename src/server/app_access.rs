@@ -8,7 +8,7 @@
 //! A program keeps what it got when it started. So each run of an app has a [`Stamp`], and ends once the app
 //! would get something else.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use anyhow::Context as _;
@@ -18,6 +18,7 @@ use sea_orm::{
     EntityTrait as _, FromQueryResult, IntoActiveModel as _, QueryFilter as _, QueryOrder as _,
     Set,
 };
+use serde::{Deserialize, Serialize};
 use shelter_effects::app::{App, Provided, is_secret_name};
 use treat::extract::Extract;
 
@@ -28,11 +29,12 @@ use crate::server::db::write_txn;
 use crate::server::entities::{project, project_app_secret, secret_audit_event, user};
 use crate::server::enums::{AppEnvironment, ProjectSecretKind};
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::proposals::dto::PreviewData;
 use crate::server::query::{column, scalar, statement};
 use crate::server::secrets::{self, SecretChange, SecretVault};
 use crate::server::site_apps;
-use crate::server::site_previews::all_pushed;
-use crate::server::sites::{self, closed_input};
+use crate::server::site_previews::{self, all_pushed};
+use crate::server::sites::{self, ClosingInputs, closed_input};
 use crate::server::typeid::{ProjectAppSecretId, ProjectId, SecretAuditId};
 
 /// The names of secrets that the apps of a project can have.
@@ -56,21 +58,27 @@ type Askers = (String, Vec<sea_orm::Value>);
 
 /// The apps of the `deployments`, a JSON list of IDs.
 ///
-/// A preview gets its secrets only if [`all_pushed`], whoever approved it. And only if everyone may read what it
-/// was built from, as someone could else make it show an input that they can't read. And only from a builder that
-/// may have secrets, as production.
+/// A preview gets its secrets only if [`all_pushed`], whoever approved it, and only if everyone may read what it
+/// was built from, as someone could else make it show an input that they can't read. Or it gets those that a
+/// maintainer [`Allowed`] its commit. Either way only from a builder that may have secrets, as production.
 fn deployed(deployments: String) -> Askers {
     let sql = format!(
         "SELECT d.id, e.project_id, d.commit_id,
              CASE WHEN e.proposal_id IS NULL THEN 'production' ELSE 'preview' END AS environment,
              coalesce(json_extract(d.app, '$.secrets'), '[]') AS names,
              e.proposal_id IS NULL OR {} AS pushed, e.proposal_id IS NULL OR NOT {} AS open,
-             e.proposal_id IS NULL OR d.trusted_build AS built
+             e.proposal_id IS NULL OR d.trusted_build AS built,
+             CASE WHEN d.allowed_access IS NULL OR {} THEN '[]'
+                 ELSE json_extract(d.allowed_access, '$.secrets') END AS allowed
          FROM site_deployments d JOIN site_environments e ON e.id = d.environment_id
              JOIN projects p ON p.id = e.project_id
          WHERE d.id IN (SELECT value FROM json_each(?))",
         all_pushed("d.commit_id"),
-        closed_input("d.private_inputs")
+        closed_input("d.private_inputs"),
+        closed_input(
+            "(SELECT json_group_array(value) FROM json_each(d.private_inputs)
+              WHERE value NOT IN (SELECT value FROM json_each(d.allowed_access, '$.inputs')))"
+        )
     );
     (sql, vec![deployments.into()])
 }
@@ -87,7 +95,7 @@ impl Version {
             Self::Trunk { project, commit } => {
                 let sql =
                     "SELECT 0 AS id, ? AS project_id, ? AS commit_id, 'production' AS environment,
-                               ? AS names, 1 AS pushed, 1 AS open, 1 AS built";
+                               ? AS names, 1 AS pushed, 1 AS open, 1 AS built, '[]' AS allowed";
                 let names = serde_json::json!(app.secrets).to_string();
                 let of = [project.as_str(), commit, &names];
                 (sql.to_owned(), of.map(Into::into).into())
@@ -100,11 +108,43 @@ impl Version {
 fn given(askers: &str, columns: &str) -> String {
     format!(
         "SELECT {columns} FROM ({askers}) a JOIN project_app_secrets s
-             ON a.pushed AND a.open AND a.built
+             ON a.built AND ((a.pushed AND a.open) OR s.id IN (SELECT value FROM json_each(a.allowed)))
                  AND s.project_id = a.project_id AND s.environment = a.environment
                  AND s.name IN (SELECT value FROM json_each(a.names))
          ORDER BY s.name"
     )
+}
+
+/// A secret that an app names, in one environment.
+#[derive(FromQueryResult)]
+struct Named {
+    id: ProjectAppSecretId,
+    name: String,
+    kind: ProjectSecretKind,
+}
+
+/// Those of the secrets `names`, a JSON list, that `project` has in `environment`, by name.
+async fn named(
+    db: &impl ConnectionTrait,
+    project: &ProjectId,
+    environment: AppEnvironment,
+    names: &str,
+) -> Result<Vec<Named>, DbErr> {
+    let sql = "SELECT id, name, kind FROM project_app_secrets
+               WHERE project_id = ? AND environment = ? AND name IN (SELECT value FROM json_each(?))
+               ORDER BY name";
+    let of = [project.as_str(), environment.into(), names].map(Into::into);
+    Named::find_by_statement(statement(sql, of)).all(db).await
+}
+
+/// What a maintainer allowed one commit of a preview, as `site_deployments.allowed_access` has it.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Allowed {
+    /// The secrets that they were shown. One that is deleted and saved again is another one, whatever its name.
+    pub secrets: Vec<ProjectAppSecretId>,
+    /// The private inputs that they were shown, as `site_deployments.private_inputs` has them. With another one
+    /// that not everyone may read, the commit gets nothing.
+    pub inputs: Vec<String>,
 }
 
 /// The secrets that an app got, each with its version.
@@ -175,9 +215,22 @@ struct Asker {
     project_id: ProjectId,
     commit_id: String,
     environment: AppEnvironment,
+    names: String,
     pushed: bool,
     open: bool,
     built: bool,
+    allowed: String,
+}
+
+impl Asker {
+    async fn find(
+        db: &impl ConnectionTrait,
+        askers: &str,
+        values: Vec<sea_orm::Value>,
+    ) -> anyhow::Result<Self> {
+        let asker = Self::find_by_statement(statement(askers, values));
+        (asker.one(db).await?).context("the deployment of the app is gone")
+    }
 }
 
 /// What an app gets when it starts.
@@ -213,9 +266,7 @@ pub async fn take(
     }
     let txn = write_txn(db).await?;
     let (askers, values) = version.asker(app);
-    let asker = Asker::find_by_statement(statement(&*askers, values.clone()));
-    let asker = asker.one(&txn).await?;
-    let asker = asker.context("the deployment of the app is gone")?;
+    let asker = Asker::find(&txn, &askers, values.clone()).await?;
     if asker.environment == AppEnvironment::Production {
         let asking = match version {
             Version::Trunk { .. } => Asking::Trunk,
@@ -225,16 +276,13 @@ pub async fn take(
             return Ok(Err(refusal));
         }
     }
+    let known = named(&txn, &asker.project_id, asker.environment, &asker.names).await?;
     let sql = given(&askers, "s.id, s.version, s.name, s.kind, s.ciphertext");
     let secrets = Secret::find_by_statement(statement(sql, values));
     let mut stamp = Stamp::default();
-    let mut missing = app.secrets.clone();
-    let mut offline = BTreeSet::new();
     for secret in secrets.all(&txn).await? {
         stamp.0.push((secret.id, secret.version));
-        missing.remove(&secret.name);
         if secret.kind != ProjectSecretKind::File {
-            offline.insert(secret.name);
             continue;
         }
         let row = bound_to(&asker.project_id, asker.environment, &secret.name);
@@ -244,13 +292,14 @@ pub async fn take(
     }
     txn.commit().await?;
     access.stamp = Some(stamp);
+    let some = asker.allowed != "[]";
     let refusals = [
         (
-            asker.pushed,
+            asker.pushed || some,
             "not every push to its proposal is by someone with a role in the project",
         ),
         (
-            asker.open,
+            asker.open || some,
             "not everyone may read all that it was built from",
         ),
         (asker.built, "a runner built it that may not have them"),
@@ -258,17 +307,80 @@ pub async fn take(
     let refusals = refusals.iter().filter(|(fine, _)| !fine);
     let refusals = refusals.map(|(_, why)| format!("This preview gets no secrets, as {why}."));
     access.notes.extend(refusals);
-    if access.notes.is_empty() && !missing.is_empty() {
-        let missing = listed(missing.iter().map(String::as_str));
-        let note = format!("Previews have no value for {missing}.");
-        access.notes.push(note);
-    }
-    if !offline.is_empty() {
-        let offline = listed(offline.iter().map(String::as_str));
-        let note = format!("{NO_NETWORK} The app starts without {offline}.");
-        access.notes.push(note);
+    if access.notes.is_empty() {
+        let is_known = |name: &&String| known.iter().any(|secret| secret.name == **name);
+        let unknown = app.secrets.iter().filter(|name| !is_known(name));
+        let (files, online): (Vec<&Named>, _) =
+            (known.iter()).partition(|secret| secret.kind == ProjectSecretKind::File);
+        let got = &access.provided.files;
+        let refused = files
+            .iter()
+            .filter(|secret| !got.contains_key(&secret.name));
+        let refused = listed(refused.map(|secret| &*secret.name));
+        let online = listed(online.iter().map(|secret| &*secret.name));
+        let notes = [
+            (
+                "Previews have no value for",
+                listed(unknown.map(String::as_str)),
+            ),
+            ("No maintainer allowed this preview", refused),
+            (&*format!("{NO_NETWORK} The app starts without"), online),
+        ];
+        let notes = notes.iter().filter(|(_, names)| !names.is_empty());
+        access.notes = notes
+            .map(|(what, names)| format!("{what} {names}."))
+            .collect();
     }
     Ok(Ok(access))
+}
+
+/// The preview data of `deployment`, one of a proposal, as the maintainer `viewer` sees it, and the word that allows
+/// it. `None` if its app needs none that previews have and that an app can get, or gets it without a word of anyone.
+pub(super) async fn preview_data(
+    db: &impl ConnectionTrait,
+    viewer: &user::Model,
+    deployment: i64,
+) -> ApiResult<Option<(PreviewData, Allowed)>> {
+    let (askers, values) = deployed(serde_json::json!([deployment]).to_string());
+    let asker = Asker::find(db, &askers, values).await;
+    let asker = asker.map_err(ApiError::internal)?;
+    if asker.pushed && asker.open {
+        return Ok(None);
+    }
+    let project = &asker.project_id;
+    let mut secrets = named(db, project, asker.environment, &asker.names).await?;
+    // Without a network, no app gets another one.
+    secrets.retain(|secret| secret.kind == ProjectSecretKind::File);
+    if secrets.is_empty() {
+        return Ok(None);
+    }
+    let allowed: Vec<ProjectAppSecretId> =
+        serde_json::from_str(&asker.allowed).map_err(ApiError::internal)?;
+    let names = secrets.iter().map(|secret| secret.name.clone()).collect();
+    let is_allowed = |secret: &&Named| allowed.contains(&secret.id);
+    let allowed = secrets.iter().filter(is_allowed);
+    let allowed = allowed.map(|secret| secret.name.clone()).collect();
+    let inputs = "SELECT private_inputs FROM site_deployments WHERE id = ?";
+    let inputs: Option<String> = scalar(db, inputs, [deployment.into()]).await?;
+    let inputs = inputs.unwrap_or_default();
+    let inputs = ClosingInputs::of(db, Some(viewer), project, &inputs, "[]").await?;
+    let mut data = PreviewData {
+        names,
+        allowed,
+        outsiders: Vec::new(),
+        unknown_changes: false,
+        private_inputs: inputs.named,
+        hidden_inputs: inputs.hidden,
+        untrusted_build: !asker.built,
+    };
+    if !asker.pushed {
+        (data.outsiders, data.unknown_changes) = site_previews::outsiders(db, deployment).await?;
+    }
+    let word = Allowed {
+        secrets: secrets.into_iter().map(|secret| secret.id).collect(),
+        inputs: inputs.ids,
+    };
+    Ok(Some((data, word)))
 }
 
 /// What the value of a secret of apps is encrypted for: its row, and no other one.
@@ -340,21 +452,8 @@ pub async fn refusal(
     if app.secrets.is_empty() {
         return Ok(None);
     }
-    #[derive(FromQueryResult)]
-    struct Allowed {
-        name: String,
-        kind: ProjectSecretKind,
-    }
-    let sql = "SELECT name, kind FROM project_app_secrets
-               WHERE project_id = ? AND environment = ? AND name IN (SELECT value FROM json_each(?))";
-    let of = [
-        project.as_str().into(),
-        <&str>::from(AppEnvironment::Production).into(),
-        serde_json::json!(app.secrets).to_string().into(),
-    ];
-    let allowed = Allowed::find_by_statement(statement(sql, of))
-        .all(db)
-        .await?;
+    let names = serde_json::json!(app.secrets).to_string();
+    let allowed = named(db, project, AppEnvironment::Production, &names).await?;
     let is_missing = |name: &&String| !allowed.iter().any(|secret| secret.name == **name);
     let missing: Vec<String> = (app.secrets.iter().filter(is_missing))
         .map(|name| format!("`{name}`"))
@@ -583,6 +682,8 @@ pub(crate) async fn upsert(
     let of = Some(input.environment);
     secrets::record_change(&txn, &project.id, of, name, change, &caller.id).await?;
     txn.commit().await?;
+    // A proposal says what its preview can use.
+    state.live.touch(&project.path).await;
     AppSecretSummary::of(saved)
 }
 
@@ -608,6 +709,7 @@ pub(crate) async fn delete(
     let (of, change) = (Some(environment), SecretChange::Deleted);
     secrets::record_change(&txn, &project.id, of, name, change, &caller.id).await?;
     txn.commit().await?;
+    state.live.touch(&project.path).await;
     Ok(true)
 }
 

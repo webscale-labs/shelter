@@ -135,6 +135,8 @@
 //! | `POST sites/rollback` | `{ "deployment": 12 }` | puts an older deployment online (`404 deployment_not_found`, `409 private_inputs` if everyone may open the site and not all its inputs, `409 no_apps` if it is an app and this server runs none, `409 missing_secrets` if it can't get its secrets) |
 //! | `POST sites/deploy` | — | starts the checks of trunk, which build its site and put it online (`409 ci_busy` while they run, `400 no_trusted_runner` if no runner may build it) |
 //! | `POST sites/restart` | `{}` or `{ "proposal": 7 }` | stops the app of production or of a preview and ends its pause; its next visitor starts it (`404 app_not_found`, `409 no_apps`) |
+//! | `POST sites/allow-data` | `{ "proposal": 7, "commit": "…", "names": ["KEY"], "private_inputs": [] }` | lets the preview of that commit use these secrets of previews. Both lists are those of its `data` in `GET proposals/7`, or the answer is `409 stale_state` (`403 private_inputs` if the caller can't read all of them, `409 untrusted_build` if a runner built it that may have no secrets) |
+//! | `POST sites/withdraw-data` | `{ "proposal": 7, "commit": "…" }` | takes that back, and stops the app |
 //!
 //! The secrets of a project's apps ([`app_access`](crate::server::app_access)) need a maintainer
 //! (`403 forbidden`). An `environment` is `production` or `preview`:
@@ -240,6 +242,7 @@ use crate::server::repo::job::MERGES_BUSY;
 use crate::server::repo::merges;
 use crate::server::scip_index;
 use crate::server::secrets::{self, UpsertProjectSecret};
+use crate::server::site_previews::{self, Shown};
 use crate::server::sites::{self, Which};
 use crate::server::ssh_ca;
 use crate::server::storage::ProjectPath;
@@ -925,6 +928,38 @@ async fn apply(
             }
             let app: Restart = from_json(body)?;
             answer(sites::restart(state, caller, path.as_str(), Which::of(app.proposal)).await)
+        }
+        (&Method::POST, ["sites", "allow-data"]) => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Allow {
+                proposal: i64,
+                commit: String,
+                names: Vec<String>,
+                private_inputs: Vec<String>,
+            }
+            let to: Allow = from_json(body)?;
+            let shown = Shown {
+                names: &to.names,
+                private_inputs: &to.private_inputs,
+            };
+            let (path, proposal) = (path.as_str(), to.proposal);
+            site_previews::allow_data(state, caller, path, proposal, &to.commit, shown).await?;
+            let project = access::readable(&state.db, &caller.id, path).await?;
+            answer(sites::sites_of(state, caller, &project).await)
+        }
+        (&Method::POST, ["sites", "withdraw-data"]) => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Withdraw {
+                proposal: i64,
+                commit: String,
+            }
+            let of: Withdraw = from_json(body)?;
+            let (path, proposal) = (path.as_str(), of.proposal);
+            site_previews::withdraw_data(state, caller, path, proposal, &of.commit).await?;
+            let project = access::readable(&state.db, &caller.id, path).await?;
+            answer(sites::sites_of(state, caller, &project).await)
         }
         (&Method::POST, ["flake", "eval"]) => {
             let req: nix_eval::EvalAttrRestBody = from_json(body)?;

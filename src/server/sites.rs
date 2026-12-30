@@ -97,6 +97,7 @@ pub(crate) const SCHEMA: &[&str] = &[
          approved_by TEXT REFERENCES users (id) ON DELETE SET NULL,
          trusted_build INTEGER NOT NULL DEFAULT 0, -- this server built it, or a runner that might have secrets at that time
          open_inputs TEXT NOT NULL DEFAULT '[]', -- JSON: what a maintainer allowed for this commit of a preview
+         allowed_access TEXT,                 -- JSON of `Allowed`: the data that this commit of a preview gets by a maintainer's word
          created_at INTEGER NOT NULL
      )",
     "CREATE INDEX IF NOT EXISTS site_deployments_environment ON site_deployments (environment_id)",
@@ -689,45 +690,60 @@ fn is_newest(job: &str, also: &str) -> String {
 }
 
 /// An SQL condition: `deployment`, one of the environment `e` of the project `p`, does as well as what the job
-/// `j` would send, which is the same. A preview that gets none of the secrets that it needs, for its commit or
-/// for its builder, doesn't if the other one would get them. Production always gets them.
-fn is_enough(deployment: &str) -> String {
+/// `j` would send, which is the same but for its private `inputs`, an expression. A preview that needs secrets
+/// doesn't if it can't get them, for its builder or for its commit, and the other one can. Production always
+/// gets them.
+fn is_enough(deployment: &str, inputs: &str) -> String {
+    let gets = |commit: &str, inputs: &str| {
+        format!("({} AND NOT {})", all_pushed(commit), closed_input(inputs))
+    };
     format!(
         "(e.proposal_id IS NULL OR coalesce(json_array_length({deployment}.app, '$.secrets'), 0) = 0
-             OR ({deployment}.trusted_build AND {}) OR NOT ({} AND {}))",
-        all_pushed(&format!("{deployment}.commit_id")),
+             OR NOT {} OR ({deployment}.trusted_build AND ({} OR NOT {})))",
         builder_is_trusted("j"),
-        all_pushed("j.commit_id")
+        gets(
+            &format!("{deployment}.commit_id"),
+            &format!("{deployment}.private_inputs")
+        ),
+        gets("j.commit_id", inputs)
     )
 }
 
 /// Whether the newest site of `target` is `wanted`, and enough for `job`. One that its inputs close is not, as
 /// they may be gone.
 async fn is_unchanged(
-    db: &DatabaseConnection,
+    state: &AppState,
     target: &Target,
     wanted: &Wanted,
     job: &Job,
-) -> Result<bool, DbErr> {
+) -> ApiResult<bool> {
     let (Some(environment), Some(store_path)) = (target.environment(), &wanted.store_path) else {
         return Ok(false);
     };
     let sql = format!(
         "SELECT 1 FROM site_environments e JOIN site_deployments d ON d.id = {NEWEST}
-             JOIN projects p ON p.id = e.project_id JOIN sandbox_jobs j ON j.id = ?
-         WHERE e.id = ? AND NOT e.renew AND d.store_path = ? AND d.spa = ? AND d.app IS ? AND NOT {}
+             JOIN projects p ON p.id = e.project_id JOIN sandbox_jobs j ON j.id = ?1
+         WHERE e.id = ?2 AND NOT e.renew AND d.store_path = ?3 AND d.spa = ?4 AND d.app IS ?5 AND NOT {}
              AND {}",
         closes("d.private_inputs"),
-        is_enough("d")
+        is_enough("d", "?6")
     );
+    let inputs = match (target, &wanted.app) {
+        (Target::Preview(_), Some(app)) if !app.secrets.is_empty() => {
+            let audience = OutputAudience::of(state, &job.project_id, &job.commit_id).await?;
+            audience.private_inputs()
+        }
+        _ => Vec::new(),
+    };
     let same = [
         job.id.into(),
         environment.into(),
         store_path.as_str().into(),
         wanted.spa.into(),
         app_json(wanted.app.as_ref()).into(),
+        serde_json::json!(inputs).to_string().into(),
     ];
-    exists(db, sql, same).await
+    Ok(exists(&state.db, sql, same).await?)
 }
 
 /// The site that `job` uploads, if it is one that isn't deployed yet. `base` is what [`impact_manifest`] gives
@@ -758,7 +774,7 @@ pub(super) async fn plan_build(
     let Ok(wanted) = wanted else {
         return Ok(None);
     };
-    let unchanged = is_unchanged(&state.db, &target, &wanted, job).await?;
+    let unchanged = is_unchanged(state, &target, &wanted, job).await?;
     Ok((!unchanged).then_some(wanted.build))
 }
 
@@ -980,14 +996,13 @@ pub(super) async fn ingest(
         Some(Err(reason)) => Err(Some(reason)),
         None => Err(None),
     };
-    let private;
+    let audience = OutputAudience::of(state, &job.project_id, &job.commit_id).await?;
+    let private = audience.private_inputs();
+    pending.private_inputs = &private;
     let nar_id;
     let reason;
     let mut tx = match stored {
         Ok(stored) => {
-            let audience = OutputAudience::of(state, &job.project_id, &job.commit_id).await?;
-            private = audience.private_inputs();
-            pending.private_inputs = &private;
             // Whatever is written until the commit has to go through `tx`.
             let (tx, id) = match stored {
                 Stored::Site(file, size, index) => {
@@ -1223,7 +1238,7 @@ pub(super) async fn settle(
                  JOIN projects p ON p.id = e.project_id JOIN sandbox_jobs j ON j.id = d.job_id
              WHERE e.id = ? AND d.job_id = ? AND d.state = 'pending'",
             closes("n.private_inputs"),
-            is_enough("n"),
+            is_enough("n", "d.private_inputs"),
             waits()
         ),
         own(),
@@ -1301,13 +1316,16 @@ pub(super) async fn settle(
         // Under a new ID, as jobs may end in another order than they stored their sites in.
         let insert = format!(
             "INSERT INTO site_deployments (environment_id, job_id, commit_id, store_path, nar_id,
-                           spa, app, private_inputs, open_inputs, state, reason, approved_by, trusted_build,
-                           created_at)
+                           spa, app, private_inputs, open_inputs, state, reason, approved_by, allowed_access,
+                           trusted_build, created_at)
                        SELECT d.environment_id, d.job_id, d.commit_id, d.store_path, d.nar_id, d.spa, d.app,
                            d.private_inputs, d.open_inputs, ?, d.reason,
                            (SELECT a.approved_by FROM site_deployments a
                             WHERE a.environment_id = d.environment_id AND a.commit_id = d.commit_id
-                                AND a.approved_by IS NOT NULL LIMIT 1), {}, ?
+                                AND a.approved_by IS NOT NULL LIMIT 1),
+                           (SELECT a.allowed_access FROM site_deployments a
+                            WHERE a.environment_id = d.environment_id AND a.commit_id = d.commit_id
+                                AND a.allowed_access IS NOT NULL LIMIT 1), {}, ?
                        FROM site_deployments d JOIN sandbox_jobs j ON j.id = d.job_id
                        WHERE d.id = ? RETURNING id",
             builder_is_trusted("j")

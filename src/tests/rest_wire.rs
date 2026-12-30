@@ -163,6 +163,7 @@ fn responses_read_as_the_client_types() {
                 url: "https://web-7-x.example.net".into(),
                 commit_id: "ab".repeat(20),
                 app: None,
+                data: None,
             }),
             next: None,
             can_maintain: false,

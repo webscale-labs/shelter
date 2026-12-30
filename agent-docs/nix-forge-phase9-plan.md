@@ -845,12 +845,13 @@ Fixed, not options. At the start, the server raises its limit of open files as f
 
 ## Data
 
-Three columns in `site_deployments`:
+Four columns in `site_deployments`:
 
 ```sql
   app TEXT,   -- JSON of [app]: command, port, health, secrets. NULL: a site
   trusted_build INTEGER NOT NULL DEFAULT 0, -- this server built it, or a runner that might have secrets
   open_inputs TEXT NOT NULL DEFAULT '[]', -- JSON: what a maintainer allowed for this commit of a preview
+  allowed_access TEXT, -- JSON of the secrets and private inputs of "Allow preview data", for this commit. NULL: nothing
 ```
 
 | 9A has | For an app |
@@ -861,7 +862,7 @@ Three columns in `site_deployments`:
 | `shelter_site_nars.files` | `{}` |
 | `Content::Files` | next to it `Content::App { deployment, nar_id, app }` |
 
-`is_unchanged`, `settle` and `is_as_trunk` compare `app` too, so a new port alone is a change. A new deployment of the same commit keeps what a maintainer allowed for it, by **Show preview** and by **Publish anyway**.
+`is_unchanged`, `settle` and `is_as_trunk` compare `app` too, so a new port alone is a change. A new deployment of the same commit keeps what a maintainer allowed for it, by **Show preview**, **Allow preview data** and **Publish anyway**.
 
 There is no upgrade code. A database that already has 9A's tables needs this once, before the new server starts. The server adds the other new tables, columns and indexes itself.
 
@@ -869,6 +870,7 @@ There is no upgrade code. A database that already has 9A's tables needs this onc
 ALTER TABLE site_deployments ADD COLUMN app TEXT; -- not if it already ran apps
 ALTER TABLE site_deployments ADD COLUMN trusted_build INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE site_deployments ADD COLUMN open_inputs TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE site_deployments ADD COLUMN allowed_access TEXT;
 ```
 
 ## Previews and private inputs
@@ -971,14 +973,14 @@ Built: `file` secrets, in `app_access.rs`.
   * A push is a revision of the proposal. `proposal_revisions.actor_id` says who moved it, and `site_pushes` that someone with a role pushed the commit by hand. If nobody knows who it was, as when the bookmark moved while the proposal was closed, it was nobody.
   * An edit by the server, such as new pins, is no push of the one in whose name it is, as it can bring the commits of others. A merge of a part into trunk doesn't count: what stays was in the proposal, or on trunk. One into another bookmark does, as outsiders may have pushed there. The new commit itself gets nothing until someone with a role pushes.
   * Who opens a proposal of their own with an outsider's commits vouches for them.
-* A preview gets secrets only if what it runs was built by the server itself or by a runner that is trusted with secrets, by the rule of production: what counts is the end of the job (`site_deployments.trusted_build`). A runner that loses the trust later changes nothing for what is online. A check by a trusted runner replaces an untrusted build of the same app, if that needs secrets and would get them.
+* A preview gets secrets only if what it runs was built by the server itself or by a runner that is trusted with secrets, by the rule of production: what counts is the end of the job (`site_deployments.trusted_build`). A runner that loses the trust later changes nothing for what is online. A check by a trusted runner replaces an untrusted build of the same app, if that needs secrets. So does a commit that gets them, if the one that is online doesn't.
+* **Allow preview data** gives them to one commit that gets none by itself. The maintainer sees the names, who pushed without a role, and the private inputs, all of which they have to be able to read. These secrets and inputs are stored by their IDs (`allowed_access`) and count, and no later ones: another secret, also one with the name of a deleted one, or another input that became private, needs another word. A replaced value keeps the ID. If what they saw changed, the answer is `409 stale_state`. It is for what is online, which may be older than the head, and for a head that waits. It never replaces a trusted builder. **Take back** changes the stamp, which stops the app. The audit log has a row for each name, for both.
 * Each run has a stamp, the IDs and versions of the secrets that it got. The query every 5 seconds asks what the app would get now, and stops it if that is something else. So no change of a secret, role, ban or input needs code of its own.
 * The files of each environment have at most 16 KiB, checked when they are saved. The mask takes about 250 bytes of the server's memory for each, so at most 4 MiB for each app that runs. The place of an app doesn't count them.
 
 Next:
 
-* A maintainer allows an outsider's commit, or one with private inputs, the data of previews.
-* Network through `EgressPolicy`, as for effects, to hosts that the settings allow for the environment. HTTP secrets stay on the host. They can be saved, but until then production refuses them, and a preview starts without.
+* Network through `EgressPolicy`, as for effects, to hosts that the settings allow for the environment. **Allow preview data** then names them too, as `hosts` in `allowed_access`. HTTP secrets stay on the host. They can be saved, but until then production refuses them, and a preview starts without.
 * Databases for ordinary clients, through tunnels in the guest.
 
 ### 4. `/data`

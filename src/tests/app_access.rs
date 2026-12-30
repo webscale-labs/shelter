@@ -30,8 +30,8 @@ use super::{
 use crate::server::accounts::{self, AccountChange};
 use crate::server::app_access::{self, Version};
 use crate::server::ci_runners;
-use crate::server::entities::{project_app_secret, secret_audit_event};
-use crate::server::enums::ProjectRole::Contributor;
+use crate::server::entities::{project, project_app_secret, secret_audit_event};
+use crate::server::enums::ProjectRole::{Contributor, Maintainer};
 use crate::server::enums::ProjectVisibility::{Private, Public};
 use crate::server::enums::{
     AppEnvironment, ProjectSecretKind, ProposalRevisionTrigger, SecretAvailability,
@@ -571,7 +571,7 @@ impl Project {
         let sql = |what| format!("SELECT {what} FROM site_deployments WHERE state = 'waiting'");
         let id = scalar(db, sql("id"), []).await.unwrap()?;
         let paths = sql(
-            "(SELECT group_concat(p.path) FROM json_each(private_inputs) i
+            "(SELECT coalesce(group_concat(p.path), '') FROM json_each(private_inputs) i
                               JOIN projects p ON p.id = i.value)",
         );
         Some((id, scalar(db, paths, []).await.unwrap().unwrap()))
@@ -607,6 +607,486 @@ impl Project {
             false => BTreeMap::new(),
         }
     }
+
+    /// What `user` sees of the preview data of proposal `#number`: of the commit that is online, and of the head.
+    async fn data(&self, user: &TestUser, number: i64) -> [Value; 2] {
+        let detail = self.h.r.f.get(user, &format!("proposals/{number}")).await;
+        let preview = detail.ok()["site_preview"].clone();
+        ["online", "next"].map(|which| preview[which]["data"].clone())
+    }
+
+    /// The answer to `user`, who allows `commit` of proposal `#number` what they were shown.
+    async fn allow(
+        &self,
+        user: &TestUser,
+        (number, commit): (i64, &str),
+        names: &[&str],
+        inputs: &[&str],
+    ) -> (StatusCode, Value) {
+        let shown = json!({
+            "proposal": number, "commit": commit, "names": names, "private_inputs": inputs,
+        });
+        self.h.r.f.post(user, "sites/allow-data", shown).await
+    }
+
+    async fn withdraw(
+        &self,
+        user: &TestUser,
+        (number, commit): (i64, &str),
+    ) -> (StatusCode, Value) {
+        let of = json!({ "proposal": number, "commit": commit });
+        self.h.r.f.post(user, "sites/withdraw-data", of).await
+    }
+
+    /// Shows the preview of `commit`, as alice.
+    async fn show(&self, (number, commit): (i64, &str)) {
+        let (f, number) = (&self.h.r.f, i32::try_from(number).unwrap());
+        let shown = site_previews::approve(&f.state, &f.alice.user, f.path, number, commit).await;
+        shown.unwrap();
+    }
+
+    /// The rows of the audit log about what maintainers allowed, oldest first.
+    async fn words(&self) -> Vec<(String, String, Option<String>)> {
+        let mut rows = self.audit().await;
+        rows.retain(|row| row.action.starts_with("preview_"));
+        let alice = &self.h.r.f.alice.user.id;
+        let preview = Some(AppEnvironment::Preview);
+        let by_alice = |row: &secret_audit_event::Model| {
+            row.actor_id.as_ref() == Some(alice) && row.environment == preview
+        };
+        assert!(rows.iter().all(by_alice), "{rows:?}");
+        let rows = rows.into_iter();
+        rows.map(|row| (row.action, row.secret_name, row.commit_id))
+            .collect()
+    }
+
+    /// The private projects `paths` of alice.
+    async fn private(&self, paths: &[&str]) {
+        let f = &self.h.r.f;
+        for path in paths {
+            create_project(&f.app, path).await;
+            set_owner(&f.state, path, &f.alice).await;
+            set_visibility(&f.state, path, Private).await;
+        }
+    }
+}
+
+/// The `code` of a refusal.
+fn refused(answer: (StatusCode, Value), status: StatusCode, code: &str) {
+    assert_eq!((answer.0, &answer.1["code"]), (status, &json!(code)));
+}
+
+#[tokio::test]
+async fn a_maintainer_allows_one_commit_the_secrets_that_they_were_shown() {
+    let p = Project::new("alice/allows").await;
+    let f = &p.h.r.f;
+    p.save(LIVE, "KEY", "live-value").await;
+    p.save(LIVE, "ONLY_LIVE", "live-value").await;
+    p.save(TEST, "KEY", "test-value").await;
+    let trunk = p.h.configure(1, "a1", "[app]\n", None).await;
+    p.h.run().await;
+    let names = ["KEY", "LATER", "ONLY_LIVE"];
+    let (number, commit) = p.propose(&f.bob, &trunk, (2, "a2"), &names).await;
+    p.h.run().await;
+    let of = (number, &*commit);
+    let expected = |names: &[&str], allowed: &[&str]| {
+        json!({
+            "names": names, "allowed": allowed, "outsiders": ["bob"], "unknown_changes": false,
+            "private_inputs": [], "hidden_inputs": false, "untrusted_build": false,
+        })
+    };
+    let nothing = [Value::Null, Value::Null];
+    let next = [Value::Null, expected(&["KEY"], &[])];
+    assert_eq!(p.data(&f.alice, number).await, next);
+    // Who can't allow it doesn't see it, and can't call it either.
+    for user in [&f.carol, &f.bob] {
+        assert_eq!(p.data(user, number).await, nothing);
+        let answer = p.allow(user, of, &["KEY"], &[]).await;
+        refused(answer, StatusCode::FORBIDDEN, "forbidden");
+        let answer = p.withdraw(user, of).await;
+        refused(answer, StatusCode::FORBIDDEN, "forbidden");
+    }
+    let row = project::Entity::find().one(&f.state.db).await.unwrap();
+    let proposal = f.row(number).await.unwrap().proposal.id;
+    let visitor = site_previews::of_proposal(&f.state, None, &row.unwrap(), &proposal).await;
+    let visitor = visitor.unwrap().unwrap().next.unwrap();
+    assert!(visitor.waiting && visitor.data.is_none());
+
+    // Whoever shows it gives it nothing.
+    p.show(of).await;
+    let app = p.preview(number).await;
+    let vm = p.visit(&app).await;
+    assert_eq!(vm.provided.files, p.expected(false));
+    let online = [expected(&["KEY"], &[]), Value::Null];
+    assert_eq!(p.data(&f.alice, number).await, online);
+    for (names, inputs) in [
+        (&["KEY", "LATER"][..], &[][..]),
+        (&[], &[]),
+        (&["KEY"], &["alice/lib"]),
+    ] {
+        let answer = p.allow(&f.alice, of, names, inputs).await;
+        refused(answer, StatusCode::CONFLICT, "stale_state");
+    }
+    let answer = p.allow(&f.alice, (number, &trunk), &["KEY"], &[]).await;
+    refused(answer, StatusCode::CONFLICT, "stale_state");
+    assert_eq!(p.words().await, []);
+
+    // Twice is once.
+    for _ in 0..2 {
+        p.allow(&f.alice, of, &["KEY"], &[]).await.ok();
+    }
+    let row = |action: &str| (action.to_owned(), "KEY".to_owned(), Some(commit.clone()));
+    assert_eq!(p.words().await, [row("preview_allowed")]);
+    let vm = p.turns(&app, vm, true).await;
+    let note = "Previews have no value for LATER and ONLY_LIVE.\n";
+    assert!(p.log(&app).contains(note), "{}", p.log(&app));
+    let online = [expected(&["KEY"], &["KEY"]), Value::Null];
+    assert_eq!(p.data(&f.alice, number).await, online);
+
+    // What becomes allowed for previews later isn't for this commit, until someone saw that too.
+    p.save(TEST, "LATER", "later-value").await;
+    p.wait().await;
+    assert!(vm.is_there());
+    let online = [expected(&["KEY", "LATER"], &["KEY"]), Value::Null];
+    assert_eq!(p.data(&f.alice, number).await, online);
+    p.apps().restart(app.id);
+    let vm = p.turns(&app, vm, true).await;
+    for note in [
+        "No maintainer allowed this preview LATER.\n",
+        "Previews have no value for ONLY_LIVE.\n",
+    ] {
+        assert!(p.log(&app).contains(note), "{}", p.log(&app));
+    }
+    let answer = p.allow(&f.alice, of, &["KEY"], &[]).await;
+    refused(answer, StatusCode::CONFLICT, "stale_state");
+    p.allow(&f.alice, of, &["KEY", "LATER"], &[]).await.ok();
+    p.stops(&vm).await;
+    let vm = p.visit(&app).await;
+    let both = files(&[("KEY", "test-value"), ("LATER", "later-value")]);
+    assert_eq!(vm.provided.files, both);
+
+    // Another deployment of the same commit keeps it.
+    p.h.sql("UPDATE site_deployments SET trusted_build = 0")
+        .await;
+    p.check_again().await;
+    p.h.run().await;
+    p.stops(&vm).await;
+    assert_ne!(p.preview(number).await.id, app.id);
+    let app = p.preview(number).await;
+    let vm = p.visit(&app).await;
+    assert_eq!(vm.provided.files, both);
+
+    // Without the row nothing changes. Then it is taken back, once.
+    refuse(&f.state.db, "INSERT ON secret_audit_events").await;
+    let failed = p.withdraw(&f.alice, of).await.0;
+    assert_eq!(failed, StatusCode::INTERNAL_SERVER_ERROR);
+    accept(&f.state.db).await;
+    p.wait().await;
+    assert!(vm.is_there());
+    let before = p.words().await.len();
+    for _ in 0..2 {
+        p.withdraw(&f.alice, of).await.ok();
+    }
+    let words = p.words().await;
+    let names: Vec<&str> = words[before..].iter().map(|row| &*row.1).collect();
+    assert_eq!(names, ["KEY", "LATER"]);
+    assert!(
+        words[before..]
+            .iter()
+            .all(|row| row.0 == "preview_withdrawn")
+    );
+    p.turns(&app, vm, false).await;
+}
+
+/// One that a maintainer deletes, as it leaked through this preview, and that someone saves again.
+#[tokio::test]
+async fn a_new_secret_with_the_name_of_one_that_was_allowed_needs_a_word_of_its_own() {
+    let p = Project::new("alice/again").await;
+    let f = &p.h.r.f;
+    p.save(TEST, "KEY", "leaked").await;
+    let trunk = p.h.configure(1, "a1", "[app]\n", None).await;
+    p.h.run().await;
+    let (number, commit) = p.propose(&f.bob, &trunk, (2, "a2"), &["KEY"]).await;
+    p.h.run().await;
+    let of = (number, &*commit);
+    p.show(of).await;
+    p.allow(&f.alice, of, &["KEY"], &[]).await.ok();
+    let app = p.preview(number).await;
+    let vm = p.visit(&app).await;
+    assert_eq!(vm.provided.files, files(&[("KEY", "leaked")]));
+    // Another value of the same one is for whoever has it.
+    p.save(TEST, "KEY", "replaced").await;
+    p.stops(&vm).await;
+    let vm = p.visit(&app).await;
+    assert_eq!(vm.provided.files, files(&[("KEY", "replaced")]));
+
+    p.delete(TEST, "KEY").await;
+    p.stops(&vm).await;
+    assert_eq!(p.data(&f.alice, number).await, [Value::Null, Value::Null]);
+    p.save(TEST, "KEY", "test-value").await;
+    let vm = p.visit(&app).await;
+    assert_eq!(vm.provided.files, p.expected(false));
+    let [data, _] = p.data(&f.alice, number).await;
+    assert_eq!(
+        (&data["names"], &data["allowed"]),
+        (&json!(["KEY"]), &json!([]))
+    );
+    p.allow(&f.alice, of, &["KEY"], &[]).await.ok();
+    p.turns(&app, vm, true).await;
+    p.withdraw(&f.alice, of).await.ok();
+    let words = p.words().await;
+    let actions: Vec<&str> = words.iter().map(|row| &*row.0).collect();
+    assert_eq!(
+        actions,
+        ["preview_allowed", "preview_allowed", "preview_withdrawn"]
+    );
+}
+
+/// No app gets one yet, so nobody can allow one.
+#[tokio::test]
+async fn an_http_secret_is_none_that_a_maintainer_can_allow() {
+    let p = Project::new("alice/proxied").await;
+    let f = &p.h.r.f;
+    let http = json!({
+        "environment": TEST, "name": "STRIPE", "kind": "http_header", "headerName": null,
+        "allowedHosts": ["api.stripe.com"], "value": "http-value",
+    });
+    p.try_save(http).await.expect(StatusCode::CREATED);
+    let trunk = p.h.configure(1, "a1", "[app]\n", None).await;
+    p.h.run().await;
+    let (only, commit) = p.propose(&f.bob, &trunk, (2, "a2"), &["STRIPE"]).await;
+    p.h.run().await;
+    p.show((only, &commit)).await;
+    assert_eq!(p.data(&f.alice, only).await, [Value::Null, Value::Null]);
+
+    p.save(TEST, "KEY", "test-value").await;
+    let (both, commit) = p
+        .propose(&f.bob, &trunk, (3, "a3"), &["KEY", "STRIPE"])
+        .await;
+    p.h.run().await;
+    p.show((both, &commit)).await;
+    let [data, _] = p.data(&f.alice, both).await;
+    assert_eq!(data["names"], json!(["KEY"]));
+    p.allow(&f.alice, (both, &commit), &["KEY"], &[]).await.ok();
+    p.starts(both, true).await;
+    let log = p.log(&p.preview(both).await);
+    let note = "This server gives apps no network. The app starts without STRIPE.\n";
+    assert!(
+        log.contains(note) && !log.contains("No maintainer"),
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn the_next_commit_needs_a_word_of_its_own() {
+    let p = Project::new("alice/next").await;
+    let f = &p.h.r.f;
+    p.save(TEST, "KEY", "test-value").await;
+    let trunk = p.h.configure(1, "a1", "[app]\n", None).await;
+    p.h.run().await;
+    // The commit of a dialog that was open while the next one came.
+    let (number, old) = p.propose(&f.bob, &trunk, (7, "a7"), &["KEY"]).await;
+    p.h.run().await;
+    let first = p.add_to(&f.bob, ("a7", &old), (2, "a2")).await;
+    p.h.run().await;
+    let gone = p.allow(&f.alice, (number, &old), &["KEY"], &[]).await;
+    refused(gone, StatusCode::CONFLICT, "stale_state");
+    // Also before it is shown, which it doesn't do.
+    p.allow(&f.alice, (number, &first), &["KEY"], &[])
+        .await
+        .ok();
+    assert!(p.waiting().await.is_some());
+    p.show((number, &first)).await;
+    p.starts(number, true).await;
+
+    let second = p.add_to(&f.bob, ("a7", &first), (3, "a3")).await;
+    p.h.run().await;
+    // The first one is still online, and exactly what was allowed.
+    p.starts(number, true).await;
+    let [online, next] = p.data(&f.alice, number).await;
+    assert_eq!(
+        (&online["allowed"], &next["allowed"]),
+        (&json!(["KEY"]), &json!([]))
+    );
+    p.show((number, &second)).await;
+    p.starts(number, false).await;
+    let gone = p.allow(&f.alice, (number, &first), &["KEY"], &[]).await;
+    refused(gone, StatusCode::CONFLICT, "stale_state");
+    p.allow(&f.alice, (number, &second), &["KEY"], &[])
+        .await
+        .ok();
+    p.starts(number, true).await;
+    // Nor does it count in another proposal.
+    let head = Bytes::from(hex::decode(&second).unwrap());
+    p.move_to(&f.bob, Objects::new(), update("other", None, Some(&head)))
+        .await;
+    let source = json!({ "title": "other", "source": { "bookmark": "other" } });
+    let other = f.propose(&f.bob, source).await["proposal"]["number"].clone();
+    let other = other.as_i64().unwrap();
+    p.h.run().await;
+    p.show((other, &second)).await;
+    p.starts(other, false).await;
+}
+
+/// The preview of a contributor is online when an outsider pushes to the bookmark.
+#[tokio::test]
+async fn a_maintainer_can_allow_what_an_outsider_took_the_secrets_from() {
+    let p = Project::new("alice/rescue").await;
+    let f = &p.h.r.f;
+    p.save(TEST, "KEY", "test-value").await;
+    let trunk = p.h.configure(1, "a1", "[app]\n", None).await;
+    p.h.run().await;
+    let (number, first) = p.propose(&f.carol, &trunk, (2, "a2"), &["KEY"]).await;
+    p.h.run().await;
+    p.starts(number, true).await;
+    // Nothing to allow.
+    assert_eq!(p.data(&f.alice, number).await, [Value::Null, Value::Null]);
+    let answer = p.allow(&f.alice, (number, &first), &["KEY"], &[]).await;
+    refused(answer, StatusCode::CONFLICT, "stale_state");
+
+    let second = p.add_to(&f.bob, ("a2", &first), (3, "a3")).await;
+    p.h.run().await;
+    p.starts(number, false).await;
+    for data in p.data(&f.alice, number).await {
+        assert_eq!(
+            (&data["outsiders"], &data["allowed"]),
+            (&json!(["bob"]), &json!([]))
+        );
+    }
+    p.allow(&f.alice, (number, &first), &["KEY"], &[])
+        .await
+        .ok();
+    p.starts(number, true).await;
+
+    // She pushes on top, which goes online by itself.
+    let third = p.add_to(&f.carol, ("a2", &second), (4, "a4")).await;
+    p.h.run().await;
+    p.starts(number, false).await;
+    let [online, next] = p.data(&f.alice, number).await;
+    assert_eq!((&online["outsiders"], next), (&json!(["bob"]), Value::Null));
+    p.allow(&f.alice, (number, &third), &["KEY"], &[])
+        .await
+        .ok();
+    p.starts(number, true).await;
+}
+
+#[tokio::test]
+async fn who_allows_a_preview_with_private_inputs_can_read_them() {
+    let p = Project::new("alice/reads").await;
+    let f = &p.h.r.f;
+    p.save(TEST, "KEY", "test-value").await;
+    p.private(&["alice/lib", "alice/more"]).await;
+    set_visibility(&f.state, "alice/more", Public).await;
+    f.collaborate(&f.bob.user, Maintainer, false).await;
+    let trunk = p.h.configure(1, "a1", "[app]\n", None).await;
+    p.h.run().await;
+    set_visibility(&f.state, f.path, Private).await;
+    let (number, commit) = p.propose(&f.carol, &trunk, (2, "a2"), &["KEY"]).await;
+    for path in ["alice/lib", "alice/more"] {
+        p.pin(&commit, path).await;
+    }
+    p.h.run().await;
+    let of = (number, &*commit);
+    let app = p.preview(number).await;
+    let vm = p.visit(&app).await;
+    assert_eq!(vm.provided.files, p.expected(false));
+    let [data, _] = p.data(&f.alice, number).await;
+    assert_eq!(
+        (&data["private_inputs"], &data["outsiders"]),
+        (&json!(["alice/lib"]), &json!([]))
+    );
+    assert_eq!(data["unknown_changes"], false);
+    // He may not even open it.
+    assert_eq!(p.data(&f.bob, number).await, [Value::Null, Value::Null]);
+    for inputs in [&[][..], &["alice/lib"]] {
+        let answer = p.allow(&f.bob, of, &["KEY"], inputs).await;
+        refused(answer, StatusCode::FORBIDDEN, "private_inputs");
+    }
+    let answer = p.allow(&f.alice, of, &["KEY"], &[]).await;
+    refused(answer, StatusCode::CONFLICT, "stale_state");
+    p.allow(&f.alice, of, &["KEY"], &["alice/lib"]).await.ok();
+    let vm = p.turns(&app, vm, true).await;
+    // Nobody saw this one when they allowed it.
+    set_visibility(&f.state, "alice/more", Private).await;
+    let vm = p.turns(&app, vm, false).await;
+    let [data, _] = p.data(&f.alice, number).await;
+    assert_eq!(data["allowed"], json!([]));
+    let both = ["alice/lib", "alice/more"];
+    assert_eq!(data["private_inputs"], json!(both));
+    p.allow(&f.alice, of, &["KEY"], &both).await.ok();
+    let vm = p.turns(&app, vm, true).await;
+    // He can still take it back.
+    p.withdraw(&f.bob, of).await.ok();
+    p.turns(&app, vm, false).await;
+}
+
+/// To publish the inputs of an outsider's commit, and to show it, is no word about the secrets.
+#[tokio::test]
+async fn publishing_an_outsiders_preview_gives_it_no_secrets() {
+    let p = Project::new("alice/shown").await;
+    let f = &p.h.r.f;
+    p.save(TEST, "KEY", "test-value").await;
+    p.private(&["alice/lib"]).await;
+    let trunk = p.h.configure(1, "a1", "[app]\n", None).await;
+    p.h.run().await;
+    let (number, commit) = p.propose(&f.bob, &trunk, (2, "a2"), &["KEY"]).await;
+    p.pin(&commit, "alice/lib").await;
+    p.h.run().await;
+    p.publish(p.waiting().await.unwrap().0, "alice/lib").await;
+    p.show((number, &commit)).await;
+    p.starts(number, false).await;
+}
+
+/// The same app without the private input is another deployment, as that one gets the secrets.
+#[tokio::test]
+async fn a_preview_gets_its_secrets_back_with_a_commit_without_the_private_input() {
+    let p = Project::new("alice/dropped").await;
+    let f = &p.h.r.f;
+    p.save(TEST, "KEY", "test-value").await;
+    p.private(&["alice/lib"]).await;
+    let trunk = p.h.configure(1, "a1", "[app]\n", None).await;
+    p.h.run().await;
+    set_visibility(&f.state, f.path, Private).await;
+    let (number, first) = p.propose(&f.carol, &trunk, (2, "a2"), &["KEY"]).await;
+    p.pin(&first, "alice/lib").await;
+    p.h.run().await;
+    let app = p.preview(number).await;
+    let vm = p.visit(&app).await;
+    assert_eq!(vm.provided.files, p.expected(false));
+    // One that still has it changes nothing.
+    let second = p.add_to(&f.carol, ("a2", &first), (3, "a2")).await;
+    p.pin(&second, "alice/lib").await;
+    p.h.run().await;
+    assert_eq!(p.preview(number).await.id, app.id);
+    p.add_to(&f.carol, ("a2", &second), (4, "a2")).await;
+    p.h.run().await;
+    p.stops(&vm).await;
+    p.starts(number, true).await;
+}
+
+#[tokio::test]
+async fn nobody_allows_what_a_runner_without_secrets_built() {
+    let p = Project::new("alice/unbuilt").await;
+    let f = &p.h.r.f;
+    p.save(TEST, "KEY", "test-value").await;
+    let trunk = p.h.configure(1, "a1", "[app]\n", None).await;
+    p.h.run().await;
+    let (number, commit) = p.propose(&f.bob, &trunk, (2, "a2"), &["KEY"]).await;
+    let of = (number, &*commit);
+    let other = p.h.r.enroll(false).await;
+    let job = p.h.r.start(&other).await;
+    p.h.execute(&other, job, &p.h.vm).await;
+    p.show(of).await;
+    let [data, _] = p.data(&f.alice, number).await;
+    assert_eq!(data["untrusted_build"], true);
+    let answer = p.allow(&f.alice, of, &["KEY"], &[]).await;
+    refused(answer, StatusCode::CONFLICT, "untrusted_build");
+    // The next check by another one replaces it, although it gets nothing yet.
+    p.check_again().await;
+    p.h.run().await;
+    p.starts(number, false).await;
+    p.allow(&f.alice, of, &["KEY"], &[]).await.ok();
+    p.starts(number, true).await;
 }
 
 const NOT_FOR_IT: &str = "This preview gets no secrets, as not every push to its proposal is by someone with a role \

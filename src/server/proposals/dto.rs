@@ -273,6 +273,28 @@ pub struct OnlinePreview {
     pub commit_id: String,
     /// If it is an app that this server runs.
     pub app: Option<SiteApp>,
+    pub data: Option<PreviewData>,
+}
+
+/// The preview data of a commit, for maintainers: the secrets that its app needs and that it doesn't get
+/// without their word.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewData {
+    /// The names of the secrets that the app needs and that previews have.
+    pub names: Vec<String>,
+    /// Those of them that a maintainer allowed this commit.
+    pub allowed: Vec<String>,
+    /// The users without a role now who pushed to the proposal.
+    pub outsiders: Vec<String>,
+    /// Whether it has changes that this server made, or of which nobody knows who pushed them.
+    pub unknown_changes: bool,
+    /// The private inputs that not everyone may read and that the caller can, as in [`NextPreview`].
+    pub private_inputs: Vec<String>,
+    /// Whether there are others. Then the caller can't allow it.
+    pub hidden_inputs: bool,
+    /// A runner built it that may have no secrets. Then nobody can allow it.
+    pub untrusted_build: bool,
 }
 
 /// A preview of the head that waits for a maintainer, or failed.
@@ -291,4 +313,6 @@ pub struct NextPreview {
     pub private_inputs: Vec<String>,
     /// Whether there are others.
     pub hidden_inputs: bool,
+    /// If it waits.
+    pub data: Option<PreviewData>,
 }
