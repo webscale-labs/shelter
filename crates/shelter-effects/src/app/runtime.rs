@@ -15,7 +15,10 @@ use tokio::net::UnixStream;
 use tokio::sync::{Mutex, RwLock, watch};
 use tokio::time::Instant;
 
-use super::{App, AppEnd, AppOutput, AppVm, MEMORY_MIB, MEMORY_OVERHEAD_MIB, STOP_LIMIT};
+use super::{
+    App, AppEnd, AppOutput, AppVm, MEMORY_MIB, MEMORY_OVERHEAD_MIB, PREVIEW, Provided, STOP_LIMIT,
+    file_variable,
+};
 use crate::Cgroups;
 use crate::executor::empty_files;
 
@@ -25,8 +28,12 @@ const CLOSURE: &str = "/run/shelter-app";
 const IMPORT: &str =
     r#"nix --offline copy --quiet --no-check-sigs --from "file://$1" "$2" && chown agent: "$3""#;
 const HOME: &str = "/home/agent";
-/// How much of what the import says is kept.
-const MAX_IMPORT_LOG: usize = 16 << 10;
+/// Where the program finds the files of its secrets. `/run` is in the memory of the VM.
+const SECRETS: &str = "/run/secrets";
+/// Runs as root, with [`SECRETS`]: only the user of the program can read them.
+const OWN: &str = r#"chown -R agent: "$1" && chmod 0500 "$1""#;
+/// How much of what a command of Shelter in the VM says is kept.
+const MAX_COMMAND_LOG: usize = 16 << 10;
 /// For the unpacked closure, and for what the app writes.
 const SCRATCH_MIB: u64 = 2048;
 /// How many bytes of a program's output are read in a second.
@@ -73,8 +80,8 @@ impl AppRuntime {
         })
     }
 
-    /// Starts the program of `app` in the store path `package`. `unpack` writes a binary cache with the
-    /// closure of it into an empty directory, on a thread where it may block.
+    /// Starts the program of `app` in the store path `package`, with what is `provided` for it. `unpack` writes
+    /// a binary cache with the closure of it into an empty directory, on a thread where it may block.
     ///
     /// It has no time limit. If it fails or its future is dropped, nothing stays on the host. A program
     /// that can't be run is no failure here, but one that ended.
@@ -82,6 +89,7 @@ impl AppRuntime {
         &self,
         app: &App,
         package: &str,
+        provided: &Provided,
         unpack: impl FnOnce(&Path) -> anyhow::Result<()> + Send + 'static,
     ) -> anyhow::Result<RunningApp> {
         let program = app.command.first().context("the app has no program")?;
@@ -107,14 +115,8 @@ impl AppRuntime {
         let machine = Machine { sandbox, files };
         let booted = Instant::now();
 
-        let import = ["/bin/sh", "-c", IMPORT, "sh", CLOSURE, package, HOME];
-        let import = machine.sandbox.exec(import, ExecOptions::default());
-        let import = import.await?.collect(MAX_IMPORT_LOG).await?;
-        ensure!(
-            import.status.success(),
-            "import the closure: {}",
-            String::from_utf8_lossy(&import.stderr)
-        );
+        let import = [IMPORT, "sh", CLOSURE, package, HOME];
+        machine.run("import the closure", &import).await?;
         tracing::info!(
             package,
             unpack_ms = (unpacked - started).as_millis(),
@@ -123,11 +125,28 @@ impl AppRuntime {
             "imported an app"
         );
 
+        for (name, value) in &provided.files {
+            let path = format!("{SECRETS}/{name}");
+            let written = machine.sandbox.guest();
+            let written = written.write_file(&path, value.as_bytes(), Some(0o400));
+            written.await.context("write a secret")?;
+        }
+        if !provided.files.is_empty() {
+            let own = [OWN, "sh", SECRETS];
+            machine.run("hand over the secrets", &own).await?;
+        }
+
+        let mut env = vec![
+            ("PORT".into(), app.port.to_string()),
+            ("PATH".into(), format!("{package}/bin")),
+        ];
+        if provided.preview {
+            env.push((PREVIEW.into(), "1".into()));
+        }
+        let files = provided.files.keys();
+        env.extend(files.map(|name| (file_variable(name), format!("{SECRETS}/{name}"))));
         let options = ExecOptions {
-            env: vec![
-                ("PORT".into(), app.port.to_string()),
-                ("PATH".into(), format!("{package}/bin")),
-            ],
+            env,
             cwd: Some(HOME.into()),
             user: Some(User::Agent),
             ..ExecOptions::default()
@@ -189,6 +208,19 @@ impl Drop for Files {
 struct Machine {
     sandbox: Sandbox,
     files: Files,
+}
+
+impl Machine {
+    /// Runs a script as root, with its `$0` and arguments. If it fails, the error says that this was to
+    /// `purpose`.
+    async fn run(&self, purpose: &str, script: &[&str]) -> anyhow::Result<()> {
+        let argv = ["/bin/sh", "-c"].iter().chain(script).copied();
+        let run = self.sandbox.exec(argv, ExecOptions::default()).await?;
+        let run = run.collect(MAX_COMMAND_LOG).await?;
+        let error = String::from_utf8_lossy(&run.stderr);
+        ensure!(run.status.success(), "{purpose}: {error}");
+        Ok(())
+    }
 }
 
 /// How far the end of an app is.

@@ -7,6 +7,9 @@
 //! names who opened a proposal from someone else's bookmark, who merged a part of it, and for whom this
 //! server wrote a commit.
 //!
+//! An app gets the secrets of previews only if someone with a role now made each push to the proposal so far
+//! ([`all_pushed`]): on top of an outsider's commits, a push lets their program run, but gives it nothing.
+//!
 //! A preview, like production, also waits if everyone could open it and it may hold the source of a private
 //! input, until a maintainer who can read the input allows it by name ([`publish_site`]).
 
@@ -25,7 +28,9 @@ use crate::server::ci_automation::{BUILD_SYSTEM, local_system};
 use crate::server::ci_shelter_pins::OutputAudience;
 use crate::server::db::write_txn;
 use crate::server::entities::{project, user};
+use crate::server::enums::ProposalSourceKind;
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::num::saturating_i64;
 use crate::server::projects::can_maintain;
 use crate::server::proposals::dto::{NextPreview, OnlinePreview, SitePreview};
 use crate::server::query::{column, scalar, statement};
@@ -45,52 +50,105 @@ const ENDED_KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const CLEAN_UP: Duration = Duration::from_secs(60 * 60);
 
 /// Notes that `user` wrote the operation `op` of `project` by hand: they pushed the commits to which it moved
-/// bookmarks and proposals, and vouch for all that these have.
+/// bookmarks and proposals, and vouch for all that these have. The next push may have recorded the revisions
+/// first, without knowing whose they are.
 pub(super) async fn note_pushes(
     db: &impl ConnectionTrait,
     project: &ProjectId,
     op: &pb::StoredOperation,
     user: &UserId,
 ) -> Result<(), DbErr> {
-    let targets = op.changes.iter().filter_map(|change| {
-        let moved = [pb::RefKind::Bookmark, pb::RefKind::Proposal].contains(&change.kind());
-        let target = change.new_target.as_ref().filter(|_| moved)?;
-        Some(hex::encode(target.as_normal()?))
+    let moves = op.changes.iter().filter_map(|change| {
+        let source = match change.kind() {
+            pb::RefKind::Bookmark => ProposalSourceKind::Bookmark,
+            pb::RefKind::Proposal => ProposalSourceKind::Anonymous,
+            _ => return None,
+        };
+        let commit = hex::encode(change.new_target.as_ref()?.as_normal()?);
+        Some((source.as_str(), &change.name, commit))
     });
-    let commits: Vec<String> = targets.collect();
-    if commits.is_empty() {
+    let moves: Vec<(&str, &String, String)> = moves.collect();
+    if moves.is_empty() {
         return Ok(());
     }
+    let moves = serde_json::json!(moves).to_string();
     let sql = "INSERT INTO site_pushes (project_id, commit_id, user_id)
-               SELECT ?, value, ? FROM json_each(?) WHERE true ON CONFLICT DO NOTHING";
+               SELECT ?, value ->> 2, ? FROM json_each(?) WHERE true ON CONFLICT DO NOTHING";
+    let values = [project.as_str(), user.as_str(), &moves].map(Into::into);
+    db.execute_raw(statement(sql, values)).await?;
+    let sql = "UPDATE proposal_revisions SET actor_id = ?
+               WHERE actor_id IS NULL AND op_seq = ? AND (proposal_id, head_commit_id) IN (
+                   SELECT q.id, move.value ->> 2 FROM json_each(?) move JOIN proposals q
+                       ON q.source_kind = move.value ->> 0 AND q.source_ref = move.value ->> 1
+                   JOIN work_items w ON w.id = q.work_item_id AND w.project_id = ?)";
     let values = [
-        project.as_str().into(),
         user.as_str().into(),
-        serde_json::json!(commits).to_string().into(),
+        saturating_i64(op.seq).into(),
+        moves.into(),
+        project.as_str().into(),
     ];
     db.execute_raw(statement(sql, values)).await?;
     Ok(())
 }
 
-/// An SQL condition: a maintainer approved the commit of the deployment `d` for its environment, or someone
-/// pushed it who has a role in the project now, as [`role_of`](crate::server::projects::role_of) says, and no
-/// ban.
-const TRUSTED: &str = "(EXISTS (SELECT 1 FROM site_deployments approved
-        WHERE approved.environment_id = d.environment_id AND approved.commit_id = d.commit_id
-            AND approved.approved_by IS NOT NULL)
-    OR EXISTS (SELECT 1 FROM site_pushes push JOIN users ON users.id = push.user_id
-        WHERE push.project_id = e.project_id AND push.commit_id = d.commit_id
+/// An SQL condition: the user whose ID is the expression `user` has a role in the project `p` now, as
+/// [`role_of`](crate::server::projects::role_of) says, and no ban.
+fn has_role(user: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM users WHERE users.id = {user}
             AND NOT EXISTS (SELECT 1 FROM treat_auth_accounts ban
                 WHERE ban.user_id = users.id AND ban.banned)
             AND (users.is_admin OR users.id = p.owner_id
                 OR EXISTS (SELECT 1 FROM project_collaborators role
-                    WHERE role.project_id = e.project_id AND role.user_id = users.id
-                        AND NOT role.pending_invite))))";
+                    WHERE role.project_id = p.id AND role.user_id = users.id
+                        AND NOT role.pending_invite)))"
+    )
+}
+
+/// An SQL condition: someone who has a role in the project `p` now pushed `commit`, an expression.
+fn pushed(commit: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM site_pushes push WHERE push.project_id = p.id AND push.commit_id = {commit}
+             AND {})",
+        has_role("push.user_id")
+    )
+}
+
+/// An SQL condition: [`pushed`], and the same goes for whatever the proposal of the environment `e` had so far,
+/// each time from someone who has a role now, too. If nobody knows who moved it, or if this server did, nobody
+/// did. Only a merge into trunk doesn't count, as it brings nothing but what is there: another bookmark can have
+/// the commits of outsiders. After a failure, the next push records what someone else opened, so the first one has
+/// to be of the author.
+pub(super) fn all_pushed(commit: &str) -> String {
+    format!(
+        "({} AND NOT EXISTS (SELECT 1 FROM proposal_revisions had
+             JOIN proposals opened ON opened.id = had.proposal_id
+             WHERE had.proposal_id = e.proposal_id
+                 AND NOT (had.\"trigger\" = 'group_merged' AND opened.to_bookmark = p.default_bookmark)
+                 AND NOT ({} AND {} AND (had.version > 1 OR had.actor_id = opened.author_id))))",
+        pushed(commit),
+        has_role("had.actor_id"),
+        pushed("had.head_commit_id")
+    )
+}
+
+/// An SQL condition: a maintainer approved the commit of the deployment `d` for its environment, or it is
+/// [`pushed`].
+fn trusted() -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM site_deployments approved
+              WHERE approved.environment_id = d.environment_id AND approved.commit_id = d.commit_id
+                  AND approved.approved_by IS NOT NULL)
+          OR {})",
+        pushed("d.commit_id")
+    )
+}
 
 /// An SQL condition: the deployment `d` of the environment `e` of the project `p` needs a maintainer.
 pub(super) fn waits() -> String {
     format!(
-        "((e.proposal_id IS NOT NULL AND NOT {TRUSTED}) OR {})",
+        "((e.proposal_id IS NOT NULL AND NOT {}) OR {})",
+        trusted(),
         closes("d.private_inputs")
     )
 }
@@ -235,7 +293,7 @@ pub(crate) async fn of_proposal(
     // What waits or failed counts for the head alone: nobody can approve another commit.
     let sql = format!(
         "SELECT d.id, e.label, d.commit_id, d.id IS e.active_id AS active, d.app IS NOT NULL AS is_app,
-             {OPEN} AND NOT {} AS everyone, d.state = 'waiting' AS waiting, {TRUSTED} AS trusted, {} AS closed,
+             {OPEN} AND NOT {} AS everyone, d.state = 'waiting' AS waiting, {} AS trusted, {} AS closed,
              d.reason, d.private_inputs, e.open_inputs
          FROM site_deployments d JOIN site_environments e ON e.id = d.environment_id
              JOIN projects p ON p.id = e.project_id AND p.site_previews
@@ -243,6 +301,7 @@ pub(crate) async fn of_proposal(
          WHERE e.proposal_id = ? AND (d.id IS e.active_id
              OR (d.state IN ('waiting', 'failed') AND d.commit_id = {}))",
         closed_input("d.private_inputs"),
+        trusted(),
         closes("d.private_inputs"),
         head("q.id")
     );
@@ -375,6 +434,8 @@ struct Waiting {
     environment: i64,
     private_inputs: String,
     open_inputs: String,
+    /// Of production: the app, as `site_deployments` has it.
+    app: Option<String>,
     /// Of a preview: the proposal is a draft or open.
     active: bool,
     /// Of a preview: its commit is the head of the proposal.
@@ -391,6 +452,7 @@ impl Waiting {
     ) -> Result<Option<Self>, DbErr> {
         let sql = format!(
             "SELECT d.id, e.id AS environment, d.private_inputs, e.open_inputs,
+                 CASE WHEN q.id IS NULL THEN d.app END AS app,
                  q.id IS NULL OR (q.state IN ('draft', 'open') AND p.site_previews) AS active,
                  q.id IS NULL OR d.commit_id IS {} AS is_head
              FROM site_deployments d JOIN site_environments e ON e.id = d.environment_id
@@ -537,6 +599,7 @@ pub(crate) async fn publish(
     let waiting = Waiting::find(&txn, &project.id, "d.id = ?", [deployment.into()]).await?;
     let waiting = waiting.ok_or_else(no_longer_waits)?;
     waiting.check()?;
+    sites::check_secrets(&txn, &project.id, waiting.app.as_deref()).await?;
     let (private, open) = (&waiting.private_inputs, &waiting.open_inputs);
     let closing = ClosingInputs::of(&txn, Some(user), &project.id, private, open).await?;
     if closing.hidden {
@@ -556,10 +619,12 @@ pub(crate) async fn publish(
                       WHERE id = ? AND proposal_id IS NULL";
     let of = [allowed.as_str().into(), waiting.environment.into()];
     txn.execute_raw(statement(production, of)).await?;
-    let preview = "UPDATE site_deployments SET private_inputs = (
-                       SELECT json_group_array(value) FROM json_each(private_inputs)
-                       WHERE value NOT IN (SELECT value FROM json_each(?)))
-                   WHERE id = ? AND environment_id IN (
+    let preview = "UPDATE site_deployments SET
+                       private_inputs = (SELECT json_group_array(value) FROM json_each(private_inputs)
+                                         WHERE value NOT IN (SELECT value FROM json_each(?1))),
+                       open_inputs = (SELECT json_group_array(value) FROM (
+                           SELECT value FROM json_each(open_inputs) UNION SELECT value FROM json_each(?1)))
+                   WHERE id = ?2 AND environment_id IN (
                        SELECT id FROM site_environments WHERE proposal_id IS NOT NULL)";
     let of = [allowed.into(), waiting.id.into()];
     txn.execute_raw(statement(preview, of)).await?;

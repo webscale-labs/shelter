@@ -19,10 +19,10 @@ use playpen_nix::{
     CacheLimits, CacheScope, Limits, NixRunner, NixSession, RunnerConfig, SessionSpec,
 };
 use shelter_effects::app::{
-    App, AppEnd, AppOutput, AppRuntime, AppVm, RunningApp, START_LIMIT, healthy,
+    App, AppEnd, AppOutput, AppRuntime, AppVm, Provided, RunningApp, START_LIMIT, healthy,
 };
 use shelter_effects::{
-    Certificate, Cgroups, DRY_RUN_LIMIT, EffectHost, EffectSource, Executor, ExecutorConfig,
+    Certificate, Cgroups, DRY_RUN_LIMIT, EffectHost, EffectSource, Executor, ExecutorConfig, Mask,
     STATE_HOST, STATE_RULE,
 };
 use shelter_proto::runner::{EffectCredentialRuleRef, EffectJobConfig, RunnerJobStatus};
@@ -429,7 +429,11 @@ impl Apps {
     }
 
     async fn start(&self, app: &App) -> RunningApp {
-        let start = self.runtime.start(app, &self.package, self.unpack());
+        self.start_with(app, &Provided::default()).await
+    }
+
+    async fn start_with(&self, app: &App, provided: &Provided) -> RunningApp {
+        let start = (self.runtime).start(app, &self.package, provided, self.unpack());
         start.await.unwrap()
     }
 
@@ -460,6 +464,7 @@ fn app(arguments: &[&str]) -> App {
         command: command.map(ToString::to_string).collect(),
         port: 4321,
         health: Some("/".into()),
+        secrets: Default::default(),
     }
 }
 
@@ -565,6 +570,65 @@ async fn an_app_answers_as_a_user_without_network_and_ends_on_sigterm() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_secrets_of_an_app_are_only_in_the_memory_of_its_vm() {
+    let Some(apps) = Apps::open() else { return };
+    let app = app(&[]);
+    // More than one frame of the protocol, and not all of it text.
+    let long = "line of a key\u{0}\n".repeat(1024);
+    let provided = Provided {
+        preview: true,
+        files: [
+            ("SESSION_KEY", "hunter2-on-no-disk\n"),
+            ("LONG", long.as_str()),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .into(),
+    };
+    let vm = apps.start_with(&app, &provided).await;
+    let visit = async {
+        let deadline = Instant::now() + START_LIMIT;
+        healthy(&vm, &app, deadline).await.unwrap();
+        // Of the user of the program, and of nobody else.
+        for name in ["SESSION_KEY", "LONG"] {
+            let answer = get(&vm, &format!("/secret?{name}")).await;
+            assert!(answer.ends_with("\r\n\r\n1000 400\n1000 500\n"), "{answer}");
+        }
+        let about = get(&vm, "/about").await;
+        for line in [
+            "env SESSION_KEY_FILE=/run/secrets/SESSION_KEY\n",
+            "env LONG_FILE=/run/secrets/LONG\n",
+            "env SHELTER_PREVIEW=1\n",
+        ] {
+            assert!(about.contains(line), "{about}");
+        }
+        assert!(!about.contains("hunter2"), "{about}");
+        let is_on_disk = |text: &str| {
+            let mut search = std::process::Command::new("grep");
+            search.args(["--recursive", "--quiet", "--fixed-strings", "--text"]);
+            let found = search.arg(text).arg(apps.dir.path()).status().unwrap();
+            assert!(found.code().is_some_and(|code| code < 2), "{found}");
+            found.success()
+        };
+        // The program is there.
+        assert!(is_on_disk("to standard error"));
+        assert!(!is_on_disk("hunter2-on-no-disk"));
+        vm.stop().await;
+    };
+    let ((), (printed, _)) = tokio::join!(visit, output(&vm));
+    assert!(printed.contains("secret: hunter2-on-no-disk\n"));
+    assert!(printed.contains(&format!("secret: {long}")));
+    let mut mask = Mask::new(provided.files.values().map(String::as_str));
+    let mut log = Vec::new();
+    mask.push(printed.as_bytes(), |text| log.extend_from_slice(text));
+    mask.cut(|text| log.extend_from_slice(text));
+    let log = String::from_utf8(log).unwrap();
+    assert!(
+        log.contains("secret: ***\n") && !log.contains("hunter2"),
+        "{log}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_app_that_prints_without_end_waits_and_is_killed() {
     let Some(apps) = Apps::open() else { return };
     let app = app(&[]);
@@ -651,7 +715,9 @@ async fn a_start_that_fails_or_is_cancelled_leaves_nothing() {
     let Some(apps) = Apps::open() else { return };
     let app = app(&[]);
     let start = async |unpack: fn(&Path) -> anyhow::Result<()>| {
-        let started = apps.runtime.start(&app, &apps.package, unpack).await;
+        let provided = Provided::default();
+        let started = (apps.runtime).start(&app, &apps.package, &provided, unpack);
+        let started = started.await;
         let error = started.err().expect("it started").to_string();
         apps.nothing_is_left().await;
         error
@@ -670,8 +736,9 @@ async fn a_start_that_fails_or_is_cancelled_leaves_nothing() {
     let whole = started.elapsed();
     apps.nothing_is_left().await;
     let mut cancelled = 0;
+    let provided = Provided::default();
     for step in 0..12 {
-        let start = apps.runtime.start(&app, &apps.package, apps.unpack());
+        let start = (apps.runtime).start(&app, &apps.package, &provided, apps.unpack());
         let limit = whole * step / 12;
         cancelled += usize::from(tokio::time::timeout(limit, start).await.is_err());
         apps.nothing_is_left().await;

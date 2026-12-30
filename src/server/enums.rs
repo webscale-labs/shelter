@@ -72,6 +72,16 @@ pub enum SecretAvailability {
     SourceFetch,
 }
 
+/// Which apps of a project get a secret ([`crate::server::app_access`]).
+#[treat::schema(rename_all = "snake_case")]
+#[stored_enum]
+pub enum AppEnvironment {
+    /// The one that is online in production.
+    Production,
+    /// Those of all previews.
+    Preview,
+}
+
 /// Discriminator for a [`crate::server::entities::work_item::Model`].
 #[treat::schema(rename_all = "snake_case")]
 #[stored_enum]

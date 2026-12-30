@@ -3,6 +3,8 @@
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 unsafe extern "C" {
@@ -131,6 +133,19 @@ fn answer(mut stream: TcpStream) -> std::io::Result<()> {
                 slowest = slowest.max(write.elapsed());
             }
             stream.write_all(whole("200 OK", &format!("{}\n", slowest.as_millis())).as_bytes())
+        }
+        // Prints the secret of this name. Answers with the owner and the mode of its file and folder.
+        "/secret" => {
+            let path = std::env::var(format!("{value}_FILE")).unwrap();
+            print!("secret: {}", std::fs::read_to_string(&path)?);
+            std::io::stdout().flush()?;
+            let owned = |path: &Path| {
+                let meta = std::fs::metadata(path).unwrap();
+                format!("{} {:o}\n", meta.uid(), meta.mode() & 0o7777)
+            };
+            let path = Path::new(&path);
+            let answer = owned(path) + &owned(path.parent().unwrap());
+            stream.write_all(whole("200 OK", &answer).as_bytes())
         }
         // This many MiB of memory.
         "/fill" => {

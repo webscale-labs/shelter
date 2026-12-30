@@ -8,13 +8,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use sea_orm::DatabaseConnection;
-use shelter_effects::app::{App, AppEnd, AppOutput, AppVm};
+use shelter_effects::app::{App, AppEnd, AppOutput, AppVm, Provided};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
+use crate::AppState;
+use crate::server::app_access::{self, Access, Stamp, Version};
+use crate::server::secrets::SecretVault;
 use crate::server::site_apps::{Closure, Host};
-use crate::server::sites;
 
 /// What the apps that start from now on do.
 #[derive(Clone, Default)]
@@ -45,7 +47,14 @@ enum Online {
     All,
     Only(HashSet<i64>),
     Without(HashSet<i64>),
-    Of(DatabaseConnection),
+    Of(Database),
+}
+
+/// That of a server, with the key of its secrets.
+#[derive(Clone)]
+struct Database {
+    db: DatabaseConnection,
+    vault: Arc<SecretVault>,
 }
 
 type Failures = Arc<Mutex<Vec<(String, Instant)>>>;
@@ -136,9 +145,19 @@ impl FakeApps {
         Self::with(Online::All)
     }
 
-    /// The database says what is online.
-    pub fn of(db: &DatabaseConnection) -> Arc<Self> {
-        Self::with(Online::Of(db.clone()))
+    /// The database says what is online, and what each app gets.
+    pub fn of(state: &AppState) -> Arc<Self> {
+        Self::with(Online::Of(Database {
+            db: state.db.clone(),
+            vault: state.secrets.clone(),
+        }))
+    }
+
+    fn database(&self) -> Option<Database> {
+        match &*self.online.lock() {
+            Online::Of(database) => Some(database.clone()),
+            _ => None,
+        }
     }
 
     pub fn only_online(&self, deployments: &[i64]) {
@@ -165,11 +184,19 @@ impl FakeApps {
 
 #[async_trait]
 impl Host for FakeApps {
+    async fn access(&self, app: &App, version: &Version) -> anyhow::Result<Result<Access, String>> {
+        match self.database() {
+            Some(Database { db, vault }) => app_access::take(&db, &vault, app, version).await,
+            None => Ok(Ok(Access::default())),
+        }
+    }
+
     async fn start(
         &self,
         app: &App,
         package: &str,
         closure: Closure,
+        provided: &Provided,
     ) -> anyhow::Result<Arc<dyn AppVm>> {
         let behaviour = self.behaviour.lock().clone();
         let machine = Machine::new(&self.machines, package);
@@ -188,6 +215,7 @@ impl Host for FakeApps {
         let vm = Arc::new(FakeVm {
             package: package.to_owned(),
             app: app.clone(),
+            provided: provided.clone(),
             tried: matches!(closure, Closure::Sent(_)),
             print,
             output: tokio::sync::Mutex::new(output),
@@ -203,23 +231,34 @@ impl Host for FakeApps {
         Ok(Arc::new(Running(vm)))
     }
 
-    async fn online(&self, deployments: Vec<i64>) -> anyhow::Result<HashSet<i64>> {
+    async fn online(&self, running: &[(i64, Option<Stamp>)]) -> anyhow::Result<HashSet<i64>> {
         let look = *self.look.lock();
-        let (online, db) = match &*self.online.lock() {
-            Online::All => (deployments.iter().copied().collect(), None),
-            Online::Only(online) => (online.clone(), None),
-            Online::Without(offline) => {
-                let online = deployments.iter().filter(|id| !offline.contains(id));
-                (online.copied().collect(), None)
-            }
-            Online::Of(db) => (HashSet::new(), Some(db.clone())),
+        let ids = running.iter().map(|(id, _)| *id);
+        let online = match &*self.online.lock() {
+            Online::All | Online::Of(_) => ids.collect(),
+            Online::Only(online) => online.clone(),
+            Online::Without(offline) => ids.filter(|id| !offline.contains(id)).collect(),
         };
         // The answer is as old as it can be.
         tokio::time::sleep(look.unwrap_or_default()).await;
         anyhow::ensure!(look.is_some(), "the database is locked");
-        match db {
-            Some(db) => Ok(sites::online(&db, &deployments).await?),
+        match self.database() {
+            Some(Database { db, .. }) => Ok(app_access::online(&db, running).await?),
             None => Ok(online),
+        }
+    }
+
+    async fn is_current(
+        &self,
+        app: &App,
+        version: &Version,
+        stamp: &Stamp,
+    ) -> anyhow::Result<bool> {
+        match self.database() {
+            Some(Database { db, .. }) => {
+                Ok(app_access::is_current(&db, app, version, stamp).await?)
+            }
+            None => Ok(true),
         }
     }
 }
@@ -228,6 +267,8 @@ impl Host for FakeApps {
 pub(crate) struct FakeVm {
     pub package: String,
     pub app: App,
+    /// What its program got.
+    pub provided: Provided,
     /// It is one that isn't stored yet.
     pub tried: bool,
     print: mpsc::UnboundedSender<Vec<u8>>,

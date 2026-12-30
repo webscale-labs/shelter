@@ -215,4 +215,5 @@ define_typeid!(SigningKeyId, "signing_key");
 define_typeid!(ReleaseId, "release");
 define_typeid!(CiRunnerId, "ci_runner");
 define_typeid!(ProjectSecretId, "psec");
+define_typeid!(ProjectAppSecretId, "asec");
 define_typeid!(SecretAuditId, "saud");

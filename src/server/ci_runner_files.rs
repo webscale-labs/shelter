@@ -191,7 +191,8 @@ async fn file_request(
         ));
     };
     // The closure of an effect runs with secrets later, so only who may have those may write it. The same
-    // runners may say what production shows or runs. A preview may come from any runner.
+    // runners may say what production shows or runs. A preview may come from any runner, but gets no secrets
+    // then (`site_deployments.trusted_build`).
     let needs_trust = match kind {
         RunnerFileKind::EffectClosure | RunnerFileKind::EffectState => true,
         RunnerFileKind::Site => job.kind != JobKind::Proposal,

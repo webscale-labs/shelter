@@ -229,7 +229,7 @@ delete the rows, then start it again and let each project enter its secrets anew
 
 ```sh
 sqlite3 /path/to/data/shelter.db \
-  'DELETE FROM project_secrets; DELETE FROM project_ssh_ca_keys;'
+  'DELETE FROM project_secrets; DELETE FROM project_app_secrets; DELETE FROM project_ssh_ca_keys;'
 ```
 
 Projects then get a new SSH CA key, which their deploy targets have to trust.
@@ -260,8 +260,8 @@ The sources are cached on the server per project, and deleted when one of its fe
 secrets changes or is deleted. Remote runners don't cache them.
 
 People without a role in the project see only the status of jobs whose commit has an
-input on a host of such a secret, also after the secret is deleted. "Recent secret
-uses" in the settings lists each fetch, also one that failed, with its job.
+input on a host of such a secret, also after the secret is deleted. The audit log
+in the settings lists each fetch, also one that failed, with its job.
 
 Jobs of commits with private inputs, from such a host or from a private project on this
 server, share a build cache only with jobs that have the same ones. When a commit adds
@@ -879,7 +879,8 @@ The project's settings have what effects may use:
   private addresses.
 * **Secrets.** An effect with a `secretsMap` gets the secrets that it names, and
   any other effect gets all. `HERCULES_CI_SECRETS_JSON` has a placeholder for each HTTP secret.
-  The host puts the value in its place on requests to the secret's hosts. SSH
+  The host puts the value in its place on requests to the secret's hosts. A host that sends
+  a request back in its answer gives the value to the effect that way. SSH
   keys are in an agent on the host. One with hosts only signs logins on these: put
   their host keys, under the same names, in the known hosts of the settings. It takes
   OpenSSH 8.9 or later in the effect. A host without a port means port 22. A key
@@ -891,8 +892,8 @@ The project's settings have what effects may use:
 * **Time.** 60 to 3,600 seconds. An effect can set its own with `effectTimeout`.
 
 The log and the names of secrets and hosts are for people who may see the commit's
-CI output, and the names only for maintainers. Each use of a secret, and each SSH
-signature, is a row in the project's audit log. If a runner is lost, or the server
+CI output, and the names only for maintainers. Each use of a secret, each SSH
+signature, and each change of a secret with the person who made it, is a row in the project's audit log. If a runner is lost, or the server
 stops, while it runs an effect, nobody knows what that used: the log then has each secret that
 it was given, with its use as unknown. What the runner still reports in the next 24 hours is added,
 unless someone took it over. State files (`getStateFile` and
@@ -1534,7 +1535,8 @@ Then a maintainer opens the project's settings, section **Hosting**:
 * **Open to** says who can open the site of a project that is not public.
 * **Previews** gives each proposal that changes the site a preview, once its checks pass. Switching it
   on builds nothing by itself: a proposal gets its preview with its next check. Switching it off gives
-  up the addresses of all previews. Any runner that may take the project's jobs can build one.
+  up the addresses of all previews. Any runner that may take the project's jobs can build one, but only
+  one that may deploy gives an [app](#apps) its secrets.
 
 The proposal has a link to its preview. While a newer commit is being checked, or if it has no preview
 yet, the link goes on showing the last one and names its commit.
@@ -1602,14 +1604,44 @@ package = "web"                       # another package. Its program is `bin/web
 command = ["bin/web", "--public"]     # another program in the package, with arguments
 port = 8080                           # where it listens, from 1024 to 65535
 health = "/healthz"                   # a path that answers 200 to 399 once the program is ready
+secrets = ["SESSION_KEY"]             # the secrets that it needs, at most 16
 ```
 
 * The program gets the port as `PORT`. It has to listen on `127.0.0.1` or on all addresses.
 * It runs as a user without rights in the folder `/home/agent`, where it can write. **What it writes is gone
-  when it stops.** It has no network and no secrets.
+  when it stops.** It has no network.
 * For production, the server starts a new app once before it goes online. If it doesn't start, the old one
   stays, and the Flake page shows why. This can add up to two minutes to the checks of trunk. If no place
   is free within 30 seconds, the new app goes online without this test.
+
+**Secrets.** A maintainer saves the values that `shelter.toml` names in the settings, section **Hosting**, under
+**Secrets of the app**. Production and previews have values of their own. Nothing falls back from one to the
+other, and the secrets of effects are separate, also if they have the same name.
+
+* The program reads the secret `SESSION_KEY` from the file whose path is in `SESSION_KEY_FILE`. Only its own user can
+  read that file, which is in the memory of the virtual machine. The server itself keeps the value only in the
+  database, encrypted. If the program writes it to a file, that is on the server's disk until the app stops.
+* **Every commit on trunk can do what it wants with the values of production.** The merge rules decide what gets there.
+* If trunk names a secret without a value for production, the deployment fails and says which. The old version stays.
+  Save the value, then press **Deploy trunk**. A rollback is refused for the same reason, and an app that is online
+  doesn't start any more once one of its secrets is deleted.
+* **Use test data only for previews.** All previews of a project share these values, and every contributor can read
+  them with a commit that shows them. If the project is public, everyone can open what that commit runs.
+* A preview gets them only if everyone may read all that it was built from, and if each push to its proposal so far
+  came from someone who has a role in the project now. **Show preview** gives none, nor does a push on top of an
+  outsider's commits, although both show the preview. An update by the server itself, such as one of pins, ends them
+  too, and so does landing a part of the proposal, unless it lands in the default bookmark. A contributor who
+  reviewed the commits can open a proposal of their own with them, and so vouches for them.
+* As for production, this server has to have built it, or a runner that [may run effects](#who-answers-for-a-runner)
+  when its job ends. A preview from any other runner has no secrets until such a one checks the proposal again.
+* A preview also starts without them, and its log says what is missing. So a program must not take a missing key for
+  "no sign-in needed". Each preview has `SHELTER_PREVIEW=1`, so that it can use example data.
+* **To replace a value**, save the new one, wait until the app has stopped, which takes up to 20 seconds, and then
+  revoke the old one where it came from. Old values are not kept: a rollback gets the ones of today.
+* The log shows `***` for a value, as for [effects](#effects-and-deployments). That stops accidents, but not a program that
+  writes it in another way.
+* The audit log in the settings says who changed a secret, and which commits got it, with one row for the starts of a day.
+* An HTTP secret can be saved, but no app gets it yet, as apps have no network. One that names it fails in production.
 
 **Starts and stops**
 
@@ -1618,6 +1650,7 @@ health = "/healthz"                   # a path that answers 200 to 399 once the 
 | Someone opens its address | It starts, which takes a second or a few. A browser shows "Starting…" if it takes longer |
 | Nobody uses it for 15 minutes | It stops. An open but silent connection is no use |
 | A deploy, a rollback, a closed proposal, hosting switched off | The old one stops within 20 seconds. The new one starts with its next visitor |
+| One of its secrets is saved or deleted, or its preview may have none any more | The same |
 | It ends by itself, or doesn't start in 90 seconds | It starts again with the next visitor after 2 seconds, then 4, and so on up to 5 minutes |
 | All places are taken | The app that nobody used for longest makes room, previews first. A preview never stops a production app |
 | The server restarts | All apps end, and start with their next visitors |
@@ -1633,6 +1666,7 @@ same people. Maintainers can press **Restart**, which also ends a pause.
 | Previews that run at once | half of the places, but at least one; 2 for each project |
 | Starts at once | 2 |
 | Log | the last 256 KiB, for the last 32 apps that ran. In memory only |
+| Secrets of a project's apps | 32 names. Up to 16 KiB of files for production, and another 16 KiB for previews. The server looks for them in the log, with up to 4 MiB of its own memory for each app that runs |
 
 On disk, a running app has its files and what it writes in `playpen/apps/` in the data directory, up to 3 GiB.
 A start of the server empties that. It needs no backup.
@@ -1683,6 +1717,8 @@ Go from the inside to the outside. Each step needs the ones before it.
 | "Trunk has no package `site`." or "The proposal has no package `site`." | Add the package, or name another one in `shelter.toml`. |
 | A proposal has no preview | It doesn't change the site, its checks haven't passed, or they passed before previews were on, or it had to make room for others. Run the checks again. |
 | "This server runs no apps." | `shelter.toml` has `[app]`, and the server has no `--apps-memory-mib`. See [Apps](#apps). |
+| "Trunk asks for the secret …" | Save a value for production in the settings, section **Hosting**, then press **Deploy trunk**. |
+| "This server gives apps no network." | `shelter.toml` names an HTTP secret. Save it as a file, or leave it out. |
 | "The app doesn't start. Try again later." | Its log says why: button **Log** on the Flake page, or `shl site log`. |
 | "All places for apps are taken." | All apps that run are in use. Raise `--apps-memory-mib` if the machine has the memory. A preview also says this if production apps hold the places, or if two previews of its project are in use. |
 | "Shelter could not start the app." | That is the server's fault. Its own log has the details. |

@@ -6,6 +6,8 @@
 ))]
 mod runtime;
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -51,6 +53,73 @@ pub struct App {
     /// The path that answers `200` to `399` once the program is ready. Without one, an open port is
     /// enough.
     pub health: Option<String>,
+    /// The names of the project's secrets that the program needs.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub secrets: BTreeSet<String>,
+}
+
+/// Set to `1` for the app of a preview.
+const PREVIEW: &str = "SHELTER_PREVIEW";
+
+/// The most characters of the name of a secret.
+const MAX_SECRET_NAME: usize = 64;
+
+/// The variables that an app has anyway, or gets with a network. Also those that start with `SHELTER_` or
+/// end with `_PROXY`.
+const OWN_VARIABLES: [&str; 14] = [
+    "PORT",
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "TERM",
+    "IS_SANDBOX",
+    "SSL_CERT_FILE",
+    "NODE_EXTRA_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
+];
+
+/// The variable with the path of the file of the secret `name`.
+fn file_variable(name: &str) -> String {
+    format!("{name}_FILE")
+}
+
+/// Whether an app can have a secret `name`: a variable can have that name, and it is none of the app's other
+/// variables.
+pub fn is_secret_name(name: &str) -> bool {
+    let is_free = |name: &str| {
+        let name = name.to_ascii_uppercase();
+        !(name.starts_with("SHELTER_")
+            || name.ends_with("_PROXY")
+            || OWN_VARIABLES.contains(&&*name))
+    };
+    name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_')
+        && name.len() <= MAX_SECRET_NAME
+        && (name.bytes()).all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        && is_free(name)
+        && is_free(&file_variable(name))
+}
+
+/// What a program gets from Shelter when it starts.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Provided {
+    /// It is the app of a preview.
+    pub preview: bool,
+    /// Its secrets by name. Each is a file in the memory of the virtual machine.
+    pub files: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for Provided {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Provided")
+            .field("preview", &self.preview)
+            .field("files", &self.files.keys())
+            .finish()
+    }
 }
 
 /// An app whose program was started. Dropping it kills the VM.
@@ -94,8 +163,8 @@ pub enum Unhealthy {
     Status { path: String, status: u16 },
 }
 
-impl std::fmt::Display for Unhealthy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Unhealthy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoAnswer { port } => write!(
                 f,
@@ -210,6 +279,7 @@ mod tests {
             command: vec!["bin/app".into()],
             port: 8080,
             health: health.map(Into::into),
+            secrets: BTreeSet::new(),
         };
         let vm = Fake {
             answers: answers.iter().map(|a| a.map(Into::into)).collect(),
@@ -217,6 +287,46 @@ mod tests {
         };
         let result = healthy(&vm, &app, Instant::now() + START_LIMIT).await;
         (result, vm.asked.into_inner())
+    }
+
+    #[test]
+    fn secrets_have_names_that_no_other_variable_has() {
+        let long = "A".repeat(MAX_SECRET_NAME);
+        for name in ["STRIPE_KEY", "_", "a1", "PORT_", "MY_PATH", "PROXY", &long] {
+            assert!(is_secret_name(name), "{name}");
+        }
+        for name in [
+            "",
+            "1A",
+            "A-B",
+            "A.B",
+            "A/../B",
+            "A B",
+            "É",
+            "PORT",
+            "Path",
+            "HOME",
+            "HTTPS_PROXY",
+            "no_proxy",
+            "SHELTER_PREVIEW",
+            "SHELTER_X",
+            // Its file would be in `SSL_CERT_FILE`.
+            "SSL_CERT",
+            "SSL_CERT_FILE",
+            &format!("{long}A"),
+        ] {
+            assert!(!is_secret_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn what_an_app_gets_is_not_printed() {
+        let provided = Provided {
+            preview: true,
+            files: [("KEY".to_owned(), "hunter2".to_owned())].into(),
+        };
+        let text = format!("{provided:?}");
+        assert!(text.contains("KEY") && !text.contains("hunter2"), "{text}");
     }
 
     #[tokio::test(start_paused = true)]

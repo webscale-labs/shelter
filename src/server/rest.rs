@@ -132,9 +132,18 @@
 //!
 //! | Write | Body | Effect |
 //! | --- | --- | --- |
-//! | `POST sites/rollback` | `{ "deployment": 12 }` | puts an older deployment online (`404 deployment_not_found`, `409 private_inputs` if everyone may open the site and not all its inputs, `409 no_apps` if it is an app and this server runs none) |
+//! | `POST sites/rollback` | `{ "deployment": 12 }` | puts an older deployment online (`404 deployment_not_found`, `409 private_inputs` if everyone may open the site and not all its inputs, `409 no_apps` if it is an app and this server runs none, `409 missing_secrets` if it can't get its secrets) |
 //! | `POST sites/deploy` | — | starts the checks of trunk, which build its site and put it online (`409 ci_busy` while they run, `400 no_trusted_runner` if no runner may build it) |
 //! | `POST sites/restart` | `{}` or `{ "proposal": 7 }` | stops the app of production or of a preview and ends its pause; its next visitor starts it (`404 app_not_found`, `409 no_apps`) |
+//!
+//! The secrets of a project's apps ([`app_access`](crate::server::app_access)) need a maintainer
+//! (`403 forbidden`). An `environment` is `production` or `preview`:
+//!
+//! | Method and path | Body | Effect |
+//! | --- | --- | --- |
+//! | `GET app-secrets` | — | the secrets by name, each an [`AppSecretSummary`](crate::server::app_access::AppSecretSummary) without its value |
+//! | `POST app-secrets` | [`UpsertAppSecret`](crate::server::app_access::UpsertAppSecret) | saves a secret, or replaces it (`201`; `409 no_apps`) |
+//! | `DELETE app-secrets/{environment}/{name}` | — | deletes a secret (`204`; `404 secret_not_found`) |
 //!
 //! The `wiki` of a release ([`WikiVersion`](crate::server::release_pins::WikiVersion)) is
 //! `{ "kind": "tag" }` (the default), `{ "kind": "bookmark", "name": "v1" }`,
@@ -187,6 +196,7 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::api;
 use crate::server::api::{IMMUTABLE_PRIVATE, QueryPairs, attachment, param};
+use crate::server::app_access::{self, UpsertAppSecret};
 use crate::server::badges;
 use crate::server::ci_bisect;
 use crate::server::ci_cve;
@@ -517,6 +527,7 @@ async fn resource(
             let limit = number(query, "limit")?.map_or(50, |n| n as u64);
             answer(secrets::list_audit(state, user()?, path.as_str(), limit).await)
         }
+        ["app-secrets"] => answer(app_access::list(state, user()?, path.as_str()).await),
         ["fetch-hosts"] => {
             answer(fetch_hosts::list_fetch_hosts_inner(state, user()?, path.as_str()).await)
         }
@@ -751,7 +762,11 @@ async fn apply(
         }
         (
             _,
-            ["secrets", ..] | ["fetch-hosts", ..] | ["input-grants", ..] | ["scratch-runs", ..],
+            ["secrets", ..]
+            | ["app-secrets", ..]
+            | ["fetch-hosts", ..]
+            | ["input-grants", ..]
+            | ["scratch-runs", ..],
         ) => {
             Box::pin(project_write_nix_forge(
                 state,
@@ -1218,6 +1233,20 @@ async fn project_write_nix_forge(
         (&Method::DELETE, ["secrets", name]) => {
             let found = secrets::delete(state, caller, path.as_str(), name).await?;
             let missing = format!("no secret named {name:?}");
+            deleted(found, "secret_not_found", missing)
+        }
+        (&Method::POST, ["app-secrets"]) => {
+            let input: UpsertAppSecret = from_json(body)?;
+            created(app_access::upsert(state, caller, path.as_str(), input).await)
+        }
+        (&Method::DELETE, ["app-secrets", environment, name]) => {
+            let missing = format!("no secret {name:?} of apps in {environment:?}");
+            let found = match environment.parse() {
+                Ok(environment) => {
+                    app_access::delete(state, caller, path.as_str(), environment, name).await?
+                }
+                Err(_) => false,
+            };
             deleted(found, "secret_not_found", missing)
         }
         (&Method::POST, ["fetch-hosts"]) => {

@@ -23,6 +23,7 @@ use super::{
     push_pack, refuse, rest, send, send_as, server, set_owner, update, user_with_token,
 };
 use crate::AppState;
+use crate::server::app_access::{self, UpsertAppSecret};
 use crate::server::assigned_issues::{AssignedIssueQuery, AssignedSort, assigned_issues};
 use crate::server::auth::{SignedIn, Visitor};
 use crate::server::ci_bisect::{BisectPredicateKind, StartBisectRequest};
@@ -36,8 +37,8 @@ use crate::server::collaborators::{
 use crate::server::entities::project_collaborator::Entity as ProjectCollaborator;
 use crate::server::entities::{issue, issue_assignee, project, user, work_item};
 use crate::server::enums::{
-    DiffSide, IssueState, ProjectRole, ProjectSecretKind, ProjectVisibility, ProposalLinkKind,
-    ProposalMergeStrategy, ProposalReviewState, ProposalState, WorkItemKind,
+    AppEnvironment, DiffSide, IssueState, ProjectRole, ProjectSecretKind, ProjectVisibility,
+    ProposalLinkKind, ProposalMergeStrategy, ProposalReviewState, ProposalState, WorkItemKind,
 };
 use crate::server::error::ApiError;
 use crate::server::fetch_hosts::UpsertProjectFetchHost;
@@ -1187,6 +1188,16 @@ async fn every_other_rpc_hides_a_private_project() {
             scip_index::scip_references(path(), id(), none(), none());
             scip_index::scip_project_status(path());
             scip_index::upsert_scip_package_override(path(), none(), none(), "alice/other".into());
+            app_access::app_secrets(path());
+            app_access::upsert_app_secret(path(), UpsertAppSecret {
+                name: "TOKEN".into(),
+                environment: AppEnvironment::Preview,
+                kind: ProjectSecretKind::File,
+                header_name: None,
+                allowed_hosts: Vec::new(),
+                value: none(),
+            });
+            app_access::delete_app_secret(path(), AppEnvironment::Production, none());
             secrets::project_secrets(path());
             secrets::upsert_project_secret(path(), UpsertProjectSecret {
                 name: "TOKEN".into(),

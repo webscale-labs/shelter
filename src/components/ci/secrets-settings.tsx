@@ -10,7 +10,7 @@ import {
   revokeProjectInput,
   upsertProjectFetchHost,
 } from "$/fetch_hosts";
-import { deleteProjectSecret, projectSecretAudit, projectSecrets, upsertProjectSecret } from "$/secrets";
+import { type SecretAuditSummary, deleteProjectSecret, projectSecretAudit, projectSecrets, upsertProjectSecret } from "$/secrets";
 import { setPinUpdatesManualOnly } from "$/settings";
 import { useLoad, useTask } from "@/components/requests";
 import { SettingsError, SettingsSection } from "@/components/settings-nav";
@@ -21,7 +21,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { splitList } from "@/lib/format";
+import { shortId, splitList } from "@/lib/format";
 
 /** The choices of the form, and the shorter names in the badges of a stored secret. */
 const KINDS: Record<ProjectSecretKind, { label: string; name: string }> = {
@@ -35,6 +35,21 @@ const AVAILABILITIES: Record<SecretAvailability, { label: string; name: string }
   trunk_and_scheduled: { label: "Trunk & scheduled jobs", name: "trunk & scheduled effects" },
   source_fetch: { label: "Private flake input fetch (HTTP only)", name: "input fetches" },
 };
+
+/** What an entry of the audit log says of its secret. */
+function auditText(entry: SecretAuditSummary): string {
+  const app = entry.environment && (entry.environment === "preview" ? "previews" : entry.environment);
+  const where = app ? ` for ${app}` : "";
+  const who = entry.actor ? ` by ${entry.actor}` : "";
+  switch (entry.action) {
+    case "secret_set": return `set${where}${who}`;
+    case "secret_replaced": return `replaced${where}${who}`;
+    case "secret_deleted": return `removed${where}${who}`;
+    case "app_start": return `given to the app of ${shortId(entry.commitId ?? "")}${where} (${entry.hitCount}×)`;
+    case "use_unknown": return "available to a lost run, use unknown";
+    default: return `${entry.action} → ${entry.host}:${entry.port} (${entry.hitCount}×)`;
+  }
+}
 
 const selectClass = "h-9 rounded-md border bg-background px-2.5 text-label";
 
@@ -98,7 +113,7 @@ export function SecretsSettingsSection({
     >
       {error && <SettingsError>{error}</SettingsError>}
       {secrets.error && <SettingsError>The secrets could not be loaded: {secrets.error}</SettingsError>}
-      {audit.error && <SettingsError>The uses of secrets could not be loaded: {audit.error}</SettingsError>}
+      {audit.error && <SettingsError>The audit log could not be loaded: {audit.error}</SettingsError>}
       {hosts.error && <SettingsError>The fetch hosts could not be loaded: {hosts.error}</SettingsError>}
       {grants.error && <SettingsError>The input grants could not be loaded: {grants.error}</SettingsError>}
 
@@ -143,17 +158,13 @@ export function SecretsSettingsSection({
 
         {audit.data && audit.data.length > 0 && (
           <div className="grid gap-1.5">
-            <h4 className="text-caption font-semibold text-muted-foreground">Recent secret uses</h4>
+            <h4 className="text-caption font-semibold text-muted-foreground">Audit log</h4>
             <ul className="divide-y rounded-md border text-caption">
               {audit.data.map((use) => (
                 <li key={use.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5">
                   <span>
                     <span className="font-mono font-semibold">{use.name}</span>{" "}
-                    <span className="text-muted-foreground">
-                      {use.action === "use_unknown"
-                        ? "available to a lost run, use unknown"
-                        : `${use.action} → ${use.host}:${use.port} (${use.hitCount}×)`}
-                    </span>
+                    <span className="text-muted-foreground">{auditText(use)}</span>
                   </span>
                   <Time value={use.createdAt} className="text-muted-foreground" />
                 </li>
@@ -310,8 +321,10 @@ function SecretForm({ path, busy, error, run, onSaved }: {
       )}
       {kind === "http_header" ? (
         <>
-          <TextField id="secret-header" label="HTTP header name (optional; defaults to authorization)"
-            value={headerName} onChange={setHeaderName} placeholder="authorization" />
+          <TextField id="secret-header"
+            label={`HTTP header name (optional; ${availability === "source_fetch" ? "defaults to authorization" : "without one, any header"})`}
+            value={headerName} onChange={setHeaderName}
+            placeholder={availability === "source_fetch" ? "authorization" : undefined} />
           <div className="grid gap-2 sm:grid-cols-2">
             <TextField id="secret-value" label="Secret value (write-only)" type="password" autoComplete="off" value={value} onChange={setValue} required />
             <TextField id="secret-dry-run" label="Dry-run value for scratch runs (optional)" autoComplete="off"

@@ -13,7 +13,7 @@
 //!
 //! [`site_listener`]: crate::server::site_listener
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
@@ -22,7 +22,7 @@ use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::RepoPathBuf;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
-use shelter_effects::app::App;
+use shelter_effects::app::{App, is_secret_name};
 use shelter_proto::runner::{SiteBuild, SiteExport};
 use shelter_proto::toml_text;
 use tokio::sync::{OnceCell, OwnedSemaphorePermit};
@@ -34,13 +34,14 @@ use treat::sqlite::WriteTx;
 
 use crate::AppState;
 use crate::server::access;
+use crate::server::app_access::{self, Asking, Version};
 use crate::server::auth::SignedIn;
 use crate::server::ci_automation::{Job, JobKind, PACKAGES, impact_manifest, local_system};
 use crate::server::ci_cache::blocking;
 use crate::server::ci_effects::newer_push;
 use crate::server::ci_evaluations::{CHECKS_RUN, start_trunk_checks};
 use crate::server::ci_manifest::Manifest;
-use crate::server::ci_runners;
+use crate::server::ci_runners::{self, builder_is_trusted};
 use crate::server::ci_shelter_pins::{OutputAudience, SOURCE_FETCH, require_ci_output};
 use crate::server::db::write_txn;
 use crate::server::entities::{project, user};
@@ -55,7 +56,7 @@ use crate::server::repo::files::{EntryKind, PathRead, text};
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::site_apps::{self, AppPhase, Deployed};
 use crate::server::site_files::{self, Index};
-use crate::server::site_previews::{self, ProposalSite, is_current, waits};
+use crate::server::site_previews::{self, ProposalSite, all_pushed, is_current, waits};
 use crate::server::storage::now_millis;
 use crate::server::text::{tail, truncated};
 use crate::server::typeid::{self, ProjectId};
@@ -94,6 +95,8 @@ pub(crate) const SCHEMA: &[&str] = &[
          state TEXT NOT NULL CHECK (state IN ('pending', 'waiting', 'ready', 'failed')),
          reason TEXT,                         -- why it waits or failed
          approved_by TEXT REFERENCES users (id) ON DELETE SET NULL,
+         trusted_build INTEGER NOT NULL DEFAULT 0, -- this server built it, or a runner that might have secrets at that time
+         open_inputs TEXT NOT NULL DEFAULT '[]', -- JSON: what a maintainer allowed for this commit of a preview
          created_at INTEGER NOT NULL
      )",
     "CREATE INDEX IF NOT EXISTS site_deployments_environment ON site_deployments (environment_id)",
@@ -343,6 +346,9 @@ const MAX_COMMAND_BYTES: usize = 8 << 10;
 /// The bytes of the path at which an app says that it is healthy: 1 KiB.
 const MAX_HEALTH_BYTES: usize = 1 << 10;
 
+/// The secrets that an app can name.
+const MAX_SECRETS: usize = 16;
+
 /// Where an app listens, if [`CONFIG`] doesn't say.
 const APP_PORT: u16 = 8080;
 
@@ -410,6 +416,7 @@ impl Config {
         let mut command = None;
         let mut port = APP_PORT;
         let mut health = None;
+        let mut secrets = BTreeSet::new();
         for (key, value) in table {
             match (key.as_str(), value) {
                 ("package", Value::String(name)) => package = name,
@@ -442,6 +449,16 @@ impl Config {
                     let path = path.ok_or_else(|| wrong_value("app.health", kind))?;
                     health = Some(path.to_owned());
                 }
+                ("secrets", value) => {
+                    let names = value.try_into::<Vec<String>>();
+                    let names = names.ok().filter(|names| {
+                        names.len() <= MAX_SECRETS && names.iter().all(|name| is_secret_name(name))
+                    });
+                    let kind =
+                        "a list of at most 16 names like `API_KEY`, none that an app has anyway";
+                    let names = names.ok_or_else(|| wrong_value("app.secrets", kind))?;
+                    secrets = names.into_iter().collect();
+                }
                 (key, _) => return Err(unknown_key(&format!("app.{key}"))),
             }
         }
@@ -465,6 +482,7 @@ impl Config {
                 command,
                 port,
                 health,
+                secrets,
             }),
         })
     }
@@ -569,7 +587,15 @@ impl Target {
             Self::Production(_) => "Trunk",
             Self::Preview(_) => THE_PROPOSAL,
         };
-        wanted(state, project, job, (&job.commit_id, manifest), whose).await
+        let wanted = wanted(state, project, job, (&job.commit_id, manifest), whose).await?;
+        // A preview starts without the secrets that it can't get.
+        if let (Self::Production(_), Ok(Wanted { app: Some(app), .. })) = (self, &wanted) {
+            let refusal = app_access::refusal(&state.db, &job.project_id, app, Asking::Trunk);
+            if let Some(refusal) = refusal.await? {
+                return Ok(Err(refusal));
+            }
+        }
+        Ok(wanted)
     }
 }
 
@@ -662,23 +688,40 @@ fn is_newest(job: &str, also: &str) -> String {
     )
 }
 
-/// Whether the newest site of `target` is `wanted`, and enough. One that its inputs close is not, as they may
-/// be gone.
+/// An SQL condition: `deployment`, one of the environment `e` of the project `p`, does as well as what the job
+/// `j` would send, which is the same. A preview that gets none of the secrets that it needs, for its commit or
+/// for its builder, doesn't if the other one would get them. Production always gets them.
+fn is_enough(deployment: &str) -> String {
+    format!(
+        "(e.proposal_id IS NULL OR coalesce(json_array_length({deployment}.app, '$.secrets'), 0) = 0
+             OR ({deployment}.trusted_build AND {}) OR NOT ({} AND {}))",
+        all_pushed(&format!("{deployment}.commit_id")),
+        builder_is_trusted("j"),
+        all_pushed("j.commit_id")
+    )
+}
+
+/// Whether the newest site of `target` is `wanted`, and enough for `job`. One that its inputs close is not, as
+/// they may be gone.
 async fn is_unchanged(
     db: &DatabaseConnection,
     target: &Target,
     wanted: &Wanted,
+    job: &Job,
 ) -> Result<bool, DbErr> {
     let (Some(environment), Some(store_path)) = (target.environment(), &wanted.store_path) else {
         return Ok(false);
     };
     let sql = format!(
         "SELECT 1 FROM site_environments e JOIN site_deployments d ON d.id = {NEWEST}
-             JOIN projects p ON p.id = e.project_id
-         WHERE e.id = ? AND NOT e.renew AND d.store_path = ? AND d.spa = ? AND d.app IS ? AND NOT {}",
-        closes("d.private_inputs")
+             JOIN projects p ON p.id = e.project_id JOIN sandbox_jobs j ON j.id = ?
+         WHERE e.id = ? AND NOT e.renew AND d.store_path = ? AND d.spa = ? AND d.app IS ? AND NOT {}
+             AND {}",
+        closes("d.private_inputs"),
+        is_enough("d")
     );
     let same = [
+        job.id.into(),
         environment.into(),
         store_path.as_str().into(),
         wanted.spa.into(),
@@ -715,7 +758,7 @@ pub(super) async fn plan_build(
     let Ok(wanted) = wanted else {
         return Ok(None);
     };
-    let unchanged = is_unchanged(&state.db, &target, &wanted).await?;
+    let unchanged = is_unchanged(&state.db, &target, &wanted, job).await?;
     Ok((!unchanged).then_some(wanted.build))
 }
 
@@ -914,9 +957,13 @@ pub(super) async fn ingest(
             // Nobody may have approved a preview yet.
             let healthy = match (&target, &wanted.app, &state.apps) {
                 (Target::Production(environment), Some(app), Some(apps)) => {
+                    let version = Version::Trunk {
+                        project: job.project_id.clone(),
+                        commit: job.commit_id.clone(),
+                    };
                     let run = async {
                         tokio::select! {
-                            tried = apps.try_out(project.id, app, &store_path, file) => Some(tried),
+                            tried = apps.try_out(project.id, &version, app, &store_path, file) => Some(tried),
                             () = switched_off(state, *environment) => None,
                         }
                     };
@@ -1145,9 +1192,20 @@ pub(super) async fn settle(
         return run(drop_own, own()).await;
     }
 
+    // What a maintainer allowed for this commit of a preview counts for each site of it.
+    let keep = "UPDATE site_deployments AS d SET open_inputs = a.open_inputs, private_inputs = (
+                    SELECT json_group_array(value) FROM json_each(d.private_inputs)
+                    WHERE value NOT IN (SELECT value FROM json_each(a.open_inputs)))
+                FROM (SELECT commit_id, open_inputs, max(id) FROM site_deployments
+                      WHERE environment_id = ?1 AND open_inputs <> '[]' GROUP BY commit_id) a
+                WHERE d.environment_id = ?1 AND d.job_id = ?2 AND d.state = 'pending'
+                    AND a.commit_id = d.commit_id";
+    run(keep, own()).await?;
+
     #[derive(FromQueryResult)]
     struct Pending {
         id: i64,
+        app: Option<String>,
         failed: bool,
         stored: bool,
         unchanged: bool,
@@ -1156,15 +1214,16 @@ pub(super) async fn settle(
     }
     let pending = Pending::find_by_statement(statement(
         format!(
-            "SELECT d.id, d.reason IS NOT NULL AS failed, d.nar_id IS NOT NULL AS stored,
+            "SELECT d.id, d.app, d.reason IS NOT NULL AS failed, d.nar_id IS NOT NULL AS stored,
                  NOT e.renew AND EXISTS (SELECT 1 FROM site_deployments n WHERE n.id = {NEWEST}
                      AND n.store_path = d.store_path AND n.spa = d.spa AND n.app IS d.app
-                     AND NOT {}) AS unchanged,
+                     AND NOT {} AND {}) AS unchanged,
                  d.store_path = '{AS_TRUNK}' AND d.reason IS NULL AS as_trunk, {} AS waits
              FROM site_deployments d JOIN site_environments e ON e.id = d.environment_id
-                 JOIN projects p ON p.id = e.project_id
+                 JOIN projects p ON p.id = e.project_id JOIN sandbox_jobs j ON j.id = d.job_id
              WHERE e.id = ? AND d.job_id = ? AND d.state = 'pending'",
             closes("n.private_inputs"),
+            is_enough("n"),
             waits()
         ),
         own(),
@@ -1173,7 +1232,7 @@ pub(super) async fn settle(
     let pending = pending.filter(|pending| {
         pending.failed || pending.stored || pending.unchanged || pending.as_trunk
     });
-    let pending = match pending {
+    let mut pending = match pending {
         Some(pending) => pending,
         None if environment.reran => {
             run(drop_own, own()).await?;
@@ -1193,6 +1252,7 @@ pub(super) async fn settle(
             };
             Pending {
                 id,
+                app: None,
                 failed: true,
                 stored: false,
                 unchanged: false,
@@ -1219,6 +1279,16 @@ pub(super) async fn settle(
                    WHERE environment_id = ? AND (state <> 'pending' OR job_id = ?)";
         return run(all, own()).await;
     }
+    // A secret may have gone since the try.
+    let app = pending
+        .app
+        .as_deref()
+        .filter(|_| !preview && !pending.failed);
+    if let Some(refusal) = refusal_of(txn, &job.project_id, app, Asking::Trunk).await? {
+        let fail = "UPDATE site_deployments SET reason = ?, nar_id = NULL WHERE id = ?";
+        run(fail, vec![refusal.into(), pending.id.into()]).await?;
+        pending.failed = true;
+    }
     let state = if pending.failed {
         "failed"
     } else if pending.waits {
@@ -1229,14 +1299,19 @@ pub(super) async fn settle(
     let mut settled: Option<i64> = None;
     if pending.failed || !pending.unchanged {
         // Under a new ID, as jobs may end in another order than they stored their sites in.
-        let insert = "INSERT INTO site_deployments (environment_id, job_id, commit_id, store_path, nar_id,
-                           spa, app, private_inputs, state, reason, approved_by, created_at)
+        let insert = format!(
+            "INSERT INTO site_deployments (environment_id, job_id, commit_id, store_path, nar_id,
+                           spa, app, private_inputs, open_inputs, state, reason, approved_by, trusted_build,
+                           created_at)
                        SELECT d.environment_id, d.job_id, d.commit_id, d.store_path, d.nar_id, d.spa, d.app,
-                           d.private_inputs, ?, d.reason,
+                           d.private_inputs, d.open_inputs, ?, d.reason,
                            (SELECT a.approved_by FROM site_deployments a
                             WHERE a.environment_id = d.environment_id AND a.commit_id = d.commit_id
-                                AND a.approved_by IS NOT NULL LIMIT 1), ?
-                       FROM site_deployments d WHERE d.id = ? RETURNING id";
+                                AND a.approved_by IS NOT NULL LIMIT 1), {}, ?
+                       FROM site_deployments d JOIN sandbox_jobs j ON j.id = d.job_id
+                       WHERE d.id = ? RETURNING id",
+            builder_is_trusted("j")
+        );
         let values = [state.into(), now_millis().into(), pending.id.into()];
         settled = scalar(txn, insert, values).await?;
         if let Some(settled) = settled.filter(|_| state == "ready") {
@@ -1723,8 +1798,33 @@ pub(super) fn no_site() -> ApiError {
     ApiError::not_found("site_not_found", "This project has no site.")
 }
 
+/// [`app_access::refusal`] of the `app` of a deployment, as `site_deployments` has it.
+async fn refusal_of(
+    db: &impl ConnectionTrait,
+    project: &ProjectId,
+    app: Option<&str>,
+    asking: Asking,
+) -> Result<Option<String>, DbErr> {
+    let Some(app) = app else { return Ok(None) };
+    let app: App = serde_json::from_str(app).map_err(|err| DbErr::Json(err.to_string()))?;
+    app_access::refusal(db, project, &app, asking).await
+}
+
+/// Refuses to put the `app` of a deployment, as `site_deployments` has it, online in production of `project`
+/// without the secrets that it needs.
+pub(super) async fn check_secrets(
+    db: &impl ConnectionTrait,
+    project: &ProjectId,
+    app: Option<&str>,
+) -> ApiResult<()> {
+    let refusal = refusal_of(db, project, app, Asking::Deployment).await?;
+    refusal.map_or(Ok(()), |refusal| {
+        Err(ApiError::conflict("missing_secrets", refusal))
+    })
+}
+
 /// Puts an older site of production online, until a push changes the site. Not for everyone if it has private
-/// inputs that nobody allowed, and no app if this server runs none.
+/// inputs that nobody allowed, and no app if this server runs none, or if it can't get its secrets.
 pub(crate) async fn roll_back(
     state: &AppState,
     user: &user::Model,
@@ -1740,13 +1840,13 @@ pub(crate) async fn roll_back(
     #[derive(FromQueryResult)]
     struct Found {
         environment: i64,
-        is_app: bool,
+        app: Option<String>,
         closed: bool,
         private_inputs: String,
         open_inputs: String,
     }
     let sql = format!(
-        "SELECT e.id AS environment, d.app IS NOT NULL AS is_app, {} AS closed, d.private_inputs, e.open_inputs
+        "SELECT e.id AS environment, d.app, {} AS closed, d.private_inputs, e.open_inputs
          FROM site_deployments d JOIN site_environments e ON e.id = d.environment_id
              JOIN projects p ON p.id = e.project_id
          WHERE d.id = ? AND d.state = 'ready' AND p.id = ? AND e.proposal_id IS NULL",
@@ -1760,9 +1860,10 @@ pub(crate) async fn roll_back(
             format!("The site has no deployment {deployment} to roll back to."),
         )
     })?;
-    if found.is_app && state.apps.is_none() {
+    if found.app.is_some() && state.apps.is_none() {
         return Err(ApiError::conflict("no_apps", site_apps::REFUSAL));
     }
+    check_secrets(&txn, &project.id, found.app.as_deref()).await?;
     if found.closed {
         let (inputs, open) = (&found.private_inputs, &found.open_inputs);
         let closing = ClosingInputs::of(&txn, Some(user), &project.id, inputs, open).await?;
@@ -1838,6 +1939,8 @@ pub struct HostingSettings {
     /// The custom domain of production, as Punycode.
     pub custom_domain: Option<String>,
     pub can_set_domain: bool,
+    /// Whether this server runs apps, which can have secrets.
+    pub apps: bool,
 }
 
 pub(super) async fn settings_of(
@@ -1857,6 +1960,7 @@ pub(super) async fn settings_of(
         previews: exists(&state.db, previews, [project.id.as_str().into()]).await?,
         custom_domain: custom_domain.flatten(),
         can_set_domain: viewer.is_admin,
+        apps: state.apps.is_some(),
     })
 }
 
@@ -2081,6 +2185,7 @@ mod tests {
                 command: command.iter().map(|part| (*part).to_owned()).collect(),
                 port,
                 health: health.map(str::to_owned),
+                secrets: BTreeSet::new(),
             }),
         };
         let long = format!("/{}", "x".repeat(MAX_HEALTH_BYTES - 1));
@@ -2107,15 +2212,32 @@ mod tests {
         ] {
             assert_eq!(Config::parse(toml), Ok(parsed), "{toml}");
         }
+        // A set, so that another order is no other app.
+        let names: Vec<String> = (0..MAX_SECRETS).map(|n| format!("KEY_{n}")).collect();
+        let secrets = |names: &[String]| {
+            let config = Config::parse(&format!("[app]\nsecrets = {names:?}"));
+            config.map(|config| config.app.unwrap().secrets)
+        };
+        assert_eq!(secrets(&names), Ok(names.iter().cloned().collect()));
+        assert_eq!(secrets(&[]), Ok(BTreeSet::new()));
         let port = "`app.port` must be a number from 1024 to 65535.";
         let health = "`app.health` must be the path of a URL such as `/healthz`, at most 1 KiB and without `#`.";
         let program = "`app.command` must be a list that starts with a relative path without `..`.";
         let limit = "`app.command` must be at most 64 strings with 8 KiB together.";
+        let secrets = "`app.secrets` must be a list of at most 16 names like `API_KEY`, none that an app has anyway.";
         for (toml, refusal) in [
             ("[app]\n[site]", "use `site` or `app`, not both."),
             ("app = 1", "`app` must be a table."),
             ("[app]\nmemory = 1", "unknown key `app.memory`."),
             ("[app]\npackage = 1", "`app.package` must be a string."),
+            ("[app]\nsecrets = 'KEY'", secrets),
+            ("[app]\nsecrets = [1]", secrets),
+            ("[app]\nsecrets = ['A-B']", secrets),
+            ("[app]\nsecrets = ['KEY', 'PORT']", secrets),
+            (
+                &*format!("[app]\nsecrets = {:?}", ["KEY"; MAX_SECRETS + 1]),
+                secrets,
+            ),
             ("[app]\nport = 1023", port),
             ("[app]\nport = 65536", port),
             ("[app]\nport = '8080'", port),

@@ -551,6 +551,16 @@ pub(crate) fn keeps_job() -> String {
     )
 }
 
+/// The condition that the job in the row `job`, which a runner has, is with this server or an active runner
+/// that may have secrets.
+pub(crate) fn builder_is_trusted(job: &str) -> String {
+    format!(
+        "({job}.runner_id IS NULL OR EXISTS (
+             SELECT 1 FROM ci_runners r WHERE r.id = {job}.runner_id AND {} AND {TRUSTED}))",
+        active()
+    )
+}
+
 /// Whether the active runner `id` may have secrets of `project`.
 pub(crate) async fn is_trusted(
     db: &DatabaseConnection,

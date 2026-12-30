@@ -1,5 +1,7 @@
 //! Per-project write-only secrets encrypted at rest with `secrets.key` (AES-256-GCM with
 //! `project_id` as associated data) and secret-use audit logging (`agent-docs/nix-forge-plan.md` §1).
+//!
+//! Those of a project's apps are in a table of their own: see [`app_access`](crate::server::app_access).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -19,20 +21,26 @@ use treat::extract::Extract;
 
 use crate::AppState;
 use crate::server::access;
+use crate::server::app_access;
 use crate::server::auth::SignedIn;
 use crate::server::ci::guest;
 use crate::server::ci_options;
-use crate::server::entities::{project_secret, project_ssh_ca_key, secret_audit_event, user};
-use crate::server::enums::{ProjectSecretKind, SecretAvailability};
+use crate::server::db::write_txn;
+use crate::server::entities::{
+    project_app_secret, project_secret, project_ssh_ca_key, secret_audit_event, user,
+};
+use crate::server::enums::{AppEnvironment, ProjectSecretKind, SecretAvailability};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::key_file;
 use crate::server::query::{scalar, statement};
-use crate::server::typeid::{ProjectId, ProjectSecretId, SecretAuditId};
+use crate::server::typeid::{ProjectId, ProjectSecretId, SecretAuditId, UserId};
 
 const KEY_FILE: &str = "secrets.key";
 /// Envelope format byte for AES-256-GCM (1-byte version + 12-byte nonce + ciphertext+tag).
 const ENVELOPE_V1: u8 = 0x01;
 const NONCE_LEN: usize = 12;
+/// How much longer an envelope is than what is in it.
+pub(crate) const ENVELOPE_OVERHEAD: usize = 1 + NONCE_LEN + 16;
 const MAX_SECRET_VALUE_BYTES: usize = 64 << 10;
 pub(crate) const MAX_ALLOWED_HOSTS: usize = 32;
 const MAX_SECRETS_PER_PROJECT: u64 = 128;
@@ -76,6 +84,17 @@ impl SecretVault {
             .into_tuple::<(ProjectId, Vec<u8>)>()
             .all(db)
             .await?;
+        let app_secrets = project_app_secret::Entity::find()
+            .select_only()
+            .columns([
+                project_app_secret::Column::ProjectId,
+                project_app_secret::Column::Environment,
+                project_app_secret::Column::Name,
+                project_app_secret::Column::Ciphertext,
+            ])
+            .into_tuple::<(ProjectId, AppEnvironment, String, Vec<u8>)>()
+            .all(db)
+            .await?;
         let ca_keys = project_ssh_ca_key::Entity::find()
             .select_only()
             .columns([
@@ -87,7 +106,7 @@ impl SecretVault {
             .await?;
         let remedy = "restore the file from the backup that belongs to this database, or see \
                       \"Project secrets key\" in docs/operations.md if there is none";
-        let encrypted = secrets.len() + ca_keys.len();
+        let encrypted = secrets.len() + app_secrets.len() + ca_keys.len();
         ensure!(
             encrypted == 0 || path.try_exists()?,
             "{} is missing, but the database has {encrypted} project secrets and SSH CA keys that \
@@ -99,12 +118,14 @@ impl SecretVault {
             tracing::info!(path = %path.display(), "created persistent project secrets key; back it up");
         }
         let vault = Self { key: file.key };
+        let opens = |owner: &str, row: &[u8]| vault.decrypt(owner, row).is_ok();
         ensure!(
             encrypted == 0
-                || secrets
-                    .iter()
-                    .chain(&ca_keys)
-                    .any(|(project, row)| vault.decrypt(project, row).is_ok()),
+                || (secrets.iter().chain(&ca_keys))
+                    .any(|(project, row)| opens(project.as_str(), row))
+                || app_secrets.iter().any(|(project, environment, name, row)| {
+                    opens(&app_access::bound_to(project, *environment, name), row)
+                }),
             "{} can't decrypt any of the {encrypted} project secrets and SSH CA keys in the \
              database; {remedy}",
             path.display()
@@ -117,8 +138,8 @@ impl SecretVault {
         Self { key }
     }
 
-    /// Encrypts `plaintext` bound to `project_id` as AAD.
-    pub fn encrypt(&self, project_id: &ProjectId, plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
+    /// Encrypts `plaintext` bound to `owner` as AAD: the ID of a project, or more for a table of its own.
+    pub fn encrypt(&self, owner: &str, plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
         let mut nonce_bytes = [0u8; NONCE_LEN];
         getrandom::fill(&mut nonce_bytes).context("generate random AEAD nonce")?;
         let cipher = Aes256Gcm::new_from_slice(&self.key).expect("32-byte key");
@@ -127,7 +148,7 @@ impl SecretVault {
                 Nonce::from_slice(&nonce_bytes),
                 Payload {
                     msg: plaintext,
-                    aad: project_id.as_str().as_bytes(),
+                    aad: owner.as_bytes(),
                 },
             )
             .map_err(|_| anyhow::anyhow!("secret encryption failed"))?;
@@ -138,8 +159,8 @@ impl SecretVault {
         Ok(out)
     }
 
-    /// Decrypts `envelope` verifying `project_id` AAD.
-    pub fn decrypt(&self, project_id: &ProjectId, envelope: &[u8]) -> anyhow::Result<Vec<u8>> {
+    /// Decrypts `envelope`, which has to be bound to `owner`.
+    pub fn decrypt(&self, owner: &str, envelope: &[u8]) -> anyhow::Result<Vec<u8>> {
         ensure!(
             envelope.len() > 1 + NONCE_LEN,
             "encrypted secret envelope is truncated"
@@ -157,19 +178,19 @@ impl SecretVault {
                 nonce,
                 Payload {
                     msg: ciphertext,
-                    aad: project_id.as_str().as_bytes(),
+                    aad: owner.as_bytes(),
                 },
             )
             .map_err(|_| anyhow::anyhow!("secret authentication failed"))
     }
 }
 
-fn decrypt_text(
+pub(crate) fn decrypt_text(
     vault: &SecretVault,
-    project: &ProjectId,
+    owner: &str,
     envelope: &[u8],
 ) -> anyhow::Result<String> {
-    String::from_utf8(vault.decrypt(project, envelope)?).context("decrypted secret is not UTF-8")
+    String::from_utf8(vault.decrypt(owner, envelope)?).context("decrypted secret is not UTF-8")
 }
 
 /// Write-only metadata summary of a stored project secret (never includes secret bytes).
@@ -220,7 +241,7 @@ impl fmt::Debug for UpsertProjectSecret {
     }
 }
 
-/// Audit log entry showing when a job used a project secret.
+/// Audit log entry: a job used a secret, an app got it, or someone changed it.
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SecretAuditSummary {
@@ -232,6 +253,12 @@ pub struct SecretAuditSummary {
     pub action: String,
     pub hit_count: i64,
     pub created_at: DateTime<Utc>,
+    /// The username of who changed the secret.
+    pub actor: Option<String>,
+    /// Of the app that got the secret.
+    pub commit_id: Option<String>,
+    /// That of a secret of apps.
+    pub environment: Option<AppEnvironment>,
 }
 
 /// Decrypted secret held transiently in host memory while provisioning an effect or fetch VM.
@@ -298,7 +325,26 @@ fn validate_secret_name(raw: &str) -> ApiResult<String> {
     Ok(name.to_owned())
 }
 
-fn validate_header_name(raw: Option<&str>) -> ApiResult<Option<String>> {
+/// Refuses a value that no secret of `kind` can have.
+pub(crate) fn validate_value(kind: ProjectSecretKind, value: &str) -> ApiResult<()> {
+    if value.is_empty() || value.len() > MAX_SECRET_VALUE_BYTES {
+        return Err(ApiError::bad_request(
+            "bad_secret_value",
+            format!("Secret value must be 1..={MAX_SECRET_VALUE_BYTES} bytes"),
+        ));
+    }
+    if kind == ProjectSecretKind::HttpHeader
+        && value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+    {
+        return Err(ApiError::bad_request(
+            "bad_secret_value",
+            "HTTP secret value cannot contain CR, LF, or NUL bytes",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_header_name(raw: Option<&str>) -> ApiResult<Option<String>> {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -317,7 +363,10 @@ fn validate_header_name(raw: Option<&str>) -> ApiResult<Option<String>> {
     Ok(Some(lc))
 }
 
-fn validate_allowed_hosts(kind: ProjectSecretKind, raw: &[String]) -> ApiResult<Vec<String>> {
+pub(crate) fn validate_allowed_hosts(
+    kind: ProjectSecretKind,
+    raw: &[String],
+) -> ApiResult<Vec<String>> {
     if kind == ProjectSecretKind::File && raw.iter().any(|entry| !entry.trim().is_empty()) {
         return Err(ApiError::bad_request(
             "hosts_not_enforced",
@@ -391,20 +440,7 @@ pub(crate) async fn upsert(
     let project_id = maintained(state, caller, path).await?;
     let project = project_id.clone();
     let name = validate_secret_name(&input.name)?;
-    if input.value.is_empty() || input.value.len() > MAX_SECRET_VALUE_BYTES {
-        return Err(ApiError::bad_request(
-            "bad_secret_value",
-            format!("Secret value must be 1..={MAX_SECRET_VALUE_BYTES} bytes"),
-        ));
-    }
-    if input.kind == ProjectSecretKind::HttpHeader
-        && input.value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
-    {
-        return Err(ApiError::bad_request(
-            "bad_secret_value",
-            "HTTP secret value cannot contain CR, LF, or NUL bytes",
-        ));
-    }
+    validate_value(input.kind, &input.value)?;
     // Here, where the maintainer sees it, and not when the next effect cannot start.
     if input.kind == ProjectSecretKind::SshKey {
         shelter_effects::agent::parse_private_key(&input.value)
@@ -438,14 +474,19 @@ pub(crate) async fn upsert(
             }
         })
         .filter(|value| !value.trim().is_empty());
-    let ciphertext = state.secrets.encrypt(&project_id, input.value.as_bytes())?;
+    let ciphertext = (state.secrets).encrypt(project_id.as_str(), input.value.as_bytes())?;
     let now = Utc::now();
 
+    let txn = write_txn(&state.db).await?;
     let existing = project_secret::Entity::find()
         .filter(project_secret::Column::ProjectId.eq(project_id.clone()))
         .filter(project_secret::Column::Name.eq(&name))
-        .one(&state.db)
+        .one(&txn)
         .await?;
+    let change = match &existing {
+        Some(_) => SecretChange::Replaced,
+        None => SecretChange::Set,
+    };
 
     let had_sources = existing
         .as_ref()
@@ -461,11 +502,11 @@ pub(crate) async fn upsert(
         active.dry_run_value = Set(dry_run_value);
         active.version = Set(next_version);
         active.updated_at = Set(now);
-        active.update(&state.db).await?
+        active.update(&txn).await?
     } else {
         let count = project_secret::Entity::find()
             .filter(project_secret::Column::ProjectId.eq(project_id.clone()))
-            .count(&state.db)
+            .count(&txn)
             .await?;
         if count >= MAX_SECRETS_PER_PROJECT {
             return Err(ApiError::bad_request(
@@ -489,9 +530,11 @@ pub(crate) async fn upsert(
             updated_at: Set(now),
             last_used_at: Set(None),
         }
-        .insert(&state.db)
+        .insert(&txn)
         .await?
     };
+    record_change(&txn, &project, None, &saved.name, change, &caller.id).await?;
+    txn.commit().await?;
     if had_sources {
         evict_source_bundles(state, &project).await?;
     }
@@ -505,11 +548,17 @@ pub(crate) async fn delete(
     name: &str,
 ) -> ApiResult<bool> {
     let project_id = maintained(state, caller, path).await?;
+    let txn = write_txn(&state.db).await?;
     let res = project_secret::Entity::delete_many()
         .filter(project_secret::Column::ProjectId.eq(project_id.clone()))
         .filter(project_secret::Column::Name.eq(name))
-        .exec(&state.db)
+        .exec(&txn)
         .await?;
+    if res.rows_affected > 0 {
+        let change = SecretChange::Deleted;
+        record_change(&txn, &project_id, None, name, change, &caller.id).await?;
+    }
+    txn.commit().await?;
     evict_source_bundles(state, &project_id).await?;
     Ok(res.rows_affected > 0)
 }
@@ -535,6 +584,7 @@ pub(crate) async fn list_audit(
 ) -> ApiResult<Vec<SecretAuditSummary>> {
     let project_id = maintained(state, caller, path).await?;
     let rows = secret_audit_event::Entity::find()
+        .find_also_related(user::Entity)
         .filter(secret_audit_event::Column::ProjectId.eq(project_id))
         .order_by_desc(secret_audit_event::Column::CreatedAt)
         .limit(limit.clamp(1, 200))
@@ -542,7 +592,7 @@ pub(crate) async fn list_audit(
         .await?;
     Ok(rows
         .into_iter()
-        .map(|r| SecretAuditSummary {
+        .map(|(r, actor)| SecretAuditSummary {
             id: r.id.into_string(),
             name: r.secret_name,
             job_id: r.job_id,
@@ -551,8 +601,54 @@ pub(crate) async fn list_audit(
             action: r.action,
             hit_count: r.hit_count,
             created_at: r.created_at,
+            actor: actor.map(|actor| actor.username),
+            commit_id: r.commit_id,
+            environment: r.environment,
         })
         .collect())
+}
+
+/// What someone did with a secret.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SecretChange {
+    Set,
+    Replaced,
+    Deleted,
+}
+
+/// Writes to the audit log that `actor` changed the secret `name`, that of `environment` if it is one of apps.
+/// Without a `secret_id`, which a deleted one can't have.
+pub(crate) async fn record_change(
+    txn: &impl ConnectionTrait,
+    project: &ProjectId,
+    environment: Option<AppEnvironment>,
+    name: &str,
+    change: SecretChange,
+    actor: &UserId,
+) -> Result<(), DbErr> {
+    let action = match change {
+        SecretChange::Set => "secret_set",
+        SecretChange::Replaced => "secret_replaced",
+        SecretChange::Deleted => "secret_deleted",
+    };
+    secret_audit_event::ActiveModel {
+        id: Set(SecretAuditId::new()),
+        project_id: Set(project.clone()),
+        secret_id: Set(None),
+        secret_name: Set(name.to_owned()),
+        job_id: Set(None),
+        host: Set(String::new()),
+        port: Set(0),
+        action: Set(action.to_owned()),
+        hit_count: Set(1),
+        created_at: Set(Utc::now()),
+        actor_id: Set(Some(actor.clone())),
+        commit_id: Set(None),
+        environment: Set(environment),
+    }
+    .insert(txn)
+    .await?;
+    Ok(())
 }
 
 /// A use of a secret, for the audit log.
@@ -639,6 +735,9 @@ pub(crate) async fn record_uses(
             action: Set(used.action.clone()),
             hit_count: Set(i64::try_from(used.hits).unwrap_or(i64::MAX)),
             created_at: Set(now),
+            actor_id: Set(None),
+            commit_id: Set(None),
+            environment: Set(None),
         }
         .insert(db)
         .await?;
@@ -727,7 +826,7 @@ pub(crate) async fn fetch_credentials_for_project(
     let cache_scope = scope_of(project_id, &rows);
     let mut rules = Vec::new();
     for row in rows {
-        let value = decrypt_text(&state.secrets, project_id, &row.ciphertext)?;
+        let value = decrypt_text(&state.secrets, project_id.as_str(), &row.ciphertext)?;
         let header = row
             .header_name
             .unwrap_or_else(|| "authorization".to_owned());
@@ -815,7 +914,7 @@ pub(crate) async fn decrypt_for_job(
         .await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let value = decrypt_text(&state.secrets, project_id, &row.ciphertext)?;
+        let value = decrypt_text(&state.secrets, project_id.as_str(), &row.ciphertext)?;
         let allowed_hosts = allowed_hosts(row.allowed_hosts)?;
         out.push(DecryptedSecret {
             id: row.id,
@@ -881,14 +980,17 @@ mod tests {
         let vault = SecretVault::from_seed([42u8; 32]);
         let p1 = ProjectId::new();
         let p2 = ProjectId::new();
-        let ct = vault.encrypt(&p1, b"super-secret-token").unwrap();
-        assert_eq!(vault.decrypt(&p1, &ct).unwrap(), b"super-secret-token");
+        let ct = vault.encrypt(p1.as_str(), b"super-secret-token").unwrap();
+        assert_eq!(
+            vault.decrypt(p1.as_str(), &ct).unwrap(),
+            b"super-secret-token"
+        );
         // Cross-project decryption with another project_id AAD must fail.
-        assert!(vault.decrypt(&p2, &ct).is_err());
+        assert!(vault.decrypt(p2.as_str(), &ct).is_err());
         // Tampered ciphertext must fail.
         let mut bad = ct.clone();
         *bad.last_mut().unwrap() ^= 0xff;
-        assert!(vault.decrypt(&p1, &bad).is_err());
+        assert!(vault.decrypt(p1.as_str(), &bad).is_err());
     }
 
     #[test]
@@ -1011,7 +1113,7 @@ mod tests {
         // Nothing is encrypted yet.
         let vault = SecretVault::open(dir.path(), &f.state.db).await.unwrap();
         let project = rows::project_id(&*f.project().await);
-        let ciphertext = vault.encrypt(&project, b"value").unwrap();
+        let ciphertext = vault.encrypt(project.as_str(), b"value").unwrap();
         project_secret::ActiveModel {
             id: Set(ProjectSecretId::new()),
             project_id: Set(project),
@@ -1182,7 +1284,14 @@ mod tests {
             .await
             .unwrap();
         let audit = list_audit(&f.state, &f.alice.user, path, 10).await.unwrap();
-        assert_eq!(audit.len(), 1);
+        let actions: Vec<&str> = audit.iter().map(|row| &*row.action).collect();
+        let expected = [
+            "authorization",
+            "secret_replaced",
+            "secret_set",
+            "secret_set",
+        ];
+        assert_eq!(actions, expected);
         assert_eq!(audit[0].hit_count, 3);
         let listed = list(&f.state, &f.alice.user, path).await.unwrap();
         assert!(
@@ -1206,7 +1315,7 @@ mod tests {
                 .await
                 .unwrap()
                 .len(),
-            1
+            5
         );
     }
 }

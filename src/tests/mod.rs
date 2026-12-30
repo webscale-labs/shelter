@@ -5,6 +5,7 @@
 //! artifact that the Treat application needs to start.
 
 mod api;
+mod app_access;
 mod app_starts;
 mod auth;
 mod badges;

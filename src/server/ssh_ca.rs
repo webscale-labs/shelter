@@ -222,7 +222,7 @@ fn new_ca_key(
         .context("encode project SSH CA public key")?;
     let ciphertext = state
         .secrets
-        .encrypt(project_id, &seed)
+        .encrypt(project_id.as_str(), &seed)
         .context("encrypt project SSH CA key")?;
     let row = project_ssh_ca_key::ActiveModel {
         fingerprint: Set(key.fingerprint(HashAlg::Sha256).to_string()),
@@ -244,7 +244,7 @@ async fn ensure_active_ca_key(
     let with_seed = |key: project_ssh_ca_key::Model| {
         let seed = state
             .secrets
-            .decrypt(project_id, &key.ciphertext)
+            .decrypt(project_id.as_str(), &key.ciphertext)
             .context("decrypt project SSH CA key")?;
         let seed = <[u8; 32]>::try_from(seed)
             .map_err(|_| anyhow::anyhow!("stored project SSH CA key has invalid length"))?;

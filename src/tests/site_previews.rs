@@ -688,7 +688,10 @@ async fn a_maintainer_publishes_the_private_inputs_that_they_can_read() {
     }
     let (number, first) = p.open(&f.carol, "x", (2, "v2")).await;
     p.pin(&first, "alice/lib").await;
-    p.h.run().await;
+    // A site has no secrets, so it is no matter which runner sent it.
+    let other = p.h.r.enroll(false).await;
+    let job = p.h.r.start(&other).await;
+    p.h.execute(&other, job, &p.h.vm).await;
     let next = async |user| p.preview(user, number).await["next"].clone();
     let waiting = next(&f.alice).await;
     assert_eq!(waiting["needs_approval"], false);
@@ -1120,6 +1123,11 @@ async fn a_real_preview(f: &ProjectFixture, listener: &Router, run: impl AsyncFn
     let number = detail["proposal"]["number"].as_i64().unwrap();
     let shown = page(f, listener, number).await;
     assert_eq!(shown, (200, "a preview from a VM\n".to_owned()), "{log:?}");
+    // Nobody said that a runner for all projects may have secrets. This server may.
+    let trusted = "SELECT trusted_build = (j.runner_id IS NULL) FROM site_deployments d
+                       JOIN sandbox_jobs j ON j.id = d.job_id";
+    let as_expected: Vec<bool> = column(&f.state.db, trusted, []).await.unwrap();
+    assert_eq!(as_expected, [true]);
 }
 
 impl Previews {

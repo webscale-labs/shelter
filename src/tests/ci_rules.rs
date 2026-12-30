@@ -40,10 +40,10 @@ async fn effects(r: &Runners) -> Vec<String> {
     column(&r.f.state.db, sql, []).await.unwrap()
 }
 
-/// The audit log as `name action`.
+/// What the audit log says of jobs, as `name action`.
 async fn audit(r: &Runners) -> Vec<String> {
-    let sql =
-        "SELECT secret_name || ' ' || action FROM secret_audit_events ORDER BY created_at, rowid";
+    let sql = "SELECT secret_name || ' ' || action FROM secret_audit_events
+               WHERE actor_id IS NULL ORDER BY created_at, rowid";
     column(&r.f.state.db, sql, []).await.unwrap()
 }
 

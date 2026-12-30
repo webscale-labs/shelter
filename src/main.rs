@@ -479,6 +479,11 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     let db = db::connect_sqlite(storage.pool().clone());
     db::sync_schema(&db).await?;
     let work_item_search = server::work_item_search::WorkItemSearch::open(storage.pool()).await?;
+    let secrets = Arc::new(
+        server::secrets::SecretVault::open(data_dir, &db)
+            .await
+            .context("failed to open the project secrets key")?,
+    );
     let ci = args
         .ci_vmm
         .as_deref()
@@ -505,7 +510,8 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
             }
             let dir = ci_options::state_dir(data_dir);
             let cgroups = args.ci.ci_cgroup.clone();
-            let host = MicroVms::open(vmm, image, &dir, cgroups, storage.clone(), db.clone())?;
+            let (storage, db, vault) = (storage.clone(), db.clone(), secrets.clone());
+            let host = MicroVms::open(vmm, image, &dir, cgroups, storage, db, vault)?;
             let system = server::ci_automation::local_system();
             Some(Apps::new(
                 system,
@@ -559,11 +565,6 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         server::server_signing::ServerSigner::open(data_dir, &db)
             .await
             .context("failed to open the commit signing key")?,
-    );
-    let secrets = Arc::new(
-        server::secrets::SecretVault::open(data_dir, &db)
-            .await
-            .context("failed to open the project secrets key")?,
     );
     let state = AppState {
         registry,

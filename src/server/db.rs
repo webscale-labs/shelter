@@ -10,10 +10,10 @@ use treat::assets::sqlx::SqlitePool;
 use crate::server::auth::ShelterUsers;
 use crate::server::entities::{
     issue, issue_assignee, issue_type, issue_type_form_field, issue_type_label, issue_upvote,
-    label, listed_admin, project, project_collaborator, project_deploy_setting, project_fetch_host,
-    project_input_grant, project_secret, project_ssh_ca_key, proposal, proposal_approval,
-    proposal_change_review, proposal_diff_comment, proposal_diff_thread, proposal_event,
-    proposal_file_view, proposal_issue, proposal_landed_commit, proposal_link,
+    label, listed_admin, project, project_app_secret, project_collaborator, project_deploy_setting,
+    project_fetch_host, project_input_grant, project_secret, project_ssh_ca_key, proposal,
+    proposal_approval, proposal_change_review, proposal_diff_comment, proposal_diff_thread,
+    proposal_event, proposal_file_view, proposal_issue, proposal_landed_commit, proposal_link,
     proposal_merge_group, proposal_review, proposal_review_commit, proposal_revision, release,
     release_subproject_pin, secret_audit_event, server_invite, server_signature,
     server_signing_key, signing_key, thread_comment, user, work_item, work_item_label,
@@ -67,6 +67,7 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         .register(project_fetch_host::Entity)
         .register(project_input_grant::Entity)
         .register(project_secret::Entity)
+        .register(project_app_secret::Entity)
         .register(project_ssh_ca_key::Entity)
         .register(secret_audit_event::Entity)
         .register(work_item::Entity)
@@ -128,10 +129,12 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
             .if_not_exists(),
     )
     .await?;
-    // A page of a conversation reads the last rows, whose texts come before their time.
+    // A page of a conversation reads the last rows, whose texts come before their time. So does the audit log, and
+    // each start of an app looks for its row of the day.
     for (table, column) in [
         ("thread_comments", "work_item_id"),
         ("proposal_reviews", "proposal_id"),
+        ("secret_audit_events", "project_id"),
     ] {
         db.execute_raw(statement(
             format!(

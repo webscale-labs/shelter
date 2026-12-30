@@ -15,7 +15,7 @@ Date: 2026-12-29. Status: 9A is built. Step 1 of 9B is being built, its other st
 | Private projects | Previews need a Shelter sign-in. Production has a switch "Everyone". |
 | Public projects | Everyone may open their previews, also without an account: the commits are public, and those of outsiders wait for a maintainer. |
 | Commits of outsiders | A commit that no collaborator pushed needs a maintainer's click. It counts for that commit only. |
-| Data and secrets (9B) | `/data` for production only, if switched on. Previews start empty and get only secrets marked for previews. |
+| Data and secrets (9B) | Production and previews have secrets and hosts of their own. Previews never get production's, and start without `/data`. |
 | Starts of apps (9B) | Cold or half-cold. No snapshots of running apps, so no memory of an app on disk. What an app writes is on the host's disk while it runs. |
 | Old data | None. No upgrade code. |
 
@@ -69,7 +69,7 @@ At most 64 KiB, a regular file, unknown keys are errors. It is read on the serve
 * **Production never uses the bytes of the binary cache.** The cache keeps the first NAR of a store path (`put_nar`, `cache_storage.rs:122`), whichever runner sent it.
 * While production is on, trunk jobs for the site's system go only to trusted runners. This is one more condition in `may_take_job` (`ci_runners.rs:497`), like the one for private inputs. Without a trusted runner, production can't be switched on. If the last one goes away, trunk jobs wait, as they do today when a system loses its runner.
 * The trust is checked again when the job ends.
-* Who pushed is in the table `site_pushes`, which has only pushes and edits made by hand. `proposal_revisions.actor_id` is no proof: it also names who opened a proposal from an outsider's bookmark, who merged a part, and for whom the server updated a pin. Without a row, the commit is an outsider's. A collaborator who pushes on top of an outsider's commits vouches for all of them.
+* Who pushed is in the table `site_pushes`, which has only pushes and edits made by hand. `proposal_revisions.actor_id` is no proof: it also names who opened a proposal from an outsider's bookmark, who merged a part, and for whom the server updated a pin. Without a row, the commit is an outsider's. A collaborator who pushes on top of an outsider's commits vouches for all of them, so that the preview goes online. It gets [no secrets](#3-secrets-and-hosts) by that.
 * A preview that waits never goes online by itself, even if whoever pushed it gets a role later. Only the head gets a preview: a late check of an older commit shows nothing.
 * On several systems, the preview is that of production's system, else of the server's own, else of the first one.
 * The other deploy bookmarks and wikis have no site. A wiki has no CI, and hosting refuses every subproject.
@@ -572,7 +572,7 @@ An app is a server program of a project. It runs in a Playpen microVM on the She
 | --- | --- | --- |
 | 1 | Apps without stored data | planned below, off by default |
 | 2 | Sleep instead of stop | outline |
-| 3 | Secrets and hosts that an app may reach | outline |
+| 3 | Secrets and hosts that an app may reach | [files with secrets](#3-secrets-and-hosts) are built, the network is an outline |
 | 4 | `/data` | outline |
 
 Hosts, access, approval, previews and rollback are those of 9A. An app takes the place of the site: an environment shows one or the other. Step 1 needs no change in Playpen (checked at `c793682`).
@@ -619,6 +619,7 @@ package = "web"                       # packages.<system>.web. Without it: app
 command = ["bin/web", "--public"]     # the program in the package. Without it: bin/<package>
 port = 8080                           # 1024 to 65535. Without it: 8080
 health = "/healthz"                   # optional
+secrets = ["SESSION_KEY"]             # optional, at most 16 names
 ```
 
 * `[app]` or `[site]`, not both. With neither, the package is `site`, as in 9A. An empty `[app]` is enough for a package `app` with `bin/app`.
@@ -649,7 +650,7 @@ guest ──── nix copy --from file://… (root) ─▶ the program (user ag
 | Part | Change |
 | --- | --- |
 | `SiteBuild` | `closure: bool`, and `max_bytes()`: 256 MiB for a site, 512 MiB for an app |
-| `RunnerFileKind::SiteNar`, `SITE_NAR` | become `Site` and `SITE_FILE`, up to 512 MiB. The rights stay: trusted runners only for trunk, any runner for a preview |
+| `RunnerFileKind::SiteNar`, `SITE_NAR` | become `Site` and `SITE_FILE`, up to 512 MiB. The rights stay: trusted runners only for trunk, any runner for a preview, which gets [secrets](#3-secrets-and-hosts) only from a trusted one |
 | `RUNNER_PROTOCOL` | 7. An older runner would send one NAR instead of a closure |
 | `SiteExport` | stays |
 
@@ -689,8 +690,10 @@ It isn't root because many programs refuse that or are not made for it. The VM i
 | `PORT` | the port from `shelter.toml` |
 | `PATH` | `bin` of the package, so that a tool that only the image has can't be used by mistake |
 | `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `TERM`, `IS_SANDBOX` | Playpen's |
+| `<NAME>_FILE` | the path of the file with the secret `<NAME>`, in `/run/secrets` |
+| `SHELTER_PREVIEW` | `1`, in previews only |
 
-Nothing else, so no secret and no name of a user. The app must listen on `127.0.0.1` or on all addresses: Playpen connects to IPv4 `127.0.0.1` only.
+Nothing else, so no value of a secret and no name of a user. The app must listen on `127.0.0.1` or on all addresses: Playpen connects to IPv4 `127.0.0.1` only.
 
 **Healthy** means: the port takes a connection, and with `health` a `GET` there answers `200` to `399`. The server asks every 100 ms. After that, only the end of the program counts. A program that hangs stays up, and its requests end with `504`.
 
@@ -837,15 +840,17 @@ Fixed, not options. At the start, the server raises its limit of open files as f
 
 * The last 256 KiB of what the program prints, standard output and errors together, with a line for each start and end. For each deployment, the last 32 of them. In memory only: a restart of the server empties them.
 * **Who.** Everyone with a role in the project who may see the CI output of that commit (`OutputAudience::refusal`). Readers of a public project don't, as the log can hold what visitors sent.
-* Step 1 gives no secrets to an app, so there is nothing to mask. Shelter's own two cookies never reach it.
+* The values of the secrets that the program got show as `***` (`shelter_effects::Mask`). Shelter's own two cookies never reach it.
 * Nothing of it goes into the server's log. The web shows it as text. The CLI removes control characters on a terminal (`display::plain`).
 
 ## Data
 
-One column in `site_deployments`:
+Three columns in `site_deployments`:
 
 ```sql
-  app TEXT,   -- JSON of [app]: command, port, health. NULL: a site
+  app TEXT,   -- JSON of [app]: command, port, health, secrets. NULL: a site
+  trusted_build INTEGER NOT NULL DEFAULT 0, -- this server built it, or a runner that might have secrets
+  open_inputs TEXT NOT NULL DEFAULT '[]', -- JSON: what a maintainer allowed for this commit of a preview
 ```
 
 | 9A has | For an app |
@@ -856,17 +861,23 @@ One column in `site_deployments`:
 | `shelter_site_nars.files` | `{}` |
 | `Content::Files` | next to it `Content::App { deployment, nar_id, app }` |
 
-`is_unchanged`, `settle` and `is_as_trunk` compare `app` too, so a new port alone is a change.
+`is_unchanged`, `settle` and `is_as_trunk` compare `app` too, so a new port alone is a change. A new deployment of the same commit keeps what a maintainer allowed for it, by **Show preview** and by **Publish anyway**.
 
-There is no upgrade code. A database that already has 9A's tables needs this once: `ALTER TABLE site_deployments ADD COLUMN app TEXT`.
+There is no upgrade code. A database that already has 9A's tables needs this once, before the new server starts. The server adds the other new tables, columns and indexes itself.
+
+```sql
+ALTER TABLE site_deployments ADD COLUMN app TEXT; -- not if it already ran apps
+ALTER TABLE site_deployments ADD COLUMN trusted_build INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE site_deployments ADD COLUMN open_inputs TEXT NOT NULL DEFAULT '[]';
+```
 
 ## Previews and private inputs
 
-As in 9A, with nothing added. A preview starts only when it is online, so an outsider's commit runs after "Show preview" and not before. A private input that not everyone may read keeps the app from everyone. Although the closure isn't served, the program can print what is in it.
+As in 9A. What a preview gets of the project's secrets is [below](#3-secrets-and-hosts). A preview starts only when it is online, so an outsider's commit runs after "Show preview" and not before. A private input that not everyone may read keeps the app from everyone. Although the closure isn't served, the program can print what is in it.
 
 ## Settings, texts, API and CLI
 
-The settings get no new control. "Production" and "Previews" switch apps as well.
+"Production" and "Previews" switch apps as well. The only new control is **Secrets of the app**.
 
 | Place | Text |
 | --- | --- |
@@ -951,9 +962,24 @@ Each one can land by itself. Without the option nothing changes for a project. N
 
 ### 3. Secrets and hosts
 
-* Network through `EgressPolicy`, as for effects: HTTP and HTTPS to hosts that a maintainer allowed. It is a proxy at `127.0.0.1:3128` in the guest, so that port is taken, and a program must know `HTTP_PROXY`. A database that speaks another protocol needs a client that can use `CONNECT`.
-* HTTP secrets stay on the host. A `file` secret enters the VM. From then on the log goes through `MaskedLog`.
-* `SecretAvailability` gets `apps`, and a secret a mark for previews. A changed secret restarts the app.
+Built: `file` secrets, in `app_access.rs`.
+
+* `shelter.toml` names them, and the settings have a value for each environment, production and preview, in `project_app_secrets`. Nothing falls back from one to the other. Effects and input fetches keep `project_secrets`, so no query can mix them up.
+* `take` is the only code that reads the values. It does so in the transaction that writes the audit log, so nothing starts without the row. A value is encrypted for its project, environment and name, so it is no good in another row.
+* Production fails closed: without a value, also one that went after the try, the deployment fails, a rollback is refused, and an app that is online doesn't start. A preview starts without it, and its log says so.
+* A preview gets secrets only if each push to its proposal so far came from someone who has a role now, and only if everyone may read all its inputs (`all_pushed`). Else a harmless push on top of an outsider's commits would give their program the values. An approval by **Show preview** gives none.
+  * A push is a revision of the proposal. `proposal_revisions.actor_id` says who moved it, and `site_pushes` that someone with a role pushed the commit by hand. If nobody knows who it was, as when the bookmark moved while the proposal was closed, it was nobody.
+  * An edit by the server, such as new pins, is no push of the one in whose name it is, as it can bring the commits of others. A merge of a part into trunk doesn't count: what stays was in the proposal, or on trunk. One into another bookmark does, as outsiders may have pushed there. The new commit itself gets nothing until someone with a role pushes.
+  * Who opens a proposal of their own with an outsider's commits vouches for them.
+* A preview gets secrets only if what it runs was built by the server itself or by a runner that is trusted with secrets, by the rule of production: what counts is the end of the job (`site_deployments.trusted_build`). A runner that loses the trust later changes nothing for what is online. A check by a trusted runner replaces an untrusted build of the same app, if that needs secrets and would get them.
+* Each run has a stamp, the IDs and versions of the secrets that it got. The query every 5 seconds asks what the app would get now, and stops it if that is something else. So no change of a secret, role, ban or input needs code of its own.
+* The files of each environment have at most 16 KiB, checked when they are saved. The mask takes about 250 bytes of the server's memory for each, so at most 4 MiB for each app that runs. The place of an app doesn't count them.
+
+Next:
+
+* A maintainer allows an outsider's commit, or one with private inputs, the data of previews.
+* Network through `EgressPolicy`, as for effects, to hosts that the settings allow for the environment. HTTP secrets stay on the host. They can be saved, but until then production refuses them, and a preview starts without.
+* Databases for ordinary clients, through tunnels in the guest.
 
 ### 4. `/data`
 
@@ -974,7 +1000,7 @@ Each one can land by itself. Without the option nothing changes for a project. N
 
 ## Left out of step 1
 
-Any network of the app, secrets, `/data`, sizes chosen by the project, several copies of an app, apps that run without requests or on a schedule, checks of health after the start, a warm start at a deploy, remote runners that run apps, a header that names the reader, API tokens for private apps, gRPC and WebSockets over HTTP/2, pooled connections, static files next to an app, `shl site log --follow`, metrics, logs on disk.
+Any network of the app, `/data`, sizes chosen by the project, several copies of an app, apps that run without requests or on a schedule, checks of health after the start, a warm start at a deploy, remote runners that run apps, a header that names the reader, API tokens for private apps, gRPC and WebSockets over HTTP/2, pooled connections, static files next to an app, `shl site log --follow`, metrics, logs on disk.
 
 ## Decisions
 

@@ -7,7 +7,8 @@
 //! An app runs only while someone uses it: [`Apps::open`] starts it for a visitor. One task has the virtual
 //! machine and its place from the start to the end ([`Inner::run`]). All others only see the [`State`], whose
 //! lock nobody holds while a machine starts or stops. The database knows nothing of this, but every
-//! [`CHECK`] it says which deployments are still online.
+//! [`CHECK`] it says which deployments are still online, and would get the same secrets
+//! ([`app_access`](crate::server::app_access)).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -36,7 +37,9 @@ use sea_orm::DatabaseConnection;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 use shelter_effects::app::AppRuntime;
-use shelter_effects::app::{App, AppEnd, AppOutput, AppVm, PLACE_MIB, START_LIMIT, healthy};
+use shelter_effects::app::{
+    App, AppEnd, AppOutput, AppVm, PLACE_MIB, Provided, START_LIMIT, healthy,
+};
 use shelter_effects::{Cgroups, Mask};
 use shelter_proto::pack::DEFAULT_COMPRESSION_LEVEL;
 use shelter_proto::runner::RunnerFileKind;
@@ -51,15 +54,17 @@ use tokio::time::{Instant, timeout_at};
 use tokio_util::io::{StreamReader, SyncIoBridge};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
-use crate::server::background::Background;
-use crate::server::ci_cache::blocking;
-use crate::server::nar::{NarEvent, NarNode, NarReader};
-use crate::server::nix_cache::Bundle;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-use crate::server::sites;
+use crate::server::app_access;
+use crate::server::app_access::{Access, Stamp, Version};
+use crate::server::background::Background;
+use crate::server::ci_cache::blocking;
+use crate::server::nar::{NarEvent, NarNode, NarReader};
+use crate::server::nix_cache::Bundle;
+use crate::server::secrets::SecretVault;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -142,6 +147,9 @@ const REASON_LOG_BYTES: usize = 1 << 10;
 /// Why an app didn't start if that is the fault of this server.
 const OWN_FAULT: &str = "Shelter could not start the app.";
 
+/// Why [`Apps::try_out`] ended early.
+const CHANGED: &str = "The secrets of the app changed while it started. Deploy trunk again.";
+
 /// The app of a deployment.
 #[derive(Clone, Debug)]
 pub struct Deployed {
@@ -156,6 +164,15 @@ pub struct Deployed {
     pub app: App,
 }
 
+impl Deployed {
+    fn version(&self) -> Version {
+        Version::Deployment {
+            id: self.id,
+            preview: self.preview,
+        }
+    }
+}
+
 /// Where the closure of an app is.
 #[derive(Clone, Debug)]
 pub enum Closure {
@@ -168,16 +185,24 @@ pub enum Closure {
 /// What apps need from the rest of the server.
 #[async_trait]
 pub trait Host: Send + Sync {
+    /// What the app gets, once the audit log has it: [`take`](crate::server::app_access::take).
+    async fn access(&self, app: &App, version: &Version) -> anyhow::Result<Result<Access, String>>;
+
     /// Boots a virtual machine and starts the program in it. Leaves nothing if it fails or is dropped.
     async fn start(
         &self,
         app: &App,
         package: &str,
         closure: Closure,
+        provided: &Provided,
     ) -> anyhow::Result<Arc<dyn AppVm>>;
 
-    /// Those of `deployments` that are online now.
-    async fn online(&self, deployments: Vec<i64>) -> anyhow::Result<HashSet<i64>>;
+    /// Those of the deployments `running` that may go on: [`online`](crate::server::app_access::online).
+    async fn online(&self, running: &[(i64, Option<Stamp>)]) -> anyhow::Result<HashSet<i64>>;
+
+    /// Whether the app would get now what `stamp` says.
+    async fn is_current(&self, app: &App, version: &Version, stamp: &Stamp)
+    -> anyhow::Result<bool>;
 }
 
 /// Why there is no connection to an app.
@@ -280,6 +305,8 @@ enum Phase {
 struct Live {
     ticket: u64,
     holder: Holder,
+    /// What it got. `None` until then, and for an app that needs no secrets.
+    stamp: Option<Stamp>,
     /// `None` until it is healthy.
     vm: Option<Arc<dyn AppVm>>,
     started: watch::Receiver<Start>,
@@ -461,6 +488,14 @@ impl State {
         is_run.then_some(entry)
     }
 
+    /// The run with `ticket`, if it is still that of `deployment`.
+    fn live_of(&mut self, deployment: i64, ticket: u64) -> Option<&mut Live> {
+        match &mut self.run_of(deployment, ticket)?.phase {
+            Phase::Live(live) => Some(live),
+            _ => None,
+        }
+    }
+
     /// Forgets what is old: logs beyond [`MAX_LOGS`], and entries without one.
     fn clean_up(&mut self) {
         // Of an app that never got a place, for example.
@@ -629,7 +664,7 @@ impl Apps {
         }
     }
 
-    /// Stops apps that are idle or no longer online, until the server stops.
+    /// Stops apps that are idle or may not go on, until the server stops.
     pub fn spawn_checks(&self) {
         let inner = self.inner.clone();
         self.inner.background.spawn(async move {
@@ -680,11 +715,12 @@ impl Apps {
         }
     }
 
-    /// Runs `app`, whose closure is the file `sent`, until it is healthy. The error says to people why it
-    /// isn't. If there is no place for it in time, it counts as healthy.
+    /// Runs `app`, which is that of `version` and whose closure is the file `sent`, until it is healthy. The
+    /// error says to people why it isn't. If there is no place for it in time, it counts as healthy.
     pub async fn try_out(
         &self,
         project: ProjectId,
+        version: &Version,
         app: &App,
         package: &str,
         sent: &Path,
@@ -708,11 +744,19 @@ impl Apps {
         let deadline = Instant::now() + START_LIMIT;
         let closure = Closure::Sent(sent.to_owned());
         let tried = async {
-            let mut booted = inner.boot(app, package, closure, &log, deadline).await?;
-            drop(turn);
-            let healthy = booted.healthy(app, deadline).await;
-            booted.stop().await;
-            healthy
+            let access = inner.access(app, version, deadline).await?;
+            let runs = async {
+                let booted = inner.boot(app, package, closure, &access.provided, &log, deadline);
+                let mut booted = booted.await?;
+                drop(turn);
+                let healthy = booted.healthy(app, deadline).await;
+                booted.stop().await;
+                healthy
+            };
+            tokio::select! {
+                healthy = runs => healthy,
+                () = inner.changes(app, version, access.stamp.as_ref()) => Err(CHANGED.to_owned()),
+            }
         };
         let tried = tried.await;
         tried.map_err(|why| {
@@ -805,6 +849,7 @@ impl Inner {
                 preview: deployed.preview,
                 leaving: false,
             },
+            stamp: None,
             vm: None,
             started,
             usage: Arc::new(Usage {
@@ -917,7 +962,7 @@ impl Inner {
         log: &Log,
     ) -> Result<(Place, OwnedSemaphorePermit, Booted, Instant), Failure> {
         // The visitor may have asked for what was online a moment ago.
-        match self.host.online(vec![deployed.id]).await {
+        match self.host.online(&[(deployed.id, None)]).await {
             Ok(online) if online.contains(&deployed.id) => {}
             Ok(_) => return Err(Failure::Withdrawn),
             Err(error) => {
@@ -929,29 +974,75 @@ impl Inner {
         let (place, turn) = entered.ok_or(Failure::NoPlace)?;
         log.line("The app starts.");
         let deadline = Instant::now() + START_LIMIT;
+        let (app, package, version) = (&deployed.app, &deployed.package, deployed.version());
+        let access = self.access(app, &version, deadline).await;
+        let access = access.map_err(Failure::Failed)?;
+        // From now on it stops once it would get something else.
+        if let Some(live) = self.state.lock().live_of(deployed.id, live.ticket) {
+            live.stamp = access.stamp;
+        }
+        for note in &access.notes {
+            log.line(note);
+        }
         let closure = Closure::Stored {
             project: deployed.project,
             nar_id: deployed.nar_id.clone(),
         };
-        let booted = self.boot(&deployed.app, &deployed.package, closure, log, deadline);
+        let booted = self.boot(app, package, closure, &access.provided, log, deadline);
         let booted = booted.await.map_err(Failure::Failed)?;
         Ok((place, turn, booted, deadline))
     }
 
-    /// Starts the program. The error is for people.
+    /// What the app gets. The error is for people.
+    async fn access(
+        &self,
+        app: &App,
+        version: &Version,
+        deadline: Instant,
+    ) -> Result<Access, String> {
+        let access = timeout_at(deadline, self.host.access(app, version)).await;
+        let access = access.unwrap_or_else(|_| Err(anyhow::anyhow!("it took too long")));
+        access.unwrap_or_else(|error| {
+            tracing::error!(?version, "could not give an app its secrets: {error:#}");
+            Err(OWN_FAULT.to_owned())
+        })
+    }
+
+    /// Ends once the app would get something else than `stamp` says.
+    async fn changes(&self, app: &App, version: &Version, stamp: Option<&Stamp>) {
+        let Some(stamp) = stamp else {
+            return std::future::pending().await;
+        };
+        loop {
+            tokio::time::sleep(CHECK).await;
+            match self.host.is_current(app, version, stamp).await {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    tracing::warn!("could not look what an app may have: {error:#}");
+                }
+            }
+        }
+    }
+
+    /// Starts the program with what is `provided`. The error is for people.
     async fn boot(
         &self,
         app: &App,
         package: &str,
         closure: Closure,
+        provided: &Provided,
         log: &Log,
         deadline: Instant,
     ) -> Result<Booted, String> {
-        let started = timeout_at(deadline, self.host.start(app, package, closure)).await;
+        let start = self.host.start(app, package, closure, provided);
+        let started = timeout_at(deadline, start).await;
         let started = started.unwrap_or_else(|_| Err(anyhow::anyhow!("it took too long")));
         match started {
-            // Apps get no secrets.
-            Ok(vm) => Ok(Booted::new(vm, log.clone(), Mask::new([]))),
+            Ok(vm) => {
+                let mask = Mask::new(provided.files.values().map(String::as_str));
+                Ok(Booted::new(vm, log.clone(), mask))
+            }
             Err(error) => {
                 tracing::error!(package, "could not start an app: {error:#}");
                 Err(OWN_FAULT.to_owned())
@@ -1083,16 +1174,18 @@ impl Inner {
         state.clean_up();
     }
 
-    /// Stops the apps whose deployments are no longer online.
+    /// Stops the apps whose deployments are no longer online, or that would get something else now.
     async fn retire_offline(&self) {
-        let live: Vec<(i64, u64)> = (self.state.lock().entries.iter())
-            .filter_map(|(id, entry)| Some((*id, entry.live()?.ticket)))
-            .collect();
+        let live = |(id, entry): (&i64, &Entry)| {
+            let live = entry.live()?;
+            Some((live.ticket, (*id, live.stamp.clone())))
+        };
+        let (tickets, live): (Vec<u64>, Vec<(i64, Option<Stamp>)>) =
+            (self.state.lock().entries.iter().filter_map(live)).unzip();
         if live.is_empty() {
             return;
         }
-        let online = self.host.online(live.iter().map(|(id, _)| *id).collect());
-        let online = match online.await {
+        let online = match self.host.online(&live).await {
             Ok(online) => online,
             Err(error) => {
                 tracing::warn!("could not look which apps are online: {error:#}");
@@ -1100,9 +1193,9 @@ impl Inner {
             }
         };
         let mut state = self.state.lock();
-        for (id, ticket) in live {
-            if !online.contains(&id) {
-                state.retire_run(id, ticket);
+        for ((id, _), ticket) in live.iter().zip(tickets) {
+            if !online.contains(id) {
+                state.retire_run(*id, ticket);
             }
         }
     }
@@ -1277,7 +1370,7 @@ pub(super) async fn compress(bundle: Bundle, dir: &Path) -> anyhow::Result<(File
     .await
 }
 
-/// Runs the apps of a server with this storage and database in microVMs.
+/// Runs the apps of a server with this storage, database and key of secrets in microVMs.
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -1286,6 +1379,7 @@ pub struct MicroVms {
     runtime: AppRuntime,
     storage: Arc<Storage>,
     db: DatabaseConnection,
+    vault: Arc<SecretVault>,
 }
 
 #[cfg(all(
@@ -1301,12 +1395,14 @@ impl MicroVms {
         cgroups: Cgroups,
         storage: Arc<Storage>,
         db: DatabaseConnection,
+        vault: Arc<SecretVault>,
     ) -> anyhow::Result<Self> {
         let runtime = AppRuntime::open(vmm.to_owned(), image, &state_dir.join("apps"), cgroups);
         Ok(Self {
             runtime: runtime.context("could not start the runtime of apps")?,
             storage,
             db,
+            vault,
         })
     }
 }
@@ -1317,11 +1413,16 @@ impl MicroVms {
 ))]
 #[async_trait]
 impl Host for MicroVms {
+    async fn access(&self, app: &App, version: &Version) -> anyhow::Result<Result<Access, String>> {
+        app_access::take(&self.db, &self.vault, app, version).await
+    }
+
     async fn start(
         &self,
         app: &App,
         package: &str,
         closure: Closure,
+        provided: &Provided,
     ) -> anyhow::Result<Arc<dyn AppVm>> {
         // Ends the reading if this future is dropped.
         let dropped = CancellationToken::new();
@@ -1329,7 +1430,7 @@ impl Host for MicroVms {
         let vm = match closure {
             Closure::Sent(file) => {
                 let unpack = move |dir: &Path| Bundle::open(File::open(file)?)?.write_cache(dir);
-                self.runtime.start(app, package, unpack).await?
+                self.runtime.start(app, package, provided, unpack).await?
             }
             Closure::Stored { project, nar_id } => {
                 let read = self.storage.read_asset(project, &nar_id, SITES, None).await;
@@ -1343,14 +1444,23 @@ impl Host for MicroVms {
                     zstd::stream::copy_decode(stored, &mut closure)?;
                     Bundle::open(closure)?.write_cache(dir)
                 };
-                self.runtime.start(app, package, unpack).await?
+                self.runtime.start(app, package, provided, unpack).await?
             }
         };
         Ok(Arc::new(vm))
     }
 
-    async fn online(&self, deployments: Vec<i64>) -> anyhow::Result<HashSet<i64>> {
-        Ok(sites::online(&self.db, &deployments).await?)
+    async fn online(&self, running: &[(i64, Option<Stamp>)]) -> anyhow::Result<HashSet<i64>> {
+        Ok(app_access::online(&self.db, running).await?)
+    }
+
+    async fn is_current(
+        &self,
+        app: &App,
+        version: &Version,
+        stamp: &Stamp,
+    ) -> anyhow::Result<bool> {
+        Ok(app_access::is_current(&self.db, app, version, stamp).await?)
     }
 }
 
@@ -1373,6 +1483,7 @@ impl MicroVms {
         _: Cgroups,
         _: Arc<Storage>,
         _: DatabaseConnection,
+        _: Arc<SecretVault>,
     ) -> anyhow::Result<Self> {
         bail!("Apps require x86_64 or aarch64 Linux")
     }
@@ -1384,17 +1495,33 @@ impl MicroVms {
 )))]
 #[async_trait]
 impl Host for MicroVms {
-    async fn start(&self, _: &App, _: &str, _: Closure) -> anyhow::Result<Arc<dyn AppVm>> {
+    async fn access(&self, _: &App, _: &Version) -> anyhow::Result<Result<Access, String>> {
         match *self {}
     }
 
-    async fn online(&self, _: Vec<i64>) -> anyhow::Result<HashSet<i64>> {
+    async fn start(
+        &self,
+        _: &App,
+        _: &str,
+        _: Closure,
+        _: &Provided,
+    ) -> anyhow::Result<Arc<dyn AppVm>> {
+        match *self {}
+    }
+
+    async fn online(&self, _: &[(i64, Option<Stamp>)]) -> anyhow::Result<HashSet<i64>> {
+        match *self {}
+    }
+
+    async fn is_current(&self, _: &App, _: &Version, _: &Stamp) -> anyhow::Result<bool> {
         match *self {}
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use clap::Parser as _;
 
     use super::*;
@@ -1407,9 +1534,12 @@ mod tests {
             command: vec!["bin/app".into()],
             port: 8080,
             health: None,
+            secrets: BTreeSet::new(),
         };
         let boot = async || {
-            let started = host.start(&app, "app", Closure::Sent(PathBuf::new()));
+            let closure = Closure::Sent(PathBuf::new());
+            let provided = Provided::default();
+            let started = host.start(&app, "app", closure, &provided);
             let mask = Mask::new(["hunter2-hunter2"]);
             let booted = Booted::new(started.await.unwrap(), log.clone(), mask);
             (booted, host.last())

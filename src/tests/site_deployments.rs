@@ -108,7 +108,7 @@ impl Hosted {
         system: Option<&'static str>,
     ) -> Self {
         let mut f = ProjectFixture::new(path).await;
-        let apps = FakeApps::of(&f.state.db);
+        let apps = FakeApps::of(&f.state);
         f.state.apps = system.map(|system| {
             let background = f.state.background.clone();
             Apps::new(system, 4, apps.clone(), background)

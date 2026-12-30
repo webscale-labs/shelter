@@ -29,9 +29,10 @@ use super::sites::domains;
 use super::visibility::set_visibility;
 use super::{accept, execute, hurried, push_request, refuse, send, send_as, update};
 use crate::AppState;
+use crate::server::app_access::{self, UpsertAppSecret};
 use crate::server::client_address::TrustedProxies;
-use crate::server::enums::ProjectRole;
 use crate::server::enums::ProjectVisibility::{Members, Private};
+use crate::server::enums::{AppEnvironment, ProjectRole, ProjectSecretKind};
 use crate::server::nar::testing::{directory, file, link, nar, program};
 use crate::server::nix_cache::Bundle;
 use crate::server::query::scalar;
@@ -42,10 +43,10 @@ use crate::server::{site_listener, site_previews};
 
 const APPS: Option<&str> = Some(SYSTEM);
 const REFUSAL: &str = "This server runs no apps.";
-const APP: &str = "[app]\n";
+pub(super) const APP: &str = "[app]\n";
 
 /// [`script`], and `a1` to `a30` with the packages `app` and `site`.
-fn apps() -> Script {
+pub(super) fn apps() -> Script {
     let mut script = script();
     for n in 1..=30 {
         let app = &*format!("app-{n}").leak();
@@ -56,21 +57,27 @@ fn apps() -> Script {
 }
 
 impl Hosted {
-    async fn runs_apps(path: &'static str, script: Script) -> Self {
+    pub(super) async fn runs_apps(path: &'static str, script: Script) -> Self {
         let h = Self::with_apps(path, script, APPS).await;
         h.switch(true).await.unwrap();
         h
     }
 
     /// Pushes a commit with `flake` and `config`.
-    async fn configure(&self, seed: u8, flake: &str, config: &str, parent: Option<&str>) -> String {
+    pub(super) async fn configure(
+        &self,
+        seed: u8,
+        flake: &str,
+        config: &str,
+        parent: Option<&str>,
+    ) -> String {
         let files = [("flake.nix", flake), ("shelter.toml", config)];
         self.push_files(seed, &files, parent).await
     }
 }
 
 /// The app that is online for the environment for which `condition` holds.
-async fn online(state: &AppState, condition: &str) -> Option<Deployed> {
+pub(super) async fn online(state: &AppState, condition: &str) -> Option<Deployed> {
     let label = format!("SELECT label FROM site_environments WHERE {condition}");
     let label: String = scalar(&state.db, label, []).await.unwrap()?;
     let address = match condition {
@@ -84,7 +91,7 @@ async fn online(state: &AppState, condition: &str) -> Option<Deployed> {
 }
 
 const PREVIEW: &str = "proposal_id IS NOT NULL";
-const PRODUCTION: &str = "proposal_id IS NULL";
+pub(super) const PRODUCTION: &str = "proposal_id IS NULL";
 
 impl Hosted {
     /// Opens the app that is online in production, and gives the flake that built it with its port.
@@ -109,7 +116,7 @@ impl Hosted {
     }
 
     /// Waits until no app has a machine.
-    async fn all_stop(&self) {
+    pub(super) async fn all_stop(&self) {
         hurried(async {
             while self.apps.machines.now() > 0 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -711,7 +718,11 @@ async fn only_trusted_runners_send_an_app_for_trunk() {
     assert_eq!(upload(&job).await, Err(StatusCode::CONFLICT));
     let mut result = passed(&evaluated);
     result.site = Some(sent);
-    let _refused = client.complete(&job, &result).await;
+    // The server answered before it had the whole upload, so it closes the connection. A request that still
+    // takes that one gets no answer, and a runner sends it again.
+    while let Err(error) = client.complete(&job, &result).await {
+        assert!(refused_status(&error).is_none(), "{error:#}");
+    }
     assert_eq!(h.statuses().await, ["queued"]);
     assert_eq!(h.count("site_deployments").await, 0);
     assert!(h.r.claim(&other).await.is_none());
@@ -885,7 +896,7 @@ async fn an_app_comes_out_of_a_real_vm() {
     };
     let mut remote = ProjectFixture::new("alice/there").await;
     for state in [&mut local.state, &mut remote.state] {
-        let (vms, background) = (FakeApps::of(&state.db), state.background.clone());
+        let (vms, background) = (FakeApps::of(state), state.background.clone());
         state.apps = Some(Apps::new("x86_64-linux", 1, vms, background));
     }
     let _ = hosting(&mut local).await;
@@ -918,7 +929,8 @@ async fn a_real_app_answers_and_a_broken_one_never_goes_online() {
     let (vmm, image) = vm::guest_image().unwrap();
     let state_dir = f.state.data_dir.join("playpen");
     let (storage, db) = (f.store.storage.clone(), f.state.db.clone());
-    let vms = MicroVms::open(&vmm, &image, &state_dir, Cgroups::Off, storage, db).unwrap();
+    let (cgroups, vault) = (Cgroups::Off, f.state.secrets.clone());
+    let vms = MicroVms::open(&vmm, &image, &state_dir, cgroups, storage, db, vault).unwrap();
     let background = f.state.background.clone();
     let apps = Apps::new("x86_64-linux", 1, std::sync::Arc::new(vms), background);
     f.state.apps = Some(apps.clone());
@@ -986,7 +998,21 @@ async fn a_real_app_answers_and_a_broken_one_never_goes_online() {
             std::fs::read_dir(dir).unwrap().count()
         })
     };
-    push(1, "[app]\npackage = 'web'\nhealth = '/'\n").await;
+    let secret = UpsertAppSecret {
+        name: "SESSION_KEY".into(),
+        environment: AppEnvironment::Production,
+        kind: ProjectSecretKind::File,
+        header_name: None,
+        allowed_hosts: Vec::new(),
+        value: "hunter2-hunter2".into(),
+    };
+    let saved = app_access::upsert(&f.state, &f.alice.user, f.path, secret).await;
+    saved.unwrap();
+    push(
+        1,
+        "[app]\npackage = 'web'\nhealth = '/'\nsecrets = ['SESSION_KEY']\n",
+    )
+    .await;
     let log = "SELECT coalesce(max(reason), '') || max(j.log) FROM sandbox_jobs j
                LEFT JOIN site_deployments d ON d.job_id = j.id";
     let log: Option<String> = scalar(&f.state.db, log, []).await.unwrap();
@@ -994,19 +1020,18 @@ async fn a_real_app_answers_and_a_broken_one_never_goes_online() {
     let app = app.unwrap_or_else(|| panic!("{log:?}"));
     // The try left nothing.
     assert_eq!(left(), [0, 0]);
-    let hello = async || {
+    let get = async |target: &str| {
         let opened = apps.open(&app, Instant::now() + Duration::from_secs(90));
         let mut connection = opened.await.unwrap();
-        let request = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
-        connection.write_all(request).await.unwrap();
+        let request = format!("GET {target} HTTP/1.1\r\nHost: x\r\n\r\n");
+        connection.write_all(request.as_bytes()).await.unwrap();
         let mut answer = String::new();
         connection.read_to_string(&mut answer).await.unwrap();
-        assert!(
-            answer.ends_with("\r\n\r\nHello from a microVM.\n"),
-            "{answer}"
-        );
+        answer.split_once("\r\n\r\n").unwrap().1.to_owned()
     };
+    let hello = async || assert_eq!(get("/").await, "Hello from a microVM.\n");
     hello().await;
+    assert_eq!(get("/secret?SESSION_KEY").await, "1000 400\n1000 500\n");
 
     push(
         2,
@@ -1025,4 +1050,8 @@ async fn a_real_app_answers_and_a_broken_one_never_goes_online() {
     hello().await;
     let log = apps.log(app.id).unwrap();
     assert_eq!(log.matches("The app runs.").count(), 2, "{log}");
+    assert!(
+        log.contains("secret: ***") && !log.contains("hunter2"),
+        "{log}"
+    );
 }

@@ -9,6 +9,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::time::{Instant, sleep};
 
 use super::fake_apps::{Behaviour, FakeApps};
+use crate::server::app_access::Version;
 use crate::server::background::{Background, Signals};
 use crate::server::site_apps::{AppConnection, AppPhase, Apps, Deployed, Unavailable};
 use crate::server::storage::ProjectId;
@@ -40,6 +41,15 @@ fn app() -> App {
         command: vec!["bin/app".into()],
         port: 8080,
         health: None,
+        secrets: Default::default(),
+    }
+}
+
+/// An app that is only tried.
+fn trunk() -> Version {
+    Version::Trunk {
+        project: Default::default(),
+        commit: "commit".into(),
     }
 }
 
@@ -417,7 +427,11 @@ async fn a_new_app_is_tried_and_stopped() {
     let s = server(1);
     let project = ProjectId::from_bytes(&[1; 16]).unwrap();
     let sent = std::path::Path::new("closure");
-    let try_out = async || s.apps.try_out(project, &app(), "/nix/store/x", sent).await;
+    let try_out = async || {
+        s.apps
+            .try_out(project, &trunk(), &app(), "/nix/store/x", sent)
+            .await
+    };
     assert_eq!(try_out().await, Ok(()));
     let vm = s.host.last();
     assert!(vm.tried && !vm.is_there());
@@ -507,7 +521,10 @@ async fn programs_that_never_answer_keep_no_other_from_starting() {
     });
     let project = ProjectId::from_bytes(&[4; 16]).unwrap();
     let sent = std::path::Path::new("closure");
-    let tried = s.apps.try_out(project, &app(), "/nix/store/x", sent).await;
+    let tried = s
+        .apps
+        .try_out(project, &trunk(), &app(), "/nix/store/x", sent)
+        .await;
     assert!(tried.is_err());
     assert_eq!(started.elapsed().as_secs(), 0);
 }
@@ -830,7 +847,8 @@ mod random {
                         let (app, package) = (app(), format!("/nix/store/{id}"));
                         let sent = std::path::Path::new("closure");
                         let started = Instant::now();
-                        let tried = s.apps.try_out(project, &app, &package, sent);
+                        let version = trunk();
+                        let tried = s.apps.try_out(project, &version, &app, &package, sent);
                         let _ = tokio::time::timeout(wait, tried).await;
                         assert!(started.elapsed() <= 126 * SECOND);
                     });
