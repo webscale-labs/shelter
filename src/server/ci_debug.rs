@@ -42,7 +42,7 @@ use crate::server::auth::{self, Credential, SignedIn, Visitor};
 use crate::server::ci::{CheckStatus, Checked, guest};
 use crate::server::ci_automation::{self, Job};
 use crate::server::ci_evaluations;
-use crate::server::ci_graph::{BuildGraph, BuildNodeStatus};
+use crate::server::ci_graph::{BuildGraph, BuildNodeStatus, WrongHash};
 use crate::server::ci_manifest::FlakeChange;
 use crate::server::ci_options::DebugOptions;
 use crate::server::ci_runners::hash_token;
@@ -472,16 +472,9 @@ pub(super) async fn capture_if_failed(
         .dir(&state.data_dir, &job.project_id)
         .join(job_id.to_string());
     let captured = async {
-        let Some(meta) = guest::capture_debug_snapshot(vm, &dest).await? else {
+        let Some(meta) = guest::capture_debug_snapshot(vm, &dest, budget).await? else {
             return Ok(()); // Unsupported arch (e.g. aarch64)
         };
-        anyhow::ensure!(
-            meta.size_bytes <= budget,
-            "it takes {} MiB, more than --ci-debug-snapshot-mib ({}) allows, so debug VMs of this \
-             job will boot from its commit",
-            meta.size_bytes >> 20,
-            budget >> 20
-        );
         let now = now_millis();
         let ttl = i64::try_from(state.debug_hub.options().ci_debug_snapshot_secs)? * 1000;
         let failed_drvs = extract_failed_drvs(checked.graph.as_deref());
@@ -524,7 +517,7 @@ pub(super) async fn capture_if_failed(
         tracing::warn!(
             job_id,
             err = format!("{err:#}"),
-            "kept no snapshot of a failed build"
+            "kept no snapshot of a failed build, so debug VMs of this job will boot from its commit"
         );
         // Also the record of an earlier run's, whose files are gone.
         if let Err(err) = remove_snapshot(&state.db, job_id, dest).await {
@@ -568,7 +561,7 @@ pub(super) async fn forget_job(state: &AppState, job_id: i64) -> Result<(), DbEr
 }
 
 /// Deletes the snapshot of `job_id`, unless someone uses it: [`purge_snapshots`] finds it later.
-async fn delete_snapshot(state: &AppState, job_id: i64) -> Result<(), DbErr> {
+pub(super) async fn delete_snapshot(state: &AppState, job_id: i64) -> Result<(), DbErr> {
     let Some(_guard) = state.debug_hub.write_snapshot(job_id) else {
         return Ok(());
     };
@@ -862,6 +855,8 @@ pub struct FailureContext {
     pub proposal_number: Option<i64>,
     pub target_system: String,
     pub failed_drvs: Vec<FailedDrvSummary>,
+    /// Sources whose hash is not the one that the project says, if CI is sure that `found` is the right one.
+    pub wrong_hashes: Vec<WrongHash>,
     pub diagnostics: Vec<String>,
     pub log_tail: String,
     pub build_dirs: Vec<String>,
@@ -895,6 +890,8 @@ pub struct DebugSessionSummary {
     /// Runs the failed effect of `workspace` in the VM, which has no network, with what a dry run gets
     /// for the secrets. Empty if the job ran no effect.
     pub effect_command: Vec<String>,
+    /// Why it is a cold boot although there was a snapshot of the failed build.
+    pub notice: Option<String>,
     /// What a cold boot says about the build inputs that it fetched.
     pub preparation_log: String,
     pub created_at: DateTime<Utc>,
@@ -1227,9 +1224,10 @@ pub async fn get_failure_context(
             log_tail: Vec::new(),
         });
     }
-    let mut diagnostics = Vec::new();
+    let (mut diagnostics, mut wrong_hashes) = (Vec::new(), Vec::new());
     if let Some(graph) = graph {
         diagnostics = graph.diagnostics;
+        wrong_hashes = graph.wrong_hashes;
         let failed: Vec<_> = graph
             .nodes
             .into_iter()
@@ -1285,6 +1283,7 @@ pub async fn get_failure_context(
         proposal_number: job.proposal_number,
         target_system: job.target_system,
         failed_drvs: summaries,
+        wrong_hashes,
         diagnostics,
         log_tail,
         build_dirs: build_dirs(snapshot.as_ref()),

@@ -308,3 +308,24 @@ export function outputPath({ kind, system, name }: { kind: string; system: strin
 export function closureAttr(kind: string, name: string): string {
   return kind === "devShells" ? `devShells.${name}` : name;
 }
+
+/** Whether the attribute path `path` is one of a NixOS or Home Manager option, whose definitions can be shown. */
+export function isOptionPath(path: string): boolean {
+  return /^(nixos|home)Configurations\.("[^"]+"|[^".]+)\.(config|options)\../.test(path);
+}
+
+/** The function of `lib` that gives a definition the priority `priority`, as people write it. */
+export function priorityLabel(priority: number | null): string {
+  switch (priority) {
+    case null:
+      return "unknown priority";
+    case 50:
+      return "mkForce";
+    case 100:
+      return "normal";
+    case 1000:
+      return "mkDefault";
+    default:
+      return `mkOverride ${priority}`;
+  }
+}

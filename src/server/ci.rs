@@ -225,6 +225,7 @@ pub(super) mod guest {
     pub(crate) async fn capture_debug_snapshot(
         guest: &PreparedGuest,
         _: &Path,
+        _: u64,
     ) -> anyhow::Result<Option<DebugSnapshotMeta>> {
         match *guest {}
     }
@@ -266,6 +267,34 @@ pub(super) mod guest {
         _: Duration,
         _: u64,
     ) -> Result<AttrEvaluation, (CheckStatus, String)> {
+        match *guest {}
+    }
+
+    pub(crate) struct OptionOrigins {
+        pub option: Vec<String>,
+        pub option_type: Option<String>,
+        pub value: Result<String, String>,
+        pub definitions: Vec<OptionDefinition>,
+        pub omitted: usize,
+        pub timed_out: bool,
+        pub duration_ms: u64,
+    }
+
+    pub(crate) struct OptionDefinition {
+        pub file: Option<String>,
+        pub line: Option<u64>,
+        pub priority: Option<i64>,
+        pub is_default: bool,
+        pub won: bool,
+        pub value: Result<String, String>,
+    }
+
+    pub(crate) async fn option_origins(
+        guest: &PreparedGuest,
+        _: &str,
+        _: &[String],
+        _: Duration,
+    ) -> Result<OptionOrigins, (CheckStatus, String)> {
         match *guest {}
     }
 
@@ -1220,7 +1249,8 @@ pub(crate) async fn clear_reports(
 async fn without_flake(state: &AppState, job: &Job) -> anyhow::Result<automation::Outcome> {
     let mut outcome = automation::Outcome::no_flake();
     let id = job.project_id.storage_id();
-    let snapshot = state.registry.snapshot_by_id(id).await?;
+    let snapshot =
+        automation::persist(async || Ok(state.registry.snapshot_by_id(id).await?)).await?;
     let (project, nothing) = (snapshot.project(), Manifest::default());
     let (status, log) = (outcome.status, &mut outcome.log);
     automation::finish_proposal_job(state, project, job, &nothing, status, None, log).await;
@@ -1595,6 +1625,37 @@ mod tests {
             let meta = checkout.source().join(path).symlink_metadata().unwrap();
             assert_eq!(meta.mtime(), TIME, "{path:?}");
         }
+    }
+
+    /// `std::fs::remove_dir_all` takes stack for each level. A push limits these ([`MAX_TREE_DEPTH`]) to far
+    /// fewer than fit.
+    #[tokio::test]
+    async fn the_deepest_checkout_is_deleted() {
+        use crate::tests::fixture::ProjectFixture;
+        use crate::tests::objects::Objects;
+        use shelter_proto::ids::ObjectKind;
+        use shelter_proto::walk::MAX_TREE_DEPTH;
+
+        let f = ProjectFixture::new("alice/deep").await;
+        let mut objects = Objects::new();
+        let file = objects.raw(ObjectKind::File, b"text");
+        let mut tree = objects.tree_entries(&[("100644", "file", &file)]);
+        for _ in 0..MAX_TREE_DEPTH {
+            tree = objects.tree_entries(&[("40000", "d", &tree)]);
+        }
+        let commit = objects.commit(1, &[], &tree, "deep");
+        f.push_new(objects, &[("main", &commit)]).await;
+        let id = rows::project_id(&*f.project().await);
+        let checkout = export_source(&f.state, &id, &hex::encode(commit))
+            .await
+            .unwrap();
+        let source = checkout.source();
+        let deepest = source.join("d/".repeat(MAX_TREE_DEPTH as usize));
+        assert!(deepest.join("file").exists());
+        // That of the server's threads, or less.
+        let small = std::thread::Builder::new().stack_size(1 << 20);
+        small.spawn(move || drop(checkout)).unwrap().join().unwrap();
+        assert!(!source.parent().unwrap().exists());
     }
 
     #[tokio::test]

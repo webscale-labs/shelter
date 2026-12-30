@@ -23,6 +23,8 @@ interface DebugSession {
   status: "active" | "closing";
   build_dirs: string[];
   checkpoints: string[];
+  /** Why the VM doesn't go on where the failed build ended, although that was saved. */
+  notice: string | null;
   preparation_log: string;
   /** Runs the failed effect in the VM; empty if the job ran none. */
   effect_command: string[];
@@ -325,14 +327,20 @@ export function DebugWorkbench({
         </DialogHeader>
 
         {startError && (
-          <Alert tone="danger">
+          <Alert tone="danger" className="shrink-0">
             <AlertTitle>Could not open debug VM</AlertTitle>
             <AlertDescription>{startError}</AlertDescription>
           </Alert>
         )}
         {actionError && (
-          <Alert tone="danger">
+          <Alert tone="danger" className="shrink-0">
             <AlertDescription>{actionError}</AlertDescription>
+          </Alert>
+        )}
+
+        {session?.notice && (
+          <Alert className="shrink-0">
+            <AlertDescription>{session.notice}</AlertDescription>
           </Alert>
         )}
 

@@ -13,6 +13,8 @@ function applyGraphDelta(prev: BuildGraph | null, delta: BuildGraphDelta): Build
     summary: delta.summary,
     nodes,
     diagnostics,
+    // Known once the run is over, when the page asks for the whole graph.
+    wrongHashes: prev?.wrongHashes ?? [],
   };
 }
 

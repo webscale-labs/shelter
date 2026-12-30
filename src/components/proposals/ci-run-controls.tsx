@@ -10,6 +10,7 @@ import type { BuildGraph } from "$/ci_graph";
 import { ActionForm } from "@/components/action-form";
 import { BuildLog } from "@/components/ci/build-log";
 import { JobDebugControls } from "@/components/ci/job-debug-controls";
+import { WrongHashes } from "@/components/ci/wrong-hashes";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge, BadgeDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -128,6 +129,7 @@ export function CiRunControls({ path, number, commit, group, scope, wiki, enable
       ) : !enabled && (
         <p className={caption}>{wiki ? "A wiki has no sandbox checks. Its proposals merge without them." : "Sandbox CI is not enabled on this server."}</p>
       )}
+      {run && <WrongHashes projectPath={path} jobs={[run]} />}
       {run?.report && <>
         <CheckResults key={run.report.id} path={path} number={number} commit={commit} head={run.report} />
         <h3 className="font-semibold">Log</h3>

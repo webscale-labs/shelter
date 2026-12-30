@@ -139,7 +139,7 @@ impl ChangedInput {
 
 /// The name in the store of a source tree with this `sha256-…` NAR hash, as the inputs of a flake
 /// have it (`makeFixedOutputPath` in Nix's `store-dir-config.cc`).
-fn source_path(nar_hash: &str) -> Option<String> {
+pub(crate) fn source_path(nar_hash: &str) -> Option<String> {
     let hash = BASE64.decode(nar_hash.strip_prefix("sha256-")?).ok()?;
     let text = format!("source:sha256:{}:/nix/store:source", hex::encode(hash));
     let mut folded = [0; 20];

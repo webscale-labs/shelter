@@ -7,12 +7,14 @@
 //! exploring nested NixOS options feels instant.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use tokio::sync::SemaphorePermit;
 use treat::axum::http::StatusCode;
 use treat::extract::Extract;
 
@@ -87,51 +89,49 @@ pub(crate) struct EvalAttrRestBody {
     pub rev: Option<String>,
 }
 
-#[derive(Clone)]
-struct CachedEval {
-    result: FlakeAttrEvalResult,
-    stored_at: Instant,
-}
+/// A project, one of its commits, and what was asked about it.
+type CacheKey = (String, String, String);
 
-static EVAL_CACHE: LazyLock<Mutex<HashMap<(String, String, String), CachedEval>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Answers of the last [`CACHE_TTL`]. Whoever asks has to be allowed to see them first.
+pub(crate) struct EvalCache<T>(Mutex<HashMap<CacheKey, (T, Instant)>>);
 
-fn cache_get(key: &(String, String, String)) -> Option<FlakeAttrEvalResult> {
-    let mut guard = EVAL_CACHE.lock().ok()?;
-    let entry = guard.get(key)?;
-    if entry.stored_at.elapsed() > CACHE_TTL {
-        guard.remove(key);
-        return None;
+impl<T> Default for EvalCache<T> {
+    fn default() -> Self {
+        Self(Mutex::default())
     }
-    let mut hit = entry.result.clone();
-    hit.cached = true;
-    Some(hit)
 }
 
-fn cache_put(key: (String, String, String), result: FlakeAttrEvalResult) {
-    let Ok(mut guard) = EVAL_CACHE.lock() else {
-        return;
-    };
-    if guard.len() >= CACHE_MAX_ENTRIES {
-        let now = Instant::now();
-        guard.retain(|_, v| now.duration_since(v.stored_at) <= CACHE_TTL);
-        if guard.len() >= CACHE_MAX_ENTRIES
-            && let Some(oldest_key) = guard
-                .iter()
-                .min_by_key(|(_, v)| v.stored_at)
-                .map(|(k, _)| k.clone())
-        {
-            guard.remove(&oldest_key);
+impl<T: Clone> EvalCache<T> {
+    pub(crate) fn get(&self, key: &CacheKey) -> Option<T> {
+        let mut entries = self.0.lock().ok()?;
+        let (answer, stored_at) = entries.get(key)?;
+        if stored_at.elapsed() > CACHE_TTL {
+            entries.remove(key);
+            return None;
         }
+        Some(answer.clone())
     }
-    guard.insert(
-        key,
-        CachedEval {
-            result,
-            stored_at: Instant::now(),
-        },
-    );
+
+    pub(crate) fn put(&self, key: CacheKey, answer: T) {
+        let Ok(mut entries) = self.0.lock() else {
+            return;
+        };
+        if entries.len() >= CACHE_MAX_ENTRIES {
+            entries.retain(|_, (_, stored_at)| stored_at.elapsed() <= CACHE_TTL);
+            if entries.len() >= CACHE_MAX_ENTRIES
+                && let Some(oldest) = entries
+                    .iter()
+                    .min_by_key(|(_, (_, stored_at))| *stored_at)
+                    .map(|(key, _)| key.clone())
+            {
+                entries.remove(&oldest);
+            }
+        }
+        entries.insert(key, (answer, Instant::now()));
+    }
 }
+
+static EVAL_CACHE: LazyLock<EvalCache<FlakeAttrEvalResult>> = LazyLock::new(EvalCache::default);
 
 /// Validates and normalizes an attribute path as the sandbox takes it.
 pub(crate) fn validate_attr_path(raw: &str) -> ApiResult<String> {
@@ -141,7 +141,7 @@ pub(crate) fn validate_attr_path(raw: &str) -> ApiResult<String> {
 }
 
 /// The names of an attribute path; a quoted one may contain dots.
-fn segments(attr_path: &str) -> Vec<String> {
+pub(crate) fn attr_names(attr_path: &str) -> Vec<String> {
     let mut names = vec![String::new()];
     let mut quoted = false;
     for c in attr_path.chars() {
@@ -158,7 +158,7 @@ fn segments(attr_path: &str) -> Vec<String> {
 /// (such as `packages` or `packages.x86_64-linux`), one output, or a part of the summary of a NixOS
 /// configuration.
 fn lookup_in_manifest(manifest: &Manifest, attr_path: &str) -> Option<String> {
-    let names = segments(attr_path);
+    let names = attr_names(attr_path);
     let (kind, rest) = names.split_first()?;
     let mut tree = serde_json::Map::new();
     for output in manifest
@@ -208,32 +208,43 @@ fn lookup_in_manifest(manifest: &Manifest, attr_path: &str) -> Option<String> {
     serde_json::to_string_pretty(value).ok()
 }
 
+/// The commit `rev`, trunk without one, if `viewer` may see what jobs evaluated there. Ask before a look at
+/// [`EvalCache`] too, which holds what others may see.
+pub(crate) async fn visible_commit(
+    state: &AppState,
+    viewer: &UserId,
+    (project_id, project_path): (&ProjectId, &ProjectPath),
+    rev: Option<&str>,
+) -> ApiResult<CommitId> {
+    let snapshot = state.registry.snapshot(project_path).await?;
+    let rev = rev
+        .map(str::trim)
+        .filter(|rev| !rev.is_empty())
+        .unwrap_or("trunk()");
+    let commit = snapshot.resolve(rev).await?;
+    require_ci_output(state, Some(viewer), project_id, &commit.hex()).await?;
+    Ok(commit)
+}
+
 /// Core live flake attribute evaluator used by both the Treat RPC and REST endpoint.
 pub(crate) async fn inspect_flake_attr_inner(
     state: &AppState,
     viewer: &UserId,
-    project_id: &ProjectId,
-    project_path: &ProjectPath,
+    project: (&ProjectId, &ProjectPath),
     rev: Option<&str>,
     raw_attr_path: &str,
 ) -> ApiResult<FlakeAttrEvalResult> {
     let attr_path = validate_attr_path(raw_attr_path)?;
-    let snapshot = state.registry.snapshot(project_path).await?;
-    let rev_expr = rev
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("trunk()");
-    let commit = snapshot.resolve(rev_expr).await?;
-    let commit_id = commit.hex();
-    // Before the cache too: it holds what others may see.
-    require_ci_output(state, Some(viewer), project_id, &commit_id).await?;
+    let commit_id = visible_commit(state, viewer, project, rev).await?.hex();
+    let (project_id, _) = project;
 
     let cache_key = (
         project_id.as_str().to_owned(),
         commit_id.clone(),
         attr_path.clone(),
     );
-    if let Some(hit) = cache_get(&cache_key) {
+    if let Some(mut hit) = EVAL_CACHE.get(&cache_key) {
+        hit.cached = true;
         return Ok(hit);
     }
 
@@ -246,47 +257,84 @@ pub(crate) async fn inspect_flake_attr_inner(
         attr_path,
         ..evaluated
     };
-    cache_put(cache_key, result.clone());
+    EVAL_CACHE.put(cache_key, result.clone());
     Ok(result)
+}
+
+/// An offline VM for an evaluation that `viewer` waits for. It holds the slot of the CI jobs.
+pub(crate) struct Sandbox<'a> {
+    pub(crate) guest: guest::PreparedGuest,
+    /// The guest mounts it.
+    _checkout: ci::Checkout,
+    _permit: SemaphorePermit<'a>,
+}
+
+impl<'a> Sandbox<'a> {
+    /// Boots it with the flake of `commit`, and counts it as one of the viewer's evaluations.
+    pub(crate) async fn start(
+        state: &AppState,
+        runner: &'a ci::Runner,
+        viewer: &UserId,
+        project: &ProjectId,
+        commit: &str,
+    ) -> ApiResult<Self> {
+        // Checks and trunk builds need the slot too, so nobody waits here in front of them.
+        let permit = runner.slot.try_acquire().map_err(|_| {
+            // The page doesn't get the text of a 5xx.
+            ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "eval_busy",
+                "The sandbox runner is busy with another job; try again soon",
+            )
+        })?;
+        count_evaluation(viewer, Instant::now())?;
+        let checkout = ci::export_source(state, project, commit)
+            .await
+            .map_err(|err| ApiError::internal(format!("could not export commit: {err:#}")))?;
+        if !checkout.has_flake()? {
+            return Err(ApiError::bad_request(
+                "no_flake",
+                "This revision has no flake.nix at its root",
+            ));
+        }
+        let guest = guest::start(state, runner, &checkout, None, None, CacheAccess::Read)
+            .await
+            .map_err(|err| {
+                ApiError::bad_request(
+                    "eval_setup_failed",
+                    format!("Could not prepare offline evaluation sandbox: {err:#}"),
+                )
+            })?;
+        Ok(Self {
+            guest,
+            _checkout: checkout,
+            _permit: permit,
+        })
+    }
+
+    pub(crate) async fn close(self) {
+        self.guest.close().await;
+    }
 }
 
 /// Evaluates `attr_path` in an offline VM.
 async fn evaluate(
     state: &AppState,
-    runner: &Arc<ci::Runner>,
+    runner: &ci::Runner,
     viewer: &UserId,
     project: &ProjectId,
     commit: &str,
     attr_path: &str,
 ) -> ApiResult<FlakeAttrEvalResult> {
-    // Checks and trunk builds need the slot too, so nobody waits here in front of them.
-    let _permit = runner.slot.try_acquire().map_err(|_| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "eval_busy",
-            "The sandbox runner is busy with another job; try again soon",
-        )
-    })?;
-    count_evaluation(viewer, Instant::now())?;
-    let checkout = ci::export_source(state, project, commit)
-        .await
-        .map_err(|err| ApiError::internal(format!("could not export commit: {err:#}")))?;
-    if !checkout.has_flake()? {
-        return Err(ApiError::bad_request(
-            "no_flake",
-            "This revision has no flake.nix at its root",
-        ));
-    }
-    let guest = guest::start(state, runner, &checkout, None, None, CacheAccess::Read)
-        .await
-        .map_err(|err| {
-            ApiError::bad_request(
-                "eval_setup_failed",
-                format!("Could not prepare offline evaluation sandbox: {err:#}"),
-            )
-        })?;
-    let eval = guest::eval_attr(&guest, attr_path, EVAL_ATTR_TIMEOUT, MAX_ATTR_OUTPUT_BYTES).await;
-    guest.close().await;
+    let sandbox = Sandbox::start(state, runner, viewer, project, commit).await?;
+    let eval = guest::eval_attr(
+        &sandbox.guest,
+        attr_path,
+        EVAL_ATTR_TIMEOUT,
+        MAX_ATTR_OUTPUT_BYTES,
+    )
+    .await;
+    sandbox.close().await;
 
     let eval = eval.map_err(|(_, msg)| ApiError::bad_request("eval_failed", msg))?;
     let text = String::from_utf8_lossy(&eval.value_json).into_owned();
@@ -314,7 +362,7 @@ async fn from_manifest(
     let value = manifest.and_then(|manifest| lookup_in_manifest(&manifest, attr_path));
     let value_json = value.ok_or_else(|| {
         ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::CONFLICT,
             "eval_unavailable",
             "Live flake attribute evaluation requires a local Playpen sandbox runner (no cached manifest matched this attribute path)",
         )
@@ -339,15 +387,8 @@ pub async fn inspect_flake_attr(
     let viewer = &viewer.user().id;
     let project_path = access::project_path(state, viewer, &path).await?;
     let project = access::readable(&state.db, viewer, project_path.as_str()).await?;
-    inspect_flake_attr_inner(
-        state,
-        viewer,
-        &project.id,
-        &project_path,
-        rev.as_deref(),
-        &attr_path,
-    )
-    .await
+    let place = (&project.id, &project_path);
+    inspect_flake_attr_inner(state, viewer, place, rev.as_deref(), &attr_path).await
 }
 
 #[cfg(test)]

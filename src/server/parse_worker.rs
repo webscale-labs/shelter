@@ -35,6 +35,7 @@ use crate::server::error::ApiError;
 use crate::server::nix_ecosystem::{self, FollowsCleanup};
 use crate::server::nix_options::{self, NixModuleOption};
 use crate::server::permits::Keyed;
+use crate::server::proposals::wrong_hash;
 use crate::server::repo::page_text::Document;
 use crate::server::storage::ProjectId;
 use crate::server::symbols::{self, Language, Symbol};
@@ -54,7 +55,7 @@ const MAX_MEMORY: u64 = 256 << 20;
 /// Longest time that a child takes to start, and to be gone after it has closed its socket.
 const START_TIME: Duration = Duration::from_secs(5);
 
-/// Longest times for the symbols of a file, the options of one, the text of a page, and the clean-up
+/// Longest times for the symbols of a file, the options or a string of a `.nix` file, the text of a page, and the clean-up
 /// of a `flake.nix`.
 const OUTLINE_TIME: Duration = Duration::from_secs(2);
 const OPTIONS_TIME: Duration = Duration::from_secs(1);
@@ -89,6 +90,11 @@ enum Request<'a> {
     CleanFollows {
         nix: Cow<'a, str>,
         lock: Cow<'a, str>,
+    },
+    NixHash {
+        text: Cow<'a, str>,
+        at: usize,
+        url: Cow<'a, str>,
     },
 }
 
@@ -192,6 +198,18 @@ impl Worker {
             lock: lock.into(),
         };
         self.ask(&request, FOLLOWS_TIME).await
+    }
+
+    /// [`wrong_hash::nix_hash`].
+    pub(crate) async fn nix_hash(
+        &mut self,
+        text: &str,
+        at: usize,
+        url: &str,
+    ) -> Result<Result<String, String>, Failure> {
+        let (text, url) = (text.into(), url.into());
+        let request = Request::NixHash { text, at, url };
+        self.ask(&request, OPTIONS_TIME).await
     }
 
     async fn ask<T: DeserializeOwned>(
@@ -418,6 +436,9 @@ fn answer(request: &[u8]) -> serde_json::Result<Vec<u8>> {
         Request::CleanFollows { nix, lock } => {
             let cleaned = nix_ecosystem::clean_follows(&nix, &lock);
             serde_json::to_vec(&cleaned.map_err(|err| format!("{err:#}")))
+        }
+        Request::NixHash { text, at, url } => {
+            serde_json::to_vec(&wrong_hash::nix_hash(&text, at, &url))
         }
     }
 }

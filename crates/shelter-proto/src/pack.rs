@@ -1164,6 +1164,19 @@ mod tests {
         assert_eq!(head.into_bytes(), payload);
     }
 
+    /// The decoders of old formats are only compiled if some crate of the program asks for them.
+    #[test]
+    fn a_frame_of_zstd_0_7_is_refused() {
+        let frame = [
+            &[0x27, 0xb5, 0x2f, 0xfd, 0x20, 5, 0x40, 0, 5],
+            &b"hello"[..],
+            &[0xc0, 0, 0],
+        ];
+        let frame = frame.concat();
+        assert!(decompress(&frame, 5, None).is_err());
+        assert!(zstd::decode_all(&frame[..]).is_err());
+    }
+
     #[test]
     fn pack_roundtrip() {
         let small = b"hi".to_vec();

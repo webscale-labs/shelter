@@ -17,7 +17,7 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::cache_storage::{BuildArtifact, CacheCleanup, CacheRoots};
-use crate::server::ci_automation::{DEV_SHELLS, Job, Outcome, PACKAGES, ends_before};
+use crate::server::ci_automation::{DEV_SHELLS, Job, Outcome, PACKAGES, ends_before, persist};
 use crate::server::ci_manifest::{Manifest, decode_stored_manifest, packages_to_build};
 use crate::server::db::write_txn;
 use crate::server::error::{ApiError, ApiResult};
@@ -739,12 +739,13 @@ pub(super) async fn finish_cache_job(
     published: &[Published],
     log: &mut String,
 ) -> anyhow::Result<bool> {
-    let held = (&*project.storage, project.id);
-    let commit = (
-        &*job.commit_id,
-        CacheTarget::from(job).has_passed(db).await?,
-    );
-    let progress = record_exports(held, commit, manifest, attempted, published).await?;
+    let progress = persist(async || {
+        let held = (&*project.storage, project.id);
+        let passed = CacheTarget::from(job).has_passed(db).await?;
+        let commit = (&*job.commit_id, passed);
+        record_exports(held, commit, manifest, attempted, published).await
+    })
+    .await?;
     let _ = writeln!(log, "Tried {} derivation(s).", attempted.len());
     Ok(progress)
 }

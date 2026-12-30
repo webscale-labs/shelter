@@ -248,7 +248,7 @@ Figma reference (`Toddframes`, page `306:7310`):
 
 ##### Running sandbox checks
 
-Sandbox checks are opt-in on an x86-64 Linux Shelter server with access to `/dev/kvm` and
+Sandbox checks are opt-in on an x86-64 Shelter server with Linux 5.12 or later, access to `/dev/kvm` and
 unprivileged user namespaces. The server embeds [Playpen](https://github.com/webscale-labs/playpen);
 only Playpen's jailed VMM runs as a child process.
 

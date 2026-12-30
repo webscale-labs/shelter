@@ -47,7 +47,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "signa
 tokio-stream = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-zstd = "0.14"
+# Without `legacy`: this also turns the decoders of formats before 0.8 off for Playpen, which shares the C library.
+zstd = { version = "0.14", default-features = false }
 
 # The server and the CLI upgrade jj together. Without default features: the server reads
 # through its own backend and needs no Git backend; the CLI enables jj-lib's `git` feature.
@@ -194,8 +195,8 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2-zli
 libc = "0.2"
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-playpen = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "c793682f451e706255d53174ffdbb1af14b794d4" }
-playpen-nix = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "c793682f451e706255d53174ffdbb1af14b794d4" }
+playpen = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "a1b245200d280461a6936215d2ef12e802e6a1fa" }
+playpen-nix = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "a1b245200d280461a6936215d2ef12e802e6a1fa" }
 
 [dev-dependencies]
 filetime = "0.2"

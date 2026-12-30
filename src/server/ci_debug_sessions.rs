@@ -47,8 +47,8 @@ use crate::server::ci::{self, CacheAccess, CheckStatus, Runner, guest};
 use crate::server::ci_debug::{
     DebugCaller, DebugHub, DebugSessionSummary, ExecRequestBody, JobRow, NoSlot, PromoteBody,
     RebuildBody, ResetBody, SessionRequest, Slot, SnapshotGuard, StartKey, access_ends,
-    authorize_path, failed_drvs, failed_nodes, load_snapshot, purge_snapshots, recheck, time,
-    to_json, vm_refusal,
+    authorize_path, delete_snapshot, failed_drvs, failed_nodes, load_snapshot, purge_snapshots,
+    recheck, time, to_json, vm_refusal,
 };
 use crate::server::ci_effects;
 use crate::server::ci_graph::BuildGraph;
@@ -75,6 +75,9 @@ const MAX_REQUESTS: usize = 8;
 const MAX_TERMINAL_MESSAGE_BYTES: usize = 1 << 20;
 /// How long a checkpoint or a rewind waits for the commands that use the VM.
 const EXCLUSIVE_WAIT: Duration = Duration::from_secs(5);
+/// For a session whose snapshot can't be restored.
+const SNAPSHOT_LOST: &str = "The saved state of the failed build can't be used, for example because \
+     the server was updated. This VM starts from the commit.";
 /// How long the janitor waits to learn whether a session's user still has access.
 const REAP_CHECK_LIMIT: Duration = Duration::from_secs(20);
 
@@ -88,6 +91,7 @@ pub(crate) struct Session {
     /// The effect that failed, if the job ran one.
     effect: Option<String>,
     failed_drvs: Vec<String>,
+    notice: Option<&'static str>,
     preparation_log: String,
     created_at: i64,
     last_used: AtomicI64,
@@ -153,9 +157,11 @@ fn vm_error(code: &'static str, error: playpen_nix::Error) -> ApiError {
         | Error::Refused(_)
         | Error::Guest(_)
         | Error::UnsupportedArch(_)
-        | Error::Sandbox(playpen::Error::Guest { .. } | playpen::Error::InvalidArgument(_)) => {
-            ApiError::bad_request(code, error.to_string())
-        }
+        | Error::Sandbox(
+            playpen::Error::Guest { .. }
+            | playpen::Error::InvalidArgument(_)
+            | playpen::Error::SnapshotRefused(_),
+        ) => ApiError::bad_request(code, error.to_string()),
         error => ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "debug_vm_failed",
@@ -317,6 +323,7 @@ impl Session {
                     environment,
                 ]
             }),
+            notice: self.notice.map(str::to_owned),
             preparation_log: self.preparation_log.clone(),
             created_at: at(self.created_at, 0),
             idle_expires_at: at(last_used, options.ci_debug_idle_secs).min(expires_at),
@@ -455,13 +462,15 @@ async fn start(
         None
     };
 
-    let mut restored = None;
+    let (mut restored, mut notice, mut refused) = (None, None, false);
     if let Some(row) = &snapshot {
         let dir = Path::new(&row.snapshot_dir);
         match guest::open_debug_vm_from_snapshot(runner, dir, &checkout.source()).await {
             Ok(vm) => restored = Some(vm),
             Err(error) => {
                 tracing::warn!(job_id = job.id, %error, "failed to restore debug snapshot; falling back to cold boot");
+                notice = Some(SNAPSHOT_LOST);
+                refused = guest::is_snapshot_refused(&error);
             }
         }
     }
@@ -469,6 +478,9 @@ async fn start(
         Some(vm) => (vm, Vec::new()),
         None => {
             guard = None;
+            if refused && let Err(err) = delete_snapshot(state, job.id).await {
+                tracing::warn!(job_id = job.id, %err, "could not delete an unusable debug snapshot");
+            }
             let mut wanted: Vec<&str> = failed_drvs.iter().map(String::as_str).collect();
             async {
                 let guest = guest::start(
@@ -545,6 +557,7 @@ async fn start(
         mode,
         effect: effect.map(|effect| effect.name),
         failed_drvs,
+        notice,
         preparation_log: vm.preparation_log().to_owned(),
         created_at: now,
         last_used: AtomicI64::new(now),
@@ -1241,6 +1254,7 @@ mod tests {
             mode: "cold_boot",
             effect: None,
             failed_drvs: Vec::new(),
+            notice: None,
             preparation_log: String::new(),
             created_at: 0,
             last_used: AtomicI64::new(0),

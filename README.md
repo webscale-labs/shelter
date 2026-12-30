@@ -116,7 +116,7 @@ nix develop                                 # enter the dev shell (rustc, pinned
 nix build .#ci-guest.vmm .#ci-guest.image   # build the sandboxed CI runner and image
 ```
 
-Pass the built paths via `--ci-vmm` / `SHELTER_CI_VMM` and `--ci-image` / `SHELTER_CI_IMAGE` to turn on sandboxed CI in the server.
+Pass the built paths via `--ci-vmm` / `SHELTER_CI_VMM` and `--ci-image` / `SHELTER_CI_IMAGE` to turn on sandboxed CI in the server. It needs Linux 5.12 or later. Build all three from the same checkout, also when you update.
 
 ### Common commands
 

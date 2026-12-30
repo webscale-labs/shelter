@@ -21,6 +21,7 @@ getrandom = "0.4"
 http-body-util = "0.1"
 hyper.workspace = true
 hyper-util.workspace = true
+libc = "0.2"
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -31,8 +32,8 @@ tokio.workspace = true
 tracing.workspace = true
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-playpen = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "c793682f451e706255d53174ffdbb1af14b794d4" }
-playpen-nix = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "c793682f451e706255d53174ffdbb1af14b794d4" }
+playpen = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "a1b245200d280461a6936215d2ef12e802e6a1fa" }
+playpen-nix = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "a1b245200d280461a6936215d2ef12e802e6a1fa" }
 
 [dev-dependencies]
 shelter-testing.workspace = true

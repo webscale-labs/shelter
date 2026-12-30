@@ -20,6 +20,7 @@ use treat::extract::Extract;
 use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
+use crate::server::ci_automation::persist;
 use crate::server::ci_schedules::{self, ScheduleWhen};
 use crate::server::ci_shelter_pins::{OutputAudience, require_ci_output};
 use crate::server::error::{ApiError, ApiResult};
@@ -242,14 +243,14 @@ pub(crate) async fn record(
     }
     let now = now_millis();
     for name in rebuilt.names {
-        let id: Option<i64> = scalar(
-            &state.db,
-            "INSERT INTO shelter_reproducibility_results
+        // One by one: a second try of all would record those twice that are there.
+        let id: Option<i64> = persist(async || {
+            let sql = "INSERT INTO shelter_reproducibility_results
                  (project_id, commit_id, system, output_kind, output_name, drv_path, store_path,
                   status, outputs_json, diff_files_json, diff_truncated, nar_bytes, log,
                   checked_at, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-            [
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id";
+            let values = [
                 rebuilt.project.as_str().into(),
                 rebuilt.commit.into(),
                 rebuilt.system.into(),
@@ -265,8 +266,9 @@ pub(crate) async fn record(
                 log.into(),
                 now.into(),
                 now.saturating_add(REPRO_NAR_TTL_MS).into(),
-            ],
-        )
+            ];
+            Ok(scalar(&state.db, sql, values).await?)
+        })
         .await?;
         let id = id.context("the result has no ID")?;
         if files.is_empty() {
@@ -285,9 +287,12 @@ pub(crate) async fn record(
             tokio::fs::remove_file(path).await?;
         }
     }
-    remove_old_results(&state.db, rebuilt.project).await?;
-    purge(state, now).await?;
-    Ok(result)
+    persist(async || {
+        remove_old_results(&state.db, rebuilt.project).await?;
+        purge(state, now).await?;
+        Ok(result)
+    })
+    .await
 }
 
 /// Removes the results of `project` that nothing shows any more: a page shows the newest one of each output,
@@ -904,8 +909,19 @@ mod tests {
             kind: "packages",
             names: &names,
         };
-        let recorded = record(&f.state, &rebuilt, &outcome, nars.path()).await;
+        // The database is busy after the first of the two.
+        let db = &f.state.db;
+        let second = "INSERT ON shelter_reproducibility_results WHEN NEW.output_name = 'default'";
+        crate::tests::refuse(db, second).await;
+        let accept = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            crate::tests::accept(db).await;
+        };
+        let (recorded, ()) =
+            tokio::join!(record(&f.state, &rebuilt, &outcome, nars.path()), accept);
         assert_eq!(recorded.unwrap(), ReproStatus::Differs);
+        let rows = "SELECT count(*) FROM shelter_reproducibility_results";
+        assert_eq!(scalar::<i64>(db, rows, []).await.unwrap(), Some(2));
         assert_eq!(std::fs::read_dir(nars.path()).unwrap().count(), 0);
 
         let view = async || {

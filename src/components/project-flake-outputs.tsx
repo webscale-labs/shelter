@@ -6,6 +6,7 @@ import { type FlakeOutput } from "$/ci_manifest";
 import { BuildLog } from "@/components/ci/build-log";
 import { ClosureExplorer } from "@/components/ci/closure-explorer";
 import { JobDebugControls } from "@/components/ci/job-debug-controls";
+import { WrongHashes } from "@/components/ci/wrong-hashes";
 import { OutputChanges } from "@/components/ci/output-changes";
 import { useLoad, useTask } from "@/components/requests";
 import { useOrigin } from "@/components/shell/clone";
@@ -264,6 +265,7 @@ export function FlakeOutputs({ path, commit, evaluate, hasFlake, staticDescripti
       </div>
 
       <div className="flex min-w-0 flex-col gap-2 px-3.5 pb-3">
+        {evaluation && <WrongHashes projectPath={path} jobs={evaluation.systemRuns} />}
         {staticDescription === null && evaluation?.description && (
           <p className="text-caption text-foreground">{evaluation.description}</p>
         )}

@@ -377,7 +377,7 @@ pub fn tool_definitions() -> Vec<Value> {
     vec![
         tool(
             "get_failed_ci_context",
-            "1-shot orientation for a failed Shelter CI job (no VM boot). Returns failing derivations, phases, diagnostics, log tail, preserved /tmp/nix-build-* paths, and whether a fast failure snapshot is available.",
+            "1-shot orientation for a failed Shelter CI job (no VM boot). Returns failing derivations, phases, sources with a wrong hash and the right one (only if CI is certain; none listed does not mean that all hashes are right), diagnostics, log tail, preserved /tmp/nix-build-* paths, and whether a fast failure snapshot is available.",
             &JOB,
             json!({
                 "project": { "type": "string", "description": "Project path (owner/name)" },

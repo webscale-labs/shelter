@@ -118,6 +118,8 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
+    // Deleting a deep checkout takes one for each level.
+    shelter_effects::raise_file_limit();
     let token = load_token(&cli)?;
     let labels = normalize_labels(&cli.labels).map_err(anyhow::Error::msg)?;
 

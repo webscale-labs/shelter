@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, ensure};
@@ -27,7 +28,7 @@ use shelter_effects::{
 use shelter_proto::pb;
 use shelter_proto::runner::{
     CredentialHit, EffectCredentialRuleRef, EffectHostEntryRef, EffectJobConfig,
-    EffectResultSummary, EffectSshKeyRef, SshSignRef, derivation_file_name,
+    EffectResultSummary, EffectSshKeyRef, RunnerJobStatus, SshSignRef, derivation_file_name,
 };
 use treat::extract::Extract;
 
@@ -1234,32 +1235,51 @@ async fn run_local(state: &AppState, runner: Arc<Runner>, job: Job) {
     state.runner_hub.notify_jobs();
 }
 
-/// Gives `None` if the server stops before the effect starts, which then waits again.
+/// Gives `None` if the server stops before the effect's closure goes into its VM. Then the effect waits again.
 async fn execute(
     state: &AppState,
     runner: &Runner,
     job: &Job,
 ) -> anyhow::Result<Option<EffectReport>> {
     let config = ci_automation::persist(|| effect_config(state, job)).await?;
-    if state.background.is_stopping() {
-        ci_automation::persist(|| put_back(state, job)).await?;
-        return Ok(None);
-    }
-    let closure = match closure_of(state, job).await? {
-        Some(closure) => closure,
-        None => build_closure(state, runner, job, &config.effect_name).await?,
+    let closure = async {
+        match closure_of(state, job).await? {
+            Some(closure) => Ok(closure),
+            None => build_closure(state, runner, job, &config.effect_name).await,
+        }
+    };
+    let closure = match state.background.until_stop(closure).await {
+        Some(closure) if !state.background.is_stopping() => closure?,
+        _ => {
+            ci_automation::persist(|| put_back(state, job)).await?;
+            return Ok(None);
+        }
     };
     let host = Arc::new(LocalHost {
         state: state.clone(),
         job: job.clone(),
         streams: true,
     });
-    let report = runner.machine.effects().run(&config, &closure, host).await;
+    // Asked first once the VM is up, right before the import. From then on the server waits for the effect.
+    let mut asked = false;
+    let stop = std::future::poll_fn(|_| {
+        if !std::mem::replace(&mut asked, true) && state.background.is_stopping() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    });
+    let effects = runner.machine.effects();
+    let report = effects.run_until(&config, &closure, host, stop).await;
+    if report.status == RunnerJobStatus::Cancelled {
+        ci_automation::persist(|| put_back(state, job)).await?;
+        return Ok(None);
+    }
     Ok(Some(report))
 }
 
 /// Queues the effect `job` of this server again, which did not start.
-async fn put_back(state: &AppState, job: &Job) -> anyhow::Result<()> {
+pub(super) async fn put_back(state: &AppState, job: &Job) -> anyhow::Result<()> {
     let txn = write_txn(&state.db).await?;
     txn.execute_raw(statement(
         "UPDATE sandbox_jobs
@@ -1293,7 +1313,8 @@ async fn build_closure(
         let source = LocalSource(&vm.guest);
         let derivation = shelter_effects::export(&source, &job.target_system, name, &file).await?;
         let project = &job.project_id;
-        stage_effect_closure(state, project, commit, &derivation, &file).await?;
+        ci_automation::persist(|| stage_effect_closure(state, project, commit, &derivation, &file))
+            .await?;
         effect_closure_file(&state.data_dir, project, commit, &derivation)
     }
     .await;

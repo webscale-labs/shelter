@@ -436,9 +436,10 @@ doesn't change, but their IDs work in every command.
 
 ### Failed jobs
 
-`shl ci inspect JOB` prints what failed, with the end of each log. `shl ci
-debug start JOB` opens a VM in the state of the failure and prints a session
-ID for the other commands:
+`shl ci inspect JOB` prints what failed, with the end of each log, and the
+right hash of a source whose hash is wrong, if CI is certain of it. An empty
+list doesn't mean that all hashes are right. `shl ci debug start JOB` opens a
+VM in the state of the failure and prints a session ID for the other commands:
 
 * `exec`, `read`, `write` and `ls` work in the VM, `rebuild` runs the flake's
   checks, or the given outputs, offline, and `shell` attaches your terminal.

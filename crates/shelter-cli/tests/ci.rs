@@ -144,6 +144,10 @@ impl Server {
             }
             ("GET", "ci/jobs/3/failure-context") => ("200 OK", self.failure.clone()),
             ("GET", "ci/jobs/3/debug-sessions/s1/diff") => ("200 OK", self.diff.clone()),
+            ("POST", "ci/jobs/3/debug-sessions") => (
+                "201 Created",
+                json!({ "session_id": "s1", "mode": "cold_boot", "notice": "It starts from the commit." }),
+            ),
             ("POST", "ci/jobs/3/debug-sessions/s1/exec") => ("200 OK", self.exec.clone()),
             ("GET", "ci/jobs/3/debug-sessions/s1/list") => {
                 let dir = query.strip_prefix("path=").unwrap().replace("%2F", "/");
@@ -459,6 +463,13 @@ fn a_hidden_commit_is_fetched_by_its_id() {
     assert_eq!(std::fs::read_to_string(other.join("a.txt")).unwrap(), "a\n");
     let (_, again) = f.shl.ok(&other, &["fetch", "--commit", &id]);
     assert_contains(&again, "already here");
+}
+
+#[test]
+fn debug_start_says_why_the_snapshot_was_not_used() {
+    let f = Fixture::new(Server::default());
+    let (_, stderr) = f.shl.ok(&f.repo, &["ci", "debug", "start", "3"]);
+    assert_contains(&stderr, "It starts from the commit.");
 }
 
 #[test]

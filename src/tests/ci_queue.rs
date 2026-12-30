@@ -219,6 +219,134 @@ async fn a_build_whose_vm_dies_while_the_server_stops_runs_again() {
     assert_eq!(newest(&f, "trunk").await.0, "queued");
 }
 
+/// It would start with little time left, and never run again once it is cut off.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_effect_whose_inputs_are_built_while_the_server_stops_waits_again() {
+    let Some((f, _)) = local("alice/inputs", dead_runner).await else {
+        return;
+    };
+    // Its closure is not there, so it has to be built.
+    let vmm = f.state.data_dir.join("dead-vm/vmm");
+    std::fs::write(vmm, "#!/bin/sh\ntouch \"$0-started\"\nsleep 2\nexit 1\n").unwrap();
+    let commit = push(&f, &[("flake.nix", "{ outputs = _: { }; }")]).await;
+    let project = rows::project_id(&*f.project().await);
+    let sql = "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system, effect_name, bookmark)
+               VALUES (?1, 'effect', 'one', ?2, 'x86_64-linux', 'one', 'main')";
+    let values = [project.as_str().into(), commit.as_str().into()];
+    execute(&f.state.db, sql, values).await;
+    ci_effects::spawn_local_pool(f.state.clone());
+    let started = f.state.data_dir.join("dead-vm/vmm-started");
+    until("the VM for the inputs starts", async || started.exists()).await;
+    f.state.background.stop();
+    until("the effect is put back or ends", async || {
+        newest(&f, "effect").await.0 != "running"
+    })
+    .await;
+    let (status, log) = newest(&f, "effect").await;
+    assert_eq!(status, "queued", "{log}");
+    let starts = "SELECT attempt - earlier_attempts FROM sandbox_jobs WHERE kind = 'effect'";
+    assert_eq!(value::<i64>(&f, starts).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_effect_whose_vm_boots_while_the_server_stops_goes_back() {
+    let Some((vmm, image)) = vm::guest_image() else {
+        return;
+    };
+    // Boots slowly while `slow` exists.
+    let runner = |state: &AppState| {
+        let own = state.data_dir.join("slow-vmm");
+        let script = format!(
+            "#!/bin/sh\nif [ -e \"$0-slow\" ]; then touch \"$0-started\"; sleep 2; fi\nexec {} \"$@\"\n",
+            vmm.display()
+        );
+        std::fs::write(&own, script).unwrap();
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Some(vm::open(state, &own, &image))
+    };
+    let (f, runner) = local("alice/boots", runner).await.unwrap();
+    let flake = r#"{ outputs = _: { herculesCI.onPush.default.outputs.effects.deploy = derivation {
+        name = "deploy"; isEffect = true; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo ran" ];
+    }; }; }"#;
+    push(&f, &[("flake.nix", flake)]).await;
+    vm::run_jobs(&f.state, &runner).await;
+    assert_eq!(newest(&f, "effect").await.0, "queued");
+
+    let file = |name: &str| f.state.data_dir.join(format!("slow-vmm-{name}"));
+    std::fs::write(file("slow"), "").unwrap();
+    ci_effects::spawn_local_pool(f.state.clone());
+    let started = file("started");
+    until("the effect's VM starts", async || started.exists()).await;
+    f.state.background.stop();
+    until("the effect is put back or ends", async || {
+        newest(&f, "effect").await.0 != "running"
+    })
+    .await;
+    let (status, log) = newest(&f, "effect").await;
+    assert_eq!(status, "queued", "{log}");
+    let starts = "SELECT attempt - earlier_attempts FROM sandbox_jobs WHERE kind = 'effect'";
+    assert_eq!(value::<i64>(&f, starts).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_effect_that_runs_when_the_server_stops_goes_on() {
+    let Some((f, runner)) = local("alice/runs", vm::runner).await else {
+        return;
+    };
+    let flake = r#"{ outputs = _: { herculesCI.onPush.default.outputs.effects.deploy = derivation {
+        name = "deploy"; isEffect = true; system = "x86_64-linux"; builder = "/bin/sh";
+        args = [ "-c" "echo begun; read -t 3 < /dev/zero; echo ended" ];
+    }; }; }"#;
+    push(&f, &[("flake.nix", flake)]).await;
+    vm::run_jobs(&f.state, &runner).await;
+    ci_effects::spawn_local_pool(f.state.clone());
+    until("the effect writes", async || {
+        newest(&f, "effect").await.1.contains("begun")
+    })
+    .await;
+    f.state.background.stop();
+    until("the effect ends", async || {
+        newest(&f, "effect").await.0 != "running"
+    })
+    .await;
+    let (status, log) = newest(&f, "effect").await;
+    assert_eq!(status, "passed", "{log}");
+    assert!(log.contains("ended"), "{log}");
+    let starts = "SELECT attempt - earlier_attempts FROM sandbox_jobs WHERE kind = 'effect'";
+    assert_eq!(value::<i64>(&f, starts).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_database_ends_no_build_whose_vm_runs() {
+    let Some((f, runner)) = local("alice/busy", vm::runner).await else {
+        return;
+    };
+    let flake = r#"{ outputs = _: { checks.x86_64-linux.unit = derivation {
+        name = "unit"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo ok > $out" ];
+    }; }; }"#;
+    push(&f, &[("flake.nix", flake)]).await;
+    let db = &f.state.db;
+    let sandboxes = f.state.data_dir.join("playpen/sandboxes");
+    // What the build reads next, once it knows the outputs.
+    let busy = async {
+        until("the VM starts", async || {
+            std::fs::read_dir(&sandboxes).is_ok_and(|mut dir| dir.next().is_some())
+        })
+        .await;
+        let hide = "ALTER TABLE projects RENAME COLUMN cache_dev_shells TO hidden";
+        db.execute_unprepared(hide).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // The query lets a connection that has not seen the first change notice it, which `ALTER` alone does not.
+        let show = "SELECT hidden FROM projects LIMIT 0;
+                    ALTER TABLE projects RENAME COLUMN hidden TO cache_dev_shells";
+        db.execute_unprepared(show).await.unwrap();
+    };
+    let (ran, ()) = tokio::join!(ci_automation::run_next(&f.state, &runner), busy);
+    assert!(ran.unwrap());
+    let (status, log) = newest(&f, "trunk").await;
+    assert_eq!(status, "passed", "{log}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_effect_whose_end_was_refused_does_not_hold_up_the_next() {
     let Some((f, _)) = local("alice/stuck", dead_runner).await else {

@@ -604,8 +604,8 @@ pub(super) fn is_passing(error: &anyhow::Error) -> bool {
     })
 }
 
-/// Does `work`, which a job needs before it starts or to get rid of its runner, up to [`STORE_TRIES`] times while its
-/// errors [may pass](is_passing).
+/// Does `work`, which a job needs from the database, up to [`STORE_TRIES`] times while its errors
+/// [may pass](is_passing). It has to be safe to repeat.
 pub(super) async fn persist<T, F: Future<Output = anyhow::Result<T>>>(
     work: impl Fn() -> F,
 ) -> anyhow::Result<T> {
@@ -924,7 +924,7 @@ async fn do_packages(
         Ok(evaluated) => evaluated,
         Err((status, error)) => return Ok(Outcome::without_manifest(status, error)),
     };
-    let plan = plan_builds(state, project, job, &manifest, None, false).await?;
+    let plan = persist(|| plan_builds(state, project, job, &manifest, None, false)).await?;
     log.push_str(&plan.note);
     if job.kind == JobKind::Cache {
         fill_cache(state, runner, guest, project, job, &manifest, &plan, log).await
@@ -1313,13 +1313,15 @@ pub(super) async fn finish_trunk_job(
     // Else the end of the job could never be stored.
     super::ci_effects::effects_of(&manifest.outputs)?;
     for (derivation, closure) in &artifacts.effects {
-        super::ci_effects::stage_effect_closure(
-            state,
-            &job.project_id,
-            &job.commit_id,
-            derivation,
-            closure,
-        )
+        persist(|| {
+            super::ci_effects::stage_effect_closure(
+                state,
+                &job.project_id,
+                &job.commit_id,
+                derivation,
+                closure,
+            )
+        })
         .await
         .with_context(|| format!("Could not keep the closure of the effect {derivation}"))?;
     }
@@ -1391,7 +1393,7 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
     if builds {
         // The effects that an earlier commit scheduled end here.
         let id = job.project_id.storage_id();
-        let snapshot = state.registry.snapshot_by_id(id).await?;
+        let snapshot = persist(async || Ok(state.registry.snapshot_by_id(id).await?)).await?;
         let (project, nothing) = (snapshot.project(), TrunkArtifacts::default());
         let log = &mut outcome.log;
         outcome.status =
@@ -1432,7 +1434,8 @@ async fn build_flake(
     };
     let changes = before.map(|before| compare(before, &manifest));
     let (status, build_graph) = if builds {
-        let plan = plan_builds(state, project, job, &manifest, changes.as_deref(), true).await?;
+        let changes = changes.as_deref();
+        let plan = persist(|| plan_builds(state, project, job, &manifest, changes, true)).await?;
         log.push_str(&plan.note);
         build_bookmark(state, runner, vm, project, job, &manifest, &plan, &mut log).await?
     } else if has_eval_error(&manifest, &job.target_system) {

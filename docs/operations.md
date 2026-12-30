@@ -484,9 +484,9 @@ each can take up to 64 MiB more until it is read. A restart drops all of it.
 ## Sandbox CI
 
 With `--ci-vmm` and `--ci-image`, the server evaluates flakes and runs their
-checks in virtual machines, one job at a time. It needs x86-64 Linux, access
-to `/dev/kvm`, and unprivileged user namespaces. The README says how to build
-the two.
+checks in virtual machines, one job at a time. It needs x86-64 Linux 5.12 or
+later, access to `/dev/kvm`, and unprivileged user namespaces. The README says
+how to build the two.
 
 Builds and checks run in Nix's own sandbox inside the virtual machine. A
 derivation sees only the inputs it declares, so a flake that reads undeclared
@@ -601,7 +601,8 @@ the guest image, and the settings page shows the lines to copy once you add a ru
 Nix store, where every user could read it. The runner's files are for its own user only, since they hold sources and
 builds of private projects. Elsewhere, build the program with `nix build .#shelter-runner`.
 
-Update the server first and then its runners. When their versions don't fit, the server refuses the runner with
+Update the server first and then its runners, each with the VMM and the guest image of the same version: the
+NixOS module does that by itself. With an image of another version, its jobs end with an error. When the versions of server and runner don't fit, the server refuses the runner with
 `runner_outdated`, says which of the two to update, and lists the runner as outdated.
 
 #### Who answers for a runner
@@ -761,7 +762,7 @@ per project ID:
 
 | Directory | Holds | Limit |
 | --- | --- | --- |
-| `debug-snapshots/` | Virtual machines of failed builds, for debugging | 2 hours, 4 GiB for all projects together |
+| `debug-snapshots/` | Virtual machines of failed builds, for debugging | 2 hours, and `--ci-debug-snapshot-mib` (16384) for all projects together |
 | `repro-nars/` | Both builds of outputs that did not rebuild bit for bit | 7 days and 2 GiB of each project |
 | `effect-closures/` | What effects run | 8 commits and 8 GiB of each project, not counting those that a waiting or running effect or trunk's newest builds need |
 | `effect-state/` | The state files that effects keep | None |
@@ -981,7 +982,18 @@ wrote to disk. One that is larger than the whole budget is not kept, which the
 server logs. Beyond the budget the least recently used go first, except those
 that a debug virtual machine uses. They lie in `debug-snapshots/` in the data
 directory, and hold the sources of the project and of its inputs. Checkpoints
-lie in `playpen/snapshots/` and end with their session.
+lie in `playpen/snapshots/` and end with their session. Only when a snapshot or a
+checkpoint is written is its size known, so until then each can take more than
+the budget: the memory and the disk of its virtual machine.
+
+A failed build only goes on with the VMM, the guest image and the kind of CPU
+that it ran with. After an update of these, its debug virtual machine boots from
+the commit and says so, and the server deletes what it had kept. It does the same
+with one that is damaged. After an error that may
+pass, the virtual machine also boots from the commit, but the failed build stays.
+
+Files are read and written through symlinks that stay in the project, but not
+through one that leads out of it.
 
 Contributors of a project may debug its jobs, and the owner of a scratch run and
 the maintainers a scratch run, as long as they may read all sources that the job
@@ -1855,11 +1867,14 @@ of that:
 
 ## Stopping and restarting
 
-At SIGTERM or SIGINT, the server starts no other CI job. While effects run on its
-own runner, it waits for them and goes on answering, so that remote runners keep
-their jobs. Then it closes its port, and requests and builds have up to 20 seconds
-to end. All of this takes at most `--shutdown-secs` (default 30); what still runs
-is cut off. A second signal ends the server at once.
+At SIGTERM or SIGINT, the server starts no other CI job. An effect whose inputs
+it still builds or whose virtual machine still boots goes back to the queue.
+While effects run on its own runner, it waits for them and goes on answering, so
+that remote runners keep their jobs. The import of an effect's closure, which
+takes up to 5 minutes, is part of that. Then it closes its port, and requests
+and builds have up to 20 seconds to end. All of this takes at most
+`--shutdown-secs` (default 30); what still runs is cut off. A second signal ends
+the server at once.
 
 | Cut off | What happens |
 | --- | --- |
@@ -1944,8 +1959,10 @@ ends, and a second one refuses to start before it changes anything. `prune`,
 
 With sandbox CI, build the VMM and the guest image from the same checkout as the
 new server, and set `--ci-vmm` and `--ci-image` to them before you start it. The
-three change together: with an older image, the server refuses to start. A new
-image starts with empty build caches, so the first jobs take longer.
+three change together: with an image of another version, the server starts, but
+its jobs end with an error that names the versions. A new image starts with empty build caches, so the first jobs take longer. Then update
+the [remote runners](#remote-runners) in the same way. All of these machines need
+Linux 5.12 or later: with an older kernel, no virtual machine starts.
 
 ## Removing a pushed secret
 

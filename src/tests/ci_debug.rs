@@ -236,7 +236,9 @@ async fn output_of_a_private_input_is_for_its_readers() {
 pub(super) mod vm {
     //! These need what the tests of playpen-nix need, and skip themselves without it.
 
+    use std::fs::Permissions;
     use std::io::Write as _;
+    use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -247,6 +249,8 @@ pub(super) mod vm {
     use super::*;
     use crate::server::ci::Runner;
     use crate::server::ci_automation;
+    use crate::server::ci_debug::DebugHub;
+    use crate::server::ci_options::DebugOptions;
     use crate::server::enums::ProjectSecretKind;
     use crate::server::project_data::ProjectFiles;
     use crate::server::secrets::{self, UpsertProjectSecret};
@@ -604,8 +608,28 @@ pub(super) mod vm {
             assert_eq!(listed["entries"].as_array().unwrap().len() == 5000, cut);
         }
 
+        // Links are followed in the project, and not out of it.
+        let script = "ln -s value alias; ln -s /etc/passwd out; ln -s /etc outside";
+        let link = json!({ "argv": ["bash", "-c", script] });
+        let linked = debug.ok("POST", &format!("{session}/exec"), link).await;
+        assert_eq!(linked["exit_code"], 0, "{linked}");
+        let files = format!("ci/jobs/{job}/debug-sessions{session}/files");
+        let read = async |path| {
+            f.rest(&f.alice, "GET", &files, &[("path", path)], None)
+                .await
+        };
+        assert_eq!(read("/workspace/alias").await.1["content"], "bad\n");
+        for path in ["/workspace/out", "/workspace/outside/passwd"] {
+            let (status, body) = read(path).await;
+            assert_eq!(
+                (status, code(&body)),
+                (StatusCode::BAD_REQUEST, "read_file_failed"),
+                "{path}: {body}"
+            );
+        }
+
         // Fix, verify, promote, and the scratch run passes.
-        let script = "echo good > value; ln -s value alias; echo x > run; chmod +x run; mkdir -p .git && echo x > .git/config";
+        let script = "echo good > value; rm out outside; echo x > run; chmod +x run; mkdir -p .git && echo x > .git/config";
         let edit = json!({ "argv": ["bash", "-c", script] });
         let edited = debug.ok("POST", &format!("{session}/exec"), edit).await;
         assert_eq!(edited["exit_code"], 0, "{edited}");
@@ -655,6 +679,62 @@ pub(super) mod vm {
         }
         assert_eq!(std::fs::read_dir(&sandboxes).unwrap().count(), 0);
         assert_eq!(debug.ok("GET", "", Value::Null).await, json!([]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_a_usable_snapshot_a_debug_vm_starts_from_the_commit() {
+        let Some((mut f, runner)) = project(FLAKE).await else {
+            return;
+        };
+        run_jobs(&f.state, &runner).await;
+        let (job, status) = newest(&f.state, "trunk").await;
+        assert_eq!(status, "failed");
+        let project = rows::project_id(&*f.project().await);
+        let snapshots = ProjectFiles::DebugSnapshots.dir(&f.state.data_dir, &project);
+        let snapshot = snapshots.join(job.to_string());
+        let start_as = async |f: &ProjectFixture, job, mode: &str| {
+            let caller = &f.alice;
+            let debug = Debug { f, caller, job };
+            let session = debug.ok("POST", "", json!({})).await;
+            assert_eq!(session["mode"], mode, "{session}");
+            let url = format!("/{}", session["session_id"].as_str().unwrap());
+            debug.ok("DELETE", &url, Value::Null).await;
+            session["notice"].clone()
+        };
+        let start = async |f: &ProjectFixture, job| start_as(f, job, "cold_boot").await;
+
+        // An error that passes costs no snapshot.
+        let state = snapshot.join("state.bin");
+        let mode = |mode| std::fs::set_permissions(&state, Permissions::from_mode(mode)).unwrap();
+        mode(0);
+        assert!(start(&f, job).await.is_string());
+        mode(0o600);
+        assert_eq!(start_as(&f, job, "snapshot").await, Value::Null);
+
+        // As a VMM with another version of its format, which is behind a magic number of 8 bytes.
+        let file = std::fs::File::options().write(true).open(&state).unwrap();
+        file.write_all_at(&u32::MAX.to_le_bytes(), 8).unwrap();
+        let notice = start(&f, job).await;
+        let notice = notice.as_str().unwrap();
+        assert!(notice.contains("the server was updated"), "{notice}");
+        assert!(!notice.contains(f.state.data_dir.to_str().unwrap()));
+        // It is not tried again.
+        let (_, brief) = context(&f, &f.alice, job).await;
+        assert_eq!(brief["snapshot_available"], false, "{brief}");
+        assert!(!snapshot.exists());
+
+        // One over the budget is not kept, which nobody has to be told.
+        f.state.debug_hub = DebugHub::new(DebugOptions {
+            ci_debug_snapshot_mib: 1,
+            ..DebugOptions::default()
+        });
+        f.app = crate::tests::router(f.state.clone());
+        let again = "UPDATE sandbox_jobs SET status = 'queued' WHERE kind = 'trunk'";
+        f.state.db.execute_unprepared(again).await.unwrap();
+        run_jobs(&f.state, &runner).await;
+        assert_eq!(newest(&f.state, "trunk").await, (job, "failed".to_owned()));
+        assert_eq!(std::fs::read_dir(&snapshots).unwrap().count(), 0);
+        assert_eq!(start(&f, job).await, Value::Null);
     }
 
     #[tokio::test(flavor = "multi_thread")]

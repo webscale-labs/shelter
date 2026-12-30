@@ -16,7 +16,8 @@
  *  R6  Who takes a runner over gets a new token: the leases of the old one are void, and its jobs go back.
  *      An effect that started holds its bookmark until its lease would have ended.
  *  R7  A restart leaves remote jobs alone. A build or check of the server's own runner runs again, once.
- *      An effect on it ends with an error.
+ *      An effect on it ends with an error, unless the server was told to stop before the effect's
+ *      closure went into its VM. Then the effect goes back to the queue, and it was no start.
  *  R8  A runner sends a result again until the server answers. The second one changes nothing.
  *  R9  While the database takes no writes, the server keeps a result that it got and stores it later. If
  *      it never fits, the job ends with an error. The lease can't end meanwhile.
@@ -87,7 +88,7 @@ module ci_jobs {
   }
 
   /// What a runner does under a lease. `phase` is `sent` before the server answered its first
-  /// heartbeat, then `running`, and `ended` with the result `out`, which may arrive at any time and
+  /// heartbeat, or while the server itself prepares an effect, then `running`, and `ended` with the result `out`, which may arrive at any time and
   /// more than once. It is `gone` when nothing is left. The runner stops at `until`. `used`: the effect
   /// used a secret.
   type Work = { job: int, runner: int, phase: str, until: int, used: bool, out: str }
@@ -279,7 +280,7 @@ module ci_jobs {
     val t2 = setWork(t1, l, {
       ...NO_WORK, job: j, runner: r, phase: if (arrives) "sent" else "gone", until: t.now + LEASE,
     })
-    if (own) start(t2, j, l) else t2
+    if (own and kindOf(j) != "effect") start(t2, j, l) else t2
   }
 
   /// The first heartbeat of a lease confirms it (R1). A lost answer leaves the runner as it was.
@@ -338,7 +339,7 @@ module ci_jobs {
     if (waits and abandoned(t1, j)) endAs(t1, j, "error") else t1
   })
 
-  /// The server ends, however it does, and starts again (R7).
+  /// The server ends without putting anything back, and starts again (R7).
   pure def doRestart(t: State): State = {
     val t1 = {
       ...t,
@@ -354,6 +355,16 @@ module ci_jobs {
       else setRow(acc, j, { ...row, held: false, log: if (kindOf(j) == "check") 0 else row.log })
     })
   }
+
+  /// The server is told to stop and starts again. Its effects that did not start go back to the queue (R7).
+  pure def doStop(t: State): State = doRestart(JOB_LIST.foldl(t, (acc, j) => {
+    val row = acc.rows.get(j)
+    if (row.status != "running" or row.runner != SERVER or acc.works.get(row.lease).phase != "sent") acc
+    else {
+      val t1 = setRow(acc, j, { ...NO_ROW, status: "queued", starts: row.starts - 1, push: row.push })
+      if (replaced(acc, row)) endAs(t1, j, "superseded") else t1
+    }
+  }))
 
   /// The leases of the runner's old token are void (R6). The old machine hears of it only later, and must
   /// not run an effect beside the next one (R12).
@@ -417,6 +428,11 @@ module ci_jobs {
     become(doHeartbeat(s, l, answered)),
   }
 
+  /// The closure of the effect that the server prepared under the lease `l` goes into its VM.
+  action enter(l: int): bool = all {
+    s.works.get(l).phase == "sent", s.works.get(l).runner == SERVER, become(start(s, s.works.get(l).job, l)),
+  }
+
   action progress(l: int): bool = all {
     s.works.get(l).phase == "running", not(s.refusing), become(doProgress(s, l)),
   }
@@ -447,6 +463,7 @@ module ci_jobs {
 
   action reap: bool = all { not(s.refusing), s' = { ...doReap(s), reaped: true } }
   action restart: bool = all { not(s.refusing), become(doRestart(s)) }
+  action stop: bool = all { not(s.refusing), become(doStop(s)) }
 
   /// The database starts or stops to refuse writes.
   action refuse(refusing: bool): bool = all { s.refusing != refusing, become({ ...s, refusing: refusing }) }
@@ -496,7 +513,9 @@ module ci_jobs {
   /// The runner `r` takes the job `j` and starts it.
   pure def begin(t: State, r: int, j: int): State = {
     val t1 = doClaim(t, r, j, true)
-    if (r == SERVER) t1 else doHeartbeat(t1, t1.leases, true)
+    if (r != SERVER) doHeartbeat(t1, t1.leases, true)
+    else if (kindOf(j) == "effect") start(t1, j, t1.leases)
+    else t1
   }
 
   /// The build of the lease `l` passes.
@@ -529,6 +548,8 @@ module ci_jobs {
       nondet answered = Set(true, false).oneOf()
       heartbeat(l, answered) },
     { nondet l = 1.to(s.leases).oneOf()
+      enter(l) },
+    { nondet l = 1.to(s.leases).oneOf()
       progress(l) },
     { nondet l = 1.to(s.leases).oneOf()
       useSecret(l) },
@@ -546,7 +567,7 @@ module ci_jobs {
   action trouble: bool = any {
     { nondet n = PUSHES.oneOf()
       rerun(n) },
-    restart,
+    restart, stop,
     { nondet refusing = Set(true, false).oneOf()
       refuse(refusing) },
     { nondet r = REMOTE.oneOf()
@@ -607,6 +628,8 @@ module ci_jobs {
     { nondet l = 1.to(s.leases).filter(l => works(s.works.get(l))).oneOf()
       nondet answered = Set(true, false).oneOf()
       heartbeat(l, answered) },
+    { nondet l = 1.to(s.leases).filter(l => s.works.get(l).phase == "sent").oneOf()
+      enter(l) },
     { nondet l = 1.to(s.leases).filter(l => s.works.get(l).phase == "running").oneOf()
       all { s.works.get(l).runner != SERVER, progress(l) } },
     { nondet l = 1.to(s.leases).filter(l => s.works.get(l).phase == "running").oneOf()
@@ -639,7 +662,7 @@ module ci_jobs {
         all { isNext(r, j), claim(r, j, arrives) } },
       { nondet l = 1.to(s.leases).filter(l => s.works.get(l).phase == "sent").oneOf()
         nondet answered = Set(true).oneOf()
-        heartbeat(l, answered) },
+        any { heartbeat(l, answered), enter(l) } },
       { nondet l = 1.to(s.leases).filter(l => s.works.get(l).phase == "running").oneOf()
         nondet out = Set("passed").oneOf()
         any { finish(l, out), useSecret(l) } },
@@ -666,7 +689,7 @@ module ci_jobs {
     driverWork, driverWork, driverWork, driverWork, push, tick,
     { nondet rare = 0.to(2).oneOf()
       all { rare == 0, any {
-        all { not(holds), restart },
+        all { not(holds), any { restart, stop } },
         { nondet refusing = Set(true, false).oneOf()
           refuse(refusing) },
         { nondet r = REMOTE.oneOf()
@@ -797,6 +820,7 @@ module ci_jobs {
   val effectSupersededWit = some(4, "superseded")
   val effectAbandonedWit = some(4, "error") and s.rows.get(4).runner == NOBODY
   val effectWentBackWit = some(4, "queued") and aWork(w => w.job == 4)
+  val effectPutBackWit = some(4, "queued") and aWork(w => w.job == 4 and w.runner == SERVER)
   val oldBuildLateWit = some(2, "passed") and s.current == 2 and some(4, "none")
   val oldEffectStaysWit = some(4, "queued") and s.rows.get(4).push < s.current
   val standsForBothWit = s.rows.get(4).push == 2 and some(4, "passed")
@@ -858,8 +882,16 @@ module ci_jobs {
   /// The same on the server's own runner, which stops (R7, R13).
   run restartEndsEffectTest =
     (s' = initial(true)).then(push).then(claim(0, 2, true)).then(finish(1, "passed")).then(report(1))
-      .then(claim(0, 4, true)).then(useSecret(2)).then(restart)
+      .then(claim(0, 4, true)).then(enter(2)).then(useSecret(2)).then(restart)
       .expect(some(4, "error") and s.audit == Set((4, "unknown")))
+
+  /// The server is told to stop while it prepares an effect, which starts after that (R7).
+  run stopPutsEffectBackTest =
+    (s' = initial(true)).then(push).then(claim(0, 2, true)).then(finish(1, "passed")).then(report(1))
+      .then(claim(0, 4, true)).then(stop)
+      .then(check(some(4, "queued") and s.rows.get(4).starts == 0 and s.audit == Set()))
+      .then(claim(0, 4, true)).then(enter(3)).then(finish(3, "passed")).then(report(3))
+      .expect(some(4, "passed") and s.ghost.starts.get(4) == 1)
 
   /// An effect whose poll was not answered goes back after a newer push passed, which replaces it (R10).
   run supersededWhileLeasedTest =

@@ -27,6 +27,7 @@ const CHOICES = {
   claim: ["r", "j", "arrives"],
   idle: ["r"],
   heartbeat: ["l", "answered"],
+  enter: ["l"],
   progress: ["l"],
   useSecret: ["l"],
   finish: ["l", "out"],
@@ -40,6 +41,7 @@ const CHOICES = {
   tick: [],
   reap: [],
   restart: [],
+  stop: [],
   cancel: [],
   deleteProject: [],
 };

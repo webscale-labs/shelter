@@ -99,7 +99,7 @@ When a CI check or scratch run fails, both **coding agents** and **humans** shou
   - Add `CheckOptions { pub keep_failed: bool }` (or `check_streaming_with_options`) on `NixSession`. When `keep_failed` is true, pass `--keep-failed` to `nix build` / `nix flake check` so Nix preserves `/tmp/nix-build-<name>-0/` (including `env-vars`, build artifacts, and Cargo/CMake/pytest state) on derivation failure.
   - Add a small helper script `/bin/playpen-nix-debug-env <build-dir> -- <cmd...>` in `nix/nix-image.nix` that sources `<build-dir>/env-vars` in a clean bash subshell, `cd`s into the unpacked source subdir inside `<build-dir>`, and execs `<cmd...>`.
 - **Capture & restore debug snapshots (`NixSession` → `DebugVm`):**
-  - Add `NixSession::capture_debug_snapshot(&self, dest: &Path) -> Result<DebugSnapshotMeta>` (x86_64 only; returns `UnsupportedArch` on aarch64) that discovers preserved `/tmp/nix-build-*` directories and saves a `playpen::Snapshot` (moving/persisting its files into `dest`) before the session closes.
+  - Add `NixSession::capture_debug_snapshot(&self, dest: &Path, max_bytes: u64) -> Result<DebugSnapshotMeta>` (x86_64 only; returns `UnsupportedArch` on aarch64) that discovers preserved `/tmp/nix-build-*` directories and saves a `playpen::Snapshot` (moving/persisting its files into `dest`) before the session closes.
   - Add `NixRunner::open_debug_vm(snapshot_or_spec, rw_workspace_dir) -> Result<DebugVm>`:
     - Restores the `Snapshot` with `/source` (RO, exact commit) and `/dependencies` (RO, exact locked sources) matching the snapshot mounts, and prepares a writable copy `/workspace` inside the guest (copied from `/source` on first attach or mounted via a dedicated RW virtio-fs slot when present on the template). Keeping `/source` strictly RO ensures `diff -ruN /source /workspace` is always exact and snapshot-mount invariants stay untouched.
     - Exposes structured methods delegating directly to `Sandbox` / `GuestClient`:
@@ -137,7 +137,7 @@ All routes live under `/api/v1/projects/{owner}/{project}/ci/jobs/{job_id}/...` 
 | --- | --- |
 | `GET .../failure-context` | **1-shot agent orientation** (no VM boot needed): returns failing `.drv`s, failing stdenv phases, diagnostic tail, `BuildGraph` failure nodes, preserved `/tmp/nix-build-*` paths, drv diff vs. base, and whether a fast snapshot is available. |
 | `POST .../debug-tokens` | Mint a job-scoped `shld_` token (requires project member / scratch owner; never mintable by another `shld_` token). |
-| `POST .../debug-sessions` | Restore failure snapshot (or cold-boot fallback) into a live `DebugVm`. Returns `{ session_id, mode: "snapshot" \| "cold_boot", failed_drvs, build_dirs, workspace: "/workspace", expires_at }`. A caller who asks again during a start gets the same session. |
+| `POST .../debug-sessions` | Restore failure snapshot (or cold-boot fallback) into a live `DebugVm`. Returns `{ session_id, mode: "snapshot" \| "cold_boot", failed_drvs, build_dirs, workspace: "/workspace", notice, expires_at }`. `notice` says it if there was a snapshot that couldn't be restored. One that never can be, as after an update, is deleted. A caller who asks again during a start gets the same session. |
 | `GET .../debug-sessions` | The caller's live sessions, of all jobs, since they share one quota (a `shld_` token sees those of its job). The `409 debug_quota_user` of a start has them too, in `details.sessions`. |
 | `POST .../debug-sessions/{sid}/exec` | Run `{ argv, cwd?, env?, drv_env?, stdin?, timeout_secs? }`. Returns `{ exit_code, stdout, stderr, duration_ms, truncated, timed_out }`; a command that ran out of time has no exit code but its output until then (or `Accept: text/event-stream` for live chunks). |
 | `GET .../debug-sessions/{sid}/files?path=...` | Read a file from `/workspace`, `/source`, `/tmp/nix-build-*`, or `/nix/store/*` (UTF-8 or base64, size-capped). |
@@ -259,7 +259,7 @@ Features that turn a Shelter instance into a cohesive multi-repo Nix ecosystem.
 
 - Add an **"Inspect attribute"** bar on the Flake page (and `shl flake eval <attrpath> [-r REV]`) that evaluates a single flake attribute path (e.g., `nixosConfigurations.prod.config.services.nginx.virtualHosts`) inside a warm, strictly offline eval VM (`--eval-only`, bounded JSON output up to 256 KiB, 10 s timeout, no IFD/network).
 - Cache results per `(commit_id, attrpath)` briefly so exploring nested NixOS options feels instant.
-- It starts a VM, so it needs an account and `may_see_ci_output`, allows 30 evaluations per user in 10 minutes, and answers `503 eval_busy` instead of waiting for the CI slot. Without a local runner the recorded evaluation answers what it can (`nix_eval::lookup_in_manifest`).
+- It starts a VM, so it needs an account and `may_see_ci_output`, allows 30 evaluations per user in 10 minutes, and answers `429 eval_busy` instead of waiting for the CI slot. Without a local runner the recorded evaluation answers what it can (`nix_eval::lookup_in_manifest`).
 
 ### 8.5 Release SBOMs & Reproducibility Attestations
 

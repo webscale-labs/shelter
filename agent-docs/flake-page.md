@@ -67,6 +67,46 @@ The table is a client component, so a poll re-renders only it; the static sectio
 
 **NixOS hosts** (`nix_nixos_diff.rs`): the manifest has a summary of each host's units, `/etc` files, packages, and open ports. All hosts share 2,048 entries per list, at most 512 for one, and a summary names the lists that leave some out (`truncated`). A name missing from such a list is not reported as removed, or as added when the earlier list was cut, and the card says that there may be more. The fleet then shows a count like `512+ units`.
 
+## Where an option comes from
+
+**Show definitions** in the inspector, for a path like `nixosConfigurations.web.config.time.timeZone`
+(`nixOptionOrigins`, `POST flake/origins` with `attrPath` and `rev`), gives the value of a NixOS or Home Manager
+option and each definition of it: the file and line, the priority, the value, and which ones won.
+
+- **Evaluation.** Playpen's `NixSession::option_origins` (`origins.nix`) collects the modules once more, as the module
+  system only keeps the definitions that won. A `mkIf` that is false leaves none. A path that goes on below an option
+  gives the definitions of the whole option, without saying which are used, as priorities below it are its own. It takes 30 seconds at most, and shows at most 256 definitions.
+- **What can't be shown** has a reason in place of its value, and the others stay. If a priority isn't known, no
+  definition counts as used.
+- **Rules** are those of the inspector (`nix_eval.rs`): an account, the audience of CI output, no network, 30 VMs in
+  10 minutes together, and a cache of 15 minutes, though not for an answer that ran out of time. It needs a server that runs CI itself, and
+  answers `409 eval_unavailable` on others.
+- **Files** are what the modules say, so only a path in the source tree of the commit, or in that of an input that
+  `flake.lock` pins to a project of this server, gets a link (`nix_origins::Sources`). Readers are checked for each
+  answer, also for one from the cache. A file that may be in an input that the viewer can't read is not named.
+
+## Wrong hashes
+
+A source whose hash is wrong fails a job, as builds have no network. CI itself downloads those from GitHub, crates.io and
+Rust, in a fetch VM that gets URLs and no code. The job's build graph names a wrong one with the wanted and the found hash
+(`BuildGraph.wrongHashes`), but only if Nix would certainly take the found one. `failure-context` (REST, MCP, `shl ci
+inspect`) has the list as `wrong_hashes`.
+
+- **Certain** is `fetchurl` of nixpkgs or Nix, and `fetchzip` (so `fetchFromGitHub` and `fetchCrate`) for a `.tar.gz` of a
+  GitHub repository or a crate, without a `postFetch` or the like. No other source of any output of the flake may have the
+  same wanted hash, for any system, built by this job or not, and all outputs have to evaluate. The sources of apps aren't
+  compared, as these are only paths. In a Tack project, no hash is certain. Playpen decides this (`closure-plan.py`,
+  `plan.rs`). Of all others, the log only says that CI's download has another hash. The project's may
+  still be right, as for a `fetchzip` of a single file. So an empty list doesn't mean that all hashes are right.
+- **The card** on the Checks tab and beside the Outputs (`proposals/wrong_hash.rs`, `wrong-hashes.tsx`) has the wrong
+  hashes of all systems of the commit: the file, the line, the old and the new text. One button writes all of them as one
+  commit with `file_edit::save`.
+- **The button** is there for who may push to the proposal or the bookmark of the job, if the job's commit is the newest
+  there. So a lower group of a stack has none.
+- **The place** has to be the only one with this hash in all `.nix` files, comments too, in base64, base16 or Nix's
+  base32, and a string with nothing else in it. The strings of the file have to name the source, too: its URL, or the
+  owner and the repository, or the crate. The flake's `inputs` don't count. So `lib.fakeHash` and an empty hash aren't replaced.
+
 ## CVE reports
 
 `ci_cve.rs` scans recorded closures with the server's vulnerability database when a page asks; findings are not

@@ -590,12 +590,6 @@ fn egress(config: &EffectJobConfig, state: &Path, recorder: &Path) -> anyhow::Re
             host: pattern(host)?,
             socket: recorder.to_owned(),
         });
-        // The proxy only opens TLS, which the recorder does not speak, for hosts with a credential.
-        policy.credentials.push(CredentialRule::replace(
-            pattern(host)?,
-            "shelter-dry-run-placeholder",
-            Secret::new("-"),
-        ));
     }
     Ok(policy)
 }

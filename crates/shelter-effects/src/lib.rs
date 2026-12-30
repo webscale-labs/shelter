@@ -75,6 +75,28 @@ impl From<Cgroups> for playpen::CgroupMode {
     }
 }
 
+/// Lets this process have as many files open as the system allows at all, and returns how many. Most systems
+/// start programs with 1,024.
+pub fn raise_file_limit() -> u64 {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid `rlimit` for the time of the call.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return 0;
+    }
+    let raised = libc::rlimit {
+        rlim_cur: limit.rlim_max,
+        ..limit
+    };
+    // SAFETY: as above.
+    match unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } {
+        0 => raised.rlim_cur,
+        _ => limit.rlim_cur,
+    }
+}
+
 /// The virtual machines of CI jobs and their caches.
 #[derive(Clone, Debug)]
 pub struct SandboxConfig {
@@ -196,5 +218,23 @@ impl From<EffectReport> for CompleteRequest {
             ssh_signs: report.ssh_signs,
             ..CompleteRequest::new(report.status, report.log)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn as_many_files_may_be_open_as_the_system_allows() {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let raised = super::raise_file_limit();
+        // SAFETY: `limit` is a valid `rlimit` for the time of the call.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        assert_eq!((raised, limit.rlim_cur), (limit.rlim_max, limit.rlim_max));
     }
 }

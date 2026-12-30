@@ -62,6 +62,7 @@ use crate::server::proposals::rpc::{
     ThreadReplyForm,
 };
 use crate::server::proposals::threads::ThreadDraft;
+use crate::server::proposals::wrong_hash;
 use crate::server::release_pins::WikiVersion;
 use crate::server::releases::{ReleaseForm, ReleaseWikiForm};
 use crate::server::secrets::UpsertProjectSecret;
@@ -79,7 +80,8 @@ use crate::server::wiki_edit::{self, PageEdit, SaveTo};
 use crate::server::{
     ci, ci_bisect, ci_cve, ci_debug, ci_effects, ci_repro, ci_runners, ci_schedules, ci_scratch,
     collaborators, compare, fetch_hosts, live, nix_ecosystem, nix_eval, nix_nixos_diff,
-    nix_options, reads, releases, scip_index, secrets, ssh_ca, wiki_search, work_item_search,
+    nix_options, nix_origins, reads, releases, scip_index, secrets, ssh_ca, wiki_search,
+    work_item_search,
 };
 
 const SECRET: &str = "alice/secret";
@@ -876,6 +878,9 @@ async fn rpcs_hide_a_private_project() {
             ci_evaluations::flake_evaluation(path(), ID.into());
             ci_evaluations::evaluate_flake(path(), ID.into());
             nix_eval::inspect_flake_attr(path(), None, "packages".into());
+            nix_origins::nix_option_origins(path(), None, "nixosConfigurations.a.config.b".into());
+            wrong_hash::wrong_hashes(path(), 1);
+            wrong_hash::fix_wrong_hashes(path(), 1, Vec::new());
             live::project_live_stamp(path());
             issues::issue_detail(path(), 1, None);
             issues::related_issues(path(), "Something broke".into());

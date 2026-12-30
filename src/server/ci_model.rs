@@ -149,6 +149,8 @@ struct Work {
     job: Job,
     /// Of a remote runner.
     token: Option<String>,
+    /// Whether the server's own runner still prepares the effect.
+    prepares: bool,
     used: bool,
     /// `None` until its job has ended. It says `cancelled` if it had to stop.
     out: Option<String>,
@@ -395,6 +397,7 @@ impl<'a> Replay<'a> {
                 let shown = answer::<ProgressResponse>(shown).await;
                 return kept(shown.map(|shown| shown.cancelled));
             }
+            "enter" => self.works[work(1)].prepares = false,
             "useSecret" => self.works[work(1)].used = true,
             "finish" => self.works[work(1)].out = Some(step[2].to_owned()),
             "report" => self.report(work(1), at).await,
@@ -411,7 +414,14 @@ impl<'a> Replay<'a> {
                     .unwrap();
                 ci_runner_api::end_abandoned_jobs(state).await.unwrap();
             }
-            "restart" => {
+            "restart" | "stop" => {
+                for work in &mut self.works {
+                    if std::mem::take(&mut work.prepares) && step[0] == "stop" {
+                        ci_effects::put_back(&self.f.state, &work.job)
+                            .await
+                            .unwrap();
+                    }
+                }
                 ci_automation::recover(&self.f.state.db).await.unwrap();
                 self.f.state.runner_hub = CiRunnerHub::new();
             }
@@ -476,6 +486,7 @@ impl<'a> Replay<'a> {
         };
         assert_eq!(self.rows().await[&job].id, row.id, "{at} gets another job");
         self.works.push(Work {
+            prepares: runner == SERVER && row.kind == JobKind::Effect,
             job: row,
             token,
             used: false,

@@ -6,7 +6,7 @@
     # `nix flake update treat`, then run the setup diagnostic's exact `=version` pins.
     treat.url = "git+ssh://git@github.com/nasnasnasnas/treat-rewrite?ref=refs/heads/green&rev=b6036d3f04f721cdafd99d4673b71e5f2583a4ee";
     # The runner the server embeds; its revision is also the one in `Cargo.toml`.
-    playpen.url = "git+ssh://git@github.com/webscale-labs/playpen.git?ref=refs/heads/master&rev=c793682f451e706255d53174ffdbb1af14b794d4";
+    playpen.url = "git+ssh://git@github.com/webscale-labs/playpen.git?ref=refs/heads/master&rev=a1b245200d280461a6936215d2ef12e802e6a1fa";
     nixpkgs.follows = "treat/nixpkgs";
   };
 

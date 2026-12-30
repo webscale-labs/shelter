@@ -784,6 +784,21 @@ async fn cmd_inspect(
             }
         }
     }
+    if let Some(wrong) = ctx["wrong_hashes"].as_array()
+        && !wrong.is_empty()
+    {
+        writeln!(out, "Wrong hashes:")?;
+        for hash in wrong {
+            writeln!(
+                out,
+                "  - {} ({})\n      wanted {}\n      found  {}",
+                text(hash, "name", "?"),
+                text(hash, "url", "?"),
+                text(hash, "wanted", "?"),
+                text(hash, "found", "?"),
+            )?;
+        }
+    }
     write_list(&mut out, "\nDiagnostics:", &ctx["diagnostics"])?;
     let log = ctx["log_tail"].as_str().unwrap_or("").trim_end();
     if !log.is_empty() {
@@ -1032,6 +1047,9 @@ async fn debug_start(
     }
     if json {
         return print_json(ui, &started);
+    }
+    if let Some(notice) = started["notice"].as_str() {
+        writeln!(ui.warning_default(), "{notice}")?;
     }
     let sid = text(&started, "session_id", "?");
     writeln!(

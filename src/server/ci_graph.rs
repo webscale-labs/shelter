@@ -8,6 +8,8 @@ use anyhow::{Context as _, ensure};
 /// Maximum persisted size of a build graph JSON document (matches `playpen-nix`).
 const MAX_GRAPH_BYTES: usize = 256 << 10;
 const MAX_GRAPH_NODES: usize = 256;
+/// What `playpen-nix` lists at most.
+const MAX_WRONG_HASHES: usize = 32;
 /// What a remote runner may send. `playpen-nix` trims a graph to the size above, unless it is large
 /// without its logs.
 const MAX_REMOTE_GRAPH_BYTES: usize = 4 * MAX_GRAPH_BYTES;
@@ -89,6 +91,19 @@ pub struct BuildGraphSummary {
     pub truncated_nodes: bool,
 }
 
+/// A source whose hash is not the one that the project names, with the one that Nix wants. The host of the build
+/// found out with a fetch VM of its own, which runs no code of the project, and leaves out what isn't certain.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrongHash {
+    /// Of the store path, such as `source`.
+    pub name: String,
+    pub url: String,
+    /// Both are `sha256-` and base64.
+    pub wanted: String,
+    pub found: String,
+}
+
 /// Full structured build graph of a sandbox run.
 #[treat::schema]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -96,6 +111,8 @@ pub struct BuildGraph {
     pub summary: BuildGraphSummary,
     pub nodes: Vec<BuildNode>,
     pub diagnostics: Vec<String>,
+    /// Known once the run is over.
+    pub wrong_hashes: Vec<WrongHash>,
 }
 
 /// Lightweight build-graph header carried on SSR `CheckRun` payloads; the client fetches the full
@@ -187,10 +204,19 @@ impl BuildGraph {
             truncated_nodes: bool,
         }
         #[derive(serde::Deserialize)]
+        struct Wrong {
+            name: String,
+            url: String,
+            wanted: String,
+            found: String,
+        }
+        #[derive(serde::Deserialize)]
         struct Graph {
             summary: Summary,
             nodes: Vec<Node>,
             diagnostics: Vec<String>,
+            #[serde(default)]
+            wrong_hashes: Vec<Wrong>,
         }
 
         ensure!(
@@ -201,6 +227,10 @@ impl BuildGraph {
         ensure!(
             graph.nodes.len() <= MAX_GRAPH_NODES,
             "build graph has more than {MAX_GRAPH_NODES} nodes"
+        );
+        ensure!(
+            graph.wrong_hashes.len() <= MAX_WRONG_HASHES,
+            "build graph has more than {MAX_WRONG_HASHES} wrong hashes"
         );
         let phase = |phase: Phase| BuildPhase {
             name: phase.name,
@@ -234,6 +264,14 @@ impl BuildGraph {
             },
             nodes: graph.nodes.into_iter().map(node).collect(),
             diagnostics: graph.diagnostics,
+            wrong_hashes: (graph.wrong_hashes.into_iter())
+                .map(|wrong| WrongHash {
+                    name: wrong.name,
+                    url: wrong.url,
+                    wanted: wrong.wanted,
+                    found: wrong.found,
+                })
+                .collect(),
         })
     }
 
@@ -377,6 +415,14 @@ impl From<&playpen_nix::BuildGraph> for BuildGraph {
                 })
                 .collect(),
             diagnostics: graph.diagnostics.clone(),
+            wrong_hashes: (graph.wrong_hashes.iter())
+                .map(|wrong| WrongHash {
+                    name: wrong.name.clone(),
+                    url: wrong.url.clone(),
+                    wanted: wrong.wanted.clone(),
+                    found: wrong.found.clone(),
+                })
+                .collect(),
         }
     }
 }
@@ -418,6 +464,7 @@ mod tests {
             summary: summary(0, 1, 0),
             nodes: vec![node(1, BuildNodeStatus::Succeeded, &["ok"])],
             diagnostics: vec![],
+            wrong_hashes: Vec::new(),
         };
         let json = graph.to_json().unwrap();
         let head = BuildGraphHead::of(&json).unwrap();
@@ -478,6 +525,7 @@ mod tests {
                 node(2, BuildNodeStatus::Running, &["step 1"]),
             ],
             diagnostics: vec!["warn 1".into()],
+            wrong_hashes: Vec::new(),
         };
         let next = BuildGraph {
             summary: summary(0, 1, 1),
@@ -486,6 +534,7 @@ mod tests {
                 node(2, BuildNodeStatus::Failed, &["step 1", "boom"]),
             ],
             diagnostics: vec!["warn 1".into(), "error: boom".into()],
+            wrong_hashes: Vec::new(),
         };
         let delta = next.delta_from(Some(&prev));
         assert_eq!(delta.upserted.len(), 1);

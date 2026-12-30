@@ -29,6 +29,7 @@ use super::ci_report::read_report;
 use super::ci_shelter_pins::{
     ExportedShelterTree, export_shelter_trees, job_inputs, project_of_cache,
 };
+use super::db::write_txn;
 use super::secrets;
 use crate::AppState;
 
@@ -177,14 +178,22 @@ pub(super) async fn start(
     };
     if let Some(fetch) = &inputs.credentials {
         let uses = secrets::source_fetches(&fetch.credentials, &hits);
-        secrets::record_uses(&state.db, job_id, &project, &uses)
-            .await
-            .context("could not record the use of the project's credentials")?;
+        persist(async || {
+            let txn = write_txn(&state.db).await?;
+            secrets::record_uses(&txn, job_id, &project, &uses).await?;
+            Ok(txn.commit().await?)
+        })
+        .await
+        .context("could not record the use of the project's credentials")?;
         // A secret that was changed meanwhile must not leave its sources behind.
-        let now = secrets::source_fetch_scope(&state.db, &project).await?;
-        if now.as_ref() != Some(&fetch.credentials.cache_scope) {
-            secrets::evict_source_bundles(state, &project).await?;
-        }
+        persist(async || {
+            let now = secrets::source_fetch_scope(&state.db, &project).await?;
+            if now.as_ref() != Some(&fetch.credentials.cache_scope) {
+                secrets::evict_source_bundles(state, &project).await?;
+            }
+            Ok(())
+        })
+        .await?;
     }
     let session = started.map_err(|error| {
         let used = hits.values().any(|&hits| hits > 0);
@@ -258,12 +267,14 @@ pub(crate) async fn check(
 }
 
 /// Captures a VM snapshot into `dest` before closing `guest` (x86_64 only; returns `Ok(None)` on
-/// architectures that do not support snapshots).
+/// architectures that do not support snapshots). One of more than `max_bytes` is an error, and leaves nothing.
 pub(crate) async fn capture_debug_snapshot(
     guest: &PreparedGuest,
     dest: &Path,
+    max_bytes: u64,
 ) -> anyhow::Result<Option<DebugSnapshotMeta>> {
-    match guest.session.capture_debug_snapshot(dest).await {
+    let captured = guest.session.capture_debug_snapshot(dest, max_bytes);
+    match captured.await {
         Ok(meta) => Ok(Some(meta)),
         Err(playpen_nix::Error::UnsupportedArch(_)) => Ok(None),
         Err(err) => Err(err.into()),
@@ -275,12 +286,20 @@ pub(crate) async fn open_debug_vm_from_snapshot(
     runner: &Runner,
     snapshot_dir: &Path,
     source: &Path,
-) -> anyhow::Result<DebugVm> {
-    Ok(runner
-        .machine
-        .nix()
-        .open_debug_vm_from_snapshot(snapshot_dir, source)
-        .await?)
+) -> playpen_nix::Result<DebugVm> {
+    let nix = runner.machine.nix();
+    nix.open_debug_vm_from_snapshot(snapshot_dir, source).await
+}
+
+/// Whether [`open_debug_vm_from_snapshot`] refused the snapshot itself, which it then always does: it is
+/// of another version of Playpen, of another image or CPU, or damaged. Other errors may pass.
+pub(crate) fn is_snapshot_refused(error: &playpen_nix::Error) -> bool {
+    use playpen_nix::Error;
+    match error {
+        Error::Context { error, .. } => is_snapshot_refused(error),
+        Error::Sandbox(playpen::Error::SnapshotRefused(_)) => true,
+        _ => false,
+    }
 }
 
 /// Evaluates the checkout's flake: the manifest's JSON, diagnostics, wall-clock duration in ms,
@@ -323,6 +342,19 @@ pub(crate) async fn eval_attr(
     guest
         .session
         .eval_attr(attr_path, timeout, max_bytes)
+        .await
+        .map_err(|failure| (failure.status.into(), failure.message))
+}
+
+/// Where the value of the NixOS option `names` of `configuration` comes from, within `timeout`.
+pub(crate) async fn option_origins(
+    guest: &PreparedGuest,
+    configuration: &str,
+    names: &[String],
+    timeout: Duration,
+) -> Result<playpen_nix::OptionOrigins, (CheckStatus, String)> {
+    let origins = guest.session.option_origins(configuration, names, timeout);
+    origins
         .await
         .map_err(|failure| (failure.status.into(), failure.message))
 }

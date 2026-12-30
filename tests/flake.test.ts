@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 
 import type { FlakeLock, LockNode, LockRef } from "$/flake";
-import { duplicateFlakeInputs, followsFix } from "@/lib/flake";
+import { duplicateFlakeInputs, followsFix, isOptionPath } from "@/lib/flake";
 
 const ref = (kind: string, refName: string | null): LockRef => ({
   kind,
@@ -45,4 +45,14 @@ test("a copy follows the flake's own input of its branch", () => {
   expect(fix(both, ref("indirect", null))).toEqual(line("nixpkgs"));
   expect(fix({ pkgs: "nixos-unstable" }, ref("indirect", null))).toEqual(line("pkgs"));
   expect(fix({ pkgs: "nixos-unstable" }, ref("github", "nixos-26.11"))).toEqual([""]);
+});
+
+test("only options of configurations have definitions", () => {
+  const web = "nixosConfigurations.web";
+  for (const path of [`${web}.config.a`, `${web}.options.a.b`, 'homeConfigurations."a@b.c".config.a']) {
+    expect(isOptionPath(path)).toBe(true);
+  }
+  for (const path of [web, `${web}.config`, `${web}.config.`, `${web}.pkgs.a`, "packages.a.config.b", ""]) {
+    expect(isOptionPath(path)).toBe(false);
+  }
 });

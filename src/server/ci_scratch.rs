@@ -32,7 +32,7 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::ci::{self, CacheAccess, CheckStatus, Runner, guest};
-use crate::server::ci_automation::{self, Job, JobVm, Outcome};
+use crate::server::ci_automation::{self, Job, JobVm, Outcome, persist};
 use crate::server::ci_effects::{self, RecordedSinkRequest};
 use crate::server::ci_graph::BuildGraph;
 use crate::server::ci_runners;
@@ -732,7 +732,8 @@ async fn dry_run(
     vm: &guest::PreparedGuest,
     job: &Job,
 ) -> anyhow::Result<Option<(CheckStatus, String)>> {
-    let Some(template) = ci_effects::dry_run_template(state, job).await? else {
+    let template = persist(|| ci_effects::dry_run_template(state, job)).await?;
+    let Some(template) = template else {
         return Ok(None);
     };
     let ended = ci_effects::run_dry(state, runner, vm, job, &template).await?;
@@ -750,12 +751,14 @@ pub(super) async fn record_requests(
 ) -> anyhow::Result<()> {
     let requests: Vec<RecordedSinkRequest> =
         serde_json::from_str(json).context("The runner's recorded requests are malformed")?;
-    db.execute_raw(statement(
-        "UPDATE shelter_scratch_runs SET recorded_requests_json = ? WHERE job_id = ?",
-        [serde_json::to_string(&requests)?.into(), job_id.into()],
-    ))
-    .await?;
-    Ok(())
+    let json = serde_json::to_string(&requests)?;
+    persist(async || {
+        let sql = "UPDATE shelter_scratch_runs SET recorded_requests_json = ? WHERE job_id = ?";
+        let values = [json.as_str().into(), job_id.into()];
+        db.execute_raw(statement(sql, values)).await?;
+        Ok(())
+    })
+    .await
 }
 
 /// The columns of a [`Row`]. `?1` is whether to read the output: lists don't check who may see it.

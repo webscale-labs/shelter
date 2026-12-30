@@ -213,7 +213,7 @@ fn found_in(lock: &FlakeLock, other: &FlakeLock) -> Vec<Option<usize>> {
 }
 
 /// The path of an input, such as `home-manager/nixpkgs`, without the middle of a long one.
-fn path(lock: &FlakeLock, input: usize) -> String {
+pub(crate) fn path(lock: &FlakeLock, input: usize) -> String {
     let mut names = lock.path(input);
     if names.len() > MAX_PATH_NAMES {
         let half = MAX_PATH_NAMES / 2;

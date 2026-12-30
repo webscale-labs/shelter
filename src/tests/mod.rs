@@ -30,6 +30,8 @@ mod markdown;
 mod merge_limits;
 mod nix_cache;
 mod nix_client;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod nix_origins;
 pub(crate) mod objects;
 mod page_cache;
 mod parent_limits;
@@ -70,6 +72,7 @@ mod visitors;
 mod wiki;
 mod wiki_edit;
 mod wiki_search;
+mod wrong_hash;
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;

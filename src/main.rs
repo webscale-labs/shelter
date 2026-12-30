@@ -407,28 +407,6 @@ async fn run() -> anyhow::Result<()> {
 /// Files that the server may have open next to those of the hosted sites.
 const OTHER_FILES: u64 = 1024;
 
-/// Lets this process have as many files open as the system allows at all, and returns how many. Most systems
-/// start programs with 1,024.
-fn raise_file_limit() -> u64 {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `limit` is a valid `rlimit` for the time of the call.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
-        return 0;
-    }
-    let raised = libc::rlimit {
-        rlim_cur: limit.rlim_max,
-        ..limit
-    };
-    // SAFETY: as above.
-    match unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } {
-        0 => raised.rlim_cur,
-        _ => limit.rlim_cur,
-    }
-}
-
 /// Bytes of memory that this process may use: that of the machine, or less if its cgroup says so.
 fn machine_memory() -> u64 {
     let read = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
@@ -448,7 +426,7 @@ fn machine_memory() -> u64 {
 }
 
 async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyhow::Result<()> {
-    let files = raise_file_limit();
+    let files = shelter_effects::raise_file_limit();
     let vuln_feeds = args.vuln_feed.feeds()?;
     let app_places = args
         .apps

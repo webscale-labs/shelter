@@ -2,10 +2,13 @@
 
 import * as React from "react";
 import { type FlakeAttrEvalResult, inspectFlakeAttr } from "$/nix_eval";
+import { type NixOptionOrigins, nixOptionOrigins } from "$/nix_origins";
+import { OptionOrigins } from "@/components/ci/option-origins";
 import { errorMessage } from "@/components/problem";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { isOptionPath } from "@/lib/flake";
 
 const SUGGESTED_ATTRS = [
   "packages.x86_64-linux",
@@ -28,7 +31,12 @@ function drillableKeys(result: FlakeAttrEvalResult): string[] {
   return Object.keys(value).filter((key) => !key.startsWith("_")).slice(0, 24);
 }
 
-/** Evaluates one attribute of the flake on the server, without a network, and lists its keys to go deeper. */
+type Answer = { value: FlakeAttrEvalResult; origins: null } | { value: null; origins: NixOptionOrigins };
+
+/**
+ * Evaluates one attribute of the flake on the server, without a network, and lists its keys to go deeper.
+ * For an option of a configuration it also shows which definitions make its value.
+ */
 export function FlakeAttrInspectorCard({
   path,
   rev,
@@ -37,41 +45,48 @@ export function FlakeAttrInspectorCard({
   rev: string | null;
 }) {
   const [attrPath, setAttrPath] = React.useState("");
-  const [loading, setLoading] = React.useState(false);
-  const [result, setResult] = React.useState<FlakeAttrEvalResult | null>(null);
+  const [loading, setLoading] = React.useState<"value" | "origins" | null>(null);
+  const [answer, setAnswer] = React.useState<Answer | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   // Only the answer to the latest question shows.
   const latest = React.useRef(0);
 
-  const evaluate = (target: string) => {
+  const ask = (target: string, about: "value" | "origins") => {
     const cleaned = target.trim();
     if (!cleaned) return;
     setAttrPath(cleaned);
-    setLoading(true);
+    setLoading(about);
     setError(null);
     const request = ++latest.current;
-    inspectFlakeAttr(path, rev, cleaned).then(
+    const answered: Promise<Answer> =
+      about === "value"
+        ? inspectFlakeAttr(path, rev, cleaned).then((value) => ({ value, origins: null }))
+        : nixOptionOrigins(path, rev, cleaned).then((origins) => ({ value: null, origins }));
+    answered.then(
       (answer) => {
         if (request !== latest.current) return;
-        setResult(answer);
-        setLoading(false);
+        setAnswer(answer);
+        setLoading(null);
       },
       (failure: unknown) => {
         if (request !== latest.current) return;
-        setResult(null);
+        setAnswer(null);
         setError(errorMessage(failure));
-        setLoading(false);
+        setLoading(null);
       },
     );
   };
+  const evaluate = (target: string) => ask(target, "value");
 
+  const result = answer?.value ?? null;
+  const origins = answer?.origins ?? null;
   const keys = React.useMemo(() => (result ? drillableKeys(result) : []), [result]);
 
   return (
     <Card className="min-w-0 gap-2.5 p-3.5">
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="text-label font-bold text-foreground">Inspect attribute</h2>
-        <span className="text-caption text-muted-foreground">offline · no IFD · 10 s cap</span>
+        <span className="text-caption text-muted-foreground">offline · no IFD</span>
       </div>
 
       <form
@@ -86,11 +101,21 @@ export function FlakeAttrInspectorCard({
           value={attrPath}
           onChange={(e) => setAttrPath(e.target.value)}
           placeholder="nixosConfigurations.prod.config.services.nginx.virtualHosts"
-          className="h-8 min-w-0 flex-1 rounded-md border border-input bg-background px-2.5 font-mono text-caption text-foreground"
+          className="h-8 min-w-0 flex-1 basis-60 rounded-md border border-input bg-background px-2.5 font-mono text-caption text-foreground"
         />
-        <Button type="submit" size="sm" variant="secondary" disabled={loading || !attrPath.trim()}>
-          {loading ? "Evaluating…" : "Evaluate"}
+        <Button type="submit" size="sm" variant="secondary" disabled={loading !== null || !attrPath.trim()}>
+          {loading === "value" ? "Evaluating…" : "Evaluate"}
         </Button>
+        {isOptionPath(attrPath.trim()) && (
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={loading !== null}
+            onClick={() => ask(attrPath, "origins")}
+          >
+            {loading === "origins" ? "Evaluating…" : "Show definitions"}
+          </Button>
+        )}
       </form>
 
       <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
@@ -111,6 +136,24 @@ export function FlakeAttrInspectorCard({
         <p className="rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 font-mono text-caption text-destructive">
           {error}
         </p>
+      )}
+
+      {origins && (
+        <div className="flex min-w-0 flex-col gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 text-caption">
+            <span className="min-w-0 font-mono font-semibold wrap-anywhere text-foreground">{origins.option}</span>
+            {origins.optionType !== null && <span className="text-muted-foreground">{origins.optionType}</span>}
+            <Badge tone="neutral" size="sm">
+              {origins.durationMs} ms
+            </Badge>
+            {origins.cached && (
+              <Badge tone="success" size="sm">
+                cached
+              </Badge>
+            )}
+          </div>
+          <OptionOrigins origins={origins} />
+        </div>
       )}
 
       {result && (

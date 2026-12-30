@@ -20,6 +20,7 @@ const graph = (id: number): BuildGraph => ({
     { id, parentId: null, kind: "build", label: "x", drvPath: null, phase: null, status: "running", startedMs: 0, elapsedMs: null, logLines: [], logTruncated: false, phases: [] },
   ],
   diagnostics: [],
+  wrongHashes: [],
 });
 const event = (part: Partial<CheckStreamEvent>) => ({
   value: { snapshot: null, snapshotGraph: null, logAppend: null, logReset: null, graphDelta: null, ...part },

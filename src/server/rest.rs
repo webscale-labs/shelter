@@ -223,6 +223,7 @@ use crate::server::error::ApiResult;
 use crate::server::fetch_hosts::{self, UpsertProjectFetchHost};
 use crate::server::nix_cache;
 use crate::server::nix_eval;
+use crate::server::nix_origins;
 use crate::server::projects;
 use crate::server::proposals::dto::{PreviewHost, ProposalRepo};
 use crate::server::proposals::evolution;
@@ -970,20 +971,21 @@ async fn apply(
             let project = access::readable(&state.db, &caller.id, path).await?;
             answer(sites::sites_of(state, caller, &project).await)
         }
-        (&Method::POST, ["flake", "eval"]) => {
+        (&Method::POST, ["flake", question @ ("eval" | "origins")]) => {
             let req: nix_eval::EvalAttrRestBody = from_json(body)?;
             let project_row = access::readable(&state.db, &caller.id, path.as_str()).await?;
-            answer(
-                Box::pin(nix_eval::inspect_flake_attr_inner(
-                    state,
-                    &caller.id,
-                    &project_row.id,
-                    path,
-                    req.rev.as_deref(),
-                    &req.attr_path,
-                ))
-                .await,
-            )
+            let (project, rev) = ((&project_row.id, path), req.rev.as_deref());
+            let (viewer, attr_path) = (&caller.id, req.attr_path.as_str());
+            if *question == "eval" {
+                let value = boxed(|| {
+                    nix_eval::inspect_flake_attr_inner(state, viewer, project, rev, attr_path)
+                });
+                answer(value.await)
+            } else {
+                let origins =
+                    boxed(|| nix_origins::option_origins(state, viewer, project, rev, attr_path));
+                answer(origins.await)
+            }
         }
         _ => Err(unknown_resource(method, resource)),
     }
