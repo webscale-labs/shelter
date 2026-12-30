@@ -5,6 +5,7 @@ import { refresh } from "@treatjs/client";
 import { setCustomDomain } from "$/site_domains";
 import { setPreviews } from "$/site_previews";
 import { type HostingSettings, openProduction, setProduction } from "$/sites";
+import { AppHosts } from "@/components/app-hosts";
 import { AppSecrets } from "@/components/app-secrets";
 import { useTask } from "@/components/requests";
 import { SettingsError, SettingsSection } from "@/components/settings-nav";
@@ -30,7 +31,7 @@ const goingOff = {
 
 /**
  * The Hosting section of the settings of the project at `path`: whether its site is online, and for whom,
- * whether its proposals have previews, and the secrets of its apps.
+ * whether its proposals have previews, and the secrets and hosts of its apps.
  */
 export function HostingSettingsSection({ path, settings }: { path: string; settings: HostingSettings }) {
   const [confirming, setConfirming] = React.useState(false);
@@ -107,6 +108,7 @@ export function HostingSettingsSection({ path, settings }: { path: string; setti
         Previews
       </label>
       {settings.apps && <AppSecrets path={path} />}
+      {settings.apps && <AppHosts path={path} />}
       <AlertDialog open={confirming} onOpenChange={setConfirming}>
         <AlertDialogContent>
           <AlertDialogHeader title="Turn off hosting?">

@@ -1,5 +1,5 @@
 //! Audit log of the secrets of a project: each use by a CI job or effect, the apps that got them, and who
-//! changed them.
+//! changed them. Also of the hosts of its apps, which are changed in the same way.
 
 use sea_orm::entity::prelude::*;
 
@@ -17,24 +17,27 @@ pub struct Model {
     /// `None` for a change, and for a secret of apps, which is in another table.
     #[sea_orm(indexed)]
     pub secret_id: Option<ProjectSecretId>,
+    /// Empty for a host of apps.
     pub secret_name: String,
     pub job_id: Option<i64>,
     pub host: String,
+    /// 0 for a host of apps that names none, which is for 80 and 443.
     pub port: i32,
     /// Lowercase header name (HTTP), `"ssh_sign"` (SSH agent), `"file_mount"` (File secret), or
     /// `"use_unknown"`: a run had it that never said what it used. `"app_start"`: an app got it, with a row for
     /// each day, commit and environment. `"secret_set"`, `"secret_replaced"` and `"secret_deleted"`: `actor_id`
     /// did that. `"preview_allowed"` and `"preview_withdrawn"`: they allowed it for the preview of `commit_id`, or
-    /// took that back.
+    /// took that back. `"host_allowed"`, `"private_host_allowed"` and `"host_removed"`: they changed `host` of the
+    /// apps, and the second one says that it may lead to private addresses.
     pub action: String,
     pub hit_count: i64,
     pub created_at: DateTimeUtc,
-    /// Who changed the secret.
+    /// Who changed the secret or host.
     #[sea_orm(indexed)]
     pub actor_id: Option<UserId>,
-    /// Of the app that got the secret, or for which someone allowed it.
+    /// Of the app that got the secret, or for which someone allowed the secret or host.
     pub commit_id: Option<String>,
-    /// That of a secret of apps.
+    /// That of a secret or host of apps.
     pub environment: Option<AppEnvironment>,
     #[sea_orm(belongs_to, from = "project_id", to = "id", on_delete = "Cascade")]
     pub project: BelongsTo<super::project::Entity>,

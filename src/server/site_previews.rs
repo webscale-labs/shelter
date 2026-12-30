@@ -34,9 +34,11 @@ use crate::server::enums::{AppEnvironment, ProposalSourceKind};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
 use crate::server::projects::can_maintain;
-use crate::server::proposals::dto::{NextPreview, OnlinePreview, PreviewData, SitePreview};
+use crate::server::proposals::dto::{
+    NextPreview, OnlinePreview, PreviewData, PreviewHost, SitePreview,
+};
 use crate::server::query::{column, scalar, statement};
-use crate::server::secrets::{self, SecretChange};
+use crate::server::secrets::{self, AccessChange, Subject};
 use crate::server::sites::{
     self, Address, ClosingInputs, HostingSettings, NO_ROOM, OPEN, ProjectSites, SiteApp,
     SiteDeploymentState, closed_input, closes, maintained, no_site,
@@ -680,9 +682,9 @@ pub(crate) async fn publish(
     sites::sites_of(state, user, &project).await
 }
 
-/// Lets the app of `commit`, a preview of proposal `#number`, use the secrets `names` of previews, and no other. The
-/// maintainer was shown them with `private_inputs`, all of which they have to be able to read. It says nothing of
-/// any other commit, and doesn't put this one online.
+/// Lets the app of `commit`, a preview of proposal `#number`, use the secrets of previews and reach the hosts that
+/// `shown` names, and no other. The maintainer was shown them with the private inputs, all of which they have to be
+/// able to read. It says nothing of any other commit, and doesn't put this one online.
 #[treat::rpc(browser)]
 pub async fn allow_preview_data(
     state: &AppState,
@@ -690,20 +692,18 @@ pub async fn allow_preview_data(
     path: String,
     number: i64,
     commit: String,
-    names: Vec<String>,
-    private_inputs: Vec<String>,
+    shown: ShownData,
 ) -> ApiResult<()> {
-    let shown = Shown {
-        names: &names,
-        private_inputs: &private_inputs,
-    };
-    allow_data(state, viewer.user(), &path, number, &commit, shown).await
+    allow_data(state, viewer.user(), &path, number, &commit, &shown).await
 }
 
-/// What a maintainer was shown before they allowed it.
-pub(crate) struct Shown<'a> {
-    pub names: &'a [String],
-    pub private_inputs: &'a [String],
+/// What a maintainer was shown before they allowed it: these fields of [`PreviewData`].
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug)]
+pub struct ShownData {
+    pub names: Vec<String>,
+    pub hosts: Vec<PreviewHost>,
+    pub private_inputs: Vec<String>,
 }
 
 pub(crate) async fn allow_data(
@@ -712,7 +712,7 @@ pub(crate) async fn allow_data(
     path: &str,
     number: i64,
     commit: &str,
-    shown: Shown<'_>,
+    shown: &ShownData,
 ) -> ApiResult<()> {
     #[derive(FromQueryResult)]
     struct Preview {
@@ -752,11 +752,14 @@ pub(crate) async fn allow_data(
         let text = "A runner built this preview that may not have secrets.";
         return Err(ApiError::conflict("untrusted_build", text));
     }
-    if data.names != shown.names || data.private_inputs != shown.private_inputs {
+    if data.names != shown.names
+        || data.hosts != shown.hosts
+        || data.private_inputs != shown.private_inputs
+    {
         return Err(changed());
     }
     // Another maintainer was faster.
-    if data.allowed == data.names {
+    if data.allowed == data.names && data.allowed_hosts.len() == data.hosts.len() {
         return Ok(());
     }
     let allow =
@@ -767,10 +770,10 @@ pub(crate) async fn allow_data(
         commit.into(),
     ];
     txn.execute_raw(statement(allow, of)).await?;
-    let change = SecretChange::Allowed(commit);
-    note_change(&txn, &project.id, &data.names, change, &user.id).await?;
+    let change = AccessChange::Allowed(commit);
+    note_change(&txn, &project.id, &allowed, change, &user.id).await?;
     txn.commit().await?;
-    tracing::info!(project = path, number, commit, secrets = ?data.names, user = %user.id, "allowed preview data");
+    tracing::info!(project = path, number, commit, ?shown, user = %user.id, "allowed preview data");
     sites::changed(state, &project.id).await
 }
 
@@ -819,28 +822,33 @@ pub(crate) async fn withdraw_data(
                     WHERE environment_id = ? AND commit_id = ?";
     let of = [word.environment_id.into(), commit.into()];
     txn.execute_raw(statement(withdraw, of)).await?;
-    let names = "SELECT name FROM project_app_secrets
-                 WHERE id IN (SELECT value FROM json_each(?)) ORDER BY name";
-    let of = [serde_json::json!(allowed.secrets).to_string().into()];
-    let names: Vec<String> = column(&txn, names, of).await?;
-    let change = SecretChange::Withdrawn(commit);
-    note_change(&txn, &project.id, &names, change, &user.id).await?;
+    let change = AccessChange::Withdrawn(commit);
+    note_change(&txn, &project.id, &allowed, change, &user.id).await?;
     txn.commit().await?;
     tracing::info!(project = path, number, commit, user = %user.id, "took preview data back");
     sites::changed(state, &project.id).await
 }
 
-/// Writes a row to the audit log for each of `secrets`.
+/// Writes a row to the audit log for each secret and host of `allowed` that is still there.
 async fn note_change(
     txn: &impl ConnectionTrait,
     project: &ProjectId,
-    secrets: &[String],
-    change: SecretChange<'_>,
+    allowed: &Allowed,
+    change: AccessChange<'_>,
     user: &UserId,
 ) -> Result<(), DbErr> {
-    for name in secrets {
+    let names = "SELECT name FROM project_app_secrets
+                 WHERE id IN (SELECT value FROM json_each(?)) ORDER BY name";
+    let of = [serde_json::json!(allowed.secrets).to_string().into()];
+    let names: Vec<String> = column(txn, names, of).await?;
+    let hosts = "SELECT host FROM project_app_hosts
+                 WHERE id IN (SELECT value ->> 'id' FROM json_each(?)) ORDER BY host";
+    let of = [serde_json::json!(allowed.hosts).to_string().into()];
+    let hosts: Vec<String> = column(txn, hosts, of).await?;
+    let names = names.iter().map(|name| Subject::Secret(name));
+    for subject in names.chain(hosts.iter().map(|host| Subject::Host(host))) {
         let of = Some(AppEnvironment::Preview);
-        secrets::record_change(txn, project, of, name, change, user).await?;
+        secrets::record_change(txn, project, of, subject, change, user).await?;
     }
     Ok(())
 }

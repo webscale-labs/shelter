@@ -484,8 +484,8 @@ pub(crate) async fn upsert(
         .one(&txn)
         .await?;
     let change = match &existing {
-        Some(_) => SecretChange::Replaced,
-        None => SecretChange::Set,
+        Some(_) => AccessChange::Replaced,
+        None => AccessChange::Set,
     };
 
     let had_sources = existing
@@ -533,7 +533,8 @@ pub(crate) async fn upsert(
         .insert(&txn)
         .await?
     };
-    record_change(&txn, &project, None, &saved.name, change, &caller.id).await?;
+    let name = Subject::Secret(&saved.name);
+    record_change(&txn, &project, None, name, change, &caller.id).await?;
     txn.commit().await?;
     if had_sources {
         evict_source_bundles(state, &project).await?;
@@ -555,7 +556,8 @@ pub(crate) async fn delete(
         .exec(&txn)
         .await?;
     if res.rows_affected > 0 {
-        let change = SecretChange::Deleted;
+        let change = AccessChange::Deleted;
+        let name = Subject::Secret(name);
         record_change(&txn, &project_id, None, name, change, &caller.id).await?;
     }
     txn.commit().await?;
@@ -608,34 +610,58 @@ pub(crate) async fn list_audit(
         .collect())
 }
 
-/// What someone did with a secret.
+/// What someone did with a secret, or with a host of apps.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum SecretChange<'a> {
+pub(crate) enum AccessChange<'a> {
     Set,
     Replaced,
     Deleted,
+    HostAllowed {
+        allow_private: bool,
+    },
+    HostRemoved,
     /// They allowed it for the preview of this commit.
     Allowed(&'a str),
     /// They took that back.
     Withdrawn(&'a str),
 }
 
-/// Writes to the audit log that `actor` changed the secret `name`, that of `environment` if it is one of apps.
-/// Without a `secret_id`, which a deleted one can't have.
+/// What they did it with.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Subject<'a> {
+    /// The name of a secret.
+    Secret(&'a str),
+    /// A canonical host with an optional port.
+    Host(&'a str),
+}
+
+/// Writes to the audit log what `actor` did with `subject`, that of `environment` if it is one of apps. Without a
+/// `secret_id`, which a deleted one can't have.
 pub(crate) async fn record_change(
     txn: &impl ConnectionTrait,
     project: &ProjectId,
     environment: Option<AppEnvironment>,
-    name: &str,
-    change: SecretChange<'_>,
+    subject: Subject<'_>,
+    change: AccessChange<'_>,
     actor: &UserId,
 ) -> Result<(), DbErr> {
     let (action, commit) = match change {
-        SecretChange::Set => ("secret_set", None),
-        SecretChange::Replaced => ("secret_replaced", None),
-        SecretChange::Deleted => ("secret_deleted", None),
-        SecretChange::Allowed(commit) => ("preview_allowed", Some(commit.to_owned())),
-        SecretChange::Withdrawn(commit) => ("preview_withdrawn", Some(commit.to_owned())),
+        AccessChange::Set => ("secret_set", None),
+        AccessChange::Replaced => ("secret_replaced", None),
+        AccessChange::Deleted => ("secret_deleted", None),
+        AccessChange::HostAllowed {
+            allow_private: false,
+        } => ("host_allowed", None),
+        AccessChange::HostAllowed {
+            allow_private: true,
+        } => ("private_host_allowed", None),
+        AccessChange::HostRemoved => ("host_removed", None),
+        AccessChange::Allowed(commit) => ("preview_allowed", Some(commit.to_owned())),
+        AccessChange::Withdrawn(commit) => ("preview_withdrawn", Some(commit.to_owned())),
+    };
+    let (name, (host, port)) = match subject {
+        Subject::Secret(name) => (name, ("", None)),
+        Subject::Host(host) => ("", split_pattern(host)),
     };
     secret_audit_event::ActiveModel {
         id: Set(SecretAuditId::new()),
@@ -643,8 +669,8 @@ pub(crate) async fn record_change(
         secret_id: Set(None),
         secret_name: Set(name.to_owned()),
         job_id: Set(None),
-        host: Set(String::new()),
-        port: Set(0),
+        host: Set(host.to_owned()),
+        port: Set(port.unwrap_or(0).into()),
         action: Set(action.to_owned()),
         hit_count: Set(1),
         created_at: Set(Utc::now()),

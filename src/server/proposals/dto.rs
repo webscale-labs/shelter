@@ -276,15 +276,28 @@ pub struct OnlinePreview {
     pub data: Option<PreviewData>,
 }
 
-/// The preview data of a commit, for maintainers: the secrets that its app needs and that it doesn't get
-/// without their word.
+/// A host that previews may reach.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq, sea_orm::FromQueryResult)]
+pub struct PreviewHost {
+    pub host: String,
+    /// Whether it may lead to a private address.
+    pub allow_private: bool,
+}
+
+/// The preview data of a commit, for maintainers: the secrets and hosts that its app needs and that it doesn't
+/// get without their word.
 #[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreviewData {
     /// The names of the secrets that the app needs and that previews have.
     pub names: Vec<String>,
-    /// Those of them that a maintainer allowed this commit.
+    /// The hosts that the app needs and that previews may reach.
+    pub hosts: Vec<PreviewHost>,
+    /// Those of `names` that a maintainer allowed this commit.
     pub allowed: Vec<String>,
+    /// Those of `hosts` that a maintainer allowed this commit.
+    pub allowed_hosts: Vec<String>,
     /// The users without a role now who pushed to the proposal.
     pub outsiders: Vec<String>,
     /// Whether it has changes that this server made, or of which nobody knows who pushed them.

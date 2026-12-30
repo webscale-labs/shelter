@@ -60,7 +60,7 @@ export function PreviewNotice({ path, number, preview, head }: {
   );
 }
 
-/** What the preview that is online, of `commit`, can use of the secrets of previews. */
+/** What the preview that is online, of `commit`, can use of the secrets and hosts of previews. */
 export function OnlineData({ commit, ...props }: Omit<DataProps, "subject">) {
   return (
     <div className="flex flex-wrap items-center gap-2 text-caption">
@@ -78,29 +78,37 @@ type DataProps = {
   subject: React.ReactNode;
 };
 
-/** What the preview of `commit` can use of the secrets of previews, and the ways to allow that and to take it back. */
+/** What the preview of `commit` can use of the secrets and hosts of previews, and the ways to allow that and to take it back. */
 function DataControls({ path, number, commit, data, subject }: DataProps) {
   const { pending, error, run } = useAction();
   const [open, setOpen] = React.useState(false);
   // The dialog keeps what it opened with, also if the page learns of something else meanwhile. The server refuses
   // that if it is out of date.
   const [shown, setShown] = React.useState({ commit, ...data });
-  const { allowed } = data;
-  const allowable = !data.untrusted_build && !data.hidden_inputs && data.names.some((name) => !allowed.includes(name));
+  const { allowed, allowed_hosts: hosts } = data;
+  const has = allowed.length + hosts.length;
+  const allowable = !data.untrusted_build && !data.hidden_inputs && has < data.names.length + data.hosts.length;
   const why = data.untrusted_build
-    ? ", as a runner built it that may not have them"
+    ? ", as a runner built it that may not have it"
     : data.hidden_inputs ? ", as it contains private inputs that you can’t read" : "";
   return (
     <>
       <p className="min-w-0 wrap-anywhere">
-        {subject} {allowed.length > 0 && !data.untrusted_build ? <>can use <Names names={allowed} /></> : `gets no secrets${why}`}
+        {subject}{" "}
+        {has === 0 || data.untrusted_build ? `gets no preview data${why}` : (
+          <>
+            {allowed.length > 0 && <>can use <Names names={allowed} /></>}
+            {allowed.length > 0 && hosts.length > 0 && " and "}
+            {hosts.length > 0 && <>may reach <Names names={hosts} /></>}
+          </>
+        )}
       </p>
       {allowable && (
         <Button type="button" size="sm" variant="secondary" disabled={pending} onClick={() => { setShown({ commit, ...data }); setOpen(true); }}>
           Allow preview data
         </Button>
       )}
-      {allowed.length > 0 && (
+      {has > 0 && (
         <Button type="button" size="sm" variant="secondary" disabled={pending}
           onClick={() => void run(() => withdrawPreviewData(path, number, commit))}>
           Take back
@@ -110,19 +118,28 @@ function DataControls({ path, number, commit, data, subject }: DataProps) {
       <AlertDialog open={open} onOpenChange={setOpen}>
         <AlertDialogContent>
           <AlertDialogHeader title="Allow preview data?">
-            The app of commit <code className="font-mono">{shortId(shown.commit)}</code> can then use these secrets of
-            previews in any way, and show them to whoever opens it. This counts for no other commit.
+            The app of commit <code className="font-mono">{shortId(shown.commit)}</code> can then use{" "}
+            {shown.names.length === 0 ? "these hosts" : shown.hosts.length === 0 ? "these secrets" : "these secrets and hosts"} of
+            previews in any way, and show what it gets to whoever opens it. This counts for no other commit.
           </AlertDialogHeader>
           <ul className="grid gap-1 rounded-md border px-3 py-2 text-caption">
             {shown.names.map((name) => <li key={name} className="font-mono wrap-anywhere">{name}</li>)}
+            {shown.hosts.map(({ host, allow_private }) => (
+              <li key={host} className="wrap-anywhere">
+                <span className="font-mono">{host}</span>{allow_private && " with private addresses"}
+              </li>
+            ))}
           </ul>
+          {shown.hosts.length > 0 && (
+            <p className="text-caption">Apps have no network yet, so for now it can’t reach the hosts.</p>
+          )}
           <Outsiders names={shown.outsiders} unknown={shown.unknown_changes} />
           {shown.private_inputs.length > 0 && (
             <div className="text-caption"><ClosingInputs named={shown.private_inputs} hidden={false} /></div>
           )}
           <AlertDialogFooter pending={pending}>
             <AlertDialogAction variant="primary" disabled={pending}
-              onClick={() => void run(() => allowPreviewData(path, number, shown.commit, shown.names, shown.private_inputs).finally(() => setOpen(false)))}>
+              onClick={() => void run(() => allowPreviewData(path, number, shown.commit, { names: shown.names, hosts: shown.hosts, private_inputs: shown.private_inputs }).finally(() => setOpen(false)))}>
               Allow
             </AlertDialogAction>
           </AlertDialogFooter>

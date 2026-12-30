@@ -24,6 +24,7 @@ use super::{
 };
 use crate::AppState;
 use crate::server::app_access::{self, UpsertAppSecret};
+use crate::server::app_hosts::{self, AllowAppHost};
 use crate::server::assigned_issues::{AssignedIssueQuery, AssignedSort, assigned_issues};
 use crate::server::auth::{SignedIn, Visitor};
 use crate::server::ci_bisect::{BisectPredicateKind, StartBisectRequest};
@@ -68,7 +69,7 @@ use crate::server::settings::{
     self, ProjectDeletionForm, ProjectVisibilityForm, RenameProjectForm,
 };
 use crate::server::settings_wiki::{self, SaveWikiSettings};
-use crate::server::site_previews;
+use crate::server::site_previews::{self, ShownData};
 use crate::server::ssh_ca::{ProjectDeploySettingsView, UpdateProjectDeploySettings};
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::{IssueId, ProjectCollaboratorId, ProjectId, UserId, WorkItemId};
@@ -1189,7 +1190,11 @@ async fn every_other_rpc_hides_a_private_project() {
             scip_index::scip_references(path(), id(), none(), none());
             scip_index::scip_project_status(path());
             scip_index::upsert_scip_package_override(path(), none(), none(), "alice/other".into());
-            site_previews::allow_preview_data(path(), 1, id(), vec!["TOKEN".into()], Vec::new());
+            site_previews::allow_preview_data(path(), 1, id(), ShownData {
+                names: vec!["TOKEN".into()],
+                hosts: Vec::new(),
+                private_inputs: Vec::new(),
+            });
             site_previews::withdraw_preview_data(path(), 1, id());
             app_access::app_secrets(path());
             app_access::upsert_app_secret(path(), UpsertAppSecret {
@@ -1201,6 +1206,13 @@ async fn every_other_rpc_hides_a_private_project() {
                 value: none(),
             });
             app_access::delete_app_secret(path(), AppEnvironment::Production, none());
+            app_hosts::app_hosts(path());
+            app_hosts::allow_app_host(path(), AllowAppHost {
+                host: "api.example.com".into(),
+                environment: AppEnvironment::Preview,
+                allow_private: false,
+            });
+            app_hosts::remove_app_host(path(), AppEnvironment::Preview, "api.example.com".into());
             secrets::project_secrets(path());
             secrets::upsert_project_secret(path(), UpsertProjectSecret {
                 name: "TOKEN".into(),

@@ -14,7 +14,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { splitList } from "@/lib/format";
 
-const ENVIRONMENTS: Record<AppEnvironment, string> = { production: "Production", preview: "Preview" };
+export const ENVIRONMENTS: Record<AppEnvironment, string> = { production: "Production", preview: "Preview" };
 
 const KINDS = { file: "File", http_header: "HTTP header" };
 
@@ -175,7 +175,7 @@ export function AppSecrets({ path }: { path: string }) {
 }
 
 /** One of `items`, the labels by value. */
-function Choice<Value extends string>({ id, label, items, value, onChange }: {
+export function Choice<Value extends string>({ id, label, items, value, onChange }: {
   id: string;
   label: string;
   items: Record<Value, string>;

@@ -35,6 +35,7 @@ use treat::sqlite::WriteTx;
 use crate::AppState;
 use crate::server::access;
 use crate::server::app_access::{self, Asking, Version};
+use crate::server::app_hosts::{app_host, other_port};
 use crate::server::auth::SignedIn;
 use crate::server::ci_automation::{Job, JobKind, PACKAGES, impact_manifest, local_system};
 use crate::server::ci_cache::blocking;
@@ -98,6 +99,7 @@ pub(crate) const SCHEMA: &[&str] = &[
          trusted_build INTEGER NOT NULL DEFAULT 0, -- this server built it, or a runner that might have secrets at that time
          open_inputs TEXT NOT NULL DEFAULT '[]', -- JSON: what a maintainer allowed for this commit of a preview
          allowed_access TEXT,                 -- JSON of `Allowed`: the data that this commit of a preview gets by a maintainer's word
+         lacked_hosts TEXT NOT NULL DEFAULT '[]', -- JSON: the hosts of its app that production didn't have when it went online
          created_at INTEGER NOT NULL
      )",
     "CREATE INDEX IF NOT EXISTS site_deployments_environment ON site_deployments (environment_id)",
@@ -350,6 +352,12 @@ const MAX_HEALTH_BYTES: usize = 1 << 10;
 /// The secrets that an app can name.
 const MAX_SECRETS: usize = 16;
 
+/// The hosts that an app can name.
+const MAX_HOSTS: usize = 16;
+
+/// The port in an app's VM on which it reaches its hosts.
+const PROXY_PORT: u16 = 3128;
+
 /// Where an app listens, if [`CONFIG`] doesn't say.
 const APP_PORT: u16 = 8080;
 
@@ -418,6 +426,7 @@ impl Config {
         let mut port = APP_PORT;
         let mut health = None;
         let mut secrets = BTreeSet::new();
+        let mut hosts = BTreeSet::new();
         for (key, value) in table {
             match (key.as_str(), value) {
                 ("package", Value::String(name)) => package = name,
@@ -460,8 +469,27 @@ impl Config {
                     let names = names.ok_or_else(|| wrong_value("app.secrets", kind))?;
                     secrets = names.into_iter().collect();
                 }
+                ("hosts", value) => {
+                    let list = "a list of at most 16 hosts";
+                    let names = value.try_into::<Vec<String>>().ok();
+                    let names = names.filter(|names| names.len() <= MAX_HOSTS);
+                    for name in names.ok_or_else(|| wrong_value("app.hosts", list))? {
+                        let host = app_host(&name).map_err(|bad| {
+                            let what = format!("`{name}` in `app.hosts` must be {}.", bad.rule());
+                            format!("`{CONFIG}`: {what}")
+                        })?;
+                        hosts.insert(host);
+                    }
+                }
                 (key, _) => return Err(unknown_key(&format!("app.{key}"))),
             }
+        }
+        // An app has a listener of Shelter's on this address for each host with another port than the web's.
+        let taken = |host: &String| other_port(host) == Some(port);
+        if !hosts.is_empty() && (port == PROXY_PORT || hosts.iter().any(taken)) {
+            let free =
+                "neither 3128 nor the port of one of `app.hosts`, which the app reaches there";
+            return Err(wrong_value("app.port", free));
         }
         let command = command.unwrap_or_else(|| vec![format!("bin/{package}")]);
         let bytes: usize = command.iter().map(String::len).sum();
@@ -484,6 +512,7 @@ impl Config {
                 port,
                 health,
                 secrets,
+                hosts,
             }),
         })
     }
@@ -589,7 +618,7 @@ impl Target {
             Self::Preview(_) => THE_PROPOSAL,
         };
         let wanted = wanted(state, project, job, (&job.commit_id, manifest), whose).await?;
-        // A preview starts without the secrets that it can't get.
+        // A preview starts without the secrets and hosts that it can't get.
         if let (Self::Production(_), Ok(Wanted { app: Some(app), .. })) = (self, &wanted) {
             let refusal = app_access::refusal(&state.db, &job.project_id, app, Asking::Trunk);
             if let Some(refusal) = refusal.await? {
@@ -691,14 +720,15 @@ fn is_newest(job: &str, also: &str) -> String {
 
 /// An SQL condition: `deployment`, one of the environment `e` of the project `p`, does as well as what the job
 /// `j` would send, which is the same but for its private `inputs`, an expression. A preview that needs secrets
-/// doesn't if it can't get them, for its builder or for its commit, and the other one can. Production always
-/// gets them.
+/// or hosts doesn't if it can't get them, for its builder or for its commit, and the other one can. Production
+/// always gets them.
 fn is_enough(deployment: &str, inputs: &str) -> String {
     let gets = |commit: &str, inputs: &str| {
         format!("({} AND NOT {})", all_pushed(commit), closed_input(inputs))
     };
     format!(
-        "(e.proposal_id IS NULL OR coalesce(json_array_length({deployment}.app, '$.secrets'), 0) = 0
+        "(e.proposal_id IS NULL
+             OR coalesce({deployment}.app ->> '$.secrets', {deployment}.app ->> '$.hosts') IS NULL
              OR NOT {} OR ({deployment}.trusted_build AND ({} OR NOT {})))",
         builder_is_trusted("j"),
         gets(
@@ -729,7 +759,7 @@ async fn is_unchanged(
         is_enough("d", "?6")
     );
     let inputs = match (target, &wanted.app) {
-        (Target::Preview(_), Some(app)) if !app.secrets.is_empty() => {
+        (Target::Preview(_), Some(app)) if app.asks() => {
             let audience = OutputAudience::of(state, &job.project_id, &job.commit_id).await?;
             audience.private_inputs()
         }
@@ -1144,7 +1174,8 @@ pub(super) async fn trim(state: &AppState, tx: &mut WriteTx, project: &ProjectId
     Ok(())
 }
 
-/// Puts `deployment`, one that is ready, online in `environment`.
+/// Puts `deployment`, one that is ready, online in `environment`. For production, it notes which hosts of the app
+/// that doesn't have now: see [`Asking::Online`].
 pub(super) async fn put_online(
     txn: &impl ConnectionTrait,
     environment: i64,
@@ -1153,6 +1184,14 @@ pub(super) async fn put_online(
     let online = "UPDATE site_environments SET active_id = ?, renew = 0 WHERE id = ?";
     let of = [deployment.into(), environment.into()];
     txn.execute_raw(statement(online, of)).await?;
+    let lacked = "UPDATE site_deployments AS d SET lacked_hosts = (
+                      SELECT json_group_array(value) FROM json_each(d.app, '$.hosts')
+                      WHERE value NOT IN (SELECT h.host FROM project_app_hosts h
+                          WHERE h.project_id = e.project_id AND h.environment = 'production'))
+                  FROM site_environments e
+                  WHERE d.id = ? AND e.id = d.environment_id AND e.proposal_id IS NULL";
+    txn.execute_raw(statement(lacked, [deployment.into()]))
+        .await?;
     Ok(())
 }
 
@@ -1821,7 +1860,7 @@ async fn refusal_of(
     db: &impl ConnectionTrait,
     project: &ProjectId,
     app: Option<&str>,
-    asking: Asking,
+    asking: Asking<'_>,
 ) -> Result<Option<String>, DbErr> {
     let Some(app) = app else { return Ok(None) };
     let app: App = serde_json::from_str(app).map_err(|err| DbErr::Json(err.to_string()))?;
@@ -2204,6 +2243,7 @@ mod tests {
                 port,
                 health: health.map(str::to_owned),
                 secrets: BTreeSet::new(),
+                hosts: BTreeSet::new(),
             }),
         };
         let long = format!("/{}", "x".repeat(MAX_HEALTH_BYTES - 1));
@@ -2238,12 +2278,44 @@ mod tests {
         };
         assert_eq!(secrets(&names), Ok(names.iter().cloned().collect()));
         assert_eq!(secrets(&[]), Ok(BTreeSet::new()));
+        let hosts = |toml: &str| {
+            let config = Config::parse(&format!("[app]\n{toml}"));
+            config.map(|config| Vec::from_iter(config.app.unwrap().hosts))
+        };
+        let named = hosts("hosts = ['b.example', 'A.example.', 'a.example', 'a.example:5432']");
+        let expected = ["a.example", "a.example:5432", "b.example"].map(str::to_owned);
+        assert_eq!(named, Ok(expected.to_vec()));
+        // Without hosts, the port is free.
+        assert_eq!(hosts("port = 3128"), Ok(vec![]));
+        assert_eq!(
+            hosts("port = 5433\nhosts = ['a.example:5432']"),
+            Ok(vec!["a.example:5432".to_owned()])
+        );
         let port = "`app.port` must be a number from 1024 to 65535.";
         let health = "`app.health` must be the path of a URL such as `/healthz`, at most 1 KiB and without `#`.";
         let program = "`app.command` must be a list that starts with a relative path without `..`.";
         let limit = "`app.command` must be at most 64 strings with 8 KiB together.";
         let secrets = "`app.secrets` must be a list of at most 16 names like `API_KEY`, none that an app has anyway.";
+        let hosts = "`app.hosts` must be a list of at most 16 hosts.";
+        let taken = "`app.port` must be neither 3128 nor the port of one of `app.hosts`, which the app reaches there.";
         for (toml, refusal) in [
+            ("[app]\nhosts = 'a.example'", hosts),
+            ("[app]\nhosts = [1]", hosts),
+            (
+                &*format!("[app]\nhosts = {:?}", ["a.example"; MAX_HOSTS + 1]),
+                hosts,
+            ),
+            (
+                "[app]\nhosts = ['*.example.com']",
+                "`*.example.com` in `app.hosts` must be an exact name or address with an optional port, such as \
+                 `api.example.com` or `db.example.com:5432`.",
+            ),
+            (
+                "[app]\nhosts = ['1.1.1.1:5432']",
+                "`1.1.1.1:5432` in `app.hosts` must be a name, not an address, for a port other than 80 and 443.",
+            ),
+            ("[app]\nhosts = ['a.example']\nport = 3128", taken),
+            ("[app]\nport = 5432\nhosts = ['a.example:5432']", taken),
             ("[app]\n[site]", "use `site` or `app`, not both."),
             ("app = 1", "`app` must be a table."),
             ("[app]\nmemory = 1", "unknown key `app.memory`."),

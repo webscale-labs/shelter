@@ -6,6 +6,7 @@
 
 mod api;
 mod app_access;
+mod app_hosts;
 mod app_starts;
 mod auth;
 mod badges;

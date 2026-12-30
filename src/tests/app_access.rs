@@ -44,8 +44,8 @@ use crate::server::site_apps::{AppPhase, Apps, Deployed, Unavailable};
 use crate::server::site_previews;
 use crate::server::sites::{self, Address, Content};
 
-const LIVE: &str = "production";
-const TEST: &str = "preview";
+pub(super) const LIVE: &str = "production";
+pub(super) const TEST: &str = "preview";
 
 /// A `shelter.toml` whose app needs the secrets `names`.
 fn needs(names: &[&str]) -> String {
@@ -61,12 +61,12 @@ fn files(files: &[(&str, &str)]) -> BTreeMap<String, String> {
 
 /// The hosted project of alice with previews, on a server that runs apps. carol is a contributor and bob an
 /// outsider.
-struct Project {
-    h: Hosted,
+pub(super) struct Project {
+    pub(super) h: Hosted,
 }
 
 impl Project {
-    async fn new(path: &'static str) -> Self {
+    pub(super) async fn new(path: &'static str) -> Self {
         let h = Hosted::runs_apps(path, apps()).await;
         h.sql("UPDATE projects SET site_previews = 1").await;
         let f = &h.r.f;
@@ -75,7 +75,7 @@ impl Project {
         Self { h }
     }
 
-    fn apps(&self) -> &Apps {
+    pub(super) fn apps(&self) -> &Apps {
         self.h.r.f.state.apps.as_ref().unwrap()
     }
 
@@ -85,7 +85,7 @@ impl Project {
         f.post(&f.alice, "app-secrets", secret).await
     }
 
-    async fn save(&self, environment: &str, name: &str, value: &str) {
+    pub(super) async fn save(&self, environment: &str, name: &str, value: &str) {
         let secret = json!({
             "environment": environment,
             "name": name,
@@ -112,11 +112,22 @@ impl Project {
         (seed, flake): (u8, &str),
         names: &[&str],
     ) -> (i64, String) {
+        self.propose_app(user, trunk, (seed, flake), &needs(names))
+            .await
+    }
+
+    /// As [`Self::propose`], with this `shelter.toml`.
+    pub(super) async fn propose_app(
+        &self,
+        user: &TestUser,
+        trunk: &str,
+        (seed, flake): (u8, &str),
+        config: &str,
+    ) -> (i64, String) {
         let f = &self.h.r.f;
         let trunk = Bytes::from(hex::decode(trunk).unwrap());
         let mut objects = Objects::new();
-        let config = needs(names);
-        let files = [("flake.nix", flake), ("shelter.toml", &*config)];
+        let files = [("flake.nix", flake), ("shelter.toml", config)];
         let commit = objects.commit_files(seed, &[&trunk], flake, &files);
         let moved = update(flake, None, Some(&commit));
         let pushed = f
@@ -130,13 +141,13 @@ impl Project {
     }
 
     /// The app that production shows.
-    async fn production(&self) -> Deployed {
+    pub(super) async fn production(&self) -> Deployed {
         let app = online(&self.h.r.f.state, PRODUCTION).await;
         app.expect("no app is online")
     }
 
     /// The app that the preview of proposal `#number` shows.
-    async fn preview(&self, number: i64) -> Deployed {
+    pub(super) async fn preview(&self, number: i64) -> Deployed {
         let db = &self.h.r.f.state.db;
         let label =
             "SELECT e.label FROM site_environments e JOIN proposals q ON q.id = e.proposal_id
@@ -150,25 +161,25 @@ impl Project {
         }
     }
 
-    async fn open(&self, app: &Deployed) -> Result<(), Unavailable> {
+    pub(super) async fn open(&self, app: &Deployed) -> Result<(), Unavailable> {
         let deadline = Instant::now() + Duration::from_secs(60);
         self.apps().open(app, deadline).await.map(drop)
     }
 
     /// Opens `app`, and gives its machine.
-    async fn visit(&self, app: &Deployed) -> Arc<FakeVm> {
+    pub(super) async fn visit(&self, app: &Deployed) -> Arc<FakeVm> {
         assert_eq!(self.open(app).await, Ok(()), "{:?}", self.log(app));
         let vms = self.h.apps.vms.lock();
         let is_its = |vm: &&Arc<FakeVm>| vm.is_there() && !vm.tried && vm.package == app.package;
         vms.iter().find(is_its).unwrap().clone()
     }
 
-    fn log(&self, app: &Deployed) -> String {
+    pub(super) fn log(&self, app: &Deployed) -> String {
         self.apps().log(app.id).unwrap_or_default()
     }
 
     /// Waits until the program on `vm` is stopped.
-    async fn stops(&self, vm: &FakeVm) {
+    pub(super) async fn stops(&self, vm: &FakeVm) {
         let changed = Instant::now();
         hurried(async {
             while vm.is_there() {
@@ -180,11 +191,11 @@ impl Project {
     }
 
     /// Lets the checks of the running apps see all that changed.
-    async fn wait(&self) {
+    pub(super) async fn wait(&self) {
         hurried(tokio::time::sleep(Duration::from_secs(12))).await;
     }
 
-    async fn audit(&self) -> Vec<secret_audit_event::Model> {
+    pub(super) async fn audit(&self) -> Vec<secret_audit_event::Model> {
         let rows = secret_audit_event::Entity::find()
             .order_by_asc(secret_audit_event::Column::CreatedAt)
             .order_by_asc(secret_audit_event::Column::SecretName);
@@ -513,7 +524,7 @@ async fn no_version_goes_online_by_hand_without_its_secrets() {
 
 impl Project {
     /// Queues another check of the head of the proposal that was checked last.
-    async fn check_again(&self) {
+    pub(super) async fn check_again(&self) {
         let sql = "INSERT INTO sandbox_jobs (project_id, kind, job_key, proposal_id, proposal_number, commit_id,
                        target_system)
                    SELECT project_id, kind, 'again:' || id || ':' || target_system, proposal_id, proposal_number,
@@ -609,7 +620,7 @@ impl Project {
     }
 
     /// What `user` sees of the preview data of proposal `#number`: of the commit that is online, and of the head.
-    async fn data(&self, user: &TestUser, number: i64) -> [Value; 2] {
+    pub(super) async fn data(&self, user: &TestUser, number: i64) -> [Value; 2] {
         let detail = self.h.r.f.get(user, &format!("proposals/{number}")).await;
         let preview = detail.ok()["site_preview"].clone();
         ["online", "next"].map(|which| preview[which]["data"].clone())
@@ -624,7 +635,7 @@ impl Project {
         inputs: &[&str],
     ) -> (StatusCode, Value) {
         let shown = json!({
-            "proposal": number, "commit": commit, "names": names, "private_inputs": inputs,
+            "proposal": number, "commit": commit, "names": names, "hosts": [], "private_inputs": inputs,
         });
         self.h.r.f.post(user, "sites/allow-data", shown).await
     }
@@ -639,7 +650,7 @@ impl Project {
     }
 
     /// Shows the preview of `commit`, as alice.
-    async fn show(&self, (number, commit): (i64, &str)) {
+    pub(super) async fn show(&self, (number, commit): (i64, &str)) {
         let (f, number) = (&self.h.r.f, i32::try_from(number).unwrap());
         let shown = site_previews::approve(&f.state, &f.alice.user, f.path, number, commit).await;
         shown.unwrap();
@@ -691,7 +702,7 @@ async fn a_maintainer_allows_one_commit_the_secrets_that_they_were_shown() {
     let of = (number, &*commit);
     let expected = |names: &[&str], allowed: &[&str]| {
         json!({
-            "names": names, "allowed": allowed, "outsiders": ["bob"], "unknown_changes": false,
+            "names": names, "hosts": [], "allowed": allowed, "allowed_hosts": [], "outsiders": ["bob"], "unknown_changes": false,
             "private_inputs": [], "hidden_inputs": false, "untrusted_build": false,
         })
     };
@@ -1089,10 +1100,10 @@ async fn nobody_allows_what_a_runner_without_secrets_built() {
     p.starts(number, true).await;
 }
 
-const NOT_FOR_IT: &str = "This preview gets no secrets, as not every push to its proposal is by someone with a role \
+const NOT_FOR_IT: &str = "This preview gets no preview data, as not every push to its proposal is by someone with a role \
                           in the project.\n";
 const NOT_OPEN: &str =
-    "This preview gets no secrets, as not everyone may read all that it was built from.\n";
+    "This preview gets no preview data, as not everyone may read all that it was built from.\n";
 
 #[tokio::test]
 async fn the_secrets_of_previews_are_for_commits_of_people_with_a_role() {
@@ -1479,7 +1490,7 @@ async fn the_value_of_a_secret_is_no_good_in_another_row() {
 }
 
 const NOT_FROM_IT: &str =
-    "This preview gets no secrets, as a runner built it that may not have them.\n";
+    "This preview gets no preview data, as a runner built it that may not have it.\n";
 
 /// As in production, it counts what the runner may have when its job ends.
 #[tokio::test]
@@ -1526,7 +1537,7 @@ async fn a_preview_gets_secrets_only_if_its_builder_may_have_them() {
     let app = p.preview(number).await;
     let vm = p.visit(&app).await;
     assert_eq!(vm.provided.files, p.expected(true));
-    assert!(!p.log(&app).contains("no secrets"), "{}", p.log(&app));
+    assert!(!p.log(&app).contains("no preview data"), "{}", p.log(&app));
 
     // What went online stays as it is when the runner loses the trust, as in production. What the runner says
     // from then on doesn't replace it.
@@ -1914,14 +1925,15 @@ async fn the_secrets_of_apps_need_the_key() {
     SecretVault::open(dir.path(), db).await.unwrap();
 }
 
-/// A `shelter.toml` that names no secrets is stored as before, so its app doesn't deploy again.
+/// A `shelter.toml` that names no secrets and hosts is stored as before, so its app doesn't deploy again.
 #[test]
-fn an_app_without_secrets_has_none_in_its_json() {
+fn an_app_without_secrets_and_hosts_has_none_in_its_json() {
     let app = App {
         command: vec!["bin/app".into()],
         port: 8080,
         health: None,
         secrets: BTreeSet::new(),
+        hosts: BTreeSet::new(),
     };
     let old = json!({ "command": ["bin/app"], "port": 8080, "health": null });
     assert_eq!(json!(app), old);

@@ -132,20 +132,24 @@
 //!
 //! | Write | Body | Effect |
 //! | --- | --- | --- |
-//! | `POST sites/rollback` | `{ "deployment": 12 }` | puts an older deployment online (`404 deployment_not_found`, `409 private_inputs` if everyone may open the site and not all its inputs, `409 no_apps` if it is an app and this server runs none, `409 missing_secrets` if it can't get its secrets) |
+//! | `POST sites/rollback` | `{ "deployment": 12 }` | puts an older deployment online (`404 deployment_not_found`, `409 private_inputs` if everyone may open the site and not all its inputs, `409 no_apps` if it is an app and this server runs none, `409 missing_secrets` if it can't get its secrets, or if it names a host that is allowed neither for production nor for previews, or for production while apps have no network) |
 //! | `POST sites/deploy` | — | starts the checks of trunk, which build its site and put it online (`409 ci_busy` while they run, `400 no_trusted_runner` if no runner may build it) |
 //! | `POST sites/restart` | `{}` or `{ "proposal": 7 }` | stops the app of production or of a preview and ends its pause; its next visitor starts it (`404 app_not_found`, `409 no_apps`) |
-//! | `POST sites/allow-data` | `{ "proposal": 7, "commit": "…", "names": ["KEY"], "private_inputs": [] }` | lets the preview of that commit use these secrets of previews. Both lists are those of its `data` in `GET proposals/7`, or the answer is `409 stale_state` (`403 private_inputs` if the caller can't read all of them, `409 untrusted_build` if a runner built it that may have no secrets) |
+//! | `POST sites/allow-data` | `{ "proposal": 7, "commit": "…", "names": ["KEY"], "hosts": [], "private_inputs": [] }` | lets the preview of that commit use these secrets of previews and reach these hosts, each `{ "host": "db.example.com:5432", "allow_private": false }`. The lists are those of its `data` in `GET proposals/7`, or the answer is `409 stale_state` (`403 private_inputs` if the caller can't read all of them, `409 untrusted_build` if a runner built it that may have no secrets) |
 //! | `POST sites/withdraw-data` | `{ "proposal": 7, "commit": "…" }` | takes that back, and stops the app |
 //!
-//! The secrets of a project's apps ([`app_access`](crate::server::app_access)) need a maintainer
-//! (`403 forbidden`). An `environment` is `production` or `preview`:
+//! The secrets and hosts of a project's apps ([`app_access`](crate::server::app_access),
+//! [`app_hosts`](crate::server::app_hosts)) need a maintainer (`403 forbidden`). An `environment` is `production`
+//! or `preview`:
 //!
 //! | Method and path | Body | Effect |
 //! | --- | --- | --- |
 //! | `GET app-secrets` | — | the secrets by name, each an [`AppSecretSummary`](crate::server::app_access::AppSecretSummary) without its value |
 //! | `POST app-secrets` | [`UpsertAppSecret`](crate::server::app_access::UpsertAppSecret) | saves a secret, or replaces it (`201`; `409 no_apps`) |
 //! | `DELETE app-secrets/{environment}/{name}` | — | deletes a secret (`204`; `404 secret_not_found`) |
+//! | `GET app-hosts` | — | the hosts that the apps may reach, by name, each an [`AppHostSummary`](crate::server::app_hosts::AppHostSummary) |
+//! | `POST app-hosts` | [`AllowAppHost`](crate::server::app_hosts::AllowAppHost) | allows a host such as `api.example.com` or `db.example.com:5432` (`201`; `403 forbidden` for what takes a server admin: `allowPrivate`, and ports other than those of the web and of databases; `400 private_host` for a private address without `allowPrivate`; `409 no_apps`) |
+//! | `DELETE app-hosts/{environment}/{host}` | — | removes a host (`204`; `404 host_not_found`) |
 //!
 //! The `wiki` of a release ([`WikiVersion`](crate::server::release_pins::WikiVersion)) is
 //! `{ "kind": "tag" }` (the default), `{ "kind": "bookmark", "name": "v1" }`,
@@ -199,6 +203,7 @@ use crate::server::access;
 use crate::server::api;
 use crate::server::api::{IMMUTABLE_PRIVATE, QueryPairs, attachment, param};
 use crate::server::app_access::{self, UpsertAppSecret};
+use crate::server::app_hosts::{self, AllowAppHost};
 use crate::server::badges;
 use crate::server::ci_bisect;
 use crate::server::ci_cve;
@@ -219,7 +224,7 @@ use crate::server::fetch_hosts::{self, UpsertProjectFetchHost};
 use crate::server::nix_cache;
 use crate::server::nix_eval;
 use crate::server::projects;
-use crate::server::proposals::dto::ProposalRepo;
+use crate::server::proposals::dto::{PreviewHost, ProposalRepo};
 use crate::server::proposals::evolution;
 use crate::server::proposals::links;
 use crate::server::proposals::links::{AddProposalLink, MergeSetRequest, Reference};
@@ -242,7 +247,7 @@ use crate::server::repo::job::MERGES_BUSY;
 use crate::server::repo::merges;
 use crate::server::scip_index;
 use crate::server::secrets::{self, UpsertProjectSecret};
-use crate::server::site_previews::{self, Shown};
+use crate::server::site_previews::{self, ShownData};
 use crate::server::sites::{self, Which};
 use crate::server::ssh_ca;
 use crate::server::storage::ProjectPath;
@@ -531,6 +536,7 @@ async fn resource(
             answer(secrets::list_audit(state, user()?, path.as_str(), limit).await)
         }
         ["app-secrets"] => answer(app_access::list(state, user()?, path.as_str()).await),
+        ["app-hosts"] => answer(app_hosts::list(state, user()?, path.as_str()).await),
         ["fetch-hosts"] => {
             answer(fetch_hosts::list_fetch_hosts_inner(state, user()?, path.as_str()).await)
         }
@@ -767,6 +773,7 @@ async fn apply(
             _,
             ["secrets", ..]
             | ["app-secrets", ..]
+            | ["app-hosts", ..]
             | ["fetch-hosts", ..]
             | ["input-grants", ..]
             | ["scratch-runs", ..],
@@ -936,15 +943,17 @@ async fn apply(
                 proposal: i64,
                 commit: String,
                 names: Vec<String>,
+                hosts: Vec<PreviewHost>,
                 private_inputs: Vec<String>,
             }
             let to: Allow = from_json(body)?;
-            let shown = Shown {
-                names: &to.names,
-                private_inputs: &to.private_inputs,
+            let shown = ShownData {
+                names: to.names,
+                hosts: to.hosts,
+                private_inputs: to.private_inputs,
             };
             let (path, proposal) = (path.as_str(), to.proposal);
-            site_previews::allow_data(state, caller, path, proposal, &to.commit, shown).await?;
+            site_previews::allow_data(state, caller, path, proposal, &to.commit, &shown).await?;
             let project = access::readable(&state.db, &caller.id, path).await?;
             answer(sites::sites_of(state, caller, &project).await)
         }
@@ -1283,6 +1292,20 @@ async fn project_write_nix_forge(
                 Err(_) => false,
             };
             deleted(found, "secret_not_found", missing)
+        }
+        (&Method::POST, ["app-hosts"]) => {
+            let input: AllowAppHost = from_json(body)?;
+            created(app_hosts::allow(state, caller, path.as_str(), input).await)
+        }
+        (&Method::DELETE, ["app-hosts", environment, host]) => {
+            let missing = format!("no host {host:?} of apps in {environment:?}");
+            let found = match environment.parse() {
+                Ok(environment) => {
+                    app_hosts::remove(state, caller, path.as_str(), environment, host).await?
+                }
+                Err(_) => false,
+            };
+            deleted(found, "host_not_found", missing)
         }
         (&Method::POST, ["fetch-hosts"]) => {
             let input: UpsertProjectFetchHost = from_json(body)?;

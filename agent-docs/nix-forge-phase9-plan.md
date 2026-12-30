@@ -845,13 +845,14 @@ Fixed, not options. At the start, the server raises its limit of open files as f
 
 ## Data
 
-Four columns in `site_deployments`:
+Five columns in `site_deployments`:
 
 ```sql
-  app TEXT,   -- JSON of [app]: command, port, health, secrets. NULL: a site
+  app TEXT,   -- JSON of [app]: command, port, health, secrets, hosts. NULL: a site
   trusted_build INTEGER NOT NULL DEFAULT 0, -- this server built it, or a runner that might have secrets
   open_inputs TEXT NOT NULL DEFAULT '[]', -- JSON: what a maintainer allowed for this commit of a preview
-  allowed_access TEXT, -- JSON of the secrets and private inputs of "Allow preview data", for this commit. NULL: nothing
+  allowed_access TEXT, -- JSON of the secrets, hosts and private inputs of "Allow preview data", for this commit. NULL: nothing
+  lacked_hosts TEXT NOT NULL DEFAULT '[]', -- JSON: the hosts of the app that production didn't have when it went online
 ```
 
 | 9A has | For an app |
@@ -871,6 +872,7 @@ ALTER TABLE site_deployments ADD COLUMN app TEXT; -- not if it already ran apps
 ALTER TABLE site_deployments ADD COLUMN trusted_build INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE site_deployments ADD COLUMN open_inputs TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE site_deployments ADD COLUMN allowed_access TEXT;
+ALTER TABLE site_deployments ADD COLUMN lacked_hosts TEXT NOT NULL DEFAULT '[]';
 ```
 
 ## Previews and private inputs
@@ -879,7 +881,7 @@ As in 9A. What a preview gets of the project's secrets is [below](#3-secrets-and
 
 ## Settings, texts, API and CLI
 
-"Production" and "Previews" switch apps as well. The only new control is **Secrets of the app**.
+"Production" and "Previews" switch apps as well. The only new controls are **Secrets of the app** and **Hosts of the app**.
 
 | Place | Text |
 | --- | --- |
@@ -964,7 +966,7 @@ Each one can land by itself. Without the option nothing changes for a project. N
 
 ### 3. Secrets and hosts
 
-Built: `file` secrets, in `app_access.rs`.
+Built: `file` secrets, in `app_access.rs`, and the lists of hosts, in `app_hosts.rs`. No app has a network yet.
 
 * `shelter.toml` names them, and the settings have a value for each environment, production and preview, in `project_app_secrets`. Nothing falls back from one to the other. Effects and input fetches keep `project_secrets`, so no query can mix them up.
 * `take` is the only code that reads the values. It does so in the transaction that writes the audit log, so nothing starts without the row. A value is encrypted for its project, environment and name, so it is no good in another row.
@@ -974,13 +976,22 @@ Built: `file` secrets, in `app_access.rs`.
   * An edit by the server, such as new pins, is no push of the one in whose name it is, as it can bring the commits of others. A merge of a part into trunk doesn't count: what stays was in the proposal, or on trunk. One into another bookmark does, as outsiders may have pushed there. The new commit itself gets nothing until someone with a role pushes.
   * Who opens a proposal of their own with an outsider's commits vouches for them.
 * A preview gets secrets only if what it runs was built by the server itself or by a runner that is trusted with secrets, by the rule of production: what counts is the end of the job (`site_deployments.trusted_build`). A runner that loses the trust later changes nothing for what is online. A check by a trusted runner replaces an untrusted build of the same app, if that needs secrets. So does a commit that gets them, if the one that is online doesn't.
-* **Allow preview data** gives them to one commit that gets none by itself. The maintainer sees the names, who pushed without a role, and the private inputs, all of which they have to be able to read. These secrets and inputs are stored by their IDs (`allowed_access`) and count, and no later ones: another secret, also one with the name of a deleted one, or another input that became private, needs another word. A replaced value keeps the ID. If what they saw changed, the answer is `409 stale_state`. It is for what is online, which may be older than the head, and for a head that waits. It never replaces a trusted builder. **Take back** changes the stamp, which stops the app. The audit log has a row for each name, for both.
-* Each run has a stamp, the IDs and versions of the secrets that it got. The query every 5 seconds asks what the app would get now, and stops it if that is something else. So no change of a secret, role, ban or input needs code of its own.
+* **Allow preview data** gives them to one commit that gets none by itself. The maintainer sees the names of secrets and hosts, who pushed without a role, and the private inputs, all of which they have to be able to read. These secrets, hosts and inputs are stored by their IDs (`allowed_access`) and count, and no later ones: another secret, also one with the name of a deleted one, or another input that became private, needs another word. A replaced value keeps the ID, and so does a host that an admin allows private addresses for. So for a host, the word also says whether it had them. If what they saw changed, the answer is `409 stale_state`. It is for what is online, which may be older than the head, and for a head that waits. It never replaces a trusted builder. **Take back** changes the stamp, which stops the app. The audit log has a row for each name, for both.
+* **Hosts.** `shelter.toml` has one list for both environments, `project_app_hosts` one for each.
+  * An entry is an exact name or address in the form of `canonical_host_pattern`. Without a port it is for 80 and 443. An app gets a host only if the entry is the same text: nothing guesses that `x:443` is a part of `x`.
+  * A maintainer may allow 80, 443 and the ports of databases (`DATABASE_PORTS`). Other ports, and private addresses, take a server admin. Each save is judged by who makes it alone, without a look at the entry that is there, so replacing one can't make more of it.
+  * A name is not looked up when it is saved. That would promise nothing, as it can lead elsewhere when the app connects. So the connection has to refuse a private address, unless `allow_private` is set. Only an address, `localhost` and names below that are refused when they are saved.
+  * No version goes online in production, by a deploy or a rollback, if neither environment has a host that it names. One that only previews have is no reason: it starts without, and its log says so. `put_online` stores which ones production lacked (`lacked_hosts`). A later start is refused only for a host that production has lost since, so what previews have can't take production offline. One that production has fails with "This server gives apps no network." until there is one.
+* Each run has a stamp, the IDs and versions of the secrets that it got, and the IDs of its hosts with whether they may be private. The query every 5 seconds asks what the app would get now, and stops it if that is something else. So no change of a secret, host, role, ban or input needs code of its own.
 * The files of each environment have at most 16 KiB, checked when they are saved. The mask takes about 250 bytes of the server's memory for each, so at most 4 MiB for each app that runs. The place of an app doesn't count them.
 
 Next:
 
-* Network through `EgressPolicy`, as for effects, to hosts that the settings allow for the environment. **Allow preview data** then names them too, as `hosts` in `allowed_access`. HTTP secrets stay on the host. They can be saved, but until then production refuses them, and a preview starts without.
+* Network through `EgressPolicy`, as for effects, to the hosts that `take` finds. HTTP secrets stay on the host. They can be saved, but until then production refuses them, and a preview starts without.
+  * It needs the new Playpen. The one of today counts more special ranges as public, such as `64:ff9b:1::/48`, which can lead to private IPv4 addresses.
+  * At the connection, Playpen's rule for private addresses counts, not the one of `app_hosts.rs`. That one is stricter for NAT64 and 6to4, so a server behind NAT64 couldn't reach hosts that only have IPv4.
+  * `take` has to pass `allow_private` on for each host, as it keeps only the names now. Hosts with it go into `allow_private_hosts`, the others into `allow`. `allow_private` is never set for the whole policy.
+  * **Decided:** the server's own addresses, also its public ones, and Azure's internal `168.63.129.16` are refused like private ones, unless an admin allowed the host with private addresses. Both rules count them as public. Saving can't tell for a name, so this is checked at the connection. A maintainer can save `168.63.129.16` today.
 * Databases for ordinary clients, through tunnels in the guest.
 
 ### 4. `/data`

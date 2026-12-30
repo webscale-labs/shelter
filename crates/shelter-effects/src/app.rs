@@ -56,6 +56,16 @@ pub struct App {
     /// The names of the project's secrets that the program needs.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub secrets: BTreeSet<String>,
+    /// The hosts that the program needs, each with an optional port. Without one, 80 and 443.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub hosts: BTreeSet<String>,
+}
+
+impl App {
+    /// Whether the program needs something that its project has to allow.
+    pub fn asks(&self) -> bool {
+        !self.secrets.is_empty() || !self.hosts.is_empty()
+    }
 }
 
 /// Set to `1` for the app of a preview.
@@ -280,6 +290,7 @@ mod tests {
             port: 8080,
             health: health.map(Into::into),
             secrets: BTreeSet::new(),
+            hosts: BTreeSet::new(),
         };
         let vm = Fake {
             answers: answers.iter().map(|a| a.map(Into::into)).collect(),

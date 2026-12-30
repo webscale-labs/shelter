@@ -24,18 +24,19 @@ use treat::extract::Extract;
 
 use crate::AppState;
 use crate::server::access;
+use crate::server::app_hosts;
 use crate::server::auth::SignedIn;
 use crate::server::db::write_txn;
 use crate::server::entities::{project, project_app_secret, secret_audit_event, user};
 use crate::server::enums::{AppEnvironment, ProjectSecretKind};
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::proposals::dto::PreviewData;
+use crate::server::proposals::dto::{PreviewData, PreviewHost};
 use crate::server::query::{column, scalar, statement};
-use crate::server::secrets::{self, SecretChange, SecretVault};
+use crate::server::secrets::{self, AccessChange, SecretVault, Subject};
 use crate::server::site_apps;
 use crate::server::site_previews::{self, all_pushed};
 use crate::server::sites::{self, ClosingInputs, closed_input};
-use crate::server::typeid::{ProjectAppSecretId, ProjectId, SecretAuditId};
+use crate::server::typeid::{ProjectAppHostId, ProjectAppSecretId, ProjectId, SecretAuditId};
 
 /// The names of secrets that the apps of a project can have.
 const MAX_NAMES: usize = 32;
@@ -53,23 +54,23 @@ pub enum Version {
     Trunk { project: ProjectId, commit: String },
 }
 
-/// A query that gives a row for each app, with the names of the secrets that it needs, and its values.
+/// A query that gives a row for each app, with the names of the secrets and hosts that it needs, and its values.
 type Askers = (String, Vec<sea_orm::Value>);
 
 /// The apps of the `deployments`, a JSON list of IDs.
 ///
-/// A preview gets its secrets only if [`all_pushed`], whoever approved it, and only if everyone may read what it
-/// was built from, as someone could else make it show an input that they can't read. Or it gets those that a
-/// maintainer [`Allowed`] its commit. Either way only from a builder that may have secrets, as production.
+/// A preview gets its secrets and hosts only if [`all_pushed`], whoever approved it, and only if everyone may read
+/// what it was built from, as someone could else make it show an input that they can't read. Or it gets those that
+/// a maintainer [`Allowed`] its commit. Either way only from a builder that may have secrets, as production.
 fn deployed(deployments: String) -> Askers {
     let sql = format!(
         "SELECT d.id, e.project_id, d.commit_id,
              CASE WHEN e.proposal_id IS NULL THEN 'production' ELSE 'preview' END AS environment,
              coalesce(json_extract(d.app, '$.secrets'), '[]') AS names,
+             coalesce(json_extract(d.app, '$.hosts'), '[]') AS hosts, d.lacked_hosts AS lacked,
              e.proposal_id IS NULL OR {} AS pushed, e.proposal_id IS NULL OR NOT {} AS open,
              e.proposal_id IS NULL OR d.trusted_build AS built,
-             CASE WHEN d.allowed_access IS NULL OR {} THEN '[]'
-                 ELSE json_extract(d.allowed_access, '$.secrets') END AS allowed
+             CASE WHEN d.allowed_access IS NULL OR {} THEN '{{}}' ELSE d.allowed_access END AS allowed
          FROM site_deployments d JOIN site_environments e ON e.id = d.environment_id
              JOIN projects p ON p.id = e.project_id
          WHERE d.id IN (SELECT value FROM json_each(?))",
@@ -95,9 +96,11 @@ impl Version {
             Self::Trunk { project, commit } => {
                 let sql =
                     "SELECT 0 AS id, ? AS project_id, ? AS commit_id, 'production' AS environment,
-                               ? AS names, 1 AS pushed, 1 AS open, 1 AS built, '[]' AS allowed";
+                               ? AS names, ? AS hosts, '[]' AS lacked, 1 AS pushed, 1 AS open, 1 AS built,
+                               '{}' AS allowed";
                 let names = serde_json::json!(app.secrets).to_string();
-                let of = [project.as_str(), commit, &names];
+                let hosts = serde_json::json!(app.hosts).to_string();
+                let of = [project.as_str(), commit, &names, &hosts];
                 (sql.to_owned(), of.map(Into::into).into())
             }
         }
@@ -108,48 +111,105 @@ impl Version {
 fn given(askers: &str, columns: &str) -> String {
     format!(
         "SELECT {columns} FROM ({askers}) a JOIN project_app_secrets s
-             ON a.built AND ((a.pushed AND a.open) OR s.id IN (SELECT value FROM json_each(a.allowed)))
+             ON a.built AND ((a.pushed AND a.open)
+                     OR s.id IN (SELECT value FROM json_each(a.allowed, '$.secrets')))
                  AND s.project_id = a.project_id AND s.environment = a.environment
                  AND s.name IN (SELECT value FROM json_each(a.names))
          ORDER BY s.name"
     )
 }
 
+/// The query for `columns` of the hosts `h` that the apps `a` of the query `askers` may reach. A word of a
+/// maintainer counts for no private address that they weren't shown.
+fn reachable(askers: &str, columns: &str) -> String {
+    format!(
+        "SELECT {columns} FROM ({askers}) a JOIN project_app_hosts h
+             ON a.built AND ((a.pushed AND a.open)
+                     OR EXISTS (SELECT 1 FROM json_each(a.allowed, '$.hosts') shown
+                         WHERE shown.value ->> 'id' = h.id
+                             AND (shown.value ->> 'allow_private' OR NOT h.allow_private)))
+                 AND h.project_id = a.project_id AND h.environment = a.environment
+                 AND h.host IN (SELECT value FROM json_each(a.hosts))
+         ORDER BY h.host"
+    )
+}
+
 /// A secret that an app names, in one environment.
 #[derive(FromQueryResult)]
-struct Named {
+struct NamedSecret {
     id: ProjectAppSecretId,
     name: String,
     kind: ProjectSecretKind,
 }
 
-/// Those of the secrets `names`, a JSON list, that `project` has in `environment`, by name.
-async fn named(
-    db: &impl ConnectionTrait,
-    project: &ProjectId,
+impl NamedSecret {
+    /// Those of the secrets `names`, a JSON list, that `project` has in `environment`, by name.
+    async fn all(
+        db: &impl ConnectionTrait,
+        project: &ProjectId,
+        environment: AppEnvironment,
+        names: &str,
+    ) -> Result<Vec<Self>, DbErr> {
+        let sql = "SELECT id, name, kind FROM project_app_secrets
+                   WHERE project_id = ? AND environment = ? AND name IN (SELECT value FROM json_each(?))
+                   ORDER BY name";
+        let of = [project.as_str(), environment.into(), names].map(Into::into);
+        Self::find_by_statement(statement(sql, of)).all(db).await
+    }
+}
+
+/// A host that an app names, in one environment.
+#[derive(FromQueryResult)]
+struct NamedHost {
+    id: ProjectAppHostId,
+    host: String,
+    allow_private: bool,
     environment: AppEnvironment,
-    names: &str,
-) -> Result<Vec<Named>, DbErr> {
-    let sql = "SELECT id, name, kind FROM project_app_secrets
-               WHERE project_id = ? AND environment = ? AND name IN (SELECT value FROM json_each(?))
-               ORDER BY name";
-    let of = [project.as_str(), environment.into(), names].map(Into::into);
-    Named::find_by_statement(statement(sql, of)).all(db).await
+}
+
+impl NamedHost {
+    /// Those of `hosts`, a JSON list, that `project` has in some environment, by name.
+    async fn all(
+        db: &impl ConnectionTrait,
+        project: &ProjectId,
+        hosts: &str,
+    ) -> Result<Vec<Self>, DbErr> {
+        let sql = "SELECT id, host, allow_private, environment FROM project_app_hosts
+                   WHERE project_id = ? AND host IN (SELECT value FROM json_each(?)) ORDER BY host";
+        let of = [project.as_str(), hosts].map(Into::into);
+        Self::find_by_statement(statement(sql, of)).all(db).await
+    }
 }
 
 /// What a maintainer allowed one commit of a preview, as `site_deployments.allowed_access` has it.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct Allowed {
     /// The secrets that they were shown. One that is deleted and saved again is another one, whatever its name.
     pub secrets: Vec<ProjectAppSecretId>,
+    /// The hosts, in the same way.
+    pub hosts: Vec<AllowedHost>,
     /// The private inputs that they were shown, as `site_deployments.private_inputs` has them. With another one
     /// that not everyone may read, the commit gets nothing.
     pub inputs: Vec<String>,
 }
 
-/// The secrets that an app got, each with its version.
+/// A host that a maintainer allowed.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AllowedHost {
+    pub id: ProjectAppHostId,
+    /// Whether they were shown that it may lead to a private address.
+    pub allow_private: bool,
+}
+
+/// What an app got.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Stamp(Vec<(ProjectAppSecretId, i32)>);
+pub struct Stamp {
+    /// Each with its version.
+    secrets: Vec<(ProjectAppSecretId, i32)>,
+    /// Each with whether it may lead to a private address.
+    hosts: Vec<(ProjectAppHostId, bool)>,
+}
 
 /// The stamps of `askers` now, by the ID of the deployment. One that gets nothing has none.
 async fn stamps(
@@ -157,19 +217,29 @@ async fn stamps(
     (askers, values): Askers,
 ) -> Result<HashMap<i64, Stamp>, DbErr> {
     #[derive(FromQueryResult)]
-    struct Row {
+    struct Secret {
         deployment: i64,
         id: ProjectAppSecretId,
         version: i32,
     }
+    #[derive(FromQueryResult)]
+    struct Host {
+        deployment: i64,
+        id: ProjectAppHostId,
+        allow_private: bool,
+    }
     let sql = given(&askers, "a.id AS deployment, s.id, s.version");
-    let rows = Row::find_by_statement(statement(sql, values))
-        .all(db)
-        .await?;
+    let secrets = Secret::find_by_statement(statement(sql, values.clone()));
+    let sql = reachable(&askers, "a.id AS deployment, h.id, h.allow_private");
+    let hosts = Host::find_by_statement(statement(sql, values));
     let mut stamps: HashMap<i64, Stamp> = HashMap::new();
-    for row in rows {
-        let stamp = stamps.entry(row.deployment).or_default();
-        stamp.0.push((row.id, row.version));
+    for secret in secrets.all(db).await? {
+        let stamp = stamps.entry(secret.deployment).or_default();
+        stamp.secrets.push((secret.id, secret.version));
+    }
+    for host in hosts.all(db).await? {
+        let stamp = stamps.entry(host.deployment).or_default();
+        stamp.hosts.push((host.id, host.allow_private));
     }
     Ok(stamps)
 }
@@ -216,6 +286,8 @@ struct Asker {
     commit_id: String,
     environment: AppEnvironment,
     names: String,
+    hosts: String,
+    lacked: String,
     pushed: bool,
     open: bool,
     built: bool,
@@ -237,9 +309,9 @@ impl Asker {
 #[derive(Clone, Debug, Default)]
 pub struct Access {
     pub provided: Provided,
-    /// What the log of a preview says of the secrets that it doesn't get.
+    /// What the log of the app says of the secrets and hosts that it doesn't get.
     pub notes: Vec<String>,
-    /// `None` if the app needs no secrets.
+    /// `None` if the app needs none.
     pub stamp: Option<Stamp>,
 }
 
@@ -259,29 +331,39 @@ pub async fn take(
         kind: ProjectSecretKind,
         ciphertext: Vec<u8>,
     }
+    #[derive(FromQueryResult)]
+    struct Host {
+        id: ProjectAppHostId,
+        host: String,
+        allow_private: bool,
+    }
     let mut access = Access::default();
     access.provided.preview = version.is_preview();
-    if app.secrets.is_empty() {
+    if !app.asks() {
         return Ok(Ok(access));
     }
     let txn = write_txn(db).await?;
     let (askers, values) = version.asker(app);
     let asker = Asker::find(&txn, &askers, values.clone()).await?;
     if asker.environment == AppEnvironment::Production {
+        let lacked: Vec<String> = serde_json::from_str(&asker.lacked)?;
         let asking = match version {
             Version::Trunk { .. } => Asking::Trunk,
-            Version::Deployment { .. } => Asking::Deployment,
+            Version::Deployment { .. } => Asking::Online { lacked: &lacked },
         };
         if let Some(refusal) = refusal(&txn, &asker.project_id, app, asking).await? {
             return Ok(Err(refusal));
         }
     }
-    let known = named(&txn, &asker.project_id, asker.environment, &asker.names).await?;
+    let known = &asker.names;
+    let known = NamedSecret::all(&txn, &asker.project_id, asker.environment, known).await?;
+    let mut hosts = NamedHost::all(&txn, &asker.project_id, &asker.hosts).await?;
+    hosts.retain(|host| host.environment == asker.environment);
     let sql = given(&askers, "s.id, s.version, s.name, s.kind, s.ciphertext");
-    let secrets = Secret::find_by_statement(statement(sql, values));
+    let secrets = Secret::find_by_statement(statement(sql, values.clone()));
     let mut stamp = Stamp::default();
     for secret in secrets.all(&txn).await? {
-        stamp.0.push((secret.id, secret.version));
+        stamp.secrets.push((secret.id, secret.version));
         if secret.kind != ProjectSecretKind::File {
             continue;
         }
@@ -290,9 +372,18 @@ pub async fn take(
         note_start(&txn, &asker, &secret.name).await?;
         access.provided.files.insert(secret.name, value);
     }
+    let sql = reachable(&askers, "h.id, h.host, h.allow_private");
+    let mut reached = Vec::new();
+    for host in Host::find_by_statement(statement(sql, values))
+        .all(&txn)
+        .await?
+    {
+        stamp.hosts.push((host.id, host.allow_private));
+        reached.push(host.host);
+    }
     txn.commit().await?;
     access.stamp = Some(stamp);
-    let some = asker.allowed != "[]";
+    let some = asker.allowed != "{}";
     let refusals = [
         (
             asker.pushed || some,
@@ -302,29 +393,39 @@ pub async fn take(
             asker.open || some,
             "not everyone may read all that it was built from",
         ),
-        (asker.built, "a runner built it that may not have them"),
+        (asker.built, "a runner built it that may not have it"),
     ];
     let refusals = refusals.iter().filter(|(fine, _)| !fine);
-    let refusals = refusals.map(|(_, why)| format!("This preview gets no secrets, as {why}."));
+    let refusals = refusals.map(|(_, why)| format!("This preview gets no preview data, as {why}."));
     access.notes.extend(refusals);
     if access.notes.is_empty() {
         let is_known = |name: &&String| known.iter().any(|secret| secret.name == **name);
         let unknown = app.secrets.iter().filter(|name| !is_known(name));
-        let (files, online): (Vec<&Named>, _) =
+        let is_open = |name: &&String| hosts.iter().any(|host| host.host == **name);
+        let blocked = app.hosts.iter().filter(|name| !is_open(name));
+        let (files, online): (Vec<&NamedSecret>, _) =
             (known.iter()).partition(|secret| secret.kind == ProjectSecretKind::File);
         let got = &access.provided.files;
-        let refused = files
-            .iter()
-            .filter(|secret| !got.contains_key(&secret.name));
-        let refused = listed(refused.map(|secret| &*secret.name));
-        let online = listed(online.iter().map(|secret| &*secret.name));
+        let refused = files.iter().map(|secret| &secret.name);
+        let refused = refused.filter(|name| !got.contains_key(*name));
+        let refused_hosts = hosts.iter().map(|host| &host.host);
+        let refused_hosts = refused_hosts.filter(|host| !reached.contains(host));
+        let online = online.iter().map(|secret| &secret.name);
+        let whose = match asker.environment {
+            AppEnvironment::Production => "Production",
+            AppEnvironment::Preview => "Previews",
+        };
         let notes = [
+            (format!("{whose} have no value for"), listed(unknown)),
+            (format!("{whose} may not reach"), listed(blocked)),
             (
-                "Previews have no value for",
-                listed(unknown.map(String::as_str)),
+                "No maintainer allowed this preview".to_owned(),
+                listed(refused.chain(refused_hosts)),
             ),
-            ("No maintainer allowed this preview", refused),
-            (&*format!("{NO_NETWORK} The app starts without"), online),
+            (
+                format!("{NO_NETWORK} The app starts without"),
+                listed(online.chain(&reached)),
+            ),
         ];
         let notes = notes.iter().filter(|(_, names)| !names.is_empty());
         access.notes = notes
@@ -348,25 +449,47 @@ pub(super) async fn preview_data(
         return Ok(None);
     }
     let project = &asker.project_id;
-    let mut secrets = named(db, project, asker.environment, &asker.names).await?;
+    let mut secrets = NamedSecret::all(db, project, asker.environment, &asker.names).await?;
     // Without a network, no app gets another one.
     secrets.retain(|secret| secret.kind == ProjectSecretKind::File);
-    if secrets.is_empty() {
+    let mut hosts = NamedHost::all(db, project, &asker.hosts).await?;
+    hosts.retain(|host| host.environment == asker.environment);
+    if secrets.is_empty() && hosts.is_empty() {
         return Ok(None);
     }
-    let allowed: Vec<ProjectAppSecretId> =
-        serde_json::from_str(&asker.allowed).map_err(ApiError::internal)?;
+    let given: Allowed = serde_json::from_str(&asker.allowed).map_err(ApiError::internal)?;
     let names = secrets.iter().map(|secret| secret.name.clone()).collect();
-    let is_allowed = |secret: &&Named| allowed.contains(&secret.id);
-    let allowed = secrets.iter().filter(is_allowed);
+    let allowed = (secrets.iter()).filter(|secret| given.secrets.contains(&secret.id));
     let allowed = allowed.map(|secret| secret.name.clone()).collect();
+    let covers = |shown: &AllowedHost, host: &NamedHost| {
+        shown.id == host.id && (shown.allow_private || !host.allow_private)
+    };
+    let allowed_hosts =
+        (hosts.iter()).filter(|host| given.hosts.iter().any(|shown| covers(shown, host)));
+    let allowed_hosts = allowed_hosts.map(|host| host.host.clone()).collect();
     let inputs = "SELECT private_inputs FROM site_deployments WHERE id = ?";
     let inputs: Option<String> = scalar(db, inputs, [deployment.into()]).await?;
     let inputs = inputs.unwrap_or_default();
     let inputs = ClosingInputs::of(db, Some(viewer), project, &inputs, "[]").await?;
+    let word = Allowed {
+        secrets: secrets.into_iter().map(|secret| secret.id).collect(),
+        hosts: (hosts.iter())
+            .map(|host| AllowedHost {
+                id: host.id.clone(),
+                allow_private: host.allow_private,
+            })
+            .collect(),
+        inputs: inputs.ids,
+    };
+    let hosts = hosts.into_iter().map(|host| PreviewHost {
+        host: host.host,
+        allow_private: host.allow_private,
+    });
     let mut data = PreviewData {
         names,
+        hosts: hosts.collect(),
         allowed,
+        allowed_hosts,
         outsiders: Vec::new(),
         unknown_changes: false,
         private_inputs: inputs.named,
@@ -376,10 +499,6 @@ pub(super) async fn preview_data(
     if !asker.pushed {
         (data.outsiders, data.unknown_changes) = site_previews::outsiders(db, deployment).await?;
     }
-    let word = Allowed {
-        secrets: secrets.into_iter().map(|secret| secret.id).collect(),
-        inputs: inputs.ids,
-    };
     Ok(Some((data, word)))
 }
 
@@ -430,59 +549,86 @@ async fn note_start(txn: &impl ConnectionTrait, asker: &Asker, name: &str) -> Re
     Ok(())
 }
 
-/// Why no app with an HTTP secret starts in production.
+/// Why no app with an HTTP secret, or with a host that production may reach, starts there.
 const NO_NETWORK: &str = "This server gives apps no network.";
 
 /// Which app of production asks for secrets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Asking {
+pub enum Asking<'a> {
     /// That of the commit that trunk has now.
     Trunk,
-    /// That of a deployment.
+    /// That of a deployment that is to go online.
     Deployment,
+    /// That of the deployment that is online, and that production `lacked` these hosts for when it went there.
+    Online { lacked: &'a [String] },
 }
 
-/// Why `app` can't start in production of `project`, for people: it needs secrets that it can't get.
+/// Why `app` can't start in production of `project`, for people: it needs secrets or hosts that it can't get. A
+/// host that only previews may reach doesn't keep it from going online, as `shelter.toml` has one list for both.
+/// Once it is there, only a host that production has lost since stops it, and not a change of what previews have.
 pub async fn refusal(
     db: &impl ConnectionTrait,
     project: &ProjectId,
     app: &App,
-    asking: Asking,
+    asking: Asking<'_>,
 ) -> Result<Option<String>, DbErr> {
-    if app.secrets.is_empty() {
+    if !app.asks() {
         return Ok(None);
     }
     let names = serde_json::json!(app.secrets).to_string();
-    let allowed = named(db, project, AppEnvironment::Production, &names).await?;
-    let is_missing = |name: &&String| !allowed.iter().any(|secret| secret.name == **name);
-    let missing: Vec<String> = (app.secrets.iter().filter(is_missing))
-        .map(|name| format!("`{name}`"))
+    let secrets = NamedSecret::all(db, project, AppEnvironment::Production, &names).await?;
+    let hosts = NamedHost::all(db, project, &serde_json::json!(app.hosts).to_string()).await?;
+    let quoted = |name: &String| format!("`{name}`");
+    let no_secrets: Vec<String> = (app.secrets.iter())
+        .filter(|name| !secrets.iter().any(|secret| secret.name == **name))
+        .map(quoted)
         .collect();
+    let is_live = |host: &NamedHost| host.environment == AppEnvironment::Production;
+    let is_fine = |name: &String| match asking {
+        Asking::Trunk | Asking::Deployment => hosts.iter().any(|host| host.host == *name),
+        Asking::Online { lacked } => {
+            lacked.contains(name) || hosts.iter().any(|host| is_live(host) && host.host == *name)
+        }
+    };
+    let no_hosts: Vec<&String> = app.hosts.iter().filter(|name| !is_fine(name)).collect();
     let mut reasons = Vec::new();
-    if !missing.is_empty() {
+    let missing = no_secrets.len() + no_hosts.len();
+    if missing > 0 {
         let (whose, then) = match asking {
             Asking::Trunk => ("Trunk", " and then deploy trunk"),
-            Asking::Deployment => ("This version", ""),
+            Asking::Deployment | Asking::Online { .. } => ("This version", ""),
         };
-        let (secrets, them) = match missing.len() {
-            1 => ("secret", "it"),
-            _ => ("secrets", "them"),
+        let who = match no_hosts.iter().any(|host| app_hosts::needs_admin(host)) {
+            true => "server admin",
+            false => "maintainer",
         };
+        let kinds = [
+            ("secret", no_secrets),
+            ("host", no_hosts.into_iter().map(quoted).collect()),
+        ];
+        let kinds = kinds.iter().filter(|(_, names)| !names.is_empty());
+        let kinds = kinds.map(|(kind, names)| {
+            let s = if names.len() == 1 { "" } else { "s" };
+            format!("the {kind}{s} {}", listed(names))
+        });
+        let kinds: Vec<String> = kinds.collect();
+        let them = if missing == 1 { "it" } else { "them" };
         reasons.push(format!(
-            "{whose} asks for the {secrets} {}, which this project doesn't allow its app. A maintainer can allow \
-             {them} in the settings{then}.",
-            listed(missing.iter().map(String::as_str))
+            "{whose} asks for {}, which this project doesn't allow its app. A {who} can allow {them} in the \
+             settings{then}.",
+            kinds.join(" and ")
         ));
     }
-    if (allowed.iter()).any(|secret| secret.kind != ProjectSecretKind::File) {
+    let is_online = |secret: &NamedSecret| secret.kind != ProjectSecretKind::File;
+    if secrets.iter().any(is_online) || hosts.iter().any(is_live) {
         reasons.push(NO_NETWORK.to_owned());
     }
     Ok((!reasons.is_empty()).then(|| reasons.join(" ")))
 }
 
 /// `A`, `A and B`, or `A, B and C`.
-fn listed<'a>(names: impl Iterator<Item = &'a str>) -> String {
-    let names: Vec<&str> = names.collect();
+fn listed<'a>(names: impl IntoIterator<Item = &'a String>) -> String {
+    let names: Vec<&str> = names.into_iter().map(String::as_str).collect();
     match &names[..] {
         [others @ .., last] if !others.is_empty() => format!("{} and {last}", others.join(", ")),
         _ => names.concat(),
@@ -651,7 +797,7 @@ pub(crate) async fn upsert(
         row.ciphertext = Set(ciphertext);
         row.version = Set(version);
         row.updated_at = Set(now);
-        (row.update(&txn).await?, SecretChange::Replaced)
+        (row.update(&txn).await?, AccessChange::Replaced)
     } else {
         let others =
             "SELECT DISTINCT name FROM project_app_secrets WHERE project_id = ? AND name <> ?";
@@ -677,9 +823,10 @@ pub(crate) async fn upsert(
             created_at: Set(now),
             updated_at: Set(now),
         };
-        (row.insert(&txn).await?, SecretChange::Set)
+        (row.insert(&txn).await?, AccessChange::Set)
     };
     let of = Some(input.environment);
+    let name = Subject::Secret(name);
     secrets::record_change(&txn, &project.id, of, name, change, &caller.id).await?;
     txn.commit().await?;
     // A proposal says what its preview can use.
@@ -706,7 +853,8 @@ pub(crate) async fn delete(
     if deleted.rows_affected == 0 {
         return Ok(false);
     }
-    let (of, change) = (Some(environment), SecretChange::Deleted);
+    let (of, change) = (Some(environment), AccessChange::Deleted);
+    let name = Subject::Secret(name);
     secrets::record_change(&txn, &project.id, of, name, change, &caller.id).await?;
     txn.commit().await?;
     state.live.touch(&project.path).await;

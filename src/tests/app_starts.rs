@@ -42,6 +42,7 @@ fn app() -> App {
         port: 8080,
         health: None,
         secrets: Default::default(),
+        hosts: Default::default(),
     }
 }
 

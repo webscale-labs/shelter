@@ -36,7 +36,14 @@ const AVAILABILITIES: Record<SecretAvailability, { label: string; name: string }
   source_fetch: { label: "Private flake input fetch (HTTP only)", name: "input fetches" },
 };
 
-/** What an entry of the audit log says of its secret. */
+/** The secret of an entry of the audit log, or the host of an app. */
+function auditName({ name, host, port }: SecretAuditSummary): string {
+  if (name) return name;
+  const address = host.includes(":") ? `[${host}]` : host;
+  return port ? `${address}:${port}` : address;
+}
+
+/** What an entry of the audit log says of its secret or host. */
 function auditText(entry: SecretAuditSummary): string {
   const app = entry.environment && (entry.environment === "preview" ? "previews" : entry.environment);
   const where = app ? ` for ${app}` : "";
@@ -47,6 +54,9 @@ function auditText(entry: SecretAuditSummary): string {
     case "secret_deleted": return `removed${where}${who}`;
     case "preview_allowed": return `allowed for the preview of ${shortId(entry.commitId ?? "")}${who}`;
     case "preview_withdrawn": return `taken back from the preview of ${shortId(entry.commitId ?? "")}${who}`;
+    case "host_allowed": return `allowed${where}${who}`;
+    case "private_host_allowed": return `allowed with private addresses${where}${who}`;
+    case "host_removed": return `removed${where}${who}`;
     case "app_start": return `given to the app of ${shortId(entry.commitId ?? "")}${where} (${entry.hitCount}×)`;
     case "use_unknown": return "available to a lost run, use unknown";
     default: return `${entry.action} → ${entry.host}:${entry.port} (${entry.hitCount}×)`;
@@ -165,7 +175,7 @@ export function SecretsSettingsSection({
               {audit.data.map((use) => (
                 <li key={use.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5">
                   <span>
-                    <span className="font-mono font-semibold">{use.name}</span>{" "}
+                    <span className="font-mono font-semibold break-all">{auditName(use)}</span>{" "}
                     <span className="text-muted-foreground">{auditText(use)}</span>
                   </span>
                   <Time value={use.createdAt} className="text-muted-foreground" />

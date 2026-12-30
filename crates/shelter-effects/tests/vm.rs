@@ -465,6 +465,7 @@ fn app(arguments: &[&str]) -> App {
         port: 4321,
         health: Some("/".into()),
         secrets: Default::default(),
+        hosts: Default::default(),
     }
 }
 

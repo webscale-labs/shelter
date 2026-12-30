@@ -216,4 +216,5 @@ define_typeid!(ReleaseId, "release");
 define_typeid!(CiRunnerId, "ci_runner");
 define_typeid!(ProjectSecretId, "psec");
 define_typeid!(ProjectAppSecretId, "asec");
+define_typeid!(ProjectAppHostId, "ahost");
 define_typeid!(SecretAuditId, "saud");

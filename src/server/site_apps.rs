@@ -1535,6 +1535,7 @@ mod tests {
             port: 8080,
             health: None,
             secrets: BTreeSet::new(),
+            hosts: BTreeSet::new(),
         };
         let boot = async || {
             let closure = Closure::Sent(PathBuf::new());

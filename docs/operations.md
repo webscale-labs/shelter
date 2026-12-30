@@ -1605,11 +1605,12 @@ command = ["bin/web", "--public"]     # another program in the package, with arg
 port = 8080                           # where it listens, from 1024 to 65535
 health = "/healthz"                   # a path that answers 200 to 399 once the program is ready
 secrets = ["SESSION_KEY"]             # the secrets that it needs, at most 16
+hosts = ["db.example.com:5432"]       # the hosts that it needs, at most 16. Leave it out for now, see Hosts
 ```
 
 * The program gets the port as `PORT`. It has to listen on `127.0.0.1` or on all addresses.
 * It runs as a user without rights in the folder `/home/agent`, where it can write. **What it writes is gone
-  when it stops.** It has no network.
+  when it stops.** It has no network yet.
 * For production, the server starts a new app once before it goes online. If it doesn't start, the old one
   stays, and the Flake page shows why. This can add up to two minutes to the checks of trunk. If no place
   is free within 30 seconds, the new app goes online without this test.
@@ -1633,9 +1634,10 @@ other, and the secrets of effects are separate, also if they have the same name.
   too, and so does landing a part of the proposal, unless it lands in the default bookmark. A contributor who
   reviewed the commits can open a proposal of their own with them, and so vouches for them.
 * **Allow preview data** gives them to one commit anyway. Maintainers find it in the proposal, once its app was built.
-  It names the secrets and who pushed without a role, and counts for that commit and those secrets only: neither for
-  the next push, nor for a secret that is saved later, also under the name of one that was deleted. For a private input, the maintainer has to be able to read it.
-  **Take back** stops the app within 20 seconds. Review the commit first: it can send visitors what it gets.
+  It names the secrets and hosts and who pushed without a role, and counts for that commit and those names only:
+  neither for the next push, nor for a secret or host that is saved later, also under the name of one that was
+  deleted. For a private input, the maintainer has to be able to read it. **Take back** stops the app within 20
+  seconds. Review the commit first: it can send visitors what it gets.
 * As for production, this server has to have built it, or a runner that [may run effects](#who-answers-for-a-runner)
   when its job ends. A preview from any other runner has no secrets until such a one checks the proposal again.
 * A preview also starts without them, and its log says what is missing. So a program must not take a missing key for
@@ -1649,6 +1651,42 @@ other, and the secrets of effects are separate, also if they have the same name.
   with one row for the starts of a day.
 * An HTTP secret can be saved, but no app gets it yet, as apps have no network. One that names it fails in production.
 
+**Hosts.** `shelter.toml` names the hosts that an app needs, and the settings say which of them it may reach, under
+**Hosts of the app**, below its secrets. Production and previews have lists of their own here, too.
+
+> Apps have no network yet, so this only prepares it. **A version that names a host allowed for production fails there**
+> with "This server gives apps no network." If a version that is online names one, allowing it takes that version
+> offline within 20 seconds. A preview starts without its hosts.
+
+* A host is an exact name or address, without wildcards. Without a port it is for 80 and 443. `db.example.com` and
+  `db.example.com:443` are two hosts: allow the one that `shelter.toml` names.
+* A port other than 80 and 443 needs a name, not an address. With `hosts`, `port` can be neither 3128 nor the port of
+  one of them, as the app will reach them there.
+
+| To allow | Who |
+| --- | --- |
+| Ports 80 and 443, and those of databases: 5432 and 6432 (PostgreSQL, PgBouncer), 3306 (MySQL), 1433 (SQL Server), 27017 (MongoDB), 6379 and 6380 (Redis) | Maintainers |
+| Any other port | Server admins |
+| Private addresses, for each host by itself | Server admins |
+
+* **Saving a host doesn't prove where it leads.** Shelter only knows an address that is private as it stands, such as
+  `10.0.0.5` or `localhost`. It doesn't look names up, as they can lead elsewhere a minute later. So a maintainer can
+  save a public name that leads to a private address. The app is to be refused that when it connects.
+* **With private addresses, a name may lead anywhere**, also to this server itself or to the metadata of your cloud.
+  Whoever controls its DNS decides that. Allow them only for names of your own.
+* Nobody can widen a host by saving it again, as each save needs the rights for all that it allows. A maintainer can
+  take private addresses away from a host, or remove it. What an admin allowed stays if they are no admin any more.
+* If trunk names a host that neither list has, the deployment fails and says which. A rollback is refused for the
+  same reason. A host that only previews have doesn't stop production: it starts without the host, and its log says
+  so. So one list serves both.
+* What is online keeps starting without the hosts that production lacked when it went there, also if you remove them
+  for previews later. If you remove a host that production had, it stops and doesn't start any more until you allow
+  the host again or put another version online.
+* A preview gets hosts by the same rules as secrets, and **Allow preview data** names both. If an admin allows private
+  addresses for one of them later, that needs another word.
+* The audit log says who allowed or removed a host, with or without private addresses, and who allowed it for which
+  preview.
+
 **Starts and stops**
 
 | What happens | What the app does |
@@ -1656,7 +1694,7 @@ other, and the secrets of effects are separate, also if they have the same name.
 | Someone opens its address | It starts, which takes a second or a few. A browser shows "Starting…" if it takes longer |
 | Nobody uses it for 15 minutes | It stops. An open but silent connection is no use |
 | A deploy, a rollback, a closed proposal, hosting switched off | The old one stops within 20 seconds. The new one starts with its next visitor |
-| One of its secrets is saved or deleted, or its preview may have none any more | The same |
+| One of its secrets or hosts is saved or removed, or its preview may have none any more | The same |
 | It ends by itself, or doesn't start in 90 seconds | It starts again with the next visitor after 2 seconds, then 4, and so on up to 5 minutes |
 | All places are taken | The app that nobody used for longest makes room, previews first. A preview never stops a production app |
 | The server restarts | All apps end, and start with their next visitors |
@@ -1673,6 +1711,7 @@ same people. Maintainers can press **Restart**, which also ends a pause.
 | Starts at once | 2 |
 | Log | the last 256 KiB, for the last 32 apps that ran. In memory only |
 | Secrets of a project's apps | 32 names. Up to 16 KiB of files for production, and another 16 KiB for previews. The server looks for them in the log, with up to 4 MiB of its own memory for each app that runs |
+| Hosts of a project's apps | 32 names, in both lists together |
 
 On disk, a running app has its files and what it writes in `playpen/apps/` in the data directory, up to 3 GiB.
 A start of the server empties that. It needs no backup.
@@ -1724,7 +1763,8 @@ Go from the inside to the outside. Each step needs the ones before it.
 | A proposal has no preview | It doesn't change the site, its checks haven't passed, or they passed before previews were on, or it had to make room for others. Run the checks again. |
 | "This server runs no apps." | `shelter.toml` has `[app]`, and the server has no `--apps-memory-mib`. See [Apps](#apps). |
 | "Trunk asks for the secret …" | Save a value for production in the settings, section **Hosting**, then press **Deploy trunk**. |
-| "This server gives apps no network." | `shelter.toml` names an HTTP secret. Save it as a file, or leave it out. |
+| "Trunk asks for the host …" | No list has it. Apps have no network yet, so take it out of `shelter.toml`. |
+| "This server gives apps no network." | `shelter.toml` names an HTTP secret, or a host that is allowed for production. Save the secret as a file, and leave the host out. |
 | "The app doesn't start. Try again later." | Its log says why: button **Log** on the Flake page, or `shl site log`. |
 | "All places for apps are taken." | All apps that run are in use. Raise `--apps-memory-mib` if the machine has the memory. A preview also says this if production apps hold the places, or if two previews of its project are in use. |
 | "Shelter could not start the app." | That is the server's fault. Its own log has the details. |
