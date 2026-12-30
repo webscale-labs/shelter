@@ -130,8 +130,8 @@ function DataControls({ path, number, commit, data, subject }: DataProps) {
               </li>
             ))}
           </ul>
-          {shown.hosts.length > 0 && (
-            <p className="text-caption">Apps have no network yet, so for now it can’t reach the hosts.</p>
+          {shown.hosts.length > 0 && !shown.network && (
+            <p className="text-caption">This server gives apps no network, so it can’t reach the hosts.</p>
           )}
           <Outsiders names={shown.outsiders} unknown={shown.unknown_changes} />
           {shown.private_inputs.length > 0 && (

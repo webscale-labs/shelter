@@ -1594,17 +1594,19 @@ Apps are off until you say how much memory they may take:
 | Option | Variable | Example |
 | --- | --- | --- |
 | `--apps-memory-mib` | `SHELTER_APPS_MEMORY_MIB` | `6144`, for 8 apps at once |
+| `--apps-network` | `SHELTER_APPS_NETWORK` | `true`, only if apps may [reach hosts](#the-network-of-apps) |
 
-It needs [hosting](#the-three-options), `--ci-vmm`, `--ci-image`, and a [cgroup](#cgroups) (`--ci-cgroup`),
+The first one needs [hosting](#the-three-options), `--ci-vmm`, `--ci-image`, and a [cgroup](#cgroups) (`--ci-cgroup`),
 which limits the memory of each app. The smallest value is 768, for one app.
 
 > With this option, the server runs programs of its projects for as long as people use them. Only a virtual
-> machine separates such a program from Shelter and from the other projects. It has no network. Whoever can
-> push to trunk of a project with hosting picks the program, and so does everyone whose preview goes online.
-> Leave the option out if you don't want that.
+> machine separates such a program from Shelter and from the other projects. It has no network without
+> `--apps-network`. Whoever can push to trunk of a project with hosting picks the program, and so does everyone
+> whose preview goes online. Leave the option out if you don't want that.
 
 **Memory.** CI and apps don't wait for each other. Leave room for all of them at once: with the default options,
-CI can take 32 GiB, half of that for [debugging](#debugging-failed-builds). At its start, the server warns if the
+CI can take 32 GiB, half of that for [debugging](#debugging-failed-builds). With `--apps-network`, add 170 MiB for
+each app, which the [connections to its hosts](#the-network-of-apps) can take in the server itself. At its start, the server warns if the
 limits together are more than the machine has.
 
 **In the project.** The flake needs a package with a server program for the system of this server.
@@ -1617,12 +1619,12 @@ command = ["bin/web", "--public"]     # another program in the package, with arg
 port = 8080                           # where it listens, from 1024 to 65535
 health = "/healthz"                   # a path that answers 200 to 399 once the program is ready
 secrets = ["SESSION_KEY"]             # the secrets that it needs, at most 16
-hosts = ["db.example.com:5432"]       # the hosts that it needs, at most 16. Leave it out for now, see Hosts
+hosts = ["db.example.com:5432"]       # the hosts that it needs, at most 16. Needs `--apps-network`
 ```
 
 * The program gets the port as `PORT`. It has to listen on `127.0.0.1` or on all addresses.
 * It runs as a user without rights in the folder `/home/agent`, where it can write. **What it writes is gone
-  when it stops.** It has no network yet.
+  when it stops.** Without `--apps-network` it has no network.
 * For production, the server starts a new app once before it goes online. If it doesn't start, the old one
   stays, and the Flake page shows why. This can add up to two minutes to the checks of trunk. If no place
   is free within 30 seconds, the new app goes online without this test.
@@ -1660,15 +1662,31 @@ other, and the secrets of effects are separate, also if they have the same name.
 * The log shows `***` for a value, as for [effects](#effects-and-deployments). That stops accidents, but not a program that
   writes it in another way.
 * The audit log in the settings says who changed a secret, who allowed it for which preview, and which commits got it,
-  with one row for the starts of a day.
-* An HTTP secret can be saved, but no app gets it yet, as apps have no network. One that names it fails in production.
+  with one row for the starts of a day. For an HTTP secret, it also counts the requests of a day to each host. A crash
+  of the server can lose the last minute of these.
+
+**HTTP secrets** need `--apps-network`. Without it, a version that names one fails in production.
+
+* The program finds a placeholder in the variable with the name of the secret, such as `STRIPE_KEY`, and sends that in
+  the header, `authorization` unless you name another. The server puts the value in its place, outside the virtual
+  machine, and only on HTTPS requests to the hosts of the secret. The placeholder is worthless elsewhere, and new at
+  each start.
+* **The hosts of a secret open nothing.** They have to be under **Hosts of the app** too, and in `hosts` of
+  `shelter.toml`. If none is, the log says so. The ports of databases and port 80 never get a value.
+* **A host can give the value away**, if it sends a request back, such as in an error page. The server refuses `TRACE`, which
+  asks for just that. Use a secret only for hosts
+  that you trust with it, and prefer keys that can do little. Someone who takes the program over can use it while they
+  are in, but not take it along.
+* For these hosts, the server opens the program's TLS connections. So the program has to trust the certificates in
+  `SSL_CERT_FILE`, HTTP/1.1 and WebSockets work, and gRPC doesn't. The host needs a certificate of a public authority.
+* The file `A` has its path in `A_FILE`, so no HTTP secret can have that name next to it.
 
 **Hosts.** `shelter.toml` names the hosts that an app needs, and the settings say which of them it may reach, under
 **Hosts of the app**, below its secrets. Production and previews have lists of their own here, too.
 
-> Apps have no network yet, so this only prepares it. **A version that names a host allowed for production fails there**
-> with "This server gives apps no network." If a version that is online names one, allowing it takes that version
-> offline within 20 seconds. A preview starts without its hosts.
+> Without `--apps-network`, **a version that names a host allowed for production fails there** with "This server
+> gives apps no network." If a version that is online names one, allowing it takes that version offline within 20
+> seconds. A preview starts without its hosts.
 
 * A host is an exact name or address, without wildcards. Without a port it is for 80 and 443. `db.example.com` and
   `db.example.com:443` are two hosts: allow the one that `shelter.toml` names.
@@ -1683,7 +1701,7 @@ other, and the secrets of effects are separate, also if they have the same name.
 
 * **Saving a host doesn't prove where it leads.** Shelter only knows an address that is private as it stands, such as
   `10.0.0.5` or `localhost`. It doesn't look names up, as they can lead elsewhere a minute later. So a maintainer can
-  save a public name that leads to a private address. The app is to be refused that when it connects.
+  save a public name that leads to a private address. The app is refused that when it connects.
 * **With private addresses, a name may lead anywhere**, also to this server itself or to the metadata of your cloud.
   Whoever controls its DNS decides that. Allow them only for names of your own.
 * Nobody can widen a host by saving it again, as each save needs the rights for all that it allows. A maintainer can
@@ -1698,6 +1716,38 @@ other, and the secrets of effects are separate, also if they have the same name.
   addresses for one of them later, that needs another word.
 * The audit log says who allowed or removed a host, with or without private addresses, and who allowed it for which
   preview.
+
+#### The network of apps
+
+`--apps-network` lets the apps of all projects reach the hosts that their settings allow, and nothing else. The
+program gets a proxy in `HTTPS_PROXY` and similar variables, and has to use it: most HTTP clients do. For any other
+port than 80 and 443 it has to ask the proxy for a tunnel (`CONNECT`), which most database clients can't. The virtual
+machine itself has no other way out and no DNS. The log of the app has a line for each host that was refused, at most
+32 for each start.
+
+> **Strangers can use this network.** Whoever may open an app can make it send requests, and whoever takes it over can
+> send anything to its hosts. They see the address of your server. Leave the option out if a service trusts that
+> address alone, or if you don't want to answer for that traffic.
+
+| What limits it | |
+| --- | --- |
+| Hosts | only those that `shelter.toml` names and the settings allow, looked up at each connection |
+| Private addresses | refused, unless an admin allowed them for that host |
+| Addresses of this server, also public ones, and `168.63.129.16`, the service of Azure for its virtual machines | the same. The addresses are those that the server had when the app started |
+| Connections at once | 256 for each app. They can take 170 MiB of the server's own memory, outside the limit of the app, if they go to the host of an HTTP secret, about 120 MiB with plain `http://` requests, and 5 MiB otherwise |
+| A silent connection | ends after 5 minutes, or after 1 hour if the app has the host of a database |
+| Its time | connections end with the app, 15 minutes after its last visitor |
+
+**What nothing limits:**
+
+* How much an app sends or gets, and how many connections it opens one after the other. An app can use up your
+  bandwidth or that of its hosts, and much of the server's processors: each new connection to the host of an HTTP
+  secret takes two TLS handshakes there. If you have to stop it, remove the host, which takes up to 20 seconds.
+* **A public address of this server that it doesn't know.** Some clouds translate it, so `ip addr` on the server doesn't
+  show it. A maintainer can allow a name that leads there, and the app may get around a firewall that way. If
+  something listens there that not everyone may reach, block that address for the user of the server with a firewall
+  on this machine.
+* What the program does with its private inputs: it can send them to its hosts.
 
 **Starts and stops**
 
@@ -1722,14 +1772,14 @@ same people. Maintainers can press **Restart**, which also ends a pause.
 | Previews that run at once | half of the places, but at least one; 2 for each project |
 | Starts at once | 2 |
 | Log | the last 256 KiB, for the last 32 apps that ran. In memory only |
-| Secrets of a project's apps | 32 names. Up to 16 KiB of files for production, and another 16 KiB for previews. The server looks for them in the log, with up to 4 MiB of its own memory for each app that runs |
+| Secrets of a project's apps | 32 names. Up to 16 KiB together for production, and another 16 KiB for previews. The server looks for them in the log, with up to 5 MiB of its own memory for each app that runs, or 10 MiB if it has hosts |
 | Hosts of a project's apps | 32 names, in both lists together |
 
 On disk, a running app has its files and what it writes in `playpen/apps/` in the data directory, up to 3 GiB.
 A start of the server empties that. It needs no backup.
 
 If a program runs wild, switch **Production** or **Previews** of its project off. That stops its apps within
-20 seconds. To stop all apps, take the option away and restart the server. The settings and addresses stay, and
+20 seconds. To stop all apps, take `--apps-memory-mib` away and restart the server. The settings and addresses stay, and
 an app's address then says "This server runs no apps."
 
 ### Check that it works
@@ -1775,8 +1825,9 @@ Go from the inside to the outside. Each step needs the ones before it.
 | A proposal has no preview | It doesn't change the site, its checks haven't passed, or they passed before previews were on, or it had to make room for others. Run the checks again. |
 | "This server runs no apps." | `shelter.toml` has `[app]`, and the server has no `--apps-memory-mib`. See [Apps](#apps). |
 | "Trunk asks for the secret …" | Save a value for production in the settings, section **Hosting**, then press **Deploy trunk**. |
-| "Trunk asks for the host …" | No list has it. Apps have no network yet, so take it out of `shelter.toml`. |
-| "This server gives apps no network." | `shelter.toml` names an HTTP secret, or a host that is allowed for production. Save the secret as a file, and leave the host out. |
+| "Trunk asks for the host …" | No list has it. Allow it in the settings, section **Hosting**, then press **Deploy trunk**. |
+| "This server gives apps no network." | `shelter.toml` names an HTTP secret, or a host that is allowed for production, and the server has no `--apps-network`. See [the network of apps](#the-network-of-apps). |
+| "Blocked: … is not allowed." in the log of an app | The program asked for a host that `shelter.toml` doesn't name or the settings don't allow. |
 | "The app doesn't start. Try again later." | Its log says why: button **Log** on the Flake page, or `shl site log`. |
 | "All places for apps are taken." | All apps that run are in use. Raise `--apps-memory-mib` if the machine has the memory. A preview also says this if production apps hold the places, or if two previews of its project are in use. |
 | "Shelter could not start the app." | That is the server's fault. Its own log has the details. |
@@ -1926,7 +1977,8 @@ WantedBy=multi-user.target
 * `KillMode=mixed` sends SIGTERM to the server alone. With the default, the
   virtual machines get it too, so a deployment is cut off at once.
 * `LimitNOFILE=` is the number of files and connections that the server may have
-  open. Hosting with apps can need about 4,000. The server warns at its start if
+  open. Hosting with apps can need about 4,000, and with `--apps-network` another
+  512 for each app that runs. The server warns at its start if
   it may have fewer than it can need.
 * `TimeoutStopSec=` must be a few seconds longer than `--shutdown-secs`. Its
   default is 90 seconds.

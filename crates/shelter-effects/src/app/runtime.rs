@@ -1,26 +1,29 @@
 //! Boots the VM of an app, imports the closure, and starts the program.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use async_trait::async_trait;
+use playpen::egress::{CredentialRule, EgressEvent, EgressPolicy, Secret, Verdict};
 use playpen::{
     Error, ExecOptions, Image, Mount, Network, Output, Process, Runtime, RuntimeConfig, Sandbox,
     SandboxSetup, SandboxSpec, SlotKind, User,
 };
+use shelter_proto::host_pattern::split_pattern;
 use tempfile::TempDir;
 use tokio::net::UnixStream;
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tokio::time::Instant;
 
 use super::{
-    App, AppEnd, AppOutput, AppVm, MEMORY_MIB, MEMORY_OVERHEAD_MIB, PREVIEW, Provided, STOP_LIMIT,
-    file_variable,
+    App, AppEnd, AppOutput, AppVm, DATABASE_PORTS, MEMORY_MIB, MEMORY_OVERHEAD_MIB, PREVIEW,
+    Provided, STOP_LIMIT, TokenUse, addresses_of_host, file_variable,
 };
 use crate::Cgroups;
-use crate::executor::empty_files;
+use crate::executor::{empty_files, pattern};
 
 /// Where the VM sees the closure.
 const CLOSURE: &str = "/run/shelter-app";
@@ -45,6 +48,14 @@ const MIN_OUTPUT_COST: u64 = 1 << 10;
 /// The code of a shell for a program that it can't run.
 const CANNOT_RUN: i32 = 126;
 const SIGTERM: i32 = 15;
+/// How long a connection to a host may be silent.
+const SILENCE: Duration = Duration::from_secs(5 * 60);
+/// The same for an app with a database, as pools keep connections for longer.
+const DATABASE_SILENCE: Duration = Duration::from_secs(60 * 60);
+/// The hosts that a start of an app is told that it can't reach.
+const MAX_BLOCKED: usize = 32;
+/// What the proxy decided and nobody has read yet. More is dropped.
+const MAX_EVENTS: usize = 256;
 
 /// Starts the VMs of apps.
 pub struct AppRuntime {
@@ -106,7 +117,8 @@ impl AppRuntime {
         let unpacked = Instant::now();
 
         let mut setup = SandboxSetup::default().mount(Mount::ro(files.path(), CLOSURE));
-        setup.network = Network::None;
+        let (events, decided) = mpsc::channel(MAX_EVENTS);
+        setup.network = network(provided, events)?;
         let sandbox = self
             .runtime
             .create(self.spec.clone(), setup)
@@ -143,6 +155,8 @@ impl AppRuntime {
         if provided.preview {
             env.push((PREVIEW.into(), "1".into()));
         }
+        let tokens = provided.tokens.iter();
+        env.extend(tokens.map(|token| (token.name.clone(), token.placeholder.clone())));
         let files = provided.files.keys();
         env.extend(files.map(|name| (file_variable(name), format!("{SECRETS}/{name}"))));
         let options = ExecOptions {
@@ -156,7 +170,7 @@ impl AppRuntime {
         let run = match machine.sandbox.exec(argv, options).await {
             Ok(process) => {
                 process.close_stdin().await?;
-                Run::new(process)
+                Run::new(process, decided)
             }
             Err(Error::Guest { message, .. }) => Run::refused(&message),
             Err(error) => return Err(error).context("start the program"),
@@ -169,10 +183,53 @@ impl AppRuntime {
         Ok(RunningApp {
             machine: RwLock::new(Some(machine)),
             port: app.port,
+            last_uses: Mutex::default(),
             run: Mutex::new(run),
             stage: watch::Sender::new(stage),
         })
     }
+}
+
+/// The network of an app: the hosts of `provided` through Playpen's proxy, and nothing else. The proxy looks each
+/// name up when the app connects, and refuses private addresses then, and those of this machine, unless the host
+/// may lead to one.
+fn network(provided: &Provided, events: mpsc::Sender<EgressEvent>) -> anyhow::Result<Network> {
+    if provided.hosts.is_empty() {
+        return Ok(Network::None);
+    }
+    let ports = provided
+        .hosts
+        .iter()
+        .map(|host| split_pattern(&host.host).1);
+    let has_database = (ports.flatten()).any(|port| DATABASE_PORTS.contains(&port));
+    let mut policy = EgressPolicy {
+        idle_timeout: Some(if has_database {
+            DATABASE_SILENCE
+        } else {
+            SILENCE
+        }),
+        events: Some(events),
+        deny_addresses: addresses_of_host()?.into_iter().map(Into::into).collect(),
+        ..EgressPolicy::default()
+    };
+    for reachable in &provided.hosts {
+        let hosts = match reachable.allow_private {
+            true => &mut policy.allow_private_hosts,
+            false => &mut policy.allow,
+        };
+        hosts.push(pattern(&reachable.host)?);
+    }
+    for token in &provided.tokens {
+        for host in token.destinations(&provided.hosts) {
+            let value = Secret::new(&token.value);
+            let rule = CredentialRule::replace(pattern(&host)?, &token.placeholder, value);
+            let rule = rule.with_header(&token.header);
+            policy
+                .credentials
+                .push(rule.with_id(format!("{} {host}", token.name)));
+        }
+    }
+    Ok(Network::Proxy(policy))
 }
 
 /// A directory that goes with this, off the async threads.
@@ -221,6 +278,69 @@ impl Machine {
         ensure!(run.status.success(), "{purpose}: {error}");
         Ok(())
     }
+
+    fn uses(&self) -> Vec<TokenUse> {
+        let hits = self.sandbox.egress_credential_hits().unwrap_or_default();
+        let used = hits.into_iter().filter(|(_, count)| *count > 0);
+        used.filter_map(|(id, count)| {
+            let (name, host) = id.split_once(' ')?;
+            Some(TokenUse {
+                name: name.to_owned(),
+                host: host.to_owned(),
+                count,
+            })
+        })
+        .collect()
+    }
+}
+
+/// The hosts that the app tried to reach and may not, each once.
+struct Blocked {
+    /// `None` once there are enough.
+    events: Option<mpsc::Receiver<EgressEvent>>,
+    seen: HashSet<String>,
+}
+
+impl Blocked {
+    fn line(&mut self, event: EgressEvent) -> Option<String> {
+        let why = match event.verdict {
+            Verdict::Allowed | Verdict::Routed => return None,
+            Verdict::DeniedByPolicy => "is not allowed",
+            Verdict::DeniedPrivateAddress => "leads to an address that only an admin can allow",
+        };
+        let line = format!("Blocked: {}:{} {why}.", event.host, event.port);
+        if !self.seen.insert(line.clone()) {
+            return None;
+        }
+        if self.seen.len() == MAX_BLOCKED {
+            self.events = None;
+        }
+        Some(line)
+    }
+
+    async fn next(&mut self) -> String {
+        while let Some(events) = &mut self.events {
+            match events.recv().await {
+                Some(event) => {
+                    if let Some(line) = self.line(event) {
+                        return line;
+                    }
+                }
+                None => self.events = None,
+            }
+        }
+        std::future::pending().await
+    }
+
+    /// One that is there already.
+    fn left(&mut self) -> Option<String> {
+        while let Ok(event) = self.events.as_mut()?.try_recv() {
+            if let Some(line) = self.line(event) {
+                return Some(line);
+            }
+        }
+        None
+    }
 }
 
 /// How far the end of an app is.
@@ -242,17 +362,22 @@ struct Run {
     /// To be given before any other output.
     first: Option<Vec<u8>>,
     ended: Option<AppEnd>,
+    blocked: Blocked,
     signalled: bool,
     /// When [`OUTPUT_RATE`] allows more output.
     next_at: Instant,
 }
 
 impl Run {
-    fn new(process: Process) -> Self {
+    fn new(process: Process, events: mpsc::Receiver<EgressEvent>) -> Self {
         Self {
             process: Some(process),
             first: None,
             ended: None,
+            blocked: Blocked {
+                events: Some(events),
+                seen: HashSet::new(),
+            },
             signalled: false,
             next_at: Instant::now(),
         }
@@ -263,6 +388,10 @@ impl Run {
             process: None,
             first: Some(format!("{message}\n").into_bytes()),
             ended: Some(AppEnd::Exited(CANNOT_RUN)),
+            blocked: Blocked {
+                events: None,
+                seen: HashSet::new(),
+            },
             signalled: false,
             next_at: Instant::now(),
         }
@@ -288,7 +417,12 @@ impl Run {
             return AppOutput::Ended(end.expect("without a process it has ended"));
         };
         tokio::time::sleep_until(self.next_at).await;
-        let end = match process.next().await {
+        let next = tokio::select! {
+            biased;
+            next = process.next() => next,
+            line = self.blocked.next() => return AppOutput::Blocked(line),
+        };
+        let end = match next {
             Ok(Some(Output::Stdout(mut text) | Output::Stderr(mut text))) => {
                 // Each write of the program is a piece. With short lines, their number would be the
                 // limit, not their bytes. An end or an error comes again with the next call.
@@ -317,6 +451,10 @@ impl Run {
             },
             Err(error) => AppEnd::Lost(error.to_string()),
         };
+        // Often why it ended. The end comes again with the next call.
+        if let Some(line) = self.blocked.left() {
+            return AppOutput::Blocked(line);
+        }
         AppOutput::Ended(self.ended.insert(end).clone())
     }
 }
@@ -326,6 +464,8 @@ pub struct RunningApp {
     /// `None` once it is stopped.
     machine: RwLock<Option<Machine>>,
     port: u16,
+    /// Those of its HTTP secrets, once it is stopped.
+    last_uses: Mutex<Vec<TokenUse>>,
     run: Mutex<Run>,
     stage: watch::Sender<Stage>,
 }
@@ -391,11 +531,149 @@ impl AppVm for RunningApp {
         self.advance(Stage::Gone);
         // Locked until all is gone, for others who stop it too.
         let mut machine = self.machine.write().await;
+        if let Some(machine) = &*machine {
+            *self.last_uses.lock().await = machine.uses();
+        }
         if let Some(Machine { sandbox, mut files }) = machine.take() {
             sandbox.kill().await;
             if let Some(removed) = files.remove() {
                 let _ = removed.await;
             }
         }
+    }
+
+    async fn uses(&self) -> Vec<TokenUse> {
+        match &*self.machine.read().await {
+            Some(machine) => machine.uses(),
+            None => self.last_uses.lock().await.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Reachable, Token};
+    use super::*;
+
+    fn policy(hosts: &[(&str, bool)], tokens: Vec<Token>) -> EgressPolicy {
+        let hosts = hosts.iter().map(|(host, allow_private)| Reachable {
+            host: (*host).to_owned(),
+            allow_private: *allow_private,
+        });
+        let provided = Provided {
+            hosts: hosts.collect(),
+            tokens,
+            ..Provided::default()
+        };
+        match network(&provided, mpsc::channel(1).0).unwrap() {
+            Network::Proxy(policy) => policy,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_app_reaches_the_hosts_that_it_has_and_no_other() {
+        let none = network(&Provided::default(), mpsc::channel(1).0).unwrap();
+        assert!(matches!(none, Network::None));
+        let policy = policy(
+            &[
+                ("api.example.com", false),
+                ("db.example.com:5432", false),
+                ("db.internal:5432", true),
+                ("10.0.0.5", true),
+            ],
+            Vec::new(),
+        );
+        let reaches = |host: &str, port: u16| {
+            let public = policy.allow.iter().any(|own| own.matches(host, port));
+            let private = (policy.allow_private_hosts.iter()).any(|own| own.matches(host, port));
+            (public, private)
+        };
+        assert_eq!(reaches("api.example.com", 443), (true, false));
+        assert_eq!(reaches("api.example.com", 80), (true, false));
+        assert_eq!(reaches("db.example.com", 5432), (true, false));
+        assert_eq!(reaches("db.internal", 5432), (false, true));
+        assert_eq!(reaches("10.0.0.5", 443), (false, true));
+        for (host, port) in [
+            ("api.example.com", 8443),
+            ("www.api.example.com", 443),
+            ("db.example.com", 443),
+            ("db.internal", 443),
+        ] {
+            assert_eq!(reaches(host, port), (false, false), "{host}:{port}");
+        }
+        // For each host by itself.
+        assert!(!policy.allow_private && policy.routes.is_empty());
+        for own in ["127.0.0.1", "168.63.129.16"] {
+            let own = own.parse().unwrap();
+            assert!((policy.deny_addresses.iter()).any(|range| range.contains(own)));
+        }
+    }
+
+    #[test]
+    fn a_value_goes_over_tls_to_its_hosts_only() {
+        let token = Token {
+            name: "STRIPE".into(),
+            header: "authorization".into(),
+            placeholder: "shlsec_x".into(),
+            value: "real-value".into(),
+            hosts: vec!["api.example.com".into(), "closed.example.com".into()],
+        };
+        let hosts = [("api.example.com", false), ("other.example.com", false)];
+        let policy = policy(&hosts, vec![token]);
+        assert!(!(policy.allow.iter()).any(|own| own.matches("closed.example.com", 443)));
+        let [rule] = &policy.credentials[..] else {
+            panic!("{:?}", policy.credentials);
+        };
+        assert!(!rule.plain_http);
+        assert_eq!(rule.header, "authorization");
+        assert_eq!(rule.id.as_deref(), Some("STRIPE api.example.com:443"));
+        assert!(rule.host.matches("api.example.com", 443));
+        for (host, port) in [("api.example.com", 80), ("other.example.com", 443)] {
+            assert!(!rule.host.matches(host, port), "{host}:{port}");
+        }
+        assert!(!format!("{policy:?}").contains("real-value"));
+    }
+
+    #[test]
+    fn a_silent_connection_lasts_longer_with_a_database() {
+        let silence = |host: &str| policy(&[(host, false)], Vec::new()).idle_timeout;
+        assert_eq!(silence("api.example.com"), Some(SILENCE));
+        assert_eq!(silence("db.example.com:5432"), Some(DATABASE_SILENCE));
+    }
+
+    #[tokio::test]
+    async fn each_blocked_host_is_said_once_and_only_so_many() {
+        let (events, decided) = mpsc::channel(MAX_EVENTS);
+        let mut blocked = Blocked {
+            events: Some(decided),
+            seen: HashSet::new(),
+        };
+        let decide = |host: &str, verdict: Verdict| {
+            let host = host.to_owned();
+            events.try_send(EgressEvent {
+                host,
+                port: 443,
+                verdict,
+            })
+        };
+        decide("fine.example", Verdict::Allowed).unwrap();
+        for _ in 0..3 {
+            decide("a.example", Verdict::DeniedByPolicy).unwrap();
+        }
+        decide("b.example", Verdict::DeniedPrivateAddress).unwrap();
+        assert_eq!(
+            blocked.next().await,
+            "Blocked: a.example:443 is not allowed."
+        );
+        let private = "Blocked: b.example:443 leads to an address that only an admin can allow.";
+        assert_eq!(blocked.left().as_deref(), Some(private));
+        assert_eq!(blocked.left(), None);
+        for index in 0..MAX_BLOCKED {
+            decide(&format!("{index}.example"), Verdict::DeniedByPolicy).unwrap();
+        }
+        let more = std::iter::from_fn(|| blocked.left()).count();
+        assert_eq!(more, MAX_BLOCKED - 2);
+        assert!(decide("late.example", Verdict::DeniedByPolicy).is_err());
     }
 }

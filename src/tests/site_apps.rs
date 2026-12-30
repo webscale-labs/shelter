@@ -41,7 +41,7 @@ use crate::server::sites::{self, Address, Content};
 use crate::server::storage::{ProjectId, SITES, Storage, read_all};
 use crate::server::{site_listener, site_previews};
 
-const APPS: Option<&str> = Some(SYSTEM);
+pub(super) const APPS: Option<&str> = Some(SYSTEM);
 const REFUSAL: &str = "This server runs no apps.";
 pub(super) const APP: &str = "[app]\n";
 
@@ -58,7 +58,7 @@ pub(super) fn apps() -> Script {
 
 impl Hosted {
     pub(super) async fn runs_apps(path: &'static str, script: Script) -> Self {
-        let h = Self::with_apps(path, script, APPS).await;
+        let h = Self::with_apps(path, script, APPS, false).await;
         h.switch(true).await.unwrap();
         h
     }
@@ -663,7 +663,7 @@ async fn what_is_no_app_leaves_the_old_deployment() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_app_for_another_system_fails() {
-    let h = Hosted::with_apps("alice/system", apps(), Some("x86_64-linux")).await;
+    let h = Hosted::with_apps("alice/system", apps(), Some("x86_64-linux"), false).await;
     h.switch(true).await.unwrap();
     let first = h.push(1, "v1", None).await;
     h.run().await;
@@ -697,7 +697,7 @@ async fn a_server_without_the_option_has_no_apps() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_trusted_runners_send_an_app_for_trunk() {
-    let h = Hosted::with_apps("alice/trust", apps(), APPS).await;
+    let h = Hosted::with_apps("alice/trust", apps(), APPS, false).await;
     let other = h.r.enroll(false).await;
     // It got the job before production went on.
     let first = h.configure(1, "a1", APP, None).await;
@@ -771,7 +771,7 @@ async fn preview(h: &Hosted) -> (u16, String) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_proposal_gets_a_preview_of_its_app() {
-    let h = Hosted::with_apps("alice/preview", apps(), APPS).await;
+    let h = Hosted::with_apps("alice/preview", apps(), APPS, false).await;
     let f = &h.r.f;
     let trunk = h.configure(1, "a1", APP, None).await;
     h.run().await;

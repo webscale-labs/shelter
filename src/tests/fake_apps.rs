@@ -8,13 +8,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use sea_orm::DatabaseConnection;
-use shelter_effects::app::{App, AppEnd, AppOutput, AppVm, Provided};
+use shelter_effects::app::{App, AppEnd, AppOutput, AppVm, Provided, TokenUse};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use crate::AppState;
-use crate::server::app_access::{self, Access, Stamp, Version};
+use crate::server::app_access::{self, Access, Consumer, Stamp, Version};
 use crate::server::secrets::SecretVault;
 use crate::server::site_apps::{Closure, Host};
 
@@ -72,6 +72,8 @@ pub(crate) struct FakeApps {
     pub failures: Failures,
     /// How long the look at who is online takes. `None` if it fails.
     pub look: Mutex<Option<Duration>>,
+    /// Whether apps have a network, if the database says what they get.
+    pub network: AtomicBool,
 }
 
 #[derive(Default)]
@@ -138,6 +140,7 @@ impl FakeApps {
             begun: Mutex::default(),
             failures: Arc::default(),
             look: Mutex::new(Some(Duration::ZERO)),
+            network: AtomicBool::new(false),
         })
     }
 
@@ -186,7 +189,10 @@ impl FakeApps {
 impl Host for FakeApps {
     async fn access(&self, app: &App, version: &Version) -> anyhow::Result<Result<Access, String>> {
         match self.database() {
-            Some(Database { db, vault }) => app_access::take(&db, &vault, app, version).await,
+            Some(Database { db, vault }) => {
+                let network = self.network.load(Ordering::SeqCst);
+                app_access::take(&db, &vault, app, version, network).await
+            }
             None => Ok(Ok(Access::default())),
         }
     }
@@ -210,7 +216,8 @@ impl Host for FakeApps {
         }
         let (print, output) = mpsc::unbounded_channel();
         if !behaviour.prints.is_empty() {
-            print.send(behaviour.prints.into()).unwrap();
+            let text = AppOutput::Text(behaviour.prints.into());
+            print.send(text).unwrap();
         }
         let vm = Arc::new(FakeVm {
             package: package.to_owned(),
@@ -226,6 +233,7 @@ impl Host for FakeApps {
             behaviour,
             machine: Mutex::new(Some(machine)),
             clients: Mutex::default(),
+            uses: Mutex::default(),
         });
         self.vms.lock().push(vm.clone());
         Ok(Arc::new(Running(vm)))
@@ -261,6 +269,13 @@ impl Host for FakeApps {
             None => Ok(true),
         }
     }
+
+    async fn record(&self, consumer: &Consumer, uses: &[TokenUse]) -> anyhow::Result<()> {
+        match self.database() {
+            Some(Database { db, .. }) => Ok(app_access::record_uses(&db, consumer, uses).await?),
+            None => Ok(()),
+        }
+    }
 }
 
 /// What a test sees of an app. The machine goes with [`Running`].
@@ -271,8 +286,8 @@ pub(crate) struct FakeVm {
     pub provided: Provided,
     /// It is one that isn't stored yet.
     pub tried: bool,
-    print: mpsc::UnboundedSender<Vec<u8>>,
-    output: tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+    print: mpsc::UnboundedSender<AppOutput>,
+    output: tokio::sync::Mutex<mpsc::UnboundedReceiver<AppOutput>>,
     ended: watch::Sender<Option<AppEnd>>,
     behaviour: Behaviour,
     started: Instant,
@@ -281,11 +296,18 @@ pub(crate) struct FakeVm {
     machine: Mutex<Option<Machine>>,
     /// The ends of the connections that the program has.
     pub clients: Mutex<Vec<UnixStream>>,
+    /// What it used of its HTTP secrets.
+    pub uses: Mutex<Vec<TokenUse>>,
 }
 
 impl FakeVm {
     pub fn print(&self, text: &str) {
-        self.print.send(text.into()).unwrap();
+        self.print.send(AppOutput::Text(text.into())).unwrap();
+    }
+
+    /// It tried to reach a host that it may not.
+    pub fn blocked(&self, line: &str) {
+        self.print.send(AppOutput::Blocked(line.into())).unwrap();
     }
 
     pub fn end(&self, end: AppEnd) {
@@ -341,7 +363,7 @@ impl AppVm for Running {
         };
         tokio::select! {
             biased;
-            Some(text) = output.recv() => AppOutput::Text(text),
+            Some(output) = output.recv() => output,
             end = ended.wait_for(Option::is_some) => {
                 AppOutput::Ended(end.unwrap().clone().unwrap())
             }
@@ -362,5 +384,9 @@ impl AppVm for Running {
             self.0.end(AppEnd::Exited(0));
         }
         self.0.go();
+    }
+
+    async fn uses(&self) -> Vec<TokenUse> {
+        self.0.uses.lock().clone()
     }
 }

@@ -20,7 +20,7 @@ use treat::axum::http::StatusCode;
 use super::fake_apps::{Behaviour, FakeVm};
 use super::objects::Objects;
 use super::runner::{app_closure, drv, output_of};
-use super::site_apps::{PRODUCTION, apps, online};
+use super::site_apps::{APPS, PRODUCTION, apps, online};
 use super::site_deployments::{Hosted, passed};
 use super::visibility::set_visibility;
 use super::{
@@ -67,7 +67,13 @@ pub(super) struct Project {
 
 impl Project {
     pub(super) async fn new(path: &'static str) -> Self {
-        let h = Hosted::runs_apps(path, apps()).await;
+        Self::on(path, false).await
+    }
+
+    /// On a server whose apps have a network, or not.
+    pub(super) async fn on(path: &'static str, network: bool) -> Self {
+        let h = Hosted::with_apps(path, apps(), APPS, network).await;
+        h.switch(true).await.unwrap();
         h.sql("UPDATE projects SET site_previews = 1").await;
         let f = &h.r.f;
         f.collaborate(&f.carol.user, Contributor, false).await;
@@ -80,7 +86,7 @@ impl Project {
     }
 
     /// The answer to alice, who saves a secret.
-    async fn try_save(&self, secret: Value) -> (StatusCode, Value) {
+    pub(super) async fn try_save(&self, secret: Value) -> (StatusCode, Value) {
         let f = &self.h.r.f;
         f.post(&f.alice, "app-secrets", secret).await
     }
@@ -703,7 +709,7 @@ async fn a_maintainer_allows_one_commit_the_secrets_that_they_were_shown() {
     let expected = |names: &[&str], allowed: &[&str]| {
         json!({
             "names": names, "hosts": [], "allowed": allowed, "allowed_hosts": [], "outsiders": ["bob"], "unknown_changes": false,
-            "private_inputs": [], "hidden_inputs": false, "untrusted_build": false,
+            "private_inputs": [], "hidden_inputs": false, "untrusted_build": false, "network": false,
         })
     };
     let nothing = [Value::Null, Value::Null];
@@ -1475,7 +1481,8 @@ async fn the_value_of_a_secret_is_no_good_in_another_row() {
         id: app.id,
         preview: true,
     };
-    let take = async || app_access::take(&f.state.db, &f.state.secrets, &app.app, &version).await;
+    let take =
+        async || app_access::take(&f.state.db, &f.state.secrets, &app.app, &version, false).await;
     let taken = take().await.unwrap().unwrap();
     assert_eq!(taken.provided.files, p.expected(true));
     for from in ["environment = 'production'", "name = 'OTHER'"] {
@@ -1626,10 +1633,17 @@ async fn an_app_starts_only_after_the_audit_log_says_what_it_gets() {
     };
     p.h.sql("DELETE FROM secret_audit_events").await;
     for _ in 0..100 {
-        let taken = app_access::take(db, &f.state.secrets, &app.app, &version(&app)).await;
+        let taken = app_access::take(db, &f.state.secrets, &app.app, &version(&app), false).await;
         taken.unwrap().unwrap();
     }
-    let taken = app_access::take(db, &f.state.secrets, &preview.app, &version(&preview)).await;
+    let taken = app_access::take(
+        db,
+        &f.state.secrets,
+        &preview.app,
+        &version(&preview),
+        false,
+    )
+    .await;
     taken.unwrap().unwrap();
     let rows = p.audit().await;
     let rows: Vec<_> = (rows.iter())
@@ -1669,8 +1683,8 @@ async fn a_start_reads_only_the_audit_log_of_today() {
         detail: String,
     }
     let p = Project::new("alice/plan").await;
-    let plan = format!("EXPLAIN QUERY PLAN {}", app_access::START_AGAIN);
-    let of = ["", "", "", "", "", ""].map(Into::into);
+    let plan = format!("EXPLAIN QUERY PLAN {}", app_access::COUNT_MORE);
+    let of = [""; 9].map(Into::into);
     let plan = Step::find_by_statement(statement(plan, of));
     let plan = plan.all(&p.h.r.f.state.db).await.unwrap();
     let plan: Vec<String> = plan.into_iter().map(|step| step.detail).collect();
@@ -1838,6 +1852,7 @@ async fn maintainers_save_the_secrets_of_apps() {
         (secret("A-B", "file", "x"), "bad_secret_name"),
         (secret("A", "ssh_key", "x"), "bad_secret_kind"),
         (secret("A", "http_header", "x\ny"), "bad_secret_value"),
+        (secret("A", "http_header", "schlüssel"), "bad_secret_value"),
         (secret("A", "file", ""), "bad_secret_value"),
     ];
     for (secret, code) in refused {
@@ -1849,7 +1864,7 @@ async fn maintainers_save_the_secrets_of_apps() {
     let refused = p.try_save(with_host).await;
     refused.refused(StatusCode::BAD_REQUEST, "hosts_not_enforced");
 
-    // The files of an environment have 16 KiB together.
+    // The secrets of an environment have 16 KiB together.
     let kib = |count: usize| "x".repeat(count << 10);
     for environment in [LIVE, TEST] {
         p.save(environment, "A", &kib(10)).await;
@@ -1858,12 +1873,15 @@ async fn maintainers_save_the_secrets_of_apps() {
     for (name, value) in [("B", format!("{}x", kib(6))), ("C", "x".to_owned())] {
         let refused = p.try_save(secret(name, "file", &value)).await;
         let refused = refused.refused(StatusCode::BAD_REQUEST, "secrets_too_large");
-        let text = "The files of previews can have at most 16 KiB together.";
+        let text = "The secrets of previews can have at most 16 KiB together.";
         assert_eq!(refused["message"], text);
     }
+    // As the log is searched for the value of an HTTP secret, too.
+    let http = p.try_save(secret("C", "http_header", "x")).await;
+    http.refused(StatusCode::BAD_REQUEST, "secrets_too_large");
+    p.save(TEST, "B", "xxxx").await;
     let http = p.try_save(secret("C", "http_header", "x")).await;
     http.expect(StatusCode::CREATED);
-    p.save(TEST, "B", "xxxx").await;
     p.save(LIVE, "A", "xxxx").await;
 
     // 32 names, each in one environment or both.
@@ -1897,6 +1915,38 @@ async fn maintainers_save_the_secrets_of_apps() {
     let environment = AppEnvironment::Preview;
     let deleted = app_access::delete(&state, &f.alice.user, f.path, environment, "A").await;
     assert!(deleted.unwrap());
+}
+
+/// The file `KEY` is in `KEY_FILE`, and the HTTP secret `KEY_FILE` would be there, too.
+#[tokio::test]
+async fn no_two_secrets_want_the_same_variable() {
+    let p = Project::new("alice/variables").await;
+    let http = |environment: &str, name: &str| {
+        json!({
+            "environment": environment, "name": name, "kind": "http_header", "headerName": null,
+            "allowedHosts": ["api.example.com"], "value": "http-value",
+        })
+    };
+    let file = |environment: &str, name: &str| {
+        json!({
+            "environment": environment, "name": name, "kind": "file", "headerName": null,
+            "allowedHosts": [], "value": "file-value",
+        })
+    };
+    let (saved, taken) = (StatusCode::CREATED, StatusCode::BAD_REQUEST);
+    p.try_save(file(TEST, "KEY")).await.expect(saved);
+    let refused = p.try_save(http(TEST, "KEY_FILE")).await;
+    refused.refused(taken, "secret_name_taken");
+    // Each environment is apart, and a file has its own variable.
+    p.try_save(http(LIVE, "KEY_FILE")).await.expect(saved);
+    p.try_save(file(TEST, "KEY_FILE")).await.expect(saved);
+    let refused = p.try_save(file(LIVE, "KEY")).await;
+    refused.refused(taken, "secret_name_taken");
+    // Nor by changing what one is.
+    let refused = p.try_save(http(TEST, "KEY_FILE")).await;
+    refused.refused(taken, "secret_name_taken");
+    p.try_save(http(TEST, "KEY")).await.expect(saved);
+    p.try_save(http(TEST, "KEY_FILE")).await.expect(saved);
 }
 
 /// With secrets of apps alone, too, a lost key is an error and not a reason for a new one.

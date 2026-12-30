@@ -47,7 +47,11 @@ const SERVER_OPTIONS = {
   "--preview-domain": "SHELTER_PREVIEW_DOMAIN",
   "--site-domain": "SHELTER_SITE_DOMAIN",
   "--apps-memory-mib": "SHELTER_APPS_MEMORY_MIB",
+  "--apps-network": "SHELTER_APPS_NETWORK",
 };
+
+/** The one that is on or off, and takes no value. */
+const SWITCH = "--apps-network";
 
 /** Splits the server options, as `--name value` or `--name=value`, from the `treat dev` options. */
 function splitServerOptions(args) {
@@ -60,6 +64,10 @@ function splitServerOptions(args) {
     const name = SERVER_OPTIONS[flag];
     if (name === undefined) {
       treat.push(arg);
+      continue;
+    }
+    if (flag === SWITCH && equals === -1) {
+      env[name] = "true";
       continue;
     }
     const value = equals === -1 ? args[(index += 1)] : arg.slice(equals + 1);

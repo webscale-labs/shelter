@@ -516,7 +516,7 @@ async fn publish(mut log: watch::Receiver<String>, host: &dyn EffectHost) {
     std::future::pending::<()>().await;
 }
 
-fn pattern(host: &str) -> anyhow::Result<HostPattern> {
+pub(crate) fn pattern(host: &str) -> anyhow::Result<HostPattern> {
     host.parse()
         .with_context(|| format!("invalid host {host:?}"))
 }

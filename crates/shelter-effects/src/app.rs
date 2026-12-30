@@ -8,6 +8,7 @@ mod runtime;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -17,6 +18,7 @@ use http_body_util::Empty;
 use hyper::{Request, StatusCode, header};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
+use shelter_proto::host_pattern::{covers, split_pattern};
 use tokio::net::UnixStream;
 use tokio::time::Instant;
 
@@ -68,6 +70,12 @@ impl App {
     }
 }
 
+/// The usual ports of PostgreSQL, PgBouncer, MySQL, SQL Server, MongoDB, and Redis without and with TLS.
+pub const DATABASE_PORTS: [u16; 7] = [5432, 6432, 3306, 1433, 27017, 6379, 6380];
+
+/// The connections that an app can have to its hosts at once. Playpen has this limit.
+pub const MAX_CONNECTIONS: u64 = 256;
+
 /// Set to `1` for the app of a preview.
 const PREVIEW: &str = "SHELTER_PREVIEW";
 
@@ -94,7 +102,7 @@ const OWN_VARIABLES: [&str; 14] = [
 ];
 
 /// The variable with the path of the file of the secret `name`.
-fn file_variable(name: &str) -> String {
+pub fn file_variable(name: &str) -> String {
     format!("{name}_FILE")
 }
 
@@ -121,6 +129,104 @@ pub struct Provided {
     pub preview: bool,
     /// Its secrets by name. Each is a file in the memory of the virtual machine.
     pub files: BTreeMap<String, String>,
+    /// Its HTTP secrets. Their values stay on the host.
+    pub tokens: Vec<Token>,
+    /// All that it can reach. Without one, it has no network.
+    pub hosts: Vec<Reachable>,
+}
+
+/// An HTTP secret. The program has the placeholder in the variable `name`. The proxy on the host puts the value
+/// in its place, in the `header` of requests to its hosts, and only over TLS.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Token {
+    pub name: String,
+    pub header: String,
+    pub placeholder: String,
+    pub value: String,
+    /// The canonical patterns of the hosts that may get it.
+    pub hosts: Vec<String>,
+}
+
+/// A host that an app can reach.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reachable {
+    /// An exact name or address, with an optional port. Without one, it is for 80 and 443.
+    pub host: String,
+    /// Whether it may lead to a private address.
+    pub allow_private: bool,
+}
+
+impl Token {
+    /// Those of `hosts` that get the value, each with its port. It opens none itself. The ports of databases get
+    /// none, as no one speaks HTTP there, and neither does 80, where it wouldn't be encrypted.
+    pub fn destinations(&self, hosts: &[Reachable]) -> BTreeSet<String> {
+        let destination = |reachable: &Reachable| {
+            let (name, port) = split_pattern(&reachable.host);
+            let port = port.unwrap_or(443);
+            let is_for_it = self.hosts.iter().any(|own| covers(own, name, port));
+            let bracketed = match name.contains(':') {
+                true => format!("[{name}]:{port}"),
+                false => format!("{name}:{port}"),
+            };
+            (is_for_it && port != 80 && !DATABASE_PORTS.contains(&port)).then_some(bracketed)
+        };
+        hosts.iter().filter_map(destination).collect()
+    }
+}
+
+/// How often the value of an HTTP secret went to a host since the app started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenUse {
+    pub name: String,
+    /// With its port.
+    pub host: String,
+    pub count: u64,
+}
+
+/// Where the virtual machines of Azure ask the service that manages them. It is no private address.
+const AZURE: Ipv4Addr = Ipv4Addr::new(168, 63, 129, 16);
+
+/// The addresses that this machine has now, and that of the service that manages it. A public one that the network
+/// in front of it translates is none of them, as the machine doesn't know that.
+#[cfg(target_os = "linux")]
+fn addresses_of_host() -> std::io::Result<Vec<IpAddr>> {
+    let mut first = std::ptr::null_mut();
+    // SAFETY: it sets `first` to a list that is valid until `freeifaddrs`, or fails.
+    if unsafe { libc::getifaddrs(&mut first) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut addresses = vec![AZURE.into()];
+    let mut next = first;
+    // SAFETY: the list ends with a null pointer. An address is null, or has the type that its family says.
+    while let Some(interface) = unsafe { next.as_ref() } {
+        next = interface.ifa_next;
+        let Some(address) = (unsafe { interface.ifa_addr.as_ref() }) else {
+            continue;
+        };
+        let pointer = interface.ifa_addr;
+        match i32::from(address.sa_family) {
+            libc::AF_INET => {
+                let address = unsafe { *pointer.cast::<libc::sockaddr_in>() };
+                let bits = u32::from_be(address.sin_addr.s_addr);
+                addresses.push(Ipv4Addr::from(bits).into());
+            }
+            libc::AF_INET6 => {
+                let address = unsafe { *pointer.cast::<libc::sockaddr_in6>() };
+                addresses.push(IpAddr::from(address.sin6_addr.s6_addr));
+            }
+            _ => {}
+        }
+    }
+    // SAFETY: nothing of the list is used after this.
+    unsafe { libc::freeifaddrs(first) };
+    Ok(addresses)
+}
+
+/// Whether `address` leads to this machine, or to the service that manages it, although it may look public.
+pub fn is_of_host(address: IpAddr) -> bool {
+    let address = address.to_canonical();
+    // Only its own ones can be bound.
+    address == AZURE || UdpSocket::bind((address, 0)).is_ok()
 }
 
 impl fmt::Debug for Provided {
@@ -128,7 +234,19 @@ impl fmt::Debug for Provided {
         f.debug_struct("Provided")
             .field("preview", &self.preview)
             .field("files", &self.files.keys())
+            .field("tokens", &self.tokens)
+            .field("hosts", &self.hosts)
             .finish()
+    }
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Token")
+            .field("name", &self.name)
+            .field("header", &self.header)
+            .field("hosts", &self.hosts)
+            .finish_non_exhaustive()
     }
 }
 
@@ -145,12 +263,17 @@ pub trait AppVm: Send + Sync {
     /// Asks the program to end, and kills the VM when it did or after 5 seconds. Returns when nothing of
     /// the app is left on the host. Whoever reads the output goes on reading meanwhile.
     async fn stop(&self);
+
+    /// What it used of its HTTP secrets since it started, also after [`Self::stop`].
+    async fn uses(&self) -> Vec<TokenUse>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppOutput {
     /// Standard output or errors, in no fixed pieces and with any bytes.
     Text(Vec<u8>),
+    /// It tried to reach a host that it may not, as this line says to people. The program picked the name.
+    Blocked(String),
     /// All output came before. Every later question gets the same answer.
     Ended(AppEnd),
 }
@@ -279,6 +402,9 @@ mod tests {
             std::future::pending().await
         }
         async fn stop(&self) {}
+        async fn uses(&self) -> Vec<TokenUse> {
+            Vec::new()
+        }
     }
 
     async fn ask(
@@ -335,9 +461,71 @@ mod tests {
         let provided = Provided {
             preview: true,
             files: [("KEY".to_owned(), "hunter2".to_owned())].into(),
+            tokens: vec![token(&["api.example.com"])],
+            hosts: Vec::new(),
         };
         let text = format!("{provided:?}");
-        assert!(text.contains("KEY") && !text.contains("hunter2"), "{text}");
+        assert!(text.contains("KEY") && text.contains("STRIPE"), "{text}");
+        for hidden in ["hunter2", "shlsec_", "real-value"] {
+            assert!(!text.contains(hidden), "{text}");
+        }
+    }
+
+    fn token(hosts: &[&str]) -> Token {
+        Token {
+            name: "STRIPE".into(),
+            header: "authorization".into(),
+            placeholder: "shlsec_x".into(),
+            value: "real-value".into(),
+            hosts: hosts.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    #[test]
+    fn an_http_secret_goes_only_to_its_own_hosts_that_the_app_reaches() {
+        let reached = [
+            "api.example.com",
+            "api.example.com:8443",
+            "api.example.com:80",
+            "db.example.com:5432",
+            "other.example.org",
+            "[2606:4700::1111]",
+        ];
+        let reached = reached.map(|host| Reachable {
+            host: host.into(),
+            allow_private: false,
+        });
+        let goes = |own: &[&str]| Vec::from_iter(token(own).destinations(&reached));
+        assert_eq!(goes(&["api.example.com"]), ["api.example.com:443"]);
+        assert_eq!(goes(&["api.example.com:443"]), ["api.example.com:443"]);
+        assert_eq!(goes(&["api.example.com:8443"]), ["api.example.com:8443"]);
+        assert_eq!(goes(&["*.example.com"]), ["api.example.com:443"]);
+        assert_eq!(goes(&["[2606:4700::1111]"]), ["[2606:4700::1111]:443"]);
+        // Never unencrypted, never to a database, and it opens no host.
+        for own in [
+            "api.example.com:80",
+            "db.example.com:5432",
+            "db.example.com",
+            "new.example.com",
+        ] {
+            assert_eq!(goes(&[own]), [""; 0], "{own}");
+        }
+        assert!(token(&["api.example.com"]).destinations(&[]).is_empty());
+    }
+
+    #[test]
+    fn some_public_addresses_are_of_this_machine() {
+        for own in [
+            "127.0.0.1",
+            "::ffff:127.0.0.1",
+            "168.63.129.16",
+            "::ffff:168.63.129.16",
+        ] {
+            assert!(is_of_host(own.parse().unwrap()), "{own}");
+        }
+        for other in ["1.1.1.1", "168.63.129.17", "2606:4700::1111"] {
+            assert!(!is_of_host(other.parse().unwrap()), "{other}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -32,8 +32,8 @@ tokio.workspace = true
 tracing.workspace = true
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-playpen = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "a1b245200d280461a6936215d2ef12e802e6a1fa" }
-playpen-nix = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "a1b245200d280461a6936215d2ef12e802e6a1fa" }
+playpen = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "42a91964de9f86eeb330db813b170c7003ec6a69" }
+playpen-nix = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "42a91964de9f86eeb330db813b170c7003ec6a69" }
 
 [dev-dependencies]
 shelter-testing.workspace = true

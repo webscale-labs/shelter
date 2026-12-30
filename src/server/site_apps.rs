@@ -38,7 +38,8 @@ use sea_orm::DatabaseConnection;
 ))]
 use shelter_effects::app::AppRuntime;
 use shelter_effects::app::{
-    App, AppEnd, AppOutput, AppVm, PLACE_MIB, Provided, START_LIMIT, healthy,
+    App, AppEnd, AppOutput, AppVm, MAX_CONNECTIONS, PLACE_MIB, Provided, START_LIMIT, TokenUse,
+    healthy,
 };
 use shelter_effects::{Cgroups, Mask};
 use shelter_proto::pack::DEFAULT_COMPRESSION_LEVEL;
@@ -52,14 +53,14 @@ use tokio::time::{Instant, timeout_at};
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 use tokio_util::io::{StreamReader, SyncIoBridge};
-use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
+use tokio_util::sync::{CancellationToken, DropGuard, WaitForCancellationFutureOwned};
 
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 use crate::server::app_access;
-use crate::server::app_access::{Access, Stamp, Version};
+use crate::server::app_access::{Access, Consumer, Stamp, Version};
 use crate::server::background::Background;
 use crate::server::ci_cache::blocking;
 use crate::server::nar::{NarEvent, NarNode, NarReader};
@@ -92,6 +93,11 @@ pub struct AppArgs {
         value_parser = clap::value_parser!(u32).range(768..)
     )]
     apps_memory_mib: Option<u32>,
+
+    /// Let apps reach the hosts that the settings of their project allow, from the address of this server.
+    /// Without this option, they have no network. It does nothing without `--apps-memory-mib`.
+    #[arg(long, env = "SHELTER_APPS_NETWORK")]
+    pub apps_network: bool,
 }
 
 impl AppArgs {
@@ -115,6 +121,9 @@ pub(super) const CHECK: Duration = Duration::from_secs(5);
 
 /// An app stops when no byte went to or from it for this long. An open connection alone is no use of it.
 const IDLE: Duration = Duration::from_secs(15 * 60);
+
+/// How often the audit log gets what the running apps used of their HTTP secrets.
+const RECORD: Duration = Duration::from_secs(60);
 
 /// How long an app that stops may go on with its open requests.
 const GRACE: Duration = Duration::from_secs(10);
@@ -203,6 +212,9 @@ pub trait Host: Send + Sync {
     /// Whether the app would get now what `stamp` says.
     async fn is_current(&self, app: &App, version: &Version, stamp: &Stamp)
     -> anyhow::Result<bool>;
+
+    /// Adds `uses` to the audit log: [`record_uses`](crate::server::app_access::record_uses).
+    async fn record(&self, consumer: &Consumer, uses: &[TokenUse]) -> anyhow::Result<()>;
 }
 
 /// Why there is no connection to an app.
@@ -244,7 +256,30 @@ pub struct Status {
 pub struct Apps {
     /// The one Nix system that it runs programs of.
     pub(crate) system: &'static str,
+    /// Whether they can reach the hosts that their projects allow.
+    network: bool,
     inner: Arc<Inner>,
+}
+
+/// Whether this server gives its `apps`, if it runs some, a network.
+pub fn has_network(apps: Option<&Apps>) -> bool {
+    apps.is_some_and(|apps| apps.network)
+}
+
+/// The memory that the proxy of this process takes at most for the connections of one app, in MiB. That is what it
+/// took with [`MAX_CONNECTIONS`] to the host of an HTTP secret, large headers and bodies, and nobody who read the
+/// answers.
+const PROXY_MIB: u32 = 170;
+
+/// The memory that so many apps may take, in MiB: their places, and with a `network` the proxy.
+pub fn memory_mib(places: u32, network: bool) -> u64 {
+    let proxy = if network { PROXY_MIB } else { 0 };
+    u64::from(places) * u64::from(PLACE_MIB + proxy)
+}
+
+/// The files that the connections of so many apps to their hosts have open at most: two for each.
+pub fn network_files(places: u32) -> u64 {
+    u64::from(places) * MAX_CONNECTIONS * 2
 }
 
 struct Inner {
@@ -554,6 +589,8 @@ impl Drop for Waits<'_> {
 struct Output {
     log: Log,
     mask: Mask,
+    /// For the names of hosts, which the proxy writes in lower case.
+    names: Mask,
 }
 
 impl Drop for Output {
@@ -568,21 +605,86 @@ struct Booted {
     vm: Arc<dyn AppVm>,
     /// Ends with the program.
     output: Fuse<BoxFuture<'static, AppEnd>>,
+    /// `None` if it has no HTTP secrets.
+    recording: Option<Recording>,
+}
+
+/// Writes what an app uses of its HTTP secrets to the audit log. Once this is dropped, it does so a last time.
+struct Recording {
+    ended: DropGuard,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Recording {
+    fn new(host: Arc<dyn Host>, vm: Arc<dyn AppVm>, consumer: Consumer) -> Self {
+        let ended = CancellationToken::new();
+        let guard = ended.clone().drop_guard();
+        // A task, as a transaction that was dropped halfway may be there or not.
+        let task = tokio::spawn(async move {
+            let mut written: Vec<TokenUse> = Vec::new();
+            loop {
+                let is_last = tokio::time::timeout(RECORD, ended.cancelled())
+                    .await
+                    .is_ok();
+                let uses = vm.uses().await;
+                let new = uses.iter().filter_map(|used| {
+                    let before = (written.iter())
+                        .find(|before| (&before.name, &before.host) == (&used.name, &used.host));
+                    let count = used.count - before.map_or(0, |before| before.count);
+                    (count > 0).then(|| TokenUse {
+                        count,
+                        ..used.clone()
+                    })
+                });
+                let new: Vec<TokenUse> = new.collect();
+                if !new.is_empty() {
+                    match host.record(&consumer, &new).await {
+                        Ok(()) => written = uses,
+                        // They count again the next time.
+                        Err(error) => {
+                            tracing::error!(?consumer, uses = ?new, "could not record what an app used: {error:#}");
+                        }
+                    }
+                }
+                if is_last {
+                    return;
+                }
+            }
+        });
+        Self { ended: guard, task }
+    }
+
+    async fn end(self) {
+        drop(self.ended);
+        if let Err(error) = self.task.await {
+            tracing::error!("the count of what an app used ended: {error}");
+        }
+    }
 }
 
 impl Booted {
-    /// The `log` gets the output through the `mask`, but the lines of Shelter without it, so that none
+    /// The `log` gets the output without the `secrets`, but the lines of Shelter as they are, so that none
     /// comes between the parts of a secret.
-    fn new(vm: Arc<dyn AppVm>, log: Log, mask: Mask) -> Self {
+    ///
+    /// Each search takes memory, so only an app that `has_hosts` gets the one in the lines about hosts.
+    fn new(vm: Arc<dyn AppVm>, log: Log, secrets: &[&str], has_hosts: bool) -> Self {
+        let lower = secrets.iter().filter(|_| has_hosts);
+        let lower: Vec<String> = lower.map(|value| value.to_lowercase()).collect();
+        let names = lower.iter().map(String::as_str);
         let output = {
             let vm = vm.clone();
-            let mut output = Output { log, mask };
+            let mut output = Output {
+                log,
+                mask: Mask::new(secrets.iter().copied()),
+                names: Mask::new(names),
+            };
             async move {
                 loop {
                     match vm.next_output().await {
                         AppOutput::Text(text) => {
                             output.mask.push(&text, |text| output.log.push(text))
                         }
+                        AppOutput::Blocked(line) => output.log.line(&output.names.whole(&line)),
                         AppOutput::Ended(end) => return end,
                     }
                 }
@@ -591,6 +693,7 @@ impl Booted {
         Self {
             vm,
             output: output.boxed().fuse(),
+            recording: None,
         }
     }
 
@@ -617,6 +720,9 @@ impl Booted {
         }
         // Drops the [`Output`].
         self.output = Fuse::terminated();
+        if let Some(recording) = self.recording.take() {
+            recording.end().await;
+        }
     }
 }
 
@@ -653,6 +759,7 @@ impl Apps {
     ) -> Self {
         Self {
             system,
+            network: false,
             inner: Arc::new(Inner {
                 host,
                 background,
@@ -662,6 +769,11 @@ impl Apps {
                 changed: watch::Sender::new(()),
             }),
         }
+    }
+
+    /// The same, and with `network` they reach the hosts that their projects allow. The host has to know it, too.
+    pub fn with_network(self, network: bool) -> Self {
+        Self { network, ..self }
     }
 
     /// Stops apps that are idle or may not go on, until the server stops.
@@ -746,7 +858,7 @@ impl Apps {
         let tried = async {
             let access = inner.access(app, version, deadline).await?;
             let runs = async {
-                let booted = inner.boot(app, package, closure, &access.provided, &log, deadline);
+                let booted = inner.boot(app, package, closure, &access, &log, deadline);
                 let mut booted = booted.await?;
                 drop(turn);
                 let healthy = booted.healthy(app, deadline).await;
@@ -979,7 +1091,7 @@ impl Inner {
         let access = access.map_err(Failure::Failed)?;
         // From now on it stops once it would get something else.
         if let Some(live) = self.state.lock().live_of(deployed.id, live.ticket) {
-            live.stamp = access.stamp;
+            live.stamp = access.stamp.clone();
         }
         for note in &access.notes {
             log.line(note);
@@ -988,7 +1100,7 @@ impl Inner {
             project: deployed.project,
             nar_id: deployed.nar_id.clone(),
         };
-        let booted = self.boot(app, package, closure, &access.provided, log, deadline);
+        let booted = self.boot(app, package, closure, &access, log, deadline);
         let booted = booted.await.map_err(Failure::Failed)?;
         Ok((place, turn, booted, deadline))
     }
@@ -1025,23 +1137,39 @@ impl Inner {
         }
     }
 
-    /// Starts the program with what is `provided`. The error is for people.
+    /// Starts the program with what it gets. The error is for people.
     async fn boot(
         &self,
         app: &App,
         package: &str,
         closure: Closure,
-        provided: &Provided,
+        access: &Access,
         log: &Log,
         deadline: Instant,
     ) -> Result<Booted, String> {
+        let provided = &access.provided;
         let start = self.host.start(app, package, closure, provided);
         let started = timeout_at(deadline, start).await;
         let started = started.unwrap_or_else(|_| Err(anyhow::anyhow!("it took too long")));
         match started {
             Ok(vm) => {
-                let mask = Mask::new(provided.files.values().map(String::as_str));
-                Ok(Booted::new(vm, log.clone(), mask))
+                // A host can send the value of an HTTP secret back.
+                let tokens = provided.tokens.iter().map(|token| &token.value);
+                let secrets = provided.files.values().chain(tokens);
+                let secrets: Vec<&str> = secrets.map(String::as_str).collect();
+                let mut booted = Booted::new(
+                    vm.clone(),
+                    log.clone(),
+                    &secrets,
+                    !provided.hosts.is_empty(),
+                );
+                if let Some(consumer) = &access.consumer
+                    && !provided.tokens.is_empty()
+                {
+                    let host = self.host.clone();
+                    booted.recording = Some(Recording::new(host, vm, consumer.clone()));
+                }
+                Ok(booted)
             }
             Err(error) => {
                 tracing::error!(package, "could not start an app: {error:#}");
@@ -1380,6 +1508,7 @@ pub struct MicroVms {
     storage: Arc<Storage>,
     db: DatabaseConnection,
     vault: Arc<SecretVault>,
+    network: bool,
 }
 
 #[cfg(all(
@@ -1403,7 +1532,13 @@ impl MicroVms {
             storage,
             db,
             vault,
+            network: false,
         })
+    }
+
+    /// With `network`, they reach the hosts that their projects allow.
+    pub fn with_network(self, network: bool) -> Self {
+        Self { network, ..self }
     }
 }
 
@@ -1414,7 +1549,7 @@ impl MicroVms {
 #[async_trait]
 impl Host for MicroVms {
     async fn access(&self, app: &App, version: &Version) -> anyhow::Result<Result<Access, String>> {
-        app_access::take(&self.db, &self.vault, app, version).await
+        app_access::take(&self.db, &self.vault, app, version, self.network).await
     }
 
     async fn start(
@@ -1462,6 +1597,10 @@ impl Host for MicroVms {
     ) -> anyhow::Result<bool> {
         Ok(app_access::is_current(&self.db, app, version, stamp).await?)
     }
+
+    async fn record(&self, consumer: &Consumer, uses: &[TokenUse]) -> anyhow::Result<()> {
+        Ok(app_access::record_uses(&self.db, consumer, uses).await?)
+    }
 }
 
 /// Elsewhere there are no virtual machines, so no apps.
@@ -1486,6 +1625,10 @@ impl MicroVms {
         _: Arc<SecretVault>,
     ) -> anyhow::Result<Self> {
         bail!("Apps require x86_64 or aarch64 Linux")
+    }
+
+    pub fn with_network(self, _: bool) -> Self {
+        self
     }
 }
 
@@ -1516,6 +1659,10 @@ impl Host for MicroVms {
     async fn is_current(&self, _: &App, _: &Version, _: &Stamp) -> anyhow::Result<bool> {
         match *self {}
     }
+
+    async fn record(&self, _: &Consumer, _: &[TokenUse]) -> anyhow::Result<()> {
+        match *self {}
+    }
 }
 
 #[cfg(test)]
@@ -1541,8 +1688,8 @@ mod tests {
             let closure = Closure::Sent(PathBuf::new());
             let provided = Provided::default();
             let started = host.start(&app, "app", closure, &provided);
-            let mask = Mask::new(["hunter2-hunter2"]);
-            let booted = Booted::new(started.await.unwrap(), log.clone(), mask);
+            let secrets = ["hunter2-hunter2"];
+            let booted = Booted::new(started.await.unwrap(), log.clone(), &secrets, false);
             (booted, host.last())
         };
         // Until it is healthy, and with what it printed before.
@@ -1619,6 +1766,18 @@ mod tests {
         }
         let off = parse(&[&sites, &ci]).unwrap().apps;
         assert_eq!(off.places(&Cgroups::Off, false).unwrap(), None);
+        // Whoever takes the memory away to stop all apps may forget this one.
+        for rest in [
+            &[&["--apps-network"][..], &sites, &ci][..],
+            &[&["--apps-network"]],
+        ] {
+            let off = parse(rest).unwrap().apps;
+            assert_eq!(off.places(&Cgroups::SelfGroup, false).unwrap(), None);
+        }
+        assert!(!parse(&[memory, &sites, &ci]).unwrap().apps.apps_network);
+        let network = [memory, &["--apps-network"], &sites, &ci];
+        assert!(parse(&network).unwrap().apps.apps_network);
+        assert_eq!((memory_mib(8, false), memory_mib(8, true)), (6144, 8 * 938));
         for (memory, places) in [("768", 1), ("1535", 1), ("6144", 8)] {
             let memory = format!("--apps-memory-mib={memory}");
             let on = parse(&[&[&memory], &sites, &ci]).unwrap().apps;

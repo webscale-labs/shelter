@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use sea_orm::ConnectionTrait as _;
@@ -99,19 +100,21 @@ impl Hosted {
     }
 
     pub(super) async fn with(path: &'static str, script: Script) -> Self {
-        Self::with_apps(path, script, None).await
+        Self::with_apps(path, script, None, false).await
     }
 
     pub(super) async fn with_apps(
         path: &'static str,
         script: Script,
         system: Option<&'static str>,
+        network: bool,
     ) -> Self {
         let mut f = ProjectFixture::new(path).await;
         let apps = FakeApps::of(&f.state);
+        apps.network.store(network, Ordering::SeqCst);
         f.state.apps = system.map(|system| {
             let background = f.state.background.clone();
-            Apps::new(system, 4, apps.clone(), background)
+            Apps::new(system, 4, apps.clone(), background).with_network(network)
         });
         let listener = hosting(&mut f).await;
         let (mut web, _, context) = super::auth::signed_in_leah(&f.store).await;

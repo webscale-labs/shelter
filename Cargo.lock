@@ -4985,7 +4985,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 [[package]]
 name = "playpen"
 version = "0.1.0"
-source = "git+ssh://git@github.com/webscale-labs/playpen.git?rev=a1b245200d280461a6936215d2ef12e802e6a1fa#a1b245200d280461a6936215d2ef12e802e6a1fa"
+source = "git+ssh://git@github.com/webscale-labs/playpen.git?rev=42a91964de9f86eeb330db813b170c7003ec6a69#42a91964de9f86eeb330db813b170c7003ec6a69"
 dependencies = [
  "bytes",
  "http",
@@ -5009,7 +5009,7 @@ dependencies = [
 [[package]]
 name = "playpen-nix"
 version = "0.1.0"
-source = "git+ssh://git@github.com/webscale-labs/playpen.git?rev=a1b245200d280461a6936215d2ef12e802e6a1fa#a1b245200d280461a6936215d2ef12e802e6a1fa"
+source = "git+ssh://git@github.com/webscale-labs/playpen.git?rev=42a91964de9f86eeb330db813b170c7003ec6a69#42a91964de9f86eeb330db813b170c7003ec6a69"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -5028,7 +5028,7 @@ dependencies = [
 [[package]]
 name = "playpen-proto"
 version = "0.1.0"
-source = "git+ssh://git@github.com/webscale-labs/playpen.git?rev=a1b245200d280461a6936215d2ef12e802e6a1fa#a1b245200d280461a6936215d2ef12e802e6a1fa"
+source = "git+ssh://git@github.com/webscale-labs/playpen.git?rev=42a91964de9f86eeb330db813b170c7003ec6a69#42a91964de9f86eeb330db813b170c7003ec6a69"
 dependencies = [
  "serde",
  "serde_json",

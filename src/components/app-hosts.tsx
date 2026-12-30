@@ -71,7 +71,9 @@ export function AppHosts({ path }: { path: string }) {
       <div className="grid gap-1">
         <h3 className="text-label font-semibold">Hosts of the app</h3>
         <p className="text-caption text-muted-foreground">
-          This server gives apps no network yet, so a version that needs a host allowed for production fails.
+          {settings.data && (settings.data.network
+            ? "The app reaches these hosts and no others. HTTP secrets go only to hosts that are in this list, too."
+            : "This server gives apps no network, so a version that needs a host allowed for production fails.")}
         </p>
       </div>
       {settings.error && <SettingsError>The hosts could not be loaded: {settings.error}</SettingsError>}

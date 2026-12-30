@@ -25,7 +25,8 @@ pub struct Model {
     pub port: i32,
     /// Lowercase header name (HTTP), `"ssh_sign"` (SSH agent), `"file_mount"` (File secret), or
     /// `"use_unknown"`: a run had it that never said what it used. `"app_start"`: an app got it, with a row for
-    /// each day, commit and environment. `"secret_set"`, `"secret_replaced"` and `"secret_deleted"`: `actor_id`
+    /// each day, commit and environment. `"app_use"`: requests of an app to `host` got its value, counted in the same
+    /// way. `"secret_set"`, `"secret_replaced"` and `"secret_deleted"`: `actor_id`
     /// did that. `"preview_allowed"` and `"preview_withdrawn"`: they allowed it for the preview of `commit_id`, or
     /// took that back. `"host_allowed"`, `"private_host_allowed"` and `"host_removed"`: they changed `host` of the
     /// apps, and the second one says that it may lead to private addresses.

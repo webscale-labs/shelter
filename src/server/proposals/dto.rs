@@ -308,6 +308,8 @@ pub struct PreviewData {
     pub hidden_inputs: bool,
     /// A runner built it that may have no secrets. Then nobody can allow it.
     pub untrusted_build: bool,
+    /// Whether this server gives apps a network. Without one, they reach none of the `hosts`.
+    pub network: bool,
 }
 
 /// A preview of the head that waits for a maintainer, or failed.

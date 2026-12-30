@@ -112,6 +112,28 @@ fn answer(mut stream: TcpStream) -> std::io::Result<()> {
             let reached = TcpStream::connect((Ipv4Addr::LOCALHOST, number() as u16));
             stream.write_all(whole("200 OK", &format!("{}\n", reached.is_ok())).as_bytes())
         }
+        // What the proxy says to a request for this `host:port`, with the HTTP secret `STRIPE`.
+        "/proxy" => {
+            let mut proxy = TcpStream::connect((Ipv4Addr::LOCALHOST, 3128))?;
+            let token = std::env::var("STRIPE").unwrap_or_default();
+            write!(
+                proxy,
+                "GET http://{value}/ HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            )?;
+            let mut said = String::new();
+            proxy.read_to_string(&mut said)?;
+            stream.write_all(whole("200 OK", &said).as_bytes())
+        }
+        // Holds a tunnel to this `host:port` open. Answers with what the proxy says.
+        "/tunnel" => {
+            let mut proxy = TcpStream::connect((Ipv4Addr::LOCALHOST, 3128))?;
+            write!(proxy, "CONNECT {value} HTTP/1.1\r\nHost: {value}\r\n\r\n")?;
+            let mut said = [0; 1024];
+            let read = proxy.read(&mut said)?;
+            proxy.write_all(b"through the tunnel")?;
+            std::mem::forget(proxy);
+            stream.write_all(whole("200 OK", &String::from_utf8_lossy(&said[..read])).as_bytes())
+        }
         // This many bytes to standard output, as fast as it takes them.
         "/print" => {
             let line = [b"x".repeat(1023), b"\n".to_vec()].concat();

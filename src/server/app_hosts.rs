@@ -12,7 +12,9 @@
 //! this server's own, unless `allow_private` is set. With it, the name may lead to any private address, also to this server itself or to
 //! the metadata of a cloud. Whoever controls its DNS decides that.
 //!
-//! No app has a network yet.
+//! Playpen's proxy does that at each connection, for private addresses, those that this server had when the app
+//! started, and `168.63.129.16`. A public address that only the network in front of the server translates is
+//! unknown to it.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -21,6 +23,7 @@ use sea_orm::{
     ActiveModelTrait as _, ColumnTrait as _, EntityTrait as _, IntoActiveModel as _,
     QueryFilter as _, QueryOrder as _, Set,
 };
+use shelter_effects::app::{DATABASE_PORTS, is_of_host};
 use shelter_proto::host_pattern::{canonical_host_pattern, split_pattern};
 use treat::extract::Extract;
 
@@ -41,9 +44,6 @@ use crate::server::typeid::ProjectAppHostId;
 const MAX_HOSTS: usize = 32;
 
 const WEB_PORTS: [u16; 2] = [80, 443];
-
-/// The usual ports of PostgreSQL, PgBouncer, MySQL, SQL Server, MongoDB, and Redis without and with TLS.
-const DATABASE_PORTS: [u16; 7] = [5432, 6432, 3306, 1433, 27017, 6379, 6380];
 
 /// What is wrong with a host that an app names, or that someone allows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,12 +94,12 @@ fn has_admin_port(host: &str) -> bool {
     other_port(host).is_some_and(|port| !DATABASE_PORTS.contains(&port))
 }
 
-/// Whether `host`, one of [`app_host`], leads to a private address for sure. For any other name, only the
+/// Whether `host`, one of [`app_host`], leads to a private address, or to one of this server, for sure. For any other name, only the
 /// connection can tell.
 fn is_private(host: &str) -> bool {
     let (name, _) = split_pattern(host);
     match name.parse() {
-        Ok(address) => !is_public(address),
+        Ok(address) => !is_public(address) || is_of_host(address),
         Err(_) => name == "localhost" || name.ends_with(".localhost"),
     }
 }
@@ -344,6 +344,8 @@ pub struct AppHosts {
     pub hosts: Vec<AppHostSummary>,
     /// The viewer is a server admin, who may allow each port and private addresses.
     pub can_allow_all: bool,
+    /// Whether this server gives apps a network.
+    pub network: bool,
 }
 
 #[treat::rpc(browser)]
@@ -356,6 +358,7 @@ pub async fn app_hosts(
     Ok(AppHosts {
         hosts: list(state, viewer, &path).await?,
         can_allow_all: viewer.is_admin,
+        network: site_apps::has_network(state.apps.as_ref()),
     })
 }
 

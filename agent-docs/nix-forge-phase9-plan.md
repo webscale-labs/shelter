@@ -966,7 +966,7 @@ Each one can land by itself. Without the option nothing changes for a project. N
 
 ### 3. Secrets and hosts
 
-Built: `file` secrets, in `app_access.rs`, and the lists of hosts, in `app_hosts.rs`. No app has a network yet.
+Built: secrets, in `app_access.rs`, the lists of hosts, in `app_hosts.rs`, and the network, in `shelter_effects::app`. That needs `--apps-network`, off by default.
 
 * `shelter.toml` names them, and the settings have a value for each environment, production and preview, in `project_app_secrets`. Nothing falls back from one to the other. Effects and input fetches keep `project_secrets`, so no query can mix them up.
 * `take` is the only code that reads the values. It does so in the transaction that writes the audit log, so nothing starts without the row. A value is encrypted for its project, environment and name, so it is no good in another row.
@@ -981,17 +981,21 @@ Built: `file` secrets, in `app_access.rs`, and the lists of hosts, in `app_hosts
   * An entry is an exact name or address in the form of `canonical_host_pattern`. Without a port it is for 80 and 443. An app gets a host only if the entry is the same text: nothing guesses that `x:443` is a part of `x`.
   * A maintainer may allow 80, 443 and the ports of databases (`DATABASE_PORTS`). Other ports, and private addresses, take a server admin. Each save is judged by who makes it alone, without a look at the entry that is there, so replacing one can't make more of it.
   * A name is not looked up when it is saved. That would promise nothing, as it can lead elsewhere when the app connects. So the connection has to refuse a private address, unless `allow_private` is set. Only an address, `localhost` and names below that are refused when they are saved.
-  * No version goes online in production, by a deploy or a rollback, if neither environment has a host that it names. One that only previews have is no reason: it starts without, and its log says so. `put_online` stores which ones production lacked (`lacked_hosts`). A later start is refused only for a host that production has lost since, so what previews have can't take production offline. One that production has fails with "This server gives apps no network." until there is one.
+  * No version goes online in production, by a deploy or a rollback, if neither environment has a host that it names. One that only previews have is no reason: it starts without, and its log says so. `put_online` stores which ones production lacked (`lacked_hosts`). A later start is refused only for a host that production has lost since, so what previews have can't take production offline. One that production has fails with "This server gives apps no network." without the option. `take` removes each host that it gives from `lacked_hosts`, as the app had it from then on.
 * Each run has a stamp, the IDs and versions of the secrets that it got, and the IDs of its hosts with whether they may be private. The query every 5 seconds asks what the app would get now, and stops it if that is something else. So no change of a secret, host, role, ban or input needs code of its own.
-* The files of each environment have at most 16 KiB, checked when they are saved. The mask takes about 250 bytes of the server's memory for each, so at most 4 MiB for each app that runs. The place of an app doesn't count them.
+* **Network.** `Network::None` without hosts, else Playpen's proxy with exactly the hosts that `take` gave. Each goes into `allow`, or into `allow_private_hosts` if it may be private, never `allow_private` for all.
+  * At the connection, Playpen's rule for private addresses counts, not the one of `app_hosts.rs`. That one is stricter for NAT64 and 6to4, so a server behind NAT64 couldn't reach hosts that only have IPv4.
+  * The server's own addresses, also public ones, and Azure's internal `168.63.129.16` are refused like private ones, unless an admin allowed the host with private addresses. Each start reads them from the interfaces and gives them to the proxy as `deny_addresses`, which counts for whatever name leads there. A public address that a cloud translates is on no interface, so the server can't know it.
+  * An HTTP secret gets a rule for each host of the app that its own patterns cover (`Token::destinations`), never for port 80 or one of a database. A rule makes the proxy open the program's TLS there, so no other protocol works on that port.
+  * The variable `A_FILE` belongs to the file `A`, so an HTTP secret of that name is refused when either is saved.
+  * The log gets each refused host once. The program picks that name, so the line goes through a mask of its own, in lower case, as the proxy writes names so.
+  * The uses go to the audit log every minute and after the end, as `app_use`, one row for each day, commit, environment, secret and host. A task does that, so that a cancelled start can't count twice.
+  * **Memory.** The proxy runs in the server, outside the cgroup of the app. With 256 connections to the host of an HTTP secret it took 170 MiB (`PROXY_MIB`), which the sum at the start counts for each place. Plain `http://` requests took about 120 MiB, and tunnels 5 MiB. Nothing limits the processors that it takes.
+* The secrets of each environment have at most 16 KiB, checked when they are saved. A mask takes up to 300 bytes of the server's memory for each, so at most 5 MiB for each app that runs. One with hosts has a second mask for their names. The place of an app doesn't count them.
 
 Next:
 
-* Network through `EgressPolicy`, as for effects, to the hosts that `take` finds. HTTP secrets stay on the host. They can be saved, but until then production refuses them, and a preview starts without.
-  * It needs the new Playpen. The one of today counts more special ranges as public, such as `64:ff9b:1::/48`, which can lead to private IPv4 addresses.
-  * At the connection, Playpen's rule for private addresses counts, not the one of `app_hosts.rs`. That one is stricter for NAT64 and 6to4, so a server behind NAT64 couldn't reach hosts that only have IPv4.
-  * `take` has to pass `allow_private` on for each host, as it keeps only the names now. Hosts with it go into `allow_private_hosts`, the others into `allow`. `allow_private` is never set for the whole policy.
-  * **Decided:** the server's own addresses, also its public ones, and Azure's internal `168.63.129.16` are refused like private ones, unless an admin allowed the host with private addresses. Both rules count them as public. Saving can't tell for a name, so this is checked at the connection. A maintainer can save `168.63.129.16` today.
+* No limit of bytes or new connections per second. That needs Playpen, too.
 * Databases for ordinary clients, through tunnels in the guest.
 
 ### 4. `/data`

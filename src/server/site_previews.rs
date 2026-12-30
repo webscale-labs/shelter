@@ -39,6 +39,7 @@ use crate::server::proposals::dto::{
 };
 use crate::server::query::{column, scalar, statement};
 use crate::server::secrets::{self, AccessChange, Subject};
+use crate::server::site_apps;
 use crate::server::sites::{
     self, Address, ClosingInputs, HostingSettings, NO_ROOM, OPEN, ProjectSites, SiteApp,
     SiteDeploymentState, closed_input, closes, maintained, no_site,
@@ -351,11 +352,12 @@ pub(crate) async fn of_proposal(
         Some(viewer) => can_maintain(&state.db, &project.id, viewer).await?,
         None => false,
     };
+    let network = site_apps::has_network(state.apps.as_ref());
     let data_of = async |deployment: i64, is_app: bool| -> ApiResult<Option<PreviewData>> {
         let Some(maintainer) = viewer.filter(|_| can_maintain && is_app) else {
             return Ok(None);
         };
-        let data = app_access::preview_data(&state.db, maintainer, deployment).await?;
+        let data = app_access::preview_data(&state.db, maintainer, deployment, network).await?;
         Ok(data.map(|(data, _)| data))
     };
     let mut preview = SitePreview {
@@ -650,7 +652,8 @@ pub(crate) async fn publish(
     let waiting = Waiting::find(&txn, &project.id, "d.id = ?", [deployment.into()]).await?;
     let waiting = waiting.ok_or_else(no_longer_waits)?;
     waiting.check()?;
-    sites::check_secrets(&txn, &project.id, waiting.app.as_deref()).await?;
+    let network = site_apps::has_network(state.apps.as_ref());
+    sites::check_secrets(&txn, &project.id, waiting.app.as_deref(), network).await?;
     let (private, open) = (&waiting.private_inputs, &waiting.open_inputs);
     let closing = ClosingInputs::of(&txn, Some(user), &project.id, private, open).await?;
     if closing.hidden {
@@ -743,7 +746,8 @@ pub(crate) async fn allow_data(
         ApiError::conflict("stale_state", text)
     };
     let preview = preview.one(&txn).await?.ok_or_else(changed)?;
-    let data = app_access::preview_data(&txn, user, preview.id).await?;
+    let network = site_apps::has_network(state.apps.as_ref());
+    let data = app_access::preview_data(&txn, user, preview.id, network).await?;
     let (data, allowed) = data.ok_or_else(changed)?;
     if data.hidden_inputs {
         return Err(unreadable_inputs());

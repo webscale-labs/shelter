@@ -8,7 +8,7 @@
 //! A program keeps what it got when it started. So each run of an app has a [`Stamp`], and ends once the app
 //! would get something else.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use anyhow::Context as _;
@@ -19,19 +19,24 @@ use sea_orm::{
     Set,
 };
 use serde::{Deserialize, Serialize};
-use shelter_effects::app::{App, Provided, is_secret_name};
+use shelter_effects::app::{
+    App, Provided, Reachable, Token, TokenUse, file_variable, is_secret_name,
+};
+use shelter_proto::host_pattern::split_pattern;
 use treat::extract::Extract;
 
 use crate::AppState;
 use crate::server::access;
 use crate::server::app_hosts;
 use crate::server::auth::SignedIn;
+use crate::server::ci_runners::mint_token;
 use crate::server::db::write_txn;
 use crate::server::entities::{project, project_app_secret, secret_audit_event, user};
 use crate::server::enums::{AppEnvironment, ProjectSecretKind};
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::num::saturating_i64;
 use crate::server::proposals::dto::{PreviewData, PreviewHost};
-use crate::server::query::{column, scalar, statement};
+use crate::server::query::{column, exists, scalar, statement};
 use crate::server::secrets::{self, AccessChange, SecretVault, Subject};
 use crate::server::site_apps;
 use crate::server::site_previews::{self, all_pushed};
@@ -41,9 +46,9 @@ use crate::server::typeid::{ProjectAppHostId, ProjectAppSecretId, ProjectId, Sec
 /// The names of secrets that the apps of a project can have.
 const MAX_NAMES: usize = 32;
 
-/// The bytes of the files of an environment together: 16 KiB. While an app runs, this process looks for them in
-/// its output, which takes about 250 bytes of memory for each.
-const MAX_FILE_BYTES: usize = 16 << 10;
+/// The bytes of the secrets of an environment together: 16 KiB. While an app runs, this process looks for them in
+/// its output, which takes up to 300 bytes of memory for each.
+const MAX_VALUE_BYTES: usize = 16 << 10;
 
 /// Whose app it is.
 #[derive(Clone, Debug)]
@@ -313,6 +318,16 @@ pub struct Access {
     pub notes: Vec<String>,
     /// `None` if the app needs none.
     pub stamp: Option<Stamp>,
+    /// Whose uses of HTTP secrets the audit log counts. `None` if the app needs none.
+    pub consumer: Option<Consumer>,
+}
+
+/// The app of a commit, for the audit log.
+#[derive(Clone, Debug)]
+pub struct Consumer {
+    project: ProjectId,
+    commit: String,
+    environment: AppEnvironment,
 }
 
 /// What the `app` of `version` gets now. The audit log has it then. The inner error says to people why it can't
@@ -322,6 +337,7 @@ pub async fn take(
     vault: &SecretVault,
     app: &App,
     version: &Version,
+    network: bool,
 ) -> anyhow::Result<Result<Access, String>> {
     #[derive(FromQueryResult)]
     struct Secret {
@@ -329,6 +345,8 @@ pub async fn take(
         version: i32,
         name: String,
         kind: ProjectSecretKind,
+        header_name: Option<String>,
+        allowed_hosts: String,
         ciphertext: Vec<u8>,
     }
     #[derive(FromQueryResult)]
@@ -351,7 +369,8 @@ pub async fn take(
             Version::Trunk { .. } => Asking::Trunk,
             Version::Deployment { .. } => Asking::Online { lacked: &lacked },
         };
-        if let Some(refusal) = refusal(&txn, &asker.project_id, app, asking).await? {
+        let refusal = refusal(&txn, &asker.project_id, app, asking, network);
+        if let Some(refusal) = refusal.await? {
             return Ok(Err(refusal));
         }
     }
@@ -359,18 +378,36 @@ pub async fn take(
     let known = NamedSecret::all(&txn, &asker.project_id, asker.environment, known).await?;
     let mut hosts = NamedHost::all(&txn, &asker.project_id, &asker.hosts).await?;
     hosts.retain(|host| host.environment == asker.environment);
-    let sql = given(&askers, "s.id, s.version, s.name, s.kind, s.ciphertext");
-    let secrets = Secret::find_by_statement(statement(sql, values.clone()));
+    let consumer = Consumer {
+        project: asker.project_id.clone(),
+        commit: asker.commit_id.clone(),
+        environment: asker.environment,
+    };
+    let columns = "s.id, s.version, s.name, s.kind, s.header_name, s.allowed_hosts, s.ciphertext";
+    let secrets = statement(given(&askers, columns), values.clone());
+    let secrets = Secret::find_by_statement(secrets);
     let mut stamp = Stamp::default();
+    let mut got = BTreeSet::new();
     for secret in secrets.all(&txn).await? {
         stamp.secrets.push((secret.id, secret.version));
-        if secret.kind != ProjectSecretKind::File {
+        if !is_usable(secret.kind, network) {
             continue;
         }
         let row = bound_to(&asker.project_id, asker.environment, &secret.name);
         let value = secrets::decrypt_text(vault, &row, &secret.ciphertext)?;
-        note_start(&txn, &asker, &secret.name).await?;
-        access.provided.files.insert(secret.name, value);
+        count(&txn, &consumer, START, &secret.name, ("", 0), 1).await?;
+        got.insert(secret.name.clone());
+        if secret.kind == ProjectSecretKind::File {
+            access.provided.files.insert(secret.name, value);
+            continue;
+        }
+        access.provided.tokens.push(Token {
+            name: secret.name,
+            header: secret.header_name.context("it has no header")?,
+            placeholder: mint_token("shlsec_")?,
+            value,
+            hosts: serde_json::from_str(&secret.allowed_hosts)?,
+        });
     }
     let sql = reachable(&askers, "h.id, h.host, h.allow_private");
     let mut reached = Vec::new();
@@ -379,10 +416,28 @@ pub async fn take(
         .await?
     {
         stamp.hosts.push((host.id, host.allow_private));
+        if network {
+            access.provided.hosts.push(Reachable {
+                host: host.host.clone(),
+                allow_private: host.allow_private,
+            });
+        }
         reached.push(host.host);
+    }
+    if let Version::Deployment { id, preview: false } = version
+        && !access.provided.hosts.is_empty()
+    {
+        // It has them now, so from now on it doesn't start without them.
+        let had = "UPDATE site_deployments SET lacked_hosts = (
+                       SELECT json_group_array(value) FROM json_each(lacked_hosts)
+                       WHERE value NOT IN (SELECT value FROM json_each(?)))
+                   WHERE id = ? AND lacked_hosts <> '[]'";
+        let of = [serde_json::json!(reached).to_string().into(), (*id).into()];
+        txn.execute_raw(statement(had, of)).await?;
     }
     txn.commit().await?;
     access.stamp = Some(stamp);
+    access.consumer = Some(consumer);
     let some = asker.allowed != "{}";
     let refusals = [
         (
@@ -403,14 +458,16 @@ pub async fn take(
         let unknown = app.secrets.iter().filter(|name| !is_known(name));
         let is_open = |name: &&String| hosts.iter().any(|host| host.host == **name);
         let blocked = app.hosts.iter().filter(|name| !is_open(name));
-        let (files, online): (Vec<&NamedSecret>, _) =
-            (known.iter()).partition(|secret| secret.kind == ProjectSecretKind::File);
-        let got = &access.provided.files;
-        let refused = files.iter().map(|secret| &secret.name);
-        let refused = refused.filter(|name| !got.contains_key(*name));
+        let (usable, offline): (Vec<&NamedSecret>, _) =
+            (known.iter()).partition(|secret| is_usable(secret.kind, network));
+        let refused = usable.iter().map(|secret| &secret.name);
+        let refused = refused.filter(|name| !got.contains(*name));
         let refused_hosts = hosts.iter().map(|host| &host.host);
         let refused_hosts = refused_hosts.filter(|host| !reached.contains(host));
-        let online = online.iter().map(|secret| &secret.name);
+        let offline = offline.iter().map(|secret| &secret.name);
+        let offline = offline.chain(reached.iter().filter(|_| !network));
+        let tokens = access.provided.tokens.iter();
+        let idle = tokens.filter(|token| token.destinations(&access.provided.hosts).is_empty());
         let whose = match asker.environment {
             AppEnvironment::Production => "Production",
             AppEnvironment::Preview => "Previews",
@@ -424,7 +481,11 @@ pub async fn take(
             ),
             (
                 format!("{NO_NETWORK} The app starts without"),
-                listed(online.chain(&reached)),
+                listed(offline),
+            ),
+            (
+                "The app reaches no host that may get".to_owned(),
+                listed(idle.map(|token| &token.name)),
             ),
         ];
         let notes = notes.iter().filter(|(_, names)| !names.is_empty());
@@ -441,6 +502,7 @@ pub(super) async fn preview_data(
     db: &impl ConnectionTrait,
     viewer: &user::Model,
     deployment: i64,
+    network: bool,
 ) -> ApiResult<Option<(PreviewData, Allowed)>> {
     let (askers, values) = deployed(serde_json::json!([deployment]).to_string());
     let asker = Asker::find(db, &askers, values).await;
@@ -450,8 +512,7 @@ pub(super) async fn preview_data(
     }
     let project = &asker.project_id;
     let mut secrets = NamedSecret::all(db, project, asker.environment, &asker.names).await?;
-    // Without a network, no app gets another one.
-    secrets.retain(|secret| secret.kind == ProjectSecretKind::File);
+    secrets.retain(|secret| is_usable(secret.kind, network));
     let mut hosts = NamedHost::all(db, project, &asker.hosts).await?;
     hosts.retain(|host| host.environment == asker.environment);
     if secrets.is_empty() && hosts.is_empty() {
@@ -495,6 +556,7 @@ pub(super) async fn preview_data(
         private_inputs: inputs.named,
         hidden_inputs: inputs.hidden,
         untrusted_build: !asker.built,
+        network,
     };
     if !asker.pushed {
         (data.outsiders, data.unknown_changes) = site_previews::outsiders(db, deployment).await?;
@@ -507,41 +569,61 @@ pub(crate) fn bound_to(project: &ProjectId, environment: AppEnvironment, name: &
     format!("{project}/{}/{name}", <&str>::from(environment))
 }
 
+/// Whether an app can use a secret of this `kind` on a server that gives apps a `network` or not.
+fn is_usable(kind: ProjectSecretKind, network: bool) -> bool {
+    network || kind == ProjectSecretKind::File
+}
+
 /// The `action` in the audit log of an app that got a secret.
 const START: &str = "app_start";
 
-/// Counts another start in the row of today.
-pub(crate) const START_AGAIN: &str = "UPDATE secret_audit_events SET hit_count = hit_count + 1
-    WHERE project_id = ? AND action = ? AND commit_id = ? AND environment = ? AND secret_name = ?
-        AND created_at >= ?";
+/// That of an app whose HTTP secret went to a host.
+const USE: &str = "app_use";
 
-/// Writes to the audit log that the app `asker` gets the secret `name`. One row counts its starts of a day.
-async fn note_start(txn: &impl ConnectionTrait, asker: &Asker, name: &str) -> Result<(), DbErr> {
+/// Counts more in the row of today.
+pub(crate) const COUNT_MORE: &str = "UPDATE secret_audit_events SET hit_count = hit_count + ?
+    WHERE project_id = ? AND action = ? AND commit_id = ? AND environment = ? AND secret_name = ?
+        AND host = ? AND port = ? AND created_at >= ?";
+
+/// Writes to the audit log that `action` happened `times` with the secret `name` of the app `consumer`, and with
+/// this host and port. One row has the sum of a day.
+async fn count(
+    txn: &impl ConnectionTrait,
+    consumer: &Consumer,
+    action: &str,
+    name: &str,
+    (host, port): (&str, u16),
+    times: u64,
+) -> Result<(), DbErr> {
+    let times = saturating_i64(times);
     let now = Utc::now();
     let day = now.date_naive().and_time(NaiveTime::MIN).and_utc();
     let of = [
-        asker.project_id.as_str().into(),
-        START.into(),
-        asker.commit_id.as_str().into(),
-        <&str>::from(asker.environment).into(),
+        times.into(),
+        consumer.project.as_str().into(),
+        action.into(),
+        consumer.commit.as_str().into(),
+        <&str>::from(consumer.environment).into(),
         name.into(),
+        host.into(),
+        i32::from(port).into(),
         day.into(),
     ];
-    let again = txn.execute_raw(statement(START_AGAIN, of)).await?;
+    let again = txn.execute_raw(statement(COUNT_MORE, of)).await?;
     if again.rows_affected() > 0 {
         return Ok(());
     }
     secret_audit_event::ActiveModel {
         id: Set(SecretAuditId::new()),
-        project_id: Set(asker.project_id.clone()),
+        project_id: Set(consumer.project.clone()),
         secret_name: Set(name.to_owned()),
-        host: Set(String::new()),
-        port: Set(0),
-        action: Set(START.to_owned()),
-        hit_count: Set(1),
+        host: Set(host.to_owned()),
+        port: Set(port.into()),
+        action: Set(action.to_owned()),
+        hit_count: Set(times),
         created_at: Set(now),
-        commit_id: Set(Some(asker.commit_id.clone())),
-        environment: Set(Some(asker.environment)),
+        commit_id: Set(Some(consumer.commit.clone())),
+        environment: Set(Some(consumer.environment)),
         ..Default::default()
     }
     .insert(txn)
@@ -549,7 +631,23 @@ async fn note_start(txn: &impl ConnectionTrait, asker: &Asker, name: &str) -> Re
     Ok(())
 }
 
-/// Why no app with an HTTP secret, or with a host that production may reach, starts there.
+/// Adds to the audit log how often the app `consumer` used its HTTP secrets.
+pub async fn record_uses(
+    db: &DatabaseConnection,
+    consumer: &Consumer,
+    uses: &[TokenUse],
+) -> Result<(), DbErr> {
+    let txn = write_txn(db).await?;
+    for used in uses {
+        let (host, port) = split_pattern(&used.host);
+        let to = (host, port.unwrap_or_default());
+        count(&txn, consumer, USE, &used.name, to, used.count).await?;
+    }
+    txn.commit().await
+}
+
+/// Why no app with an HTTP secret, or with a host that production may reach, starts there without
+/// `--apps-network`.
 const NO_NETWORK: &str = "This server gives apps no network.";
 
 /// Which app of production asks for secrets.
@@ -571,6 +669,7 @@ pub async fn refusal(
     project: &ProjectId,
     app: &App,
     asking: Asking<'_>,
+    network: bool,
 ) -> Result<Option<String>, DbErr> {
     if !app.asks() {
         return Ok(None);
@@ -619,8 +718,8 @@ pub async fn refusal(
             kinds.join(" and ")
         ));
     }
-    let is_online = |secret: &NamedSecret| secret.kind != ProjectSecretKind::File;
-    if secrets.iter().any(is_online) || hosts.iter().any(is_live) {
+    let is_offline = |secret: &NamedSecret| !is_usable(secret.kind, network);
+    if secrets.iter().any(is_offline) || (!network && hosts.iter().any(is_live)) {
         reasons.push(NO_NETWORK.to_owned());
     }
     Ok((!reasons.is_empty()).then(|| reasons.join(" ")))
@@ -764,25 +863,46 @@ pub(crate) async fn upsert(
 
     let txn = write_txn(&state.db).await?;
     let environment: &str = input.environment.into();
-    if input.kind == ProjectSecretKind::File {
-        let others = format!(
-            "SELECT coalesce(sum(length(ciphertext) - {}), 0) FROM project_app_secrets
-             WHERE project_id = ? AND environment = ? AND kind = 'file' AND name <> ?",
-            secrets::ENVELOPE_OVERHEAD
-        );
-        let of = [project.id.as_str(), environment, name].map(Into::into);
-        let others: i64 = scalar(&txn, others, of).await?.unwrap_or_default();
-        if others.unsigned_abs() as usize + input.value.len() > MAX_FILE_BYTES {
-            let whose = match input.environment {
-                AppEnvironment::Production => "production",
-                AppEnvironment::Preview => "previews",
-            };
-            let limit = MAX_FILE_BYTES >> 10;
-            return Err(ApiError::bad_request(
-                "secrets_too_large",
-                format!("The files of {whose} can have at most {limit} KiB together."),
-            ));
-        }
+    let others = format!(
+        "SELECT coalesce(sum(length(ciphertext) - {}), 0) FROM project_app_secrets
+         WHERE project_id = ? AND environment = ? AND name <> ?",
+        secrets::ENVELOPE_OVERHEAD
+    );
+    let of = [project.id.as_str(), environment, name].map(Into::into);
+    let others: i64 = scalar(&txn, others, of).await?.unwrap_or_default();
+    if others.unsigned_abs() as usize + input.value.len() > MAX_VALUE_BYTES {
+        let whose = match input.environment {
+            AppEnvironment::Production => "production",
+            AppEnvironment::Preview => "previews",
+        };
+        let limit = MAX_VALUE_BYTES >> 10;
+        return Err(ApiError::bad_request(
+            "secrets_too_large",
+            format!("The secrets of {whose} can have at most {limit} KiB together."),
+        ));
+    }
+    // An app gets both in variables, and a file `A` in `A_FILE`.
+    let clash = match input.kind {
+        ProjectSecretKind::File => ("http_header", file_variable(name)),
+        _ => (
+            "file",
+            name.strip_suffix("_FILE").unwrap_or_default().to_owned(),
+        ),
+    };
+    let taken = "SELECT 1 FROM project_app_secrets
+                 WHERE project_id = ? AND environment = ? AND kind = ? AND name = ?";
+    let of = [project.id.as_str(), environment, clash.0, &clash.1].map(Into::into);
+    if exists(&txn, taken, of).await? {
+        let (file, other) = match input.kind {
+            ProjectSecretKind::File => (name, &*clash.1),
+            _ => (&*clash.1, name),
+        };
+        return Err(ApiError::bad_request(
+            "secret_name_taken",
+            format!(
+                "The path of the file {file} is in {other}, so no HTTP secret can have that name."
+            ),
+        ));
     }
     let existing = project_app_secret::Entity::find()
         .filter(project_app_secret::Column::ProjectId.eq(project.id.clone()))

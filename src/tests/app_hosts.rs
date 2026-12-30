@@ -92,6 +92,9 @@ async fn a_maintainer_allows_the_web_and_databases_and_an_admin_the_rest() {
         ("10.0.0.1", false, bad, "private_host"),
         ("10.0.0.1", true, forbidden, "forbidden"),
         ("169.254.169.254", false, bad, "private_host"),
+        // Of the machines of a cloud, although it looks public.
+        ("168.63.129.16", false, bad, "private_host"),
+        ("168.63.129.16", true, forbidden, "forbidden"),
         ("[::ffff:127.0.0.1]", false, bad, "private_host"),
         ("localhost:5432", false, bad, "private_host"),
     ] {

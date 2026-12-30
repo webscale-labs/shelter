@@ -125,6 +125,17 @@ impl Mask {
         self.finish(out);
     }
 
+    /// `text` without secrets. It has nothing to do with what comes before or after it.
+    pub fn whole(&mut self, text: &str) -> String {
+        let mut masked = Vec::with_capacity(text.len());
+        self.push(text.as_bytes(), |text| masked.extend_from_slice(text));
+        self.finish(|text| masked.extend_from_slice(text));
+        let first = self.automaton.start_state(Anchored::No);
+        self.state = first.expect("this automaton can always start anywhere");
+        self.is_masked = false;
+        String::from_utf8_lossy(&masked).into_owned()
+    }
+
     /// Notes a secret of `length` bytes that ends at `end` of `pending`, after all others.
     fn mark(&mut self, end: usize, length: u32) {
         let mut start = end - length as usize;

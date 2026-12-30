@@ -333,12 +333,12 @@ pub(crate) fn validate_value(kind: ProjectSecretKind, value: &str) -> ApiResult<
             format!("Secret value must be 1..={MAX_SECRET_VALUE_BYTES} bytes"),
         ));
     }
-    if kind == ProjectSecretKind::HttpHeader
-        && value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
-    {
+    // What a header can have everywhere: the start of an effect or a request would fail with another one.
+    let is_plain = |byte: u8| byte == b'\t' || (b' '..=b'~').contains(&byte);
+    if kind == ProjectSecretKind::HttpHeader && !value.bytes().all(is_plain) {
         return Err(ApiError::bad_request(
             "bad_secret_value",
-            "HTTP secret value cannot contain CR, LF, or NUL bytes",
+            "The value of an HTTP secret can only have ASCII characters, and no line breaks.",
         ));
     }
     Ok(())
@@ -474,6 +474,9 @@ pub(crate) async fn upsert(
             }
         })
         .filter(|value| !value.trim().is_empty());
+    if let Some(value) = &dry_run_value {
+        validate_value(input.kind, value)?;
+    }
     let ciphertext = (state.secrets).encrypt(project_id.as_str(), input.value.as_bytes())?;
     let now = Utc::now();
 

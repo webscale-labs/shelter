@@ -58,6 +58,7 @@ function auditText(entry: SecretAuditSummary): string {
     case "private_host_allowed": return `allowed with private addresses${where}${who}`;
     case "host_removed": return `removed${where}${who}`;
     case "app_start": return `given to the app of ${shortId(entry.commitId ?? "")}${where} (${entry.hitCount}×)`;
+    case "app_use": return `used by the app of ${shortId(entry.commitId ?? "")}${where} → ${entry.host}:${entry.port} (${entry.hitCount}×)`;
     case "use_unknown": return "available to a lost run, use unknown";
     default: return `${entry.action} → ${entry.host}:${entry.port} (${entry.hitCount}×)`;
   }

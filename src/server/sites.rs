@@ -620,7 +620,9 @@ impl Target {
         let wanted = wanted(state, project, job, (&job.commit_id, manifest), whose).await?;
         // A preview starts without the secrets and hosts that it can't get.
         if let (Self::Production(_), Ok(Wanted { app: Some(app), .. })) = (self, &wanted) {
-            let refusal = app_access::refusal(&state.db, &job.project_id, app, Asking::Trunk);
+            let network = site_apps::has_network(state.apps.as_ref());
+            let project = &job.project_id;
+            let refusal = app_access::refusal(&state.db, project, app, Asking::Trunk, network);
             if let Some(refusal) = refusal.await? {
                 return Ok(Err(refusal));
             }
@@ -1205,6 +1207,7 @@ pub(super) async fn settle(
     txn: &impl ConnectionTrait,
     job: &Job,
     passed: bool,
+    network: bool,
 ) -> Result<(), DbErr> {
     #[derive(FromQueryResult)]
     struct Environment {
@@ -1338,7 +1341,7 @@ pub(super) async fn settle(
         .app
         .as_deref()
         .filter(|_| !preview && !pending.failed);
-    if let Some(refusal) = refusal_of(txn, &job.project_id, app, Asking::Trunk).await? {
+    if let Some(refusal) = refusal_of(txn, &job.project_id, app, Asking::Trunk, network).await? {
         let fail = "UPDATE site_deployments SET reason = ?, nar_id = NULL WHERE id = ?";
         run(fail, vec![refusal.into(), pending.id.into()]).await?;
         pending.failed = true;
@@ -1861,10 +1864,11 @@ async fn refusal_of(
     project: &ProjectId,
     app: Option<&str>,
     asking: Asking<'_>,
+    network: bool,
 ) -> Result<Option<String>, DbErr> {
     let Some(app) = app else { return Ok(None) };
     let app: App = serde_json::from_str(app).map_err(|err| DbErr::Json(err.to_string()))?;
-    app_access::refusal(db, project, &app, asking).await
+    app_access::refusal(db, project, &app, asking, network).await
 }
 
 /// Refuses to put the `app` of a deployment, as `site_deployments` has it, online in production of `project`
@@ -1873,8 +1877,9 @@ pub(super) async fn check_secrets(
     db: &impl ConnectionTrait,
     project: &ProjectId,
     app: Option<&str>,
+    network: bool,
 ) -> ApiResult<()> {
-    let refusal = refusal_of(db, project, app, Asking::Deployment).await?;
+    let refusal = refusal_of(db, project, app, Asking::Deployment, network).await?;
     refusal.map_or(Ok(()), |refusal| {
         Err(ApiError::conflict("missing_secrets", refusal))
     })
@@ -1920,7 +1925,8 @@ pub(crate) async fn roll_back(
     if found.app.is_some() && state.apps.is_none() {
         return Err(ApiError::conflict("no_apps", site_apps::REFUSAL));
     }
-    check_secrets(&txn, &project.id, found.app.as_deref()).await?;
+    let network = site_apps::has_network(state.apps.as_ref());
+    check_secrets(&txn, &project.id, found.app.as_deref(), network).await?;
     if found.closed {
         let (inputs, open) = (&found.private_inputs, &found.open_inputs);
         let closing = ClosingInputs::of(&txn, Some(user), &project.id, inputs, open).await?;

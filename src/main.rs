@@ -478,30 +478,32 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     }
     let apps = match (app_places, &args.ci_vmm, &args.ci_image) {
         (Some(places), Some(vmm), Some(image)) => {
-            let memory = args.ci.memory_mib() + u64::from(places * shelter_effects::app::PLACE_MIB);
+            let network = args.apps.apps_network;
+            let memory = args.ci.memory_mib() + server::site_apps::memory_mib(places, network);
             let machine = machine_memory() >> 20;
             if memory > machine {
                 tracing::warn!(
-                    "the virtual machines of CI and apps may take {memory} MiB together, but there are only \
-                     {machine} MiB; lower --ci-memory-mib, --ci-debug-sessions or --apps-memory-mib"
+                    "the virtual machines of CI and apps, and the network of apps, may take {memory} MiB together, \
+                     but there are only {machine} MiB; lower --ci-memory-mib, --ci-debug-sessions or \
+                     --apps-memory-mib"
                 );
             }
             let dir = ci_options::state_dir(data_dir);
             let cgroups = args.ci.ci_cgroup.clone();
             let (storage, db, vault) = (storage.clone(), db.clone(), secrets.clone());
             let host = MicroVms::open(vmm, image, &dir, cgroups, storage, db, vault)?;
+            let host = host.with_network(network);
             let system = server::ci_automation::local_system();
-            Some(Apps::new(
-                system,
-                places as usize,
-                Arc::new(host),
-                background.clone(),
-            ))
+            let (places, host) = (places as usize, Arc::new(host));
+            let apps = Apps::new(system, places, host, background.clone());
+            Some(apps.with_network(network))
         }
         _ => None,
     };
     if hosting.is_some() {
-        let needed = site_listener::open_files(apps.is_some()) + OTHER_FILES;
+        let places = app_places.filter(|_| server::site_apps::has_network(apps.as_ref()));
+        let outgoing = places.map_or(0, server::site_apps::network_files);
+        let needed = site_listener::open_files(apps.is_some()) + outgoing + OTHER_FILES;
         if files < needed {
             tracing::warn!(
                 "the server may have {files} files open, but its visitors can need {needed}; raise the \

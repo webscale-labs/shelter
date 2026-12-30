@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -19,7 +20,8 @@ use playpen_nix::{
     CacheLimits, CacheScope, Limits, NixRunner, NixSession, RunnerConfig, SessionSpec,
 };
 use shelter_effects::app::{
-    App, AppEnd, AppOutput, AppRuntime, AppVm, Provided, RunningApp, START_LIMIT, healthy,
+    App, AppEnd, AppOutput, AppRuntime, AppVm, Provided, Reachable, RunningApp, START_LIMIT, Token,
+    healthy,
 };
 use shelter_effects::{
     Certificate, Cgroups, DRY_RUN_LIMIT, EffectHost, EffectSource, Executor, ExecutorConfig, Mask,
@@ -449,10 +451,31 @@ impl Apps {
             .sum()
     }
 
+    /// How many processes are of its VMs. Each has a file of its sandbox among its arguments.
+    fn processes(&self) -> usize {
+        let sandboxes = self.dir.path().join("sandboxes");
+        let sandboxes = sandboxes.as_os_str().as_encoded_bytes();
+        let processes = std::fs::read_dir("/proc").unwrap().flatten();
+        // One that just ended has none.
+        let arguments = processes.filter_map(|dir| std::fs::read(dir.path().join("cmdline")).ok());
+        arguments
+            .filter(|arguments| {
+                arguments
+                    .windows(sandboxes.len())
+                    .any(|part| part == sandboxes)
+            })
+            .count()
+    }
+
     async fn nothing_is_left(&self) {
         let deadline = Instant::now() + Duration::from_secs(60);
-        while self.left() > 0 {
-            assert!(Instant::now() < deadline, "{} left", self.left());
+        while self.left() + self.processes() > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "{} files and {} processes left",
+                self.left(),
+                self.processes()
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -491,6 +514,7 @@ async fn output(vm: &RunningApp) -> (String, AppEnd) {
     loop {
         match vm.next_output().await {
             AppOutput::Text(text) => all.extend(text),
+            AppOutput::Blocked(line) => all.extend(format!("{line}\n").into_bytes()),
             AppOutput::Ended(end) => return (String::from_utf8(all).unwrap(), end),
         }
     }
@@ -584,6 +608,7 @@ async fn the_secrets_of_an_app_are_only_in_the_memory_of_its_vm() {
         ]
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .into(),
+        ..Provided::default()
     };
     let vm = apps.start_with(&app, &provided).await;
     let visit = async {
@@ -629,6 +654,210 @@ async fn the_secrets_of_an_app_are_only_in_the_memory_of_its_vm() {
     );
 }
 
+/// Takes one connection after the other. Answers an HTTP request with its head, and says when the end of any
+/// other came.
+async fn listener() -> (u16, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (heard, hears) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let heard = heard.clone();
+            tokio::spawn(async move {
+                let mut piece = [0; 4096];
+                let read = stream.read(&mut piece).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&piece[..read]).into_owned();
+                if text.starts_with("GET ") {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\nhello, guest\n")
+                        .await;
+                    let _ = heard.send(text);
+                    return;
+                }
+                let _ = heard.send(text);
+                while stream.read(&mut piece).await.is_ok_and(|read| read > 0) {}
+                let _ = heard.send("the end".into());
+            });
+        }
+    });
+    (port, hears)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_reaches_its_hosts_and_nothing_else() {
+    let Some(apps) = Apps::open() else { return };
+    let app = app(&[]);
+    let (open, mut hears) = listener().await;
+    let (closed, mut hears_nothing) = listener().await;
+    let (database, mut hears_tunnel) = listener().await;
+    let database = format!("127.0.0.1:{database}");
+    let (own, private) = (format!("127.0.0.1:{open}"), format!("localhost:{closed}"));
+    let host = |host: &str, allow_private: bool| Reachable {
+        host: host.into(),
+        allow_private,
+    };
+    let provided = Provided {
+        // The second one is allowed, but leads to a private address.
+        hosts: vec![
+            host(&own, true),
+            host(&database, true),
+            host(&private, false),
+        ],
+        tokens: vec![Token {
+            name: "STRIPE".into(),
+            header: "authorization".into(),
+            placeholder: "shlsec_placeholder".into(),
+            value: "real-value".into(),
+            hosts: vec![own.clone()],
+        }],
+        ..Provided::default()
+    };
+    let vm = apps.start_with(&app, &provided).await;
+    let visit = async {
+        let deadline = Instant::now() + START_LIMIT;
+        healthy(&vm, &app, deadline).await.unwrap();
+        let about = get(&vm, "/about").await;
+        for line in [
+            "env STRIPE=shlsec_placeholder\n",
+            "env HTTPS_PROXY=http://127.0.0.1:3128\n",
+        ] {
+            assert!(about.contains(line), "{about}");
+        }
+        assert!(!about.contains("real-value"), "{about}");
+
+        let answer = get(&vm, &format!("/proxy?{own}")).await;
+        assert!(answer.contains("hello, guest"), "{answer}");
+        // It isn't encrypted, so the value stays here.
+        let heard = hears.recv().await.unwrap();
+        assert!(
+            heard.contains("shlsec_placeholder") && !heard.contains("real-value"),
+            "{heard}"
+        );
+        assert!(vm.uses().await.is_empty());
+
+        for (target, why) in [
+            (format!("127.0.0.1:{closed}"), "is not allowed"),
+            (format!("localhost:{open}"), "is not allowed"),
+            ("169.254.169.254".to_owned(), "is not allowed"),
+            ("other.example".to_owned(), "is not allowed"),
+            (private.clone(), "resolves to a private"),
+        ] {
+            let answer = get(&vm, &format!("/proxy?{target}")).await;
+            assert!(
+                answer.contains("403 Forbidden") && answer.contains(why),
+                "{answer}"
+            );
+        }
+        // Nor without the proxy.
+        assert!(
+            get(&vm, &format!("/reach?{open}"))
+                .await
+                .ends_with("\nfalse\n")
+        );
+        assert!(hears_nothing.try_recv().is_err());
+
+        // The end of the app ends its connections.
+        let answer = get(&vm, &format!("/tunnel?{database}")).await;
+        assert!(answer.contains("HTTP/1.1 200 OK\r\n"), "{answer}");
+        let next = async |hears: &mut tokio::sync::mpsc::UnboundedReceiver<String>| {
+            let next = tokio::time::timeout(Duration::from_secs(10), hears.recv()).await;
+            next.unwrap().unwrap()
+        };
+        assert_eq!(next(&mut hears_tunnel).await, "through the tunnel");
+        assert!(hears_tunnel.try_recv().is_err());
+        vm.stop().await;
+        assert_eq!(next(&mut hears_tunnel).await, "the end");
+    };
+    let ((), (output, _)) = tokio::join!(visit, output(&vm));
+    for line in [
+        format!("Blocked: 127.0.0.1:{closed} is not allowed.\n"),
+        "Blocked: 169.254.169.254:80 is not allowed.\n".to_owned(),
+        format!("Blocked: {private} leads to an address that only an admin can allow.\n"),
+    ] {
+        assert_eq!(output.matches(&*line).count(), 1, "{line} in {output}");
+    }
+
+    // Without hosts there is no proxy.
+    let vm = apps.start(&app).await;
+    let visit = async {
+        let deadline = Instant::now() + START_LIMIT;
+        healthy(&vm, &app, deadline).await.unwrap();
+        assert!(get(&vm, "/reach?3128").await.ends_with("\nfalse\n"));
+        vm.stop().await;
+    };
+    tokio::join!(visit, self::output(&vm));
+}
+
+/// Set in the network namespace of [`an_app_reaches_this_machine_by_no_name`].
+const IN_NAMESPACE: &str = "SHELTER_TEST_IN_NAMESPACE";
+
+/// Where this machine has the public address 9.9.9.9, for itself alone. The names are in a file, which the name
+/// service of the system would not read. Nix asks its daemon, as this user looks like root there.
+const NAMESPACE: &str = r#"
+set -e
+ip link set lo up
+ip addr add 9.9.9.9/32 dev lo
+mount --bind "$1" "$(readlink -f /etc/hosts)"
+if [ -d /run/nscd ]; then mount -t tmpfs none /run/nscd; fi
+export NIX_REMOTE=daemon
+exec "$2" --exact an_app_reaches_this_machine_by_no_name --nocapture
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_reaches_this_machine_by_no_name() {
+    if std::env::var_os(IN_NAMESPACE).is_none() {
+        if std::env::var_os("PLAYPEN_TEST_NIX_IMAGE").is_none() {
+            eprintln!("skipped: PLAYPEN_TEST_NIX_IMAGE not set");
+            return;
+        }
+        let dir = shelter_testing::temp_dir();
+        let hosts = dir.path().join("hosts");
+        let names =
+            "127.0.0.1 localhost\n9.9.9.9 own.example admin.example\n168.63.129.16 azure.example\n";
+        std::fs::write(&hosts, names).unwrap();
+        let mut run = std::process::Command::new("unshare");
+        run.args(["-Urnm", "sh", "-c", NAMESPACE, "sh"]).arg(&hosts);
+        run.arg(std::env::current_exe().unwrap());
+        let run = run.env(IN_NAMESPACE, "1").output().unwrap();
+        let text = String::from_utf8_lossy(&run.stdout) + String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success() && text.contains("1 passed"), "{text}");
+        return;
+    }
+    let apps = Apps::open().unwrap();
+    let app = app(&[]);
+    let (port, mut hears) = listener().await;
+    let [own, admin, azure] =
+        ["own", "admin", "azure"].map(|name| format!("{name}.example:{port}"));
+    let hosts = [(&own, false), (&admin, true), (&azure, false)];
+    let hosts = hosts.map(|(host, allow_private)| Reachable {
+        host: host.clone(),
+        allow_private,
+    });
+    let provided = Provided {
+        hosts: hosts.into(),
+        ..Provided::default()
+    };
+    let vm = apps.start_with(&app, &provided).await;
+    let visit = async {
+        let deadline = Instant::now() + START_LIMIT;
+        healthy(&vm, &app, deadline).await.unwrap();
+        for host in [&own, &azure] {
+            let answer = get(&vm, &format!("/proxy?{host}")).await;
+            assert!(answer.contains("403 Forbidden"), "{host}: {answer}");
+        }
+        assert!(hears.try_recv().is_err());
+        // An admin said that this one may.
+        let answer = get(&vm, &format!("/proxy?{admin}")).await;
+        assert!(answer.contains("hello, guest"), "{answer}");
+        vm.stop().await;
+    };
+    let ((), (output, _)) = tokio::join!(visit, output(&vm));
+    for host in [&own, &azure] {
+        let line = format!("Blocked: {host} leads to an address that only an admin can allow.\n");
+        assert_eq!(output.matches(&*line).count(), 1, "{line} in {output}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_app_that_prints_without_end_waits_and_is_killed() {
     let Some(apps) = Apps::open() else { return };
@@ -645,6 +874,7 @@ async fn an_app_that_prints_without_end_waits_and_is_killed() {
     while started.elapsed() < Duration::from_secs(3) {
         match vm.next_output().await {
             AppOutput::Text(text) => read += text.len(),
+            AppOutput::Blocked(line) => panic!("{line}"),
             AppOutput::Ended(end) => panic!("{end:?}"),
         }
     }
@@ -731,18 +961,45 @@ async fn a_start_that_fails_or_is_cancelled_leaves_nothing() {
     let error = start(|_| Ok(())).await;
     assert!(error.starts_with("import the closure: "), "{error}");
 
-    // At any point of it.
-    let started = Instant::now();
-    drop(apps.start(&app).await);
-    let whole = started.elapsed();
-    apps.nothing_is_left().await;
-    let mut cancelled = 0;
+    // While it unpacks. The thread goes on, and ends after the start is gone.
     let provided = Provided::default();
-    for step in 0..12 {
-        let start = (apps.runtime).start(&app, &apps.package, &provided, apps.unpack());
-        let limit = whole * step / 12;
-        cancelled += usize::from(tokio::time::timeout(limit, start).await.is_err());
-        apps.nothing_is_left().await;
+    let (begins, begun) = tokio::sync::oneshot::channel();
+    let (ends, ended) = std::sync::mpsc::channel::<()>();
+    let start = (apps.runtime).start(&app, &apps.package, &provided, move |_| {
+        begins.send(()).unwrap();
+        let _ = ended.recv();
+        Ok(())
+    });
+    tokio::select! {
+        _ = start => panic!("it started without its closure"),
+        begun = begun => begun.unwrap(),
     }
-    assert!(cancelled >= 6, "{cancelled} of 12");
+    assert_eq!((apps.left(), apps.processes()), (1, 0));
+    drop(ends);
+    apps.nothing_is_left().await;
+
+    // Each time it has to wait for something: first the first time, then the second, until it waits no more. How
+    // long anything takes doesn't matter.
+    let mut with_vm = 0;
+    for waits in 1.. {
+        let start = (apps.runtime).start(&app, &apps.package, &provided, apps.unpack());
+        let mut start = Box::pin(start);
+        let mut left = waits;
+        let started = std::future::poll_fn(|context| {
+            let polled = start.as_mut().poll(context).map(Some);
+            left -= usize::from(polled.is_pending());
+            if left == 0 { Poll::Ready(None) } else { polled }
+        });
+        let started = started.await;
+        let has_vm = apps.processes() > 0;
+        drop(start);
+        let is_done = started.map(Result::unwrap).is_some();
+        apps.nothing_is_left().await;
+        if is_done {
+            break;
+        }
+        with_vm += usize::from(has_vm);
+    }
+    // While it boots, and for each command in it.
+    assert!(with_vm >= 3, "{with_vm} of them had a VM");
 }

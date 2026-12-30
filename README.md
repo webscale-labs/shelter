@@ -215,6 +215,7 @@ For private caches, authenticate with a Shelter API token through Nix's `netrc-f
 | `--trusted-proxies` | `SHELTER_TRUSTED_PROXIES` | `127.0.0.0/8,::1` | Reverse proxies whose `X-Forwarded-For` names the client, for the [sign-in limits](docs/operations.md#sign-in-limits) and the download limits of hosted sites |
 | `--sites-listen`, `--preview-domain`, `--site-domain` | `SHELTER_SITES_LISTEN`, `SHELTER_PREVIEW_DOMAIN`, `SHELTER_SITE_DOMAIN` | *(unset)* | Listen address and domains of [hosted static sites](docs/operations.md#hosted-sites): all three, or none |
 | `--apps-memory-mib` | `SHELTER_APPS_MEMORY_MIB` | *(unset)* | Memory in MiB for [apps](docs/operations.md#apps), at least 768; each one that runs takes 768. Without it, the server runs none |
+| `--apps-network` | `SHELTER_APPS_NETWORK` | `false` | Lets apps reach the hosts that their projects allow, [from the address of this server](docs/operations.md#the-network-of-apps) |
 | `--s3-bucket`, `--s3-endpoint`, `--s3-region` | `SHELTER_S3_BUCKET`, `SHELTER_S3_ENDPOINT`, `SHELTER_S3_REGION` | *(unset)*, *(unset)*, `us-east-1` | Store pack files and clone snapshots in S3 (uses `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) |
 | `--ci-vmm`, `--ci-image` | `SHELTER_CI_VMM`, `SHELTER_CI_IMAGE` | *(unset)* | Paths to the Playpen VMM binary and CI guest image |
 | `--ci-cpus`, `--ci-memory-mib` | `SHELTER_CI_CPUS`, `SHELTER_CI_MEMORY_MIB` | `2`, `4096` | Virtual CPUs (1 to 16) and memory in MiB (at least 512) of each CI virtual machine |
