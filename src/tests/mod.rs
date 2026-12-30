@@ -197,24 +197,48 @@ impl TestStore {
     /// An empty store. Its database is a copy, as creating all tables takes most of a short test.
     pub async fn new() -> Self {
         static EMPTY: OnceCell<Vec<u8>> = OnceCell::const_new();
-        let empty = EMPTY.get_or_init(|| async {
-            let store = Self::open(shelter_testing::temp_dir()).await;
-            let pool = store.storage.pool();
-            db::sync_schema(&db::connect_sqlite(pool.clone()))
-                .await
-                .unwrap();
-            treat_auth::Auth::<ShelterUsers>::migrate(pool)
-                .await
-                .unwrap();
-            WorkItemSearch::open(pool).await.unwrap();
-            let copy = store.dir.join("copy.db");
-            let into = sqlx::query("VACUUM INTO ?").bind(copy.to_str());
-            into.execute(pool).await.unwrap();
-            std::fs::read(copy).unwrap()
-        });
+        let empty = EMPTY.get_or_init(Self::shared_database);
         let dir = shelter_testing::temp_dir();
         std::fs::write(dir.path().join(DATABASE), empty.await).unwrap();
         Self::open(dir).await
+    }
+
+    /// The empty database that the first tests of this nextest run left beside the test program, as
+    /// each test is a process. The run's ID stands before it: other runs may have other tables.
+    async fn shared_database() -> Vec<u8> {
+        let Ok(run) = std::env::var("NEXTEST_RUN_ID") else {
+            return Self::empty_database().await;
+        };
+        let file = std::env::current_exe()
+            .unwrap()
+            .with_extension("empty-db");
+        if let Ok(shared) = std::fs::read(&file)
+            && let Some(database) = shared.strip_prefix(run.as_bytes())
+        {
+            return database.to_vec();
+        }
+        let database = Self::empty_database().await;
+        // Renamed, so that nobody reads half of it.
+        let own = file.with_extension(std::process::id().to_string());
+        std::fs::write(&own, [run.as_bytes(), &database].concat()).unwrap();
+        std::fs::rename(own, file).unwrap();
+        database
+    }
+
+    async fn empty_database() -> Vec<u8> {
+        let store = Self::open(shelter_testing::temp_dir()).await;
+        let pool = store.storage.pool();
+        db::sync_schema(&db::connect_sqlite(pool.clone()))
+            .await
+            .unwrap();
+        treat_auth::Auth::<ShelterUsers>::migrate(pool)
+            .await
+            .unwrap();
+        WorkItemSearch::open(pool).await.unwrap();
+        let copy = store.dir.join("copy.db");
+        let into = sqlx::query("VACUUM INTO ?").bind(copy.to_str());
+        into.execute(pool).await.unwrap();
+        std::fs::read(copy).unwrap()
     }
 
     async fn open(temp: TempDir) -> Self {

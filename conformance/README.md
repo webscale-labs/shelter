@@ -7,8 +7,8 @@ runners in this repository keep them true:
 
 | File | Runner |
 | --- | --- |
-| `varint.json`, `names.json`, `ref_targets.json`, `objects.json`, `packs.json` | `cargo test -p shelter-proto --test conformance` |
-| `push.json` | `cargo test -p shelter-server tests::conformance` |
+| `varint.json`, `names.json`, `ref_targets.json`, `objects.json`, `packs.json` | `cargo nextest run -p shelter-proto --test conformance` |
+| `push.json` | `cargo nextest run -p shelter-server tests::conformance` |
 
 ## Conventions
 

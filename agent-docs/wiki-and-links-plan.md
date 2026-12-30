@@ -243,7 +243,7 @@ Write a design from the answers before building it.
 
 ## Checks for every step
 
-- `node scripts/treat.mjs fmt --check`, `npm run check`, and `cargo test --workspace`
+- `node scripts/treat.mjs fmt --check`, `npm run check`, and `cargo nextest run --workspace`
 - Start the server on a copy of an existing `shelter-data` after every schema change
 - [visual-checks.md](visual-checks.md) for every changed page
 - Update the design document when the implementation differs from it

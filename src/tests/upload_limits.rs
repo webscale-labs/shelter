@@ -547,6 +547,12 @@ async fn a_clone_does_not_wait_long_for_its_snapshot() {
     })
     .await;
     f.push_files(&[("a", "a\n")]).await;
+    // A build that never ends, as a real one can be done at once.
+    let project = f.project().await;
+    let view = crate::server::fetch::view_key(&project.current_view());
+    let (build, _) = tokio::sync::watch::channel(None);
+    let builds = &project.clones.0;
+    builds.lock().insert((CloneKind::Shelter, view), build);
     let uri = format!("{}/fetch", project_uri(PATH));
     send(
         &f.app,

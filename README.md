@@ -125,7 +125,7 @@ npm run gen              # regenerate Treat TypeScript bindings
 npm run check            # sync bindings and typecheck TypeScript
 npm run build            # release-profile build of shelter-server
 npm start                # run target/release/shelter-server with the local runtime
-cargo test --workspace   # run protocol, server, and CLI tests
+cargo nextest run --workspace   # run protocol, server, and CLI tests
 npm test                 # run frontend helper tests
 scripts/e2e.sh           # end-to-end test with shl, stock jj, and git
 ```

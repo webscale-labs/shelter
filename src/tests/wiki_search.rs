@@ -900,7 +900,7 @@ impl Prose {
     }
 }
 
-/// `cargo test --release --bin shelter-server -- --ignored --nocapture tests::wiki_search::measure`
+/// `cargo nextest run --release --bin shelter-server --run-ignored only --no-capture tests::wiki_search::measure`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a measurement, not a check"]
 async fn measure_a_wiki_of_500_pages() {

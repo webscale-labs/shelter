@@ -4,7 +4,7 @@
 //! PLAYPEN_TEST_NIX_IMAGE=$(nix build --no-link --print-out-paths .#ci-guest.image) \
 //! PLAYPEN_VMM=$(nix build --no-link --print-out-paths .#ci-guest.vmm)/bin/playpen-vmm \
 //! SHELTER_TEST_APP=$(nix build --no-link --print-out-paths .#test-app) \
-//!     cargo test -p shelter-effects --test vm
+//!     cargo nextest run -p shelter-effects --test vm
 //! ```
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 

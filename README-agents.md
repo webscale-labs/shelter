@@ -44,7 +44,7 @@ The checkout is a flake. Its dev shell is Treat's shell with the Treat revision 
 test servers without exporting variables by hand:
 
 ```sh
-nix develop         # enter the dev shell, then npm run dev, cargo test, ...
+nix develop         # enter the dev shell, then npm run dev, cargo nextest run --workspace, ...
 nix build .#ci-guest.vmm .#ci-guest.image   # the sandboxed CI runner (agent-docs/proposals.md)
 nix flake update treat                      # update the pinned Treat revision
 ```
@@ -77,7 +77,7 @@ npm run check  # sync and type-check application TypeScript
 npm run build  # current Treat release-profile build (not a D release bundle)
 npm start      # run target/release/shelter-server with the local runtime
 
-cargo test --workspace   # protocol, server API (temporary store), and CLI tests
+cargo nextest run --workspace   # protocol, server API (temporary store), and CLI tests
 scripts/e2e.sh           # the CLI, stock jj, and git against a real release server
 ```
 

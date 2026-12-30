@@ -22,7 +22,9 @@
       # The setup-linked environment, with the package root of the linked checkout on
       # the path of its script. Enter it once, then use the commands of the README:
       #   nix develop
-      devShells.${system}.default = treat.devShells.${system}.default;
+      devShells.${system}.default = treat.devShells.${system}.default.overrideAttrs (shell: {
+        nativeBuildInputs = shell.nativeBuildInputs ++ [ pkgs.cargo-nextest ];
+      });
 
       checks.${system}.flake = pkgs.runCommand "shelter-flake" { }
         ''

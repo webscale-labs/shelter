@@ -25,7 +25,7 @@ This directory documents Shelter's SeaORM database architecture, entity relation
 
 ## Tests
 
-`cargo test --workspace` runs all Rust tests, and `cargo test -p shelter-server <part of a name>` some of the server's.
+`cargo nextest run --workspace` runs all Rust tests, and `cargo nextest run -p shelter-server <part of a name>` some of the server's. `nix develop` has nextest. It gives every test a process of its own, so tests share nothing in memory.
 
 - **VMs:** tests with real microVMs skip themselves unless `PLAYPEN_TEST_NIX_IMAGE` (a Playpen Nix image) and `PLAYPEN_VMM` (the `playpen-vmm` program) are set. Those of apps also need `SHELTER_TEST_APP`, the output of `nix build .#test-app`.
 - **Setup:** `server()` in `src/tests/mod.rs` gives an empty server, and `ProjectFixture` in `src/tests/fixture.rs` a project with users, pushes and proposals. Each test has its own database, a copy of one with all tables.
@@ -67,7 +67,7 @@ A new invariant needs a try with its rule broken in a copy of the model: if the 
 - **Hosts:** the site listener has no route or session of Shelter, and the main listener refuses all hosts below the hosting domains. Decide what a host is with `Domains::address` only.
 - **Unknown and private look the same.** A host without a site must answer like one with a site that the caller may not open, also in time.
 - **A session of a site works on one host.** The cookie is signed for the host that set it. A custom domain can go to another server, which then gets the cookies of its readers.
-- **Apps:** one task has the virtual machine of an app and its place, from the start to the end. All others see only the state, whose lock nobody holds while a machine starts or stops. `src/tests/app_starts.rs` checks the rules with fake machines; `SHELTER_APP_ROUNDS=1000 cargo test -p shelter-server random_visits` searches longer.
+- **Apps:** one task has the virtual machine of an app and its place, from the start to the end. All others see only the state, whose lock nobody holds while a machine starts or stops. `src/tests/app_starts.rs` checks the rules with fake machines; `SHELTER_APP_ROUNDS=1000 cargo nextest run -p shelter-server random_visits` searches longer.
 - **The log of an app** can hold what its visitors sent. Only `sites::app_log_of` gives it out, as it asks who may read it.
 - **Proxies:** the examples in operations.md are for copying. After a change to one, run it: a private network namespace (`unshare -Urnm`) with a hosts file of its own lets the file run unchanged on port 443, with a local authority for the certificates.
 
@@ -77,4 +77,4 @@ Shelter defines its database models directly with SeaORM 2.0 (`#[sea_orm::model]
 
 1. Edit SeaORM entities under `src/server/entities/`, TypeIDs in `src/server/typeid.rs`, enums in `src/server/enums.rs`, or Treat RPCs/DTOs in `src/server/`.
 2. Run `node scripts/treat.mjs fmt` and `npm run check` (`treat gen` + `tsc --noEmit`) to regenerate TypeScript RPC bindings in `.treat/` and check types.
-3. Run `cargo test --workspace` to verify schema creation (`db::sync_schema`), SQLite foreign keys and unique constraints, composite primary keys, relation queries, and VCS project reconciliation.
+3. Run `cargo nextest run --workspace` to verify schema creation (`db::sync_schema`), SQLite foreign keys and unique constraints, composite primary keys, relation queries, and VCS project reconciliation.

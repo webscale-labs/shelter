@@ -269,7 +269,7 @@ Two projects on the local dev server (`nealol/…`) cover every state. They live
 To recreate `flake-states`: in a new directory, `shl init`, then commit each state as its own change on top of `main` with `jj` and give it the bookmark above. For `conflict`, make two children of `main` that set `flake.lock` differently and merge them with `jj new A B`. Then run `shl project create OWNER/flake-states` and `shl push --all --allow-conflicts`.
 
 ## Checks
-`node scripts/treat.mjs fmt`, `npm run check` (regenerates `$/flake`, `$/reads`, `$/ci_evaluations` and `$/ci_manifest` after Rust type changes), `cargo test -p shelter-server flake`, `cargo test -p shelter-server tests::reads`, and for CVE reports and bisects `cargo test -p shelter-server -- vuln_ ci_history`. The Outputs table is a client component: to check it by hand, open `/{owner}/{name}/flake` on a flake project and watch the status go from queued to evaluated.
+`node scripts/treat.mjs fmt`, `npm run check` (regenerates `$/flake`, `$/reads`, `$/ci_evaluations` and `$/ci_manifest` after Rust type changes), `cargo nextest run -p shelter-server flake`, `cargo nextest run -p shelter-server tests::reads`, and for CVE reports and bisects `cargo nextest run -p shelter-server vuln_ ci_history`. The Outputs table is a client component: to check it by hand, open `/{owner}/{name}/flake` on a flake project and watch the status go from queued to evaluated.
 
 ## Before changing the parser
 
