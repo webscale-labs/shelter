@@ -1933,6 +1933,11 @@ supported. An older binary reads newer operations without the fields it
 doesn't know, such as proposal refs, and its next write (a push, compaction
 or prune) would drop them for good. See [storage.md](storage.md#records).
 
+The server adds missing tables and columns when it starts. The first start of a version
+that records the size of each stored file asks the store for them, one after the other,
+before it listens. With S3, that is one request per file. If a listed file is gone and the
+S3 user may not list the bucket, S3 answers `403`, and the server doesn't start.
+
 Only one server can serve a data directory. It locks `server.lock` there until it
 ends, and a second one refuses to start before it changes anything. `prune`,
 `unpin`, `token` and the other commands may run beside it.

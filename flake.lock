@@ -152,17 +152,17 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1797986036,
-        "narHash": "sha256-QjV3iKP8mARg0VN3BvYocVRzUeWCxnvMQtpYVS+uOF8=",
-        "ref": "refs/heads/main",
-        "rev": "19a0e08e0cef07aac0c52c94d3c4795f080ffa89",
-        "revCount": 200,
+        "lastModified": 1798582222,
+        "narHash": "sha256-ti6skNh9koTQTZES8McSXr2agv8h5TP8SY4rE8OsqA4=",
+        "ref": "refs/heads/green",
+        "rev": "b6036d3f04f721cdafd99d4673b71e5f2583a4ee",
+        "revCount": 554,
         "type": "git",
         "url": "ssh://git@github.com/nasnasnasnas/treat-rewrite"
       },
       "original": {
-        "ref": "refs/heads/main",
-        "rev": "19a0e08e0cef07aac0c52c94d3c4795f080ffa89",
+        "ref": "refs/heads/green",
+        "rev": "b6036d3f04f721cdafd99d4673b71e5f2583a4ee",
         "type": "git",
         "url": "ssh://git@github.com/nasnasnasnas/treat-rewrite"
       }

@@ -43,7 +43,7 @@ use crate::server::accounts::{AccountChange, apply};
 use crate::server::auth::{
     Admin, ApiCaller, AuthConfig, CreateInviteForm, Credential, GITHUB_CALLBACK, GITHUB_PROVIDER,
     GitHubEndpoints, ReadCaller, RestOrDebugReader, SIGN_IN_ATTEMPTS, SignedIn, active_user,
-    create_invite, github_callback, parse_github_logins, sync_github_profile,
+    create_invite, github_callback, has_user, parse_github_logins, sync_github_profile,
 };
 use crate::server::device::CLIENT_NAME;
 use crate::server::entities::{project, server_invite, user};
@@ -1064,6 +1064,35 @@ async fn add_session(state: &AppState, user: &user::Model, age: Duration) -> Str
     let added = state.auth_runtime.tokens.add_session(&session).await;
     added.unwrap();
     format!("{}={id}", treat_auth::SESSION_COOKIE)
+}
+
+/// A page of a neighbour can set cookies with any bytes for our host too. Treat and our own layers still
+/// find the session, before and after such a cookie.
+#[tokio::test]
+async fn cookies_of_other_pages_hide_no_session() {
+    let store = TestStore::new().await;
+    let users = vec![("leah", github_user(1, "leah"))];
+    let state = state_with_accounts(&store, "leah", users).await;
+    let (leah, session) = run_github_oauth_flow(&state, "leah").await.unwrap();
+    let session = session.join("; ");
+    let look_alike = format!("\u{2000}{}=x", treat_auth::SESSION_COOKIE);
+    for other in ["name=Zo\u{eb}".as_bytes(), b"name=\xff", look_alike.as_bytes()] {
+        for cookies in [[other, session.as_bytes()], [session.as_bytes(), other]] {
+            let together = cookies.join(&b"; "[..]);
+            for sent in [&[&together[..]][..], &cookies] {
+                let mut request = HeaderMap::new();
+                for cookies in sent {
+                    request.append(header::COOKIE, HeaderValue::from_bytes(cookies).unwrap());
+                }
+                let context = context_with(&state, &[], request.clone());
+                let signed_in = SignedIn::from_treat_request(&context, &state).await;
+                assert_eq!(signed_in.unwrap().user().id, leah.id, "{request:?}");
+                assert!(has_user(&state, &request).await, "{request:?}");
+                let open = Credential::of(&request);
+                assert!(open.check(&state).await.is_ok(), "{request:?}");
+            }
+        }
+    }
 }
 
 /// Every way in ends with a ban, and work that goes on sees it. No admin is left out by accident.

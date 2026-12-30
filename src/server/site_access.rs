@@ -35,7 +35,7 @@ use crate::server::error::{ApiError, ApiResult};
 use crate::server::site_listener::host_name;
 use crate::server::sites::{self, Address, Site};
 use crate::server::typeid::UserId;
-use crate::server::{access, api, auth};
+use crate::server::{access, api, auth, cookies};
 
 /// How long [`may_view`] keeps that a user may open a site.
 const VIEW_KEPT: Duration = Duration::from_secs(30);
@@ -249,7 +249,7 @@ impl SiteAccess {
 
     /// The pass of a request to `host` with `headers`.
     pub(crate) fn pass(&self, headers: &HeaderMap, https: bool, host: &str) -> Option<Pass> {
-        let sealed = cookie(headers, cookie_name(PASS_COOKIE, https))?;
+        let sealed = cookies::value(headers, cookie_name(PASS_COOKIE, https))?;
         self.unseal(sealed, host, unix_now())
     }
 }
@@ -276,33 +276,6 @@ fn cookie_name(name: &'static str, https: bool) -> &'static str {
     }
 }
 
-/// The name and the value of a part of a `Cookie` header. Only plain spaces are no part of a name, as
-/// browsers let a page set a name that begins with another space.
-fn split_cookie(cookie: &[u8]) -> Option<(&[u8], &[u8])> {
-    fn trimmed(mut text: &[u8]) -> &[u8] {
-        while let Some(rest) = text.strip_prefix(b" ") {
-            text = rest;
-        }
-        while let Some(rest) = text.strip_suffix(b" ") {
-            text = rest;
-        }
-        text
-    }
-    let at = cookie.iter().position(|byte| *byte == b'=')?;
-    Some((trimmed(&cookie[..at]), trimmed(&cookie[at + 1..])))
-}
-
-/// The value of the first cookie `name` of `headers`. A page can add cookies with any bytes, also for the
-/// hosts of its neighbours: they must not hide this one.
-fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let cookies = headers.get_all(header::COOKIE).iter();
-    let value = cookies
-        .flat_map(|cookies| cookies.as_bytes().split(|byte| *byte == b';'))
-        .filter_map(split_cookie)
-        .find_map(|(given, value)| (given == name.as_bytes()).then_some(value))?;
-    std::str::from_utf8(value).ok()
-}
-
 /// Whether the cookies `name` are this server's own.
 fn is_own_cookie(name: &[u8], https: bool) -> bool {
     [PASS_COOKIE, ATTEMPT_COOKIE]
@@ -313,8 +286,9 @@ fn is_own_cookie(name: &[u8], https: bool) -> bool {
 /// The cookies of `headers` in one header, without this server's own: an app must not learn those. The bytes
 /// of the others stay.
 pub(crate) fn foreign_cookies(headers: &HeaderMap, https: bool) -> Option<HeaderValue> {
-    let is_foreign =
-        |cookie: &&[u8]| !split_cookie(cookie).is_some_and(|(name, _)| is_own_cookie(name, https));
+    let is_foreign = |cookie: &&[u8]| {
+        !cookies::split(cookie).is_some_and(|(name, _)| is_own_cookie(name, https))
+    };
     let values = headers.get_all(header::COOKIE).iter();
     let kept: Vec<Vec<u8>> = values
         .map(|cookies| {
@@ -384,7 +358,7 @@ impl Attempt {
     }
 
     fn of(headers: &HeaderMap, https: bool) -> Option<Self> {
-        let value = cookie(headers, cookie_name(ATTEMPT_COOKIE, https))?;
+        let value = cookies::value(headers, cookie_name(ATTEMPT_COOKIE, https))?;
         let (secret, returns) = value.split_once('.')?;
         Some(Self {
             secret: is_secret(secret).then(|| secret.to_owned())?,
@@ -659,7 +633,7 @@ pub(crate) fn finish_sign_in(
 /// Ends the pass of a browser that gets `response` while everyone may open the site: a page can leave a
 /// worker there now, so a later pass has to begin with [`CLEAR_SITE_DATA`].
 pub(crate) fn end_pass(response: &mut Response, headers: &HeaderMap, https: bool) -> ApiResult<()> {
-    if cookie(headers, cookie_name(PASS_COOKIE, https)).is_none() {
+    if cookies::value(headers, cookie_name(PASS_COOKIE, https)).is_none() {
         return Ok(());
     }
     // Else a shared cache would give the cookie to others.

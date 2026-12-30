@@ -544,7 +544,7 @@ One example of a provider.
 
 ### One domain for everything
 
-With `shelter.example.com`, `previews.example.com` and `sites.example.com`, all three are the same site for a browser. A hosted page can then set cookies for `example.com`, which Shelter gets too, and `SameSite` doesn't keep its requests from Shelter. Shelter's `__Host-` cookies can't be replaced, but until Treat reads them byte by byte, one cookie with a letter outside ASCII signs people out of Shelter. So use domains of their own if you host pages of people you don't trust.
+With `shelter.example.com`, `previews.example.com` and `sites.example.com`, all three are the same site for a browser. A hosted page can then set cookies for `example.com`, which Shelter gets too, and `SameSite` doesn't keep its requests from Shelter. Shelter's `__Host-` cookies can't be replaced, but a page can set so many others that Shelter fails for its readers until they clear them. So use domains of their own if you host pages of people you don't trust.
 
 ### Development
 
@@ -777,7 +777,7 @@ No page says why. That may show output of the program.
 | `Host` | the host of the site, in the form that links have |
 | `X-Forwarded-For`, `-Host`, `-Proto` | set by Shelter, after the removal above. The address is that of the limits, for IPv6 its /64 network |
 | `Forwarded`, other `X-Forwarded-*`, `X-Real-IP`, `Proxy` | removed, also with `_` for `-`, as CGI and WSGI mix the two up |
-| `Cookie` | without Shelter's two cookies: `__Host-shelter-site` and `__Host-shelter-state`, or without `__Host-` if the origin has no HTTPS. All other bytes stay. The names are compared like in `site_access::cookie` |
+| `Cookie` | without Shelter's two cookies: `__Host-shelter-site` and `__Host-shelter-state`, or without `__Host-` if the origin has no HTTPS. All other bytes stay. The names are compared like in `cookies::value` |
 | `Authorization` | stays, it is the app's |
 
 ### Answers

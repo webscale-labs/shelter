@@ -21,13 +21,13 @@
         "@lezer/highlight": "1.2.5",
         "@lezer/markdown": "1.8.1",
         "@pierre/diffs": "1.6.1",
-        "@treatjs/client": "file:.treat-local/packages/treatjs-client-0.1.0-b204279c5bf7f2bf5802186251bd38a65a053abb96d5a2f5ba97f00b2b34692f.tgz",
-        "@treatjs/fonts": "file:.treat-local/packages/treatjs-fonts-0.1.0-a625e1e4c0fad68b773baff9f6e31599d2fcc9647b839864ef203ae72a19991f.tgz",
-        "@treatjs/react": "file:.treat-local/packages/treatjs-react-0.1.0-c0dd366a26ac3a5e52bce7f5ff1fadb7646d014e3fed3e42d0673e0e3a710edd.tgz",
-        "@treatjs/reactive": "file:.treat-local/packages/treatjs-reactive-0.1.0-194026f9fcbd5e311a7434b5545ec67051b18676cee39c99b7500db2efb05777.tgz",
-        "@treatjs/schema": "file:.treat-local/packages/treatjs-schema-0.1.0-63425c6e40e860a45eed6afc774821b9186a8e870fafb564e1c5d40fe923b352.tgz",
-        "@treatjs/stream": "file:.treat-local/packages/treatjs-stream-0.1.0-9c0463655045f848e9033bd416e878043144689a7d07995d723cca7121e42592.tgz",
-        "@treatjs/vite": "file:.treat-local/packages/treatjs-vite-0.1.0-64e804eff51861bcc1842f2da8992bedd28bc01dcd44c280001539124a84b353.tgz",
+        "@treatjs/client": "file:.treat-local/packages/treatjs-client-0.1.0-879fac1b8bcc2f2455abb26dd032f7926abc4cb5dd7057051c0c0f5df0510782.tgz",
+        "@treatjs/fonts": "file:.treat-local/packages/treatjs-fonts-0.1.0-1e582d6d70eef2cfb52306d49d2ef3c67331d2a71567d2c14e1393ffce554f02.tgz",
+        "@treatjs/react": "file:.treat-local/packages/treatjs-react-0.1.0-d9e9c7f045dda712c32380e7a386a35d146e4929314be0dcc936c18c6a178f99.tgz",
+        "@treatjs/reactive": "file:.treat-local/packages/treatjs-reactive-0.1.0-3a2d9eeb9675187c334dcd2e7fc1073e9965b31cc8ba0281e8f2881435ef497d.tgz",
+        "@treatjs/schema": "file:.treat-local/packages/treatjs-schema-0.1.0-61d7ae6b61a34ae94c27757ae2a7e7f61d4a2490de3fcc94b91bc67e3222f9f4.tgz",
+        "@treatjs/stream": "file:.treat-local/packages/treatjs-stream-0.1.0-f8eab0b60539dc6f9baee6b06978def75ea96112f2395ff59be34d3a47e91c29.tgz",
+        "@treatjs/vite": "file:.treat-local/packages/treatjs-vite-0.1.0-2d3c86ca2cd83a4965fba31ebe77b763490c5740ed170d28d512dc91f54f062c.tgz",
         "class-variance-authority": "^0.7.1",
         "cmdk": "^1.1.1",
         "cn": "^0.4.0",
@@ -54,13 +54,13 @@
     },
   },
   "overrides": {
-    "@treatjs/client": "file:.treat-local/packages/treatjs-client-0.1.0-b204279c5bf7f2bf5802186251bd38a65a053abb96d5a2f5ba97f00b2b34692f.tgz",
-    "@treatjs/fonts": "file:.treat-local/packages/treatjs-fonts-0.1.0-a625e1e4c0fad68b773baff9f6e31599d2fcc9647b839864ef203ae72a19991f.tgz",
-    "@treatjs/react": "file:.treat-local/packages/treatjs-react-0.1.0-c0dd366a26ac3a5e52bce7f5ff1fadb7646d014e3fed3e42d0673e0e3a710edd.tgz",
-    "@treatjs/reactive": "file:.treat-local/packages/treatjs-reactive-0.1.0-194026f9fcbd5e311a7434b5545ec67051b18676cee39c99b7500db2efb05777.tgz",
-    "@treatjs/schema": "file:.treat-local/packages/treatjs-schema-0.1.0-63425c6e40e860a45eed6afc774821b9186a8e870fafb564e1c5d40fe923b352.tgz",
-    "@treatjs/stream": "file:.treat-local/packages/treatjs-stream-0.1.0-9c0463655045f848e9033bd416e878043144689a7d07995d723cca7121e42592.tgz",
-    "@treatjs/vite": "file:.treat-local/packages/treatjs-vite-0.1.0-64e804eff51861bcc1842f2da8992bedd28bc01dcd44c280001539124a84b353.tgz",
+    "@treatjs/client": "file:.treat-local/packages/treatjs-client-0.1.0-879fac1b8bcc2f2455abb26dd032f7926abc4cb5dd7057051c0c0f5df0510782.tgz",
+    "@treatjs/fonts": "file:.treat-local/packages/treatjs-fonts-0.1.0-1e582d6d70eef2cfb52306d49d2ef3c67331d2a71567d2c14e1393ffce554f02.tgz",
+    "@treatjs/react": "file:.treat-local/packages/treatjs-react-0.1.0-d9e9c7f045dda712c32380e7a386a35d146e4929314be0dcc936c18c6a178f99.tgz",
+    "@treatjs/reactive": "file:.treat-local/packages/treatjs-reactive-0.1.0-3a2d9eeb9675187c334dcd2e7fc1073e9965b31cc8ba0281e8f2881435ef497d.tgz",
+    "@treatjs/schema": "file:.treat-local/packages/treatjs-schema-0.1.0-61d7ae6b61a34ae94c27757ae2a7e7f61d4a2490de3fcc94b91bc67e3222f9f4.tgz",
+    "@treatjs/stream": "file:.treat-local/packages/treatjs-stream-0.1.0-f8eab0b60539dc6f9baee6b06978def75ea96112f2395ff59be34d3a47e91c29.tgz",
+    "@treatjs/vite": "file:.treat-local/packages/treatjs-vite-0.1.0-2d3c86ca2cd83a4965fba31ebe77b763490c5740ed170d28d512dc91f54f062c.tgz",
     "react": "19.2.8",
     "react-dom": "19.2.8",
     "react-server-dom-webpack": "19.2.8",
@@ -329,19 +329,19 @@
 
     "@tailwindcss/vite": ["@tailwindcss/vite@4.3.5", "", { "dependencies": { "@tailwindcss/node": "4.3.5", "@tailwindcss/oxide": "4.3.5", "tailwindcss": "4.3.5" }, "peerDependencies": { "vite": "^5.2.0 || ^6 || ^7 || ^8" } }, "sha512-BCNiY0a1ZjdOHVqw7kyb7U72BwfMF3dfUuN+tQsLWky/J5JOI/r7abibglXfygrZhVO/3u3V+E25kkKTeMkXaQ=="],
 
-    "@treatjs/client": ["@treatjs/client@.treat-local/packages/treatjs-client-0.1.0-b204279c5bf7f2bf5802186251bd38a65a053abb96d5a2f5ba97f00b2b34692f.tgz", {}, "sha512-nQC0ApqnEB/s6YL/72ZvxrajhA3qivIMoayfJf7k4cO0WOByY9nwol65FHmOKc1hxzMdCJv0nw53sea62sQQXA=="],
+    "@treatjs/client": ["@treatjs/client@.treat-local/packages/treatjs-client-0.1.0-879fac1b8bcc2f2455abb26dd032f7926abc4cb5dd7057051c0c0f5df0510782.tgz", {}, "sha512-9HBzzRvEQhT/+YVey8n7zyrqdI33Gu6b1DNRAQ1QEA2oux6LQecPegSqyWSBFkOidSxUKMQqwTkiPOZfESSLmg=="],
 
-    "@treatjs/fonts": ["@treatjs/fonts@.treat-local/packages/treatjs-fonts-0.1.0-a625e1e4c0fad68b773baff9f6e31599d2fcc9647b839864ef203ae72a19991f.tgz", { "dependencies": { "magic-string": "1.4.2" }, "peerDependencies": { "@treatjs/vite": "0.1.0", "react": "19.2.8", "react-dom": "19.2.8", "vite": "8.1.3" } }, "sha512-WAWb4JDT+mmwv/MBu65BgbMSKklEonYVLvTPDeOjbYdgxk+9QfEQULDKXgsolNxl+rLiaqymW1cdWSXcD/OgAg=="],
+    "@treatjs/fonts": ["@treatjs/fonts@.treat-local/packages/treatjs-fonts-0.1.0-1e582d6d70eef2cfb52306d49d2ef3c67331d2a71567d2c14e1393ffce554f02.tgz", { "dependencies": { "magic-string": "1.4.2" }, "peerDependencies": { "@treatjs/vite": "0.1.0", "react": "19.2.8", "react-dom": "19.2.8", "vite": "8.1.3" } }, "sha512-WCxLlCY6tC5QVGUEn+9olEdcrzLjziYKwUc97EFzuRZhUWp1XDINRuU6OmW0SYDK1DpzY/D629xB8CYb5PLytA=="],
 
-    "@treatjs/react": ["@treatjs/react@.treat-local/packages/treatjs-react-0.1.0-c0dd366a26ac3a5e52bce7f5ff1fadb7646d014e3fed3e42d0673e0e3a710edd.tgz", { "dependencies": { "@treatjs/client": "0.1.0", "@treatjs/schema": "0.1.0" }, "peerDependencies": { "react": "19.2.8" } }, "sha512-QhblzAkhIAS6kPKdhCVEr9emeos0mEQzsmpFaa8YT27nZmhFWwa8+xr5hm+f4J0GLg9cCIo5TkRqvt7bZ3B6RA=="],
+    "@treatjs/react": ["@treatjs/react@.treat-local/packages/treatjs-react-0.1.0-d9e9c7f045dda712c32380e7a386a35d146e4929314be0dcc936c18c6a178f99.tgz", { "dependencies": { "@treatjs/client": "0.1.0", "@treatjs/schema": "0.1.0" }, "peerDependencies": { "react": "19.2.8" } }, "sha512-8vQiiMtXm8jwCC/4eBg+zwfVohBGo4foRuDhdGKGAtqW2HW6puwDC/AM4DHzqwmSg6Xsyjg53MvSmFurpmLLNg=="],
 
-    "@treatjs/reactive": ["@treatjs/reactive@.treat-local/packages/treatjs-reactive-0.1.0-194026f9fcbd5e311a7434b5545ec67051b18676cee39c99b7500db2efb05777.tgz", { "peerDependencies": { "@treatjs/client": "0.1.0", "@treatjs/react": "0.1.0", "react": "19.2.8" } }, "sha512-bsNz7cnI4ZOiMDWRrcEl2U2yW96yOCvCJELgyW/qiSC3SerJES/gabuLm2aygiw3IDmD3omaL+u8tWbEd51XHg=="],
+    "@treatjs/reactive": ["@treatjs/reactive@.treat-local/packages/treatjs-reactive-0.1.0-3a2d9eeb9675187c334dcd2e7fc1073e9965b31cc8ba0281e8f2881435ef497d.tgz", { "peerDependencies": { "@treatjs/client": "0.1.0", "@treatjs/react": "0.1.0", "react": "19.2.8" } }, "sha512-QQASCD37bZYcxCg+4NYTBWUfjwkEBAfvrE0r/BNbGdhZziD0R9qSkeBdHzgZ9VtbNo1LRuJQ2MrIY4wQJu3SVQ=="],
 
-    "@treatjs/schema": ["@treatjs/schema@.treat-local/packages/treatjs-schema-0.1.0-63425c6e40e860a45eed6afc774821b9186a8e870fafb564e1c5d40fe923b352.tgz", {}, "sha512-eIBlrZv5xMM8jeMB5Hz0FosYxcogR9KFCi2KEaX6E1tg/OpWpH2DhvSl1mLkQz/kb9Q0O3Tak+ZzqGloY1R+QA=="],
+    "@treatjs/schema": ["@treatjs/schema@.treat-local/packages/treatjs-schema-0.1.0-61d7ae6b61a34ae94c27757ae2a7e7f61d4a2490de3fcc94b91bc67e3222f9f4.tgz", {}, "sha512-n+SWFwnFtwFSENvEFFFaM2Ob2mz1u8mDKm6YyFDiD6gEJuuiNrMigTrPzwdHtJcA6OPbPgHOZZz4MfxVSWjrgw=="],
 
-    "@treatjs/stream": ["@treatjs/stream@.treat-local/packages/treatjs-stream-0.1.0-9c0463655045f848e9033bd416e878043144689a7d07995d723cca7121e42592.tgz", { "peerDependencies": { "@treatjs/client": "0.1.0", "@treatjs/schema": "0.1.0", "react": "19.2.8" } }, "sha512-6rKk+J/r3jfN8nW5UnJ7aekxX6iO14+BfpFu5mdOu9qXGna9Or6wIp849X20wDv/BNsnvNiVp+HOSmkcUH5dxQ=="],
+    "@treatjs/stream": ["@treatjs/stream@.treat-local/packages/treatjs-stream-0.1.0-f8eab0b60539dc6f9baee6b06978def75ea96112f2395ff59be34d3a47e91c29.tgz", { "peerDependencies": { "@treatjs/client": "0.1.0", "@treatjs/schema": "0.1.0", "react": "19.2.8" } }, "sha512-1gpV8lX2asgWkghralrpselqI6nanZmUzpvk899ili0dPzh6FSgJTqVPZaLsaQaBKiKN48ldUBkemoeoBf41Zw=="],
 
-    "@treatjs/vite": ["@treatjs/vite@.treat-local/packages/treatjs-vite-0.1.0-64e804eff51861bcc1842f2da8992bedd28bc01dcd44c280001539124a84b353.tgz", { "dependencies": { "@treatjs/client": "0.1.0", "@treatjs/react": "0.1.0", "@treatjs/schema": "0.1.0", "@vitejs/plugin-react": "6.1.1", "@vitejs/plugin-rsc": "0.5.35", "magic-string": "1.4.2" }, "peerDependencies": { "react": "19.2.8", "react-dom": "19.2.8", "react-server-dom-webpack": "19.2.8", "vite": "8.1.3" } }, "sha512-j4gRU13tKvSwgsKsFt2mJqvM+e8o/d9yF4Ye7hJjESZSQIY2IGHXAfYUvRgsKKlbtCJTrCKs0+QDte0A/3XIBw=="],
+    "@treatjs/vite": ["@treatjs/vite@.treat-local/packages/treatjs-vite-0.1.0-2d3c86ca2cd83a4965fba31ebe77b763490c5740ed170d28d512dc91f54f062c.tgz", { "dependencies": { "@treatjs/client": "0.1.0", "@treatjs/react": "0.1.0", "@treatjs/schema": "0.1.0", "@vitejs/plugin-react": "6.1.1", "@vitejs/plugin-rsc": "0.5.35", "magic-string": "1.4.2" }, "peerDependencies": { "react": "19.2.8", "react-dom": "19.2.8", "react-server-dom-webpack": "19.2.8", "vite": "8.1.3" } }, "sha512-98OxIMs1D+z6eM1X2w94WxGwY0j+8IcTdWTSIdqu99nQGGndQnvQ1tox3rgou3VF+oq2n5LvWZdB333bDGjaqg=="],
 
     "@tybys/wasm-util": ["@tybys/wasm-util@0.10.4", "", { "dependencies": { "tslib": "^2.4.0" } }, "sha512-W3c4gRigFS0T/Ma4qIYF3GDAc5AQdHb1yL5znJT1Zv1YaD9Kitx656wBjvr19qbiosmZT8lWDM5BEMynUqX65A=="],
 

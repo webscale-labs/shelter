@@ -35,6 +35,7 @@ use treat_auth::{
 
 use crate::AppState;
 use crate::server::accounts::Streams;
+use crate::server::cookies;
 use crate::server::db::write_txn;
 use crate::server::entities::{listed_admin, server_invite, user};
 use crate::server::error::{ApiError, ApiResult};
@@ -513,14 +514,7 @@ fn session_cookies() -> [&'static str; 2] {
 
 /// The key of the session that the first cookie `name` of `headers` names, as Treat reads it.
 fn session_key(headers: &HeaderMap, name: &str) -> Option<SessionKey> {
-    let id = headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|cookies| cookies.to_str().ok())
-        .flat_map(|cookies| cookies.split(';'))
-        .filter_map(|cookie| cookie.split_once('='))
-        .find_map(|(key, id)| (key.trim() == name).then(|| id.trim()))?;
-    session_key_of(id)
+    session_key_of(cookies::value(headers, name)?)
 }
 
 /// The key of the session with the ID `id`, if that has the form of one.
