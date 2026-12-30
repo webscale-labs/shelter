@@ -134,6 +134,19 @@ fn answer(mut stream: TcpStream) -> std::io::Result<()> {
             std::mem::forget(proxy);
             stream.write_all(whole("200 OK", &String::from_utf8_lossy(&said[..read])).as_bytes())
         }
+        // What an ordinary client gets from this `host:port`, which knows of no proxy, and the address it used.
+        "/client" => {
+            let ask = || {
+                let mut server = TcpStream::connect(value)?;
+                server.set_read_timeout(Some(Duration::from_secs(20)))?;
+                server.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?;
+                let mut said = String::new();
+                server.read_to_string(&mut said)?;
+                std::io::Result::Ok(format!("{} {said}", server.peer_addr()?.ip()))
+            };
+            let said = ask().unwrap_or_else(|error| format!("error: {error}\n"));
+            stream.write_all(whole("200 OK", &said).as_bytes())
+        }
         // This many bytes to standard output, as fast as it takes them.
         "/print" => {
             let line = [b"x".repeat(1023), b"\n".to_vec()].concat();

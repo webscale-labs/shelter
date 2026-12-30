@@ -8,6 +8,7 @@ use shelter_effects::app::{Reachable, TokenUse};
 use treat::axum::http::StatusCode;
 
 use super::app_access::{LIVE, Project, TEST};
+use super::fake_apps::Behaviour;
 use super::{Answer as _, pass};
 use crate::server::entities::secret_audit_event;
 use crate::server::enums::AppEnvironment;
@@ -248,6 +249,29 @@ async fn the_log_says_what_an_app_can_not_reach_and_no_value() {
         !lower.contains("hunter2") && !lower.contains("real-value"),
         "{log}"
     );
+}
+
+/// Such as two hosts that get the same address in the VM.
+#[tokio::test]
+async fn people_read_why_an_app_can_not_have_its_hosts() {
+    let p = Project::on("alice/refused", true).await;
+    let old = p.h.configure(1, "a1", "[app]\n", None).await;
+    p.h.run().await;
+    let online = p.production().await.id;
+    let why = "The app can't have both hosts.";
+    p.h.apps.behave(Behaviour {
+        refused: Some(why),
+        ..Behaviour::default()
+    });
+    p.h.configure(2, "a2", "[app]\n", Some(&old)).await;
+    p.h.run().await;
+    let failed = p.h.deployments().await.remove(0);
+    assert_eq!(failed, ("failed".to_owned(), why.to_owned()));
+    // What is online says it as well, and stays.
+    let app = p.production().await;
+    assert_eq!(app.id, online);
+    p.open(&app).await.unwrap_err();
+    assert_eq!(p.apps().status(app.id).reason.as_deref(), Some(why));
 }
 
 /// A version that names some goes online, with all that it asks for.

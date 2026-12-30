@@ -12,6 +12,9 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 
+/** Whether `host` names a port. An IPv6 address is in brackets. */
+const hasPort = (host: string) => /:\d+$/.test(host);
+
 /** The hosts that the apps of the project at `path` may reach, with those of production and of previews side by side. */
 export function AppHosts({ path }: { path: string }) {
   const settings = useLoad(() => appHosts(path), [path]);
@@ -72,7 +75,7 @@ export function AppHosts({ path }: { path: string }) {
         <h3 className="text-label font-semibold">Hosts of the app</h3>
         <p className="text-caption text-muted-foreground">
           {settings.data && (settings.data.network
-            ? "The app reaches these hosts and no others. HTTP secrets go only to hosts that are in this list, too."
+            ? "The app reaches these hosts on these ports and no others, databases by their name as usual. HTTP secrets go only to hosts that are in this list, too."
             : "This server gives apps no network, so a version that needs a host allowed for production fails.")}
         </p>
       </div>
@@ -96,7 +99,10 @@ export function AppHosts({ path }: { path: string }) {
           )}
           {[...byHost].map(([host, allowed]) => (
             <TableRow key={host}>
-              <th scope="row" className="px-2 py-2.5 text-start align-top font-mono text-caption font-semibold break-all sm:px-3 sm:py-3.5">{host}</th>
+              <th scope="row" className="px-2 py-2.5 text-start align-top text-caption sm:px-3 sm:py-3.5">
+                <span className="font-mono font-semibold break-all">{host}</span>
+                {!hasPort(host) && <span className="block font-normal text-muted-foreground">Ports 80 and 443</span>}
+              </th>
               {cell(host, "production", allowed.production)}
               {cell(host, "preview", allowed.preview)}
             </TableRow>

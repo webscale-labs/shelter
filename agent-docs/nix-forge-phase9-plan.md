@@ -986,6 +986,10 @@ Built: secrets, in `app_access.rs`, the lists of hosts, in `app_hosts.rs`, and t
 * **Network.** `Network::None` without hosts, else Playpen's proxy with exactly the hosts that `take` gave. Each goes into `allow`, or into `allow_private_hosts` if it may be private, never `allow_private` for all.
   * At the connection, Playpen's rule for private addresses counts, not the one of `app_hosts.rs`. That one is stricter for NAT64 and 6to4, so a server behind NAT64 couldn't reach hosts that only have IPv4.
   * The server's own addresses, also public ones, and Azure's internal `168.63.129.16` are refused like private ones, unless an admin allowed the host with private addresses. Each start reads them from the interfaces and gives them to the proxy as `deny_addresses`, which counts for whatever name leads there. A public address that a cloud translates is on no interface, so the server can't know it.
+  * **Tunnels.** Each host with a port other than 80 and 443 is one of Playpen's `SandboxSetup::tunnels` (`Reachable::tunnel`), so that ordinary clients reach it by its name. It allows nothing: the proxy decides as for any other connection. `localhost` gets none, as that is the VM. An app has 16 hosts at most, so far fewer tunnels than the 64 that Playpen takes.
+  * Some clients, such as Ruby's `Net::HTTP`, take no proxy for a name that leads to 127.x. So a name with a tunnel also gets one for each of its ports of the web. The proxy adds HTTP secrets and refuses addresses there as for any other connection.
+  * Playpen derives a tunnel's address in the VM from the name alone, so two names can collide. It refuses such a setup (`Error::SameTunnelAddress`): the deployment fails and names both, or the app says it. Shelter doesn't look for that before, as the hash is Playpen's.
+  * With a tunnel, a silent connection lasts an hour, whatever the port: managed databases often have ports of their own.
   * An HTTP secret gets a rule for each host of the app that its own patterns cover (`Token::destinations`), never for port 80 or one of a database. A rule makes the proxy open the program's TLS there, so no other protocol works on that port.
   * The variable `A_FILE` belongs to the file `A`, so an HTTP secret of that name is refused when either is saved.
   * The log gets each refused host once. The program picks that name, so the line goes through a mask of its own, in lower case, as the proxy writes names so.
@@ -996,7 +1000,7 @@ Built: secrets, in `app_access.rs`, the lists of hosts, in `app_hosts.rs`, and t
 Next:
 
 * No limit of bytes or new connections per second. That needs Playpen, too.
-* Databases for ordinary clients, through tunnels in the guest.
+* Nothing here yet for SQL Server, PgBouncer and Redis Cluster but the rules above: nobody has tried them.
 
 ### 4. `/data`
 

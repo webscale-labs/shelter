@@ -54,6 +54,12 @@
         test-app = nixpkgs.legacyPackages.${runnerSystem}.writers.writeRustBin "test-app"
           { rustcArgs = [ "--edition=2024" ]; }
           (builtins.readFile ./nix/test-app.rs);
+        # Databases and their usual clients, for the same tests, as SHELTER_TEST_DATABASES.
+        test-databases = with nixpkgs.legacyPackages.${runnerSystem}; buildEnv {
+          name = "test-databases";
+          paths = [ bash coreutils curl openssl postgresql redis ];
+          pathsToLink = [ "/bin" ];
+        };
       });
 
       # With the runner, the VMM and the guest image that belong together.

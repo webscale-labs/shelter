@@ -8,7 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use sea_orm::DatabaseConnection;
-use shelter_effects::app::{App, AppEnd, AppOutput, AppVm, Provided, TokenUse};
+use shelter_effects::app::{App, AppEnd, AppOutput, AppVm, Provided, Refused, TokenUse};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -25,6 +25,8 @@ pub(crate) struct Behaviour {
     pub boot: Duration,
     /// Why there is no machine.
     pub broken: bool,
+    /// The same, by what the app asks for.
+    pub refused: Option<&'static str>,
     /// What the program prints first.
     pub prints: &'static str,
     /// The program ends at once.
@@ -210,6 +212,9 @@ impl Host for FakeApps {
         tokio::time::sleep(behaviour.boot).await;
         machine.booted();
         assert!(!behaviour.panics, "a start that panics");
+        if let Some(why) = behaviour.refused {
+            return Err(Refused(why.to_owned()).into());
+        }
         if behaviour.broken {
             (self.failures.lock()).push((package.to_owned(), Instant::now()));
             anyhow::bail!("no machine");

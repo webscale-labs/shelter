@@ -1691,7 +1691,7 @@ other, and the secrets of effects are separate, also if they have the same name.
 * A host is an exact name or address, without wildcards. Without a port it is for 80 and 443. `db.example.com` and
   `db.example.com:443` are two hosts: allow the one that `shelter.toml` names.
 * A port other than 80 and 443 needs a name, not an address. With `hosts`, `port` can be neither 3128 nor the port of
-  one of them, as the app will reach them there.
+  one of them, as the app reaches them there.
 
 | To allow | Who |
 | --- | --- |
@@ -1720,10 +1720,11 @@ other, and the secrets of effects are separate, also if they have the same name.
 #### The network of apps
 
 `--apps-network` lets the apps of all projects reach the hosts that their settings allow, and nothing else. The
-program gets a proxy in `HTTPS_PROXY` and similar variables, and has to use it: most HTTP clients do. For any other
-port than 80 and 443 it has to ask the proxy for a tunnel (`CONNECT`), which most database clients can't. The virtual
-machine itself has no other way out and no DNS. The log of the app has a line for each host that was refused, at most
-32 for each start.
+program gets a proxy in `HTTPS_PROXY` and similar variables, and has to use it for ports 80 and 443: most HTTP clients
+do. Hosts with any other port, such as databases, need nothing special, see [Databases](#databases-of-apps). The
+virtual machine itself has no other way out and no DNS. The log of the app has a line for each host that the proxy
+refused, at most 32 for each start. A program that doesn't ask the proxy gets none for a host that isn't allowed. It
+finds no address for the name ("Temporary failure in name resolution"), or no open port ("Connection refused").
 
 > **Strangers can use this network.** Whoever may open an app can make it send requests, and whoever takes it over can
 > send anything to its hosts. They see the address of your server. Leave the option out if a service trusts that
@@ -1734,8 +1735,8 @@ machine itself has no other way out and no DNS. The log of the app has a line fo
 | Hosts | only those that `shelter.toml` names and the settings allow, looked up at each connection |
 | Private addresses | refused, unless an admin allowed them for that host |
 | Addresses of this server, also public ones, and `168.63.129.16`, the service of Azure for its virtual machines | the same. The addresses are those that the server had when the app started |
-| Connections at once | 256 for each app. They can take 170 MiB of the server's own memory, outside the limit of the app, if they go to the host of an HTTP secret, about 120 MiB with plain `http://` requests, and 5 MiB otherwise |
-| A silent connection | ends after 5 minutes, or after 1 hour if the app has the host of a database |
+| Connections at once | 256 for each app. They can take 170 MiB of the server's own memory, outside the limit of the app, if they go to the host of an HTTP secret, about 120 MiB with plain `http://` requests, and 5 MiB for databases and other HTTPS |
+| A silent connection | ends after 5 minutes, or after 1 hour if the app has a host with another port than 80 and 443 |
 | Its time | connections end with the app, 15 minutes after its last visitor |
 
 **What nothing limits:**
@@ -1748,6 +1749,40 @@ machine itself has no other way out and no DNS. The log of the app has a line fo
   something listens there that not everyone may reach, block that address for the user of the server with a firewall
   on this machine.
 * What the program does with its private inputs: it can send them to its hosts.
+
+#### Databases of apps
+
+A program connects to `db.example.com:5432` by the name and port in `hosts`, and needs no proxy for it. Shelter leads
+the name to an address in the virtual machine and passes the connection on to the host. This works for each host that
+names a port other than 80 and 443. If `hosts` also has the name without a port, its web ports work in the same way.
+
+* **Demand TLS, and check the name.** On most of these ports, encryption is the client's choice. TLS goes from the
+  program to the database, so the certificate has to fit the name in `hosts`. One of your own can be a `file` secret.
+* **Use the name, not an address.** The one that the program sees is in `127.0.0.0/8` and works only there.
+* `localhost` is the virtual machine itself. For a database on this server, an admin allows another name that leads to
+  it, with private addresses.
+* **The program is always connected first**, and cut off then if the database can't be reached ("connection reset").
+  * A list of servers helps only with some clients: with `host=a,b` and `a` down, `psql` and `psycopg2` give up, and
+    `psycopg` 3 goes on to `b`.
+  * A script that waits for an open port finds one at once, also if the database is down. Let it ask the database
+    something, as `pg_isready` does.
+  * A line `Blocked: …` in the log says that the address of the database is refused. Without one, look at the name, the
+    port and the database.
+* The app of a preview only reaches the hosts of the list for previews. If a name in that list leads to the database of
+  production, so do the previews: Shelter goes by the name.
+* Two names can happen to get the same address in the virtual machine, about once in many thousand apps. Then the
+  app doesn't start, and says which. Use another name for one of them.
+
+Tried with TLS and a checked name, MySQL and MongoDB only once:
+
+| Database | Clients that work | What doesn't |
+| --- | --- | --- |
+| PostgreSQL 18 | `psql`, and a pool of `psycopg` | |
+| MySQL 8.4 | `mysql`, `PyMySQL` | |
+| MongoDB 8.2, a replica set of one | `mongosh`, `PyMongo` | `mongodb+srv://`, which asks DNS. Use the long form, with each member in `hosts` under the name that the replica set gives |
+| Redis | `redis-cli`, `redis-py` | Redis Cluster and Sentinel, if they send clients on to addresses or other ports (not tried) |
+
+SQL Server and PgBouncer weren't tried. A client that asks DNS itself finds no name, such as `dns.resolve` in Node.
 
 **Starts and stops**
 
@@ -1827,6 +1862,7 @@ Go from the inside to the outside. Each step needs the ones before it.
 | "Trunk asks for the secret …" | Save a value for production in the settings, section **Hosting**, then press **Deploy trunk**. |
 | "Trunk asks for the host …" | No list has it. Allow it in the settings, section **Hosting**, then press **Deploy trunk**. |
 | "This server gives apps no network." | `shelter.toml` names an HTTP secret, or a host that is allowed for production, and the server has no `--apps-network`. See [the network of apps](#the-network-of-apps). |
+| "The app can't have both hosts …" | Their names happen to get the same address, see [Databases](#databases-of-apps). Use another name for one of them. |
 | "Blocked: … is not allowed." in the log of an app | The program asked for a host that `shelter.toml` doesn't name or the settings don't allow. |
 | "The app doesn't start. Try again later." | Its log says why: button **Log** on the Flake page, or `shl site log`. |
 | "All places for apps are taken." | All apps that run are in use. Raise `--apps-memory-mib` if the machine has the memory. A preview also says this if production apps hold the places, or if two previews of its project are in use. |

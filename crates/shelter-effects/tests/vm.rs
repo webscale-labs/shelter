@@ -4,6 +4,7 @@
 //! PLAYPEN_TEST_NIX_IMAGE=$(nix build --no-link --print-out-paths .#ci-guest.image) \
 //! PLAYPEN_VMM=$(nix build --no-link --print-out-paths .#ci-guest.vmm)/bin/playpen-vmm \
 //! SHELTER_TEST_APP=$(nix build --no-link --print-out-paths .#test-app) \
+//! SHELTER_TEST_DATABASES=$(nix build --no-link --print-out-paths .#test-databases) \
 //!     cargo nextest run -p shelter-effects --test vm
 //! ```
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -20,8 +21,8 @@ use playpen_nix::{
     CacheLimits, CacheScope, Limits, NixRunner, NixSession, RunnerConfig, SessionSpec,
 };
 use shelter_effects::app::{
-    App, AppEnd, AppOutput, AppRuntime, AppVm, Provided, Reachable, RunningApp, START_LIMIT, Token,
-    healthy,
+    App, AppEnd, AppOutput, AppRuntime, AppVm, Provided, Reachable, Refused, RunningApp,
+    START_LIMIT, Token, healthy,
 };
 use shelter_effects::{
     Certificate, Cgroups, DRY_RUN_LIMIT, EffectHost, EffectSource, Executor, ExecutorConfig, Mask,
@@ -657,7 +658,13 @@ async fn the_secrets_of_an_app_are_only_in_the_memory_of_its_vm() {
 /// Takes one connection after the other. Answers an HTTP request with its head, and says when the end of any
 /// other came.
 async fn listener() -> (u16, tokio::sync::mpsc::UnboundedReceiver<String>) {
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    listener_at(0).await
+}
+
+async fn listener_at(port: u16) -> (u16, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
+        .await
+        .unwrap();
     let port = listener.local_addr().unwrap().port();
     let (heard, hears) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -788,11 +795,285 @@ async fn an_app_reaches_its_hosts_and_nothing_else() {
     tokio::join!(visit, self::output(&vm));
 }
 
-/// Set in the network namespace of [`an_app_reaches_this_machine_by_no_name`].
+/// Hosts that may lead to this machine, as names below `localhost` do.
+fn with_hosts(hosts: &[&str]) -> Provided {
+    let hosts = hosts.iter().map(|host| Reachable {
+        host: (*host).to_owned(),
+        allow_private: true,
+    });
+    Provided {
+        hosts: hosts.collect(),
+        ..Provided::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordinary_client_reaches_the_hosts_of_its_environment_by_name() {
+    let Some(apps) = Apps::open() else { return };
+    let app = app(&[]);
+    let (live, mut hears_live) = listener().await;
+    let (test, mut hears_test) = listener().await;
+    let (live, test) = (
+        format!("live.localhost:{live}"),
+        format!("test.localhost:{test}"),
+    );
+    // `localhost` is the VM itself, so it gets no tunnel, and its app starts anyway.
+    let production = with_hosts(&[&live, "localhost:5432", "api.example.com"]);
+    let preview = Provided {
+        preview: true,
+        ..with_hosts(&[&test])
+    };
+    let (production, preview) = tokio::join!(
+        apps.start_with(&app, &production),
+        apps.start_with(&app, &preview)
+    );
+    let visit = async {
+        let deadline = Instant::now() + START_LIMIT;
+        for vm in [&production, &preview] {
+            healthy(vm, &app, deadline).await.unwrap();
+        }
+        let ask = async |vm: &RunningApp, host: &str| {
+            let answer = get(vm, &format!("/client?{host}")).await;
+            answer.split_once("\r\n\r\n").unwrap().1.to_owned()
+        };
+        let own = ask(&production, &live).await;
+        assert!(own.contains("hello, guest"), "{own}");
+        let own_address = own.split(' ').next().unwrap();
+        assert!(
+            own_address.starts_with("127.") && own_address != "127.0.0.1",
+            "{own}"
+        );
+        let own = ask(&preview, &test).await;
+        assert!(own.contains("hello, guest"), "{own}");
+        hears_live.recv().await.unwrap();
+        hears_test.recv().await.unwrap();
+
+        // Neither by its name, nor at the address that it has in the other VM, nor by asking the proxy.
+        let port = live.split_once(':').unwrap().1;
+        for host in [
+            &live,
+            &format!("{own_address}:{port}"),
+            &format!("test.localhost:{port}"),
+        ] {
+            let refused = ask(&preview, host).await;
+            assert!(refused.starts_with("error: "), "{host}: {refused}");
+        }
+        let refused = get(&preview, &format!("/tunnel?{live}")).await;
+        assert!(refused.contains("403 Forbidden"), "{refused}");
+        assert!(ask(&production, &test).await.starts_with("error: "));
+        assert!(hears_live.try_recv().is_err() && hears_test.try_recv().is_err());
+        tokio::join!(production.stop(), preview.stop());
+    };
+    let ((), _, (printed, _)) = tokio::join!(visit, output(&production), output(&preview));
+    let line = format!("Blocked: {live} is not allowed.\n");
+    assert_eq!(printed.matches(&*line).count(), 1, "{printed}");
+}
+
+/// Two names whose hash is the same: Playpen leads a name to an address that depends on it alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_hosts_with_the_same_address_are_refused_by_name() {
+    let Some(apps) = Apps::open() else { return };
+    let address = |name: &str| {
+        let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325, |hash: u64, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+        });
+        hash % (0x7fff_fffe - 0x7f00_0100 + 1)
+    };
+    let mut names = std::collections::HashMap::new();
+    let (one, other) = (0..)
+        .map(|index| format!("db-{index}.localhost"))
+        .find_map(|name| Some((names.insert(address(&name), name.clone())?, name)))
+        .unwrap();
+    let provided = with_hosts(&[&format!("{one}:5432"), &format!("{other}:6379")]);
+    let app = app(&[]);
+    let start = (apps.runtime).start(&app, &apps.package, &provided, apps.unpack());
+    let error = start.await.err().expect("it started");
+    let Some(Refused(why)) = error.downcast_ref() else {
+        panic!("{error:#}");
+    };
+    let text = format!(
+        "The app can't have both hosts {one} and {other}: their names happen to get the same address in its virtual \
+         machine. Use another name for one of them."
+    );
+    assert_eq!(*why, text);
+    apps.nothing_is_left().await;
+    // On the ports of the web, neither needs one.
+    let vm = apps.start_with(&app, &with_hosts(&[&one, &other])).await;
+    vm.stop().await;
+}
+
+/// A server of the tests, on this machine. Dropping it kills it.
+struct Server(std::process::Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// With TLS, and with a certificate for the name that the app has to check.
+#[tokio::test(flavor = "multi_thread")]
+async fn usual_clients_reach_postgresql_and_redis_by_name() {
+    let Some(databases) = std::env::var_os("SHELTER_TEST_DATABASES") else {
+        eprintln!("skipped: SHELTER_TEST_DATABASES not set");
+        return;
+    };
+    let Some(mut apps) = Apps::open() else { return };
+    let databases = PathBuf::from(databases);
+    apps.package = databases.to_str().unwrap().to_owned();
+    let dir = shelter_testing::temp_dir();
+    let dir = dir.path();
+    let command = |name: &str| {
+        // PostgreSQL looks for its other files beside it.
+        let program = databases.join("bin").join(name).canonicalize().unwrap();
+        let mut command = std::process::Command::new(program);
+        command.current_dir(dir).env("LC_ALL", "C");
+        command.stdout(std::process::Stdio::null());
+        command
+    };
+    let done = |command: &mut std::process::Command| {
+        let status = command
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{command:?}");
+    };
+    done(
+        command("openssl")
+            .args([
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+            ])
+            .args(["-subj", "/CN=db", "-keyout", "key.pem", "-out", "cert.pem"])
+            .args([
+                "-addext",
+                "subjectAltName=DNS:pg.localhost,DNS:redis.localhost",
+            ]),
+    );
+    std::fs::write(dir.join("password"), "hunter2-hunter2").unwrap();
+    done(command("initdb").args([
+        "-D",
+        "pg",
+        "-U",
+        "app",
+        "--auth=scram-sha-256",
+        "--pwfile=password",
+        "--no-sync",
+    ]));
+    // Free a moment ago.
+    let port = || {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        free.local_addr().unwrap().port()
+    };
+    let (postgres, redis) = (port(), port());
+    let _postgres = command("postgres")
+        .args([
+            "-D",
+            "pg",
+            "-h",
+            "127.0.0.1",
+            "-k",
+            "",
+            "-p",
+            &postgres.to_string(),
+        ])
+        .args([
+            "-c",
+            "ssl=on",
+            "-c",
+            "ssl_cert_file=../cert.pem",
+            "-c",
+            "ssl_key_file=../key.pem",
+        ])
+        .spawn()
+        .map(Server)
+        .unwrap();
+    let _redis = command("redis-server")
+        .args([
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--tls-port",
+            &redis.to_string(),
+        ])
+        .args([
+            "--tls-cert-file",
+            "cert.pem",
+            "--tls-key-file",
+            "key.pem",
+            "--tls-ca-cert-file",
+            "cert.pem",
+        ])
+        .args([
+            "--tls-auth-clients",
+            "no",
+            "--requirepass",
+            "hunter2-hunter2",
+            "--save",
+            "",
+        ])
+        .spawn()
+        .map(Server)
+        .unwrap();
+    for port in [postgres, redis] {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(Instant::now() < deadline, "no server at {port}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    let script = format!(
+        r#"
+        set -e
+        export PGPASSFILE=$HOME/pgpass PGCONNECT_TIMEOUT=20
+        echo "*:*:*:*:$(cat $PASSWORD_FILE)" > $PGPASSFILE; chmod 600 $PGPASSFILE
+        db="host=pg.localhost port={postgres} user=app dbname=postgres sslmode=verify-full sslrootcert=$CA_FILE"
+        psql "$db" -Atc "create table t as select n from generate_series(1, 200000) n" -c "select 'sum', sum(n) from t"
+        psql "$db" -Atc "select 'encrypted', ssl from pg_stat_ssl where pid = pg_backend_pid()"
+        psql "$db" -Atc "copy t to stdout" | wc -l
+        export REDISCLI_AUTH=$(cat $PASSWORD_FILE)
+        ask() {{ redis-cli -h redis.localhost -p {redis} --tls --cacert $CA_FILE --sni redis.localhost "$@"; }}
+        ask set key value-from-redis; ask get key
+        psql "${{db/pg.localhost/redis.localhost}}" -c "select 1" 2>&1 | head -c 300
+        "#
+    );
+    let app = App {
+        command: vec!["bin/bash".into(), "-c".into(), script],
+        ..app(&[])
+    };
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+    let files = [("CA", read("cert.pem")), ("PASSWORD", read("password"))];
+    let hosts = [
+        format!("pg.localhost:{postgres}"),
+        format!("redis.localhost:{redis}"),
+    ];
+    let provided = Provided {
+        files: files.map(|(name, value)| (name.to_owned(), value)).into(),
+        ..with_hosts(&[&hosts[0], &hosts[1]])
+    };
+    let vm = apps.start_with(&app, &provided).await;
+    let (printed, end) = output(&vm).await;
+    vm.stop().await;
+    assert_eq!(end, AppEnd::Exited(0), "{printed}");
+    for line in [
+        "sum|20000100000\n",
+        "encrypted|t\n",
+        "\n200000\n",
+        "\nOK\nvalue-from-redis\n",
+    ] {
+        assert!(printed.contains(line), "{line} is not in {printed}");
+    }
+    // That port is only open for the other name.
+    assert!(printed.contains("Connection refused"), "{printed}");
+}
+
+/// Set in the network namespace of a test, see [`runs_in_namespace`].
 const IN_NAMESPACE: &str = "SHELTER_TEST_IN_NAMESPACE";
 
-/// Where this machine has the public address 9.9.9.9, for itself alone. The names are in a file, which the name
-/// service of the system would not read. Nix asks its daemon, as this user looks like root there.
+/// The names are in a file, which the name service of the system would not read. Nix asks its daemon, as this user
+/// looks like root there.
 const NAMESPACE: &str = r#"
 set -e
 ip link set lo up
@@ -800,27 +1081,37 @@ ip addr add 9.9.9.9/32 dev lo
 mount --bind "$1" "$(readlink -f /etc/hosts)"
 if [ -d /run/nscd ]; then mount -t tmpfs none /run/nscd; fi
 export NIX_REMOTE=daemon
-exec "$2" --exact an_app_reaches_this_machine_by_no_name --nocapture
+exec "$2" --exact "$3" --nocapture
 "#;
+
+/// Runs `test` once more, where this machine has the public address 9.9.9.9 for itself alone, all ports are free, and
+/// the lines `names` say where names lead. False for the one who is there already. True once it passed, or without
+/// `needs`, a variable.
+fn runs_in_namespace(test: &str, names: &str, needs: &str) -> bool {
+    if std::env::var_os(IN_NAMESPACE).is_some() {
+        return false;
+    }
+    if std::env::var_os(needs).is_none() {
+        eprintln!("skipped: {needs} not set");
+        return true;
+    }
+    let dir = shelter_testing::temp_dir();
+    let hosts = dir.path().join("hosts");
+    std::fs::write(&hosts, format!("127.0.0.1 localhost\n{names}")).unwrap();
+    let mut run = std::process::Command::new("unshare");
+    run.args(["-Urnm", "sh", "-c", NAMESPACE, "sh"]).arg(&hosts);
+    run.arg(std::env::current_exe().unwrap()).arg(test);
+    let run = run.env(IN_NAMESPACE, "1").output().unwrap();
+    let text = String::from_utf8_lossy(&run.stdout) + String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success() && text.contains("1 passed"), "{text}");
+    true
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_app_reaches_this_machine_by_no_name() {
-    if std::env::var_os(IN_NAMESPACE).is_none() {
-        if std::env::var_os("PLAYPEN_TEST_NIX_IMAGE").is_none() {
-            eprintln!("skipped: PLAYPEN_TEST_NIX_IMAGE not set");
-            return;
-        }
-        let dir = shelter_testing::temp_dir();
-        let hosts = dir.path().join("hosts");
-        let names =
-            "127.0.0.1 localhost\n9.9.9.9 own.example admin.example\n168.63.129.16 azure.example\n";
-        std::fs::write(&hosts, names).unwrap();
-        let mut run = std::process::Command::new("unshare");
-        run.args(["-Urnm", "sh", "-c", NAMESPACE, "sh"]).arg(&hosts);
-        run.arg(std::env::current_exe().unwrap());
-        let run = run.env(IN_NAMESPACE, "1").output().unwrap();
-        let text = String::from_utf8_lossy(&run.stdout) + String::from_utf8_lossy(&run.stderr);
-        assert!(run.status.success() && text.contains("1 passed"), "{text}");
+    let names = "9.9.9.9 own.example admin.example\n168.63.129.16 azure.example\n";
+    let test = "an_app_reaches_this_machine_by_no_name";
+    if runs_in_namespace(test, names, "PLAYPEN_TEST_NIX_IMAGE") {
         return;
     }
     let apps = Apps::open().unwrap();
@@ -856,6 +1147,153 @@ async fn an_app_reaches_this_machine_by_no_name() {
         let line = format!("Blocked: {host} leads to an address that only an admin can allow.\n");
         assert_eq!(output.matches(&*line).count(), 1, "{line} in {output}");
     }
+}
+
+/// Some clients, such as Ruby's, take no proxy for a name that leads to 127.x, as one with a tunnel does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_with_a_database_keeps_its_web_ports_and_their_rules() {
+    let names = "127.0.0.1 both.example other.example database.example gone.example\n\
+                 9.9.9.9 own.example\n10.200.0.1 private.example\n";
+    let test = "a_host_with_a_database_keeps_its_web_ports_and_their_rules";
+    if runs_in_namespace(test, names, "SHELTER_TEST_DATABASES") {
+        return;
+    }
+    let mut apps = Apps::open().unwrap();
+    apps.package = std::env::var("SHELTER_TEST_DATABASES").unwrap();
+    let dir = shelter_testing::temp_dir();
+    let dir = dir.path();
+    let openssl = || {
+        let mut openssl = std::process::Command::new(format!("{}/bin/openssl", apps.package));
+        openssl.current_dir(dir).stdin(std::process::Stdio::null());
+        openssl.stdout(std::process::Stdio::null());
+        openssl.stderr(std::process::Stdio::null());
+        openssl
+    };
+    let made = openssl()
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=web",
+        ])
+        .args(["-keyout", "key.pem", "-out", "cert.pem"])
+        .args([
+            "-addext",
+            "subjectAltName=DNS:both.example,DNS:other.example",
+        ])
+        .status();
+    assert!(made.unwrap().success());
+    let (_, mut hears) = listener_at(80).await;
+    let _https = openssl()
+        .args([
+            "s_server", "-www", "-accept", "443", "-cert", "cert.pem", "-key", "key.pem",
+        ])
+        .spawn()
+        .map(Server)
+        .unwrap();
+    while std::net::TcpStream::connect("127.0.0.1:443").is_err() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let host = |host: &str, allow_private: bool| Reachable {
+        host: host.into(),
+        allow_private,
+    };
+    let provided = Provided {
+        files: [(
+            "CA".to_owned(),
+            std::fs::read_to_string(dir.join("cert.pem")).unwrap(),
+        )]
+        .into(),
+        tokens: vec![Token {
+            name: "STRIPE".into(),
+            header: "authorization".into(),
+            placeholder: "shlsec_placeholder".into(),
+            value: "real-value".into(),
+            hosts: vec!["both.example".into()],
+        }],
+        hosts: vec![
+            host("both.example", true),
+            // The same port twice is one tunnel.
+            host("both.example:443", true),
+            host("both.example:5432", true),
+            host("database.example:5432", true),
+            host("other.example", true),
+            host("other.example:5432", true),
+            host("own.example", false),
+            host("own.example:5432", false),
+            host("private.example", false),
+            // That an admin allowed this port says nothing of the web.
+            host("private.example:5432", true),
+        ],
+        ..Provided::default()
+    };
+    let script = r#"
+        ask() { echo "== $1"; shift
+            curl -sS --max-time 20 -H "Authorization: Bearer $STRIPE" -w '\nstatus %{http_code}\n' "$@" 2>&1; }
+        ask http --noproxy '*' http://both.example/
+        ask https --noproxy '*' https://both.example/
+        ask other-https --noproxy '*' --cacert $CA_FILE https://other.example/
+        for name in own private database gone; do
+            ask $name-http --noproxy '*' http://$name.example/
+            ask $name-https --noproxy '*' https://$name.example/
+            ask $name-proxy http://$name.example/
+        done
+        echo "== end"
+    "#;
+    let app = App {
+        command: vec!["bin/bash".into(), "-c".into(), script.into()],
+        ..app(&[])
+    };
+    let vm = apps.start_with(&app, &provided).await;
+    let (printed, _) = output(&vm).await;
+    let uses = vm.uses().await;
+    vm.stop().await;
+    let said = |name: &str| {
+        let part = printed.split_once(&format!("== {name}\n"));
+        let part = part.unwrap_or_else(|| panic!("{name}: {printed}")).1;
+        part.split("== ").next().unwrap()
+    };
+    assert!(said("http").contains("hello, guest"), "{printed}");
+    // The proxy opened this TLS, as it does for the hosts of a secret. It gives the value to no server without a
+    // public certificate, so there the test ends.
+    let https = said("https");
+    assert!(
+        https.contains("playpen egress: both.example:443"),
+        "{printed}"
+    );
+    assert!(https.contains("status 502"), "{printed}");
+    // It passed this one on unopened, up to the certificate of the server, so it added nothing.
+    assert!(said("other-https").contains("status 200"), "{printed}");
+    let heard = hears.recv().await.unwrap();
+    assert!(heard.contains("Bearer shlsec_placeholder"), "{heard}");
+    assert!(hears.try_recv().is_err());
+    assert!(!printed.contains("real-value"), "{printed}");
+
+    // The proxy refuses the first two by their address. The third has no web port, and the last isn't there.
+    for (name, why) in [
+        ("own", "reset"),
+        ("private", "reset"),
+        ("database", "Could not connect"),
+        ("gone", "Could not resolve host"),
+    ] {
+        for scheme in ["http", "https"] {
+            let said = said(&format!("{name}-{scheme}"));
+            assert!(
+                said.contains(why) && said.contains("status 000"),
+                "{name}: {printed}"
+            );
+        }
+        assert!(
+            said(&format!("{name}-proxy")).contains("status 403"),
+            "{printed}"
+        );
+    }
+    for name in ["own", "private"] {
+        for port in [80, 443] {
+            let why = "leads to an address that only an admin can allow";
+            let line = format!("Blocked: {name}.example:{port} {why}.\n");
+            assert_eq!(printed.matches(&*line).count(), 1, "{line} {printed}");
+        }
+    }
+    assert!(uses.is_empty(), "{uses:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

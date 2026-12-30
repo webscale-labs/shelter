@@ -38,8 +38,8 @@ use sea_orm::DatabaseConnection;
 ))]
 use shelter_effects::app::AppRuntime;
 use shelter_effects::app::{
-    App, AppEnd, AppOutput, AppVm, MAX_CONNECTIONS, PLACE_MIB, Provided, START_LIMIT, TokenUse,
-    healthy,
+    App, AppEnd, AppOutput, AppVm, MAX_CONNECTIONS, PLACE_MIB, Provided, Refused, START_LIMIT,
+    TokenUse, healthy,
 };
 use shelter_effects::{Cgroups, Mask};
 use shelter_proto::pack::DEFAULT_COMPRESSION_LEVEL;
@@ -1171,10 +1171,13 @@ impl Inner {
                 }
                 Ok(booted)
             }
-            Err(error) => {
-                tracing::error!(package, "could not start an app: {error:#}");
-                Err(OWN_FAULT.to_owned())
-            }
+            Err(error) => Err(match error.downcast() {
+                Ok(Refused(why)) => why,
+                Err(error) => {
+                    tracing::error!(package, "could not start an app: {error:#}");
+                    OWN_FAULT.to_owned()
+                }
+            }),
         }
     }
 

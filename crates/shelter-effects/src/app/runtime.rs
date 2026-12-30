@@ -1,6 +1,6 @@
 //! Boots the VM of an app, imports the closure, and starts the program.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,8 +19,8 @@ use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tokio::time::Instant;
 
 use super::{
-    App, AppEnd, AppOutput, AppVm, DATABASE_PORTS, MEMORY_MIB, MEMORY_OVERHEAD_MIB, PREVIEW,
-    Provided, STOP_LIMIT, TokenUse, addresses_of_host, file_variable,
+    App, AppEnd, AppOutput, AppVm, MEMORY_MIB, MEMORY_OVERHEAD_MIB, PREVIEW, Provided, Reachable,
+    Refused, STOP_LIMIT, TokenUse, WEB_PORTS, addresses_of_host, file_variable,
 };
 use crate::Cgroups;
 use crate::executor::{empty_files, pattern};
@@ -50,8 +50,8 @@ const CANNOT_RUN: i32 = 126;
 const SIGTERM: i32 = 15;
 /// How long a connection to a host may be silent.
 const SILENCE: Duration = Duration::from_secs(5 * 60);
-/// The same for an app with a database, as pools keep connections for longer.
-const DATABASE_SILENCE: Duration = Duration::from_secs(60 * 60);
+/// The same for an app with a tunnel, as pools of connections to a database keep them for longer.
+const TUNNEL_SILENCE: Duration = Duration::from_secs(60 * 60);
 /// The hosts that a start of an app is told that it can't reach.
 const MAX_BLOCKED: usize = 32;
 /// What the proxy decided and nobody has read yet. More is dropped.
@@ -119,11 +119,18 @@ impl AppRuntime {
         let mut setup = SandboxSetup::default().mount(Mount::ro(files.path(), CLOSURE));
         let (events, decided) = mpsc::channel(MAX_EVENTS);
         setup.network = network(provided, events)?;
-        let sandbox = self
-            .runtime
-            .create(self.spec.clone(), setup)
-            .await
-            .context("start the VM")?;
+        setup.tunnels = tunnels(&provided.hosts);
+        let sandbox = match self.runtime.create(self.spec.clone(), setup).await {
+            // An address comes from the name alone, so two names can have the same one, if hardly ever.
+            Err(Error::SameTunnelAddress(one, other)) => {
+                let why = format!(
+                    "The app can't have both hosts {one} and {other}: their names happen to get the same address in \
+                     its virtual machine. Use another name for one of them."
+                );
+                return Err(Refused(why).into());
+            }
+            created => created.context("start the VM")?,
+        };
         let machine = Machine { sandbox, files };
         let booted = Instant::now();
 
@@ -190,6 +197,24 @@ impl AppRuntime {
     }
 }
 
+/// The tunnels to `hosts`, each once. A name with one leads to an address in the VM, and some clients, such as
+/// Ruby's, take no proxy for such an address. So a name that has one also gets those for its ports of the web. What
+/// may pass is for the proxy to say, as without them.
+fn tunnels(hosts: &[Reachable]) -> Vec<(String, u16)> {
+    let own: BTreeSet<(&str, u16)> = hosts.iter().filter_map(Reachable::tunnel).collect();
+    let mut all = own.clone();
+    for host in hosts {
+        let (name, port) = split_pattern(&host.host);
+        if own.iter().any(|(own, _)| *own == name) {
+            let ports = port.map_or_else(|| WEB_PORTS.to_vec(), |port| vec![port]);
+            all.extend(ports.into_iter().map(|port| (name, port)));
+        }
+    }
+    all.into_iter()
+        .map(|(name, port)| (name.to_owned(), port))
+        .collect()
+}
+
 /// The network of an app: the hosts of `provided` through Playpen's proxy, and nothing else. The proxy looks each
 /// name up when the app connects, and refuses private addresses then, and those of this machine, unless the host
 /// may lead to one.
@@ -197,17 +222,9 @@ fn network(provided: &Provided, events: mpsc::Sender<EgressEvent>) -> anyhow::Re
     if provided.hosts.is_empty() {
         return Ok(Network::None);
     }
-    let ports = provided
-        .hosts
-        .iter()
-        .map(|host| split_pattern(&host.host).1);
-    let has_database = (ports.flatten()).any(|port| DATABASE_PORTS.contains(&port));
+    let has_tunnel = (provided.hosts.iter()).any(|host| host.tunnel().is_some());
     let mut policy = EgressPolicy {
-        idle_timeout: Some(if has_database {
-            DATABASE_SILENCE
-        } else {
-            SILENCE
-        }),
+        idle_timeout: Some(if has_tunnel { TUNNEL_SILENCE } else { SILENCE }),
         events: Some(events),
         deny_addresses: addresses_of_host()?.into_iter().map(Into::into).collect(),
         ..EgressPolicy::default()
@@ -611,6 +628,37 @@ mod tests {
     }
 
     #[test]
+    fn a_name_with_a_tunnel_gets_one_for_each_of_its_web_ports() {
+        let tunnels = |hosts: &[&str]| {
+            let hosts = hosts.iter().map(|host| Reachable {
+                host: (*host).to_owned(),
+                allow_private: false,
+            });
+            let tunnels = tunnels(&hosts.collect::<Vec<_>>());
+            let text = tunnels.iter().map(|(name, port)| format!("{name}:{port}"));
+            text.collect::<Vec<_>>().join(" ")
+        };
+        // Clients of these ask the proxy.
+        assert_eq!(tunnels(&["a.example", "b.example:443", "10.0.0.5"]), "");
+        assert_eq!(tunnels(&["a.example:5432", "b.example"]), "a.example:5432");
+        let all = "a.example:80 a.example:443 a.example:5432";
+        assert_eq!(tunnels(&["a.example", "a.example:5432"]), all);
+        let twice = [
+            "a.example",
+            "a.example:443",
+            "a.example:5432",
+            "a.example:80",
+        ];
+        assert_eq!(tunnels(&twice), all);
+        // Only what it may have.
+        assert_eq!(
+            tunnels(&["a.example:443", "a.example:5432"]),
+            "a.example:443 a.example:5432"
+        );
+        assert_eq!(tunnels(&["localhost", "localhost:5432", "[::1]:5432"]), "");
+    }
+
+    #[test]
     fn a_value_goes_over_tls_to_its_hosts_only() {
         let token = Token {
             name: "STRIPE".into(),
@@ -639,7 +687,8 @@ mod tests {
     fn a_silent_connection_lasts_longer_with_a_database() {
         let silence = |host: &str| policy(&[(host, false)], Vec::new()).idle_timeout;
         assert_eq!(silence("api.example.com"), Some(SILENCE));
-        assert_eq!(silence("db.example.com:5432"), Some(DATABASE_SILENCE));
+        assert_eq!(silence("db.example.com:5432"), Some(TUNNEL_SILENCE));
+        assert_eq!(silence("db.example.com:25060"), Some(TUNNEL_SILENCE));
     }
 
     #[tokio::test]

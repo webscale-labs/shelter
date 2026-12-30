@@ -70,6 +70,9 @@ impl App {
     }
 }
 
+/// Those that a host without a port stands for.
+const WEB_PORTS: [u16; 2] = [80, 443];
+
 /// The usual ports of PostgreSQL, PgBouncer, MySQL, SQL Server, MongoDB, and Redis without and with TLS.
 pub const DATABASE_PORTS: [u16; 7] = [5432, 6432, 3306, 1433, 27017, 6379, 6380];
 
@@ -155,6 +158,29 @@ pub struct Reachable {
     /// Whether it may lead to a private address.
     pub allow_private: bool,
 }
+
+impl Reachable {
+    /// The name and port to which an ordinary client can connect as if there was no proxy: any port but those of
+    /// the web, where clients know what a proxy is. Not for `localhost`, which is the virtual machine itself.
+    pub fn tunnel(&self) -> Option<(&str, u16)> {
+        let (name, port) = split_pattern(&self.host);
+        let port = port.filter(|port| !WEB_PORTS.contains(port))?;
+        let is_name = name != "localhost" && name.parse::<IpAddr>().is_err();
+        is_name.then_some((name, port))
+    }
+}
+
+/// Why an app can't start, for people: it asks for something that can't be. That is no fault of this server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused(pub String);
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
 
 impl Token {
     /// Those of `hosts` that get the value, each with its port. It opens none itself. The ports of databases get
@@ -511,6 +537,38 @@ mod tests {
             assert_eq!(goes(&[own]), [""; 0], "{own}");
         }
         assert!(token(&["api.example.com"]).destinations(&[]).is_empty());
+    }
+
+    #[test]
+    fn names_with_another_port_than_the_webs_get_a_tunnel() {
+        let tunnel = |host: &str| {
+            let host = host.to_owned();
+            let allow_private = false;
+            let reachable = Reachable {
+                host,
+                allow_private,
+            };
+            reachable
+                .tunnel()
+                .map(|(name, port)| format!("{name} {port}"))
+        };
+        for (host, expected) in [
+            ("db.example.com:5432", "db.example.com 5432"),
+            ("mail.example.com:587", "mail.example.com 587"),
+            ("db.localhost:5432", "db.localhost 5432"),
+        ] {
+            assert_eq!(tunnel(host).as_deref(), Some(expected));
+        }
+        for host in [
+            "api.example.com",
+            "api.example.com:443",
+            "api.example.com:80",
+            "localhost:5432",
+            "10.0.0.5:5432",
+            "[::1]:5432",
+        ] {
+            assert_eq!(tunnel(host), None, "{host}");
+        }
     }
 
     #[test]
