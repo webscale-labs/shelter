@@ -1,6 +1,6 @@
 import { visitorUser } from "$/auth";
 import { projectInvites } from "$/collaborators";
-import { overview } from "$/overview";
+import { type Overview, overview } from "$/overview";
 import { allProjects } from "$/projects";
 import { href } from "$routes";
 import { ProjectInvites } from "@/components/project-invites";
@@ -28,6 +28,7 @@ export default async function Home({ request }: PageProps) {
 
       <div className="flex flex-col items-start gap-4 lg:flex-row">
         <section className="flex w-full min-w-0 flex-1 flex-col gap-3">
+          {server && <ServerNotices server={server} />}
           <ProjectInvites invites={invites} />
           <ProjectList projects={shown} query={query} visiting={visiting} />
         </section>
@@ -79,6 +80,32 @@ export default async function Home({ request }: PageProps) {
           </Card>
         </aside>}
       </div>
+    </>
+  );
+}
+
+/** What the viewer has to do after a restore, and what a server admin has to look at. */
+function ServerNotices({ server: { backupProblem, isHeld, paused } }: { server: Overview }) {
+  return (
+    <>
+      {backupProblem !== null && (
+        <p role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-caption text-destructive">
+          {backupProblem} <a href={siteLinks.backups} className="font-semibold underline underline-offset-4">Backups</a>
+        </p>
+      )}
+      {isHeld && (
+        <p className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-caption text-foreground">
+          This server was restored from a backup. Until an admin has looked, it deploys, merges and deletes nothing by
+          itself.{" "}
+          <a href={siteLinks.backups} className="text-accent link-underline">Look in Settings</a>
+        </p>
+      )}
+      {paused > 0 && (
+        <p className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-caption text-foreground">
+          This server was restored from a backup. {paused} of your access tokens {paused === 1 ? "is" : "are"} paused.{" "}
+          <a href={siteLinks.pausedTokens} className="text-accent link-underline">Confirm in Settings</a>
+        </p>
+      )}
     </>
   );
 }

@@ -250,6 +250,7 @@ fn select(
                 bookmarks,
                 tags,
                 proposals,
+                restores: project.restores.clone(),
             }),
             partial,
         },

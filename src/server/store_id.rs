@@ -7,44 +7,94 @@
 //! and a server that finds another one, or none beside files, doesn't start. The directory with the data of apps
 //! has the ID once more, as it can have a file system of its own ([`is_marked`]). `shelter-server
 //! adopt-store` is the way out: it gives them the ID of the database.
+//!
+//! Copies of one database have the same ID, such as that of a server that is thought to be gone and the one that
+//! [`restore`](crate::server::restore) made from a backup. Only one of them may delete files. So the store and the
+//! database also share the *owner*, a random value that each restore and each `adopt-store` makes anew. A server that
+//! finds another one in the store ends ([`TakenOver`]). For a day after that, nothing goes that was there
+//! ([`TakeOver`]).
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use anyhow::{Context as _, bail, ensure};
-use rusty_s3::actions::ListObjectsV2;
-use rusty_s3::{Bucket, Credentials, S3Action as _, UrlStyle};
+use anyhow::{Context as _, bail};
 use treat::assets::sqlx::{self, SqlitePool};
 
 use crate::server::project_data::{self, ProjectFiles};
 use crate::server::storage::Blobs;
+use crate::server::stored_files::StoredFiles;
 
-/// The file, and the key in a bucket, with the ID. The asset service leaves names alone that it didn't
-/// write.
+/// The file with the ID.
 const NAME: &str = "store-id";
+/// The file with the owner, only in the store.
+const OWNER: &str = "store-owner";
 
-/// How long a request to the S3 server may take.
-const REQUEST: Duration = Duration::from_secs(30);
+/// The error that the store belongs to another server now. This one has the files in this place.
+#[derive(Debug)]
+pub(crate) struct TakenOver(String);
+
+impl std::fmt::Display for TakenOver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Another server took over the files in {}: someone restored a backup of this database, or ran \
+             `shelter-server adopt-store` with a copy of it. Two servers would delete each other's files, so this one \
+             doesn't run. If it is the right one, run `shelter-server adopt-store` with its options, and start it again \
+             (docs/operations.md, \"After a loss\").",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for TakenOver {}
+
+/// When a database took the store over from another copy of itself, and what was there. All 0 if it never did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TakeOver {
+    /// In milliseconds since the epoch.
+    pub at: i64,
+    /// The highest number of a backup of the database.
+    pub last_number: i64,
+}
+
+impl TakeOver {
+    /// Whether someone may still find that another copy is the right one, so that nothing may go that was there.
+    pub fn is_recent(&self, now: i64) -> bool {
+        const DAY: i64 = 24 * 60 * 60 * 1000;
+
+        now - self.at < DAY
+    }
+
+    /// That of the database of `pool`.
+    pub async fn read(pool: &SqlitePool) -> sqlx::Result<Self> {
+        let taken = "SELECT taken_at, last_number FROM shelter_store_owner";
+        let taken: Option<(i64, i64)> = sqlx::query_as(taken).fetch_optional(pool).await?;
+        let (at, last_number) = taken.unwrap_or_default();
+        Ok(Self { at, last_number })
+    }
+
+    /// Writes down that the database of `pool`, which has an owner, took the store over.
+    pub async fn write(&self, pool: &SqlitePool) -> sqlx::Result<()> {
+        sqlx::query("UPDATE shelter_store_owner SET taken_at = ?, last_number = ?")
+            .bind(self.at)
+            .bind(self.last_number)
+            .execute(pool)
+            .await?;
+        Ok(())
+    }
+}
 
 /// A place with files that the database describes.
-enum Place {
-    Local {
-        /// Where the ID is.
-        dir: PathBuf,
-        /// The directories with the files.
-        files: Vec<PathBuf>,
-    },
-    Bucket {
-        bucket: Box<Bucket>,
-        credentials: Credentials,
-        client: reqwest::Client,
-        location: String,
-    },
+struct Place {
+    /// Where the ID is.
+    at: StoredFiles,
+    /// The directories with the files, unless they are in a bucket.
+    files: Vec<PathBuf>,
 }
 
 /// The places whose files a database describes.
 pub(crate) struct Places {
     database: PathBuf,
+    data_dir: PathBuf,
     assets: Place,
     project_files: Place,
 }
@@ -52,34 +102,18 @@ pub(crate) struct Places {
 impl Places {
     /// Those of the `database` in `data_dir` with `blobs`.
     pub fn new(database: &Path, data_dir: &Path, blobs: &Blobs) -> anyhow::Result<Self> {
-        let assets = match blobs {
-            Blobs::Directory(root) => Place::directory(root.clone()),
-            Blobs::S3 {
-                endpoint,
-                bucket,
-                region,
-                access_key,
-                secret_key,
-            } => Place::Bucket {
-                location: format!("the bucket {bucket} at {endpoint}"),
-                bucket: Box::new(Bucket::new(
-                    endpoint.parse().context("invalid URL of the S3 server")?,
-                    UrlStyle::Path,
-                    bucket.clone(),
-                    region.clone(),
-                )?),
-                credentials: Credentials::new(access_key.clone(), secret_key.clone()),
-                client: reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(REQUEST)
-                    .build()?,
-            },
-        };
         Ok(Self {
             database: database.to_owned(),
-            assets,
-            project_files: Place::Local {
-                dir: data_dir.to_owned(),
+            assets: Place {
+                files: match blobs {
+                    Blobs::Directory(root) => vec![root.clone()],
+                    Blobs::S3 { .. } => Vec::new(),
+                },
+                at: StoredFiles::new(blobs)?,
+            },
+            data_dir: data_dir.to_owned(),
+            project_files: Place {
+                at: StoredFiles::Directory(data_dir.to_owned()),
                 files: project_data::roots(data_dir).collect(),
             },
         })
@@ -100,30 +134,63 @@ impl Places {
         );
         let listed = listed.fetch_one(pool).await?;
         let unbound = self.unbound(id.as_deref(), listed).await?;
-        if unbound.is_empty() {
-            return Ok(());
+        if !unbound.is_empty() {
+            // The database first: after a stop in between, the places are still empty.
+            let id = load_or_create(pool).await?;
+            for place in unbound {
+                place.write(&id).await?;
+            }
         }
-        // The database first: after a stop in between, the places are still empty.
-        let id = load_or_create(pool).await?;
-        for place in unbound {
-            place.write(&id).await?;
+        let own = owner(pool).await?;
+        match (read(&self.assets.at, OWNER).await?, own) {
+            (Some(found), Some(own)) if found == own => Ok(()),
+            (Some(_), _) => bail!(TakenOver(self.assets.at.location())),
+            // The first start with a version that has owners.
+            (None, own) => {
+                let own = match own {
+                    Some(own) => own,
+                    None => random()?,
+                };
+                set_owner(pool, &own).await?;
+                write_owner(&self.assets.at, &own).await
+            }
         }
-        Ok(())
     }
 
-    /// Makes the files those of the open database, whosever they were.
-    pub async fn adopt(&self, pool: &SqlitePool) -> anyhow::Result<()> {
+    /// Fails with [`TakenOver`] if the store belongs to another server now, and with another error if it isn't there, is
+    /// that of another database, or doesn't say whose it is. A disk that isn't mounted, and the store of a command that
+    /// lacks the options of the bucket, look like one from which all is gone.
+    pub async fn check_owner(&self, pool: &SqlitePool) -> anyhow::Result<()> {
+        let files = &self.assets.at;
+        if !self.has_assets(pool).await? {
+            bail!(
+                "{} is not the store of this database. Is it mounted, and are --data and the --s3 options those of the \
+                 server?",
+                files.location()
+            );
+        }
+        match read(files, OWNER).await? {
+            Some(found) if owner(pool).await?.is_some_and(|own| own == found) => Ok(()),
+            Some(_) => bail!(TakenOver(files.location())),
+            None => bail!("the file {OWNER} is gone from {}", files.location()),
+        }
+    }
+
+    /// Makes the files those of the open database, whosever they were. It took them over as `taken` says.
+    pub async fn adopt(&self, pool: &SqlitePool, taken: &TakeOver) -> anyhow::Result<()> {
         let id = load_or_create(pool).await?;
         for place in [&self.assets, &self.project_files] {
             place.write(&id).await?;
         }
-        if let Place::Local { dir, .. } = &self.project_files {
-            let apps = ProjectFiles::AppData.root(dir);
-            if tokio::fs::try_exists(apps.join(NAME)).await? {
-                Place::directory(apps).write(&id).await?;
-            }
+        let apps = ProjectFiles::AppData.root(&self.data_dir);
+        if tokio::fs::try_exists(apps.join(NAME)).await? {
+            Place::directory(apps).write(&id).await?;
         }
-        Ok(())
+        let own = random()?;
+        set_owner(pool, &own).await?;
+        // Before the store has the owner: whatever fails then, nothing is deleted for a day.
+        taken.write(pool).await?;
+        write_owner(&self.assets.at, &own).await
     }
 
     /// Whether the store of the assets is there, and that of the open database.
@@ -138,7 +205,7 @@ impl Places {
     async fn unbound(&self, id: Option<&str>, listed: bool) -> anyhow::Result<Vec<&Place>> {
         let mut unbound = Vec::new();
         for (place, listed) in [(&self.assets, listed), (&self.project_files, false)] {
-            let (files, database) = (place.location(), self.database.display());
+            let (files, database) = (place.at.location(), self.database.display());
             let why = match (place.read().await?, id) {
                 (Some(found), Some(id)) if found == id => continue,
                 (Some(_), Some(_)) => {
@@ -161,9 +228,9 @@ impl Places {
             };
             bail!(
                 "{why} The server deletes files that its database doesn't list, so it doesn't start. \
-                 Check --data and the --s3 options, or restore the shelter.db of these files. If this \
-                 database is the right one, run `shelter-server adopt-store` with the same options, \
-                 and start again (docs/storage.md, \"The store ID\")."
+                 Check --data and the --s3 options. If shelter.db is lost, `shelter-server restore` gets \
+                 it back from its backup. If this database is the right one, run `shelter-server \
+                 adopt-store` with the same options, and start again (docs/storage.md, \"The store ID\")."
             );
         }
         Ok(unbound)
@@ -188,117 +255,34 @@ pub(crate) async fn mark(pool: &SqlitePool, dir: &Path) -> anyhow::Result<()> {
 
 impl Place {
     fn directory(dir: PathBuf) -> Self {
-        Self::Local {
+        Self {
             files: vec![dir.clone()],
-            dir,
-        }
-    }
-
-    fn location(&self) -> String {
-        match self {
-            Self::Local { dir, .. } => dir.display().to_string(),
-            Self::Bucket { location, .. } => location.clone(),
+            at: StoredFiles::Directory(dir),
         }
     }
 
     async fn read(&self) -> anyhow::Result<Option<String>> {
-        let found = match self {
-            Self::Local { dir, .. } => match tokio::fs::read_to_string(dir.join(NAME)).await {
-                Ok(id) => id,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(err) => {
-                    return Err(err)
-                        .with_context(|| format!("failed to read {NAME} in {}", dir.display()));
-                }
-            },
-            Self::Bucket {
-                bucket,
-                credentials,
-                client,
-                ..
-            } => {
-                let url = bucket.get_object(Some(credentials), NAME).sign(REQUEST);
-                let answer = self.send(client.get(url)).await?;
-                if answer.status() == reqwest::StatusCode::NOT_FOUND {
-                    return Ok(None);
-                }
-                self.text(answer).await?
-            }
-        };
-        Ok(Some(found.trim().to_owned()))
+        read(&self.at, NAME).await
     }
 
     async fn is_empty(&self) -> anyhow::Result<bool> {
-        match self {
-            Self::Local { files, .. } => {
-                let files = files.clone();
-                tokio::task::spawn_blocking(move || {
-                    for dir in files {
-                        if has_file(&dir)
-                            .with_context(|| format!("failed to list {}", dir.display()))?
-                        {
-                            return Ok(false);
-                        }
-                    }
-                    Ok(true)
-                })
-                .await?
-            }
-            Self::Bucket {
-                bucket,
-                credentials,
-                client,
-                ..
-            } => {
-                let mut list = bucket.list_objects_v2(Some(credentials));
-                list.with_max_keys(1);
-                let answer = self.send(client.get(list.sign(REQUEST))).await?;
-                let listed = ListObjectsV2::parse_response(&self.text(answer).await?)
-                    .with_context(|| format!("{} sent no list of objects", self.location()))?;
-                Ok(listed.contents.is_empty())
-            }
+        if self.files.is_empty() {
+            return self.at.is_empty_bucket().await;
         }
+        let files = self.files.clone();
+        tokio::task::spawn_blocking(move || {
+            for dir in files {
+                if has_file(&dir).with_context(|| format!("failed to list {}", dir.display()))? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+        .await?
     }
 
     async fn write(&self, id: &str) -> anyhow::Result<()> {
-        match self {
-            Self::Local { dir, .. } => {
-                let (dir, id) = (dir.clone(), id.to_owned());
-                tokio::task::spawn_blocking(move || {
-                    write_file(&dir, &id)
-                        .with_context(|| format!("failed to write {NAME} in {}", dir.display()))
-                })
-                .await?
-            }
-            Self::Bucket {
-                bucket,
-                credentials,
-                client,
-                ..
-            } => {
-                let url = bucket.put_object(Some(credentials), NAME).sign(REQUEST);
-                let answer = self.send(client.put(url).body(format!("{id}\n"))).await?;
-                self.text(answer).await.map(drop)
-            }
-        }
-    }
-
-    /// The answer to `request`. An error doesn't name the URL, which has a signature.
-    async fn send(&self, request: reqwest::RequestBuilder) -> anyhow::Result<reqwest::Response> {
-        let answer = request.send().await.map_err(reqwest::Error::without_url);
-        answer.with_context(|| format!("{} doesn't answer", self.location()))
-    }
-
-    async fn text(&self, answer: reqwest::Response) -> anyhow::Result<String> {
-        let status = answer.status();
-        let text = answer.text().await.map_err(reqwest::Error::without_url)?;
-        ensure!(
-            status.is_success(),
-            "{} refuses requests with {status}: {}",
-            self.location(),
-            text.chars().take(500).collect::<String>()
-        );
-        Ok(text)
+        self.at.write(NAME, format!("{id}\n").into()).await
     }
 }
 
@@ -318,17 +302,24 @@ fn has_file(dir: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
-fn write_file(dir: &Path, id: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
+/// What the file `name` of `files` says.
+async fn read(files: &StoredFiles, name: &str) -> anyhow::Result<Option<String>> {
+    let Some(found) = files.read(name, 1024).await? else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(&found);
+    let text = text.with_context(|| format!("{name} in {} is no text", files.location()))?;
+    Ok(Some(text.trim().to_owned()))
+}
 
-    std::fs::create_dir_all(dir)?;
-    let mut file = tempfile::Builder::new()
-        .prefix(".new-store-id-")
-        .tempfile_in(dir)?;
-    file.write_all(format!("{id}\n").as_bytes())?;
-    file.as_file().sync_all()?;
-    file.persist(dir.join(NAME))?;
-    std::fs::File::open(dir)?.sync_all()
+/// The ID of the store `files`, or of a data directory.
+pub(crate) async fn of_store(files: &StoredFiles) -> anyhow::Result<Option<String>> {
+    read(files, NAME).await
+}
+
+/// Gives the data directory `dir` the ID of its database.
+pub(crate) async fn mark_data_dir(dir: &Path, id: &str) -> anyhow::Result<()> {
+    Place::directory(dir.to_owned()).write(id).await
 }
 
 async fn stored(pool: &SqlitePool) -> sqlx::Result<Option<String>> {
@@ -337,11 +328,45 @@ async fn stored(pool: &SqlitePool) -> sqlx::Result<Option<String>> {
         .await
 }
 
-async fn load_or_create(pool: &SqlitePool) -> anyhow::Result<String> {
-    let mut id = [0; 16];
-    getrandom::fill(&mut id).map_err(|err| anyhow::anyhow!("no random store ID: {err}"))?;
+/// The owner that the database is.
+pub(crate) async fn owner(pool: &SqlitePool) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar("SELECT owner FROM shelter_store_owner")
+        .fetch_optional(pool)
+        .await
+}
+
+/// Makes the database the owner `own` of the store that [`write_owner`] gives it.
+pub(crate) async fn set_owner(pool: &SqlitePool, own: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO shelter_store_owner (one, owner) VALUES (1, ?)
+         ON CONFLICT DO UPDATE SET owner = excluded.owner",
+    )
+    .bind(own)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Makes `own` the owner of the store `files`. The server of any other one ends.
+pub(crate) async fn write_owner(files: &StoredFiles, own: &str) -> anyhow::Result<()> {
+    files.write(OWNER, format!("{own}\n").into()).await
+}
+
+/// A new ID or owner.
+pub(crate) fn random() -> anyhow::Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).context("make a random ID")?;
+    Ok(hex::encode(bytes))
+}
+
+/// The ID of the database, which gets one if it has none.
+pub(crate) async fn load_or_create(pool: &SqlitePool) -> anyhow::Result<String> {
+    // Beside many writers, one that doesn't wait for its turn can fail.
+    if let Some(id) = stored(pool).await? {
+        return Ok(id);
+    }
     sqlx::query("INSERT INTO shelter_store (one, id) VALUES (1, ?) ON CONFLICT DO NOTHING")
-        .bind(hex::encode(id))
+        .bind(random()?)
         .execute(pool)
         .await?;
     let id = stored(pool).await?;
@@ -350,18 +375,11 @@ async fn load_or_create(pool: &SqlitePool) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-    use std::sync::Arc;
-
-    use bytes::Bytes;
-    use parking_lot::Mutex;
-    use treat::axum;
-    use treat::axum::extract::{Query, State};
-    use treat::axum::http::{Method, StatusCode, Uri};
-    use treat::axum::response::{IntoResponse as _, Response};
+    use std::time::Duration;
 
     use super::*;
     use crate::server::storage::Storage;
+    use crate::tests::fake_s3::FakeS3;
     use crate::tests::temp_project;
 
     /// Opens the store in `data` as the serving process does.
@@ -472,6 +490,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_store_without_an_owner_gets_the_server_that_starts() {
+        let dir = shelter_testing::temp_dir();
+        let data = dir.path();
+        let owner = async |storage: &Storage| {
+            storage.check_owner().await.unwrap();
+            super::owner(storage.pool()).await.unwrap().unwrap()
+        };
+        let storage = serve(data, local(data)).await.unwrap();
+        // A version from before made both.
+        let none = "DELETE FROM shelter_store_owner";
+        sqlx::query(none).execute(storage.pool()).await.unwrap();
+        std::fs::remove_file(data.join("assets").join(OWNER)).unwrap();
+        assert!(storage.check_owner().await.is_err());
+        close(storage).await;
+        let storage = serve(data, local(data)).await.unwrap();
+        let first = owner(&storage).await;
+        close(storage).await;
+
+        // The next start is that of the same one, also if the store lost the file.
+        for _ in 0..2 {
+            let storage = serve(data, local(data)).await.unwrap();
+            assert_eq!(owner(&storage).await, first);
+            std::fs::remove_file(data.join("assets").join(OWNER)).unwrap();
+            // Until then, it deletes nothing, but goes on.
+            let error = storage.check_owner().await.unwrap_err();
+            assert!(!error.is::<TakenOver>(), "{error:#}");
+            close(storage).await;
+        }
+        // A database from before that comes back is not the owner.
+        let storage = serve(data, local(data)).await.unwrap();
+        sqlx::query(none).execute(storage.pool()).await.unwrap();
+        assert!(storage.check_owner().await.unwrap_err().is::<TakenOver>());
+        close(storage).await;
+        assert!(
+            serve(data, local(data))
+                .await
+                .err()
+                .unwrap()
+                .is::<TakenOver>()
+        );
+        Storage::adopt(&data.join("shelter.db"), local(data))
+            .await
+            .unwrap();
+        let storage = serve(data, local(data)).await.unwrap();
+        assert_ne!(owner(&storage).await, first);
+        close(storage).await;
+    }
+
+    #[tokio::test]
     async fn the_files_of_projects_keep_a_new_database_out_too() {
         let dir = shelter_testing::temp_dir();
         let data = dir.path();
@@ -483,64 +550,15 @@ mod tests {
         assert!(!data.join("shelter.db").exists());
     }
 
-    type Objects = Arc<Mutex<HashMap<String, Bytes>>>;
-
-    async fn s3(
-        State(objects): State<Objects>,
-        Query(query): Query<HashMap<String, String>>,
-        method: Method,
-        uri: Uri,
-        body: Bytes,
-    ) -> Response {
-        assert!(query.contains_key("X-Amz-Signature"), "{uri}");
-        let key = uri.path().trim_start_matches("/shelter").trim_matches('/');
-        let mut objects = objects.lock();
-        if method == Method::PUT {
-            objects.insert(key.to_owned(), body);
-            return StatusCode::OK.into_response();
-        }
-        if query.contains_key("list-type") {
-            let contents: String = (objects.keys().take(1))
-                .map(|key| {
-                    format!(
-                        "<Contents><Key>{key}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified>\
-                         <ETag>e</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass></Contents>"
-                    )
-                })
-                .collect();
-            return format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
-                 <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
-                 <Name>shelter</Name><MaxKeys>1</MaxKeys>{contents}</ListBucketResult>"
-            )
-            .into_response();
-        }
-        match objects.get(key) {
-            Some(object) => object.clone().into_response(),
-            None => StatusCode::NOT_FOUND.into_response(),
-        }
-    }
-
     #[tokio::test]
     async fn a_bucket_keeps_the_id_too() {
-        let objects = Objects::default();
-        let router = axum::Router::new().fallback(s3).with_state(objects.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, router).await });
-        let blobs = || Blobs::S3 {
-            endpoint: endpoint.clone(),
-            bucket: "shelter".into(),
-            region: "us-east-1".into(),
-            access_key: "key".into(),
-            secret_key: "secret".into(),
-        };
+        let s3 = FakeS3::start().await;
         let (first, second) = (shelter_testing::temp_dir(), shelter_testing::temp_dir());
         for _ in 0..2 {
-            close(serve(first.path(), blobs()).await.unwrap()).await;
+            close(serve(first.path(), s3.blobs()).await.unwrap()).await;
         }
-        assert!(objects.lock().contains_key(NAME));
-        let err = serve(second.path(), blobs())
+        assert_eq!(s3.names(), [NAME, OWNER]);
+        let err = serve(second.path(), s3.blobs())
             .await
             .err()
             .unwrap()
@@ -548,11 +566,9 @@ mod tests {
         assert!(err.contains("is missing or new"), "{err}");
         assert!(!second.path().join("shelter.db").exists());
 
-        objects.lock().clear();
-        objects
-            .lock()
-            .insert("6e61/upload".into(), Bytes::from_static(b"x"));
-        let err = serve(second.path(), blobs())
+        s3.clear();
+        s3.put("6e61/upload", "x");
+        let err = serve(second.path(), s3.blobs())
             .await
             .err()
             .unwrap()

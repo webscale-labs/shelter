@@ -821,6 +821,8 @@ mod tests {
             max_pack_size: 1 << 30,
             max_inline_pack_size: 8 << 20,
             op_seq: 0,
+            restores: Vec::new(),
+            earlier: Vec::new(),
             object_format: ObjectFormatEntry::from_pb(&remotes::default_git_format()),
         }
     }

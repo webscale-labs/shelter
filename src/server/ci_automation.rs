@@ -187,7 +187,7 @@ pub(super) fn job_key(key: &str, system: &str) -> String {
 }
 
 /// Queues the build of `after`, the new tip of the default bookmark `bookmark`, for every system that has a
-/// runner.
+/// runner, or had one before a restore paused it.
 /// `local` says whether this server runs jobs itself.
 pub(crate) async fn queue_trunk(
     tx: &impl ConnectionTrait,
@@ -198,7 +198,7 @@ pub(crate) async fn queue_trunk(
     after: &str,
     local: bool,
 ) -> Result<(), DbErr> {
-    let systems = super::ci_runners::eligible_systems(tx, project, local).await?;
+    let systems = super::ci_runners::push_systems(tx, project, local).await?;
     for system in systems {
         tx.execute_raw(statement(
             "INSERT INTO sandbox_jobs

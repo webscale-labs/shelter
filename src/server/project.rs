@@ -68,6 +68,7 @@ use crate::server::repo::jj_repo::JjCache;
 use crate::server::repo::job;
 use crate::server::repo::job::LargeMerges;
 use crate::server::repo::merges::TooComplex;
+use crate::server::storage::Latest;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
 use crate::server::storage::Storage;
@@ -639,6 +640,8 @@ pub struct Project {
     /// The pinned commits as of `op`: the table `shelter_pins` at load, then the pin deltas of
     /// every later operation (see [`apply_pins`]).
     pins: RwLock<Arc<BTreeSet<Bytes>>>,
+    /// The restores of the server from a backup, the first one first. There is none while it runs.
+    pub(crate) restores: Vec<pb::Restore>,
     /// Serializes pushes and op-log refreshes within this process.
     pub(crate) write_lock: tokio::sync::Mutex<()>,
     /// The builds of clone snapshots.
@@ -745,7 +748,7 @@ impl Project {
         key: ProjectPath,
         id: ProjectId,
         config: pb::ProjectConfig,
-        (op, pins): (pb::StoredOperation, BTreeSet<Bytes>),
+        latest: Latest,
         storage: Arc<Storage>,
         limits: Arc<Limits>,
         caches: Arc<Caches>,
@@ -767,8 +770,9 @@ impl Project {
                 format.root_commit_id,
                 format.empty_tree_id,
             )),
-            op: RwLock::new(Arc::new(op)),
-            pins: RwLock::new(Arc::new(pins)),
+            op: RwLock::new(Arc::new(latest.op)),
+            pins: RwLock::new(Arc::new(latest.pins)),
+            restores: latest.restores,
             write_lock: tokio::sync::Mutex::new(()),
             clones: CloneBuilds::default(),
             compacting: tokio::sync::Mutex::new(()),
@@ -803,12 +807,12 @@ impl Project {
         }
         let id = ProjectId::from_bytes(&config.project_id)
             .ok_or_else(|| ApiError::internal(format!("project {key} has a bad project_id")))?;
-        let Some(state) = storage.latest_op_with_pins(id).await? else {
+        let Some(latest) = storage.latest(id).await? else {
             return Err(ApiError::internal(format!(
                 "project {key} has no readable operation"
             )));
         };
-        let project = Self::new(key, id, config, state, storage, limits, caches);
+        let project = Self::new(key, id, config, latest, storage, limits, caches);
         let packs = project.current_op().packs.clone();
         let heads = project.open_indexes(&packs).await?;
         let memory = memory_of(&heads);
@@ -878,7 +882,10 @@ impl Project {
             key,
             id,
             config,
-            (op, BTreeSet::new()),
+            Latest {
+                op,
+                ..Latest::default()
+            },
             storage,
             limits,
             caches,
@@ -2164,6 +2171,7 @@ pub(super) fn project_info(
         created_at_millis: config.created_at_millis,
         op_seq,
         subprojects: Vec::new(),
+        restores: Vec::new(),
     }
 }
 

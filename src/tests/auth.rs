@@ -892,6 +892,24 @@ fn location(response: &treat::axum::response::Response) -> &str {
     response.headers()[header::LOCATION].to_str().unwrap()
 }
 
+/// The account, its link to GitHub and the role of an admin are in the backup.
+#[tokio::test]
+async fn an_admin_signs_in_to_a_restored_server() {
+    let store = TestStore::new().await;
+    let leah = || vec![("leah", github_user(1, "Leah"))];
+    let state = state_with_accounts(&store, "leah", leah()).await;
+    let (before, cookies) = run_github_oauth_flow(&state, "leah").await.unwrap();
+    let store = super::restore::restore_store(&state).await;
+    // Nothing else says that she is one.
+    let state = state_with_accounts(&store, "", leah()).await;
+    let context = context_with_cookies(&state, &cookies);
+    assert!(Admin::from_treat_request(&context, &state).await.is_err());
+    let (after, cookies) = run_github_oauth_flow(&state, "leah").await.unwrap();
+    assert_eq!((after.id, after.is_admin), (before.id, true));
+    let context = context_with_cookies(&state, &cookies);
+    assert!(Admin::from_treat_request(&context, &state).await.is_ok());
+}
+
 /// GitHub gives a login that its owner gave up to anyone. The admin role stays with the account
 /// that had it first, and so does its other data.
 #[tokio::test]

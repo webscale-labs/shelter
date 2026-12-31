@@ -341,6 +341,9 @@ const MAX_PRODUCTION_DEPLOYMENTS: i64 = 10;
 ///
 /// [`Storage::trim_sites`]: crate::server::storage::Storage::trim_sites
 pub(super) const NO_ROOM: &str = "The project's sites have no room for this one.";
+/// Why a site can't go online that was stored after the backup was made which the server is from.
+pub(super) const LOST: &str =
+    "Its files were lost when the server was restored from a backup. Run the job again.";
 
 /// The `store_path` of a pending deployment that says that the proposal doesn't change the site.
 const AS_TRUNK: &str = "trunk";

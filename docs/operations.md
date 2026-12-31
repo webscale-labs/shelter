@@ -131,6 +131,7 @@ once):
 shelter-server token create --user <github-login> [--name laptop]  # prints it once
 shelter-server token list --user <github-login>
 shelter-server token revoke --user <github-login> <key>
+shelter-server token confirm --user <github-login> <key>           # after a restore; or --all
 ```
 
 The CLI stores the token per server (see [cli.md](cli.md#credentials)) and
@@ -218,24 +219,25 @@ git -c gpg.ssh.allowedSignersFile=shelter-signers verify-commit <commit>
 ### Project secrets key
 
 Project secrets and the SSH CA keys of projects are encrypted in the database with
-the key in `secrets.key` in the data directory, created on the first start. So are the
-keys of the backups of apps' data. **Back
-the file up with the database**, but apart from it (see [Backups](#backups)): whoever has both can read every
-secret. Restore both together, as one is of no use without the other.
+the key in `secrets.key` in the data directory. So are the backups, those of the data of
+apps and [those of the database](#backups-of-the-database). **Keep a copy of the file**, but
+apart from the data: whoever has both can read every secret.
 
-If the database has encrypted rows and the file is missing, or has another key, the
-server doesn't start. It never creates a new key then, which could not read what is
-there. If the key is lost for good, the secrets are too, and so are the backups of
-apps' data, but not the data itself. With the server stopped,
-delete the rows, then start it again and let each project enter its secrets anew:
+Only a new server makes this file. From then on, the server doesn't start if it is
+missing, or isn't the key of the database: a new one could read nothing of what is
+there. Put your copy back then.
+
+If the key is lost for good, so are the secrets and all backups, but not the data
+itself. With the server stopped, delete them and make a new key. This is also the way for a
+server from an older version that never had the file:
 
 ```sh
-sqlite3 /path/to/data/shelter.db \
-  'DELETE FROM project_secrets; DELETE FROM project_app_secrets; DELETE FROM project_ssh_ca_keys;
-   DELETE FROM project_app_backups;'
+shelter-server reset-secrets --data /path/to/data            # says what would go
+shelter-server reset-secrets --data /path/to/data --apply
 ```
 
-Projects then get a new SSH CA key, which their deploy targets have to trust.
+Then let each project enter its secrets anew. Projects also get a new SSH CA key, which
+their deploy targets have to trust.
 
 ### Credentials for private flake inputs
 
@@ -1809,8 +1811,8 @@ server. Below 1 GiB of free space, apps with data stop.
 The data is in `app-data/` in the data directory, also with S3 storage. It can have a file system of its own, which has
 to be a local one: ext4, XFS, Btrfs or ZFS, not NFS. If it isn't mounted, the server starts, but no app with data does.
 
-> **Backups on this server die with its disk.** With S3 storage, those since your last copy of `shelter.db` are lost
-> too, as only the database knows where they are and how to read them. See [Backups](#backups).
+> **Backups on this server die with its disk**, unless Shelter keeps its files in S3 or you copy `assets/` to another
+> machine. See [Backups](#backups).
 
 #### The network of apps
 
@@ -2135,81 +2137,129 @@ start beside files that belong to another database: see
 
 ## Backups
 
-Shelter makes backups of the [data of apps](#stored-data) only. **Everything else you have to copy yourself**, best every
-day, and to another machine:
+The server makes a backup of [its database](#backups-of-the-database) every hour, and one of the
+[data of each app](#stored-data) every 6 hours. They go where the pushed files are: into the S3 bucket, or into the
+folder `assets/`. **Three things are left to you:**
 
-| In the data directory | Copy it? |
-| --- | --- |
-| `shelter.db` | Yes. Only with the command below: a plain copy of a file in use may be broken |
-| `assets/` | Yes. It has the packs, and the backups of apps. With S3 storage it is in the bucket: switch versioning on there |
-| `commit-signing.key`, `auth.key`, `nix-cache-keys/`, `effect-state/` | Yes |
-| `secrets.key` | Yes, once, and **apart from the rest**. Without it, nobody can read the secrets or a backup of an app |
-| `app-data/` | No. A copy of a disk in use may be useless. The backups of apps are in `assets/` |
-| `playpen/` and all others | No, they fill again |
+1. **Keep a copy of `secrets.key` in another place**, such as a password manager. Nobody can read a backup without it.
+2. **Get the files off this machine.** With S3 storage, they are. Switch versioning on for the bucket, with a rule that
+   deletes old versions after 30 days: that helps if someone who got into the server deletes all files. Without S3, all
+   backups die with the disk. So copy `assets/` to another machine every day. The server may go on running, however long
+   the copy takes:
 
-The server may go on running. Copy `assets/` twice, before and after the database, without deleting anything between
-the two. Run this as the user of the server, or as root:
+   ```sh
+   rsync -a --exclude=/tmp /path/to/data/assets/ backup.example.com:/srv/shelter-assets/   # 24 is no failure
+   ```
 
-```sh
-set -e
-umask 077
-cd /path/to/data
-to=/mnt/backup/$(date +%F)
-mkdir "$to"
-copy() {   # what is there. 24: a file went meanwhile
-  for name in "$@"; do
-    [ ! -e "$name" ] || rsync -a --exclude=/assets/tmp "$name" "$to/" || [ $? = 24 ]
-  done
-}
-copy assets
-sqlite3 shelter.db "VACUUM INTO '$to/shelter.db'"
-copy assets store-id commit-signing.key auth.key nix-cache-keys effect-state
-```
+   With `--delete`, that copy doesn't grow forever. But then keep a few days of it, as snapshots do.
+3. **Note the settings of the server:** its options, the addresses, the GitHub client secret, `SHELTER_AUTH_KEY` if it
+   is set, and the configuration of the proxy.
 
-The second pass has to end within 10 minutes, as the server deletes packs that it merged after that. A snapshot of the
-whole file system at one instant is as good, and has `app-data/` too. With S3 storage, there is no `assets/`, and with
-`SHELTER_AUTH_KEY` no `auth.key`: keep a copy of your settings, which have it.
-
-**What a loss of the disk costs is everything since the last copy of `shelter.db`, also with S3 storage.** A stored file
-that is newer than the database is deleted at the next start.
+All else can go: the data of previews, build caches, logs of virtual machines. The closures that effects run are not in
+a backup either, so a deployment from before has to be built again before it can be retried.
 
 ### After a loss
 
-1. Put the copy and `secrets.key` into an empty data directory, and give all of it to the user of the server
-   (`chown -R shelter: /path/to/data`).
-2. **With S3 storage, bring back what the server deleted from the bucket since the copy**, such as small packs that it
-   merged. The database of the copy still needs them. That works only with versioning. This removes the marks of all
-   deletions since then, with the AWS CLI and jq:
+You need a machine with the same version of Shelter or a newer one, your copy of `secrets.key`, and the settings. What
+people did in the last hour is lost, and what apps stored in the last 7. If you only have a copy of `assets/`, all since
+that copy is lost.
 
-   ```sh
-   since=2027-01-05T03:00   # when the copy began, in UTC
-   aws s3api list-object-versions --bucket BUCKET --output json |
-     jq -r --arg since "$since" '.DeleteMarkers[]? | select(.IsLatest and .LastModified >= $since) | [.Key, .VersionId] | @tsv' |
-     while IFS="$(printf '\t')" read -r key version; do
-       aws s3api delete-object --bucket BUCKET --key "$key" --version-id "$version" </dev/null
-     done
-   ```
-3. Say that the files belong together, and get the data of apps back from their backups. The server is still stopped.
-   Both commands run as its user, with its settings, as they need the options of the store:
+1. Stop the old server if it still runs somewhere.
+2. Put `secrets.key` into an empty data directory. Without S3 storage, put your copy of `assets/` there, too. All of it
+   has to belong to the user of the server (`chown -R shelter: /path/to/data`). Folders in it can be links, or have file
+   systems of their own.
+3. Look what would come back. Run it as the user of the server, with its settings, as it needs the options of the store:
 
    ```sh
    shelter() {
      systemd-run --pipe --quiet --collect --uid=shelter --property=EnvironmentFile=/etc/shelter.env \
        /srv/shelter/target/release/shelter-server "$@" --data /path/to/data
    }
-   shelter adopt-store
-   shelter app-data restore --missing
+   shelter restore
    ```
 
-   The second one says for each project which backup it took. It leaves data alone that is still there.
-4. Start the server with its old options.
+   This reads the newest backup, tests it, and changes nothing. **So try it now**, also beside the running server. If a
+   backup is damaged, or needs a file that is gone, the command says so and takes the one before. It also lists the
+   numbers and times of all.
+4. `shelter restore --apply` does it. It takes a minute more than it needs, as an old server that still runs has to end
+   first. A backup that is older than a day has to be named: `--number 1234`.
+5. Start the server with its settings.
 
-If only `app-data/` is lost, the second command is enough. It needs the directory gone: one without `store-id` looks like
-a file system that isn't mounted, so **look first whether it is.** If the directory has a new, empty file system of its
-own, copy the mark of the data directory there, as the user of the server: `cp store-id app-data/`. If only the data of
-one app is lost, use **Restore** in its settings.
+**If step 4 is cut off**, by a power cut for example, run it again. It starts from the beginning until `shelter.db` is in
+its place, which comes last. Until then, the store can belong to the new server already:
 
-Try this once before you need it, on another machine.
+* The old server, if it still runs, ends with "Another server took over the files". That is right.
+* The new one doesn't start, and says that `shelter.db` is missing.
+* To go on with the old server after all, run [`adopt-store`](storage.md#the-store-id) there, and start it.
+
+Once `shelter.db` is there, only data of apps can be missing. `shelter app-data restore --missing` gets it.
+
+If only `shelter.db` is broken, do the same in the old data directory. Move `shelter.db`, `shelter.db-wal` and
+`shelter.db-shm` elsewhere first. All other files stay, also the data of apps, which can be newer than the app: the server
+backs it up before the app starts. Don't put a copy of `shelter.db` back that you made yourself: if the store has a newer
+backup, the server doesn't start with it.
+
+**What is different then.** Server admins find a list of what to look at in **Settings → Backups**, for a month:
+
+* **Nothing is deployed, merged or deleted by itself** until a server admin confirms there that they have looked. So
+  these wait: scheduled effects, lock updates and their merges, deletions of projects, and the end of the backups of
+  data that someone deleted. In the lost hour, someone may have called them off, or they are done already. The card
+  names the projects that go then: cancel that in their settings if it was called off.
+* **Everybody signs in again.** Someone may have signed a stolen session out in the lost hour.
+* **Access tokens are paused**, also those of `shl auth login`. Requests with one get `403 token_paused`. The start page
+  tells its owner, who confirms it in **Settings → Paused tokens**. Nobody else can. On the server, you can, and a new
+  token works at once:
+
+  ```sh
+  shelter-server token confirm --user <github-login> --all
+  shelter-server token create --user <github-login>
+  ```
+* **CI runners are paused.** Maintainers resume those of their project in its settings, and server admins the others. On
+  the server, `shelter-server runner enable <id>` does it. What people push until then is built after that.
+* **Bans, roles, invitations, signing keys, secrets, and who can see a project** are as they were. Look whether one was
+  changed in the lost hour. A project that someone made private then is public again.
+* **Effects** don't run that waited, were due, or belong to a build that wasn't over. They may have run since, and maybe
+  a newer one too. Look at what they deploy, and retry those that are needed.
+* **Pushes** from the lost hour are gone from the server. Whoever pushed or fetched them still has them: `shl fetch`
+  keeps all of it and says so, and the next `shl push` [sends it again](cli.md#after-a-restore-of-the-server). An older
+  `shl` drops it from the repository with the next fetch, so update that first. If it is too late, update it, and run
+  `jj op restore --what repo @-` right after that fetch. Then run `shl fetch` again, and push as usual. A project from the
+  lost hour has to be [created again](cli.md#after-a-restore-of-the-server).
+* **Numbers** of issues and proposals from the lost hour are given again.
+
+**The wrong backup?** For a day, the server deletes nothing that was in the store. Stop it, and move `shelter.db` elsewhere
+as above. `shelter restore` lists all backups with their times. Take another one with `--number`. The newest ones can be of
+the wrong state, as the server went on making them.
+
+**Never let two servers use one store.** One would delete the files of the other. So a restore makes the new server its
+owner. An old one that still runs sees that within a minute, closes its port, and ends. It doesn't start again either,
+unless you tell it that it is the right one, with [`adopt-store`](storage.md#the-store-id).
+
+**If only `app-data/` is lost**, stop the server and run `shelter app-data restore --missing`. It takes the last backup of
+the data that each app had, none of data that someone replaced or deleted, and leaves data alone that is still there. It
+needs the directory gone: one without `store-id` looks like a file system that isn't mounted, so **look first whether it
+is.** If the directory has a new, empty file system of its own, copy the mark of the data directory there, as the user of
+the server: `cp store-id app-data/`. If only the data of one app is lost, use **Restore** in its settings.
+
+### Backups of the database
+
+Every hour, the server copies `shelter.db` and the small files that nobody can make again: `auth.key`,
+`commit-signing.key`, `nix-cache-keys/` and `effect-state/`, also behind links. It encrypts them with [`secrets.key`](#project-secrets-key)
+and puts them into the store: `assets/database/`, or `database/` in the bucket. People go on working meanwhile. Once a
+day, it reads the newest one back and tests it.
+
+* **It keeps** the newest 4, and for 7 days the one of each day that passed the test. So there are at most 11.
+* **Each takes** about a fifth to a third of the size of `shelter.db`. While one is made or tested, a copy of
+  `shelter.db` is in the data directory. If less than 1 GiB would stay free, the server makes none.
+* **Packs stay longer:** what a merge of packs or a prune replaced stays until the last backup from before is gone, so for
+  up to 7 days. Nobody can read it meanwhile.
+* `--database-backup-minutes` says how often (60). With 0, there are no new ones, and the old ones go after 7 days.
+
+**Settings → Backups** shows server admins when the last one was made and tested, and what fails. It asks whether you have
+a copy of `secrets.key`, once for each key. If three in a row are missing, or none passed a test for two days, the start
+page says so to admins, too.
+
+`shelter-server backups` lists them. It ends with an error in the same two cases. So your monitoring can run it.
 
 ## Upgrades
 
@@ -2222,8 +2272,8 @@ or prune) would drop them for good. See [storage.md](storage.md#records).
 
 The server adds missing tables and columns when it starts. The first start of a version
 that records the size of each stored file asks the store for them, one after the other,
-before it listens. With S3, that is one request per file. If a listed file is gone and the
-S3 user may not list the bucket, S3 answers `403`, and the server doesn't start.
+before it listens. With S3, that is one request per file. The S3 user has to be allowed to list
+the bucket (`s3:ListBucket`), or the server doesn't start.
 
 Only one server can serve a data directory. It locks `server.lock` there until it
 ends, and a second one refuses to start before it changes anything. `prune`,
@@ -2244,3 +2294,14 @@ history (a proposal's old head, or an old position of an open proposal's
 source or target bookmark), prune keeps it: release it first with
 `shelter-server unpin --project <project> <commit-id>...`. See
 [storage.md](storage.md#prune).
+
+Nobody can read the secret any more then. But the store keeps its bytes for up to 7 days, for the
+[backups of the database](#backups-of-the-database). To erase them at once, delete these backups. A server that runs
+makes a new one within a minute:
+
+```sh
+shelter-server backups delete
+```
+
+With S3 storage, a bucket with versioning keeps all that Shelter deletes, until its rule deletes old versions. If you
+can't wait for that, delete all old versions there.

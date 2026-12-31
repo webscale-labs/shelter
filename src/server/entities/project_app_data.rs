@@ -2,7 +2,7 @@
 
 use sea_orm::entity::prelude::*;
 
-use crate::server::typeid::ProjectId;
+use crate::server::typeid::{ProjectAppBackupId, ProjectId};
 
 #[sea_orm::model]
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
@@ -12,6 +12,8 @@ pub struct Model {
     pub project_id: ProjectId,
     /// The name of its file in the project's directory. Only a disk that is formatted has a row.
     pub disk: String,
+    /// The backup that the disk was made from, which may be gone by now.
+    pub made_from: Option<ProjectAppBackupId>,
     pub size_mib: i64,
     /// The deployment whose program had it last, which may be gone by now. IDs are never used again.
     pub last_deployment: Option<i64>,

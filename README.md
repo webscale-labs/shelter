@@ -217,7 +217,7 @@ For private caches, authenticate with a Shelter API token through Nix's `netrc-f
 | `--apps-memory-mib` | `SHELTER_APPS_MEMORY_MIB` | *(unset)* | Memory in MiB for [apps](docs/operations.md#apps), at least 768; each one that runs takes 768. Without it, the server runs none |
 | `--apps-network` | `SHELTER_APPS_NETWORK` | `false` | Lets apps reach the hosts that their projects allow, [from the address of this server](docs/operations.md#the-network-of-apps) |
 | `--apps-data-mib` | `SHELTER_APPS_DATA_MIB` | *(unset)* | Disk space in MiB for the [stored data](docs/operations.md#stored-data) of apps, at least 2048; each app in production takes 1024 of three quarters of it. Without it, apps store nothing |
-| `--s3-bucket`, `--s3-endpoint`, `--s3-region` | `SHELTER_S3_BUCKET`, `SHELTER_S3_ENDPOINT`, `SHELTER_S3_REGION` | *(unset)*, *(unset)*, `us-east-1` | Store pack files and clone snapshots in S3 (uses `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) |
+| `--s3-bucket`, `--s3-endpoint`, `--s3-region` | `SHELTER_S3_BUCKET`, `SHELTER_S3_ENDPOINT`, `SHELTER_S3_REGION` | *(unset)*, *(unset)*, `us-east-1` | Store pack files and clone snapshots in S3 (uses `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`). That user has to be allowed to list the bucket, and to read, write and delete in it |
 | `--ci-vmm`, `--ci-image` | `SHELTER_CI_VMM`, `SHELTER_CI_IMAGE` | *(unset)* | Paths to the Playpen VMM binary and CI guest image |
 | `--ci-cpus`, `--ci-memory-mib` | `SHELTER_CI_CPUS`, `SHELTER_CI_MEMORY_MIB` | `2`, `4096` | Virtual CPUs (1 to 16) and memory in MiB (at least 512) of each CI virtual machine |
 | `--ci-check-timeout-secs` | `SHELTER_CI_CHECK_TIMEOUT_SECS` | `300` | Time limit for the builds and checks of a CI job |
@@ -231,6 +231,7 @@ For private caches, authenticate with a Shelter API token through Nix's `netrc-f
 | `--max-index-mib` | `SHELTER_MAX_INDEX_MIB` | a fifth of the memory after the caches | Limit in MiB of the memory for the commits and the object list of one project, which the server [keeps in memory](docs/operations.md#limits-of-a-push) |
 | `--clone-cache-mib`, `--cache-mib` | `SHELTER_CLONE_CACHE_MIB`, `SHELTER_CACHE_MIB` | `256`, `512` | Full-clone cache and shared object cache budgets in MiB |
 | `--project-idle-secs`, `--compact-min-packs` | `SHELTER_PROJECT_IDLE_SECS`, `SHELTER_COMPACT_MIN_PACKS` | `600`, `32` | Idle unload timeout and automatic pack compaction threshold |
+| `--database-backup-minutes` | `SHELTER_DATABASE_BACKUP_MINUTES` | `60` | Minutes between two [backups of the database](docs/operations.md#backups-of-the-database) in the store; `0` makes none |
 | `--shutdown-secs` | `SHELTER_SHUTDOWN_SECS` | `30` | How long the server may take to stop after SIGTERM ([docs](docs/operations.md#stopping-and-restarting)) |
 
 ### Maintenance subcommands
@@ -242,9 +243,14 @@ shelter-server prune <owner/name>                       # remove unreachable obj
 shelter-server unpin --project <owner/name> <commit>... # release pinned commits before prune
 shelter-server clear-build-cache <owner/name>           # drop what trunk CI jobs saved for later jobs
 shelter-server adopt-store                              # tie the stored files to this database (docs/storage.md)
+shelter-server backups                                  # list the backups of the database
+shelter-server backups delete                           # delete them, and with them what prune removed
+shelter-server restore [--apply]                        # get a lost server back from its backups (docs/operations.md)
+shelter-server reset-secrets                            # what to do if secrets.key is lost (docs/operations.md)
 shelter-server token create --user <github-login>       # mint an API token
 shelter-server token list --user <github-login>
 shelter-server token revoke --user <github-login> <key>
+shelter-server token confirm --user <github-login> <key> # let a token work again after a restore; or --all
 ```
 
 ## Documentation

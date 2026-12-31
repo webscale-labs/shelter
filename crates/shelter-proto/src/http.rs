@@ -85,6 +85,8 @@ pub mod error_code {
     pub const PROJECTS_BUSY: &str = "projects_busy";
     pub const PROJECT_ID_MISMATCH: &str = "project_id_mismatch";
     pub const PROJECT_NOT_FOUND: &str = "project_not_found";
+    /// The server was restored from a backup, and nobody confirmed the token since.
+    pub const TOKEN_PAUSED: &str = "token_paused";
     pub const TOO_LARGE: &str = "too_large";
     /// A push would give the project more bookmarks and tags than [`MAX_PROJECT_REFS`](super::MAX_PROJECT_REFS).
     pub const TOO_MANY_REFS: &str = "too_many_refs";

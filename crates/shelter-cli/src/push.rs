@@ -103,6 +103,7 @@ use crate::objects::check_reproducible;
 use crate::pending::PendingPacks;
 use crate::pending::PendingUpload;
 use crate::remotes;
+use crate::remotes::Next;
 use crate::remotes::RemoteEntry;
 use crate::remotes::RemotesFile;
 use crate::runtime::{ask, net};
@@ -253,7 +254,15 @@ pub async fn cmd_push(
     let mut workspace_command = command.workspace_helper(ui).await?;
     let (remote_name, mut entry) = load_remote(&workspace_command, args.remote.name())?;
     let repo_path = workspace_command.repo_path().to_owned();
-    remotes::refresh_entry(ui, command, &repo_path, &remote_name, &mut entry).await?;
+    remotes::refresh_entry(
+        ui,
+        command,
+        &repo_path,
+        &remote_name,
+        &mut entry,
+        Next::Push,
+    )
+    .await?;
     let options = args.options();
 
     let mut tx = workspace_command.start_transaction();
@@ -390,7 +399,7 @@ pub async fn push_refs(
             remote_name,
             entry,
             &selection,
-            response.op_seq,
+            &response,
         )
         .await
         .map_err(|err| {
@@ -425,10 +434,10 @@ pub async fn push_refs(
     Err(user_error(message))
 }
 
-/// Records the push of `selection`, which the server accepted as operation
-/// `op_seq`, in the repository as it is by now: the remote-tracking refs
-/// `name@remote` (tracked for bookmarks, untracked for proposals), their Git
-/// refs, and the created bookmarks.
+/// Records the push of `selection`, which the server accepted with `response`,
+/// in the repository as it is by now: the remote-tracking refs `name@remote`
+/// (tracked for bookmarks, untracked for proposals), their Git refs, and the
+/// created bookmarks.
 async fn record_push(
     ui: &Ui,
     command: &CommandHelper,
@@ -436,14 +445,14 @@ async fn record_push(
     remote_name: &str,
     entry: &RemoteEntry,
     selection: &Selection,
-    op_seq: u64,
+    response: &pb::PushResponse,
 ) -> Result<(), CommandError> {
     let remote = RemoteName::new(remote_name);
     let _lock = remotes::lock_refs(repo_path)?;
     // A snapshot would amend the commit that was just published with what was
     // edited meanwhile. That goes into the change on top of it.
     let mut workspace_command = command.workspace_helper_no_snapshot(ui).await?;
-    let seen = remotes::current_entry(repo_path, remote_name, entry)?.op_seq;
+    let seen = remotes::current_entry(&workspace_command, remote_name, entry)?;
     let mut tx = workspace_command.start_transaction();
     for (name, id) in &selection.created {
         if tx.repo().view().get_local_bookmark(name).is_absent() {
@@ -452,12 +461,14 @@ async fn record_push(
                 .set_local_bookmark_target(name, RefTarget::normal(id));
         }
     }
-    record_remote_refs(tx.repo_mut(), remote, &selection.updates, seen >= op_seq).await?;
+    let is_known = seen.op_seq >= response.op_seq;
+    record_remote_refs(tx.repo_mut(), remote, &selection.updates, is_known).await?;
     remotes::export_remote_bookmarks(tx.repo_mut(), remote, |_| true)?;
     if tx.repo().has_changes() {
         tx.finish(ui, selection.description.clone()).await?;
     }
-    remotes::record_op_seq(repo_path, remote_name, seen.max(op_seq))
+    let (op_seq, restores) = (response.op_seq, &response.restores);
+    remotes::record_own_op(&workspace_command, remote_name, &seen, op_seq, restores)
 }
 
 /// The commit that a rewrite, such as a snapshot of the working copy, has made

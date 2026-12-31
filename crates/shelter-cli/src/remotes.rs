@@ -53,10 +53,12 @@ use jj_cli::command_error::user_error;
 use jj_cli::command_error::user_error_with_message;
 use jj_cli::ui::Ui;
 use jj_lib::backend::CommitId;
+use jj_lib::content_hash::blake2b_hash;
 use jj_lib::git;
 use jj_lib::git::GitRefKind;
 use jj_lib::lock::FileLock;
 use jj_lib::op_store::RefTarget;
+use jj_lib::op_store::RemoteRef;
 use jj_lib::ref_name::GitRefNameBuf;
 use jj_lib::ref_name::RefName;
 use jj_lib::ref_name::RemoteName;
@@ -103,7 +105,35 @@ pub struct RemoteEntry {
     /// repository. An answer from before it is out of date.
     #[serde(default)]
     pub op_seq: u64,
+    /// The restores of the server before that operation, the first one first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restores: Vec<RestoreEntry>,
+    /// The same from before each fetch that found something lost. `jj undo` can bring the refs of then back, but doesn't
+    /// change this file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<EarlierEntry>,
     pub object_format: ObjectFormatEntry,
+}
+
+/// A restore of the server from a backup.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct RestoreEntry {
+    /// Hex-encoded `Restore.id`.
+    pub id: String,
+    /// The last operation in the backup.
+    pub op_seq: u64,
+}
+
+/// What this repository knew of the server while a remote had other refs.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct EarlierEntry {
+    /// A hash of the refs ([`refs_hash`]).
+    pub refs: String,
+    pub op_seq: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restores: Vec<RestoreEntry>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -166,8 +196,44 @@ impl RemoteEntry {
             max_pack_size: server.max_pack_size,
             max_inline_pack_size: server.max_inline_pack_size,
             op_seq: 0,
+            restores: Vec::new(),
+            earlier: Vec::new(),
             object_format: ObjectFormatEntry::from_pb(format),
         })
+    }
+
+    /// This entry of the remote `name`, with what was known when it had the refs in `view`.
+    pub fn at(mut self, view: &View, name: &str) -> Self {
+        if !self.earlier.is_empty() {
+            let refs = refs_hash(view, name);
+            if let Some(earlier) = self.earlier.iter().find(|earlier| earlier.refs == refs) {
+                (self.op_seq, self.restores) = (earlier.op_seq, earlier.restores.clone());
+            }
+        }
+        self
+    }
+
+    /// What is known now that the remote `name` has the refs in `view`.
+    pub fn known_with(&self, view: &View, name: &str) -> EarlierEntry {
+        EarlierEntry {
+            refs: refs_hash(view, name),
+            op_seq: self.op_seq,
+            restores: self.restores.clone(),
+        }
+    }
+
+    /// If the server, which is at its operation `op_seq` after `restores`, lost operations that this repository knows:
+    /// the last one that it still has.
+    pub fn lost_after(&self, op_seq: u64, restores: &[pb::Restore]) -> Option<u64> {
+        let pairs = self.restores.iter().zip(restores);
+        let shared = pairs
+            .take_while(|(known, now)| known.id == hex::encode(&now.id))
+            .count();
+        // From here on, one of both has been elsewhere.
+        let known = self.restores.get(shared).map(|restore| restore.op_seq);
+        let now = restores.get(shared).map(|restore| restore.op_seq);
+        let last = known.into_iter().chain(now).fold(op_seq, u64::min);
+        (last < self.op_seq).then_some(last)
     }
 
     /// A client for the project that the remote was set up with, and no
@@ -180,6 +246,17 @@ impl RemoteEntry {
         self.max_pack_size = server.max_pack_size;
         self.max_inline_pack_size = server.max_inline_pack_size;
     }
+}
+
+/// A hash of the refs that the remote `name` has in `view`.
+fn refs_hash(view: &View, name: &str) -> String {
+    let remote = RemoteName::new(name);
+    let present = |(name, at): (&RefName, &RemoteRef)| {
+        (at.is_present()).then(|| (name.to_owned(), at.target.clone()))
+    };
+    let bookmarks: BTreeMap<_, _> = view.remote_bookmarks(remote).filter_map(present).collect();
+    let tags: BTreeMap<_, _> = view.remote_tags(remote).filter_map(present).collect();
+    hex::encode(&blake2b_hash(&(bookmarks, tags))[..20])
 }
 
 /// Checks a default bookmark from the server, which is printed, and written to
@@ -222,14 +299,14 @@ pub async fn lock_workspace(
 }
 
 /// The entry of remote `name` by now, which must still be for the project of
-/// `entry`. The caller holds [`lock_refs`].
+/// `entry`. The caller holds [`lock_refs`], and loaded the workspace since.
 pub fn current_entry(
-    repo_path: &Path,
+    workspace_command: &WorkspaceCommandHelper,
     name: &str,
     entry: &RemoteEntry,
 ) -> Result<RemoteEntry, CommandError> {
-    let mut remotes = RemotesFile::load(repo_path).map_err(user_error)?;
-    remotes
+    let mut remotes = RemotesFile::for_workspace(workspace_command)?;
+    let current = remotes
         .remotes
         .remove(name)
         .filter(|current| current.project_id == entry.project_id && current.url == entry.url)
@@ -237,18 +314,73 @@ pub fn current_entry(
             user_error(format!(
                 "Another command changed Shelter remote {name} meanwhile"
             ))
-        })
+        })?;
+    Ok(current.at(workspace_command.repo().view(), name))
 }
 
-/// Records that the outcome of the server's operation `op_seq` is in this
-/// repository. The caller holds [`lock_refs`].
-pub fn record_op_seq(repo_path: &Path, name: &str, op_seq: u64) -> Result<(), CommandError> {
-    let mut remotes = RemotesFile::load(repo_path).map_err(user_error)?;
-    match remotes.remotes.get_mut(name) {
-        Some(entry) if entry.op_seq != op_seq => entry.op_seq = op_seq,
-        _ => return Ok(()),
+/// Records that the outcome of the server's operation `op_seq`, after
+/// `restores` of the server, is in this repository, and what was known
+/// `before` if the server lost some of that. The caller holds [`lock_refs`].
+pub fn record_op_seq(
+    workspace_command: &WorkspaceCommandHelper,
+    name: &str,
+    op_seq: u64,
+    restores: &[pb::Restore],
+    before: Option<&EarlierEntry>,
+) -> Result<(), CommandError> {
+    let mut remotes = RemotesFile::for_workspace(workspace_command)?;
+    let Some(entry) = remotes.remotes.get_mut(name) else {
+        return Ok(());
+    };
+    let old = entry.clone();
+    (entry.op_seq, entry.restores) = (op_seq, entries(restores));
+    if let Some(before) = before {
+        entry.earlier.retain(|earlier| earlier.refs != before.refs);
+        entry.earlier.push(before.clone());
     }
-    remotes.save(repo_path).map_err(user_error)
+    if !entry.earlier.is_empty() {
+        // The server has these refs now, whatever it had lost.
+        let refs = refs_hash(workspace_command.repo().view(), name);
+        entry.earlier.retain(|earlier| earlier.refs != refs);
+    }
+    if *entry == old {
+        return Ok(());
+    }
+    remotes
+        .save(workspace_command.repo_path())
+        .map_err(user_error)
+}
+
+/// [`record_op_seq`] for something that this command did on the server, unless the repository has `seen` a later
+/// operation, or one that the server lost: a fetch has to look at that first.
+pub fn record_own_op(
+    workspace_command: &WorkspaceCommandHelper,
+    name: &str,
+    seen: &RemoteEntry,
+    op_seq: u64,
+    restores: &[pb::Restore],
+) -> Result<(), CommandError> {
+    match seen.lost_after(op_seq, restores) {
+        Some(_) => Ok(()),
+        None => record_op_seq(workspace_command, name, op_seq, restores, None),
+    }
+}
+
+fn entries(restores: &[pb::Restore]) -> Vec<RestoreEntry> {
+    let entry = |restore: &pb::Restore| RestoreEntry {
+        id: hex::encode(&restore.id),
+        op_seq: restore.op_seq,
+    };
+    restores.iter().map(entry).collect()
+}
+
+/// What a command does next with a remote, after [`refresh_entry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// Reads from it. A fetch deals with what the server lost.
+    Read,
+    /// Pushes to it. What the server lost must be known before, as there seems to be nothing to push.
+    Push,
 }
 
 /// Asks the server for the project of remote `name`, which must still be the
@@ -259,6 +391,7 @@ pub async fn refresh_entry(
     repo_path: &Path,
     name: &str,
     entry: &mut RemoteEntry,
+    next: Next,
 ) -> Result<(), CommandError> {
     let client = entry.client().map_err(user_error)?;
     let project = ask(client.project_info()).await?.ok_or_else(|| {
@@ -266,6 +399,12 @@ pub async fn refresh_entry(
             "If it was moved, run `shl remote set-url {name} <project>`."
         ))
     })?;
+    if next == Next::Push
+        && let Some(last) = entry.lost_after(project.op_seq, &project.restores)
+    {
+        return Err(user_error(lost_message(name, last))
+            .hinted("Run `shl fetch`. Your commits and bookmarks stay, and can be pushed again."));
+    }
     if project.default_bookmark == entry.default_bookmark {
         return Ok(());
     }
@@ -290,6 +429,12 @@ pub async fn refresh_entry(
         &old,
         Some(&entry.default_bookmark),
     )
+}
+
+/// Says that the server of remote `name` lost what came after its operation
+/// `last`.
+pub fn lost_message(name: &str, last: u64) -> String {
+    format!("{name} was restored from a backup and lost what came after operation {last}")
 }
 
 /// The proposals tracked on `remote`, with the targets last seen on the
@@ -608,7 +753,8 @@ pub async fn cmd_remote(
             let mut remotes = RemotesFile::for_workspace(&workspace_command)?;
             let old = remotes.remotes.get(&name).ok_or_else(no_remote)?.clone();
             if entry.project_id == old.project_id {
-                entry.op_seq = old.op_seq;
+                (entry.op_seq, entry.restores) = (old.op_seq, old.restores.clone());
+                entry.earlier.clone_from(&old.earlier);
             } else if forget_remote(ui, &mut workspace_command, &name, true).await? {
                 writeln!(
                     ui.status(),
@@ -737,7 +883,60 @@ mod tests {
             max_pack_size: 1 << 30,
             max_inline_pack_size: 8 << 20,
             op_seq: 0,
+            restores: Vec::new(),
+            earlier: Vec::new(),
             object_format: ObjectFormatEntry::from_pb(&default_git_format()),
+        }
+    }
+
+    /// Each case has the operation that a repository knows, that of the server now, and the restores before each: their ID,
+    /// and the last operation in the backup.
+    #[test]
+    fn what_a_restored_server_lost() {
+        type Known = (u64, &'static [(u8, u64)]);
+        let restores = |all: &[(u8, u64)]| {
+            let all = all.iter().map(|&(id, op_seq)| pb::Restore {
+                id: Bytes::from(vec![id; 16]),
+                op_seq,
+            });
+            all.collect::<Vec<_>>()
+        };
+        let cases: [(Known, Known, Option<u64>); 17] = [
+            // There was none.
+            ((5, &[]), (5, &[]), None),
+            ((5, &[]), (9, &[]), None),
+            // The backup had operation 5, and others went on since or didn't.
+            ((3, &[]), (5, &[(1, 5)]), None),
+            ((3, &[]), (9, &[(1, 5)]), None),
+            ((5, &[]), (5, &[(1, 5)]), None),
+            ((5, &[]), (9, &[(1, 5)]), None),
+            ((7, &[]), (5, &[(1, 5)]), Some(5)),
+            ((7, &[]), (7, &[(1, 5)]), Some(5)),
+            ((7, &[]), (9, &[(1, 5)]), Some(5)),
+            ((7, &[(1, 5)]), (9, &[(1, 5)]), None),
+            // Again, from a later backup.
+            ((6, &[(1, 5)]), (9, &[(1, 5), (2, 6)]), None),
+            ((7, &[(1, 5)]), (9, &[(1, 5), (2, 6)]), Some(6)),
+            ((7, &[]), (9, &[(1, 5), (2, 6)]), Some(5)),
+            // From one that knows nothing of the first restore.
+            ((7, &[(1, 5)]), (9, &[(2, 6)]), Some(5)),
+            ((7, &[(1, 5)]), (9, &[(2, 4)]), Some(4)),
+            // The old server went on after all.
+            ((7, &[(1, 5)]), (9, &[]), Some(5)),
+            // Someone put an old database back by hand.
+            ((7, &[]), (4, &[]), Some(4)),
+        ];
+        for (known, now, lost) in cases {
+            let entry = RemoteEntry {
+                op_seq: known.0,
+                restores: entries(&restores(known.1)),
+                ..entry()
+            };
+            assert_eq!(
+                entry.lost_after(now.0, &restores(now.1)),
+                lost,
+                "{known:?} {now:?}"
+            );
         }
     }
 

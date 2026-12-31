@@ -1,10 +1,11 @@
-//! How the disk of an app is written as a backup: its used parts with their places and a hash of all, compressed
-//! with zstd, and encrypted with a key of its own.
+//! How backups are written: compressed with zstd, and encrypted with a key of their own ([`seal`]). The one of the
+//! disk of an app has its used parts with their places ([`pack`]), and that of the database is a tar
+//! ([`backup_store`](crate::server::backup_store)).
 //!
 //! ```text
-//! data   = "SHAB" version:u8 size:u64le piece* end:u64le      end is u64::MAX
+//! disk   = "SHAB" version:u8 size:u64le piece* end:u64le      end is u64::MAX
 //! piece  = offset:u64le length:u32le bytes                    in order, each at most 1 MiB
-//! stored = the zstd frame of `data` in chunks of 1 MiB, each AES-256-GCM, by the STREAM construction
+//! stored = the zstd frame of the data in chunks of 1 MiB, each AES-256-GCM, by the STREAM construction
 //! ```
 //!
 //! STREAM numbers the chunks and marks the last one, so none can be changed, moved, left out or cut off. The host
@@ -32,6 +33,44 @@ const NONCE: [u8; 7] = [0; 7];
 
 pub const KEY_BYTES: usize = 32;
 
+/// Compresses and encrypts what `write` writes, and writes that to `out`. Gives the hash of the data.
+pub fn seal(
+    key: &[u8; KEY_BYTES],
+    out: impl Write,
+    write: impl FnOnce(&mut dyn Write) -> anyhow::Result<()>,
+) -> anyhow::Result<[u8; 32]> {
+    let mut data = Hashed {
+        inner: zstd::Encoder::new(Sealed::new(key, out), zstd::DEFAULT_COMPRESSION_LEVEL)?,
+        hash: Sha256::new(),
+    };
+    write(&mut data)?;
+    data.inner.finish()?.finish()?;
+    Ok(data.hash.finalize().into())
+}
+
+/// Gives what [`seal`] wrote to `read`, which has to read all of it. Unless this succeeds, what it got is worthless.
+pub fn open<T>(
+    key: &[u8; KEY_BYTES],
+    stored: impl Read,
+    sha256: &[u8],
+    read: impl FnOnce(&mut dyn Read) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let mut data = Hashed {
+        inner: zstd::Decoder::new(Opened::new(key, stored))?,
+        hash: Sha256::new(),
+    };
+    let opened = read(&mut data)?;
+    // Also reads the mark of the last chunk.
+    if data.inner.read(&mut [0])? != 0 {
+        bail!("something follows its end");
+    }
+    ensure!(
+        data.hash.finalize()[..] == *sha256,
+        "it is not the backup that was made"
+    );
+    Ok(opened)
+}
+
 /// Writes the disk `image`, a file of exactly `size` bytes, to `out`. Gives the hash of its data.
 pub fn pack(
     image: &Path,
@@ -47,21 +86,17 @@ pub fn pack(
         "{} has {length} bytes, not {size}",
         image.display()
     );
-    let mut data = Hashed {
-        inner: zstd::Encoder::new(Sealed::new(key, out), zstd::DEFAULT_COMPRESSION_LEVEL)?,
-        hash: Sha256::new(),
-    };
-    data.write_all(START)?;
-    data.write_all(&size.to_le_bytes())?;
-    each_piece(&file, size, |offset, piece| {
-        let length = u32::try_from(piece.len()).expect("a piece is small");
-        data.write_all(&offset.to_le_bytes())?;
-        data.write_all(&length.to_le_bytes())?;
-        data.write_all(piece)
-    })?;
-    data.write_all(&END.to_le_bytes())?;
-    data.inner.finish()?.finish()?;
-    Ok(data.hash.finalize().into())
+    seal(key, out, |data| {
+        data.write_all(START)?;
+        data.write_all(&size.to_le_bytes())?;
+        each_piece(&file, size, |offset, piece| {
+            let length = u32::try_from(piece.len()).expect("a piece is small");
+            data.write_all(&offset.to_le_bytes())?;
+            data.write_all(&length.to_le_bytes())?;
+            data.write_all(piece)
+        })?;
+        Ok(data.write_all(&END.to_le_bytes())?)
+    })
 }
 
 /// Reads what [`pack`] wrote from `stored`, and gives each piece with its place to `put`. Unless this succeeds,
@@ -73,43 +108,38 @@ pub fn unpack(
     sha256: &[u8],
     mut put: impl FnMut(u64, &[u8]) -> io::Result<()>,
 ) -> anyhow::Result<()> {
-    let mut data = Hashed {
-        inner: zstd::Decoder::new(Opened::new(key, stored))?,
-        hash: Sha256::new(),
-    };
-    let mut start = [0; START.len()];
-    data.read_exact(&mut start)?;
-    ensure!(start == *START, "it is no backup, or of another version");
-    let found = data.read_u64()?;
-    ensure!(
-        found == size,
-        "it is of a disk with {found} bytes, not {size}"
-    );
-    let mut piece = vec![0; PIECE];
-    let mut at = 0;
-    loop {
-        let offset = data.read_u64()?;
-        if offset == END {
-            break;
+    open(key, stored, sha256, |data| {
+        let mut start = [0; START.len()];
+        data.read_exact(&mut start)?;
+        ensure!(start == *START, "it is no backup, or of another version");
+        let found = read_u64(data)?;
+        ensure!(
+            found == size,
+            "it is of a disk with {found} bytes, not {size}"
+        );
+        let mut piece = vec![0; PIECE];
+        let mut at = 0;
+        loop {
+            let offset = read_u64(data)?;
+            if offset == END {
+                return Ok(());
+            }
+            let mut length = [0; 4];
+            data.read_exact(&mut length)?;
+            let length = u32::from_le_bytes(length) as usize;
+            let end = offset.checked_add(length as u64);
+            let end = end.filter(|end| offset >= at && *end <= size && length <= PIECE);
+            at = end.context("a piece has a wrong place")?;
+            data.read_exact(&mut piece[..length])?;
+            put(offset, &piece[..length])?;
         }
-        let mut length = [0; 4];
-        data.read_exact(&mut length)?;
-        let length = u32::from_le_bytes(length) as usize;
-        let end = offset.checked_add(length as u64);
-        let end = end.filter(|end| offset >= at && *end <= size && length <= PIECE);
-        at = end.context("a piece has a wrong place")?;
-        data.read_exact(&mut piece[..length])?;
-        put(offset, &piece[..length])?;
-    }
-    // Also reads the mark of the last chunk.
-    if data.inner.read(&mut [0])? != 0 {
-        bail!("something follows its end");
-    }
-    ensure!(
-        data.hash.finalize()[..] == *sha256,
-        "it is not the backup that was made"
-    );
-    Ok(())
+    })
+}
+
+fn read_u64(data: &mut dyn Read) -> io::Result<u64> {
+    let mut number = [0; 8];
+    data.read_exact(&mut number)?;
+    Ok(u64::from_le_bytes(number))
 }
 
 /// Hashes what goes through.
@@ -135,14 +165,6 @@ impl<T: Read> Read for Hashed<T> {
         let read = self.inner.read(bytes)?;
         self.hash.update(&bytes[..read]);
         Ok(read)
-    }
-}
-
-impl<T: Read> Hashed<T> {
-    fn read_u64(&mut self) -> io::Result<u64> {
-        let mut number = [0; 8];
-        self.read_exact(&mut number)?;
-        Ok(u64::from_le_bytes(number))
     }
 }
 

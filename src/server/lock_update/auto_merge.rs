@@ -9,6 +9,9 @@
 //!
 //! The settings of a Tack pin can change after its update was proposed, so [`merge_refusal`] looks
 //! at them again.
+//!
+//! After a restore of the server, no update merges before an admin has looked ([`restore::is_held`]): it
+//! may have merged and deployed in the time that is lost, and something newer after it.
 
 use std::collections::HashSet;
 
@@ -36,12 +39,16 @@ use crate::server::proposals::merge;
 use crate::server::proposals::rows as proposal_rows;
 use crate::server::query::{column, statement};
 use crate::server::repo::snapshot::Snapshot;
+use crate::server::restore;
 use crate::server::storage::ProjectPath;
 use crate::server::text::truncated;
 use crate::server::typeid::{ProjectId, ProposalId, UserId};
 
 /// Most commits of a proposal that is merged without a person.
 const MAX_AUTO_MERGE_COMMITS: usize = 128;
+
+/// Why none merges after a restore.
+const RESTORED: &str = "the server was restored from a backup, and no admin has looked at it since";
 
 /// Records that the updater wrote `commit`: see [`only_updates`].
 pub(crate) async fn record_update(
@@ -214,7 +221,11 @@ async fn checks_finished(
         return Ok(());
     }
     let number = proposal.number;
-    let refusal = match merge_refusal(state, &path, project_id, &finished, &impact).await? {
+    let refusal = match restore::is_held(&state.db).await? {
+        true => Some(RESTORED.to_owned()),
+        false => merge_refusal(state, &path, project_id, &finished, &impact).await?,
+    };
+    let refusal = match refusal {
         Some(refusal) => refusal,
         None => match auto_merge(state, &schedule, &path, project_id, number, commit_id).await {
             Ok(()) => {
@@ -698,6 +709,15 @@ mod tests {
             f.row(number.into()).await.unwrap().proposal.state,
             ProposalState::Open
         );
+        // After a restore of the server, an admin has to look before anything else counts.
+        let restored = "INSERT INTO shelter_restored (one, number, made_at, restored_at, restore)
+                        VALUES (1, 1, 0, 0, 'r')";
+        execute(&f.state.db, restored, []).await;
+        ended(None).await;
+        let schedule = read_schedule(&f.state.db, &id).await.unwrap();
+        let message = schedule.last_message.unwrap();
+        assert!(message.contains("no admin has looked"), "{message}");
+        execute(&f.state.db, "DELETE FROM shelter_restored", []).await;
 
         // A maintainer adds a commit, which would land with the rights of alice.
         let source = found.proposal.source_ref.clone();

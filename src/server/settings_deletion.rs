@@ -28,6 +28,7 @@ use crate::server::entities::user;
 use crate::server::error::ApiResult;
 use crate::server::projects;
 use crate::server::query::statement;
+use crate::server::restore;
 use crate::server::storage::{ProjectId, ProjectPath, now_millis};
 use crate::server::typeid::{ProjectId as LiveId, UserId};
 
@@ -108,12 +109,16 @@ fn live_id(id: ProjectId) -> LiveId {
 
 /// Permanently deletes every project whose scheduled deletion is due at `now`, with its
 /// subprojects and their live rows, and drops the schedules that no longer hold
-/// ([`deletion_due`]). Returns the IDs and paths of what it deleted, most overdue first.
+/// ([`deletion_due`]). Returns the IDs and paths of what it deleted, most overdue first. After a
+/// restore, all wait for an admin ([`restore::is_held`]): someone may have cancelled one since the backup.
 pub(crate) async fn delete_due(
     state: &AppState,
     now: i64,
 ) -> ApiResult<Vec<(ProjectId, ProjectPath)>> {
     let mut deleted = Vec::new();
+    if restore::is_held(&state.db).await? {
+        return Ok(deleted);
+    }
     for id in state.registry.storage().due_deletions(now).await? {
         let project = id.uuid();
         let delete = async {

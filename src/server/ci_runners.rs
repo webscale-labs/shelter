@@ -67,6 +67,10 @@ pub(crate) const SCHEMA: &[&str] = &[
              -- The version of the runner protocol in its last poll.
              protocol INTEGER
          )",
+        // The runners that a restore of the server paused, and that nobody resumed or paused since.
+        "CREATE TABLE IF NOT EXISTS ci_restored_runners (
+             runner_id TEXT PRIMARY KEY REFERENCES ci_runners (id) ON DELETE CASCADE
+         ) WITHOUT ROWID",
         // What runners need to know of a project. One without a row has the defaults.
         "CREATE TABLE IF NOT EXISTS ci_projects (
              project_id TEXT PRIMARY KEY REFERENCES projects (id) ON DELETE CASCADE,
@@ -408,6 +412,26 @@ pub(crate) async fn take_over_runner(
     Ok(CreatedCiRunner { token, runner })
 }
 
+/// Pauses all runners in the database `txn`, which is from a backup: someone may have removed one since, because a
+/// stranger had its token. Whoever may pause a runner can resume it. Their jobs go back to the queue, as if they had
+/// never started. Effects must have ended before ([`ci_effects::end_restored`]). Gives how many were not paused yet.
+///
+/// [`ci_effects::end_restored`]: crate::server::ci_effects::end_restored
+pub(crate) async fn pause_restored(txn: &impl ConnectionTrait) -> Result<u64, DbErr> {
+    let again = "UPDATE sandbox_jobs
+                 SET status = 'queued', runner_id = NULL, lease_token_hash = NULL, lease_expires_at = NULL,
+                     log = NULL, earlier_attempts = earlier_attempts + 1
+                 WHERE status = 'running' AND kind <> 'effect'";
+    txn.execute_raw(statement(again, [])).await?;
+    txn.execute_unprepared(
+        "INSERT INTO ci_restored_runners SELECT id FROM ci_runners WHERE enabled = 1
+         ON CONFLICT DO NOTHING",
+    )
+    .await?;
+    let pause = "UPDATE ci_runners SET enabled = 0 WHERE enabled = 1";
+    Ok(txn.execute_raw(statement(pause, [])).await?.rows_affected())
+}
+
 pub(crate) async fn list_runners(
     db: &DatabaseConnection,
     scope_project_id: Option<&ProjectId>,
@@ -423,13 +447,21 @@ pub(crate) async fn set_runner_enabled(
     enabled: bool,
 ) -> Result<bool, DbErr> {
     let scope = scope_project_id.map(ProjectId::as_str);
-    let changed = db
+    let txn = write_txn(db).await?;
+    let changed = txn
         .execute_raw(statement(
             "UPDATE ci_runners SET enabled = ? WHERE id = ? AND scope_project_id IS ?",
             [i64::from(enabled).into(), id.into(), scope.into()],
         ))
         .await?;
-    Ok(changed.rows_affected() > 0)
+    if changed.rows_affected() == 0 {
+        return Ok(false);
+    }
+    // From now on, this is the pause of a person.
+    let forget = "DELETE FROM ci_restored_runners WHERE runner_id = ?";
+    txn.execute_raw(statement(forget, [id.into()])).await?;
+    txn.commit().await?;
+    Ok(true)
 }
 
 /// Says whether an instance-wide runner may have secrets. A project's own runner always may.
@@ -636,6 +668,21 @@ pub(crate) async fn eligible_systems(
     local: bool,
 ) -> Result<Vec<String>, DbErr> {
     systems_of(db, project_id, local, &serves("?1")).await
+}
+
+/// The Nix systems that pushes to `project_id` are built on: [`eligible_systems`], and those of the runners that a
+/// restore paused ([`pause_restored`]), whose builds wait for someone to resume them.
+pub(crate) async fn push_systems(
+    db: &impl ConnectionTrait,
+    project_id: &ProjectId,
+    local: bool,
+) -> Result<Vec<String>, DbErr> {
+    let runners = format!(
+        "(r.enabled = 1 OR r.id IN (SELECT runner_id FROM ci_restored_runners))
+         AND {STOPPED} IS NULL AND {}",
+        may_serve("?1")
+    );
+    systems_of(db, project_id, local, &runners).await
 }
 
 /// The Nix systems on which proposals of `project_id` are checked: [`eligible_systems`], and those of

@@ -41,6 +41,7 @@ use crate::server::entities::{project_app_backup, project_app_data};
 use crate::server::enums::BackupKind;
 use crate::server::project_data::ProjectFiles;
 use crate::server::query::{scalar, statement};
+use crate::server::restore;
 use crate::server::secrets::SecretVault;
 use crate::server::storage::{self, Blobs, Storage};
 use crate::server::store_id;
@@ -215,6 +216,7 @@ impl Backups {
             id: Set(id.clone()),
             project_id: Set(data.project_id.clone()),
             kind: Set(kind),
+            disk: Set(data.disk.clone()),
             commit_id: Set(data.last_commit.clone()),
             disk_mib: Set(data.size_mib.min(i64::try_from(disk_mib)?)),
             changed_at: Set(changed_at),
@@ -509,8 +511,12 @@ impl Backups {
         Ok(tx.commit().await?)
     }
 
-    /// Deletes those of data that someone deleted a while ago.
+    /// Deletes those of data that someone deleted a while ago. After a restore, they wait for an admin
+    /// ([`restore::is_held`]): someone may have taken the data back since the backup.
     pub async fn drop_expired(&self) -> anyhow::Result<()> {
+        if restore::is_held(&self.db).await? {
+            return Ok(());
+        }
         let old = project_app_backup::Entity::find()
             .filter(project_app_backup::Column::ExpiresAt.lte(Utc::now()));
         for row in old.all(&self.db).await? {
@@ -557,7 +563,28 @@ impl Backups {
         Ok(())
     }
 
-    /// Restores the newest backup that can be read of each app whose disk is missing. Only without a server.
+    /// The backups that have what the app of `data` had, or had before, the last one first: those of its disk, then the
+    /// one that this was made from, and the earlier ones of the same data. Also how many others there are. Those are of
+    /// data that someone replaced or deleted, and only a person may bring that back.
+    async fn of_disk(&self, data: &project_app_data::Model) -> Result<(Vec<Row>, usize), DbErr> {
+        let rows = project_app_backup::Entity::find()
+            .filter(project_app_backup::Column::ProjectId.eq(data.project_id.clone()))
+            .order_by_desc(project_app_backup::Column::CreatedAt);
+        let rows = rows.all(&self.db).await?;
+        let all = rows.len();
+        let rows = rows.into_iter();
+        let (mut own, others): (Vec<_>, Vec<_>) = rows.partition(|row| row.disk == data.disk);
+        let from = |row: &Row| Some(&row.id) == data.made_from.as_ref();
+        if let Some(from) = others.iter().position(from) {
+            let disk = others[from].disk.clone();
+            let earlier = others.into_iter().skip(from);
+            own.extend(earlier.filter(|row| row.disk == disk));
+        }
+        let others = all - own.len();
+        Ok((own, others))
+    }
+
+    /// Restores the last data that can be read of each app whose disk is missing. Only without a server.
     pub async fn restore_missing(&self) -> anyhow::Result<Vec<Restored>> {
         let root = ProjectFiles::AppData.root(&self.data_dir);
         let pool = self.db.get_sqlite_connection_pool();
@@ -579,15 +606,14 @@ impl Backups {
             }
             let path = "SELECT path FROM projects WHERE id = ?";
             let path = scalar(&self.db, path, [data.project_id.as_str().into()]).await?;
+            let (rows, others) = self.of_disk(&data).await?;
             let mut restored = Restored {
                 project: path.unwrap_or_else(|| data.project_id.to_string()),
                 from: None,
                 unreadable: Vec::new(),
+                others,
             };
-            let rows = project_app_backup::Entity::find()
-                .filter(project_app_backup::Column::ProjectId.eq(data.project_id.clone()))
-                .order_by_desc(project_app_backup::Column::CreatedAt);
-            for row in rows.all(&self.db).await? {
+            for row in rows {
                 match self.restore(&data, &row).await {
                     Ok(()) => {
                         restored.from = Some(row.created_at);
@@ -649,6 +675,7 @@ impl Backups {
         blocking(move || place(path, &to)).await?;
         let mut data = data.clone().into_active_model();
         data.disk = Set(name);
+        data.made_from = Set(Some(row.id.clone()));
         // As if the version that had it last had stored that itself.
         data.update(&self.db).await?;
         Ok(())
@@ -673,6 +700,35 @@ pub struct Restored {
     pub from: Option<DateTime<Utc>>,
     /// The newer ones, with the reasons.
     pub unreadable: Vec<(DateTime<Utc>, anyhow::Error)>,
+    /// How many backups there are of data that someone replaced or deleted.
+    pub others: usize,
+}
+
+/// What became of the data of an app, for the operator.
+pub(crate) fn describe(restored: &Restored) -> Vec<String> {
+    let project = &restored.project;
+    let time = |at: DateTime<Utc>| at.format("%Y-%m-%d %H:%M UTC");
+    let unreadable = restored.unreadable.iter();
+    let mut lines: Vec<String> = unreadable
+        .map(|(at, error)| {
+            format!(
+                "{project}: the backup of {} can't be read: {error:#}",
+                time(*at)
+            )
+        })
+        .collect();
+    lines.push(match restored.from {
+        Some(at) => format!("{project}: restored the data of its app of {}", time(at)),
+        None => format!("{project}: there is no backup of the data of its app that can be read"),
+    });
+    if restored.from.is_none() && restored.others > 0 {
+        lines.push(format!(
+            "{project}: there are backups of data that someone replaced or deleted: {}. Whoever maintains it can restore one \
+             in its settings",
+            restored.others
+        ));
+    }
+    lines
 }
 
 fn size_of(row: &Row) -> anyhow::Result<u64> {
@@ -818,23 +874,9 @@ pub async fn run(
     }
     let mut lost = 0;
     for restored in all {
-        for (at, error) in &restored.unreadable {
-            let at = at.format("%Y-%m-%d %H:%M UTC");
-            println!(
-                "{}: the backup of {at} can't be read: {error:#}",
-                restored.project
-            );
-        }
-        match restored.from {
-            Some(at) => println!(
-                "{}: restored the backup of {}",
-                restored.project,
-                at.format("%Y-%m-%d %H:%M UTC")
-            ),
-            None => {
-                lost += 1;
-                println!("{}: there is no backup that can be read", restored.project);
-            }
+        lost += usize::from(restored.from.is_none());
+        for line in describe(&restored) {
+            println!("{line}");
         }
     }
     if lost > 0 {

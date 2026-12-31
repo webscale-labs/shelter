@@ -30,6 +30,7 @@ use crate::server::enums::ProjectVisibility::{self, Members, Private, Public};
 use crate::server::nar::testing::file;
 use crate::server::project::Limits;
 use crate::server::site_listener::{self, Domains};
+use crate::server::tokens;
 use crate::server::visitors::PIECE;
 
 const SITE: &str = "web.sites.test";
@@ -623,6 +624,21 @@ async fn whoever_loses_their_session_or_role_gets_no_file() {
     assert_eq!(script(&visitor).await, 200);
     h.show_to(Private).await;
     assert_eq!(script(&visitor).await, 401);
+}
+
+/// A restore ends all sessions, and with them the passes of hosted sites.
+#[tokio::test]
+async fn a_restore_closes_the_sites_until_their_readers_sign_in_again() {
+    let mut h = Hosted::new().await;
+    let mut alice = h.browser_of(&h.f.alice).await;
+    assert_eq!(alice.open(&h, &page("/")).await, secret());
+    tokens::end_sign_ins(&h.f.state.db).await.unwrap();
+    h.restart().await;
+    let reply = alice.ask(&h, "GET", &page("/app.js"), SCRIPT).await;
+    assert_eq!(reply.status, 401);
+    assert_ne!(alice.open(&h, &page("/")).await, secret());
+    h.sign_in(&mut alice, &h.f.alice).await;
+    assert_eq!(alice.open(&h, &page("/")).await, secret());
 }
 
 #[tokio::test]

@@ -15,7 +15,9 @@ Implementation: [`storage.rs`](../src/server/storage.rs),
 ## Records
 
 ```text
-shelter_store        the store ID, see below
+shelter_store        the store ID, and shelter_store_owner whose the store is, see below
+shelter_restored     the backup that this database is from, and whether an admin has looked since
+shelter_restores     (project_id, nth): each time that the database went back, with the last operation it had then
 shelter_projects     project_id → path, ProjectConfig
 shelter_operations   (project_id, seq) → StoredOperation, inserted once
 shelter_pins         (project_id, commit_id): the commits pinned for proposal history
@@ -27,6 +29,9 @@ shelter_large_clones full clones that are too large to cache
 shelter_archives     (project_id, archive_id): the source archives of releases
 shelter_site_nars    (project_id, nar_id): the hosted sites with the size and the index of each, and the apps
 shelter_app_backups  (project_id, asset_id): the encrypted backups of the data of apps
+shelter_database_backups  the backups of this database, and shelter_backup_state whether they work
+shelter_kept_packs   (project_id, pack_id): packs that only these backups still need
+shelter_secrets_key  a value that only the right secrets.key opens
 Assets               pack files, clone snapshots, release archives, and hosted sites, one namespace
                      per project
 ```
@@ -82,18 +87,70 @@ a file system of its own. If the ID is missing there, the server starts, but no 
 that stores data does: that file system may not be mounted.
 
 The usual cause is a wrong `--data` or bucket, a missing `--s3-bucket`, or a
-`shelter.db` that is gone. Correct the option, or restore the `shelter.db` that
-belongs to the files. If the database is the right one, for example after you
+`shelter.db` that is gone. Correct the option, or get the database back with
+[`shelter-server restore`](operations.md#after-a-loss). If the database is the right one, for example after you
 moved the files, tie the files to it with the options of the server, then start again:
 
 ```sh
 shelter-server adopt-store --data /path/to/data
 ```
 
-The next start then deletes every stored file that this database doesn't list,
-once it is an hour old. Files in `app-data/` stay for 7 days. Back up the stored files together with `shelter.db` (as
-`sqlite3 shelter.db ".backup FILE"` copies it, also from a running server; [how](operations.md#backups)): a
-file that is newer than the restored database goes, too.
+A day later, the server deletes every stored file that this database doesn't list.
+Files in `app-data/` stay for 7 days. Until then, you can still find that another database
+is the right one, and give the files to that.
+
+**The owner.** A copy of a database has the same ID. So the store and the database also share a second random
+value, in `store-owner` and in `shelter_store_owner`. Each `restore` and each `adopt-store` makes a new one. The
+server compares them when it starts, every minute, and before it deletes or writes a backup of the database. If
+they differ, another server took the store over, and this one closes its port and ends. Only right after such a look does
+it delete the files that nothing needs, and not on the first day after a `restore` or an `adopt-store`.
+
+Both commands may take the operations of projects back. So each adds a row for each project to `shelter_restores`, with
+a random ID and the last operation. Clients [compare them](protocol/specification.md#551-restores) with what they know,
+and keep what the server lost.
+
+## Backups of the database
+
+The server puts [backups of `shelter.db`](operations.md#backups-of-the-database) into the store, beside the assets:
+
+```text
+database/parts/<name>/00000, 00001, …   a tar, compressed with zstd, encrypted, and cut into parts of 16 MiB
+database/index/<name>                   written last: which key opens it, and the encrypted rest
+name = <number>-<random>
+```
+
+* A copy is made with `VACUUM INTO`. So it is of one moment, no writer waits for its end, and no deleted row is in it.
+  But the search index can keep the old text of an issue or proposal that was edited or deleted, until the next search,
+  and some of its words for longer: in a backup as in `shelter.db`.
+* Without its index, a backup doesn't count, and its parts are deleted before the next one is made.
+* The key of each backup is encrypted for the store ID and its name. So nobody without `secrets.key` can change one, or
+  pass an old one off as new.
+* The table `shelter_database_backups` follows the store. A backup keeps its row, and with it the packs that it names,
+  until its files are gone. A store that isn't there, such as a disk that isn't mounted, has lost no backup.
+* A server doesn't start with a `shelter.db` that is older than the newest backup, such as a copy that someone put back:
+  it would delete the packs that came later. `restore` gets the newest one. If the older one is right after all,
+  `adopt-store` says so, and the server goes on with a higher number.
+
+`shelter-server restore --apply` unpacks one beside the place of the database, and changes this copy before it goes there:
+
+* It gets a new owner, and notes which backup it is from. For a day after that, nothing is deleted that was in the store.
+* The entries of all files that are gone are removed: clone snapshots, NARs, sites, release archives, uploads. One listing
+  of the store tells which these are. With an entry left, the asset store would drop the same bytes when they come again.
+  A project whose pack is gone keeps the ID of the pack, so whoever still has it can upload it.
+* Sessions, unfinished sign-ins and debug tokens are deleted, and access tokens move to `shelter_paused_tokens`.
+* Runners are paused, and their jobs go back to the queue. `ci_restored_runners` has them until someone resumes or pauses
+  them: until then, pushes queue builds that wait for them. Effects end that waited or ran.
+* `shelter_restored.held` is 1 until an admin has looked. While it is, no scheduled effect or lock update runs, no lock
+  update merges, and no project and no backup of deleted app data is deleted.
+* Apps whose disk is still in `app-data/` have no last deployment, so whichever starts first waits for a backup of it.
+
+Before the store gets the new owner, the command looks whether every place can be written. The directories `jj/`,
+`debug-snapshots/`, `repro-nars/` and `runner-uploads/` are emptied if they are there. They name their files by the numbers
+of operations and jobs, which others get now.
+
+**The data of apps.** Each backup of it has the name of the disk that it is a copy of, and the row of an app has the
+backup that its disk was made from. Whoever restores or deletes the data gives the app another disk. So an app gets the
+last backup of its own disk back, or what this was made from, and nothing that someone replaced or deleted.
 
 ## The operation log
 
@@ -311,6 +368,10 @@ force-pushed away. It:
 4. drops the project's clone snapshots;
 5. reports how many commits, objects and bytes it removed.
 
+The bytes of the replaced packs stay in the store for the
+[backups of the database](#backups-of-the-database), out of reach, for up to 7 days.
+`shelter-server backups delete` erases them at once.
+
 If every object is reachable, prune writes nothing. `--dry-run` reports the
 counts without writing anything. A running server rebuilds the project's
 index when it sees the operation.
@@ -358,12 +419,13 @@ Nothing needs a `gc` command. Each minute the server releases:
 | --- | --- | --- |
 | Uploads that no operation published (rejected, abandoned or pending pushes) | 24 hours | the last upload; covers the CLI's pending-pack reuse |
 | Uploaded packs with a commit that a push refused because a folder is nested too deep, a path is too long, or it has too many parents or conflict sides | at once | no push can publish them |
-| Packs the latest operation stopped listing (compaction, prune) | 10 minutes | the operation that dropped them; covers reads that started earlier |
+| Packs the latest operation stopped listing (compaction, prune) | 10 minutes | the operation that dropped them; covers reads that started earlier. Their bytes stay out of reach until the last [backup of the database](#backups-of-the-database) from before is gone, for up to 7 days |
 | Hidden refs | at once | their expiry; the packs that only they held go with the uploads above |
 | Clone snapshots replaced by a newer view | 10 minutes | the replacement |
 
-The asset collection, which also runs each minute, then deletes the bytes of
-each Asset without a reference whose last upload is more than an hour old.
+Then it deletes the bytes of each Asset without a reference whose last upload is more
+than an hour old: right after it looked that it still [owns the store](#the-store-id),
+and not on the day after a restore.
 Operations are tiny and never released: they form the project's audit log
 until the project is deleted.
 

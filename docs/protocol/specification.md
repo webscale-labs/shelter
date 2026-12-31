@@ -868,6 +868,12 @@ message ProjectInfo {
   int64 created_at_millis = 6;
   uint64 op_seq = 7;
   repeated string subprojects = 8;  // paths; only in the response of §5.3
+  repeated Restore restores = 9;    // oldest first; only in the response of §5.3
+}
+
+message Restore {                  // the server went back to a backup (§5.5.1)
+  bytes id = 1;                     // random; another one for each restore
+  uint64 op_seq = 2;                // the last operation of the project in the backup
 }
 
 message ProjectList {
@@ -893,6 +899,7 @@ message View {
   repeated Ref bookmarks = 2;       // sorted by name
   repeated Ref tags = 3;            // sorted by name
   repeated Ref proposals = 4;       // sorted by name; only when asked for (§5.5, §5.6)
+  repeated Restore restores = 5;    // oldest first
 }
 
 message FetchRequest {
@@ -957,6 +964,7 @@ message PushResponse {
   uint64 op_seq = 2;                // new operation, or the one evaluated against
   repeated RefUpdateResult results = 3;
   string message = 4;
+  repeated Restore restores = 5;    // oldest first
 }
 
 message RefChange {
@@ -1034,10 +1042,12 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | 400 | `bad_clone_id` | The clone hash is not 64 lower-case hex characters. |
 | 401 | `unauthorized` | The request needs credentials and carries none (also a read of a project that is missing or not public), or it carries credentials of another scheme, a wrong, expired or revoked token, or an `Authorization` header that isn't visible ASCII (§7.2). |
 | 403 | `forbidden` | The token is valid but its user is refused (banned), or the caller may not make the request: a create under another owner, a `PATCH` or `DELETE` by a non-maintainer, a `PATCH` that changes the default bookmark by a caller who isn't a project admin, a move by a caller who is neither the owner nor a server administrator, or a move under another owner (§7.2, §5.13.1). |
+| 403 | `token_paused` | The token is valid, but the server was restored from a backup, and its owner hasn't confirmed it since. The message says where they can. A client keeps the token. |
 | 403 | `trunk_push_forbidden` | A push creates, moves or deletes a protected bookmark without the right to (§5.11.6b). |
 | 404 | `not_found` | Unknown route or endpoint. |
 | 404 | `project_not_found` | The project doesn't exist, was moved away or permanently deleted (§5.13, §5.14), or is still being moved to this path. |
 | 404 | `unknown_commit` | `FetchRequest.wants` names a commit the server lacks. |
+| 404 | `unknown_operation` | The project has no operation `?op=` (§5.5). |
 | 404 | `object_not_found` | The object endpoint lacks the object. |
 | 404 | `clone_expired` | The clone snapshot is gone. Repeat the fetch. |
 | 405 | `method_not_allowed` | A known endpoint with the wrong method. |
@@ -1218,6 +1228,9 @@ when it asks the user to confirm, because they are deleted too (§5.14). An
 older server leaves the field out, so an empty list doesn't prove that there
 are none.
 
+`restores` says, with `op_seq`, whether the server lost operations that the
+client knows (§5.5.1). No other response with a `ProjectInfo` sets it.
+
 ### 5.4 `POST …` (create)
 
 Request: `CreateProjectRequest`. Response: `201 Created` with `ProjectInfo`.
@@ -1253,8 +1266,34 @@ Response: `View` of the latest operation, with refs sorted by name. Unlike a
 fetch, it includes every proposal ref, so a client can check its leases on
 them before a push.
 
-* Response headers are `ETag: "op-{op_seq}"` and `Cache-Control: private, no-cache`.
+* Response headers are an `ETag` and `Cache-Control: private, no-cache`. The ETag
+  is another one after each operation, and after a restore (§5.5.1). So a client
+  compares ETags as a whole, and reads no `op_seq` from them.
 * A matching `If-None-Match` (§4.8) gets `304 Not Modified`.
+* `?op=N` asks for the refs after operation `N`, without `restores` and an `ETag`. It
+  needs credentials, like the operation log (§5.12), or else gets `401 unauthorized`,
+  and `404 unknown_operation` if there is no such operation. An older server ignores
+  the parameter, so a client checks the `op_seq` of the response.
+
+#### 5.5.1 Restores
+
+A server that was restored from a backup lacks the operations that came after it, and
+gives their numbers again to new ones. So `op_seq` alone doesn't say which operation a
+client has seen. Each answer with an `op_seq` that a client records (§5.3, §5.5, §5.6,
+§5.11) also has the `restores` of the server before that operation. A server MUST add
+one, with a new `id`, whenever its operations may have gone back.
+
+A client that knows operation `S` after the restores `K` gets an answer with operation
+`T` after the restores `N`. Let `i` be the number of restores with equal IDs that both
+lists start with. The last operation that both have is then
+
+```text
+last = min(S, T, K[i].op_seq if there is one, N[i].op_seq if there is one)
+```
+
+If `last < S`, the server lost what came after `last`, and the client may be the last one
+that has it. The rules for a client are in §7.5.5. A client that is only behind, or that
+saw nothing of what was lost, has `last == S`, and does nothing.
 
 ### 5.6 `POST …/fetch`
 
@@ -2367,7 +2406,8 @@ client without jj-lib reaches the same result.
 3. Take `.jj/repo/shelter/refs.lock`, which every command holds while it changes
    refs, and load the repository as it is by then. If it has recorded a newer
    `op_seq` of the server than that of the view, fetch again under the lock and
-   apply that answer: an older view would move refs back.
+   apply that answer: an older view would move refs back. If the server lost
+   something that the repository knows, continue with §7.5.5.
 4. Make the Git refs `refs/remotes/<remote>/*` match the bookmarks, only the
    requested names when partial. Delete first, so `a` can become `a/b`. A
    client that doesn't mirror Git refs skips this step. Each ref is
@@ -2378,7 +2418,7 @@ client without jj-lib reaches the same result.
    pass then abandons commits that only old tags reached.
 7. Commit the transaction. Then rebase descendants of abandoned and rewritten
    commits (§7.5.4.6) and update the working copy if it moved.
-8. Record the `op_seq` of the view with the remote, then release the lock.
+8. Record the `op_seq` and the `restores` of the view with the remote, then release the lock.
 
 Between steps 5 and 6, the tracked proposal refs are applied by the same rules
 as untracked remote bookmarks, with one more pin (§7.5.4.4): the old target of a
@@ -2571,9 +2611,39 @@ When the transaction commits, jj rewrites the rest of the repository:
 A rewrite record replaces an abandon record for the same commit. This is how
 a teammate's amend moves local work onto the new version.
 
+#### 7.5.5 After a restore of the server
+
+If the server lost operations that the repository knows (§5.5.1), the old remote refs
+are no base for a merge: the local bookmarks would go back with the server, and their
+commits would be abandoned. So, before step 4 of §7.5.4.1, in the same transaction:
+
+1. Get the refs after operation `last` with `GET …/view?op=last` (§5.5). A caller who
+   may not read them goes on without.
+2. Set every remote bookmark and remote tag, also those that weren't requested, to its
+   target there, or to absent if it has none, or if its commit isn't here. Their state
+   stays, also that of a tracked bookmark whose target is absent now. No local ref, no
+   commit and no visible head changes.
+3. Do the same with the tracked proposal refs. One that `last` doesn't have is no longer
+   tracked, as another proposal can have its number by now.
+4. If that moved any ref, say that the server was restored, and that everything stays.
+
+The answer then applies as usual. What nobody else changed is ahead of the server, and
+the next push sends it again. A bookmark that others moved since is in conflict. Without
+the refs of step 1, each bookmark that isn't an ancestor or descendant of the server's is in
+conflict.
+
+`jj undo` can bring the old refs back, and with them the same loss. So the repository keeps
+the `op_seq` and the `restores` from before such a fetch, with a hash of all refs of the
+remote then. While the remote has these refs, they are what the repository knows. They go
+once the server has the same refs again.
+
 ### 7.6 Push
 
 #### 7.6.1 Update selection
+
+First, compare the `op_seq` and the `restores` of `GET …` (§5.3) with those that the
+repository knows. If the server lost something (§5.5.1), fail, and ask for a fetch
+(§7.5.5). By what the repository knows, that would seem to be pushed already.
 
 Selection and classification mirror `jj git push`. The reference client
 never pushes tags and never sets `force`.
@@ -2713,7 +2783,8 @@ uploaded-at = 1767225600      # Unix seconds
   the repository has seen the `op_seq` of the response or a later one, leave a ref
   that is neither at its old nor at its new target: a fetch has moved it on. Create
   the bookmarks of `-c` and `--named`, export the remote's Git refs, commit the
-  jj transaction, and record the `op_seq`.
+  jj transaction, and record the `op_seq` and the `restores` of the response, unless the
+  repository knows a later operation, or one that the server lost.
 * **Rejected.** Report each `STALE` result as
   "bookmark X moved on the server (to A) since it was last fetched (at B);
   run `shl fetch` first". Report `INVALID` results with the server's

@@ -581,12 +581,14 @@ async fn prune_closures(
     .context("delete old closures")
 }
 
-/// Moves `from` to `to`, also from another file system. Nobody sees half of `to`.
-async fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+/// Moves `from` to `to`, also from another file system. Nobody sees half of `to`, also after a power cut if `from` was
+/// synced.
+pub(crate) async fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     match tokio::fs::rename(from, to).await {
         Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
             let near = to.with_extension("part");
             tokio::fs::copy(from, &near).await?;
+            tokio::fs::File::open(&near).await?.sync_all().await?;
             tokio::fs::rename(&near, to).await?;
             tokio::fs::remove_file(from).await
         }
@@ -702,6 +704,55 @@ pub(super) fn effects_of(
             Ok((output, meta))
         })
         .collect()
+}
+
+/// Why an effect waits for a person that may have run after the backup was made which this server is from.
+const RESTORED: &str = "Not run: this server was restored from a backup, and the effect may have run after that was made. Look at what \
+     it changes, and run it again if it has to.";
+
+/// Ends the effects in the database `txn`, which is from a backup, that waited or ran when that was made. They went on
+/// since, and maybe those of newer pushes too, so another run could put something old in place of what is there.
+pub(crate) async fn end_restored(txn: &impl ConnectionTrait) -> Result<u64, DbErr> {
+    let running = "SELECT id FROM sandbox_jobs WHERE status = 'running' AND kind = 'effect'";
+    for effect in column::<i64, Vec<_>>(txn, running, []).await? {
+        secrets::record_end(txn, effect, None).await?;
+    }
+    let ended = txn.execute_raw(statement(
+        "UPDATE sandbox_jobs
+         SET log = CASE status WHEN 'running' THEN coalesce(log, '') || char(10) ELSE '' END || ?,
+             status = 'error', finished_at = ?
+         WHERE kind = 'effect' AND status IN ('queued', 'running')",
+        [RESTORED.into(), now_millis().into()],
+    ));
+    Ok(ended.await?.rows_affected())
+}
+
+/// Does the same with those that the push `seq` just queued, if the backup had that push already, but not the end of
+/// its build. Gives whether that is so.
+async fn end_if_restored(
+    txn: &impl ConnectionTrait,
+    project: &ProjectId,
+    seq: i64,
+) -> Result<bool, DbErr> {
+    let known = "SELECT 1 FROM shelter_restores r JOIN shelter_restored l ON l.restore = r.id
+                 WHERE r.project_id = ? AND r.seq >= ?";
+    let id = project.storage_id().as_bytes().to_vec();
+    if !exists(txn, known, [id.into(), seq.into()]).await? {
+        return Ok(false);
+    }
+    txn.execute_raw(statement(
+        "UPDATE sandbox_jobs SET log = ?, status = 'error', finished_at = ?
+         WHERE project_id = ? AND kind = 'effect' AND effect_trigger = 'push' AND status = 'queued'
+           AND trunk_seq = ?",
+        [
+            RESTORED.into(),
+            now_millis().into(),
+            project.as_str().into(),
+            seq.into(),
+        ],
+    ))
+    .await?;
+    Ok(true)
 }
 
 /// Called in the transaction that ends the job `build` as passed: a trunk job, or one of another deploy
@@ -835,6 +886,9 @@ pub(crate) async fn enqueue_effects_for_push(
             ],
         ))
         .await?;
+    }
+    if end_if_restored(txn, project_id, seq).await? {
+        return Ok(0);
     }
     Ok(queued)
 }
@@ -1020,7 +1074,7 @@ pub(crate) async fn queue_deploy_builds(
         let Some(after) = after.filter(|after| before.as_ref() != Some(after)) else {
             continue;
         };
-        for system in super::ci_runners::eligible_systems(txn, project, local).await? {
+        for system in super::ci_runners::push_systems(txn, project, local).await? {
             let bookmark = &change.name;
             txn.execute_raw(statement(
                 "INSERT INTO sandbox_jobs
@@ -2199,6 +2253,78 @@ mod tests {
         let pruned = tokio::join!(prune(), prune(), prune());
         pruned.0.and(pruned.1).and(pruned.2).unwrap();
         assert_eq!(left(), ["c1", "c4", "c5", "new"]);
+    }
+
+    /// Else it would deploy a second time, or something older than what is there.
+    #[tokio::test]
+    async fn a_restored_server_runs_no_effect_from_before() {
+        let q = Queue::new("alice/restored").await;
+        let db = &q.f.state.db;
+        let trigger = |kind: &str| serde_json::json!({ "trigger": kind });
+        let outputs = [output("deploy", trigger("push"))];
+        let first = q.build("trunk", "1", None).await;
+        assert_eq!(q.enqueue(first, "a", &outputs).await, 1);
+        // One runs, one waits, and the build of a third one isn't over.
+        let runs = claim(db).await.unwrap().unwrap();
+        let given = "UPDATE sandbox_jobs SET effect_secrets = ?, log = 'before' WHERE id = ?";
+        let secret = serde_json::json!([[ProjectSecretId::new().as_str(), "API"]]).to_string();
+        execute(db, given, [secret.into(), runs.id.into()]).await;
+        let second = q.build("trunk", "2", None).await;
+        assert_eq!(q.enqueue(second, "b", &outputs).await, 1);
+        let third = q.build("trunk", "3", None).await;
+        let operations = "INSERT INTO shelter_operations (project_id, seq, operation)
+                          SELECT project_id, value, operation FROM shelter_operations, json_each('[1, 2, 3]')";
+        execute(db, operations, []).await;
+        let nightly = "INSERT INTO ci_schedules
+                           (project_id, kind, target_name, when_json, next_run_at, created_at, updated_at)
+                       VALUES (?1, 'hercules_effect', 'nightly', '{}', 1000, 0, 0),
+                              (?1, 'reproducibility', '', '{}', 1000, 0, 0)";
+        execute(db, nightly, [q.project.as_str().into()]).await;
+
+        let q = Queue {
+            f: crate::tests::restore::restored(&q.f).await,
+            project: q.project.clone(),
+        };
+        let db = &q.f.state.db;
+        let ended = ["deploy@a push error", "deploy@b push error"];
+        assert_eq!(q.runs().await, ended);
+        let logs: Vec<String> = column(
+            db,
+            "SELECT log FROM sandbox_jobs WHERE kind = 'effect' ORDER BY id",
+            [],
+        )
+        .await
+        .unwrap();
+        assert_eq!(logs, [format!("before\n{RESTORED}"), RESTORED.to_owned()]);
+        let used = "SELECT count(*) FROM secret_audit_events";
+        let used: Option<i64> = scalar(db, used, []).await.unwrap();
+        assert_eq!(used, Some(1));
+        let schedules: Vec<String> = column(
+            db,
+            "SELECT kind || coalesce(last_status, '') || (next_run_at > 1000) FROM ci_schedules ORDER BY id",
+            [],
+        )
+        .await
+        .unwrap();
+        assert_eq!(schedules, ["hercules_effectrestored1", "reproducibility0"]);
+        // The build runs again, and passes.
+        let status = "SELECT status FROM sandbox_jobs WHERE id = ?";
+        let status: Option<String> = scalar(db, status, [third.into()]).await.unwrap();
+        assert_eq!(status.as_deref(), Some("queued"));
+        assert_eq!(q.enqueue(third, "c", &outputs).await, 0);
+        assert_eq!(q.runs().await.last().unwrap(), "deploy@c push error");
+        assert!(claim(db).await.unwrap().is_none());
+
+        // Whoever looked at it runs it by hand. New pushes deploy as always.
+        let ended = "SELECT max(id) FROM sandbox_jobs WHERE kind = 'effect'";
+        let ended: Option<i64> = scalar(db, ended, []).await.unwrap();
+        run_again(&q.f.state, &q.project, ended.unwrap(), "retry", &["error"])
+            .await
+            .unwrap();
+        let next = q.build("trunk", "4", None).await;
+        assert_eq!(q.enqueue(next, "d", &outputs).await, 1);
+        let runs = q.runs().await;
+        assert_eq!(runs[3..], ["deploy@c retry queued", "deploy@d push queued"]);
     }
 
     #[tokio::test]

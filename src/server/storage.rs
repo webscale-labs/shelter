@@ -1,7 +1,8 @@
 //! Storage of hosted projects: Treat Assets for the bytes, SQLite for the records.
 //!
 //! ```text
-//! shelter_store        the store ID (`store_id.rs`)
+//! shelter_store        the store ID, and shelter_store_owner who may delete there (`store_id.rs`)
+//! shelter_restored     which backup this database is from (`restore.rs`)
 //! shelter_projects     path → project_id, ProjectConfig
 //! shelter_operations   (project_id, seq) → StoredOperation, inserted once
 //! shelter_pins         the pinned commits of a project (the deltas of its operations, applied)
@@ -16,6 +17,8 @@
 //! shelter_nar_derivers which derivations each path of the binary cache is an output of
 //! shelter_site_nars    the NARs of a project's hosted sites, each with the index of its files, and the
 //!                      compressed closures of its apps
+//! shelter_database_backups  the backups of this database (`database_backups.rs`)
+//! shelter_kept_packs   packs that only these still need
 //! Assets               pack files, clone snapshots, release archives, and NARs, one namespace per project
 //!
 //! A pack file is an Asset whose ID, the SHA-256 of its bytes, is the pack ID. Each project has
@@ -24,13 +27,15 @@
 //! operation published after [`UPLOAD_GRACE`] (or at once, if a push finds that no push can ever
 //! publish it: [`Storage::release_uploads`]), or a pack that the latest operation stopped
 //! listing (compaction, prune) after [`SUPERSEDED_GRACE`]. A pack of a hidden ref is kept for as
-//! long as that ref, too. Clone snapshots work the same way with
+//! long as that ref, too. When an operation stops listing a pack, [`KEPT`] references it as well, until no backup of
+//! the database is left from before. Requests only read what [`PACKS`] references, so nobody can read such a pack after
+//! the grace, or push it again by its ID. Clone snapshots work the same way with
 //! the referrer [`CLONES`]; each snapshot has a `kind`, the protocol it answers ([`CloneKind`]). A
 //! release archive is referenced by [`ARCHIVES`], and the NAR bytes of the binary cache by
 //! [`NARS`], for as long as the project lives or until the cache is cleaned
 //! ([`Storage::clean_cache`]). [`SITES`] references the NARs of hosted sites until
-//! [`Storage::trim_sites`], so neither removes what the other keeps. The collection of the asset
-//! service then removes the bytes that nothing references.
+//! [`Storage::trim_sites`], so neither removes what the other keeps. [`Storage::clean_up`] then removes the bytes that
+//! nothing references. The rest of the time, the collection of the asset service is on hold.
 //!
 //! Publishing an operation is an insert of `(project_id, seq)`: exactly one writer creates a
 //! given sequence number, and a writer that loses the race reloads and retries (at most
@@ -72,6 +77,7 @@ use treat::assets::AssetNamespace;
 use treat::assets::AssetPart;
 use treat::assets::AssetService;
 use treat::assets::ByteRange;
+use treat::assets::CollectionHold;
 use treat::assets::DirectoryStore;
 use treat::assets::S3Store;
 use treat::assets::sqlx::SqliteConnection;
@@ -87,6 +93,9 @@ use treat::axum::response::{IntoResponse as _, Response};
 use treat::sqlite::{WriteQueue, WriteTx};
 use uuid::Uuid;
 
+use crate::server::background::Background;
+use crate::server::data_lock;
+use crate::server::database_backups;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::num::saturating_i64;
@@ -94,10 +103,12 @@ use crate::server::pack_file::PackFile;
 use crate::server::project::MOVE_PREFIX;
 use crate::server::project::PackMeta;
 use crate::server::project::SERVER_CLIENT;
-use crate::server::store_id::Places;
+use crate::server::store_id::{self, Places, TakeOver};
+use crate::server::stored_files::StoredFiles;
 use crate::server::typeid;
 
 pub const PACKS: &str = "packs";
+pub const KEPT: &str = "kept";
 pub const CLONES: &str = "clones";
 pub const ARCHIVES: &str = "archives";
 pub const NARS: &str = "nars";
@@ -145,6 +156,27 @@ const TABLES: &str = r#"
 CREATE TABLE IF NOT EXISTS shelter_store (
     one INTEGER NOT NULL PRIMARY KEY CHECK (one = 1),
     id TEXT NOT NULL
+);
+-- One row: the value that the store has too, as long as this database is the one that may delete files there.
+CREATE TABLE IF NOT EXISTS shelter_store_owner (
+    one INTEGER NOT NULL PRIMARY KEY CHECK (one = 1),
+    owner TEXT NOT NULL,
+    -- When it took the store over from another copy, in milliseconds since the epoch, and the highest number of a backup
+    -- that was there then. 0 if it never did.
+    taken_at INTEGER NOT NULL DEFAULT 0,
+    last_number INTEGER NOT NULL DEFAULT 0
+);
+-- One row, if the database is from a backup (`restore.rs`). Times are in milliseconds since the epoch.
+CREATE TABLE IF NOT EXISTS shelter_restored (
+    one INTEGER NOT NULL PRIMARY KEY CHECK (one = 1),
+    -- The number of the backup, and when the database was as in it.
+    number INTEGER NOT NULL,
+    made_at INTEGER NOT NULL,
+    restored_at INTEGER NOT NULL,
+    -- The restore in `shelter_restores`.
+    restore TEXT NOT NULL,
+    -- 1 until an admin has looked (`restore::is_held`).
+    held INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS shelter_projects (
     project_id BLOB NOT NULL PRIMARY KEY,
@@ -308,6 +340,48 @@ CREATE TABLE IF NOT EXISTS shelter_app_backups (
     asset_id TEXT NOT NULL,
     PRIMARY KEY (project_id, asset_id)
 ) WITHOUT ROWID;
+-- One row: a value that only the right `secrets.key` opens (`secrets.rs`).
+CREATE TABLE IF NOT EXISTS shelter_secrets_key (
+    one INTEGER NOT NULL PRIMARY KEY CHECK (one = 1),
+    sealed BLOB NOT NULL
+);
+-- The backups of this database in the store, also one that is being made.
+CREATE TABLE IF NOT EXISTS shelter_database_backups (
+    -- No number comes twice.
+    number INTEGER NOT NULL PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    -- When the database was as in the backup, in milliseconds since the epoch.
+    made_at INTEGER NOT NULL,
+    -- Bytes in the store. NULL until all of it is there, and once it has to go.
+    bytes INTEGER,
+    -- When a test could restore it.
+    tested_at INTEGER,
+    -- What a test found.
+    error TEXT,
+    -- It has to go. Until its files are gone, its packs stay, too.
+    is_deleted INTEGER NOT NULL DEFAULT 0
+);
+-- One row, once the first backup began, or an admin answered.
+CREATE TABLE IF NOT EXISTS shelter_backup_state (
+    one INTEGER NOT NULL PRIMARY KEY CHECK (one = 1),
+    last_number INTEGER NOT NULL DEFAULT 0,
+    -- The minutes between two backups, as the server was started last. 0 makes none.
+    minutes INTEGER NOT NULL DEFAULT 0,
+    -- Since when no backup or test succeeds, in milliseconds since the epoch, and why the last one failed.
+    failing_since INTEGER,
+    error TEXT,
+    -- The start of the SHA-256 of the `secrets.key` that an admin has a copy of, and when they said so.
+    key_copied TEXT,
+    key_copied_at INTEGER
+);
+-- Packs that no operation lists any more, each referenced by `KEPT` for the backups that may name it.
+CREATE TABLE IF NOT EXISTS shelter_kept_packs (
+    project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
+    pack_id TEXT NOT NULL,
+    -- The last backup that began before the operation that dropped it.
+    backup INTEGER NOT NULL,
+    PRIMARY KEY (project_id, pack_id)
+) WITHOUT ROWID;
 -- Not `WITHOUT ROWID` either.
 CREATE TABLE IF NOT EXISTS shelter_closure_snapshots (
     project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
@@ -329,7 +403,26 @@ CREATE TABLE IF NOT EXISTS shelter_deletions (
     requested_by TEXT
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS shelter_deletions_by_due ON shelter_deletions (delete_at);
+-- Each time that this database may have gone back to an older one, with each project that it had. The operations after
+-- `seq` that the project had are lost, and the next ones got their numbers again. What `seq` or one before it started
+-- outside of this server may have happened since.
+CREATE TABLE IF NOT EXISTS shelter_restores (
+    project_id BLOB NOT NULL REFERENCES shelter_projects (project_id) ON DELETE CASCADE,
+    -- From 1 for each project.
+    nth INTEGER NOT NULL,
+    -- Random hex, the same for all projects.
+    id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    PRIMARY KEY (project_id, nth)
+) WITHOUT ROWID;
 "#;
+
+/// Notes that the database goes back to an older one, or may. Takes the ID in `shelter_restores`.
+pub(crate) const GOES_BACK: &str = "INSERT INTO shelter_restores (project_id, nth, id, seq)
+     SELECT o.project_id,
+            1 + (SELECT count(*) FROM shelter_restores r WHERE r.project_id = o.project_id),
+            ?, max(o.seq)
+     FROM shelter_operations o GROUP BY o.project_id";
 
 /// A validated project path: `owner/name`, or `owner/name+slug` for a subproject.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -418,6 +511,7 @@ impl ProjectId {
 }
 
 /// Where the asset service keeps the bytes.
+#[derive(Clone)]
 pub enum Blobs {
     /// A local directory.
     Directory(PathBuf),
@@ -492,6 +586,16 @@ pub struct Released {
     pub clones: u64,
 }
 
+/// The latest operation of a project, with what belongs to it.
+#[derive(Default)]
+pub struct Latest {
+    pub op: pb::StoredOperation,
+    /// The commits that are pinned after it.
+    pub pins: BTreeSet<Bytes>,
+    /// The restores of the server from a backup before it, the first one first.
+    pub restores: Vec<pb::Restore>,
+}
+
 pub struct Storage {
     pub(super) pool: SqlitePool,
     /// Each write transaction takes a turn of the file's write queue, which the asset service and
@@ -504,24 +608,30 @@ pub struct Storage {
     places: Places,
     /// Where the bytes of the assets are, if that is a local directory.
     assets_dir: Option<PathBuf>,
+    /// The other files in the same store.
+    files: StoredFiles,
+    /// Whether the collection of the assets only runs in [`Self::clean_up`], as in a server.
+    holds: bool,
+    hold: tokio::sync::Mutex<Option<CollectionHold>>,
 }
 
 /// The directory of the `database`.
-fn data_dir(database: &Path) -> PathBuf {
+pub(crate) fn data_dir(database: &Path) -> PathBuf {
     let dir = database.parent().filter(|dir| !dir.as_os_str().is_empty());
     dir.unwrap_or(Path::new(".")).to_owned()
 }
 
 impl Storage {
     /// Opens the SQLite database at `database`, creating it if needed, and the asset service on
-    /// `blobs`, then creates the tables. With `collect`, the asset service removes unreferenced
-    /// Assets after its grace horizon; only the serving process collects. It fails, and changes
+    /// `blobs`, then creates the tables. With `collect`, [`Self::clean_up`] removes unreferenced
+    /// Assets after their grace horizon; only the serving process collects. It fails, and changes
     /// nothing, if `blobs` belongs to another database ([`Places`]).
     pub async fn open(database: &Path, blobs: Blobs, collect: bool) -> anyhow::Result<Self> {
         let local_dir = data_dir(database);
         std::fs::create_dir_all(&local_dir)
             .with_context(|| format!("failed to create {}", local_dir.display()))?;
         let places = Places::new(database, &local_dir, &blobs)?;
+        let files = StoredFiles::new(&blobs)?;
         if collect && !database.try_exists()? {
             places.check_new().await?;
         }
@@ -568,6 +678,12 @@ impl Storage {
             pool.close().await;
             return Err(err);
         }
+        // `treat dev` starts the next server while the last one would still have it.
+        let holds = collect && !data_lock::in_dev_session();
+        let hold = match holds {
+            true => Some(assets.hold_collection().await?),
+            false => None,
+        };
         assets.migrate().await?;
         let description = format!("{location} (records in {})", database.display());
         Ok(Self {
@@ -578,15 +694,48 @@ impl Storage {
             local_dir,
             places,
             assets_dir,
+            files,
+            holds,
+            hold: hold.into(),
         })
     }
 
-    /// Makes the files in `blobs`, and those beside the `database`, the ones of this database: the
-    /// next server deletes all that it doesn't list.
+    /// Fails if this server must not delete anything in the store, with [`TakenOver`](store_id::TakenOver) if another
+    /// one took it over.
+    pub(crate) async fn check_owner(&self) -> anyhow::Result<()> {
+        self.places.check_owner(&self.pool).await
+    }
+
+    /// Deletes the bytes that nothing references any more, until the server stops. Call [`Self::check_owner`] right
+    /// before: they may be those of another server.
+    pub(crate) async fn clean_up(&self, background: &Background) -> anyhow::Result<()> {
+        if !self.holds {
+            return Ok(());
+        }
+        let mut hold = self.hold.lock().await;
+        drop(hold.take());
+        let collected = background.until_stop(self.assets.collect(None, None));
+        let collected = collected.await;
+        // Also after a stop. The store can be that of another server by now, and what still runs here can take long.
+        *hold = Some(self.assets.hold_collection().await?);
+        collected.transpose()?;
+        Ok(())
+    }
+
+    /// Makes the files in `blobs`, and those beside the `database`, the ones of this database: after a day, the server
+    /// deletes all that it doesn't list.
     pub async fn adopt(database: &Path, blobs: Blobs) -> anyhow::Result<()> {
         let places = Places::new(database, &data_dir(database), &blobs)?;
         let storage = Self::open(database, blobs, false).await?;
-        places.adopt(&storage.pool).await?;
+        // This may be an older copy than the one that clients know.
+        let goes_back = sqlx::query(GOES_BACK).bind(store_id::random()?);
+        goes_back.execute(&storage.pool).await?;
+        let mut taken = TakeOver::read(&storage.pool).await?;
+        taken.at = now_millis();
+        places.adopt(&storage.pool, &taken).await?;
+        // Until here, a server that used the files could still make more.
+        taken.last_number = database_backups::skip_newer(&storage).await?;
+        taken.write(&storage.pool).await?;
         storage.pool.close().await;
         Ok(())
     }
@@ -601,6 +750,11 @@ impl Storage {
     /// The directory with the bytes of the assets, unless they are in S3.
     pub fn assets_dir(&self) -> Option<&Path> {
         self.assets_dir.as_deref()
+    }
+
+    /// The files with names of their own beside the assets.
+    pub(crate) fn files(&self) -> &StoredFiles {
+        &self.files
     }
 
     pub fn description(&self) -> &str {
@@ -943,6 +1097,10 @@ impl Storage {
                 "DELETE FROM shelter_packs WHERE project_id = ? RETURNING pack_id",
             ),
             (
+                KEPT,
+                "DELETE FROM shelter_kept_packs WHERE project_id = ? RETURNING pack_id",
+            ),
+            (
                 NARS,
                 "DELETE FROM shelter_nars WHERE project_id = ? RETURNING nar_id",
             ),
@@ -1033,12 +1191,9 @@ impl Storage {
         read_latest_op(&mut *self.pool.acquire().await?, project).await
     }
 
-    /// Reads the latest operation of a project and its pinned commits as of that operation, in
-    /// one read transaction.
-    pub async fn latest_op_with_pins(
-        &self,
-        project: ProjectId,
-    ) -> ApiResult<Option<(pb::StoredOperation, BTreeSet<Bytes>)>> {
+    /// Reads the latest operation of a project, with what belongs to it, in one read
+    /// transaction.
+    pub async fn latest(&self, project: ProjectId) -> ApiResult<Option<Latest>> {
         let mut tx = self.pool.begin().await?;
         let Some(op) = read_latest_op(&mut tx, project).await? else {
             return Ok(None);
@@ -1048,8 +1203,23 @@ impl Storage {
                 .bind(project.as_bytes())
                 .fetch_all(&mut *tx)
                 .await?;
+        let restores: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT id, seq FROM shelter_restores WHERE project_id = ? ORDER BY nth",
+        )
+        .bind(project.as_bytes())
+        .fetch_all(&mut *tx)
+        .await?;
         tx.commit().await?;
-        Ok(Some((op, pins.into_iter().map(Bytes::from).collect())))
+        let restores = restores.into_iter().map(|(id, seq)| {
+            let id = hex::decode(id).map_err(ApiError::internal)?.into();
+            let op_seq = seq as u64;
+            Ok(pb::Restore { id, op_seq })
+        });
+        Ok(Some(Latest {
+            op,
+            pins: pins.into_iter().map(Bytes::from).collect(),
+            restores: restores.collect::<ApiResult<_>>()?,
+        }))
     }
 
     pub async fn latest_seq(&self, project: ProjectId) -> ApiResult<Option<u64>> {
@@ -1166,7 +1336,9 @@ impl Storage {
         .bind(project.as_bytes())
         .fetch_all(&mut *tx)
         .await?;
-        for pack_id in published.iter().filter(|id| !op.packs.contains(id)) {
+        let mut dropped = published;
+        dropped.retain(|id| !op.packs.contains(id));
+        for pack_id in &dropped {
             sqlx::query(
                 "UPDATE shelter_packs SET retired_at = ? WHERE project_id = ? AND pack_id = ?",
             )
@@ -1176,6 +1348,7 @@ impl Storage {
             .execute(&mut *tx)
             .await?;
         }
+        self.keep_packs(&mut tx, project, &dropped).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -1590,7 +1763,7 @@ impl Storage {
 
     /// A transaction that sees the database as it is now.
     /// Puts the bytes of a backup into the store. They stay only if [`Self::reference_backup`] follows.
-    pub(super) async fn put_backup(
+    pub(crate) async fn put_backup(
         &self,
         project: ProjectId,
         body: impl AsyncRead + Unpin,
@@ -1599,7 +1772,7 @@ impl Storage {
     }
 
     /// The open transaction that keeps the backup `asset`, for the caller to write its row in.
-    pub(super) async fn reference_backup(
+    pub(crate) async fn reference_backup(
         &self,
         project: ProjectId,
         asset: &str,
@@ -1743,11 +1916,68 @@ impl Storage {
                 self.unreference(&mut tx, project, id, referrer).await?;
             }
         }
+        self.release_kept_in(&mut tx).await?;
         tx.commit().await?;
         Ok(Released {
             packs: packs.len() as u64,
             clones: clones.len() as u64,
         })
+    }
+
+    /// Keeps the bytes of `packs`, which the operation in `tx` drops, for the backups of the database that began before.
+    /// One that begins later copies a database that doesn't list them any more. So this is the place that knows, and not
+    /// the release: that is minutes later.
+    async fn keep_packs(
+        &self,
+        tx: &mut WriteTx,
+        project: ProjectId,
+        packs: &[String],
+    ) -> ApiResult<()> {
+        if packs.is_empty() {
+            return Ok(());
+        }
+        let last = "SELECT max(number) FROM shelter_database_backups";
+        let last: Option<i64> = sqlx::query_scalar(last).fetch_one(&mut **tx).await?;
+        let Some(last) = last else {
+            return Ok(());
+        };
+        for id in packs {
+            sqlx::query(
+                "INSERT INTO shelter_kept_packs (project_id, pack_id, backup) VALUES (?, ?, ?) \
+                 ON CONFLICT DO UPDATE SET backup = excluded.backup",
+            )
+            .bind(project.as_bytes())
+            .bind(id)
+            .bind(last)
+            .execute(&mut **tx)
+            .await?;
+            let asset: AssetId = id.parse().map_err(ApiError::internal)?;
+            let namespace = project.namespace();
+            self.assets.reference(tx, &namespace, &asset, KEPT).await?;
+        }
+        Ok(())
+    }
+
+    /// Lets the kept packs go for which no backup is left that may name them.
+    pub(crate) async fn release_kept(&self) -> ApiResult<()> {
+        let mut tx = self.queue.begin().await?;
+        self.release_kept_in(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn release_kept_in(&self, tx: &mut WriteTx) -> ApiResult<()> {
+        let gone: Vec<(Vec<u8>, String)> = sqlx::query_as(
+            "DELETE FROM shelter_kept_packs AS p \
+             WHERE NOT EXISTS (SELECT 1 FROM shelter_database_backups b WHERE b.number <= p.backup) \
+             RETURNING project_id, pack_id",
+        )
+        .fetch_all(&mut **tx)
+        .await?;
+        for (project, id) in &gone {
+            self.unreference(tx, stored_id(project)?, id, KEPT).await?;
+        }
+        Ok(())
     }
 }
 

@@ -13,13 +13,19 @@ use sea_orm::{EntityTrait as _, QueryOrder as _};
 use super::app_change::{backups, two_versions};
 use super::app_data::{DATA, GIB, Server, server, server_on};
 use super::app_data_random::{Env, copy_production, current, environments};
-use super::execute;
 use super::fake_apps::{read_disk, write_disk};
+use super::fixture::ProjectFixture;
+use super::paused_tokens::browser;
+use super::restore::restored;
+use super::{execute, guard, valid};
 use crate::server::app_backups::{self, AppDataArgs, Backups};
+use crate::server::app_change::{Delete, RollBackData, delete};
 use crate::server::entities::project_app_backup::{Column, Entity, Model};
+use crate::server::entities::{issue, project_app_data};
 use crate::server::enums::BackupKind;
+use crate::server::issues::{CreateIssueForm, create_issue};
 use crate::server::project_data::ProjectFiles;
-use crate::server::query::scalar;
+use crate::server::query::{column, scalar};
 use crate::server::secrets::SecretVault;
 use crate::server::site_apps::Deployed;
 use crate::server::storage::{Blobs, Storage};
@@ -309,7 +315,7 @@ async fn backups_need_the_key() {
     assert!(missing.contains("is missing") && !key.exists(), "{missing}");
     std::fs::write(&key, format!("{}\n", "00".repeat(32))).unwrap();
     let other = error().await;
-    assert!(other.contains("can't decrypt"), "{other}");
+    assert!(other.contains("is another key"), "{other}");
     std::fs::write(&key, format!("{}\n", "07".repeat(32))).unwrap();
     SecretVault::open(dir.path(), db).await.unwrap();
 }
@@ -805,6 +811,41 @@ async fn a_new_machine_gets_the_data_and_the_server_starts_there() {
     storage.pool().close().await;
 }
 
+/// The same with `shelter-server restore`, which needs the store and the key alone.
+#[tokio::test]
+async fn a_restored_server_has_projects_issues_jobs_and_the_data_of_apps() {
+    let (s, _) = with_data("alice/whole").await;
+    s.p.apps().back_up().await;
+    s.sleep().await;
+    let f = &s.p.h.r.f;
+    let alice = browser(&f.state, &f.alice).await;
+    let form = CreateIssueForm {
+        path: f.path.into(),
+        template: "question".into(),
+        title: "Keep me".into(),
+        body: "Also this".into(),
+        answers: Vec::new(),
+    };
+    let form = valid(form, &f.state, &alice).await;
+    let made = create_issue(&f.state, guard(&alice, &f.state).await, form).await;
+    made.expect_err("a redirect to the issue");
+    let all = async |f: &ProjectFixture| {
+        let issues = issue::Entity::find().all(&f.state.db).await.unwrap();
+        let jobs = "SELECT id || kind || status || commit_id || coalesce(manifest, '') FROM sandbox_jobs ORDER BY id";
+        let jobs: Vec<String> = column(&f.state.db, jobs, []).await.unwrap();
+        assert!(issues.len() == 1 && issues[0].name == "Keep me" && !jobs.is_empty());
+        (issues, jobs, f.view().await.bookmarks)
+    };
+    let before = all(f).await;
+    let after = restored(f).await;
+    assert_eq!(all(&after).await, before);
+
+    let data = project_app_data::Entity::find().one(&after.state.db);
+    let data = data.await.unwrap().unwrap();
+    let dir = ProjectFiles::AppData.dir(&after.state.data_dir, &data.project_id);
+    assert_eq!(read_disk(&dir.join(&data.disk)), "one");
+}
+
 /// The weekly test says so, and a restore doesn't say to try again.
 #[tokio::test]
 async fn a_backup_whose_file_is_gone_is_called_so() {
@@ -952,4 +993,167 @@ async fn a_copy_that_is_cut_off_leaves_no_file() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(unfinished(), Vec::<String>::new());
+}
+
+/// The text on the disk of the only app of `f`, a server that was restored.
+async fn restored_text(f: &ProjectFixture) -> String {
+    let data = project_app_data::Entity::find().one(&f.state.db);
+    let data = data.await.unwrap().unwrap();
+    let dir = ProjectFiles::AppData.dir(&f.state.data_dir, &data.project_id);
+    read_disk(&dir.join(&data.disk))
+}
+
+/// A maintainer found that the data was broken, and took a backup. After that, there is no newer one yet.
+#[tokio::test]
+async fn a_restored_server_brings_nothing_back_that_someone_replaced() {
+    let (s, mut head) = with_data("alice/replaced").await;
+    s.change(2, &mut head, "one", "broken").await;
+    s.p.apps().back_up().await;
+    let good = s.backups().await.remove(0);
+    assert_eq!(s.text(&good).await.unwrap(), "one");
+    s.restore(good.id.as_str(), true).await.unwrap();
+    assert_eq!(s.visit().await.data.as_deref(), Some("one"));
+    s.p.apps().back_up().await;
+    s.sleep().await;
+    let f = &s.p.h.r.f;
+    assert_eq!(restored_text(&restored(f).await).await, "one");
+
+    // Once the app stored more, and that was backed up, it gets this.
+    s.visit().await.store("three");
+    s.age(DAY).await;
+    s.p.apps().back_up().await;
+    s.sleep().await;
+    assert_eq!(restored_text(&restored(f).await).await, "three");
+    // If that is damaged, it gets what this was made from, and not the broken one, which is newer.
+    let last = s.backups().await.pop().unwrap();
+    s.damage(last.asset_id.as_deref().unwrap());
+    assert_eq!(restored_text(&restored(f).await).await, "one");
+}
+
+#[tokio::test]
+async fn a_version_that_someone_rolled_back_to_gets_its_own_data_after_a_restore() {
+    let (s, old, ..) = two_versions("alice/rolled", 4).await;
+    s.back_to(old.id, RollBackData::Before, true).await.unwrap();
+    assert_eq!(s.visit().await.data.as_deref(), Some("one"));
+    s.p.apps().back_up().await;
+    s.sleep().await;
+    let after = restored(&s.p.h.r.f).await;
+    let online = "SELECT active_id FROM site_environments WHERE proposal_id IS NULL";
+    let online: Option<i64> = scalar(&after.state.db, online, []).await.unwrap();
+    assert_eq!(online, Some(old.id));
+    assert_eq!(restored_text(&after).await, "one");
+}
+
+/// Someone deleted the data for good. The app may have begun anew, but nothing of that is backed up yet.
+#[tokio::test]
+async fn a_restored_server_brings_no_data_back_that_someone_deleted() {
+    let (s, _) = with_data("alice/deleted").await;
+    s.p.apps().back_up().await;
+    let f = &s.p.h.r.f;
+    let what = Delete {
+        project: f.path.into(),
+    };
+    let deleted = delete(&f.state, &f.alice.user, f.path, &what);
+    super::hurried(deleted).await.unwrap();
+    let rows = async |f: &ProjectFixture| {
+        let rows = project_app_data::Entity::find().all(&f.state.db);
+        rows.await.unwrap().len()
+    };
+    let after = restored(f).await;
+    assert_eq!(rows(&after).await, 0);
+    s.visit().await.store("new");
+    s.sleep().await;
+    let elsewhere = shelter_testing::temp_dir();
+    let (storage, secrets) = (f.state.registry.shared_storage(), f.state.secrets.clone());
+    let dir = elsewhere.path().to_owned();
+    let backups = Backups::new(f.state.db.clone(), dir, storage, secrets);
+    let missing = backups.restore_missing().await.unwrap();
+    assert!(matches!(missing.as_slice(), [app] if app.from.is_none()));
+    let said = app_backups::describe(&missing[0]).join(". ");
+    assert!(
+        said.contains("replaced or deleted: 2. Whoever maintains it"),
+        "{said}"
+    );
+
+    // They go after a week. After a restore, an admin has to look first, as someone may have taken the data back since.
+    let db = &after.state.db;
+    let expire = "UPDATE project_app_backups SET expires_at = '2026-01-01 00:00:00+00:00'";
+    execute(db, expire, []).await;
+    let (storage, secrets) = (
+        after.state.registry.shared_storage(),
+        after.state.secrets.clone(),
+    );
+    let backups = Backups::new(db.clone(), after.state.data_dir.clone(), storage, secrets);
+    backups.drop_expired().await.unwrap();
+    assert!(!Entity::find().all(db).await.unwrap().is_empty());
+    execute(db, "UPDATE shelter_restored SET held = 0", []).await;
+    backups.drop_expired().await.unwrap();
+    assert!(Entity::find().all(db).await.unwrap().is_empty());
+}
+
+/// Only `shelter.db` was lost. A newer version, which the backup doesn't know, changed the data, and that is still there.
+#[tokio::test]
+async fn an_older_version_gets_what_a_newer_one_left_only_after_a_backup() {
+    use crate::server::app_data::Disks;
+    use crate::server::database_backups::DatabaseBackups;
+    use crate::server::project::Limits;
+    use crate::server::restore::{Restore, RestoreArgs};
+    use crate::server::storage::now_millis;
+
+    let (s, mut head) = with_data("alice/disk").await;
+    let first = s.p.production().await;
+    let state = &s.p.h.r.f.state;
+    let old = &state.data_dir;
+    let assets = Blobs::Directory(old.join("assets"));
+    Storage::adopt(&old.join("shelter.db"), assets)
+        .await
+        .unwrap();
+    let storage = state.registry.shared_storage();
+    let backups = DatabaseBackups::new(storage, state.secrets.clone(), 60);
+    backups.make().await.unwrap();
+    s.change(2, &mut head, "one", "two").await;
+    s.sleep().await;
+
+    let dir = shelter_testing::temp_dir();
+    let data = dir.path().to_owned();
+    std::fs::write(data.join("secrets.key"), format!("{}\n", "07".repeat(32))).unwrap();
+    for name in ["assets", "app-data"] {
+        std::os::unix::fs::symlink(old.join(name), data.join(name)).unwrap();
+    }
+    let said = Mutex::new(String::new());
+    let restore = Restore {
+        blobs: &Blobs::Directory(data.join("assets")),
+        data_dir: data,
+        args: &RestoreArgs {
+            apply: true,
+            number: None,
+        },
+        now: now_millis(),
+        old_server_ends: Duration::ZERO,
+        free: Arc::new(|_| Ok(1 << 40)),
+        say: &|line| *said.lock().unwrap() += &(line + "\n"),
+        steps: None,
+    };
+    restore.run().await.unwrap();
+    let said = said.into_inner().unwrap();
+    assert!(
+        said.contains("before the app starts: alice/disk."),
+        "{said}"
+    );
+    let store = super::TestStore::open(dir).await;
+    let after = store.state(Limits::default()).await;
+
+    // As a visit does before the first version starts.
+    let (storage, secrets) = (after.registry.shared_storage(), after.secrets.clone());
+    let disks = Disks::new(
+        after.db.clone(),
+        after.data_dir.clone(),
+        storage,
+        secrets,
+        4096,
+    );
+    disks.prepare(&first, |_| {}).await.unwrap().unwrap();
+    let made = Entity::find().all(&after.db).await.unwrap();
+    assert!(matches!(made.as_slice(), [made] if made.kind == BackupKind::Change));
+    assert_eq!(read_disk(&s.copies().pop().unwrap()), "two");
 }

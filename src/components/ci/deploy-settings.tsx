@@ -34,6 +34,7 @@ const SCHEDULE_STATUS: Record<string, string> = {
   no_passed_build: "skipped, because no build of trunk has passed",
   no_runner: "skipped, because no CI runner has the system",
   invalid_when: "never runs: its time is not valid",
+  restored: "skipped, because the server was restored from a backup",
   error: "could not be started",
 };
 

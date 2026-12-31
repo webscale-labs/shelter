@@ -91,6 +91,7 @@ use crate::push::RefUpdate;
 use crate::push::Selection;
 use crate::refuse_unintegrated;
 use crate::remotes;
+use crate::remotes::Next;
 use crate::remotes::RemoteEntry;
 use crate::runtime::{ask, net};
 
@@ -329,18 +330,19 @@ async fn require_proposals(client: &Client, remote_name: &str) -> Result<(), Com
 }
 
 /// The remote that `arg` names, as the server has it by now, and a client for
-/// it. Refuses a server without proposals.
+/// it. Refuses a server without proposals, and a push to one that lost something.
 async fn proposal_remote(
     ui: &Ui,
     command: &CommandHelper,
     workspace_command: &WorkspaceCommandHelper,
     arg: &RemoteArg,
+    next: Next,
 ) -> Result<(String, RemoteEntry, Client), CommandError> {
     let (name, mut entry) = load_remote(workspace_command, arg.name())?;
     let client = entry.client().map_err(user_error)?;
     require_proposals(&client, &name).await?;
     let repo_path = workspace_command.repo_path();
-    remotes::refresh_entry(ui, command, repo_path, &name, &mut entry).await?;
+    remotes::refresh_entry(ui, command, repo_path, &name, &mut entry, next).await?;
     Ok((name, entry, client))
 }
 
@@ -412,11 +414,7 @@ async fn track_proposal(
         format!("fetch proposal #{number} from shelter remote {remote_name}"),
     )
     .await?;
-    remotes::record_op_seq(
-        workspace_command.repo_path(),
-        remote_name,
-        download.op_seq(),
-    )?;
+    download.record(&workspace_command, remote_name)?;
     drop(lock);
     writeln!(
         ui.status(),
@@ -531,7 +529,7 @@ async fn cmd_propose(
     }
     let mut workspace_command = command.workspace_helper(ui).await?;
     let (remote_name, mut entry, client) =
-        proposal_remote(ui, command, &workspace_command, &args.remote).await?;
+        proposal_remote(ui, command, &workspace_command, &args.remote, Next::Push).await?;
     let options = PushOptions {
         dry_run: args.dry_run,
         ..PushOptions::default()
@@ -867,9 +865,12 @@ impl Proposer<'_> {
     ) -> Result<(), CommandError> {
         let name = proposal_ref_name(number);
         let remote = RemoteName::new(self.remote_name);
+        // The answer to the request that opened it has no operation. A fetch needs one to tell whether the server lost
+        // the proposal since.
+        let project = ask(self.client.project_info()).await?.unwrap_or_default();
         let (mut workspace_command, _lock) =
             remotes::lock_workspace(self.ui, self.command, repo_path).await?;
-        remotes::current_entry(repo_path, self.remote_name, self.entry)?;
+        let seen = remotes::current_entry(&workspace_command, self.remote_name, self.entry)?;
         let mut tx = workspace_command.start_transaction();
         let update = RefUpdate {
             kind: pb::RefKind::Proposal,
@@ -882,17 +883,24 @@ impl Proposer<'_> {
         remotes::export_remote_bookmarks(tx.repo_mut(), remote, |ref_name| {
             ref_name.as_str() == name
         })?;
-        if !tx.repo().has_changes() {
-            return Ok(());
+        if tx.repo().has_changes() {
+            tx.finish(
+                self.ui,
+                format!(
+                    "track proposal #{number} of shelter remote {}",
+                    self.remote_name
+                ),
+            )
+            .await?;
         }
-        tx.finish(
-            self.ui,
-            format!(
-                "track proposal #{number} of shelter remote {}",
-                self.remote_name
-            ),
+        let (op_seq, restores) = (project.op_seq, &project.restores);
+        remotes::record_own_op(
+            &workspace_command,
+            self.remote_name,
+            &seen,
+            op_seq,
+            restores,
         )
-        .await
     }
 
     /// Moves the tracked proposal `#number` from `pr-N@<remote>`, where it was
@@ -1484,7 +1492,8 @@ async fn cmd_list(
     args: &ListArgs,
 ) -> Result<(), CommandError> {
     let workspace_command = command.workspace_helper(ui).await?;
-    let (_, _, client) = proposal_remote(ui, command, &workspace_command, &args.remote).await?;
+    let (_, _, client) =
+        proposal_remote(ui, command, &workspace_command, &args.remote, Next::Read).await?;
     let query = ProposalQuery {
         state: args.state,
         author: args.mine.then(|| AUTHOR_CALLER.to_owned()),
@@ -1518,7 +1527,7 @@ async fn cmd_view(
 ) -> Result<(), CommandError> {
     let workspace_command = command.workspace_helper(ui).await?;
     let (remote_name, entry, client) =
-        proposal_remote(ui, command, &workspace_command, &args.remote).await?;
+        proposal_remote(ui, command, &workspace_command, &args.remote, Next::Read).await?;
     let number = match args.number {
         Some(number) => number,
         None => {
@@ -1772,7 +1781,7 @@ async fn cmd_checkout(
     let number = args.number;
     let mut workspace_command = command.workspace_helper(ui).await?;
     let (remote_name, entry, client) =
-        proposal_remote(ui, command, &workspace_command, &args.remote).await?;
+        proposal_remote(ui, command, &workspace_command, &args.remote, Next::Read).await?;
     let detail = ask(client.proposal(number)).await?;
     let (head, label) = match args.group {
         Some(group_number) => {

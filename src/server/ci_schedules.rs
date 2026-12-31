@@ -27,6 +27,7 @@ use crate::server::db::write_txn;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::query::{scalar, statement};
 use crate::server::repo::snapshot::ResolveError;
+use crate::server::restore;
 use crate::server::storage::{ProjectPath, now_millis};
 use crate::server::typeid::ProjectId;
 
@@ -488,15 +489,18 @@ struct DueRow {
     next_run_at: i64,
 }
 
-/// Fires all enabled schedules with `next_run_at <= now_ms`. Returns how many fired.
+/// Fires all enabled schedules with `next_run_at <= now_ms`. Returns how many fired. After a restore, effects wait for an
+/// admin ([`restore::is_held`]): what is on trunk can be older than what runs elsewhere.
 pub async fn run_due_schedules(state: &AppState, now_ms: i64) -> ApiResult<usize> {
+    let is_held = restore::is_held(&state.db).await?;
     let rows = DueRow::find_by_statement(statement(
         "SELECT s.id, s.project_id, p.path, p.default_bookmark, s.kind, s.target_name, s.target_system,
                 s.effect_hosts, s.effect_timeout_secs, s.when_json, s.next_run_at
          FROM ci_schedules s
          JOIN projects p ON p.id = s.project_id
-         WHERE s.enabled = 1 AND s.next_run_at IS NOT NULL AND s.next_run_at <= ?",
-        [now_ms.into()],
+         WHERE s.enabled = 1 AND s.next_run_at IS NOT NULL AND s.next_run_at <= ?
+           AND NOT (? AND s.kind = 'hercules_effect')",
+        [now_ms.into(), is_held.into()],
     ))
     .all(&state.db)
     .await?;
@@ -515,6 +519,27 @@ pub async fn run_due_schedules(state: &AppState, now_ms: i64) -> ApiResult<usize
         state.runner_hub.notify_jobs();
     }
     Ok(fired)
+}
+
+/// Lets the effects wait for their next time that were due until `now_ms`, and since the backup was made which the
+/// database `txn` is from: they may have run then. Gives how many.
+pub(crate) async fn skip_restored(txn: &impl ConnectionTrait, now_ms: i64) -> Result<usize, DbErr> {
+    #[derive(FromQueryResult)]
+    struct Due {
+        id: i64,
+        when_json: String,
+    }
+    let due = "SELECT id, when_json FROM ci_schedules
+               WHERE enabled = 1 AND kind = 'hercules_effect' AND next_run_at <= ?";
+    let due = Due::find_by_statement(statement(due, [now_ms.into()]));
+    let due = due.all(txn).await?;
+    for Due { id, when_json } in &due {
+        let skip = "UPDATE ci_schedules SET next_run_at = ?, last_status = 'restored' WHERE id = ?";
+        let next = next_run(when_json, now_ms);
+        txn.execute_raw(statement(skip, [next.into(), (*id).into()]))
+            .await?;
+    }
+    Ok(due.len())
 }
 
 /// When a schedule with the stored times `when_json` runs next.

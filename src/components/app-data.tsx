@@ -97,7 +97,7 @@ export function AppData({ path }: { path: string }) {
         </p>
         <p className="text-caption text-muted-foreground">
           {data.isElsewhere
-            ? "Backups are in the server’s S3 storage. If the server’s disk dies, those since the operator last copied its database are lost."
+            ? "Backups are in the server’s S3 storage, so they outlast its disk."
             : "Backups are on the same machine as the app. If its disk dies, they are gone, too, unless the operator copies them elsewhere."}
         </p>
       </div>

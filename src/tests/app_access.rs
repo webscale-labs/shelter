@@ -1973,7 +1973,7 @@ async fn the_secrets_of_apps_need_the_key() {
     assert!(missing.contains("is missing") && !key.exists(), "{missing}");
     std::fs::write(&key, format!("{}\n", "00".repeat(32))).unwrap();
     let other = error().await;
-    assert!(other.contains("can't decrypt"), "{other}");
+    assert!(other.contains("is another key"), "{other}");
     std::fs::write(&key, format!("{}\n", "07".repeat(32))).unwrap();
     SecretVault::open(dir.path(), db).await.unwrap();
 }

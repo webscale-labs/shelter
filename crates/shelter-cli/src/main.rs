@@ -352,6 +352,7 @@ fn load_remote(
     let store = workspace_command.repo().store();
     remotes::ensure_no_git_remote(store, &name).map_err(user_error)?;
     remotes::check_object_format(store, &entry).map_err(user_error)?;
+    let entry = entry.at(workspace_command.repo().view(), &name);
     Ok((name, entry))
 }
 

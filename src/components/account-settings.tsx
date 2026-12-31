@@ -1,11 +1,14 @@
 import { currentUser } from "$/auth";
+import { backupStatus } from "$/backup_status";
 import { browserSessions } from "$/browser_sessions";
 import { deviceSessionFresh } from "$/device";
 import { signingKeys } from "$/signing_keys";
-import { apiTokens, cliSessions } from "$/tokens";
+import { apiTokens, cliSessions, pausedTokens } from "$/tokens";
 import { ApiTokensSection, CliSessionsSection, SigningKeysSection } from "@/components/account-keys";
+import { BackupsSection } from "@/components/backups-section";
 import { BrowserSessionsSection } from "@/components/browser-sessions";
 import { CiRunnersSection } from "@/components/ci/runners-settings";
+import { PausedTokensSection } from "@/components/paused-tokens";
 import { ProfileSettingsForm } from "@/components/profile-settings-form";
 import { SettingsNav, SettingsSection } from "@/components/settings-nav";
 import { siteLinks } from "@/components/shell/links";
@@ -19,17 +22,19 @@ const sections = [
   ["browser-sessions", "Sessions"],
 ] as const;
 
+/** Those that only server admins have. */
+const adminSections = [["ci-runners", "CI runners"], ["backups", "Backups"]] as const;
+
 /**
  * The signed-in user's settings in one panel: profile and CLI sign-in, keys and manually issued
  * tokens, then browser and CLI sessions.
  */
 export async function AccountSettings() {
-  const [user, tokens, keys, fresh, browsers, cli] = await Promise.all([
-    currentUser(), apiTokens(), signingKeys(), deviceSessionFresh(), browserSessions(), cliSessions(),
+  const [user, tokens, paused, keys, fresh, browsers, cli] = await Promise.all([
+    currentUser(), apiTokens(), pausedTokens(), signingKeys(), deviceSessionFresh(), browserSessions(), cliSessions(),
   ]);
-  const navSections = user.isAdmin
-    ? [...sections, ["ci-runners", "CI runners"] as const]
-    : sections;
+  const backups = user.isAdmin ? await backupStatus() : null;
+  const navSections = user.isAdmin ? [...sections, ...adminSections] : sections;
   return (
     <section aria-labelledby="account-settings-title" className="flex min-w-0 flex-col gap-4 md:gap-5">
       <header>
@@ -57,6 +62,11 @@ export async function AccountSettings() {
               </p>
             </SettingsSection>
           </Card>
+          {paused.length > 0 && (
+            <Card className="min-w-0 gap-0 p-0">
+              <PausedTokensSection tokens={paused} />
+            </Card>
+          )}
           <Card className="min-w-0 gap-0 p-0">
             <ApiTokensSection tokens={tokens} />
           </Card>
@@ -72,6 +82,11 @@ export async function AccountSettings() {
           {user.isAdmin && (
             <Card className="min-w-0 gap-0 p-0">
               <CiRunnersSection path={null} />
+            </Card>
+          )}
+          {backups && (
+            <Card className="min-w-0 gap-0 p-0">
+              <BackupsSection status={backups} />
             </Card>
           )}
         </div>

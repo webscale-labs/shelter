@@ -212,8 +212,7 @@ async fn clone_into(
     let scope = FetchScope::default();
     // Nobody else uses the new repository, so what was loaded stays current.
     let download = fetch::download(&workspace_command, remote_name, entry, &scope).await?;
-    let repo_path = workspace_command.repo_path().to_owned();
-    let lock = remotes::lock_refs(&repo_path)?;
+    let lock = remotes::lock_refs(workspace_command.repo_path())?;
     let mut tx = workspace_command.start_transaction();
     let applied = fetch::apply(ui, tx.repo_mut(), remote, &download, &scope, options).await?;
     let default_symbol = RefName::new(&entry.default_bookmark).to_remote_symbol(remote);
@@ -230,7 +229,7 @@ async fn clone_into(
     print_git_import_stats(ui, &tx, &applied.stats)?;
     tx.finish(ui, "fetch from shelter remote into empty repo")
         .await?;
-    remotes::record_op_seq(&repo_path, remote_name, download.op_seq())?;
+    download.record(&workspace_command, remote_name)?;
     drop(lock);
     trunk::set(ui, &config_env, remote_name, &entry.default_bookmark)?;
     Ok(workspace_command)

@@ -19,6 +19,7 @@ const SERVER_OPTIONS = {
   "--clone-cache-mib": "SHELTER_CLONE_CACHE_MIB",
   "--project-idle-secs": "SHELTER_PROJECT_IDLE_SECS",
   "--compact-min-packs": "SHELTER_COMPACT_MIN_PACKS",
+  "--database-backup-minutes": "SHELTER_DATABASE_BACKUP_MINUTES",
   "--shutdown-secs": "SHELTER_SHUTDOWN_SECS",
   "--cache-mib": "SHELTER_CACHE_MIB",
   "--ci-vmm": "SHELTER_CI_VMM",

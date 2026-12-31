@@ -443,11 +443,8 @@ async fn pins_keep_proposal_history_through_pushes_compaction_and_prune() {
     assert_eq!(report.removed_commits, 1);
     // Every commit but `d` (t1 is t2's parent, s1 is s2's).
     assert_eq!(report.retained_commits, 8);
-    let (op, stored_pins) = storage
-        .latest_op_with_pins(project.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let latest = storage.latest(project.id).await.unwrap().unwrap();
+    let (op, stored_pins) = (latest.op, latest.pins);
     assert!(op.added_pins.is_empty() && op.removed_pins.is_empty());
     assert_eq!(stored_pins.into_iter().collect::<Vec<_>>(), pins);
     let view = op.view.unwrap();

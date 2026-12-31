@@ -703,6 +703,7 @@ async fn publish_proven(
                 op_seq: current.seq,
                 results,
                 message: "push rejected; no refs were updated".into(),
+                restores: project.restores.clone(),
             }));
         }
 
@@ -738,6 +739,7 @@ async fn publish_proven(
                 op_seq: current.seq,
                 results,
                 message: "everything up to date".into(),
+                restores: project.restores.clone(),
             }));
         }
 
@@ -789,6 +791,7 @@ async fn publish_proven(
                 bookmarks: from_map(bookmarks),
                 tags: from_map(tags),
                 proposals: from_map(proposals),
+                restores: Vec::new(),
             }),
             packs,
             changes,
@@ -820,6 +823,7 @@ async fn publish_proven(
             op_seq: seq,
             results,
             message: String::new(),
+            restores: project.restores.clone(),
         }));
     }
     Err(ApiError::conflict(

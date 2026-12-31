@@ -89,6 +89,10 @@ pub struct ServerState {
     pub subprojects: Vec<String>,
     pub links: Vec<MockLink>,
     pub tags: BTreeMap<String, Vec<u8>>,
+    /// The restores from a backup ([`MockServer::restore`]).
+    pub restores: Vec<pb::Restore>,
+    /// The refs at the operations of the backups that it was restored from.
+    pub restored_views: BTreeMap<u64, pb::View>,
     /// Lets visitors in, but not to the REST API.
     pub public: bool,
     /// The merged groups of each proposal: their changes, and where they landed.
@@ -634,6 +638,7 @@ impl ServerState {
             bookmarks: Self::refs(&self.bookmarks),
             tags: Self::refs(&self.tags),
             proposals: Self::refs(&self.proposals),
+            restores: self.restores.clone(),
         }
     }
 
@@ -744,8 +749,18 @@ impl ServerState {
             op_seq: self.op_seq,
             results,
             message: String::new(),
+            restores: self.restores.clone(),
         }
     }
+}
+
+/// What a server has at some time.
+pub struct Backup {
+    objects: HashMap<Vec<u8>, (ObjectKind, Vec<u8>)>,
+    order: Vec<Vec<u8>>,
+    rest: Vec<MockProposal>,
+    view: pb::View,
+    refs: [BTreeMap<String, Vec<u8>>; 3],
 }
 
 pub fn target(id: &[u8]) -> pb::RefTarget {
@@ -769,8 +784,9 @@ impl MockServer {
                 if down.is_some_and(|until| Instant::now() < until) {
                     return None;
                 }
-                let visits =
-                    state.lock().unwrap().public && !request.target.starts_with("/api/v1/");
+                let visits = state.lock().unwrap().public
+                    && !request.target.starts_with("/api/v1/")
+                    && !request.target.contains("op=");
                 let response = if request.authorized || visits {
                     handle(&state, &request.method, &request.target, &request.body)
                 } else {
@@ -845,6 +861,32 @@ impl MockServer {
         state.proposals.remove(&format!("pr-{number}")).unwrap();
         state.ended.insert(number, end);
         state.op_seq += 1;
+    }
+
+    pub fn back_up(&self) -> Backup {
+        let state = self.state.lock().unwrap();
+        Backup {
+            objects: state.objects.clone(),
+            order: state.order.clone(),
+            rest: state.rest.clone(),
+            view: state.view(),
+            refs: [&state.bookmarks, &state.tags, &state.proposals].map(Clone::clone),
+        }
+    }
+
+    /// Loses all that came after `backup`, and goes on from it.
+    pub fn restore(&self, backup: Backup) {
+        let mut state = self.state.lock().unwrap();
+        let op_seq = backup.view.op_seq;
+        let id = Bytes::from(vec![state.restores.len() as u8 + 1; 16]);
+        state.restores = backup.view.restores.clone();
+        state.restores.push(pb::Restore { id, op_seq });
+        state.restored_views.insert(op_seq, backup.view);
+        state.op_seq = op_seq;
+        state.objects = backup.objects;
+        state.order = backup.order;
+        state.rest = backup.rest;
+        [state.bookmarks, state.tags, state.proposals] = backup.refs;
     }
 
     pub fn rest_proposal(&self, number: u64) -> MockProposal {
@@ -923,6 +965,8 @@ pub fn handle(state: &Mutex<ServerState>, method: &str, target: &str, body: &[u8
             object_format: Some(super::git_format()),
             default_bookmark: state.default_bookmark.clone().unwrap_or("main".into()),
             subprojects: state.subprojects.clone(),
+            op_seq: state.op_seq,
+            restores: state.restores.clone(),
             ..Default::default()
         }
         .encode_to_vec()),
@@ -937,7 +981,13 @@ pub fn handle(state: &Mutex<ServerState>, method: &str, target: &str, body: &[u8
         (method, path) if path.starts_with(&format!("{project_prefix}/")) => {
             let endpoint = &path[project_prefix.len() + 1..];
             match (method, endpoint) {
-                ("GET", "view") => ok(state.view().encode_to_vec()),
+                ("GET", "view") => {
+                    let at = query.split('&').find_map(|pair| pair.strip_prefix("op="));
+                    match at.map(|at| at.parse().unwrap()) {
+                        None => ok(state.view().encode_to_vec()),
+                        Some(at) => ok(state.restored_views[&at].encode_to_vec()),
+                    }
+                }
                 ("POST", "fetch" | "has") if state.busy > 0 => {
                     state.busy -= 1;
                     let error = pb::Error {

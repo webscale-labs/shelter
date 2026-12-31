@@ -292,7 +292,7 @@ fn wants_protocol_v2(headers: &HeaderMap) -> bool {
         .any(|token| token.trim() == "version=2")
 }
 
-fn plain_error(status: StatusCode, message: impl std::fmt::Display) -> Response {
+pub(crate) fn plain_error(status: StatusCode, message: impl std::fmt::Display) -> Response {
     (
         status,
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],

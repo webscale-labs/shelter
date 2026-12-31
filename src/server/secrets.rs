@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -16,6 +17,7 @@ use sea_orm::{
     EntityTrait as _, IntoActiveModel as _, PaginatorTrait as _, QueryFilter as _, QueryOrder as _,
     QuerySelect as _, Set,
 };
+use sha2::Digest as _;
 use shelter_proto::host_pattern::{canonical_host_pattern, split_pattern};
 use treat::extract::Extract;
 
@@ -26,7 +28,9 @@ use crate::server::app_backups;
 use crate::server::auth::SignedIn;
 use crate::server::ci::guest;
 use crate::server::ci_options;
-use crate::server::db::write_txn;
+use crate::server::data_lock;
+use crate::server::database_backups;
+use crate::server::db::{self, write_txn};
 use crate::server::entities::{
     project_app_backup, project_app_secret, project_secret, project_ssh_ca_key, secret_audit_event,
     user,
@@ -34,12 +38,15 @@ use crate::server::entities::{
 use crate::server::enums::{AppEnvironment, ProjectSecretKind, SecretAvailability};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::key_file;
-use crate::server::query::{scalar, statement};
+use crate::server::query::{exists, scalar, statement};
+use crate::server::storage::Storage;
 use crate::server::typeid::{
     ProjectAppBackupId, ProjectId, ProjectSecretId, SecretAuditId, UserId,
 };
 
-const KEY_FILE: &str = "secrets.key";
+pub(crate) const KEY_FILE: &str = "secrets.key";
+/// What the value in `shelter_secrets_key` is encrypted for.
+const NOTED: &str = "the key of this database";
 /// Envelope format byte for AES-256-GCM (1-byte version + 12-byte nonce + ciphertext+tag).
 const ENVELOPE_V1: u8 = 0x01;
 const NONCE_LEN: usize = 12;
@@ -75,10 +82,71 @@ impl fmt::Debug for SecretVault {
 }
 
 impl SecretVault {
-    /// The vault with the key in `data_dir`. Creates the key only while `db` holds nothing that a
-    /// key encrypted: a new one can't read what is there, and would hide that the old one is lost.
+    /// The vault with the key in `data_dir`, which has to be the one of `db`. Only a new server makes a key: any other
+    /// one would hide that the old one is lost, and with it all secrets and backups.
     pub async fn open(data_dir: &Path, db: &DatabaseConnection) -> anyhow::Result<Self> {
         let path = data_dir.join(KEY_FILE);
+        let noted = noted(db).await?;
+        let remedy = "Restore the file from your copy. If it is lost for good, see \"Project secrets key\" \
+                      in docs/operations.md";
+        if !path.try_exists()? {
+            let is_new = "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM users)
+                              AND NOT EXISTS (SELECT 1 FROM shelter_projects)";
+            ensure!(
+                noted.is_none() && exists(db, is_new, []).await?,
+                "{} is missing. Without it, nobody can read the secrets of projects and the backups. {remedy}",
+                path.display()
+            );
+        }
+        let file = key_file::load_or_create(&path)?;
+        if file.created {
+            tracing::warn!(
+                path = %path.display(),
+                "made the key that encrypts secrets and backups; keep a copy of it in another place"
+            );
+        }
+        let vault = Self { key: file.key };
+        ensure!(
+            vault.is_of(db).await?,
+            "{} is another key than the one of this database. {remedy}",
+            path.display()
+        );
+        if noted.is_none() {
+            vault.note(db).await?;
+        }
+        Ok(vault)
+    }
+
+    /// Whether this is the key of `db`.
+    async fn is_of(&self, db: &DatabaseConnection) -> anyhow::Result<bool> {
+        match noted(db).await? {
+            Some(noted) => Ok(self.decrypt(NOTED, &noted).is_ok()),
+            // No version that notes the key was started yet.
+            None => self.opens_a_row(db).await,
+        }
+    }
+
+    /// The vault with the key in `data_dir`, if it is there. Whether it is the right one, only what it opens can say.
+    pub(crate) fn load(data_dir: &Path) -> anyhow::Result<Option<Self>> {
+        let path = data_dir.join(KEY_FILE);
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let key = key_file::load_or_create(&path)?.key;
+        Ok(Some(Self { key }))
+    }
+
+    /// Writes down which key the database has, as a value that only this one opens.
+    async fn note(&self, db: &impl ConnectionTrait) -> anyhow::Result<()> {
+        let note =
+            "INSERT INTO shelter_secrets_key (one, sealed) VALUES (1, ?) ON CONFLICT DO NOTHING";
+        let sealed = self.encrypt(NOTED, b"")?;
+        db.execute_raw(statement(note, [sealed.into()])).await?;
+        Ok(())
+    }
+
+    /// Whether this key decrypts anything in `db`, or there is nothing.
+    async fn opens_a_row(&self, db: &DatabaseConnection) -> anyhow::Result<bool> {
         let secrets = project_secret::Entity::find()
             .select_only()
             .columns([
@@ -118,40 +186,30 @@ impl SecretVault {
             .into_tuple::<(ProjectId, ProjectAppBackupId, Vec<u8>)>()
             .all(db)
             .await?;
-        let remedy = "restore the file from the backup that belongs to this database, or see \
-                      \"Project secrets key\" in docs/operations.md if there is none";
-        let encrypted = secrets.len() + app_secrets.len() + ca_keys.len() + backups.len();
-        ensure!(
-            encrypted == 0 || path.try_exists()?,
-            "{} is missing, but the database has {encrypted} project secrets, SSH CA keys and \
-             backups of apps that only it can decrypt; {remedy}",
-            path.display()
-        );
-        let file = key_file::load_or_create(&path)?;
-        if file.created {
-            tracing::info!(path = %path.display(), "created persistent project secrets key; back it up");
-        }
-        let vault = Self { key: file.key };
-        let opens = |owner: &str, row: &[u8]| vault.decrypt(owner, row).is_ok();
-        ensure!(
-            encrypted == 0
-                || (secrets.iter().chain(&ca_keys))
-                    .any(|(project, row)| opens(project.as_str(), row))
-                || app_secrets.iter().any(|(project, environment, name, row)| {
-                    opens(&app_access::bound_to(project, *environment, name), row)
-                })
-                || (backups.iter())
-                    .any(|(project, id, key)| opens(&app_backups::bound_to(project, id), key)),
-            "{} can't decrypt any of the {encrypted} project secrets, SSH CA keys and backups of apps in \
-             the database; {remedy}",
-            path.display()
-        );
-        Ok(vault)
+        let opens = |owner: &str, row: &[u8]| self.decrypt(owner, row).is_ok();
+        let is_empty = secrets.is_empty()
+            && app_secrets.is_empty()
+            && ca_keys.is_empty()
+            && backups.is_empty();
+        Ok(is_empty
+            || (secrets.iter().chain(&ca_keys)).any(|(project, row)| opens(project.as_str(), row))
+            || app_secrets.iter().any(|(project, environment, name, row)| {
+                opens(&app_access::bound_to(project, *environment, name), row)
+            })
+            || (backups.iter())
+                .any(|(project, id, key)| opens(&app_backups::bound_to(project, id), key)))
     }
 
     #[cfg(test)]
     pub(crate) fn from_seed(key: [u8; 32]) -> Self {
         Self { key }
+    }
+
+    /// The start of the SHA-256 of `secrets.key`, as `sha256sum` prints it. It says which key something needs, and
+    /// nothing else about the key.
+    pub(crate) fn fingerprint(&self) -> String {
+        let file = format!("{}\n", hex::encode(self.key));
+        hex::encode(&sha2::Sha256::digest(file)[..8])
     }
 
     /// Encrypts `plaintext` bound to `owner` as AAD: the ID of a project, or more for a table of its own.
@@ -199,6 +257,139 @@ impl SecretVault {
             )
             .map_err(|_| anyhow::anyhow!("secret authentication failed"))
     }
+}
+
+/// The value that only the key of `db` opens, once a server wrote it down.
+async fn noted(db: &DatabaseConnection) -> anyhow::Result<Option<Vec<u8>>> {
+    Ok(scalar(db, "SELECT sealed FROM shelter_secrets_key", []).await?)
+}
+
+/// Why the `secrets.key` in `data_dir` can't open what `db` has. Fails if it can, and also if the file can't be read: that
+/// says nothing about the key in it.
+async fn why_lost(db: &DatabaseConnection, data_dir: &Path) -> anyhow::Result<String> {
+    let path = data_dir.join(KEY_FILE);
+    let path = path.display();
+    match std::fs::read(data_dir.join(KEY_FILE)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(format!("{path} is missing."));
+        }
+        read => read.with_context(|| format!("failed to read {path}"))?,
+    };
+    let vault = match SecretVault::load(data_dir) {
+        Ok(vault) => vault.with_context(|| format!("{path} went away"))?,
+        Err(error) => return Ok(format!("{path} has no key: {error:#}.")),
+    };
+    ensure!(
+        !vault.is_of(db).await?,
+        "{path} is the key of this database, so nothing is lost"
+    );
+    Ok(format!(
+        "{path} is another key than the one of this database."
+    ))
+}
+
+/// How much only a lost `secrets.key` can open.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Lost {
+    /// Of projects.
+    pub secrets: i64,
+    pub app_secrets: i64,
+    pub ca_keys: i64,
+    pub app_backups: i64,
+    pub database_backups: i64,
+}
+
+/// The way out if `secrets.key` is lost: with `apply`, deletes what only it opens, and makes a new one. Gives how much
+/// that is.
+pub(crate) async fn reset(
+    storage: &Storage,
+    db: &DatabaseConnection,
+    data_dir: &Path,
+    apply: bool,
+) -> anyhow::Result<Lost> {
+    why_lost(db, data_dir).await?;
+    let path = data_dir.join(KEY_FILE);
+    let is_there = path.try_exists()?;
+    let count = async |table: &str| -> anyhow::Result<i64> {
+        let count = scalar(db, format!("SELECT count(*) FROM {table}"), []).await?;
+        Ok(count.unwrap_or_default())
+    };
+    let lost = Lost {
+        secrets: count("project_secrets").await?,
+        app_secrets: count("project_app_secrets").await?,
+        ca_keys: count("project_ssh_ca_keys").await?,
+        app_backups: count("project_app_backups").await?,
+        // This database can be older than those in the store.
+        database_backups: i64::try_from(database_backups::count(storage).await?)?,
+    };
+    if !apply {
+        return Ok(lost);
+    }
+    let old = data_dir.join(format!("{KEY_FILE}.old"));
+    ensure!(
+        !is_there || !old.try_exists()?,
+        "move {} elsewhere first: the wrong key goes there",
+        old.display()
+    );
+    database_backups::delete_all(storage).await?;
+    let txn = write_txn(db).await?;
+    for table in [
+        "project_secrets",
+        "project_app_secrets",
+        "project_ssh_ca_keys",
+        "project_app_backups",
+        "shelter_secrets_key",
+    ] {
+        txn.execute_unprepared(&format!("DELETE FROM {table}"))
+            .await?;
+    }
+    txn.commit().await?;
+    if is_there {
+        std::fs::rename(&path, old)?;
+    }
+    let vault = SecretVault {
+        key: key_file::load_or_create(&path)?.key,
+    };
+    vault.note(db).await?;
+    Ok(lost)
+}
+
+/// Makes a new `secrets.key` after the old one is lost for good. Deletes what only the old one opens: the secrets of
+/// projects and apps, the SSH CA keys, and all backups. The server must not run.
+#[derive(clap::Args, Debug)]
+pub struct ResetSecretsArgs {
+    /// Does it. Without this, the command only says what would go.
+    #[arg(long)]
+    apply: bool,
+}
+
+pub async fn run_reset(
+    storage: Arc<Storage>,
+    data_dir: &Path,
+    args: ResetSecretsArgs,
+) -> anyhow::Result<()> {
+    let _lock = data_lock::take(data_dir)?;
+    let db = db::for_command(&storage).await?;
+    println!("{}", why_lost(&db, data_dir).await?);
+    let lost = reset(&storage, &db, data_dir, args.apply).await?;
+    let went = if args.apply {
+        "Deleted"
+    } else {
+        "This would delete"
+    };
+    println!(
+        "{went} {} secrets of projects, {} secrets of apps, {} SSH CA keys, {} backups of the data of apps, and {} \
+         backups of the database.",
+        lost.secrets, lost.app_secrets, lost.ca_keys, lost.app_backups, lost.database_backups
+    );
+    match args.apply {
+        true => println!(
+            "{} is new. Keep a copy of it in another place.",
+            data_dir.join(KEY_FILE).display()
+        ),
+        false => println!("Run it again with --apply to do so, and to make a new secrets.key."),
+    }
+    Ok(())
 }
 
 pub(crate) fn decrypt_text(
@@ -1077,6 +1268,7 @@ pub async fn project_secret_audit(
 mod tests {
     use super::*;
     use crate::server::proposals::rows;
+    use crate::tests::TestStore;
     use crate::tests::fixture::ProjectFixture;
     use shelter_testing::assert_contains;
 
@@ -1212,11 +1404,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_new_server_makes_a_key() {
+        let store = TestStore::new().await;
+        let db = db::connect_sqlite(store.storage.pool().clone());
+        let dir = shelter_testing::temp_dir();
+        let key = dir.path().join(KEY_FILE);
+        let open = async || SecretVault::open(dir.path(), &db).await;
+        open().await.unwrap();
+        let kept = std::fs::read(&key).unwrap();
+        open().await.unwrap();
+        // Nothing is encrypted yet, and nobody has signed in.
+        std::fs::remove_file(&key).unwrap();
+        assert_contains(&open().await.unwrap_err().to_string(), "is missing");
+        assert!(!key.exists());
+        std::fs::write(&key, format!("{}\n", "00".repeat(32))).unwrap();
+        assert_contains(&open().await.unwrap_err().to_string(), "another key");
+        std::fs::write(&key, kept).unwrap();
+        open().await.unwrap();
+    }
+
+    /// As after an update from a version that did not note the key.
+    #[tokio::test]
+    async fn a_server_with_projects_needs_the_key_that_it_had() {
+        let f = ProjectFixture::new("alice/deploy").await;
+        let dir = shelter_testing::temp_dir();
+        let key = dir.path().join(KEY_FILE);
+        let open = async || SecretVault::open(dir.path(), &f.state.db).await;
+        assert_contains(&open().await.unwrap_err().to_string(), "is missing");
+        assert!(!key.exists());
+        std::fs::write(&key, format!("{}\n", "07".repeat(32))).unwrap();
+        open().await.unwrap();
+        // From now on, it is known.
+        std::fs::write(&key, format!("{}\n", "00".repeat(32))).unwrap();
+        assert_contains(&open().await.unwrap_err().to_string(), "another key");
+    }
+
+    #[tokio::test]
     async fn a_missing_key_with_encrypted_rows_is_not_replaced() {
         let f = ProjectFixture::new("alice/deploy").await;
         let dir = shelter_testing::temp_dir();
-        // Nothing is encrypted yet.
-        let vault = SecretVault::open(dir.path(), &f.state.db).await.unwrap();
+        std::fs::write(dir.path().join(KEY_FILE), format!("{}\n", "07".repeat(32))).unwrap();
+        let vault = SecretVault::from_seed([7; 32]);
         let project = rows::project_id(&*f.project().await);
         let ciphertext = vault.encrypt(project.as_str(), b"value").unwrap();
         project_secret::ActiveModel {
@@ -1250,7 +1478,7 @@ mod tests {
         assert_contains(&error().await, "is missing");
         assert!(!key.exists());
         std::fs::write(&key, format!("{}\n", "00".repeat(32))).unwrap();
-        assert_contains(&error().await, "can't decrypt");
+        assert_contains(&error().await, "another key");
         std::fs::write(&key, kept).unwrap();
         SecretVault::open(dir.path(), &f.state.db).await.unwrap();
     }

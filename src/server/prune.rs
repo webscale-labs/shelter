@@ -30,6 +30,7 @@ use shelter_proto::ObjectKind;
 use shelter_proto::pb;
 use shelter_proto::walk::Planner;
 
+use crate::server::database_backups;
 use crate::server::pack_file::PackBuilder;
 use crate::server::pack_file::PackFile;
 use crate::server::project::Limits;
@@ -94,7 +95,7 @@ pub struct PruneReport {
 pub async fn run(storage: Arc<Storage>, args: PruneArgs) -> anyhow::Result<()> {
     let key = ProjectPath::parse(&args.project)
         .with_context(|| format!("invalid project path {:?}", args.project))?;
-    let report = prune(storage, &key, args.dry_run).await?;
+    let report = prune(storage.clone(), &key, args.dry_run).await?;
     let removed = format!(
         "{} commits, {} objects, {} bytes",
         report.removed_commits, report.removed_objects, report.removed_bytes
@@ -114,6 +115,12 @@ pub async fn run(storage: Arc<Storage>, args: PruneArgs) -> anyhow::Result<()> {
             report.pack_id.as_deref().unwrap_or_default(),
             report.removed_cache_entries
         ),
+    }
+    if report.op_seq.is_some() && !database_backups::rows(&storage).await?.is_empty() {
+        println!(
+            "Nobody can read them any more, but the backups of the database keep them in the store for up to 7 \
+             days. `shelter-server backups delete` deletes these backups now."
+        );
     }
     Ok(())
 }

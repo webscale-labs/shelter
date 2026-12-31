@@ -84,6 +84,19 @@ message ProjectInfo {
   // Paths of the project's subprojects (`owner/name+slug`), which move and go
   // with it. Only in the response of `GET /api/shelter/v1/projects/{path}`.
   repeated string subprojects = 8;
+  // The restores of the server from a backup, the first one first. Only in the
+  // response of `GET /api/shelter/v1/projects/{path}`.
+  repeated Restore restores = 9;
+}
+
+// The server went back to a backup, which had the project as of operation
+// `op_seq`. Later operations that the project had until then are lost, and the
+// next ones got their numbers again. So a number stands for one operation only
+// together with the restores before it.
+message Restore {
+  // Random bytes, others for each restore.
+  bytes id = 1;
+  uint64 op_seq = 2;
 }
 
 // Response of `GET /api/shelter/v1/projects?prefix=P&after=A&limit=N`, sorted by path.
@@ -157,6 +170,9 @@ message View {
   // Anonymous proposal refs (`pr-N`), sorted by name. Only fetches that
   // name them (`FetchRequest.proposals`) and `GET .../view` include them.
   repeated Ref proposals = 4;
+  // The restores of the server from a backup before that operation, the first
+  // one first.
+  repeated Restore restores = 5;
 }
 
 // ---------------------------------------------------------------------------
@@ -292,6 +308,9 @@ message PushResponse {
   uint64 op_seq = 2;
   repeated RefUpdateResult results = 3;
   string message = 4;
+  // The restores of the server from a backup before that operation, the first
+  // one first.
+  repeated Restore restores = 5;
 }
 
 // ---------------------------------------------------------------------------

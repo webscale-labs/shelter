@@ -1504,3 +1504,252 @@ fn the_same_target_is_no_change() {
     let stderr = f.shl.fails(&f.alice, &["pr", "--to", "side"]);
     assert_contains(&stderr, "can't be changed");
 }
+
+const RESTORED: &str = "origin was restored from a backup and lost what came after operation";
+
+impl Fixture {
+    /// Has Alice push `file` as a new change on her `main`, and gives its commit ID.
+    fn push_main(&self, file: &str) -> String {
+        let id = self.change("main", file);
+        self.shl
+            .ok(&self.alice, &["bookmark", "set", "main", "-r", "@"]);
+        self.shl.ok(&self.alice, &["push", "-b", "main"]);
+        id
+    }
+
+    /// Has Bob push so many new changes on `main` in `repo`, and gives the last commit ID.
+    fn go_on(&self, repo: &Path, count: usize) -> String {
+        let bob = self.bob();
+        for nth in 0..count {
+            bob.ok(repo, &["new", "main", "-m", &format!("Bob {nth}")]);
+            std::fs::write(repo.join("bob"), format!("{nth}\n")).unwrap();
+            bob.ok(repo, &["bookmark", "set", "main", "-r", "@"]);
+            let (_, stderr) = bob.ok(repo, &["push", "-b", "main"]);
+            assert!(!stderr.contains("restored"), "{stderr}");
+        }
+        self.server.bookmark("main").unwrap()
+    }
+}
+
+/// Alice pushed after the backup, and Bob fetched that.
+#[test]
+fn what_a_restored_server_lost_is_pushed_again() {
+    let f = Fixture::new();
+    let bob = f.bob();
+    let repo = f.clone(&bob, "bob", &[]);
+    let backup = f.server.back_up();
+    let main = f.push_main("lost");
+    let feature = f.change("main", "feature");
+    f.shl.ok(&f.alice, &["push", "--named", "feature=@"]);
+    bob.ok(&repo, &["fetch"]);
+    f.server.restore(backup);
+    let old = f.server.bookmark("main").unwrap();
+
+    // By what the repository knows, there is nothing to push.
+    let stderr = f.shl.fails(&f.alice, &["push"]);
+    assert_contains(&stderr, &format!("{RESTORED} 1"));
+    assert_contains(&stderr, "Run `shl fetch`");
+    let (_, stderr) = f.shl.ok(&f.alice, &["fetch"]);
+    assert_contains(&stderr, &format!("{RESTORED} 1"));
+    assert!(!stderr.contains("Abandoned"), "{stderr}");
+    let at = |rev: &str| f.shl.show(&f.alice, rev, COMMIT);
+    assert_eq!(
+        [at("main"), at("feature"), at("@")],
+        [&*main, &feature, &feature]
+    );
+    assert_eq!(at("main@origin"), old);
+    assert!(f.alice.join("lost").exists());
+    let refs = git_refs(&f.alice);
+    let refs: Vec<&str> = refs
+        .lines()
+        .filter(|line| line.contains("/remotes/"))
+        .collect();
+    assert_eq!(refs, [format!("{old} refs/remotes/origin/main")]);
+
+    f.shl.ok(&f.alice, &["push"]);
+    let on_server = |name: &str| f.server.bookmark(name).unwrap();
+    assert_eq!(
+        [on_server("main"), on_server("feature")],
+        [&*main, &feature]
+    );
+    let (_, stderr) = f.shl.ok(&f.alice, &["fetch"]);
+    assert!(!stderr.contains("restored"), "{stderr}");
+
+    // Bob has all of it already.
+    let (_, stderr) = bob.ok(&repo, &["fetch"]);
+    assert!(!stderr.contains("Abandoned"), "{stderr}");
+    let at = |rev: &str| bob.show(&repo, rev, COMMIT);
+    let refs = [at("main"), at("main@origin"), at("feature@origin")];
+    assert_eq!(refs, [&*main, &main, &feature]);
+}
+
+/// Bob's clone never saw what was lost. He goes on, so that the server has more operations than Alice knows.
+#[test]
+fn a_bookmark_that_moved_after_a_restore_too_is_a_conflict() {
+    let f = Fixture::new();
+    let repo = f.clone(&f.bob(), "bob", &[]);
+    let backup = f.server.back_up();
+    let lost = f.push_main("lost");
+    f.server.restore(backup);
+    let theirs = f.go_on(&repo, 3);
+
+    let stderr = f.shl.fails(&f.alice, &["push", "-b", "main"]);
+    assert_contains(&stderr, RESTORED);
+    let (_, stderr) = f.shl.ok(&f.alice, &["fetch"]);
+    assert_contains(&stderr, &format!("{RESTORED} 1"));
+    assert_eq!(f.shl.show(&f.alice, "main@origin", COMMIT), theirs);
+    let (bookmarks, _) = f.shl.ok(&f.alice, &["bookmark", "list", "main"]);
+    assert_contains(&bookmarks, "main (conflicted)");
+    let stderr = f.shl.fails(&f.alice, &["push", "-b", "main"]);
+    assert_contains(&stderr, "Bookmark main is conflicted");
+    assert_eq!(f.server.bookmark("main").unwrap(), theirs);
+
+    f.shl
+        .ok(&f.alice, &["new", "main@origin", &lost, "-m", "both"]);
+    f.shl.ok(&f.alice, &["bookmark", "set", "main", "-r", "@"]);
+    f.shl.ok(&f.alice, &["push", "-b", "main"]);
+    assert_ne!(f.server.bookmark("main").unwrap(), theirs);
+    let bob = f.bob();
+    let (_, stderr) = bob.ok(&repo, &["fetch"]);
+    assert!(!stderr.contains("restored"), "{stderr}");
+    assert!(repo.join("bob").exists());
+}
+
+/// `jj undo` takes the refs back to what the server lost, but not what `shl` knows of the server.
+#[test]
+fn a_restore_is_noticed_again_after_an_undo() {
+    let f = Fixture::new();
+    let repo = f.clone(&f.bob(), "bob", &[]);
+    let [first, second] = [f.server.back_up(), f.server.back_up()];
+    f.push_main("lost");
+    let last = ["op", "log", "--no-graph", "-n1", "-T", "id"];
+    let (pushed, _) = f.shl.ok(&f.alice, &last);
+    let fetch = || f.shl.ok(&f.alice, &["fetch"]).1;
+    let is_noticed = || {
+        let stderr = f.shl.fails(&f.alice, &["push", "-b", "main"]);
+        assert_contains(&stderr, RESTORED);
+        let stderr = fetch();
+        assert_contains(&stderr, &format!("{RESTORED} 1"));
+        assert!(!stderr.contains("Abandoned"), "{stderr}");
+        assert!(f.alice.join("lost").exists());
+    };
+    f.server.restore(first);
+    is_noticed();
+    f.shl.ok(&f.alice, &["undo"]);
+    is_noticed();
+    // Then the server has the same refs again.
+    f.shl.ok(&f.alice, &["push", "-b", "main"]);
+    let stderr = fetch();
+    assert!(!stderr.contains("restored"), "{stderr}");
+
+    // Others go on after the next restore, and the undo comes late.
+    f.server.restore(second);
+    let theirs = f.go_on(&repo, 2);
+    fetch();
+    f.shl.ok(&f.alice, &["op", "restore", &pushed]);
+    is_noticed();
+    let (bookmarks, _) = f.shl.ok(&f.alice, &["bookmark", "list", "main"]);
+    assert_contains(&bookmarks, "main (conflicted)");
+    assert_eq!(f.server.bookmark("main").unwrap(), theirs);
+}
+
+/// What was rewritten or deleted in the lost hour is no conflict, as long as nobody else touched it.
+#[test]
+fn a_rewrite_that_a_restored_server_lost_stays() {
+    let f = Fixture::new();
+    let repo = f.clone(&f.bob(), "bob", &[]);
+    f.change("main", "feature");
+    f.shl.ok(&f.alice, &["push", "--named", "feature=@"]);
+    f.shl.ok(&f.alice, &["push", "--named", "gone=@"]);
+    let old = f.server.bookmark("feature").unwrap();
+    let backup = f.server.back_up();
+    std::fs::write(f.alice.join("feature"), "better\n").unwrap();
+    f.shl.ok(&f.alice, &["push", "-b", "feature"]);
+    f.shl.ok(&f.alice, &["bookmark", "delete", "gone"]);
+    f.shl.ok(&f.alice, &["push", "-b", "gone"]);
+    let better = f.server.bookmark("feature").unwrap();
+    f.server.restore(backup);
+    f.bob().ok(&repo, &["fetch"]);
+    f.go_on(&repo, 4);
+
+    f.shl.ok(&f.alice, &["fetch"]);
+    let at = |rev: &str| f.shl.show(&f.alice, rev, COMMIT);
+    assert_eq!([at("feature"), at("feature@origin")], [&*better, &old]);
+    let (bookmarks, _) = f.shl.ok(&f.alice, &["bookmark", "list", "gone"]);
+    assert!(!bookmarks.contains("gone:"), "{bookmarks}");
+    f.shl.ok(&f.alice, &["push", "-b", "feature"]);
+    assert_eq!(f.server.bookmark("feature").unwrap(), better);
+}
+
+/// A fetch of one bookmark notices the restore, too. The next one of all still knows what the others were.
+#[test]
+fn a_fetch_of_one_bookmark_keeps_what_a_restored_server_lost() {
+    let f = Fixture::new();
+    f.shl.ok(&f.alice, &["push", "--named", "other=main"]);
+    let backup = f.server.back_up();
+    let main = f.push_main("lost");
+    f.server.restore(backup);
+    let (_, stderr) = f.shl.ok(&f.alice, &["fetch", "-b", "other"]);
+    assert_contains(&stderr, RESTORED);
+    let (_, stderr) = f.shl.ok(&f.alice, &["fetch"]);
+    assert!(!stderr.contains("restored"), "{stderr}");
+    assert_eq!(f.shl.show(&f.alice, "main", COMMIT), main);
+    f.shl.ok(&f.alice, &["push"]);
+    assert_eq!(f.server.bookmark("main").unwrap(), main);
+}
+
+/// Alice made proposal #1 in the lost hour. Bob's gets the number again.
+#[test]
+fn a_proposal_that_a_restored_server_lost_is_not_taken_for_another() {
+    let f = Fixture::new();
+    let repo = f.clone(&f.bob(), "bob", &[]);
+    let backup = f.server.back_up();
+    let lost = f.change("main", "lost");
+    f.shl.ok(&f.alice, &["pr", "--new"]);
+    assert_eq!(f.server.proposal("pr-1").unwrap(), lost);
+    f.shl.ok(&f.alice, &["new", "main"]);
+    f.server.restore(backup);
+    let bob = f.bob();
+    bob.ok(&repo, &["new", "main", "-m", "Bob's"]);
+    std::fs::write(repo.join("bob"), "x\n").unwrap();
+    bob.ok(&repo, &["pr", "--new"]);
+    let theirs = f.server.proposal("pr-1").unwrap();
+
+    let stderr = f.shl.fails(&f.alice, &["pr", "1", "-r", &lost]);
+    assert_contains(&stderr, RESTORED);
+    let (_, stderr) = f.shl.ok(&f.alice, &["fetch"]);
+    assert_contains(&stderr, RESTORED);
+    assert_contains(
+        &stderr,
+        "Untracked proposal #1: the server no longer has it.",
+    );
+    assert_eq!(tracked(&f.alice), Default::default());
+    let visible = format!("{lost} & visible_heads()");
+    assert_eq!(f.shl.show(&f.alice, &visible, COMMIT), lost);
+    f.shl.ok(&f.alice, &["pr", "--new", "-r", &lost]);
+    assert_eq!(f.server.proposal("pr-1").unwrap(), theirs);
+    assert_eq!(f.server.proposal("pr-2").unwrap(), lost);
+}
+
+/// A visitor may not read what the server had before. Then what was lost stays beside what is new.
+#[test]
+fn a_visitor_keeps_what_a_restored_server_lost() {
+    let f = Fixture::new();
+    f.server.state.lock().unwrap().public = true;
+    let dir = f.tmp.path().join("visitor");
+    std::fs::create_dir(&dir).unwrap();
+    let visitor = Shl::new(&dir, None);
+    let there = f.clone(&f.bob(), "bob", &[]);
+    let repo = f.clone(&visitor, "visited", &[]);
+    let backup = f.server.back_up();
+    let lost = f.push_main("lost");
+    visitor.ok(&repo, &["fetch"]);
+    f.server.restore(backup);
+    let theirs = f.go_on(&there, 2);
+    let (_, stderr) = visitor.ok(&repo, &["fetch"]);
+    assert_contains(&stderr, RESTORED);
+    assert_eq!(visitor.show(&repo, "main@origin", COMMIT), theirs);
+    let (bookmarks, _) = visitor.ok(&repo, &["bookmark", "list", "main"]);
+    assert_contains(&bookmarks, "main (conflicted)");
+    assert_contains(&bookmarks, &lost[..8]);
+}

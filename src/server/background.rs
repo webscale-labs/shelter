@@ -15,9 +15,11 @@
 //!
 //! What still runs then ends with the process: each piece of work must stand that, as it must stand a
 //! crash, and [`Background::on_cut_off`] can say what it was. A second signal ends the process at once.
+//!
+//! A server that was replaced by another one ([`Background::fail`]) closes its port at once.
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -58,6 +60,8 @@ pub struct Background {
     /// What may use all of the time.
     writing: TaskTracker,
     cut_off: Arc<Mutex<Vec<CutOff>>>,
+    /// Why the server ends by itself.
+    failure: Arc<OnceLock<String>>,
 }
 
 /// Logs what is cut off.
@@ -164,6 +168,20 @@ impl Background {
     /// Ends the loops, and keeps new work from starting.
     pub fn stop(&self) {
         self.stopping.cancel();
+    }
+
+    /// Stops the server, as it must not go on for the reason `why`. Its port closes now, whatever still runs: what people
+    /// send to it would be lost.
+    pub fn fail(&self, why: String) {
+        tracing::error!("the server stops: {why}");
+        let _ = self.failure.set(why);
+        self.stop();
+        self.closing.cancel();
+    }
+
+    /// Why the server ended by itself, if it did.
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.get().map(String::as_str)
     }
 
     /// Runs `server`, which has to end once [`Background::closed`] completes, until the first of

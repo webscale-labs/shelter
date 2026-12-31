@@ -223,6 +223,7 @@ pub(crate) async fn change(state: &AppState, change: Change) -> ApiResult<()> {
             let size_mib = old.size_mib.max(backup.disk_mib);
             let mut row = old.into_active_model();
             row.disk = Set(name);
+            row.made_from = Set(Some(backup.id.clone()));
             row.size_mib = Set(size_mib);
             row.last_deployment = Set(version);
             row.last_commit = Set(commit);
@@ -233,6 +234,7 @@ pub(crate) async fn change(state: &AppState, change: Change) -> ApiResult<()> {
             let row = project_app_data::ActiveModel {
                 project_id: Set(change.project.id.clone()),
                 disk: Set(name),
+                made_from: Set(Some(backup.id.clone())),
                 size_mib: Set(backup.disk_mib),
                 last_deployment: Set(version),
                 last_commit: Set(commit),

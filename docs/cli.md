@@ -159,6 +159,14 @@ max-pack-size = 1073741824
 max-inline-pack-size = 8388608
 op-seq = 42                                  # newest server operation seen here
 
+[[remotes.origin.restores]]                  # one for each restore of the server from a backup
+id = "<hex>"
+op-seq = 40                                  # the last operation in that backup
+
+[[remotes.origin.earlier]]                   # what was known before a fetch that noticed one, if `jj undo` brings
+refs = "<hash>"                              # the refs of then back
+op-seq = 41
+
 [remotes.origin.object-format]
 name = "git"
 object-id-length = 20
@@ -623,6 +631,27 @@ keeps failing, use `shl init`, `shl remote add` and `shl fetch` instead.
 In a shallow clone of Git, `shl fetch` gets the history that Git left out if a
 bookmark, a tag or `--commit` needs it.
 
+### After a restore of the server
+
+A server that was [restored from a backup](operations.md#after-a-loss) lost what came
+after that backup. If your repository has something of it, from a push or from a fetch,
+nothing of it goes:
+
+* `shl push` fails, and says that the server was restored. Run `shl fetch` first.
+* `shl fetch` says the same. All your commits, bookmarks and tags stay, and
+  `name@origin` goes back to where the server has it now. After a `jj undo` of
+  that, it says so again.
+* The next `shl push` sends what the server lacks, as if you had never pushed it.
+* If someone moved a bookmark meanwhile, yours becomes **conflicted**, as in any fetch.
+  Merge or rebase, and set it with `jj bookmark set`.
+* A proposal that the server lost is untracked, and its commits stay. Open it again with
+  `shl pr --new`. Another proposal can have its number.
+* A project that was created after the backup is gone as a whole, and `shl` says that it
+  doesn't exist. Create it again: `shl remote remove origin`, then
+  `shl project create PROJECT`, and `shl push` with the bookmarks that it had.
+
+A repository that has nothing of what was lost is not affected.
+
 ### Git refs
 
 * Shelter mirrors every remote-tracking bookmark of a Shelter remote, and
@@ -679,6 +708,7 @@ counts without uploading anything.
 | Situation | `shl push` | `jj git push` |
 | --- | --- | --- |
 | The server moved the bookmark since your last fetch | Nothing is pushed: *"moved on the server … run `shl fetch` first"* | Same lease check |
+| The server was restored from a backup, and lost something that you have | Nothing is pushed: *"was restored from a backup … Run `shl fetch`"* ([more](#after-a-restore-of-the-server)) | Nothing to push |
 | One bookmark update is rejected | No bookmark is updated | n/a |
 | A bookmark selected with `-b`, `-c` or `--named` is conflicted locally or on the remote | Error | Error |
 | A bookmark selected with `-b`, `-c` or `--named` exists on the remote but is untracked | Error, hint `jj bookmark track NAME@REMOTE` | Error |

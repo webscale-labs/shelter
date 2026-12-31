@@ -1304,17 +1304,19 @@ async fn a_host_with_a_database_keeps_its_web_ports_and_their_rules() {
     assert!(hears.try_recv().is_err());
     assert!(!printed.contains("real-value"), "{printed}");
 
-    // The proxy refuses the first two by their address. The third has no web port, and the last isn't there.
+    // The proxy refuses the first two by their address, which curl may notice while it still connects. The third has
+    // no web port, and the last isn't there.
+    let refused = ["reset", "Could not connect"];
     for (name, why) in [
-        ("own", "reset"),
-        ("private", "reset"),
-        ("database", "Could not connect"),
-        ("gone", "Could not resolve host"),
+        ("own", &refused[..]),
+        ("private", &refused[..]),
+        ("database", &["Could not connect"]),
+        ("gone", &["Could not resolve host"]),
     ] {
         for scheme in ["http", "https"] {
             let said = said(&format!("{name}-{scheme}"));
             assert!(
-                said.contains(why) && said.contains("status 000"),
+                why.iter().any(|why| said.contains(why)) && said.contains("status 000"),
                 "{name}: {printed}"
             );
         }

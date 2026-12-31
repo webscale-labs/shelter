@@ -604,9 +604,18 @@ async fn read_project(
             let mut info = project.info();
             let subprojects = project.storage.subprojects(project.id).await?;
             info.subprojects = subprojects.iter().map(ToString::to_string).collect();
+            info.restores.clone_from(&project.restores);
             Ok(Proto(info).into_response())
         }
-        Some(Endpoint::View) => view(project().await?, headers).await,
+        Some(Endpoint::View) => match number_param(params, "op")? {
+            None => view(project().await?, headers).await,
+            Some(seq) => {
+                let project = project().await?;
+                // As in the list of the operations.
+                caller.ok_or_else(access::sign_in_required)?;
+                view_at(&project, seq).await
+            }
+        },
         Some(Endpoint::Ops) => {
             let project = project().await?;
             // It names the commits that were removed.
@@ -1040,9 +1049,13 @@ pub fn unreadable_body(err: &treat::axum::BoxError) -> ApiError {
 /// response, so polling for changes is cheap.
 async fn view(project: Arc<Project>, headers: &HeaderMap) -> ApiResult<Response> {
     project.refresh().await?;
-    let view = project.current_view();
-    let etag = format!("\"op-{}\"", view.op_seq);
-    let etag_header = HeaderValue::from_str(&etag).expect("an op number is a valid header value");
+    let mut view = project.current_view();
+    view.restores.clone_from(&project.restores);
+    // After a restore, the numbers of the operations that are lost are given again.
+    let restore = view.restores.last().map(|restore| hex::encode(&restore.id));
+    let restore = restore.map_or_else(String::new, |id| format!("-{id}"));
+    let etag = format!("\"op-{}{restore}\"", view.op_seq);
+    let etag_header = HeaderValue::from_str(&etag).expect("hex and a number are a valid value");
     let no_cache = HeaderValue::from_static("private, no-cache");
     let headers_of_both = [
         (header::ETAG, etag_header),
@@ -1052,6 +1065,16 @@ async fn view(project: Arc<Project>, headers: &HeaderMap) -> ApiResult<Response>
         return Ok((StatusCode::NOT_MODIFIED, headers_of_both).into_response());
     }
     Ok((headers_of_both, Proto(view)).into_response())
+}
+
+/// `GET .../view?op={seq}`: the refs after that operation.
+async fn view_at(project: &Project, seq: u64) -> ApiResult<Response> {
+    let op = project.read_op(seq).await?;
+    let op = op.ok_or_else(|| {
+        let message = format!("project {} has no operation {seq}", project.key);
+        ApiError::not_found("unknown_operation", message)
+    })?;
+    Ok(Proto(fetch::view_of(&op)).into_response())
 }
 
 /// Refuses a visitor who asks for a commit that isn't public, as if it didn't exist.

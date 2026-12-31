@@ -22,7 +22,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 
 /** Asks for a fresh sign-in, which comes back to `next`. */
-function ReauthNotice({ action, next }: { readonly action: string; readonly next: string }) {
+export function ReauthNotice({ action, next }: { readonly action: string; readonly next: string }) {
   return (
     <div className="flex flex-col gap-2.5 rounded-md border border-border bg-card-muted px-3 py-2.5">
       <p className="text-caption text-foreground">

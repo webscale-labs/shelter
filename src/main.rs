@@ -20,6 +20,7 @@ use crate::server::app_data::Disks;
 use crate::server::auth::{self, AuthConfig, AuthRuntime, GitHubEndpoints, ShelterUsers};
 use crate::server::background::{Background, Signals};
 use crate::server::ci_options::{self, CiOptions};
+use crate::server::database_backups::DatabaseBackups;
 use crate::server::db;
 use crate::server::disconnects::Disconnects;
 use crate::server::project::Limits;
@@ -116,10 +117,17 @@ enum Command {
     /// a bad trunk commit. The server may keep running.
     ClearBuildCache(ci_options::ClearBuildCacheArgs),
     /// Ties the stored files to this database, after `serve` refused to start because they belong to
-    /// another one. The next start deletes every file that this database doesn't list.
+    /// another one. A day later, the server deletes every file that this database doesn't list.
     AdoptStore,
     /// Works on the stored data of apps while the server doesn't run.
     AppData(server::app_backups::AppDataArgs),
+    /// Lists the backups of the database, and fails if there is no recent one that works.
+    Backups(server::database_backups::BackupsArgs),
+    /// Gets the server back from the newest backup of its database that works. It needs the options of the
+    /// server for its store, and a data directory with `secrets.key`.
+    Restore(server::restore::RestoreArgs),
+    /// Makes a new `secrets.key` after the old one is lost for good.
+    ResetSecrets(server::secrets::ResetSecretsArgs),
     /// Registers, lists, pauses, and revokes remote CI runners (`shelter-runner`).
     Runner(server::ci_runners::RunnerArgs),
 }
@@ -238,6 +246,12 @@ struct ServeArgs {
     /// Total memory use is roughly this plus the per-project indexes.
     #[arg(long, env = "SHELTER_CACHE_MIB", default_value_t = 512)]
     cache_mib: usize,
+
+    /// Minutes between two backups of the database, which go into the store. With 0, there are no
+    /// new ones, and the old ones go after 7 days.
+    #[arg(long, env = "SHELTER_DATABASE_BACKUP_MINUTES", default_value_t = 60,
+          value_parser = clap::value_parser!(u32).range(0..=24 * 60))]
+    database_backup_minutes: u32,
 
     /// Seconds that the server may take to stop after SIGINT or SIGTERM. It first waits for its
     /// effects, then up to 20 seconds for requests and builds. What takes longer is cut off: a build
@@ -367,6 +381,9 @@ async fn run() -> anyhow::Result<()> {
         .with(Disconnects)
         .init();
     let cli = Cli::parse();
+    if let Some(Command::Restore(args)) = &cli.command {
+        return server::restore::run(&cli.database(), &cli.blobs()?, args).await;
+    }
     if cli.command.is_some() {
         // Opening the storage would create an empty one, which is not the server's.
         anyhow::ensure!(
@@ -378,7 +395,8 @@ async fn run() -> anyhow::Result<()> {
     if let Some(Command::AdoptStore) = cli.command {
         Storage::adopt(&cli.database(), cli.blobs()?).await?;
         println!(
-            "The stored files belong to {} now. The next start deletes those that it doesn't list.",
+            "The stored files belong to {} now. The server deletes those that it doesn't list, but not \
+             within the first day. Another server that used them until now ends within a minute.",
             cli.database().display()
         );
         return Ok(());
@@ -406,8 +424,14 @@ async fn run() -> anyhow::Result<()> {
         Some(Command::AppData(args)) => {
             server::app_backups::run(storage, &database, blobs, args).await
         }
+        Some(Command::Backups(args)) => server::database_backups::run(storage, args).await,
+        Some(Command::ResetSecrets(args)) => {
+            server::secrets::run_reset(storage, &cli.data, args).await
+        }
         Some(Command::Runner(args)) => server::ci_runners::run_cli(storage, args).await,
-        Some(Command::AdoptStore) => unreachable!("handled before the storage opens"),
+        Some(Command::AdoptStore | Command::Restore(_)) => {
+            unreachable!("handled before the storage opens")
+        }
     }
 }
 
@@ -469,6 +493,13 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
             .await
             .context("failed to open the project secrets key")?,
     );
+    let database_backups = DatabaseBackups::new(
+        storage.clone(),
+        secrets.clone(),
+        args.database_backup_minutes,
+    );
+    // Before anything is deleted.
+    database_backups.check_is_newest().await?;
     let ci = args
         .ci_vmm
         .as_deref()
@@ -592,6 +623,14 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     if let Err(error) = server::app_data::remove_unfinished(&state.data_dir).await {
         tracing::warn!("could not delete unfinished disks of apps: {error:#}");
     }
+    for removed in [
+        server::database_backups::remove_unfinished(&state.data_dir).await,
+        server::restore::remove_unfinished(&state.data_dir).await,
+    ] {
+        if let Err(error) = removed {
+            tracing::warn!("could not delete unfinished copies of the database: {error:#}");
+        }
+    }
 
     // `npm run` builds the artifact and exports its path and fingerprint.
     let path = std::env::var("TREAT_TEST_BUN_ARTIFACT")
@@ -603,6 +642,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     let artifact = unsafe { treat::Artifact::load(Path::new(&path), fingerprint) }?;
     let auth = state.auth.clone();
     let page_state = state.clone();
+    let origin = Arc::<str>::from(&*state.auth_runtime.origin);
     let tracker = treat::Tracker::new(server::accounts::Watched::new(&state));
     // A fresh key per start: one process, and a restart already drops every older grant.
     let mut reactive_key = [0u8; 32];
@@ -631,6 +671,10 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         .layer(treat::axum::middleware::from_fn(
             server::page_cache::hint_account,
         ))
+        .layer(treat::axum::middleware::from_fn_with_state(
+            (storage.clone(), origin),
+            server::tokens::refuse_paused,
+        ))
         .layer(treat::axum::middleware::from_fn(api::protobuf_errors))
         .layer(treat::axum::middleware::from_fn(api::private_answers))
         .layer(treat::axum::middleware::from_fn(deny_framing))
@@ -641,12 +685,21 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     };
     // Until here, a signal ends the process at once.
     let signals = Signals::new().context("failed to install the handlers of SIGINT and SIGTERM")?;
+    server::store_guard::spawn(storage.clone(), &background);
     // Last, so that a start that fails has claimed no job.
     start_loops(
         state.clone(),
         Duration::from_secs(args.project_idle_secs),
         vuln_feeds,
+        database_backups,
     );
+    if let Some(assets) = storage.assets_dir().filter(|_| !server::data_lock::in_dev_session()) {
+        tracing::warn!(
+            "all files of this server are on its own disk, also the backups. If that disk dies, everything is lost: copy \
+             {} to another machine every day (docs/operations.md, \"Backups\")",
+            assets.display()
+        );
+    }
     tracing::info!(
         "shelter-server listening on http://{} (store: {})",
         listener.local_addr()?,
@@ -663,14 +716,24 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         };
         let server = async { server.await.map_err(anyhow::Error::from) };
         tokio::try_join!(server, sites)?;
-        Ok(())
+        anyhow::Ok(())
     };
-    background.serve(servers, signals, shutdown).await
+    background.serve(servers, signals, shutdown).await?;
+    match background.failure() {
+        Some(why) => anyhow::bail!("{why}"),
+        None => Ok(()),
+    }
 }
 
 /// Starts the loops of the serving process, which end with `state.background`.
-fn start_loops(state: AppState, project_idle: Duration, vuln_feeds: Option<Feeds>) {
+fn start_loops(
+    state: AppState,
+    project_idle: Duration,
+    vuln_feeds: Option<Feeds>,
+    database_backups: DatabaseBackups,
+) {
     let background = state.background.clone();
+    database_backups.spawn(&background);
     state.registry.spawn_janitor(&background, project_idle);
     server::accounts::spawn_watcher(state.clone());
     server::ci_automation::spawn(&state);

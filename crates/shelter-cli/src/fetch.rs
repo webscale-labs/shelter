@@ -31,6 +31,12 @@
 //! command has applied a newer state of the server meanwhile, the fetch asks
 //! again, since an older state would move refs back.
 //!
+//! A server that was restored from a backup has lost what came after it, and
+//! this repository may be the last one that has it. So the remote-tracking refs
+//! first go back to where the server had them in the backup ([`rewind`]). What
+//! the server has now is then merged into the local bookmarks as usual: they
+//! are ahead of it, or in conflict with what others pushed since.
+//!
 //! `shl fetch --commit ID` gets commits that no ref shows, such as the one of a scratch run. They
 //! are indexed but stay hidden, so their IDs work in every command and the log doesn't change.
 //!
@@ -86,6 +92,7 @@ use jj_lib::view::View;
 use shelter_proto::http::CAPABILITY_ABORT_RECORD;
 use shelter_proto::http::is_valid_ref_name;
 use shelter_proto::pb;
+use shelter_proto::refs::find_ref;
 use shelter_proto::refs::is_proposal_ref_name;
 use shelter_proto::refs::is_reserved_bookmark_name;
 use shelter_proto::refs::proposal_number;
@@ -105,6 +112,8 @@ use crate::objects::GitObjects;
 use crate::objects::fetch_and_import;
 use crate::refuse_unintegrated;
 use crate::remotes;
+use crate::remotes::EarlierEntry;
+use crate::remotes::Next;
 use crate::remotes::RemoteEntry;
 use crate::runtime::{ask, net};
 use crate::trunk;
@@ -170,7 +179,7 @@ pub async fn cmd_fetch(
         .await;
     }
     let repo_path = workspace_command.repo_path();
-    remotes::refresh_entry(ui, command, repo_path, &name, &mut entry).await?;
+    remotes::refresh_entry(ui, command, repo_path, &name, &mut entry, Next::Read).await?;
     let options = import_options(ui, &workspace_command)?;
     let remote = RemoteName::new(&name);
     let view = workspace_command.repo().view();
@@ -219,7 +228,7 @@ pub async fn cmd_fetch(
     }
     tx.finish(ui, format!("fetch from shelter remote {name}"))
         .await?;
-    remotes::record_op_seq(workspace_command.repo_path(), &name, download.op_seq())?;
+    download.record(&workspace_command, &name)?;
     drop(lock);
     print_untracked(ui, &applied)?;
     trunk::set_if_missing(
@@ -633,6 +642,7 @@ pub struct Download {
     /// Where merges put the changes of proposals that moved or ended.
     landed: Landed,
     default_bookmark: String,
+    lost: Option<Lost>,
 }
 
 /// For each merged change, the commits that its merge groups left on the target
@@ -719,10 +729,32 @@ fn add_landed(landed: &mut Landed, detail: &ProposalDetail) {
     }
 }
 
+/// What a server that was restored from a backup has no more.
+struct Lost {
+    /// The last operation that this repository has seen and the server still has.
+    last: u64,
+    /// The refs of the server after that one, unless it doesn't say.
+    view: Option<pb::View>,
+    /// What this repository knew of the server.
+    before: EarlierEntry,
+}
+
 impl Download {
     /// The operation of the server that the answer shows.
-    pub fn op_seq(&self) -> u64 {
+    fn op_seq(&self) -> u64 {
         self.view.op_seq
+    }
+
+    /// Records that this answer of remote `name` is in the repository. The caller holds
+    /// `lock_refs`.
+    pub fn record(
+        &self,
+        workspace_command: &WorkspaceCommandHelper,
+        name: &str,
+    ) -> Result<(), CommandError> {
+        let (op_seq, restores) = (self.op_seq(), &self.view.restores);
+        let before = self.lost.as_ref().map(|lost| &lost.before);
+        remotes::record_op_seq(workspace_command, name, op_seq, restores, before)
     }
 
     /// Whether the server has the ref `pr-N` of proposal `number`, if it was
@@ -804,12 +836,13 @@ pub async fn download(
         ended,
         landed,
         default_bookmark: entry.default_bookmark.clone(),
+        lost: None,
     })
 }
 
 /// [`download`]s, then takes `lock_refs` and loads the repository again, to
 /// [`apply`] the answer to. It is never older than what the repository has of
-/// the server.
+/// the server, unless that lost something.
 pub async fn fetch(
     ui: &Ui,
     command: &CommandHelper,
@@ -821,10 +854,21 @@ pub async fn fetch(
     let mut answer = download(workspace_command, remote_name, entry, scope).await?;
     let repo_path = workspace_command.repo_path();
     let (workspace_command, lock) = remotes::lock_workspace(ui, command, repo_path).await?;
-    let current = remotes::current_entry(repo_path, remote_name, entry)?;
+    let current = remotes::current_entry(&workspace_command, remote_name, entry)?;
     if answer.op_seq() < current.op_seq {
         // Under the lock, nothing can overtake this one.
         answer = download(&workspace_command, remote_name, entry, scope).await?;
+    }
+    if let Some(last) = current.lost_after(answer.op_seq(), &answer.view.restores) {
+        let client = entry.client().map_err(user_error)?;
+        let view = match net(client.view_at(last)).await {
+            Ok(view) => Some(view).filter(|view| view.op_seq == last),
+            // Visitors may not see what was there before.
+            Err(err) if is_unauthorized(&err) => None,
+            Err(err) => return Err(user_error(err)),
+        };
+        let before = current.known_with(workspace_command.repo().view(), remote_name);
+        answer.lost = Some(Lost { last, view, before });
     }
     fsutil::remove_if_exists(&received_path(repo_path, remote_name)).map_err(user_error)?;
     Ok((answer, workspace_command, lock))
@@ -891,6 +935,16 @@ pub async fn apply(
     }
 
     mut_repo.ensure_remote(remote);
+    let mut gone = BTreeMap::new();
+    if let Some(lost) = &download.lost
+        && rewind(mut_repo, remote, lost, view, &mut gone)?
+    {
+        writeln!(
+            ui.warning_default(),
+            "{}. Your commits and bookmarks stay, and `shl push` sends them again.",
+            remotes::lost_message(remote.as_str(), lost.last)
+        )?;
+    }
     let tracked = remotes::tracked_proposals(mut_repo.view(), remote);
     if !scope.track_proposals {
         proposals.retain(|number, _| tracked.contains_key(number));
@@ -901,7 +955,7 @@ pub async fn apply(
     if !all_bookmarks {
         proposals.retain(|_, target| target.is_some());
     }
-    let untracked: BTreeMap<u64, ProposalEnd> = (download.ended.iter())
+    let mut untracked: BTreeMap<u64, ProposalEnd> = (download.ended.iter())
         .filter(|(number, _)| all_bookmarks && tracked.contains_key(number))
         .map(|(number, end)| (*number, *end))
         .collect();
@@ -982,10 +1036,78 @@ pub async fn apply(
              has, or your bookmark would leave its branch."
         )?;
     }
+    untracked.append(&mut gone);
     Ok(Applied {
         stats: imported.stats,
         untracked,
     })
+}
+
+/// Sets the remote-tracking refs of `remote` to where the server had them at the last operation that it still has, and
+/// gives whether one was elsewhere. No commit and nothing local changes. A ref goes if its commit of then isn't here:
+/// without a common ancestor, the import makes a conflict of two sides rather than take one. So does a proposal that
+/// the server didn't have yet, and `gone` gets it: another one can have its number `now`.
+fn rewind(
+    mut_repo: &mut MutableRepo,
+    remote: &RemoteName,
+    lost: &Lost,
+    now: &pb::View,
+    gone: &mut BTreeMap<u64, ProposalEnd>,
+) -> Result<bool, CommandError> {
+    let id_len = mut_repo.store().commit_id_length();
+    let nothing = pb::View::default();
+    let then = lost.view.as_ref().unwrap_or(&nothing);
+    let target_in = |refs: &[pb::Ref], name: &RefName| -> Result<RefTarget, CommandError> {
+        let Some(found) = find_ref(refs, name.as_str()) else {
+            return Ok(RefTarget::absent());
+        };
+        let target = convert::ref_target_from_pb(found.target.as_ref(), id_len);
+        let target = target.map_err(user_error)?;
+        for id in target.added_ids() {
+            if !mut_repo.index().has_id(id)? {
+                return Ok(RefTarget::absent());
+            }
+        }
+        Ok(target)
+    };
+    let (mut bookmarks, mut tags) = (Vec::new(), Vec::new());
+    for (name, old) in mut_repo.view().remote_bookmarks(remote) {
+        let target = match proposal_number(name.as_str()) {
+            None => target_in(&then.bookmarks, name)?,
+            Some(number) => {
+                let known =
+                    lost.view.is_none() || find_ref(&then.proposals, name.as_str()).is_some();
+                let mut target = target_in(&then.proposals, name)?;
+                if known && target.is_absent() {
+                    target = target_in(&now.proposals, name)?;
+                }
+                if target.is_absent() {
+                    gone.insert(number, ProposalEnd::Unknown);
+                }
+                target
+            }
+        };
+        if target != old.target {
+            let state = old.state;
+            bookmarks.push((name.to_owned(), RemoteRef { target, state }));
+        }
+    }
+    for (name, old) in mut_repo.view().remote_tags(remote) {
+        let target = target_in(&then.tags, name)?;
+        if target != old.target {
+            let state = old.state;
+            tags.push((name.to_owned(), RemoteRef { target, state }));
+        }
+    }
+    let changes = !(bookmarks.is_empty() && tags.is_empty());
+    for (name, bookmark) in bookmarks {
+        mut_repo.set_remote_bookmark(name.to_remote_symbol(remote), bookmark);
+    }
+    for (name, tag) in tags {
+        mut_repo.set_remote_tag(name.to_remote_symbol(remote), tag);
+    }
+    remotes::export_remote_bookmarks(mut_repo, remote, |_| true)?;
+    Ok(changes)
 }
 
 /// Sets the remote-tracking proposal refs `pr-N@<remote>` to `targets`
@@ -1688,6 +1810,7 @@ mod tests {
 
     /// A server and a repository that fetches from it. They share the object store.
     struct History {
+        _dir: tempfile::TempDir,
         random: Random,
         local: MutableRepo,
         /// The server's commits, which the local repository only has once fetched.
@@ -1700,9 +1823,62 @@ mod tests {
         merged: BTreeMap<u64, Vec<(ChangeId, CommitId)>>,
         commits: usize,
         log: String,
+        /// The parent of all others.
+        first: CommitId,
+        /// Whether a restore lost operations of the server since the last fetch, and what it had in the backup if the
+        /// repository may know that.
+        lost: Option<Option<pb::View>>,
     }
 
     impl History {
+        /// The first fetch has just been, and the repository tracks some bookmarks.
+        async fn new(seed: u64) -> Self {
+            let dir = shelter_testing::temp_dir();
+            let mut config = StackedConfig::with_defaults();
+            let random_ids = format!("debug.randomness-seed = {seed}");
+            config.add_layer(ConfigLayer::parse(ConfigSource::User, &random_ids).unwrap());
+            let settings = UserSettings::from_config(config).unwrap();
+            let (_, repo) =
+                Workspace::init_internal_git(&settings, dir.path(), gix::hash::Kind::Sha1)
+                    .await
+                    .unwrap();
+            let new_repo = || MutableRepo::new(repo.clone(), repo.readonly_index(), repo.view());
+            let root = repo.store().root_commit_id().clone();
+            let mut history = Self {
+                _dir: dir,
+                random: Random(seed),
+                local: new_repo(),
+                server: new_repo(),
+                bookmarks: BTreeMap::new(),
+                proposals: BTreeMap::new(),
+                next_proposal: 1,
+                ended: BTreeMap::new(),
+                merged: BTreeMap::new(),
+                commits: 0,
+                log: format!("seed {seed}:"),
+                first: root.clone(),
+                lost: None,
+            };
+            history.first = history.commit(false, &root, None).await;
+            for name in BOOKMARKS {
+                // Next to `main` or on it.
+                let main = history.bookmarks.get("main").cloned();
+                let main = main.filter(|_| history.random.below(2) == 0);
+                let on = main.unwrap_or_else(|| history.first.clone());
+                let head = history.commit(false, &on, None).await;
+                history.bookmarks.insert(name, head);
+            }
+            assert!(history.fetch().await);
+            for name in BOOKMARKS {
+                if name == "main" || history.random.below(2) == 0 {
+                    write!(history.log, " track {name}").unwrap();
+                    let symbol = RefName::new(name).to_remote_symbol(remote());
+                    history.local.track_remote_bookmark(symbol).await.unwrap();
+                }
+            }
+            history
+        }
+
         async fn commit(
             &mut self,
             local: bool,
@@ -1776,7 +1952,7 @@ mod tests {
             self.rebase(&stack[at + 1..], &new).await
         }
 
-        async fn server_step(&mut self, first: &CommitId) {
+        async fn server_step(&mut self) {
             let names: Vec<_> = self.bookmarks.keys().copied().collect();
             let name = self.random.pick(&names);
             let head = self.bookmarks[name].clone();
@@ -1789,7 +1965,7 @@ mod tests {
                     self.bookmarks.insert(name, new);
                 }
                 2 => {
-                    let new = self.amend(first, &head).await;
+                    let new = self.amend(&self.first.clone(), &head).await;
                     self.bookmarks.insert(name, new);
                 }
                 3 => {
@@ -1953,8 +2129,14 @@ mod tests {
                 .any(|(_, place)| line.contains(place))
         }
 
-        /// Returns whether it worked.
-        async fn fetch(&mut self) -> bool {
+        /// The commits that the refs of the server are at.
+        fn heads(&self) -> Vec<CommitId> {
+            let proposals = self.proposals.values().map(|proposal| &proposal.head);
+            self.bookmarks.values().chain(proposals).cloned().collect()
+        }
+
+        /// The refs of the server.
+        fn view(&self) -> pb::View {
             let pb_ref = |name: &str, id: &CommitId| pb::Ref {
                 name: name.to_owned(),
                 target: Some(pb::RefTarget {
@@ -1963,6 +2145,19 @@ mod tests {
             };
             let bookmarks = self.bookmarks.iter().map(|(name, id)| pb_ref(name, id));
             let proposals = self.proposals.iter();
+            let mut proposals: Vec<pb::Ref> = proposals
+                .map(|(number, p)| pb_ref(&proposal_ref_name(*number), &p.head))
+                .collect();
+            proposals.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            pb::View {
+                bookmarks: bookmarks.collect(),
+                proposals,
+                ..Default::default()
+            }
+        }
+
+        /// Returns whether it worked.
+        async fn fetch(&mut self) -> bool {
             let download = Download {
                 outcome: FetchOutcome {
                     header: pb::FetchResponseHeader::default(),
@@ -1970,16 +2165,15 @@ mod tests {
                     objects: 0,
                     bytes: 0,
                 },
-                view: pb::View {
-                    bookmarks: bookmarks.collect(),
-                    proposals: proposals
-                        .map(|(number, p)| pb_ref(&proposal_ref_name(*number), &p.head))
-                        .collect(),
-                    ..Default::default()
-                },
+                view: self.view(),
                 ended: self.ended.clone(),
                 landed: self.landed(),
                 default_bookmark: "main".to_owned(),
+                lost: self.lost.take().map(|view| Lost {
+                    last: 1,
+                    view,
+                    before: EarlierEntry::default(),
+                }),
             };
             let scope = FetchScope {
                 proposals: (1..self.next_proposal).collect(),
@@ -2176,50 +2370,12 @@ mod tests {
 
     /// Returns how often local work moved.
     async fn run_history(seed: u64) -> usize {
-        let dir = shelter_testing::temp_dir();
-        let mut config = StackedConfig::with_defaults();
-        let random_ids = format!("debug.randomness-seed = {seed}");
-        config.add_layer(ConfigLayer::parse(ConfigSource::User, &random_ids).unwrap());
-        let settings = UserSettings::from_config(config).unwrap();
-        let (_, repo) = Workspace::init_internal_git(&settings, dir.path(), gix::hash::Kind::Sha1)
-            .await
-            .unwrap();
-        let new_repo = || MutableRepo::new(repo.clone(), repo.readonly_index(), repo.view());
-        let mut history = History {
-            random: Random(seed),
-            local: new_repo(),
-            server: new_repo(),
-            bookmarks: BTreeMap::new(),
-            proposals: BTreeMap::new(),
-            next_proposal: 1,
-            ended: BTreeMap::new(),
-            merged: BTreeMap::new(),
-            commits: 0,
-            log: format!("seed {seed}:"),
-        };
-        let root = repo.store().root_commit_id().clone();
-        let first = history.commit(false, &root, None).await;
-        for name in BOOKMARKS {
-            // Next to `main` or on it.
-            let main = history.bookmarks.get("main").cloned();
-            let main = main.filter(|_| history.random.below(2) == 0);
-            let on = main.unwrap_or_else(|| first.clone());
-            let head = history.commit(false, &on, None).await;
-            history.bookmarks.insert(name, head);
-        }
-        assert!(history.fetch().await);
-        for name in BOOKMARKS {
-            if name == "main" || history.random.below(2) == 0 {
-                write!(history.log, " track {name}").unwrap();
-                let symbol = RefName::new(name).to_remote_symbol(remote());
-                history.local.track_remote_bookmark(symbol).await.unwrap();
-            }
-        }
+        let mut history = History::new(seed).await;
         let mut moved = 0;
         for _ in 0..5 {
             history.local_step().await;
             for _ in 0..=history.random.below(4) {
-                history.server_step(&first).await;
+                history.server_step().await;
             }
             history.log.push_str(" | fetch |");
             let Some(work_moved) = history.checked_fetch().await else {
@@ -2239,25 +2395,144 @@ mod tests {
         }
     }
 
-    /// Random pushes, force-pushes, proposals and merges, with local work in between.
-    #[test]
-    fn local_work_only_leaves_a_branch_that_was_rewritten_or_merged() {
+    /// The sum of what `run` gives for each history.
+    fn run_all<F: Future<Output = usize>>(run: impl Fn(u64) -> F + Sync) -> usize {
         const THREADS: u64 = 8;
-        let run = |first: u64| {
-            let seeds = (first..HISTORIES).step_by(THREADS as usize);
-            seeds
-                .map(|seed| futures::executor::block_on(run_history(seed)))
-                .sum::<usize>()
-        };
-        let moved: usize = std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             let threads: Vec<_> = (0..THREADS)
-                .map(|first| scope.spawn(move || run(first)))
+                .map(|first| {
+                    let (run, seeds) = (&run, (first..HISTORIES).step_by(THREADS as usize));
+                    scope.spawn(move || -> usize {
+                        seeds
+                            .map(|seed| futures::executor::block_on(run(seed)))
+                            .sum()
+                    })
+                })
                 .collect();
             threads
                 .into_iter()
                 .map(|thread| thread.join().unwrap())
                 .sum()
-        });
+        })
+    }
+
+    /// Random pushes, force-pushes, proposals and merges, with local work in between.
+    #[test]
+    fn local_work_only_leaves_a_branch_that_was_rewritten_or_merged() {
+        let moved = run_all(run_history);
         assert!(moved > HISTORIES as usize / 4, "moved only {moved} times");
+    }
+
+    /// The server goes back to a backup, and others go on there. Returns how many commits were only here then.
+    async fn run_restored(seed: u64) -> usize {
+        let mut history = History::new(seed).await;
+        for _ in 0..history.random.below(2) {
+            history.local_step().await;
+            history.server_step().await;
+            if !history.fetch().await {
+                return 0;
+            }
+        }
+        let backup = (
+            history.bookmarks.clone(),
+            history.view(),
+            history.next_proposal,
+            (history.ended.clone(), history.merged.clone()),
+        );
+        let proposals = history.proposals.iter();
+        let proposals: BTreeMap<_, _> = proposals
+            .map(|(number, p)| (*number, (p.head.clone(), p.target)))
+            .collect();
+        let known = history.heads();
+        history.log.push_str(" | backup |");
+        for _ in 0..=history.random.below(2) {
+            for _ in 0..=history.random.below(3) {
+                history.server_step().await;
+            }
+            history.log.push_str(" | fetch |");
+            if !history.fetch().await {
+                return 0;
+            }
+            history.local_step().await;
+        }
+
+        let (bookmarks, then, next_proposal, ends) = backup;
+        history.log.push_str(" | restore |");
+        history.bookmarks.clone_from(&bookmarks);
+        (history.next_proposal, (history.ended, history.merged)) = (next_proposal, ends);
+        let proposals = proposals.into_iter();
+        history.proposals = proposals
+            .map(|(number, (head, target))| (number, Proposal { head, target }))
+            .collect();
+        for _ in 0..history.random.below(4) {
+            history.server_step().await;
+        }
+        let is_known = history.random.below(4) > 0;
+        history.lost = Some(is_known.then_some(then));
+
+        // What only this repository has now, and its bookmarks.
+        let mut on_server = HashSet::new();
+        for head in known.iter().chain(&history.heads()) {
+            on_server.extend(history.line(head).await);
+        }
+        let mut here = vec![];
+        for head in history.local.view().heads() {
+            here.extend(history.line(head).await);
+        }
+        here.retain(|id| !on_server.contains(id));
+        let mut locals = vec![];
+        for (name, target) in history.local.view().local_bookmarks() {
+            if let Some(id) = target.as_normal().filter(|id| !on_server.contains(id)) {
+                locals.push((name.to_owned(), history.get(id).await.change_id().clone()));
+            }
+        }
+        let here = history.changes(&here).await;
+        write!(history.log, " | fetch, known {is_known} |").unwrap();
+        if !history.fetch().await {
+            return 0;
+        }
+
+        let mut visible = vec![];
+        for head in history.local.view().heads() {
+            visible.extend(history.line(head).await);
+        }
+        let visible = history.changes(&visible).await;
+        assert!(here.is_subset(&visible), "lost a change:{}", history.log);
+        for (name, change) in &locals {
+            let mut line = vec![];
+            for id in history.local.view().get_local_bookmark(name).added_ids() {
+                line.extend(history.line(id).await);
+            }
+            let changes = history.changes(&line).await;
+            assert!(
+                changes.contains(change),
+                "{} went back:{}",
+                name.as_str(),
+                history.log
+            );
+        }
+        // A push would now put the local bookmark in place of the server's. That is right if nobody moved that since the
+        // backup.
+        for (name, (on_remote, tracked)) in history.remote_refs() {
+            let Some(local) = history.local_bookmark(&name).filter(|_| tracked) else {
+                continue;
+            };
+            let is_related = history.line(&local).await.contains(&on_remote)
+                || history.line(&on_remote).await.contains(&local);
+            let was_there = bookmarks.get(&*name) == Some(&on_remote);
+            assert!(
+                is_related || was_there,
+                "{name} hides what others pushed:{}",
+                history.log
+            );
+        }
+        here.len()
+    }
+
+    /// The same, and the server is restored from a backup at some time.
+    #[test]
+    fn nothing_goes_when_a_server_is_restored() {
+        let only_here = run_all(run_restored);
+        assert!(only_here > HISTORIES as usize, "only {only_here} commits");
     }
 }

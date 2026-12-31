@@ -19,6 +19,7 @@ use crate::server::error::{ApiError, ApiResult};
 use crate::server::projects;
 use crate::server::query::{column, statement};
 use crate::server::repo::files::PathRead;
+use crate::server::restore;
 use crate::server::storage::now_millis;
 use crate::server::text::truncated;
 use crate::server::typeid::{ProjectId, UserId};
@@ -170,12 +171,16 @@ pub fn spawn_scheduler(state: AppState) {
     });
 }
 
-/// Runs each enabled schedule whose time has come at `now`.
+/// Runs each enabled schedule whose time has come at `now`. After a restore, all wait for an admin
+/// ([`restore::is_held`]).
 pub(super) async fn run_due_schedules(
     state: &AppState,
     now: i64,
     resolver: &dyn UpstreamResolver,
 ) -> ApiResult<()> {
+    if restore::is_held(&state.db).await? {
+        return Ok(());
+    }
     let sql = "SELECT project_id FROM lock_update_schedules WHERE enabled = 1 AND next_run_at <= ?";
     let due: Vec<ProjectId> = column(&state.db, sql, [now.into()]).await?;
     for id in due {

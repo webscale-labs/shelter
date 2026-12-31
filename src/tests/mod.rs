@@ -6,6 +6,7 @@
 
 mod api;
 mod app_access;
+mod after_restore;
 mod app_backups;
 mod app_change;
 mod app_data;
@@ -15,6 +16,7 @@ mod app_network;
 mod app_rollbacks;
 mod app_starts;
 mod auth;
+mod backup_status;
 mod badges;
 mod ci_debug;
 mod ci_history;
@@ -25,10 +27,14 @@ mod ci_rules;
 mod collaborators;
 mod conformance;
 mod crud;
+mod database_backup_faults;
+mod database_backups;
+mod database_backups_random;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod effects_vm;
 mod entities;
 pub(crate) mod fake_apps;
+pub(crate) mod fake_s3;
 pub(crate) mod fixture;
 mod git_http;
 mod index_memory;
@@ -41,6 +47,7 @@ mod nix_origins;
 pub(crate) mod objects;
 mod page_cache;
 mod parent_limits;
+mod paused_tokens;
 mod projects;
 mod proposals;
 mod proposals_links;
@@ -56,6 +63,7 @@ mod reads;
 mod release_pins;
 mod releases;
 mod rest_wire;
+pub(crate) mod restore;
 mod runner;
 mod runner_rights;
 pub(crate) mod scip;
@@ -364,7 +372,11 @@ pub(crate) fn auth_config() -> AuthConfig {
 
 /// Creates an empty project directly in storage, bypassing the API.
 pub(crate) async fn temp_project(storage: &Storage, path: &str) -> ProjectId {
-    let id = [7; 16];
+    create_stored(storage, path, [7; 16]).await
+}
+
+/// Creates the project `id` at `path`, with nothing in it.
+async fn create_stored(storage: &Storage, path: &str, id: [u8; 16]) -> ProjectId {
     let config = pb::ProjectConfig {
         storage_version: STORAGE_VERSION,
         project_id: Bytes::copy_from_slice(&id),
@@ -911,6 +923,13 @@ fn router(state: AppState) -> Router {
         .fallback(|| async { StatusCode::NOT_FOUND })
         .layer(from_fn(subproject_pages_middleware))
         .layer(from_fn_with_state(state.clone(), project_pages_middleware))
+        .layer(from_fn_with_state(
+            (
+                state.registry.shared_storage(),
+                Arc::<str>::from(&*state.auth_runtime.origin),
+            ),
+            tokens::refuse_paused,
+        ))
         .layer(from_fn(protobuf_errors))
         .layer(from_fn(crate::server::api::private_answers))
         .layer(from_fn_with_state(

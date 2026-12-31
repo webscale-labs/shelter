@@ -870,6 +870,13 @@ impl Client {
         self.get(&self.project_url("view")).await
     }
 
+    /// The refs after the operation `op_seq`. An older server gives those of now.
+    pub async fn view_at(&self, op_seq: u64) -> anyhow::Result<pb::View> {
+        let query = [("op", op_seq.to_string())];
+        self.get(&with_query(&self.project_url("view"), &query)?)
+            .await
+    }
+
     /// The last `limit` operations, newest first.
     pub async fn ops(&self, limit: u64) -> anyhow::Result<pb::OperationLog> {
         let query = [("limit", limit.to_string())];

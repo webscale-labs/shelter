@@ -14,6 +14,9 @@ pub struct Model {
     #[sea_orm(indexed)]
     pub project_id: ProjectId,
     pub kind: BackupKind,
+    /// The name of the disk that it is a copy of. An app gets another one with each restore of its data.
+    #[sea_orm(default_value = "")]
+    pub disk: String,
     /// The commit whose program had the data.
     pub commit_id: Option<String>,
     pub disk_mib: i64,

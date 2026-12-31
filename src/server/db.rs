@@ -24,7 +24,7 @@ use crate::server::storage::Storage;
 use crate::server::typeid::ProjectId;
 use crate::server::{
     ci_automation, ci_bisect, ci_debug, ci_repro, ci_runners, ci_schedules, ci_scratch,
-    ci_shelter_pins, lock_update, nix_ecosystem, proposals, scip_index, sites,
+    ci_shelter_pins, lock_update, nix_ecosystem, proposals, scip_index, sites, tokens,
 };
 
 /// Wraps Shelter's existing SQLite pool (shared with Treat Assets and VCS storage) as a
@@ -117,6 +117,7 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         proposals::pins::SCHEMA,
         ci_bisect::SCHEMA,
         sites::SCHEMA,
+        tokens::SCHEMA,
     ] {
         for sql in tables {
             db.execute_unprepared(sql).await?;
